@@ -1137,10 +1137,39 @@ unsafe extern "C" fn handle_sigxcpu(_signal: libc::c_int) {
     RT_BUDGET_EXCEEDED.store(true, Ordering::SeqCst);
     RT_PRIORITY.store(0, Ordering::SeqCst);
 
-    // Also normalize the signal recipient. A native helper that inherited
-    // realtime policy may not yet be in Denial's registry.
+    // The kernel sends SIGXCPU to the process, not to the thread that ran
+    // out of budget, and the main thread (the compositor's) gets it first.
+    // The thread that ran past its budget is still runnable: name the
+    // registered threads that are, before demoting them.
     let current = current_tid();
-    let recipient_role = registered_priority_role(current);
+    let mut message = SignalMessage::new();
+    message.push(b"deniald: realtime budget exceeded by ");
+    let mut named = 0usize;
+    for (slot, role) in PRIORITY_THREAD_IDS.iter().zip(&PRIORITY_THREAD_ROLES) {
+        let tid = slot.load(Ordering::Acquire);
+        if tid <= 0 || tid == current || !thread_is_runnable(tid) {
+            continue;
+        }
+        if named > 0 {
+            message.push(b", ");
+        }
+        message.push(
+            PriorityRole::from_code(role.load(Ordering::Acquire))
+                .label()
+                .as_bytes(),
+        );
+        message.push(b" thread");
+        named += 1;
+    }
+    if named == 0 {
+        // No other thread was running: the recipient ran out of budget. A
+        // native helper that inherited realtime policy may not yet be in
+        // Denial's registry.
+        message.push(registered_priority_role(current).label().as_bytes());
+        message.push(b" thread");
+    }
+
+    // Also normalize the signal recipient.
     let mut all_demoted = demote_scheduler_raw(current) & set_nice_raw(current, 0);
     for slot in &PRIORITY_THREAD_IDS {
         let tid = slot.load(Ordering::Acquire);
@@ -1151,46 +1180,97 @@ unsafe extern "C" fn handle_sigxcpu(_signal: libc::c_int) {
         // clear that flag after it has been set.
         all_demoted &= demote_scheduler_raw(tid) & set_nice_raw(tid, 0);
     }
-
-    let message: &[u8] = match (recipient_role, all_demoted) {
-        (PriorityRole::Compositor, true) => {
-            b"deniald: compositor thread exceeded realtime budget; dropped realtime CPU scheduling\n"
-        }
-        (PriorityRole::FlutterDisplay, true) => {
-            b"deniald: Flutter display thread exceeded realtime budget; dropped realtime CPU scheduling\n"
-        }
-        (PriorityRole::FlutterRaster, true) => {
-            b"deniald: Flutter raster thread exceeded realtime budget; dropped realtime CPU scheduling\n"
-        }
-        (PriorityRole::Volition, true) => {
-            b"deniald: Volition thread exceeded realtime budget; dropped realtime CPU scheduling\n"
-        }
-        (PriorityRole::Unknown, true) => {
-            b"deniald: unregistered thread exceeded realtime budget; dropped realtime CPU scheduling\n"
-        }
-        (PriorityRole::Compositor, false) => {
-            b"deniald: compositor thread exceeded realtime budget; failed to drop all realtime CPU scheduling\n"
-        }
-        (PriorityRole::FlutterDisplay, false) => {
-            b"deniald: Flutter display thread exceeded realtime budget; failed to drop all realtime CPU scheduling\n"
-        }
-        (PriorityRole::FlutterRaster, false) => {
-            b"deniald: Flutter raster thread exceeded realtime budget; failed to drop all realtime CPU scheduling\n"
-        }
-        (PriorityRole::Volition, false) => {
-            b"deniald: Volition thread exceeded realtime budget; failed to drop all realtime CPU scheduling\n"
-        }
-        (PriorityRole::Unknown, false) => {
-            b"deniald: unregistered thread exceeded realtime budget; failed to drop all realtime CPU scheduling\n"
-        }
+    message.push(if all_demoted {
+        b"; dropped realtime CPU scheduling\n".as_slice()
+    } else {
+        b"; failed to drop all realtime CPU scheduling\n".as_slice()
+    });
+    // SAFETY: write is async-signal-safe and the buffer outlives the call.
+    let _ = unsafe {
+        libc::write(
+            libc::STDERR_FILENO,
+            message.bytes().as_ptr().cast(),
+            message.len,
+        )
     };
-    // SAFETY: write is async-signal-safe and the static byte slice remains
-    // valid for the duration of the call.
-    let _ = unsafe { libc::write(libc::STDERR_FILENO, message.as_ptr().cast(), message.len()) };
     // SAFETY: restore the interrupted thread's errno before returning.
     unsafe {
         *libc::__errno_location() = saved_errno;
     }
+}
+
+/// A fixed buffer the SIGXCPU handler writes its message into without
+/// allocating; what does not fit is cut.
+struct SignalMessage {
+    buffer: [u8; 256],
+    len: usize,
+}
+
+impl SignalMessage {
+    const fn new() -> Self {
+        Self {
+            buffer: [0; 256],
+            len: 0,
+        }
+    }
+
+    fn push(&mut self, bytes: &[u8]) {
+        let room = self.buffer.len() - self.len;
+        let take = bytes.len().min(room);
+        self.buffer[self.len..self.len + take].copy_from_slice(&bytes[..take]);
+        self.len += take;
+    }
+
+    fn bytes(&self) -> &[u8] {
+        &self.buffer[..self.len]
+    }
+}
+
+/// Whether `tid` of this process is running or waiting for a CPU, read from
+/// /proc with async-signal-safe calls only.
+fn thread_is_runnable(tid: libc::pid_t) -> bool {
+    let mut path = SignalMessage::new();
+    path.push(b"/proc/self/task/");
+    let mut digits = [0u8; 10];
+    let mut value = tid as u32;
+    let mut count = 0;
+    loop {
+        digits[count] = b'0' + (value % 10) as u8;
+        count += 1;
+        value /= 10;
+        if value == 0 {
+            break;
+        }
+    }
+    for digit in digits[..count].iter().rev() {
+        path.push(&[*digit]);
+    }
+    path.push(b"/stat\0");
+    // SAFETY: `path` is NUL-terminated; open, read and close are
+    // async-signal-safe and touch only the stack buffer below.
+    let fd = unsafe {
+        libc::open(
+            path.bytes().as_ptr().cast(),
+            libc::O_RDONLY | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return false;
+    }
+    let mut stat = [0u8; 512];
+    // SAFETY: `stat` is writable for its whole length.
+    let read = unsafe { libc::read(fd, stat.as_mut_ptr().cast(), stat.len()) };
+    // SAFETY: `fd` was opened above and is closed once.
+    unsafe { libc::close(fd) };
+    let Ok(read) = usize::try_from(read) else {
+        return false;
+    };
+    // "tid (comm) S ...": the state follows the last ')' of the name.
+    let stat = &stat[..read];
+    stat.iter()
+        .rposition(|byte| *byte == b')')
+        .and_then(|close| stat.get(close + 2))
+        .is_some_and(|state| *state == b'R')
 }
 
 fn clear_ambient_capabilities() {
@@ -1225,6 +1305,31 @@ fn flag_value_enabled(value: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_overrun_report_tells_a_running_thread_from_a_sleeping_one() {
+        assert!(thread_is_runnable(current_tid()));
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let (stop, stopped) = std::sync::mpsc::channel::<()>();
+        let sleeper = std::thread::spawn(move || {
+            sender.send(current_tid()).unwrap();
+            stopped.recv().unwrap();
+        });
+        let tid = receiver.recv().unwrap();
+        // Give it time to block in recv.
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(!thread_is_runnable(tid));
+        stop.send(()).unwrap();
+        sleeper.join().unwrap();
+        assert!(!thread_is_runnable(-1));
+    }
+
+    #[test]
+    fn the_overrun_message_is_cut_at_its_buffer() {
+        let mut message = SignalMessage::new();
+        message.push(&[b'x'; 300]);
+        assert_eq!(message.bytes().len(), 256);
+    }
 
     #[test]
     fn a_new_thread_is_not_settled() {
