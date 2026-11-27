@@ -32,6 +32,9 @@ boundaries may change before 1.0.
   (`cornerRadiusScale`, `monitorCornerRadiusScale`,
   `desktopCornerRadiusScale`, `mobileCornerRadiusScale`) is no longer read,
   so both start from their defaults.
+- The shell shows no hover tooltips: buttons, tiles, the clock, the
+  workspaces and the Dashboard's profile no longer open a text bubble
+  when the pointer rests on them. Screen readers still read their labels.
 
 ### Added
 

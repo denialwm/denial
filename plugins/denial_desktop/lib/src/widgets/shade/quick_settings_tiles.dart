@@ -1,7 +1,7 @@
 import 'dart:math' as math;
 
 import 'package:flutter/material.dart'
-    show CircularProgressIndicator, Icons, IconData, Tooltip;
+    show CircularProgressIndicator, Icons, IconData;
 import 'package:flutter/foundation.dart' show ValueListenable;
 import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart';
@@ -1131,38 +1131,35 @@ class _RoundButtonState extends State<_RoundButton> {
       button: true,
       enabled: enabled,
       label: widget.label,
-      child: Tooltip(
-        message: widget.label,
-        child: FocusableActionDetector(
-          enabled: enabled,
-          mouseCursor: enabled
-              ? SystemMouseCursors.click
-              : SystemMouseCursors.basic,
-          onShowFocusHighlight: (focused) => setState(() => _focused = focused),
-          shortcuts: const <ShortcutActivator, Intent>{
-            SingleActivator(LogicalKeyboardKey.enter): ActivateIntent(),
-            SingleActivator(LogicalKeyboardKey.space): ActivateIntent(),
-          },
-          actions: <Type, Action<Intent>>{
-            ActivateIntent: CallbackAction<ActivateIntent>(
-              onInvoke: (_) {
-                widget.onPressed?.call();
-                return null;
-              },
-            ),
-          },
-          child: GestureDetector(
-            behavior: HitTestBehavior.opaque,
-            onTap: widget.onPressed,
-            child: ShellBackdropBlur(
-              blur:
-                  theme.transparencyMode == ShellTransparencyMode.glass &&
-                  theme.effectivePanelOpacity < 1,
-              separateChild: true,
-              borderRadius: radius,
-              clipUnfiltered: false,
-              child: surface,
-            ),
+      child: FocusableActionDetector(
+        enabled: enabled,
+        mouseCursor: enabled
+            ? SystemMouseCursors.click
+            : SystemMouseCursors.basic,
+        onShowFocusHighlight: (focused) => setState(() => _focused = focused),
+        shortcuts: const <ShortcutActivator, Intent>{
+          SingleActivator(LogicalKeyboardKey.enter): ActivateIntent(),
+          SingleActivator(LogicalKeyboardKey.space): ActivateIntent(),
+        },
+        actions: <Type, Action<Intent>>{
+          ActivateIntent: CallbackAction<ActivateIntent>(
+            onInvoke: (_) {
+              widget.onPressed?.call();
+              return null;
+            },
+          ),
+        },
+        child: GestureDetector(
+          behavior: HitTestBehavior.opaque,
+          onTap: widget.onPressed,
+          child: ShellBackdropBlur(
+            blur:
+                theme.transparencyMode == ShellTransparencyMode.glass &&
+                theme.effectivePanelOpacity < 1,
+            separateChild: true,
+            borderRadius: radius,
+            clipUnfiltered: false,
+            child: surface,
           ),
         ),
       ),

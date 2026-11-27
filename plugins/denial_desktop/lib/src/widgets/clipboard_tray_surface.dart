@@ -321,30 +321,27 @@ class _ClipboardClearAllButton extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final label = context.l10n.clipboardClearAll;
-    return Tooltip(
-      message: label,
-      child: TextButton.icon(
-        key: const ValueKey<String>('clipboard-clear-all'),
-        onPressed: enabled ? onPressed : null,
-        style: TextButton.styleFrom(
-          minimumSize: const Size(0, 34),
-          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
-          foregroundColor: context.shellColors.textSecondary,
-          disabledForegroundColor: context.shellColors.glyphInactive,
-          backgroundColor: context.shellColors.surfaceContainerHigh,
-          shape: RoundedRectangleBorder(
-            borderRadius: context.shellTheme.borderRadius(12),
-            side: BorderSide(color: context.shellColors.hairlineSoft),
-          ),
+    return TextButton.icon(
+      key: const ValueKey<String>('clipboard-clear-all'),
+      onPressed: enabled ? onPressed : null,
+      style: TextButton.styleFrom(
+        minimumSize: const Size(0, 34),
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
+        foregroundColor: context.shellColors.textSecondary,
+        disabledForegroundColor: context.shellColors.glyphInactive,
+        backgroundColor: context.shellColors.surfaceContainerHigh,
+        shape: RoundedRectangleBorder(
+          borderRadius: context.shellTheme.borderRadius(12),
+          side: BorderSide(color: context.shellColors.hairlineSoft),
         ),
-        icon: clearing
-            ? const SizedBox.square(
-                dimension: 16,
-                child: CircularProgressIndicator(strokeWidth: 2),
-              )
-            : Icon(Icons.clear_all_rounded, size: 18),
-        label: Text(label),
       ),
+      icon: clearing
+          ? const SizedBox.square(
+              dimension: 16,
+              child: CircularProgressIndicator(strokeWidth: 2),
+            )
+          : Icon(Icons.clear_all_rounded, size: 18),
+      label: Text(label),
     );
   }
 }

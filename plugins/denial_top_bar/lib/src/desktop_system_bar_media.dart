@@ -623,46 +623,39 @@ class _MediaControlButtonState extends State<_MediaControlButton> {
   Widget build(BuildContext context) {
     final accent = ShellTheme.of(context).accentPalette;
     final size = widget.prominent ? 32.0 : 28.0;
-    return Tooltip(
-      message: widget.label,
-      child: Semantics(
-        button: true,
-        enabled: widget.enabled,
-        label: widget.label,
-        child: MouseRegion(
-          cursor: widget.enabled
-              ? context.presentationServices.linkCursor
-              : context.presentationServices.normalCursor,
-          onEnter: widget.enabled
-              ? (_) => setState(() => _hovered = true)
-              : null,
-          onExit: widget.enabled
-              ? (_) => setState(() => _hovered = false)
-              : null,
-          child: GestureDetector(
-            behavior: HitTestBehavior.opaque,
-            onTap: widget.enabled ? widget.onPressed : null,
-            child: AnimatedContainer(
-              duration: Motion.tile,
-              width: size,
-              height: size,
-              decoration: BoxDecoration(
-                color: widget.prominent
-                    ? accent.primary
-                    : _hovered
-                    ? context.shellColors.surfaceContainerHighest
-                    : context.shellColors.surfaceContainerHigh,
-                shape: BoxShape.circle,
-              ),
-              child: Icon(
-                widget.icon,
-                size: widget.prominent ? 20 : 17,
-                color: widget.enabled
-                    ? widget.prominent
-                          ? accent.onPrimary
-                          : context.shellColors.textPrimary
-                    : context.shellColors.glyphInactive,
-              ),
+    return Semantics(
+      button: true,
+      enabled: widget.enabled,
+      label: widget.label,
+      child: MouseRegion(
+        cursor: widget.enabled
+            ? context.presentationServices.linkCursor
+            : context.presentationServices.normalCursor,
+        onEnter: widget.enabled ? (_) => setState(() => _hovered = true) : null,
+        onExit: widget.enabled ? (_) => setState(() => _hovered = false) : null,
+        child: GestureDetector(
+          behavior: HitTestBehavior.opaque,
+          onTap: widget.enabled ? widget.onPressed : null,
+          child: AnimatedContainer(
+            duration: Motion.tile,
+            width: size,
+            height: size,
+            decoration: BoxDecoration(
+              color: widget.prominent
+                  ? accent.primary
+                  : _hovered
+                  ? context.shellColors.surfaceContainerHighest
+                  : context.shellColors.surfaceContainerHigh,
+              shape: BoxShape.circle,
+            ),
+            child: Icon(
+              widget.icon,
+              size: widget.prominent ? 20 : 17,
+              color: widget.enabled
+                  ? widget.prominent
+                        ? accent.onPrimary
+                        : context.shellColors.textPrimary
+                  : context.shellColors.glyphInactive,
             ),
           ),
         ),

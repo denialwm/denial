@@ -237,42 +237,36 @@ class _ClipboardPinButton extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final accent = ShellTheme.of(context).accentPalette;
-    final tooltip = pinned
-        ? context.l10n.clipboardUnpin
-        : context.l10n.clipboardPin;
-    return Tooltip(
-      message: tooltip,
-      child: Semantics(
-        button: true,
-        toggled: pinned,
-        label: pinned
-            ? context.l10n.clipboardUnpinItem
-            : context.l10n.clipboardPinItem,
-        child: SizedBox.square(
-          key: ValueKey<String>('clipboard-pin-${pinned ? 'on' : 'off'}'),
-          dimension: 20,
-          child: Material(
-            color: Color.alphaBlend(
-              accent.primary.withValues(alpha: pinned ? 0.34 : 0.18),
-              context.shellColors.surfaceContainerHigh,
-            ).withValues(alpha: 0.94),
-            shape: CircleBorder(
-              side: BorderSide(
-                color: accent.primary.withValues(alpha: pinned ? 0.7 : 0.38),
-              ),
+    return Semantics(
+      button: true,
+      toggled: pinned,
+      label: pinned
+          ? context.l10n.clipboardUnpinItem
+          : context.l10n.clipboardPinItem,
+      child: SizedBox.square(
+        key: ValueKey<String>('clipboard-pin-${pinned ? 'on' : 'off'}'),
+        dimension: 20,
+        child: Material(
+          color: Color.alphaBlend(
+            accent.primary.withValues(alpha: pinned ? 0.34 : 0.18),
+            context.shellColors.surfaceContainerHigh,
+          ).withValues(alpha: 0.94),
+          shape: CircleBorder(
+            side: BorderSide(
+              color: accent.primary.withValues(alpha: pinned ? 0.7 : 0.38),
             ),
-            child: InkWell(
-              customBorder: const CircleBorder(),
-              onTap: onPressed,
-              child: Icon(
-                pinned ? Icons.push_pin_rounded : Icons.push_pin_outlined,
-                size: 13,
-                color: onPressed == null
-                    ? context.shellColors.textTertiary
-                    : pinned
-                    ? accent.primary
-                    : context.shellColors.textPrimary,
-              ),
+          ),
+          child: InkWell(
+            customBorder: const CircleBorder(),
+            onTap: onPressed,
+            child: Icon(
+              pinned ? Icons.push_pin_rounded : Icons.push_pin_outlined,
+              size: 13,
+              color: onPressed == null
+                  ? context.shellColors.textTertiary
+                  : pinned
+                  ? accent.primary
+                  : context.shellColors.textPrimary,
             ),
           ),
         ),
@@ -289,31 +283,28 @@ class _ClipboardDeleteButton extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final accent = ShellTheme.of(context).accentPalette;
-    return Tooltip(
-      message: context.l10n.clipboardDelete,
-      child: Semantics(
-        button: true,
-        label: context.l10n.clipboardDeleteItem,
-        child: SizedBox.square(
-          dimension: 16,
-          child: Material(
-            color: Color.alphaBlend(
-              accent.primary.withValues(alpha: 0.18),
-              context.shellColors.surfaceContainerHigh,
-            ).withValues(alpha: 0.9),
-            shape: CircleBorder(
-              side: BorderSide(color: accent.primary.withValues(alpha: 0.38)),
-            ),
-            child: InkWell(
-              customBorder: const CircleBorder(),
-              onTap: onPressed,
-              child: Icon(
-                Icons.close_rounded,
-                size: 12,
-                color: onPressed == null
-                    ? context.shellColors.textTertiary
-                    : context.shellColors.textPrimary,
-              ),
+    return Semantics(
+      button: true,
+      label: context.l10n.clipboardDeleteItem,
+      child: SizedBox.square(
+        dimension: 16,
+        child: Material(
+          color: Color.alphaBlend(
+            accent.primary.withValues(alpha: 0.18),
+            context.shellColors.surfaceContainerHigh,
+          ).withValues(alpha: 0.9),
+          shape: CircleBorder(
+            side: BorderSide(color: accent.primary.withValues(alpha: 0.38)),
+          ),
+          child: InkWell(
+            customBorder: const CircleBorder(),
+            onTap: onPressed,
+            child: Icon(
+              Icons.close_rounded,
+              size: 12,
+              color: onPressed == null
+                  ? context.shellColors.textTertiary
+                  : context.shellColors.textPrimary,
             ),
           ),
         ),

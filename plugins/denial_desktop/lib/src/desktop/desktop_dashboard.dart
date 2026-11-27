@@ -449,29 +449,23 @@ class _DashboardProfile extends ConsumerWidget {
     final avatarPath = ref
         .watch(desktopProfileStoreProvider)
         .avatarPath(profile);
-    return Tooltip(
-      message: userName,
-      excludeFromSemantics: true,
-      child: Semantics(
-        container: true,
-        label: userName,
-        child: ExcludeSemantics(
-          child: Row(
-            children: [
-              ProfileAvatar(path: avatarPath),
-              const SizedBox(width: 10),
-              Expanded(
-                child: Text(
-                  userName,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: context.shellTheme.text.cardTitle.copyWith(
-                    fontSize: 14,
-                  ),
-                ),
+    return Semantics(
+      container: true,
+      label: userName,
+      child: ExcludeSemantics(
+        child: Row(
+          children: [
+            ProfileAvatar(path: avatarPath),
+            const SizedBox(width: 10),
+            Expanded(
+              child: Text(
+                userName,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: context.shellTheme.text.cardTitle.copyWith(fontSize: 14),
               ),
-            ],
-          ),
+            ),
+          ],
         ),
       ),
     );

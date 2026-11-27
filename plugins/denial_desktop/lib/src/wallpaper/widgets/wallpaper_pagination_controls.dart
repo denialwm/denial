@@ -106,48 +106,45 @@ class _PageButtonState extends State<_PageButton> {
       excludeSemantics: true,
       label: widget.label,
       onTap: widget.onPressed,
-      child: Tooltip(
-        message: widget.label,
-        child: FocusableActionDetector(
-          enabled: enabled,
-          mouseCursor: enabled
-              ? ShellMouseCursors.link
-              : SystemMouseCursors.basic,
-          onShowFocusHighlight: (value) => setState(() => _focused = value),
-          shortcuts: const <ShortcutActivator, Intent>{
-            SingleActivator(LogicalKeyboardKey.enter): ActivateIntent(),
-            SingleActivator(LogicalKeyboardKey.space): ActivateIntent(),
-          },
-          actions: <Type, Action<Intent>>{
-            ActivateIntent: CallbackAction<ActivateIntent>(
-              onInvoke: (_) {
-                widget.onPressed?.call();
-                return null;
-              },
-            ),
-          },
-          child: GestureDetector(
-            behavior: HitTestBehavior.opaque,
-            onTap: widget.onPressed,
-            child: DecoratedBox(
-              decoration: BoxDecoration(
-                color: context.shellColors.surfaceContainerHigh,
-                borderRadius: context.shellTheme.borderRadius(ShellRadii.chip),
-                border: Border.all(
-                  color: enabled && _focused
-                      ? ShellTheme.of(context).accent
-                      : context.shellColors.hairline,
-                ),
+      child: FocusableActionDetector(
+        enabled: enabled,
+        mouseCursor: enabled
+            ? ShellMouseCursors.link
+            : SystemMouseCursors.basic,
+        onShowFocusHighlight: (value) => setState(() => _focused = value),
+        shortcuts: const <ShortcutActivator, Intent>{
+          SingleActivator(LogicalKeyboardKey.enter): ActivateIntent(),
+          SingleActivator(LogicalKeyboardKey.space): ActivateIntent(),
+        },
+        actions: <Type, Action<Intent>>{
+          ActivateIntent: CallbackAction<ActivateIntent>(
+            onInvoke: (_) {
+              widget.onPressed?.call();
+              return null;
+            },
+          ),
+        },
+        child: GestureDetector(
+          behavior: HitTestBehavior.opaque,
+          onTap: widget.onPressed,
+          child: DecoratedBox(
+            decoration: BoxDecoration(
+              color: context.shellColors.surfaceContainerHigh,
+              borderRadius: context.shellTheme.borderRadius(ShellRadii.chip),
+              border: Border.all(
+                color: enabled && _focused
+                    ? ShellTheme.of(context).accent
+                    : context.shellColors.hairline,
               ),
-              child: SizedBox.square(
-                dimension: 38,
-                child: Icon(
-                  widget.icon,
-                  size: 22,
-                  color: enabled
-                      ? context.shellColors.textPrimary
-                      : context.shellColors.textTertiary,
-                ),
+            ),
+            child: SizedBox.square(
+              dimension: 38,
+              child: Icon(
+                widget.icon,
+                size: 22,
+                color: enabled
+                    ? context.shellColors.textPrimary
+                    : context.shellColors.textTertiary,
               ),
             ),
           ),
