@@ -213,6 +213,9 @@ boundaries may change before 1.0.
 
 ### Fixed
 
+- The packaged session's log goes to the journal (`journalctl -t deniald`)
+  instead of the display manager's session file, and without color codes,
+  which made journald keep each record as binary data.
 - Logging out and straight back in no longer leaves the authentication
   agent serving the session that ended, where `pkexec` and other PolicyKit
   prompts found no agent. When the user manager lingers, Denial now waits

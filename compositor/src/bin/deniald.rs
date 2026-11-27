@@ -444,13 +444,21 @@ fn denial_main() -> Result<(), Box<dyn Error>> {
         }
     }
 
-    tracing_subscriber::fmt()
+    // Colors only on a terminal: in the journal or a file they are escape
+    // bytes that make journald store each record as binary. The journal also
+    // stamps each record itself.
+    let log_builder = tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
+        .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stderr()))
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| "denial=info,smithay=info".into()),
-        )
-        .init();
+        );
+    if std::env::var_os("JOURNAL_STREAM").is_some() {
+        log_builder.without_time().init();
+    } else {
+        log_builder.init();
+    }
 
     if options.software_rendering {
         info!(driver = "kms_swrast", "using Mesa software rendering");
