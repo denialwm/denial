@@ -1371,8 +1371,7 @@ fn native_window_layers_merge_as_the_gles_pass() {
                 rgba.extend_from_slice(&color(x, y));
             }
         }
-        let frame =
-            crate::ShmTextureFrame::new_owned(size.0, size.1, 1, rgba).expect("SHM frame");
+        let frame = crate::ShmTextureFrame::new_owned(size.0, size.1, 1, rgba).expect("SHM frame");
         let image = rig.gpu.upload_image(size).expect("layer image");
         (image, frame)
     };
@@ -1572,8 +1571,7 @@ fn native_window_layers_draw_without_a_merge() {
                 rgba.extend_from_slice(&color(x, y));
             }
         }
-        let frame =
-            crate::ShmTextureFrame::new_owned(size.0, size.1, 1, rgba).expect("SHM frame");
+        let frame = crate::ShmTextureFrame::new_owned(size.0, size.1, 1, rgba).expect("SHM frame");
         let image = rig.gpu.upload_image(size).expect("layer image");
         (image, frame)
     };
@@ -2764,4 +2762,30 @@ fn damage_reaches_only_where_the_draw_meets_the_region() {
         !super::damage_reaches(&[[20, 35, 30, 38]], window, [200, 0, 300, 40]),
         "a region away from the window"
     );
+}
+
+/// How long the compositor thread spends building every pipeline a session's
+/// first frames need. Run with MESA_SHADER_CACHE_DISABLE=true for a cold
+/// driver cache, as after a Denial update.
+#[test]
+#[ignore = "needs a GPU"]
+fn pipeline_build_times() {
+    let fd = node();
+    let gpu = Gpu::new(fd.as_fd()).expect("Stagecraft device");
+    let formats = [
+        ash::vk::Format::A2R10G10B10_UNORM_PACK32,
+        ash::vk::Format::B8G8R8A8_UNORM,
+        device::FROST_FORMAT,
+    ];
+    let mut total = Duration::ZERO;
+    for format in formats {
+        for program in device::Program::ALL {
+            let start = Instant::now();
+            gpu.0.pipeline(program, format).expect("pipeline");
+            let took = start.elapsed();
+            total += took;
+            println!("{program:?} {format:?}: {:.1} ms", took.as_secs_f64() * 1e3);
+        }
+    }
+    println!("all pipelines: {:.1} ms", total.as_secs_f64() * 1e3);
 }

@@ -85,7 +85,7 @@ pub(super) enum Program {
 }
 
 impl Program {
-    const ALL: [Self; 6] = [
+    pub(super) const ALL: [Self; 6] = [
         Self::Compose,
         Self::Glass,
         Self::Blur,
