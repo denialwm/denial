@@ -233,6 +233,34 @@ Two records, every five seconds, say where GPU memory is held:
   id, scale, pixel alignment, size and bytes. `idle` counts cache draws since
   the entry was last used, `behind` the draws of its own picture since then.
 
+### Finding a lost frame
+
+`source=late_frames` is a warning, written only for an output where frames
+reached the panel at least half a refresh after their target, at most once
+per output and second. `late_frames` counts them; the rest describes the
+one that was most late (`worst_late_us`, beside the output's `refresh_us`). Every `*_us` time is relative to that frame's target, so a
+negative time is early: `render_deadline_us` is when Flutter had to be done,
+`flutter_ready_us` when it handed the frame over, `gpu_done_us` when its
+render fence signaled, and `submitted_us` when it went to KMS. `slow_stage`
+names the first stage past its limit: `flutter` (handed over after the render
+deadline), `gpu` or `compositor` (fence or submission after the target), or
+`display` when every stage was in time and the panel still showed it an edge
+later. For `flutter`, the `source=dart event=dart_frame_timing` record of the
+same second separates Dart's build from raster work, and the engine's
+`Denial layered composition audit` shows Stagecraft's compose time. A dropped
+frame that never reached the panel is counted in `stale_ready_drops` instead,
+and a refresh for which no frame was rendered at all, although the screen
+had changed, in `source="frame_scheduler"`'s `unavailable_output_ticks`:
+`scheduler_unavailable_ticks` when the previous frame still waited for the
+panel, `target_unavailable_ticks` when no buffer was free to render into.
+
+To audit the next development login and read only the lost frames:
+
+```sh
+tools/denial-pc audit-arm
+journalctl -t deniald -b -o short-precise -g 'source="late_frames"|unavailable_output_ticks=[1-9]'
+```
+
 ## Autonomous external-texture damage
 
 An external texture update schedules a frame with

@@ -566,6 +566,51 @@ struct OutputSchedulerAudit {
     target_to_presentation_by_output: Vec<AuditLatency>,
     deadline_to_presentation_by_output: Vec<AuditLatency>,
     presentation_interval_by_output: Vec<AuditLatency>,
+    /// Frames shown a refresh or more after their target, per output, and the
+    /// latest of them with the moment each stage finished.
+    late_frames_by_output: Vec<u64>,
+    worst_late_frame_by_output: Vec<Option<LateFrame>>,
+}
+
+/// One frame that reached the panel at least half a refresh after its
+/// target. Each stage is the time it finished, in microseconds relative to
+/// the target: negative is early.
+#[derive(Clone, Copy, Debug)]
+struct LateFrame {
+    late_us: i64,
+    interval_us: i64,
+    render_deadline_us: i64,
+    ready_us: Option<i64>,
+    gpu_done_us: Option<i64>,
+    submitted_us: Option<i64>,
+}
+
+impl LateFrame {
+    /// The first stage past its limit: Flutter past its render deadline, the
+    /// GPU or the submission past the target. Otherwise everything was in
+    /// time and the panel latched the frame an edge later.
+    fn slow_stage(&self) -> &'static str {
+        if self
+            .ready_us
+            .is_some_and(|ready| ready > self.render_deadline_us)
+        {
+            "flutter"
+        } else if self.gpu_done_us.is_some_and(|done| done > 0) {
+            "gpu"
+        } else if self.submitted_us.is_some_and(|submitted| submitted > 0) {
+            "compositor"
+        } else {
+            "display"
+        }
+    }
+}
+
+fn relative_us(time: Instant, origin: Instant) -> i64 {
+    if time >= origin {
+        i64::try_from(time.duration_since(origin).as_micros()).unwrap_or(i64::MAX)
+    } else {
+        -i64::try_from(origin.duration_since(time).as_micros()).unwrap_or(i64::MAX)
+    }
 }
 
 #[derive(Debug, Default)]
@@ -678,6 +723,8 @@ impl OutputSchedulerAudit {
             presentation_interval_by_output: std::iter::repeat_with(AuditLatency::default)
                 .take(output_count)
                 .collect(),
+            late_frames_by_output: vec![0; output_count],
+            worst_late_frame_by_output: vec![None; output_count],
         }
     }
 
@@ -790,12 +837,14 @@ impl OutputSchedulerAudit {
     fn record_presentation(
         &mut self,
         output_index: usize,
+        buffer_index: Option<usize>,
         observed_at: Instant,
-        render_deadline: Instant,
-        presentation_target: Instant,
+        tick: &FrameTick,
         sequence: Option<u64>,
         physical_timestamp: bool,
     ) {
+        let render_deadline = tick.render_deadline;
+        let presentation_target = tick.presentation_target;
         self.maybe_report();
         self.presentations = self.presentations.saturating_add(1);
         let delivered_at = Instant::now();
@@ -806,6 +855,7 @@ impl OutputSchedulerAudit {
             }
         }
         if physical_timestamp {
+            self.record_lateness(output_index, buffer_index, observed_at, tick);
             self.physical_presentations += 1;
             self.presentation_delivery
                 .record(delivered_at.saturating_duration_since(observed_at));
@@ -874,6 +924,76 @@ impl OutputSchedulerAudit {
             }
         }
         *last_sequence = Some(sequence);
+    }
+
+    fn record_lateness(
+        &mut self,
+        output_index: usize,
+        buffer_index: Option<usize>,
+        observed_at: Instant,
+        tick: &FrameTick,
+    ) {
+        let target = tick.presentation_target;
+        let late_us = relative_us(observed_at, target);
+        let interval_us = i64::try_from(tick.nominal_interval.as_micros()).unwrap_or(i64::MAX);
+        if late_us < interval_us / 2 {
+            return;
+        }
+        let stage = |times: &[Option<Instant>]| {
+            buffer_index
+                .and_then(|index| times.get(index).copied().flatten())
+                .map(|time| relative_us(time, target))
+        };
+        let frame = LateFrame {
+            late_us,
+            interval_us,
+            render_deadline_us: relative_us(tick.render_deadline, target),
+            ready_us: stage(&self.ready_published_at),
+            gpu_done_us: stage(&self.fence_signaled_at),
+            submitted_us: self
+                .submitted_at
+                .get(output_index)
+                .copied()
+                .flatten()
+                .map(|time| relative_us(time, target)),
+        };
+        if let Some(count) = self.late_frames_by_output.get_mut(output_index) {
+            *count = count.saturating_add(1);
+        }
+        if let Some(worst) = self.worst_late_frame_by_output.get_mut(output_index)
+            && worst.is_none_or(|worst| frame.late_us > worst.late_us)
+        {
+            *worst = Some(frame);
+        }
+    }
+
+    /// Names the stage that made frames late, once per output and interval.
+    fn report_late_frames(&self, interval: Duration) {
+        let microseconds =
+            |value: Option<i64>| value.map_or_else(|| "-".to_owned(), |v| v.to_string());
+        for (index, output) in self.output_ids.iter().enumerate() {
+            let (Some(&count), Some(Some(worst))) = (
+                self.late_frames_by_output.get(index),
+                self.worst_late_frame_by_output.get(index),
+            ) else {
+                continue;
+            };
+            warn!(
+                target: "deniald::render_audit",
+                source = "late_frames",
+                output = output.0,
+                interval_ms = interval.as_millis(),
+                late_frames = count,
+                slow_stage = worst.slow_stage(),
+                worst_late_us = worst.late_us,
+                refresh_us = worst.interval_us,
+                render_deadline_us = worst.render_deadline_us,
+                flutter_ready_us = %microseconds(worst.ready_us),
+                gpu_done_us = %microseconds(worst.gpu_done_us),
+                submitted_us = %microseconds(worst.submitted_us),
+                "frames reached the panel a refresh late; stage times are relative to the frame's target"
+            );
+        }
     }
 
     fn per_output_timing_description(&self) -> String {
@@ -1027,6 +1147,7 @@ impl OutputSchedulerAudit {
             deadline_to_presentation_max_us = deadline_to_presentation.max_us,
             "Denial/Volition output scheduler audit"
         );
+        self.report_late_frames(elapsed);
 
         self.interval_started = Instant::now();
         self.ready_published = 0;
@@ -1045,6 +1166,8 @@ impl OutputSchedulerAudit {
         self.stale_ready_drops = 0;
         self.late_successors = 0;
         self.missed_vblanks_by_output.fill(0);
+        self.late_frames_by_output.fill(0);
+        self.worst_late_frame_by_output.fill(None);
         self.ready_to_fence = AuditLatency::default();
         self.fence_to_submit = AuditLatency::default();
         self.ready_to_submit = AuditLatency::default();
@@ -2014,11 +2137,16 @@ impl OutputScheduler {
                 timeline_target: presented.request.tick.presentation_target,
             };
             if let Some(audit) = self.audit.as_mut() {
+                let buffer_index = self
+                    .ready_fences
+                    .iter()
+                    .position(|pool| pool.output_id == presentation.id)
+                    .map(|pool| pool * self.audit_stride + presented.index);
                 audit.record_presentation(
                     pipeline_index,
+                    buffer_index,
                     completion.observed_at,
-                    presented.request.tick.render_deadline,
-                    presented.request.tick.presentation_target,
+                    &presented.request.tick,
                     completion.sequence,
                     completion.presented_at.is_some(),
                 );
@@ -2382,16 +2510,34 @@ impl OutputScheduler {
 mod feedback_audit_tests {
     use super::*;
 
+    fn tick(render_deadline: Instant, presentation_target: Instant) -> FrameTick {
+        FrameTick {
+            output: OutputId(1),
+            sequence: 1,
+            nominal_interval: Duration::from_millis(4),
+            interval: Duration::from_millis(4),
+            render_deadline,
+            presentation_target,
+        }
+    }
+
     #[test]
     fn estimated_completions_do_not_create_physical_latency_or_bridge_sequences() {
         let now = Instant::now();
         let mut audit = OutputSchedulerAudit::new(3, vec![OutputId(1)]);
         audit.submitted_at[0] = Some(now - Duration::from_millis(2));
-        audit.record_presentation(0, now, now - Duration::from_millis(5), now, Some(42), true);
+        audit.record_presentation(
+            0,
+            None,
+            now,
+            &tick(now - Duration::from_millis(5), now),
+            Some(42),
+            true,
+        );
         assert_eq!(audit.physical_presentations, 1);
         assert_eq!(audit.submit_to_presentation.samples, 1);
         audit.submitted_at[0] = Some(now);
-        audit.record_presentation(0, now, now, now, None, false);
+        audit.record_presentation(0, None, now, &tick(now, now), None, false);
         assert_eq!(audit.estimated_presentations, 1);
         assert_eq!(audit.physical_presentations, 1);
         assert_eq!(audit.submit_to_presentation.samples, 1);
@@ -2401,9 +2547,9 @@ mod feedback_audit_tests {
         assert_eq!(audit.submitted_at[0], None);
         audit.record_presentation(
             0,
+            None,
             now + Duration::from_millis(8),
-            now,
-            now,
+            &tick(now, now),
             Some(1000),
             true,
         );
@@ -2411,6 +2557,50 @@ mod feedback_audit_tests {
         assert_eq!(audit.missed_vblanks, 0);
         assert_eq!(audit.presentation_interval.samples, 0);
         assert_eq!(audit.completion_interval.samples, 2);
+    }
+
+    #[test]
+    fn a_late_frame_names_the_stage_that_ran_over() {
+        let target = Instant::now() + Duration::from_millis(10);
+        let deadline = target - Duration::from_millis(2);
+        let mut audit = OutputSchedulerAudit::new(3, vec![OutputId(1)]);
+
+        // On time: no record.
+        audit.record_presentation(0, Some(1), target, &tick(deadline, target), Some(1), true);
+        assert_eq!(audit.late_frames_by_output[0], 0);
+
+        // Flutter handed the frame over after its render deadline.
+        audit.ready_published_at[1] = Some(deadline + Duration::from_millis(1));
+        audit.fence_signaled_at[1] = Some(deadline + Duration::from_millis(1));
+        audit.submitted_at[0] = Some(target - Duration::from_micros(500));
+        audit.record_presentation(
+            0,
+            Some(1),
+            target + Duration::from_millis(4),
+            &tick(deadline, target),
+            Some(2),
+            true,
+        );
+        let worst = audit.worst_late_frame_by_output[0].expect("late frame recorded");
+        assert_eq!(audit.late_frames_by_output[0], 1);
+        assert_eq!(worst.slow_stage(), "flutter");
+        assert_eq!(worst.late_us, 4000);
+        assert_eq!(worst.ready_us, Some(-1000));
+        assert_eq!(worst.submitted_us, Some(-500));
+
+        // Everything in time, flipped an edge late: the panel latch.
+        let frame = LateFrame {
+            ready_us: Some(-3000),
+            gpu_done_us: Some(-2500),
+            submitted_us: Some(-1000),
+            ..worst
+        };
+        assert_eq!(frame.slow_stage(), "display");
+        let frame = LateFrame {
+            gpu_done_us: Some(200),
+            ..frame
+        };
+        assert_eq!(frame.slow_stage(), "gpu");
     }
 }
 
