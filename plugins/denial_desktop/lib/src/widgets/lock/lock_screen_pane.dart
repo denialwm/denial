@@ -325,7 +325,10 @@ class _LockScreenPaneState extends ConsumerState<_LockScreenPane>
         authentication.prompt?.sequence != _focusedPromptSequence) {
       _focusedPromptSequence = authentication.prompt?.sequence;
       _responseController.clear();
-      if (authentication.prompt?.requiresResponse ?? false) {
+      // The response field exists on the desktop and for a mobile password;
+      // a mobile PIN is typed into the pad, which takes its own focus.
+      if ((authentication.prompt?.requiresResponse ?? false) &&
+          (widget.desktop || !pinMode)) {
         WidgetsBinding.instance.addPostFrameCallback((_) {
           if (mounted && (_authenticationVisible || authentication.busy)) {
             _responseFocus.requestFocus();

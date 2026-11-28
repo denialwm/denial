@@ -216,6 +216,14 @@ boundaries may change before 1.0.
 
 ### Fixed
 
+- A pen works on the shell: over the home screen, the launcher and the
+  shell's other surfaces its tip taps and drags like a finger, and a drag
+  that starts on the shell stays there until the tip lifts. Apps get the pen
+  through tablet-v2 as before
+  ([#290](https://github.com/denialwm/denial/issues/290)).
+- A hardware keyboard types into the mobile lock screen's PIN pad and the
+  SIM PIN pad: digits, the number pad, Backspace and Escape
+  ([#290](https://github.com/denialwm/denial/issues/290)).
 - The packaged session's log goes to the journal (`journalctl -t deniald`)
   instead of the display manager's session file, and without color codes,
   which made journald keep each record as binary data.

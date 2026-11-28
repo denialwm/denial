@@ -61,6 +61,26 @@ class _MobileLockPinStageState extends ConsumerState<_MobileLockPinStage>
   bool _wrong = false;
 
   @override
+  void initState() {
+    super.initState();
+    _focusKeys();
+  }
+
+  @override
+  void didUpdateWidget(covariant _MobileLockPinStage oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.interactive && !oldWidget.interactive) _focusKeys();
+  }
+
+  /// The lock pane holds focus when the stage mounts, so `autofocus` would
+  /// leave a hardware keyboard typing into the pane instead of the pad.
+  void _focusKeys() {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted && widget.interactive) _keys.requestFocus();
+    });
+  }
+
+  @override
   void dispose() {
     _scrub();
     _keys.dispose();
@@ -294,6 +314,26 @@ class _MobileSimPinStageState extends ConsumerState<_MobileSimPinStage>
   int _filled = 0;
   bool _busy = false;
   bool _wrong = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _focusKeys();
+  }
+
+  @override
+  void didUpdateWidget(covariant _MobileSimPinStage oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.interactive && !oldWidget.interactive) _focusKeys();
+  }
+
+  /// The lock pane holds focus when the stage mounts, so `autofocus` would
+  /// leave a hardware keyboard typing into the pane instead of the pad.
+  void _focusKeys() {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted && widget.interactive) _keys.requestFocus();
+    });
+  }
 
   @override
   void dispose() {
