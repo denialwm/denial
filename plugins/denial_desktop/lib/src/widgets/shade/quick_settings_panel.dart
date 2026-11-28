@@ -26,6 +26,8 @@ import 'package:denial_flutter_sdk/rendering.dart'
         WindowBackdropCache,
         WindowBackdropMotion,
         WindowBackdropSlice;
+import 'package:denial_flutter_sdk/glass_configuration.dart'
+    show ShellTransparencyMode;
 import 'package:denial_flutter_sdk/shell_theme.dart';
 import 'package:denial_flutter_sdk/tokens.dart';
 
@@ -39,6 +41,7 @@ import '../session/mobile_power_menu.dart';
 import 'package:denial_flutter_sdk/effects.dart';
 
 import '../liquid/water_reveal.dart';
+import '../mobile_ui_metrics.dart';
 import 'liquid_range_bar.dart';
 import 'quick_settings_tiles.dart';
 
@@ -266,15 +269,29 @@ class _FullScreenShadeState extends State<_FullScreenShade> {
     final header = widget.header;
     final child = widget.child;
     final theme = ShellTheme.of(context);
+    // On glass the shade is as dark as home's app drawer: its backing over
+    // the dim beneath it adds up to the drawer's darkness.
+    final backing = theme.transparencyMode == ShellTransparencyMode.glass
+        ? theme
+              .panelColor(context.shellColors.panelBackground)
+              .withValues(
+                alpha:
+                    1 -
+                    (1 - MobileUiMetrics.sheetDarkness) /
+                        (1 - ShadeBackdropScene.dim.a),
+              )
+        : null;
     final background = AnimatedBuilder(
       animation: progress,
       child: DecoratedBox(
-        decoration: BoxDecoration(
-          gradient: theme.panelGradient(
-            context.shellColors.panelBackground,
-            context.shellColors.panelBackgroundBottom,
-          ),
-        ),
+        decoration: backing != null
+            ? BoxDecoration(color: backing)
+            : BoxDecoration(
+                gradient: theme.panelGradient(
+                  context.shellColors.panelBackground,
+                  context.shellColors.panelBackgroundBottom,
+                ),
+              ),
       ),
       builder: (context, background) => Opacity(
         opacity: ColorOsShadeMotion.blurFraction(progress.value),
@@ -323,13 +340,14 @@ class _FullScreenShadeState extends State<_FullScreenShade> {
                   backdrop: cache.backdrop,
                   motion: cache.motion,
                   overlayColor: Color.alphaBlend(
-                    theme.panelColor(
-                      Color.lerp(
-                        context.shellColors.panelBackground,
-                        context.shellColors.panelBackgroundBottom,
-                        0.5,
-                      )!,
-                    ),
+                    backing ??
+                        theme.panelColor(
+                          Color.lerp(
+                            context.shellColors.panelBackground,
+                            context.shellColors.panelBackgroundBottom,
+                            0.5,
+                          )!,
+                        ),
                     ShadeBackdropScene.dim,
                   ),
                   overlayOpacity: fade,

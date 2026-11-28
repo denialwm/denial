@@ -62,6 +62,11 @@ boundaries may change before 1.0.
   choice: Settings, Wallpaper and style, Motion, Phone shade, Fade in
   (`animations.shadeStyle`, `sheet` by default, or `fade`).
   Home's icons and widgets stay in place beneath it.
+- Recents can show apps' glass live: Settings, Wallpaper and style,
+  Material effects, Show real glass in recents
+  (`appearance.recentsRealGlass`, off by default). On, a translucent app's
+  card filters the scene behind recents, a moving wallpaper too, instead of
+  a frost taken once.
 - On a phone's home screen, a swipe down from empty space pulls the shade:
   on the right half it opens on the quick settings, on the left half on the
   notifications (the other way around in a right-to-left language).
@@ -269,6 +274,8 @@ boundaries may change before 1.0.
   always-on display and back.
 - The icons of the shade's brightness and volume sliders no longer flash
   while the shade slides between its notifications and its quick settings.
+- On glass, the phone shade is as dark as home's app drawer; it was lighter
+  and showed more of the wallpaper's colour.
 - A new swipe between the shade's notifications and quick settings catches
   the pages where they are, instead of snapping them to the end of the last
   swipe and starting again.

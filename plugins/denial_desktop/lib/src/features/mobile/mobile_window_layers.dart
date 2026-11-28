@@ -2,6 +2,7 @@ import 'package:denial_desktop/src/state/reference_shell_controller.dart';
 import 'package:denial_desktop/src/state/reference_shell_presentation.dart';
 
 import 'package:denial_flutter_sdk/rendering.dart' show FrostedBackdrop;
+import 'package:denial_flutter_sdk/settings.dart' show shellSettingsProvider;
 
 import '../../widgets/overview/app_deck_layer.dart';
 import '../../widgets/shade/shade_progress.dart';
@@ -96,7 +97,16 @@ class MobileAppDeckLayer extends ConsumerWidget {
         referenceShellProvider.select((state) => state.deckWindowsByApp),
       ),
       recents: recents,
-      backdrop: backdrop,
+      // Real glass: apps in recents filter the live scene, a moving
+      // wallpaper too, instead of drawing the frost taken once.
+      backdrop:
+          ref.watch(
+            shellSettingsProvider.select(
+              (settings) => settings.appearance.recentsRealGlass,
+            ),
+          )
+          ? null
+          : backdrop,
       onPresentationChanged: onPresentationChanged,
       onProgressChanged: onProgressChanged,
       onCloseRecents: controller.closeOverview,

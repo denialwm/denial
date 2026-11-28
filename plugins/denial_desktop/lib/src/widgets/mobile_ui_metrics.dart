@@ -10,6 +10,10 @@ import 'shade/shade_reference_geometry.dart';
 /// [visual] for the same reason or their apparent size changes between a
 /// heads-up notification and the notification shade.
 final class MobileUiMetrics {
+  /// How dark a full-screen sheet of glass on a phone is, such as home's
+  /// app drawer and the shade, so they read as one material.
+  static const double sheetDarkness = 0.55;
+
   const MobileUiMetrics._(this._visualScale);
 
   factory MobileUiMetrics.of(BuildContext context) =>
