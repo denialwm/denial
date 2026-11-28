@@ -38,6 +38,9 @@ boundaries may change before 1.0.
 
 ### Added
 
+- `wp_single_pixel_buffer_manager_v1`: clients such as GTK 4 and nested
+  KWin fill a surface with one solid color, a one-pixel buffer stretched with
+  `wp_viewport`, without shared memory.
 - The on-screen keyboard shows the letters of the active keyboard layout:
   AZERTY, QWERTZ, the Nordic, Spanish, Portuguese, Turkish, South Slavic,
   Cyrillic, Greek, Hebrew and Arabic layouts, Dvorak and Colemak. A long

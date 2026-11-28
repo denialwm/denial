@@ -273,7 +273,8 @@ compositor/target/release/deniald \
 
 With `--wayland`, the process advertises physical `wl_output` globals, XDG
 shell, `xdg-foreign-v2` cross-client parent relationships, SHM,
-`wp_viewporter` crop-and-scale support, `linux-dmabuf` v4 feedback
+`wp_viewporter` crop-and-scale support, `wp-single-pixel-buffer-v1`
+solid-color buffers, `linux-dmabuf` v4 feedback
 for the EGL render node, and `zwlr-output-power-management-v1`. It advertises
 `wlr-gamma-control-unstable-v1` for wl-gammarelay-rs, gammastep, wlsunset, and
 other gamma-ramp clients. Denial's per-output software dimmer is composed with
