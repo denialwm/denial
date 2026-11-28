@@ -88,6 +88,17 @@ pub fn unseen(texture_ids: &[i64]) -> bool {
         })
 }
 
+/// Whether some output's last composed frame showed a texture of
+/// `texture_ids`. False while the composer accounts for no output: then
+/// nothing is known.
+pub fn seen(texture_ids: &[i64]) -> bool {
+    views().iter().any(|view| {
+        texture_ids
+            .iter()
+            .any(|texture_id| view.shown.contains(texture_id))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -119,6 +130,9 @@ mod tests {
         assert!(unseen(&[20]));
         assert!(unseen(&[50]));
         assert!(!unseen(&[]));
+        assert!(seen(&[10]));
+        assert!(!seen(&[20]));
+        assert!(!seen(&[]));
         composed(1, &[], &[]);
         composed(2, &[], &[]);
     }

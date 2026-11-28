@@ -239,6 +239,27 @@ class _WaterClipper extends CustomClipper<Path> {
   bool shouldReclip(_WaterClipper oldClipper) => oldClipper.shape != shape;
 }
 
+/// What the panel's water reveals follow when it is not the panel's own
+/// progress: a shade that slides down as one sheet shows its contents
+/// whole from the start, so its water follows the sheet's travel instead.
+class LiquidRevealProgress extends InheritedWidget {
+  const LiquidRevealProgress({
+    super.key,
+    required this.progress,
+    required super.child,
+  });
+
+  final Animation<double> progress;
+
+  static Animation<double>? maybeOf(BuildContext context) => context
+      .dependOnInheritedWidgetOfExactType<LiquidRevealProgress>()
+      ?.progress;
+
+  @override
+  bool updateShouldNotify(LiquidRevealProgress oldWidget) =>
+      progress != oldWidget.progress;
+}
+
 /// The water reveal a node is in, for descendants that pour their own
 /// contents in as it fills.
 class LiquidRevealScope extends InheritedWidget {

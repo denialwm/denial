@@ -110,59 +110,62 @@ class QuickSettingsShade extends ConsumerWidget {
 
     final shade = IgnorePointer(
       ignoring: !active,
-      child: ShadeBackdropScene(
-        progress: contents,
-        dimProgress: progress,
-        cached: sheet == null && _frostedShadeBackdrop(context) != null,
-        child: BackdropGroup(
-          // A drag on the contents continues from where the shade is.
-          child: ShadeDragProgress(
-            progress: progress,
-            child: ClipRect(
-              child: Stack(
-                fit: StackFit.expand,
-                children: [
-                  ShadeDismissGesture(
-                    progress: progress,
-                    child: const SizedBox.expand(),
-                  ),
-                  _FullScreenShade(
-                    progress: contents,
-                    slide: sheet == null ? null : progress,
-                    // Notifications scroll over the status row. It turns
-                    // into the shade's header in place, or comes down on
-                    // the sheet already open.
-                    header: ShadeHeaderStatusLayer(progress: contents),
-                    child: Focus(
-                      autofocus: active,
-                      canRequestFocus: active,
-                      onKeyEvent: (_, event) {
-                        if (event is KeyDownEvent &&
-                            event.logicalKey == LogicalKeyboardKey.escape) {
-                          controller.closeQuickSettings();
-                          return KeyEventResult.handled;
-                        }
-                        return KeyEventResult.ignored;
-                      },
-                      child: GestureDetector(
-                        behavior: HitTestBehavior.opaque,
-                        onTap: () {},
-                        child: _ColorOsReferenceViewport(
-                          child: ColorOsShadeContentTranslation(
-                            progress: contents,
-                            child: _ShadeChrome(
+      child: _sheetReveal(
+        sheet == null ? null : progress,
+        ShadeBackdropScene(
+          progress: contents,
+          dimProgress: progress,
+          cached: sheet == null && _frostedShadeBackdrop(context) != null,
+          child: BackdropGroup(
+            // A drag on the contents continues from where the shade is.
+            child: ShadeDragProgress(
+              progress: progress,
+              child: ClipRect(
+                child: Stack(
+                  fit: StackFit.expand,
+                  children: [
+                    ShadeDismissGesture(
+                      progress: progress,
+                      child: const SizedBox.expand(),
+                    ),
+                    _FullScreenShade(
+                      progress: contents,
+                      slide: sheet == null ? null : progress,
+                      // Notifications scroll over the status row. It turns
+                      // into the shade's header in place, or comes down on
+                      // the sheet already open.
+                      header: ShadeHeaderStatusLayer(progress: contents),
+                      child: Focus(
+                        autofocus: active,
+                        canRequestFocus: active,
+                        onKeyEvent: (_, event) {
+                          if (event is KeyDownEvent &&
+                              event.logicalKey == LogicalKeyboardKey.escape) {
+                            controller.closeQuickSettings();
+                            return KeyEventResult.handled;
+                          }
+                          return KeyEventResult.ignored;
+                        },
+                        child: GestureDetector(
+                          behavior: HitTestBehavior.opaque,
+                          onTap: () {},
+                          child: _ColorOsReferenceViewport(
+                            child: ColorOsShadeContentTranslation(
                               progress: contents,
-                              closed: closed,
-                              active: active,
-                              page: page,
-                              onPageChanged: onPageChanged,
+                              child: _ShadeChrome(
+                                progress: contents,
+                                closed: closed,
+                                active: active,
+                                page: page,
+                                onPageChanged: onPageChanged,
+                              ),
                             ),
                           ),
                         ),
                       ),
                     ),
-                  ),
-                ],
+                  ],
+                ),
               ),
             ),
           ),
@@ -179,6 +182,19 @@ class QuickSettingsShade extends ConsumerWidget {
     );
   }
 }
+
+/// The sheet's tiles come into view only near the end of its travel: their
+/// water pours over its last stretch, under the finger, instead of filling
+/// off screen at the first touch.
+Widget _sheetReveal(Animation<double>? sheetTravel, Widget child) =>
+    sheetTravel == null
+    ? child
+    : LiquidRevealProgress(
+        progress: sheetTravel.drive(_sheetRevealSpan),
+        child: child,
+      );
+
+final _sheetRevealSpan = CurveTween(curve: const Interval(0.6, 1));
 
 class _FullScreenShade extends StatefulWidget {
   const _FullScreenShade({
@@ -799,7 +815,7 @@ class _ControlCenterPage extends StatelessWidget {
                   // Water, like the tiles: it follows the shade and is
                   // gone before the shade is.
                   child: WaterReveal(
-                    progress: progress,
+                    progress: LiquidRevealProgress.maybeOf(context) ?? progress,
                     start: 0.4,
                     span: 0.3,
                     child: const _ShadeHeaderActions(),

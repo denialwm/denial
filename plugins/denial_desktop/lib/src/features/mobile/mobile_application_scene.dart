@@ -236,10 +236,16 @@ class MobileShellChrome extends ConsumerWidget {
     final launchActive = ref.watch(
       referenceShellProvider.select((state) => state.launchRequest != null),
     );
+    // With real glass the shade filters the live scene too.
+    final realGlass = ref.watch(
+      shellSettingsProvider.select(
+        (settings) => settings.appearance.appsRealGlass,
+      ),
+    );
     return ValueListenableBuilder<FrostedBackdrop?>(
       valueListenable: ref.watch(mobileWallpaperGlassProvider),
       builder: (context, backdrop, chrome) => WindowBackdropCache(
-        backdrop: backdrop,
+        backdrop: realGlass ? null : backdrop,
         motion: const AlwaysStoppedAnimation<double>(0),
         child: chrome!,
       ),

@@ -103,7 +103,8 @@ class QuickSettingsTiles extends StatelessWidget {
         // Closing, the lowest rows drain first, all of it before the
         // shade's blur fades.
         Widget reveal(int index, Widget child, {required (int, int) cell}) {
-          final progress = expansionProgress;
+          final progress =
+              LiquidRevealProgress.maybeOf(context) ?? expansionProgress;
           if (progress == null) return child;
           final (row, column) = cell;
           return WaterReveal(

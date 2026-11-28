@@ -354,15 +354,40 @@ impl WaylandFrontend {
         crate::client_visibility::unseen(&texture_ids)
     }
 
-    /// The surface tree of a parked wallpaper is shown again.
+    /// Whether some output's last composed frame showed a surface
+    /// `surfaces` visits. False while the composer accounts for no output.
+    #[cfg(feature = "flutter")]
+    fn surfaces_seen(&self, surfaces: impl FnOnce(&mut dyn FnMut(&WlSurface))) -> bool {
+        let mut texture_ids = Vec::new();
+        surfaces(&mut |surface| {
+            if let Some(id) = self.surface_id(surface) {
+                texture_ids.push(id as i64);
+            }
+        });
+        crate::client_visibility::seen(&texture_ids)
+    }
+
+    /// With `appearance.pauseLiveWallpaperUnderApps`, whether an app shows
+    /// on `output`: its wallpaper client pauses there, its last frame kept,
+    /// even under a translucent app.
+    #[cfg(feature = "flutter")]
+    fn wallpaper_paused_on(&self, output: OutputId) -> bool {
+        self.settings.pause_wallpaper_under_apps()
+            && self.output_window_membership.windows(output).any(|window| {
+                self.surfaces_seen(|each| window.with_surfaces(|surface, _| each(surface)))
+            })
+    }
+
+    /// The surface tree of a parked wallpaper is shown again, and no app
+    /// pauses it.
     #[cfg(feature = "flutter")]
     fn parked_wallpaper_shown(&self) -> bool {
-        self.parked_wallpaper_frame_roots.iter().any(|root_id| {
-            self.surface_ids
-                .get(root_id)
-                .and_then(|id| self.surfaces_by_id.get(id))
-                .is_some_and(|root| {
-                    !self.surfaces_unseen(|each| {
+        self.outputs.iter().any(|entry| {
+            let map = layer_map_for_output(&entry.output);
+            map.layers().any(|layer| {
+                let root = layer.wl_surface();
+                self.parked_wallpaper_frame_roots.contains(&root.id())
+                    && !self.surfaces_unseen(|each| {
                         with_surface_tree_downward(
                             root,
                             (),
@@ -371,7 +396,8 @@ impl WaylandFrontend {
                             |_, _, _| true,
                         )
                     })
-                })
+                    && !self.wallpaper_paused_on(entry.id)
+            })
         })
     }
 
@@ -427,6 +453,7 @@ impl WaylandFrontend {
         if !self.pending_layer_frame_callback_roots.is_empty()
             && let Some(output) = self.outputs.iter().find(|output| output.id == tick.output)
         {
+            let paused = self.wallpaper_paused_on(tick.output);
             let map = layer_map_for_output(&output.output);
             for layer in map.layers() {
                 let root = layer.wl_surface();
@@ -434,9 +461,13 @@ impl WaylandFrontend {
                     continue;
                 }
                 // A wallpaper no output shows waits, without ticks, until
-                // one does: not even a frame a second.
+                // one does: not even a frame a second. So does one an app
+                // pauses.
                 if layer.layer() == WlrLayer::Background
-                    && self.surfaces_unseen(|each| layer.with_surfaces(|surface, _| each(surface)))
+                    && (paused
+                        || self.surfaces_unseen(|each| {
+                            layer.with_surfaces(|surface, _| each(surface))
+                        }))
                 {
                     self.pending_layer_frame_callback_roots.remove(&root.id());
                     self.parked_wallpaper_frame_roots.insert(root.id());

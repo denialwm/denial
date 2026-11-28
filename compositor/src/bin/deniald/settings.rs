@@ -906,6 +906,17 @@ impl SettingsManager {
         self.lock_screen_flag("fingerprintWhileDark")
     }
 
+    /// A live wallpaper pauses while an app shows over it, translucent or
+    /// not (`appearance.pauseLiveWallpaperUnderApps`). Off by default.
+    pub(super) fn pause_wallpaper_under_apps(&self) -> bool {
+        self.document
+            .get("appearance")
+            .and_then(Value::as_object)
+            .and_then(|appearance| appearance.get("pauseLiveWallpaperUnderApps"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+    }
+
     fn lock_screen_flag(&self, key: &str) -> bool {
         self.document
             .get("lockScreen")

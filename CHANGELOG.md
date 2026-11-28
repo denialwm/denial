@@ -66,7 +66,14 @@ boundaries may change before 1.0.
   Wallpaper and style, Material effects, Show real glass/blur under apps
   (`appearance.appsRealGlass`, off by default). On, an app in front or its
   card in recents filters the scene behind it, a moving wallpaper too,
-  instead of a frost taken once.
+  instead of a frost taken once, and so does the fade-in shade.
+- A live wallpaper can pause while an app is open, even a translucent one:
+  Settings, Wallpaper and style, Pause live wallpaper under apps
+  (`appearance.pauseLiveWallpaperUnderApps`, off by default). It keeps its
+  last frame and plays on when no app shows over it.
+- In the glass sheet shade, the quick settings tiles and header buttons
+  fill with water over the last part of the pull, under the finger, where
+  they come into view; they filled off screen at the first touch.
 - On a phone's home screen, a swipe down from empty space pulls the shade:
   on the right half it opens on the quick settings, on the left half on the
   notifications (the other way around in a right-to-left language).
@@ -289,6 +296,10 @@ boundaries may change before 1.0.
 - Turning a phone off, such as with a double tap, no longer shows the lock
   screen first: what was shown fades out to the dark picture, and the lock
   screen appears when the phone wakes.
+- The screen turns off as soon as the dark picture is up, without the
+  always-on profile's extra hold; `settle_ms` in
+  `/etc/denial/ambient-display.json` is still accepted and no longer waited
+  for.
 - Waking from the always-on display over a moving wallpaper no longer
   fades out the darkness meant for a still wallpaper's subject.
 - Input devices exist from the start of a session: after a restart or a
