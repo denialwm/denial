@@ -280,6 +280,8 @@ boundaries may change before 1.0.
 
 ### Fixed
 
+- Alpine packages build again with the plugin manager written in Rust, and
+  their Polkit agent is adapted to Alpine as Settings is.
 - Phone notifications whose picture is transparent show the glass behind
   it instead of the app's own icon plate.
 - A phone notification's details chevron sits inside the card, in its
