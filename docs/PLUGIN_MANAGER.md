@@ -10,6 +10,14 @@ earlier proposal that plugin authors must publish their plugins to pub.dev.
 It does not authorize implementation, publication, or deployment. Follow
 `AGENTS.md` for all execution and validation constraints.
 
+Since 2026-11-27 the window is Settings' Plugins page (denial-apps,
+`apps/settings`). The separate Flutter application and its native runner are
+gone; sections below that describe them are history. The backend, the build
+kit and the `denial-plugin-manager` package remain: see section 24. Since the
+same day the backend is Rust, which Settings links, and only plugin discovery
+is Dart: see section 25. Where earlier sections name Dart files of
+`packages/denial_plugin_manager`, they are history too.
+
 MUST/MUST NOT denote requirements. Examples use illustrative package names,
 versions, URLs, and field names; they are not published packages, assigned
 repository locations, or a finalized storage/IPC schema.
@@ -352,7 +360,12 @@ Additional implementation now present:
   manager's `prepare` operation verifies the manifest and copies tools into a
   user-owned cache, then links the Dart SDK resolved from `PATH` into the two
   internal locations expected by Flutter. It never rebuilds Rust/the engine or
-  modifies installed tools.
+  modifies installed tools. A Dart loads only the snapshots its own SDK wrote,
+  so the kit carries the Flutter tool's sources, not a compiled tool: the
+  kit's `flutter` launcher compiles it with the linked Dart on first use, in
+  the user's cache, and again whenever that Dart's version or revision
+  changes. A distribution Dart built with a real SDK hash (Arch Linux ARM)
+  works the same as one built without (CachyOS).
 - Native packages distribute the manager app, CLI, and compiler kit as
   `denial-plugin-manager`, separate from `denial`. Arch declares `dart` directly;
   Nix supplies its exact Dart derivation; other formats rely on the app's missing
@@ -868,7 +881,7 @@ denial_plugin:
     - contract: package:denial_flutter_sdk/surfaces.dart#ShellWorkArea
       label: Desktop panel
       min: 0
-      max: 1
+      max: null
 ```
 
 Each `provides` item names a fully library-qualified contract, with optional
@@ -1233,9 +1246,10 @@ and closes a failure notification itself once deniald no longer reports
 `plugin_rebuild`, because the user fixed it in Plugins or chose the packaged
 shell. A session that stays unavailable for a minute ends it. When the user
 restores the packaged shell during a rebuild, the notification closes quietly.
-Plugins is opened through its desktop entry, with the activation token that
-came with the action; the action is offered only when that entry is
-installed. deniald launches `resume` before its event loop serves
+Plugins is opened through Settings' desktop entry,
+`org.denialwm.Settings.desktop`, with `plugins` appended so Settings opens on
+that page, and with the activation token that came with the action; the action
+is offered only when that entry is installed. deniald launches `resume` before its event loop serves
 notifications and control requests, so `resume` waits for both. It never
 D-Bus-activates the notification service: that could start another daemon in
 place of Denial's. Without a notification server the rebuild still runs.
@@ -1379,12 +1393,14 @@ app's compatibility check), `update`, `revert` (`undo`), `restore` (`off`),
 
 ## 23. What another program displays (2026-11-18)
 
-A program that shows plugins, such as a Settings page, runs `denial-plugins`
-and displays what it answers. It works nothing out itself: what runs, whether
-Apply is needed, what failed and which buttons to offer are decided here, in
-`lib/src/report.dart`. The command is `$DENIAL_PLUGINS_BINARY` in a Denial
-session, else `denial-plugins` in `PATH`; without it there is no plugin
-support to show.
+A program that shows plugins runs `denial-plugins` and displays what it
+answers; Settings links the manager's library and asks it the same things
+without running the command (section 25). It works nothing out itself: what
+runs, whether Apply is needed, what failed and which buttons to offer are
+decided by the manager, in `src/report.rs` of denial-apps'
+`libraries/denial-plugins`. The command is `$DENIAL_PLUGINS_BINARY` in a
+Denial session, else `denial-plugins` in `PATH`; without it there is no
+plugin support to show.
 
 Every sentence comes with a `code`. A program that knows the code uses its own
 wording, in the user's language; for a code it does not know it shows `text`,
@@ -1404,7 +1420,7 @@ takes about 40 ms; poll it every 5 s, and every 0.6 s while `work` is set.
 | `issues` | What stops the saved selection from being built: `code` `too_many_providers`, `missing_provider` or `invalid_declaration`, `text`, `plugins`, `feature` |
 | `included` | What the last build took in besides the selected plugins, while that build is of the saved selection: `name`, `title`, and `through`, the names from a selected plugin down to the one that needs it |
 | `setup` | Whether plugins can be built here: `ready`, `needed`, `preparing`, `missing_dart` (with `expected`), `incompatible_dart` (with `installed`, `required`) or `tools`. For the last three `text` says what to install |
-| `work` | The request that runs now, or null: `job`, `operation`, `label`, `step` and `steps` (null while unknown), `started` (when this step began, for a clock). `label` is one of the labels of `lib/src/progress.dart` |
+| `work` | The request that runs now, or null: `job`, `operation`, `label`, `step` and `steps` (null while unknown), `started` (when this step began, for a clock). `label` is one of the labels of `src/progress.rs` |
 | `failure` | The last request, when it failed and nothing succeeded since, or null: `job`, `operation`, `code`, `text`, `detail` (the message it ended with). Codes: `did_not_start`, `conflict`, `two_panels`, `missing`, `declaration`, `download`, `log_in_again`, `other_denial`, `stopped`, `failed` |
 | `next` | The one thing to do, or null: `apply`, `fix_selection`, `log_in_again`, `wait` or `open_in_session`. `text` is worded for the command line |
 | `can` | What to offer now: `change` (switches), `apply`, `undo`, `off`, `switch_now` |
@@ -1453,3 +1469,62 @@ are left out.
 request goes on when the program closes, and `status` reports it as `work`. An
 apply typed into a terminal shows up the same way. A request made while
 another runs fails at once: offer one only while `can` allows it.
+
+## 24. The Flutter application is gone (2026-11-27)
+
+Settings' Plugins page replaced the Flutter Plugin Manager window, so the
+window, its native runner (`native_app`) and its desktop entry
+`dev.denial.PluginManager.desktop` are removed from the repository, the build
+and every package format.
+
+- The `denial-plugin-manager` package keeps its name. It carries
+  `/usr/bin/denial-plugins`, `denial-plugins.installation.json` beside it, and
+  the release compiler kit in `/usr/lib/denial/plugin-build-kit`.
+- `tools/denial-pc plugin-manager` builds the backend and, for packages, the
+  kit.
+- Notifications about a plugin rebuild open Settings on its Plugins page.
+
+## 25. The manager is Rust (2026-11-27)
+
+The Dart program `denial-plugins` (`packages/denial_plugin_manager`) is
+replaced by a Rust crate in denial-apps, `libraries/denial-plugins`, a member
+of Settings' Cargo workspace. Settings links it; the crate's
+`denial-plugins` command adds the command line, background requests for
+other programs, and `resume`. Every command, answer and code of sections 21
+to 23 is unchanged, and so are the state folder and its records.
+
+- **Settings runs no program for it.** Its requests run on threads of
+  Settings and are recorded as jobs with Settings' process, so `status`
+  reports them as before and one whose process ended shows as stopped. When
+  its window closes while one runs, Settings stays, without a window, until
+  it ends. The command's `submit` still starts a request in a process of its
+  own.
+- **Discovery stays Dart.** `packages/denial_plugin_discovery/discover.dart`
+  finds the plugin contributions with Dart's analyzer. The manager runs it
+  uncompiled, with the Dart of the installation's Flutter tool and that tool's
+  package configuration, which resolves the analyzer; no Pub resolution of its
+  own. It reads one JSON request on stdin and prints one answer. The first
+  run makes a kernel snapshot of it in the state folder
+  (`cache/discovery-script/`), kept per script, Dart and analyzer. Discovery
+  results are cached as before; their key now names the script, so the first
+  Apply after this change builds once more.
+- **What else is Rust.** The selection and history store, requests, Git
+  sources, the package graph, planning and code generation, the SDK boundary
+  check (read from the syntax of imports and exports), the build, activation,
+  undo, off, the rebuild after an update, `resume` with its notification, and
+  the report codes and wording. Flutter's build tool and Pub stay programs of
+  their own.
+- **Building.** `tools/denial-settings build` builds the command with
+  Settings; `tools/denial-settings plugins-path` names it.
+  `tools/denial-pc build` and `tools/denial-pc plugin-manager` copy it to
+  `$BUILD_ROOT/plugin-manager/denial-plugins`, beside its installation
+  metadata, which a development session names in `DENIAL_PLUGINS_BINARY`.
+  Packages stage it from the Settings build.
+- **Installation metadata** may name `dart`, the Dart a build kit runs (else
+  `dart` in `PATH`), and `path`, folders searched before `PATH` for git and
+  the other programs the manager runs. Nix names both.
+- **The build kit** carries the discovery script in `runtime/` and keeps the
+  analyzer and the packages it needs as source in `tool-packages/`; the other
+  tool packages are pruned as before.
+- **Tests** are `cargo test -p denial-plugins` in denial-apps' Settings
+  workspace: applying, undo and off, a failed start, and resume.

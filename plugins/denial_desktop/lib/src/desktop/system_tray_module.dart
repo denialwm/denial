@@ -94,7 +94,7 @@ class _SystemTrayIconResolver {
 @pragma('vm:entry-point')
 void _runSystemTrayIconResolver(List<SendPort> bootstrap) {
   DesktopAppsRepository? repository;
-  final resolved = <(String, String), String?>{};
+  final resolved = <(String, String), String>{};
   serveBackgroundWorker(bootstrap, (operation, payload) {
     if (operation != _resolveTrayIconOperation ||
         payload is! List<Object?> ||
@@ -112,18 +112,21 @@ void _runSystemTrayIconResolver(List<SendPort> bootstrap) {
     final iconName = payload[1]! as String;
     final iconThemePath = payload[2]! as String;
     final key = (iconName, iconThemePath);
-    String? path;
-    if (resolved.containsKey(key)) {
-      path = resolved.remove(key);
-    } else {
-      path = repository!.resolveTrayIcon(
-        iconName: iconName,
-        iconThemePath: iconThemePath,
-      );
-    }
-    resolved[key] = path;
-    if (resolved.length > _maxResolvedTrayIconPaths) {
-      resolved.remove(resolved.keys.first);
+    final path =
+        resolved.remove(key) ??
+        repository!.resolveTrayIcon(
+          iconName: iconName,
+          iconThemePath: iconThemePath,
+        );
+    // Only found icons are remembered. An app may write its icon file after
+    // it announces the name, or an icon theme may arrive later: a miss
+    // remembered for the session would leave that app's icon blank until
+    // the shell restarts.
+    if (path != null) {
+      resolved[key] = path;
+      if (resolved.length > _maxResolvedTrayIconPaths) {
+        resolved.remove(resolved.keys.first);
+      }
     }
     return path;
   });

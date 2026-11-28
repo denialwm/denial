@@ -150,8 +150,6 @@ const MAX_LOGGED_IMPORT_FAILURES: usize = 256;
 const MAX_CACHED_SHM_REVISIONS_PER_TEXTURE: usize = 3;
 const MAX_CACHED_EXTERNAL_TEXTURE_LEASES: usize = 256;
 const MAX_RECYCLED_SAMPLED_BUFFER_BATCHES: usize = 8;
-const MAX_RECYCLED_SHM_BUFFERS: usize = 8;
-const MAX_RECYCLED_SHM_BYTES: usize = 64 * 1024 * 1024;
 const MAX_INPUT_EVENTS_PER_COMPOSITOR_ITERATION: usize = 64;
 const MAX_PENDING_VSYNC_BATONS: usize = 256;
 const MAX_PENDING_PLATFORM_TASKS: usize = 4096;
@@ -590,6 +588,7 @@ pub struct FlutterRuntime {
     changed_texture_scratch: Vec<i64>,
     render_view_scratch: Vec<i64>,
     render_texture_scratch: Vec<i64>,
+    scene_change_scratch: Vec<(i64, Instant)>,
     screenshot_texture_id: Option<i64>,
     pending_screenshot_frame: Option<(OutputId, u64)>,
     scene_texture_id_scratch: Vec<i64>,

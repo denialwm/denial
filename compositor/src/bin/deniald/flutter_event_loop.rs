@@ -151,7 +151,8 @@ fn create_frame_schedulers(
             )
         })
         .collect();
-    let frame_scheduler = frame_scheduler::FrameScheduler::new(scanouts, Instant::now());
+    let mut frame_scheduler = frame_scheduler::FrameScheduler::new(scanouts, Instant::now());
+    frame_scheduler.set_clock_by_motion(flutter.reports_scene_changes());
     Ok((scheduler, frame_scheduler))
 }
 
@@ -433,6 +434,7 @@ impl Session<'_, '_> {
         }
         if drm.is_active() {
             timeout = scheduler.limit_presentation_watchdog_timeout(now, timeout);
+            timeout = scheduler.limit_vrr_refresh_timeout(now, timeout);
         }
         if events.flutter_input.has_pending() || !events.flutter_events.is_empty() {
             timeout = Duration::ZERO;
@@ -672,9 +674,21 @@ impl Session<'_, '_> {
             {
                 warn!(%error, "could not ask the shell for its power menu");
             }
+            if self.events.session_end.take_announcement()
+                && let Err(error) = self.flutter.send_session_ending()
+            {
+                warn!(%error, "could not tell the shell that the session is ending");
+            }
             if self.flutter.take_logout_requested() {
                 info!("Flutter requested session logout");
-                return Ok(());
+                // The session ends at the shutdown check above, once the apps
+                // have quit while their display was still there.
+                crate::session_end::begin(
+                    &mut self.events,
+                    crate::session_end::SessionEndGoal::Exit(
+                        crate::lifecycle::ShutdownReason::Logout,
+                    ),
+                );
             }
             if self.flutter.take_restart_requested() {
                 info!("Flutter requested a Denial restart");

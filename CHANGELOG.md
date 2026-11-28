@@ -8,6 +8,10 @@ boundaries may change before 1.0.
 
 ### Changed
 
+- The `denial` package requires the engine with per-output frames and
+  scene-change reports: the engine compatibility capability is now
+  `denial-flutter-engine-abi=3.47.5.denial3`, and `pacman -Syu` updates
+  both together.
 - Settings and Welcome are a new program, the same one on the desktop and the
   phones, written with GPUI. It comes with the `denial` package as before and
   `denial-settings` still starts it; its windows are now named
@@ -28,9 +32,76 @@ boundaries may change before 1.0.
   (`cornerRadiusScale`, `monitorCornerRadiusScale`,
   `desktopCornerRadiusScale`, `mobileCornerRadiusScale`) is no longer read,
   so both start from their defaults.
+- The shell shows no hover tooltips: buttons, tiles, the clock, the
+  workspaces and the Dashboard's profile no longer open a text bubble
+  when the pointer rests on them. Screen readers still read their labels.
 
 ### Added
 
+- The always-on display can be turned off: Settings, Display, Always-on
+  display, Show the clock while locked
+  (`lockScreen.alwaysOnDisplay`, on by default). With it off, a phone with
+  an under-display fingerprint sensor still shows the sensor's ring on the
+  dark screen, so you know where to touch (Show the fingerprint sensor,
+  `lockScreen.fingerprintWhileDark`, on by default). That picture never
+  changes, so the panel is not lit each minute for it. Both rows show only
+  on phones whose panel keeps a picture while off.
+- Over a moving wallpaper, such as a video, the always-on display shows the
+  time and the date on black, with the fingerprint ring, instead of turning
+  the screen off.
+- A shortcut action steps a scrolling-layout column through preset widths,
+  a third, a half and two thirds of the screen, then a third again
+  (`cyclePresetWindowWidth`, `Super+R`; a configuration that already uses
+  `Super+R` keeps it). A floating window steps the same way
+  ([#215](https://github.com/denialwm/denial/issues/215)).
+- The phone shade comes down as one sheet of glass: real glass over the
+  live scene with rounded bottom corners, it carries the header, the
+  notifications and the quick settings under the finger, slides over the
+  status row and covers the screen to its bottom when open. The earlier
+  shade, which fades in over a frosted copy of the scene, stays as a
+  choice: Settings, Wallpaper and style, Motion, Phone shade, Fade in
+  (`animations.shadeStyle`, `sheet` by default, or `fade`).
+  Home's icons and widgets stay in place beneath it.
+- Translucent apps on a phone can show their glass live: Settings,
+  Wallpaper and style, Material effects, Show real glass/blur under apps
+  (`appearance.appsRealGlass`, off by default). On, an app in front or its
+  card in recents filters the scene behind it, a moving wallpaper too,
+  instead of a frost taken once, and so does the fade-in shade.
+- A live wallpaper can pause while an app is open, even a translucent one:
+  Settings, Wallpaper and style, Pause live wallpaper under apps
+  (`appearance.pauseLiveWallpaperUnderApps`, off by default). It keeps its
+  last frame and plays on when no app shows over it.
+- New defaults, for anyone who has not chosen otherwise: glass blurs at
+  15.9 (26.1 on a new phone before), 30 thick, with refraction 0.4 and no
+  accent tint; translucent apps show real glass/blur; a notification no
+  longer wakes the screen; holding the power button opens the power menu
+  on the desktop too; and automatic rotation starts locked, in the
+  display's natural orientation, until it is turned on.
+- The phone's edge Back gesture shows a black drop swelling out of the
+  screen edge, its ends tapering into the edge, with a back arrow in it;
+  going back pinches the drop off and it carries on inward as it fades.
+  It was a round pill with an arrow pointing at the edge.
+- In the glass sheet shade, the quick settings tiles and header buttons
+  fill with water over the last part of the pull, under the finger, where
+  they come into view; they filled off screen at the first touch.
+- On a phone's home screen, a swipe down from empty space pulls the shade:
+  on the right half it opens on the quick settings, on the left half on the
+  notifications (the other way around in a right-to-left language).
+- Liquid animations can be switched off: Settings, Wallpaper and style,
+  Motion, Liquid animations (`appearance.liquidAnimations`, on by
+  default). Off, the volume HUD, the quick settings sliders and tiles, the
+  home pill, the color tuning controls and the workspace indicator move
+  plainly, and the shade's tiles appear behind a straight edge instead of
+  pouring in ([#288](https://github.com/denialwm/denial/issues/288)).
+- Any number of shell plugins reserve window space, each on its own edge:
+  `ShellWorkArea` is a collection, so a dock or taskbar reserves beside the
+  top bar. Where two meet on one edge, the thickest counts.
+- The width of a new scrolling-layout column is a setting,
+  `layout.scrollingLayoutDefaultColumnWidth` (default 0.6), and **Reset window
+  width** returns to it.
+- `wp_single_pixel_buffer_manager_v1`: clients such as GTK 4 and nested
+  KWin fill a surface with one solid color, a one-pixel buffer stretched with
+  `wp_viewport`, without shared memory.
 - The on-screen keyboard shows the letters of the active keyboard layout:
   AZERTY, QWERTZ, the Nordic, Spanish, Portuguese, Turkish, South Slavic,
   Cyrillic, Greek, Hebrew and Arabic layouts, Dvorak and Colemak. A long
@@ -209,6 +280,78 @@ boundaries may change before 1.0.
 
 ### Fixed
 
+- Phone notifications whose picture is transparent show the glass behind
+  it instead of the app's own icon plate.
+- A phone notification's details chevron sits inside the card, in its
+  bottom right corner, instead of under it; its action buttons are glass,
+  like the card, instead of solid grey.
+- On a phone a notification swipes away in either direction, on the lock
+  screen and in the shade; a tablet keeps the swipe toward the start edge.
+- Lock screen notifications keep their blur while the screen fades to the
+  always-on display and back.
+- The icons of the shade's brightness and volume sliders no longer flash
+  while the shade slides between its notifications and its quick settings.
+- On glass, the phone shade is as dark as home's app drawer; it was lighter
+  and showed more of the wallpaper's colour.
+- With an app open, the dim behind recents no longer flashes dark while
+  the card follows the finger: the engine drew a fading picture it reused
+  at full opacity.
+- Opening an app from home fades home's clock and icons out as the app
+  grows, instead of hiding them at once when it fills the screen.
+- A new swipe between the shade's notifications and quick settings catches
+  the pages where they are, instead of snapping them to the end of the last
+  swipe and starting again.
+- The lock screen's PIN keys are live glass: a moving wallpaper shows
+  through them.
+- Turning a phone off, such as with a double tap, no longer shows the lock
+  screen first: what was shown fades out to the dark picture, and the lock
+  screen appears when the phone wakes.
+- The screen turns off as soon as the dark picture is up, without the
+  always-on profile's extra hold; `settle_ms` in
+  `/etc/denial/ambient-display.json` is still accepted and no longer waited
+  for.
+- Waking from the always-on display over a moving wallpaper no longer
+  fades out the darkness meant for a still wallpaper's subject.
+- Input devices exist from the start of a session: after a restart or a
+  resume, the touchscreen, keyboards and pointers were added only when some
+  other input or udev event arrived, so until then the shell saw no keyboard
+  and no pointer. The log names each device added or removed
+  ([#297](https://github.com/denialwm/denial/issues/297)).
+- An X11 window that asks to start fullscreen or maximized, as games and
+  Steam's Big Picture do, now starts that way. Denial applied the state only
+  when a window asked for it after it was shown, so these windows kept a
+  normal frame under the top bar
+  ([#299](https://github.com/denialwm/denial/issues/299)).
+- A tray icon that the shell once failed to find, because its icon theme was
+  not installed yet or the application named it before shipping it, is
+  looked up again instead of staying blank until the shell restarts
+  ([#237](https://github.com/denialwm/denial/issues/237)).
+- On a phone, the volume keys and shoulder triggers no longer light the dark
+  screen, so a brush in a pocket leaves it off. Only the power button and the
+  double-tap wake do. The volume keys still change the volume while the
+  screen is dark; a trigger does nothing then
+  ([#307](https://github.com/denialwm/denial/issues/307)).
+- A window restored on a phone or tablet no longer stays frozen on its last
+  frame. A window that drew while minimized, as Chrome does, now shows that
+  frame as soon as it is restored. Until then Denial kept showing the older
+  frame and held its buffer, and Chrome draws again only once it gets that
+  buffer back ([#297](https://github.com/denialwm/denial/issues/297)).
+- A pen works on the shell: over the home screen, the launcher and the
+  shell's other surfaces its tip taps and drags like a finger, and a drag
+  that starts on the shell stays there until the tip lifts. Apps get the pen
+  through tablet-v2 as before
+  ([#290](https://github.com/denialwm/denial/issues/290)).
+- A hardware keyboard types into the mobile lock screen's PIN pad and the
+  SIM PIN pad: digits, the number pad, Backspace and Escape
+  ([#290](https://github.com/denialwm/denial/issues/290)).
+- The packaged session's log goes to the journal (`journalctl -t deniald`)
+  instead of the display manager's session file, and without color codes,
+  which made journald keep each record as binary data.
+- Logging out and straight back in no longer leaves the authentication
+  agent serving the session that ended, where `pkexec` and other PolicyKit
+  prompts found no agent. When the user manager lingers, Denial now waits
+  for the previous session's services to stop before starting its session
+  target again.
 - The `denial` package requires the engine it was built for. 0.6.9 talks to
   the engine through the scene composer, but still accepted the 0.6.8
   engine, which leaves the shell blank; the engine compatibility capability

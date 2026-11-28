@@ -18,13 +18,40 @@ are rejected before GBM allocation if a scanout axis exceeds 16384 pixels or
 the pools exceed 1 GiB in total. The pre-Denial atomic state and framebuffer objects are pinned
 before the first modeset and restored on normal exit.
 
+## Crates
+
+`deniald` and its tools live in the `denial` package (`src/bin/`). The parts
+that stand on their own are crates beside it:
+
+| Crate | Folder | Holds |
+|---|---|---|
+| `denial-core` | `core/` | Shared types: topology, environment, portal protocol, touch grabs, volition, which composer draws |
+| `denial-platform` | `platform/` | D-Bus connections, CPU scheduling, event-loop wakes |
+| `denial-window-layout` | `window-layout/` | Layout algorithms and keyboard resizing, independent of Wayland |
+| `denial-clipboard` | `clipboard/` | Clipboard history, retention, its control API |
+| `denial-system-controls` | `system-controls/` | Audio, brightness, session power, idle policy |
+| `denial-color` | `color/` | Colour spaces, HDR, lookup tables, gamma, plane colour |
+| `denial-kms` | `kms/` | KMS state and scanout, EGL contexts, DRM Vulkan, GPU transfers, client buffer release |
+| `denial-stagecraft` | `stagecraft/` | The Vulkan scene composer, and the client buffers it and the GLES path sample |
+| `denial-authentication` | `authentication/` | Session lock, PIN, PAM password, fprintd fingerprint |
+| `denial-portal` | `denial-portal/` | The XDG desktop portal backend |
+| `denial-flutter-engine` | `flutter-engine/` | Bindings to the Flutter embedder ABI |
+
+The Wayland frontend and the Flutter embedder callbacks stay in deniald: Smithay's
+handlers and the engine's renderer callbacks work on deniald's runtime state.
+
+Crates that differ with Flutter take a `flutter` feature; the `denial`
+package's `flutter` feature turns it on in each of them.
+
 ## Fast checks
 
 ```sh
-cargo test --manifest-path compositor/Cargo.toml --lib --bins --tests \
-  --features flutter
-cargo clippy --manifest-path compositor/Cargo.toml --all-targets \
-  --features flutter -- -D warnings
+cargo test --manifest-path compositor/Cargo.toml --workspace \
+  --exclude denial-portal --exclude denial-flutter-engine \
+  --exclude polling --exclude denial-text-prediction \
+  --lib --bins --tests --features denial/flutter
+cargo clippy --manifest-path compositor/Cargo.toml --workspace --all-targets \
+  --features denial/flutter -- -D warnings
 ```
 
 The optional Rust Flutter host compiles the committed, revision-stamped
@@ -125,7 +152,7 @@ another tile to swap their leaves without rebuilding the tree. Switching back
 to stacking restores the windows' pre-tiling rectangles.
 
 Layout algorithms are protocol-independent implementations of `WindowLayout`
-in `src/bin/deniald/window_layout.rs`. To add one, implement that trait and add
+in the `denial-window-layout` crate (`window-layout/src/lib.rs`). To add one, implement that trait and add
 it to `WindowLayoutKind` and `create_window_layout`; the Smithay adapter owns
 window eligibility, output work areas, saved stacking geometry, and protocol
 configures, so a layout implementation only manages IDs and returns logical
@@ -246,7 +273,8 @@ compositor/target/release/deniald \
 
 With `--wayland`, the process advertises physical `wl_output` globals, XDG
 shell, `xdg-foreign-v2` cross-client parent relationships, SHM,
-`wp_viewporter` crop-and-scale support, `linux-dmabuf` v4 feedback
+`wp_viewporter` crop-and-scale support, `wp-single-pixel-buffer-v1`
+solid-color buffers, `linux-dmabuf` v4 feedback
 for the EGL render node, and `zwlr-output-power-management-v1`. It advertises
 `wlr-gamma-control-unstable-v1` for wl-gammarelay-rs, gammastep, wlsunset, and
 other gamma-ramp clients. Denial's per-output software dimmer is composed with

@@ -497,6 +497,7 @@ pub(super) fn synchronize_settings(
     if frontend.set_window_layout_kind(kind) {
         events.scene_sync.mark_dirty();
     }
+    events.frontend_mut().apply_default_column_width();
     let frontend = events.frontend_mut();
     let settings = frontend.settings.workspace_settings();
     if frontend.set_workspace_settings(settings) {

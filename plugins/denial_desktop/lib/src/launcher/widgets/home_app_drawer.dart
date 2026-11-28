@@ -7,6 +7,7 @@ import 'package:denial_flutter_sdk/localization.dart';
 import 'package:denial_flutter_sdk/shell_theme.dart';
 import 'package:denial_flutter_sdk/tokens.dart';
 
+import '../../widgets/mobile_ui_metrics.dart';
 import '../home_grid_geometry.dart';
 import 'home_app_tile.dart';
 import 'home_tiles.dart';
@@ -124,7 +125,9 @@ class _HomeAppDrawerState extends State<HomeAppDrawer> {
           borderRadius: BorderRadius.zero,
           // Dark like the wallpaper under home: the labels are white.
           child: ColoredBox(
-            color: ShellMediaColors.darkness.withValues(alpha: 0.55),
+            color: ShellMediaColors.darkness.withValues(
+              alpha: MobileUiMetrics.sheetDarkness,
+            ),
             child: Listener(
               onPointerDown: _down,
               onPointerMove: _move,

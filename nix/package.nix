@@ -96,52 +96,18 @@ let
     # the final package identity so packaging-only changes do not rebuild AOT.
     version = "0.0.0";
   };
-  nativeApp = callPackage ./native-app.nix {
-    src = sourceFor [ "native_app" "compositor" ];
-  };
-  polkitApp = callPackage ./polkit-app.nix {
-    inherit nativeApp;
-    src = sourceFor [
-      "polkit_app"
-      "packages/denial_sdk"
-      "packages/denial_flutter_sdk"
-      "protocol/generated/dart"
-    ];
-    sourceLockHash = builtins.hashFile "sha256" (src.origSrc + "/polkit_app/pubspec.lock");
-    version = "0.0.0";
-  };
-  # Settings and Welcome: the GPUI application from denial-apps, at the commits
+  # Settings, Welcome and the Polkit agent: GPUI programs from denial-apps, at the commits
   # settings/SOURCE_LOCK.json names.
   settingsApp = callPackage ./settings.nix {
     inherit denialAppsSrc gpuiTouchSrc;
     version = "0.0.0";
-  };
-  pluginManagerApp = callPackage ./plugin-manager-app.nix {
-    inherit pluginManagerBackend nativeApp;
-    src = sourceFor [
-      "plugin_manager_app"
-      "packages/denial_sdk"
-      "packages/denial_flutter_sdk"
-      "protocol/generated/dart"
-    ];
-    sourceLockHash = builtins.hashFile "sha256" (src.origSrc + "/plugin_manager_app/pubspec.lock");
-    version = "0.0.0";
-  };
-  pluginManagerBackend = callPackage ./plugin-manager-backend.nix {
-    inherit pluginBuildKit compositor;
-    src = sourceFor [
-      "packages/denial_plugin_manager"
-      "packages/denial_sdk"
-    ];
-    sourceLockHash = builtins.hashFile "sha256" (
-      src.origSrc + "/packages/denial_plugin_manager/pubspec.lock"
-    );
   };
   pluginBuildKit = callPackage ./plugin-build-kit.nix {
     src = sourceFor [
       "dart_shell"
       "packages/denial_sdk"
       "packages/denial_flutter_sdk"
+      "packages/denial_plugin_discovery"
       "plugins/denial_top_bar"
       "plugins/denial_desktop"
       "plugins/denial_launcher"
@@ -149,7 +115,7 @@ let
       "plugins/denial_pets"
       "plugins/builtins.yaml"
       "protocol/generated/dart"
-      "compositor/src/lib.rs"
+      "compositor/core/src/lib.rs"
       "prebuilt/flutter-engine"
       "LICENSE"
       "tools/prepare-denial-plugin-kit"
@@ -174,7 +140,6 @@ let
     "packaging/arch/denial-session"
     "packaging/arch/denial.desktop"
     "packaging/arch/denial.portal"
-    "packaging/dev.denial.PluginManager.desktop"
     "packaging/arch/org.freedesktop.impl.portal.desktop.denial.service"
     "packaging/arch/outputs.conf"
     "packaging/arch/session.conf"
@@ -210,7 +175,7 @@ stdenvNoCC.mkDerivation (finalAttrs: {
     install -Dm755 ${compositor}/bin/deniald $out/bin/deniald
     install -Dm755 ${compositor}/bin/denialctl $out/bin/denialctl
     makeWrapper ${compositor}/bin/denial-portal $out/bin/denial-portal \
-      --add-flags "--dialog-bundle $out/lib/denial/polkit"
+      --add-flags "--dialog $out/lib/denial-apps/polkit"
     install -Dm755 ${packageSrc}/packaging/arch/denial-session $out/bin/denial-session
     patchShebangs $out/bin/denial-session
 
@@ -230,11 +195,7 @@ stdenvNoCC.mkDerivation (finalAttrs: {
     install -Dm644 ${packageSrc}/settings/SOURCE_LOCK.json \
       $out/share/denial/settings/SOURCE_LOCK.json
 
-    install -d $out/lib/denial/polkit
-    cp -R ${polkitApp}/app/denial-polkit-dialog/. $out/lib/denial/polkit/
-    mv $out/lib/denial/polkit/denial-polkit-dialog $out/lib/denial/polkit/denial-app
-    makeWrapper ${compositor}/bin/denial-polkit-agent $out/bin/denial-polkit-agent \
-      --add-flags "--runner $out/lib/denial/polkit/denial-app --bundle $out/lib/denial/polkit --engine $out/lib/denial/polkit/lib/libflutter_engine.so"
+    ln --symbolic ../lib/denial-apps/polkit $out/bin/denial-polkit-agent
     install -Dm644 ${packageSrc}/packaging/denial-polkit-agent.service \
       $out/lib/systemd/user/denial-polkit-agent.service
     substituteInPlace $out/lib/systemd/user/denial-polkit-agent.service \
@@ -344,7 +305,7 @@ stdenvNoCC.mkDerivation (finalAttrs: {
     test -x $out/bin/denial-portal
     test -x $out/bin/denial-settings
     test -x $out/bin/denial-polkit-agent
-    test -x $out/lib/denial/polkit/denial-app
+    test "$(readlink $out/bin/denial-polkit-agent)" = ../lib/denial-apps/polkit
     test "$(readlink $out/bin/denial-settings)" = ../lib/denial-apps/settings
     test -x $out/bin/denial-session
     test -f $out/lib/denial/flutter/data/icudtl.dat
@@ -378,19 +339,14 @@ stdenvNoCC.mkDerivation (finalAttrs: {
       compositor
       dartShell
       settingsApp
-      nativeApp
-      polkitApp
-      pluginManagerApp
-      pluginManagerBackend
       pluginBuildKit
       ;
     inherit buildIdentity sourceRevision;
     pluginManager = callPackage ./plugin-manager-package.nix {
-      denial = finalAttrs.finalPackage;
       inherit
+        settingsApp
+        compositor
         denialFlutter
-        pluginManagerApp
-        pluginManagerBackend
         pluginBuildKit
         packageSrc
         version

@@ -128,6 +128,7 @@ final class BridgeDisplaysClient {
     required List<int> monitorIds,
     required double systemBarThickness,
     required double maximizePadding,
+    required List<EdgeReservation> reservations,
   }) {
     final requestId = _context.platform.nextRequestId();
     final bytes = _context.codec.encodeSystemBarConfiguration(
@@ -136,6 +137,7 @@ final class BridgeDisplaysClient {
       monitorIds: monitorIds,
       systemBarThickness: systemBarThickness,
       maximizePadding: maximizePadding,
+      reservations: reservations,
     );
     if (bytes == null) {
       return Future<DisplayLayout?>.value(null);
@@ -158,6 +160,7 @@ final class BridgeDisplaysClient {
     required int monitorId,
     double? systemBarThickness,
     double? maximizePadding,
+    List<double> reservationThicknesses = const <double>[],
   }) {
     final requestId = _context.platform.nextRequestId();
     final bytes = _context.codec.encodeOutputWorkArea(
@@ -165,6 +168,7 @@ final class BridgeDisplaysClient {
       monitorId: monitorId,
       systemBarThickness: systemBarThickness,
       maximizePadding: maximizePadding,
+      reservationThicknesses: reservationThicknesses,
     );
     if (bytes == null) {
       return Future<DisplayLayout?>.value(null);

@@ -8,6 +8,8 @@ import 'package:denial_desktop/src/widgets/session/power_session_surface.dart';
 
 import 'dart:async';
 
+import 'package:flutter/foundation.dart' show listEquals;
+
 import 'package:denial_flutter_sdk/popups.dart';
 import 'package:denial_flutter_sdk/surfaces.dart';
 import 'package:denial_flutter_sdk/settings.dart';
@@ -30,7 +32,7 @@ class ShellRuntimeBindings extends ConsumerStatefulWidget {
     required this.child,
     this.pairingSurfaceBuilder,
     this.onLocked,
-    this.workArea,
+    this.workAreas = const [],
     this.mobilePresentation = false,
     this.deskBeside = false,
   });
@@ -38,7 +40,10 @@ class ShellRuntimeBindings extends ConsumerStatefulWidget {
   final Widget child;
   final DenialPairingSurfaceBuilder? pairingSurfaceBuilder;
   final DenialShellEffect? onLocked;
-  final ShellWorkArea? workArea;
+
+  /// Every plugin's reservation. The first that reserves is the system bar's
+  /// slot; the others reserve beside it.
+  final List<ShellWorkArea> workAreas;
   final bool mobilePresentation;
 
   /// A monitor runs the desktop shell beside the phone: its windows keep
@@ -56,7 +61,7 @@ class _ShellRuntimeBindingsState extends ConsumerState<ShellRuntimeBindings> {
   @override
   void didUpdateWidget(ShellRuntimeBindings oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.workArea != widget.workArea ||
+    if (!listEquals(oldWidget.workAreas, widget.workAreas) ||
         oldWidget.mobilePresentation != widget.mobilePresentation ||
         oldWidget.deskBeside != widget.deskBeside) {
       _scheduleLayoutSync(ref.read(shellSettingsProvider).layout);
@@ -179,13 +184,24 @@ class _ShellRuntimeBindingsState extends ConsumerState<ShellRuntimeBindings> {
       if (!mounted) {
         return;
       }
-      final reservation = widget.workArea?.reserve(layout);
+      final reservations = [
+        for (final workArea in widget.workAreas) ?workArea.reserve(layout),
+      ];
+      final reservation = reservations.firstOrNull;
       ref
           .read(displayLayoutProvider.notifier)
           .applyShellConfiguration(
             side: reservation?.edge ?? PanelEdge.hidden,
             outputNames: reservation?.outputNames ?? const [],
             systemBarThickness: reservation?.thickness ?? 0,
+            reservations: [
+              for (final other in reservations.skip(1))
+                (
+                  side: other.edge,
+                  thickness: other.thickness,
+                  outputNames: other.outputNames,
+                ),
+            ],
             maximizePadding: widget.mobilePresentation && !widget.deskBeside
                 ? 0
                 : layout.maximizePadding,

@@ -8,7 +8,6 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import 'package:denial_flutter_sdk/input.dart' show InputEdge;
 import 'package:denial_flutter_sdk/rendering.dart' show CompositedTranslation;
-import 'package:denial_flutter_sdk/shell_theme.dart';
 import 'package:denial_flutter_sdk/system_services.dart';
 
 /// Android's edge Back gesture.
@@ -91,8 +90,6 @@ class _MobileBackGestureLayerState extends ConsumerState<MobileBackGestureLayer>
                 )
           : null,
     );
-    final colors = context.shellColors;
-    final accent = context.shellTheme.accentPalette;
     final edge = _edge;
 
     return Stack(
@@ -127,10 +124,6 @@ class _MobileBackGestureLayerState extends ConsumerState<MobileBackGestureLayer>
                     painter: _BackIndicatorPainter(
                       indicator: _indicator,
                       mirrored: edge == InputEdge.right,
-                      fill: colors.surfaceContainerHighest,
-                      glyph: colors.textPrimary,
-                      armedFill: accent.primary,
-                      armedGlyph: accent.onPrimary,
                     ),
                   ),
                 ),
@@ -279,94 +272,120 @@ class _BackIndicator extends ChangeNotifier {
   }
 }
 
-/// A half-pill attached to the edge with a back chevron, growing inward with
-/// the swipe as Android's Back arrow does.
+/// A black drop bulging out of the screen edge with a back chevron, its
+/// long tapered ends running into the edge. It swells with the swipe; a
+/// committed Back pinches its head off and the droplet carries on inward.
 class _BackIndicatorPainter extends CustomPainter {
-  _BackIndicatorPainter({
-    required this.indicator,
-    required this.mirrored,
-    required this.fill,
-    required this.glyph,
-    required this.armedFill,
-    required this.armedGlyph,
-  }) : super(repaint: indicator);
+  _BackIndicatorPainter({required this.indicator, required this.mirrored})
+    : super(repaint: indicator);
 
-  static const Size boxSize = Size(72, 72);
-  static const double _width = 44;
-  static const double _overshoot = 18;
-  static const double _height = 44;
+  static const Size boxSize = Size(112, 320);
+  static const double _depth = 36;
+  static const double _overshoot = 14;
+  static const double _armedSwell = 5;
+
+  /// The drop's height beyond the one its depth gives it, and per unit of
+  /// depth: the long tapers make it a drop, not a bump.
+  static const double _baseSpan = 80;
+  static const double _spanPerDepth = 4.4;
+
+  /// How far a committed droplet travels inward as it fades.
+  static const double _detachTravel = 40;
+
+  static const Color _fill = Color(0xFF000000);
+  static const Color _glyph = Color(0xFFFFFFFF);
 
   final _BackIndicator indicator;
   final bool mirrored;
-  final Color fill;
-  final Color glyph;
-  final Color armedFill;
-  final Color armedGlyph;
 
   @override
   void paint(Canvas canvas, Size size) {
     final stretch = indicator.stretch;
-    final opacity = ((stretch * 4).clamp(0.0, 1.0)) * (1 - indicator.exit);
+    final exit = indicator.exit;
+    final opacity = ((stretch * 4).clamp(0.0, 1.0)) * (1 - exit);
     if (opacity <= 0) return;
-    final grow = Curves.easeOutCubic.transform(stretch.clamp(0.0, 1.0));
-    final width =
-        _width * grow + _overshoot * (stretch - 1).clamp(0.0, 1.0).toDouble();
-    if (width < 1) return;
     final armed = indicator.armed;
-    final height = _height + 4 * armed;
+    final grow = Curves.easeOutCubic.transform(stretch.clamp(0.0, 1.0));
+    final depth =
+        _depth * grow +
+        _overshoot * (stretch - 1).clamp(0.0, 1.0).toDouble() +
+        _armedSwell * armed;
+    if (depth < 1) return;
     final centerY = size.height / 2;
+
+    // The bulge sinks back into the edge as its head detaches.
+    final bulge = depth * (1 - exit) * (1 - exit);
+    final span = _baseSpan + _spanPerDepth * depth;
+    final head = depth / 2;
+    final headX = head + _detachTravel * exit;
+    final headRadius = head * (1 - 0.35 * exit);
 
     if (mirrored) {
       canvas
         ..translate(size.width, 0)
         ..scale(-1, 1);
     }
-    // The pill's rounded inner end is the visible part; the rest lies past
-    // the screen edge.
-    canvas.drawRRect(
-      RRect.fromLTRBR(
-        width - height,
-        centerY - height / 2,
-        width,
-        centerY + height / 2,
-        Radius.circular(height / 2),
-      ),
-      Paint()
-        ..color = Color.lerp(
-          fill,
-          armedFill,
-          armed,
-        )!.withValues(alpha: opacity * (0.9 + 0.1 * armed)),
-    );
+    final fill = Paint()..color = _fill;
+    if (opacity < 1) {
+      canvas.saveLayer(
+        Offset.zero & size,
+        Paint()..color = Color.fromRGBO(0, 0, 0, opacity),
+      );
+    }
+    // Bulge and droplet are drawn opaque one over the other, then faded
+    // together, so their overlap is never darker.
+    if (bulge >= 0.5) {
+      final top = centerY - span / 2;
+      final bottom = centerY + span / 2;
+      final shape = Path()
+        ..moveTo(0, top)
+        ..cubicTo(
+          0,
+          top + span * 0.28,
+          bulge,
+          centerY - span * 0.22,
+          bulge,
+          centerY,
+        )
+        ..cubicTo(
+          bulge,
+          centerY + span * 0.22,
+          0,
+          bottom - span * 0.28,
+          0,
+          bottom,
+        )
+        ..close();
+      canvas.drawPath(shape, fill);
+    }
+    if (exit > 0) {
+      canvas.drawCircle(Offset(headX, centerY), headRadius, fill);
+    }
 
-    final arrowOpacity = ((width - 18) / 14).clamp(0.0, 1.0) * opacity;
-    if (arrowOpacity <= 0) return;
-    final tipX = width - 22 + 2 * armed;
-    const arm = 7.0;
-    canvas.drawPath(
-      Path()
-        ..moveTo(tipX + arm, centerY - arm)
-        ..lineTo(tipX, centerY)
-        ..lineTo(tipX + arm, centerY + arm),
-      Paint()
-        ..color = Color.lerp(
-          glyph,
-          armedGlyph,
-          armed,
-        )!.withValues(alpha: arrowOpacity)
-        ..style = PaintingStyle.stroke
-        ..strokeWidth = 2.5
-        ..strokeCap = StrokeCap.round
-        ..strokeJoin = StrokeJoin.round,
-    );
+    final glyphOpacity = ((depth - 14) / 12).clamp(0.0, 1.0);
+    if (glyphOpacity > 0) {
+      // Back points left on either edge.
+      final reach = mirrored ? -7.0 : 7.0;
+      final scale = 1 - 0.3 * exit;
+      final tipX = headX - reach * scale / 2;
+      final arm = 7.0 * scale;
+      canvas.drawPath(
+        Path()
+          ..moveTo(tipX + reach * scale, centerY - arm)
+          ..lineTo(tipX, centerY)
+          ..lineTo(tipX + reach * scale, centerY + arm),
+        Paint()
+          ..color = _glyph.withValues(alpha: glyphOpacity)
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = 2.5 + 0.5 * armed
+          ..strokeCap = StrokeCap.round
+          ..strokeJoin = StrokeJoin.round,
+      );
+    }
+    if (opacity < 1) canvas.restore();
   }
 
   @override
   bool shouldRepaint(_BackIndicatorPainter oldDelegate) =>
-      oldDelegate.indicator != indicator ||
-      oldDelegate.mirrored != mirrored ||
-      oldDelegate.fill != fill ||
-      oldDelegate.glyph != glyph ||
-      oldDelegate.armedFill != armedFill ||
-      oldDelegate.armedGlyph != armedGlyph;
+      oldDelegate.indicator != indicator || oldDelegate.mirrored != mirrored;
 }

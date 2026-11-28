@@ -225,7 +225,7 @@ void main() {
       'notifications': <String, dynamic>{
         'doNotDisturb': true,
         'lockPreview': 'hidden',
-        'wakeScreen': false,
+        'wakeScreen': true,
       },
       'sound': <String, dynamic>{'keyboardVibration': false},
     });
@@ -237,7 +237,7 @@ void main() {
     );
     expect(settings.notifications.doNotDisturb, isTrue);
     expect(settings.notifications.lockPreview, NotificationPreviewMode.hidden);
-    expect(settings.notifications.wakeScreen, isFalse);
+    expect(settings.notifications.wakeScreen, isTrue);
     expect(settings.sound.keyboardVibration, isFalse);
     expect(ShellSettings.fromJson(settings.toJson()), settings);
   });

@@ -1487,10 +1487,10 @@ impl flatbuffers::SimpleToVerifyInSlice for SettingsResponseKind {}
 #[deprecated(since = "2.0.0", note = "Use associated constants instead. This will no longer be generated in 2021.")]
 pub const ENUM_MIN_SHORTCUT_ACTION_KIND: u8 = 0;
 #[deprecated(since = "2.0.0", note = "Use associated constants instead. This will no longer be generated in 2021.")]
-pub const ENUM_MAX_SHORTCUT_ACTION_KIND: u8 = 59;
+pub const ENUM_MAX_SHORTCUT_ACTION_KIND: u8 = 60;
 #[deprecated(since = "2.0.0", note = "Use associated constants instead. This will no longer be generated in 2021.")]
 #[allow(non_camel_case_types)]
-pub const ENUM_VALUES_SHORTCUT_ACTION_KIND: [ShortcutActionKind; 60] = [
+pub const ENUM_VALUES_SHORTCUT_ACTION_KIND: [ShortcutActionKind; 61] = [
   ShortcutActionKind::Shutdown,
   ShortcutActionKind::OpenApplications,
   ShortcutActionKind::OpenOverview,
@@ -1551,6 +1551,7 @@ pub const ENUM_VALUES_SHORTCUT_ACTION_KIND: [ShortcutActionKind; 60] = [
   ShortcutActionKind::ResizeShrinkHeight,
   ShortcutActionKind::ResetWindowHeight,
   ShortcutActionKind::ResetWindowWidth,
+  ShortcutActionKind::CyclePresetWindowWidth,
 ];
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
@@ -1618,9 +1619,10 @@ impl ShortcutActionKind {
   pub const ResizeShrinkHeight: Self = Self(57);
   pub const ResetWindowHeight: Self = Self(58);
   pub const ResetWindowWidth: Self = Self(59);
+  pub const CyclePresetWindowWidth: Self = Self(60);
 
   pub const ENUM_MIN: u8 = 0;
-  pub const ENUM_MAX: u8 = 59;
+  pub const ENUM_MAX: u8 = 60;
   pub const ENUM_VALUES: &'static [Self] = &[
     Self::Shutdown,
     Self::OpenApplications,
@@ -1682,6 +1684,7 @@ impl ShortcutActionKind {
     Self::ResizeShrinkHeight,
     Self::ResetWindowHeight,
     Self::ResetWindowWidth,
+    Self::CyclePresetWindowWidth,
   ];
   /// Returns the variant's name or "" if unknown.
   pub fn variant_name(self) -> Option<&'static str> {
@@ -1746,6 +1749,7 @@ impl ShortcutActionKind {
       Self::ResizeShrinkHeight => Some("ResizeShrinkHeight"),
       Self::ResetWindowHeight => Some("ResetWindowHeight"),
       Self::ResetWindowWidth => Some("ResetWindowWidth"),
+      Self::CyclePresetWindowWidth => Some("CyclePresetWindowWidth"),
       _ => None,
     }
   }
@@ -6343,6 +6347,137 @@ impl core::fmt::Debug for DisplayOutput<'_> {
       ds.finish()
   }
 }
+pub enum WorkAreaReservationOffset {}
+#[derive(Copy, Clone, PartialEq)]
+
+pub struct WorkAreaReservation<'a> {
+  pub _tab: flatbuffers::Table<'a>,
+}
+
+impl<'a> flatbuffers::Follow<'a> for WorkAreaReservation<'a> {
+  type Inner = WorkAreaReservation<'a>;
+  #[inline]
+  unsafe fn follow(buf: &'a [u8], loc: usize) -> Self::Inner {
+    Self { _tab: unsafe { flatbuffers::Table::new(buf, loc) } }
+  }
+}
+
+impl<'a> WorkAreaReservation<'a> {
+  pub const VT_SIDE: flatbuffers::VOffsetT = 4;
+  pub const VT_THICKNESS: flatbuffers::VOffsetT = 6;
+  pub const VT_MONITOR_IDS: flatbuffers::VOffsetT = 8;
+
+  #[inline]
+  pub unsafe fn init_from_table(table: flatbuffers::Table<'a>) -> Self {
+    WorkAreaReservation { _tab: table }
+  }
+  #[allow(unused_mut)]
+  pub fn create<'bldr: 'args, 'args: 'mut_bldr, 'mut_bldr, A: flatbuffers::Allocator + 'bldr>(
+    _fbb: &'mut_bldr mut flatbuffers::FlatBufferBuilder<'bldr, A>,
+    args: &'args WorkAreaReservationArgs<'args>
+  ) -> flatbuffers::WIPOffset<WorkAreaReservation<'bldr>> {
+    let mut builder = WorkAreaReservationBuilder::new(_fbb);
+    builder.add_thickness(args.thickness);
+    if let Some(x) = args.monitor_ids { builder.add_monitor_ids(x); }
+    builder.add_side(args.side);
+    builder.finish()
+  }
+
+
+  #[inline]
+  pub fn side(&self) -> SystemBarSide {
+    // Safety:
+    // Created from valid Table for this object
+    // which contains a valid value in this slot
+    unsafe { self._tab.get::<SystemBarSide>(WorkAreaReservation::VT_SIDE, Some(SystemBarSide::Hidden)).unwrap()}
+  }
+  #[inline]
+  pub fn thickness(&self) -> f64 {
+    // Safety:
+    // Created from valid Table for this object
+    // which contains a valid value in this slot
+    unsafe { self._tab.get::<f64>(WorkAreaReservation::VT_THICKNESS, Some(0.0)).unwrap()}
+  }
+  #[inline]
+  pub fn monitor_ids(&self) -> Option<flatbuffers::Vector<'a, i64>> {
+    // Safety:
+    // Created from valid Table for this object
+    // which contains a valid value in this slot
+    unsafe { self._tab.get::<flatbuffers::ForwardsUOffset<flatbuffers::Vector<'a, i64>>>(WorkAreaReservation::VT_MONITOR_IDS, None)}
+  }
+}
+
+impl flatbuffers::Verifiable for WorkAreaReservation<'_> {
+  #[inline]
+  fn run_verifier(
+    v: &mut flatbuffers::Verifier, pos: usize
+  ) -> Result<(), flatbuffers::InvalidFlatbuffer> {
+    use self::flatbuffers::Verifiable;
+    v.visit_table(pos)?
+     .visit_field::<SystemBarSide>("side", Self::VT_SIDE, false)?
+     .visit_field::<f64>("thickness", Self::VT_THICKNESS, false)?
+     .visit_field::<flatbuffers::ForwardsUOffset<flatbuffers::Vector<'_, i64>>>("monitor_ids", Self::VT_MONITOR_IDS, false)?
+     .finish();
+    Ok(())
+  }
+}
+pub struct WorkAreaReservationArgs<'a> {
+    pub side: SystemBarSide,
+    pub thickness: f64,
+    pub monitor_ids: Option<flatbuffers::WIPOffset<flatbuffers::Vector<'a, i64>>>,
+}
+impl<'a> Default for WorkAreaReservationArgs<'a> {
+  #[inline]
+  fn default() -> Self {
+    WorkAreaReservationArgs {
+      side: SystemBarSide::Hidden,
+      thickness: 0.0,
+      monitor_ids: None,
+    }
+  }
+}
+
+pub struct WorkAreaReservationBuilder<'a: 'b, 'b, A: flatbuffers::Allocator + 'a> {
+  fbb_: &'b mut flatbuffers::FlatBufferBuilder<'a, A>,
+  start_: flatbuffers::WIPOffset<flatbuffers::TableUnfinishedWIPOffset>,
+}
+impl<'a: 'b, 'b, A: flatbuffers::Allocator + 'a> WorkAreaReservationBuilder<'a, 'b, A> {
+  #[inline]
+  pub fn add_side(&mut self, side: SystemBarSide) {
+    self.fbb_.push_slot::<SystemBarSide>(WorkAreaReservation::VT_SIDE, side, SystemBarSide::Hidden);
+  }
+  #[inline]
+  pub fn add_thickness(&mut self, thickness: f64) {
+    self.fbb_.push_slot::<f64>(WorkAreaReservation::VT_THICKNESS, thickness, 0.0);
+  }
+  #[inline]
+  pub fn add_monitor_ids(&mut self, monitor_ids: flatbuffers::WIPOffset<flatbuffers::Vector<'b , i64>>) {
+    self.fbb_.push_slot_always::<flatbuffers::WIPOffset<_>>(WorkAreaReservation::VT_MONITOR_IDS, monitor_ids);
+  }
+  #[inline]
+  pub fn new(_fbb: &'b mut flatbuffers::FlatBufferBuilder<'a, A>) -> WorkAreaReservationBuilder<'a, 'b, A> {
+    let start = _fbb.start_table();
+    WorkAreaReservationBuilder {
+      fbb_: _fbb,
+      start_: start,
+    }
+  }
+  #[inline]
+  pub fn finish(self) -> flatbuffers::WIPOffset<WorkAreaReservation<'a>> {
+    let o = self.fbb_.end_table(self.start_);
+    flatbuffers::WIPOffset::new(o.value())
+  }
+}
+
+impl core::fmt::Debug for WorkAreaReservation<'_> {
+  fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+    let mut ds = f.debug_struct("WorkAreaReservation");
+      ds.field("side", &self.side());
+      ds.field("thickness", &self.thickness());
+      ds.field("monitor_ids", &self.monitor_ids());
+      ds.finish()
+  }
+}
 pub enum DisplayLayoutOffset {}
 #[derive(Copy, Clone, PartialEq)]
 
@@ -6371,6 +6506,7 @@ impl<'a> DisplayLayout<'a> {
   pub const VT_SYSTEM_BAR_THICKNESS: flatbuffers::VOffsetT = 22;
   pub const VT_MAXIMIZE_PADDING: flatbuffers::VOffsetT = 24;
   pub const VT_SYSTEM_BAR_MONITOR_IDS: flatbuffers::VOffsetT = 26;
+  pub const VT_WORK_AREA_RESERVATIONS: flatbuffers::VOffsetT = 28;
 
   #[inline]
   pub unsafe fn init_from_table(table: flatbuffers::Table<'a>) -> Self {
@@ -6388,6 +6524,7 @@ impl<'a> DisplayLayout<'a> {
     builder.add_ticker_monitor_id(args.ticker_monitor_id);
     builder.add_engine_scale(args.engine_scale);
     builder.add_epoch(args.epoch);
+    if let Some(x) = args.work_area_reservations { builder.add_work_area_reservations(x); }
     if let Some(x) = args.system_bar_monitor_ids { builder.add_system_bar_monitor_ids(x); }
     if let Some(x) = args.outputs { builder.add_outputs(x); }
     if let Some(x) = args.pixel_size { builder.add_pixel_size(x); }
@@ -6482,6 +6619,13 @@ impl<'a> DisplayLayout<'a> {
     // which contains a valid value in this slot
     unsafe { self._tab.get::<flatbuffers::ForwardsUOffset<flatbuffers::Vector<'a, i64>>>(DisplayLayout::VT_SYSTEM_BAR_MONITOR_IDS, None)}
   }
+  #[inline]
+  pub fn work_area_reservations(&self) -> Option<flatbuffers::Vector<'a, flatbuffers::ForwardsUOffset<WorkAreaReservation<'a>>>> {
+    // Safety:
+    // Created from valid Table for this object
+    // which contains a valid value in this slot
+    unsafe { self._tab.get::<flatbuffers::ForwardsUOffset<flatbuffers::Vector<'a, flatbuffers::ForwardsUOffset<WorkAreaReservation>>>>(DisplayLayout::VT_WORK_AREA_RESERVATIONS, None)}
+  }
 }
 
 impl flatbuffers::Verifiable for DisplayLayout<'_> {
@@ -6503,6 +6647,7 @@ impl flatbuffers::Verifiable for DisplayLayout<'_> {
      .visit_field::<f64>("system_bar_thickness", Self::VT_SYSTEM_BAR_THICKNESS, false)?
      .visit_field::<f64>("maximize_padding", Self::VT_MAXIMIZE_PADDING, false)?
      .visit_field::<flatbuffers::ForwardsUOffset<flatbuffers::Vector<'_, i64>>>("system_bar_monitor_ids", Self::VT_SYSTEM_BAR_MONITOR_IDS, false)?
+     .visit_field::<flatbuffers::ForwardsUOffset<flatbuffers::Vector<'_, flatbuffers::ForwardsUOffset<WorkAreaReservation>>>>("work_area_reservations", Self::VT_WORK_AREA_RESERVATIONS, false)?
      .finish();
     Ok(())
   }
@@ -6520,6 +6665,7 @@ pub struct DisplayLayoutArgs<'a> {
     pub system_bar_thickness: f64,
     pub maximize_padding: f64,
     pub system_bar_monitor_ids: Option<flatbuffers::WIPOffset<flatbuffers::Vector<'a, i64>>>,
+    pub work_area_reservations: Option<flatbuffers::WIPOffset<flatbuffers::Vector<'a, flatbuffers::ForwardsUOffset<WorkAreaReservation<'a>>>>>,
 }
 impl<'a> Default for DisplayLayoutArgs<'a> {
   #[inline]
@@ -6537,6 +6683,7 @@ impl<'a> Default for DisplayLayoutArgs<'a> {
       system_bar_thickness: 0.0,
       maximize_padding: 0.0,
       system_bar_monitor_ids: None,
+      work_area_reservations: None,
     }
   }
 }
@@ -6595,6 +6742,10 @@ impl<'a: 'b, 'b, A: flatbuffers::Allocator + 'a> DisplayLayoutBuilder<'a, 'b, A>
     self.fbb_.push_slot_always::<flatbuffers::WIPOffset<_>>(DisplayLayout::VT_SYSTEM_BAR_MONITOR_IDS, system_bar_monitor_ids);
   }
   #[inline]
+  pub fn add_work_area_reservations(&mut self, work_area_reservations: flatbuffers::WIPOffset<flatbuffers::Vector<'b , flatbuffers::ForwardsUOffset<WorkAreaReservation<'b >>>>) {
+    self.fbb_.push_slot_always::<flatbuffers::WIPOffset<_>>(DisplayLayout::VT_WORK_AREA_RESERVATIONS, work_area_reservations);
+  }
+  #[inline]
   pub fn new(_fbb: &'b mut flatbuffers::FlatBufferBuilder<'a, A>) -> DisplayLayoutBuilder<'a, 'b, A> {
     let start = _fbb.start_table();
     DisplayLayoutBuilder {
@@ -6624,6 +6775,7 @@ impl core::fmt::Debug for DisplayLayout<'_> {
       ds.field("system_bar_thickness", &self.system_bar_thickness());
       ds.field("maximize_padding", &self.maximize_padding());
       ds.field("system_bar_monitor_ids", &self.system_bar_monitor_ids());
+      ds.field("work_area_reservations", &self.work_area_reservations());
       ds.finish()
   }
 }
@@ -6660,6 +6812,8 @@ impl<'a> WindowRequest<'a> {
   pub const VT_PLACE_SHARE: flatbuffers::VOffsetT = 32;
   pub const VT_FRAME_MARGINS: flatbuffers::VOffsetT = 34;
   pub const VT_MAXIMIZED_FRAME_MARGINS: flatbuffers::VOffsetT = 36;
+  pub const VT_WORK_AREA_RESERVATIONS: flatbuffers::VOffsetT = 38;
+  pub const VT_RESERVATION_THICKNESSES: flatbuffers::VOffsetT = 40;
 
   #[inline]
   pub unsafe fn init_from_table(table: flatbuffers::Table<'a>) -> Self {
@@ -6675,6 +6829,8 @@ impl<'a> WindowRequest<'a> {
     builder.add_system_bar_thickness(args.system_bar_thickness);
     builder.add_monitor_id(args.monitor_id);
     builder.add_window_id(args.window_id);
+    if let Some(x) = args.reservation_thicknesses { builder.add_reservation_thicknesses(x); }
+    if let Some(x) = args.work_area_reservations { builder.add_work_area_reservations(x); }
     if let Some(x) = args.maximized_frame_margins { builder.add_maximized_frame_margins(x); }
     if let Some(x) = args.frame_margins { builder.add_frame_margins(x); }
     if let Some(x) = args.place_share { builder.add_place_share(x); }
@@ -6811,6 +6967,20 @@ impl<'a> WindowRequest<'a> {
     // which contains a valid value in this slot
     unsafe { self._tab.get::<WireInsets>(WindowRequest::VT_MAXIMIZED_FRAME_MARGINS, None)}
   }
+  #[inline]
+  pub fn work_area_reservations(&self) -> Option<flatbuffers::Vector<'a, flatbuffers::ForwardsUOffset<WorkAreaReservation<'a>>>> {
+    // Safety:
+    // Created from valid Table for this object
+    // which contains a valid value in this slot
+    unsafe { self._tab.get::<flatbuffers::ForwardsUOffset<flatbuffers::Vector<'a, flatbuffers::ForwardsUOffset<WorkAreaReservation>>>>(WindowRequest::VT_WORK_AREA_RESERVATIONS, None)}
+  }
+  #[inline]
+  pub fn reservation_thicknesses(&self) -> Option<flatbuffers::Vector<'a, f64>> {
+    // Safety:
+    // Created from valid Table for this object
+    // which contains a valid value in this slot
+    unsafe { self._tab.get::<flatbuffers::ForwardsUOffset<flatbuffers::Vector<'a, f64>>>(WindowRequest::VT_RESERVATION_THICKNESSES, None)}
+  }
 }
 
 impl flatbuffers::Verifiable for WindowRequest<'_> {
@@ -6837,6 +7007,8 @@ impl flatbuffers::Verifiable for WindowRequest<'_> {
      .visit_field::<WireRect>("place_share", Self::VT_PLACE_SHARE, false)?
      .visit_field::<WireInsets>("frame_margins", Self::VT_FRAME_MARGINS, false)?
      .visit_field::<WireInsets>("maximized_frame_margins", Self::VT_MAXIMIZED_FRAME_MARGINS, false)?
+     .visit_field::<flatbuffers::ForwardsUOffset<flatbuffers::Vector<'_, flatbuffers::ForwardsUOffset<WorkAreaReservation>>>>("work_area_reservations", Self::VT_WORK_AREA_RESERVATIONS, false)?
+     .visit_field::<flatbuffers::ForwardsUOffset<flatbuffers::Vector<'_, f64>>>("reservation_thicknesses", Self::VT_RESERVATION_THICKNESSES, false)?
      .finish();
     Ok(())
   }
@@ -6859,6 +7031,8 @@ pub struct WindowRequestArgs<'a> {
     pub place_share: Option<&'a WireRect>,
     pub frame_margins: Option<&'a WireInsets>,
     pub maximized_frame_margins: Option<&'a WireInsets>,
+    pub work_area_reservations: Option<flatbuffers::WIPOffset<flatbuffers::Vector<'a, flatbuffers::ForwardsUOffset<WorkAreaReservation<'a>>>>>,
+    pub reservation_thicknesses: Option<flatbuffers::WIPOffset<flatbuffers::Vector<'a, f64>>>,
 }
 impl<'a> Default for WindowRequestArgs<'a> {
   #[inline]
@@ -6881,6 +7055,8 @@ impl<'a> Default for WindowRequestArgs<'a> {
       place_share: None,
       frame_margins: None,
       maximized_frame_margins: None,
+      work_area_reservations: None,
+      reservation_thicknesses: None,
     }
   }
 }
@@ -6959,6 +7135,14 @@ impl<'a: 'b, 'b, A: flatbuffers::Allocator + 'a> WindowRequestBuilder<'a, 'b, A>
     self.fbb_.push_slot_always::<&WireInsets>(WindowRequest::VT_MAXIMIZED_FRAME_MARGINS, maximized_frame_margins);
   }
   #[inline]
+  pub fn add_work_area_reservations(&mut self, work_area_reservations: flatbuffers::WIPOffset<flatbuffers::Vector<'b , flatbuffers::ForwardsUOffset<WorkAreaReservation<'b >>>>) {
+    self.fbb_.push_slot_always::<flatbuffers::WIPOffset<_>>(WindowRequest::VT_WORK_AREA_RESERVATIONS, work_area_reservations);
+  }
+  #[inline]
+  pub fn add_reservation_thicknesses(&mut self, reservation_thicknesses: flatbuffers::WIPOffset<flatbuffers::Vector<'b , f64>>) {
+    self.fbb_.push_slot_always::<flatbuffers::WIPOffset<_>>(WindowRequest::VT_RESERVATION_THICKNESSES, reservation_thicknesses);
+  }
+  #[inline]
   pub fn new(_fbb: &'b mut flatbuffers::FlatBufferBuilder<'a, A>) -> WindowRequestBuilder<'a, 'b, A> {
     let start = _fbb.start_table();
     WindowRequestBuilder {
@@ -6993,6 +7177,8 @@ impl core::fmt::Debug for WindowRequest<'_> {
       ds.field("place_share", &self.place_share());
       ds.field("frame_margins", &self.frame_margins());
       ds.field("maximized_frame_margins", &self.maximized_frame_margins());
+      ds.field("work_area_reservations", &self.work_area_reservations());
+      ds.field("reservation_thicknesses", &self.reservation_thicknesses());
       ds.finish()
   }
 }

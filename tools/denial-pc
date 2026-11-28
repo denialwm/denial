@@ -35,6 +35,7 @@ source "$SCRIPT_DIR/lib/denial-architecture.sh"
 # shellcheck source=lib/denial-local-engine.sh
 source "$SCRIPT_DIR/lib/denial-local-engine.sh"
 denial_arch_configure
+denial_rust_profile_configure || exit
 FLUTTER_SOURCE_LOCK="$ROOT/prebuilt/flutter-engine/SOURCE_LOCK.json"
 
 if [[ "${DENIAL_PROMOTION_MODE:-0}" == 1 ]]; then
@@ -112,6 +113,9 @@ BUNDLE_ASSEMBLY="${DENIAL_PC_BUNDLE_ASSEMBLY:-$BUILD_ROOT/flutter/release}"
 # builds from the denial-apps and gpui-touch commits settings/SOURCE_LOCK.json
 # names.
 SETTINGS_BINARY="${DENIAL_SETTINGS_BINARY:-$("$ROOT/tools/denial-settings" path)}"
+# The Polkit agent, built with Settings. It also draws the portal's Access
+# requests, started with --access.
+POLKIT_BINARY="${DENIAL_POLKIT_BINARY:-$("$ROOT/tools/denial-settings" polkit-path)}"
 SETTINGS_DESKTOP_SOURCE="$ROOT/settings/org.denialwm.Settings.desktop"
 USER_DATA_HOME="${XDG_DATA_HOME:-${HOME:?HOME is required}/.local/share}"
 SETTINGS_DESKTOP_FILE="${DENIAL_SETTINGS_DESKTOP_FILE:-$USER_DATA_HOME/applications/org.denialwm.Settings.desktop}"
@@ -145,12 +149,9 @@ if ((DENIAL_CROSS)); then
     CARGO_TARGET_ARGS=(--target "$DENIAL_RUST_TARGET")
 fi
 RUST_RELEASE="$RUST_TARGET${DENIAL_RUST_TARGET:+/$DENIAL_RUST_TARGET}/release"
-NATIVE_APP_RELEASE="$BUILD_ROOT/native-app${DENIAL_RUST_TARGET:+/$DENIAL_RUST_TARGET}/release"
 BINARY="${DENIAL_PC_BINARY:-$RUST_RELEASE/deniald}"
 CONTROL_BINARY="${DENIAL_PC_CONTROL_BINARY:-$RUST_RELEASE/denialctl}"
 PORTAL_BINARY="${DENIAL_PC_PORTAL_BINARY:-$RUST_RELEASE/denial-portal}"
-# The Polkit dialog bundle also draws the portal's Access requests.
-DIALOG_BUNDLE="$ROOT/polkit_app/build/linux/$DENIAL_FLUTTER_ARCH/release/bundle"
 OUTPUT_CONFIG="${DENIAL_PC_OUTPUT_CONFIG:-$ROOT/dev/denial-outputs.conf}"
 DRM_DEVICE="${DENIAL_PC_DRM_DEVICE:-/dev/dri/by-path/pci-0000:0a:00.0-card}"
 SESSION_TEMPLATE="$ROOT/dev/denial.desktop.in"
@@ -230,9 +231,7 @@ Commands:
   alpine-package    Build installable Alpine Linux APK packages
   native-packages   Build Debian-family and Fedora packages from one payload
   flutter-test      Run lock-matched Flutter shell tests; forwards remaining arguments
-  plugin-manager    Build the separate Plugin Manager app and backend
-  polkit-agent      Build the Rust Polkit agent and native Flutter test dialog
-  polkit-agent-run  Run the development agent; its dialog opens on authentication requests
+  plugin-manager    Build the Plugin Manager backend and plugin build kit
   compositor-test   Run compositor and Rust embedder tests without a debug engine
   sdk-test          Analyze and test the Dart-only plugin SDK; forwards test arguments
   plugin-check      Analyze the Flutter SDK and first-party plugins without a development engine
@@ -460,27 +459,6 @@ remove_welcome_desktop_entries() {
             rm -f -- "$destination"
         fi
     done
-}
-
-install_plugin_manager_desktop_entry() {
-    local binary="$ROOT/plugin_manager_app/build/linux/$DENIAL_FLUTTER_ARCH/release/bundle/denial-plugin-manager"
-    local destination="$USER_DATA_HOME/applications/dev.denial.PluginManager.desktop"
-    [[ -x "$binary" ]] || return 0
-    if [[ -e "$destination" || -L "$destination" ]]; then
-        grep -Fqx "# Installed by $SCRIPT_DIR/denial-pc" "$destination" \
-            || die "refusing to replace unrecognized Plugins desktop entry: $destination"
-    fi
-    local rendered
-    rendered="$(mktemp)"
-    {
-        printf '# Installed by %s/denial-pc\n' "$SCRIPT_DIR"
-        sed -e "s|^Exec=.*|Exec=$binary|" -e "s|^TryExec=.*|TryExec=$binary|" \
-            "$ROOT/packaging/dev.denial.PluginManager.desktop"
-    } > "$rendered"
-    if ! cmp -s -- "$rendered" "$destination"; then
-        install -Dm644 -- "$rendered" "$destination"
-    fi
-    rm -f -- "$rendered"
 }
 
 tracked_changes_match_revision() {
@@ -885,14 +863,32 @@ print(json.dumps({"schema": 1, "development": os.path.realpath(sys.argv[1])}))' 
     ((!sealed)) || chmod a-w -- "$bundle" "$bundle/.denial-ui-source.json"
 }
 
+# build_all prepares the application compilers once and links the engine
+# beside the builds (APP_ENGINE_LINKING=1). The shell and the Plugin Manager
+# then leave what needs the engine to it: installing the engine into the
+# bundle and the plugin build kit.
+APP_ENGINE_LINKING=0
+prepare_app_compilers() {
+    ((APP_ENGINE_LINKING)) || "$ROOT/tools/denial-flutter-engine" prepare-app-build
+}
+
+# Flutter keeps its build cache under a hash of the output folder, so each
+# application assembles into the same folder every time: what did not change
+# is not compiled again. One build at a time uses a folder; the lock lasts
+# until the calling subshell exits.
+lock_assembly() {
+    local lock
+    exec {lock}>"$1.lock"
+    flock "$lock"
+}
+
 build_bundle() (
     prepare_flutter_toolchain
     prepare_sdk_package
-    "$ROOT/tools/denial-flutter-engine" prepare-app-build
-    mkdir -p -- "$(dirname -- "$BUNDLE_ASSEMBLY")" "$BUNDLE/data" "$BUNDLE/lib"
-    local assembly
-    assembly="$(mktemp -d -- "${BUNDLE_ASSEMBLY}.XXXXXX")"
-    trap 'rm -rf -- "$assembly"' EXIT
+    prepare_app_compilers
+    mkdir -p -- "$BUNDLE_ASSEMBLY" "$BUNDLE/data" "$BUNDLE/lib"
+    local assembly="$BUNDLE_ASSEMBLY"
+    lock_assembly "$assembly"
     (
         cd "$ROOT/dart_shell"
         "$FLUTTER" pub get
@@ -919,139 +915,26 @@ build_bundle() (
         "$BUNDLE/data/flutter_assets/"
     install -m644 -- "$ICU_DATA" "$BUNDLE/data/icudtl.dat"
     install -m755 -- "$assembly/lib/libapp.so" "$BUNDLE/lib/libapp.so"
+    if ((APP_ENGINE_LINKING)); then return; fi
     install_pinned_engine
     write_development_source_marker "$BUNDLE"
 )
-
-build_native_runner() (
-    denial_cross_configure_rust || exit
-    CARGO_TARGET_DIR="$BUILD_ROOT/native-app" cargo build \
-        --manifest-path "$ROOT/native_app/Cargo.toml" --locked --release --jobs "$BUILD_JOBS" \
-        "${CARGO_TARGET_ARGS[@]}"
-)
-
-# Assemble AOT assets directly. No Linux platform runner or toolkit is generated.
-build_native_application() (
-    local app="$1" binary="$2" bundle="$3"
-    build_native_runner
-    local assembly
-    mkdir -p -- "$BUILD_ROOT/app-assembly" "$(dirname -- "$bundle")"
-    assembly="$(mktemp -d "$BUILD_ROOT/app-assembly/$app.XXXXXX")"
-    trap 'rm -rf -- "$assembly"' EXIT
-    (
-        cd -- "$ROOT/$app"
-        "$FLUTTER" pub get --enforce-lockfile
-        "$FLUTTER" assemble \
-            --local-engine-src-path="$LOCAL_ENGINE_SRC_PATH" \
-            --local-engine="$LOCAL_ENGINE_TARGET" \
-            --local-engine-host="$LOCAL_ENGINE_HOST" \
-            --suppress-analytics --resource-pool-size="$BUILD_JOBS" \
-            --output="$assembly/assets" \
-            -dTargetFile=lib/main.dart -dBuildMode=release \
-            -dTargetPlatform="$DENIAL_FLUTTER_PLATFORM" -dDartObfuscation=false \
-            -dTrackWidgetCreation=true -dTreeShakeIcons=true \
-            "release_bundle_${DENIAL_FLUTTER_PLATFORM}_assets"
-    )
-    require_file "$assembly/assets/lib/libapp.so"
-    local candidate retained
-    candidate="$(mktemp -d "${bundle}.new.XXXXXX")"
-    mkdir -p -- "$candidate/data/flutter_assets" "$candidate/lib"
-    cp -a -- "$assembly/assets/flutter_assets/." "$candidate/data/flutter_assets/"
-    install -m644 -- "$ICU_DATA" "$candidate/data/icudtl.dat"
-    install -m755 -- "$assembly/assets/lib/libapp.so" "$candidate/lib/libapp.so"
-    install -m755 -- "$ROOT/prebuilt/flutter-engine/$DENIAL_FLUTTER_PLATFORM-release/libflutter_engine.so" "$candidate/lib/libflutter_engine.so"
-    install -m755 -- "$NATIVE_APP_RELEASE/denial-app" "$candidate/$binary"
-    if ((DENIAL_CROSS)); then
-        printf 'Not running the %s %s on this machine\n' "$DENIAL_ARCH" "$binary"
-    else
-        "$candidate/$binary" --bundle "$candidate" --engine "$candidate/lib/libflutter_engine.so" --check
-    fi
-    # Never truncate a library mapped by an existing app process.
-    retained="${bundle}.retained.$(date +%s%N)"
-    if [[ -d "$bundle" ]]; then mv -- "$bundle" "$retained"; fi
-    if ! mv -- "$candidate" "$bundle"; then
-        [[ ! -d "$retained" ]] || mv -- "$retained" "$bundle"
-        return 1
-    fi
-)
-
-build_polkit_backend() {
-    run_pinned_cargo build --locked --release --jobs "$BUILD_JOBS" "${CARGO_TARGET_ARGS[@]}" -p denial-polkit-agent
-}
-
-build_polkit_dialog() (
-    prepare_flutter_toolchain
-    prepare_sdk_package
-    "$ROOT/tools/denial-flutter-engine" prepare-app-build
-    build_native_application polkit_app denial-app "$DIALOG_BUNDLE"
-)
-
-build_polkit_agent() {
-    build_polkit_backend
-    build_polkit_dialog
-}
-
-run_polkit_agent() {
-    local bundle="$DIALOG_BUNDLE"
-    require_file "$RUST_TARGET/release/denial-polkit-agent"
-    require_file "$bundle/denial-app"
-    exec "$RUST_TARGET/release/denial-polkit-agent" \
-        --runner "$bundle/denial-app" --bundle "$bundle" \
-        --engine "$bundle/lib/libflutter_engine.so"
-}
 
 build_settings() {
     DENIAL_BUILD_JOBS="$BUILD_JOBS" "$ROOT/tools/denial-settings" build
 }
 
-# A cross compile runs Dart's own gen_snapshot for the target and links its
-# runtime, which dart downloads for its SDK version. Pin both.
-DART_CROSS_VERSION='3.13.4'
-DART_CROSS_ARGS=()
-if ((DENIAL_CROSS)); then
-    DART_CROSS_ARGS=(--target-os=linux "--target-arch=$DENIAL_FLUTTER_ARCH")
-fi
-verify_dart_cross_artifacts() {
-    local dart="$1"
-    local cache="${HOME:?HOME is required}/.dart/dartdev/sdk_cache/$DART_CROSS_VERSION"
-    local name expected
-    [[ "$(< "$(dirname -- "$dart")/../version")" == "$DART_CROSS_VERSION" ]] \
-        || die "Dart is no longer $DART_CROSS_VERSION; pin its cross-compile artifacts again"
-    for name in gen_snapshot_linux_x64_linux_arm64 dartaotruntime_linux_arm64; do
-        case "$name" in
-            gen_snapshot_linux_x64_linux_arm64)
-                expected=bc2738995b37a39d7019dd289952ac9fc4698fca99b2147e25863240a92a4210 ;;
-            dartaotruntime_linux_arm64)
-                expected=487ac972a64b5ec6780381da3505e082bd499ed2057cb2030da893e7b31d86db ;;
-        esac
-        [[ "$(file_sha256 "$cache/$name")" == "$expected" ]] || {
-            printf 'denial-pc: Dart cross-compile artifact %s does not match its pin\n' "$cache/$name" >&2
-            return 1
-        }
-    done
-}
-
 build_plugin_manager() (
     prepare_flutter_toolchain
     prepare_sdk_package
-    "$ROOT/tools/denial-flutter-engine" prepare-app-build
+    prepare_app_compilers
     local dart="$FLUTTER_SDK_ROOT/bin/cache/dart-sdk/bin/dart"
     mkdir -p -- "$BUILD_ROOT/plugin-manager"
-    (
-        cd -- "$ROOT/packages/denial_plugin_manager"
-        "$dart" pub get --enforce-lockfile
-        "$dart" compile exe bin/denial_plugins.dart \
-            "${DART_CROSS_ARGS[@]}" \
-            --output="$BUILD_ROOT/plugin-manager/denial-plugins.new"
-        ((!DENIAL_CROSS)) || verify_dart_cross_artifacts "$dart" \
-            || { rm -f -- "$BUILD_ROOT/plugin-manager/denial-plugins.new"; exit 1; }
-        mv -f -- "$BUILD_ROOT/plugin-manager/denial-plugins.new" "$BUILD_ROOT/plugin-manager/denial-plugins"
-    )
-    # A build kit runs the Dart it finds first on PATH: tools/denial-plugins
-    # puts the SDK the manager was built with first.
-    ln -sfn -- "$(dirname -- "$dart")" "$BUILD_ROOT/plugin-manager/dart-bin"
-    local app_bundle="$ROOT/plugin_manager_app/build/linux/$DENIAL_FLUTTER_ARCH/release/bundle"
-    # Keep metadata beside the native application after publishing its bundle.
+    # The manager is Rust, built with Settings, which links it; plugin
+    # discovery is a Dart script of this checkout. The old compiled Dart
+    # backend leaves its inputs digest and Dart link behind.
+    rm -f -- "$BUILD_ROOT/plugin-manager/denial-plugins.inputs"
+    rm -f -- "$BUILD_ROOT/plugin-manager/dart-bin"
     local development='null'
     if ((!FLUTTER_SDK_MANAGED && !DENIAL_CROSS)); then
         development="$(python3 -c 'import json, sys
@@ -1060,11 +943,16 @@ print(json.dumps(dict(zip(
     sys.argv[1:]))))' "$ROOT" "$FLUTTER" "$LOCAL_ENGINE_SRC_PATH" \
             "$LOCAL_ENGINE_TARGET" "$DENIAL_FLUTTER_PLATFORM")"
     fi
+    # A build kit runs this SDK's Dart here; an installed package runs the
+    # Dart on PATH.
+    local kit_dart=''
+    ((DENIAL_CROSS)) || kit_dart="$dart"
     python3 - "$BUILD_ROOT/plugin-manager" "$RUST_RELEASE/denialctl" \
-        "$app_bundle" "$development" <<'PYMETA'
+        "$development" "$kit_dart" <<'PYMETA'
 import json, os, pathlib, sys
-backend, control, app = map(pathlib.Path, sys.argv[1:4])
-development = json.loads(sys.argv[4])
+backend, control = map(pathlib.Path, sys.argv[1:3])
+development = json.loads(sys.argv[3])
+dart = sys.argv[4]
 def publish(target, value):
     target.parent.mkdir(parents=True, exist_ok=True)
     temporary = target.with_name(target.name + '.new')
@@ -1076,19 +964,29 @@ publish(backend / 'denial-plugins.installation.json', {
     # A checkout compiles plugins in place, with the tools its own shell is
     # built with. A release build uses the kit its packages install.
     **({'development': development} if development else {'buildKit': 'build-kit'}),
-})
-publish(app.parent / 'denial-plugin-manager.installation.json', {
-    'schema': 1, 'application': 'denial-plugin-manager',
-    'backend': str((backend / 'denial-plugins').resolve()),
+    **({'dart': os.path.relpath(dart, backend)} if dart else {}),
 })
 PYMETA
-    build_native_application plugin_manager_app denial-plugin-manager "$app_bundle"
-    install -m644 -- "$app_bundle/../denial-plugin-manager.installation.json" "$app_bundle/denial-plugin-manager.installation.json"
-    require_file "$ROOT/plugin_manager_app/build/linux/$DENIAL_FLUTTER_ARCH/release/bundle/denial-plugin-manager"
-    require_file "$app_bundle/denial-plugin-manager.installation.json"
+    if ((APP_ENGINE_LINKING)); then return; fi
+    finish_plugin_manager
+)
+
+# The plugin manager command, beside its installation metadata. Settings'
+# build leaves it: Settings links the same library.
+install_plugin_manager() {
+    local built
+    built="$("$ROOT/tools/denial-settings" plugins-path)"
+    [[ -x "$built" ]] || die "Settings' build left no plugin manager: $built"
+    install -m755 -- "$built" "$BUILD_ROOT/plugin-manager/denial-plugins.new"
+    mv -f -- "$BUILD_ROOT/plugin-manager/denial-plugins.new" \
+        "$BUILD_ROOT/plugin-manager/denial-plugins"
+    printf '\nBuilt the plugin manager at %s\n' "$BUILD_ROOT/plugin-manager/denial-plugins"
+}
+
+# The plugin build kit carries the engine, so it follows it.
+finish_plugin_manager() (
     if ((PLUGIN_BUILD_KIT)); then build_plugin_kit; fi
     write_development_source_marker "$BUNDLE"
-    printf '\nBuilt Plugin Manager and backend at %s\n' "$BUILD_ROOT/plugin-manager/denial-plugins"
 )
 
 # The plugin build tools a package installs: this Denial's sources, a Flutter
@@ -1220,24 +1118,18 @@ build_compositor() {
         "$BINARY" "$CONTROL_BINARY" "$PORTAL_BINARY"
 }
 
-# Settings and the compositor's Rust programs read nothing the Flutter and
-# Dart steps write, so on a dedicated builder they build in the background
-# beside them. Each Rust group has its own Cargo target; Flutter commands stay
-# one after another. Elsewhere each step takes the CPUs left to builds in turn.
+# The engine libraries link in the background, two whole-program links of
+# about two minutes; only installing the engine and what reads it wait for
+# them. Settings and the compositor's Rust programs read nothing the Flutter
+# and Dart steps write, so they build in the background too: on a dedicated
+# builder each Rust group at once in its own Cargo target, elsewhere one after
+# another. Flutter commands stay one after another.
 build_all() (
-    local logs settings_pid rust_pid status=0
-    if ((!DEDICATED_BUILDER)); then
-        build_bundle
-        build_settings
-        build_plugin_manager
-        build_polkit_agent
-        build_compositor
-        return
-    fi
+    local logs engine_pid='' settings_pid='' rust_pid='' status=0
     mkdir -p -- "$BUILD_ROOT"
     logs="$(mktemp -d "$BUILD_ROOT/build-logs.XXXXXX")"
     # A failed foreground step stops what still builds in the background,
-    # Cargo and its compilers included.
+    # the engine link, Cargo and its compilers included.
     # shellcheck disable=SC2329
     stop_tree() {
         local child
@@ -1246,24 +1138,13 @@ build_all() (
     }
     # shellcheck disable=SC2329
     stop_background() {
-        [[ -z "${settings_pid:-}" ]] || stop_tree "$settings_pid"
-        [[ -z "${rust_pid:-}" ]] || stop_tree "$rust_pid"
+        local pid
+        for pid in "$engine_pid" "$settings_pid" "$rust_pid"; do
+            [[ -z "$pid" ]] || stop_tree "$pid"
+        done
         rm -rf -- "$logs"
     }
     trap stop_background EXIT
-    build_settings >"$logs/settings.log" 2>&1 &
-    settings_pid=$!
-    {
-        build_compositor
-        build_polkit_backend
-    } >"$logs/rust.log" 2>&1 &
-    rust_pid=$!
-    printf 'Building Settings and the compositor in the background\n'
-
-    build_bundle
-    build_plugin_manager
-    build_polkit_dialog
-
     # finish NAME PID LOG
     finish() {
         local result=0
@@ -1272,11 +1153,49 @@ build_all() (
         cat -- "$3"
         ((result == 0)) || status=$result
     }
-    finish Settings "$settings_pid" "$logs/settings.log"
-    finish 'compositor, portal and Polkit agent' "$rust_pid" "$logs/rust.log"
-    settings_pid=''
+
+    "$ROOT/tools/denial-flutter-engine" prepare-app-build --compilers
+    "$ROOT/tools/denial-flutter-engine" prepare-app-build --engine \
+        >"$logs/engine.log" 2>&1 &
+    engine_pid=$!
+    APP_ENGINE_LINKING=1
+    printf 'Linking the Flutter engine in the background\n'
+    if ((DEDICATED_BUILDER)); then
+        build_settings >"$logs/settings.log" 2>&1 &
+        settings_pid=$!
+        build_compositor >"$logs/rust.log" 2>&1 &
+        rust_pid=$!
+    else
+        # One Rust group after another, two CPUs below the build share: the
+        # Dart compilers and the engine links take the rest.
+        (
+            ((BUILD_JOBS <= 3)) || BUILD_JOBS=$((BUILD_JOBS - 2))
+            build_settings
+            build_compositor
+        ) >"$logs/rust.log" 2>&1 &
+        rust_pid=$!
+    fi
+    printf 'Building Settings, the Polkit agent and the compositor in the background\n'
+
+    build_bundle
+    build_plugin_manager
+
+    finish 'Flutter engine' "$engine_pid" "$logs/engine.log"
+    engine_pid=''
+    ((status == 0)) || exit "$status"
+    APP_ENGINE_LINKING=0
+    install_pinned_engine
+    write_development_source_marker "$BUNDLE"
+    finish_plugin_manager
+
+    if [[ -n "$settings_pid" ]]; then
+        finish 'Settings and the Polkit agent' "$settings_pid" "$logs/settings.log"
+        settings_pid=''
+    fi
+    finish 'compositor and portal' "$rust_pid" "$logs/rust.log"
     rust_pid=''
-    exit "$status"
+    ((status == 0)) || exit "$status"
+    install_plugin_manager
 )
 
 test_compositor() {
@@ -1307,13 +1226,20 @@ test_compositor() {
         DENIAL_FPRINT_TEST_BUS=1 \
         DENIAL_SESSION_LOCK_TEST_BUS=1 \
         CARGO_TARGET_DIR="$RUST_TARGET" \
+        # deniald and its crates; the portal and the engine bindings run
+        # below, the vendored polling and the text predictor have their own.
         dbus-run-session -- cargo test \
             --locked \
             --jobs "$BUILD_JOBS" \
+            --workspace \
+            --exclude denial-portal \
+            --exclude denial-flutter-engine \
+            --exclude polling \
+            --exclude denial-text-prediction \
             --lib \
             --bins \
             --tests \
-            --features flutter \
+            --features denial/flutter \
             -- "${kernel_test_filters[@]}"
     )
     run_pinned_cargo test \
@@ -1395,25 +1321,10 @@ PYSDK
             fi
         )
     done
-    (
-        cd -- "$ROOT/packages/denial_plugin_manager"
-        "$dart" pub get --enforce-lockfile
-        "$dart" format --output=none --set-exit-if-changed lib bin test
-        "$dart" analyze --fatal-infos
-        # These files compile and launch detached worker fixtures. Serial files
-        # avoid competing compiler startups exhausting bounded readiness waits.
-        "$dart" test --concurrency=1
-    )
-    (
-        cd -- "$ROOT/plugin_manager_app"
-        "$FLUTTER" pub get --enforce-lockfile
-        "$dart" format --output=none --set-exit-if-changed lib tool
-        "$dart" analyze --fatal-infos
-        local check
-        for check in tool/check_*.dart; do
-            "$dart" run "$check"
-        done
-    )
+    # Plugin discovery: a script the plugin manager runs with the Flutter
+    # tool's own packages, so it has no package of its own to analyze.
+    "$dart" format --output=none --set-exit-if-changed \
+        "$ROOT/packages/denial_plugin_discovery"
 )
 
 test_all() {
@@ -1470,15 +1381,15 @@ run_compositor() {
     export DENIAL_SHELL_PROFILE="$shell_profile"
     export DENIA_SHELL_PROFILE="$shell_profile"
     export DENIAL_SETTINGS_BINARY="$SETTINGS_BINARY"
-    # After a Denial update deniald rebuilds the user's plugins with the
-    # locally built Plugin Manager backend, when there is one, through the
-    # wrapper that runs it with the Dart SDK it was built with.
+    # Settings' Plugins page and deniald, after a Denial update, use the
+    # locally built plugin manager, when there is one. Its installation
+    # metadata lies beside it.
     if [[ -z "${DENIAL_PLUGINS_BINARY:-}" \
         && -x "$BUILD_ROOT/plugin-manager/denial-plugins" ]]; then
-        export DENIAL_PLUGINS_BINARY="$SCRIPT_DIR/denial-plugins"
+        export DENIAL_PLUGINS_BINARY="$BUILD_ROOT/plugin-manager/denial-plugins"
     fi
     export RUST_BACKTRACE=1
-    export RUST_LOG="${DENIAL_RUST_LOG-${DENIA_RUST_LOG-deniald=info,smithay=warn}}"
+    export RUST_LOG="${DENIAL_RUST_LOG-${DENIA_RUST_LOG-denial=info,smithay=warn}}"
 
 
     # deniald exits with 75 to be started again in the same session.
@@ -1584,7 +1495,6 @@ cancel_render_ahead_off() {
 run_display_manager_session() {
     install_settings_desktop_entry
     install_welcome_desktop_entries
-    install_plugin_manager_desktop_entry
     # The flag is consumed before deniald starts, so later logins run
     # without the audit's overhead.
     if [[ -e "$RENDER_AUDIT_NEXT" ]]; then
@@ -1782,6 +1692,7 @@ doctor() {
     show_flutter_bindings_state
     show_path_state "Dart bundle" "$BUNDLE/lib/libapp.so"
     show_path_state "Settings application" "$SETTINGS_BINARY"
+    show_path_state "Polkit agent" "$POLKIT_BINARY"
     show_engine_state
     show_path_state "deniald" "$BINARY"
     show_path_state "denialctl" "$CONTROL_BINARY"
@@ -1837,7 +1748,6 @@ install_session() {
     require_managed_config_or_absent "wlr portal config" "$WLR_PORTAL_CONFIG"
     install_settings_desktop_entry
     install_welcome_desktop_entries
-    install_plugin_manager_desktop_entry
     if [[ -e "$SESSION_TARGET_FILE" ]] \
         && ! grep -Fqx 'BindsTo=graphical-session.target' "$SESSION_TARGET_FILE"; then
         die "refusing to replace unrecognized session target: $SESSION_TARGET_FILE"
@@ -1857,15 +1767,16 @@ install_session() {
     dbus_rendered="$(mktemp)"
     unit_rendered="$(mktemp)"
     polkit_rendered="$(mktemp)"
-    sed "s|@LAUNCHER@|$SCRIPT_DIR/denial-pc|g" "$POLKIT_UNIT_TEMPLATE" > "$polkit_rendered"
+    sed -e "s|@LAUNCHER@|$SCRIPT_DIR/denial-pc|g" -e "s|@POLKIT_BINARY@|$POLKIT_BINARY|g" \
+        "$POLKIT_UNIT_TEMPLATE" > "$polkit_rendered"
     sed "s|@LAUNCHER@|$SCRIPT_DIR/denial-pc|g" "$SESSION_TEMPLATE" > "$rendered"
     sed "s|@LAUNCHER@|$SCRIPT_DIR/denial-pc|g" \
         "$PORTAL_TEMPLATE" > "$portal_rendered"
     sed "s|@LAUNCHER@|$SCRIPT_DIR/denial-pc|g" \
         "$WLR_PORTAL_CONFIG_TEMPLATE" > "$wlr_portal_rendered"
-    sed -e "s|@PORTAL_BINARY@|$PORTAL_BINARY|g" -e "s|@DIALOG_BUNDLE@|$DIALOG_BUNDLE|g" \
+    sed -e "s|@PORTAL_BINARY@|$PORTAL_BINARY|g" -e "s|@DIALOG_PROGRAM@|$POLKIT_BINARY|g" \
         "$DENIAL_PORTAL_DBUS_TEMPLATE" > "$dbus_rendered"
-    sed -e "s|@PORTAL_BINARY@|$PORTAL_BINARY|g" -e "s|@DIALOG_BUNDLE@|$DIALOG_BUNDLE|g" \
+    sed -e "s|@PORTAL_BINARY@|$PORTAL_BINARY|g" -e "s|@DIALOG_PROGRAM@|$POLKIT_BINARY|g" \
         "$DENIAL_PORTAL_UNIT_TEMPLATE" > "$unit_rendered"
     sh -n "$SUSPEND_MODE_HOOK_SOURCE"
     if as_root install -Dm644 "$rendered" "$SESSION_FILE" \
@@ -1974,7 +1885,7 @@ remove_denial_portal_metadata() {
     if [[ -e "$DENIAL_PORTAL_DBUS_SERVICE" ]] \
         && { ! grep -Fqx "Name=org.freedesktop.impl.portal.desktop.denial" "$DENIAL_PORTAL_DBUS_SERVICE" \
             || ! grep -Fqx -e "Exec=$PORTAL_BINARY" \
-                -e "Exec=$PORTAL_BINARY --dialog-bundle $DIALOG_BUNDLE" \
+                -e "Exec=$PORTAL_BINARY --dialog $POLKIT_BINARY" \
                 "$DENIAL_PORTAL_DBUS_SERVICE"; }; then
         printf 'warning  refusing to remove unrecognized Denial portal D-Bus service %s\n' \
             "$DENIAL_PORTAL_DBUS_SERVICE" >&2
@@ -1984,7 +1895,7 @@ remove_denial_portal_metadata() {
     if [[ -e "$DENIAL_PORTAL_UNIT" ]] \
         && { ! grep -Fqx "BusName=org.freedesktop.impl.portal.desktop.denial" "$DENIAL_PORTAL_UNIT" \
             || ! grep -Fqx -e "ExecStart=$PORTAL_BINARY" \
-                -e "ExecStart=$PORTAL_BINARY --dialog-bundle $DIALOG_BUNDLE" \
+                -e "ExecStart=$PORTAL_BINARY --dialog $POLKIT_BINARY" \
                 "$DENIAL_PORTAL_UNIT"; }; then
         printf 'warning  refusing to remove unrecognized Denial portal unit %s\n' \
             "$DENIAL_PORTAL_UNIT" >&2
@@ -2060,9 +1971,7 @@ case "${1:-}" in
         shift
         test_flutter "$@"
         ;;
-    plugin-manager) build_plugin_manager ;;
-    polkit-agent) build_polkit_agent ;;
-    polkit-agent-run) run_polkit_agent ;;
+    plugin-manager) build_settings; build_plugin_manager; install_plugin_manager ;;
     compositor-test) require_native compositor-test; test_compositor ;;
     plugin-check) check_plugins ;;
     sdk-test)
@@ -2084,7 +1993,6 @@ case "${1:-}" in
     install-session) install_session ;;
     install-settings-entry) install_settings_desktop_entry ;;
     install-welcome-entry) install_welcome_desktop_entries ;;
-    install-plugin-manager-entry) install_plugin_manager_desktop_entry ;;
     install-engine-test-session) install_engine_test_session ;;
     remove-session) remove_session ;;
     remove-engine-test-session) remove_engine_test_session ;;

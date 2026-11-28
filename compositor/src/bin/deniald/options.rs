@@ -5,7 +5,7 @@ use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use denial_core::topology::{LogicalPoint, OutputTransform, SCALE_BASE};
@@ -70,6 +70,17 @@ impl SystemBarOptions {
     }
 }
 
+/// An output edge a shell plugin keeps windows off, besides the system bar.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct EdgeReservation {
+    /// Connector names of the outputs that carry it.
+    pub(super) outputs: Vec<String>,
+    /// Never hidden.
+    pub(super) side: SystemBarSide,
+    /// Logical pixels from the output edge.
+    pub(super) thickness: f64,
+}
+
 /// Work-area shaping around client windows. The system bar strip is always
 /// reserved; `maximize_padding` additionally keeps maximized windows away
 /// from every output edge the bar does not occupy. True fullscreen ignores
@@ -77,6 +88,9 @@ impl SystemBarOptions {
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct WorkAreaOptions {
     pub(super) system_bar: SystemBarOptions,
+    /// Every reservation besides the system bar's. On one edge of one output
+    /// the thickest of them and the bar counts.
+    pub(super) reservations: Vec<EdgeReservation>,
     /// Logical pixels between a maximized window and bar-free output edges.
     pub(super) maximize_padding: f64,
     /// The bar's thickness and the padding on single outputs, by connector,
@@ -85,18 +99,22 @@ pub(super) struct WorkAreaOptions {
     pub(super) outputs: std::collections::BTreeMap<String, OutputWorkArea>,
 }
 
-/// The system bar's thickness and the maximize padding on one output, in its
-/// logical pixels.
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// The system bar's thickness, the maximize padding and the thickness of each
+/// other reservation on one output, in its logical pixels.
+#[derive(Clone, Debug, PartialEq)]
 pub(super) struct OutputWorkArea {
     pub(super) system_bar_thickness: f64,
     pub(super) maximize_padding: f64,
+    /// In the order of [`WorkAreaOptions::reservations`]; empty keeps their
+    /// own thickness.
+    pub(super) reservation_thicknesses: Vec<f64>,
 }
 
 impl Default for WorkAreaOptions {
     fn default() -> Self {
         Self {
             system_bar: SystemBarOptions::default(),
+            reservations: Vec::new(),
             maximize_padding: DEFAULT_MAXIMIZE_PADDING,
             outputs: std::collections::BTreeMap::new(),
         }
@@ -108,11 +126,36 @@ impl WorkAreaOptions {
     pub(super) fn on_output(&self, connector: &str) -> OutputWorkArea {
         self.outputs
             .get(connector)
-            .copied()
+            .cloned()
             .unwrap_or(OutputWorkArea {
                 system_bar_thickness: self.system_bar.thickness,
                 maximize_padding: self.maximize_padding,
+                reservation_thicknesses: Vec::new(),
             })
+    }
+
+    /// How far the reservations other than the bar's keep windows from the
+    /// `side` edge of the output `connector`, in its logical pixels.
+    pub(super) fn reserved_on(
+        &self,
+        connector: &str,
+        on_output: &OutputWorkArea,
+        side: SystemBarSide,
+    ) -> f64 {
+        self.reservations
+            .iter()
+            .enumerate()
+            .filter(|(_, reservation)| {
+                reservation.side == side && reservation.outputs.iter().any(|name| name == connector)
+            })
+            .map(|(index, reservation)| {
+                on_output
+                    .reservation_thicknesses
+                    .get(index)
+                    .copied()
+                    .unwrap_or(reservation.thickness)
+            })
+            .fold(0.0, f64::max)
     }
 }
 
@@ -127,11 +170,7 @@ fn parse_maximize_padding(value: &str) -> Result<f64, Box<dyn Error>> {
     Ok(padding)
 }
 
-/// Output frames the Flutter engine can describe are composed with Vulkan
-/// instead of the engine's GLES pass, on every GPU rendered in hardware, and
-/// the shell renders with Vulkan with them. Where Vulkan cannot open that GPU,
-/// or `DENIAL_NO_VULKAN` asks, both stay on GLES.
-pub(crate) static VULKAN_COMPOSER: AtomicBool = AtomicBool::new(false);
+pub(crate) use denial_core::composer::VULKAN_COMPOSER;
 
 #[derive(Debug)]
 pub(super) struct Options {
@@ -424,6 +463,7 @@ impl Options {
         }
         let work_area = WorkAreaOptions {
             system_bar: system_bar_argument.or(system_bar).unwrap_or_default(),
+            reservations: Vec::new(),
             maximize_padding: maximize_padding_argument
                 .or(maximize_padding)
                 .unwrap_or(DEFAULT_MAXIMIZE_PADDING),
@@ -1428,8 +1468,69 @@ fn format_output_scale(scale_120: u32) -> String {
 mod tests {
     use denial_core::topology::OutputTransform;
 
-    use super::{Options, PersistedOutput, parse_output_config, render_persisted_output_config};
+    use super::{
+        EdgeReservation, Options, OutputWorkArea, PersistedOutput, SystemBarSide, WorkAreaOptions,
+        parse_output_config, render_persisted_output_config,
+    };
     use crate::output_topology::ScrollingLayoutAxis;
+
+    #[test]
+    fn the_thickest_reservation_on_an_edge_counts_and_outputs_can_scale_it() {
+        let mut work_area = WorkAreaOptions::default();
+        work_area.reservations = vec![
+            EdgeReservation {
+                outputs: vec!["main".into(), "left".into()],
+                side: SystemBarSide::Bottom,
+                thickness: 64.0,
+            },
+            EdgeReservation {
+                outputs: vec!["main".into()],
+                side: SystemBarSide::Bottom,
+                thickness: 80.0,
+            },
+            EdgeReservation {
+                outputs: vec!["left".into()],
+                side: SystemBarSide::Left,
+                thickness: 48.0,
+            },
+        ];
+        let main = work_area.on_output("main");
+        assert_eq!(
+            work_area.reserved_on("main", &main, SystemBarSide::Bottom),
+            80.0
+        );
+        assert_eq!(
+            work_area.reserved_on("main", &main, SystemBarSide::Left),
+            0.0
+        );
+        let left = work_area.on_output("left");
+        assert_eq!(
+            work_area.reserved_on("left", &left, SystemBarSide::Bottom),
+            64.0
+        );
+        assert_eq!(
+            work_area.reserved_on("left", &left, SystemBarSide::Left),
+            48.0
+        );
+
+        work_area.outputs.insert(
+            "left".into(),
+            OutputWorkArea {
+                system_bar_thickness: 40.0,
+                maximize_padding: 12.0,
+                reservation_thicknesses: vec![96.0, 120.0, 72.0],
+            },
+        );
+        let left = work_area.on_output("left");
+        assert_eq!(
+            work_area.reserved_on("left", &left, SystemBarSide::Bottom),
+            96.0
+        );
+        assert_eq!(
+            work_area.reserved_on("left", &left, SystemBarSide::Left),
+            72.0
+        );
+    }
 
     #[test]
     fn software_rendering_is_an_explicit_compositor_option() {

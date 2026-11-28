@@ -33,7 +33,7 @@ import 'panel_composition.dart';
 class DenialShellApp extends StatelessWidget {
   const DenialShellApp({
     this.desktopSurfaces = const [],
-    this.desktopWorkArea,
+    this.desktopWorkAreas = const [],
     this.desktopLauncher,
     this.actions = const [],
     this.desktopPetHolds,
@@ -43,7 +43,7 @@ class DenialShellApp extends StatelessWidget {
   });
 
   final List<ShellSurface> desktopSurfaces;
-  final ShellWorkArea? desktopWorkArea;
+  final List<ShellWorkArea> desktopWorkAreas;
   final ShellLauncher? desktopLauncher;
   final List<ShellAction> actions;
   final ShellPetHolds? desktopPetHolds;
@@ -62,7 +62,7 @@ class DenialShellApp extends StatelessWidget {
         pluginWindowFrameProvider.overrideWithValue(desktopWindowFrame),
       ],
       child: DenialShell(
-        desktopWorkArea: desktopWorkArea,
+        desktopWorkAreas: desktopWorkAreas,
         mobile: const DenialShellScene(
           content: MobileApplicationScene(),
           chrome: MobileShellChrome(),

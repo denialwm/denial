@@ -67,6 +67,7 @@ export 'src/settings/shell_settings.dart'
         DesktopWindowLayout,
         LockPadSide,
         MinimizedWindowPlacement,
+        MobileShadeStyle,
         ScrollingLayoutWheelUpDirection,
         ShellAccentSource,
         ShellAnimationSettings,

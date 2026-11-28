@@ -212,6 +212,9 @@ impl WlrLayerShellHandler for RuntimeState {
                 .pending_layer_frame_callback_roots
                 .remove(&surface.wl_surface().id());
             frontend
+                .parked_wallpaper_frame_roots
+                .remove(&surface.wl_surface().id());
+            frontend
                 .hidden_surface_frames
                 .remove(&surface.wl_surface().id());
         }

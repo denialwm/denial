@@ -38,7 +38,8 @@ export 'src/theme/shell_theme.dart'
         ShellDefaultTextStyle,
         ShellTheme,
         ShellThemeBuildContext,
-        ShellThemeData;
+        ShellThemeData,
+        liquidMotionReducedOf;
 export 'src/theme/tokens.dart'
     show
         ShellBrandColors,

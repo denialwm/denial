@@ -61,6 +61,26 @@ class _MobileLockPinStageState extends ConsumerState<_MobileLockPinStage>
   bool _wrong = false;
 
   @override
+  void initState() {
+    super.initState();
+    _focusKeys();
+  }
+
+  @override
+  void didUpdateWidget(covariant _MobileLockPinStage oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.interactive && !oldWidget.interactive) _focusKeys();
+  }
+
+  /// The lock pane holds focus when the stage mounts, so `autofocus` would
+  /// leave a hardware keyboard typing into the pane instead of the pad.
+  void _focusKeys() {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted && widget.interactive) _keys.requestFocus();
+    });
+  }
+
+  @override
   void dispose() {
     _scrub();
     _keys.dispose();
@@ -294,6 +314,26 @@ class _MobileSimPinStageState extends ConsumerState<_MobileSimPinStage>
   int _filled = 0;
   bool _busy = false;
   bool _wrong = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _focusKeys();
+  }
+
+  @override
+  void didUpdateWidget(covariant _MobileSimPinStage oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.interactive && !oldWidget.interactive) _focusKeys();
+  }
+
+  /// The lock pane holds focus when the stage mounts, so `autofocus` would
+  /// leave a hardware keyboard typing into the pane instead of the pad.
+  void _focusKeys() {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted && widget.interactive) _keys.requestFocus();
+    });
+  }
 
   @override
   void dispose() {
@@ -668,8 +708,7 @@ class _PinStageFrame extends StatelessWidget {
                           _PinPad(
                             keySize: keySize,
                             reveal: reveal,
-                            rise: rise,
-                            scrim: docked ? const Color(0x00000000) : scrim,
+                            glass: true,
                             enabled: enabled,
                             onDigit: onDigit,
                             leading:
@@ -969,9 +1008,6 @@ class _PinDotPainter extends CustomPainter {
       oldDelegate.ink != ink;
 }
 
-/// The keys' glass is drawn from the lock backdrop's cached frost, beneath
-/// a snapshot of their labels. A live glass filter shows nothing inside the
-/// fading snapshot, and would appear only once the stage stopped fading.
 /// The keys' and dots' ink: light over the lock screen's darkened backdrop
 /// unless a [PinKeypad] names its own.
 class _PinInk extends InheritedWidget {
@@ -1033,8 +1069,7 @@ class PinKeypad extends StatelessWidget {
               _PinPad(
                 keySize: keySize,
                 reveal: kAlwaysCompleteAnimation,
-                rise: const AlwaysStoppedAnimation(Offset.zero),
-                scrim: ShellMediaColors.darkness.withValues(alpha: 0.42),
+                glass: false,
                 enabled: enabled,
                 onDigit: onDigit,
                 leading: SizedBox.square(dimension: keySize),
@@ -1060,8 +1095,7 @@ class _PinPad extends StatelessWidget {
   const _PinPad({
     required this.keySize,
     required this.reveal,
-    required this.rise,
-    required this.scrim,
+    required this.glass,
     required this.enabled,
     required this.onDigit,
     required this.leading,
@@ -1070,10 +1104,10 @@ class _PinPad extends StatelessWidget {
 
   final double keySize;
   final Animation<double> reveal;
-  final Animation<Offset> rise;
 
-  /// The stage's scrim beneath the keys, at full reveal.
-  final Color scrim;
+  /// Glass keys, as the lock screen's; plain ones where the backdrop is not
+  /// the shell's own.
+  final bool glass;
   final bool enabled;
   final ValueChanged<int> onDigit;
   final Widget leading;
@@ -1094,9 +1128,6 @@ class _PinPad extends StatelessWidget {
 
   /// Digits by slot, row by row; the empty slots hold [leading] and
   /// [trailing].
-  /// The keys' glass depth, of their diameter: a rim around a flat face.
-  static const double _glassDepth = 0.14;
-
   static const _slots = <int?>[1, 2, 3, 4, 5, 6, 7, 8, 9, null, 0, null];
 
   Widget _grid(Widget Function(int slot) key) {
@@ -1129,9 +1160,7 @@ class _PinPad extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final theme = ShellTheme.of(context);
-    final glass =
-        theme.effectivePanelOpacity < 1.0 &&
-        WindowBackdropCache.maybeOf(context) != null;
+    final glass = this.glass && theme.effectivePanelOpacity < 1.0;
     final keys = _grid((slot) {
       final digit = _slots[slot];
       if (digit == null) return slot == 9 ? leading : trailing;
@@ -1147,41 +1176,25 @@ class _PinPad extends StatelessWidget {
     if (!glass) {
       return FadeSnapshot(opacity: reveal, child: keys);
     }
+    // Live glass, as the panels have: a moving wallpaper shows through it.
+    // Each key fades its own glass, beneath a snapshot of the labels; in
+    // that snapshot a blur would have nothing behind it.
     final radius = BorderRadius.circular(keySize / 2);
-    final shading = theme.windowGlassShading;
-    final keyGlass = shading?.withThickness(
-      math.min(shading.thickness, keySize * _glassDepth),
-    );
     return Stack(
       alignment: Alignment.center,
       children: [
-        WindowBackdropMotion(
-          motion: rise,
-          child: Builder(
-            builder: (context) {
-              final moving = WindowBackdropCache.maybeOf(context)!;
-              // The keys sit over the stage's scrim, which fades in with them.
-              final cache = WindowBackdropCache(
-                backdrop: moving.backdrop,
-                motion: moving.motion,
-                overlayColor: scrim,
-                overlayOpacity: reveal,
-                child: const SizedBox.shrink(),
-              );
-              return _grid(
-                (slot) => SizedBox.square(
-                  dimension: keySize,
-                  child: _slots[slot] == null
-                      ? null
-                      : WindowBackdropSlice(
-                          cache: cache,
-                          borderRadius: radius,
-                          glass: keyGlass,
-                          opacity: reveal,
-                        ),
-                ),
-              );
-            },
+        _grid(
+          (slot) => SizedBox.square(
+            dimension: keySize,
+            child: _slots[slot] == null
+                ? null
+                : ShellBackdropBlur(
+                    borderRadius: radius,
+                    opacity: reveal,
+                    separateChild: true,
+                    clipUnfiltered: false,
+                    child: const SizedBox.expand(),
+                  ),
           ),
         ),
         FadeSnapshot(opacity: reveal, child: keys),

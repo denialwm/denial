@@ -4,6 +4,15 @@
 //! but calloop normally exposes only the individual events to the compositor.
 //! The final edge lets Denial flush Wayland clients once after the whole batch
 //! without adding a timer, wakeup fd, or allocation to the input path.
+//!
+//! `udev_assign_seat` and `resume` queue a device-added event for every
+//! device of the seat, and `suspend` a device-removed event, with nothing to
+//! read on libinput's descriptor. Smithay drains the queue only when that
+//! descriptor is readable, so after a restart no device existed until some
+//! unrelated input or udev event arrived. Before the loop sleeps, the source
+//! looks at the head of libinput's queue (a peek that reads nothing) and,
+//! while it holds a device event, takes a turn of its own to hand those over
+//! as Smithay would. Every other event stays Smithay's.
 
 use std::io;
 #[cfg(feature = "flutter")]
@@ -26,6 +35,9 @@ use smithay::reexports::calloop::{
 };
 #[cfg(feature = "flutter")]
 use smithay::reexports::calloop::{Interest, LoopHandle, Mode, generic::Generic};
+use smithay::reexports::input::{
+    self as libinput, AsRaw as _, Libinput, event::DeviceEvent, event::EventTrait as _,
+};
 #[cfg(feature = "flutter")]
 use smithay::reexports::rustix::{fs::OFlags, io as rustix_io};
 #[cfg(feature = "flutter")]
@@ -46,11 +58,44 @@ pub(super) struct InputBatchMetadata {
 
 pub(super) struct LibinputBatchSource {
     inner: LibinputInputBackend,
+    context: Libinput,
+    /// The turn for device events queued with nothing to read.
+    backlog: Option<Token>,
 }
 
 impl LibinputBatchSource {
-    pub(super) fn new(inner: LibinputInputBackend) -> Self {
-        Self { inner }
+    pub(super) fn new(context: Libinput) -> Self {
+        Self {
+            inner: LibinputInputBackend::new(context.clone()),
+            context,
+            backlog: None,
+        }
+    }
+
+    fn device_event_queued(&self) -> bool {
+        // SAFETY: the context lives as long as `self`; the call only reads the
+        // type of the queue's head and leaves the queue as it is.
+        let head = unsafe { libinput::ffi::libinput_next_event_type(self.context.as_raw_mut()) };
+        head == libinput::ffi::libinput_event_type_LIBINPUT_EVENT_DEVICE_ADDED
+            || head == libinput::ffi::libinput_event_type_LIBINPUT_EVENT_DEVICE_REMOVED
+    }
+
+    /// The queued device events, in order, as Smithay's backend reports them.
+    fn drain_device_backlog(&mut self, mut deliver: impl FnMut(InputEvent<LibinputInputBackend>)) {
+        while self.device_event_queued() {
+            let Some(libinput::Event::Device(event)) = self.context.next() else {
+                continue;
+            };
+            match event {
+                DeviceEvent::Added(added) => deliver(InputEvent::DeviceAdded {
+                    device: added.device(),
+                }),
+                DeviceEvent::Removed(removed) => deliver(InputEvent::DeviceRemoved {
+                    device: removed.device(),
+                }),
+                _ => {}
+            }
+        }
     }
 }
 
@@ -71,10 +116,18 @@ impl EventSource for LibinputBatchSource {
     {
         let mut dispatched = false;
         let mut metadata = InputBatchMetadata::default();
-        let action = self.inner.process_events(readiness, token, |event, _| {
-            dispatched = true;
-            callback(InputBatchEvent::Input(event), &mut metadata);
-        })?;
+        let action = if Some(token) == self.backlog {
+            self.drain_device_backlog(|event| {
+                dispatched = true;
+                callback(InputBatchEvent::Input(event), &mut metadata);
+            });
+            PostAction::Continue
+        } else {
+            self.inner.process_events(readiness, token, |event, _| {
+                dispatched = true;
+                callback(InputBatchEvent::Input(event), &mut metadata);
+            })?
+        };
         if dispatched {
             callback(InputBatchEvent::Complete, &mut metadata);
         }
@@ -86,6 +139,7 @@ impl EventSource for LibinputBatchSource {
         poll: &mut Poll,
         token_factory: &mut TokenFactory,
     ) -> calloop::Result<()> {
+        self.backlog = Some(token_factory.token());
         self.inner.register(poll, token_factory)
     }
 
@@ -94,11 +148,22 @@ impl EventSource for LibinputBatchSource {
         poll: &mut Poll,
         token_factory: &mut TokenFactory,
     ) -> calloop::Result<()> {
+        self.backlog = Some(token_factory.token());
         self.inner.reregister(poll, token_factory)
     }
 
     fn unregister(&mut self, poll: &mut Poll) -> calloop::Result<()> {
+        self.backlog = None;
         self.inner.unregister(poll)
+    }
+
+    const NEEDS_EXTRA_LIFECYCLE_EVENTS: bool = true;
+
+    fn before_sleep(&mut self) -> calloop::Result<Option<(Readiness, Token)>> {
+        Ok(self
+            .backlog
+            .filter(|_| self.device_event_queued())
+            .map(|token| (Readiness::EMPTY, token)))
     }
 }
 

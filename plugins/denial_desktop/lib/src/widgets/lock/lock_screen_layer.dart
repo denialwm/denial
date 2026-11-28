@@ -13,7 +13,6 @@ import 'package:flutter/material.dart' show Icons;
 import 'package:flutter/foundation.dart' show ValueListenable;
 import 'package:flutter/gestures.dart'
     show GestureDisposition, PointerEvent, PointerUpEvent, TapGestureRecognizer;
-import 'package:flutter/rendering.dart' show RenderRepaintBoundary;
 import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
@@ -55,11 +54,13 @@ import '../fingerprint_mark.dart';
 import '../mobile_ui_metrics.dart';
 import '../notification_banner.dart';
 
+import 'package:denial_flutter_sdk/effects.dart' show ShellBackdropBlur;
 import 'package:denial_flutter_sdk/rendering.dart';
 
 import '../shade/status_glyphs.dart';
 
 import 'sim_pin_lock.dart';
+import '../../features/mobile/mobile_wallpaper_client.dart';
 import '../../state/phone_desk.dart';
 import '../../state/reference_shell_controller.dart';
 
@@ -130,24 +131,29 @@ class _LockScreenLayerState extends ConsumerState<LockScreenLayer>
     duration: const Duration(milliseconds: 420),
   )..addStatusListener(_ambientStatusChanged);
 
-  /// The [LockScreenLayer.ambientOnly] picture's fade over the phone.
+  /// The [LockScreenLayer.ambientOnly] picture's fade over the phone, and
+  /// the lock screen's own when it comes up already dark.
   late final AnimationController _reveal = AnimationController(
     vsync: this,
     duration: const Duration(milliseconds: 420),
+    value: widget.ambientOnly ? 0.0 : 1.0,
   )..addStatusListener(_revealStatusChanged);
+
+  /// Whether this layer has been on screen. Until then a request for the
+  /// always-on picture is the phone turning off as it locks: the lock
+  /// screen comes up already dark over what was shown, and its face shows
+  /// only when the phone wakes.
+  bool _painted = false;
 
   /// Whether the [LockScreenLayer.ambientOnly] picture shows at all.
   bool _revealed = false;
 
   /// Whether any of the always-on look shows, for the parts drawn only then.
   bool _ambientShown = false;
-  StreamSubscription<bool>? _ambientChanges;
 
-  /// The lock backdrop frosted once: the PIN keys draw their glass from it,
-  /// so the glass fades in with the keys instead of appearing at the end.
-  final _glass = FrostedBackdropCapture(
-    frame: GlobalKey(debugLabel: 'lock scene'),
-  );
+  /// What the always-on picture keeps, chosen as it starts.
+  _AmbientLook _look = _AmbientLook.picture;
+  StreamSubscription<bool>? _ambientChanges;
 
   @override
   void initState() {
@@ -164,12 +170,14 @@ class _LockScreenLayerState extends ConsumerState<LockScreenLayer>
       _ambientShown = true;
       _ambient.value = 1.0;
     }
+    SchedulerBinding.instance.addPostFrameCallback((_) => _painted = true);
     final bridge = ref.read(denialBridgeProvider);
     _ambientChanges = bridge.ambientDisplay.listen(_ambientChanged);
     // deniald locks before it asks: the request can come before this layer.
     if (bridge.ambientDisplayActive) {
       // Shown before the controller says so: no setState in initState.
       _ambientShown = true;
+      _look = _chooseLook();
       _revealed = widget.ambientOnly;
       _ambientChanged(true);
     }
@@ -189,13 +197,39 @@ class _LockScreenLayerState extends ConsumerState<LockScreenLayer>
     }
   }
 
+  /// deniald says whether only the fingerprint mark stays. A moving
+  /// wallpaper is never kept: over one the clock stays on black.
+  _AmbientLook _chooseLook() {
+    if (ref.read(denialBridgeProvider).ambientDisplayFingerprintOnly) {
+      return _AmbientLook.fingerprint;
+    }
+    return ref.read(mobileWallpaperClientProvider) != null
+        ? _AmbientLook.clock
+        : _AmbientLook.picture;
+  }
+
   /// deniald turns the output off once the picture is on screen, and lights
   /// it again before it asks for the rest back.
   void _ambientChanged(bool active) {
-    final fade = widget.ambientOnly ? _reveal : _ambient;
+    final dark = active && !widget.ambientOnly && !_painted;
+    final fade = widget.ambientOnly || dark ? _reveal : _ambient;
     if (!active) {
       fade.animateBack(0.0, curve: Curves.easeOutCubic);
       return;
+    }
+    final look = _chooseLook();
+    if (look != _look) {
+      if (_painted) {
+        setState(() => _look = look);
+      } else {
+        _look = look;
+      }
+    }
+    if (dark) {
+      // The face is never shown on the way down: the dark picture fades in
+      // over the phone instead.
+      _ambient.value = 1.0;
+      _reveal.value = 0.0;
     }
     fade.animateTo(1.0, curve: Curves.easeInOutCubic).then((_) async {
       // The last fade frame is drawn at the end of this one and handed to
@@ -221,21 +255,11 @@ class _LockScreenLayerState extends ConsumerState<LockScreenLayer>
   }
 
   @override
-  void didChangeDependencies() {
-    super.didChangeDependencies();
-    _glass.configure(
-      theme: context.shellTheme,
-      pixelRatio: math.min(MediaQuery.devicePixelRatioOf(context), 1),
-    );
-  }
-
-  @override
   void dispose() {
     _ambientChanges?.cancel();
     _ambient.dispose();
     _reveal.dispose();
     _entrance.dispose();
-    _glass.dispose();
     super.dispose();
   }
 
@@ -283,40 +307,39 @@ class _LockScreenLayerState extends ConsumerState<LockScreenLayer>
               outputs.length > 1;
           late final Widget scene;
           if (outputs.length <= 1) {
-            scene = ValueListenableBuilder<FrostedBackdrop?>(
-              valueListenable: _glass,
-              builder: (context, backdrop, scene) => WindowBackdropCache(
-                backdrop: backdrop,
-                motion: const AlwaysStoppedAnimation<double>(0),
-                child: scene!,
-              ),
-              child: Stack(
-                key: _glass.frame,
-                fit: StackFit.expand,
-                children: [
-                  _LockBackdrop(onPainted: desktop ? null : _glass.painted),
-                  if (!desktop)
-                    CustomPaint(painter: _AmbientVeilPainter(_ambient)),
-                  // The scene comes back through the veil near the subject's
-                  // outline, so the cut meets light rather than black. It is
-                  // laid out while hidden, so its mask is ready when the veil
-                  // falls.
-                  if (!desktop)
-                    Offstage(
-                      offstage: !_ambientShown,
-                      child: const _LockDepthForeground(
-                        spread: _ambientHaloSpread,
-                      ),
+            scene = Stack(
+              fit: StackFit.expand,
+              children: [
+                const _LockBackdrop(),
+                if (!desktop)
+                  CustomPaint(
+                    painter: _AmbientVeilPainter(
+                      _ambient,
+                      black: _look != _AmbientLook.picture,
                     ),
-                  _LockScreenPane(
-                    unlockProgress: widget.unlockProgress,
-                    authenticationEnabled: !ambientOnly,
-                    ambientOnly: ambientOnly,
-                    desktop: desktop,
-                    ambient: desktop ? kAlwaysDismissedAnimation : _ambient,
                   ),
-                ],
-              ),
+                // The scene comes back through the veil near the subject's
+                // outline, so the cut meets light rather than black. It is
+                // laid out while hidden, so its mask is ready when the veil
+                // falls.
+                if (!desktop)
+                  Offstage(
+                    offstage: !_ambientShown || _look != _AmbientLook.picture,
+                    child: const _LockDepthForeground(
+                      spread: _ambientHaloSpread,
+                    ),
+                  ),
+                _LockScreenPane(
+                  unlockProgress: widget.unlockProgress,
+                  authenticationEnabled: !ambientOnly,
+                  ambientOnly: ambientOnly,
+                  desktop: desktop,
+                  ambient: desktop ? kAlwaysDismissedAnimation : _ambient,
+                  fingerprintOnly:
+                      !desktop && _look == _AmbientLook.fingerprint,
+                  subjectFalloff: !desktop && _look == _AmbientLook.picture,
+                ),
+              ],
             );
           } else {
             final authenticationMonitorId = layout?.mainOutput?.monitorId;
@@ -374,6 +397,9 @@ class _LockScreenLayerState extends ConsumerState<LockScreenLayer>
               ),
             );
           }
+          if (!desktop) {
+            return FadeSnapshot(opacity: _reveal, child: scene);
+          }
           if (!widget.animateDesktopEntrance ||
               !desktop ||
               !animateEntrance ||
@@ -392,17 +418,34 @@ const double _ambientHaloSpread = 56.0;
 
 /// Black over the lock wallpaper while the panel goes to the always-on
 /// picture: the scene stays faintly behind the brighter subject.
+/// What the always-on picture keeps.
+enum _AmbientLook {
+  /// The wallpaper, darkened, with its subject beside the time and the date.
+  picture,
+
+  /// The time and the date on black: the wallpaper moves, so none of it
+  /// stays.
+  clock,
+
+  /// Nothing but the fingerprint mark, which the shell draws above.
+  fingerprint,
+}
+
 class _AmbientVeilPainter extends CustomPainter {
-  _AmbientVeilPainter(this.ambient) : super(repaint: ambient);
+  _AmbientVeilPainter(this.ambient, {required this.black})
+    : super(repaint: ambient);
 
   final Animation<double> ambient;
+
+  /// The picture keeps none of the wallpaper: the veil goes all the way.
+  final bool black;
 
   /// How much of the wallpaper's light the veil takes.
   static const double _depth = 0.72;
 
   @override
   void paint(Canvas canvas, Size size) {
-    final alpha = ambient.value * _depth;
+    final alpha = ambient.value * (black ? 1.0 : _depth);
     if (alpha <= 0.0) {
       return;
     }
@@ -415,7 +458,7 @@ class _AmbientVeilPainter extends CustomPainter {
 
   @override
   bool shouldRepaint(covariant _AmbientVeilPainter oldDelegate) =>
-      oldDelegate.ambient != ambient;
+      oldDelegate.ambient != ambient || oldDelegate.black != black;
 }
 
 /// Darkness rising from the bottom over the always-on picture: the subject

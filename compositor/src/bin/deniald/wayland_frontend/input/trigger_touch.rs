@@ -12,6 +12,9 @@
 //!
 //! The finger takes its own touch slot, far above the touchscreen's, so real
 //! fingers keep working beside it; to the app it is an ordinary touch.
+//!
+//! While the phone's panel is dark a trigger does nothing: it neither wakes
+//! the panel nor touches the app, so a brush in a pocket goes unnoticed.
 
 use smithay::input::touch::{DownEvent, UpEvent};
 use smithay::utils::SERIAL_COUNTER;
@@ -40,6 +43,10 @@ pub(super) fn handle(
     let slot = TRIGGER_SLOT_BASE + trigger as i32;
     if !pressed {
         return lift(state, slot, time);
+    }
+    // A dark phone stays dark and its app untouched.
+    if super::phone_panel_dark(state) {
+        return false;
     }
     state.note_user_activity();
     if state.secure_session_locked() || state.frontend().client_touch_routes.contains_key(&slot) {

@@ -218,6 +218,18 @@ impl WireBridge {
                         .clone();
                     let thickness = request.system_bar_thickness();
                     let padding = request.maximize_padding();
+                    let reservation_thicknesses = request
+                        .reservation_thicknesses()
+                        .map(|thicknesses| thicknesses.iter().collect::<Vec<_>>())
+                        .unwrap_or_default();
+                    if reservation_thicknesses.len() > MAX_WORK_AREA_RESERVATIONS
+                        || reservation_thicknesses.iter().any(|thickness| {
+                            !thickness.is_finite()
+                                || !(0.0..=MAX_SYSTEM_BAR_THICKNESS).contains(thickness)
+                        })
+                    {
+                        return Err(WireError::Payload);
+                    }
                     if thickness == -1.0 && padding == -1.0 {
                         self.work_area.outputs.remove(&connector);
                     } else if thickness.is_finite()
@@ -230,6 +242,7 @@ impl WireBridge {
                             OutputWorkArea {
                                 system_bar_thickness: thickness,
                                 maximize_padding: padding,
+                                reservation_thicknesses,
                             },
                         );
                     } else {
@@ -300,8 +313,10 @@ impl WireBridge {
                         .ok_or(WireError::Topology("system bar monitor is not live"))?;
                     outputs.push(output.name.clone());
                 }
+                let reservations = self.decode_work_area_reservations(&request)?;
                 self.work_area.system_bar.outputs = outputs;
                 self.work_area.system_bar.side = side;
+                self.work_area.reservations = reservations;
                 if thickness >= 0.0 {
                     self.work_area.system_bar.thickness = thickness;
                 }
@@ -597,6 +612,66 @@ impl WireBridge {
 /// Overview drops locate one point in a workspace's own coordinates. A
 /// scrolling strip extends beyond its output, so the point may be negative;
 /// only its centre is used.
+/// How many reservations besides the system bar's the shell may make.
+const MAX_WORK_AREA_RESERVATIONS: usize = 16;
+
+impl WireBridge {
+    /// The shell's reservations besides the system bar's, each on live
+    /// outputs, a visible edge and a thickness the bar could have.
+    fn decode_work_area_reservations(
+        &self,
+        request: &fb::WindowRequest<'_>,
+    ) -> Result<Vec<EdgeReservation>, WireError> {
+        let Some(requested) = request.work_area_reservations() else {
+            return Ok(Vec::new());
+        };
+        if requested.len() > MAX_WORK_AREA_RESERVATIONS {
+            return Err(WireError::Count);
+        }
+        let mut reservations = Vec::with_capacity(requested.len());
+        for reservation in requested {
+            let side = match reservation.side() {
+                fb::SystemBarSide::Left => SystemBarSide::Left,
+                fb::SystemBarSide::Right => SystemBarSide::Right,
+                fb::SystemBarSide::Top => SystemBarSide::Top,
+                fb::SystemBarSide::Bottom => SystemBarSide::Bottom,
+                fb::SystemBarSide::Hidden => return Err(WireError::Payload),
+                _ => return Err(WireError::Enumeration),
+            };
+            let thickness = reservation.thickness();
+            if !thickness.is_finite() || thickness <= 0.0 || thickness > MAX_SYSTEM_BAR_THICKNESS {
+                return Err(WireError::Payload);
+            }
+            let monitor_ids = reservation.monitor_ids().ok_or(WireError::Payload)?;
+            if monitor_ids.is_empty() || monitor_ids.len() > self.snapshot.outputs.len() {
+                return Err(WireError::Count);
+            }
+            let mut unique_ids = HashSet::with_capacity(monitor_ids.len());
+            let mut outputs = Vec::with_capacity(monitor_ids.len());
+            for requested_monitor_id in monitor_ids {
+                if requested_monitor_id < 0 || !unique_ids.insert(requested_monitor_id) {
+                    return Err(WireError::Identity);
+                }
+                let output = self
+                    .snapshot
+                    .outputs
+                    .iter()
+                    .find(|output| monitor_id(output.id) == Some(requested_monitor_id))
+                    .ok_or(WireError::Topology(
+                        "work area reservation monitor is not live",
+                    ))?;
+                outputs.push(output.name.clone());
+            }
+            reservations.push(EdgeReservation {
+                outputs,
+                side,
+                thickness,
+            });
+        }
+        Ok(reservations)
+    }
+}
+
 fn decode_workspace_drop_geometry(rect: &fb::WireRect) -> Result<WindowGeometry, WireError> {
     let geometry = WindowGeometry {
         x: rect.x(),
@@ -1159,6 +1234,9 @@ fn shortcut_action_from_wire(action: fb::ShortcutActionKind) -> Result<ShortcutA
         fb::ShortcutActionKind::ResizeShrinkHeight => Ok(ShortcutAction::ResizeShrinkHeight),
         fb::ShortcutActionKind::ResetWindowHeight => Ok(ShortcutAction::ResetWindowHeight),
         fb::ShortcutActionKind::ResetWindowWidth => Ok(ShortcutAction::ResetWindowWidth),
+        fb::ShortcutActionKind::CyclePresetWindowWidth => {
+            Ok(ShortcutAction::CyclePresetWindowWidth)
+        }
         fb::ShortcutActionKind::ToggleVerticalMaximize => {
             Ok(ShortcutAction::ToggleVerticalMaximize)
         }

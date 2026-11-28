@@ -15,8 +15,8 @@ The packages are written below
   manifest, build metadata, and Flutter licenses;
 - `denial` owns the compositor, AOT application, Flutter assets, session
   launcher, portals, and machine configuration;
-- `denial-plugin-manager` owns the plugin app, backend, and release compiler
-  kit. It depends on the matching `denial` package and the system `dart` package.
+- `denial-plugin-manager` owns the plugin backend (`denial-plugins`) and the
+  release compiler kit, which Settings' Plugins page uses. It depends on the matching `denial` package and the system `dart` package.
 
 Install both in one transaction, with the engine package first:
 
@@ -35,7 +35,7 @@ sudo pacman -U /path/to/denial-plugin-manager-*.pkg.tar.zst
 All public archives take their version directly from the verified signed
 Denial tag. The engine uses a one-time epoch so tag-derived versions upgrade
 from the former Flutter-numbered package. Its independent virtual capability,
-`denial-flutter-engine-abi=3.47.5.denial2`, still enforces runtime
+`denial-flutter-engine-abi=3.47.5.denial3`, still enforces runtime
 compatibility.
 
 Live Flutter UI editing tooling remains separate so normal installations do

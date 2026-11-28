@@ -105,6 +105,7 @@ use smithay::wayland::shell::wlr_layer::{
     WlrLayerShellHandler, WlrLayerShellState,
 };
 use smithay::wayland::shm::{ShmHandler, ShmState};
+use smithay::wayland::single_pixel_buffer::SinglePixelBufferState;
 use smithay::wayland::socket::ListeningSocketSource;
 use smithay::input::tablet::TabletSeatHandler;
 use smithay::wayland::tablet_manager::TabletManagerState;
@@ -148,6 +149,8 @@ use super::wire::{
 mod app_scale;
 #[path = "wayland_frontend/app_specific.rs"]
 mod app_specific;
+#[path = "wayland_frontend/own_dialogs.rs"]
+mod own_dialogs;
 #[path = "wayland_frontend/clipboard.rs"]
 mod clipboard_io;
 #[path = "wayland_frontend/color_management.rs"]
@@ -240,6 +243,8 @@ mod touch_gestures;
 mod window_layout_adapter;
 #[cfg(feature = "flutter")]
 pub(crate) use window_layout_adapter::LayoutDropTarget;
+#[path = "wayland_frontend/session_apps.rs"]
+mod session_apps;
 #[path = "wayland_frontend/shortcuts_inhibit.rs"]
 mod shortcuts_inhibit;
 #[path = "wayland_frontend/window_management.rs"]
@@ -460,6 +465,7 @@ pub(super) struct WaylandFrontend {
     pub _relative_pointer_manager_state: RelativePointerManagerState,
     pub _pointer_constraints_state: PointerConstraintsState,
     _viewporter_state: ViewporterState,
+    _single_pixel_buffer_state: SinglePixelBufferState,
     _alpha_modifier_state: AlphaModifierState,
     _fractional_scale_manager_state: FractionalScaleManagerState,
     _xdg_decoration_state: XdgDecorationState,
@@ -520,6 +526,11 @@ pub(super) struct WaylandFrontend {
     minimized_windows: minimized::MinimizedWindows,
     #[cfg(feature = "flutter")]
     pending_layer_frame_callback_roots: HashSet<ObjectId>,
+    /// Wallpapers (background layer surfaces) that asked for a frame while
+    /// no output showed them, by root surface. They get it once one does:
+    /// a wallpaper under an app or behind a dark screen draws nothing.
+    #[cfg(feature = "flutter")]
+    parked_wallpaper_frame_roots: HashSet<ObjectId>,
     #[cfg(feature = "flutter")]
     pending_input_method_frame_callbacks: HashSet<ObjectId>,
     #[cfg(feature = "flutter")]
@@ -1249,6 +1260,7 @@ fn init_listener(
             }
             client_state.chromium_browser =
                 app_specific::is_chromium_browser(client_state.peer_pid);
+            client_state.own_dialog = own_dialogs::is_dialog_program(client_state.peer_pid);
             client_state.set_apps_scale(app_scale::connection_scale(
                 client_state.peer_pid,
                 frontend.settings.apps_scale(),

@@ -11,13 +11,15 @@ scrolling layouts:
 | `Super+Shift+Equal` | `resizeGrowHeight` | Taller |
 | Unbound | `resetWindowHeight` | Restore the default height for the current layout |
 | Unbound | `resetWindowWidth` | Restore the default width for the current layout |
+| `Super+R` | `cyclePresetWindowWidth` | Next preset width: ⅓, ½, ⅔, then ⅓ again |
 
-Change bindings or assign **Reset window height** / **Reset window width** in Settings → Shortcuts.
+Change bindings or assign **Reset window height** or **Reset window width**
+in Settings → Shortcuts.
 Holding a grow/shrink shortcut repeats at the configured keyboard repeat rate.
 The key names refer to physical keys, as with Denial's other native shortcuts.
 Shortcut schema version 10 adds these defaults to older configurations without
-replacing custom bindings on the same keys. Removing a binding after migration
-keeps it removed.
+replacing custom bindings on the same keys; version 13 adds `Super+R` the
+same way. Removing a binding after migration keeps it removed.
 
 The default step is **2% of the focused window's output work area**, along the
 axis being resized. To choose a different step, set `layout.keyboardResizeStep`
@@ -76,6 +78,14 @@ tile, equalizes the nearest horizontal split, or restores the default 60% column
 width in horizontal scrolling. Neither reset action has a default binding.
 For floating windows, width reset preserves vertical geometry and restores the
 work-area width, subject to client constraints.
+
+`cyclePresetWindowWidth` steps the focused column of the scrolling layout
+through a third, a half and two thirds of the work area, then back to a third.
+It goes to the narrowest preset wider than the column, so a width set by hand
+between two presets moves up to the next; a column at two thirds or wider goes
+back to a third. It sizes the whole column, never a split inside it, and a
+vertical strip ignores it. A floating window steps the same way against the
+work area's width and moves left if it would cross the work area's right edge.
 
 For pointer resizing, a lone tile's bottom edge (horizontal strip) or right edge
 (vertical strip) adjusts its cross-axis size. The leading cross-axis edge does

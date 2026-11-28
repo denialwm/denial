@@ -126,6 +126,8 @@ class ShellAppearanceSettings {
     this.backdropBlurOpacityThreshold = 0.19,
     this.glass = const ShellGlassConfiguration(),
     this.applicationThemingEnabled = true,
+    this.liquidAnimations = true,
+    this.appsRealGlass = true,
     this.focusedWindowBorderEnabled = true,
     this.focusedWindowOpacity = 1,
     this.unfocusedWindowOpacity = 1,
@@ -154,6 +156,16 @@ class ShellAppearanceSettings {
   final double backdropBlurOpacityThreshold;
   final ShellGlassConfiguration glass;
   final bool applicationThemingEnabled;
+
+  /// Whether the shell's liquid controls move (`docs/LIQUID_MOTION.md`). Off,
+  /// they settle at once, as with reduced motion.
+  final bool liquidAnimations;
+
+  /// Whether translucent apps on a phone, in front and in recents, show
+  /// their glass or blur live over the scene, a moving wallpaper included,
+  /// instead of over a frost taken once (`appearance.appsRealGlass`). On by
+  /// default.
+  final bool appsRealGlass;
   final bool focusedWindowBorderEnabled;
   final double focusedWindowOpacity;
   final double unfocusedWindowOpacity;
@@ -181,6 +193,8 @@ class ShellAppearanceSettings {
     double? backdropBlurOpacityThreshold,
     ShellGlassConfiguration? glass,
     bool? applicationThemingEnabled,
+    bool? liquidAnimations,
+    bool? appsRealGlass,
     bool? focusedWindowBorderEnabled,
     double? focusedWindowOpacity,
     double? unfocusedWindowOpacity,
@@ -208,6 +222,8 @@ class ShellAppearanceSettings {
       glass: glass ?? this.glass,
       applicationThemingEnabled:
           applicationThemingEnabled ?? this.applicationThemingEnabled,
+      liquidAnimations: liquidAnimations ?? this.liquidAnimations,
+      appsRealGlass: appsRealGlass ?? this.appsRealGlass,
       focusedWindowBorderEnabled:
           focusedWindowBorderEnabled ?? this.focusedWindowBorderEnabled,
       focusedWindowOpacity: focusedWindowOpacity ?? this.focusedWindowOpacity,
@@ -237,6 +253,8 @@ class ShellAppearanceSettings {
         other.backdropBlurOpacityThreshold == backdropBlurOpacityThreshold &&
         other.glass == glass &&
         other.applicationThemingEnabled == applicationThemingEnabled &&
+        other.liquidAnimations == liquidAnimations &&
+        other.appsRealGlass == appsRealGlass &&
         other.focusedWindowBorderEnabled == focusedWindowBorderEnabled &&
         other.focusedWindowOpacity == focusedWindowOpacity &&
         other.unfocusedWindowOpacity == unfocusedWindowOpacity &&
@@ -260,7 +278,7 @@ class ShellAppearanceSettings {
     backdropBlurLevel,
     backdropBlurOpacityThreshold,
     glass,
-    applicationThemingEnabled,
+    Object.hash(applicationThemingEnabled, liquidAnimations, appsRealGlass),
     focusedWindowBorderEnabled,
     focusedWindowOpacity,
     unfocusedWindowOpacity,
@@ -273,6 +291,17 @@ class ShellAppearanceSettings {
   );
 }
 
+/// How the phone's notification and quick settings shade comes down.
+enum MobileShadeStyle {
+  /// The shade's glass fades in over the whole screen while its contents
+  /// slide a little.
+  fade,
+
+  /// One sheet of glass, holding the same contents, slides down under the
+  /// finger until it covers the screen to the bottom.
+  sheet,
+}
+
 @immutable
 class ShellAnimationSettings {
   const ShellAnimationSettings({
@@ -280,6 +309,7 @@ class ShellAnimationSettings {
     this.durationScale = 1,
     this.panelTravel = 32,
     this.animateLockScreen = true,
+    this.shadeStyle = MobileShadeStyle.sheet,
   });
 
   final DesktopWindowCloseEffect windowCloseEffect;
@@ -287,17 +317,22 @@ class ShellAnimationSettings {
   final double panelTravel;
   final bool animateLockScreen;
 
+  /// The phone shade's motion (`animations.shadeStyle`).
+  final MobileShadeStyle shadeStyle;
+
   ShellAnimationSettings copyWith({
     DesktopWindowCloseEffect? windowCloseEffect,
     double? durationScale,
     double? panelTravel,
     bool? animateLockScreen,
+    MobileShadeStyle? shadeStyle,
   }) {
     return ShellAnimationSettings(
       windowCloseEffect: windowCloseEffect ?? this.windowCloseEffect,
       durationScale: durationScale ?? this.durationScale,
       panelTravel: panelTravel ?? this.panelTravel,
       animateLockScreen: animateLockScreen ?? this.animateLockScreen,
+      shadeStyle: shadeStyle ?? this.shadeStyle,
     );
   }
 
@@ -307,7 +342,8 @@ class ShellAnimationSettings {
         other.windowCloseEffect == windowCloseEffect &&
         other.durationScale == durationScale &&
         other.panelTravel == panelTravel &&
-        other.animateLockScreen == animateLockScreen;
+        other.animateLockScreen == animateLockScreen &&
+        other.shadeStyle == shadeStyle;
   }
 
   @override
@@ -316,6 +352,7 @@ class ShellAnimationSettings {
     durationScale,
     panelTravel,
     animateLockScreen,
+    shadeStyle,
   );
 }
 
@@ -659,7 +696,7 @@ class ShellLockScreenSettings {
 class ShellPowerSettings {
   const ShellPowerSettings({
     this.powerButtonAction = PowerButtonAction.powerOff,
-    this.powerButtonLongPressAction = PowerButtonLongPressAction.nothing,
+    this.powerButtonLongPressAction = PowerButtonLongPressAction.powerMenu,
     this.idleLockEnabled = true,
     this.idleLockTimeoutSeconds = 16 * 60,
     this.idleDpmsEnabled = true,
@@ -797,7 +834,7 @@ class ShellNotificationSettings {
   const ShellNotificationSettings({
     this.doNotDisturb = false,
     this.lockPreview = NotificationPreviewMode.full,
-    this.wakeScreen = true,
+    this.wakeScreen = false,
   });
 
   /// Holds back popups, sound and vibration; critical ones still show.
@@ -806,7 +843,7 @@ class ShellNotificationSettings {
   /// What the lock screen shows of them.
   final NotificationPreviewMode lockPreview;
 
-  /// A notification that pops up also turns the screen on.
+  /// A notification that pops up also turns the screen on. Off by default.
   final bool wakeScreen;
 
   ShellNotificationSettings copyWith({
@@ -1246,6 +1283,12 @@ class ShellSettings {
         section['applicationThemingEnabled'] =
             appearance.applicationThemingEnabled;
       }
+      if (appearance.liquidAnimations != before.liquidAnimations) {
+        section['liquidAnimations'] = appearance.liquidAnimations;
+      }
+      if (appearance.appsRealGlass != before.appsRealGlass) {
+        section['appsRealGlass'] = appearance.appsRealGlass;
+      }
       if (appearance.glass != before.glass) {
         section['glass'] = appearance.glass.toJson();
       }
@@ -1375,6 +1418,9 @@ class ShellSettings {
       if (animations.animateLockScreen != before.animateLockScreen) {
         section['animateLockScreen'] = animations.animateLockScreen;
       }
+      if (animations.shadeStyle != before.shadeStyle) {
+        section['shadeStyle'] = animations.shadeStyle.name;
+      }
       patch['animations'] = section;
     }
 
@@ -1502,6 +1548,8 @@ class ShellSettings {
             appearance.backdropBlurOpacityThreshold,
         'glass': appearance.glass.toJson(),
         'applicationThemingEnabled': appearance.applicationThemingEnabled,
+        'liquidAnimations': appearance.liquidAnimations,
+        'appsRealGlass': appearance.appsRealGlass,
         'focusedWindowBorderEnabled': appearance.focusedWindowBorderEnabled,
         'focusedWindowOpacity': appearance.focusedWindowOpacity,
         'unfocusedWindowOpacity': appearance.unfocusedWindowOpacity,
@@ -1542,6 +1590,7 @@ class ShellSettings {
         'durationScale': animations.durationScale,
         'panelTravel': animations.panelTravel,
         'animateLockScreen': animations.animateLockScreen,
+        'shadeStyle': animations.shadeStyle.name,
       },
       'lockScreen': <String, Object>{
         'useSystemWallpaper': lockScreen.useSystemWallpaper,
@@ -1720,6 +1769,12 @@ class ShellSettings {
             appearanceJson['applicationThemingEnabled'] is bool
             ? appearanceJson['applicationThemingEnabled'] as bool
             : defaults.appearance.applicationThemingEnabled,
+        liquidAnimations: appearanceJson['liquidAnimations'] is bool
+            ? appearanceJson['liquidAnimations'] as bool
+            : defaults.appearance.liquidAnimations,
+        appsRealGlass: appearanceJson['appsRealGlass'] is bool
+            ? appearanceJson['appsRealGlass'] as bool
+            : defaults.appearance.appsRealGlass,
         focusedWindowBorderEnabled:
             appearanceJson['focusedWindowBorderEnabled'] is bool
             ? appearanceJson['focusedWindowBorderEnabled'] as bool
@@ -1876,6 +1931,11 @@ class ShellSettings {
         animateLockScreen: animationsJson['animateLockScreen'] is bool
             ? animationsJson['animateLockScreen'] as bool
             : defaults.animations.animateLockScreen,
+        shadeStyle: _enumValue(
+          MobileShadeStyle.values,
+          animationsJson['shadeStyle'],
+          defaults.animations.shadeStyle,
+        ),
       ),
       lockScreen: ShellLockScreenSettings(
         useSystemWallpaper: lockJson['useSystemWallpaper'] is bool

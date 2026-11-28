@@ -31,6 +31,8 @@ runCommand "denial-plugin-build-kit"
       --engine-root ${denialFlutter.engine} \
       --engine-source-root ${denialFlutter.engineSource} \
       --engine-target host_release --platform linux-x64 --output "$out"
-    test -f "$out/flutter/bin/cache/flutter_tools.snapshot"
+    test ! -e "$out/flutter/bin/cache/flutter_tools.snapshot"
+    test -f "$out/flutter/packages/flutter_tools/bin/flutter_tools.dart"
+    test -f "$out/tool-packages/analyzer/pubspec.yaml"
     test -f "$out/runtime/.denial-ui-source.json"
   ''

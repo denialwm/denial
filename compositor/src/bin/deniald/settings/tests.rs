@@ -912,10 +912,62 @@ fn keyboard_resize_step_defaults_and_validates_on_load_and_update() {
 }
 
 #[test]
+fn scrolling_column_width_defaults_and_validates_on_load_and_update() {
+    let temporary = TemporaryDirectory::new("scrolling-column-width");
+    let path = temporary.settings_path();
+    let mut manager = SettingsManager::load_path(path.clone()).unwrap();
+    assert_eq!(manager.scrolling_layout_default_column_width(), 0.6);
+    let document = shell_document(serde_json::json!({
+        "appearance": {"colorSchemePreference": "preferDark"},
+        "layout": {"scrollingLayoutDefaultColumnWidth": 0.5}
+    }));
+    let update = manager
+        .prepare_shell_update(manager.revision(), &document)
+        .unwrap();
+    manager.commit(update).unwrap();
+    assert_eq!(manager.scrolling_layout_default_column_width(), 0.5);
+    assert_eq!(
+        SettingsManager::load_path(path.clone())
+            .unwrap()
+            .scrolling_layout_default_column_width(),
+        0.5
+    );
+    for value in [
+        serde_json::json!(0.2),
+        serde_json::json!(1.5),
+        serde_json::json!("50%"),
+        Value::Null,
+    ] {
+        let document = shell_document(serde_json::json!({
+            "appearance": {"colorSchemePreference": "preferDark"},
+            "layout": {"scrollingLayoutDefaultColumnWidth": value}
+        }));
+        assert!(
+            manager
+                .prepare_shell_update(manager.revision(), &document)
+                .is_err()
+        );
+    }
+}
+
+/// A manager whose user turned automatic rotation on: rotation starts locked.
+fn unlocked_rotation_manager(path: std::path::PathBuf) -> SettingsManager {
+    let mut manager = SettingsManager::load_path(path).unwrap();
+    let mut document: Value = serde_json::from_str(&manager.document_json().unwrap()).unwrap();
+    document["rotationLock"] = serde_json::json!({"enabled": false});
+    let prepared = manager
+        .prepare_shell_update(manager.revision(), &document.to_string())
+        .unwrap();
+    manager.commit(prepared).unwrap();
+    assert_eq!(manager.locked_sensor_rotation(), None);
+    manager
+}
+
+#[test]
 fn rotation_lock_captures_applied_orientation_and_survives_restart() {
     let directory = TemporaryDirectory::new("rotation-lock");
     let path = directory.settings_path();
-    let mut manager = SettingsManager::load_path(path.clone()).unwrap();
+    let mut manager = unlocked_rotation_manager(path.clone());
     manager.rotation_lock_supported = true;
     manager.current_sensor_rotation = OutputTransform::Rotate270;
     let document: Value = serde_json::from_str(&manager.document_json().unwrap()).unwrap();
@@ -982,7 +1034,10 @@ fn rotation_lock_captures_applied_orientation_and_survives_restart() {
 fn rotation_lock_invalid_settings_and_revision_conflicts_are_safe() {
     let directory = TemporaryDirectory::new("rotation-lock-invalid");
     let mut manager = SettingsManager::load_path(directory.settings_path()).unwrap();
-    assert_eq!(manager.locked_sensor_rotation(), None);
+    assert_eq!(
+        manager.locked_sensor_rotation(),
+        Some(OutputTransform::Normal)
+    );
     let mut document: Value = serde_json::from_str(&manager.document_json().unwrap()).unwrap();
     document["rotationLock"] = serde_json::json!({"enabled": "yes"});
     assert!(
@@ -996,7 +1051,10 @@ fn rotation_lock_invalid_settings_and_revision_conflicts_are_safe() {
             .prepare_shell_update(manager.revision() + 1, &document.to_string())
             .is_err()
     );
-    assert_eq!(manager.locked_sensor_rotation(), None);
+    assert_eq!(
+        manager.locked_sensor_rotation(),
+        Some(OutputTransform::Normal)
+    );
     for invalid in [
         serde_json::json!(45),
         serde_json::json!(-90),
@@ -1008,14 +1066,18 @@ fn rotation_lock_invalid_settings_and_revision_conflicts_are_safe() {
     let bytes = document.to_string().into_bytes();
     fs::write(manager.path(), &bytes).unwrap();
     manager = SettingsManager::load_path(manager.path().to_path_buf()).unwrap();
-    assert_eq!(manager.locked_sensor_rotation(), None);
+    // An unreadable file leaves the defaults in force, untouched on disk.
+    assert_eq!(
+        manager.locked_sensor_rotation(),
+        Some(OutputTransform::Normal)
+    );
     assert_eq!(fs::read(manager.path()).unwrap(), bytes);
 }
 
 #[test]
 fn rotation_lock_external_enable_captures_current_not_editor_orientation() {
     let directory = TemporaryDirectory::new("rotation-lock-editor");
-    let mut manager = SettingsManager::load_path(directory.settings_path()).unwrap();
+    let mut manager = unlocked_rotation_manager(directory.settings_path());
     manager.current_sensor_rotation = OutputTransform::Rotate180;
     let mut document: Value = serde_json::from_str(&manager.document_json().unwrap()).unwrap();
     document["rotationLock"] = serde_json::json!({"enabled": true, "orientation": 0});
@@ -1047,11 +1109,31 @@ fn mobile_default_document_seeds_the_mobile_appearance() {
     assert_eq!(appearance["glass"]["opacity"], 0.2);
     assert_eq!(appearance["glass"]["windowOpacity"], 0.5);
     assert_eq!(appearance["glass"]["appPanelOpacity"], 0.4);
-    assert_eq!(appearance["glass"]["blurSigma"], 26.1);
+    assert_eq!(appearance["glass"]["blurSigma"], 15.9);
     assert_eq!(appearance["colorSchemePreference"], "preferDark");
     assert_eq!(mobile["power"]["idleDpmsTimeoutSeconds"], 30);
     assert!(desktop.get("power").is_none());
     assert_eq!(mobile["apps"]["scale"], 1.25);
     assert!(desktop.get("apps").is_none());
     parse_document(serde_json::to_string(&mobile).unwrap().as_bytes()).unwrap();
+}
+
+#[test]
+fn always_on_display_settings_default_on_and_follow_the_document() {
+    let temporary = TemporaryDirectory::new("settings-always-on");
+    let path = temporary.settings_path();
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(&path, br#"{"version":29}"#).unwrap();
+    let manager = SettingsManager::load_path(path.clone()).unwrap();
+    assert!(manager.always_on_display());
+    assert!(manager.fingerprint_while_dark());
+
+    fs::write(
+        &path,
+        br#"{"version":29,"lockScreen":{"alwaysOnDisplay":false,"fingerprintWhileDark":false}}"#,
+    )
+    .unwrap();
+    let manager = SettingsManager::load_path(path).unwrap();
+    assert!(!manager.always_on_display());
+    assert!(!manager.fingerprint_while_dark());
 }

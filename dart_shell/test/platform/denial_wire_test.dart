@@ -497,6 +497,62 @@ void main() {
     expect(prediction.languages, ['en', 'it']);
   });
 
+  test('work-area reservations travel beside the system bar', () {
+    final codec = DenialWireCodec();
+    final bytes = codec.encodeSystemBarConfiguration(
+      requestId: 45,
+      side: model.SystemBarSide.top,
+      monitorIds: const <int>[9],
+      systemBarThickness: 32,
+      maximizePadding: 8,
+      reservations: const [
+        model.EdgeReservation(
+          side: model.SystemBarSide.bottom,
+          thickness: 64,
+          monitorIds: <int>[9, 7],
+        ),
+      ],
+    );
+    final request = Envelope(bytes!).payload as WindowRequest;
+    final reservation = request.workAreaReservations!.single;
+    expect(reservation.side, SystemBarSide.Bottom);
+    expect(reservation.thickness, 64);
+    expect(reservation.monitorIds, <int>[9, 7]);
+    expect(
+      bytes,
+      File('../protocol/golden/dart_work_area_reservations.denw')
+          .readAsBytesSync(),
+    );
+    expect(
+      codec.encodeSystemBarConfiguration(
+        requestId: 46,
+        side: model.SystemBarSide.top,
+        monitorIds: const <int>[9],
+        systemBarThickness: 32,
+        maximizePadding: 8,
+        reservations: const [
+          model.EdgeReservation(
+            side: model.SystemBarSide.hidden,
+            thickness: 64,
+            monitorIds: <int>[9],
+          ),
+        ],
+      ),
+      isNull,
+    );
+
+    final perOutput = codec.encodeOutputWorkArea(
+      requestId: 47,
+      monitorId: 7,
+      systemBarThickness: 40,
+      maximizePadding: 12,
+      reservationThicknesses: const <double>[96],
+    );
+    final outputRequest = Envelope(perOutput!).payload as WindowRequest;
+    expect(outputRequest.monitorId, 7);
+    expect(outputRequest.reservationThicknesses, <double>[96]);
+  });
+
   test('system bar configuration encodes its edge and selected outputs', () {
     final codec = DenialWireCodec();
     final bytes = codec.encodeSystemBarConfiguration(

@@ -196,6 +196,72 @@ void main() {
       }
     },
   );
+
+  test('a second plugin reserves its own edge beside the bar', () async {
+    final bridge = _FakeDenialBridge(_layout());
+    final container = ProviderContainer.test(
+      overrides: [denialBridgeProvider.overrideWithValue(bridge)],
+    );
+    try {
+      final controller = container.read(displayLayoutProvider.notifier);
+      await controller.ensureLoaded();
+      controller.applyShellConfiguration(
+        side: SystemBarSide.top,
+        outputNames: const [],
+        systemBarThickness: 32,
+        maximizePadding: 10,
+        reservations: const [
+          (side: SystemBarSide.bottom, thickness: 56, outputNames: <String>[]),
+        ],
+      );
+      await Future<void>.delayed(Duration.zero);
+
+      expect(bridge.requests.last.reservations, const [
+        EdgeReservation(
+          side: SystemBarSide.bottom,
+          thickness: 56,
+          monitorIds: <int>[7],
+        ),
+      ]);
+      final layout = container.read(displayLayoutProvider)!;
+      expect(
+        layout.workAreaOf(layout.outputs.single),
+        const Rect.fromLTRB(10, 32, 1910, 1024),
+      );
+    } finally {
+      container.dispose();
+      bridge.dispose();
+      await bridge.close();
+    }
+  });
+
+  test('the thickest reservation on an edge counts, the bar included', () {
+    final layout = _layout().copyWithSystemBar(
+      side: SystemBarSide.top,
+      monitorIds: const [7],
+      reservations: const [
+        EdgeReservation(
+          side: SystemBarSide.top,
+          thickness: 48,
+          monitorIds: <int>[7],
+        ),
+        EdgeReservation(
+          side: SystemBarSide.left,
+          thickness: 64,
+          monitorIds: <int>[7],
+        ),
+        EdgeReservation(
+          side: SystemBarSide.right,
+          thickness: 64,
+          monitorIds: <int>[3],
+        ),
+      ],
+    );
+    expect(
+      layout.workAreaOf(layout.outputs.single),
+      const Rect.fromLTRB(64, 48, 1910, 1070),
+    );
+  });
 }
 
 DisplayLayout _layout() {
@@ -236,6 +302,7 @@ class _FakeDenialBridge extends DenialBridge {
       List<int> monitorIds,
       double systemBarThickness,
       double maximizePadding,
+      List<EdgeReservation> reservations,
     })
   >
   requests = [];
@@ -252,18 +319,21 @@ class _FakeDenialBridge extends DenialBridge {
     required List<int> monitorIds,
     required double systemBarThickness,
     required double maximizePadding,
+    required List<EdgeReservation> reservations,
   }) async {
     requests.add((
       side: side,
       monitorIds: List<int>.of(monitorIds),
       systemBarThickness: systemBarThickness,
       maximizePadding: maximizePadding,
+      reservations: List<EdgeReservation>.of(reservations),
     ));
     layout = layout.copyWithSystemBar(
       side: side,
       monitorIds: monitorIds,
       thickness: systemBarThickness,
       windowPadding: maximizePadding,
+      reservations: reservations,
     );
     return layout;
   }

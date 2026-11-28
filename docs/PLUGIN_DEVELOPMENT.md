@@ -11,8 +11,8 @@ dependencies can still come from pub.dev.
 ## 1. Find Denial's development tools
 
 Install the optional `denial-plugin-manager` package that exactly matches the
-installed `denial` version. The normal `denial` package does not contain the app,
-backend, or compiler kit. On Arch Linux, CachyOS, and Omarchy:
+installed `denial` version. The normal `denial` package does not contain the
+backend or compiler kit; Settings' Plugins page uses them once they are installed. On Arch Linux, CachyOS, and Omarchy:
 
 ```sh
 sudo pacman -S denial-plugin-manager
@@ -385,12 +385,13 @@ are rejected, and output-name lists are copied into immutable storage. Empty
 output names use native configured defaults.
 Add `package:denial_flutter_sdk/surfaces.dart#ShellWorkArea` to advisory `provides`.
 
-The current native protocol supports **one shared edge/thickness/output selection**,
-so `ShellWorkArea` is optional and exclusive. Competing providers are a composition
-error; they are never silently discarded. Multiple unreserved UI surfaces are
-supported. Different simultaneous native reservations per output/edge require a
-future native protocol extension. The reference desktop applies the selected
-reservation through the SDK; it does not decide the surface's painted rectangle.
+`ShellWorkArea` is a collection: any number of plugins may reserve, each one
+edge on its outputs, so a top bar and a dock reserve side by side. Where
+reservations meet on one edge of one output, the thickest counts, measured from
+the output edge; each plugin paints its own surface and does not move for
+another. Edges nobody reserves keep the maximize padding. The reference desktop
+applies the reservations through the SDK; it does not decide a surface's painted
+rectangle.
 
 For window UI, subscribe to `services.windows(monitorId)` and use
 `activateWindow(id)`, `buildApplicationIcon(context, appId)`, and
@@ -904,7 +905,8 @@ tools/denial-plugins apply
 
 The checkout is read as it is on disk, so there is nothing to prepare between
 edits. `tools/denial-pc plugin-manager` is needed again only after changing the
-plugin manager itself (`packages/denial_plugin_manager`, `plugin_manager_app`).
+plugin manager itself (denial-apps' `libraries/denial-plugins`, built with
+Settings).
 
 Plugins built from a checkout load in that checkout's development session
 across commits, edits and engine rebuilds, engine tests included. When an
@@ -1009,9 +1011,9 @@ The published taskbar is a concrete collection example:
 denial-plugins --path plugins/denial_taskbar add https://github.com/denialwm/denial-plugins.git
 ```
 
-Before applying, disable the top bar or explicitly choose one `ShellWorkArea`
-provider: both bars reserve native window space through that exclusive contract.
-Preserve the reference desktop and other unrelated selections.
+The taskbar reserves the bottom edge beside the top bar's reservation; keep
+both, or disable the top bar for a single panel. Preserve the reference desktop
+and other unrelated selections.
 
 Plugin Manager
 supplies the installed SDK pair before Pub resolution, validates the package

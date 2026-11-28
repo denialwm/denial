@@ -75,7 +75,28 @@ export BUILDDIR="$MAKEPKG_ROOT"
 export SRCDEST="$MAKEPKG_ROOT/sources"
 export PACKAGER="$PACKAGE_PACKAGER"
 
-engine_package="$(makepkg --dir "$ENGINE_PACKAGE_DIR" --packagelist)"
+# makepkg takes most of a second to start, so the three package paths are
+# asked for once, together.
+package_names="$(mktemp -d "$MAKEPKG_ROOT/names.XXXXXX")"
+makepkg --dir "$ENGINE_PACKAGE_DIR" --packagelist >"$package_names/engine" &
+engine_names=$!
+makepkg --dir "$DENIAL_PACKAGE_DIR" --packagelist >"$package_names/denial" &
+denial_names=$!
+makepkg --dir "$PLUGIN_MANAGER_PACKAGE_DIR" --packagelist >"$package_names/plugin-manager" &
+plugin_manager_names=$!
+wait "$engine_names"
+wait "$denial_names"
+wait "$plugin_manager_names"
+engine_package="$(<"$package_names/engine")"
+denial_package="$(<"$package_names/denial")"
+plugin_manager_package="$(<"$package_names/plugin-manager")"
+rm -rf --one-file-system -- "$package_names"
+for package in "$engine_package" "$denial_package" "$plugin_manager_package"; do
+  [[ "$package" == /*.pkg.tar.* && "$package" != *$'\n'* ]] || {
+    printf 'package-denial-arch: unexpected package path from makepkg: %s\n' "$package" >&2
+    exit 1
+  }
+done
 expected_engine_sha256="$(
   cut -d' ' -f1 \
     < "$ROOT/prebuilt/flutter-engine/$engine_platform-release/libflutter_engine.so.sha256"
@@ -111,7 +132,7 @@ validate_engine_package() {
       return 1
     }
   bsdtar -xOf "$package" .PKGINFO \
-    | grep -Fqx 'provides = denial-flutter-engine-abi=3.47.5.denial2' \
+    | grep -Fqx 'provides = denial-flutter-engine-abi=3.47.5.denial3' \
     || {
       printf 'package-denial-arch: engine package has the wrong ABI capability\n' >&2
       return 1
@@ -145,7 +166,8 @@ validate_denial_package() (
   # the evidence being checked.
   bsdtar -xpf "$package" -C "$validation_root"
   for executable in \
-    deniald denialctl denial-portal denial-session denial-settings; do
+    deniald denialctl denial-portal denial-session denial-settings \
+    denial-polkit-agent; do
     [[ -x "$validation_root/usr/bin/$executable" ]] \
       || {
         printf 'package-denial-arch: packaged executable is missing: usr/bin/%s\n' \
@@ -279,13 +301,10 @@ validate_plugin_manager_package() (
   validation_root="$(mktemp -d "$MAKEPKG_ROOT/validate-plugin-manager.XXXXXX")"
   trap 'rm -rf --one-file-system -- "$validation_root"' EXIT
   bsdtar -xpf "$package" -C "$validation_root"
-  for executable in denial-plugin-manager denial-plugins; do
-    [[ -x "$validation_root/usr/bin/$executable" ]] || {
-      printf 'package-denial-arch: Plugin Manager executable is missing: %s\n' \
-        "$executable" >&2
-      return 1
-    }
-  done
+  [[ -x "$validation_root/usr/bin/denial-plugins" ]] || {
+    printf 'package-denial-arch: Plugin Manager backend is missing\n' >&2
+    return 1
+  }
   [[ -f "$validation_root/usr/lib/denial/plugin-build-kit/kit.json" ]] || {
     printf 'package-denial-arch: Plugin Manager build kit is missing\n' >&2
     return 1
@@ -305,43 +324,77 @@ validate_plugin_manager_package() (
   }
 )
 
-if [[ ! -f "$engine_package" || "$REBUILD_ENGINE_PACKAGE" == 1 ]]; then
-  DENIAL_PACKAGE_PAYLOAD_ROOT="$STAGE_ROOT/denial-flutter-engine" makepkg \
-    --dir "$ENGINE_PACKAGE_DIR" \
+package_engine() {
+  if [[ ! -f "$engine_package" || "$REBUILD_ENGINE_PACKAGE" == 1 ]]; then
+    DENIAL_PACKAGE_PAYLOAD_ROOT="$STAGE_ROOT/denial-flutter-engine" makepkg \
+      --dir "$ENGINE_PACKAGE_DIR" \
+      --force \
+      --cleanbuild \
+      --clean \
+      --noconfirm
+    validate_engine_package "$engine_package"
+  else
+    validate_engine_package "$engine_package"
+    printf 'Reusing validated Flutter generation package: %s\n' "$engine_package"
+  fi
+}
+
+# The exact engine dependency is the package built beside it, not a package
+# installed into the developer's live Pacman root, so Denial skips the
+# dependency check. Both metadata records are validated after the build and
+# installed together in Stage 1.
+package_denial() {
+  DENIAL_PACKAGE_PAYLOAD_ROOT="$STAGE_ROOT/denial" makepkg \
+    --dir "$DENIAL_PACKAGE_DIR" \
     --force \
     --cleanbuild \
     --clean \
+    --nodeps \
     --noconfirm
-  validate_engine_package "$engine_package"
-else
-  validate_engine_package "$engine_package"
-  printf 'Reusing validated Flutter generation package: %s\n' "$engine_package"
-fi
+  validate_denial_package "$denial_package"
+}
 
-# The exact engine dependency is the package built immediately above, not a
-# package installed into the developer's live Pacman root. Validate both
-# package metadata records after the build and install them together in Stage 1.
-DENIAL_PACKAGE_PAYLOAD_ROOT="$STAGE_ROOT/denial" makepkg \
-  --dir "$DENIAL_PACKAGE_DIR" \
-  --force \
-  --cleanbuild \
-  --clean \
-  --nodeps \
-  --noconfirm
+package_plugin_manager() {
+  DENIAL_PACKAGE_PAYLOAD_ROOT="$STAGE_ROOT/denial-plugin-manager" makepkg \
+    --dir "$PLUGIN_MANAGER_PACKAGE_DIR" \
+    --force \
+    --cleanbuild \
+    --clean \
+    --nodeps \
+    --noconfirm
+  validate_plugin_manager_package "$plugin_manager_package"
+}
 
-denial_package="$(makepkg --dir "$DENIAL_PACKAGE_DIR" --packagelist)"
-DENIAL_PACKAGE_PAYLOAD_ROOT="$STAGE_ROOT/denial-plugin-manager" makepkg \
-  --dir "$PLUGIN_MANAGER_PACKAGE_DIR" \
-  --force \
-  --cleanbuild \
-  --clean \
-  --nodeps \
-  --noconfirm
-plugin_manager_package="$(
-  makepkg --dir "$PLUGIN_MANAGER_PACKAGE_DIR" --packagelist
-)"
-validate_denial_package "$denial_package"
-validate_plugin_manager_package "$plugin_manager_package"
+# The three packages share no sources and build in their own folders below
+# BUILDDIR, so they build and validate side by side, each into its own log.
+package_logs="$(mktemp -d "$MAKEPKG_ROOT/logs.XXXXXX")"
+package_pids=()
+# Invoked indirectly by the EXIT trap below.
+# shellcheck disable=SC2329
+stop_packaging() {
+  local pid
+  for pid in "${package_pids[@]}"; do
+    kill -- "$pid" 2>/dev/null || true
+  done
+  rm -rf --one-file-system -- "$package_logs"
+}
+trap stop_packaging EXIT
+package_steps=(engine denial plugin_manager)
+for package_step in "${package_steps[@]}"; do
+  "package_$package_step" >"$package_logs/$package_step.log" 2>&1 &
+  package_pids+=("$!")
+done
+package_status=0
+for index in "${!package_pids[@]}"; do
+  package_result=0
+  wait "${package_pids[$index]}" || package_result=$?
+  package_step="${package_steps[$index]}"
+  printf '\n--- %s package (exit %s) ---\n' "${package_step//_/ }" "$package_result"
+  cat -- "$package_logs/$package_step.log"
+  ((package_result == 0)) || package_status=$package_result
+done
+package_pids=()
+((package_status == 0)) || exit "$package_status"
 
 printf '\nArch packages ready:\n'
 printf '%s\n' "$engine_package"

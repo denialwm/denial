@@ -1,7 +1,7 @@
 import 'dart:math' as math;
 
 import 'package:flutter/material.dart'
-    show CircularProgressIndicator, Icons, IconData, Tooltip;
+    show CircularProgressIndicator, Icons, IconData;
 import 'package:flutter/foundation.dart' show ValueListenable;
 import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart';
@@ -103,7 +103,8 @@ class QuickSettingsTiles extends StatelessWidget {
         // Closing, the lowest rows drain first, all of it before the
         // shade's blur fades.
         Widget reveal(int index, Widget child, {required (int, int) cell}) {
-          final progress = expansionProgress;
+          final progress =
+              LiquidRevealProgress.maybeOf(context) ?? expansionProgress;
           if (progress == null) return child;
           final (row, column) = cell;
           return WaterReveal(
@@ -339,7 +340,7 @@ class _QuickTileState extends State<QuickTile>
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
-    _pour.reduced = MediaQuery.disableAnimationsOf(context);
+    _pour.reduced = liquidMotionReducedOf(context);
     final reveal = LiquidRevealScope.maybeOf(context);
     if (reveal != _reveal) {
       _reveal?.removeListener(_revealChanged);
@@ -1131,38 +1132,35 @@ class _RoundButtonState extends State<_RoundButton> {
       button: true,
       enabled: enabled,
       label: widget.label,
-      child: Tooltip(
-        message: widget.label,
-        child: FocusableActionDetector(
-          enabled: enabled,
-          mouseCursor: enabled
-              ? SystemMouseCursors.click
-              : SystemMouseCursors.basic,
-          onShowFocusHighlight: (focused) => setState(() => _focused = focused),
-          shortcuts: const <ShortcutActivator, Intent>{
-            SingleActivator(LogicalKeyboardKey.enter): ActivateIntent(),
-            SingleActivator(LogicalKeyboardKey.space): ActivateIntent(),
-          },
-          actions: <Type, Action<Intent>>{
-            ActivateIntent: CallbackAction<ActivateIntent>(
-              onInvoke: (_) {
-                widget.onPressed?.call();
-                return null;
-              },
-            ),
-          },
-          child: GestureDetector(
-            behavior: HitTestBehavior.opaque,
-            onTap: widget.onPressed,
-            child: ShellBackdropBlur(
-              blur:
-                  theme.transparencyMode == ShellTransparencyMode.glass &&
-                  theme.effectivePanelOpacity < 1,
-              separateChild: true,
-              borderRadius: radius,
-              clipUnfiltered: false,
-              child: surface,
-            ),
+      child: FocusableActionDetector(
+        enabled: enabled,
+        mouseCursor: enabled
+            ? SystemMouseCursors.click
+            : SystemMouseCursors.basic,
+        onShowFocusHighlight: (focused) => setState(() => _focused = focused),
+        shortcuts: const <ShortcutActivator, Intent>{
+          SingleActivator(LogicalKeyboardKey.enter): ActivateIntent(),
+          SingleActivator(LogicalKeyboardKey.space): ActivateIntent(),
+        },
+        actions: <Type, Action<Intent>>{
+          ActivateIntent: CallbackAction<ActivateIntent>(
+            onInvoke: (_) {
+              widget.onPressed?.call();
+              return null;
+            },
+          ),
+        },
+        child: GestureDetector(
+          behavior: HitTestBehavior.opaque,
+          onTap: widget.onPressed,
+          child: ShellBackdropBlur(
+            blur:
+                theme.transparencyMode == ShellTransparencyMode.glass &&
+                theme.effectivePanelOpacity < 1,
+            separateChild: true,
+            borderRadius: radius,
+            clipUnfiltered: false,
+            child: surface,
           ),
         ),
       ),

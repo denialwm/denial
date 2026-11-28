@@ -144,6 +144,15 @@ pub(super) fn run(options: Options) -> Result<(), Box<dyn Error>> {
         None
     };
 
+    // Before this login takes the display, let the previous login's session
+    // services finish stopping, so the session target starts them afresh.
+    if runtime_limit == RuntimeLimit::UntilLogout
+        && options.wayland
+        && let Err(error) = finish_previous_graphical_session()
+    {
+        warn!(%error, "starting the graphical session while the previous one may still be stopping");
+    }
+
     let preserve_predecessor = preserves_predecessor_kms_state(
         runtime_limit,
         denial_core::environment::flag("DENIAL_NO_PREDECESSOR"),
@@ -353,7 +362,7 @@ pub(super) fn run(options: Options) -> Result<(), Box<dyn Error>> {
                     }
                     _ => return,
                 };
-                state.lifecycle.request_shutdown(reason);
+                session_end::begin(state, session_end::SessionEndGoal::Exit(reason));
             },
         )?;
         event_loop.handle().insert_source(
@@ -899,7 +908,7 @@ pub(super) fn run(options: Options) -> Result<(), Box<dyn Error>> {
         {
             if let Some(arguments) = plugin_bundle::resume_arguments() {
                 if let Err(error) =
-                    runtime.start_startup_application(arguments, "dev.denial.PluginManager.desktop")
+                    runtime.start_startup_application(arguments, "org.denialwm.Settings.desktop")
                 {
                     warn!(%error, "could not start the plugin rebuild after a Denial update");
                 }

@@ -23,7 +23,9 @@ use tracing::warn;
 use denial_core::portal_protocol::{DesktopColorSchemePreference, DesktopThemeSnapshot};
 use denial_core::topology::OutputTransform;
 
-use super::window_layout::WindowLayoutKind;
+use super::window_layout::{
+    DEFAULT_SCROLLING_COLUMN_FRACTION, MIN_SCROLLING_COLUMN_FRACTION, WindowLayoutKind,
+};
 
 pub(super) const SETTINGS_SCHEMA_VERSION: u64 = 30;
 pub(super) const MIN_WORKSPACE_COUNT: u8 = 2;
@@ -860,6 +862,13 @@ impl SettingsManager {
         parse_keyboard_resize_step(&self.document).unwrap_or_default()
     }
 
+    /// The width of a new scrolling-layout column, as a fraction of the work
+    /// area.
+    pub(super) fn scrolling_layout_default_column_width(&self) -> f64 {
+        parse_scrolling_layout_default_column_width(&self.document)
+            .unwrap_or(DEFAULT_SCROLLING_COLUMN_FRACTION)
+    }
+
     pub(super) fn window_layout_kind(&self) -> WindowLayoutKind {
         // Authoritative documents are validated before load/commit. Keep the
         // fallback defensive for the safe in-memory defaults used after an
@@ -881,6 +890,38 @@ impl SettingsManager {
             .get("lockScreen")
             .and_then(Value::as_object)
             .and_then(|lock| lock.get("fingerprintUnlock"))
+            .and_then(Value::as_bool)
+            .unwrap_or(true)
+    }
+
+    /// The locked phone keeps its clock on the always-on display, where the
+    /// device has one. On by default.
+    pub(super) fn always_on_display(&self) -> bool {
+        self.lock_screen_flag("alwaysOnDisplay")
+    }
+
+    /// With the always-on display off, the dark phone still shows where its
+    /// under-display fingerprint sensor is. On by default.
+    pub(super) fn fingerprint_while_dark(&self) -> bool {
+        self.lock_screen_flag("fingerprintWhileDark")
+    }
+
+    /// A live wallpaper pauses while an app shows over it, translucent or
+    /// not (`appearance.pauseLiveWallpaperUnderApps`). Off by default.
+    pub(super) fn pause_wallpaper_under_apps(&self) -> bool {
+        self.document
+            .get("appearance")
+            .and_then(Value::as_object)
+            .and_then(|appearance| appearance.get("pauseLiveWallpaperUnderApps"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+    }
+
+    fn lock_screen_flag(&self, key: &str) -> bool {
+        self.document
+            .get("lockScreen")
+            .and_then(Value::as_object)
+            .and_then(|lock| lock.get(key))
             .and_then(Value::as_bool)
             .unwrap_or(true)
     }
@@ -1047,6 +1088,7 @@ impl SettingsManager {
         parse_apps_scale(&incoming)?;
         parse_window_layout_kind(&incoming)?;
         parse_keyboard_resize_step(&incoming)?;
+        parse_scrolling_layout_default_column_width(&incoming)?;
         parse_scrolling_layout_wheel_settings(&incoming)?;
         parse_scrolling_layout_preserve_swap_sizes(&incoming)?;
         parse_workspace_settings(&incoming)?;
@@ -1426,15 +1468,16 @@ impl Default for WorkspaceSettings {
     }
 }
 
+/// Rotation stays locked until the user turns automatic rotation on.
 fn rotation_lock_enabled(document: &Map<String, Value>) -> Result<bool, SettingsError> {
     let Some(value) = document.get("rotationLock") else {
-        return Ok(false);
+        return Ok(true);
     };
     let value = value
         .as_object()
         .ok_or_else(|| SettingsError::Document("rotationLock must be an object".to_owned()))?;
     match value.get("enabled") {
-        None => Ok(false),
+        None => Ok(true),
         Some(Value::Bool(enabled)) => Ok(*enabled),
         _ => Err(SettingsError::Document(
             "rotationLock.enabled must be a boolean".to_owned(),
@@ -1564,6 +1607,7 @@ fn parse_document(bytes: &[u8]) -> Result<ParsedSettingsDocument, SettingsError>
     };
     set_window_layout_kind(&mut document, window_layout)?;
     parse_keyboard_resize_step(&document)?;
+    parse_scrolling_layout_default_column_width(&document)?;
     let had_scrolling_layout_preserve_swap_sizes = document
         .get("layout")
         .and_then(Value::as_object)
@@ -1728,7 +1772,7 @@ fn seed_mobile_appearance(document: &mut Map<String, Value>) {
             "opacity": 0.2,
             "windowOpacity": 0.5,
             "appPanelOpacity": 0.4,
-            "blurSigma": 26.1,
+            "blurSigma": 15.9,
         }),
     );
 }
@@ -1908,6 +1952,28 @@ fn parse_keyboard_resize_step(
             "layout.keyboardResizeStep must be a positive pixel amount (up to 32768, e.g. \"32px\") or percentage (up to 100%, e.g. \"10%\")".to_owned(),
         )
     })
+}
+
+fn parse_scrolling_layout_default_column_width(
+    document: &Map<String, Value>,
+) -> Result<f64, SettingsError> {
+    let Some(value) = document
+        .get("layout")
+        .and_then(Value::as_object)
+        .and_then(|layout| layout.get("scrollingLayoutDefaultColumnWidth"))
+    else {
+        return Ok(DEFAULT_SCROLLING_COLUMN_FRACTION);
+    };
+    value
+        .as_f64()
+        .filter(|width| {
+            width.is_finite() && (MIN_SCROLLING_COLUMN_FRACTION..=1.0).contains(width)
+        })
+        .ok_or_else(|| {
+            SettingsError::Document(format!(
+                "layout.scrollingLayoutDefaultColumnWidth must be a fraction of the screen from {MIN_SCROLLING_COLUMN_FRACTION} to 1 (e.g. 0.5)"
+            ))
+        })
 }
 
 fn parse_window_layout_kind(

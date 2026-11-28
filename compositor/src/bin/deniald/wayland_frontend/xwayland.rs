@@ -12,6 +12,7 @@ use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
 use smithay::reexports::calloop::{EventLoop, LoopHandle, RegistrationToken};
 use smithay::reexports::wayland_server::Resource;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
+use smithay::reexports::wayland_server::backend::ClientId;
 use smithay::reexports::wayland_server::{Client, DisplayHandle};
 use smithay::utils::{Logical, Point, Rectangle, SERIAL_COUNTER, Size};
 use smithay::wayland::compositor::{CompositorClientState, add_pre_commit_hook, with_states};
@@ -41,6 +42,7 @@ use super::focus::request_keyboard_focus;
 use super::window_management::activate_window;
 use super::window_management::{
     ManagedClientStateRequest, apply_managed_client_state_request, managed_client_grab_allowed,
+    store_client_restore_geometry,
 };
 #[cfg(feature = "flutter")]
 use super::window_management::{
@@ -159,6 +161,11 @@ impl XWaylandState {
         self.active
             .as_ref()
             .map(|active| OsString::from(format!(":{}", active.display)))
+    }
+
+    /// Xwayland's own Wayland connection.
+    pub(super) fn client_id(&self) -> Option<ClientId> {
+        self.active.as_ref().map(|active| active.client.id())
     }
 
     pub(super) fn raise_windows(&mut self, windows: &[Window]) {
@@ -985,6 +992,7 @@ fn map_x11_window(state: &mut RuntimeState, surface: X11Surface, override_redire
         if let Some((_, restored)) = restored_record {
             queue_restored_window_state(state, &window, restored, configured);
         }
+        import_x11_client_state(state, &window, &surface);
     }
 
     if !override_redirect {
@@ -1047,6 +1055,35 @@ fn set_x11_above(state: &mut RuntimeState, surface: &X11Surface, above: bool) {
             }
         }
     }
+}
+
+/// Applies the fullscreen or maximized state an X11 window set before it was
+/// mapped, once it is both mapped and joined to its Wayland surface, the later
+/// of the two. EWMH lets a client set `_NET_WM_STATE` before mapping; games
+/// and Steam's Big Picture start fullscreen that way and send no request
+/// afterwards, so without this they kept a normal window under the shell's
+/// bar. The window's first geometry becomes the one it returns to.
+fn import_x11_client_state(state: &mut RuntimeState, window: &Window, surface: &X11Surface) {
+    let Some(root) = surface.wl_surface() else {
+        return;
+    };
+    let request = if surface.is_fullscreen() {
+        ManagedClientStateRequest::Fullscreen(None)
+    } else if surface.is_maximized() {
+        ManagedClientStateRequest::Maximize
+    } else {
+        return;
+    };
+    let current = state.frontend().window_geometry_target(window);
+    if current.size.w > 0 && current.size.h > 0 {
+        store_client_restore_geometry(state, &root, current);
+    }
+    info!(
+        window = surface.window_id(),
+        fullscreen = surface.is_fullscreen(),
+        "applying the state an X11 window set before it was mapped"
+    );
+    apply_managed_client_state_request(state, window, request);
 }
 
 /// Pins a window that asked to stay above before it was shown, once it has
@@ -1164,19 +1201,19 @@ impl XWaylandShellHandler for RuntimeState {
                 .find(|window| window.x11_surface() == Some(&surface))
                 .cloned()
         };
-        if let Some(window) = mapped_window {
+        if let Some(window) = mapped_window.as_ref() {
             // Xwayland may map the X11 window before its wl_surface becomes
             // associated. The initial map cannot index a root surface in that
             // ordering, so finish the one-time membership update here.
-            frontend.update_window_output_membership(&window);
+            frontend.update_window_output_membership(window);
             if !surface.is_override_redirect() {
-                frontend.announce_foreign_toplevel(&window);
+                frontend.announce_foreign_toplevel(window);
             }
             #[cfg(feature = "flutter")]
             import_x11_above(frontend, &surface);
-            frontend.reconcile_window_layout(&window);
+            frontend.reconcile_window_layout(window);
             #[cfg(feature = "flutter")]
-            frontend.configure_mobile_window(&window);
+            frontend.configure_mobile_window(window);
         }
         #[cfg(feature = "flutter")]
         let focused = matches!(
@@ -1191,6 +1228,11 @@ impl XWaylandShellHandler for RuntimeState {
             surface = ?wl_surface.id(),
             "associated X11 window with Wayland surface"
         );
+        if let Some(window) = mapped_window.as_ref()
+            && !surface.is_override_redirect()
+        {
+            import_x11_client_state(self, window, &surface);
+        }
         #[cfg(feature = "flutter")]
         if focused {
             self.window_events

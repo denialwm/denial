@@ -15,6 +15,14 @@ final displayLayoutProvider =
       DisplayLayoutController.new,
     );
 
+/// An edge a shell plugin reserves besides the system bar: the outputs by
+/// name, none for the compositor's default.
+typedef ShellEdgeReservation = ({
+  SystemBarSide side,
+  double thickness,
+  List<String> outputNames,
+});
+
 class DisplayLayoutController extends Notifier<DisplayLayout?>
     with NotifierLifecycle<DisplayLayout?> {
   @override
@@ -56,6 +64,7 @@ class DisplayLayoutController extends Notifier<DisplayLayout?>
     _configuredThickness = null;
     _configuredMaximizePadding = null;
     _configuredShellScales = const <String, double>{};
+    _configuredReservations = const <ShellEdgeReservation>[];
     _desktopPanels = true;
     _sentOutputWorkAreas.clear();
     _buildGeneration = beginBuildGeneration();
@@ -106,6 +115,8 @@ class DisplayLayoutController extends Notifier<DisplayLayout?>
   double? _configuredThickness;
   double? _configuredMaximizePadding;
   Map<String, double> _configuredShellScales = const <String, double>{};
+  List<ShellEdgeReservation> _configuredReservations =
+      const <ShellEdgeReservation>[];
   bool _desktopPanels = true;
 
   /// What each output was last told of its own bar thickness and padding;
@@ -210,6 +221,7 @@ class DisplayLayoutController extends Notifier<DisplayLayout?>
         monitorIds: ordered,
         systemBarThickness: previous.systemBarThickness,
         maximizePadding: previous.maximizePadding,
+        reservations: previous.edgeReservations,
       );
     } on Object {
       resolved = null;
@@ -253,7 +265,11 @@ class DisplayLayoutController extends Notifier<DisplayLayout?>
     required double maximizePadding,
     Map<String, double> shellScales = const <String, double>{},
     bool desktopPanels = true,
+    List<ShellEdgeReservation> reservations = const <ShellEdgeReservation>[],
   }) {
+    _configuredReservations = List<ShellEdgeReservation>.unmodifiable(
+      reservations,
+    );
     _configuredSide = side;
     _configuredOutputNames = List<String>.unmodifiable(outputNames);
     _configuredThickness = systemBarThickness;
@@ -287,6 +303,27 @@ class DisplayLayoutController extends Notifier<DisplayLayout?>
             currentMonitorIds: layout.effectiveSystemBarMonitorIds,
             mainMonitorId: layout.mainOutput?.monitorId,
           );
+    final hosts = layout.outputs
+        .where((output) => !output.inputOnly)
+        .map((output) => (monitorId: output.monitorId, name: output.name))
+        .toList(growable: false);
+    final reservations = <EdgeReservation>[
+      for (var index = 0; index < _configuredReservations.length; index += 1)
+        EdgeReservation(
+          side: _configuredReservations[index].side,
+          thickness: _configuredReservations[index].thickness,
+          monitorIds: List<int>.unmodifiable(
+            resolveSystemBarMonitorIds(
+              outputs: hosts,
+              outputNames: _configuredReservations[index].outputNames,
+              currentMonitorIds: index < layout.edgeReservations.length
+                  ? layout.edgeReservations[index].monitorIds
+                  : const <int>[],
+              mainMonitorId: layout.mainOutput?.monitorId,
+            ),
+          ),
+        ),
+    ];
     final configured = layout.copyWithSystemBar(
       side: side,
       monitorIds: monitorIds,
@@ -294,6 +331,7 @@ class DisplayLayoutController extends Notifier<DisplayLayout?>
           ? 0
           : _configuredThickness ?? layout.systemBarThickness,
       windowPadding: _configuredMaximizePadding ?? layout.maximizePadding,
+      reservations: reservations,
     );
     return configured.withShellMetrics(_shellMetrics(configured));
   }
@@ -321,6 +359,10 @@ class DisplayLayoutController extends Notifier<DisplayLayout?>
           scale,
           output.scale,
         ),
+        reservationThicknesses: List<double>.unmodifiable([
+          for (final reservation in layout.edgeReservations)
+            ShellScale.length(reservation.thickness, scale, output.scale),
+        ]),
       );
     }
     return metrics;
@@ -330,6 +372,7 @@ class DisplayLayoutController extends Notifier<DisplayLayout?>
     return left.systemBarSide == right.systemBarSide &&
         left.systemBarThickness == right.systemBarThickness &&
         left.maximizePadding == right.maximizePadding &&
+        listEquals(left.edgeReservations, right.edgeReservations) &&
         listEquals(
           left.effectiveSystemBarMonitorIds,
           right.effectiveSystemBarMonitorIds,
@@ -352,6 +395,8 @@ class DisplayLayoutController extends Notifier<DisplayLayout?>
               monitorId: output.monitorId,
               systemBarThickness: metrics?.systemBarThickness,
               maximizePadding: metrics?.maximizePadding,
+              reservationThicknesses:
+                  metrics?.reservationThicknesses ?? const <double>[],
             )
             .then<void>((_) {}, onError: (Object _) {}),
       );
@@ -378,6 +423,7 @@ class DisplayLayoutController extends Notifier<DisplayLayout?>
         monitorIds: configured.effectiveSystemBarMonitorIds,
         systemBarThickness: configured.systemBarThickness,
         maximizePadding: configured.maximizePadding,
+        reservations: configured.edgeReservations,
       );
     } on Object {
       // Persisted policy is applied locally even when the native bridge is

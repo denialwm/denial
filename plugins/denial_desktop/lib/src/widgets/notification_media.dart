@@ -129,12 +129,11 @@ class NotificationArtwork extends ConsumerWidget {
     final imagePath = _localImagePath(notification.imagePath);
     Widget content;
     if (preferContentImage && image != null) {
-      content = Stack(
-        fit: StackFit.expand,
-        children: [
-          NotificationAppIcon(notification: notification),
-          _RawNotificationImage(image: image),
-        ],
+      // The app icon stands in only until the image decodes, or when it
+      // cannot: under a transparent image it would show through as a plate.
+      content = _RawNotificationImage(
+        image: image,
+        placeholder: NotificationAppIcon(notification: notification),
       );
     } else if (preferContentImage && imagePath != null) {
       final cacheSize = (size * MediaQuery.devicePixelRatioOf(context))
@@ -192,9 +191,10 @@ String? _localImagePath(String value) {
 }
 
 class _RawNotificationImage extends StatefulWidget {
-  const _RawNotificationImage({required this.image});
+  const _RawNotificationImage({required this.image, required this.placeholder});
 
   final DesktopNotificationImageData image;
+  final Widget placeholder;
 
   @override
   State<_RawNotificationImage> createState() => _RawNotificationImageState();
@@ -276,7 +276,7 @@ class _RawNotificationImageState extends State<_RawNotificationImage> {
   Widget build(BuildContext context) {
     final decoded = _decoded;
     if (decoded == null) {
-      return const SizedBox.expand();
+      return widget.placeholder;
     }
     return RawImage(
       image: decoded,

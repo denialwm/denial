@@ -6,6 +6,7 @@ import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../launcher/home_surface.dart';
+import '../../widgets/app_flight_layer.dart' show appLaunchGrowthProvider;
 import '../../widgets/shade/shade_expansion_motion.dart';
 import '../../widgets/shade/shade_progress.dart';
 
@@ -41,10 +42,16 @@ class MobileLauncherLayer extends ConsumerWidget {
     final shade = ref.watch(shadeProgressProvider);
     final showsHome = ref.read(referenceShellProvider.notifier).deck.showsHome;
     final opacity = _HomeContentOpacity(
-      first: contentOpacity,
-      // The frost fades the home content itself and then hides it; fading
-      // the content too would composite it through a layer on every frame.
-      next: shadeFrostOccludes(context)
+      first: _HomeContentOpacity(
+        first: contentOpacity,
+        next: ref.watch(_launchFadeProvider),
+      ),
+      // A sheet of glass slides over home as it is. The frost fades the home
+      // content itself and then hides it; fading the content too would
+      // composite it through a layer on every frame.
+      next: ref.watch(shadeSheetProvider)
+          ? kAlwaysCompleteAnimation
+          : shadeFrostOccludes(context, ref)
           ? shade.drive(_hiddenOnceCovered)
           : ReverseAnimation(shade),
     );
@@ -72,6 +79,16 @@ class MobileLauncherLayer extends ConsumerWidget {
     );
   }
 }
+
+/// Home's clock and icons fade out as an app opening from home grows,
+/// gone by the time it covers half the way to the full screen.
+final _launchFadeProvider = Provider<Animation<double>>(
+  (ref) => Animation.fromValueListenable(
+    ref.watch(appLaunchGrowthProvider),
+    transformer: (growth) =>
+        1 - const Interval(0.05, 0.55, curve: Curves.easeOut).transform(growth),
+  ),
+);
 
 final _hiddenOnceCovered = Animatable<double>.fromCallback(
   (progress) => ColorOsShadeMotion.blurFraction(progress) >= 1 ? 0.0 : 1.0,

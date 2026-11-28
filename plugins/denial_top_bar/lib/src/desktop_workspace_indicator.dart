@@ -77,7 +77,7 @@ class _WorkspaceRail extends StatelessWidget {
               child: _WorkspaceActiveLens(
                 workspace: active,
                 horizontal: horizontal,
-                reduceMotion: reduceMotion,
+                reduceMotion: liquidMotionReducedOf(context),
               ),
             ),
           ),
@@ -255,41 +255,38 @@ class _WorkspaceIndicatorButton extends StatelessWidget {
     final itemSize = horizontal
         ? const Size(_WorkspaceRail._itemExtent, _WorkspaceRail._crossExtent)
         : const Size(_WorkspaceRail._crossExtent, _WorkspaceRail._itemExtent);
-    return Tooltip(
-      message: label,
-      child: Semantics(
-        button: true,
-        selected: active,
-        label: label,
-        onTap: onPressed,
-        child: ExcludeSemantics(
-          child: Material(
-            color: Colors.transparent,
-            child: InkWell(
-              borderRadius: theme.borderRadius(999),
-              mouseCursor: context.presentationServices.linkCursor,
-              splashFactory: NoSplash.splashFactory,
-              overlayColor: WidgetStateProperty.resolveWith((states) {
-                if (states.contains(WidgetState.focused)) {
-                  return theme.accent.withValues(alpha: 0.12);
-                }
-                if (states.contains(WidgetState.hovered) ||
-                    states.contains(WidgetState.pressed)) {
-                  return theme.accent.withValues(alpha: 0.08);
-                }
-                return Colors.transparent;
-              }),
-              onTap: onPressed,
-              child: SizedBox(
-                width: itemSize.width,
-                height: itemSize.height,
-                child: Center(
-                  child: AnimatedDefaultTextStyle(
-                    duration: Motion.pill,
-                    curve: Motion.standard,
-                    style: textStyle,
-                    child: Text('$workspace', maxLines: 1),
-                  ),
+    return Semantics(
+      button: true,
+      selected: active,
+      label: label,
+      onTap: onPressed,
+      child: ExcludeSemantics(
+        child: Material(
+          color: Colors.transparent,
+          child: InkWell(
+            borderRadius: theme.borderRadius(999),
+            mouseCursor: context.presentationServices.linkCursor,
+            splashFactory: NoSplash.splashFactory,
+            overlayColor: WidgetStateProperty.resolveWith((states) {
+              if (states.contains(WidgetState.focused)) {
+                return theme.accent.withValues(alpha: 0.12);
+              }
+              if (states.contains(WidgetState.hovered) ||
+                  states.contains(WidgetState.pressed)) {
+                return theme.accent.withValues(alpha: 0.08);
+              }
+              return Colors.transparent;
+            }),
+            onTap: onPressed,
+            child: SizedBox(
+              width: itemSize.width,
+              height: itemSize.height,
+              child: Center(
+                child: AnimatedDefaultTextStyle(
+                  duration: Motion.pill,
+                  curve: Motion.standard,
+                  style: textStyle,
+                  child: Text('$workspace', maxLines: 1),
                 ),
               ),
             ),

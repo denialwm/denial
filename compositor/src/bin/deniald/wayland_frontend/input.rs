@@ -1375,7 +1375,7 @@ pub(in super::super) fn init_libinput(
     // do not. Keep one reference beside the event source so the session
     // lifecycle can suspend the old descriptors and reopen them on activation.
     let lifecycle_context = context.clone();
-    let backend = LibinputBatchSource::new(LibinputInputBackend::new(context));
+    let backend = LibinputBatchSource::new(context);
     event_loop
         .handle()
         .insert_source(backend, |event, batch, state| {
@@ -1415,6 +1415,28 @@ impl WaylandFrontend {
     }
 }
 
+/// KEY_VOLUMEDOWN and KEY_VOLUMEUP with the XKB offset.
+#[cfg(feature = "flutter")]
+const VOLUME_KEYS: [u32; 2] = [114 + 8, 115 + 8];
+
+/// Whether the mobile shell's phone panel is dark. Only the power button and
+/// KEY_WAKEUP light it then: volume keys and shoulder triggers brushed in a
+/// pocket must not.
+#[cfg(feature = "flutter")]
+pub(super) fn phone_panel_dark(state: &RuntimeState) -> bool {
+    state
+        .wayland
+        .as_ref()
+        .and_then(|frontend| frontend.phone_output())
+        .is_some_and(|output| {
+            !state
+                .output_power_requests
+                .get(&output.id)
+                .copied()
+                .unwrap_or(output.powered)
+        })
+}
+
 #[cfg(feature = "flutter")]
 fn process_keyboard_transition(
     state: &mut RuntimeState,
@@ -1422,7 +1444,11 @@ fn process_keyboard_transition(
     key_state: KeyState,
     time: InputTime,
 ) -> bool {
-    state.note_user_activity();
+    // A volume key on a dark phone still changes the volume, as for music
+    // in a pocket, but it is no activity: it lights nothing.
+    if !(VOLUME_KEYS.contains(&keycode.raw()) && phone_panel_dark(state)) {
+        state.note_user_activity();
+    }
     if intercept_native_escape(state, keycode.raw(), key_state) {
         return true;
     }
@@ -1847,6 +1873,7 @@ fn process_input_event(
     #[cfg(feature = "flutter")]
     let pointer_kinds = state.input_devices.pointer_kinds();
     if let InputEvent::DeviceAdded { device } = &mut event {
+        info!(device = %device.name(), node = device.sysname(), "input device added");
         tablet_clients_changed = tablet::register_device(state, device);
         #[cfg(feature = "flutter")]
         if Device::has_capability(device, DeviceCapability::Touch) {
@@ -1913,6 +1940,7 @@ fn process_input_event(
     }
 
     if let InputEvent::DeviceRemoved { device } = &event {
+        info!(device = %device.name(), node = device.sysname(), "input device removed");
         #[cfg(feature = "flutter")]
         state.power_button.remove_device(device.sysname());
         tablet_clients_changed = tablet::unregister_device(state, device);

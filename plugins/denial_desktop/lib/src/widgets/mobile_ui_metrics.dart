@@ -10,6 +10,10 @@ import 'shade/shade_reference_geometry.dart';
 /// [visual] for the same reason or their apparent size changes between a
 /// heads-up notification and the notification shade.
 final class MobileUiMetrics {
+  /// How dark a full-screen sheet of glass on a phone is, such as home's
+  /// app drawer and the shade, so they read as one material.
+  static const double sheetDarkness = 0.55;
+
   const MobileUiMetrics._(this._visualScale);
 
   factory MobileUiMetrics.of(BuildContext context) =>
@@ -18,6 +22,21 @@ final class MobileUiMetrics {
   final double _visualScale;
 
   double visual(double dimension) => dimension * _visualScale;
+
+  /// Which way a notification swipes away. A tablet keeps it toward the
+  /// start edge: its landscape shade has the controls column at the end,
+  /// where a card swiped that way would stay in view. A phone takes both.
+  /// Measured in the shell's logical pixels: the shade lays out a scaled
+  /// reference viewport, so its size is scaled back first. At the handheld
+  /// density of 225 logical pixels an inch a large phone is about 610 wide;
+  /// the smallest tablets are well past 800.
+  static DismissDirection notificationDismissDirection(BuildContext context) {
+    final screen =
+        MediaQuery.sizeOf(context) * ShadeReferenceGeometry.scaleOf(context);
+    return screen.shortestSide >= 800
+        ? DismissDirection.endToStart
+        : DismissDirection.horizontal;
+  }
 
   EdgeInsets visualInsets({
     double left = 0,

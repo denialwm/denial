@@ -12,7 +12,6 @@ import os
 from pathlib import Path
 import re
 import shutil
-import stat
 import subprocess
 import sys
 from urllib.parse import unquote, urljoin, urlparse
@@ -185,25 +184,6 @@ def link(source, destination):
                            target_is_directory=source.is_dir())
 
 
-def prune_compiled_tool_dependency(package):
-    """Retain Pub's package marker and notices after snapshot compilation."""
-    # Nix store sources are read-only. These are private output copies, so make
-    # their directories writable while reducing the compiled dependency tree.
-    for path in [package, *package.rglob('*')]:
-        if not path.is_symlink():
-            path.chmod(path.stat().st_mode | stat.S_IWUSR)
-    for child in package.iterdir():
-        if child.is_symlink():
-            child.unlink()
-        elif child.is_dir() and child.name.lower() not in {
-                'copying', 'license', 'licenses', 'notice'}:
-            shutil.rmtree(child)
-    # Flutter validates every configured tool dependency as a package before
-    # each command. The manifest is required; an empty package URI root keeps
-    # the generated package configuration structurally complete.
-    (package / 'lib').mkdir(exist_ok=True)
-
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--flutter-root', type=Path, required=True)
@@ -262,7 +242,7 @@ def main():
         parser.error('local engine differs from the pinned release engine')
     output.mkdir(parents=True)
     runtime = output / 'runtime'
-    for path in ['packages/denial_sdk', 'packages/denial_flutter_sdk',
+    for path in ['packages/denial_sdk', 'packages/denial_flutter_sdk', 'packages/denial_plugin_discovery',
                  'plugins/denial_top_bar', 'plugins/denial_desktop', 'plugins/denial_launcher', 'plugins/denial_clock', 'plugins/denial_pets',
                  'plugins/builtins.yaml', 'protocol/generated/dart', 'LICENSE',
                  'prebuilt/flutter-engine/SOURCE_LOCK.json']:
@@ -278,7 +258,7 @@ def main():
             runtime / f'prebuilt/flutter-engine/{args.platform}-release/libflutter_engine.so.sha256')
     copy(engine / 'libflutter_engine.so', runtime / f'prebuilt/flutter-engine/{args.platform}-release/libflutter_engine.so')
     generation = re.search(r'FLUTTER_ENGINE_ABI: &str = "([^"]+)"',
-                           (root / 'compositor/src/lib.rs').read_text()).group(1)
+                           (root / 'compositor/core/src/lib.rs').read_text()).group(1)
     identity = {
         'schema': 1, 'flutter_generation': generation,
         'required_native_capabilities': ['pluginActionsV1'],
@@ -352,25 +332,34 @@ def main():
     target_config = sdk / 'packages/flutter_tools/.dart_tool/package_config.json'
     target_config.parent.mkdir(parents=True)
     target_config.write_text(json.dumps(config, indent=2) + '\n')
-    subprocess.run([
-        str(flutter / 'bin/cache/dart-sdk/bin/dart'),
-        '--snapshot-kind=kernel',
-        f'--snapshot={sdk / "bin/cache/flutter_tools.snapshot"}',
-        f'--packages={target_config}',
-        str(sdk / 'packages/flutter_tools/bin/flutter_tools.dart'),
-    ], check=True)
-    # The snapshot now contains dependency code. Flutter only needs each root's
-    # pubspec for its cache self-check; retaining sources would add tens of MiB.
-    for package in (output / 'tool-packages').iterdir():
-        prune_compiled_tool_dependency(package)
+    # Plugin discovery runs as a script on the tool's analyzer.
+    if not (output / 'tool-packages/analyzer/pubspec.yaml').is_file():
+        parser.error("the Flutter tool's packages hold no analyzer for plugin discovery")
+    # A Dart loads only the snapshots its own SDK wrote, and the kit runs on
+    # the Dart the plugin manager links in, not the one building the kit. The
+    # kit carries the tool's sources; its launcher compiles them with that
+    # Dart on first use and again whenever that Dart changes.
     wrapper = sdk / 'bin/flutter'
     wrapper.write_text(f'''#!/bin/sh
 set -eu
 FLUTTER_ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
 export FLUTTER_ROOT
-exec "$FLUTTER_ROOT/bin/cache/dart-sdk/bin/dart" \\
-  --packages="$FLUTTER_ROOT/packages/flutter_tools/.dart_tool/package_config.json" \\
-  "$FLUTTER_ROOT/bin/cache/flutter_tools.snapshot" \\
+cache="$FLUTTER_ROOT/bin/cache"
+dart="$cache/dart-sdk/bin/dart"
+packages="$FLUTTER_ROOT/packages/flutter_tools/.dart_tool/package_config.json"
+snapshot="$cache/flutter_tools.snapshot"
+dart_id="$(cat "$cache/dart-sdk/version" "$cache/dart-sdk/revision" 2>/dev/null || true)"
+if [ ! -f "$snapshot" ] || [ "$(cat "$snapshot.stamp" 2>/dev/null || true)" != "$dart_id" ]; then
+  printf 'Compiling the Flutter tool for Dart %s\\n' "$(cat "$cache/dart-sdk/version")" >&2
+  trap 'rm -f -- "$snapshot.$$" "$snapshot.stamp.$$"' EXIT
+  "$dart" --snapshot-kind=kernel --snapshot="$snapshot.$$" --packages="$packages" \\
+    "$FLUTTER_ROOT/packages/flutter_tools/bin/flutter_tools.dart" >&2
+  mv -f -- "$snapshot.$$" "$snapshot"
+  printf '%s' "$dart_id" > "$snapshot.stamp.$$"
+  mv -f -- "$snapshot.stamp.$$" "$snapshot.stamp"
+  trap - EXIT
+fi
+exec "$dart" --packages="$packages" "$snapshot" \\
   --local-engine-src-path="$FLUTTER_ROOT/../engine" \\
   --local-engine={args.engine_target} --local-engine-host={args.engine_target} "$@"
 ''')

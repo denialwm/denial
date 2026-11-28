@@ -127,7 +127,13 @@ pub(super) fn synchronize_system_control_events(
                 controls.handle_audio_request(request);
             }
         }
-        runtime.drain_brightness_requests().for_each(drop);
+        // A read changes nothing, and the shell shows no brightness slider
+        // without its answer.
+        for request in runtime.drain_brightness_requests() {
+            if matches!(request, system_controls::BrightnessRequest::Read { .. }) {
+                controls.handle_brightness_request(request);
+            }
+        }
         while let Some(request) = events.control.system.pop_front() {
             let (_, reply) = request.into_parts();
             let _ = reply.send(Err(OutputControlFailure::new(

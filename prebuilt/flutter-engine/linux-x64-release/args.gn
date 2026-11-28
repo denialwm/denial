@@ -1,8 +1,8 @@
 buildtools_path = "//flutter/buildtools"
 is_debug = false
 optimize_for_size = false
-engine_version = "1d76c81bb8795a6ae93ab0de20f6beae4e05c724"
-content_hash = "17c17ecff0c289efdf6d8df7816fd4d182f45944"
+engine_version = "e7e5d26fb26bd72b57ebf7db3c184a0ace939e13"
+content_hash = "cc3f9ea6981acc85f85f937187214f63693ac25c"
 skia_version = "5b495e3e15a59ee76af882d83316d351654c1e88"
 dart_version = "b530c21f7de367b94fb04787bfed9d8e989d75e8"
 full_dart_sdk = false

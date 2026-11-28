@@ -148,6 +148,7 @@ impl WaylandFrontend {
             None => crate::options::OutputWorkArea {
                 system_bar_thickness: bar.thickness,
                 maximize_padding: self.work_area.maximize_padding,
+                reservation_thicknesses: Vec::new(),
             },
         };
         let hosts_bar = bar.side != SystemBarSide::Hidden
@@ -166,9 +167,25 @@ impl WaylandFrontend {
             0
         };
         let bar_thickness = (on_output.system_bar_thickness.ceil() as i32).max(0);
+        // A reservation keeps windows its thickness from the edge; on an edge
+        // nobody reserves, maximized windows keep the padding.
         let inset = |side: SystemBarSide| {
-            if bar_side == Some(side) {
+            let bar = if bar_side == Some(side) {
                 bar_thickness
+            } else {
+                0
+            };
+            let reserved = entry.map_or(0.0, |entry| {
+                self.work_area
+                    .reserved_on(&entry.connector, &on_output, side)
+            });
+            let reserved = if reserved.is_finite() {
+                (reserved.ceil() as i32).max(0)
+            } else {
+                0
+            };
+            if bar_side == Some(side) || reserved > 0 {
+                bar.max(reserved)
             } else {
                 padding
             }

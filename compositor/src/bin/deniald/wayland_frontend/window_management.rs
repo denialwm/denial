@@ -2841,7 +2841,7 @@ fn resolve_entering_client_state_target(
     Some((target, fullscreen_output))
 }
 
-fn store_client_restore_geometry(
+pub(super) fn store_client_restore_geometry(
     state: &mut RuntimeState,
     root: &WlSurface,
     current: Rectangle<i32, Logical>,

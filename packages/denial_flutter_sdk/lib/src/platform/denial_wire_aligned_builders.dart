@@ -70,6 +70,8 @@ class _AlignedSystemBarRequestObjectBuilder extends fb.ObjectBuilder {
     required this.systemBarThickness,
     required this.maximizePadding,
     this.outputMonitorId = -1,
+    this.reservations = const [],
+    this.reservationThicknesses = const <double>[],
   });
 
   final generated.SystemBarSide side;
@@ -80,10 +82,41 @@ class _AlignedSystemBarRequestObjectBuilder extends fb.ObjectBuilder {
   /// With a monitor id, the thickness and padding are that output's alone.
   final int outputMonitorId;
 
+  /// The reservations besides the system bar's; omitted when empty, so a
+  /// request without them keeps its encoding.
+  final List<
+    ({generated.SystemBarSide side, double thickness, List<int> monitorIds})
+  >
+  reservations;
+
+  /// With a monitor id, the thickness of each reservation on that output.
+  final List<double> reservationThicknesses;
+
   @override
   int finish(fb.Builder builder) {
+    int? reservationsOffset;
+    if (reservations.isNotEmpty) {
+      final offsets = <int>[];
+      for (final reservation in reservations) {
+        final reservationMonitors = _writeAlignedInt64Vector(
+          builder,
+          reservation.monitorIds,
+        );
+        builder.startTable(3);
+        builder.addUint8(0, reservation.side.value);
+        builder.addFloat64(1, reservation.thickness);
+        builder.addOffset(2, reservationMonitors);
+        offsets.add(builder.endTable());
+      }
+      reservationsOffset = builder.writeList(offsets);
+    }
+    final thicknessesOffset = reservationThicknesses.isEmpty
+        ? null
+        : _writeAlignedFloat64Vector(builder, reservationThicknesses);
     final monitorIdsOffset = _writeAlignedInt64Vector(builder, monitorIds);
-    builder.startTable(12);
+    builder.startTable(
+      reservationsOffset == null && thicknessesOffset == null ? 12 : 19,
+    );
     builder.addUint8(0, generated.WindowRequestKind.ConfigureSystemBar.value);
     builder.addUint8(5, side.value);
     builder.addOffset(6, monitorIdsOffset);
@@ -92,6 +125,12 @@ class _AlignedSystemBarRequestObjectBuilder extends fb.ObjectBuilder {
     }
     builder.addFloat64(10, systemBarThickness);
     builder.addFloat64(11, maximizePadding);
+    if (reservationsOffset != null) {
+      builder.addOffset(17, reservationsOffset);
+    }
+    if (thicknessesOffset != null) {
+      builder.addOffset(18, thicknessesOffset);
+    }
     return builder.endTable();
   }
 
@@ -118,6 +157,14 @@ int _writeAlignedUint64Vector(fb.Builder builder, List<int> values) {
   builder.pad((-builder.offset) & 7);
   for (var index = values.length - 1; index >= 0; index -= 1) {
     builder.putUint64(values[index]);
+  }
+  return builder.endStructVector(values.length);
+}
+
+int _writeAlignedFloat64Vector(fb.Builder builder, List<double> values) {
+  builder.pad((-builder.offset) & 7);
+  for (var index = values.length - 1; index >= 0; index -= 1) {
+    builder.putFloat64(values[index]);
   }
   return builder.endStructVector(values.length);
 }
@@ -281,6 +328,8 @@ generated.ShortcutActionKind _shortcutActionToWire(
       generated.ShortcutActionKind.ResetWindowHeight,
     DenialShortcutAction.resetWindowWidth =>
       generated.ShortcutActionKind.ResetWindowWidth,
+    DenialShortcutAction.cyclePresetWindowWidth =>
+      generated.ShortcutActionKind.CyclePresetWindowWidth,
     DenialShortcutAction.toggleVerticalMaximize =>
       generated.ShortcutActionKind.ToggleVerticalMaximize,
     DenialShortcutAction.windowSwitcher =>
@@ -395,6 +444,8 @@ DenialShortcutAction _shortcutActionFromWire(
       DenialShortcutAction.resetWindowHeight,
     generated.ShortcutActionKind.ResetWindowWidth =>
       DenialShortcutAction.resetWindowWidth,
+    generated.ShortcutActionKind.CyclePresetWindowWidth =>
+      DenialShortcutAction.cyclePresetWindowWidth,
     generated.ShortcutActionKind.ToggleVerticalMaximize =>
       DenialShortcutAction.toggleVerticalMaximize,
     generated.ShortcutActionKind.WindowSwitcher =>

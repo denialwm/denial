@@ -255,44 +255,37 @@ class _WallpaperRetryButtonState extends State<_WallpaperRetryButton> {
     return Semantics(
       button: true,
       label: widget.label,
-      child: Tooltip(
-        message: widget.label,
-        child: FocusableActionDetector(
-          mouseCursor: ShellMouseCursors.link,
-          onShowFocusHighlight: (focused) => setState(() => _focused = focused),
-          shortcuts: const <ShortcutActivator, Intent>{
-            SingleActivator(LogicalKeyboardKey.enter): ActivateIntent(),
-            SingleActivator(LogicalKeyboardKey.space): ActivateIntent(),
-          },
-          actions: <Type, Action<Intent>>{
-            ActivateIntent: CallbackAction<ActivateIntent>(
-              onInvoke: (_) {
-                widget.onPressed();
-                return null;
-              },
+      child: FocusableActionDetector(
+        mouseCursor: ShellMouseCursors.link,
+        onShowFocusHighlight: (focused) => setState(() => _focused = focused),
+        shortcuts: const <ShortcutActivator, Intent>{
+          SingleActivator(LogicalKeyboardKey.enter): ActivateIntent(),
+          SingleActivator(LogicalKeyboardKey.space): ActivateIntent(),
+        },
+        actions: <Type, Action<Intent>>{
+          ActivateIntent: CallbackAction<ActivateIntent>(
+            onInvoke: (_) {
+              widget.onPressed();
+              return null;
+            },
+          ),
+        },
+        child: GestureDetector(
+          behavior: HitTestBehavior.opaque,
+          onTap: widget.onPressed,
+          child: DecoratedBox(
+            decoration: BoxDecoration(
+              color: widget.color.withValues(alpha: 0.10),
+              shape: BoxShape.circle,
+              border: Border.all(
+                color: _focused
+                    ? ShellTheme.of(context).accent
+                    : widget.color.withValues(alpha: 0.28),
+              ),
             ),
-          },
-          child: GestureDetector(
-            behavior: HitTestBehavior.opaque,
-            onTap: widget.onPressed,
-            child: DecoratedBox(
-              decoration: BoxDecoration(
-                color: widget.color.withValues(alpha: 0.10),
-                shape: BoxShape.circle,
-                border: Border.all(
-                  color: _focused
-                      ? ShellTheme.of(context).accent
-                      : widget.color.withValues(alpha: 0.28),
-                ),
-              ),
-              child: SizedBox.square(
-                dimension: 34,
-                child: Icon(
-                  Icons.refresh_rounded,
-                  size: 19,
-                  color: widget.color,
-                ),
-              ),
+            child: SizedBox.square(
+              dimension: 34,
+              child: Icon(Icons.refresh_rounded, size: 19, color: widget.color),
             ),
           ),
         ),

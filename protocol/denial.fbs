@@ -245,7 +245,8 @@ enum ShortcutActionKind : ubyte {
   ResizeGrowHeight = 56,
   ResizeShrinkHeight = 57,
   ResetWindowHeight = 58,
-  ResetWindowWidth = 59
+  ResetWindowWidth = 59,
+  CyclePresetWindowWidth = 60
 }
 
 enum ShortcutInputKind : ubyte {
@@ -566,6 +567,16 @@ table DisplayOutput {
   active_workspace:uint = 1;
 }
 
+// An output edge a shell plugin keeps windows off, besides the system bar.
+// Reservations on one edge of one output overlap: the thickest one counts.
+table WorkAreaReservation {
+  side:SystemBarSide = Hidden;
+  // Logical pixels from the output edge, the plugin's window gap included.
+  thickness:double = 0.0;
+  // The live outputs that carry it; never empty.
+  monitor_ids:[long];
+}
+
 table DisplayLayout {
   epoch:ulong;
   global_origin:WirePoint;
@@ -587,6 +598,8 @@ table DisplayLayout {
   // copy of the system bar. Older senders expose the first output through
   // system_bar_monitor_id only.
   system_bar_monitor_ids:[long];
+  // Every reservation besides the system bar's, on the outputs now live.
+  work_area_reservations:[WorkAreaReservation];
 }
 
 table WindowRequest {
@@ -630,6 +643,13 @@ table WindowRequest {
   // layout places it and has no frame otherwise.
   frame_margins:WireInsets;
   maximized_frame_margins:WireInsets;
+  // ConfigureSystemBar without a monitor_id: every reservation besides the
+  // system bar's. It replaces the previous list; none clears it.
+  work_area_reservations:[WorkAreaReservation];
+  // ConfigureSystemBar with a monitor_id: the thickness of each of those
+  // reservations on that output, in the same order, where the shell's scale
+  // there makes it differ. Empty keeps their own thickness.
+  reservation_thicknesses:[double];
 }
 
 table WindowResponse {

@@ -17,6 +17,8 @@ class NotificationCard extends StatelessWidget {
     this.onDismiss,
     this.onDefaultAction,
     this.onAction,
+    this.fade,
+    this.cornerControl,
   });
 
   final DesktopNotification notification;
@@ -43,6 +45,15 @@ class NotificationCard extends StatelessWidget {
   final VoidCallback? onDismiss;
   final VoidCallback? onDefaultAction;
   final ValueChanged<String>? onAction;
+
+  /// A phone card's own fade: its live glass and its content fade apart,
+  /// so the glass keeps blurring the scene behind it. An enclosing
+  /// snapshot or opacity group would leave the blur nothing to read.
+  final Animation<double>? fade;
+
+  /// A phone card's control in its bottom right corner, such as the
+  /// details chevron; the copy keeps clear of it.
+  final Widget? cornerControl;
 
   @override
   Widget build(BuildContext context) {
@@ -164,6 +175,15 @@ class NotificationCard extends StatelessWidget {
       ],
     );
 
+    final corner = mobile ? cornerControl : null;
+    // The control's icon lines up with the copy's corner; its touch target
+    // reaches past it toward the card's edges.
+    final cornerOffset = visual(
+      MobileNotificationMetrics.horizontalContentInset -
+          (MobileNotificationMetrics.detailsExtent -
+                  MobileNotificationMetrics.detailsIcon) /
+              2,
+    );
     final decoration = DecoratedBox(
       decoration: BoxDecoration(
         color: panelSurface
@@ -215,7 +235,19 @@ class NotificationCard extends StatelessWidget {
                     preferContentImage: fullPreview,
                   ),
                   SizedBox(width: visual(MobileNotificationMetrics.leadingGap)),
-                  Expanded(child: copy),
+                  Expanded(
+                    child: cornerControl == null
+                        ? copy
+                        : Padding(
+                            padding: EdgeInsets.only(
+                              right: visual(
+                                MobileNotificationMetrics.detailsIcon +
+                                    MobileNotificationMetrics.copySpacing,
+                              ),
+                            ),
+                            child: copy,
+                          ),
+                  ),
                   if (onDismiss != null)
                     _NotificationIconButton(
                       label: l10n.notificationDismiss,
@@ -228,15 +260,30 @@ class NotificationCard extends StatelessWidget {
             : copy,
       ),
     );
+    final surface = corner == null
+        ? decoration
+        : Stack(
+            fit: StackFit.passthrough,
+            children: [
+              decoration,
+              Positioned(
+                right: cornerOffset,
+                bottom: cornerOffset,
+                child: corner,
+              ),
+            ],
+          );
 
     final cache = mobile && cachedBackdrop && theme.effectivePanelOpacity < 1.0
         ? WindowBackdropCache.maybeOf(context)
         : null;
+    final fade = mobile ? this.fade : null;
     final Widget content;
     if (!mobile) {
-      content = decoration;
+      content = surface;
     } else if (cache != null) {
       // The shared frost replaces a live blur pass per card.
+      final revealed = NotificationReveal.revealed(context, surface);
       content = Stack(
         fit: StackFit.passthrough,
         children: [
@@ -245,11 +292,14 @@ class NotificationCard extends StatelessWidget {
               cache: cache,
               borderRadius: radius,
               glass: theme.windowGlassShading,
-              opacity: NotificationReveal.maybeOf(context),
+              opacity: fade ?? NotificationReveal.maybeOf(context),
               fadeOverlay: true,
             ),
           ),
-          NotificationReveal.revealed(context, decoration),
+          if (fade == null)
+            revealed
+          else
+            FadeTransition(opacity: fade, child: revealed),
         ],
       );
     } else {
@@ -260,7 +310,8 @@ class NotificationCard extends StatelessWidget {
             theme.effectivePanelOpacity < 1.0,
         separateChild: true,
         borderRadius: radius,
-        child: decoration,
+        opacity: fade,
+        child: surface,
       );
     }
 

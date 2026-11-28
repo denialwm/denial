@@ -12,23 +12,12 @@ use denial_flutter_engine::ExternalTexturePresentation;
 
 use crate::wayland_frontend::canvas_rect_to_buffer;
 use crate::wire::SurfaceLayerDescription;
+pub(in crate::flutter_runtime) use denial_stagecraft::native_window::{
+    NATIVE_WINDOW_TEXTURE_NAMESPACE, is_native_window_texture, warn_window_copied,
+};
 
-const NATIVE_WINDOW_TEXTURE_NAMESPACE: u64 = 1 << 62;
 
-/// Whether `texture_id` names a merged native window image.
-pub(in crate::flutter_runtime) const fn is_native_window_texture(texture_id: i64) -> bool {
-    texture_id >= NATIVE_WINDOW_TEXTURE_NAMESPACE as i64
-}
 
-/// The surface texture a scene texture stands for: a merged native window
-/// image stands for its window's root surface.
-pub(in crate::flutter_runtime) const fn surface_texture(texture_id: i64) -> i64 {
-    if is_native_window_texture(texture_id) {
-        texture_id & !(NATIVE_WINDOW_TEXTURE_NAMESPACE as i64)
-    } else {
-        texture_id
-    }
-}
 const MAX_NATIVE_WINDOW_PLANS: usize = 32;
 const MAX_NATIVE_WINDOW_LAYERS: usize = 32;
 const MAX_NATIVE_WINDOW_DIMENSION: u32 = 8192;
@@ -119,6 +108,20 @@ pub(super) struct NativeWindowLayer {
     pub(super) visible: ClientRect,
 }
 
+/// How one buffer of a layer shows, as committed with that buffer. A plan
+/// follows the newest commit at once, while buffers reach the screen a frame
+/// tick or two later: a buffer drawn before its successor keeps its own
+/// placement, so a hidden layer's pixel is never stretched over the window
+/// and never covers what its successor will.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(in crate::flutter_runtime) struct LayerPlacement {
+    destination: ClientRect,
+    source: ClientRect,
+    transform: u32,
+    opacity: f32,
+    opaque: bool,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct ClientVertex {
     pub(super) position: [f32; 2],
@@ -126,6 +129,16 @@ pub(super) struct ClientVertex {
 }
 
 impl NativeWindowLayer {
+    pub(super) fn placement(&self) -> LayerPlacement {
+        LayerPlacement {
+            destination: self.destination,
+            source: self.source,
+            transform: self.transform,
+            opacity: self.opacity,
+            opaque: self.opaque,
+        }
+    }
+
     /// Inverse of RotatedBox followed by the optional horizontal reflection,
     /// matching the existing Wayland buffer-transform contract. Crops remain
     /// in buffer coordinates even when the destination axes are swapped.
@@ -290,6 +303,43 @@ impl NativeWindowPlan {
         })
     }
 
+    /// Places layer `index` as its current buffer was committed. False when
+    /// that leaves it outside the window: the buffer is not drawn.
+    pub(super) fn place(&mut self, index: usize, placement: LayerPlacement) -> bool {
+        let Some(visible) = placement.destination.intersection(self.canvas) else {
+            return false;
+        };
+        let layer = &mut self.layers[index];
+        layer.destination = placement.destination;
+        layer.source = placement.source;
+        layer.transform = placement.transform;
+        layer.opacity = placement.opacity;
+        layer.opaque = placement.opaque;
+        layer.visible = visible;
+        true
+    }
+
+    /// Whether layer `index` alone is the window's picture when no other
+    /// layer is drawn: upright and solid, all of its `buffer` over all of
+    /// the window. Sampling that buffer then shows what a merge would.
+    pub(super) fn fills_window(
+        &self,
+        index: usize,
+        presentation: &ExternalTexturePresentation,
+        buffer: [u32; 2],
+    ) -> bool {
+        let layer = &self.layers[index];
+        let source = layer.source;
+        layer.transform == 0
+            && layer.opacity == 1.0
+            && layer.destination == self.canvas
+            && reproduces_presentation(presentation)
+            && canvas_rect_to_buffer(
+                Some(presentation),
+                [source.x, source.y, source.width, source.height],
+            ) == [0.0, 0.0, f64::from(buffer[0]), f64::from(buffer[1])]
+    }
+
     /// Per layer, whether this frame draws it: it has a current buffer and
     /// no drawn opaque layer above covers it.
     pub(super) fn drawn(&self, current: &[bool]) -> Vec<bool> {
@@ -417,6 +467,7 @@ impl NativeWindowPlan {
         Some(vertices)
     }
 }
+
 
 #[derive(Debug)]
 pub(super) struct VersionedWindowPlan {

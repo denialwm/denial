@@ -16,7 +16,7 @@ use tracing::{info, warn};
 use super::keyboard_resize::KeyboardResize;
 use super::window_layout::LayoutDirection;
 
-const SHORTCUT_SCHEMA_VERSION: u64 = 12;
+const SHORTCUT_SCHEMA_VERSION: u64 = 13;
 const OLDEST_SHORTCUT_SCHEMA_VERSION: u64 = 1;
 const MAX_SHORTCUT_FILE_BYTES: usize = 128 * 1024;
 pub(super) const MAX_SHORTCUTS: usize = 256;
@@ -90,6 +90,9 @@ const SHORTCUT_V10_ADDITIONS: &[(&str, ShortcutAction)] = &[
     ("Super+Shift+Minus", ShortcutAction::ResizeShrinkHeight),
     ("Super+Shift+Equal", ShortcutAction::ResizeGrowHeight),
 ];
+
+const SHORTCUT_V13_ADDITIONS: &[(&str, ShortcutAction)] =
+    &[("Super+R", ShortcutAction::CyclePresetWindowWidth)];
 
 const SHORTCUT_V12_PLUGIN_ADDITIONS: &[(&str, &str)] =
     &[("Super+Alt+P", crate::plugin_actions::COLOR_TUNING_ACTION)];
@@ -201,6 +204,7 @@ pub(super) enum ShortcutAction {
     ResizeShrinkHeight,
     ResetWindowHeight,
     ResetWindowWidth,
+    CyclePresetWindowWidth,
     WindowSwitcher,
     OpenClipboard,
     CaptureRegion,
@@ -253,7 +257,7 @@ pub(super) enum ShortcutAction {
 }
 
 impl ShortcutAction {
-    pub(super) const ALL: [Self; 60] = [
+    pub(super) const ALL: [Self; 61] = [
         Self::OpenApplications,
         Self::OpenDashboard,
         Self::OpenSettings,
@@ -271,6 +275,7 @@ impl ShortcutAction {
         Self::ResizeShrinkHeight,
         Self::ResetWindowHeight,
         Self::ResetWindowWidth,
+        Self::CyclePresetWindowWidth,
         Self::ToggleMaximize,
         Self::ToggleFullscreen,
         Self::ToggleWindowAlwaysOnTop,
@@ -887,7 +892,7 @@ fn migrate_shortcut_file(file: &mut ShortcutFile) -> Result<Option<usize>, Short
         6 => &[SHORTCUT_V9_ADDITIONS],
         7 => &[SHORTCUT_V9_ADDITIONS],
         8 => &[SHORTCUT_V9_ADDITIONS],
-        9..=11 => &[],
+        9..=12 => &[],
         version => {
             return Err(ShortcutError::Document(format!(
                 "shortcut version {version} is not supported; expected {OLDEST_SHORTCUT_SCHEMA_VERSION}..={SHORTCUT_SCHEMA_VERSION}"
@@ -905,14 +910,17 @@ fn migrate_shortcut_file(file: &mut ShortcutFile) -> Result<Option<usize>, Short
         )));
     }
 
-    // Versions 10 and 11 already applied earlier migrations. Preserve every
+    // Versions 10 to 12 already applied earlier migrations. Preserve every
     // user deletion and remapping; add only what came after.
     let mut changed = 0;
     if file.version >= 10 {
         if file.version == 10 {
             changed += migrate_launcher_targets(file);
         }
-        changed += add_default_plugin_shortcuts(file)?;
+        if file.version < 12 {
+            changed += add_default_plugin_shortcuts(file)?;
+        }
+        changed += add_default_actions(file, SHORTCUT_V13_ADDITIONS)?;
         file.version = SHORTCUT_SCHEMA_VERSION;
         file.revision = file.revision.saturating_add(1);
         return Ok(Some(changed));
@@ -941,7 +949,11 @@ fn migrate_shortcut_file(file: &mut ShortcutFile) -> Result<Option<usize>, Short
     for binding in &file.shortcuts {
         configured.insert(parse_shortcut(&binding.shortcut)?);
     }
-    for additions in additions.iter().copied().chain([SHORTCUT_V10_ADDITIONS]) {
+    for additions in additions
+        .iter()
+        .copied()
+        .chain([SHORTCUT_V10_ADDITIONS, SHORTCUT_V13_ADDITIONS])
+    {
         for &(shortcut, action) in additions {
             let trigger = parse_shortcut(shortcut)?;
             if configured.contains(&trigger) || file.shortcuts.len() == MAX_SHORTCUTS {
@@ -966,6 +978,31 @@ fn migrate_shortcut_file(file: &mut ShortcutFile) -> Result<Option<usize>, Short
     file.version = SHORTCUT_SCHEMA_VERSION;
     file.revision = file.revision.saturating_add(1);
     Ok(Some(changed))
+}
+
+/// Binds Denial actions to triggers the user left free.
+fn add_default_actions(
+    file: &mut ShortcutFile,
+    additions: &[(&str, ShortcutAction)],
+) -> Result<usize, ShortcutError> {
+    let mut configured = HashSet::with_capacity(file.shortcuts.len());
+    for binding in &file.shortcuts {
+        configured.insert(parse_shortcut(&binding.shortcut)?);
+    }
+    let mut changed = 0;
+    for &(shortcut, action) in additions {
+        let trigger = parse_shortcut(shortcut)?;
+        if configured.contains(&trigger) || file.shortcuts.len() == MAX_SHORTCUTS {
+            continue;
+        }
+        configured.insert(trigger.clone());
+        file.shortcuts.push(ShortcutBinding {
+            shortcut: trigger.canonical,
+            target: ShortcutTarget::DenialAction { action },
+        });
+        changed += 1;
+    }
+    Ok(changed)
 }
 
 /// Binds the default shell actions to triggers the user left free.
@@ -1241,6 +1278,7 @@ fn default_shortcut_file() -> ShortcutFile {
             .chain(SHORTCUT_V6_ADDITIONS.iter().copied())
             .chain(SHORTCUT_V9_ADDITIONS.iter().copied())
             .chain(SHORTCUT_V10_ADDITIONS.iter().copied())
+            .chain(SHORTCUT_V13_ADDITIONS.iter().copied())
             .map(|(shortcut, action)| ShortcutBinding {
                 shortcut: shortcut.to_owned(),
                 target: if action == ShortcutAction::OpenApplications {
@@ -2288,6 +2326,9 @@ impl From<ShortcutAction> for ShortcutDisposition {
             ShortcutAction::ResizeShrinkHeight => Self::RequestResize(KeyboardResize::ShrinkHeight),
             ShortcutAction::ResetWindowHeight => Self::RequestResize(KeyboardResize::ResetHeight),
             ShortcutAction::ResetWindowWidth => Self::RequestResize(KeyboardResize::ResetWidth),
+            ShortcutAction::CyclePresetWindowWidth => {
+                Self::RequestResize(KeyboardResize::CyclePresetWidth)
+            }
             ShortcutAction::WindowSwitcher => Self::RequestWindowSwitcherNext,
             ShortcutAction::OpenClipboard => Self::RequestClipboard,
             ShortcutAction::CaptureRegion => Self::RequestScreenshotRegion,

@@ -477,7 +477,7 @@ fi
 unset DISPLAY WAYLAND_DISPLAY HYPRLAND_INSTANCE_SIGNATURE SWAYSOCK I3SOCK
 unset NO_COLOR WLR_DRM_DEVICES AQ_DRM_DEVICES
 export RUST_BACKTRACE="${RUST_BACKTRACE:-1}"
-export RUST_LOG="${DENIAL_RUST_LOG:-deniald=info,smithay=warn}"
+export RUST_LOG="${DENIAL_RUST_LOG:-denial=info,smithay=warn}"
 
 denial_pid=''
 
@@ -506,8 +506,18 @@ trap terminate_denial HUP INT TERM
 # deniald exits with this status to be started again in the same session.
 readonly DENIAL_RESTART_STATUS=75
 
+# Denial's records go to the journal (journalctl -t deniald), not to the
+# display manager's session log. systemd-cat execs deniald, so the PID stays
+# deniald's own. A launcher already writing to the journal, such as a phone's
+# systemd unit, and a host without journald keep their output as it is.
+journal_cat=()
+if [[ -z "${JOURNAL_STREAM:-}" && -S /run/systemd/journal/stdout ]] \
+  && command -v systemd-cat >/dev/null 2>&1; then
+  journal_cat=(systemd-cat --identifier=deniald)
+fi
+
 while true; do
-  "$DENIALD" "${denial_args[@]}" "$@" <&0 &
+  "${journal_cat[@]}" "$DENIALD" "${denial_args[@]}" "$@" <&0 &
   denial_pid=$!
   set +e
   wait "$denial_pid"

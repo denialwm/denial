@@ -27,6 +27,8 @@ pub(super) enum ShutdownReason {
     Interrupt,
     Terminate,
     NativeEscapeShortcut,
+    #[cfg_attr(not(feature = "flutter"), allow(dead_code))]
+    Logout,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -54,6 +56,7 @@ impl ShutdownReason {
             Self::Interrupt => "SIGINT",
             Self::Terminate => "SIGTERM",
             Self::NativeEscapeShortcut => "Ctrl+Alt+Backspace",
+            Self::Logout => "shell logout",
         }
     }
 }
@@ -65,17 +68,6 @@ pub(super) struct LifecycleState {
     shutdown: Option<ShutdownReason>,
 }
 
-#[derive(Debug, Default)]
-pub(super) struct TeardownGate {
-    started: bool,
-}
-
-impl TeardownGate {
-    /// Returns true exactly once, for the caller responsible for teardown.
-    pub(super) fn begin(&mut self) -> bool {
-        !std::mem::replace(&mut self.started, true)
-    }
-}
 
 impl Default for LifecycleState {
     fn default() -> Self {

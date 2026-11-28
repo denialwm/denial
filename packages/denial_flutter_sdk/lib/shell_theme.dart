@@ -5,4 +5,5 @@ export 'src/theme/shell_theme.dart'
         ShellDefaultTextStyle,
         ShellTheme,
         ShellThemeBuildContext,
-        ShellThemeData;
+        ShellThemeData,
+        liquidMotionReducedOf;

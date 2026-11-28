@@ -9,17 +9,17 @@ arch=('x86_64' 'aarch64')
 url='https://github.com/denialwm/denial'
 license=('BSD-3-Clause')
 depends=('fontconfig' 'glibc')
-_flutter_generation='3.47.5.denial2'
+_flutter_generation='3.47.5.denial3'
 provides=("denial-flutter-engine-abi=${_flutter_generation}")
 conflicts=('denial-flutter-engine-git')
 options=('!strip' '!debug')
 source_x86_64=('manifest.json')
 source_aarch64=('manifest.aarch64.json')
-sha256sums_x86_64=('1c84caccf225c21142da016b40227979bd85bc3c056cbd8ef705c030b934371d')
-sha256sums_aarch64=('1b3fcdb37f4708405a5a6c15817e5f8f366fc0a56467605c486cae62cc70506e')
+sha256sums_x86_64=('8a3f320b7a581d99e352f726ccf0c8777c39d3dcd9e96272c68a5b2f294c1497')
+sha256sums_aarch64=('ad60faf5595155bfd42f128236e508985deae39ff9bb8be309c61d3993cbce62')
 
-_engine_sha256_x86_64='6821f682eb6e2675091aa61c687f668943567ec643f8d6d2d2ad26c7f6464a10'
-_engine_sha256_aarch64='f13e54a048bb1a4b0845cb170ef05f7c7ec01d68c919a22583bd3e565dcd25db'
+_engine_sha256_x86_64='2706eef3fecf015fb89db726b4b29323cf13c28cc3cfd0b2a66491eb2a8a6b2c'
+_engine_sha256_aarch64='1591d760e885cce7f519791bd3dccea917c497171e92934c207a0db5fa45e105'
 _icu_sha256='325a86063d26334c2eabe1743cea073b612540fbf3d8fc2ef0b5708e3763a8c7'
 
 package() {

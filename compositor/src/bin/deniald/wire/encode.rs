@@ -1536,6 +1536,7 @@ fn shortcut_action_to_wire(action: ShortcutAction) -> fb::ShortcutActionKind {
         ShortcutAction::ResizeShrinkHeight => fb::ShortcutActionKind::ResizeShrinkHeight,
         ShortcutAction::ResetWindowHeight => fb::ShortcutActionKind::ResetWindowHeight,
         ShortcutAction::ResetWindowWidth => fb::ShortcutActionKind::ResetWindowWidth,
+        ShortcutAction::CyclePresetWindowWidth => fb::ShortcutActionKind::CyclePresetWindowWidth,
         ShortcutAction::WindowSwitcher => fb::ShortcutActionKind::WindowSwitcher,
         ShortcutAction::OpenClipboard => fb::ShortcutActionKind::OpenClipboard,
         ShortcutAction::CaptureRegion => fb::ShortcutActionKind::CaptureRegion,
@@ -1793,6 +1794,46 @@ fn encode_notification<'a>(
     )
 }
 
+/// The reservations besides the system bar's, each on the outputs of it that
+/// are live; none without any.
+fn encode_work_area_reservations<'a>(
+    builder: &mut FlatBufferBuilder<'a>,
+    snapshot: &TopologySnapshot,
+    work_area: &WorkAreaOptions,
+) -> Option<
+    WIPOffset<flatbuffers::Vector<'a, flatbuffers::ForwardsUOffset<fb::WorkAreaReservation<'a>>>>,
+> {
+    let mut reservations = Vec::new();
+    for reservation in &work_area.reservations {
+        let monitor_ids = snapshot
+            .outputs
+            .iter()
+            .filter(|output| reservation.outputs.contains(&output.name))
+            .filter_map(|output| monitor_id(output.id))
+            .collect::<Vec<_>>();
+        if monitor_ids.is_empty() {
+            continue;
+        }
+        let side = match reservation.side {
+            SystemBarSide::Left => fb::SystemBarSide::Left,
+            SystemBarSide::Right => fb::SystemBarSide::Right,
+            SystemBarSide::Top => fb::SystemBarSide::Top,
+            SystemBarSide::Bottom => fb::SystemBarSide::Bottom,
+            SystemBarSide::Hidden => continue,
+        };
+        let monitor_ids = builder.create_vector(&monitor_ids);
+        reservations.push(fb::WorkAreaReservation::create(
+            builder,
+            &fb::WorkAreaReservationArgs {
+                side,
+                thickness: reservation.thickness,
+                monitor_ids: Some(monitor_ids),
+            },
+        ));
+    }
+    (!reservations.is_empty()).then(|| builder.create_vector(&reservations))
+}
+
 pub(super) fn encode_display_layout(
     builder: &mut FlatBufferBuilder<'_>,
     sequence: u64,
@@ -1870,6 +1911,7 @@ pub(super) fn encode_display_layout(
         system_bar_monitor_ids.first().copied().unwrap_or(-1)
     };
     let system_bar_monitor_ids = builder.create_vector(&system_bar_monitor_ids);
+    let work_area_reservations = encode_work_area_reservations(builder, snapshot, work_area);
     let maximize_padding = if work_area.maximize_padding.is_finite() {
         work_area.maximize_padding.max(0.0)
     } else {
@@ -1889,6 +1931,7 @@ pub(super) fn encode_display_layout(
             system_bar_thickness,
             maximize_padding,
             system_bar_monitor_ids: Some(system_bar_monitor_ids),
+            work_area_reservations,
             outputs: Some(outputs),
         },
     );

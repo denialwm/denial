@@ -8,8 +8,7 @@
 //! {
 //!   "output": "DSI-1",
 //!   "switch": "/sys/module/panel_raydium_rm692h5/parameters/ambient",
-//!   "brightness": 400,
-//!   "settle_ms": 1000
+//!   "brightness": 400
 //! }
 //! ```
 //!
@@ -20,14 +19,22 @@
 //! The panel driver then keeps the picture lit its own way. A panel that
 //! refreshes as slowly as 1 Hz stays in normal mode at that rate, showing the
 //! picture at that code unchanged; one that cannot uses its always-on mode,
-//! and the code is the one whose picture looks like that mode's. `settle_ms`
-//! keeps the finished picture still that long before the output turns off,
-//! for a panel that draws a wave when it changes mode at full rate.
+//! and the code is the one whose picture looks like that mode's. The output
+//! turns off as soon as the picture is up.
 //!
 //! Each minute the output lights for one frame, the clock's next minute, and
 //! goes off again with the switch still set, so the panel keeps its
 //! always-on state. A wake clears the switch, and the shell fades the rest
 //! back in beside the backlight.
+//!
+//! Two settings choose the picture, read at each blank:
+//! `lockScreen.alwaysOnDisplay` keeps the clock (on by default). Turned off,
+//! `lockScreen.fingerprintWhileDark` (on by default) keeps only the
+//! fingerprint sensor's mark, where the lock screen marks an under-display
+//! sensor; that picture never changes, so it has no minute refresh. With
+//! neither, the output turns off as usual. Which of the clock's pictures
+//! shows, the wallpaper's or the clock alone over a moving wallpaper, is the
+//! shell's choice.
 //!
 //! The session must be able to write the switch. An edited profile applies
 //! from the next blank.
@@ -53,6 +60,7 @@ pub(super) const CHANNEL: &CStr = c"denial/ambient_display";
 const PROFILE_PATH: &str = "/etc/denial/ambient-display.json";
 const ENTER: u8 = 1;
 const LEAVE: u8 = 2;
+const ENTER_FINGERPRINT: u8 = 3;
 const READY: u8 = 1;
 
 /// The shell's fade, which the backlight's follows.
@@ -73,8 +81,10 @@ struct Profile {
     output: String,
     switch: PathBuf,
     brightness: u32,
-    #[serde(default)]
-    settle_ms: u64,
+    /// Older profiles held the finished picture this long before the output
+    /// turned off; it is read and no longer waited for.
+    #[serde(default, rename = "settle_ms")]
+    _settle_ms: u64,
 }
 
 impl Profile {
@@ -96,6 +106,40 @@ pub(super) fn decode_ready(packet: &[u8]) -> bool {
     packet == [READY]
 }
 
+/// What the always-on picture keeps.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum Look {
+    /// The lock screen's clock, refreshed each minute.
+    #[default]
+    Clock,
+    /// Only the fingerprint sensor's mark: a still picture.
+    Fingerprint,
+}
+
+impl Look {
+    /// What `lockScreen.alwaysOnDisplay` and `lockScreen.fingerprintWhileDark`
+    /// ask for; None when the output should just turn off. Beside a desk the
+    /// phone stays unlocked and offers no fingerprint.
+    fn chosen(events: &RuntimeState, beside_desk: bool) -> Option<Self> {
+        let settings = &events.wayland.as_ref()?.settings;
+        if settings.always_on_display() {
+            return Some(Self::Clock);
+        }
+        let marked = events
+            .authentication
+            .as_ref()
+            .is_some_and(|authentication| authentication.fingerprint_marked());
+        (!beside_desk && settings.fingerprint_while_dark() && marked).then_some(Self::Fingerprint)
+    }
+
+    fn command(self) -> u8 {
+        match self {
+            Self::Clock => ENTER,
+            Self::Fingerprint => ENTER_FINGERPRINT,
+        }
+    }
+}
+
 /// An output lit only to draw the next minute.
 #[derive(Clone, Copy, Debug)]
 struct Refresh {
@@ -114,12 +158,12 @@ pub(super) struct AmbientDisplay {
     switched: Option<bool>,
     /// A power-off held while the shell fades, with its deadline.
     held: Option<(OutputId, Instant)>,
-    /// The held power-off waits on a still picture, not on the shell.
-    settling: bool,
     /// A held power-off the shell let through, until the output is off.
     released: Option<OutputId>,
     /// Outputs whose shell shows the always-on picture.
     entered: BTreeSet<OutputId>,
+    /// What the picture keeps, chosen at the blank.
+    look: Look,
     /// Entered outputs seen off: lit again by anything but a refresh, they
     /// ask for the rest back.
     dark: BTreeSet<OutputId>,
@@ -221,28 +265,15 @@ pub(super) fn hold_power_off(
             Some(true) => {
                 // Woken while fading: the output stays lit.
                 events.ambient_display.held = None;
-                events.ambient_display.settling = false;
                 events.ambient_display.entered.remove(&output);
                 leave(runtime, events);
                 info!("always-on display cancelled by a wake");
             }
-            _ if !events.ambient_display.settling && (ready || now >= deadline) => {
+            _ if ready || now >= deadline => {
                 if !ready {
                     warn!("shell did not show the always-on picture in time");
                 }
-                let settle = events
-                    .ambient_display
-                    .profile()
-                    .map_or(Duration::ZERO, |profile| {
-                        Duration::from_millis(profile.settle_ms)
-                    });
-                events.ambient_display.held = Some((output, now + settle));
-                events.ambient_display.settling = true;
-                events.output_power_requests.remove(&output);
-            }
-            _ if events.ambient_display.settling && now >= deadline => {
                 events.ambient_display.held = None;
-                events.ambient_display.settling = false;
                 events.ambient_display.released = Some(output);
                 events.ambient_display.set_switch(true);
                 events.output_power_requests.insert(output, false);
@@ -271,6 +302,9 @@ pub(super) fn hold_power_off(
     if events.ambient_display.released == Some(output) {
         return;
     }
+    let Some(look) = Look::chosen(events, beside_desk) else {
+        return;
+    };
     // Beside a desk the session stays unlocked while the phone is dark, and
     // the shell shows the lock screen's clock without the lock.
     if !beside_desk {
@@ -288,9 +322,10 @@ pub(super) fn hold_power_off(
     events.output_power_requests.remove(&output);
     events.ambient_display.held = Some((output, now + FADE_LIMIT));
     events.ambient_display.entered.insert(output);
-    send(runtime, ENTER);
+    events.ambient_display.look = look;
+    send(runtime, look.command());
     fade_backlight(events, true);
-    info!("always-on display: waiting for the shell's picture");
+    info!(?look, "always-on display: waiting for the shell's picture");
 }
 
 /// Lights a dark always-on output for each minute's frame, and turns it off
@@ -403,7 +438,8 @@ pub(super) fn synchronize_wake(
             continue;
         }
         if !scanout.powered {
-            if state.dark.insert(output) {
+            // Only the clock changes: the fingerprint's mark stays as it is.
+            if state.dark.insert(output) && state.look == Look::Clock {
                 state.refresh_due = Some(next_minute(Instant::now()));
             }
             if state.released == Some(output) {

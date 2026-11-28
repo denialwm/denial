@@ -66,6 +66,18 @@ class PhoneDeskLayout {
       maximizePadding: layout.maximizePadding,
       outputs: desks,
       shellMetrics: layout.shellMetrics,
+      // Every reservation stays, so per-output thicknesses keep their order;
+      // each keeps the desks among its outputs.
+      edgeReservations: [
+        for (final reservation in layout.edgeReservations)
+          EdgeReservation(
+            side: reservation.side,
+            thickness: reservation.thickness,
+            monitorIds: reservation.monitorIds
+                .where(isDeskMonitor)
+                .toList(growable: false),
+          ),
+      ],
     );
   }
 

@@ -77,7 +77,7 @@ compositor-owned FBOs, preserves each buffer's damage, and keeps external
 client textures alive through native GPU fences.
 
 Atomic presentation synchronization lives in the in-tree
-`denial_core::volition` library module at `compositor/src/volition/`. Volition
+`denial_core::volition` library module at `compositor/core/src/volition/`. Volition
 owns the DRM file descriptor, reusable plane commits, and alternating KMS
 lookahead lanes. Denial's output scheduler remains the caller: it chooses the
 frame, retains buffer ownership through page-flip completion, and handles
@@ -136,6 +136,16 @@ parent transaction even when the child keeps its buffer. Flutter applies
 orientation after buffer-coordinate cropping and swaps layout dimensions for
 quarter turns. Droidloom can therefore supply original Android layers as
 ordinary subsurfaces instead of flattening every supported task in Android.
+
+A window made of several surfaces is drawn from their buffers as they are.
+One surface that is the whole window is sampled like any other client.
+Stagecraft draws up to four surfaces in one window draw: the window shader
+samples each layer's own buffer at its place, turned and cropped as the
+surface asks, and blends them in order before the window's corners, opacity
+and backdrop apply, so the result is the one a single image of the window
+would give. A window of more surfaces, and the GLES composition, first draw
+the surfaces into one image; deniald then logs `window copied` for that
+window, at most once every ten seconds.
 
 ## Input
 
@@ -258,6 +268,12 @@ Disable **Keep window sizes when swapping** in Layout settings, or set
 `layout.scrollingLayoutPreserveSwapSizes` to `false` in `settings.json`, to
 retain slot sizes for every swap. Dwindle swaps are unaffected.
 
+A new scrolling-layout column takes 60% of the work area, and **Reset window
+width** returns a column to that width. Change it with **Default column
+width** in Layout settings, or set `layout.scrollingLayoutDefaultColumnWidth`
+in `settings.json` to a fraction from `0.25` to `1` (for example `0.5`).
+Columns already open keep their width.
+
 Keyboard settings live in the native-owned `keyboard` section:
 
 ```json
@@ -313,8 +329,9 @@ return the standard portal `NotFound` error. Portal routing selects
 does not own.
 
 Access asks the user whether an app may have something and returns the
-answer; callers keep it. Each request starts the Polkit dialog bundle in its
-access mode as a centered overlay, over a private socket described in
+answer; callers keep it. Each request starts the Polkit agent's program
+(denial-apps `apps/polkit`) with `--access` as a centered overlay, over a
+private socket described in
 `compositor/denial-portal/src/access.rs`. A boolean choice named `remember`
 becomes once-or-always buttons for both answers: "Always allow", "Allow once",
 "Never allow" and "Decline once". Its value is reported with a denial too,

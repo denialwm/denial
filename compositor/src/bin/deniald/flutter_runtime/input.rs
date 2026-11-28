@@ -14,6 +14,11 @@ const WHEEL_ANGLE_PER_STEP: f64 = 15.0;
 const V120_UNITS_PER_WHEEL_STEP: f64 = 120.0;
 const MAX_QUEUED_INPUT_EVENTS: usize = 4096;
 pub(super) const TRACKPAD_DEVICE: i32 = i32::MAX;
+/// A pen touching the shell. It shares the touch contacts' lifecycle, so the
+/// paths that cancel touches end it too, but Flutter sees a stylus.
+const STYLUS_DEVICE: i32 = i32::MAX - 1;
+/// Flutter's `kStylusContact` (= `kPrimaryButton`).
+const STYLUS_CONTACT_BUTTON: i64 = 1;
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct PointerRecord {
@@ -508,6 +513,74 @@ impl InputQueue {
         );
     }
 
+    /// Whether a pen is touching the shell.
+    pub fn stylus_active(&self) -> bool {
+        self.touch_positions.contains_key(&STYLUS_DEVICE)
+    }
+
+    /// A pen tip touched the shell. Positions are in Flutter's physical
+    /// pixels, like [`Self::handle_touch_at`].
+    pub fn stylus_down(&mut self, x: f64, y: f64, time_usec: u64) {
+        let (x, y) = self.clamp_to_view(x, y);
+        self.touch_positions.insert(STYLUS_DEVICE, (x, y));
+        for phase in [
+            sys::FlutterPointerPhase_kAdd,
+            sys::FlutterPointerPhase_kDown,
+        ] {
+            self.push_touch(phase, x, y, STYLUS_DEVICE, false, Some(time_usec));
+        }
+    }
+
+    /// The pen moved while touching the shell.
+    pub fn stylus_move(&mut self, x: f64, y: f64, time_usec: u64) {
+        if !self.stylus_active() {
+            return;
+        }
+        let (x, y) = self.clamp_to_view(x, y);
+        self.touch_positions.insert(STYLUS_DEVICE, (x, y));
+        self.push_touch(
+            sys::FlutterPointerPhase_kMove,
+            x,
+            y,
+            STYLUS_DEVICE,
+            true,
+            Some(time_usec),
+        );
+    }
+
+    /// The pen left the shell: its tip lifted, or it left proximity.
+    pub fn stylus_up(&mut self, time_usec: u64) {
+        let Some((x, y)) = self.touch_positions.remove(&STYLUS_DEVICE) else {
+            return;
+        };
+        for phase in [
+            sys::FlutterPointerPhase_kUp,
+            sys::FlutterPointerPhase_kRemove,
+        ] {
+            self.push_touch(phase, x, y, STYLUS_DEVICE, false, Some(time_usec));
+        }
+    }
+
+    /// Ends a pen contact without a tap, for a session that locked under it.
+    pub fn cancel_stylus(&mut self) {
+        let Some((x, y)) = self.touch_positions.remove(&STYLUS_DEVICE) else {
+            return;
+        };
+        for phase in [
+            sys::FlutterPointerPhase_kCancel,
+            sys::FlutterPointerPhase_kRemove,
+        ] {
+            self.push_touch(phase, x, y, STYLUS_DEVICE, false, None);
+        }
+    }
+
+    fn clamp_to_view(&self, x: f64, y: f64) -> (f64, f64) {
+        (
+            x.clamp(0.0, f64::from(self.size.w)),
+            y.clamp(0.0, f64::from(self.size.h)),
+        )
+    }
+
     /// Retires only the Flutter touch contacts claimed by a compositor
     /// gesture, leaving unrelated fingers and the mouse lifecycle intact.
     pub fn cancel_touch_slots(&mut self, slots: &[i32]) {
@@ -586,8 +659,21 @@ impl InputQueue {
             pan_y: 0.0,
             scale: 0.0,
             rotation: 0.0,
-            device_kind: sys::FlutterPointerDeviceKind_kFlutterPointerDeviceKindTouch,
-            buttons: 0,
+            device_kind: if device == STYLUS_DEVICE {
+                sys::FlutterPointerDeviceKind_kFlutterPointerDeviceKindStylus
+            } else {
+                sys::FlutterPointerDeviceKind_kFlutterPointerDeviceKindTouch
+            },
+            // The embedder adds the contact button for touch only: a stylus
+            // touching the screen must say so, or taps ignore it.
+            buttons: if device == STYLUS_DEVICE
+                && (phase == sys::FlutterPointerPhase_kDown
+                    || phase == sys::FlutterPointerPhase_kMove)
+            {
+                STYLUS_CONTACT_BUTTON
+            } else {
+                0
+            },
             replaceable_motion,
             sampled_at_micros,
         }));
@@ -935,4 +1021,71 @@ fn touch_device(slot: smithay::backend::input::TouchSlot) -> i32 {
 
 fn touch_device_from_slot(slot: i32) -> i32 {
     slot.saturating_add(1).max(1)
+}
+
+#[cfg(test)]
+mod stylus_tests {
+    use super::*;
+
+    fn pointers(queue: &mut InputQueue) -> Vec<PointerRecord> {
+        queue
+            .events
+            .drain(..)
+            .filter_map(|record| match record {
+                InputRecord::Pointer(pointer) => Some(pointer),
+                InputRecord::Keyboard(_) => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_pen_on_the_shell_is_a_stylus_contact_taps_accept() {
+        let mut queue = InputQueue::new(PixelSize::new(100, 100));
+        queue.stylus_move(1.0, 1.0, 1);
+        assert!(pointers(&mut queue).is_empty(), "no contact before the tip");
+
+        queue.stylus_down(10.0, 20.0, 2);
+        queue.stylus_move(15.0, 500.0, 3);
+        queue.stylus_up(4);
+        let events = pointers(&mut queue);
+        let phases = events.iter().map(|event| event.phase).collect::<Vec<_>>();
+        assert_eq!(
+            phases,
+            [
+                sys::FlutterPointerPhase_kAdd,
+                sys::FlutterPointerPhase_kDown,
+                sys::FlutterPointerPhase_kMove,
+                sys::FlutterPointerPhase_kUp,
+                sys::FlutterPointerPhase_kRemove,
+            ]
+        );
+        assert!(events.iter().all(|event| event.device == STYLUS_DEVICE
+            && event.device_kind == sys::FlutterPointerDeviceKind_kFlutterPointerDeviceKindStylus));
+        let buttons = events.iter().map(|event| event.buttons).collect::<Vec<_>>();
+        assert_eq!(buttons, [0, 1, 1, 0, 0]);
+        assert_eq!(
+            (events[2].x, events[2].y),
+            (15.0, 100.0),
+            "clamped to the view"
+        );
+        assert!(!queue.stylus_active());
+    }
+
+    #[test]
+    fn cancelling_touches_ends_the_pen_contact_too() {
+        let mut queue = InputQueue::new(PixelSize::new(100, 100));
+        queue.stylus_down(10.0, 20.0, 1);
+        pointers(&mut queue);
+        queue.cancel_device_lifecycles(false, true);
+        let events = pointers(&mut queue);
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].phase, sys::FlutterPointerPhase_kCancel);
+        assert_eq!(
+            events[0].device_kind,
+            sys::FlutterPointerDeviceKind_kFlutterPointerDeviceKindStylus
+        );
+        assert!(!queue.stylus_active());
+        queue.stylus_up(2);
+        assert!(pointers(&mut queue).is_empty());
+    }
 }

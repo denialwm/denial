@@ -48,6 +48,8 @@ impl WaylandFrontend {
         let pointer_constraints_state =
             PointerConstraintsState::new::<RuntimeState>(&display_handle);
         let viewporter_state = ViewporterState::new::<RuntimeState>(&display_handle);
+        let single_pixel_buffer_state =
+            SinglePixelBufferState::new::<RuntimeState>(&display_handle);
         let alpha_modifier_state = AlphaModifierState::new::<RuntimeState>(&display_handle);
         let fractional_scale_manager_state =
             FractionalScaleManagerState::new::<RuntimeState>(&display_handle);
@@ -110,6 +112,7 @@ impl WaylandFrontend {
         let mut seat_state = SeatState::new();
         let mut seat = seat_state.new_wl_seat(&display_handle, "seat0");
         let window_layout_kind = settings.window_layout_kind();
+        let default_column_width = settings.scrolling_layout_default_column_width();
         #[cfg(feature = "flutter")]
         let workspace_settings = settings.workspace_settings();
         let keyboard = settings.keyboard();
@@ -323,6 +326,7 @@ impl WaylandFrontend {
             _relative_pointer_manager_state: relative_pointer_manager_state,
             _pointer_constraints_state: pointer_constraints_state,
             _viewporter_state: viewporter_state,
+            _single_pixel_buffer_state: single_pixel_buffer_state,
             _alpha_modifier_state: alpha_modifier_state,
             _fractional_scale_manager_state: fractional_scale_manager_state,
             _xdg_decoration_state: xdg_decoration_state,
@@ -378,6 +382,8 @@ impl WaylandFrontend {
             #[cfg(feature = "flutter")]
             pending_layer_frame_callback_roots: HashSet::new(),
             #[cfg(feature = "flutter")]
+            parked_wallpaper_frame_roots: HashSet::new(),
+            #[cfg(feature = "flutter")]
             pending_input_method_frame_callbacks: HashSet::new(),
             #[cfg(feature = "flutter")]
             local_windows: LocalFlutterWindows::default(),
@@ -393,7 +399,11 @@ impl WaylandFrontend {
             surfaces_by_id: HashMap::new(),
             next_surface_id: 1,
             window_registry: WindowRegistry::default(),
-            window_layout: create_window_layout(window_layout_kind),
+            window_layout: {
+                let mut layout = create_window_layout(window_layout_kind);
+                layout.set_default_column_fraction(default_column_width);
+                layout
+            },
             #[cfg(feature = "flutter")]
             workspace_drop_preview: None,
             #[cfg(feature = "flutter")]

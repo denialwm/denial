@@ -1912,6 +1912,7 @@ fn plugin_action_transport_preserves_catalog_ids_and_generations() {
 fn reset_width_shortcut_schema_decodes_and_encodes_without_changing_height_id() {
     assert_eq!(fb::ShortcutActionKind::ResetWindowHeight.0, 58);
     assert_eq!(fb::ShortcutActionKind::ResetWindowWidth.0, 59);
+    assert_eq!(fb::ShortcutActionKind::CyclePresetWindowWidth.0, 60);
     let mut bridge = bridge();
     let mut builder = FlatBufferBuilder::new();
     let text = builder.create_string("Super+R");
@@ -2262,4 +2263,145 @@ fn text_prediction_encodes_suggestions() {
         .payload_as_text_prediction()
         .unwrap();
     assert_eq!(decoded.correction(), None);
+}
+
+fn reserving_request(reservations: &[(fb::SystemBarSide, f64, &[i64])]) -> Vec<u8> {
+    let mut builder = FlatBufferBuilder::new();
+    let bar_monitors = builder.create_vector(&[9_i64]);
+    let reservations = reservations
+        .iter()
+        .map(|(side, thickness, monitor_ids)| {
+            let monitor_ids = builder.create_vector(monitor_ids);
+            fb::WorkAreaReservation::create(
+                &mut builder,
+                &fb::WorkAreaReservationArgs {
+                    side: *side,
+                    thickness: *thickness,
+                    monitor_ids: Some(monitor_ids),
+                },
+            )
+        })
+        .collect::<Vec<_>>();
+    let reservations = builder.create_vector(&reservations);
+    let request = fb::WindowRequest::create(
+        &mut builder,
+        &fb::WindowRequestArgs {
+            kind: fb::WindowRequestKind::ConfigureSystemBar,
+            system_bar_side: fb::SystemBarSide::Top,
+            system_bar_monitor_ids: Some(bar_monitors),
+            system_bar_thickness: 32.0,
+            maximize_padding: 8.0,
+            work_area_reservations: Some(reservations),
+            ..Default::default()
+        },
+    );
+    let envelope = fb::Envelope::create(
+        &mut builder,
+        &fb::EnvelopeArgs {
+            protocol_version: PROTOCOL_VERSION,
+            sequence: 4,
+            request_id: 42,
+            payload_type: fb::Payload::WindowRequest,
+            payload: Some(request.as_union_value()),
+        },
+    );
+    fb::finish_envelope_buffer(&mut builder, envelope);
+    builder.finished_data().to_vec()
+}
+
+#[test]
+fn reservations_besides_the_bar_reach_the_work_area_and_come_back() {
+    let mut bridge = bridge();
+    let request = reserving_request(&[(fb::SystemBarSide::Bottom, 64.0, &[9, 7])]);
+    let response = bridge.handle(&request).unwrap().unwrap();
+    let envelope = fb::root_as_envelope(response).unwrap();
+    let layout = envelope
+        .payload_as_window_response()
+        .unwrap()
+        .display_layout()
+        .unwrap();
+    assert_eq!(layout.system_bar_side(), fb::SystemBarSide::Top);
+    let reservations = layout.work_area_reservations().unwrap();
+    assert_eq!(reservations.len(), 1);
+    assert_eq!(reservations.get(0).side(), fb::SystemBarSide::Bottom);
+    assert_eq!(reservations.get(0).thickness(), 64.0);
+    assert_eq!(
+        reservations
+            .get(0)
+            .monitor_ids()
+            .unwrap()
+            .iter()
+            .collect::<Vec<_>>(),
+        [7, 9]
+    );
+    let work_area = bridge.take_work_area_update().unwrap();
+    assert_eq!(
+        work_area.reservations,
+        [EdgeReservation {
+            outputs: vec!["main".into(), "left".into()],
+            side: SystemBarSide::Bottom,
+            thickness: 64.0,
+        }]
+    );
+
+    // A later request without reservations clears them.
+    let cleared = system_bar_request(fb::SystemBarSide::Top, &[9], 32.0, 8.0);
+    let response = bridge.handle(&cleared).unwrap().unwrap();
+    let envelope = fb::root_as_envelope(response).unwrap();
+    assert!(
+        envelope
+            .payload_as_window_response()
+            .unwrap()
+            .display_layout()
+            .unwrap()
+            .work_area_reservations()
+            .is_none()
+    );
+    assert!(
+        bridge
+            .take_work_area_update()
+            .unwrap()
+            .reservations
+            .is_empty()
+    );
+}
+
+#[test]
+fn reservations_reject_hidden_edges_dead_outputs_and_bad_thickness() {
+    for reservations in [
+        &[(fb::SystemBarSide::Hidden, 64.0, &[9_i64][..])][..],
+        &[(fb::SystemBarSide::Bottom, 64.0, &[3][..])],
+        &[(fb::SystemBarSide::Bottom, 64.0, &[][..])],
+        &[(fb::SystemBarSide::Bottom, 0.0, &[9][..])],
+        &[(fb::SystemBarSide::Bottom, f64::NAN, &[9][..])],
+        &[(fb::SystemBarSide::Bottom, 64.0, &[9, 9][..])],
+    ] {
+        let mut bridge = bridge();
+        assert!(bridge.handle(&reserving_request(reservations)).is_err());
+        assert!(bridge.take_work_area_update().is_none());
+    }
+}
+
+#[test]
+fn dart_reservation_request_decodes_natively() {
+    let mut bridge = bridge();
+    assert!(
+        bridge
+            .handle(include_bytes!(
+                "../../../../../protocol/golden/dart_work_area_reservations.denw"
+            ))
+            .unwrap()
+            .is_some()
+    );
+    let work_area = bridge.take_work_area_update().unwrap();
+    assert_eq!(work_area.system_bar.side, SystemBarSide::Top);
+    assert_eq!(work_area.system_bar.thickness, 32.0);
+    assert_eq!(
+        work_area.reservations,
+        [EdgeReservation {
+            outputs: vec!["main".into(), "left".into()],
+            side: SystemBarSide::Bottom,
+            thickness: 64.0,
+        }]
+    );
 }

@@ -20,7 +20,8 @@ use super::notification_server::{
     Notification, NotificationEvent, NotificationEventKind, NotificationUrgency,
 };
 use super::options::{
-    MAX_MAXIMIZE_PADDING, MAX_SYSTEM_BAR_THICKNESS, OutputWorkArea, SystemBarOptions,
+    EdgeReservation, MAX_MAXIMIZE_PADDING, MAX_SYSTEM_BAR_THICKNESS, OutputWorkArea,
+    SystemBarOptions,
     SystemBarSide, WorkAreaOptions,
 };
 use super::settings::{KeyboardLayout, KeyboardSettings, MouseSettings, TouchpadSettings};

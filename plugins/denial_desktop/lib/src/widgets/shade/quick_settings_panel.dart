@@ -4,6 +4,7 @@ import 'dart:math' as math;
 
 import 'package:denial_flutter_sdk/popups.dart';
 import 'package:flutter/material.dart' show Icons;
+import 'package:flutter/foundation.dart' show ValueListenable;
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -25,6 +26,8 @@ import 'package:denial_flutter_sdk/rendering.dart'
         WindowBackdropCache,
         WindowBackdropMotion,
         WindowBackdropSlice;
+import 'package:denial_flutter_sdk/glass_configuration.dart'
+    show ShellTransparencyMode;
 import 'package:denial_flutter_sdk/shell_theme.dart';
 import 'package:denial_flutter_sdk/tokens.dart';
 
@@ -38,6 +41,7 @@ import '../session/mobile_power_menu.dart';
 import 'package:denial_flutter_sdk/effects.dart';
 
 import '../liquid/water_reveal.dart';
+import '../mobile_ui_metrics.dart';
 import 'liquid_range_bar.dart';
 import 'quick_settings_tiles.dart';
 
@@ -83,6 +87,7 @@ class QuickSettingsShade extends ConsumerWidget {
     this.closed = false,
     this.page = ShadePage.quickSettings,
     this.onPageChanged,
+    this.sheet,
   });
 
   final Animation<double> progress;
@@ -91,71 +96,112 @@ class QuickSettingsShade extends ConsumerWidget {
   final ShadePage page;
   final ValueChanged<ShadePage>? onPageChanged;
 
+  /// The sheet style's contents fraction: 1 whenever the shade shows at all.
+  /// With it the glass and the contents come down as one sheet that
+  /// [progress] slides over the screen, to its bottom when open; without
+  /// it the glass fades in and the contents shift a little.
+  final Animation<double>? sheet;
+
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final controller = ref.read(referenceShellProvider.notifier);
+    final sheet = this.sheet;
+    final contents = sheet ?? progress;
 
-    return IgnorePointer(
+    final shade = IgnorePointer(
       ignoring: !active,
-      child: ShadeBackdropScene(
-        progress: progress,
-        cached: _frostedShadeBackdrop(context) != null,
-        child: BackdropGroup(
-          child: ClipRect(
-            child: Stack(
-              fit: StackFit.expand,
-              children: [
-                ShadeDismissGesture(
-                  progress: progress,
-                  child: const SizedBox.expand(),
-                ),
-                _FullScreenShade(
-                  progress: progress,
-                  // Notifications scroll over the status row.
-                  header: ShadeHeaderStatusLayer(progress: progress),
-                  child: Focus(
-                    autofocus: active,
-                    canRequestFocus: active,
-                    onKeyEvent: (_, event) {
-                      if (event is KeyDownEvent &&
-                          event.logicalKey == LogicalKeyboardKey.escape) {
-                        controller.closeQuickSettings();
-                        return KeyEventResult.handled;
-                      }
-                      return KeyEventResult.ignored;
-                    },
-                    child: GestureDetector(
-                      behavior: HitTestBehavior.opaque,
-                      onTap: () {},
-                      child: _ColorOsReferenceViewport(
-                        child: ColorOsShadeContentTranslation(
-                          progress: progress,
-                          child: _ShadeChrome(
-                            progress: progress,
-                            closed: closed,
-                            active: active,
-                            page: page,
-                            onPageChanged: onPageChanged,
+      child: _sheetReveal(
+        sheet == null ? null : progress,
+        ShadeBackdropScene(
+          progress: contents,
+          dimProgress: progress,
+          cached: sheet == null && _frostedShadeBackdrop(context) != null,
+          child: BackdropGroup(
+            // A drag on the contents continues from where the shade is.
+            child: ShadeDragProgress(
+              progress: progress,
+              child: ClipRect(
+                child: Stack(
+                  fit: StackFit.expand,
+                  children: [
+                    ShadeDismissGesture(
+                      progress: progress,
+                      child: const SizedBox.expand(),
+                    ),
+                    _FullScreenShade(
+                      progress: contents,
+                      slide: sheet == null ? null : progress,
+                      // Notifications scroll over the status row. It turns
+                      // into the shade's header in place, or comes down on
+                      // the sheet already open.
+                      header: ShadeHeaderStatusLayer(progress: contents),
+                      child: Focus(
+                        autofocus: active,
+                        canRequestFocus: active,
+                        onKeyEvent: (_, event) {
+                          if (event is KeyDownEvent &&
+                              event.logicalKey == LogicalKeyboardKey.escape) {
+                            controller.closeQuickSettings();
+                            return KeyEventResult.handled;
+                          }
+                          return KeyEventResult.ignored;
+                        },
+                        child: GestureDetector(
+                          behavior: HitTestBehavior.opaque,
+                          onTap: () {},
+                          child: _ColorOsReferenceViewport(
+                            child: ColorOsShadeContentTranslation(
+                              progress: contents,
+                              child: _ShadeChrome(
+                                progress: contents,
+                                closed: closed,
+                                active: active,
+                                page: page,
+                                onPageChanged: onPageChanged,
+                              ),
+                            ),
                           ),
                         ),
                       ),
                     ),
-                  ),
+                  ],
                 ),
-              ],
+              ),
             ),
           ),
         ),
       ),
     );
+    if (sheet == null) return shade;
+    // The sheet is real glass over the live scene, a moving wallpaper
+    // included: nothing in it draws the frost captured once.
+    return WindowBackdropCache(
+      backdrop: null,
+      motion: const AlwaysStoppedAnimation<double>(0),
+      child: shade,
+    );
   }
 }
 
-class _FullScreenShade extends StatelessWidget {
+/// The sheet's tiles come into view only near the end of its travel: their
+/// water pours over its last stretch, under the finger, instead of filling
+/// off screen at the first touch.
+Widget _sheetReveal(Animation<double>? sheetTravel, Widget child) =>
+    sheetTravel == null
+    ? child
+    : LiquidRevealProgress(
+        progress: sheetTravel.drive(_sheetRevealSpan),
+        child: child,
+      );
+
+final _sheetRevealSpan = CurveTween(curve: const Interval(0.6, 1));
+
+class _FullScreenShade extends StatefulWidget {
   const _FullScreenShade({
     required this.progress,
     required this.header,
     required this.child,
+    this.slide,
   });
 
   final Animation<double> progress;
@@ -164,18 +210,104 @@ class _FullScreenShade extends StatelessWidget {
   final Widget header;
   final Widget child;
 
+  /// Moves the material and [child] down as one sheet, from above the
+  /// screen at 0 to covering it at 1. The [header] stays in place.
+  final Animation<double>? slide;
+
+  @override
+  State<_FullScreenShade> createState() => _FullScreenShadeState();
+}
+
+class _FullScreenShadeState extends State<_FullScreenShade> {
+  final _offset = ValueNotifier(Offset.zero);
+  double _height = 0;
+
+  @override
+  void initState() {
+    super.initState();
+    widget.slide?.addListener(_slid);
+  }
+
+  @override
+  void didUpdateWidget(covariant _FullScreenShade oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.slide != widget.slide) {
+      oldWidget.slide?.removeListener(_slid);
+      widget.slide?.addListener(_slid);
+      _slid();
+    }
+  }
+
+  @override
+  void dispose() {
+    widget.slide?.removeListener(_slid);
+    _offset.dispose();
+    super.dispose();
+  }
+
+  void _slid() {
+    final slide = widget.slide;
+    _offset.value = slide == null
+        ? Offset.zero
+        : Offset(0, -(1 - unit(slide.value)) * _height);
+  }
+
   @override
   Widget build(BuildContext context) {
+    if (widget.slide == null) return _shade(context, null);
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        if (_height != constraints.maxHeight) {
+          _height = constraints.maxHeight;
+          _slid();
+        }
+        return _shade(context, _offset);
+      },
+    );
+  }
+
+  /// [child] carried by the sheet; slices of a frosted backdrop inside it
+  /// sample where the sheet has taken them.
+  Widget _slide(
+    BuildContext context,
+    ValueListenable<Offset>? offset,
+    Widget child,
+  ) => offset == null
+      ? child
+      : CompositedTranslation(
+          translation: offset,
+          devicePixelRatio: MediaQuery.devicePixelRatioOf(context),
+          child: WindowBackdropMotion(motion: offset, child: child),
+        );
+
+  Widget _shade(BuildContext context, ValueListenable<Offset>? offset) {
+    final progress = widget.progress;
+    final header = widget.header;
+    final child = widget.child;
     final theme = ShellTheme.of(context);
+    // On glass the shade is as dark as home's app drawer: its backing over
+    // the dim beneath it adds up to the drawer's darkness.
+    final backing = theme.transparencyMode == ShellTransparencyMode.glass
+        ? theme
+              .panelColor(context.shellColors.panelBackground)
+              .withValues(
+                alpha:
+                    1 -
+                    (1 - MobileUiMetrics.sheetDarkness) /
+                        (1 - ShadeBackdropScene.dim.a),
+              )
+        : null;
     final background = AnimatedBuilder(
       animation: progress,
       child: DecoratedBox(
-        decoration: BoxDecoration(
-          gradient: theme.panelGradient(
-            context.shellColors.panelBackground,
-            context.shellColors.panelBackgroundBottom,
-          ),
-        ),
+        decoration: backing != null
+            ? BoxDecoration(color: backing)
+            : BoxDecoration(
+                gradient: theme.panelGradient(
+                  context.shellColors.panelBackground,
+                  context.shellColors.panelBackgroundBottom,
+                ),
+              ),
       ),
       builder: (context, background) => Opacity(
         opacity: ColorOsShadeMotion.blurFraction(progress.value),
@@ -200,19 +332,23 @@ class _FullScreenShade extends StatelessWidget {
             child: Stack(
               fit: StackFit.expand,
               children: [
-                Builder(
-                  builder: (context) {
-                    final dimmed = WindowBackdropCache.maybeOf(context);
-                    return dimmed == null
-                        ? const SizedBox.expand()
-                        : WindowBackdropSlice(
-                            cache: dimmed,
-                            glass: theme.windowGlassShading,
-                            opacity: fade,
-                          );
-                  },
+                _slide(
+                  context,
+                  offset,
+                  Builder(
+                    builder: (context) {
+                      final dimmed = WindowBackdropCache.maybeOf(context);
+                      return dimmed == null
+                          ? const SizedBox.expand()
+                          : WindowBackdropSlice(
+                              cache: dimmed,
+                              glass: theme.windowGlassShading,
+                              opacity: fade,
+                            );
+                    },
+                  ),
                 ),
-                background,
+                _slide(context, offset, background),
                 header,
                 // Live glass would blur the panel backing and the dim
                 // together. The cards' frost carries both in its overlay.
@@ -220,20 +356,63 @@ class _FullScreenShade extends StatelessWidget {
                   backdrop: cache.backdrop,
                   motion: cache.motion,
                   overlayColor: Color.alphaBlend(
-                    theme.panelColor(
-                      Color.lerp(
-                        context.shellColors.panelBackground,
-                        context.shellColors.panelBackgroundBottom,
-                        0.5,
-                      )!,
-                    ),
+                    backing ??
+                        theme.panelColor(
+                          Color.lerp(
+                            context.shellColors.panelBackground,
+                            context.shellColors.panelBackgroundBottom,
+                            0.5,
+                          )!,
+                        ),
                     ShadeBackdropScene.dim,
                   ),
                   overlayOpacity: fade,
-                  child: child,
+                  child: _slide(context, offset, child),
                 ),
               ],
             ),
+          ),
+        ),
+      );
+    }
+    Widget glass(Widget composedShade, BorderRadius radius) => AnimatedBuilder(
+      animation: progress,
+      child: composedShade,
+      builder: (context, composedShade) {
+        final blur = ColorOsShadeMotion.blurFraction(progress.value);
+        return ShellBackdropBlur(
+          grouped: true,
+          blur:
+              !ShadeBackdropScene.sharesBlur(context) &&
+              theme.effectivePanelOpacity < 1.0,
+          strength: blur,
+          separateChild: true,
+          borderRadius: radius,
+          child: composedShade!,
+        );
+      },
+    );
+    if (offset != null) {
+      // One sheet: its glass, rounded at the bottom like a panel, the
+      // header and the contents move together over the status row.
+      final radius = BorderRadius.vertical(
+        bottom: Radius.circular(theme.panelRadius),
+      );
+      return RepaintBoundary(
+        child: _slide(
+          context,
+          offset,
+          Stack(
+            fit: StackFit.expand,
+            children: [
+              ShadeBackdropRegion(
+                occludesNotifications: false,
+                borderRadius: radius,
+                child: glass(background, radius),
+              ),
+              header,
+              child,
+            ],
           ),
         ),
       );
@@ -242,9 +421,8 @@ class _FullScreenShade extends StatelessWidget {
       child: ShadeBackdropRegion(
         occludesNotifications: false,
         borderRadius: BorderRadius.zero,
-        child: AnimatedBuilder(
-          animation: progress,
-          child: Stack(
+        child: glass(
+          Stack(
             fit: StackFit.expand,
             children: [
               Positioned.fill(child: background),
@@ -252,19 +430,7 @@ class _FullScreenShade extends StatelessWidget {
               child,
             ],
           ),
-          builder: (context, composedShade) {
-            final blur = ColorOsShadeMotion.blurFraction(progress.value);
-            return ShellBackdropBlur(
-              grouped: true,
-              blur:
-                  !ShadeBackdropScene.sharesBlur(context) &&
-                  theme.effectivePanelOpacity < 1.0,
-              strength: blur,
-              separateChild: true,
-              borderRadius: BorderRadius.zero,
-              child: composedShade!,
-            );
-          },
+          BorderRadius.zero,
         ),
       ),
     );
@@ -409,9 +575,10 @@ class _ShadePagerState extends State<_ShadePager>
 
   void _startHorizontalDrag(DragStartDetails _) {
     if (widget.progress.value < 0.98) return;
+    // A finger that lands while the pages settle catches them where they
+    // are; the page they were heading for changes only when one settles.
     _settle.stop();
     _settleValue = null;
-    _setDragFraction(0);
     _dragging = true;
   }
 
@@ -648,7 +815,7 @@ class _ControlCenterPage extends StatelessWidget {
                   // Water, like the tiles: it follows the shade and is
                   // gone before the shade is.
                   child: WaterReveal(
-                    progress: progress,
+                    progress: LiquidRevealProgress.maybeOf(context) ?? progress,
                     start: 0.4,
                     span: 0.3,
                     child: const _ShadeHeaderActions(),

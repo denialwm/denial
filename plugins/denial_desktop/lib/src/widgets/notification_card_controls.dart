@@ -82,6 +82,59 @@ class _NotificationActionButtonState extends State<_NotificationActionButton> {
 
   @override
   Widget build(BuildContext context) {
+    final theme = context.shellTheme;
+    // On a phone's glass card the button is glass too: the card's backing,
+    // frosted over what it sits on, with the rim the glass draws.
+    final glass =
+        widget.mobile &&
+        theme.transparencyMode == ShellTransparencyMode.glass &&
+        theme.effectivePanelOpacity < 1.0;
+    final radius = theme.borderRadius(
+      MobileNotificationMetrics.actionRadius * widget.visualScale,
+    );
+    final resting = context.shellColors.surfaceContainerHighest;
+    final button = AnimatedContainer(
+      duration: MediaQuery.disableAnimationsOf(context)
+          ? Duration.zero
+          : Motion.pill,
+      curve: Motion.standard,
+      constraints: BoxConstraints(
+        minWidth:
+            MobileNotificationMetrics.actionMinimumWidth * widget.visualScale,
+      ),
+      padding: EdgeInsets.symmetric(
+        horizontal:
+            MobileNotificationMetrics.actionHorizontalInset *
+            widget.visualScale,
+      ),
+      alignment: Alignment.center,
+      decoration: BoxDecoration(
+        color: _hovered || _focused
+            ? theme.accentPalette.container
+            : glass
+            ? theme.cardColor(resting)
+            : resting,
+        borderRadius: radius,
+        border: _focused
+            ? Border.all(color: theme.accent)
+            : widget.mobile &&
+                  theme.transparencyMode == ShellTransparencyMode.glass
+            ? null
+            : Border.all(color: context.shellColors.hairlineSoft),
+      ),
+      child: Text(
+        widget.label,
+        maxLines: 1,
+        overflow: TextOverflow.ellipsis,
+        style: ShellText.cardTitle.copyWith(
+          fontSize: widget.fontSize,
+          color: widget.textColor,
+          fontWeight: widget.textColor != null
+              ? FontWeight.w700
+              : FontWeight.w600,
+        ),
+      ),
+    );
     return Semantics(
       button: true,
       label: widget.label,
@@ -104,50 +157,14 @@ class _NotificationActionButtonState extends State<_NotificationActionButton> {
         child: GestureDetector(
           behavior: HitTestBehavior.opaque,
           onTap: widget.onPressed,
-          child: AnimatedContainer(
-            duration: MediaQuery.disableAnimationsOf(context)
-                ? Duration.zero
-                : Motion.pill,
-            curve: Motion.standard,
-            constraints: BoxConstraints(
-              minWidth:
-                  MobileNotificationMetrics.actionMinimumWidth *
-                  widget.visualScale,
-            ),
-            padding: EdgeInsets.symmetric(
-              horizontal:
-                  MobileNotificationMetrics.actionHorizontalInset *
-                  widget.visualScale,
-            ),
-            alignment: Alignment.center,
-            decoration: BoxDecoration(
-              color: _hovered || _focused
-                  ? context.shellTheme.accentPalette.container
-                  : context.shellColors.surfaceContainerHighest,
-              borderRadius: context.shellTheme.borderRadius(
-                MobileNotificationMetrics.actionRadius * widget.visualScale,
-              ),
-              border: _focused
-                  ? Border.all(color: ShellTheme.of(context).accent)
-                  : widget.mobile &&
-                        context.shellTheme.transparencyMode ==
-                            ShellTransparencyMode.glass
-                  ? null
-                  : Border.all(color: context.shellColors.hairlineSoft),
-            ),
-            child: Text(
-              widget.label,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: ShellText.cardTitle.copyWith(
-                fontSize: widget.fontSize,
-                color: widget.textColor,
-                fontWeight: widget.textColor != null
-                    ? FontWeight.w700
-                    : FontWeight.w600,
-              ),
-            ),
-          ),
+          child: glass
+              ? ShellBackdropBlur(
+                  separateChild: true,
+                  borderRadius: radius,
+                  clipUnfiltered: false,
+                  child: button,
+                )
+              : button,
         ),
       ),
     );

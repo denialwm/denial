@@ -10,7 +10,7 @@ It has two halves:
 | Half | What it does | Where |
 |---|---|---|
 | Layered mode (engine) | Cuts each frame into slices at windows, glass, textures and repaint boundaries, renders the slices that changed into images Stagecraft owns, and stages the frame as an ordered list | Flutter fork: `flow/embedded_views.h` (`DenialCutEntry`), `shell/platform/embedder/embedder_external_view_embedder.cc` (`SubmitDenialLayered`, `DenialStageScene`), `embedder.h` |
-| Composer (deniald) | Draws the staged list into the output buffer with Vulkan: slices, client windows, frosts and glass | `compositor/src/bin/deniald/flutter_runtime/renderer/stagecraft/`, `renderer/handler/scene_composer.rs`; the C interface in `compositor/flutter-engine/src/scene.rs` |
+| Composer (`denial-stagecraft`) | Draws the staged list into the output buffer with Vulkan: slices, client windows, frosts and glass | `compositor/stagecraft/`, and deniald's `renderer/handler/scene_composer.rs` that feeds it; the C interface in `compositor/flutter-engine/src/scene.rs` |
 
 Where Vulkan cannot open the GPU, the engine composes the slices itself with
 GLES; the rest of this document describes the layered mode both use. Inside
@@ -170,6 +170,47 @@ so the difference is the cost of storage kept larger than the slice.
 same build instead of allocating. Times are
 raster-thread CPU before the present callback, not GPU time. `tools/denial-benchmark --capture-audit` summarizes
 these lines per phase.
+
+Without the audit, deniald's "output frames" line (at 1, 100, 1 000, 10 000…
+frames) ends with Stagecraft's memory:
+
+```text
+memory_used_mib=6.0/32 memory_blocks_mib=6.0/32 memory_own_mib=186.8 in 28
+  memory_kinds_mib=slice 186.8 (pooled 94.2), frost 4.2, frost scratch 1.8, …
+```
+
+`memory_used_mib` is in use over reserved across the allocator's shared
+blocks, `memory_blocks_mib` each block as in use/size. Slices live in memory
+of their own (`memory_own_mib`: MiB and count), returned to the driver when a
+slice is dropped. `memory_kinds_mib` is the use per kind; `pooled` is slice
+storage kept for reuse that nothing draws. `device_vram_mib` is the
+device-local memory of the whole Vulkan device, the engine's included, from
+the driver's own reports (VK_EXT_device_memory_report; `unreported` without
+it): `allocated` memory objects, `imported` client and output buffers, and
+the driver's own memory per object type. Read it with
+`journalctl _PID=$(pgrep -x deniald) -g 'output frames' -o cat`.
+
+### Slice storage
+
+Every slice version the engine renders gets storage at least its size
+(the engine rounds extents up to 64 px). Retired versions go to a pool and
+serve later versions up to half as large again in area. A request the pool
+cannot serve gets storage one step up a ladder about a fifth apart (…, 1408,
+1728, 2112, 2560, …), so a growing slice, such as an overview card, reuses it
+for the next frames. The pool holds at most 96 MiB and destroys what has been
+idle for a second from its own thread, so a still screen gives it back too.
+
+### Frost reuse
+
+A frost is the blurred copy of what lies under a material. It is kept while
+what its region reads is unchanged: the engine's backdrop token says so when
+it tracks one, else a fingerprint of the draws below that reach the region.
+A client window sampled from one buffer stays out of that fingerprint with
+its buffer: its new buffer changes the frost only where the frame's damage
+meets both the window and the region. A window that repaints below a bar
+whose glass reads a few pixels of its top edge leaves the bar's frosts as
+they are, unless its damage reaches that edge. Moves, clips, looks and
+windows drawn from merged or several layers still count whole.
 
 ### Phases
 
