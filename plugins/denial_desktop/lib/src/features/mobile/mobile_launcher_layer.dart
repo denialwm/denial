@@ -42,9 +42,12 @@ class MobileLauncherLayer extends ConsumerWidget {
     final showsHome = ref.read(referenceShellProvider.notifier).deck.showsHome;
     final opacity = _HomeContentOpacity(
       first: contentOpacity,
-      // The frost fades the home content itself and then hides it; fading
-      // the content too would composite it through a layer on every frame.
-      next: shadeFrostOccludes(context)
+      // A sheet of glass slides over home as it is. The frost fades the home
+      // content itself and then hides it; fading the content too would
+      // composite it through a layer on every frame.
+      next: ref.watch(shadeSheetProvider)
+          ? kAlwaysCompleteAnimation
+          : shadeFrostOccludes(context, ref)
           ? shade.drive(_hiddenOnceCovered)
           : ReverseAnimation(shade),
     );

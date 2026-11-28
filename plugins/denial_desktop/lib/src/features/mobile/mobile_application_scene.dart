@@ -197,7 +197,7 @@ class _MobileSceneWallpaperState extends ConsumerState<_MobileSceneWallpaper> {
       }),
     );
     final topInset = ref.watch(mobilePresentationTopInsetProvider);
-    final frost = shadeFrostOccludes(context);
+    final frost = shadeFrostOccludes(context, ref);
     return ListenableBuilder(
       listenable: _exposure,
       builder: (context, wallpaper) => Offstage(

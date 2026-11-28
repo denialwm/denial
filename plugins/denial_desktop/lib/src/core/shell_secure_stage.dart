@@ -1,6 +1,8 @@
 import 'package:denial_desktop/src/state/reference_shell_controller.dart';
 import 'package:denial_desktop/src/state/reference_shell_profile.dart';
 
+import 'dart:async' show Timer;
+
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
@@ -49,6 +51,9 @@ class ShellSecureStage extends ConsumerWidget {
     final fingerprint = ref.watch(fingerprintSceneProvider);
     final overLockWindow = ref.watch(overLockWindowProvider);
     final stage = UnlockTransitionHost(
+      // deniald locks a phone that turns off before it asks for the
+      // always-on picture, and that request comes first.
+      lockingDark: ref.read(denialBridgeProvider).ambientDisplayActive,
       fingerprintBlack: fingerprint.black || fingerprint.reveal,
       lockFrameToken: ref.watch(lockFrameRequestProvider),
       onLockFrameLaidOut: ref.read(lockFrameRequestProvider.notifier).laidOut,
@@ -92,10 +97,19 @@ class UnlockTransitionHost extends StatefulWidget {
     this.lockLayerBuilder,
     this.animateLock = false,
     this.fingerprintBlack = false,
+    this.lockingDark = false,
     this.lockFrameToken = 0,
     this.onLockFrameLaidOut,
     this.overLock,
   });
+
+  /// The lock comes as the phone turns off: its dark picture fades in over
+  /// the scene as it was, which stays in place beneath it for that fade.
+  final bool lockingDark;
+
+  /// How long the scene stays beneath a lock that comes dark: the lock
+  /// screen's fade to its always-on picture, and a frame or two.
+  static const Duration darkLockFade = Duration(milliseconds: 520);
 
   final bool locked;
   final bool lockLayerVisible;
@@ -121,6 +135,7 @@ class _UnlockTransitionHostState extends State<UnlockTransitionHost>
   late final AnimationController _controller;
   var _unlockCompletionScheduled = false;
   var _preparedLockFrame = false;
+  Timer? _darkLock;
 
   @override
   void initState() {
@@ -137,6 +152,14 @@ class _UnlockTransitionHostState extends State<UnlockTransitionHost>
   @override
   void didUpdateWidget(covariant UnlockTransitionHost oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (!oldWidget.lockLayerVisible &&
+        widget.lockLayerVisible &&
+        widget.lockingDark) {
+      _darkLock?.cancel();
+      _darkLock = Timer(UnlockTransitionHost.darkLockFade, () {
+        if (mounted) setState(() => _darkLock = null);
+      });
+    }
     if (widget.lockFrameToken != 0 &&
         widget.locked &&
         (oldWidget.lockFrameToken != widget.lockFrameToken ||
@@ -169,6 +192,7 @@ class _UnlockTransitionHostState extends State<UnlockTransitionHost>
 
   @override
   void dispose() {
+    _darkLock?.cancel();
     _controller
       ..removeStatusListener(_handleStatus)
       ..dispose();
@@ -198,6 +222,7 @@ class _UnlockTransitionHostState extends State<UnlockTransitionHost>
           chrome: widget.chrome,
           lockLayer: child,
           overLock: widget.overLock,
+          lockingDark: _darkLock != null && widget.lockLayerVisible,
         );
       },
     );
@@ -296,9 +321,13 @@ class _UnlockVerticalStack extends StatelessWidget {
     required this.chrome,
     required this.lockLayer,
     required this.overLock,
+    this.lockingDark = false,
   });
 
   final double progress;
+
+  /// [UnlockTransitionHost.lockingDark]: the stage stays where it was.
+  final bool lockingDark;
   final Widget backdrop;
   final Widget scene;
   final Widget chrome;
@@ -318,7 +347,7 @@ class _UnlockVerticalStack extends StatelessWidget {
             children: [
               OutputRelativeTranslation(
                 key: const ValueKey<String>('unlock-desktop-stage'),
-                offsetFactor: Offset(0, 1 - slide),
+                offsetFactor: lockingDark ? Offset.zero : Offset(0, 1 - slide),
                 fallbackSize: constraints.biggest,
                 child: IgnorePointer(
                   ignoring: currentLockLayer != null,
@@ -326,7 +355,8 @@ class _UnlockVerticalStack extends StatelessWidget {
                   // the screen. Keep its state and layout, but do not paint
                   // the wallpaper, scene and chrome nobody can see.
                   child: Offstage(
-                    offstage: currentLockLayer != null && slide <= 0,
+                    offstage:
+                        currentLockLayer != null && slide <= 0 && !lockingDark,
                     child: Stack(
                       fit: StackFit.expand,
                       children: [

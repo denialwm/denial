@@ -1,5 +1,6 @@
 import 'package:denial_flutter_sdk/motion.dart' show SelectedListenable;
 import 'package:denial_flutter_sdk/rendering.dart' show WindowBackdropCache;
+import 'package:denial_flutter_sdk/settings.dart';
 import 'package:denial_flutter_sdk/shell_theme.dart';
 import 'package:flutter/foundation.dart' show ValueListenable;
 import 'package:flutter/widgets.dart';
@@ -28,8 +29,23 @@ final shadeCoversProvider = Provider<ValueListenable<bool>>((ref) {
   return covers;
 });
 
+/// Whether the shade comes down as a sheet of live glass
+/// (`animations.shadeStyle`): what is beneath stays as it is, shown through
+/// the glass.
+final shadeSheetProvider = Provider<bool>(
+  (ref) =>
+      ref.watch(
+        shellSettingsProvider.select(
+          (settings) => settings.animations.shadeStyle,
+        ),
+      ) ==
+      MobileShadeStyle.sheet,
+);
+
 /// The shade's material is the opaque frost, which hides the scene beneath
-/// it while [shadeCoversProvider] holds. Live material samples that scene.
-bool shadeFrostOccludes(BuildContext context) =>
+/// it while [shadeCoversProvider] holds. Live material, the sheet's
+/// included, samples that scene.
+bool shadeFrostOccludes(BuildContext context, WidgetRef ref) =>
+    !ref.watch(shadeSheetProvider) &&
     context.shellTheme.effectivePanelOpacity < 1 &&
     WindowBackdropCache.maybeOf(context) != null;

@@ -13,6 +13,7 @@ import 'package:denial_flutter_sdk/system_services.dart'
     show hapticsServiceProvider;
 
 import '../state/reference_shell_controller.dart';
+import '../state/reference_shell_metrics.dart';
 import 'home_drag_controller.dart';
 import 'home_grid_geometry.dart';
 import 'home_icon_locator.dart';
@@ -103,6 +104,11 @@ class _HomeSurfaceState extends ConsumerState<HomeSurface>
 
   /// A swipe up on home moves the drawer.
   bool _drawerDragging = false;
+
+  /// Where a vertical drag on home began, until its first move says which
+  /// way it goes: down from empty space pulls the shade.
+  Offset? _verticalStart;
+  bool _shadeDragging = false;
 
   /// Opening or closing faster than this decides on release.
   static const double _drawerFlick = 600;
@@ -425,6 +431,82 @@ class _HomeSurfaceState extends ConsumerState<HomeSurface>
       !resize.active &&
       folders.open.value == null;
 
+  // Shade --------------------------------------------------------------------
+
+  bool get _shadeAllowed =>
+      !_editing &&
+      !drag.active &&
+      !resize.active &&
+      folders.open.value == null &&
+      _drawer.value == 0;
+
+  void _verticalDragStart(DragStartDetails details) {
+    _verticalStart = _onItem(details.globalPosition)
+        ? null
+        : details.globalPosition;
+    _drawerDragStart(details);
+  }
+
+  void _verticalDragUpdate(DragUpdateDetails details) {
+    final start = _verticalStart;
+    _verticalStart = null;
+    if (start != null && details.delta.dy > 0 && _shadeAllowed) {
+      // Down from empty space: the shade follows the finger, as from the
+      // status bar, on the page of the side it began on.
+      _drawerDragging = false;
+      _backgroundHold?.cancel();
+      _shadeDragging = true;
+      final width = context.size?.width ?? 0;
+      final box = context.findRenderObject();
+      final x = box is RenderBox ? box.globalToLocal(start).dx : start.dx;
+      final quickSettingsOnRight =
+          Directionality.of(context) == TextDirection.ltr;
+      final shell = ref.read(referenceShellProvider.notifier)
+        ..requestShadePage(
+          notifications: (x >= width / 2) != quickSettingsOnRight,
+        )
+        ..startQuickSettingsDrag(progress: 0);
+      shell.updateQuickSettingsDrag(_shadeDelta(details.delta.dy));
+      return;
+    }
+    if (_shadeDragging) {
+      ref
+          .read(referenceShellProvider.notifier)
+          .updateQuickSettingsDrag(_shadeDelta(details.delta.dy));
+      return;
+    }
+    _drawerDragUpdate(details);
+  }
+
+  Offset _shadeDelta(double dy) => Offset(
+    0,
+    dy *
+        ReferenceShellMetrics.quickSettingsDragScale(
+          MediaQuery.sizeOf(context),
+        ),
+  );
+
+  void _verticalDragEnd(DragEndDetails details) {
+    _verticalStart = null;
+    if (_shadeDragging) {
+      _shadeDragging = false;
+      ref
+          .read(referenceShellProvider.notifier)
+          .endQuickSettingsDrag(details.primaryVelocity ?? 0);
+      return;
+    }
+    _drawerDragEnd(details);
+  }
+
+  void _verticalDragCancel() {
+    _verticalStart = null;
+    _drawerDragging = false;
+    if (_shadeDragging) {
+      _shadeDragging = false;
+      ref.read(referenceShellProvider.notifier).endQuickSettingsDrag(0);
+    }
+  }
+
   void _drawerDragStart(DragStartDetails details) {
     _drawerDragging = _drawerAllowed;
     if (_drawerDragging) {
@@ -642,16 +724,16 @@ class _HomeSurfaceState extends ConsumerState<HomeSurface>
       duration: const Duration(milliseconds: 200),
       child: IgnorePointer(ignoring: _editing, child: grid),
     );
-    final content = contents.drawer
-        ? GestureDetector(
-            behavior: HitTestBehavior.translucent,
-            onVerticalDragStart: _drawerDragStart,
-            onVerticalDragUpdate: _drawerDragUpdate,
-            onVerticalDragEnd: _drawerDragEnd,
-            onVerticalDragCancel: () => _drawerDragging = false,
-            child: shown,
-          )
-        : shown;
+    // Up opens the drawer, where there is one; down from empty space pulls
+    // the shade.
+    final content = GestureDetector(
+      behavior: HitTestBehavior.translucent,
+      onVerticalDragStart: _verticalDragStart,
+      onVerticalDragUpdate: _verticalDragUpdate,
+      onVerticalDragEnd: _verticalDragEnd,
+      onVerticalDragCancel: _verticalDragCancel,
+      child: shown,
+    );
     final apps = contents.drawer ? this.grid?.apps : null;
     return Offstage(
       offstage: !widget.active,

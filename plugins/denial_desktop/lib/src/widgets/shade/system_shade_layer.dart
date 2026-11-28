@@ -6,7 +6,6 @@ import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import 'package:denial_flutter_sdk/motion.dart';
-import 'package:denial_flutter_sdk/settings.dart';
 
 import 'quick_settings_panel.dart';
 import 'shade_progress.dart';
@@ -82,6 +81,15 @@ class _SystemShadeLayerState extends ConsumerState<SystemShadeLayer>
 
   void _onShadeChanged((bool, bool) signal) {
     final (visible, dragActive) = signal;
+    final requested = ref
+        .read(referenceShellProvider.notifier)
+        .takeShadePageRequest();
+    if (requested != null) {
+      final page = requested
+          ? ShadePage.notifications
+          : ShadePage.quickSettings;
+      if (_page != page) setState(() => _page = page);
+    }
     if (visible &&
         ref
             .read(referenceShellProvider.notifier)
@@ -140,13 +148,7 @@ class _SystemShadeLayerState extends ConsumerState<SystemShadeLayer>
       (_, next) => _onShadeChanged(next),
     );
 
-    final sheet =
-        ref.watch(
-          shellSettingsProvider.select(
-            (settings) => settings.animations.shadeStyle,
-          ),
-        ) ==
-        MobileShadeStyle.sheet;
+    final sheet = ref.watch(shadeSheetProvider);
 
     final statusBar = ShadeStatusBar(
       shadeProgress: _controller,

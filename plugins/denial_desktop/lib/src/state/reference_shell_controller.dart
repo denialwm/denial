@@ -315,6 +315,21 @@ class ReferenceShellController extends Notifier<ReferenceShellState>
 
   bool _shadeOpensNotifications = false;
 
+  bool? _shadeDragPage;
+
+  /// The page a drag about to open the shade asks for: its notifications
+  /// when [notifications], else its quick settings.
+  void requestShadePage({required bool notifications}) =>
+      _shadeDragPage = notifications;
+
+  /// [requestShadePage]'s request, true for notifications, if one waits;
+  /// asking clears it.
+  bool? takeShadePageRequest() {
+    final requested = _shadeDragPage;
+    _shadeDragPage = null;
+    return requested;
+  }
+
   /// Whether the shade opening now asked for its notification page; asking
   /// clears it.
   bool takeNotificationPageRequest() {

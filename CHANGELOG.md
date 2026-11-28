@@ -60,6 +60,10 @@ boundaries may change before 1.0.
   with rounded bottom corners, carries the header, the notifications and
   the quick settings under the finger, slides over the status row and
   covers the screen to its bottom when open.
+  Home's icons and widgets stay in place beneath it.
+- On a phone's home screen, a swipe down from empty space pulls the shade:
+  on the right half it opens on the quick settings, on the left half on the
+  notifications (the other way around in a right-to-left language).
 - Liquid animations can be switched off: Settings, Wallpaper and style,
   Motion, Liquid animations (`appearance.liquidAnimations`, on by
   default). Off, the volume HUD, the quick settings sliders and tiles, the
@@ -265,8 +269,8 @@ boundaries may change before 1.0.
 - The lock screen's PIN keys are live glass: a moving wallpaper shows
   through them.
 - Turning a phone off, such as with a double tap, no longer shows the lock
-  screen first: the dark picture fades in over what was shown, and the
-  lock screen appears when the phone wakes.
+  screen first: what was shown fades out to the dark picture, and the lock
+  screen appears when the phone wakes.
 - Waking from the always-on display over a moving wallpaper no longer
   fades out the darkness meant for a still wallpaper's subject.
 - Input devices exist from the start of a session: after a restart or a

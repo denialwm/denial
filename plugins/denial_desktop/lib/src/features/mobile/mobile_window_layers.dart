@@ -35,7 +35,7 @@ class MobilePrimaryWindowLayer extends ConsumerWidget {
     // The shade's frosted glass hides the app completely once established.
     // Leaving the app in the scene would composite it, and everything above
     // it, for every frame the shade moves or the app draws behind it.
-    final shadeOccludes = shadeFrostOccludes(context);
+    final shadeOccludes = shadeFrostOccludes(context, ref);
     return ValueListenableBuilder<bool>(
       valueListenable: deck.presenting,
       builder: (context, presenting, _) {
