@@ -325,7 +325,7 @@ class _DashboardDetailClipper extends CustomClipper<RRect> {
       rect != oldClipper.rect || radius != oldClipper.radius;
 }
 
-class DesktopDashboardCardLayout extends StatelessWidget {
+class DesktopDashboardCardLayout extends ConsumerWidget {
   const DesktopDashboardCardLayout({
     required this.volume,
     required this.powerModes,
@@ -338,7 +338,14 @@ class DesktopDashboardCardLayout extends StatelessWidget {
   final Widget bluetooth;
 
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context, WidgetRef ref) {
+    // A computer without a Bluetooth adapter, or without BlueZ, has nothing
+    // the card could control. An adapter that is off or blocked still counts.
+    final bluetoothShown = ref.watch(
+      bluetoothProvider.select(
+        (state) => state.initializing || state.available,
+      ),
+    );
     return SingleChildScrollView(
       primary: false,
       child: Column(
@@ -347,7 +354,8 @@ class DesktopDashboardCardLayout extends StatelessWidget {
           volume,
           const SizedBox(height: 12),
           powerModes,
-          SizedBox(height: _dashboardBluetoothMaxHeight, child: bluetooth),
+          if (bluetoothShown)
+            SizedBox(height: _dashboardBluetoothMaxHeight, child: bluetooth),
         ],
       ),
     );
