@@ -235,6 +235,10 @@ boundaries may change before 1.0.
   when a window asked for it after it was shown, so these windows kept a
   normal frame under the top bar
   ([#299](https://github.com/denialwm/denial/issues/299)).
+- A tray icon that the shell once failed to find, because its icon theme was
+  not installed yet or the application named it before shipping it, is
+  looked up again instead of staying blank until the shell restarts
+  ([#237](https://github.com/denialwm/denial/issues/237)).
 - On a phone, the volume keys and shoulder triggers no longer light the dark
   screen, so a brush in a pocket leaves it off. Only the power button and the
   double-tap wake do. The volume keys still change the volume while the
