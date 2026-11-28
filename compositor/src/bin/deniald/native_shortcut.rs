@@ -201,6 +201,7 @@ pub(super) enum ShortcutAction {
     ResizeShrinkHeight,
     ResetWindowHeight,
     ResetWindowWidth,
+    CyclePresetWindowWidth,
     WindowSwitcher,
     OpenClipboard,
     CaptureRegion,
@@ -253,7 +254,7 @@ pub(super) enum ShortcutAction {
 }
 
 impl ShortcutAction {
-    pub(super) const ALL: [Self; 60] = [
+    pub(super) const ALL: [Self; 61] = [
         Self::OpenApplications,
         Self::OpenDashboard,
         Self::OpenSettings,
@@ -271,6 +272,7 @@ impl ShortcutAction {
         Self::ResizeShrinkHeight,
         Self::ResetWindowHeight,
         Self::ResetWindowWidth,
+        Self::CyclePresetWindowWidth,
         Self::ToggleMaximize,
         Self::ToggleFullscreen,
         Self::ToggleWindowAlwaysOnTop,
@@ -2288,6 +2290,9 @@ impl From<ShortcutAction> for ShortcutDisposition {
             ShortcutAction::ResizeShrinkHeight => Self::RequestResize(KeyboardResize::ShrinkHeight),
             ShortcutAction::ResetWindowHeight => Self::RequestResize(KeyboardResize::ResetHeight),
             ShortcutAction::ResetWindowWidth => Self::RequestResize(KeyboardResize::ResetWidth),
+            ShortcutAction::CyclePresetWindowWidth => {
+                Self::RequestResize(KeyboardResize::CyclePresetWidth)
+            }
             ShortcutAction::WindowSwitcher => Self::RequestWindowSwitcherNext,
             ShortcutAction::OpenClipboard => Self::RequestClipboard,
             ShortcutAction::CaptureRegion => Self::RequestScreenshotRegion,

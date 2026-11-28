@@ -2790,6 +2790,57 @@ fn scrolling_removal_returns_focus_to_the_left_neighbor() {
 }
 
 #[test]
+fn preset_cycling_steps_a_column_through_thirds_and_halves() {
+    use crate::keyboard_resize::{KeyboardResize, ResizeStep};
+    let area = rect(0, 0, 1200, 600);
+    let mut layout = ScrollingLayout::<u64>::default();
+    layout.insert(LayoutInsertion {
+        window: 1,
+        space: OUTPUT,
+        anchor: None,
+    });
+    prepare_scrolling(&mut layout, area, 10, LayoutAxis::Horizontal);
+    let (axis, change) =
+        KeyboardResize::CyclePresetWidth.layout_change(area, ResizeStep::default());
+    assert_eq!(change, LayoutSizeChange::NextPreset);
+    // From the default 3/5, past every preset but 2/3.
+    let mut widths = Vec::new();
+    for _ in 0..4 {
+        assert!(keyboard_resize(&mut layout, 1, area, 10, axis, change));
+        widths.push(layout.arrange(OUTPUT, area, 10)[0].geometry.size.w);
+    }
+    assert_eq!(widths, [800, 400, 600, 800]);
+    // A width between two presets steps up to the next one.
+    assert!(keyboard_resize(
+        &mut layout,
+        1,
+        area,
+        10,
+        axis,
+        LayoutSizeChange::Reset
+    ));
+    assert!(keyboard_resize(
+        &mut layout,
+        1,
+        area,
+        10,
+        axis,
+        LayoutSizeChange::Adjust(-250.0)
+    ));
+    assert!(keyboard_resize(&mut layout, 1, area, 10, axis, change));
+    assert_eq!(layout.arrange(OUTPUT, area, 10)[0].geometry.size.w, 600);
+    // The cross axis has no presets.
+    assert!(!keyboard_resize(
+        &mut layout,
+        1,
+        area,
+        10,
+        LayoutAxis::Vertical,
+        change
+    ));
+}
+
+#[test]
 fn a_configured_default_column_width_sizes_new_and_reset_columns() {
     let area = rect(0, 0, 1000, 600);
     let mut layout = ScrollingLayout::<u64>::default();

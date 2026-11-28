@@ -328,6 +328,8 @@ generated.ShortcutActionKind _shortcutActionToWire(
       generated.ShortcutActionKind.ResetWindowHeight,
     DenialShortcutAction.resetWindowWidth =>
       generated.ShortcutActionKind.ResetWindowWidth,
+    DenialShortcutAction.cyclePresetWindowWidth =>
+      generated.ShortcutActionKind.CyclePresetWindowWidth,
     DenialShortcutAction.toggleVerticalMaximize =>
       generated.ShortcutActionKind.ToggleVerticalMaximize,
     DenialShortcutAction.windowSwitcher =>
@@ -442,6 +444,8 @@ DenialShortcutAction _shortcutActionFromWire(
       DenialShortcutAction.resetWindowHeight,
     generated.ShortcutActionKind.ResetWindowWidth =>
       DenialShortcutAction.resetWindowWidth,
+    generated.ShortcutActionKind.CyclePresetWindowWidth =>
+      DenialShortcutAction.cyclePresetWindowWidth,
     generated.ShortcutActionKind.ToggleVerticalMaximize =>
       DenialShortcutAction.toggleVerticalMaximize,
     generated.ShortcutActionKind.WindowSwitcher =>

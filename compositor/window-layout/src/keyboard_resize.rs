@@ -11,6 +11,9 @@ pub enum KeyboardResize {
     ShrinkHeight,
     ResetHeight,
     ResetWidth,
+    /// The next preset width: a third, a half, two thirds, then a third
+    /// again.
+    CyclePresetWidth,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -80,6 +83,9 @@ impl KeyboardResize {
             Self::ShrinkHeight => (LayoutAxis::Vertical, -1),
             Self::ResetWidth => return (LayoutAxis::Horizontal, LayoutSizeChange::Reset),
             Self::ResetHeight => return (LayoutAxis::Vertical, LayoutSizeChange::Reset),
+            Self::CyclePresetWidth => {
+                return (LayoutAxis::Horizontal, LayoutSizeChange::NextPreset);
+            }
         };
         (
             axis,
@@ -116,6 +122,21 @@ impl KeyboardResize {
             Self::ResetHeight => {
                 current.loc.y = work_area.loc.y;
                 current.size.h = constrain_dimension(work_area.size.h, minimum.h, maximum.h);
+            }
+            Self::CyclePresetWidth => {
+                let work = work_area.size.w.max(1);
+                let fraction = crate::next_preset_fraction(current.size.w, work);
+                current.size.w = constrain_dimension(
+                    (f64::from(work) * fraction).round() as i32,
+                    minimum.w,
+                    maximum.w,
+                );
+                // A window that grows past the work area's right edge moves
+                // back inside it.
+                let right = work_area.loc.x.saturating_add(work);
+                if current.loc.x.saturating_add(current.size.w) > right {
+                    current.loc.x = (right - current.size.w).max(work_area.loc.x);
+                }
             }
         }
         current
@@ -190,6 +211,25 @@ mod tests {
         );
         assert_eq!(ResizeStep::Percent(0.01).pixels(100), 1);
     }
+    #[cfg(feature = "flutter")]
+    #[test]
+    fn floating_preset_cycling_wraps_and_stays_in_the_work_area() {
+        let work = Rectangle::new((0, 0).into(), (1200, 800).into());
+        let min = Size::from((100, 100));
+        let max = Size::from((0, 0));
+        let step = ResizeStep::default();
+        let mut window = Rectangle::new((700, 50).into(), (300, 400).into());
+        let mut widths = Vec::new();
+        for _ in 0..4 {
+            window = KeyboardResize::CyclePresetWidth.geometry(window, work, min, max, step);
+            assert!(window.loc.x + window.size.w <= 1200, "{window:?}");
+            widths.push(window.size.w);
+        }
+        assert_eq!(widths, [400, 600, 800, 400]);
+        assert_eq!(window.loc.x, 400);
+        assert_eq!(window.size.h, 400);
+    }
+
     #[cfg(feature = "flutter")]
     #[test]
     fn width_reset_is_physical_constrained_and_idempotent() {

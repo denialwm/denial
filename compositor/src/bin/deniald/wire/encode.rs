@@ -1536,6 +1536,7 @@ fn shortcut_action_to_wire(action: ShortcutAction) -> fb::ShortcutActionKind {
         ShortcutAction::ResizeShrinkHeight => fb::ShortcutActionKind::ResizeShrinkHeight,
         ShortcutAction::ResetWindowHeight => fb::ShortcutActionKind::ResetWindowHeight,
         ShortcutAction::ResetWindowWidth => fb::ShortcutActionKind::ResetWindowWidth,
+        ShortcutAction::CyclePresetWindowWidth => fb::ShortcutActionKind::CyclePresetWindowWidth,
         ShortcutAction::WindowSwitcher => fb::ShortcutActionKind::WindowSwitcher,
         ShortcutAction::OpenClipboard => fb::ShortcutActionKind::OpenClipboard,
         ShortcutAction::CaptureRegion => fb::ShortcutActionKind::CaptureRegion,

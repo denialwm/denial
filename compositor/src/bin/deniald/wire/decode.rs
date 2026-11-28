@@ -1234,6 +1234,9 @@ fn shortcut_action_from_wire(action: fb::ShortcutActionKind) -> Result<ShortcutA
         fb::ShortcutActionKind::ResizeShrinkHeight => Ok(ShortcutAction::ResizeShrinkHeight),
         fb::ShortcutActionKind::ResetWindowHeight => Ok(ShortcutAction::ResetWindowHeight),
         fb::ShortcutActionKind::ResetWindowWidth => Ok(ShortcutAction::ResetWindowWidth),
+        fb::ShortcutActionKind::CyclePresetWindowWidth => {
+            Ok(ShortcutAction::CyclePresetWindowWidth)
+        }
         fb::ShortcutActionKind::ToggleVerticalMaximize => {
             Ok(ShortcutAction::ToggleVerticalMaximize)
         }

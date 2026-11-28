@@ -10,6 +10,7 @@ enum DenialShortcutAction {
   resizeShrinkHeight,
   resetWindowHeight,
   resetWindowWidth,
+  cyclePresetWindowWidth,
 
   windowSwitcher,
   openClipboard,

@@ -211,6 +211,8 @@ pub struct LayoutResizeRequest<WindowId> {
 pub enum LayoutSizeChange {
     Adjust(f64),
     Reset,
+    /// The next of [`PRESET_COLUMN_FRACTIONS`] along the layout's main axis.
+    NextPreset,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1038,7 +1040,7 @@ where
                     / f64::from(available))
                 .clamp(0.1, 0.9)
             }
-            LayoutSizeChange::Adjust(_) => return Some(false),
+            LayoutSizeChange::Adjust(_) | LayoutSizeChange::NextPreset => return Some(false),
             LayoutSizeChange::Reset => 0.5,
         };
         let next_geometry =
@@ -1323,6 +1325,21 @@ struct ScrollingViewSnapshot {
 }
 
 pub const DEFAULT_SCROLLING_COLUMN_FRACTION: f64 = 3.0 / 5.0;
+
+/// The widths `cyclePresetWindowWidth` steps through, as fractions of the
+/// work area, narrowest first.
+pub const PRESET_COLUMN_FRACTIONS: [f64; 3] = [1.0 / 3.0, 1.0 / 2.0, 2.0 / 3.0];
+
+/// The preset after an `extent` out of `work_extent` pixels: the narrowest
+/// one more than a pixel wider, or else the narrowest of all. A width the
+/// user set between two presets steps up to the next.
+pub fn next_preset_fraction(extent: i32, work_extent: i32) -> f64 {
+    let work = f64::from(work_extent.max(1));
+    PRESET_COLUMN_FRACTIONS
+        .into_iter()
+        .find(|fraction| (work * fraction).round() > f64::from(extent) + 1.0)
+        .unwrap_or(PRESET_COLUMN_FRACTIONS[0])
+}
 pub const MIN_SCROLLING_COLUMN_FRACTION: f64 = 1.0 / 4.0;
 
 impl<WindowId> ScrollingColumn<WindowId>
@@ -1426,6 +1443,7 @@ where
         maximum_sizes: &[(WindowId, Size<i32, Logical>)],
     ) -> bool {
         let next = match change {
+            LayoutSizeChange::NextPreset => return false,
             LayoutSizeChange::Reset => None,
             LayoutSizeChange::Adjust(delta) if delta.is_finite() && delta != 0.0 => {
                 let current = Self::cross_axis(axis).main_extent(self.geometry(
@@ -1943,10 +1961,12 @@ where
             axis.main_location(request.work_area),
             extent,
         );
-        if let Some(changed) =
-            self.columns[index]
-                .root
-                .resize_from_keyboard(request, geometry, minimum_sizes)
+        // A preset sizes the whole column, never a split inside it.
+        if request.change != LayoutSizeChange::NextPreset
+            && let Some(changed) =
+                self.columns[index]
+                    .root
+                    .resize_from_keyboard(request, geometry, minimum_sizes)
         {
             self.needs_reveal |= changed;
             return changed;
@@ -1969,6 +1989,7 @@ where
             }
             LayoutSizeChange::Adjust(_) => return false,
             LayoutSizeChange::Reset => default_fraction,
+            LayoutSizeChange::NextPreset => next_preset_fraction(extent, work_extent),
         };
         let column = &mut self.columns[index];
         let requested_extent = (f64::from(work_extent) * next).round() as i32;

@@ -245,7 +245,8 @@ enum ShortcutActionKind : ubyte {
   ResizeGrowHeight = 56,
   ResizeShrinkHeight = 57,
   ResetWindowHeight = 58,
-  ResetWindowWidth = 59
+  ResetWindowWidth = 59,
+  CyclePresetWindowWidth = 60
 }
 
 enum ShortcutInputKind : ubyte {
