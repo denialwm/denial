@@ -4,6 +4,26 @@ import 'package:denial_desktop/src/state/reference_shell_metrics.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+/// The shade's own open fraction where its contents see another one: a sheet
+/// shade shows them whole while the sheet slides. A drag on them continues
+/// from where the shade is.
+class ShadeDragProgress extends InheritedWidget {
+  const ShadeDragProgress({
+    super.key,
+    required this.progress,
+    required super.child,
+  });
+
+  final Animation<double> progress;
+
+  static Animation<double>? maybeOf(BuildContext context) =>
+      context.dependOnInheritedWidgetOfExactType<ShadeDragProgress>()?.progress;
+
+  @override
+  bool updateShouldNotify(ShadeDragProgress oldWidget) =>
+      oldWidget.progress != progress;
+}
+
 /// Shares the handle's interactive panel motion with the space below it.
 /// A scrollable child wins the vertical gesture arena; [canDrag] also guards
 /// against dismissing a long history when its scroll position is at an edge.
@@ -31,6 +51,7 @@ class _ShadeDismissGestureState extends ConsumerState<ShadeDismissGesture> {
   @override
   Widget build(BuildContext context) {
     final controller = ref.read(referenceShellProvider.notifier);
+    final progress = ShadeDragProgress.maybeOf(context) ?? widget.progress;
     return GestureDetector(
       behavior: HitTestBehavior.opaque,
       onTap: controller.closeQuickSettings,
@@ -38,7 +59,7 @@ class _ShadeDismissGestureState extends ConsumerState<ShadeDismissGesture> {
         _dragging = widget.canDrag?.call() ?? true;
         _distance = 0;
         if (_dragging) {
-          controller.startQuickSettingsDrag(progress: widget.progress.value);
+          controller.startQuickSettingsDrag(progress: progress.value);
         }
       },
       onVerticalDragUpdate: (details) {

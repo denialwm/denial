@@ -19,6 +19,18 @@ final class MobileUiMetrics {
 
   double visual(double dimension) => dimension * _visualScale;
 
+  /// Which way a notification swipes away. A tablet keeps it toward the
+  /// start edge: its landscape shade has the controls column at the end,
+  /// where a card swiped that way would stay in view. A phone takes both.
+  /// Read from the screen itself: the shade lays out a reference viewport.
+  static DismissDirection notificationDismissDirection(BuildContext context) {
+    final view = View.of(context);
+    final screen = view.physicalSize / view.devicePixelRatio;
+    return screen.shortestSide >= 600
+        ? DismissDirection.endToStart
+        : DismissDirection.horizontal;
+  }
+
   EdgeInsets visualInsets({
     double left = 0,
     double top = 0,

@@ -281,6 +281,17 @@ class ShellAppearanceSettings {
   );
 }
 
+/// How the phone's notification and quick settings shade comes down.
+enum MobileShadeStyle {
+  /// The shade's glass fades in over the whole screen while its contents
+  /// slide a little.
+  fade,
+
+  /// One sheet of glass, holding the same contents, slides down under the
+  /// finger until it covers the screen to the bottom.
+  sheet,
+}
+
 @immutable
 class ShellAnimationSettings {
   const ShellAnimationSettings({
@@ -288,6 +299,7 @@ class ShellAnimationSettings {
     this.durationScale = 1,
     this.panelTravel = 32,
     this.animateLockScreen = true,
+    this.shadeStyle = MobileShadeStyle.fade,
   });
 
   final DesktopWindowCloseEffect windowCloseEffect;
@@ -295,17 +307,22 @@ class ShellAnimationSettings {
   final double panelTravel;
   final bool animateLockScreen;
 
+  /// The phone shade's motion (`animations.shadeStyle`).
+  final MobileShadeStyle shadeStyle;
+
   ShellAnimationSettings copyWith({
     DesktopWindowCloseEffect? windowCloseEffect,
     double? durationScale,
     double? panelTravel,
     bool? animateLockScreen,
+    MobileShadeStyle? shadeStyle,
   }) {
     return ShellAnimationSettings(
       windowCloseEffect: windowCloseEffect ?? this.windowCloseEffect,
       durationScale: durationScale ?? this.durationScale,
       panelTravel: panelTravel ?? this.panelTravel,
       animateLockScreen: animateLockScreen ?? this.animateLockScreen,
+      shadeStyle: shadeStyle ?? this.shadeStyle,
     );
   }
 
@@ -315,7 +332,8 @@ class ShellAnimationSettings {
         other.windowCloseEffect == windowCloseEffect &&
         other.durationScale == durationScale &&
         other.panelTravel == panelTravel &&
-        other.animateLockScreen == animateLockScreen;
+        other.animateLockScreen == animateLockScreen &&
+        other.shadeStyle == shadeStyle;
   }
 
   @override
@@ -324,6 +342,7 @@ class ShellAnimationSettings {
     durationScale,
     panelTravel,
     animateLockScreen,
+    shadeStyle,
   );
 }
 
@@ -1386,6 +1405,9 @@ class ShellSettings {
       if (animations.animateLockScreen != before.animateLockScreen) {
         section['animateLockScreen'] = animations.animateLockScreen;
       }
+      if (animations.shadeStyle != before.shadeStyle) {
+        section['shadeStyle'] = animations.shadeStyle.name;
+      }
       patch['animations'] = section;
     }
 
@@ -1554,6 +1576,7 @@ class ShellSettings {
         'durationScale': animations.durationScale,
         'panelTravel': animations.panelTravel,
         'animateLockScreen': animations.animateLockScreen,
+        'shadeStyle': animations.shadeStyle.name,
       },
       'lockScreen': <String, Object>{
         'useSystemWallpaper': lockScreen.useSystemWallpaper,
@@ -1891,6 +1914,11 @@ class ShellSettings {
         animateLockScreen: animationsJson['animateLockScreen'] is bool
             ? animationsJson['animateLockScreen'] as bool
             : defaults.animations.animateLockScreen,
+        shadeStyle: _enumValue(
+          MobileShadeStyle.values,
+          animationsJson['shadeStyle'],
+          defaults.animations.shadeStyle,
+        ),
       ),
       lockScreen: ShellLockScreenSettings(
         useSystemWallpaper: lockJson['useSystemWallpaper'] is bool

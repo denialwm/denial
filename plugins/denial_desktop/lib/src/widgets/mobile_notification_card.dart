@@ -15,6 +15,7 @@ class MobileNotificationCard extends StatefulWidget {
     this.onExpandGroup,
     this.onDefaultAction,
     this.onAction,
+    this.fade,
   });
 
   static const horizontalMargin = MobileNotificationMetrics.horizontalMargin;
@@ -33,6 +34,9 @@ class MobileNotificationCard extends StatefulWidget {
 
   final VoidCallback? onDefaultAction;
   final ValueChanged<String>? onAction;
+
+  /// The card's own fade, glass included: [NotificationCard.fade].
+  final Animation<double>? fade;
 
   @override
   State<MobileNotificationCard> createState() => _MobileNotificationCardState();
@@ -61,35 +65,26 @@ class _MobileNotificationCardState extends State<MobileNotificationCard> {
       expanded: _expanded,
       showActions: _expanded || widget.notification.incomingCall,
       previewMode: widget.previewMode,
+      fade: widget.fade,
       onDefaultAction: canOpen ? widget.onDefaultAction : null,
       onAction: widget.interactive ? widget.onAction : null,
+      // A tap opens the app, so the details open from the card's corner.
+      cornerControl: canOpen
+          ? _MobileNotificationDetailsButton(
+              label: context.l10n.quickSettingsOpenDetails(
+                widget.notification.summary,
+              ),
+              expanded: _expanded,
+              onPressed: _toggleExpanded,
+            )
+          : null,
     );
     return Semantics(
       expanded: _expanded,
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          GestureDetector(
-            behavior: HitTestBehavior.opaque,
-            onTap: !canOpen && widget.interactive ? _toggleExpanded : null,
-            child: widget.surfaceBuilder?.call(context, card) ?? card,
-          ),
-          if (canOpen)
-            NotificationReveal.revealed(
-              context,
-              Align(
-                alignment: Alignment.centerRight,
-                child: _MobileNotificationDetailsButton(
-                  label: context.l10n.quickSettingsOpenDetails(
-                    widget.notification.summary,
-                  ),
-                  expanded: _expanded,
-                  onPressed: _toggleExpanded,
-                ),
-              ),
-            ),
-        ],
+      child: GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        onTap: !canOpen && widget.interactive ? _toggleExpanded : null,
+        child: widget.surfaceBuilder?.call(context, card) ?? card,
       ),
     );
   }
@@ -103,6 +98,7 @@ class _MobileNotificationCardState extends State<MobileNotificationCard> {
       cachedBackdrop: widget.cachedBackdrop,
       showActions: false,
       previewMode: widget.previewMode,
+      fade: widget.fade,
       group: group,
       onExpandGroup: widget.interactive ? widget.onExpandGroup : null,
     );

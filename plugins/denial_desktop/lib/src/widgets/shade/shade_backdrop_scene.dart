@@ -13,10 +13,17 @@ class ShadeBackdropScene extends SingleChildRenderObjectWidget {
   const ShadeBackdropScene({
     required this.progress,
     required super.child,
+    this.dimProgress,
     this.cached = false,
     super.key,
   });
+
+  /// The material's strength.
   final Animation<double> progress;
+
+  /// How far the scene beneath is dimmed, when it differs from [progress]:
+  /// a sheet shade's glass is whole while the sheet slides.
+  final Animation<double>? dimProgress;
 
   /// The shade shows a backdrop frosted once instead of live material. It
   /// dims the scene with [dim] itself, so this neither dims nor filters.
@@ -32,31 +39,57 @@ class ShadeBackdropScene extends SingleChildRenderObjectWidget {
 
   @override
   RenderObject createRenderObject(BuildContext context) =>
-      RenderShadeBackdropScene(progress, ShellTheme.of(context), cached);
+      RenderShadeBackdropScene(
+        progress,
+        dimProgress ?? progress,
+        ShellTheme.of(context),
+        cached,
+      );
 
   @override
   void updateRenderObject(
     BuildContext context,
     covariant RenderShadeBackdropScene renderObject,
   ) {
-    renderObject.update(progress, ShellTheme.of(context), cached);
+    renderObject.update(
+      progress,
+      dimProgress ?? progress,
+      ShellTheme.of(context),
+      cached,
+    );
   }
 }
 
 class RenderShadeBackdropScene extends RenderProxyBox {
-  RenderShadeBackdropScene(this._progress, this._theme, this._cached);
+  RenderShadeBackdropScene(
+    this._progress,
+    this._dim,
+    this._theme,
+    this._cached,
+  );
   Animation<double> _progress;
+  Animation<double> _dim;
   ShellThemeData _theme;
   bool _cached;
   final _regions = <_RenderShadeBackdropRegion>{};
   final _clip = LayerHandle<ClipPathLayer>();
   final _filter = LayerHandle<BackdropFilterLayer>();
 
-  void update(Animation<double> progress, ShellThemeData theme, bool cached) {
+  void update(
+    Animation<double> progress,
+    Animation<double> dim,
+    ShellThemeData theme,
+    bool cached,
+  ) {
     if (_progress != progress) {
       if (attached) _progress.removeListener(markNeedsPaint);
       _progress = progress;
       if (attached) _progress.addListener(markNeedsPaint);
+    }
+    if (_dim != dim) {
+      if (attached && _dim != _progress) _dim.removeListener(markNeedsPaint);
+      _dim = dim;
+      if (attached && _dim != _progress) _dim.addListener(markNeedsPaint);
     }
     _theme = theme;
     _cached = cached;
@@ -78,11 +111,13 @@ class RenderShadeBackdropScene extends RenderProxyBox {
   void attach(PipelineOwner owner) {
     super.attach(owner);
     _progress.addListener(markNeedsPaint);
+    if (_dim != _progress) _dim.addListener(markNeedsPaint);
   }
 
   @override
   void detach() {
     _progress.removeListener(markNeedsPaint);
+    if (_dim != _progress) _dim.removeListener(markNeedsPaint);
     super.detach();
   }
 
@@ -100,7 +135,9 @@ class RenderShadeBackdropScene extends RenderProxyBox {
       offset & size,
       Paint()
         ..color = ShadeBackdropScene.dim.withValues(
-          alpha: ShadeBackdropScene.dim.a * blurFraction,
+          alpha:
+              ShadeBackdropScene.dim.a *
+              ColorOsShadeMotion.blurFraction(_dim.value),
         ),
     );
     if (_theme.transparencyMode == ShellTransparencyMode.blur &&

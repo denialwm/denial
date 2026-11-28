@@ -54,6 +54,11 @@ boundaries may change before 1.0.
   (`cyclePresetWindowWidth`, `Super+R`; a configuration that already uses
   `Super+R` keeps it). A floating window steps the same way
   ([#215](https://github.com/denialwm/denial/issues/215)).
+- The phone shade can come down as one sheet of glass: Settings, Wallpaper
+  and style, Motion, Phone shade, Glass sheet (`animations.shadeStyle`,
+  `fade` by default, or `sheet`). The sheet carries the notifications and
+  quick settings under the finger and covers the screen to its bottom when
+  open, while the status row turns into the shade's header in place.
 - Liquid animations can be switched off: Settings, Wallpaper and style,
   Motion, Liquid animations (`appearance.liquidAnimations`, on by
   default). Off, the volume HUD, the quick settings sliders and tiles, the
@@ -247,6 +252,19 @@ boundaries may change before 1.0.
 
 ### Fixed
 
+- Phone notifications whose picture is transparent show the glass behind
+  it instead of the app's own icon plate.
+- A phone notification's details chevron sits inside the card, in its
+  bottom right corner, instead of under it; its action buttons are glass,
+  like the card, instead of solid grey.
+- On a phone a notification swipes away in either direction, on the lock
+  screen and in the shade; a tablet keeps the swipe toward the start edge.
+- Lock screen notifications keep their blur while the screen fades to the
+  always-on display and back.
+- The lock screen's PIN keys are live glass: a moving wallpaper shows
+  through them.
+- Waking from the always-on display over a moving wallpaper no longer
+  fades out the darkness meant for a still wallpaper's subject.
 - Input devices exist from the start of a session: after a restart or a
   resume, the touchscreen, keyboards and pointers were added only when some
   other input or udev event arrived, so until then the shell saw no keyboard

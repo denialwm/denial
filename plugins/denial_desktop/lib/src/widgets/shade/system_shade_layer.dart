@@ -6,6 +6,7 @@ import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import 'package:denial_flutter_sdk/motion.dart';
+import 'package:denial_flutter_sdk/settings.dart';
 
 import 'quick_settings_panel.dart';
 import 'shade_progress.dart';
@@ -31,6 +32,9 @@ class _SystemShadeLayerState extends ConsumerState<SystemShadeLayer>
   late final AnimationController _controller;
   late final ProxyAnimation _sharedProgress;
   late final ValueListenable<double> _drag;
+
+  /// What a sheet shade's contents see: whole whenever the shade shows.
+  late final Animation<double> _shown = _ShownFraction(_controller);
   bool _mountedPanel = false;
   bool _offstage = true;
   ShadePage _page = ShadePage.quickSettings;
@@ -136,6 +140,14 @@ class _SystemShadeLayerState extends ConsumerState<SystemShadeLayer>
       (_, next) => _onShadeChanged(next),
     );
 
+    final sheet =
+        ref.watch(
+          shellSettingsProvider.select(
+            (settings) => settings.animations.shadeStyle,
+          ),
+        ) ==
+        MobileShadeStyle.sheet;
+
     return Positioned.fill(
       child: IgnorePointer(
         ignoring: widget.ignoring,
@@ -153,6 +165,7 @@ class _SystemShadeLayerState extends ConsumerState<SystemShadeLayer>
                       active: !_offstage,
                       closed: closed,
                       page: _page,
+                      sheet: sheet ? _shown : null,
                       onPageChanged: (page) {
                         if (_page != page) setState(() => _page = page);
                       },
@@ -169,4 +182,43 @@ class _SystemShadeLayerState extends ConsumerState<SystemShadeLayer>
       ),
     );
   }
+}
+
+/// 1 while [parent] is above 0, else 0. It notifies only when that changes,
+/// so what watches it does not repaint on every frame of the shade's motion.
+class _ShownFraction extends Animation<double>
+    with
+        AnimationLazyListenerMixin,
+        AnimationLocalListenersMixin,
+        AnimationLocalStatusListenersMixin {
+  _ShownFraction(this.parent);
+
+  final Animation<double> parent;
+  late double _value = _of(parent.value);
+
+  static double _of(double progress) => progress > 0 ? 1.0 : 0.0;
+
+  @override
+  double get value => _of(parent.value);
+
+  @override
+  AnimationStatus get status =>
+      value > 0 ? AnimationStatus.completed : AnimationStatus.dismissed;
+
+  void _changed() {
+    final next = _of(parent.value);
+    if (next == _value) return;
+    _value = next;
+    notifyListeners();
+    notifyStatusListeners(status);
+  }
+
+  @override
+  void didStartListening() {
+    _value = _of(parent.value);
+    parent.addListener(_changed);
+  }
+
+  @override
+  void didStopListening() => parent.removeListener(_changed);
 }

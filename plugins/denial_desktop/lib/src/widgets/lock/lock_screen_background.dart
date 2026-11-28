@@ -1,48 +1,25 @@
 part of 'lock_screen_layer.dart';
 
-class _LockBackdrop extends ConsumerStatefulWidget {
-  const _LockBackdrop({this.output, this.onPainted});
+class _LockBackdrop extends ConsumerWidget {
+  const _LockBackdrop({this.output});
 
   final DisplayOutput? output;
 
-  /// Reports the whole backdrop, blur and dim included, after it or the
-  /// wallpaper inside it repaints.
-  final ValueChanged<RenderRepaintBoundary>? onPainted;
-
   @override
-  ConsumerState<_LockBackdrop> createState() => _LockBackdropState();
-}
-
-class _LockBackdropState extends ConsumerState<_LockBackdrop> {
-  final _boundary = GlobalKey();
-
-  /// The wallpaper repaints within its own boundary, which leaves this one's
-  /// paint untouched.
-  void _wallpaperPainted(RenderRepaintBoundary _) {
-    final boundary = _boundary.currentContext?.findRenderObject();
-    if (boundary is RenderRepaintBoundary) widget.onPainted?.call(boundary);
-  }
-
-  @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context, WidgetRef ref) {
     final settings = ref.watch(
       shellSettingsProvider.select((value) => value.lockScreen),
     );
-    final output = widget.output;
-    final onPainted = widget.onPainted;
+    final output = this.output;
     final custom = WallpaperResource.fromPersistenceValue(settings.wallpaper);
     // A phone's wallpaper client, such as a video, shows unblurred over the
     // captured picture, under the same dim.
     final client =
         output == null && ref.watch(mobileWallpaperClientProvider) != null;
     final desktopWallpaper = output == null
-        ? ShellWallpaper(
-            onPainted: onPainted == null ? null : _wallpaperPainted,
-          )
+        ? const ShellWallpaper()
         : ShellOutputWallpaper(output: output);
-    final backdrop = _PaintedBoundary(
-      key: _boundary,
-      onPainted: onPainted,
+    final backdrop = RepaintBoundary(
       child: Stack(
         fit: StackFit.expand,
         children: [
@@ -105,31 +82,6 @@ class _LockBackdropState extends ConsumerState<_LockBackdrop> {
         ),
       ],
     );
-  }
-}
-
-class _PaintedBoundary extends SingleChildRenderObjectWidget {
-  const _PaintedBoundary({super.key, this.onPainted, super.child});
-
-  final ValueChanged<RenderRepaintBoundary>? onPainted;
-
-  @override
-  RenderObject createRenderObject(BuildContext context) =>
-      _RenderPaintedBoundary()..onPainted = onPainted;
-
-  @override
-  void updateRenderObject(BuildContext context, RenderObject renderObject) {
-    (renderObject as _RenderPaintedBoundary).onPainted = onPainted;
-  }
-}
-
-class _RenderPaintedBoundary extends RenderRepaintBoundary {
-  ValueChanged<RenderRepaintBoundary>? onPainted;
-
-  @override
-  void paint(PaintingContext context, Offset offset) {
-    super.paint(context, offset);
-    onPainted?.call(this);
   }
 }
 
@@ -877,10 +829,17 @@ class _LockDepthForegroundState extends ConsumerState<_LockDepthForeground> {
 /// unless the lock screen settings hide them. They slide with the face and
 /// let drags through to the swipe; a tap asks for the PIN, then opens.
 class _LockNotifications extends ConsumerWidget {
-  const _LockNotifications({required this.face, required this.onOpen});
+  const _LockNotifications({
+    required this.face,
+    required this.fade,
+    required this.onOpen,
+  });
 
   /// Where they go: [_MobileFace.notifications].
   final _MobileFace face;
+
+  /// Out as the always-on picture comes, back as the screen lights.
+  final Animation<double> fade;
 
   /// The tapped group's key.
   final ValueChanged<String> onOpen;
@@ -926,12 +885,12 @@ class _LockNotifications extends ConsumerWidget {
                     metrics.visual(MobileNotificationCard.horizontalMargin),
                     metrics.visual(MobileNotificationMetrics.rowSpacing),
                   ),
-                  // Swiped toward the start edge, it leaves the history; a
-                  // swipe up still opens the phone.
+                  // Swiped aside, it leaves the history; a swipe up still
+                  // opens the phone.
                   child: Dismissible(
                     key: ValueKey(group.key),
                     direction: group.clearable
-                        ? DismissDirection.endToStart
+                        ? MobileUiMetrics.notificationDismissDirection(context)
                         : DismissDirection.none,
                     confirmDismiss: (_) async {
                       // The controller drops the rows when it can.
@@ -948,6 +907,7 @@ class _LockNotifications extends ConsumerWidget {
                         group: group,
                         interactive: false,
                         previewMode: state.lockPreview,
+                        fade: fade,
                       ),
                     ),
                   ),

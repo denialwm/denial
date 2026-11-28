@@ -58,6 +58,7 @@ class _LockScreenPane extends ConsumerStatefulWidget {
     this.ambient = kAlwaysDismissedAnimation,
     this.ambientOnly = false,
     this.fingerprintOnly = false,
+    this.subjectFalloff = false,
   });
 
   final Animation<double> unlockProgress;
@@ -75,6 +76,11 @@ class _LockScreenPane extends ConsumerStatefulWidget {
   /// The always-on picture keeps only the fingerprint mark: the time, the
   /// date and the wallpaper's subject fade with everything else.
   final bool fingerprintOnly;
+
+  /// The always-on picture keeps the still wallpaper's subject, which melts
+  /// into black below the clock. Over a moving wallpaper or with only the
+  /// fingerprint mark there is no subject, so no falloff fades in or out.
+  final bool subjectFalloff;
 
   @override
   ConsumerState<_LockScreenPane> createState() => _LockScreenPaneState();
@@ -448,12 +454,13 @@ class _LockScreenPaneState extends ConsumerState<_LockScreenPane>
                     fit: StackFit.expand,
                     children: [
                       const _LockDepthForeground(),
-                      CustomPaint(
-                        painter: _AmbientFalloffPainter(
-                          ambient: widget.ambient,
-                          clockBottom: face.clockBottom,
+                      if (widget.subjectFalloff)
+                        CustomPaint(
+                          painter: _AmbientFalloffPainter(
+                            ambient: widget.ambient,
+                            clockBottom: face.clockBottom,
+                          ),
                         ),
-                      ),
                     ],
                   ),
                 ),
@@ -517,21 +524,21 @@ class _LockScreenPaneState extends ConsumerState<_LockScreenPane>
                         ),
                       ),
                     ],
-                    if (!widget.desktop && widget.authenticationEnabled)
-                      _AmbientHidden(
-                        opacity: _ambientHidden,
-                        child: Stack(
-                          fit: StackFit.expand,
-                          children: [
-                            _LockNotifications(
-                              face: face,
-                              onOpen: _openAfterUnlock,
-                            ),
-                            // The docked pad shows its own lock.
-                            if (!docked) _LockGlyph(area: face.area),
-                          ],
-                        ),
+                    if (!widget.desktop && widget.authenticationEnabled) ...[
+                      // The cards fade their glass and content apart: in a
+                      // snapshot their blur would have nothing behind it.
+                      _LockNotifications(
+                        face: face,
+                        fade: _ambientHidden,
+                        onOpen: _openAfterUnlock,
                       ),
+                      // The docked pad shows its own lock.
+                      if (!docked)
+                        _AmbientHidden(
+                          opacity: _ambientHidden,
+                          child: _LockGlyph(area: face.area),
+                        ),
+                    ],
                     if (widget.desktop &&
                         widget.authenticationEnabled &&
                         !simPending &&
