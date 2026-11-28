@@ -230,6 +230,11 @@ boundaries may change before 1.0.
   other input or udev event arrived, so until then the shell saw no keyboard
   and no pointer. The log names each device added or removed
   ([#297](https://github.com/denialwm/denial/issues/297)).
+- On a phone, the volume keys and shoulder triggers no longer light the dark
+  screen, so a brush in a pocket leaves it off. Only the power button and the
+  double-tap wake do. The volume keys still change the volume while the
+  screen is dark; a trigger does nothing then
+  ([#307](https://github.com/denialwm/denial/issues/307)).
 - A window restored on a phone or tablet no longer stays frozen on its last
   frame. A window that drew while minimized, as Chrome does, now shows that
   frame as soon as it is restored. Until then Denial kept showing the older

@@ -1415,6 +1415,28 @@ impl WaylandFrontend {
     }
 }
 
+/// KEY_VOLUMEDOWN and KEY_VOLUMEUP with the XKB offset.
+#[cfg(feature = "flutter")]
+const VOLUME_KEYS: [u32; 2] = [114 + 8, 115 + 8];
+
+/// Whether the mobile shell's phone panel is dark. Only the power button and
+/// KEY_WAKEUP light it then: volume keys and shoulder triggers brushed in a
+/// pocket must not.
+#[cfg(feature = "flutter")]
+pub(super) fn phone_panel_dark(state: &RuntimeState) -> bool {
+    state
+        .wayland
+        .as_ref()
+        .and_then(|frontend| frontend.phone_output())
+        .is_some_and(|output| {
+            !state
+                .output_power_requests
+                .get(&output.id)
+                .copied()
+                .unwrap_or(output.powered)
+        })
+}
+
 #[cfg(feature = "flutter")]
 fn process_keyboard_transition(
     state: &mut RuntimeState,
@@ -1422,7 +1444,11 @@ fn process_keyboard_transition(
     key_state: KeyState,
     time: InputTime,
 ) -> bool {
-    state.note_user_activity();
+    // A volume key on a dark phone still changes the volume, as for music
+    // in a pocket, but it is no activity: it lights nothing.
+    if !(VOLUME_KEYS.contains(&keycode.raw()) && phone_panel_dark(state)) {
+        state.note_user_activity();
+    }
     if intercept_native_escape(state, keycode.raw(), key_state) {
         return true;
     }
