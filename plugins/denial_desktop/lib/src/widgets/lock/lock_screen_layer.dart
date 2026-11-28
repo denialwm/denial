@@ -131,11 +131,19 @@ class _LockScreenLayerState extends ConsumerState<LockScreenLayer>
     duration: const Duration(milliseconds: 420),
   )..addStatusListener(_ambientStatusChanged);
 
-  /// The [LockScreenLayer.ambientOnly] picture's fade over the phone.
+  /// The [LockScreenLayer.ambientOnly] picture's fade over the phone, and
+  /// the lock screen's own when it comes up already dark.
   late final AnimationController _reveal = AnimationController(
     vsync: this,
     duration: const Duration(milliseconds: 420),
+    value: widget.ambientOnly ? 0.0 : 1.0,
   )..addStatusListener(_revealStatusChanged);
+
+  /// Whether this layer has been on screen. Until then a request for the
+  /// always-on picture is the phone turning off as it locks: the lock
+  /// screen comes up already dark over what was shown, and its face shows
+  /// only when the phone wakes.
+  bool _painted = false;
 
   /// Whether the [LockScreenLayer.ambientOnly] picture shows at all.
   bool _revealed = false;
@@ -162,6 +170,7 @@ class _LockScreenLayerState extends ConsumerState<LockScreenLayer>
       _ambientShown = true;
       _ambient.value = 1.0;
     }
+    SchedulerBinding.instance.addPostFrameCallback((_) => _painted = true);
     final bridge = ref.read(denialBridgeProvider);
     _ambientChanges = bridge.ambientDisplay.listen(_ambientChanged);
     // deniald locks before it asks: the request can come before this layer.
@@ -202,14 +211,25 @@ class _LockScreenLayerState extends ConsumerState<LockScreenLayer>
   /// deniald turns the output off once the picture is on screen, and lights
   /// it again before it asks for the rest back.
   void _ambientChanged(bool active) {
-    final fade = widget.ambientOnly ? _reveal : _ambient;
+    final dark = active && !widget.ambientOnly && !_painted;
+    final fade = widget.ambientOnly || dark ? _reveal : _ambient;
     if (!active) {
       fade.animateBack(0.0, curve: Curves.easeOutCubic);
       return;
     }
     final look = _chooseLook();
     if (look != _look) {
-      setState(() => _look = look);
+      if (_painted) {
+        setState(() => _look = look);
+      } else {
+        _look = look;
+      }
+    }
+    if (dark) {
+      // The face is never shown on the way down: the dark picture fades in
+      // over the phone instead.
+      _ambient.value = 1.0;
+      _reveal.value = 0.0;
     }
     fade.animateTo(1.0, curve: Curves.easeInOutCubic).then((_) async {
       // The last fade frame is drawn at the end of this one and handed to
@@ -376,6 +396,9 @@ class _LockScreenLayerState extends ConsumerState<LockScreenLayer>
                 child: FadeSnapshot(opacity: _reveal, child: scene),
               ),
             );
+          }
+          if (!desktop) {
+            return FadeSnapshot(opacity: _reveal, child: scene);
           }
           if (!widget.animateDesktopEntrance ||
               !desktop ||

@@ -146,10 +146,19 @@ Color _statusColorAt(BuildContext context, Color foreground, double progress) {
 /// drag surface. Over a full-screen app the row slides up out of sight and
 /// comes back down when the app leaves full screen.
 class ShadeStatusBar extends ConsumerWidget {
-  const ShadeStatusBar({super.key, this.shadeProgress, this.onDragStart});
+  const ShadeStatusBar({
+    super.key,
+    this.shadeProgress,
+    this.onDragStart,
+    this.underSheet = false,
+  });
 
   final Animation<double>? shadeProgress;
   final ValueChanged<Offset>? onDragStart;
+
+  /// The shade comes down as a sheet over this bar, with its own header:
+  /// the row stays as it is until the sheet's edge has passed it.
+  final bool underSheet;
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
@@ -201,7 +210,13 @@ class ShadeStatusBar extends ConsumerWidget {
             child: AnimatedBuilder(
               animation: progress,
               // Only the change to and from closed rebuilds the row.
-              builder: (context, _) => progress.value > 0 || gone
+              builder: (context, _) =>
+                  (underSheet
+                          ? progress.value *
+                                    MediaQuery.sizeOf(context).height >=
+                                geometry.closedHitHeight
+                          : progress.value > 0) ||
+                      gone
                   ? const SizedBox.expand()
                   : Stack(
                       fit: StackFit.expand,

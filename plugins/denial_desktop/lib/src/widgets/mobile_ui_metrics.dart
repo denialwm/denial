@@ -22,11 +22,14 @@ final class MobileUiMetrics {
   /// Which way a notification swipes away. A tablet keeps it toward the
   /// start edge: its landscape shade has the controls column at the end,
   /// where a card swiped that way would stay in view. A phone takes both.
-  /// Read from the screen itself: the shade lays out a reference viewport.
+  /// Measured in the shell's logical pixels: the shade lays out a scaled
+  /// reference viewport, so its size is scaled back first. At the handheld
+  /// density of 225 logical pixels an inch a large phone is about 610 wide;
+  /// the smallest tablets are well past 800.
   static DismissDirection notificationDismissDirection(BuildContext context) {
-    final view = View.of(context);
-    final screen = view.physicalSize / view.devicePixelRatio;
-    return screen.shortestSide >= 600
+    final screen =
+        MediaQuery.sizeOf(context) * ShadeReferenceGeometry.scaleOf(context);
+    return screen.shortestSide >= 800
         ? DismissDirection.endToStart
         : DismissDirection.horizontal;
   }

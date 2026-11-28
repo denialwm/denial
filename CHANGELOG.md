@@ -56,9 +56,10 @@ boundaries may change before 1.0.
   ([#215](https://github.com/denialwm/denial/issues/215)).
 - The phone shade can come down as one sheet of glass: Settings, Wallpaper
   and style, Motion, Phone shade, Glass sheet (`animations.shadeStyle`,
-  `fade` by default, or `sheet`). The sheet carries the notifications and
-  quick settings under the finger and covers the screen to its bottom when
-  open, while the status row turns into the shade's header in place.
+  `fade` by default, or `sheet`). The sheet, real glass over the live scene
+  with rounded bottom corners, carries the header, the notifications and
+  the quick settings under the finger, slides over the status row and
+  covers the screen to its bottom when open.
 - Liquid animations can be switched off: Settings, Wallpaper and style,
   Motion, Liquid animations (`appearance.liquidAnimations`, on by
   default). Off, the volume HUD, the quick settings sliders and tiles, the
@@ -263,6 +264,9 @@ boundaries may change before 1.0.
   always-on display and back.
 - The lock screen's PIN keys are live glass: a moving wallpaper shows
   through them.
+- Turning a phone off, such as with a double tap, no longer shows the lock
+  screen first: the dark picture fades in over what was shown, and the
+  lock screen appears when the phone wakes.
 - Waking from the always-on display over a moving wallpaper no longer
   fades out the darkness meant for a still wallpaper's subject.
 - Input devices exist from the start of a session: after a restart or a

@@ -105,12 +105,12 @@ class QuickSettingsShade extends ConsumerWidget {
     final sheet = this.sheet;
     final contents = sheet ?? progress;
 
-    return IgnorePointer(
+    final shade = IgnorePointer(
       ignoring: !active,
       child: ShadeBackdropScene(
         progress: contents,
         dimProgress: progress,
-        cached: _frostedShadeBackdrop(context) != null,
+        cached: sheet == null && _frostedShadeBackdrop(context) != null,
         child: BackdropGroup(
           // A drag on the contents continues from where the shade is.
           child: ShadeDragProgress(
@@ -126,9 +126,10 @@ class QuickSettingsShade extends ConsumerWidget {
                   _FullScreenShade(
                     progress: contents,
                     slide: sheet == null ? null : progress,
-                    // Notifications scroll over the status row, which turns
-                    // into the shade's header in place.
-                    header: ShadeHeaderStatusLayer(progress: progress),
+                    // Notifications scroll over the status row. It turns
+                    // into the shade's header in place, or comes down on
+                    // the sheet already open.
+                    header: ShadeHeaderStatusLayer(progress: contents),
                     child: Focus(
                       autofocus: active,
                       canRequestFocus: active,
@@ -164,6 +165,14 @@ class QuickSettingsShade extends ConsumerWidget {
           ),
         ),
       ),
+    );
+    if (sheet == null) return shade;
+    // The sheet is real glass over the live scene, a moving wallpaper
+    // included: nothing in it draws the frost captured once.
+    return WindowBackdropCache(
+      backdrop: null,
+      motion: const AlwaysStoppedAnimation<double>(0),
+      child: shade,
     );
   }
 }
@@ -332,7 +341,7 @@ class _FullScreenShadeState extends State<_FullScreenShade> {
         ),
       );
     }
-    Widget glass(Widget composedShade) => AnimatedBuilder(
+    Widget glass(Widget composedShade, BorderRadius radius) => AnimatedBuilder(
       animation: progress,
       child: composedShade,
       builder: (context, composedShade) {
@@ -344,30 +353,33 @@ class _FullScreenShadeState extends State<_FullScreenShade> {
               theme.effectivePanelOpacity < 1.0,
           strength: blur,
           separateChild: true,
-          borderRadius: BorderRadius.zero,
+          borderRadius: radius,
           child: composedShade!,
         );
       },
     );
     if (offset != null) {
-      // The sheet's glass and contents move together; the status row turns
-      // into the header where it is, over whatever is beneath it.
+      // One sheet: its glass, rounded at the bottom like a panel, the
+      // header and the contents move together over the status row.
+      final radius = BorderRadius.vertical(
+        bottom: Radius.circular(theme.panelRadius),
+      );
       return RepaintBoundary(
-        child: Stack(
-          fit: StackFit.expand,
-          children: [
-            _slide(
-              context,
-              offset,
+        child: _slide(
+          context,
+          offset,
+          Stack(
+            fit: StackFit.expand,
+            children: [
               ShadeBackdropRegion(
                 occludesNotifications: false,
-                borderRadius: BorderRadius.zero,
-                child: glass(background),
+                borderRadius: radius,
+                child: glass(background, radius),
               ),
-            ),
-            header,
-            _slide(context, offset, child),
-          ],
+              header,
+              child,
+            ],
+          ),
         ),
       );
     }
@@ -384,6 +396,7 @@ class _FullScreenShadeState extends State<_FullScreenShade> {
               child,
             ],
           ),
+          BorderRadius.zero,
         ),
       ),
     );

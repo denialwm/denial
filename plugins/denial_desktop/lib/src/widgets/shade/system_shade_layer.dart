@@ -148,12 +148,19 @@ class _SystemShadeLayerState extends ConsumerState<SystemShadeLayer>
         ) ==
         MobileShadeStyle.sheet;
 
+    final statusBar = ShadeStatusBar(
+      shadeProgress: _controller,
+      onDragStart: _selectPageFromStatusBar,
+      underSheet: sheet,
+    );
     return Positioned.fill(
       child: IgnorePointer(
         ignoring: widget.ignoring,
         child: Stack(
           fit: StackFit.expand,
           children: [
+            // A sheet slides over the bar; the plain shade draws beneath it.
+            if (sheet) statusBar,
             if (_mountedPanel)
               Offstage(
                 offstage: _offstage,
@@ -173,10 +180,7 @@ class _SystemShadeLayerState extends ConsumerState<SystemShadeLayer>
                   ),
                 ),
               ),
-            ShadeStatusBar(
-              shadeProgress: _controller,
-              onDragStart: _selectPageFromStatusBar,
-            ),
+            if (!sheet) statusBar,
           ],
         ),
       ),
