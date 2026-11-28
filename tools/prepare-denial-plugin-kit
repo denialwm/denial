@@ -12,7 +12,6 @@ import os
 from pathlib import Path
 import re
 import shutil
-import stat
 import subprocess
 import sys
 from urllib.parse import unquote, urljoin, urlparse
@@ -185,45 +184,6 @@ def link(source, destination):
                            target_is_directory=source.is_dir())
 
 
-def prune_compiled_tool_dependency(package):
-    """Retain Pub's package marker and notices after snapshot compilation."""
-    # Nix store sources are read-only. These are private output copies, so make
-    # their directories writable while reducing the compiled dependency tree.
-    for path in [package, *package.rglob('*')]:
-        if not path.is_symlink():
-            path.chmod(path.stat().st_mode | stat.S_IWUSR)
-    for child in package.iterdir():
-        if child.is_symlink():
-            child.unlink()
-        elif child.is_dir() and child.name.lower() not in {
-                'copying', 'license', 'licenses', 'notice'}:
-            shutil.rmtree(child)
-    # Flutter validates every configured tool dependency as a package before
-    # each command. The manifest is required; an empty package URI root keeps
-    # the generated package configuration structurally complete.
-    (package / 'lib').mkdir(exist_ok=True)
-
-
-def dependency_closure(names, packages):
-    """The packages `names` need, from their pubspecs' `dependencies`."""
-    needed = set()
-    waiting = list(names)
-    while waiting:
-        name = waiting.pop()
-        if name in needed or not (packages / name / 'pubspec.yaml').is_file():
-            continue
-        needed.add(name)
-        inside = False
-        for line in (packages / name / 'pubspec.yaml').read_text().splitlines():
-            if not line.strip() or line.lstrip().startswith('#'):
-                continue
-            if not line.startswith(' '):
-                inside = line.rstrip() == 'dependencies:'
-            elif inside and line.startswith('  ') and not line.startswith('   '):
-                waiting.append(line.strip().split(':', 1)[0])
-    return needed
-
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--flutter-root', type=Path, required=True)
@@ -239,8 +199,6 @@ def main():
     parser.add_argument('--engine-target', default='denial_host_release')
     parser.add_argument('--platform', choices=['linux-x64', 'linux-arm64'], required=True)
     parser.add_argument('--output', type=Path, required=True)
-    parser.add_argument('--tool-snapshot-cache', type=Path,
-                        help='Keeps the compiled Flutter tool and reuses it while its inputs match')
     parser.add_argument('--source-root', type=Path,
                         default=Path(__file__).resolve().parent.parent)
     parser.add_argument('--source-revision', help='Packager-supplied source identity without a Git checkout')
@@ -374,54 +332,34 @@ def main():
     target_config = sdk / 'packages/flutter_tools/.dart_tool/package_config.json'
     target_config.parent.mkdir(parents=True)
     target_config.write_text(json.dumps(config, indent=2) + '\n')
-    snapshot = sdk / 'bin/cache/flutter_tools.snapshot'
-    cached = None
-    if args.tool_snapshot_cache:
-        # The tool is the same program while Dart, its sources and its
-        # packages are; compiling it is most of a kit's time.
-        key = hashlib.sha256()
-        for part in [digest(flutter / 'bin/cache/dart-sdk/bin/dart'),
-                     input_digest(sdk / 'packages/flutter_tools'),
-                     input_digest(output / 'tool-packages')]:
-            key.update(part.encode() + b'\0')
-        cached = args.tool_snapshot_cache.absolute() / f'{key.hexdigest()}.snapshot'
-        if cached.is_file():
-            shutil.copyfile(cached, snapshot)
-            print(f'Reused the compiled Flutter tool {cached.name[:12]}')
-    if not snapshot.is_file():
-        subprocess.run([
-            str(flutter / 'bin/cache/dart-sdk/bin/dart'),
-            '--snapshot-kind=kernel',
-            f'--snapshot={snapshot}',
-            f'--packages={target_config}',
-            str(sdk / 'packages/flutter_tools/bin/flutter_tools.dart'),
-        ], check=True)
-        if cached:
-            # One tool at a time: an older one is never used again.
-            cached.parent.mkdir(parents=True, exist_ok=True)
-            for old in cached.parent.glob('*.snapshot'):
-                old.unlink()
-            staged = cached.with_suffix('.new')
-            shutil.copyfile(snapshot, staged)
-            staged.replace(cached)
-    # The snapshot now contains dependency code. Flutter only needs each root's
-    # pubspec for its cache self-check; retaining sources would add tens of MiB.
-    # Plugin discovery runs as a script on the tool's analyzer: its packages
-    # keep their sources.
-    discovery = dependency_closure(['analyzer'], output / 'tool-packages')
-    if 'analyzer' not in discovery:
+    # Plugin discovery runs as a script on the tool's analyzer.
+    if not (output / 'tool-packages/analyzer/pubspec.yaml').is_file():
         parser.error("the Flutter tool's packages hold no analyzer for plugin discovery")
-    for package in (output / 'tool-packages').iterdir():
-        if package.name not in discovery:
-            prune_compiled_tool_dependency(package)
+    # A Dart loads only the snapshots its own SDK wrote, and the kit runs on
+    # the Dart the plugin manager links in, not the one building the kit. The
+    # kit carries the tool's sources; its launcher compiles them with that
+    # Dart on first use and again whenever that Dart changes.
     wrapper = sdk / 'bin/flutter'
     wrapper.write_text(f'''#!/bin/sh
 set -eu
 FLUTTER_ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
 export FLUTTER_ROOT
-exec "$FLUTTER_ROOT/bin/cache/dart-sdk/bin/dart" \\
-  --packages="$FLUTTER_ROOT/packages/flutter_tools/.dart_tool/package_config.json" \\
-  "$FLUTTER_ROOT/bin/cache/flutter_tools.snapshot" \\
+cache="$FLUTTER_ROOT/bin/cache"
+dart="$cache/dart-sdk/bin/dart"
+packages="$FLUTTER_ROOT/packages/flutter_tools/.dart_tool/package_config.json"
+snapshot="$cache/flutter_tools.snapshot"
+dart_id="$(cat "$cache/dart-sdk/version" "$cache/dart-sdk/revision" 2>/dev/null || true)"
+if [ ! -f "$snapshot" ] || [ "$(cat "$snapshot.stamp" 2>/dev/null || true)" != "$dart_id" ]; then
+  printf 'Compiling the Flutter tool for Dart %s\\n' "$(cat "$cache/dart-sdk/version")" >&2
+  trap 'rm -f -- "$snapshot.$$" "$snapshot.stamp.$$"' EXIT
+  "$dart" --snapshot-kind=kernel --snapshot="$snapshot.$$" --packages="$packages" \\
+    "$FLUTTER_ROOT/packages/flutter_tools/bin/flutter_tools.dart" >&2
+  mv -f -- "$snapshot.$$" "$snapshot"
+  printf '%s' "$dart_id" > "$snapshot.stamp.$$"
+  mv -f -- "$snapshot.stamp.$$" "$snapshot.stamp"
+  trap - EXIT
+fi
+exec "$dart" --packages="$packages" "$snapshot" \\
   --local-engine-src-path="$FLUTTER_ROOT/../engine" \\
   --local-engine={args.engine_target} --local-engine-host={args.engine_target} "$@"
 ''')

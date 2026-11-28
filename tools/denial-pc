@@ -1005,8 +1005,7 @@ build_plugin_kit() (
         --flutter-root "$FLUTTER_SDK_ROOT" \
         --engine-root "$KIT_ENGINE_SRC_PATH" \
         --engine-target "$LOCAL_ENGINE_TARGET" \
-        --platform "$DENIAL_FLUTTER_PLATFORM" --output "$staging/kit" \
-        --tool-snapshot-cache "$BUILD_ROOT/plugin-manager/tool-snapshot"
+        --platform "$DENIAL_FLUTTER_PLATFORM" --output "$staging/kit"
     kit_id="$(sha256sum "$staging/kit/kit.json" | cut -d' ' -f1)"
     mkdir -p -- "$BUILD_ROOT/plugin-manager/build-kits"
     if [[ ! -d "$BUILD_ROOT/plugin-manager/build-kits/$kit_id" ]]; then
