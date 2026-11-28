@@ -125,7 +125,12 @@ glib2-devel
 
 The aarch64 packages link against an Arch Linux ARM root at
 `/srv/denial-builder/sysroot/aarch64`, root-owned and read-only for the
-runner. `tools/denial-builder sysroot` copies it from the workstation.
+runner. It is a pacman root (`tools/alarm-sysroot`, list in
+`packaging/aarch64-sysroot.packages`): every `tools/denial-builder` command
+that arms a runner first brings it to the live Arch Linux ARM repositories
+over SSH, and `tools/denial-builder sysroot` does only that. The builder needs
+`pacman`, `bsdtar`, `gpg`, `curl` and `setpriv` for it; nothing from the ARM
+packages runs, pacman's scriptlets, hooks and ldconfig included.
 
 These host packages qualify the builder and produce trusted-branch
 candidates. The `main` candidate supplies the exact compiled payloads later
