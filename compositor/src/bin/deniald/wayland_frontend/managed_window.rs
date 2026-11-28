@@ -468,7 +468,9 @@ impl<'a> ManagedWindow<'a> {
                         {
                             warn!(%error, window = surface.window_id(), "could not maximize window");
                         }
-                        !before.maximized || before.fullscreen
+                        // The client may have set the state itself before it
+                        // mapped: Denial still has to place the window.
+                        true
                     }
                     ClientStateRequestKind::Unmaximize => {
                         if before.maximized
@@ -489,7 +491,9 @@ impl<'a> ManagedWindow<'a> {
                         {
                             warn!(%error, window = surface.window_id(), "could not fullscreen window");
                         }
-                        !before.fullscreen || before.maximized
+                        // As for maximize: a state the client set before it
+                        // mapped still needs Denial's geometry.
+                        true
                     }
                     ClientStateRequestKind::Unfullscreen => {
                         if before.fullscreen

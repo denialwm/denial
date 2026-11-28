@@ -230,6 +230,11 @@ boundaries may change before 1.0.
   other input or udev event arrived, so until then the shell saw no keyboard
   and no pointer. The log names each device added or removed
   ([#297](https://github.com/denialwm/denial/issues/297)).
+- An X11 window that asks to start fullscreen or maximized, as games and
+  Steam's Big Picture do, now starts that way. Denial applied the state only
+  when a window asked for it after it was shown, so these windows kept a
+  normal frame under the top bar
+  ([#299](https://github.com/denialwm/denial/issues/299)).
 - On a phone, the volume keys and shoulder triggers no longer light the dark
   screen, so a brush in a pocket leaves it off. Only the power button and the
   double-tap wake do. The volume keys still change the volume while the
