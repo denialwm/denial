@@ -197,7 +197,10 @@ class _LiquidRangeBarState extends State<LiquidRangeBar>
                       final shape = _motion.shape(constraints.biggest);
                       return Positioned.fromRect(
                         rect: shape,
+                        // The bar paints above its glass, as the tiles do,
+                        // not inside the blur's own pass.
                         child: ShellBackdropBlur(
+                          separateChild: true,
                           blur:
                               _motion.level < 1 &&
                               theme.effectivePanelOpacity < 1,

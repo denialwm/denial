@@ -266,6 +266,8 @@ boundaries may change before 1.0.
   screen and in the shade; a tablet keeps the swipe toward the start edge.
 - Lock screen notifications keep their blur while the screen fades to the
   always-on display and back.
+- The icons of the shade's brightness and volume sliders no longer flash
+  while the shade slides between its notifications and its quick settings.
 - The lock screen's PIN keys are live glass: a moving wallpaper shows
   through them.
 - Turning a phone off, such as with a double tap, no longer shows the lock
