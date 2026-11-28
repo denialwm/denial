@@ -11,15 +11,15 @@ scrolling layouts:
 | `Super+Shift+Equal` | `resizeGrowHeight` | Taller |
 | Unbound | `resetWindowHeight` | Restore the default height for the current layout |
 | Unbound | `resetWindowWidth` | Restore the default width for the current layout |
-| Unbound | `cyclePresetWindowWidth` | Next preset width: ⅓, ½, ⅔, then ⅓ again |
+| `Super+R` | `cyclePresetWindowWidth` | Next preset width: ⅓, ½, ⅔, then ⅓ again |
 
-Change bindings or assign **Reset window height**, **Reset window width** or
-**Cycle preset window width** in Settings → Shortcuts.
+Change bindings or assign **Reset window height** or **Reset window width**
+in Settings → Shortcuts.
 Holding a grow/shrink shortcut repeats at the configured keyboard repeat rate.
 The key names refer to physical keys, as with Denial's other native shortcuts.
 Shortcut schema version 10 adds these defaults to older configurations without
-replacing custom bindings on the same keys. Removing a binding after migration
-keeps it removed.
+replacing custom bindings on the same keys; version 13 adds `Super+R` the
+same way. Removing a binding after migration keeps it removed.
 
 The default step is **2% of the focused window's output work area**, along the
 axis being resized. To choose a different step, set `layout.keyboardResizeStep`

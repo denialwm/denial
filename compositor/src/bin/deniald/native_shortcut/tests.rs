@@ -20,9 +20,10 @@ fn v11_migrates_only_launcher_targets_preserving_user_deletions() {
             },
         ],
     };
-    assert_eq!(migrate_shortcut_file(&mut file).unwrap(), Some(1));
+    // The launcher target, and Super+R from version 13.
+    assert_eq!(migrate_shortcut_file(&mut file).unwrap(), Some(2));
     assert_eq!(file.revision, 26);
-    assert_eq!(file.shortcuts.len(), 2);
+    assert_eq!(file.shortcuts.len(), 3);
     assert_eq!(file.shortcuts[0].shortcut, "Super+A");
     assert_eq!(
         file.shortcuts[0].target,
@@ -34,7 +35,10 @@ fn v11_migrates_only_launcher_targets_preserving_user_deletions() {
     file.version = 10;
     file.shortcuts.clear();
     migrate_shortcut_file(&mut file).unwrap();
-    assert_eq!(file.shortcuts.len(), SHORTCUT_V12_PLUGIN_ADDITIONS.len());
+    assert_eq!(
+        file.shortcuts.len(),
+        SHORTCUT_V12_PLUGIN_ADDITIONS.len() + SHORTCUT_V13_ADDITIONS.len()
+    );
 }
 
 #[test]
@@ -47,9 +51,9 @@ fn v12_adds_color_tuning_only_where_the_trigger_is_free() {
         revision: 4,
         shortcuts: Vec::new(),
     };
-    assert_eq!(migrate_shortcut_file(&mut file).unwrap(), Some(1));
+    assert_eq!(migrate_shortcut_file(&mut file).unwrap(), Some(2));
     assert_eq!(file.revision, 5);
-    assert_eq!(file.shortcuts.len(), 1);
+    assert_eq!(file.shortcuts.len(), 2);
     assert_eq!(file.shortcuts[0].shortcut, "Super+Alt+P");
     assert_eq!(file.shortcuts[0].target, color_tuning);
     assert!(compile_shortcuts(&file).is_ok());
@@ -69,13 +73,63 @@ fn v12_adds_color_tuning_only_where_the_trigger_is_free() {
         revision: 4,
         shortcuts: vec![custom.clone()],
     };
+    assert_eq!(migrate_shortcut_file(&mut file).unwrap(), Some(1));
+    assert_eq!(file.shortcuts[0], custom);
+    assert_eq!(file.shortcuts.len(), 2);
+    assert!(
+        default_shortcut_file()
+            .shortcuts
+            .iter()
+            .any(|binding| binding.shortcut == "Super+Alt+P" && binding.target == color_tuning)
+    );
+}
+
+#[test]
+fn v13_binds_super_r_once_and_keeps_user_choices() {
+    let cycle = ShortcutTarget::DenialAction {
+        action: ShortcutAction::CyclePresetWindowWidth,
+    };
+    // A version 12 file whose user deleted the color tuning default keeps it
+    // deleted and gains only Super+R.
+    let mut file = ShortcutFile {
+        version: 12,
+        revision: 7,
+        shortcuts: Vec::new(),
+    };
+    assert_eq!(migrate_shortcut_file(&mut file).unwrap(), Some(1));
+    assert_eq!(file.version, SHORTCUT_SCHEMA_VERSION);
+    assert_eq!(file.revision, 8);
+    assert_eq!(
+        file.shortcuts,
+        vec![ShortcutBinding {
+            shortcut: "Super+R".into(),
+            target: cycle.clone(),
+        }]
+    );
+    // A deletion after the migration stays deleted.
+    file.shortcuts.clear();
+    assert_eq!(migrate_shortcut_file(&mut file).unwrap(), None);
+    assert!(file.shortcuts.is_empty());
+
+    // Super+R that the user already bound stays theirs.
+    let custom = ShortcutBinding {
+        shortcut: "Super+R".into(),
+        target: ShortcutTarget::SpawnSh {
+            command: "custom".into(),
+        },
+    };
+    let mut file = ShortcutFile {
+        version: 12,
+        revision: 7,
+        shortcuts: vec![custom.clone()],
+    };
     assert_eq!(migrate_shortcut_file(&mut file).unwrap(), Some(0));
     assert_eq!(file.shortcuts, vec![custom]);
     assert!(
         default_shortcut_file()
             .shortcuts
             .iter()
-            .any(|binding| binding.shortcut == "Super+Alt+P" && binding.target == color_tuning)
+            .any(|binding| binding.shortcut == "Super+R" && binding.target == cycle)
     );
 }
 
@@ -173,11 +227,12 @@ fn reset_width_roundtrips_binds_without_defaults_and_does_not_repeat() {
     );
     let mut file = defaults;
     file.shortcuts.push(ShortcutBinding {
-        shortcut: "Super+R".into(),
+        shortcut: "Super+Ctrl+R".into(),
         target,
     });
     let mut engine = ShortcutEngine::from_file(&file).unwrap();
     engine.observe(KEY_LEFT_META, true);
+    engine.observe(KEY_LEFT_CTRL, true);
     assert_eq!(
         engine.observe(19, true),
         ShortcutDisposition::RequestResize(KeyboardResize::ResetWidth)
@@ -225,14 +280,14 @@ fn v10_migration_preserves_custom_bindings_and_runs_only_once() {
         revision: 12,
         shortcuts: vec![custom.clone()],
     };
-    assert_eq!(migrate_shortcut_file(&mut file).unwrap(), Some(4));
+    assert_eq!(migrate_shortcut_file(&mut file).unwrap(), Some(5));
     assert_eq!(file.revision, 13);
     assert_eq!(file.shortcuts[0], custom);
-    assert_eq!(file.shortcuts.len(), 5);
+    assert_eq!(file.shortcuts.len(), 6);
     assert!(compile_shortcuts(&file).is_ok());
     file.shortcuts.pop();
     assert_eq!(migrate_shortcut_file(&mut file).unwrap(), None);
-    assert_eq!(file.shortcuts.len(), 4);
+    assert_eq!(file.shortcuts.len(), 5);
 }
 
 #[test]
@@ -327,6 +382,7 @@ fn v4_migration_relocates_the_legacy_maximize_binding_for_navigation() {
                 + SHORTCUT_V9_ADDITIONS.len()
                 + SHORTCUT_V10_ADDITIONS.len()
                 + SHORTCUT_V12_PLUGIN_ADDITIONS.len()
+                + SHORTCUT_V13_ADDITIONS.len()
         )
     );
     assert_eq!(file.version, SHORTCUT_SCHEMA_VERSION);
@@ -404,13 +460,19 @@ fn v7_migration_removes_the_retired_workspace_overview_action() {
     let mut file = serde_json::from_value::<ShortcutFile>(document).unwrap();
     assert_eq!(
         migrate_shortcut_file(&mut file).unwrap(),
-        Some(2 + SHORTCUT_V10_ADDITIONS.len() + SHORTCUT_V12_PLUGIN_ADDITIONS.len())
+        Some(
+            2 + SHORTCUT_V10_ADDITIONS.len()
+                + SHORTCUT_V12_PLUGIN_ADDITIONS.len()
+                + SHORTCUT_V13_ADDITIONS.len()
+        )
     );
     assert_eq!(file.version, SHORTCUT_SCHEMA_VERSION);
     assert_eq!(file.revision, 13);
     assert_eq!(
         file.shortcuts.len(),
-        3 + SHORTCUT_V10_ADDITIONS.len() + SHORTCUT_V12_PLUGIN_ADDITIONS.len()
+        3 + SHORTCUT_V10_ADDITIONS.len()
+            + SHORTCUT_V12_PLUGIN_ADDITIONS.len()
+            + SHORTCUT_V13_ADDITIONS.len()
     );
     assert_eq!(file.shortcuts[0].shortcut, "Super+Alt+Right");
 }
@@ -430,7 +492,11 @@ fn v6_migration_adds_workspace_swipes_without_overwriting_user_bindings() {
 
     assert_eq!(
         migrate_shortcut_file(&mut file).unwrap(),
-        Some(3 + SHORTCUT_V10_ADDITIONS.len() + SHORTCUT_V12_PLUGIN_ADDITIONS.len())
+        Some(
+            3 + SHORTCUT_V10_ADDITIONS.len()
+                + SHORTCUT_V12_PLUGIN_ADDITIONS.len()
+                + SHORTCUT_V13_ADDITIONS.len()
+        )
     );
     assert_eq!(file.version, SHORTCUT_SCHEMA_VERSION);
     assert_eq!(file.revision, 12);
@@ -475,7 +541,11 @@ fn v8_migration_inverts_only_the_saved_default_workspace_swipes() {
 
     assert_eq!(
         migrate_shortcut_file(&mut file).unwrap(),
-        Some(3 + SHORTCUT_V10_ADDITIONS.len() + SHORTCUT_V12_PLUGIN_ADDITIONS.len())
+        Some(
+            3 + SHORTCUT_V10_ADDITIONS.len()
+                + SHORTCUT_V12_PLUGIN_ADDITIONS.len()
+                + SHORTCUT_V13_ADDITIONS.len()
+        )
     );
     assert_eq!(file.version, SHORTCUT_SCHEMA_VERSION);
     assert_eq!(file.revision, 15);

@@ -51,8 +51,8 @@ boundaries may change before 1.0.
   the screen off.
 - A shortcut action steps a scrolling-layout column through preset widths,
   a third, a half and two thirds of the screen, then a third again
-  (`cyclePresetWindowWidth`, unbound by default: bind it in Settings,
-  Shortcuts). A floating window steps the same way
+  (`cyclePresetWindowWidth`, `Super+R`; a configuration that already uses
+  `Super+R` keeps it). A floating window steps the same way
   ([#215](https://github.com/denialwm/denial/issues/215)).
 - Liquid animations can be switched off: Settings, Wallpaper and style,
   Motion, Liquid animations (`appearance.liquidAnimations`, on by
