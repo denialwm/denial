@@ -71,6 +71,12 @@ boundaries may change before 1.0.
   Settings, Wallpaper and style, Pause live wallpaper under apps
   (`appearance.pauseLiveWallpaperUnderApps`, off by default). It keeps its
   last frame and plays on when no app shows over it.
+- New defaults, for anyone who has not chosen otherwise: glass blurs at
+  15.9 (26.1 on a new phone before), 30 thick, with refraction 0.4 and no
+  accent tint; translucent apps show real glass/blur; a notification no
+  longer wakes the screen; holding the power button opens the power menu
+  on the desktop too; and automatic rotation starts locked, in the
+  display's natural orientation, until it is turned on.
 - The phone's edge Back gesture shows a black drop swelling out of the
   screen edge, its ends tapering into the edge, with a back arrow in it;
   going back pinches the drop off and it carries on inward as it fades.

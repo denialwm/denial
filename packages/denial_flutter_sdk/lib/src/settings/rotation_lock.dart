@@ -82,7 +82,8 @@ class RotationLockController extends Notifier<RotationLockState> {
     _revision = document.revision;
     state = RotationLockState(
       supported: json['rotationLockSupported'] == true,
-      locked: policy is Map && policy['enabled'] == true,
+      // Locked until the user turns automatic rotation on.
+      locked: policy is! Map || policy['enabled'] != false,
       busy: _busy,
     );
   }

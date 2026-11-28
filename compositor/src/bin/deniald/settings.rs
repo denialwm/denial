@@ -1468,15 +1468,16 @@ impl Default for WorkspaceSettings {
     }
 }
 
+/// Rotation stays locked until the user turns automatic rotation on.
 fn rotation_lock_enabled(document: &Map<String, Value>) -> Result<bool, SettingsError> {
     let Some(value) = document.get("rotationLock") else {
-        return Ok(false);
+        return Ok(true);
     };
     let value = value
         .as_object()
         .ok_or_else(|| SettingsError::Document("rotationLock must be an object".to_owned()))?;
     match value.get("enabled") {
-        None => Ok(false),
+        None => Ok(true),
         Some(Value::Bool(enabled)) => Ok(*enabled),
         _ => Err(SettingsError::Document(
             "rotationLock.enabled must be a boolean".to_owned(),
@@ -1771,7 +1772,7 @@ fn seed_mobile_appearance(document: &mut Map<String, Value>) {
             "opacity": 0.2,
             "windowOpacity": 0.5,
             "appPanelOpacity": 0.4,
-            "blurSigma": 26.1,
+            "blurSigma": 15.9,
         }),
     );
 }

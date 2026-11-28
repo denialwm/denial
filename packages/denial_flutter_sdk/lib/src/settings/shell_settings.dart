@@ -127,7 +127,7 @@ class ShellAppearanceSettings {
     this.glass = const ShellGlassConfiguration(),
     this.applicationThemingEnabled = true,
     this.liquidAnimations = true,
-    this.appsRealGlass = false,
+    this.appsRealGlass = true,
     this.focusedWindowBorderEnabled = true,
     this.focusedWindowOpacity = 1,
     this.unfocusedWindowOpacity = 1,
@@ -163,7 +163,8 @@ class ShellAppearanceSettings {
 
   /// Whether translucent apps on a phone, in front and in recents, show
   /// their glass or blur live over the scene, a moving wallpaper included,
-  /// instead of over a frost taken once (`appearance.appsRealGlass`).
+  /// instead of over a frost taken once (`appearance.appsRealGlass`). On by
+  /// default.
   final bool appsRealGlass;
   final bool focusedWindowBorderEnabled;
   final double focusedWindowOpacity;
@@ -695,7 +696,7 @@ class ShellLockScreenSettings {
 class ShellPowerSettings {
   const ShellPowerSettings({
     this.powerButtonAction = PowerButtonAction.powerOff,
-    this.powerButtonLongPressAction = PowerButtonLongPressAction.nothing,
+    this.powerButtonLongPressAction = PowerButtonLongPressAction.powerMenu,
     this.idleLockEnabled = true,
     this.idleLockTimeoutSeconds = 16 * 60,
     this.idleDpmsEnabled = true,
@@ -833,7 +834,7 @@ class ShellNotificationSettings {
   const ShellNotificationSettings({
     this.doNotDisturb = false,
     this.lockPreview = NotificationPreviewMode.full,
-    this.wakeScreen = true,
+    this.wakeScreen = false,
   });
 
   /// Holds back popups, sound and vibration; critical ones still show.
@@ -842,7 +843,7 @@ class ShellNotificationSettings {
   /// What the lock screen shows of them.
   final NotificationPreviewMode lockPreview;
 
-  /// A notification that pops up also turns the screen on.
+  /// A notification that pops up also turns the screen on. Off by default.
   final bool wakeScreen;
 
   ShellNotificationSettings copyWith({
