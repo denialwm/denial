@@ -230,6 +230,11 @@ boundaries may change before 1.0.
   other input or udev event arrived, so until then the shell saw no keyboard
   and no pointer. The log names each device added or removed
   ([#297](https://github.com/denialwm/denial/issues/297)).
+- A window restored on a phone or tablet no longer stays frozen on its last
+  frame. A window that drew while minimized, as Chrome does, now shows that
+  frame as soon as it is restored. Until then Denial kept showing the older
+  frame and held its buffer, and Chrome draws again only once it gets that
+  buffer back ([#297](https://github.com/denialwm/denial/issues/297)).
 - A pen works on the shell: over the home screen, the launcher and the
   shell's other surfaces its tip taps and drags like a finger, and a drag
   that starts on the shell stays there until the tip lifts. Apps get the pen

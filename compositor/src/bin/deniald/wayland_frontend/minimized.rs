@@ -8,6 +8,13 @@
 //! one. The desktop shell lets minimized windows draw at the output's rate,
 //! and so do windows on a desk next to the phone.
 //!
+//! A window that committed a frame while minimized shows that frame as soon
+//! as it is restored. The kept frame holds the buffer of an older frame, and
+//! a client may need that buffer back before it draws again: Chrome
+//! acknowledges a frame only once the buffer of the frame before it is
+//! released. Keeping the old frame until a new one arrives would wait for
+//! good.
+//!
 //! A restored window that keeps its kept frame for a second reports what its
 //! surfaces committed meanwhile: how many commits arrived, how many applied
 //! and how many applied while it still counted as minimized. For three
@@ -26,6 +33,8 @@ use smithay::desktop::Window;
 use smithay::reexports::wayland_server::Resource;
 use smithay::reexports::wayland_server::backend::ObjectId;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
+#[cfg(feature = "flutter")]
+use smithay::wayland::compositor::{TraversalAction, with_surface_tree_upward};
 
 use tracing::{info, warn};
 
@@ -155,9 +164,6 @@ impl WaylandFrontend {
             }
         } else {
             self.keep_window_on_phone(root);
-            self.minimized_windows
-                .thawing
-                .insert(root.clone(), Thaw::new());
             self.report_restore_watch();
             info!(surface_id = ?root, "window restored");
             self.minimized_windows.watch = Some(RestoreWatch {
@@ -166,10 +172,56 @@ impl WaylandFrontend {
                 held: 0,
                 surfaces: HashMap::new(),
             });
+            if !self.publish_held_frames(root) {
+                self.minimized_windows
+                    .thawing
+                    .insert(root.clone(), Thaw::new());
+            }
             if self.minimized_windows.parked.remove(root) {
                 self.pending_frame_callback_windows.insert(root.clone());
             }
         }
+    }
+
+    /// Publishes the frames the restored window rooted at `root` committed
+    /// while it was minimized, which the kept frame held back. Returns
+    /// whether there were any: the window then shows them at once, and the
+    /// buffers under its kept frame go back to the client.
+    #[cfg(feature = "flutter")]
+    fn publish_held_frames(&mut self, root: &ObjectId) -> bool {
+        let Some(surface) = self
+            .space
+            .elements()
+            .find_map(|window| self.window_root_surface(window).filter(|s| s.id() == *root))
+        else {
+            return false;
+        };
+        let mut held = 0_u32;
+        with_surface_tree_upward(
+            &surface,
+            (),
+            |_, _, _| TraversalAction::DoChildren(()),
+            |surface, _, _| {
+                held += u32::from(self.pending_surface_commits.contains_key(&surface.id()))
+            },
+            |_, _, _| true,
+        );
+        if held == 0 {
+            return false;
+        }
+        let published = self.publish_surface_commits(&surface);
+        info!(
+            surface_id = ?root,
+            surfaces = held,
+            "restored window shows the frame it committed while minimized"
+        );
+        self.recycle_published_surface_ids(published.buffer_surface_ids);
+        true
+    }
+
+    #[cfg(not(feature = "flutter"))]
+    fn publish_held_frames(&mut self, _root: &ObjectId) -> bool {
+        false
     }
 
     /// Whether the lock screen covers every window: they stay suspended.
