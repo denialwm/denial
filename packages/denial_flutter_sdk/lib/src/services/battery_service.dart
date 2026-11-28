@@ -64,6 +64,11 @@ class BatteryService {
         if ((await readAttribute('$path/type'))?.toLowerCase() != 'battery') {
           continue;
         }
+        // A mouse, keyboard or headset reports its battery with scope Device;
+        // only the computer's own battery counts.
+        if ((await readAttribute('$path/scope'))?.toLowerCase() == 'device') {
+          continue;
+        }
         final present = await _readInt('$path/present');
         if (present == 0) {
           continue;
