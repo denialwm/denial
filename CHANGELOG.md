@@ -38,6 +38,17 @@ boundaries may change before 1.0.
 
 ### Added
 
+- The always-on display can be turned off: Settings, Lock screen and
+  security, Always-on display, Show the clock while locked
+  (`lockScreen.alwaysOnDisplay`, on by default). With it off, a phone with
+  an under-display fingerprint sensor still shows the sensor's ring on the
+  dark screen, so you know where to touch (Show the fingerprint sensor,
+  `lockScreen.fingerprintWhileDark`, on by default). That picture never
+  changes, so the panel is not lit each minute for it. Both rows show only
+  on phones whose panel keeps a picture while off.
+- Over a moving wallpaper, such as a video, the always-on display shows the
+  time and the date on black, with the fingerprint ring, instead of turning
+  the screen off.
 - A shortcut action steps a scrolling-layout column through preset widths,
   a third, a half and two thirds of the screen, then a third again
   (`cyclePresetWindowWidth`, unbound by default: bind it in Settings,

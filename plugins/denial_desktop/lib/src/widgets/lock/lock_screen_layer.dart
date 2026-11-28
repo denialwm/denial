@@ -142,6 +142,9 @@ class _LockScreenLayerState extends ConsumerState<LockScreenLayer>
 
   /// Whether any of the always-on look shows, for the parts drawn only then.
   bool _ambientShown = false;
+
+  /// What the always-on picture keeps, chosen as it starts.
+  _AmbientLook _look = _AmbientLook.picture;
   StreamSubscription<bool>? _ambientChanges;
 
   /// The lock backdrop frosted once: the PIN keys draw their glass from it,
@@ -171,6 +174,7 @@ class _LockScreenLayerState extends ConsumerState<LockScreenLayer>
     if (bridge.ambientDisplayActive) {
       // Shown before the controller says so: no setState in initState.
       _ambientShown = true;
+      _look = _chooseLook();
       _revealed = widget.ambientOnly;
       _ambientChanged(true);
     }
@@ -190,6 +194,17 @@ class _LockScreenLayerState extends ConsumerState<LockScreenLayer>
     }
   }
 
+  /// deniald says whether only the fingerprint mark stays. A moving
+  /// wallpaper is never kept: over one the clock stays on black.
+  _AmbientLook _chooseLook() {
+    if (ref.read(denialBridgeProvider).ambientDisplayFingerprintOnly) {
+      return _AmbientLook.fingerprint;
+    }
+    return ref.read(mobileWallpaperClientProvider) != null
+        ? _AmbientLook.clock
+        : _AmbientLook.picture;
+  }
+
   /// deniald turns the output off once the picture is on screen, and lights
   /// it again before it asks for the rest back.
   void _ambientChanged(bool active) {
@@ -197,6 +212,10 @@ class _LockScreenLayerState extends ConsumerState<LockScreenLayer>
     if (!active) {
       fade.animateBack(0.0, curve: Curves.easeOutCubic);
       return;
+    }
+    final look = _chooseLook();
+    if (look != _look) {
+      setState(() => _look = look);
     }
     fade.animateTo(1.0, curve: Curves.easeInOutCubic).then((_) async {
       // The last fade frame is drawn at the end of this one and handed to
@@ -297,14 +316,19 @@ class _LockScreenLayerState extends ConsumerState<LockScreenLayer>
                 children: [
                   _LockBackdrop(onPainted: desktop ? null : _glass.painted),
                   if (!desktop)
-                    CustomPaint(painter: _AmbientVeilPainter(_ambient)),
+                    CustomPaint(
+                      painter: _AmbientVeilPainter(
+                        _ambient,
+                        black: _look != _AmbientLook.picture,
+                      ),
+                    ),
                   // The scene comes back through the veil near the subject's
                   // outline, so the cut meets light rather than black. It is
                   // laid out while hidden, so its mask is ready when the veil
                   // falls.
                   if (!desktop)
                     Offstage(
-                      offstage: !_ambientShown,
+                      offstage: !_ambientShown || _look != _AmbientLook.picture,
                       child: const _LockDepthForeground(
                         spread: _ambientHaloSpread,
                       ),
@@ -315,6 +339,8 @@ class _LockScreenLayerState extends ConsumerState<LockScreenLayer>
                     ambientOnly: ambientOnly,
                     desktop: desktop,
                     ambient: desktop ? kAlwaysDismissedAnimation : _ambient,
+                    fingerprintOnly:
+                        !desktop && _look == _AmbientLook.fingerprint,
                   ),
                 ],
               ),
@@ -393,17 +419,34 @@ const double _ambientHaloSpread = 56.0;
 
 /// Black over the lock wallpaper while the panel goes to the always-on
 /// picture: the scene stays faintly behind the brighter subject.
+/// What the always-on picture keeps.
+enum _AmbientLook {
+  /// The wallpaper, darkened, with its subject beside the time and the date.
+  picture,
+
+  /// The time and the date on black: the wallpaper moves, so none of it
+  /// stays.
+  clock,
+
+  /// Nothing but the fingerprint mark, which the shell draws above.
+  fingerprint,
+}
+
 class _AmbientVeilPainter extends CustomPainter {
-  _AmbientVeilPainter(this.ambient) : super(repaint: ambient);
+  _AmbientVeilPainter(this.ambient, {required this.black})
+    : super(repaint: ambient);
 
   final Animation<double> ambient;
+
+  /// The picture keeps none of the wallpaper: the veil goes all the way.
+  final bool black;
 
   /// How much of the wallpaper's light the veil takes.
   static const double _depth = 0.72;
 
   @override
   void paint(Canvas canvas, Size size) {
-    final alpha = ambient.value * _depth;
+    final alpha = ambient.value * (black ? 1.0 : _depth);
     if (alpha <= 0.0) {
       return;
     }
@@ -416,7 +459,7 @@ class _AmbientVeilPainter extends CustomPainter {
 
   @override
   bool shouldRepaint(covariant _AmbientVeilPainter oldDelegate) =>
-      oldDelegate.ambient != ambient;
+      oldDelegate.ambient != ambient || oldDelegate.black != black;
 }
 
 /// Darkness rising from the bottom over the always-on picture: the subject

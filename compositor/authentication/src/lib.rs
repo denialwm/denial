@@ -1187,6 +1187,14 @@ impl AuthenticationController {
         self.shared.notify();
     }
 
+    /// The lock screen marks the fingerprint sensor on the screen: a reader
+    /// with prints has armed, fingerprint unlock is on and the sensor sits
+    /// under the display.
+    pub fn fingerprint_marked(&self) -> bool {
+        let state = lock_unpoisoned(&self.shared.state);
+        state.fingerprint_known && state.fingerprint_allowed() && state.fingerprint_sensor.is_some()
+    }
+
     /// Explicit locks remain unconditional. An account without any credential
     /// still locks; its lock screen opens with a swipe.
     pub fn lock_automatically(&self) -> bool {

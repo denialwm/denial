@@ -24,6 +24,7 @@ final class BridgeSessionClient {
   static const String ambientDisplayChannel = 'denial/ambient_display';
   static const int _ambientEnter = 1;
   static const int _ambientLeave = 2;
+  static const int _ambientEnterFingerprint = 3;
   static const int _ambientReady = 1;
   static final Uint8List _hapticPrewarmPayload = Uint8List.fromList(const <int>[
     0,
@@ -129,12 +130,20 @@ final class BridgeSessionClient {
   bool get ambientDisplayActive => _ambientDisplayActive;
   bool _ambientDisplayActive = false;
 
+  /// The always-on picture keeps only the fingerprint sensor's mark: the
+  /// user turned the always-on clock off. Set before [ambientDisplay] says
+  /// true.
+  bool get ambientDisplayFingerprintOnly => _ambientDisplayFingerprintOnly;
+  bool _ambientDisplayFingerprintOnly = false;
+
   Future<ByteData?> handleAmbientDisplay(ByteData? data) async {
     if (data == null || data.lengthInBytes != 1 || _ambientDisplay.isClosed) {
       return null;
     }
     switch (data.getUint8(0)) {
-      case _ambientEnter:
+      case _ambientEnter || _ambientEnterFingerprint:
+        _ambientDisplayFingerprintOnly =
+            data.getUint8(0) == _ambientEnterFingerprint;
         _ambientDisplayActive = true;
         _ambientDisplay.add(true);
       case _ambientLeave:

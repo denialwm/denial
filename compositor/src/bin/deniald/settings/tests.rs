@@ -1094,3 +1094,23 @@ fn mobile_default_document_seeds_the_mobile_appearance() {
     assert!(desktop.get("apps").is_none());
     parse_document(serde_json::to_string(&mobile).unwrap().as_bytes()).unwrap();
 }
+
+#[test]
+fn always_on_display_settings_default_on_and_follow_the_document() {
+    let temporary = TemporaryDirectory::new("settings-always-on");
+    let path = temporary.settings_path();
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(&path, br#"{"version":29}"#).unwrap();
+    let manager = SettingsManager::load_path(path.clone()).unwrap();
+    assert!(manager.always_on_display());
+    assert!(manager.fingerprint_while_dark());
+
+    fs::write(
+        &path,
+        br#"{"version":29,"lockScreen":{"alwaysOnDisplay":false,"fingerprintWhileDark":false}}"#,
+    )
+    .unwrap();
+    let manager = SettingsManager::load_path(path).unwrap();
+    assert!(!manager.always_on_display());
+    assert!(!manager.fingerprint_while_dark());
+}

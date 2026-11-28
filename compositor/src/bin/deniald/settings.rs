@@ -894,6 +894,27 @@ impl SettingsManager {
             .unwrap_or(true)
     }
 
+    /// The locked phone keeps its clock on the always-on display, where the
+    /// device has one. On by default.
+    pub(super) fn always_on_display(&self) -> bool {
+        self.lock_screen_flag("alwaysOnDisplay")
+    }
+
+    /// With the always-on display off, the dark phone still shows where its
+    /// under-display fingerprint sensor is. On by default.
+    pub(super) fn fingerprint_while_dark(&self) -> bool {
+        self.lock_screen_flag("fingerprintWhileDark")
+    }
+
+    fn lock_screen_flag(&self, key: &str) -> bool {
+        self.document
+            .get("lockScreen")
+            .and_then(Value::as_object)
+            .and_then(|lock| lock.get(key))
+            .and_then(Value::as_bool)
+            .unwrap_or(true)
+    }
+
     /// The desktop entry of the calls app, the one app whose call window may
     /// show over the lock screen while its call notification stands.
     pub(super) fn calls_app(&self) -> &str {

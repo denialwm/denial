@@ -57,6 +57,7 @@ class _LockScreenPane extends ConsumerStatefulWidget {
     required this.desktop,
     this.ambient = kAlwaysDismissedAnimation,
     this.ambientOnly = false,
+    this.fingerprintOnly = false,
   });
 
   final Animation<double> unlockProgress;
@@ -70,6 +71,10 @@ class _LockScreenPane extends ConsumerStatefulWidget {
   /// wallpaper's subject and the fingerprint mark. Everything else fades
   /// with it.
   final Animation<double> ambient;
+
+  /// The always-on picture keeps only the fingerprint mark: the time, the
+  /// date and the wallpaper's subject fade with everything else.
+  final bool fingerprintOnly;
 
   @override
   ConsumerState<_LockScreenPane> createState() => _LockScreenPaneState();
@@ -366,6 +371,11 @@ class _LockScreenPaneState extends ConsumerState<_LockScreenPane>
         final allowsSwipe =
             widget.authenticationEnabled && !widget.desktop && !credentialShown;
         final devicePixelRatio = MediaQuery.devicePixelRatioOf(context);
+        // The time, the date and the subject leave with the rest when the
+        // always-on picture keeps only the fingerprint mark.
+        final clockAmbient = widget.fingerprintOnly
+            ? _ambientHidden
+            : kAlwaysCompleteAnimation;
         final revealed = credentialShown || _credentialReveal.value > 0.0
             ? _revealed
             : null;
@@ -407,36 +417,46 @@ class _LockScreenPaneState extends ConsumerState<_LockScreenPane>
                 child: Stack(
                   fit: StackFit.expand,
                   children: [
-                    _LockClockBlock(
-                      clock: clock,
-                      desktop: widget.desktop,
-                      scale: widget.desktop
-                          ? lockSettings.clockScale
-                          : face.scale,
-                      showSystemStatus: lockSettings.showSystemStatus,
-                      block: widget.desktop ? null : face.clock,
-                      parts: widget.desktop
-                          ? const {
-                              HomeClockPart.time,
-                              HomeClockPart.date,
-                              HomeClockPart.status,
-                            }
-                          : const {HomeClockPart.time},
+                    _AmbientHidden(
+                      opacity: clockAmbient,
+                      child: _LockClockBlock(
+                        clock: clock,
+                        desktop: widget.desktop,
+                        scale: widget.desktop
+                            ? lockSettings.clockScale
+                            : face.scale,
+                        showSystemStatus: lockSettings.showSystemStatus,
+                        block: widget.desktop ? null : face.clock,
+                        parts: widget.desktop
+                            ? const {
+                                HomeClockPart.time,
+                                HomeClockPart.date,
+                                HomeClockPart.status,
+                              }
+                            : const {HomeClockPart.time},
+                      ),
                     ),
                   ],
                 ),
               ),
               // The subject stays put while the clock slides behind it.
               if (!widget.desktop &&
-                  (widget.authenticationEnabled || widget.ambientOnly)) ...[
-                const _LockDepthForeground(),
-                CustomPaint(
-                  painter: _AmbientFalloffPainter(
-                    ambient: widget.ambient,
-                    clockBottom: face.clockBottom,
+                  (widget.authenticationEnabled || widget.ambientOnly))
+                _AmbientHidden(
+                  opacity: clockAmbient,
+                  child: Stack(
+                    fit: StackFit.expand,
+                    children: [
+                      const _LockDepthForeground(),
+                      CustomPaint(
+                        painter: _AmbientFalloffPainter(
+                          ambient: widget.ambient,
+                          clockBottom: face.clockBottom,
+                        ),
+                      ),
+                    ],
                   ),
                 ),
-              ],
               // The status icons stay put like a status bar while the face
               // slides.
               if (lockSettings.showSystemStatus)
@@ -470,17 +490,20 @@ class _LockScreenPaneState extends ConsumerState<_LockScreenPane>
                   fit: StackFit.expand,
                   children: [
                     if (!widget.desktop) ...[
-                      _LockClockBlock(
-                        clock: clock,
-                        desktop: false,
-                        scale: face.scale,
-                        showSystemStatus: lockSettings.showSystemStatus,
-                        block: face.clock,
-                        // The phone is dark but the desk keeps the session.
-                        caption: widget.ambientOnly
-                            ? context.l10n.lockDesktopModeEnabled
-                            : null,
-                        parts: const {HomeClockPart.date},
+                      _AmbientHidden(
+                        opacity: clockAmbient,
+                        child: _LockClockBlock(
+                          clock: clock,
+                          desktop: false,
+                          scale: face.scale,
+                          showSystemStatus: lockSettings.showSystemStatus,
+                          block: face.clock,
+                          // The phone is dark but the desk keeps the session.
+                          caption: widget.ambientOnly
+                              ? context.l10n.lockDesktopModeEnabled
+                              : null,
+                          parts: const {HomeClockPart.date},
+                        ),
                       ),
                       _AmbientHidden(
                         opacity: _ambientHidden,

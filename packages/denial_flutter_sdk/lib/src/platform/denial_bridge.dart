@@ -594,6 +594,11 @@ class DenialBridge {
   /// The last of [ambientDisplay].
   bool get ambientDisplayActive => _session.ambientDisplayActive;
 
+  /// The always-on picture keeps only the fingerprint sensor's mark, not the
+  /// clock. Read it when [ambientDisplay] says true.
+  bool get ambientDisplayFingerprintOnly =>
+      _session.ambientDisplayFingerprintOnly;
+
   /// The power button was held: deniald asks the shell for its power menu.
   Stream<void> get powerMenuRequests => _session.powerMenuRequests;
 
