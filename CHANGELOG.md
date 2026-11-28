@@ -38,6 +38,9 @@ boundaries may change before 1.0.
 
 ### Added
 
+- Any number of shell plugins reserve window space, each on its own edge:
+  `ShellWorkArea` is a collection, so a dock or taskbar reserves beside the
+  top bar. Where two meet on one edge, the thickest counts.
 - The width of a new scrolling-layout column is a setting,
   `layout.scrollingLayoutDefaultColumnWidth` (default 0.6), and **Reset window
   width** returns to it.

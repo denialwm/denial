@@ -876,7 +876,7 @@ denial_plugin:
     - contract: package:denial_flutter_sdk/surfaces.dart#ShellWorkArea
       label: Desktop panel
       min: 0
-      max: 1
+      max: null
 ```
 
 Each `provides` item names a fully library-qualified contract, with optional

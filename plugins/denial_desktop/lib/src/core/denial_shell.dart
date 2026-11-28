@@ -64,14 +64,14 @@ class DenialShell extends ConsumerWidget {
     required this.desktop,
     this.pairingSurfaceBuilder,
     this.onLocked,
-    this.desktopWorkArea,
+    this.desktopWorkAreas = const [],
   });
 
   final DenialShellScene mobile;
   final DenialShellScene desktop;
   final DenialPairingSurfaceBuilder? pairingSurfaceBuilder;
   final DenialShellEffect? onLocked;
-  final ShellWorkArea? desktopWorkArea;
+  final List<ShellWorkArea> desktopWorkAreas;
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
@@ -178,11 +178,11 @@ class DenialShell extends ConsumerWidget {
     return ShellRuntimeBindings(
       mobilePresentation: effectivePresentation == ReferenceShellProfile.mobile,
       deskBeside: split != null,
-      workArea:
+      workAreas:
           effectivePresentation == ReferenceShellProfile.desktop ||
               split != null
-          ? desktopWorkArea
-          : null,
+          ? desktopWorkAreas
+          : const [],
       pairingSurfaceBuilder: pairingSurfaceBuilder,
       onLocked: onLocked,
       child: AnimatedShellTheme(

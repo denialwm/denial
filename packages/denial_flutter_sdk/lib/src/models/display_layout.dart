@@ -1,6 +1,7 @@
 import 'dart:math' as math;
 
 import 'package:denial_flutter_sdk/panels.dart';
+import 'package:flutter/foundation.dart' show listEquals;
 import 'package:flutter/widgets.dart';
 
 export 'package:denial_flutter_sdk/panels.dart' show PanelEdge;
@@ -40,6 +41,7 @@ class OutputShellMetrics {
     required this.scale,
     required this.systemBarThickness,
     required this.maximizePadding,
+    this.reservationThicknesses = const <double>[],
   });
 
   /// How many of the output's logical pixels one shell unit takes.
@@ -47,15 +49,55 @@ class OutputShellMetrics {
   final double systemBarThickness;
   final double maximizePadding;
 
+  /// The thickness of each of [DisplayLayout.edgeReservations] here, in
+  /// their order.
+  final List<double> reservationThicknesses;
+
   @override
   bool operator ==(Object other) =>
       other is OutputShellMetrics &&
       other.scale == scale &&
       other.systemBarThickness == systemBarThickness &&
-      other.maximizePadding == maximizePadding;
+      other.maximizePadding == maximizePadding &&
+      listEquals(other.reservationThicknesses, reservationThicknesses);
 
   @override
-  int get hashCode => Object.hash(scale, systemBarThickness, maximizePadding);
+  int get hashCode => Object.hash(
+    scale,
+    systemBarThickness,
+    maximizePadding,
+    Object.hashAll(reservationThicknesses),
+  );
+}
+
+/// An output edge a shell plugin keeps windows off, besides the system bar.
+/// On one edge of one output the thickest reservation and the bar count.
+@immutable
+class EdgeReservation {
+  const EdgeReservation({
+    required this.side,
+    required this.thickness,
+    required this.monitorIds,
+  });
+
+  /// Never [SystemBarSide.hidden].
+  final SystemBarSide side;
+
+  /// Logical pixels from the output edge.
+  final double thickness;
+
+  /// The outputs that carry it.
+  final List<int> monitorIds;
+
+  @override
+  bool operator ==(Object other) =>
+      other is EdgeReservation &&
+      other.side == side &&
+      other.thickness == thickness &&
+      listEquals(other.monitorIds, monitorIds);
+
+  @override
+  int get hashCode => Object.hash(side, thickness, Object.hashAll(monitorIds));
 }
 
 @immutable
@@ -74,6 +116,7 @@ class DisplayLayout {
     this.systemBarThickness = 0.0,
     this.maximizePadding = 0.0,
     this.shellMetrics = const <int, OutputShellMetrics>{},
+    this.edgeReservations = const <EdgeReservation>[],
   });
 
   factory DisplayLayout.fallback(Size logicalSize, double scale) {
@@ -128,6 +171,9 @@ class DisplayLayout {
   /// are [systemBarThickness] and [maximizePadding].
   final Map<int, OutputShellMetrics> shellMetrics;
 
+  /// Every reservation besides the system bar's.
+  final List<EdgeReservation> edgeReservations;
+
   /// The desktop shell's own scale on the output [monitorId].
   double shellScaleOf(int monitorId) => shellMetrics[monitorId]?.scale ?? 1.0;
 
@@ -147,16 +193,48 @@ class DisplayLayout {
         maximizePadding: maximizePadding,
         outputs: outputs,
         shellMetrics: Map<int, OutputShellMetrics>.unmodifiable(metrics),
+        edgeReservations: edgeReservations,
       );
 
   OutputShellMetrics? _metricsAt(Rect outputRect) {
     if (shellMetrics.isEmpty) return null;
+    final output = _outputAt(outputRect);
+    return output == null ? null : shellMetrics[output.monitorId];
+  }
+
+  DisplayOutput? _outputAt(Rect outputRect) {
     for (final output in outputs) {
       if (output.logicalRect == outputRect) {
-        return shellMetrics[output.monitorId];
+        return output;
       }
     }
     return null;
+  }
+
+  /// How far the reservations besides the bar's keep windows from the
+  /// [side] edge of the output at [outputRect], at most half of it.
+  double _reservedAt(Rect outputRect, SystemBarSide side) {
+    final output = _outputAt(outputRect);
+    if (output == null || output.inputOnly || edgeReservations.isEmpty) {
+      return 0.0;
+    }
+    final scaled = shellMetrics[output.monitorId]?.reservationThicknesses;
+    var thickest = 0.0;
+    for (var index = 0; index < edgeReservations.length; index += 1) {
+      final reservation = edgeReservations[index];
+      if (reservation.side != side ||
+          !reservation.monitorIds.contains(output.monitorId)) {
+        continue;
+      }
+      final thickness = scaled != null && index < scaled.length
+          ? scaled[index]
+          : reservation.thickness;
+      if (thickness.isFinite && thickness > thickest) {
+        thickest = thickness;
+      }
+    }
+    final extent = side.isHorizontal ? outputRect.height : outputRect.width;
+    return math.min(thickest, extent / 2.0);
   }
 
   /// Whether the rectangular Flutter atlas contains space that belongs to no
@@ -281,9 +359,10 @@ class DisplayLayout {
     return systemBarRectWithin(output.logicalRect);
   }
 
-  /// [outputRect] minus the system bar strip [bar] on [barSide], and minus
-  /// [maximizePadding] on every bar-free edge. The padding is clamped so a
-  /// misconfigured value can never swallow the output.
+  /// [outputRect] minus the system bar strip [bar] on [barSide] and the
+  /// other reservations on their edges, the thickest one where they meet,
+  /// and minus [maximizePadding] on every edge nobody reserves. The padding
+  /// is clamped so a misconfigured value can never swallow the output.
   Rect _workAreaInset(Rect outputRect, Rect bar, SystemBarSide barSide) {
     final maximizePadding =
         _metricsAt(outputRect)?.maximizePadding ?? this.maximizePadding;
@@ -293,11 +372,19 @@ class DisplayLayout {
             math.min(outputRect.width, outputRect.height) / 4.0,
           )
         : 0.0;
+    double inset(SystemBarSide side, double barInset) {
+      final reserved = _reservedAt(outputRect, side);
+      if (barSide == side) return math.max(barInset, reserved);
+      return reserved > 0.0 ? reserved : padding;
+    }
+
     return Rect.fromLTRB(
-      barSide == SystemBarSide.left ? bar.right : outputRect.left + padding,
-      barSide == SystemBarSide.top ? bar.bottom : outputRect.top + padding,
-      barSide == SystemBarSide.right ? bar.left : outputRect.right - padding,
-      barSide == SystemBarSide.bottom ? bar.top : outputRect.bottom - padding,
+      outputRect.left + inset(SystemBarSide.left, bar.right - outputRect.left),
+      outputRect.top + inset(SystemBarSide.top, bar.bottom - outputRect.top),
+      outputRect.right -
+          inset(SystemBarSide.right, outputRect.right - bar.left),
+      outputRect.bottom -
+          inset(SystemBarSide.bottom, outputRect.bottom - bar.top),
     );
   }
 
@@ -348,6 +435,7 @@ class DisplayLayout {
         ),
     ],
     shellMetrics: shellMetrics,
+    edgeReservations: edgeReservations,
   );
 
   DisplayLayout copyWithSystemBar({
@@ -355,6 +443,7 @@ class DisplayLayout {
     required List<int> monitorIds,
     double? thickness,
     double? windowPadding,
+    List<EdgeReservation>? reservations,
   }) {
     final selected = List<int>.unmodifiable(monitorIds);
     final primary = selected.contains(tickerMonitorId)
@@ -376,6 +465,9 @@ class DisplayLayout {
       maximizePadding: windowPadding ?? maximizePadding,
       outputs: outputs,
       shellMetrics: shellMetrics,
+      edgeReservations: reservations == null
+          ? edgeReservations
+          : List<EdgeReservation>.unmodifiable(reservations),
     );
   }
 

@@ -317,10 +317,11 @@ abstract interface class ShellSurface {
   Widget build(BuildContext context, {required ShellSurfaceContext surface});
 }
 
-/// Native work-area reservation is distinct from widget placement. The current
-/// native protocol supports ONE shared edge/thickness/output selection. A second
-/// provider is a composition error, before compilation/activation.
-@ExtensionPoint(cardinality: ContributionCardinality.zeroOrOne)
+/// Native work-area reservation is distinct from widget placement. Any number
+/// of plugins may reserve, each one edge on its outputs; where reservations
+/// meet on one edge of one output, the thickest counts, measured from the
+/// output edge.
+@ExtensionPoint(cardinality: ContributionCardinality.zeroOrMore)
 abstract interface class ShellWorkArea {
   ShellWorkAreaReservation? reserve(ShellLayoutSettings settings);
 }

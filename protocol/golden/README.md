@@ -8,6 +8,10 @@
 - `dart_window_place.denw` and `dart_window_frame.denw` are the Dart-encoded
   window place and frame declaration; native verification proves several
   inline structs in one request keep their alignment.
+- `dart_work_area_reservations.denw` is the SDK's system bar request with
+  one more reservation, a table vector of int64 vectors; the Dart wire test
+  checks the SDK still encodes it byte for byte, and native verification
+  decodes it.
 - `native_windows_*.denw` are native-to-Dart compatibility snapshots decoded
   by the Flutter compatibility tests.
 - `empty`, `one`, `eight`, and `many` represent 0, 1, 8, and 32 windows.

@@ -33,7 +33,7 @@ denial_plugin:
   - contract: package:denial_flutter_sdk/surfaces.dart#ShellWorkArea
     label: Native work area
     min: 0
-    max: 1
+    max: null
   - contract: package:denial_flutter_sdk/launcher.dart#ShellLauncher
     label: App launcher
     min: 0

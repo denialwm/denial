@@ -40,6 +40,9 @@ const int denialWireMaxLocalAppIdBytes = 256;
 const int denialWireMaxLocalWindowTitleBytes = 1024;
 const int denialWireMaxSettingsDocumentBytes = 256 * 1024;
 const double denialWireMaxSystemBarThickness = 512;
+
+/// How many reservations besides the system bar's the shell may make.
+const int denialWireMaxWorkAreaReservations = 16;
 const double denialWireMaxMaximizePadding = 256;
 const int _maxShortcutBindings = 256;
 const int _maxShortcutInputs = 256;
@@ -493,10 +496,18 @@ class DenialWireCodec {
     required int monitorId,
     double? systemBarThickness,
     double? maximizePadding,
+    List<double> reservationThicknesses = const <double>[],
   }) {
     final clear = systemBarThickness == null && maximizePadding == null;
     if (requestId <= 0 ||
         monitorId < 0 ||
+        reservationThicknesses.length > denialWireMaxWorkAreaReservations ||
+        reservationThicknesses.any(
+          (thickness) =>
+              !thickness.isFinite ||
+              thickness < 0 ||
+              thickness > denialWireMaxSystemBarThickness,
+        ) ||
         (!clear &&
             (systemBarThickness == null ||
                 maximizePadding == null ||
@@ -516,6 +527,9 @@ class DenialWireCodec {
         systemBarThickness: systemBarThickness ?? -1.0,
         maximizePadding: maximizePadding ?? -1.0,
         outputMonitorId: monitorId,
+        reservationThicknesses: clear
+            ? const <double>[]
+            : List<double>.unmodifiable(reservationThicknesses),
       ),
       requestId: requestId,
     );
@@ -527,9 +541,22 @@ class DenialWireCodec {
     required List<int> monitorIds,
     required double systemBarThickness,
     required double maximizePadding,
+    List<EdgeReservation> reservations = const <EdgeReservation>[],
   }) {
     final hidden = side == SystemBarSide.hidden;
     if (requestId <= 0 ||
+        reservations.length > denialWireMaxWorkAreaReservations ||
+        reservations.any(
+          (reservation) =>
+              reservation.side == SystemBarSide.hidden ||
+              !reservation.thickness.isFinite ||
+              reservation.thickness <= 0 ||
+              reservation.thickness > denialWireMaxSystemBarThickness ||
+              reservation.monitorIds.isEmpty ||
+              reservation.monitorIds.any((monitorId) => monitorId < 0) ||
+              reservation.monitorIds.toSet().length !=
+                  reservation.monitorIds.length,
+        ) ||
         (hidden ? monitorIds.isNotEmpty : monitorIds.isEmpty) ||
         monitorIds.length > denialWireMaxWindows ||
         monitorIds.any((monitorId) => monitorId < 0) ||
@@ -542,20 +569,21 @@ class DenialWireCodec {
         maximizePadding > denialWireMaxMaximizePadding) {
       return null;
     }
-    final wireSide = switch (side) {
-      SystemBarSide.left => generated.SystemBarSide.Left,
-      SystemBarSide.right => generated.SystemBarSide.Right,
-      SystemBarSide.top => generated.SystemBarSide.Top,
-      SystemBarSide.bottom => generated.SystemBarSide.Bottom,
-      SystemBarSide.hidden => generated.SystemBarSide.Hidden,
-    };
     return _encodeEnvelope(
       generated.PayloadTypeId.WindowRequest,
       _AlignedSystemBarRequestObjectBuilder(
-        side: wireSide,
+        side: _wireSystemBarSide(side),
         monitorIds: List<int>.unmodifiable(monitorIds),
         systemBarThickness: systemBarThickness,
         maximizePadding: maximizePadding,
+        reservations: [
+          for (final reservation in reservations)
+            (
+              side: _wireSystemBarSide(reservation.side),
+              thickness: reservation.thickness,
+              monitorIds: List<int>.unmodifiable(reservation.monitorIds),
+            ),
+        ],
       ),
       requestId: requestId,
     );
@@ -2021,6 +2049,29 @@ class DenialWireCodec {
       return null;
     }
 
+    final sourceReservations =
+        layout.workAreaReservations ?? const <generated.WorkAreaReservation>[];
+    if (sourceReservations.length > denialWireMaxWorkAreaReservations ||
+        sourceReservations.any(
+          (reservation) =>
+              !reservation.thickness.isFinite || reservation.thickness < 0.0,
+        )) {
+      rejectedStructuredMessages += 1;
+      return null;
+    }
+    // Native keeps every reservation, in order, so per-output thicknesses
+    // line up; one whose outputs are all gone carries no monitor ids.
+    final edgeReservations = <EdgeReservation>[
+      for (final reservation in sourceReservations)
+        EdgeReservation(
+          side: _systemBarSide(reservation.side),
+          thickness: reservation.thickness,
+          monitorIds: List<int>.unmodifiable(
+            (reservation.monitorIds ?? const <int>[]).where(outputIds.contains),
+          ),
+        ),
+    ];
+
     return DisplayLayout(
       epoch: layout.epoch,
       globalOrigin: Offset(origin.x, origin.y),
@@ -2030,18 +2081,31 @@ class DenialWireCodec {
       tickerMonitorId: layout.tickerMonitorId,
       systemBarMonitorId: layout.systemBarMonitorId,
       systemBarMonitorIds: List<int>.unmodifiable(systemBarMonitorIds),
-      systemBarSide: switch (layout.systemBarSide) {
+      systemBarSide: _systemBarSide(layout.systemBarSide),
+      systemBarThickness: layout.systemBarThickness,
+      maximizePadding: layout.maximizePadding,
+      outputs: List<DisplayOutput>.unmodifiable(outputs),
+      edgeReservations: List<EdgeReservation>.unmodifiable(edgeReservations),
+    );
+  }
+
+  static SystemBarSide _systemBarSide(generated.SystemBarSide side) =>
+      switch (side) {
         generated.SystemBarSide.Right => SystemBarSide.right,
         generated.SystemBarSide.Top => SystemBarSide.top,
         generated.SystemBarSide.Bottom => SystemBarSide.bottom,
         generated.SystemBarSide.Hidden => SystemBarSide.hidden,
         generated.SystemBarSide.Left => SystemBarSide.left,
-      },
-      systemBarThickness: layout.systemBarThickness,
-      maximizePadding: layout.maximizePadding,
-      outputs: List<DisplayOutput>.unmodifiable(outputs),
-    );
-  }
+      };
+
+  static generated.SystemBarSide _wireSystemBarSide(SystemBarSide side) =>
+      switch (side) {
+        SystemBarSide.left => generated.SystemBarSide.Left,
+        SystemBarSide.right => generated.SystemBarSide.Right,
+        SystemBarSide.top => generated.SystemBarSide.Top,
+        SystemBarSide.bottom => generated.SystemBarSide.Bottom,
+        SystemBarSide.hidden => generated.SystemBarSide.Hidden,
+      };
 
   Uint8List _encodeEnvelope(
     generated.PayloadTypeId payloadType,

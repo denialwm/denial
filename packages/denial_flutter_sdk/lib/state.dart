@@ -53,7 +53,7 @@ export 'src/state/display_brightness.dart'
     show DisplayBrightnessController, displayBrightnessProvider;
 export 'src/state/display_brightness_model.dart' show DisplayBrightnessState;
 export 'src/state/display_layout.dart'
-    show DisplayLayoutController, displayLayoutProvider;
+    show DisplayLayoutController, ShellEdgeReservation, displayLayoutProvider;
 export 'src/state/fingerprint_scene.dart'
     show FingerprintScene, FingerprintSceneController, fingerprintSceneProvider;
 export 'src/state/input_device_capabilities.dart'

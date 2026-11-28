@@ -219,24 +219,28 @@ class DenialBridge {
     required List<int> monitorIds,
     required double systemBarThickness,
     required double maximizePadding,
+    required List<EdgeReservation> reservations,
   }) => _displays.configureSystemBar(
     side: side,
     monitorIds: monitorIds,
     systemBarThickness: systemBarThickness,
     maximizePadding: maximizePadding,
+    reservations: reservations,
   );
 
-  /// The system bar's thickness and the maximize padding on the output
-  /// [monitorId] alone, where the shell's scale makes them differ; both null
-  /// forgets them.
+  /// The system bar's thickness, the maximize padding and the thickness of
+  /// each other reservation on the output [monitorId] alone, where the
+  /// shell's scale makes them differ; both null forgets them.
   Future<DisplayLayout?> configureOutputWorkArea({
     required int monitorId,
     double? systemBarThickness,
     double? maximizePadding,
+    List<double> reservationThicknesses = const <double>[],
   }) => _displays.configureOutputWorkArea(
     monitorId: monitorId,
     systemBarThickness: systemBarThickness,
     maximizePadding: maximizePadding,
+    reservationThicknesses: reservationThicknesses,
   );
 
   /// Publishes the shell's fully resolved accent to deniald. Standalone

@@ -18,7 +18,7 @@ import 'package:flutter/widgets.dart';
 class ReferenceDesktop implements ShellApplication {
   const ReferenceDesktop({
     this.surfaces = const [],
-    this.workArea,
+    this.workAreas = const [],
     this.launcher,
     this.actions = const [],
     this.petHolds,
@@ -26,7 +26,7 @@ class ReferenceDesktop implements ShellApplication {
     this.windowFrame,
   });
   final List<ShellSurface> surfaces;
-  final ShellWorkArea? workArea;
+  final List<ShellWorkArea> workAreas;
   final ShellLauncher? launcher;
   final List<ShellAction> actions;
 
@@ -52,7 +52,7 @@ class ReferenceDesktop implements ShellApplication {
     );
     return DenialShellApp(
       desktopSurfaces: surfaces,
-      desktopWorkArea: workArea,
+      desktopWorkAreas: workAreas,
       desktopLauncher: launcher,
       actions: actions,
       desktopPetHolds: petHolds,
