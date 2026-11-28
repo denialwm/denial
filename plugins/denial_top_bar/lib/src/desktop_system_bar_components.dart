@@ -233,20 +233,27 @@ class _MeterModule extends StatelessWidget {
         SizedBox(
           width: 34,
           child: Text.rich(
-            TextSpan(
-              text: context.pluginStrings.numberValue(
-                ((series.current ?? 0.0) * 100).round(),
-              ),
-              style: ShellText.systemBarValue,
-              children: [
-                TextSpan(
-                  text: context.pluginStrings.percentSign,
-                  style: ShellText.systemBarCaption.copyWith(
-                    color: accent.captionColor(context.shellTheme),
-                  ),
+            // A load needs two samples; until then there is no value, not 0 %.
+            switch (series.current) {
+              final current? => TextSpan(
+                text: context.pluginStrings.numberValue(
+                  (current * 100).round(),
                 ),
-              ],
-            ),
+                style: ShellText.systemBarValue,
+                children: [
+                  TextSpan(
+                    text: context.pluginStrings.percentSign,
+                    style: ShellText.systemBarCaption.copyWith(
+                      color: accent.captionColor(context.shellTheme),
+                    ),
+                  ),
+                ],
+              ),
+              null => const TextSpan(
+                text: '–',
+                style: ShellText.systemBarValue,
+              ),
+            },
             textAlign: TextAlign.right,
             maxLines: 1,
           ),

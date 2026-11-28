@@ -117,15 +117,20 @@ mixin _PeriodicRefresh<StateT> on Notifier<StateT> {
   int _refreshGeneration = 0;
   bool _refreshing = false;
 
+  /// Samples every [interval] while someone can see the result. A [followUp]
+  /// adds one sample that long after the first, for values such as a load
+  /// that need two samples before they show anything.
   void startPeriodicRefresh(
     Duration interval,
-    Future<void> Function(int generation) refresh,
-  ) {
+    Future<void> Function(int generation) refresh, {
+    Duration? followUp,
+  }) {
     final generation = ++_refreshGeneration;
     _refreshing = false;
 
     var listened = true;
     var visible = ref.read(_outputsVisibleProvider);
+    Timer? followUpTimer;
 
     Future<void> run() async {
       if (!isRefreshActive(generation) ||
@@ -154,7 +159,17 @@ mixin _PeriodicRefresh<StateT> on Notifier<StateT> {
         timer = null;
       } else if (timer == null) {
         timer = Timer.periodic(interval, (_) => unawaited(run()));
-        unawaited(run());
+        // The follow-up counts from the end of the first sample, which may
+        // be slow (a first NVML read), so it never meets that one running.
+        unawaited(
+          run().whenComplete(() {
+            if (followUp != null &&
+                followUpTimer == null &&
+                isRefreshActive(generation)) {
+              followUpTimer = Timer(followUp, () => unawaited(run()));
+            }
+          }),
+        );
       }
     }
 
@@ -173,6 +188,7 @@ mixin _PeriodicRefresh<StateT> on Notifier<StateT> {
     });
     ref.onDispose(() {
       timer?.cancel();
+      followUpTimer?.cancel();
       if (generation == _refreshGeneration) {
         _refreshGeneration++;
         _refreshing = false;
@@ -219,11 +235,15 @@ class SystemTelemetryController extends Notifier<SystemTelemetrySnapshot>
     _gpuService = ref.watch(gpuUsageServiceProvider);
     _powerService = ref.watch(powerStatusServiceProvider);
     _model = SystemTelemetryModel();
-    startPeriodicRefresh(_interval, _refresh);
+    startPeriodicRefresh(_interval, _refresh, followUp: _firstLoad);
     return const SystemTelemetrySnapshot();
   }
 
   static const Duration _interval = Duration(seconds: 2);
+
+  /// The CPU load is a difference between two samples: take the second soon
+  /// rather than leave the card empty for a whole interval.
+  static const Duration _firstLoad = Duration(milliseconds: 250);
 
   late CpuUsageService _cpuService;
   late GpuUsageService _gpuService;
