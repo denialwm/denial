@@ -541,9 +541,10 @@ class _ShadePagerState extends State<_ShadePager>
 
   void _startHorizontalDrag(DragStartDetails _) {
     if (widget.progress.value < 0.98) return;
+    // A finger that lands while the pages settle catches them where they
+    // are; the page they were heading for changes only when one settles.
     _settle.stop();
     _settleValue = null;
-    _setDragFraction(0);
     _dragging = true;
   }
 

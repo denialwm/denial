@@ -268,6 +268,9 @@ boundaries may change before 1.0.
   always-on display and back.
 - The icons of the shade's brightness and volume sliders no longer flash
   while the shade slides between its notifications and its quick settings.
+- A new swipe between the shade's notifications and quick settings catches
+  the pages where they are, instead of snapping them to the end of the last
+  swipe and starting again.
 - The lock screen's PIN keys are live glass: a moving wallpaper shows
   through them.
 - Turning a phone off, such as with a double tap, no longer shows the lock
