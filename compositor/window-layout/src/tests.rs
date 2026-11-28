@@ -2788,3 +2788,46 @@ fn scrolling_removal_returns_focus_to_the_left_neighbor() {
         ]
     );
 }
+
+#[test]
+fn a_configured_default_column_width_sizes_new_and_reset_columns() {
+    let area = rect(0, 0, 1000, 600);
+    let mut layout = ScrollingLayout::<u64>::default();
+    layout.set_default_column_fraction(0.5);
+    layout.insert(LayoutInsertion {
+        window: 1,
+        space: OUTPUT,
+        anchor: None,
+    });
+    assert_eq!(layout.rows[&OUTPUT].columns[0].width_fraction, 0.5);
+    prepare_scrolling(&mut layout, area, 10, LayoutAxis::Horizontal);
+    let before = layout.arrange(OUTPUT, area, 10);
+    assert!(keyboard_resize(
+        &mut layout,
+        1,
+        area,
+        10,
+        LayoutAxis::Horizontal,
+        LayoutSizeChange::Adjust(100.0)
+    ));
+    assert!(keyboard_resize(
+        &mut layout,
+        1,
+        area,
+        10,
+        LayoutAxis::Horizontal,
+        LayoutSizeChange::Reset
+    ));
+    assert_eq!(layout.arrange(OUTPUT, area, 10), before);
+
+    layout.set_default_column_fraction(0.1);
+    layout.insert(LayoutInsertion {
+        window: 2,
+        space: OUTPUT,
+        anchor: Some(1),
+    });
+    assert_eq!(
+        layout.rows[&OUTPUT].columns[1].width_fraction,
+        MIN_SCROLLING_COLUMN_FRACTION
+    );
+}

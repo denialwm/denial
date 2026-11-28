@@ -896,6 +896,13 @@ impl WaylandFrontend {
     /// Switch algorithms without exposing protocol or lifecycle details to the
     /// implementation. Floating rectangles survive managed-layout switches and
     /// are restored only when returning to stacking.
+    /// Follows `layout.scrollingLayoutDefaultColumnWidth`; columns already
+    /// open keep their width.
+    pub(crate) fn apply_default_column_width(&mut self) {
+        let width = self.settings.scrolling_layout_default_column_width();
+        self.window_layout.set_default_column_fraction(width);
+    }
+
     pub(crate) fn set_window_layout_kind(&mut self, kind: WindowLayoutKind) -> bool {
         if self.window_layout.kind() == kind {
             return false;
@@ -905,7 +912,8 @@ impl WaylandFrontend {
             record.layout_insertion_anchor = None;
         }
         let previously_managed = self.window_layout.manages_geometry();
-        let next = create_window_layout(kind);
+        let mut next = create_window_layout(kind);
+        next.set_default_column_fraction(self.settings.scrolling_layout_default_column_width());
         let next_managed = next.manages_geometry();
         let restore_stacking = previously_managed && !next_managed;
         #[cfg(feature = "flutter")]

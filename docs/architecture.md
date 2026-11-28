@@ -268,6 +268,12 @@ Disable **Keep window sizes when swapping** in Layout settings, or set
 `layout.scrollingLayoutPreserveSwapSizes` to `false` in `settings.json`, to
 retain slot sizes for every swap. Dwindle swaps are unaffected.
 
+A new scrolling-layout column takes 60% of the work area, and **Reset window
+width** returns a column to that width. Change it with **Default column
+width** in Layout settings, or set `layout.scrollingLayoutDefaultColumnWidth`
+in `settings.json` to a fraction from `0.25` to `1` (for example `0.5`).
+Columns already open keep their width.
+
 Keyboard settings live in the native-owned `keyboard` section:
 
 ```json

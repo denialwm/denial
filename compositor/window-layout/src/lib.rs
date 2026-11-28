@@ -282,6 +282,10 @@ where
     /// without removing it from the strip.
     fn set_maximize_area(&mut self, _space: LayoutSpace, _maximize_area: Rectangle<i32, Logical>) {}
 
+    /// The width a new column takes, and a reset column returns to, as a
+    /// fraction of the work area. Only the scrolling layout has columns.
+    fn set_default_column_fraction(&mut self, _fraction: f64) {}
+
     /// Toggle true maximize for a managed leaf. Layouts that do not model
     /// expanded leaves keep their existing compositor overlay behavior.
     fn set_maximized(&mut self, _window: &WindowId, _maximized: bool) -> bool {
@@ -1261,6 +1265,7 @@ struct ScrollingLayout<WindowId> {
     maximum_sizes: Vec<(WindowId, Size<i32, Logical>)>,
     rows: HashMap<LayoutSpace, ScrollingRow<WindowId>>,
     minimum_sizes: Vec<(WindowId, Size<i32, Logical>)>,
+    default_column_fraction: f64,
 }
 
 impl<WindowId> Default for ScrollingLayout<WindowId> {
@@ -1269,6 +1274,7 @@ impl<WindowId> Default for ScrollingLayout<WindowId> {
             rows: HashMap::new(),
             maximum_sizes: Vec::new(),
             minimum_sizes: Vec::new(),
+            default_column_fraction: DEFAULT_SCROLLING_COLUMN_FRACTION,
         }
     }
 }
@@ -1317,7 +1323,7 @@ struct ScrollingViewSnapshot {
 }
 
 pub const DEFAULT_SCROLLING_COLUMN_FRACTION: f64 = 3.0 / 5.0;
-const MIN_SCROLLING_COLUMN_FRACTION: f64 = 1.0 / 4.0;
+pub const MIN_SCROLLING_COLUMN_FRACTION: f64 = 1.0 / 4.0;
 
 impl<WindowId> ScrollingColumn<WindowId>
 where
@@ -1920,6 +1926,7 @@ where
         request: &LayoutKeyboardResizeRequest<WindowId>,
         minimum_sizes: &[(WindowId, Size<i32, Logical>)],
         maximum_sizes: &[(WindowId, Size<i32, Logical>)],
+        default_fraction: f64,
     ) -> bool {
         let Some(index) = self.position(&request.window) else {
             return false;
@@ -1961,7 +1968,7 @@ where
                     .clamp(MIN_SCROLLING_COLUMN_FRACTION, 1.0)
             }
             LayoutSizeChange::Adjust(_) => return false,
-            LayoutSizeChange::Reset => DEFAULT_SCROLLING_COLUMN_FRACTION,
+            LayoutSizeChange::Reset => default_fraction,
         };
         let column = &mut self.columns[index];
         let requested_extent = (f64::from(work_extent) * next).round() as i32;
@@ -2201,7 +2208,7 @@ where
             .map_or(row.columns.len(), |anchor| anchor + 1);
         row.columns.insert(
             index,
-            ScrollingColumn::single(insertion.window.clone(), DEFAULT_SCROLLING_COLUMN_FRACTION),
+            ScrollingColumn::single(insertion.window.clone(), self.default_column_fraction),
         );
         row.active = Some(insertion.window);
         row.scroll_origin = None;
@@ -2387,7 +2394,7 @@ where
             let width_fraction = previous_widths
                 .iter()
                 .find_map(|(window, width)| (window == &insertion.window).then_some(*width))
-                .unwrap_or(DEFAULT_SCROLLING_COLUMN_FRACTION);
+                .unwrap_or(self.default_column_fraction);
             let row = self
                 .rows
                 .entry(insertion.space)
@@ -2656,6 +2663,12 @@ where
         true
     }
 
+    fn set_default_column_fraction(&mut self, fraction: f64) {
+        if fraction.is_finite() {
+            self.default_column_fraction = fraction.clamp(MIN_SCROLLING_COLUMN_FRACTION, 1.0);
+        }
+    }
+
     fn set_maximize_area(&mut self, space: LayoutSpace, maximize_area: Rectangle<i32, Logical>) {
         let Some(row) = self.rows.get_mut(&space) else {
             return;
@@ -2688,7 +2701,12 @@ where
         else {
             return false;
         };
-        row.resize_from_keyboard(&request, &self.minimum_sizes, &self.maximum_sizes)
+        row.resize_from_keyboard(
+            &request,
+            &self.minimum_sizes,
+            &self.maximum_sizes,
+            self.default_column_fraction,
+        )
     }
 
     fn resize(&mut self, request: LayoutResizeRequest<WindowId>) -> bool {

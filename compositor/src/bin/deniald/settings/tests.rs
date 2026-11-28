@@ -912,6 +912,45 @@ fn keyboard_resize_step_defaults_and_validates_on_load_and_update() {
 }
 
 #[test]
+fn scrolling_column_width_defaults_and_validates_on_load_and_update() {
+    let temporary = TemporaryDirectory::new("scrolling-column-width");
+    let path = temporary.settings_path();
+    let mut manager = SettingsManager::load_path(path.clone()).unwrap();
+    assert_eq!(manager.scrolling_layout_default_column_width(), 0.6);
+    let document = shell_document(serde_json::json!({
+        "appearance": {"colorSchemePreference": "preferDark"},
+        "layout": {"scrollingLayoutDefaultColumnWidth": 0.5}
+    }));
+    let update = manager
+        .prepare_shell_update(manager.revision(), &document)
+        .unwrap();
+    manager.commit(update).unwrap();
+    assert_eq!(manager.scrolling_layout_default_column_width(), 0.5);
+    assert_eq!(
+        SettingsManager::load_path(path.clone())
+            .unwrap()
+            .scrolling_layout_default_column_width(),
+        0.5
+    );
+    for value in [
+        serde_json::json!(0.2),
+        serde_json::json!(1.5),
+        serde_json::json!("50%"),
+        Value::Null,
+    ] {
+        let document = shell_document(serde_json::json!({
+            "appearance": {"colorSchemePreference": "preferDark"},
+            "layout": {"scrollingLayoutDefaultColumnWidth": value}
+        }));
+        assert!(
+            manager
+                .prepare_shell_update(manager.revision(), &document)
+                .is_err()
+        );
+    }
+}
+
+#[test]
 fn rotation_lock_captures_applied_orientation_and_survives_restart() {
     let directory = TemporaryDirectory::new("rotation-lock");
     let path = directory.settings_path();

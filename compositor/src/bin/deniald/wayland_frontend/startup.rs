@@ -112,6 +112,7 @@ impl WaylandFrontend {
         let mut seat_state = SeatState::new();
         let mut seat = seat_state.new_wl_seat(&display_handle, "seat0");
         let window_layout_kind = settings.window_layout_kind();
+        let default_column_width = settings.scrolling_layout_default_column_width();
         #[cfg(feature = "flutter")]
         let workspace_settings = settings.workspace_settings();
         let keyboard = settings.keyboard();
@@ -398,7 +399,11 @@ impl WaylandFrontend {
             surfaces_by_id: HashMap::new(),
             next_surface_id: 1,
             window_registry: WindowRegistry::default(),
-            window_layout: create_window_layout(window_layout_kind),
+            window_layout: {
+                let mut layout = create_window_layout(window_layout_kind);
+                layout.set_default_column_fraction(default_column_width);
+                layout
+            },
             #[cfg(feature = "flutter")]
             workspace_drop_preview: None,
             #[cfg(feature = "flutter")]

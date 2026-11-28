@@ -38,6 +38,9 @@ boundaries may change before 1.0.
 
 ### Added
 
+- The width of a new scrolling-layout column is a setting,
+  `layout.scrollingLayoutDefaultColumnWidth` (default 0.6), and **Reset window
+  width** returns to it.
 - `wp_single_pixel_buffer_manager_v1`: clients such as GTK 4 and nested
   KWin fill a surface with one solid color, a one-pixel buffer stretched with
   `wp_viewport`, without shared memory.
