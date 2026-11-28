@@ -38,8 +38,8 @@ boundaries may change before 1.0.
 
 ### Added
 
-- The always-on display can be turned off: Settings, Lock screen and
-  security, Always-on display, Show the clock while locked
+- The always-on display can be turned off: Settings, Display, Always-on
+  display, Show the clock while locked
   (`lockScreen.alwaysOnDisplay`, on by default). With it off, a phone with
   an under-display fingerprint sensor still shows the sensor's ring on the
   dark screen, so you know where to touch (Show the fingerprint sensor,
