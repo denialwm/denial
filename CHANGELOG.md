@@ -276,6 +276,11 @@ boundaries may change before 1.0.
   while the shade slides between its notifications and its quick settings.
 - On glass, the phone shade is as dark as home's app drawer; it was lighter
   and showed more of the wallpaper's colour.
+- With an app open, the dim behind recents no longer flashes dark while
+  the card follows the finger: the engine drew a fading picture it reused
+  at full opacity.
+- Opening an app from home fades home's clock and icons out as the app
+  grows, instead of hiding them at once when it fills the screen.
 - A new swipe between the shade's notifications and quick settings catches
   the pages where they are, instead of snapping them to the end of the last
   swipe and starting again.

@@ -27,6 +27,14 @@ import 'overview/overview_geometry.dart';
 
 enum _Heading { open, home }
 
+/// How far an app opening from home has grown over it, 0 at its icon to 1
+/// at the full screen. Home's clock and icons fade out as it grows.
+final appLaunchGrowthProvider = Provider<ValueNotifier<double>>((ref) {
+  final growth = ValueNotifier(0.0);
+  ref.onDispose(growth.dispose);
+  return growth;
+});
+
 /// Apps flying between their home icon and the screen, both ways.
 ///
 /// Each app is one flight: one rectangle on a spring, which a launch sends
@@ -64,6 +72,7 @@ class _AppFlightLayerState extends ConsumerState<AppFlightLayer>
     referenceShellProvider.notifier,
   );
   late final HomeIconLocator _locator = ref.read(homeIconLocatorProvider);
+  late final _launchGrowth = ref.read(appLaunchGrowthProvider);
   late final ValueListenable<Offset> _drag = _shell.gestureDrag;
 
   AppLaunchRequest? _request;
@@ -400,8 +409,20 @@ class _AppFlightLayerState extends ConsumerState<AppFlightLayer>
     flight.rect.stop(canceled: true);
     flight.ready.stop(canceled: true);
     _flights.remove(flight);
+    _syncLaunchGrowth();
     _rebuild();
     WidgetsBinding.instance.addPostFrameCallback((_) => flight.dispose());
+  }
+
+  /// The most any launch has grown; apps flying home leave home shown.
+  void _syncLaunchGrowth() {
+    var growth = 0.0;
+    for (final flight in _flights) {
+      if (flight.homeOf == null && !flight.landed) {
+        growth = math.max(growth, flight.grown);
+      }
+    }
+    _launchGrowth.value = growth;
   }
 
   void _windowsChanged(List<DenialWindow> windows) {
@@ -428,6 +449,8 @@ class _AppFlightLayerState extends ConsumerState<AppFlightLayer>
     final grown = full.width - anchor <= 1
         ? 1.0
         : ((rect.width - anchor) / (full.width - anchor)).clamp(0.0, 1.0);
+    flight.grown = grown;
+    _syncLaunchGrowth();
     // Corners round from the screen's to a card's, as in recents, then to
     // an icon's.
     final cardWidth = _card.width;
@@ -728,6 +751,9 @@ class _Flight {
 
   _Heading heading = _Heading.open;
   bool grabbed = false;
+
+  /// How far the card has grown from its anchor, 0 to 1.
+  double grown = 0;
 
   /// The launch is complete and the shell shows the app; only the glass,
   /// if any, is still fading.
