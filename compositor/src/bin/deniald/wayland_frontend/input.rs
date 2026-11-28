@@ -1375,7 +1375,7 @@ pub(in super::super) fn init_libinput(
     // do not. Keep one reference beside the event source so the session
     // lifecycle can suspend the old descriptors and reopen them on activation.
     let lifecycle_context = context.clone();
-    let backend = LibinputBatchSource::new(LibinputInputBackend::new(context));
+    let backend = LibinputBatchSource::new(context);
     event_loop
         .handle()
         .insert_source(backend, |event, batch, state| {
@@ -1847,6 +1847,7 @@ fn process_input_event(
     #[cfg(feature = "flutter")]
     let pointer_kinds = state.input_devices.pointer_kinds();
     if let InputEvent::DeviceAdded { device } = &mut event {
+        info!(device = %device.name(), node = device.sysname(), "input device added");
         tablet_clients_changed = tablet::register_device(state, device);
         #[cfg(feature = "flutter")]
         if Device::has_capability(device, DeviceCapability::Touch) {
@@ -1913,6 +1914,7 @@ fn process_input_event(
     }
 
     if let InputEvent::DeviceRemoved { device } = &event {
+        info!(device = %device.name(), node = device.sysname(), "input device removed");
         #[cfg(feature = "flutter")]
         state.power_button.remove_device(device.sysname());
         tablet_clients_changed = tablet::unregister_device(state, device);

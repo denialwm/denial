@@ -216,6 +216,11 @@ boundaries may change before 1.0.
 
 ### Fixed
 
+- Input devices exist from the start of a session: after a restart or a
+  resume, the touchscreen, keyboards and pointers were added only when some
+  other input or udev event arrived, so until then the shell saw no keyboard
+  and no pointer. The log names each device added or removed
+  ([#297](https://github.com/denialwm/denial/issues/297)).
 - A pen works on the shell: over the home screen, the launcher and the
   shell's other surfaces its tip taps and drags like a finger, and a drag
   that starts on the shell stays there until the tip lifts. Apps get the pen
