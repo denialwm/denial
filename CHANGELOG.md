@@ -71,6 +71,10 @@ boundaries may change before 1.0.
   Settings, Wallpaper and style, Pause live wallpaper under apps
   (`appearance.pauseLiveWallpaperUnderApps`, off by default). It keeps its
   last frame and plays on when no app shows over it.
+- The phone's edge Back gesture shows a black drop swelling out of the
+  screen edge, its ends tapering into the edge, with a back arrow in it;
+  going back pinches the drop off and it carries on inward as it fades.
+  It was a round pill with an arrow pointing at the edge.
 - In the glass sheet shade, the quick settings tiles and header buttons
   fill with water over the last part of the pull, under the finger, where
   they come into view; they filled off screen at the first touch.
