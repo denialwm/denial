@@ -54,12 +54,13 @@ boundaries may change before 1.0.
   (`cyclePresetWindowWidth`, `Super+R`; a configuration that already uses
   `Super+R` keeps it). A floating window steps the same way
   ([#215](https://github.com/denialwm/denial/issues/215)).
-- The phone shade can come down as one sheet of glass: Settings, Wallpaper
-  and style, Motion, Phone shade, Glass sheet (`animations.shadeStyle`,
-  `fade` by default, or `sheet`). The sheet, real glass over the live scene
-  with rounded bottom corners, carries the header, the notifications and
-  the quick settings under the finger, slides over the status row and
-  covers the screen to its bottom when open.
+- The phone shade comes down as one sheet of glass: real glass over the
+  live scene with rounded bottom corners, it carries the header, the
+  notifications and the quick settings under the finger, slides over the
+  status row and covers the screen to its bottom when open. The earlier
+  shade, which fades in over a frosted copy of the scene, stays as a
+  choice: Settings, Wallpaper and style, Motion, Phone shade, Fade in
+  (`animations.shadeStyle`, `sheet` by default, or `fade`).
   Home's icons and widgets stay in place beneath it.
 - On a phone's home screen, a swipe down from empty space pulls the shade:
   on the right half it opens on the quick settings, on the left half on the

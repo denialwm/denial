@@ -299,7 +299,7 @@ class ShellAnimationSettings {
     this.durationScale = 1,
     this.panelTravel = 32,
     this.animateLockScreen = true,
-    this.shadeStyle = MobileShadeStyle.fade,
+    this.shadeStyle = MobileShadeStyle.sheet,
   });
 
   final DesktopWindowCloseEffect windowCloseEffect;
