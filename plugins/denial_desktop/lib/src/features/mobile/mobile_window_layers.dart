@@ -97,12 +97,11 @@ class MobileAppDeckLayer extends ConsumerWidget {
         referenceShellProvider.select((state) => state.deckWindowsByApp),
       ),
       recents: recents,
-      // Real glass: apps in recents filter the live scene, a moving
-      // wallpaper too, instead of drawing the frost taken once.
+      // Real glass: apps in recents filter the live scene, as in front.
       backdrop:
           ref.watch(
             shellSettingsProvider.select(
-              (settings) => settings.appearance.recentsRealGlass,
+              (settings) => settings.appearance.appsRealGlass,
             ),
           )
           ? null

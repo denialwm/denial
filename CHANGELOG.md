@@ -62,11 +62,11 @@ boundaries may change before 1.0.
   choice: Settings, Wallpaper and style, Motion, Phone shade, Fade in
   (`animations.shadeStyle`, `sheet` by default, or `fade`).
   Home's icons and widgets stay in place beneath it.
-- Recents can show apps' glass live: Settings, Wallpaper and style,
-  Material effects, Show real glass in recents
-  (`appearance.recentsRealGlass`, off by default). On, a translucent app's
-  card filters the scene behind recents, a moving wallpaper too, instead of
-  a frost taken once.
+- Translucent apps on a phone can show their glass live: Settings,
+  Wallpaper and style, Material effects, Show real glass/blur under apps
+  (`appearance.appsRealGlass`, off by default). On, an app in front or its
+  card in recents filters the scene behind it, a moving wallpaper too,
+  instead of a frost taken once.
 - On a phone's home screen, a swipe down from empty space pulls the shade:
   on the right half it opens on the quick settings, on the left half on the
   notifications (the other way around in a right-to-left language).

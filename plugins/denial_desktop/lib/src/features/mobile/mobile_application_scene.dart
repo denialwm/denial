@@ -8,6 +8,7 @@ import 'package:denial_flutter_sdk/theme.dart';
 import 'package:denial_flutter_sdk/shell_theme.dart';
 import 'package:denial_flutter_sdk/motion.dart' show SelectedListenable;
 import 'package:denial_flutter_sdk/rendering.dart';
+import 'package:denial_flutter_sdk/settings.dart' show shellSettingsProvider;
 import 'package:denial_flutter_sdk/state.dart' show denialBridgeProvider;
 
 import 'dart:math' as math;
@@ -103,15 +104,22 @@ class _MobileApplicationSceneState
 
   @override
   Widget build(BuildContext context) {
+    final realGlass = ref.watch(
+      shellSettingsProvider.select(
+        (settings) => settings.appearance.appsRealGlass,
+      ),
+    );
     return ColoredBox(
       color: context.shellColors.background,
       child: MobileKeyboardViewport(
         appScene: true,
         child: ValueListenableBuilder<FrostedBackdrop?>(
           valueListenable: _wallpaperGlass,
-          // Layers that move windows add their motion below.
+          // Layers that move windows add their motion below. With real glass
+          // translucent apps filter the live scene, a moving wallpaper too,
+          // instead of drawing the frost taken once.
           builder: (context, backdrop, scene) => WindowBackdropCache(
-            backdrop: backdrop,
+            backdrop: realGlass ? null : backdrop,
             motion: const AlwaysStoppedAnimation<double>(0),
             child: scene!,
           ),

@@ -127,7 +127,7 @@ class ShellAppearanceSettings {
     this.glass = const ShellGlassConfiguration(),
     this.applicationThemingEnabled = true,
     this.liquidAnimations = true,
-    this.recentsRealGlass = false,
+    this.appsRealGlass = false,
     this.focusedWindowBorderEnabled = true,
     this.focusedWindowOpacity = 1,
     this.unfocusedWindowOpacity = 1,
@@ -161,10 +161,10 @@ class ShellAppearanceSettings {
   /// they settle at once, as with reduced motion.
   final bool liquidAnimations;
 
-  /// Whether a phone's recents shows apps' glass live over the scene, a
-  /// moving wallpaper included, instead of over a frost taken once
-  /// (`appearance.recentsRealGlass`).
-  final bool recentsRealGlass;
+  /// Whether translucent apps on a phone, in front and in recents, show
+  /// their glass or blur live over the scene, a moving wallpaper included,
+  /// instead of over a frost taken once (`appearance.appsRealGlass`).
+  final bool appsRealGlass;
   final bool focusedWindowBorderEnabled;
   final double focusedWindowOpacity;
   final double unfocusedWindowOpacity;
@@ -193,7 +193,7 @@ class ShellAppearanceSettings {
     ShellGlassConfiguration? glass,
     bool? applicationThemingEnabled,
     bool? liquidAnimations,
-    bool? recentsRealGlass,
+    bool? appsRealGlass,
     bool? focusedWindowBorderEnabled,
     double? focusedWindowOpacity,
     double? unfocusedWindowOpacity,
@@ -222,7 +222,7 @@ class ShellAppearanceSettings {
       applicationThemingEnabled:
           applicationThemingEnabled ?? this.applicationThemingEnabled,
       liquidAnimations: liquidAnimations ?? this.liquidAnimations,
-      recentsRealGlass: recentsRealGlass ?? this.recentsRealGlass,
+      appsRealGlass: appsRealGlass ?? this.appsRealGlass,
       focusedWindowBorderEnabled:
           focusedWindowBorderEnabled ?? this.focusedWindowBorderEnabled,
       focusedWindowOpacity: focusedWindowOpacity ?? this.focusedWindowOpacity,
@@ -253,7 +253,7 @@ class ShellAppearanceSettings {
         other.glass == glass &&
         other.applicationThemingEnabled == applicationThemingEnabled &&
         other.liquidAnimations == liquidAnimations &&
-        other.recentsRealGlass == recentsRealGlass &&
+        other.appsRealGlass == appsRealGlass &&
         other.focusedWindowBorderEnabled == focusedWindowBorderEnabled &&
         other.focusedWindowOpacity == focusedWindowOpacity &&
         other.unfocusedWindowOpacity == unfocusedWindowOpacity &&
@@ -277,7 +277,7 @@ class ShellAppearanceSettings {
     backdropBlurLevel,
     backdropBlurOpacityThreshold,
     glass,
-    Object.hash(applicationThemingEnabled, liquidAnimations, recentsRealGlass),
+    Object.hash(applicationThemingEnabled, liquidAnimations, appsRealGlass),
     focusedWindowBorderEnabled,
     focusedWindowOpacity,
     unfocusedWindowOpacity,
@@ -1285,8 +1285,8 @@ class ShellSettings {
       if (appearance.liquidAnimations != before.liquidAnimations) {
         section['liquidAnimations'] = appearance.liquidAnimations;
       }
-      if (appearance.recentsRealGlass != before.recentsRealGlass) {
-        section['recentsRealGlass'] = appearance.recentsRealGlass;
+      if (appearance.appsRealGlass != before.appsRealGlass) {
+        section['appsRealGlass'] = appearance.appsRealGlass;
       }
       if (appearance.glass != before.glass) {
         section['glass'] = appearance.glass.toJson();
@@ -1548,7 +1548,7 @@ class ShellSettings {
         'glass': appearance.glass.toJson(),
         'applicationThemingEnabled': appearance.applicationThemingEnabled,
         'liquidAnimations': appearance.liquidAnimations,
-        'recentsRealGlass': appearance.recentsRealGlass,
+        'appsRealGlass': appearance.appsRealGlass,
         'focusedWindowBorderEnabled': appearance.focusedWindowBorderEnabled,
         'focusedWindowOpacity': appearance.focusedWindowOpacity,
         'unfocusedWindowOpacity': appearance.unfocusedWindowOpacity,
@@ -1771,9 +1771,9 @@ class ShellSettings {
         liquidAnimations: appearanceJson['liquidAnimations'] is bool
             ? appearanceJson['liquidAnimations'] as bool
             : defaults.appearance.liquidAnimations,
-        recentsRealGlass: appearanceJson['recentsRealGlass'] is bool
-            ? appearanceJson['recentsRealGlass'] as bool
-            : defaults.appearance.recentsRealGlass,
+        appsRealGlass: appearanceJson['appsRealGlass'] is bool
+            ? appearanceJson['appsRealGlass'] as bool
+            : defaults.appearance.appsRealGlass,
         focusedWindowBorderEnabled:
             appearanceJson['focusedWindowBorderEnabled'] is bool
             ? appearanceJson['focusedWindowBorderEnabled'] as bool
