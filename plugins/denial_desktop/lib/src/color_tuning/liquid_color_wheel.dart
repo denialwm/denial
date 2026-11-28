@@ -1,6 +1,7 @@
 import 'dart:math' as math;
 
 import 'package:flutter/services.dart';
+import 'package:denial_flutter_sdk/shell_theme.dart' show liquidMotionReducedOf;
 import 'package:flutter/widgets.dart';
 
 import '../widgets/liquid/liquid.dart';
@@ -63,7 +64,7 @@ class _LiquidColorWheelState extends State<LiquidColorWheel>
     super.dispose();
   }
 
-  bool get _reduceMotion => MediaQuery.disableAnimationsOf(context);
+  bool get _reduceMotion => liquidMotionReducedOf(context);
 
   void _down(PointerDownEvent event) {
     if (_pointer != null) return;

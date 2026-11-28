@@ -1,6 +1,7 @@
 import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart';
+import 'package:denial_flutter_sdk/shell_theme.dart' show liquidMotionReducedOf;
 import 'package:flutter/widgets.dart';
 
 import 'liquid.dart';
@@ -16,6 +17,9 @@ import 'liquid.dart';
 /// front leading in the middle. Closing, the surface drops away to the
 /// bottom; opening again after that, the level rises back as in a glass.
 /// Nothing scales: the node is revealed, never zoomed.
+///
+/// With liquid motion off (reduced motion, or the appearance switch), the
+/// node is revealed from the top behind a straight edge, with no water.
 class WaterReveal extends StatefulWidget {
   const WaterReveal({
     super.key,
@@ -70,6 +74,7 @@ class _WaterRevealState extends State<WaterReveal> {
 
   @override
   Widget build(BuildContext context) {
+    _shape.plain = liquidMotionReducedOf(context);
     return AnimatedBuilder(
       animation: _shape,
       child: LiquidRevealScope(reveal: _shape, child: widget.child),
@@ -107,6 +112,9 @@ class _WaterShape extends ChangeNotifier implements ValueListenable<double> {
   static const double _landingWidth = 12;
 
   double _amount;
+
+  /// Reveals behind a straight edge, with no water.
+  bool plain = false;
   double _top = 0;
   double _bottom;
   double _phase = 0;
@@ -161,6 +169,9 @@ class _WaterShape extends ChangeNotifier implements ValueListenable<double> {
     final width = size.width;
     final height = size.height;
     if (_amount >= 1) return Path()..addRect(Offset.zero & size);
+    if (plain) {
+      return Path()..addRect(Rect.fromLTWH(0, 0, width, height * _amount));
+    }
     if (_bottom <= _top) return Path();
     // Shapes are sized in pixels: a wide node is a wide container, with a
     // deeper front and more waves across it, not a stretched small one.

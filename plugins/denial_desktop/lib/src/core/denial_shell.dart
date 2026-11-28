@@ -133,6 +133,7 @@ class DenialShell extends ConsumerWidget {
       focusedWindowBorderEnabled: appearance.focusedWindowBorderEnabled,
       focusedWindowOpacity: appearance.focusedWindowOpacity,
       unfocusedWindowOpacity: appearance.unfocusedWindowOpacity,
+      liquidAnimations: appearance.liquidAnimations,
     );
     final hideCursor = ref.watch(
       screenshotSelectionProvider.select(

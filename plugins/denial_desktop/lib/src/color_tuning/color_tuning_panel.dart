@@ -44,7 +44,7 @@ class _ColorTuningLayerState extends ConsumerState<ColorTuningLayer>
       _,
       visible,
     ) {
-      final reduceMotion = MediaQuery.disableAnimationsOf(context);
+      final reduceMotion = liquidMotionReducedOf(context);
       if (visible) {
         setState(() => _mounted = true);
         _motion.show(reduceMotion: reduceMotion);

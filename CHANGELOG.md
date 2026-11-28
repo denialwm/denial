@@ -38,6 +38,12 @@ boundaries may change before 1.0.
 
 ### Added
 
+- Liquid animations can be switched off: Settings, Wallpaper and style,
+  Motion, Liquid animations (`appearance.liquidAnimations`, on by
+  default). Off, the volume HUD, the quick settings sliders and tiles, the
+  home pill, the color tuning controls and the workspace indicator move
+  plainly, and the shade's tiles appear behind a straight edge instead of
+  pouring in ([#288](https://github.com/denialwm/denial/issues/288)).
 - Any number of shell plugins reserve window space, each on its own edge:
   `ShellWorkArea` is a collection, so a dock or taskbar reserves beside the
   top bar. Where two meet on one edge, the thickest counts.

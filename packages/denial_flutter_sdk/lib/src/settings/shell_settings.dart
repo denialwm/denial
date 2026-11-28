@@ -126,6 +126,7 @@ class ShellAppearanceSettings {
     this.backdropBlurOpacityThreshold = 0.19,
     this.glass = const ShellGlassConfiguration(),
     this.applicationThemingEnabled = true,
+    this.liquidAnimations = true,
     this.focusedWindowBorderEnabled = true,
     this.focusedWindowOpacity = 1,
     this.unfocusedWindowOpacity = 1,
@@ -154,6 +155,10 @@ class ShellAppearanceSettings {
   final double backdropBlurOpacityThreshold;
   final ShellGlassConfiguration glass;
   final bool applicationThemingEnabled;
+
+  /// Whether the shell's liquid controls move (`docs/LIQUID_MOTION.md`). Off,
+  /// they settle at once, as with reduced motion.
+  final bool liquidAnimations;
   final bool focusedWindowBorderEnabled;
   final double focusedWindowOpacity;
   final double unfocusedWindowOpacity;
@@ -181,6 +186,7 @@ class ShellAppearanceSettings {
     double? backdropBlurOpacityThreshold,
     ShellGlassConfiguration? glass,
     bool? applicationThemingEnabled,
+    bool? liquidAnimations,
     bool? focusedWindowBorderEnabled,
     double? focusedWindowOpacity,
     double? unfocusedWindowOpacity,
@@ -208,6 +214,7 @@ class ShellAppearanceSettings {
       glass: glass ?? this.glass,
       applicationThemingEnabled:
           applicationThemingEnabled ?? this.applicationThemingEnabled,
+      liquidAnimations: liquidAnimations ?? this.liquidAnimations,
       focusedWindowBorderEnabled:
           focusedWindowBorderEnabled ?? this.focusedWindowBorderEnabled,
       focusedWindowOpacity: focusedWindowOpacity ?? this.focusedWindowOpacity,
@@ -237,6 +244,7 @@ class ShellAppearanceSettings {
         other.backdropBlurOpacityThreshold == backdropBlurOpacityThreshold &&
         other.glass == glass &&
         other.applicationThemingEnabled == applicationThemingEnabled &&
+        other.liquidAnimations == liquidAnimations &&
         other.focusedWindowBorderEnabled == focusedWindowBorderEnabled &&
         other.focusedWindowOpacity == focusedWindowOpacity &&
         other.unfocusedWindowOpacity == unfocusedWindowOpacity &&
@@ -260,7 +268,7 @@ class ShellAppearanceSettings {
     backdropBlurLevel,
     backdropBlurOpacityThreshold,
     glass,
-    applicationThemingEnabled,
+    Object.hash(applicationThemingEnabled, liquidAnimations),
     focusedWindowBorderEnabled,
     focusedWindowOpacity,
     unfocusedWindowOpacity,
@@ -1246,6 +1254,9 @@ class ShellSettings {
         section['applicationThemingEnabled'] =
             appearance.applicationThemingEnabled;
       }
+      if (appearance.liquidAnimations != before.liquidAnimations) {
+        section['liquidAnimations'] = appearance.liquidAnimations;
+      }
       if (appearance.glass != before.glass) {
         section['glass'] = appearance.glass.toJson();
       }
@@ -1502,6 +1513,7 @@ class ShellSettings {
             appearance.backdropBlurOpacityThreshold,
         'glass': appearance.glass.toJson(),
         'applicationThemingEnabled': appearance.applicationThemingEnabled,
+        'liquidAnimations': appearance.liquidAnimations,
         'focusedWindowBorderEnabled': appearance.focusedWindowBorderEnabled,
         'focusedWindowOpacity': appearance.focusedWindowOpacity,
         'unfocusedWindowOpacity': appearance.unfocusedWindowOpacity,
@@ -1720,6 +1732,9 @@ class ShellSettings {
             appearanceJson['applicationThemingEnabled'] is bool
             ? appearanceJson['applicationThemingEnabled'] as bool
             : defaults.appearance.applicationThemingEnabled,
+        liquidAnimations: appearanceJson['liquidAnimations'] is bool
+            ? appearanceJson['liquidAnimations'] as bool
+            : defaults.appearance.liquidAnimations,
         focusedWindowBorderEnabled:
             appearanceJson['focusedWindowBorderEnabled'] is bool
             ? appearanceJson['focusedWindowBorderEnabled'] as bool

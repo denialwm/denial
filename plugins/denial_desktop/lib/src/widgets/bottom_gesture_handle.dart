@@ -8,6 +8,7 @@ import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import 'package:denial_flutter_sdk/rendering.dart' show CompositedTranslation;
+import 'package:denial_flutter_sdk/shell_theme.dart' show liquidMotionReducedOf;
 import 'package:denial_flutter_sdk/system_services.dart'
     show hapticsServiceProvider;
 
@@ -78,7 +79,7 @@ class _BottomGestureHandleState extends ConsumerState<BottomGestureHandle>
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
-    _liquid.reduced = MediaQuery.disableAnimationsOf(context);
+    _liquid.reduced = liquidMotionReducedOf(context);
   }
 
   @override

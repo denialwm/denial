@@ -339,7 +339,7 @@ class _QuickTileState extends State<QuickTile>
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
-    _pour.reduced = MediaQuery.disableAnimationsOf(context);
+    _pour.reduced = liquidMotionReducedOf(context);
     final reveal = LiquidRevealScope.maybeOf(context);
     if (reveal != _reveal) {
       _reveal?.removeListener(_revealChanged);

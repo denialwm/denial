@@ -77,7 +77,7 @@ class _WorkspaceRail extends StatelessWidget {
               child: _WorkspaceActiveLens(
                 workspace: active,
                 horizontal: horizontal,
-                reduceMotion: reduceMotion,
+                reduceMotion: liquidMotionReducedOf(context),
               ),
             ),
           ),

@@ -44,7 +44,10 @@ or follow a finger start from here.
   clamped to 1/30 s.
 - The touch area is the resting shape, slightly inflated, and never moves
   with the animation: the input layout is published once on show.
-- Reduced motion settles every spring at once.
+- Reduced motion settles every spring at once. So does the Liquid
+  animations switch (`appearance.liquidAnimations`, on by default): a
+  liquid widget reads both through `liquidMotionReducedOf(context)`, and
+  `WaterReveal` reveals behind a straight edge instead of water.
 - Text is laid out once per value and colour and cached.
 
 ## Tuning

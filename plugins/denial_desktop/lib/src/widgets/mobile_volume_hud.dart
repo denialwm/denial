@@ -86,7 +86,7 @@ class _MobileVolumeHudState extends ConsumerState<MobileVolumeHud>
         ? null
         : (hud.level * hud.callVolumeMax!).round();
     _muted = hud.muted;
-    _motion.reduced = MediaQuery.disableAnimationsOf(context);
+    _motion.reduced = liquidMotionReducedOf(context);
     _motion.muted = hud.muted;
     // The finger owns the level while it is down.
     if (_pointer == null) {
