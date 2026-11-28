@@ -273,27 +273,26 @@ class _BackIndicator extends ChangeNotifier {
 }
 
 /// A black drop bulging out of the screen edge with a back chevron, its
-/// tapered ends running into the edge. It swells with the swipe; a
+/// long tapered ends running into the edge. It swells with the swipe; a
 /// committed Back pinches its head off and the droplet carries on inward.
 class _BackIndicatorPainter extends CustomPainter {
   _BackIndicatorPainter({required this.indicator, required this.mirrored})
     : super(repaint: indicator);
 
-  static const Size boxSize = Size(128, 264);
-  static const double _depth = 44;
-  static const double _overshoot = 18;
-  static const double _armedSwell = 6;
+  static const Size boxSize = Size(112, 320);
+  static const double _depth = 36;
+  static const double _overshoot = 14;
+  static const double _armedSwell = 5;
 
   /// The drop's height beyond the one its depth gives it, and per unit of
   /// depth: the long tapers make it a drop, not a bump.
-  static const double _baseSpan = 56;
-  static const double _spanPerDepth = 3.2;
+  static const double _baseSpan = 80;
+  static const double _spanPerDepth = 4.4;
 
   /// How far a committed droplet travels inward as it fades.
   static const double _detachTravel = 40;
 
   static const Color _fill = Color(0xFF000000);
-  static const Color _rim = Color(0xFF5C5C5C);
   static const Color _glyph = Color(0xFFFFFFFF);
 
   final _BackIndicator indicator;
@@ -326,14 +325,20 @@ class _BackIndicatorPainter extends CustomPainter {
         ..translate(size.width, 0)
         ..scale(-1, 1);
     }
-    final shape = Path();
+    final fill = Paint()..color = _fill;
+    if (opacity < 1) {
+      canvas.saveLayer(
+        Offset.zero & size,
+        Paint()..color = Color.fromRGBO(0, 0, 0, opacity),
+      );
+    }
+    // Bulge and droplet are drawn opaque one over the other, then faded
+    // together, so their overlap is never darker.
     if (bulge >= 0.5) {
       final top = centerY - span / 2;
       final bottom = centerY + span / 2;
-      // Past the edge, so the rim never draws along it.
-      shape
-        ..moveTo(-2, top)
-        ..lineTo(0, top)
+      final shape = Path()
+        ..moveTo(0, top)
         ..cubicTo(
           0,
           top + span * 0.28,
@@ -350,34 +355,14 @@ class _BackIndicatorPainter extends CustomPainter {
           0,
           bottom,
         )
-        ..lineTo(-2, bottom)
         ..close();
+      canvas.drawPath(shape, fill);
     }
     if (exit > 0) {
-      shape.addOval(
-        Rect.fromCircle(center: Offset(headX, centerY), radius: headRadius),
-      );
+      canvas.drawCircle(Offset(headX, centerY), headRadius, fill);
     }
 
-    if (opacity < 1) {
-      canvas.saveLayer(
-        Offset.zero & size,
-        Paint()..color = Color.fromRGBO(0, 0, 0, opacity),
-      );
-    }
-    // The rim is the outer half of a stroke the opaque fill covers inside,
-    // so the bulge and a detaching droplet share one outline.
-    canvas
-      ..drawPath(
-        shape,
-        Paint()
-          ..color = _rim
-          ..style = PaintingStyle.stroke
-          ..strokeWidth = 2,
-      )
-      ..drawPath(shape, Paint()..color = _fill);
-
-    final glyphOpacity = ((depth - 18) / 14).clamp(0.0, 1.0);
+    final glyphOpacity = ((depth - 14) / 12).clamp(0.0, 1.0);
     if (glyphOpacity > 0) {
       // Back points left on either edge.
       final reach = mirrored ? -7.0 : 7.0;
