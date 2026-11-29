@@ -59,8 +59,8 @@ void openLockNotification(WidgetRef ref) {
   }
 }
 
-/// Shows the playing media's app, growing out of [from], the card in global
-/// coordinates, or the shell's launch card. A player that can raise itself
+/// Shows the playing media's app; one that has to start grows out of
+/// [from], the card in global coordinates, or the shell's launch card. A player that can raise itself
 /// picks the screen, such as an Android app's player activity; its open
 /// window, when its desktop entry finds one, comes up too. Otherwise the app
 /// its desktop entry names comes up or starts.
@@ -82,7 +82,8 @@ void openMediaPlayer(WidgetRef ref, {Rect? from}) {
 }
 
 /// Focuses the app [desktopEntry] names, or starts it unless [launch] is
-/// false. With [transition] the app grows out of [from] as from a home icon.
+/// false. With [transition] an app that starts grows out of [from] as from a
+/// home icon; an open one just comes forward.
 void openApplication(
   WidgetRef ref,
   String desktopEntry, {
@@ -118,16 +119,8 @@ Future<void> _openApp(
   if (app == null) return;
   final running = launcher.findOpenWindow(app, windows);
   if (running != null) {
-    final flight = transition
-        ? shell.activateAppFromLauncher(
-            window: running,
-            appName: app.name,
-            iconPath: app.iconPath,
-            sourceRect: from,
-          )
-        : null;
-    // Another launch in flight or the lock screen: no transition.
-    if (flight == null) shell.focusWindow(running);
+    // An open app just comes forward; only a start grows out of [from].
+    shell.focusWindow(running);
   } else if (launch) {
     final requestId = transition
         ? shell.beginAppLaunch(
