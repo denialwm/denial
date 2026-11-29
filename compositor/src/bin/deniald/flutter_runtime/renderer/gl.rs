@@ -104,6 +104,10 @@ impl GlTarget {
 #[derive(Clone, Copy, Debug)]
 pub(super) struct ShaderBlit {
     pub(super) program: u32,
+    /// What the source texture is bound to: GL_TEXTURE_2D, or
+    /// GL_TEXTURE_EXTERNAL_OES for a buffer the driver samples only as an
+    /// external texture.
+    pub(super) source_target: u32,
     pub(super) source_uniform: i32,
     pub(super) correct_uniform: i32,
     pub(super) gamut_uniform: i32,
@@ -122,6 +126,9 @@ pub(super) struct ShaderBlit {
     /// The desktop look generation `look_texture` holds.
     pub(super) look_generation: u64,
 }
+
+/// GL_TEXTURE_BINDING_EXTERNAL_OES (OES_EGL_image_external).
+const TEXTURE_BINDING_EXTERNAL_OES: u32 = 0x8D67;
 
 const SCANOUT_VERTEX_SHADER: &[u8] = b"#version 300 es\n\
 precision highp float;\n\
@@ -244,8 +251,33 @@ pub(super) fn render_view(dmabuf: &Dmabuf) -> Result<Dmabuf, Box<dyn Error>> {
 }
 
 pub(super) fn create_shader_blit(gl: GlApi) -> Result<ShaderBlit, Box<dyn Error>> {
+    create_blit(gl, gl::TEXTURE_2D, SCANOUT_FRAGMENT_SHADER)
+}
+
+/// The copy for a source bound to GL_TEXTURE_EXTERNAL_OES: the same shader
+/// with an external sampler.
+pub(super) fn create_external_shader_blit(gl: GlApi) -> Result<ShaderBlit, Box<dyn Error>> {
+    let source = std::str::from_utf8(SCANOUT_FRAGMENT_SHADER)?
+        .replacen(
+            "#version 300 es\n",
+            "#version 300 es\n#extension GL_OES_EGL_image_external_essl3 : require\n",
+            1,
+        )
+        .replacen(
+            "uniform sampler2D source_texture;",
+            "uniform samplerExternalOES source_texture;",
+            1,
+        );
+    create_blit(gl, gl::TEXTURE_EXTERNAL_OES, source.as_bytes())
+}
+
+fn create_blit(
+    gl: GlApi,
+    source_target: u32,
+    fragment_source: &[u8],
+) -> Result<ShaderBlit, Box<dyn Error>> {
     let vertex = compile_shader(gl, gl::VERTEX_SHADER, SCANOUT_VERTEX_SHADER)?;
-    let fragment = match compile_shader(gl, gl::FRAGMENT_SHADER, SCANOUT_FRAGMENT_SHADER) {
+    let fragment = match compile_shader(gl, gl::FRAGMENT_SHADER, fragment_source) {
         Ok(fragment) => fragment,
         Err(error) => {
             // SAFETY: `vertex` was created in the current context above.
@@ -324,6 +356,7 @@ pub(super) fn create_shader_blit(gl: GlApi) -> Result<ShaderBlit, Box<dyn Error>
     }
     Ok(ShaderBlit {
         program,
+        source_target,
         source_uniform,
         correct_uniform,
         gamut_uniform,
@@ -463,7 +496,7 @@ pub(super) fn copy_to_scanout(
     let mut previous_draw_framebuffer = 0;
     let mut previous_program = 0;
     let mut previous_active_texture = 0;
-    let mut previous_texture_2d = 0;
+    let mut previous_source_texture = 0;
     let mut previous_texture_3d = 0;
     let mut previous_viewport = [0; 4];
     let mut previous_color_mask = [gl::FALSE; 4];
@@ -492,7 +525,14 @@ pub(super) fn copy_to_scanout(
         (gl.active_texture)(gl::TEXTURE1);
         (gl.get_integer_v)(gl::TEXTURE_BINDING_3D, &mut previous_texture_3d);
         (gl.active_texture)(gl::TEXTURE0);
-        (gl.get_integer_v)(gl::TEXTURE_BINDING_2D, &mut previous_texture_2d);
+        (gl.get_integer_v)(
+            if shader_blit.source_target == gl::TEXTURE_EXTERNAL_OES {
+                TEXTURE_BINDING_EXTERNAL_OES
+            } else {
+                gl::TEXTURE_BINDING_2D
+            },
+            &mut previous_source_texture,
+        );
 
         (gl.bind_framebuffer)(gl::DRAW_FRAMEBUFFER, scanout_framebuffer);
         (gl.viewport)(0, 0, width, height);
@@ -529,7 +569,7 @@ pub(super) fn copy_to_scanout(
             (gl.uniform_4fv)(shader_blit.tone_uniform, 1, convert.tone.as_ptr());
         }
         (gl.active_texture)(gl::TEXTURE0);
-        (gl.bind_texture)(gl::TEXTURE_2D, render_texture);
+        (gl.bind_texture)(shader_blit.source_target, render_texture);
         (gl.uniform_1i)(shader_blit.source_uniform, 0);
         (gl.uniform_1i)(
             shader_blit.correct_uniform,
@@ -566,7 +606,7 @@ pub(super) fn copy_to_scanout(
     // SAFETY: all values were queried from this same current context.
     unsafe {
         (gl.use_program)(previous_program as u32);
-        (gl.bind_texture)(gl::TEXTURE_2D, previous_texture_2d as u32);
+        (gl.bind_texture)(shader_blit.source_target, previous_source_texture as u32);
         (gl.active_texture)(gl::TEXTURE1);
         (gl.bind_texture)(gl::TEXTURE_3D, previous_texture_3d as u32);
         (gl.active_texture)(previous_active_texture as u32);

@@ -280,6 +280,10 @@ boundaries may change before 1.0.
 
 ### Fixed
 
+- On an NVIDIA GPU composing with GLES, windows of apps that render on
+  another GPU draw again instead of staying empty: NVIDIA imports their
+  linear buffers only as external textures, which Denial now samples as such
+  ([#253](https://github.com/denialwm/denial/issues/253)).
 - Alpine packages build again with the plugin manager written in Rust, and
   their Polkit agent is adapted to Alpine as Settings is.
 - Phone notifications whose picture is transparent show the glass behind

@@ -48,7 +48,7 @@ impl FlutterGlHandler {
             );
             return None;
         };
-        let (width, height, name, lease, sampled_buffer) = match source {
+        let (width, height, name, external, lease, sampled_buffer) = match source {
             ExternalTextureSource::Dmabuf {
                 dmabuf,
                 buffer_guard,
@@ -92,6 +92,18 @@ impl FlutterGlHandler {
                         return None;
                     };
                     let context = lock(&self.render_context);
+                    // As smithay's GlesRenderer: a layout EGL cannot render
+                    // to is sampled only as an external texture.
+                    let external = !context
+                        .context
+                        .display()
+                        .dmabuf_render_formats()
+                        .contains(&dmabuf.format());
+                    let target = if external {
+                        gl::TEXTURE_EXTERNAL_OES
+                    } else {
+                        gl::TEXTURE_2D
+                    };
                     let image = match context.context.display().create_image_from_dmabuf(&dmabuf) {
                         Ok(image) => image,
                         Err(error) => {
@@ -119,28 +131,28 @@ impl FlutterGlHandler {
                     // SAFETY: the Flutter render context is current on this callback thread.
                     unsafe {
                         (self.gl.gen_textures)(1, &mut name);
-                        (self.gl.bind_texture)(gl::TEXTURE_2D, name);
+                        (self.gl.bind_texture)(target, name);
                         (self.gl.tex_parameter_i)(
-                            gl::TEXTURE_2D,
+                            target,
                             gl::TEXTURE_MIN_FILTER,
                             gl::LINEAR as i32,
                         );
                         (self.gl.tex_parameter_i)(
-                            gl::TEXTURE_2D,
+                            target,
                             gl::TEXTURE_MAG_FILTER,
                             gl::LINEAR as i32,
                         );
                         (self.gl.tex_parameter_i)(
-                            gl::TEXTURE_2D,
+                            target,
                             gl::TEXTURE_WRAP_S,
                             gl::CLAMP_TO_EDGE as i32,
                         );
                         (self.gl.tex_parameter_i)(
-                            gl::TEXTURE_2D,
+                            target,
                             gl::TEXTURE_WRAP_T,
                             gl::CLAMP_TO_EDGE as i32,
                         );
-                        (self.gl.image_target_texture)(gl::TEXTURE_2D, image.cast());
+                        (self.gl.image_target_texture)(target, image.cast());
                     }
                     let gl_error = self.take_gl_error();
                     if name == 0 || gl_error.is_some() {
@@ -175,12 +187,23 @@ impl FlutterGlHandler {
                         return None;
                     }
                     self.import_succeeded(texture_id);
+                    if external {
+                        static LOGGED: std::sync::Once = std::sync::Once::new();
+                        LOGGED.call_once(|| {
+                            info!(
+                                texture_id,
+                                format = ?dmabuf.format(),
+                                "sampling client dma-bufs EGL imports only as external textures"
+                            );
+                        });
+                    }
                     let binding = Arc::new(CachedTextureBinding {
                         binding: Some(ExternalTextureBinding {
                             dmabuf_image: Some(image as usize),
                             _owned_shm: owned_shm.clone(),
                             _owned_native: owned_native.clone(),
                             texture: name,
+                            external,
                             _resource_permit: binding_permit,
                         }),
                         retirements: Arc::clone(&self.retired_external_bindings),
@@ -203,11 +226,13 @@ impl FlutterGlHandler {
                 if name == 0 {
                     return None;
                 }
+                let external = binding.external();
                 let sampled_buffer = buffer_guard.clone();
                 (
                     width,
                     height,
                     name,
+                    external,
                     ExternalTextureLeaseResource::Dmabuf {
                         _binding: binding,
                         _buffer_guard: buffer_guard,
@@ -314,6 +339,7 @@ impl FlutterGlHandler {
                             _owned_shm: None,
                             _owned_native: None,
                             texture: name,
+                            external: false,
                             _resource_permit: binding_permit,
                         }),
                         retirements: Arc::clone(&self.retired_external_bindings),
@@ -330,6 +356,7 @@ impl FlutterGlHandler {
                     width,
                     height,
                     name,
+                    false,
                     ExternalTextureLeaseResource::Shm {
                         _binding: binding,
                         _resource_permit: lease_permit,
@@ -349,6 +376,7 @@ impl FlutterGlHandler {
             width,
             height,
             name,
+            external,
             resource: lease,
             sampled_buffer,
             native_samples: Vec::new(),
@@ -1209,7 +1237,11 @@ impl OpenGlHandler for FlutterGlHandler {
         let lease =
             self.lease_external_texture(texture_id, prepared.source_generation, prepared.resource);
         *texture = sys::FlutterOpenGLTexture {
-            target: gl::TEXTURE_2D,
+            target: if prepared.external {
+                gl::TEXTURE_EXTERNAL_OES
+            } else {
+                gl::TEXTURE_2D
+            },
             name: prepared.name,
             format: gl::RGBA8,
             user_data: Box::into_raw(lease).cast(),

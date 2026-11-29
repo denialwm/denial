@@ -812,6 +812,7 @@ impl FlutterGlHandler {
             width: image.width,
             height: image.height,
             name: image.binding.texture(),
+            external: false,
             resource: ExternalTextureLeaseResource::Dmabuf {
                 _binding: Arc::clone(&image.binding),
                 _buffer_guard: Some(buffer.clone()),
@@ -928,6 +929,11 @@ impl FlutterGlHandler {
                 let input = self
                     .prepare_source_with_gl(input_texture_id, source)
                     .ok_or("native client input import failed")?;
+                // The merge samples 2D textures; the engine draws an
+                // external one itself, as its own layer.
+                if input.external {
+                    return Err("a native client input is an external texture".into());
+                }
                 draw_inputs.push(NativeWindowInput {
                     texture_id: input_texture_id,
                     name: input.name,

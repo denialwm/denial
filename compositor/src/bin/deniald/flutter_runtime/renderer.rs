@@ -18,7 +18,7 @@ pub(super) mod native_window_gl;
 
 use gl_resources::{
     ContextBinding, Conversion, CopyColor, CopyState, GlApi, GlTarget, ShaderBlit, copy_to_scanout,
-    create_look_texture, create_shader_blit, delete_look_texture, destroy_depth_stencils,
+    create_external_shader_blit, create_look_texture, create_shader_blit, delete_look_texture, destroy_depth_stencils,
     destroy_shader_blit, destroy_targets, render_view, replace_desktop_look,
 };
 use gpu_timing::GpuTimingState;

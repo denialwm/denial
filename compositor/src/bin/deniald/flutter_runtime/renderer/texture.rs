@@ -51,6 +51,9 @@ pub(in crate::flutter_runtime) struct ExternalTextureBinding {
     // buffer the client destroyed alive for as long as the binding is cached.
     pub(in crate::flutter_runtime) dmabuf_image: Option<usize>,
     pub(in crate::flutter_runtime) texture: u32,
+    /// The texture is bound to GL_TEXTURE_EXTERNAL_OES: the driver samples
+    /// this EGL image only as an external texture (linear on NVIDIA).
+    pub(in crate::flutter_runtime) external: bool,
     // Cached EGL imports also pin compositor-owned mapped backing storage.
     pub(in crate::flutter_runtime) _owned_shm: Option<ShmTextureFrame>,
     _owned_native: Option<Arc<NativeWindowStorage>>,
@@ -86,6 +89,12 @@ pub(in crate::flutter_runtime) struct CachedTextureBinding {
 impl CachedTextureBinding {
     fn texture(&self) -> u32 {
         self.binding.as_ref().map_or(0, |binding| binding.texture)
+    }
+
+    fn external(&self) -> bool {
+        self.binding
+            .as_ref()
+            .is_some_and(|binding| binding.external)
     }
 
     /// Bytes of the texture an uploaded shared-memory frame fills; zero for
@@ -153,6 +162,8 @@ struct PreparedExternalTexture {
     width: usize,
     height: usize,
     name: u32,
+    /// `name` is a GL_TEXTURE_EXTERNAL_OES texture.
+    external: bool,
     resource: ExternalTextureLeaseResource,
     sampled_buffer: Option<ExternalBufferGuard>,
     native_samples: Vec<handler::native_client::NativeInputSample>,
@@ -1227,6 +1238,7 @@ mod cache_retirement_tests {
             binding: Some(ExternalTextureBinding {
                 dmabuf_image: None,
                 texture: 43,
+                external: false,
                 _owned_shm: Some(frame),
                 _owned_native: None,
                 _resource_permit: budget.try_acquire().unwrap(),
@@ -1261,6 +1273,7 @@ mod cache_retirement_tests {
                 _owned_shm: None,
                 _owned_native: None,
                 texture: 41,
+                external: false,
                 _resource_permit: budget.try_acquire().unwrap(),
             }),
             retirements: Arc::clone(&retirements),
@@ -1276,6 +1289,7 @@ mod cache_retirement_tests {
                 _owned_shm: None,
                 _owned_native: None,
                 texture: 42,
+                external: false,
                 _resource_permit: budget.try_acquire().unwrap(),
             }),
             retirements: Arc::clone(&retirements),
@@ -1327,6 +1341,7 @@ mod cache_retirement_tests {
                     _owned_shm: None,
                     _owned_native: None,
                     texture,
+                    external: false,
                     _resource_permit: budget.try_acquire().unwrap(),
                 }),
                 retirements: Arc::clone(&retirements),
