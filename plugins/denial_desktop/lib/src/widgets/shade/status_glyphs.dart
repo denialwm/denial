@@ -74,14 +74,24 @@ class _BatteryCapsule extends StatelessWidget {
               ),
             ),
           ),
-          if (charging || held)
+          if (charging)
             Positioned.fill(
               right: 3.4 * s,
               child: Center(
                 child: Icon(
-                  charging ? Icons.bolt_rounded : Icons.power_rounded,
+                  Icons.bolt_rounded,
                   size: 11 * s,
                   color: ShellMediaColors.contrastLight,
+                ),
+              ),
+            )
+          else if (held)
+            Positioned.fill(
+              right: 3.4 * s,
+              child: Center(
+                child: CustomPaint(
+                  size: Size(11 * s, 8 * s),
+                  painter: const _PlugPainter(ShellMediaColors.contrastLight),
                 ),
               ),
             ),
@@ -91,9 +101,50 @@ class _BatteryCapsule extends StatelessWidget {
   }
 }
 
+/// A plug lying along the battery, its prongs toward the nub. Drawn, not an
+/// icon: the shell's icon font keeps only the glyphs its build finds.
+class _PlugPainter extends CustomPainter {
+  const _PlugPainter(this.color);
+
+  final Color color;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    // In a box 11 wide and 8 high.
+    final x = size.width / 11;
+    final y = size.height / 8;
+    final paint = Paint()..color = color;
+    RRect part(
+      double left,
+      double top,
+      double right,
+      double bottom,
+      double r,
+    ) => RRect.fromLTRBR(
+      left * x,
+      top * y,
+      right * x,
+      bottom * y,
+      Radius.circular(r * x),
+    );
+    canvas
+      ..drawRRect(part(0, 3.4, 3.4, 4.6, 0.4), paint)
+      ..drawRRect(part(2.6, 1.2, 7.2, 6.8, 1.4), paint)
+      ..drawRRect(part(6.6, 2.1, 10.2, 3.3, 0.5), paint)
+      ..drawRRect(part(6.6, 4.7, 10.2, 5.9, 0.5), paint);
+  }
+
+  @override
+  bool shouldRepaint(_PlugPainter old) => old.color != color;
+}
+
 Color _batteryFill(BatteryStatus status, Color foreground) {
   if (status.charging) {
     return ShellTelemetryColors.chargingVooc;
+  }
+  // The plug is drawn light, as the bolt is: it needs a fill of its own.
+  if (status.held) {
+    return ShellTelemetryColors.held;
   }
   final capacity = status.capacity;
   if (capacity != null && capacity <= 15) {
