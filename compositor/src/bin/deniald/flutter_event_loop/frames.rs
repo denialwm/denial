@@ -393,6 +393,7 @@ impl Session<'_, '_> {
             scanout.powered && !events.ambient_display.refreshing(scanout.output.id)
         });
         events.wifi_power_save.sync(lit);
+        crate::charge_hold::synchronize(events);
         let revision = events.frontend().settings.revision();
         if events.lights.stale(revision, lit) {
             let wanted = events.frontend().settings.lights();

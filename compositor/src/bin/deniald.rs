@@ -162,6 +162,9 @@ mod welcome;
 #[path = "deniald/wifi_power_save.rs"]
 mod wifi_power_save;
 #[cfg(feature = "flutter")]
+#[path = "deniald/charge_hold.rs"]
+mod charge_hold;
+#[cfg(feature = "flutter")]
 #[path = "deniald/lights.rs"]
 mod lights;
 #[cfg(feature = "flutter")]

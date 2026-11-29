@@ -38,6 +38,14 @@ boundaries may change before 1.0.
 
 ### Added
 
+- Bypass charging belongs to Denial: the charger runs the device and the
+  battery neither charges nor drains, on a battery whose driver offers
+  `inhibit-charge`. Turned on with no app (`charging.bypass`), it holds the
+  charge until the charger is pulled, which turns it off, so a later charger
+  is not left silently not charging. With apps (`charging.bypassApps`, the
+  app ids of their windows) it holds only while one of them is on screen,
+  and stays on across chargers. Denial writes the battery's
+  `charge_behaviour`, which the device's packaging lets it do.
 - The always-on display can be turned off: Settings, Display, Always-on
   display, Show the clock while locked
   (`lockScreen.alwaysOnDisplay`, on by default). With it off, a phone with

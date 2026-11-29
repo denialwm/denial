@@ -269,6 +269,7 @@ impl WaylandFrontend {
             return None;
         }
         let previous = std::mem::replace(&mut self.minimized_windows.over_lock, root);
+        self.charge_hold_dirty = true;
         if let Some(previous) = previous
             && let Some(managed) = self
                 .space
@@ -297,6 +298,7 @@ impl WaylandFrontend {
         }
         self.minimized_windows.covered = covered;
         self.minimized_windows.over_lock = None;
+        self.charge_hold_dirty = true;
         for window in self.space.elements() {
             let Some(managed) = ManagedWindow::new(window) else {
                 continue;

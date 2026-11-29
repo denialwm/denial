@@ -80,6 +80,8 @@ pub(super) struct RuntimeState {
     #[cfg(feature = "flutter")]
     pub(super) wifi_power_save: wifi_power_save::WifiPowerSave,
     #[cfg(feature = "flutter")]
+    pub(super) charge_hold: charge_hold::ChargeHold,
+    #[cfg(feature = "flutter")]
     pub(super) lights: lights::Lights,
     pub(super) pending: HashSet<crtc::Handle>,
     pub(super) completed_page_flips: VecDeque<PageFlipCompletion>,

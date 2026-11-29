@@ -1416,6 +1416,11 @@ fn foreign_toplevel_metadata(window: &Window) -> (String, String) {
 
 impl WaylandFrontend {
     pub(super) fn announce_foreign_toplevel(&mut self, window: &Window) {
+        // An app opened, closed or renamed: bypass charging looks again.
+        #[cfg(feature = "flutter")]
+        {
+            self.charge_hold_dirty = true;
+        }
         let Some(surface) = self.window_root_surface(window) else {
             return;
         };
@@ -1443,6 +1448,11 @@ impl WaylandFrontend {
     }
 
     pub(super) fn update_foreign_toplevel(&mut self, window: &Window) {
+        // An app opened, closed or renamed: bypass charging looks again.
+        #[cfg(feature = "flutter")]
+        {
+            self.charge_hold_dirty = true;
+        }
         let Some(surface) = self.window_root_surface(window) else {
             return;
         };
@@ -1460,6 +1470,11 @@ impl WaylandFrontend {
     }
 
     pub(super) fn remove_foreign_toplevel(&mut self, surface: &WlSurface) {
+        // An app opened, closed or renamed: bypass charging looks again.
+        #[cfg(feature = "flutter")]
+        {
+            self.charge_hold_dirty = true;
+        }
         let stable_id = self.surface_ids.get(&surface.id()).copied();
         let Some(handle) = self.screencopy.foreign_toplevels.remove(&surface.id()) else {
             return;

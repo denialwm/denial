@@ -551,6 +551,8 @@ impl WaylandFrontend {
             #[cfg(feature = "flutter")]
             idle_inhibition_dirty: true,
             #[cfg(feature = "flutter")]
+            charge_hold_dirty: true,
+            #[cfg(feature = "flutter")]
             idle_inhibition_cached: false,
             #[cfg(feature = "flutter")]
             idle_notifier,

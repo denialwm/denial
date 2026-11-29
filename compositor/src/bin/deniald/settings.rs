@@ -1013,6 +1013,47 @@ impl SettingsManager {
         }
     }
 
+    /// Bypass charging (`charging.bypass`) and the apps it holds for
+    /// (`charging.bypassApps`). Off by default.
+    #[cfg(feature = "flutter")]
+    pub(super) fn charging(&self) -> super::charge_hold::ChargingSettings {
+        let section = self.document.get("charging").and_then(Value::as_object);
+        let field = |key: &str| section.and_then(|section| section.get(key));
+        super::charge_hold::ChargingSettings {
+            bypass: field("bypass").and_then(Value::as_bool).unwrap_or(false),
+            apps: field("bypassApps")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .filter(|app| !app.is_empty())
+                .map(str::to_owned)
+                .collect(),
+        }
+    }
+
+    /// Turns bypass charging on or off, keeping its apps.
+    #[cfg(feature = "flutter")]
+    pub(super) fn prepare_charging_bypass(
+        &self,
+        expected_revision: u64,
+        bypass: bool,
+    ) -> Result<PreparedSettingsUpdate, SettingsError> {
+        self.check_revision(expected_revision)?;
+        let mut document = self.document.clone();
+        document.insert("revision".to_owned(), Value::from(self.next_revision()?));
+        let charging = document
+            .entry("charging")
+            .or_insert_with(|| Value::Object(Map::new()));
+        if !charging.is_object() {
+            *charging = Value::Object(Map::new());
+        }
+        if let Value::Object(charging) = charging {
+            charging.insert("bypass".to_owned(), Value::Bool(bypass));
+        }
+        self.prepare(document, self.typed.clone())
+    }
+
     pub(super) fn workspace_settings(&self) -> WorkspaceSettings {
         parse_workspace_settings(&self.document).unwrap_or_default()
     }

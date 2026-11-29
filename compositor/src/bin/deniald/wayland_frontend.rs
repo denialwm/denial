@@ -721,6 +721,10 @@ pub(super) struct WaylandFrontend {
     idle_inhibitors: IdleInhibitors,
     #[cfg(feature = "flutter")]
     idle_inhibition_dirty: bool,
+    /// Windows were shown, hidden, opened or closed since bypass charging
+    /// last looked at which apps are on screen.
+    #[cfg(feature = "flutter")]
+    charge_hold_dirty: bool,
     #[cfg(feature = "flutter")]
     idle_inhibition_cached: bool,
     #[cfg(feature = "flutter")]
