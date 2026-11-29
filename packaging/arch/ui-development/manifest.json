@@ -19,13 +19,13 @@
     "dart_version": "3.13.4",
     "dart_revision": "b530c21f7de367b94fb04787bfed9d8e989d75e8",
     "flutter_repository": "https://github.com/denialwm/flutter.git",
-    "flutter_fork_revision": "e7e5d26fb26bd72b57ebf7db3c184a0ace939e13",
+    "flutter_fork_revision": "43820dd6744d93065e49d8f96b954186a7173bab",
     "skia_repository": "https://github.com/denialwm/skia.git",
     "skia_fork_revision": "5b495e3e15a59ee76af882d83316d351654c1e88"
   },
   "source_lock": {
     "path": "prebuilt/flutter-engine/SOURCE_LOCK.json",
-    "sha256": "a7403530c2bd3d267f32a3574c2598726593b4d774877b19b67f1e01def827b1"
+    "sha256": "c5a5a82ce4aa5b686d640f500a46c61a1477379cbd71771f10e469306d93753f"
   },
   "artifacts": {
     "debug_engine_sha256": "0103c4b53ddb75538a20008914ae442d66aa688fd0db10435c1aa918bf17024b",
