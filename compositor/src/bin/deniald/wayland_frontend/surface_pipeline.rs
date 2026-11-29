@@ -1259,10 +1259,11 @@ impl WaylandFrontend {
             };
             let expects_sample = self.scene_layer_surface_roots.contains(&window_id)
                 || self.window_expects_sample(window_id);
-            let Some(frame) = self.external_texture_frame(surface_id, expects_sample) else {
+            let Some(mut frame) = self.external_texture_frame(surface_id, expects_sample) else {
                 self.scene_textures_scratch = textures;
                 return None;
             };
+            frame.hidden = !expects_sample;
             textures.push(frame);
         }
         Some(textures)
@@ -1461,10 +1462,11 @@ impl WaylandFrontend {
                 for layer in &previous.surfaces {
                     if layer.texture_id > 0 {
                         surface_windows.insert(layer.surface_id, stable_id);
-                        if let Some(frame) = self.external_texture_frame(
-                            layer.surface_id,
-                            self.window_expects_sample(stable_id),
-                        ) {
+                        let shown = self.window_expects_sample(stable_id);
+                        if let Some(mut frame) =
+                            self.external_texture_frame(layer.surface_id, shown)
+                        {
+                            frame.hidden = !shown;
                             textures.push(frame);
                         }
                     }
@@ -1506,6 +1508,7 @@ impl WaylandFrontend {
             // Until Dart publishes its first visibility snapshot, preserve
             // the conservative sampled-texture lifetime contract.
             let expects_sample = self.window_expects_sample(stable_id);
+            let first_texture = textures.len();
             self.append_surface_tree(
                 &surface,
                 (0, 0).into(),
@@ -1547,6 +1550,9 @@ impl WaylandFrontend {
                     &mut layers,
                     &mut textures,
                 );
+            }
+            for texture in &mut textures[first_texture..] {
+                texture.hidden = !expects_sample;
             }
 
             let frame = self.project_mobile_inset(window, content, &mut layers, &mut textures);
@@ -2063,6 +2069,7 @@ impl WaylandFrontend {
                 app_id.push_str("denia-systemui-input-method");
                 layers.clear();
                 let expects_sample = self.window_expects_sample(stable_id);
+                let first_texture = textures.len();
                 self.append_surface_tree(
                     surface,
                     (0, 0).into(),
@@ -2071,6 +2078,9 @@ impl WaylandFrontend {
                     &mut layers,
                     &mut textures,
                 );
+                for texture in &mut textures[first_texture..] {
+                    texture.hidden = !expects_sample;
+                }
                 if layers.is_empty() {
                     continue;
                 }

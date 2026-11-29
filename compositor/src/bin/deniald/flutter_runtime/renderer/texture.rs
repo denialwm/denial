@@ -453,6 +453,18 @@ impl ExternalTextureSlot {
         };
     }
 
+    /// A hidden window's frame: no frame clock advances a texture nothing
+    /// draws, so the slot would hold the buffers its newest frame replaced
+    /// until the window shows again. The newest frame becomes current at
+    /// once and the rest go back to the client.
+    pub(in crate::flutter_runtime) fn keep_newest(&mut self) -> bool {
+        let changed = self.queued.is_some();
+        while self.queued.is_some() {
+            self.promote();
+        }
+        changed
+    }
+
     pub(in crate::flutter_runtime) fn queue(
         &mut self,
         source: ExternalTextureSource,
@@ -574,6 +586,12 @@ impl ExternalTextureSlot {
         {
             return false;
         }
+        self.promote();
+        true
+    }
+
+    /// Make the queued frame current.
+    fn promote(&mut self) {
         let damage = match self.presentation == self.queued_presentation {
             true => std::mem::take(&mut self.queued_damage),
             false => PixelDamage::Whole,
@@ -595,7 +613,6 @@ impl ExternalTextureSlot {
         self.queued_layer = self.lookahead_layer;
         self.queued_damage = std::mem::take(&mut self.lookahead_damage);
         self.current_sampled = false;
-        true
     }
 
     /// What changed in `current` since the last call, as unit rects of the
@@ -864,6 +881,8 @@ pub(crate) struct ExternalTextureFrame {
     pub presentation: Option<denial_flutter_engine::ExternalTexturePresentation>,
     source: ExternalTextureSource,
     pub(crate) expects_sample: bool,
+    /// Its window is off screen: nothing draws this texture until it shows.
+    pub(crate) hidden: bool,
     /// What changed since the surface's previous frame; None: unknown.
     pub(crate) damage: Option<BufferDamage>,
     /// How a native window shows this buffer, set with `presentation`.
@@ -961,6 +980,7 @@ impl ExternalTextureFrame {
                 opaque: false,
             },
             expects_sample,
+            hidden: false,
             damage: None,
             layer: None,
         }
@@ -979,6 +999,7 @@ impl ExternalTextureFrame {
                 opaque: false,
             },
             expects_sample: false,
+            hidden: false,
             damage: None,
             layer: None,
         }
@@ -1002,6 +1023,7 @@ impl ExternalTextureFrame {
             presentation: None,
             source,
             expects_sample,
+            hidden: false,
             damage: None,
             layer: None,
         }
@@ -1074,6 +1096,33 @@ mod cache_retirement_tests {
         slot.queue(source(3), true, None, None, None, now);
         assert_eq!(slot.current.as_ref().unwrap().generation(), 3);
         assert_eq!(slot.presentation, presentation);
+        assert!(!slot.has_queued());
+    }
+
+    #[test]
+    fn a_hidden_window_keeps_only_its_newest_frame() {
+        let mut slot = ExternalTextureSlot::default();
+        let source = |revision| {
+            ExternalTextureSource::Shm(
+                ShmTextureFrame::new_owned(1, 1, revision, vec![0, 0, 0, 255]).unwrap(),
+            )
+        };
+        let now = Instant::now();
+        slot.queue(source(1), true, None, None, None, now);
+        slot.queue(source(2), true, None, None, None, now);
+        // Shown but not yet sampled: the second frame waits for the first.
+        assert_eq!(slot.current.as_ref().unwrap().generation(), 1);
+        assert!(slot.has_queued());
+        // The window hides: its queued frame becomes current at once.
+        slot.queue(source(2), false, None, None, None, now);
+        assert!(slot.keep_newest());
+        assert_eq!(slot.current.as_ref().unwrap().generation(), 2);
+        assert!(!slot.has_queued());
+        // A hidden window's new frames replace the old one at once.
+        slot.queue(source(3), false, None, None, None, now);
+        slot.queue(source(4), false, None, None, None, now);
+        assert!(slot.keep_newest());
+        assert_eq!(slot.current.as_ref().unwrap().generation(), 4);
         assert!(!slot.has_queued());
     }
 
