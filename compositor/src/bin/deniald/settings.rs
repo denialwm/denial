@@ -615,6 +615,7 @@ impl From<serde_json::Error> for SettingsError {
 const MAX_SAVED_APP_LUTS: usize = 64;
 const MAX_SAVED_APP_GRADES: usize = 64;
 const MAX_SAVED_HDR_OUTPUTS: usize = 16;
+const MAX_SAVED_DISPLAY_PROFILES: usize = 16;
 const MAX_SAVED_NAME_BYTES: usize = 255;
 
 /// The display color deniald restores at start. `denialctl color` changes
@@ -630,6 +631,8 @@ pub(super) struct ColorSettings {
     pub(super) app_grades: BTreeMap<String, super::color_grade::Grade>,
     /// Per connector name.
     pub(super) hdr: BTreeMap<String, super::output_color::HdrMode>,
+    /// ICC profile paths per display identity (EDID make/model/serial).
+    pub(super) icc: BTreeMap<String, PathBuf>,
 }
 
 impl Default for ColorSettings {
@@ -641,6 +644,7 @@ impl Default for ColorSettings {
             desktop_grade: None,
             app_grades: BTreeMap::new(),
             hdr: BTreeMap::new(),
+            icc: BTreeMap::new(),
         }
     }
 }
@@ -655,6 +659,8 @@ pub(super) enum ColorChange {
     DesktopGrade(Option<super::color_grade::Grade>),
     AppGrade(String, Option<super::color_grade::Grade>),
     Hdr(String, Option<super::output_color::HdrMode>),
+    /// A display identity and its ICC profile path.
+    Icc(String, Option<PathBuf>),
 }
 
 impl ColorSettings {
@@ -681,6 +687,12 @@ impl ColorSettings {
             ColorChange::Hdr(output, None) => {
                 self.hdr.remove(&output);
             }
+            ColorChange::Icc(display, Some(path)) => {
+                self.icc.insert(display, path);
+            }
+            ColorChange::Icc(display, None) => {
+                self.icc.remove(&display);
+            }
         }
         self
     }
@@ -692,6 +704,11 @@ impl ColorSettings {
         }
         if self.hdr.len() > MAX_SAVED_HDR_OUTPUTS {
             return invalid(format!("color.hdr exceeds {MAX_SAVED_HDR_OUTPUTS} outputs"));
+        }
+        if self.icc.len() > MAX_SAVED_DISPLAY_PROFILES {
+            return invalid(format!(
+                "color.icc exceeds {MAX_SAVED_DISPLAY_PROFILES} displays"
+            ));
         }
         if self.app_grades.len() > MAX_SAVED_APP_GRADES {
             return invalid(format!(
@@ -708,14 +725,22 @@ impl ColorSettings {
             .app_luts
             .keys()
             .chain(self.app_grades.keys())
-            .chain(self.hdr.keys());
+            .chain(self.hdr.keys())
+            .chain(self.icc.keys());
         if let Some(name) = names.find(|name| name.is_empty() || name.len() > MAX_SAVED_NAME_BYTES)
         {
             return invalid(format!("color has an invalid app or output name {name:?}"));
         }
-        let mut paths = self.desktop_lut.iter().chain(self.app_luts.values());
+        let mut paths = self
+            .desktop_lut
+            .iter()
+            .chain(self.app_luts.values())
+            .chain(self.icc.values());
         if let Some(path) = paths.find(|path| !path.is_absolute()) {
-            return invalid(format!("color LUT path {} is not absolute", path.display()));
+            return invalid(format!(
+                "color LUT or profile path {} is not absolute",
+                path.display()
+            ));
         }
         let range = super::output_color::SDR_WHITE_RANGE;
         if let Some((output, mode)) = self

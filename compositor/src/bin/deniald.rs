@@ -14,6 +14,7 @@ use denial_kms::client_release;
 use denial_stagecraft::client_visibility;
 use denial_clipboard as clipboard;
 use denial_color::color_grade;
+use denial_color::icc;
 use denial_color::color_space;
 use denial_platform::cpu_scheduling;
 #[path = "deniald/open_file_limit.rs"]

@@ -117,6 +117,13 @@ mapped (perceptual intent) or clipped (relative intent) and encoded again. The
 deprecated `srgb` transfer function is read as gamma 2.2, which is what sRGB
 displays show; `compound_power_2_4` keeps its piecewise curve.
 
+A display with an ICC profile (`denialctl color icc OUTPUT load FILE`) is
+described by it instead of its EDID primaries: the profile's matrix sets the
+gamut correction, and each channel's inverted tone curve followed by the
+profile's `vcgt` calibration curve goes into the CRTC's `GAMMA_LUT`, composed
+with any `wlr-gamma-control` ramp and the dimmer. Denial reads matrix/TRC
+profiles itself; lookup-table profiles are not used.
+
 A display whose EDID offers PQ can show HDR (`denialctl color hdr OUTPUT on
 [WHITE]`). Its connector then receives BT.2020 colorimetry and HDR static
 metadata with the display's own primaries and luminance, and its scene is half

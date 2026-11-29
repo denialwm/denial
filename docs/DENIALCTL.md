@@ -124,6 +124,17 @@ denialctl color correction off
 denialctl color correction on
 ```
 
+Give a display its ICC profile, as made by DisplayCAL or a colorimeter's own
+software. Its matrix replaces the EDID's primaries in the gamut correction, and
+its calibration curves and tone curves go into the display's gamma LUT. The
+profile follows the monitor to any connector; screenshots never include it:
+
+```sh
+denialctl color icc
+denialctl color icc DP-1 load ~/.local/share/icc/display.icc
+denialctl color icc DP-1 clear
+```
+
 Grade the whole desktop with a `.cube` 3D LUT, as exported by Resolve and most
 grading tools. Like the correction, it never reaches screenshots:
 
@@ -162,8 +173,8 @@ denialctl color tune
 Super+Alt+P opens and closes it too.
 
 Every color change is saved in the `color` section of the settings document
-and applies again at the next start. A LUT is saved by the absolute path it
-was read from; one that no longer reads is skipped and stays saved.
+and applies again at the next start. A LUT or profile is saved by the absolute
+path it was read from; one that no longer reads is skipped and stays saved.
 
 ## Machine-readable output
 

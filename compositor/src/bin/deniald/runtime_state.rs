@@ -225,6 +225,7 @@ impl RuntimeState {
                 self.kms_reconfigure_requested = true;
                 self.topology_dirty = true;
             }
+            ControlEvent::ReapplyGamma => self.gamma_reapply_requested = true,
             ControlEvent::OpenColorTuning => {
                 if !self
                     .plugin_actions
