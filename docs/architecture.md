@@ -107,8 +107,10 @@ window is mapped, moved, resized or unmapped. Clients can therefore follow the
 monitor's refresh rate without a whole-desktop membership sweep each frame.
 
 Clients describe their pixels with `wp_color_management_v1` parametric image
-descriptions and `wp_color_representation_v1` alpha modes; ICC profiles are not
-accepted. The scene uses sRGB primaries and gamma 2.2, with SDR reference white
+descriptions and `wp_color_representation_v1` alpha modes and YCbCr matrices
+(BT.601, BT.709 and BT.2020, limited or full range; NV12 and P010 sample
+through them, in a Vulkan conversion or with EGL's YCbCr hints); ICC profiles
+are not accepted. The scene uses sRGB primaries and gamma 2.2, with SDR reference white
 at 1.0, and outputs and surface feedback advertise exactly that, so a client
 that renders in it costs nothing extra. Any other surface is converted once
 per committed buffer: decoded with its transfer function, anchored at its

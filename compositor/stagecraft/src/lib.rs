@@ -847,7 +847,7 @@ impl SceneComposer {
     /// Imports the output buffer the engine renders into as `framebuffer`.
     /// A buffer that cannot be imported keeps its frames on GLES.
     pub fn add_target(&self, framebuffer: u32, dmabuf: &Dmabuf) {
-        match self.gpu.import(dmabuf, Usage::Target) {
+        match self.gpu.import(dmabuf, Usage::Target, None) {
             Ok(image) => {
                 lock(&self.state).targets.insert(framebuffer, image);
             }
@@ -1076,7 +1076,7 @@ impl SceneComposer {
                 .ok()?;
             let imported = self
                 .gpu
-                .import(&dmabuf, Usage::Sampled)
+                .import(&dmabuf, Usage::Sampled, None)
                 .map_err(|error| error.to_string())
                 .and_then(|image| {
                     display
@@ -2184,7 +2184,9 @@ impl SceneComposer {
         if let Some(import) = state.clients.get(&weak) {
             return Ok(Resolved::Read(Arc::clone(&import.image)));
         }
-        let image = match self.gpu.import(dmabuf, Usage::Sampled) {
+        // A buffer keeps the matrix of its first import.
+        let matrix = sampled.source.color().and_then(|color| color.ycbcr);
+        let image = match self.gpu.import(dmabuf, Usage::Sampled, matrix) {
             Ok(image) => image,
             Err(error) => {
                 tracing::debug!(%error, "client buffer copied by GLES for Stagecraft");

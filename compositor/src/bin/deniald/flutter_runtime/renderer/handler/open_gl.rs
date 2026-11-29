@@ -104,7 +104,13 @@ impl FlutterGlHandler {
                     } else {
                         gl::TEXTURE_2D
                     };
-                    let image = match context.context.display().create_image_from_dmabuf(&dmabuf) {
+                    // A YCbCr surface that names its matrix samples with it.
+                    let matrix = color.as_deref().and_then(|color| color.ycbcr);
+                    let display = context.context.display();
+                    let image = match matrix.map_or_else(
+                        || display.create_image_from_dmabuf(&dmabuf),
+                        |matrix| create_ycbcr_image(display, &dmabuf, matrix),
+                    ) {
                         Ok(image) => image,
                         Err(error) => {
                             if self.first_import_failure(texture_id) {
@@ -1422,5 +1428,115 @@ impl FlutterGlHandler {
                 update.pending,
             );
         }
+    }
+}
+
+/// A dma-buf EGLImage as smithay's `create_image_from_dmabuf` makes it, with
+/// EGL's YCbCr hints for `(coefficients, range)` in
+/// `wp_color_representation_surface_v1` codes. Unknown coefficients keep
+/// EGL's default matrix.
+fn create_ycbcr_image(
+    display: &smithay::backend::egl::EGLDisplay,
+    dmabuf: &Dmabuf,
+    (coefficients, range): (u32, u32),
+) -> Result<egl_ffi::egl::types::EGLImage, smithay::backend::egl::Error> {
+    use egl_ffi::egl;
+    use smithay::backend::allocator::Buffer;
+    use std::os::fd::AsRawFd;
+    let format = dmabuf.format();
+    let mut attributes: Vec<i32> = vec![
+        egl::WIDTH as i32,
+        dmabuf.width() as i32,
+        egl::HEIGHT as i32,
+        dmabuf.height() as i32,
+        egl::LINUX_DRM_FOURCC_EXT as i32,
+        format.code as u32 as i32,
+    ];
+    const PLANES: [[u32; 5]; 4] = [
+        [
+            egl::DMA_BUF_PLANE0_FD_EXT,
+            egl::DMA_BUF_PLANE0_OFFSET_EXT,
+            egl::DMA_BUF_PLANE0_PITCH_EXT,
+            egl::DMA_BUF_PLANE0_MODIFIER_LO_EXT,
+            egl::DMA_BUF_PLANE0_MODIFIER_HI_EXT,
+        ],
+        [
+            egl::DMA_BUF_PLANE1_FD_EXT,
+            egl::DMA_BUF_PLANE1_OFFSET_EXT,
+            egl::DMA_BUF_PLANE1_PITCH_EXT,
+            egl::DMA_BUF_PLANE1_MODIFIER_LO_EXT,
+            egl::DMA_BUF_PLANE1_MODIFIER_HI_EXT,
+        ],
+        [
+            egl::DMA_BUF_PLANE2_FD_EXT,
+            egl::DMA_BUF_PLANE2_OFFSET_EXT,
+            egl::DMA_BUF_PLANE2_PITCH_EXT,
+            egl::DMA_BUF_PLANE2_MODIFIER_LO_EXT,
+            egl::DMA_BUF_PLANE2_MODIFIER_HI_EXT,
+        ],
+        [
+            egl::DMA_BUF_PLANE3_FD_EXT,
+            egl::DMA_BUF_PLANE3_OFFSET_EXT,
+            egl::DMA_BUF_PLANE3_PITCH_EXT,
+            egl::DMA_BUF_PLANE3_MODIFIER_LO_EXT,
+            egl::DMA_BUF_PLANE3_MODIFIER_HI_EXT,
+        ],
+    ];
+    let modifier = u64::from(format.modifier);
+    for (names, ((fd, offset), stride)) in PLANES
+        .iter()
+        .zip(dmabuf.handles().zip(dmabuf.offsets()).zip(dmabuf.strides()))
+    {
+        attributes.extend([
+            names[0] as i32,
+            fd.as_raw_fd(),
+            names[1] as i32,
+            offset as i32,
+            names[2] as i32,
+            stride as i32,
+        ]);
+        if format.modifier != smithay::backend::allocator::Modifier::Invalid {
+            attributes.extend([
+                names[3] as i32,
+                (modifier & 0xFFFF_FFFF) as i32,
+                names[4] as i32,
+                (modifier >> 32) as i32,
+            ]);
+        }
+    }
+    let space = match coefficients {
+        2 => Some(egl::ITU_REC709_EXT),
+        4 => Some(egl::ITU_REC601_EXT),
+        6 => Some(egl::ITU_REC2020_EXT),
+        _ => None,
+    };
+    if let Some(space) = space {
+        attributes.extend([egl::YUV_COLOR_SPACE_HINT_EXT as i32, space as i32]);
+    }
+    let range = if range == 1 {
+        egl::YUV_FULL_RANGE_EXT
+    } else {
+        egl::YUV_NARROW_RANGE_EXT
+    };
+    attributes.extend([
+        egl::SAMPLE_RANGE_HINT_EXT as i32,
+        range as i32,
+        egl::NONE as i32,
+    ]);
+    // SAFETY: the attribute list ends in NONE and names descriptors the
+    // dma-buf keeps open for this call; EGL duplicates what it keeps.
+    let image = unsafe {
+        egl::CreateImageKHR(
+            **display.get_display_handle(),
+            egl::NO_CONTEXT,
+            egl::LINUX_DMA_BUF_EXT,
+            std::ptr::null(),
+            attributes.as_ptr(),
+        )
+    };
+    if image == egl::NO_IMAGE_KHR {
+        Err(smithay::backend::egl::Error::EGLImageCreationFailed)
+    } else {
+        Ok(image)
     }
 }

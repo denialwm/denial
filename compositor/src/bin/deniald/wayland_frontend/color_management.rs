@@ -103,12 +103,16 @@ impl SurfaceColorState {
     /// Keeps the previous Arc while nothing changed in value, so clients that
     /// set the same description every frame cause no conversion work.
     fn refresh(&mut self) {
-        let color = (self.description.is_some() || self.alpha != AlphaMode::default()).then(|| {
-            SurfaceColor {
-                description: self.description.clone(),
-                alpha: self.alpha,
-            }
-        });
+        let ycbcr = self
+            .coefficients
+            .filter(|&(coefficients, _)| coefficients != 1);
+        let color =
+            (self.description.is_some() || self.alpha != AlphaMode::default() || ycbcr.is_some())
+                .then(|| SurfaceColor {
+                    description: self.description.clone(),
+                    alpha: self.alpha,
+                    ycbcr,
+                });
         if self.color.as_deref() != color.as_ref() {
             self.color = color.map(Arc::new);
         }
@@ -1009,8 +1013,18 @@ impl GlobalDispatch<WpColorRepresentationManagerV1, ()> for RuntimeState {
         ] {
             manager.supported_alpha_mode(mode);
         }
-        // Denial samples RGB buffers only, and those carry no matrix.
+        // RGB buffers carry no matrix; YCbCr buffers sample through the
+        // matrices both renderers know: a Vulkan conversion, EGL's hints.
         manager.supported_coefficients_and_ranges(Coefficients::Identity, Range::Full);
+        for coefficients in [
+            Coefficients::Bt601,
+            Coefficients::Bt709,
+            Coefficients::Bt2020,
+        ] {
+            for range in [Range::Limited, Range::Full] {
+                manager.supported_coefficients_and_ranges(coefficients, range);
+            }
+        }
         manager.done();
     }
 }
@@ -1079,11 +1093,9 @@ impl Dispatch<WpColorRepresentationSurfaceV1, SurfaceObject> for RuntimeState {
                 range,
             } => {
                 let (coefficients, range) = (u32::from(coefficients), u32::from(range));
-                if (coefficients, range) != (1, 1) {
-                    resource.post_error(
-                        Error::Coefficients,
-                        "only identity coefficients with full range are supported",
-                    );
+                if !supported_matrix(coefficients, range) {
+                    resource
+                        .post_error(Error::Coefficients, "coefficients and range not advertised");
                     return;
                 }
                 if let Some(surface) = surface {
@@ -1115,6 +1127,12 @@ impl Dispatch<WpColorRepresentationSurfaceV1, SurfaceObject> for RuntimeState {
             _ => unreachable!(),
         }
     }
+}
+
+/// The matrix and range pairs the manager advertises.
+fn supported_matrix(coefficients: u32, range: u32) -> bool {
+    // identity, bt709, bt601, bt2020; full, limited.
+    matches!((coefficients, range), (1, 1) | (2 | 4 | 6, 1 | 2))
 }
 
 /// Log a surface's color whenever a commit changes it. `root` is the
@@ -1153,17 +1171,20 @@ pub(super) fn note_committed_color(surface: &WlSurface, root: &WlSurface) {
         Some(SurfaceColor {
             description: Some((record, intent)),
             alpha,
+            ycbcr,
         }) => info!(
             app_id = app_id.unwrap_or("unknown"),
             description = record.description.summary(),
             ?intent,
             ?alpha,
+            ?ycbcr,
             "surface describes its color"
         ),
-        Some(SurfaceColor { alpha, .. }) => info!(
+        Some(SurfaceColor { alpha, ycbcr, .. }) => info!(
             app_id = app_id.unwrap_or("unknown"),
             ?alpha,
-            "surface sets its alpha mode"
+            ?ycbcr,
+            "surface sets its alpha mode or YCbCr matrix"
         ),
         None => info!(
             app_id = app_id.unwrap_or("unknown"),

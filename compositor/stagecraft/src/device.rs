@@ -8,8 +8,8 @@
 //! scene below it changed), one submit, one semaphore export. Imports,
 //! pipelines and descriptor sets are made once and reused.
 
-use denial_kms::drm_vulkan::DrmInstance;
 use ash::{Entry, vk};
+use denial_kms::drm_vulkan::DrmInstance;
 use gpu_allocator::{
     AllocationSizes, MemoryLocation,
     vulkan::{Allocation, AllocationCreateDesc, AllocationScheme, Allocator, AllocatorCreateDesc},
@@ -211,6 +211,7 @@ pub(super) fn vulkan_format(fourcc: Fourcc) -> Option<(vk::Format, bool)> {
 pub(super) fn ycbcr_format(fourcc: Fourcc) -> Option<vk::Format> {
     match fourcc {
         Fourcc::Nv12 => Some(vk::Format::G8_B8R8_2PLANE_420_UNORM),
+        Fourcc::P010 => Some(vk::Format::G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16),
         _ => None,
     }
 }
@@ -220,6 +221,7 @@ pub(super) fn ycbcr_format(fourcc: Fourcc) -> Option<vk::Format> {
 struct YcbcrKey {
     format: vk::Format,
     model: vk::SamplerYcbcrModelConversion,
+    range: vk::SamplerYcbcrRange,
     x_offset: vk::ChromaLocation,
     y_offset: vk::ChromaLocation,
     filter: vk::Filter,
@@ -261,20 +263,28 @@ fn image_bindings(immutable: Option<&[vk::Sampler]>) -> [vk::DescriptorSetLayout
 }
 
 /// How a `size` image of the YCbCr `format`, whose modifier has `features`,
-/// converts to RGB. Video carries no colour description through
-/// `zwp_linux_dmabuf_v1`, so this guesses as players do: BT.709 from HD up,
-/// BT.601 below, narrow range; chroma sited left (MPEG-2 and later) where
-/// the device takes it, else between samples.
+/// converts to RGB: with the surface's matrix and range
+/// (`wp_color_representation_surface_v1` codes) when it names them. Without
+/// them this guesses as players do: BT.709 from HD up, BT.601 below, narrow
+/// range. Chroma is sited left (MPEG-2 and later) where the device takes it,
+/// else between samples.
 fn ycbcr_key(
     format: vk::Format,
     features: vk::FormatFeatureFlags,
     (width, height): (u32, u32),
+    matrix: Option<(u32, u32)>,
 ) -> YcbcrKey {
     let hd = width.min(height) >= 720 || width.max(height) >= 1280;
-    let model = if hd {
-        vk::SamplerYcbcrModelConversion::YCBCR_709
-    } else {
-        vk::SamplerYcbcrModelConversion::YCBCR_601
+    let model = match matrix.map(|(coefficients, _)| coefficients) {
+        Some(2) => vk::SamplerYcbcrModelConversion::YCBCR_709,
+        Some(4) => vk::SamplerYcbcrModelConversion::YCBCR_601,
+        Some(6) => vk::SamplerYcbcrModelConversion::YCBCR_2020,
+        _ if hd => vk::SamplerYcbcrModelConversion::YCBCR_709,
+        _ => vk::SamplerYcbcrModelConversion::YCBCR_601,
+    };
+    let range = match matrix {
+        Some((_, 1)) => vk::SamplerYcbcrRange::ITU_FULL,
+        _ => vk::SamplerYcbcrRange::ITU_NARROW,
     };
     let cosited = features.contains(vk::FormatFeatureFlags::COSITED_CHROMA_SAMPLES);
     let midpoint = features.contains(vk::FormatFeatureFlags::MIDPOINT_CHROMA_SAMPLES);
@@ -295,6 +305,7 @@ fn ycbcr_key(
     YcbcrKey {
         format,
         model,
+        range,
         x_offset,
         y_offset,
         filter: if linear {
@@ -1102,7 +1113,7 @@ impl GpuInner {
         let create = vk::SamplerYcbcrConversionCreateInfo::default()
             .format(key.format)
             .ycbcr_model(key.model)
-            .ycbcr_range(vk::SamplerYcbcrRange::ITU_NARROW)
+            .ycbcr_range(key.range)
             .components(vk::ComponentMapping::default())
             .x_chroma_offset(key.x_offset)
             .y_chroma_offset(key.y_offset)
@@ -1365,8 +1376,13 @@ impl Gpu {
 
     /// Imports a DMA-BUF whose memory planes share one buffer: a single-plane
     /// RGB image, or for sampling a two-plane YCbCr one, which draws through
-    /// a conversion to RGB.
-    pub(super) fn import(&self, dmabuf: &Dmabuf, usage: Usage) -> Result<Arc<Image>> {
+    /// a conversion to RGB with `matrix`, the surface's coefficients and range.
+    pub(super) fn import(
+        &self,
+        dmabuf: &Dmabuf,
+        usage: Usage,
+        matrix: Option<(u32, u32)>,
+    ) -> Result<Arc<Image>> {
         let gpu = &self.0;
         let format = dmabuf.format();
         let yuv = match vulkan_format(format.code) {
@@ -1515,7 +1531,7 @@ impl Gpu {
         unsafe { d.bind_image_memory(image, imported.memory, 0) }
             .map_err(|e| vk_error("bind memory", e))?;
         if yuv.is_ok() {
-            let ycbcr = gpu.ycbcr(ycbcr_key(vk_format, features, (width, height)))?;
+            let ycbcr = gpu.ycbcr(ycbcr_key(vk_format, features, (width, height), matrix))?;
             imported.ycbcr = Some(ycbcr);
             // A converted view keeps identity components: the conversion
             // gives alpha one.
@@ -3866,5 +3882,27 @@ impl Drop for Transfer {
                 d.destroy_command_pool(self.pool, None);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod ycbcr_tests {
+    use super::*;
+
+    #[test]
+    fn a_named_matrix_beats_the_size_guess() {
+        let format = vk::Format::G8_B8R8_2PLANE_420_UNORM;
+        let features = vk::FormatFeatureFlags::empty();
+        let guess = ycbcr_key(format, features, (640, 480), None);
+        assert_eq!(guess.model, vk::SamplerYcbcrModelConversion::YCBCR_601);
+        assert_eq!(guess.range, vk::SamplerYcbcrRange::ITU_NARROW);
+        let hd = ycbcr_key(format, features, (1920, 1080), None);
+        assert_eq!(hd.model, vk::SamplerYcbcrModelConversion::YCBCR_709);
+        let named = ycbcr_key(format, features, (640, 480), Some((6, 1)));
+        assert_eq!(named.model, vk::SamplerYcbcrModelConversion::YCBCR_2020);
+        assert_eq!(named.range, vk::SamplerYcbcrRange::ITU_FULL);
+        let bt601 = ycbcr_key(format, features, (1920, 1080), Some((4, 2)));
+        assert_eq!(bt601.model, vk::SamplerYcbcrModelConversion::YCBCR_601);
+        assert_eq!(bt601.range, vk::SamplerYcbcrRange::ITU_NARROW);
     }
 }
