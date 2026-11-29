@@ -11,7 +11,8 @@ readonly SSH_TARGET="${DENIAL_BUILDER_SSH:-192.168.1.18}"
 readonly RUNNER_SERVICE='denial-actions-runner.service'
 # Read-only for the runner: ProtectSystem=strict leaves /srv readable.
 readonly REMOTE_ARM64_SYSROOT='/srv/denial-builder/sysroot/aarch64'
-readonly ARM64_SYSROOT="${DENIAL_ARM64_SYSROOT:-/mnt/development/denial-os/cross/alarm-sysroot}"
+readonly SYSROOT_TOOL="${ROOT}/tools/alarm-sysroot"
+readonly SYSROOT_PACKAGES="${ROOT}/packaging/aarch64-sysroot.packages"
 
 fail() {
   printf 'denial-builder: %s\n' "$*" >&2
@@ -38,9 +39,12 @@ Usage:
 Commands:
   install  Install the pinned runner and locked builder account on the host.
   doctor   Audit the remote builder as its unprivileged account.
-  sysroot  Copy the Arch Linux ARM sysroot the aarch64 packages link
-           against to the host, root-owned and read-only for the runner.
-  arm      Register and start one ephemeral repository-scoped runner.
+  sysroot  Bring the host's Arch Linux ARM root, which the aarch64
+           packages link against, to the live repositories
+           (tools/alarm-sysroot). Root-owned, read-only for the runner.
+  arm      Update the sysroot as above, then register and start one
+           ephemeral repository-scoped runner. Every command that arms a
+           runner updates the sysroot first; a failed update stops it.
   qualify  Arm a runner, dispatch the main-only qualification, and watch it.
   validate-dev
            Arm a runner, build and independently verify a dev candidate.
@@ -60,8 +64,6 @@ Commands:
 Environment:
   DENIAL_BUILDER_SSH         SSH target (default: 192.168.1.18)
   DENIAL_BUILDER_REPOSITORY  GitHub owner/repository (default: denialwm/denial)
-  DENIAL_ARM64_SYSROOT       Local sysroot to copy
-                             (default: /mnt/development/denial-os/cross/alarm-sysroot)
 
 The builder stores neither a GitHub PAT nor a package-signing key. The arm
 command obtains a one-hour registration token on this workstation and passes
@@ -173,23 +175,42 @@ doctor_host() {
     sudo systemd-analyze security "$RUNNER_SERVICE" --no-pager
 }
 
-sync_sysroot() {
-  require_command rsync
+# Brings the host's Arch Linux ARM root to the live repositories with
+# tools/alarm-sysroot, as root, before a runner can build against it. The
+# runner only reads it. A failed update stops here. A subshell: its EXIT trap
+# must not replace a caller's.
+update_sysroot() (
+  require_command scp
   require_command ssh
-  [[ -d "$ARM64_SYSROOT/usr/lib/pkgconfig" ]] \
-    || fail "not an Arch Linux ARM sysroot: $ARM64_SYSROOT"
-  [[ "$(LC_ALL=C readelf -h "$ARM64_SYSROOT/usr/lib/libc.so.6" | awk '$1 == "Machine:" { print $2 }')" == AArch64 ]] \
-    || fail "sysroot libc is not AArch64: $ARM64_SYSROOT"
 
+  remote_stage="$(
+    ssh "$SSH_TARGET" \
+      /usr/bin/mktemp -d /tmp/denial-runner-install.XXXXXX
+  )"
+  [[ "$remote_stage" == /tmp/denial-runner-install.* ]] \
+    || fail "unexpected remote staging path: $remote_stage"
+  trap cleanup_stage EXIT
+
+  # The tool finds its package list at ../packaging, as in this checkout.
+  # remote_stage is accepted only after the fixed /tmp prefix check above.
+  # shellcheck disable=SC2029
   ssh "$SSH_TARGET" \
-    sudo /usr/bin/install -d -m 0755 -o root -g root \
-      "$(dirname -- "$REMOTE_ARM64_SYSROOT")" "$REMOTE_ARM64_SYSROOT"
-  rsync -a --delete --chown=root:root --chmod=go-w \
-    --rsync-path='sudo /usr/bin/rsync' \
-    "$ARM64_SYSROOT/" "${SSH_TARGET}:${REMOTE_ARM64_SYSROOT}/"
-  printf 'Copied %s to %s:%s\n' \
-    "$ARM64_SYSROOT" "$SSH_TARGET" "$REMOTE_ARM64_SYSROOT"
-}
+    /usr/bin/install -d -m 0755 \
+      "${remote_stage}/tools" \
+      "${remote_stage}/packaging"
+  scp -q "$SYSROOT_TOOL" "${SSH_TARGET}:${remote_stage}/tools/alarm-sysroot"
+  scp -q "$SYSROOT_PACKAGES" \
+    "${SSH_TARGET}:${remote_stage}/packaging/aarch64-sysroot.packages"
+  # shellcheck disable=SC2029
+  ssh "$SSH_TARGET" \
+    sudo /usr/bin/bash "${remote_stage}/tools/alarm-sysroot" \
+      update "$REMOTE_ARM64_SYSROOT" \
+    || fail "could not update $SSH_TARGET:$REMOTE_ARM64_SYSROOT"
+
+  cleanup_stage
+  remote_stage=''
+  trap - EXIT
+)
 
 github_runner_count() {
   gh api "repos/${REPOSITORY}/actions/runners" --jq '.total_count'
@@ -227,6 +248,8 @@ arm_runner() {
   runner_count="$(github_runner_count)"
   ((runner_count == 0)) \
     || fail "repository already has $runner_count registered runner(s)"
+
+  update_sysroot || fail 'the sysroot update failed; no runner armed'
 
   registration_token="$(
     gh api \
@@ -567,7 +590,7 @@ case "$command_name" in
     ;;
   sysroot)
     (($# == 1)) || fail 'sysroot takes no arguments'
-    sync_sysroot
+    update_sysroot
     ;;
   arm)
     (($# == 1)) || fail 'arm takes no arguments'

@@ -1,0 +1,208 @@
+#!/usr/bin/env bash
+# alarm-sysroot: the Arch Linux ARM root every aarch64 build links against,
+# kept by pacman and brought up to the live repositories before each build.
+#
+#   alarm-sysroot update ROOT [--packages FILE]
+#
+# update installs the packages of packaging/aarch64-sysroot.packages (or FILE)
+# into ROOT with their dependencies and upgrades everything there to the
+# current core, extra and alarm repositories (pacman -Syu --needed). Packages
+# no longer in the list, and dependencies nothing needs any more, are removed.
+# It prints what changed. When nothing changed upstream it takes seconds.
+#
+# Package signatures are required. The trust anchor is the Arch Linux ARM
+# build key pinned below: archlinuxarm-keyring must be signed by it and list
+# it as trusted, and pacman's keyring is made from that package.
+#
+# Nothing in ROOT ever runs. pacman gets --noscriptlet, and cannot chroot:
+# as root CAP_SYS_CHROOT is dropped, otherwise pacman runs under fakeroot. Its
+# ldconfig and hooks therefore fail; a build root needs neither, and those
+# exact failures are tolerated. Any other error fails the update, and so does
+# a package that is still older than the repositories afterwards.
+#
+# ROOT holds its own pacman database (var/lib/pacman), log, and state
+# (var/lib/alarm-sysroot: pacman.conf, keyring, lock). The package cache is
+# emptied after each update. A ROOT that exists but was not made by this tool
+# is refused: move it away first.
+set -euo pipefail
+# pacman's messages are matched below, and sort and join must agree.
+export LC_ALL=C
+
+here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+packages=$here/../packaging/aarch64-sysroot.packages
+mirror=http://mirror.archlinuxarm.org
+# Arch Linux ARM Build System, as phonewave/image/build pins it.
+alarm_key=68B3537F39A313B3E574D06777193F152BDBE6A6
+repositories=(core extra alarm)
+
+die() { printf 'alarm-sysroot: %s\n' "$*" >&2; exit 1; }
+say() { printf 'alarm-sysroot: %s\n' "$*"; }
+
+usage() { sed -n '2,/^set -euo/p' "$0" | sed '$d; s/^# \{0,1\}//'; exit 2; }
+
+# KEYRING FILE: FILE.sig is a good signature made by the pinned key, checked
+# against the keys in KEYRING.
+signed_by_pinned_key() {
+	local home status
+	home=$(mktemp -d)
+	gpg -q --homedir "$home" --import "$1" 2>/dev/null
+	status=$(LANG=C gpg --homedir "$home" --status-fd 1 --verify "$2.sig" "$2" 2>/dev/null || true)
+	rm -rf "$home"
+	# VALIDSIG <signing key> ... <primary key>
+	awk -v key="$alarm_key" '$2 == "VALIDSIG" && ($3 == key || $NF == key) { found = 1 } END { exit !found }' <<<"$status"
+}
+
+# pacman with this root's configuration, as root without chroot or as
+# fakeroot.
+alpm() {
+	local priv=(fakeroot --)
+	((EUID != 0)) || priv=(setpriv --bounding-set=-sys_chroot --)
+	"${priv[@]}" pacman --config "$state/pacman.conf" --root "$root" --dbpath "$root/var/lib/pacman" \
+		--gpgdir "$state/gnupg" --cachedir "$cache" --hookdir "$state/hooks" --logfile "$root/var/log/pacman.log" \
+		"$@"
+}
+
+# Runs an alpm transaction without scriptlets and fails on any error but the
+# one a root without chroot gives: ldconfig and each hook print
+#   could not change the root directory (Operation not permitted)
+#   error: command failed to execute correctly
+alpm_checked() {
+	local log code operation=$1
+	shift
+	log=$(mktemp)
+	local options=(--noconfirm)
+	[[ $operation != -S* && $operation != -R* ]] || options+=(--noscriptlet --noprogressbar)
+	# --needed names every listed package it skips; that is no news.
+	{ alpm "$operation" "${options[@]}" "$@" && echo 0 >"$log.code" || echo $? >"$log.code"; } 2>&1 | tee "$log" |
+		grep -v -e '^warning: .* is up to date -- skipping$' -e '^ there is nothing to do$' || true
+	code=$(cat "$log.code")
+	local unexpected
+	unexpected=$(awk '/^error:/ && !($0 == "error: command failed to execute correctly" &&
+		previous == "could not change the root directory (Operation not permitted)") { print } { previous = $0 }' "$log")
+	rm -f "$log" "$log.code"
+	[[ $code -eq 0 ]] || die "pacman $operation failed with exit code $code"
+	[[ -z $unexpected ]] || die "pacman $operation reported: $unexpected"
+}
+
+write_config() {
+	{
+		printf '[options]\nArchitecture = aarch64\nSigLevel = Required DatabaseOptional\n'
+		printf 'LocalFileSigLevel = Required\nDisableSandbox\nParallelDownloads = 8\n'
+		local repository
+		for repository in "${repositories[@]}"; do
+			# Single quotes: pacman expands $arch and $repo.
+			# shellcheck disable=SC2016
+			printf '\n[%s]\nServer = %s/$arch/$repo\n' "$repository" "$mirror"
+		done
+	} >"$state/pacman.conf.new"
+	mv "$state/pacman.conf.new" "$state/pacman.conf"
+}
+
+# Makes pacman's keyring from archlinuxarm-keyring when the synced core
+# database names a version this root has not trusted yet.
+update_keyring() {
+	local file
+	file=$(bsdtar -xOf "$root/var/lib/pacman/sync/core.db" --include '*/desc' |
+		awk '/^%FILENAME%$/ { getline; print }' | grep '^archlinuxarm-keyring-') ||
+		die 'no archlinuxarm-keyring in core'
+	# The marker is written once the keyring is complete.
+	[[ $(cat "$state/keyring" 2>/dev/null) != "$file" ]] || return 0
+	local dir
+	dir=$(mktemp -d)
+	curl -sSfL --retry 3 "$mirror/aarch64/core/$file" -o "$dir/$file"
+	curl -sSfL --retry 3 "$mirror/aarch64/core/$file.sig" -o "$dir/$file.sig"
+	bsdtar -xf "$dir/$file" -C "$dir" usr/share/pacman/keyrings
+	local keyrings=$dir/usr/share/pacman/keyrings
+	grep -q "^$alarm_key:" "$keyrings/archlinuxarm-trusted" && signed_by_pinned_key "$keyrings/archlinuxarm.gpg" "$dir/$file" ||
+		{ rm -rf "$dir"; die "$file is not signed by $alarm_key"; }
+	rm -f "$state/keyring"
+	rm -rf "$state/gnupg"
+	local priv=(fakeroot --)
+	((EUID != 0)) || priv=()
+	"${priv[@]}" pacman-key --gpgdir "$state/gnupg" --init >/dev/null 2>&1 ||
+		{ rm -rf "$dir"; die 'pacman-key --init failed'; }
+	"${priv[@]}" pacman-key --gpgdir "$state/gnupg" --populate-from "$keyrings" --populate archlinuxarm >/dev/null 2>&1 ||
+		{ rm -rf "$dir"; die 'pacman-key --populate failed'; }
+	rm -rf "$dir"
+	printf '%s\n' "$file" >"$state/keyring"
+	say "keyring from $file"
+}
+
+update() {
+	[[ $# -ge 1 ]] || usage
+	root=$1
+	shift
+	while [[ $# -gt 0 ]]; do
+		case $1 in
+		--packages) packages=$2; shift 2 ;;
+		*) usage ;;
+		esac
+	done
+	[[ $root == /* ]] || die "ROOT must be an absolute path: $root"
+	[[ -r $packages ]] || die "no package list $packages"
+	local command
+	for command in pacman pacman-key bsdtar curl gpg setpriv; do
+		command -v "$command" >/dev/null || die "missing command: $command"
+	done
+	((EUID == 0)) || command -v fakeroot >/dev/null || die 'missing command: fakeroot'
+	if [[ -e $root && ! -e $root/var/lib/pacman/local/ALPM_DB_VERSION ]] &&
+		[[ -n $(find "$root" -mindepth 1 -maxdepth 1 ! -name var -print -quit) ]]; then
+		die "$root was not made by alarm-sysroot (no pacman database); move it away first"
+	fi
+	state=$root/var/lib/alarm-sysroot
+	cache=$root/var/cache/pacman/pkg
+	mkdir -p "$state/hooks" "$state/gnupg" "$cache" "$root/var/lib/pacman" "$root/var/log"
+	exec 7>"$state/lock"
+	flock -w 600 7 || die "another update of $root has held it for ten minutes"
+	# Under this lock no other pacman runs here: a pacman lock is one an
+	# interrupted update left.
+	rm -f "$root/var/lib/pacman/db.lck"
+	# gpg leaves agents behind; they must not outlive the update.
+	trap 'gpgconf --homedir "$state/gnupg" --kill all >/dev/null 2>&1 || true' EXIT
+
+	local wanted
+	wanted=$(grep -v -e '^#' -e '^[[:space:]]*$' "$packages" | sort -u)
+	local before
+	before=$(alpm -Q 2>/dev/null || true)
+
+	write_config
+	alpm_checked -Sy
+	update_keyring
+	# shellcheck disable=SC2086
+	alpm_checked -Su --needed $wanted
+
+	# Packages dropped from the list become dependencies; then everything
+	# nothing needs goes.
+	local dropped orphans
+	dropped=$(comm -23 <(alpm -Qeq | sort) <(printf '%s\n' "$wanted"))
+	# shellcheck disable=SC2086
+	[[ -z $dropped ]] || alpm_checked -D --asdeps $dropped >/dev/null
+	while orphans=$(alpm -Qdtq) && [[ -n $orphans ]]; do
+		# shellcheck disable=SC2086
+		alpm_checked -Rns $orphans
+	done
+
+	# Proof: nothing is older than the repositories, nothing is missing.
+	local stale missing
+	stale=$(alpm -Qu 2>/dev/null || true)
+	[[ -z $stale ]] || die "still older than the repositories:"$'\n'"$stale"
+	missing=$(comm -23 <(printf '%s\n' "$wanted") <(alpm -Qq | sort))
+	[[ -z $missing ]] || die "not installed: $missing"
+	find "$cache" -mindepth 1 -delete
+
+	local after changes
+	after=$(alpm -Q)
+	changes=$(join -a1 -a2 -e - -o 0,1.2,2.2 <(sort <<<"$before") <(sort <<<"$after") |
+		awk '$2 != $3 { if ($2 == "-") print "  + " $1 " " $3; else if ($3 == "-") print "  - " $1 " " $2; else print "  " $1 " " $2 " -> " $3 }')
+	if [[ -n $changes ]]; then
+		say "$root updated, $(wc -l <<<"$after") packages:"
+		printf '%s\n' "$changes"
+	else
+		say "$root is up to date, $(wc -l <<<"$after") packages"
+	fi
+}
+
+case ${1:-} in
+update) shift; update "$@" ;;
+*) usage ;;
+esac

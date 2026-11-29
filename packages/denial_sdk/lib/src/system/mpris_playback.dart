@@ -19,6 +19,10 @@ class MprisPlaybackState {
     required this.canGoPrevious,
     required this.canPlay,
     required this.canPause,
+    this.desktopEntry = '',
+    this.trackId = '',
+    this.canSeek = false,
+    this.canRaise = false,
   });
 
   MprisPlaybackState.unavailable()
@@ -35,7 +39,11 @@ class MprisPlaybackState {
       canGoNext = false,
       canGoPrevious = false,
       canPlay = false,
-      canPause = false;
+      canPause = false,
+      desktopEntry = '',
+      trackId = '',
+      canSeek = false,
+      canRaise = false;
 
   final String serviceName;
   final String identity;
@@ -51,6 +59,18 @@ class MprisPlaybackState {
   final bool canGoPrevious;
   final bool canPlay;
   final bool canPause;
+
+  /// The player's desktop entry without `.desktop`, or empty.
+  final String desktopEntry;
+
+  /// The current track's `mpris:trackid`, which `SetPosition` names.
+  final String trackId;
+  final bool canSeek;
+  final bool canRaise;
+
+  /// The position can be set: the player seeks and the track has a length
+  /// and an ID to seek in.
+  bool get seekable => canSeek && trackId.isNotEmpty && length > Duration.zero;
 
   bool get available =>
       serviceName.isNotEmpty &&

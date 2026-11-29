@@ -32,6 +32,11 @@ impl ExternalTextureResourceBudget {
             budget: Arc::clone(self),
         })
     }
+
+    /// Bindings and engine leases alive now.
+    pub(in crate::flutter_runtime) fn live(&self) -> usize {
+        self.live.load(Ordering::Relaxed)
+    }
 }
 
 pub(in crate::flutter_runtime) struct ExternalTextureResourcePermit {
@@ -51,6 +56,9 @@ pub(in crate::flutter_runtime) struct ExternalTextureBinding {
     // buffer the client destroyed alive for as long as the binding is cached.
     pub(in crate::flutter_runtime) dmabuf_image: Option<usize>,
     pub(in crate::flutter_runtime) texture: u32,
+    /// The texture is bound to GL_TEXTURE_EXTERNAL_OES: the driver samples
+    /// this EGL image only as an external texture (linear on NVIDIA).
+    pub(in crate::flutter_runtime) external: bool,
     // Cached EGL imports also pin compositor-owned mapped backing storage.
     pub(in crate::flutter_runtime) _owned_shm: Option<ShmTextureFrame>,
     _owned_native: Option<Arc<NativeWindowStorage>>,
@@ -86,6 +94,12 @@ pub(in crate::flutter_runtime) struct CachedTextureBinding {
 impl CachedTextureBinding {
     fn texture(&self) -> u32 {
         self.binding.as_ref().map_or(0, |binding| binding.texture)
+    }
+
+    fn external(&self) -> bool {
+        self.binding
+            .as_ref()
+            .is_some_and(|binding| binding.external)
     }
 
     /// Bytes of the texture an uploaded shared-memory frame fills; zero for
@@ -153,6 +167,8 @@ struct PreparedExternalTexture {
     width: usize,
     height: usize,
     name: u32,
+    /// `name` is a GL_TEXTURE_EXTERNAL_OES texture.
+    external: bool,
     resource: ExternalTextureLeaseResource,
     sampled_buffer: Option<ExternalBufferGuard>,
     native_samples: Vec<handler::native_client::NativeInputSample>,
@@ -370,6 +386,19 @@ impl<O: Eq + Hash, K: Eq, V: Clone> PartitionedRecencyCache<O, K, V> {
             .insert(key, value)
     }
 
+    /// Entries of every owner, and how many of them match.
+    pub(in crate::flutter_runtime) fn count(
+        &self,
+        mut predicate: impl FnMut(&K) -> bool,
+    ) -> (usize, usize) {
+        self.partitions
+            .values()
+            .flat_map(|partition| partition.entries.iter())
+            .fold((0, 0), |(all, matching), entry| {
+                (all + 1, matching + usize::from(predicate(&entry.key)))
+            })
+    }
+
     pub(in crate::flutter_runtime) fn remove(&mut self, owner: &O) -> Vec<V> {
         self.partitions
             .remove(owner)
@@ -440,6 +469,18 @@ impl ExternalTextureSlot {
             desired_layer: self.desired_layer,
             ..Self::default()
         };
+    }
+
+    /// A hidden window's frame: no frame clock advances a texture nothing
+    /// draws, so the slot would hold the buffers its newest frame replaced
+    /// until the window shows again. The newest frame becomes current at
+    /// once and the rest go back to the client.
+    pub(in crate::flutter_runtime) fn keep_newest(&mut self) -> bool {
+        let changed = self.queued.is_some();
+        while self.queued.is_some() {
+            self.promote();
+        }
+        changed
     }
 
     pub(in crate::flutter_runtime) fn queue(
@@ -563,6 +604,12 @@ impl ExternalTextureSlot {
         {
             return false;
         }
+        self.promote();
+        true
+    }
+
+    /// Make the queued frame current.
+    fn promote(&mut self) {
         let damage = match self.presentation == self.queued_presentation {
             true => std::mem::take(&mut self.queued_damage),
             false => PixelDamage::Whole,
@@ -584,7 +631,6 @@ impl ExternalTextureSlot {
         self.queued_layer = self.lookahead_layer;
         self.queued_damage = std::mem::take(&mut self.lookahead_damage);
         self.current_sampled = false;
-        true
     }
 
     /// What changed in `current` since the last call, as unit rects of the
@@ -853,6 +899,8 @@ pub(crate) struct ExternalTextureFrame {
     pub presentation: Option<denial_flutter_engine::ExternalTexturePresentation>,
     source: ExternalTextureSource,
     pub(crate) expects_sample: bool,
+    /// Its window is off screen: nothing draws this texture until it shows.
+    pub(crate) hidden: bool,
     /// What changed since the surface's previous frame; None: unknown.
     pub(crate) damage: Option<BufferDamage>,
     /// How a native window shows this buffer, set with `presentation`.
@@ -950,6 +998,7 @@ impl ExternalTextureFrame {
                 opaque: false,
             },
             expects_sample,
+            hidden: false,
             damage: None,
             layer: None,
         }
@@ -968,6 +1017,7 @@ impl ExternalTextureFrame {
                 opaque: false,
             },
             expects_sample: false,
+            hidden: false,
             damage: None,
             layer: None,
         }
@@ -991,6 +1041,7 @@ impl ExternalTextureFrame {
             presentation: None,
             source,
             expects_sample,
+            hidden: false,
             damage: None,
             layer: None,
         }
@@ -1063,6 +1114,33 @@ mod cache_retirement_tests {
         slot.queue(source(3), true, None, None, None, now);
         assert_eq!(slot.current.as_ref().unwrap().generation(), 3);
         assert_eq!(slot.presentation, presentation);
+        assert!(!slot.has_queued());
+    }
+
+    #[test]
+    fn a_hidden_window_keeps_only_its_newest_frame() {
+        let mut slot = ExternalTextureSlot::default();
+        let source = |revision| {
+            ExternalTextureSource::Shm(
+                ShmTextureFrame::new_owned(1, 1, revision, vec![0, 0, 0, 255]).unwrap(),
+            )
+        };
+        let now = Instant::now();
+        slot.queue(source(1), true, None, None, None, now);
+        slot.queue(source(2), true, None, None, None, now);
+        // Shown but not yet sampled: the second frame waits for the first.
+        assert_eq!(slot.current.as_ref().unwrap().generation(), 1);
+        assert!(slot.has_queued());
+        // The window hides: its queued frame becomes current at once.
+        slot.queue(source(2), false, None, None, None, now);
+        assert!(slot.keep_newest());
+        assert_eq!(slot.current.as_ref().unwrap().generation(), 2);
+        assert!(!slot.has_queued());
+        // A hidden window's new frames replace the old one at once.
+        slot.queue(source(3), false, None, None, None, now);
+        slot.queue(source(4), false, None, None, None, now);
+        assert!(slot.keep_newest());
+        assert_eq!(slot.current.as_ref().unwrap().generation(), 4);
         assert!(!slot.has_queued());
     }
 
@@ -1227,6 +1305,7 @@ mod cache_retirement_tests {
             binding: Some(ExternalTextureBinding {
                 dmabuf_image: None,
                 texture: 43,
+                external: false,
                 _owned_shm: Some(frame),
                 _owned_native: None,
                 _resource_permit: budget.try_acquire().unwrap(),
@@ -1261,6 +1340,7 @@ mod cache_retirement_tests {
                 _owned_shm: None,
                 _owned_native: None,
                 texture: 41,
+                external: false,
                 _resource_permit: budget.try_acquire().unwrap(),
             }),
             retirements: Arc::clone(&retirements),
@@ -1276,6 +1356,7 @@ mod cache_retirement_tests {
                 _owned_shm: None,
                 _owned_native: None,
                 texture: 42,
+                external: false,
                 _resource_permit: budget.try_acquire().unwrap(),
             }),
             retirements: Arc::clone(&retirements),
@@ -1327,6 +1408,7 @@ mod cache_retirement_tests {
                     _owned_shm: None,
                     _owned_native: None,
                     texture,
+                    external: false,
                     _resource_permit: budget.try_acquire().unwrap(),
                 }),
                 retirements: Arc::clone(&retirements),

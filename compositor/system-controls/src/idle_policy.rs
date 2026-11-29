@@ -23,7 +23,9 @@ const SUSPEND_MODE_CONFIGURATION_PACKET_VERSION: u8 = 2;
 const POWER_BUTTON_CONFIGURATION_PACKET_VERSION: u8 = 3;
 const SCREEN_OFF_LOCK_PACKET_VERSION: u8 = 4;
 /// Version 4 with the long press in the high nibble of the power button byte.
-const PACKET_VERSION: u8 = 5;
+const LONG_PRESS_PACKET_VERSION: u8 = 5;
+/// Version 5 with the idle sleep in the high nibble of the suspend mode byte.
+const PACKET_VERSION: u8 = 6;
 const LOCK_ENABLED: u8 = 1 << 0;
 const DPMS_ENABLED: u8 = 1 << 1;
 const SUSPEND_ENABLED: u8 = 1 << 2;
@@ -54,6 +56,8 @@ pub struct IdlePolicyConfiguration {
     pub dpms_timeout: Option<Duration>,
     pub suspend_timeout: Option<Duration>,
     pub suspend_mode: SuspendMode,
+    /// What `suspend_timeout` puts the system into.
+    pub idle_sleep: IdleSleep,
     pub power_button_action: PowerButtonAction,
     /// What holding the power button does on the desktop. The mobile shell
     /// always opens its power menu.
@@ -73,6 +77,8 @@ pub enum PowerButtonAction {
     Suspend = 1,
     Hibernate = 2,
     PowerOff = 3,
+    /// Only the idle sleep asks for this; the power button never sends it.
+    SuspendThenHibernate = 4,
 }
 
 impl PowerButtonAction {
@@ -92,6 +98,37 @@ impl PowerButtonAction {
             Self::Suspend => Some("Suspend"),
             Self::Hibernate => Some("Hibernate"),
             Self::PowerOff => Some("PowerOff"),
+            Self::SuspendThenHibernate => Some("SuspendThenHibernate"),
+        }
+    }
+}
+
+/// What the system does once it has been idle for `suspend_timeout`.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[repr(u8)]
+pub enum IdleSleep {
+    #[default]
+    Suspend = 0,
+    Hibernate = 1,
+    /// logind suspends, then hibernates after its own delay.
+    SuspendThenHibernate = 2,
+}
+
+impl IdleSleep {
+    fn decode(value: u8) -> Option<Self> {
+        match value {
+            0 => Some(Self::Suspend),
+            1 => Some(Self::Hibernate),
+            2 => Some(Self::SuspendThenHibernate),
+            _ => None,
+        }
+    }
+
+    pub fn power_action(self) -> PowerButtonAction {
+        match self {
+            Self::Suspend => PowerButtonAction::Suspend,
+            Self::Hibernate => PowerButtonAction::Hibernate,
+            Self::SuspendThenHibernate => PowerButtonAction::SuspendThenHibernate,
         }
     }
 }
@@ -174,6 +211,7 @@ pub enum IdlePolicyPacketError {
     UnsupportedVersion(u8),
     InvalidFlags(u8),
     InvalidSuspendMode(u8),
+    InvalidIdleSleep(u8),
     InvalidPowerButtonAction(u8),
     InvalidPowerButtonLongPress(u8),
     NonZeroReservedBytes,
@@ -209,6 +247,9 @@ impl fmt::Display for IdlePolicyPacketError {
                     formatter,
                     "idle policy packet has invalid suspend mode {mode}"
                 )
+            }
+            Self::InvalidIdleSleep(sleep) => {
+                write!(formatter, "idle policy packet has invalid idle sleep {sleep}")
             }
             Self::InvalidPowerButtonAction(action) => {
                 write!(
@@ -300,6 +341,7 @@ pub fn decode_configuration(
     let mut lock_after_screen_off = None;
     let mut enabled_mask = ENABLED_MASK;
     let mut power_button_long_press = PowerButtonLongPress::Nothing;
+    let mut idle_sleep = IdleSleep::Suspend;
     let (suspend_mode, power_button_action) = match packet[0] {
         LEGACY_CONFIGURATION_PACKET_VERSION => {
             if packet[2..8].iter().any(|byte| *byte != 0) {
@@ -328,9 +370,15 @@ pub fn decode_configuration(
                     .ok_or(IdlePolicyPacketError::InvalidPowerButtonAction(packet[3]))?,
             )
         }
-        version @ (SCREEN_OFF_LOCK_PACKET_VERSION | PACKET_VERSION) => {
+        version @ (SCREEN_OFF_LOCK_PACKET_VERSION | LONG_PRESS_PACKET_VERSION | PACKET_VERSION) => {
             let mut button = packet[3];
+            let mut mode = packet[2];
             if version == PACKET_VERSION {
+                idle_sleep = IdleSleep::decode(mode >> 4)
+                    .ok_or(IdlePolicyPacketError::InvalidIdleSleep(mode >> 4))?;
+                mode &= 0x0f;
+            }
+            if version >= LONG_PRESS_PACKET_VERSION {
                 power_button_long_press = PowerButtonLongPress::decode(button >> 4).ok_or(
                     IdlePolicyPacketError::InvalidPowerButtonLongPress(button >> 4),
                 )?;
@@ -349,8 +397,7 @@ pub fn decode_configuration(
                 return Err(IdlePolicyPacketError::NonZeroReservedBytes);
             }
             (
-                SuspendMode::decode(packet[2])
-                    .ok_or(IdlePolicyPacketError::InvalidSuspendMode(packet[2]))?,
+                SuspendMode::decode(mode).ok_or(IdlePolicyPacketError::InvalidSuspendMode(mode))?,
                 PowerButtonAction::decode(button)
                     .ok_or(IdlePolicyPacketError::InvalidPowerButtonAction(button))?,
             )
@@ -378,6 +425,7 @@ pub fn decode_configuration(
         dpms_timeout: (flags & DPMS_ENABLED != 0).then_some(dpms_timeout),
         suspend_timeout: (flags & SUSPEND_ENABLED != 0).then_some(suspend_timeout),
         suspend_mode,
+        idle_sleep,
         power_button_action,
         power_button_long_press,
         lock_after_screen_off,
@@ -596,6 +644,11 @@ impl Default for IdlePolicy {
 }
 
 impl IdlePolicy {
+    /// What the idle timeout puts the system into.
+    pub fn idle_sleep(&self) -> IdleSleep {
+        self.configuration.idle_sleep
+    }
+
     pub fn power_button_action(&self) -> PowerButtonAction {
         self.configuration.power_button_action
     }

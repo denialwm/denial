@@ -14,6 +14,7 @@ fn configuration(
         dpms_timeout,
         suspend_timeout,
         suspend_mode: SuspendMode::SystemDefault,
+        idle_sleep: IdleSleep::Suspend,
         power_button_action: PowerButtonAction::Dpms,
         power_button_long_press: PowerButtonLongPress::Nothing,
         lock_after_screen_off: None,
@@ -94,10 +95,15 @@ fn packet_is_versioned_bounded_ordered_and_preserves_optional_actions() {
             .suspend_mode,
         SuspendMode::SystemDefault
     );
-    selected_mode[2] = 99;
+    selected_mode[2] = 9;
     assert!(matches!(
         decode_configuration(&selected_mode),
-        Err(IdlePolicyPacketError::InvalidSuspendMode(99))
+        Err(IdlePolicyPacketError::InvalidSuspendMode(9))
+    ));
+    selected_mode[2] = 0x63;
+    assert!(matches!(
+        decode_configuration(&selected_mode),
+        Err(IdlePolicyPacketError::InvalidIdleSleep(6))
     ));
     selected_mode[2] = SuspendMode::SystemDefault as u8;
     selected_mode[3] = 9;
@@ -1053,4 +1059,45 @@ fn desk_leaving_a_dark_phone_locks_it() {
     assert!(policy.set_phone_with_desk(None, now));
     let mut policy = phone_beside_desk(now);
     assert!(!policy.set_phone_with_desk(None, now));
+}
+
+#[test]
+fn the_idle_sleep_rides_in_the_high_nibble_of_the_suspend_mode_byte() {
+    let mut sleep = packet(SUSPEND_ENABLED, 60_000, 60_000, 60_000);
+    sleep[2] = (IdleSleep::SuspendThenHibernate as u8) << 4 | SuspendMode::Deep as u8;
+    let decoded = decode_configuration(&sleep).unwrap();
+    assert_eq!(decoded.idle_sleep, IdleSleep::SuspendThenHibernate);
+    assert_eq!(decoded.suspend_mode, SuspendMode::Deep);
+    assert_eq!(
+        decoded.idle_sleep.power_action().logind_method(),
+        Some("SuspendThenHibernate")
+    );
+
+    sleep[2] = 3 << 4;
+    assert_eq!(
+        decode_configuration(&sleep),
+        Err(IdlePolicyPacketError::InvalidIdleSleep(3))
+    );
+}
+
+#[test]
+fn a_version_5_packet_still_suspends() {
+    let mut older = packet(SUSPEND_ENABLED, 60_000, 60_000, 60_000);
+    older[0] = LONG_PRESS_PACKET_VERSION;
+    older[2] = SuspendMode::S2Idle as u8;
+    let decoded = decode_configuration(&older).unwrap();
+    assert_eq!(decoded.idle_sleep, IdleSleep::Suspend);
+    assert_eq!(decoded.suspend_mode, SuspendMode::S2Idle);
+
+    // Before version 6 the high nibble was never sent: it is no sleep.
+    older[2] = 1 << 4;
+    assert_eq!(
+        decode_configuration(&older),
+        Err(IdlePolicyPacketError::InvalidSuspendMode(1 << 4))
+    );
+}
+
+#[test]
+fn the_power_button_never_asks_for_suspend_then_hibernate() {
+    assert_eq!(PowerButtonAction::decode(4), None);
 }

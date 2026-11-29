@@ -346,14 +346,15 @@ pub(super) fn synchronize_idle_dpms(scanouts: &[Scanout], events: &mut RuntimeSt
         }
     }
     if suspend {
+        let sleep = events.idle_policy.idle_sleep();
         if events
             .system_controls
             .as_ref()
-            .is_some_and(system_controls::SystemControls::suspend)
+            .is_some_and(|controls| controls.sleep(sleep))
         {
-            info!("requested system suspend after inactivity");
+            info!(?sleep, "requested system sleep after inactivity");
         } else {
-            warn!("could not request system suspend after inactivity");
+            warn!(?sleep, "could not request system sleep after inactivity");
         }
     }
 }
@@ -394,6 +395,7 @@ pub(super) fn synchronize_idle_dpms_configuration(
             .suspend_mode
             .kernel_value()
             .unwrap_or("system-default"),
+        idle_sleep = ?configuration.idle_sleep,
         power_button_action = ?configuration.power_button_action,
         "configured automatic inactivity policy"
     );

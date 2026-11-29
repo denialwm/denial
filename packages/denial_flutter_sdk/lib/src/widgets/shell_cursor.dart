@@ -55,7 +55,7 @@ class StagecraftCursor extends StatefulWidget {
     required this.child,
     required this.theme,
     required this.size,
-    required this.hidden,
+    this.hidden = false,
     this.layout,
     this.benchmarkSocket,
   });
@@ -63,6 +63,9 @@ class StagecraftCursor extends StatefulWidget {
   final Widget child;
   final ShellCursorThemeData theme;
   final double size;
+
+  /// Hides the cursor everywhere. Screenshots need no hiding: the compositor
+  /// keeps the cursor out of the frames they take.
   final bool hidden;
   final DisplayLayout? layout;
   final String? benchmarkSocket;

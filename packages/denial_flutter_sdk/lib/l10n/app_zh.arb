@@ -40,6 +40,7 @@
   "batteryDischarging": "正在放电",
   "batteryGraphMarker": "{label} {value}",
   "batteryIdle": "空闲",
+  "batteryNotCharging": "未在充电",
   "batteryLowNotificationBody": "电池电量仅剩 {percent}%。请连接充电器。",
   "batteryLowNotificationTitle": "电池电量低",
   "batteryCriticalNotificationTitle": "电池电量严重不足",

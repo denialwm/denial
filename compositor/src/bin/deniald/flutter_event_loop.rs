@@ -215,6 +215,7 @@ fn synchronize_periodic_shell_services(
     synchronize_xembed_tray(runtime, events)?;
     synchronize_shell_keyboard(runtime, events)?;
     synchronize_settings(runtime, events)?;
+    crate::charge_hold::publish(runtime, events)?;
     Ok(())
 }
 
@@ -414,6 +415,9 @@ impl Session<'_, '_> {
         timeout = events.power_button.limit_dispatch_timeout(now, timeout);
         timeout = events.dpms_topology.limit_dispatch_timeout(now, timeout);
         timeout = events.ambient_display.limit_dispatch_timeout(now, timeout);
+        if let Some(release) = events.frontend().capture_snapshots_release_at() {
+            timeout = timeout.min(release.saturating_duration_since(now));
+        }
         if let Some(expiry) = events
             .control
             .system_waits
@@ -542,7 +546,7 @@ impl Session<'_, '_> {
                     self.schedule_next_flutter_frame()?;
                     self.dispatch_output_ticks()?;
                 }
-                self.freeze_prepared_screenshot_frame()?;
+                self.capture_waiting_screenshots()?;
             }
             if let Some(error) = self.events.error.take() {
                 return Err(format!("DRM event error in Flutter event loop: {error}").into());
@@ -643,13 +647,24 @@ impl Session<'_, '_> {
                 background_services_due,
                 &mut self.events,
             )?;
+            let mut cursor_demand = frame_scheduler::CaptureCursorDemand::default();
+            self.events
+                .frontend()
+                .screencopy_cursor_demand(&mut cursor_demand);
+            if self
+                .screenshot_manager
+                .as_ref()
+                .is_some_and(|manager| manager.waiting_since().is_some())
+            {
+                for output in self.scheduler.screen_outputs() {
+                    cursor_demand.want(output, false);
+                }
+            }
             self.scheduler.sync_cursor(
                 self.flutter,
                 self.swapchain.outputs().ok_or("missing output pools")?,
                 &self.events,
-                self.screenshot_manager
-                    .as_ref()
-                    .is_some_and(|m| m.request_id().is_some()),
+                &cursor_demand,
             );
             collect_flutter_output_damage(self.flutter, &mut self.frame_scheduler);
             if dispatch_when_background_slice_expires(
@@ -659,7 +674,6 @@ impl Session<'_, '_> {
             )? {
                 continue;
             }
-            let screenshot_prepared = self.flutter.take_screenshot_prepared();
             let screenshot_cancelled = self.flutter.take_screenshot_cancelled();
             let screenshot_request = self.flutter.take_screenshot_requested().or_else(|| {
                 std::mem::take(&mut self.events.screenshot_requested).then_some(
@@ -701,10 +715,9 @@ impl Session<'_, '_> {
             let frontend = self.events.frontend_mut();
             frontend.process_pending_dmabufs(self.renderer)?;
             frontend.process_toplevel_screencopies(self.renderer)?;
+            frontend.release_idle_capture_snapshots(self.renderer, Instant::now())?;
 
-            if self.begin_pending_screenshot_selection()?
-                || self.handle_prepared_screenshot(screenshot_prepared)?
-            {
+            if self.begin_pending_screenshot_selection()? {
                 continue;
             }
             self.handle_cancelled_screenshot(screenshot_cancelled)?;
@@ -987,6 +1000,9 @@ pub(super) fn run_flutter_event_loop(
     synchronize_fingerprint_unlock(&events);
     if let Err(error) = settings_watch::install(&event_loop.handle(), &settings_path) {
         warn!(%error, path = %settings_path.display(), "could not watch Denial settings for external edits");
+    }
+    if let Err(error) = crate::charge_hold::watch(&event_loop.handle()) {
+        warn!(%error, "could not watch the power supplies for bypass charging");
     }
     let orientation_sensor = services::start_orientation_sensor(event_loop)?;
     events.text_prediction = services::start_text_prediction(event_loop)?;

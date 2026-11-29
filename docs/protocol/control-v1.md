@@ -474,6 +474,24 @@ conversion. `color.correction.get` returns `{"enabled":true}`;
 `color.correction.set` takes `{"enabled":false}` to show every display's own
 response instead, answers with the new state and repaints every output.
 
+An ICC display profile replaces the EDID's description of a display. The
+compositor reads a profile's matrix/TRC part and its `vcgt` calibration curves
+without a color management module; profiles made only of lookup tables
+(`A2B0`) are refused unless they carry calibration curves. The matrix replaces
+the EDID primaries in the gamut correction. The calibration curves, after each
+channel's inverted tone curve, go into the output's `GAMMA_LUT`, composed with
+a `wlr-gamma-control` client's ramp and the software dimmer, so they cost no
+rendering. An output without `GAMMA_LUT` gets only the matrix. A profile
+follows the monitor, keyed by its EDID make, model and serial number, not by
+the connector. `color.icc.set` takes `{"output":"DP-1","path":"/abs/display.icc"}`,
+or `"path":null` to remove the profile, and rebuilds the output pools.
+`color.icc.set` and `color.icc.get` answer
+`{"outputs":[{"output":"DP-1","display":"AOC/AG276QZD2/123","profile":{"path":"/abs/display.icc","description":"…","matrix":true,"gamut_correction":true,"tone_curves":true,"calibration":true}}]}`
+with `"profile":null` for an output without one. `color.correction.set`
+with `false` turns the profiles off too, and an output showing HDR ignores
+its profile. Captures read the scene before the profile, as before the
+correction.
+
 A desktop LUT grades the whole desktop the same way, before that correction, and
 also stays out of captures. `color.lut.load` takes `{"path":"/abs/look.cube"}`:
 the compositor reads an Adobe/Resolve `.cube` 3D LUT over the 0..1 domain, sizes

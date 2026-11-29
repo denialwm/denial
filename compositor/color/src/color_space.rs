@@ -467,11 +467,16 @@ impl AlphaMode {
 pub struct SurfaceColor {
     pub description: Option<(std::sync::Arc<DescriptionRecord>, RenderIntent)>,
     pub alpha: AlphaMode,
+    /// How a YCbCr buffer's samples become RGB, as
+    /// `wp_color_representation_surface_v1` codes: matrix coefficients and
+    /// range. None leaves it to the renderer's guess from the size.
+    pub ycbcr: Option<(u32, u32)>,
 }
 
 impl PartialEq for SurfaceColor {
     fn eq(&self, other: &Self) -> bool {
         self.alpha == other.alpha
+            && self.ycbcr == other.ycbcr
             && match (&self.description, &other.description) {
                 (Some((a, a_intent)), Some((b, b_intent))) => {
                     a_intent == b_intent && a.description == b.description

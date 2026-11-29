@@ -48,7 +48,7 @@ impl FlutterGlHandler {
             );
             return None;
         };
-        let (width, height, name, lease, sampled_buffer) = match source {
+        let (width, height, name, external, lease, sampled_buffer) = match source {
             ExternalTextureSource::Dmabuf {
                 dmabuf,
                 buffer_guard,
@@ -92,7 +92,25 @@ impl FlutterGlHandler {
                         return None;
                     };
                     let context = lock(&self.render_context);
-                    let image = match context.context.display().create_image_from_dmabuf(&dmabuf) {
+                    // As smithay's GlesRenderer: a layout EGL cannot render
+                    // to is sampled only as an external texture.
+                    let external = !context
+                        .context
+                        .display()
+                        .dmabuf_render_formats()
+                        .contains(&dmabuf.format());
+                    let target = if external {
+                        gl::TEXTURE_EXTERNAL_OES
+                    } else {
+                        gl::TEXTURE_2D
+                    };
+                    // A YCbCr surface that names its matrix samples with it.
+                    let matrix = color.as_deref().and_then(|color| color.ycbcr);
+                    let display = context.context.display();
+                    let image = match matrix.map_or_else(
+                        || display.create_image_from_dmabuf(&dmabuf),
+                        |matrix| create_ycbcr_image(display, &dmabuf, matrix),
+                    ) {
                         Ok(image) => image,
                         Err(error) => {
                             if self.first_import_failure(texture_id) {
@@ -119,28 +137,28 @@ impl FlutterGlHandler {
                     // SAFETY: the Flutter render context is current on this callback thread.
                     unsafe {
                         (self.gl.gen_textures)(1, &mut name);
-                        (self.gl.bind_texture)(gl::TEXTURE_2D, name);
+                        (self.gl.bind_texture)(target, name);
                         (self.gl.tex_parameter_i)(
-                            gl::TEXTURE_2D,
+                            target,
                             gl::TEXTURE_MIN_FILTER,
                             gl::LINEAR as i32,
                         );
                         (self.gl.tex_parameter_i)(
-                            gl::TEXTURE_2D,
+                            target,
                             gl::TEXTURE_MAG_FILTER,
                             gl::LINEAR as i32,
                         );
                         (self.gl.tex_parameter_i)(
-                            gl::TEXTURE_2D,
+                            target,
                             gl::TEXTURE_WRAP_S,
                             gl::CLAMP_TO_EDGE as i32,
                         );
                         (self.gl.tex_parameter_i)(
-                            gl::TEXTURE_2D,
+                            target,
                             gl::TEXTURE_WRAP_T,
                             gl::CLAMP_TO_EDGE as i32,
                         );
-                        (self.gl.image_target_texture)(gl::TEXTURE_2D, image.cast());
+                        (self.gl.image_target_texture)(target, image.cast());
                     }
                     let gl_error = self.take_gl_error();
                     if name == 0 || gl_error.is_some() {
@@ -175,12 +193,23 @@ impl FlutterGlHandler {
                         return None;
                     }
                     self.import_succeeded(texture_id);
+                    if external {
+                        static LOGGED: std::sync::Once = std::sync::Once::new();
+                        LOGGED.call_once(|| {
+                            info!(
+                                texture_id,
+                                format = ?dmabuf.format(),
+                                "sampling client dma-bufs EGL imports only as external textures"
+                            );
+                        });
+                    }
                     let binding = Arc::new(CachedTextureBinding {
                         binding: Some(ExternalTextureBinding {
                             dmabuf_image: Some(image as usize),
                             _owned_shm: owned_shm.clone(),
                             _owned_native: owned_native.clone(),
                             texture: name,
+                            external,
                             _resource_permit: binding_permit,
                         }),
                         retirements: Arc::clone(&self.retired_external_bindings),
@@ -203,11 +232,13 @@ impl FlutterGlHandler {
                 if name == 0 {
                     return None;
                 }
+                let external = binding.external();
                 let sampled_buffer = buffer_guard.clone();
                 (
                     width,
                     height,
                     name,
+                    external,
                     ExternalTextureLeaseResource::Dmabuf {
                         _binding: binding,
                         _buffer_guard: buffer_guard,
@@ -314,6 +345,7 @@ impl FlutterGlHandler {
                             _owned_shm: None,
                             _owned_native: None,
                             texture: name,
+                            external: false,
                             _resource_permit: binding_permit,
                         }),
                         retirements: Arc::clone(&self.retired_external_bindings),
@@ -330,6 +362,7 @@ impl FlutterGlHandler {
                     width,
                     height,
                     name,
+                    false,
                     ExternalTextureLeaseResource::Shm {
                         _binding: binding,
                         _resource_permit: lease_permit,
@@ -349,6 +382,7 @@ impl FlutterGlHandler {
             width,
             height,
             name,
+            external,
             resource: lease,
             sampled_buffer,
             native_samples: Vec::new(),
@@ -1209,7 +1243,11 @@ impl OpenGlHandler for FlutterGlHandler {
         let lease =
             self.lease_external_texture(texture_id, prepared.source_generation, prepared.resource);
         *texture = sys::FlutterOpenGLTexture {
-            target: gl::TEXTURE_2D,
+            target: if prepared.external {
+                gl::TEXTURE_EXTERNAL_OES
+            } else {
+                gl::TEXTURE_2D
+            },
             name: prepared.name,
             format: gl::RGBA8,
             user_data: Box::into_raw(lease).cast(),
@@ -1390,5 +1428,115 @@ impl FlutterGlHandler {
                 update.pending,
             );
         }
+    }
+}
+
+/// A dma-buf EGLImage as smithay's `create_image_from_dmabuf` makes it, with
+/// EGL's YCbCr hints for `(coefficients, range)` in
+/// `wp_color_representation_surface_v1` codes. Unknown coefficients keep
+/// EGL's default matrix.
+fn create_ycbcr_image(
+    display: &smithay::backend::egl::EGLDisplay,
+    dmabuf: &Dmabuf,
+    (coefficients, range): (u32, u32),
+) -> Result<egl_ffi::egl::types::EGLImage, smithay::backend::egl::Error> {
+    use egl_ffi::egl;
+    use smithay::backend::allocator::Buffer;
+    use std::os::fd::AsRawFd;
+    let format = dmabuf.format();
+    let mut attributes: Vec<i32> = vec![
+        egl::WIDTH as i32,
+        dmabuf.width() as i32,
+        egl::HEIGHT as i32,
+        dmabuf.height() as i32,
+        egl::LINUX_DRM_FOURCC_EXT as i32,
+        format.code as u32 as i32,
+    ];
+    const PLANES: [[u32; 5]; 4] = [
+        [
+            egl::DMA_BUF_PLANE0_FD_EXT,
+            egl::DMA_BUF_PLANE0_OFFSET_EXT,
+            egl::DMA_BUF_PLANE0_PITCH_EXT,
+            egl::DMA_BUF_PLANE0_MODIFIER_LO_EXT,
+            egl::DMA_BUF_PLANE0_MODIFIER_HI_EXT,
+        ],
+        [
+            egl::DMA_BUF_PLANE1_FD_EXT,
+            egl::DMA_BUF_PLANE1_OFFSET_EXT,
+            egl::DMA_BUF_PLANE1_PITCH_EXT,
+            egl::DMA_BUF_PLANE1_MODIFIER_LO_EXT,
+            egl::DMA_BUF_PLANE1_MODIFIER_HI_EXT,
+        ],
+        [
+            egl::DMA_BUF_PLANE2_FD_EXT,
+            egl::DMA_BUF_PLANE2_OFFSET_EXT,
+            egl::DMA_BUF_PLANE2_PITCH_EXT,
+            egl::DMA_BUF_PLANE2_MODIFIER_LO_EXT,
+            egl::DMA_BUF_PLANE2_MODIFIER_HI_EXT,
+        ],
+        [
+            egl::DMA_BUF_PLANE3_FD_EXT,
+            egl::DMA_BUF_PLANE3_OFFSET_EXT,
+            egl::DMA_BUF_PLANE3_PITCH_EXT,
+            egl::DMA_BUF_PLANE3_MODIFIER_LO_EXT,
+            egl::DMA_BUF_PLANE3_MODIFIER_HI_EXT,
+        ],
+    ];
+    let modifier = u64::from(format.modifier);
+    for (names, ((fd, offset), stride)) in PLANES
+        .iter()
+        .zip(dmabuf.handles().zip(dmabuf.offsets()).zip(dmabuf.strides()))
+    {
+        attributes.extend([
+            names[0] as i32,
+            fd.as_raw_fd(),
+            names[1] as i32,
+            offset as i32,
+            names[2] as i32,
+            stride as i32,
+        ]);
+        if format.modifier != smithay::backend::allocator::Modifier::Invalid {
+            attributes.extend([
+                names[3] as i32,
+                (modifier & 0xFFFF_FFFF) as i32,
+                names[4] as i32,
+                (modifier >> 32) as i32,
+            ]);
+        }
+    }
+    let space = match coefficients {
+        2 => Some(egl::ITU_REC709_EXT),
+        4 => Some(egl::ITU_REC601_EXT),
+        6 => Some(egl::ITU_REC2020_EXT),
+        _ => None,
+    };
+    if let Some(space) = space {
+        attributes.extend([egl::YUV_COLOR_SPACE_HINT_EXT as i32, space as i32]);
+    }
+    let range = if range == 1 {
+        egl::YUV_FULL_RANGE_EXT
+    } else {
+        egl::YUV_NARROW_RANGE_EXT
+    };
+    attributes.extend([
+        egl::SAMPLE_RANGE_HINT_EXT as i32,
+        range as i32,
+        egl::NONE as i32,
+    ]);
+    // SAFETY: the attribute list ends in NONE and names descriptors the
+    // dma-buf keeps open for this call; EGL duplicates what it keeps.
+    let image = unsafe {
+        egl::CreateImageKHR(
+            **display.get_display_handle(),
+            egl::NO_CONTEXT,
+            egl::LINUX_DMA_BUF_EXT,
+            std::ptr::null(),
+            attributes.as_ptr(),
+        )
+    };
+    if image == egl::NO_IMAGE_KHR {
+        Err(smithay::backend::egl::Error::EGLImageCreationFailed)
+    } else {
+        Ok(image)
     }
 }

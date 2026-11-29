@@ -1,0 +1,76 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<protocol name="denial_exact_placement_v1">
+  <copyright>
+    Copyright 2026 Denial contributors
+    SPDX-License-Identifier: MIT
+  </copyright>
+  <interface name="denial_exact_placement_manager_v1" version="1">
+    <description summary="place subsurfaces by fractions of their parent">
+      wl_subsurface positions and wp_viewport destinations are whole logical
+      pixels. At a fractional output scale a client which draws in buffer
+      pixels cannot put a subsurface edge where its own composition would put
+      it. This protocol places a subsurface by a fraction of its parent's
+      surface size instead, so the edge lands where the parent's own pixels
+      do.
+    </description>
+    <enum name="error">
+      <entry name="placement_exists" value="1"
+             summary="the surface already has a placement object"/>
+    </enum>
+    <request name="destroy" type="destructor">
+      <description summary="release this manager binding">
+        Existing placement objects remain valid.
+      </description>
+    </request>
+    <request name="get_placement">
+      <description summary="create a placement for a subsurface">
+        A surface has at most one placement object; another request for it
+        raises placement_exists. The placement is used only while the
+        surface has the wl_subsurface role.
+      </description>
+      <arg name="id" type="new_id" interface="denial_exact_placement_v1"/>
+      <arg name="surface" type="object" interface="wl_surface"/>
+    </request>
+  </interface>
+
+  <interface name="denial_exact_placement_v1" version="1">
+    <description summary="a subsurface's position and size as a fraction of its parent">
+      The rectangle given here replaces the subsurface's position and the
+      destination size of its viewport when the compositor draws it. The
+      client keeps setting both as usual; they remain the surface's
+      position and size for input and for compositors without this protocol.
+    </description>
+    <enum name="error">
+      <entry name="invalid_grid" value="1"
+             summary="a grid dimension is zero or the rectangle is empty"/>
+    </enum>
+    <request name="destroy" type="destructor">
+      <description summary="return to the whole-pixel placement">
+        Double-buffered: from the surface's next commit the compositor uses
+        the position and viewport destination again.
+      </description>
+    </request>
+    <request name="set_rectangle">
+      <description summary="place the subsurface on a grid over its parent">
+        The parent's surface size is divided into grid_width columns and
+        grid_height rows. The subsurface's left edge lies x columns from the
+        parent's left edge and its top edge y rows from the parent's top
+        edge; it is width columns wide and height rows high. Edges may lie
+        outside the parent.
+
+        A client drawing its parent in buffer pixels passes the parent's
+        buffer size as the grid and its layers' pixel rectangles unchanged.
+
+        Double-buffered state, applied on the surface's commit like the
+        viewport destination; for a synchronized subsurface, with its
+        parent's commit.
+      </description>
+      <arg name="x" type="int"/>
+      <arg name="y" type="int"/>
+      <arg name="width" type="int"/>
+      <arg name="height" type="int"/>
+      <arg name="grid_width" type="uint"/>
+      <arg name="grid_height" type="uint"/>
+    </request>
+  </interface>
+</protocol>

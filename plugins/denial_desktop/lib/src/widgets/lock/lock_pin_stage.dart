@@ -200,7 +200,7 @@ class _MobileLockPinStageState extends ConsumerState<_MobileLockPinStage>
     final l10n = context.l10n;
     if (widget.interactive) {
       final groupKey = ref.watch(lockNotificationOpenProvider);
-      final opening = groupKey == null
+      final opening = groupKey == null || groupKey == mediaPlayerOpenKey
           ? null
           : ref.watch(
               desktopNotificationsProvider.select(
@@ -211,7 +211,20 @@ class _MobileLockPinStageState extends ConsumerState<_MobileLockPinStage>
                     .notification,
               ),
             );
-      _opens = opening == null ? null : notificationAppName(opening, l10n);
+      final player = groupKey == mediaPlayerOpenKey
+          ? ref.watch(
+              mediaPlaybackProvider.select(
+                (playback) => playback.value?.identity,
+              ),
+            )
+          : null;
+      _opens = opening != null
+          ? notificationAppName(opening, l10n)
+          : player == null
+          ? null
+          : player.isEmpty
+          ? l10n.mediaNowPlaying
+          : player;
     }
     final opens = _opens;
     final cooldownSeconds = (authentication.cooldown.inMilliseconds / 1000)

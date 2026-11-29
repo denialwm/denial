@@ -5,7 +5,7 @@ import 'mpris_playback_protocol.dart';
 
 /// Retains only the latest relevant fields signalled during one player read.
 /// The refresh still supplies untouched fields, including updated identity and
-/// capabilities. Storage stays bounded by the seven properties the shell uses.
+/// capabilities. Storage stays bounded by the eight properties the shell uses.
 final class MprisReadReconciliation {
   MprisReadReconciliation(this._current);
 
@@ -26,7 +26,8 @@ final class MprisReadReconciliation {
             (next.title != current.title ||
                 !identical(next.artists, current.artists) ||
                 next.album != current.album ||
-                next.artUrl != current.artUrl));
+                next.artUrl != current.artUrl ||
+                next.trackId != current.trackId));
     for (final name in mprisPlayerProperties) {
       final value = changed[name];
       if (value == null) continue;
@@ -67,6 +68,10 @@ final class MprisReadReconciliation {
       canGoPrevious: state.canGoPrevious,
       canPlay: state.canPlay,
       canPause: state.canPause,
+      desktopEntry: state.desktopEntry,
+      trackId: state.trackId,
+      canSeek: state.canSeek,
+      canRaise: state.canRaise,
     );
   }
 }

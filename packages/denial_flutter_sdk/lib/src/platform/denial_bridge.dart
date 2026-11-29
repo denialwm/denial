@@ -564,6 +564,7 @@ class DenialBridge {
     required bool suspendEnabled,
     required Duration suspendTimeout,
     required SuspendMode suspendMode,
+    IdleSleep idleSleep = IdleSleep.suspend,
     Duration? lockAfterScreenOff,
   }) => _session.setIdlePolicy(
     powerButtonAction: powerButtonAction,
@@ -575,6 +576,7 @@ class DenialBridge {
     suspendEnabled: suspendEnabled,
     suspendTimeout: suspendTimeout,
     suspendMode: suspendMode,
+    idleSleep: idleSleep,
     lockAfterScreenOff: lockAfterScreenOff,
   );
 

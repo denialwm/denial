@@ -1099,6 +1099,7 @@ impl OutputSwapchains {
         let mut outputs = Vec::with_capacity(plans.len());
         let mut allocated_bytes = 0u64;
         let mut hdr_displays = Vec::new();
+        let mut displays = Vec::new();
         for plan in plans {
             let scanout = scanouts
                 .iter()
@@ -1112,6 +1113,12 @@ impl OutputSwapchains {
             // A corrected, graded or HDR output renders off-screen; the copy
             // to scanout converts it, and captures read the untouched scene.
             let display_color = denial_color::output_color::read(&allocator.drm_fd, scanout.output.id);
+            displays.push(denial_color::output_color::ProfiledDisplay {
+                id: scanout.output.id,
+                name: scanout.output.name.clone(),
+                identity: display_color.identity.clone(),
+                profile: display_color.profile.clone(),
+            });
             let desktop_look = denial_color::output_color::desktop_lut().is_some();
             let mut hdr = display_color
                 .hdr
@@ -1197,6 +1204,7 @@ impl OutputSwapchains {
                                 scanout = ?pool.first().map(ScanoutBuffer::format),
                                 scene = ?pool.first().and_then(|buffer| buffer.render_target.as_ref()).map(|target| smithay::backend::allocator::Buffer::format(&target.dmabuf)),
                                 gamut_correction = display_color.correction.is_some(),
+                                icc_profile = display_color.profile.is_some(),
                                 hdr = hdr.is_some(),
                                 desktop_look,
                                 plane_colored,
@@ -1276,6 +1284,7 @@ impl OutputSwapchains {
             });
         }
         denial_color::output_color::set_hdr_displays(hdr_displays);
+        denial_color::output_color::set_displays(displays);
         Ok(Self { outputs })
     }
 

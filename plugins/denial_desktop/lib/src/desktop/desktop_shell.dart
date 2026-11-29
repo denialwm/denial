@@ -205,10 +205,8 @@ class _DesktopShellState extends ConsumerState<DesktopShell> {
       case DenialShellAction.clipboard:
         _toggleClipboardTray(event.monitorId);
       case DenialShellAction.screenshotPrepare:
-        final controller = ref.read(screenshotSelectionProvider.notifier);
-        if (controller.prepare(event.requestId)) {
-          ref.read(denialBridgeProvider).screenshotPrepared(event.requestId);
-        }
+        // The compositor keeps the cursor out of the frame it freezes.
+        ref.read(screenshotSelectionProvider.notifier).prepare(event.requestId);
       case DenialShellAction.screenshotTextureReady:
         final textureId = event.textureId;
         if (textureId != null) {

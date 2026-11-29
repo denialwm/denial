@@ -187,6 +187,9 @@ pub(super) use input_deck::{snapshot as input_deck_snapshot, synchronize_input_d
 #[path = "wayland_frontend/input_method.rs"]
 pub(super) mod input_method;
 #[cfg(feature = "flutter")]
+#[path = "wayland_frontend/exact_placement.rs"]
+mod exact_placement;
+#[cfg(feature = "flutter")]
 #[path = "wayland_frontend/insets.rs"]
 mod insets;
 #[path = "wayland_frontend/managed_window.rs"]
@@ -478,6 +481,9 @@ pub(super) struct WaylandFrontend {
     dmabuf_render_node: Option<DrmNode>,
     pending_dmabuf_imports: Vec<(Dmabuf, ImportNotifier)>,
     dmabuf_import_queue_saturated: bool,
+    /// A client destroyed a buffer since the renderer's dma-buf cache was
+    /// last pruned: its test import holds the buffer's memory until then.
+    destroyed_buffers_unpruned: bool,
     /// Surfaces with an attached buffer. Destroying a released buffer
     /// keeps its contents (wl_surface.attach), so only a null attach or
     /// the surface's destruction removes an entry.
@@ -718,6 +724,10 @@ pub(super) struct WaylandFrontend {
     idle_inhibitors: IdleInhibitors,
     #[cfg(feature = "flutter")]
     idle_inhibition_dirty: bool,
+    /// Windows were shown, hidden, opened or closed since bypass charging
+    /// last looked at which apps are on screen.
+    #[cfg(feature = "flutter")]
+    charge_hold_dirty: bool,
     #[cfg(feature = "flutter")]
     idle_inhibition_cached: bool,
     #[cfg(feature = "flutter")]
@@ -1098,6 +1108,9 @@ mod window_geometry_intent_tests {
 #[derive(Clone, Copy)]
 struct SurfaceTreeContext {
     location: Point<i32, Logical>,
+    /// The parent's unrounded rectangle; differs from `location` and its
+    /// viewport size only under an exact placement.
+    exact: (Point<f64, Logical>, Size<f64, Logical>),
     parent_surface_id: u64,
 }
 

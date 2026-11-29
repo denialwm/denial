@@ -7,15 +7,19 @@
 use super::color_space::{
     BT2020, Matrix, SRGB, SceneEncoding, Xy, bradford, invert, multiply, rgb_to_xyz, xyz,
 };
+use super::icc;
 use denial_core::topology::OutputId;
 use smithay::backend::drm::DrmDeviceFd;
 use smithay::reexports::drm::control::{Device, connector};
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 /// Displays this close to sRGB in every chromaticity are left untouched.
 const SRGB_TOLERANCE: f64 = 0.004;
+/// A profile whose gamut matrix is this close to identity is left untouched.
+const IDENTITY_TOLERANCE: f64 = 0.002;
 
 /// Linear-light sRGB-to-output matrix, column-major for a GLSL `mat3`.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -26,11 +30,16 @@ pub struct OutputColor {
     pub pq_white: f32,
 }
 
-/// What a display's EDID says about its color.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+/// What a display's EDID, and the ICC profile assigned to it, say about its
+/// color.
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct DisplayColor {
+    /// From the profile's matrix when it has one, otherwise from the EDID.
     pub correction: Option<OutputColor>,
     pub hdr: Option<HdrCapability>,
+    /// The EDID make, model and serial number (`display_identity`).
+    pub identity: Option<String>,
+    pub profile: Option<Arc<DisplayProfile>>,
 }
 
 /// A display that accepts BT.2100 PQ (CTA-861 HDR static metadata).
@@ -383,9 +392,198 @@ fn connector_edid(drm: &DrmDeviceFd, id: OutputId) -> Option<Vec<u8>> {
     None
 }
 
-/// Read the output's EDID: its correction, if it needs one, and its HDR.
+/// Read the output's EDID: its correction, if it needs one, its HDR and the
+/// ICC profile assigned to the display. A profile's matrix replaces the
+/// EDID's primaries.
 pub fn read(drm: &DrmDeviceFd, id: OutputId) -> DisplayColor {
-    connector_edid(drm, id).map_or_else(DisplayColor::default, |edid| from_edid(&edid))
+    let Some(edid) = connector_edid(drm, id) else {
+        return DisplayColor::default();
+    };
+    let mut color = from_edid(&edid);
+    color.identity = display_identity(&edid);
+    color.profile = color.identity.as_deref().and_then(display_profile);
+    if let Some(profile) = color.profile.as_deref()
+        && profile.profile.colorants.is_some()
+    {
+        color.correction = profile.correction;
+    }
+    color
+}
+
+/// The display's EDID make, model and serial number, joined by `/`, as
+/// `wl_output` names them: the key a profile follows from connector to
+/// connector. Two monitors of one model without serial numbers share it.
+pub fn display_identity(edid: &[u8]) -> Option<String> {
+    if edid.len() < 128 || edid[..8] != [0, 255, 255, 255, 255, 255, 255, 0] {
+        return None;
+    }
+    let vendor = u16::from_be_bytes([edid[8], edid[9]]);
+    let letters = [(vendor >> 10) & 31, (vendor >> 5) & 31, vendor & 31];
+    let make = if vendor & 0x8000 == 0 && letters.iter().all(|letter| (1..=26).contains(letter)) {
+        letters
+            .iter()
+            .map(|letter| char::from(b'A' + *letter as u8 - 1))
+            .collect()
+    } else {
+        format!("{vendor:04X}")
+    };
+    let mut model = format!("{:04X}", u16::from_le_bytes([edid[10], edid[11]]));
+    let number = u32::from_le_bytes([edid[12], edid[13], edid[14], edid[15]]);
+    let mut serial = (number != 0 && number != u32::MAX).then(|| number.to_string());
+    for descriptor in edid[54..126].chunks_exact(18) {
+        if descriptor[..3] != [0, 0, 0] || descriptor[4] != 0 {
+            continue;
+        }
+        let text = &descriptor[5..18];
+        let text = &text[..text.iter().position(|&b| b == b'\n').unwrap_or(text.len())];
+        let Some(text) = std::str::from_utf8(text)
+            .ok()
+            .filter(|text| text.bytes().all(|b| (0x20..=0x7e).contains(&b)))
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+        else {
+            continue;
+        };
+        match descriptor[3] {
+            0xfc => model = text.to_owned(),
+            0xff => serial = Some(text.to_owned()),
+            _ => {}
+        }
+    }
+    Some(match serial {
+        Some(serial) => format!("{make}/{model}/{serial}"),
+        None => format!("{make}/{model}"),
+    })
+}
+
+/// An ICC profile assigned to a display.
+#[derive(Debug, PartialEq)]
+pub struct DisplayProfile {
+    /// The file it was read from, as saved.
+    pub path: PathBuf,
+    pub profile: icc::Profile,
+    /// The gamut change its matrix asks for; None without a matrix or when
+    /// the display matches sRGB.
+    pub correction: Option<OutputColor>,
+}
+
+impl DisplayProfile {
+    pub fn new(path: PathBuf, profile: icc::Profile) -> Self {
+        let correction = profile
+            .srgb_to_display()
+            .filter(|matrix| {
+                (0..3).any(|row| {
+                    (0..3).any(|column| {
+                        let identity = if row == column { 1.0 } else { 0.0 };
+                        (matrix[row][column] - identity).abs() > IDENTITY_TOLERANCE
+                    })
+                })
+            })
+            .map(|matrix| OutputColor {
+                matrix: column_major(matrix),
+                pq_white: 0.0,
+            });
+        Self {
+            path,
+            profile,
+            correction,
+        }
+    }
+}
+
+/// Assigned profiles by display identity.
+static PROFILES: Mutex<BTreeMap<String, Arc<DisplayProfile>>> = Mutex::new(BTreeMap::new());
+
+pub fn display_profile(identity: &str) -> Option<Arc<DisplayProfile>> {
+    PROFILES
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(identity)
+        .cloned()
+}
+
+pub fn set_display_profile(identity: &str, profile: Option<DisplayProfile>) {
+    let mut profiles = PROFILES.lock().unwrap_or_else(PoisonError::into_inner);
+    match profile {
+        Some(profile) => profiles.insert(identity.to_owned(), Arc::new(profile)),
+        None => profiles.remove(identity),
+    };
+}
+
+/// One output as the output pools were last built, with its display's
+/// identity and profile.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ProfiledDisplay {
+    pub id: OutputId,
+    pub name: String,
+    pub identity: Option<String>,
+    pub profile: Option<Arc<DisplayProfile>>,
+}
+
+static DISPLAYS: Mutex<Vec<ProfiledDisplay>> = Mutex::new(Vec::new());
+
+pub fn displays() -> Vec<ProfiledDisplay> {
+    DISPLAYS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone()
+}
+
+pub fn set_displays(displays: Vec<ProfiledDisplay>) {
+    *DISPLAYS.lock().unwrap_or_else(PoisonError::into_inner) = displays;
+}
+
+/// Where a display's calibration curves went, as the gamma controller last
+/// applied them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CalibrationStatus {
+    /// In the output's `GAMMA_LUT`.
+    GammaLut,
+    /// The driver refused the table.
+    Refused,
+    /// The output's CRTC has no `GAMMA_LUT`.
+    NoGammaLut,
+}
+
+impl CalibrationStatus {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::GammaLut => "gamma_lut",
+            Self::Refused => "refused",
+            Self::NoGammaLut => "no_gamma_lut",
+        }
+    }
+}
+
+static CALIBRATION_STATUS: Mutex<Vec<(OutputId, CalibrationStatus)>> = Mutex::new(Vec::new());
+
+pub fn set_calibration_status(status: Vec<(OutputId, CalibrationStatus)>) {
+    *CALIBRATION_STATUS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner) = status;
+}
+
+pub fn calibration_status(id: OutputId) -> Option<CalibrationStatus> {
+    CALIBRATION_STATUS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .iter()
+        .find(|(output, _)| *output == id)
+        .map(|&(_, status)| status)
+}
+
+/// The profile whose curves the output's `GAMMA_LUT` carries: its display's,
+/// while correction is on and the output shows SDR.
+pub fn calibration(id: OutputId) -> Option<Arc<DisplayProfile>> {
+    if !correction_enabled() || hdr_output(id).is_some() {
+        return None;
+    }
+    DISPLAYS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .iter()
+        .find(|display| display.id == id)
+        .and_then(|display| display.profile.clone())
 }
 
 /// The lowest refresh rate the panel's EDID range limits allow, in Hz: the
@@ -439,7 +637,11 @@ fn from_edid(edid: &[u8]) -> DisplayColor {
         max_frame_average: average,
         min_luminance: min,
     });
-    DisplayColor { correction, hdr }
+    DisplayColor {
+        correction,
+        hdr,
+        ..DisplayColor::default()
+    }
 }
 
 fn column_major(matrix: Matrix) -> [f32; 9] {
@@ -612,6 +814,69 @@ mod tests {
         edid[76] = 1;
         assert_eq!(edid_minimum_refresh(&edid), Some(303));
         assert_eq!(edid_minimum_refresh(&edid[..100]), None);
+    }
+
+    #[test]
+    fn a_display_is_known_by_make_model_and_serial() {
+        let mut edid = edid_with(QD_OLED);
+        // "AOC", product 0x2770, serial number 4660.
+        edid[8..16].copy_from_slice(&[0x05, 0xe3, 0x70, 0x27, 0x34, 0x12, 0, 0]);
+        assert_eq!(display_identity(&edid).as_deref(), Some("AOC/2770/4660"));
+        let mut name = [0u8; 18];
+        name[3] = 0xfc;
+        name[5..18].copy_from_slice(b"AG276QZD2\n   ");
+        edid[54..72].copy_from_slice(&name);
+        let mut serial = [0u8; 18];
+        serial[3] = 0xff;
+        serial[5..18].copy_from_slice(b"QZD2401000123");
+        edid[72..90].copy_from_slice(&serial);
+        assert_eq!(
+            display_identity(&edid).as_deref(),
+            Some("AOC/AG276QZD2/QZD2401000123")
+        );
+        edid[12..16].fill(0);
+        edid[72..90].fill(0);
+        assert_eq!(display_identity(&edid).as_deref(), Some("AOC/AG276QZD2"));
+        assert_eq!(display_identity(&edid[..100]), None);
+    }
+
+    #[test]
+    fn a_profile_matrix_corrects_only_a_display_that_differs_from_srgb() {
+        use crate::icc::tests::{gamma_tag, matrix_profile};
+        let profile = |primaries| {
+            let data = matrix_profile(primaries, gamma_tag(2.2), Vec::new());
+            DisplayProfile::new("/test.icc".into(), icc::parse(&data).unwrap())
+        };
+        assert_eq!(profile(SRGB).correction, None);
+        let wide = profile(QD_OLED)
+            .correction
+            .expect("wide gamut needs correction");
+        let edid = from_edid(&edid_with(QD_OLED)).correction.unwrap();
+        // The profile and the EDID describe the same display.
+        for (a, b) in wide.matrix.iter().zip(edid.matrix) {
+            assert!((a - b).abs() < 2e-3, "{wide:?} {edid:?}");
+        }
+    }
+
+    #[test]
+    fn calibration_follows_the_output_it_was_built_for() {
+        use crate::icc::tests::{gamma_tag, matrix_profile};
+        let data = matrix_profile(SRGB, gamma_tag(2.4), Vec::new());
+        let profile = Arc::new(DisplayProfile::new(
+            "/test.icc".into(),
+            icc::parse(&data).unwrap(),
+        ));
+        let output = OutputId(91);
+        set_displays(vec![ProfiledDisplay {
+            id: output,
+            name: "DP-9".into(),
+            identity: Some("AOC/2770".into()),
+            profile: Some(Arc::clone(&profile)),
+        }]);
+        assert!(calibration(output).is_some_and(|found| Arc::ptr_eq(&found, &profile)));
+        assert!(calibration(OutputId(92)).is_none());
+        set_displays(Vec::new());
+        assert!(calibration(output).is_none());
     }
 
     #[test]

@@ -136,6 +136,9 @@ class AppLocalizationsZh extends AppLocalizations {
   String get batteryIdle => '空闲';
 
   @override
+  String get batteryNotCharging => '未在充电';
+
+  @override
   String batteryLowNotificationBody(int percent) {
     return '电池电量仅剩 $percent%。请连接充电器。';
   }

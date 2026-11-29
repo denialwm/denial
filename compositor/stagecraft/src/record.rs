@@ -648,9 +648,19 @@ impl Placement {
 
 /// `clips` as few as the shaders need, into `out`: hard-edged rectangles
 /// whose space is scale and translation of the scene intersect exactly into
-/// one, dropped when it holds all of `screen` (scene coordinates). Rounded
-/// and rotated clips are kept as they are.
-pub(super) fn reduce_clips(clips: &[Clip], screen: Option<[f32; 4]>, out: &mut Vec<Clip>) {
+/// one, dropped when it holds all of `screen` (scene coordinates) to within
+/// `slack` scene units. Rounded and rotated clips are kept as they are.
+///
+/// Clips come in the shell's logical units and reach the scene through its
+/// scale in single precision: a clip of the whole screen at 1.5 ends at
+/// 3391.9998 of 3392 pixels. Kept, it would leave the outermost pixels a
+/// hair of coverage short, and every window it holds would be no cover.
+pub(super) fn reduce_clips(
+    clips: &[Clip],
+    screen: Option<[f32; 4]>,
+    slack: f32,
+    out: &mut Vec<Clip>,
+) {
     out.clear();
     let mut merged: Option<[f32; 4]> = None;
     for clip in clips {
@@ -691,7 +701,10 @@ pub(super) fn reduce_clips(clips: &[Clip], screen: Option<[f32; 4]>, out: &mut V
         return;
     };
     let covers_screen = screen.is_some_and(|screen| {
-        rect[0] <= screen[0] && rect[1] <= screen[1] && rect[2] >= screen[2] && rect[3] >= screen[3]
+        rect[0] <= screen[0] + slack
+            && rect[1] <= screen[1] + slack
+            && rect[2] >= screen[2] - slack
+            && rect[3] >= screen[3] - slack
     });
     if !covers_screen {
         out.push(Clip {
@@ -1934,6 +1947,38 @@ pub(super) mod tests {
         assert_eq!((b, records.len()), (ClipSpan { first: 2, count: 1 }, 3));
         let c = intern_clips(&[clip(5.0)], b, &mut records);
         assert_eq!((c, records.len()), (ClipSpan { first: 3, count: 1 }, 4));
+    }
+
+    #[test]
+    fn a_logical_clip_of_the_whole_screen_is_dropped() {
+        // As Endfield's window came: the screen in logical units of a 1.5
+        // scale, which single precision brings back to 3391.9998 pixels.
+        let scale = 2.0 / 3.0;
+        let logical = Clip {
+            scene_to_clip: Matrix3([scale, 0.0, 0.0, 0.0, scale, 0.0, 0.0, 0.0, 1.0]),
+            rect: Rect {
+                left: 0.0,
+                top: 0.0,
+                right: 3392.0 / 1.5,
+                bottom: 2400.0 / 1.5,
+            },
+            radii: [[0.0; 2]; 4],
+            path: None,
+        };
+        let screen = Some([-0.0, 0.0, 3392.0, 2400.0]);
+        let mut out = Vec::new();
+        reduce_clips(&[logical], screen, 1.0 / 64.0, &mut out);
+        assert!(out.is_empty());
+        // A clip that does leave pixels out is kept.
+        let short = Clip {
+            rect: Rect {
+                right: 3391.0 / 1.5,
+                ..logical.rect
+            },
+            ..logical
+        };
+        reduce_clips(&[short], screen, 1.0 / 64.0, &mut out);
+        assert_eq!(out.len(), 1);
     }
 
     fn apply(m: &Matrix3, x: f32, y: f32) -> (f32, f32) {

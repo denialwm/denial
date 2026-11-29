@@ -35,17 +35,18 @@ for variable in \
   [[ -n "${!variable:-}" ]] || fail "$variable is not set"
 done
 if [[ "$architecture" == aarch64 ]]; then
-  [[ -f "${DENIAL_ARM64_SYSROOT:-}/usr/lib/libc.so.6" ]] \
-    || fail 'DENIAL_ARM64_SYSROOT must name the Arch Linux ARM root the build linked against'
+  [[ -f "${DENIAL_ARM64_SYSROOT:-}/usr/lib/libc.so.6" \
+    && -d "${DENIAL_ARM64_SYSROOT:-}/var/lib/pacman/local" ]] \
+    || fail 'DENIAL_ARM64_SYSROOT must name the Arch Linux ARM root the build linked against, kept by tools/alarm-sysroot'
 fi
 
-# One digest over the files and links of the root the aarch64 build linked
-# against.
+# One digest over the packages of the root the aarch64 build linked against:
+# tools/alarm-sysroot keeps it with pacman, whose database names each
+# package's version and build. Some of its files only root reads.
 sysroot_sha256() {
   (
-    cd "$DENIAL_ARM64_SYSROOT"
-    find . -type f -print0 | LC_ALL=C sort -z | xargs -0 -r sha256sum --
-    find . -type l -printf '%p -> %l\n' | LC_ALL=C sort
+    cd "$DENIAL_ARM64_SYSROOT/var/lib/pacman/local"
+    find . -name desc -print0 | LC_ALL=C sort -z | xargs -0 -r sha256sum --
   ) | sha256sum | awk '{ print $1 }'
 }
 

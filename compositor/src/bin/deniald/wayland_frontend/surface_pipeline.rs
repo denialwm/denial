@@ -169,6 +169,28 @@ fn surface_crop_to_buffer(
 
 /// Dart lays a texture out from its published buffer size and source crop,
 /// while the engine samples whichever buffer is current when it rasterizes.
+/// A surface's rectangle in its tree, unrounded: a subsurface with an exact
+/// placement takes its rectangle on the parent's grid, any other surface its
+/// whole-pixel offset from the parent's unrounded origin.
+#[cfg(feature = "flutter")]
+fn exact_rect(
+    surface: &WlSurface,
+    root: &WlSurface,
+    states: &smithay::wayland::compositor::SurfaceData,
+    view: &smithay::backend::renderer::utils::SurfaceView,
+    parent: &SurfaceTreeContext,
+) -> (Point<f64, Logical>, Size<f64, Logical>) {
+    let (origin, size) = parent.exact;
+    if surface != root
+        && size.w > 0.0
+        && size.h > 0.0
+        && let Some(rect) = super::exact_placement::current(states)
+    {
+        return rect.place(origin, size);
+    }
+    (origin + view.offset.to_f64(), view.dst.to_f64())
+}
+
 /// Clients that crop an over-allocated buffer through wp_viewport (Chromium
 /// does during and after interactive resizes) reallocate without changing the
 /// visible size, so one buffer could be stretched into another's layout.
@@ -825,7 +847,7 @@ impl WaylandFrontend {
         &mut self,
         renderer: &mut GlesRenderer,
     ) -> Result<(), Box<dyn Error>> {
-        if self.pending_dmabuf_imports.is_empty() {
+        if self.pending_dmabuf_imports.is_empty() && !self.destroyed_buffers_unpruned {
             return Ok(());
         }
         for (dmabuf, notifier) in self.pending_dmabuf_imports.drain(..) {
@@ -850,10 +872,18 @@ impl WaylandFrontend {
         // explicit cleanup here, every client buffer ever validated remains
         // resident through the renderer's dma-buf cache for the lifetime of
         // the compositor.
+        // A destroyed buffer prunes too: the next import may be long after.
         renderer.cleanup_texture_cache()?;
+        self.destroyed_buffers_unpruned = false;
         self.dmabuf_import_queue_saturated = false;
         self.display_handle.flush_clients()?;
         Ok(())
+    }
+
+    /// A client destroyed a buffer: the next loop pass prunes the test
+    /// imports of destroyed buffers.
+    pub fn buffer_destroyed(&mut self) {
+        self.destroyed_buffers_unpruned = true;
     }
 
     /// Queues a client buffer for a test import on the next loop pass.
@@ -910,6 +940,7 @@ impl WaylandFrontend {
             root,
             SurfaceTreeContext {
                 location: origin,
+                exact: (origin.to_f64(), Size::default()),
                 parent_surface_id: root_parent_surface_id,
             },
             |surface, states, context| {
@@ -927,6 +958,7 @@ impl WaylandFrontend {
                         };
                         TraversalAction::DoChildren(SurfaceTreeContext {
                             location: saturating_point_add(context.location, view.offset),
+                            exact: exact_rect(surface, root, states, &view, context),
                             parent_surface_id: surface_id,
                         })
                     }
@@ -951,7 +983,7 @@ impl WaylandFrontend {
                     return;
                 }
 
-                let location = saturating_point_add(context.location, view.offset);
+                let (location, size) = exact_rect(surface, root, states, &view, context);
                 let transform = renderer_state.buffer_transform();
                 let scale = renderer_state.buffer_scale().max(1);
                 let source = renderer_state
@@ -1066,10 +1098,10 @@ impl WaylandFrontend {
                     texture_id,
                     width,
                     height,
-                    surface_x: f64::from(location.x),
-                    surface_y: f64::from(location.y),
-                    surface_width: f64::from(view.dst.w),
-                    surface_height: f64::from(view.dst.h),
+                    surface_x: location.x,
+                    surface_y: location.y,
+                    surface_width: size.w,
+                    surface_height: size.h,
                     texture_source_x: source.loc.x,
                     texture_source_y: source.loc.y,
                     texture_source_width: source.size.w,
@@ -1235,10 +1267,11 @@ impl WaylandFrontend {
             };
             let expects_sample = self.scene_layer_surface_roots.contains(&window_id)
                 || self.window_expects_sample(window_id);
-            let Some(frame) = self.external_texture_frame(surface_id, expects_sample) else {
+            let Some(mut frame) = self.external_texture_frame(surface_id, expects_sample) else {
                 self.scene_textures_scratch = textures;
                 return None;
             };
+            frame.hidden = !expects_sample;
             textures.push(frame);
         }
         Some(textures)
@@ -1437,10 +1470,11 @@ impl WaylandFrontend {
                 for layer in &previous.surfaces {
                     if layer.texture_id > 0 {
                         surface_windows.insert(layer.surface_id, stable_id);
-                        if let Some(frame) = self.external_texture_frame(
-                            layer.surface_id,
-                            self.window_expects_sample(stable_id),
-                        ) {
+                        let shown = self.window_expects_sample(stable_id);
+                        if let Some(mut frame) =
+                            self.external_texture_frame(layer.surface_id, shown)
+                        {
+                            frame.hidden = !shown;
                             textures.push(frame);
                         }
                     }
@@ -1482,6 +1516,7 @@ impl WaylandFrontend {
             // Until Dart publishes its first visibility snapshot, preserve
             // the conservative sampled-texture lifetime contract.
             let expects_sample = self.window_expects_sample(stable_id);
+            let first_texture = textures.len();
             self.append_surface_tree(
                 &surface,
                 (0, 0).into(),
@@ -1523,6 +1558,9 @@ impl WaylandFrontend {
                     &mut layers,
                     &mut textures,
                 );
+            }
+            for texture in &mut textures[first_texture..] {
+                texture.hidden = !expects_sample;
             }
 
             let frame = self.project_mobile_inset(window, content, &mut layers, &mut textures);
@@ -2039,6 +2077,7 @@ impl WaylandFrontend {
                 app_id.push_str("denia-systemui-input-method");
                 layers.clear();
                 let expects_sample = self.window_expects_sample(stable_id);
+                let first_texture = textures.len();
                 self.append_surface_tree(
                     surface,
                     (0, 0).into(),
@@ -2047,6 +2086,9 @@ impl WaylandFrontend {
                     &mut layers,
                     &mut textures,
                 );
+                for texture in &mut textures[first_texture..] {
+                    texture.hidden = !expects_sample;
+                }
                 if layers.is_empty() {
                     continue;
                 }

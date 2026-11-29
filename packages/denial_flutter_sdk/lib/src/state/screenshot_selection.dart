@@ -19,7 +19,9 @@ class ScreenshotSelectionSession {
   final Offset? anchor;
   final Offset? current;
 
-  bool get hidesCursor => phase == ScreenshotSelectionPhase.preparing;
+  /// The compositor keeps the cursor out of every screenshot frame itself.
+  @Deprecated('The compositor holds the cursor back for screenshots.')
+  bool get hidesCursor => false;
 
   Rect? get selection {
     final start = anchor;

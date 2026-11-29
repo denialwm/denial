@@ -38,6 +38,9 @@ abstract final class ShellTelemetryColors {
   static const Color chargingPps = Color(0xffbd8cff);
   static const Color chargingPd = Color(0xff7aa8ff);
   static const Color charging = Color(0xff78dce8);
+
+  /// A battery held on the charger: the charger runs the device.
+  static const Color held = charging;
   static const Color warning = Color(0xffffd166);
   static const Color danger = Color(0xffff6b6b);
   static const Color discharge = Color(0xffffa657);

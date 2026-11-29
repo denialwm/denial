@@ -197,6 +197,7 @@ class _NotificationCenterHeader extends StatelessWidget {
             ),
           ),
         const Spacer(),
+        const _ScreenRecordingButton(),
         _CenterIconButton(
           label: policyLoaded
               ? (doNotDisturb
@@ -218,6 +219,34 @@ class _NotificationCenterHeader extends StatelessWidget {
           onPressed: onClearAll,
         ),
       ],
+    );
+  }
+}
+
+/// Starts or stops a screen recording, as the shade's tile does. Without the
+/// optional `screen-record` program there is nothing to record with and no
+/// button.
+class _ScreenRecordingButton extends ConsumerWidget {
+  const _ScreenRecordingButton();
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final recording = ref.watch(screenRecordingProvider);
+    if (!recording.available) return const SizedBox.shrink();
+    final l10n = context.l10n;
+    return Padding(
+      padding: const EdgeInsetsDirectional.only(end: 7),
+      child: _CenterIconButton(
+        label: recording.recording
+            ? l10n.quickSettingsRecording
+            : l10n.quickSettingsScreenRecording,
+        icon: recording.recording
+            ? Icons.stop_circle_rounded
+            : Icons.radio_button_checked_rounded,
+        active: recording.recording,
+        enabled: !recording.busy,
+        onPressed: () => ref.read(screenRecordingProvider.notifier).toggle(),
+      ),
     );
   }
 }

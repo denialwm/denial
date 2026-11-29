@@ -62,13 +62,75 @@ pub(super) enum FrameAction {
     Render { flutter_output: Option<OutputId> },
 }
 
+/// Where an output frame shows the cursor. Every capture of the frame on
+/// screen, Denial's own screenshots and Wayland clients alike, asks this one
+/// question before it takes the pixels.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) enum FrameCursor {
+    /// The cursor is not on this output, or nothing shows one.
+    #[default]
+    Absent,
+    /// The scene drew the cursor into the image.
+    Image,
+    /// The cursor plane shows it, outside the image.
+    Plane,
+    /// A capture that wants no cursor held it back for this frame.
+    Withheld,
+}
+
+impl FrameCursor {
+    /// Whether a capture that does or does not want the cursor can take this
+    /// frame as it is.
+    pub(crate) fn serves(self, wants_cursor: bool) -> bool {
+        match self {
+            Self::Absent => true,
+            Self::Image => wants_cursor,
+            Self::Plane | Self::Withheld => !wants_cursor,
+        }
+    }
+}
+
+/// What the captures waiting on each output need from the cursor.
+#[derive(Debug, Default)]
+pub(crate) struct CaptureCursorDemand {
+    with_cursor: Vec<OutputId>,
+    without_cursor: Vec<OutputId>,
+}
+
+impl CaptureCursorDemand {
+    pub(crate) fn want(&mut self, output: OutputId, wants_cursor: bool) {
+        let outputs = if wants_cursor {
+            &mut self.with_cursor
+        } else {
+            &mut self.without_cursor
+        };
+        if !outputs.contains(&output) {
+            outputs.push(output);
+        }
+    }
+
+    pub(crate) fn wants_cursor(&self, output: OutputId) -> bool {
+        self.with_cursor.contains(&output)
+    }
+
+    pub(crate) fn wants_none(&self, output: OutputId) -> bool {
+        self.without_cursor.contains(&output)
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct OutputFrameRequest {
     pub(super) tick: FrameTick,
     pub(super) dirty_serial: u64,
     pub(super) lock_frame_token: u64,
     pub(super) fingerprint_epoch: u64,
-    pub(super) hardware_cursor: bool,
+    pub(super) cursor: FrameCursor,
+}
+
+impl OutputFrameRequest {
+    pub(super) fn hardware_cursor(&self) -> bool {
+        self.cursor == FrameCursor::Plane
+    }
 }
 
 #[derive(Debug, Default)]
@@ -640,7 +702,7 @@ impl FrameScheduler {
                 dirty_serial: dirty.serial,
                 lock_frame_token: 0,
                 fingerprint_epoch: 0,
-                hardware_cursor: false,
+                cursor: Default::default(),
             });
             self.render_texture_ids
                 .extend(dirty.texture_ids.keys().copied());
@@ -1317,5 +1379,32 @@ mod tests {
             scheduler.render_requests()[0].tick.render_deadline,
             now + interval * 2
         );
+    }
+
+    #[test]
+    fn a_capture_takes_only_frames_that_show_the_cursor_as_it_asked() {
+        use FrameCursor::*;
+        for (cursor, with, without) in [
+            (Absent, true, true),
+            (Image, true, false),
+            (Plane, false, true),
+            (Withheld, false, true),
+        ] {
+            assert_eq!(cursor.serves(true), with, "{cursor:?} with cursor");
+            assert_eq!(cursor.serves(false), without, "{cursor:?} without cursor");
+        }
+    }
+
+    #[test]
+    fn capture_demand_keeps_each_output_once_per_wish() {
+        let mut demand = CaptureCursorDemand::default();
+        demand.want(OutputId(1), false);
+        demand.want(OutputId(1), false);
+        demand.want(OutputId(2), true);
+        assert!(demand.wants_none(OutputId(1)));
+        assert!(!demand.wants_cursor(OutputId(1)));
+        assert!(demand.wants_cursor(OutputId(2)));
+        assert!(!demand.wants_none(OutputId(3)));
+        assert_eq!(demand.without_cursor.len(), 1);
     }
 }

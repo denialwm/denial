@@ -35,6 +35,10 @@ class ExpandedNotificationGroups extends Notifier<Set<String>> {
 }
 
 /// The group a lock-screen tap asked to open once the session unlocks.
+/// The lock-open request for the playing media's app, beside group keys.
+/// No notification group key contains a NUL after `media`.
+const mediaPlayerOpenKey = 'media\u0000player';
+
 final lockNotificationOpenProvider =
     NotifierProvider<LockNotificationOpen, String?>(LockNotificationOpen.new);
 

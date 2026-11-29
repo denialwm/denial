@@ -115,14 +115,14 @@ fn rig(slices: usize, bottom_up: bool) -> Rig {
     let gbm = GbmDevice::new(DrmDeviceFd::new(smithay::utils::DeviceFd::from(fd))).expect("GBM");
     let target_buffer = allocate(&gbm);
     let target = gpu
-        .import(&target_buffer.export().unwrap(), Usage::Target)
+        .import(&target_buffer.export().unwrap(), Usage::Target, None)
         .expect("target import");
     let slices = (0..slices)
         .map(|_| {
             let mut buffer = allocate(&gbm);
             fill(&mut buffer, |y| if bottom_up { H - 1 - y } else { y });
             let image = gpu
-                .import(&buffer.export().unwrap(), Usage::Sampled)
+                .import(&buffer.export().unwrap(), Usage::Sampled, None)
                 .expect("slice import");
             (buffer, image)
         })
@@ -2472,7 +2472,7 @@ fn a_frame_copies_earlier_changes_from_the_shown_buffer() {
     let shown_buffer = allocate(&gbm);
     let shown = rig
         .gpu
-        .import(&shown_buffer.export().unwrap(), Usage::Target)
+        .import(&shown_buffer.export().unwrap(), Usage::Target, None)
         .expect("second target import");
     assert!(
         rig.target.copyable && shown.copyable,

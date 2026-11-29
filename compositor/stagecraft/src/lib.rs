@@ -847,7 +847,7 @@ impl SceneComposer {
     /// Imports the output buffer the engine renders into as `framebuffer`.
     /// A buffer that cannot be imported keeps its frames on GLES.
     pub fn add_target(&self, framebuffer: u32, dmabuf: &Dmabuf) {
-        match self.gpu.import(dmabuf, Usage::Target) {
+        match self.gpu.import(dmabuf, Usage::Target, None) {
             Ok(image) => {
                 lock(&self.state).targets.insert(framebuffer, image);
             }
@@ -1076,7 +1076,7 @@ impl SceneComposer {
                 .ok()?;
             let imported = self
                 .gpu
-                .import(&dmabuf, Usage::Sampled)
+                .import(&dmabuf, Usage::Sampled, None)
                 .map_err(|error| error.to_string())
                 .and_then(|image| {
                     display
@@ -2184,7 +2184,9 @@ impl SceneComposer {
         if let Some(import) = state.clients.get(&weak) {
             return Ok(Resolved::Read(Arc::clone(&import.image)));
         }
-        let image = match self.gpu.import(dmabuf, Usage::Sampled) {
+        // A buffer keeps the matrix of its first import.
+        let matrix = sampled.source.color().and_then(|color| color.ycbcr);
+        let image = match self.gpu.import(dmabuf, Usage::Sampled, matrix) {
             Ok(image) => image,
             Err(error) => {
                 tracing::debug!(%error, "client buffer copied by GLES for Stagecraft");
@@ -2687,10 +2689,14 @@ impl SceneComposer {
             // stored once in the frame's clip buffer; consecutive entries
             // with the same clips share them.
             let screen = record::screen_in_scene(&scene.output_from_scene, (width, height));
+            // A 64th of a pixel: far below what an edge's coverage shows.
+            let slack = screen.map_or(0.0, |screen| {
+                (screen[2] - screen[0]) / width.max(1) as f32 / 64.0
+            });
             let mut reduced = Vec::new();
             let mut last_clips = ClipSpan::default();
             let mut reduce = |range: std::ops::Range<usize>, records: &mut Vec<ClipRecord>| {
-                record::reduce_clips(&scene.clips[range], screen, &mut reduced);
+                record::reduce_clips(&scene.clips[range], screen, slack, &mut reduced);
                 last_clips = record::intern_clips(&reduced, last_clips, records);
                 last_clips
             };
@@ -2770,6 +2776,24 @@ impl SceneComposer {
                         staged.note_cover(&draw, (width, height), || {
                             draw.why_no_cover(opaque, None, (width, height))
                         });
+                        // Diagnostic: the first few clips that keep a client over
+                        // the whole output from covering it.
+                        if staged.full_cover == Some(Some("clipped")) {
+                            static SEEN: std::sync::atomic::AtomicU32 =
+                                std::sync::atomic::AtomicU32::new(0);
+                            if SEEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 6 {
+                                info!(
+                                    texture_id,
+                                    clips = ?&scene.clips[local.clips.clone()],
+                                    screen = ?record::screen_in_scene(&scene.output_from_scene, (width, height)),
+                                    output_from_scene = ?scene.output_from_scene,
+                                    scene_from_local = ?local.scene_from_local,
+                                    bounds = ?bounds,
+                                    placement = ?client.placement,
+                                    "a clipped client over the whole output"
+                                );
+                            }
+                        }
                         let index = staged.draws.len() as u32;
                         staged.client_draws.push((
                             crate::native_window::surface_texture(
@@ -2868,6 +2892,23 @@ impl SceneComposer {
                             (Some(_), Some(_)) => Some("window over a material"),
                             (Some(_), None) => draw.why_no_cover(opaque, surface, (width, height)),
                         });
+                        // Diagnostic, as for textures.
+                        if staged.full_cover == Some(Some("clipped")) {
+                            static SEEN: std::sync::atomic::AtomicU32 =
+                                std::sync::atomic::AtomicU32::new(0);
+                            if SEEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 6 {
+                                info!(
+                                    texture_id,
+                                    clips = ?&scene.clips[local.clips.clone()],
+                                    screen = ?record::screen_in_scene(&scene.output_from_scene, (width, height)),
+                                    output_from_scene = ?scene.output_from_scene,
+                                    scene_from_local = ?local.scene_from_local,
+                                    bounds = ?style.bounds,
+                                    content = ?style.content_bounds,
+                                    "a clipped window over the whole output"
+                                );
+                            }
+                        }
                         if image.is_some() {
                             staged.client_draws.push((
                                 crate::native_window::surface_texture(

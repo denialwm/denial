@@ -3,6 +3,13 @@ import 'package:denial_desktop/src/state/reference_shell_metrics.dart';
 
 import 'dart:async';
 
+import 'package:flutter/gestures.dart'
+    show
+        GestureDisposition,
+        HorizontalDragGestureRecognizer,
+        PointerEvent,
+        PointerUpEvent,
+        TapGestureRecognizer;
 import 'package:flutter/material.dart' show Icons;
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
@@ -13,6 +20,8 @@ import 'package:denial_flutter_sdk/input.dart';
 import 'package:denial_flutter_sdk/models.dart';
 import 'package:denial_flutter_sdk/settings.dart';
 import 'package:denial_flutter_sdk/state.dart';
+import 'package:denial_flutter_sdk/system_services.dart'
+    show MprisPlaybackState, mediaPlayerServiceProvider;
 import 'package:denial_flutter_sdk/surfaces.dart' show ShellScaleViewport;
 import 'package:denial_flutter_sdk/glass_configuration.dart';
 import 'package:denial_flutter_sdk/motion.dart';
@@ -23,7 +32,8 @@ import 'mobile_ui_metrics.dart';
 import 'notification_media.dart';
 import 'notification_open.dart';
 
-export 'notification_open.dart' show openLockNotification, openNotification;
+export 'notification_open.dart'
+    show openLockNotification, openMediaPlayer, openNotification;
 
 import 'package:denial_flutter_sdk/effects.dart';
 import 'package:denial_flutter_sdk/rendering.dart'
@@ -38,6 +48,7 @@ part 'notification_card_controls.dart';
 part 'notification_transition.dart';
 part 'mobile_notification_banner.dart';
 part 'mobile_notification_card.dart';
+part 'mobile_media_card.dart';
 
 class NotificationBannerLayer extends ConsumerWidget {
   const NotificationBannerLayer({super.key, this.mobile = false});

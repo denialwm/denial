@@ -15,6 +15,7 @@ const mprisPlayerProperties = {
   'CanGoPrevious',
   'CanPlay',
   'CanPause',
+  'CanSeek',
 };
 
 MprisPlaybackState? parseMprisPlaybackState(
@@ -54,6 +55,10 @@ MprisPlaybackState? parseMprisPlaybackState(
     canGoPrevious: _boolean(player['CanGoPrevious']),
     canPlay: _boolean(player['CanPlay']),
     canPause: _boolean(player['CanPause']),
+    desktopEntry: _desktopEntry(root['DesktopEntry']),
+    trackId: metadata.trackId,
+    canSeek: _boolean(player['CanSeek']),
+    canRaise: _boolean(root['CanRaise']),
   );
 }
 
@@ -71,13 +76,15 @@ MprisPlaybackState? applyMprisPlayerProperties(
   final previousValue = changed['CanGoPrevious'];
   final playValue = changed['CanPlay'];
   final pauseValue = changed['CanPause'];
+  final seekValue = changed['CanSeek'];
   if (metadataValue == null &&
       positionValue == null &&
       statusValue == null &&
       nextValue == null &&
       previousValue == null &&
       playValue == null &&
-      pauseValue == null) {
+      pauseValue == null &&
+      seekValue == null) {
     return null;
   }
   final metadata = metadataValue == null
@@ -92,6 +99,8 @@ MprisPlaybackState? applyMprisPlayerProperties(
       : _boolean(previousValue);
   final canPlay = playValue == null ? current.canPlay : _boolean(playValue);
   final canPause = pauseValue == null ? current.canPause : _boolean(pauseValue);
+  final canSeek = seekValue == null ? current.canSeek : _boolean(seekValue);
+  final trackId = metadata?.trackId ?? current.trackId;
   final lengthMicros = metadata?.lengthMicros ?? current.length.inMicroseconds;
   final title = metadata?.title ?? current.title;
   final album = metadata?.album ?? current.album;
@@ -107,6 +116,8 @@ MprisPlaybackState? applyMprisPlayerProperties(
       canGoPrevious == current.canGoPrevious &&
       canPlay == current.canPlay &&
       canPause == current.canPause &&
+      canSeek == current.canSeek &&
+      trackId == current.trackId &&
       lengthMicros == current.length.inMicroseconds &&
       title == current.title &&
       album == current.album &&
@@ -137,6 +148,10 @@ MprisPlaybackState? applyMprisPlayerProperties(
     canGoPrevious: canGoPrevious,
     canPlay: canPlay,
     canPause: canPause,
+    desktopEntry: current.desktopEntry,
+    trackId: trackId,
+    canSeek: canSeek,
+    canRaise: current.canRaise,
   );
 }
 
@@ -146,6 +161,7 @@ typedef _Metadata = ({
   List<String> artists,
   String album,
   String artUrl,
+  String trackId,
 });
 
 _Metadata _readMetadata(DBusValue? value, String identity) {
@@ -174,7 +190,42 @@ _Metadata _readMetadata(DBusValue? value, String identity) {
     ),
     album: normalizeBoundedText(_string(properties['xesam:album']), 256),
     artUrl: _safeArtworkUrl(_string(properties['mpris:artUrl'])),
+    trackId: _trackId(properties['mpris:trackid']),
   );
+}
+
+/// An object path, as MPRIS types it; some players send a string.
+String _trackId(DBusValue? value) {
+  final path = switch (value) {
+    DBusObjectPath(:final value) => value,
+    DBusString(:final value) => value,
+    _ => '',
+  };
+  if (path.isEmpty ||
+      path.length > 512 ||
+      path == '/org/mpris/MediaPlayer2/TrackList/NoTrack') {
+    return '';
+  }
+  try {
+    return DBusObjectPath(path).value;
+  } on ArgumentError {
+    return '';
+  }
+}
+
+/// A desktop entry ID names a file: no path, no NUL, bounded.
+String _desktopEntry(DBusValue? value) {
+  var entry = _string(value).trim();
+  if (entry.endsWith('.desktop')) {
+    entry = entry.substring(0, entry.length - '.desktop'.length);
+  }
+  if (entry.isEmpty ||
+      entry.length > 255 ||
+      entry.contains('/') ||
+      entry.contains('\u0000')) {
+    return '';
+  }
+  return entry;
 }
 
 int _position(DBusValue? value, int lengthMicros) =>

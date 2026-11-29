@@ -61,6 +61,37 @@ impl IdleInhibitors {
 impl WaylandFrontend {
     pub(super) fn invalidate_idle_inhibition(&mut self) {
         self.idle_inhibition_dirty = true;
+        // What idling sees on screen is what bypass charging follows.
+        self.charge_hold_dirty = true;
+    }
+
+    /// Whether windows were shown, hidden, opened or closed since the last
+    /// call: bypass charging then looks again at which apps are on screen.
+    pub(crate) fn take_charge_hold_dirty(&mut self) -> bool {
+        std::mem::take(&mut self.charge_hold_dirty)
+    }
+
+    /// Whether a window of one of `settings`' apps is on screen: not
+    /// minimized, not under the lock screen, and shown where it is.
+    pub(crate) fn charge_hold_app_shown(
+        &self,
+        settings: &crate::charge_hold::ChargingSettings,
+    ) -> bool {
+        self.space.elements().any(|window| {
+            let named = super::managed_window::ManagedWindow::new(window)
+                .and_then(|managed| managed.identity())
+                .is_some_and(|identity| settings.names(identity.app_id()));
+            if !named || self.window_covered(window) {
+                return false;
+            }
+            let Some(root) = self.window_root_surface(window) else {
+                return false;
+            };
+            !self.surface_is_minimized(&root.id())
+                && self
+                    .surface_id(&root)
+                    .is_some_and(|window_id| self.window_expects_sample(window_id))
+        })
     }
 
     /// Whether a mapped, visible client surface currently asks Denial to keep

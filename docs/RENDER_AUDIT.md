@@ -194,8 +194,7 @@ scheduling a Flutter frame. Counts are grouped by Wayland object ID:
 - `volition_scheduled_submissions` counts frames handed to Volition for KMS
   scheduling.
 - `stale_ready_drops` counts off-screen successors whose intended edge had
-  already completed. Dropping one breaks a persistent one-refresh-late chain;
-  screenshot-tagged generations are never discarded by this recovery path.
+  already completed. Dropping one breaks a persistent one-refresh-late chain.
 - `ready_to_submit_max_us` records the largest publication-to-submission delay
   in the interval.
 - Each existing scheduler latency now also reports `p95` and `p99` tails.

@@ -147,6 +147,9 @@ enum Command {
     ColorCorrection(Option<bool>),
     /// Switch an output, or `None` for the state.
     Hdr(Option<(String, HdrSwitch)>),
+    /// Load (`Some(path)`) or clear (`None`) an output's ICC profile, or
+    /// `None` for the state.
+    Icc(Option<(String, Option<PathBuf>)>),
     ColorLut(Option<Option<PathBuf>>),
     AppLuts,
     ColorTune,
@@ -256,6 +259,12 @@ fn parse_command(arguments: Vec<OsString>) -> Result<Command, CliError> {
         }
         ["color", "correction", value] => Ok(Command::ColorCorrection(Some(parse_switch(value)?))),
         ["color", "hdr"] | ["color", "hdr", "status"] => Ok(Command::Hdr(None)),
+        ["color", "icc"] | ["color", "icc", "status"] => Ok(Command::Icc(None)),
+        ["color", "icc", output, "load", _] => Ok(Command::Icc(Some((
+            (*output).to_owned(),
+            Some(lut_path(&arguments[4])?),
+        )))),
+        ["color", "icc", output, "clear"] => Ok(Command::Icc(Some(((*output).to_owned(), None)))),
         ["color", "hdr", output, "off"] => {
             Ok(Command::Hdr(Some(((*output).to_owned(), HdrSwitch::Off))))
         }
@@ -363,18 +372,21 @@ fn execute(client: &mut ControlClient, options: &Options) -> Result<(), CliError
             let lut = client.request("color.lut.get", Value::Null)?;
             let apps = client.request("color.app.lut.get", Value::Null)?;
             let hdr = client.request("color.hdr.get", Value::Null)?;
+            let icc = client.request("color.icc.get", Value::Null)?;
             if options.json {
                 print_json(&json!({
                     "correction": correction.result,
                     "lut": lut.result["lut"],
                     "apps": apps.result["apps"],
                     "hdr": hdr.result["outputs"],
+                    "icc": icc.result["outputs"],
                 }))?;
             } else {
                 print_color_correction(&correction.result);
                 print_desktop_lut(&lut.result);
                 print_app_luts(&apps.result);
                 print_hdr(&hdr.result);
+                print_icc(&icc.result);
             }
         }
         Command::ColorTune => {
@@ -441,6 +453,23 @@ fn execute(client: &mut ControlClient, options: &Options) -> Result<(), CliError
                 print_json(&response.result)?;
             } else {
                 print_hdr(&response.result);
+            }
+        }
+        Command::Icc(change) => {
+            let response = match change {
+                None => client.request("color.icc.get", Value::Null)?,
+                Some((output, Some(path))) => {
+                    let path = fs::canonicalize(path).map_err(CliError::io)?;
+                    client.request("color.icc.set", json!({"output": output, "path": path}))?
+                }
+                Some((output, None)) => {
+                    client.request("color.icc.set", json!({"output": output, "path": null}))?
+                }
+            };
+            if options.json {
+                print_json(&response.result)?;
+            } else {
+                print_icc(&response.result);
             }
         }
         Command::ColorCorrection(enabled) => {
@@ -1697,6 +1726,48 @@ fn print_hdr(result: &Value) {
     }
 }
 
+fn print_icc(result: &Value) {
+    for output in result["outputs"].as_array().into_iter().flatten() {
+        let name = output["output"].as_str().unwrap_or("?");
+        let display = output["display"].as_str().unwrap_or("no EDID");
+        let profile = &output["profile"];
+        let Some(path) = profile["path"].as_str() else {
+            println!("ICC: {name} ({display}) none");
+            continue;
+        };
+        let title = profile["description"].as_str().unwrap_or(path);
+        let parts = [
+            ("gamut", "gamut_correction"),
+            ("tone curves", "tone_curves"),
+            ("calibration", "calibration"),
+        ]
+        .into_iter()
+        .filter(|(_, key)| profile[*key].as_bool() == Some(true))
+        .map(|(part, _)| part)
+        .collect::<Vec<_>>();
+        let mut parts = if parts.is_empty() {
+            "nothing to apply".to_owned()
+        } else {
+            parts.join(", ")
+        };
+        if profile["gamut_from_table"].as_bool() == Some(true) {
+            parts.push_str(" (gamut and tone curves measured from its lookup table)");
+        }
+        if let Some(curves) = profile["curves"].as_str() {
+            let place = match curves {
+                "gamma_lut" => "in the GAMMA_LUT",
+                "refused" => "refused by the driver's GAMMA_LUT",
+                "no_gamma_lut" => "not applied: the output has no GAMMA_LUT",
+                "correction_off" => "not applied: correction is off",
+                "hdr" => "not applied: the output shows HDR",
+                _ => "not applied yet",
+            };
+            parts.push_str(&format!("; curves {place}"));
+        }
+        println!("ICC: {name} ({display}) {title}: {parts}");
+    }
+}
+
 fn print_desktop_lut(result: &Value) {
     let lut = &result["lut"];
     match lut["size"].as_u64() {
@@ -1746,6 +1817,10 @@ Commands:
                                  Show HDR, SDR content at WHITE cd/m² (default 203);
                                  srgb for displays that show BT.2020 PQ as sRGB
   color hdr OUTPUT off           Return the display to SDR
+  color icc                      List each display's ICC profile
+  color icc OUTPUT load FILE     Profile the display on OUTPUT with an ICC file;
+                                 it follows the monitor to other connectors
+  color icc OUTPUT clear         Remove the display's ICC profile
   color lut load FILE            Grade the desktop with a .cube 3D LUT
   color lut clear                Remove the desktop LUT
   color apps                     List the apps graded with their own LUT

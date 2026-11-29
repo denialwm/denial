@@ -1,9 +1,11 @@
 //! `wp_color_management_v1` and `wp_color_representation_v1`.
 //!
-//! Clients describe their pixels with parametric image descriptions; the
-//! renderer converts each tagged surface into the scene. Outputs and surface
-//! feedback describe what the scene expects, so a client that renders in it
-//! skips the conversion. ICC profiles are not supported.
+//! Clients describe their pixels with parametric image descriptions or ICC
+//! profiles; the renderer converts each tagged surface into the scene. An
+//! ICC profile becomes the parametric description it stands for: its
+//! primaries and the transfer function its tone curves follow. Outputs and
+//! surface feedback describe what the scene expects, so a client that
+//! renders in it skips the conversion.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -43,9 +45,10 @@ const COLOR_REPRESENTATION_VERSION: u32 = 1;
 
 /// The intents Denial honours, as protocol values.
 const INTENTS: [u32; 2] = [0, 1];
-/// `wp_color_manager_v1.feature`: parametric with every setter, extended
-/// target volumes, and the two Windows encodings.
-const FEATURES: [u32; 7] = [1, 2, 3, 4, 5, 6, 7];
+/// `wp_color_manager_v1.feature`: ICC version 2 and 4 profiles, parametric
+/// with every setter, extended target volumes, and the two Windows
+/// encodings.
+const FEATURES: [u32; 8] = [0, 1, 2, 3, 4, 5, 6, 7];
 const FEATURE_WINDOWS_BT2100: u32 = 8;
 
 pub(super) struct ColorManagement {
@@ -100,12 +103,16 @@ impl SurfaceColorState {
     /// Keeps the previous Arc while nothing changed in value, so clients that
     /// set the same description every frame cause no conversion work.
     fn refresh(&mut self) {
-        let color = (self.description.is_some() || self.alpha != AlphaMode::default()).then(|| {
-            SurfaceColor {
-                description: self.description.clone(),
-                alpha: self.alpha,
-            }
-        });
+        let ycbcr = self
+            .coefficients
+            .filter(|&(coefficients, _)| coefficients != 1);
+        let color =
+            (self.description.is_some() || self.alpha != AlphaMode::default() || ycbcr.is_some())
+                .then(|| SurfaceColor {
+                    description: self.description.clone(),
+                    alpha: self.alpha,
+                    ycbcr,
+                });
         if self.color.as_deref() != color.as_ref() {
             self.color = color.map(Arc::new);
         }
@@ -416,11 +423,7 @@ impl Dispatch<WpColorManagerV1, ()> for RuntimeState {
                 }
             }
             Request::CreateIccCreator { obj } => {
-                data_init.init(obj, ());
-                resource.post_error(
-                    wp_color_manager_v1::Error::UnsupportedFeature,
-                    "ICC profiles are not supported",
-                );
+                data_init.init(obj, Mutex::new(None));
             }
             Request::CreateParametricCreator { obj } => {
                 data_init.init(obj, Mutex::new(ParamsBuilder::default()));
@@ -589,23 +592,99 @@ impl Dispatch<WpColorManagementSurfaceFeedbackV1, FeedbackObject> for RuntimeSta
     }
 }
 
-impl Dispatch<WpImageDescriptionCreatorIccV1, ()> for RuntimeState {
+/// The bytes of an ICC profile a client set, once read.
+type IccData = Mutex<Option<Result<Vec<u8>, String>>>;
+
+impl Dispatch<WpImageDescriptionCreatorIccV1, IccData> for RuntimeState {
     fn request(
         _state: &mut Self,
         _client: &Client,
-        _resource: &WpImageDescriptionCreatorIccV1,
+        resource: &WpImageDescriptionCreatorIccV1,
         request: wp_image_description_creator_icc_v1::Request,
-        _data: &(),
+        data: &IccData,
         _handle: &DisplayHandle,
         data_init: &mut DataInit<'_, Self>,
     ) {
-        // The creator is refused when made; a client that gets this far is
-        // already disconnected.
-        if let wp_image_description_creator_icc_v1::Request::Create { image_description } = request
-        {
-            data_init.init(image_description, DescriptionObject(None));
+        use wp_image_description_creator_icc_v1::{Error, Request};
+        let mut icc = data.lock().unwrap_or_else(PoisonError::into_inner);
+        match request {
+            Request::SetIccFile {
+                icc_profile,
+                offset,
+                length,
+            } => {
+                if icc.is_some() {
+                    resource.post_error(Error::AlreadySet, "the ICC file is already set");
+                    return;
+                }
+                if length == 0 || length as usize > crate::icc::MAX_PROFILE_BYTES {
+                    resource.post_error(Error::BadSize, "an ICC file holds 1 byte to 32 MiB");
+                    return;
+                }
+                // Read now, at most 32 MiB from a seekable file: the client
+                // may change the file once the description is ready.
+                match read_icc(icc_profile, offset, length) {
+                    Ok(bytes) => *icc = Some(Ok(bytes)),
+                    Err(IccReadError::BadFd) => {
+                        resource
+                            .post_error(Error::BadFd, "the fd is not a readable, seekable file");
+                    }
+                    Err(IccReadError::OutOfFile) => {
+                        resource
+                            .post_error(Error::OutOfFile, "offset and length run past the file");
+                    }
+                    Err(IccReadError::System(error)) => *icc = Some(Err(error)),
+                }
+            }
+            Request::Create { image_description } => {
+                let Some(read) = icc.take() else {
+                    data_init.init(image_description, DescriptionObject(None));
+                    resource.post_error(Error::IncompleteSet, "no ICC file was set");
+                    return;
+                };
+                let (record, cause, why) = match read {
+                    Err(error) => (None, wp_image_description_v1::Cause::OperatingSystem, error),
+                    Ok(bytes) => match crate::icc::client_description(&bytes) {
+                        // The protocol gives ICC descriptions no information.
+                        Ok(description) => (
+                            Some(DescriptionRecord::new(description, false)),
+                            wp_image_description_v1::Cause::Unsupported,
+                            String::new(),
+                        ),
+                        Err(error) => (None, wp_image_description_v1::Cause::Unsupported, error),
+                    },
+                };
+                init_description(data_init, image_description, record, (cause, &why));
+            }
+            _ => unreachable!(),
         }
     }
+}
+
+enum IccReadError {
+    BadFd,
+    OutOfFile,
+    System(String),
+}
+
+fn read_icc(fd: std::os::fd::OwnedFd, offset: u32, length: u32) -> Result<Vec<u8>, IccReadError> {
+    use std::io::{Seek, SeekFrom};
+    use std::os::unix::fs::FileExt;
+    let mut file = std::fs::File::from(fd);
+    let size = file
+        .seek(SeekFrom::End(0))
+        .map_err(|_| IccReadError::BadFd)?;
+    if u64::from(offset) + u64::from(length) > size {
+        return Err(IccReadError::OutOfFile);
+    }
+    let mut bytes = vec![0; length as usize];
+    file.read_exact_at(&mut bytes, u64::from(offset))
+        .map_err(|error| match error.raw_os_error() {
+            Some(libc::EBADF | libc::EINVAL | libc::EISDIR) => IccReadError::BadFd,
+            _ if error.kind() == std::io::ErrorKind::UnexpectedEof => IccReadError::OutOfFile,
+            _ => IccReadError::System(format!("reading the ICC file failed: {error}")),
+        })?;
+    Ok(bytes)
 }
 
 fn chromaticities(values: [i32; 8]) -> Chromaticities {
@@ -934,8 +1013,18 @@ impl GlobalDispatch<WpColorRepresentationManagerV1, ()> for RuntimeState {
         ] {
             manager.supported_alpha_mode(mode);
         }
-        // Denial samples RGB buffers only, and those carry no matrix.
+        // RGB buffers carry no matrix; YCbCr buffers sample through the
+        // matrices both renderers know: a Vulkan conversion, EGL's hints.
         manager.supported_coefficients_and_ranges(Coefficients::Identity, Range::Full);
+        for coefficients in [
+            Coefficients::Bt601,
+            Coefficients::Bt709,
+            Coefficients::Bt2020,
+        ] {
+            for range in [Range::Limited, Range::Full] {
+                manager.supported_coefficients_and_ranges(coefficients, range);
+            }
+        }
         manager.done();
     }
 }
@@ -1004,11 +1093,9 @@ impl Dispatch<WpColorRepresentationSurfaceV1, SurfaceObject> for RuntimeState {
                 range,
             } => {
                 let (coefficients, range) = (u32::from(coefficients), u32::from(range));
-                if (coefficients, range) != (1, 1) {
-                    resource.post_error(
-                        Error::Coefficients,
-                        "only identity coefficients with full range are supported",
-                    );
+                if !supported_matrix(coefficients, range) {
+                    resource
+                        .post_error(Error::Coefficients, "coefficients and range not advertised");
                     return;
                 }
                 if let Some(surface) = surface {
@@ -1040,6 +1127,12 @@ impl Dispatch<WpColorRepresentationSurfaceV1, SurfaceObject> for RuntimeState {
             _ => unreachable!(),
         }
     }
+}
+
+/// The matrix and range pairs the manager advertises.
+fn supported_matrix(coefficients: u32, range: u32) -> bool {
+    // identity, bt709, bt601, bt2020; full, limited.
+    matches!((coefficients, range), (1, 1) | (2 | 4 | 6, 1 | 2))
 }
 
 /// Log a surface's color whenever a commit changes it. `root` is the
@@ -1078,21 +1171,69 @@ pub(super) fn note_committed_color(surface: &WlSurface, root: &WlSurface) {
         Some(SurfaceColor {
             description: Some((record, intent)),
             alpha,
+            ycbcr,
         }) => info!(
             app_id = app_id.unwrap_or("unknown"),
             description = record.description.summary(),
             ?intent,
             ?alpha,
+            ?ycbcr,
             "surface describes its color"
         ),
-        Some(SurfaceColor { alpha, .. }) => info!(
+        Some(SurfaceColor { alpha, ycbcr, .. }) => info!(
             app_id = app_id.unwrap_or("unknown"),
             ?alpha,
-            "surface sets its alpha mode"
+            ?ycbcr,
+            "surface sets its alpha mode or YCbCr matrix"
         ),
         None => info!(
             app_id = app_id.unwrap_or("unknown"),
             "surface no longer describes its color"
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Write;
+    use std::os::fd::OwnedFd;
+
+    use super::{IccReadError, read_icc};
+
+    fn file_with(bytes: &[u8]) -> OwnedFd {
+        let path = std::env::temp_dir().join(format!(
+            "denial-icc-test-{}-{}",
+            std::process::id(),
+            bytes.len()
+        ));
+        let mut file = std::fs::File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&path)
+            .unwrap();
+        file.write_all(bytes).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        file.into()
+    }
+
+    #[test]
+    fn an_icc_file_is_read_at_its_offset() {
+        let bytes = read_icc(file_with(b"xxprofile"), 2, 7).ok().unwrap();
+        assert_eq!(bytes, b"profile");
+    }
+
+    #[test]
+    fn a_range_past_the_file_or_a_pipe_is_refused() {
+        assert!(matches!(
+            read_icc(file_with(b"short"), 2, 4),
+            Err(IccReadError::OutOfFile)
+        ));
+        let (reader, _writer) = std::io::pipe().unwrap();
+        assert!(matches!(
+            read_icc(reader.into(), 0, 4),
+            Err(IccReadError::BadFd)
+        ));
     }
 }

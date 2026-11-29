@@ -25,6 +25,26 @@ required by clients that combine the frame with `wl_output.transform`. The
 built-in region selector and direct capture clients therefore both produce
 upright results for normal, rotated, and reflected outputs.
 
+## The cursor
+
+Every capture of an output, Denial's own screenshots and Wayland clients
+alike, says whether it wants the cursor, and every output frame records where
+it shows the cursor: not at all, drawn into the image, on the cursor plane, or
+held back. A capture takes the frame on screen only when that record fits:
+
+- With the cursor plane, the image never holds the cursor, so a capture
+  without cursor takes the frame at once.
+- Without a plane (HDR output, fingerprint screen, a plane the display
+  refused), the scene holds the cursor back for the frames a capture without
+  cursor waits for, and draws it again once the capture has its frame.
+- A capture that wants the cursor (`grim -c`) gets it drawn into the image.
+
+A capture without cursor that follows another on the same output within
+250 ms, or that continues an image-copy session or damage stream, belongs to a
+stream and takes frames as they come: holding the cursor back for every frame
+would hide it from the screen. The built-in screenshot waits for frames
+without cursor on every output that is on, for at most one second.
+
 ## Direct capture
 
 Tools such as `grim` and `wf-recorder` can connect directly to the Denial
@@ -69,8 +89,5 @@ chooser can create a circular wait and time out OBS capture-session setup.
 
 ## Current limitations
 
-- The Flutter shell paints its software cursor into each output's buffer, so
-  captured frames include that cursor even when a client does not request a
-  cursor overlay.
 - Foreign-toplevel capture contains the client-owned toplevel surface tree,
   without Flutter-owned server decorations or the shell cursor.

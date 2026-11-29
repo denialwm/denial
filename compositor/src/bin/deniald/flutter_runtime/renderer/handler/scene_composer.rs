@@ -327,6 +327,7 @@ impl FlutterGlHandler {
         let image = composer.converted(sampled, key, &self.gl, &display, |target| {
             self.draw_graded(
                 prepared.name,
+                prepared.external,
                 target,
                 PixelSize {
                     width: size.0,
@@ -596,6 +597,7 @@ impl FlutterGlHandler {
                     |target| {
                         self.draw_graded(
                             prepared.name,
+                            prepared.external,
                             target,
                             PixelSize { width, height },
                             shader_blit,

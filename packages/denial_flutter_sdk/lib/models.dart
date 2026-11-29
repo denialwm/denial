@@ -135,7 +135,11 @@ export 'src/models/shortcut_configuration.dart'
 export 'src/models/surface_occlusion.dart'
     show SurfaceBounds, canDrawInteriorSurfaceLayers, unoccludedSurfaceLayers;
 export 'src/models/suspend_mode.dart'
-    show SuspendMode, SuspendModeCapabilities, SuspendModeKernelValue;
+    show
+        IdleSleep,
+        SuspendMode,
+        SuspendModeCapabilities,
+        SuspendModeKernelValue;
 export 'src/models/system_telemetry.dart' show SystemTelemetrySnapshot;
 export 'src/models/system_tray_item.dart'
     show

@@ -6,3 +6,4 @@ pub mod color_space;
 #[cfg(feature = "flutter")]
 pub mod plane_color;
 pub mod color_grade;
+pub mod icc;

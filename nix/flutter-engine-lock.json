@@ -1,9 +1,9 @@
 {
   "schema_version": 1,
-  "source_lock_sha256": "a7403530c2bd3d267f32a3574c2598726593b4d774877b19b67f1e01def827b1",
+  "source_lock_sha256": "c5a5a82ce4aa5b686d640f500a46c61a1477379cbd71771f10e469306d93753f",
   "flutter": {
-    "revision": "e7e5d26fb26bd72b57ebf7db3c184a0ace939e13",
-    "hash": "sha256-whygtH8P9x9iLNEC8Igi8YWrMEYotzEqAJHTuzkqPfc="
+    "revision": "43820dd6744d93065e49d8f96b954186a7173bab",
+    "hash": "sha256-z2KbE1eP2HYXCUHcvaIYgpptrei0LwT0yoZ/uit/1c8="
   },
   "skia": {
     "revision": "5b495e3e15a59ee76af882d83316d351654c1e88"
@@ -14,7 +14,7 @@
   },
   "engine": {
     "revision": "af7e796e161ae0bb1ff0758c71a7105418bd9ded",
-    "source_hash": "sha256-Pj0uuHcbmPoz6xhbK0meZIk0w5Ik4m2N0Pn9uTOLzYU="
+    "source_hash": "sha256-l5RbbSLlxZJ5Hw29Xx7bI9G1IJc25YR/k9rNGtFWf2w="
   },
   "dart": {
     "version": "3.13.4",

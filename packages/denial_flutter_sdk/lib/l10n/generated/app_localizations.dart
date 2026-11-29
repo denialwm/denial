@@ -338,6 +338,12 @@ abstract class AppLocalizations {
   /// **'Idle'**
   String get batteryIdle;
 
+  /// The battery is plugged in and held: the charger runs the device, as bypass charging or a reached charge limit asks.
+  ///
+  /// In en, this message translates to:
+  /// **'Not charging'**
+  String get batteryNotCharging;
+
   /// Message shown when the battery crosses a low-charge warning threshold.
   ///
   /// In en, this message translates to:

@@ -176,6 +176,10 @@
   "@batteryIdle": {
     "description": "English UI text for batteryIdle."
   },
+  "batteryNotCharging": "Not charging",
+  "@batteryNotCharging": {
+    "description": "The battery is plugged in and held: the charger runs the device, as bypass charging or a reached charge limit asks."
+  },
   "batteryLowNotificationBody": "Battery is at {percent}%. Connect a charger.",
   "@batteryLowNotificationBody": {
     "description": "Message shown when the battery crosses a low-charge warning threshold.",

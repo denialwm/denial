@@ -62,6 +62,8 @@ impl WaylandFrontend {
         #[cfg(feature = "flutter")]
         insets::init(&display_handle);
         #[cfg(feature = "flutter")]
+        exact_placement::init(&display_handle);
+        #[cfg(feature = "flutter")]
         pet::init(&display_handle);
         #[cfg(feature = "flutter")]
         crate::fingerprint_presentation::init(&display_handle);
@@ -339,6 +341,7 @@ impl WaylandFrontend {
             dmabuf_render_node: None,
             pending_dmabuf_imports: Vec::new(),
             dmabuf_import_queue_saturated: false,
+            destroyed_buffers_unpruned: false,
             buffered_surfaces: HashSet::new(),
             #[cfg(feature = "flutter")]
             surface_shm_frames: HashMap::new(),
@@ -548,6 +551,8 @@ impl WaylandFrontend {
             idle_inhibitors,
             #[cfg(feature = "flutter")]
             idle_inhibition_dirty: true,
+            #[cfg(feature = "flutter")]
+            charge_hold_dirty: true,
             #[cfg(feature = "flutter")]
             idle_inhibition_cached: false,
             #[cfg(feature = "flutter")]

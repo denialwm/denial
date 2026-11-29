@@ -16,6 +16,15 @@ system; it is a design contract, not authorization to implement or deploy it.
   runner). Fix pipeline failures on `dev`, never on `main`, and promote the
   green commit through a merge-commit pull request whose tree is exactly the
   validated `dev` tree; never squash or alter it. The merge builds nothing.
+- Every aarch64 build links against an Arch Linux ARM root that pacman keeps
+  at the live repositories: `tools/alarm-sysroot update ROOT` installs
+  `packaging/aarch64-sysroot.packages` with their dependencies and upgrades
+  it (seconds when nothing changed). `tools/denial-builder` runs it as root on
+  `.18` (`/srv/denial-builder/sysroot/aarch64`, read-only for the runner)
+  before it arms any runner; the workstation's `tools/build`, Phonewave's
+  `image/pack` and Droidloom's `runner start` run it on theirs first. A
+  failed update stops the build. A library the builds need goes into the list,
+  never by hand into a root.
 - Before a release, `tools/denial-builder validate` builds main's own
   production-mode, version-neutral candidate; never promote a `dev` binary as
   a release. Choose and sign `vMAJOR.MINOR.PATCH` only once that `main`

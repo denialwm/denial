@@ -69,6 +69,7 @@ final class BridgeSessionClient {
     required bool suspendEnabled,
     required Duration suspendTimeout,
     required SuspendMode suspendMode,
+    IdleSleep idleSleep = IdleSleep.suspend,
     Duration? lockAfterScreenOff,
   }) {
     final lockMilliseconds = lockTimeout.inMilliseconds;
@@ -91,9 +92,10 @@ final class BridgeSessionClient {
         (suspendEnabled ? 4 : 0) |
         (lockAfterScreenOff != null ? 8 : 0);
     final data = ByteData(32)
-      ..setUint8(0, 5)
+      // Version 6: the idle sleep in the high nibble of the mode byte.
+      ..setUint8(0, 6)
       ..setUint8(1, flags)
-      ..setUint8(2, suspendMode.wireValue)
+      ..setUint8(2, suspendMode.wireValue | idleSleep.wireValue << 4)
       ..setUint8(
         3,
         powerButtonAction.wireValue | powerButtonLongPressAction.wireValue << 4,

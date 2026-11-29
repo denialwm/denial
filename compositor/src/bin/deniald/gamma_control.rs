@@ -1,9 +1,15 @@
-//! DRM gamma-LUT ownership shared by Denial's software dimmer and Wayland clients.
+//! DRM gamma-LUT ownership shared by Denial's software dimmer, Wayland
+//! clients and the display's ICC calibration.
+//!
+//! The LUT is the client ramp (or a linear one), then the calibration curve
+//! of the display's ICC profile, then the dimmer level. With a calibration
+//! the inherited LUT is not used: it may be a calibration itself.
 
 use super::*;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::os::fd::AsFd;
+use std::sync::Arc;
 
 const MAX_GAMMA_LUT_ENTRIES: u32 = 65_536;
 const SOFTWARE_DIMMING_PACKET_BYTES: usize = 10;
@@ -84,6 +90,12 @@ struct OutputGamma {
     original_ramp: Option<Vec<u16>>,
     installed_blob: Option<u64>,
     external_ramp: Option<Vec<u16>>,
+    /// The profile the calibration was made from, and the calibration: the
+    /// profile's curves at this LUT's size, channel after channel.
+    calibration_source: Option<Arc<output_color::DisplayProfile>>,
+    calibration: Option<Vec<u16>>,
+    /// The driver refused the last LUT.
+    failed: bool,
     dirty: bool,
 }
 
@@ -98,6 +110,8 @@ pub(super) struct GammaController {
     outputs: BTreeMap<OutputId, OutputGamma>,
     unsupported: BTreeMap<OutputId, crtc::Handle>,
     internal_levels: BTreeMap<OutputId, f64>,
+    /// What `color.icc.get` reads changed since it was last published.
+    unpublished: bool,
 }
 
 #[derive(Debug, Default)]
@@ -139,6 +153,7 @@ impl GammaController {
             return None;
         }
 
+        self.unpublished = true;
         self.unsupported
             .retain(|output, _| scanouts.iter().any(|scanout| scanout.output.id == *output));
         if force_reapply {
@@ -215,9 +230,71 @@ impl GammaController {
         external_changes: impl IntoIterator<Item = (OutputId, Option<Vec<u16>>)>,
         internal_requests: &[SoftwareDimmingRequest],
     ) -> GammaApplyOutcome {
-        self.apply_with(external_changes, internal_requests, |state, level| {
+        self.refresh_calibration(output_color::calibration);
+        let changed = self.unpublished || self.outputs.values().any(|state| state.dirty);
+        let outcome = self.apply_with(external_changes, internal_requests, |state, level| {
             apply_output(drm, state, level)
-        })
+        });
+        if changed {
+            self.publish();
+        }
+        outcome
+    }
+
+    /// Tells the control side where each display's calibration stands.
+    fn publish(&mut self) {
+        self.unpublished = false;
+        output_color::set_calibration_status(
+            self.outputs
+                .iter()
+                .filter(|(_, state)| state.calibration.is_some())
+                .map(|(&output, state)| {
+                    let status = if state.failed {
+                        output_color::CalibrationStatus::Refused
+                    } else {
+                        output_color::CalibrationStatus::GammaLut
+                    };
+                    (output, status)
+                })
+                .chain(
+                    self.unsupported
+                        .keys()
+                        .map(|&output| (output, output_color::CalibrationStatus::NoGammaLut)),
+                )
+                .collect(),
+        );
+    }
+
+    /// Takes each output's current calibration, rebuilding the curves only
+    /// when its profile changed.
+    fn refresh_calibration(
+        &mut self,
+        mut wanted: impl FnMut(OutputId) -> Option<Arc<output_color::DisplayProfile>>,
+    ) {
+        for (&output, state) in &mut self.outputs {
+            let wanted = wanted(output);
+            let same = match (&state.calibration_source, &wanted) {
+                (Some(current), Some(wanted)) => Arc::ptr_eq(current, wanted),
+                (current, wanted) => current.is_none() && wanted.is_none(),
+            };
+            if same {
+                continue;
+            }
+            state.calibration = wanted.as_ref().and_then(|profile| {
+                profile
+                    .profile
+                    .output_ramp(usize::try_from(state.size).ok()?)
+            });
+            if wanted.is_some() {
+                info!(
+                    ?output,
+                    curves = state.calibration.is_some(),
+                    "applying the display's ICC calibration to its gamma LUT"
+                );
+            }
+            state.calibration_source = wanted;
+            state.dirty = true;
+        }
     }
 
     fn apply_with(
@@ -250,13 +327,17 @@ impl GammaController {
                 .unwrap_or(1.0)
                 .clamp(0.0, 1.0);
             let had_external = state.external_ramp.is_some();
-            if let Err(error) = apply(state, level) {
+            let result = apply(state, level);
+            state.failed = result.is_err();
+            if let Err(error) = result {
                 warn!(?output, %error, "could not apply DRM gamma LUT");
                 outcome.failed_outputs.insert(output);
                 if had_external {
                     outcome.failed_external.push(output);
                     state.external_ramp = None;
-                    if let Err(reset_error) = apply(state, level) {
+                    let reset = apply(state, level);
+                    state.failed = reset.is_err();
+                    if let Err(reset_error) = reset {
                         warn!(?output, %reset_error, "could not restore the internal gamma layer after a client failure");
                     }
                 }
@@ -452,6 +533,9 @@ fn probe_output(drm: &DrmDevice, scanout: &Scanout) -> Result<OutputGamma, Box<d
         original_ramp,
         installed_blob: None,
         external_ramp: None,
+        calibration_source: None,
+        calibration: None,
+        failed: false,
         dirty: replace_inherited,
     })
 }
@@ -489,33 +573,55 @@ fn output_lut(state: &OutputGamma, level: f64) -> Result<Option<Vec<u8>>, String
     let expected = size
         .checked_mul(3)
         .ok_or_else(|| "gamma ramp length overflow".to_owned())?;
+    let calibration = state
+        .calibration
+        .as_deref()
+        .filter(|calibration| calibration.len() == expected);
     Ok(Some(match state.external_ramp.as_deref() {
-        Some(ramp) if ramp.len() == expected => compose_drm_lut(ramp, size, level),
+        Some(ramp) if ramp.len() == expected => compose_drm_lut(ramp, size, level, calibration),
         Some(ramp) => {
             return Err(format!(
                 "gamma ramp has {} entries, expected {expected}",
                 ramp.len()
             ));
         }
+        None if calibration.is_some() => {
+            compose_drm_lut(&linear_ramp(state.size), size, level, calibration)
+        }
         None => match state.original_ramp.as_deref() {
-            Some(ramp) => compose_drm_lut(ramp, size, level),
+            Some(ramp) => compose_drm_lut(ramp, size, level, None),
             None if level >= 1.0 => return Ok(None),
-            None => compose_drm_lut(&linear_ramp(state.size), size, level),
+            None => compose_drm_lut(&linear_ramp(state.size), size, level, None),
         },
     }))
 }
 
-fn compose_drm_lut(base: &[u16], size: usize, level: f64) -> Vec<u8> {
+/// `base` through `calibration` (both channel after channel, `size` entries
+/// each), then scaled by the dimmer `level`, as `drm_color_lut` entries.
+fn compose_drm_lut(base: &[u16], size: usize, level: f64, calibration: Option<&[u16]>) -> Vec<u8> {
     let level = level.clamp(0.0, 1.0);
     let mut bytes = Vec::with_capacity(size.saturating_mul(8));
     for index in 0..size {
         for channel in 0..3 {
-            let value = (f64::from(base[channel * size + index]) * level).round() as u16;
+            let mut value = f64::from(base[channel * size + index]);
+            if let Some(calibration) = calibration {
+                value = lookup(&calibration[channel * size..(channel + 1) * size], value);
+            }
+            let value = (value * level).round() as u16;
             bytes.extend_from_slice(&value.to_ne_bytes());
         }
         bytes.extend_from_slice(&0u16.to_ne_bytes());
     }
     bytes
+}
+
+/// `curve` (evenly spaced over 0..=65535) at `value`, linearly interpolated.
+fn lookup(curve: &[u16], value: f64) -> f64 {
+    let position = value / f64::from(u16::MAX) * (curve.len() - 1) as f64;
+    let index = (position.floor().max(0.0) as usize).min(curve.len() - 2);
+    let fraction = position - index as f64;
+    let (low, high) = (f64::from(curve[index]), f64::from(curve[index + 1]));
+    low + (high - low) * fraction
 }
 
 fn linear_ramp(size: u32) -> Vec<u16> {
@@ -559,6 +665,9 @@ fn install_blob(
 
 fn restore_output(drm: &DrmDevice, state: &mut OutputGamma) -> Result<(), String> {
     state.external_ramp = None;
+    // The LUT found at start returns, not the calibration made over it.
+    state.calibration_source = None;
+    state.calibration = None;
     let result = apply_output(drm, state, 1.0);
     // The CRTC holds its own reference to whatever LUT it shows; ours would only leak.
     if let Some(blob) = state.installed_blob.take()
@@ -590,6 +699,9 @@ mod tests {
                 original_ramp: None,
                 installed_blob: None,
                 external_ramp: None,
+                calibration_source: None,
+                calibration: None,
+                failed: false,
                 dirty: false,
             },
         );
@@ -627,6 +739,9 @@ mod tests {
                 original_ramp: None,
                 installed_blob: None,
                 external_ramp: None,
+                calibration_source: None,
+                calibration: None,
+                failed: false,
                 dirty: false,
             },
         );
@@ -735,6 +850,9 @@ mod tests {
             original_ramp: None,
             installed_blob: None,
             external_ramp: None,
+            calibration_source: None,
+            calibration: None,
+            failed: false,
             dirty: false,
         };
         assert_eq!(
@@ -752,9 +870,88 @@ mod tests {
         assert_eq!(decode_drm_lut(&bytes, 2), Some(original));
     }
 
+    fn calibrated_state(calibration: Option<Vec<u16>>) -> OutputGamma {
+        OutputGamma {
+            crtc: from_u32(1).expect("nonzero CRTC handle"),
+            property: from_u32(2).expect("nonzero property handle"),
+            size: 3,
+            original_ramp: None,
+            installed_blob: None,
+            external_ramp: None,
+            calibration_source: None,
+            calibration,
+            failed: false,
+            dirty: false,
+        }
+    }
+
+    #[test]
+    fn calibration_is_rebuilt_only_when_the_profile_changes() {
+        use denial_color::icc::{Curve, Profile};
+        let output = OutputId(10);
+        let mut controller = GammaController::default();
+        controller.outputs.insert(output, calibrated_state(None));
+        let profile = Arc::new(output_color::DisplayProfile::new(
+            "/display.icc".into(),
+            Profile {
+                version: 4,
+                description: None,
+                colorants: None,
+                trc: None,
+                from_table: false,
+                vcgt: Some([Curve::Gamma(2.0), Curve::Gamma(1.0), Curve::Gamma(1.0)]),
+            },
+        ));
+
+        controller.refresh_calibration(|_| Some(Arc::clone(&profile)));
+        let state = controller.outputs.get_mut(&output).expect("known output");
+        assert!(state.dirty);
+        assert_eq!(
+            state.calibration.as_deref(),
+            Some(&[0, 16384, 65535, 0, 32768, 65535, 0, 32768, 65535][..])
+        );
+        state.dirty = false;
+
+        controller.refresh_calibration(|_| Some(Arc::clone(&profile)));
+        assert!(!controller.outputs[&output].dirty, "the same profile");
+
+        controller.refresh_calibration(|_| None);
+        let state = &controller.outputs[&output];
+        assert!(state.dirty && state.calibration.is_none());
+    }
+
+    #[test]
+    fn calibration_replaces_the_inherited_lut_and_follows_the_client_ramp() {
+        let curve = [0, 10_000, 60_000];
+        let mut state = calibrated_state(Some([curve, curve, curve].concat()));
+        state.original_ramp = Some(vec![1; 9]);
+        let bytes = output_lut(&state, 0.5)
+            .expect("LUT")
+            .expect("calibrated LUT");
+        assert_eq!(
+            decode_drm_lut(&bytes, 3),
+            Some([0, 5_000, 30_000].repeat(3))
+        );
+
+        // A client ramp goes through the calibration: full red, half green,
+        // no blue.
+        state.external_ramp = Some(vec![
+            65_535, 65_535, 65_535, 32_767, 32_767, 32_767, 0, 0, 0,
+        ]);
+        let bytes = output_lut(&state, 1.0)
+            .expect("LUT")
+            .expect("calibrated LUT");
+        assert_eq!(
+            decode_drm_lut(&bytes, 3),
+            Some(vec![
+                60_000, 60_000, 60_000, 10_000, 10_000, 10_000, 0, 0, 0
+            ])
+        );
+    }
+
     #[test]
     fn internal_dimming_multiplies_every_external_gamma_channel() {
-        let bytes = compose_drm_lut(&[100, 200, 300, 400, 500, 600], 2, 0.5);
+        let bytes = compose_drm_lut(&[100, 200, 300, 400, 500, 600], 2, 0.5, None);
         assert_eq!(
             decode_drm_lut(&bytes, 2),
             Some(vec![50, 100, 150, 200, 250, 300]),

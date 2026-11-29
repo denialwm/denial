@@ -107,8 +107,10 @@ window is mapped, moved, resized or unmapped. Clients can therefore follow the
 monitor's refresh rate without a whole-desktop membership sweep each frame.
 
 Clients describe their pixels with `wp_color_management_v1` parametric image
-descriptions and `wp_color_representation_v1` alpha modes; ICC profiles are not
-accepted. The scene uses sRGB primaries and gamma 2.2, with SDR reference white
+descriptions and `wp_color_representation_v1` alpha modes and YCbCr matrices
+(BT.601, BT.709 and BT.2020, limited or full range; NV12, P010 and YV12 sample
+through them, in a Vulkan conversion or with EGL's YCbCr hints); ICC profiles
+are not accepted. The scene uses sRGB primaries and gamma 2.2, with SDR reference white
 at 1.0, and outputs and surface feedback advertise exactly that, so a client
 that renders in it costs nothing extra. Any other surface is converted once
 per committed buffer: decoded with its transfer function, anchored at its
@@ -116,6 +118,13 @@ reference white, moved to sRGB primaries with Bradford adaptation, then tone
 mapped (perceptual intent) or clipped (relative intent) and encoded again. The
 deprecated `srgb` transfer function is read as gamma 2.2, which is what sRGB
 displays show; `compound_power_2_4` keeps its piecewise curve.
+
+A display with an ICC profile (`denialctl color icc OUTPUT load FILE`) is
+described by it instead of its EDID primaries: the profile's matrix sets the
+gamut correction, and each channel's inverted tone curve followed by the
+profile's `vcgt` calibration curve goes into the CRTC's `GAMMA_LUT`, composed
+with any `wlr-gamma-control` ramp and the dimmer. Denial reads matrix/TRC
+profiles itself; lookup-table profiles are not used.
 
 A display whose EDID offers PQ can show HDR (`denialctl color hdr OUTPUT on
 [WHITE]`). Its connector then receives BT.2020 colorimetry and HDR static

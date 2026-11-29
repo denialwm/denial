@@ -174,10 +174,6 @@ impl FlutterRuntime {
         self.system_commands.take_screenshot_requested()
     }
 
-    pub fn take_screenshot_prepared(&mut self) -> Option<std::num::NonZeroU64> {
-        self.system_commands.take_screenshot_prepared()
-    }
-
     pub fn take_screenshot_cancelled(&mut self) -> Option<std::num::NonZeroU64> {
         self.system_commands.take_screenshot_cancelled()
     }
@@ -723,6 +719,13 @@ impl FlutterRuntime {
 }
 
 impl FlutterRuntime {
+    pub(crate) fn publish_power_supply_changed(&self) -> Result<(), Box<dyn Error>> {
+        self.host()
+            .engine()
+            .send_platform_message(crate::charge_hold::CHANGED_CHANNEL, &[])?;
+        Ok(())
+    }
+
     pub(crate) fn publish_input_deck(
         &self,
         snapshot: &crate::input_deck::Snapshot,
