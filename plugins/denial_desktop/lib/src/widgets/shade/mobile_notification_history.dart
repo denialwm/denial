@@ -154,8 +154,16 @@ class _MobileNotificationHistoryState
       groups,
       locked ? const <String>{} : ref.watch(expandedNotificationGroupsProvider),
     );
+    // The playing media leads the list, as its own card.
+    final media = ref.watch(
+      mediaPlaybackProvider.select(
+        (playback) => playback.value?.available ?? false,
+      ),
+    );
+    final first = media ? 1 : 0;
     final indices = <Object, int>{
-      for (var i = 0; i < rows.length; i++) rows[i].key: i,
+      if (media) mediaPlayerOpenKey: 0,
+      for (var i = 0; i < rows.length; i++) rows[i].key: first + i,
     };
     _scheduleAcknowledgement();
     // Clamping physics only installs a scroll drag recognizer when content
@@ -182,7 +190,27 @@ class _MobileNotificationHistoryState
               onRowsMoved: _rowMotion.moved,
               delegate: SliverChildBuilderDelegate(
                 (context, index) {
-                  if (index == rows.length) {
+                  if (media && index == 0) {
+                    return _ColorOsNotificationReveal(
+                      reveal: _revealOf(0),
+                      index: 0,
+                      cachedGlass: cachedGlass,
+                      child: _HistoryMedia(
+                        key: const ValueKey<Object>(mediaPlayerOpenKey),
+                        showDetails: preview == NotificationPreviewMode.full,
+                        onOpen: locked
+                            ? null
+                            : () {
+                                openMediaPlayer(ref);
+                                ref
+                                    .read(referenceShellProvider.notifier)
+                                    .closeQuickSettings();
+                              },
+                      ),
+                    );
+                  }
+                  final rowIndex = index - first;
+                  if (rowIndex == rows.length) {
                     final padding = MediaQuery.viewPaddingOf(context);
                     final metrics = MobileUiMetrics.of(context);
                     return _ColorOsNotificationReveal(
@@ -214,7 +242,7 @@ class _MobileNotificationHistoryState
                       ),
                     );
                   }
-                  final row = rows[index];
+                  final row = rows[rowIndex];
                   final key = ValueKey<Object>(row.key);
                   return _ColorOsNotificationReveal(
                     reveal: _revealOf(index),
@@ -265,7 +293,8 @@ class _MobileNotificationHistoryState
                     },
                   );
                 },
-                childCount: rows.length + (rows.isNotEmpty && !locked ? 1 : 0),
+                childCount:
+                    first + rows.length + (rows.isNotEmpty && !locked ? 1 : 0),
                 findChildIndexCallback: (key) =>
                     key is ValueKey && indices.containsKey(key.value)
                     ? indices[key.value]
@@ -365,6 +394,49 @@ class _ColorOsNotificationReveal extends StatelessWidget {
         );
         return cachedGlass ? moved : Opacity(opacity: value, child: moved);
       },
+    );
+  }
+}
+
+/// The playing media's card in the history: not dismissible, its controls
+/// work locked too; a tap opens the player when [onOpen] is set.
+class _HistoryMedia extends ConsumerWidget {
+  const _HistoryMedia({required this.showDetails, this.onOpen, super.key});
+
+  final bool showDetails;
+  final VoidCallback? onOpen;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final playback = ref.watch(mediaPlaybackProvider).value;
+    if (playback == null || !playback.available) {
+      return const SizedBox.shrink();
+    }
+    final padding = MediaQuery.viewPaddingOf(context);
+    final metrics = MobileUiMetrics.of(context);
+    final radius = BorderRadius.circular(
+      metrics.visual(ShellTheme.of(context).panelRadius),
+    );
+    return Padding(
+      padding: EdgeInsets.fromLTRB(
+        padding.left + metrics.visual(MobileNotificationCard.horizontalMargin),
+        0,
+        padding.right + metrics.visual(MobileNotificationCard.horizontalMargin),
+        metrics.visual(MobileNotificationMetrics.rowSpacing),
+      ),
+      child: NotificationShadeSurface(
+        borderRadius: radius,
+        child: ShadeBackdropRegion(
+          borderRadius: radius,
+          child: MobileMediaCard(
+            playback: playback,
+            showDetails: showDetails,
+            groupedBackdrop: true,
+            cachedBackdrop: true,
+            onOpen: onOpen,
+          ),
+        ),
+      ),
     );
   }
 }

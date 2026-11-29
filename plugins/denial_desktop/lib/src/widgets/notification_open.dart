@@ -5,6 +5,8 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:denial_flutter_sdk/applications.dart';
 import 'package:denial_flutter_sdk/models.dart' show DenialWindow;
 import 'package:denial_flutter_sdk/state.dart';
+import 'package:denial_flutter_sdk/system_services.dart'
+    show mediaPlayerServiceProvider;
 
 import '../state/notification_groups.dart';
 import '../state/reference_shell_controller.dart';
@@ -38,6 +40,10 @@ void openLockNotification(WidgetRef ref) {
   final key = ref.read(lockNotificationOpenProvider);
   if (key == null) return;
   ref.read(lockNotificationOpenProvider.notifier).clear();
+  if (key == mediaPlayerOpenKey) {
+    openMediaPlayer(ref);
+    return;
+  }
   final group = ref
       .read(desktopNotificationsProvider)
       .groups
@@ -52,11 +58,30 @@ void openLockNotification(WidgetRef ref) {
   }
 }
 
-/// Focuses the app [desktopEntry] names, or starts it.
-void openApplication(WidgetRef ref, String desktopEntry) {
+/// Shows the playing media's app. A player that can raise itself picks the
+/// screen, such as an Android app's player activity; its open window, when
+/// its desktop entry finds one, is focused too. Otherwise the app its desktop
+/// entry names is focused or started.
+void openMediaPlayer(WidgetRef ref) {
+  final service = ref.read(mediaPlayerServiceProvider);
+  final playback = service.current;
+  if (!playback.available) return;
+  final entry = playback.desktopEntry;
+  if (!playback.canRaise) {
+    if (entry.isNotEmpty) openApplication(ref, entry);
+    return;
+  }
+  unawaited(service.raise());
+  if (entry.isNotEmpty) openApplication(ref, entry, launch: false);
+}
+
+/// Focuses the app [desktopEntry] names, or starts it unless [launch] is
+/// false.
+void openApplication(WidgetRef ref, String desktopEntry, {bool launch = true}) {
   unawaited(
     _openApp(
       desktopEntry,
+      launch: launch,
       repository: ref.read(desktopAppsRepositoryProvider),
       launcher: ref.read(appLauncherProvider),
       shell: ref.read(referenceShellProvider.notifier),
@@ -67,6 +92,7 @@ void openApplication(WidgetRef ref, String desktopEntry) {
 
 Future<void> _openApp(
   String desktopEntry, {
+  required bool launch,
   required DesktopAppsRepository repository,
   required AppLauncher launcher,
   required ReferenceShellController shell,
@@ -77,7 +103,7 @@ Future<void> _openApp(
   final running = launcher.findOpenWindow(app, windows);
   if (running != null) {
     shell.focusWindow(running);
-  } else {
+  } else if (launch) {
     await launcher.launch(app);
   }
 }

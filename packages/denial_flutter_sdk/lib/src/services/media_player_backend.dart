@@ -154,7 +154,29 @@ class MediaPlayerService {
     _current.playing ? _current.canPause : _current.canPlay,
   );
 
-  Future<void> _invoke(String method, bool supported) async {
+  /// Moves the current track to [position], clamped to its length.
+  Future<void> seek(Duration position) {
+    final current = _current;
+    if (!current.seekable) return Future<void>.value();
+    final clamped = position < Duration.zero
+        ? Duration.zero
+        : (position > current.length ? current.length : position);
+    return _invoke('SetPosition', true, [
+      DBusObjectPath(current.trackId),
+      DBusInt64(clamped.inMicroseconds),
+    ]);
+  }
+
+  /// Asks the player to show its own window.
+  Future<void> raise() =>
+      _invoke('Raise', _current.canRaise, const [], _rootInterface);
+
+  Future<void> _invoke(
+    String method,
+    bool supported, [
+    List<DBusValue> arguments = const [],
+    String interface = _playerInterface,
+  ]) async {
     final object = _activeObject;
     if (object == null || !supported || _disposed) {
       return;
@@ -162,9 +184,9 @@ class MediaPlayerService {
     try {
       await object
           .callMethod(
-            _playerInterface,
+            interface,
             method,
-            const <DBusValue>[],
+            arguments,
             replySignature: DBusSignature(''),
           )
           .timeout(_methodTimeout);

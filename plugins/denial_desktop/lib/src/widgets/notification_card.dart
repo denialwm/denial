@@ -274,46 +274,16 @@ class NotificationCard extends StatelessWidget {
             ],
           );
 
-    final cache = mobile && cachedBackdrop && theme.effectivePanelOpacity < 1.0
-        ? WindowBackdropCache.maybeOf(context)
-        : null;
-    final fade = mobile ? this.fade : null;
-    final Widget content;
-    if (!mobile) {
-      content = surface;
-    } else if (cache != null) {
-      // The shared frost replaces a live blur pass per card.
-      final revealed = NotificationReveal.revealed(context, surface);
-      content = Stack(
-        fit: StackFit.passthrough,
-        children: [
-          Positioned.fill(
-            child: WindowBackdropSlice(
-              cache: cache,
-              borderRadius: radius,
-              glass: theme.windowGlassShading,
-              opacity: fade ?? NotificationReveal.maybeOf(context),
-              fadeOverlay: true,
-            ),
-          ),
-          if (fade == null)
-            revealed
-          else
-            FadeTransition(opacity: fade, child: revealed),
-        ],
-      );
-    } else {
-      content = ShellBackdropBlur(
-        grouped: groupedBackdrop,
-        blur:
-            !ShadeBackdropScene.sharesBlur(context) &&
-            theme.effectivePanelOpacity < 1.0,
-        separateChild: true,
-        borderRadius: radius,
-        opacity: fade,
-        child: surface,
-      );
-    }
+    final content = mobile
+        ? mobileCardGlass(
+            context,
+            surface: surface,
+            radius: radius,
+            cachedBackdrop: cachedBackdrop,
+            groupedBackdrop: groupedBackdrop,
+            fade: fade,
+          )
+        : surface;
 
     final expandGroup = stack == null ? null : onExpandGroup;
     final activate = expandGroup ?? (hasDefaultAction ? onDefaultAction : null);
@@ -342,6 +312,72 @@ class NotificationCard extends StatelessWidget {
           : content,
     );
   }
+}
+
+/// A phone card's glass under [surface]: the enclosing
+/// [WindowBackdropCache]'s frost when [cachedBackdrop] finds one, a live
+/// blur otherwise. [fade] fades glass and content apart, as
+/// [NotificationCard.fade] describes.
+Widget mobileCardGlass(
+  BuildContext context, {
+  required Widget surface,
+  required BorderRadius radius,
+  bool cachedBackdrop = false,
+  bool groupedBackdrop = false,
+  Animation<double>? fade,
+}) {
+  final theme = ShellTheme.of(context);
+  final cache = cachedBackdrop && theme.effectivePanelOpacity < 1.0
+      ? WindowBackdropCache.maybeOf(context)
+      : null;
+  if (cache == null) {
+    return ShellBackdropBlur(
+      grouped: groupedBackdrop,
+      blur:
+          !ShadeBackdropScene.sharesBlur(context) &&
+          theme.effectivePanelOpacity < 1.0,
+      separateChild: true,
+      borderRadius: radius,
+      opacity: fade,
+      child: surface,
+    );
+  }
+  // The shared frost replaces a live blur pass per card.
+  final revealed = NotificationReveal.revealed(context, surface);
+  return Stack(
+    fit: StackFit.passthrough,
+    children: [
+      Positioned.fill(
+        child: WindowBackdropSlice(
+          cache: cache,
+          borderRadius: radius,
+          glass: theme.windowGlassShading,
+          opacity: fade ?? NotificationReveal.maybeOf(context),
+          fadeOverlay: true,
+        ),
+      ),
+      if (fade == null)
+        revealed
+      else
+        FadeTransition(opacity: fade, child: revealed),
+    ],
+  );
+}
+
+/// A phone card's fill and edge, wherever it shows; in glass its opacity is
+/// the panels' anyway and it needs no hairline.
+BoxDecoration mobileCardDecoration(BuildContext context, BorderRadius radius) {
+  final theme = ShellTheme.of(context);
+  return BoxDecoration(
+    gradient: theme.cardGradient(
+      context.shellColors.panelBackground,
+      context.shellColors.panelBackgroundBottom,
+    ),
+    borderRadius: radius,
+    border: theme.transparencyMode == ShellTransparencyMode.glass
+        ? null
+        : Border.all(color: context.shellColors.hairline),
+  );
 }
 
 class _NotificationBody extends StatelessWidget {

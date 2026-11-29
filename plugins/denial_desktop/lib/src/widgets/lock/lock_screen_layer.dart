@@ -33,6 +33,7 @@ import 'package:denial_flutter_sdk/system_services.dart'
         HapticsService,
         MobileNetworkSnapshot,
         hapticsServiceProvider,
+        mediaPlaybackProvider,
         mobileNetworkProvider,
         mobileNetworkServiceProvider;
 import 'package:denial_flutter_sdk/motion.dart';

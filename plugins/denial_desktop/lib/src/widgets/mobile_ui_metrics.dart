@@ -56,6 +56,22 @@ final class MobileUiMetrics {
 /// Text sizes are logical font sizes because the shade's [MediaQuery]
 /// resolves them. Other content dimensions are passed through
 /// [MobileUiMetrics.visual] at the point of use.
+/// The playing media's card in the shade and on the lock screen.
+abstract final class MobileMediaMetrics {
+  static const double artwork = 76;
+  static const double artworkRadius = 14;
+  static const double appFontSize = 15;
+  static const double seekExtent = 32;
+  static const double trackHeight = 4;
+  static const double thumb = 14;
+  static const double timeFontSize = 14;
+  static const double control = 52;
+  static const double controlIcon = 30;
+  static const double playControl = 64;
+  static const double playIcon = 36;
+  static const double controlSpacing = 28;
+}
+
 abstract final class MobileNotificationMetrics {
   static const double horizontalMargin = 16;
   static const double rowSpacing = 10;

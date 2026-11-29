@@ -855,9 +855,15 @@ class _NotificationCenterPage extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final padding = MediaQuery.paddingOf(context);
-    final empty = ref.watch(
-      desktopNotificationsProvider.select((state) => state.history.isEmpty),
-    );
+    final empty =
+        ref.watch(
+          desktopNotificationsProvider.select((state) => state.history.isEmpty),
+        ) &&
+        !ref.watch(
+          mediaPlaybackProvider.select(
+            (playback) => playback.value?.available ?? false,
+          ),
+        );
     return ShadeDismissGesture(
       progress: progress,
       child: Padding(
