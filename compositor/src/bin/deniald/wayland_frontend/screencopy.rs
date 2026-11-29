@@ -518,6 +518,7 @@ impl CaptureWorker {
                         }
                         next = receiver.try_recv();
                     }
+                    let mut finished = false;
                     let mut index = 0;
                     while index < transfers.len() {
                         let transfer = &mut transfers[index];
@@ -570,6 +571,7 @@ impl CaptureWorker {
                             }
                         };
                         let transfer = transfers.swap_remove(index);
+                        finished = true;
                         let _ = completions.send(CaptureCompletion {
                             token: transfer.job.token,
                             elapsed: transfer.started.elapsed(),
@@ -582,6 +584,13 @@ impl CaptureWorker {
                         break;
                     }
                     let _ = renderer.cleanup_texture_cache();
+                    if finished {
+                        // The driver frees a deleted readback's storage only
+                        // when this context next flushes, and an idle worker
+                        // submits nothing until the next capture: without
+                        // this, the last screenshot's buffers stayed.
+                        let _ = renderer.with_context(|gl| unsafe { gl.Flush() });
+                    }
                     if !transfers.is_empty() {
                         wait_for_transfers(&mut transfers, (!disconnected).then_some(&worker_wake));
                     }
