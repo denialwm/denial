@@ -169,6 +169,28 @@ fn surface_crop_to_buffer(
 
 /// Dart lays a texture out from its published buffer size and source crop,
 /// while the engine samples whichever buffer is current when it rasterizes.
+/// A surface's rectangle in its tree, unrounded: a subsurface with an exact
+/// placement takes its rectangle on the parent's grid, any other surface its
+/// whole-pixel offset from the parent's unrounded origin.
+#[cfg(feature = "flutter")]
+fn exact_rect(
+    surface: &WlSurface,
+    root: &WlSurface,
+    states: &smithay::wayland::compositor::SurfaceData,
+    view: &smithay::backend::renderer::utils::SurfaceView,
+    parent: &SurfaceTreeContext,
+) -> (Point<f64, Logical>, Size<f64, Logical>) {
+    let (origin, size) = parent.exact;
+    if surface != root
+        && size.w > 0.0
+        && size.h > 0.0
+        && let Some(rect) = super::exact_placement::current(states)
+    {
+        return rect.place(origin, size);
+    }
+    (origin + view.offset.to_f64(), view.dst.to_f64())
+}
+
 /// Clients that crop an over-allocated buffer through wp_viewport (Chromium
 /// does during and after interactive resizes) reallocate without changing the
 /// visible size, so one buffer could be stretched into another's layout.
@@ -910,6 +932,7 @@ impl WaylandFrontend {
             root,
             SurfaceTreeContext {
                 location: origin,
+                exact: (origin.to_f64(), Size::default()),
                 parent_surface_id: root_parent_surface_id,
             },
             |surface, states, context| {
@@ -927,6 +950,7 @@ impl WaylandFrontend {
                         };
                         TraversalAction::DoChildren(SurfaceTreeContext {
                             location: saturating_point_add(context.location, view.offset),
+                            exact: exact_rect(surface, root, states, &view, context),
                             parent_surface_id: surface_id,
                         })
                     }
@@ -951,7 +975,7 @@ impl WaylandFrontend {
                     return;
                 }
 
-                let location = saturating_point_add(context.location, view.offset);
+                let (location, size) = exact_rect(surface, root, states, &view, context);
                 let transform = renderer_state.buffer_transform();
                 let scale = renderer_state.buffer_scale().max(1);
                 let source = renderer_state
@@ -1066,10 +1090,10 @@ impl WaylandFrontend {
                     texture_id,
                     width,
                     height,
-                    surface_x: f64::from(location.x),
-                    surface_y: f64::from(location.y),
-                    surface_width: f64::from(view.dst.w),
-                    surface_height: f64::from(view.dst.h),
+                    surface_x: location.x,
+                    surface_y: location.y,
+                    surface_width: size.w,
+                    surface_height: size.h,
                     texture_source_x: source.loc.x,
                     texture_source_y: source.loc.y,
                     texture_source_width: source.size.w,

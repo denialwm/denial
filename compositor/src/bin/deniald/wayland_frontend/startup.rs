@@ -62,6 +62,8 @@ impl WaylandFrontend {
         #[cfg(feature = "flutter")]
         insets::init(&display_handle);
         #[cfg(feature = "flutter")]
+        exact_placement::init(&display_handle);
+        #[cfg(feature = "flutter")]
         pet::init(&display_handle);
         #[cfg(feature = "flutter")]
         crate::fingerprint_presentation::init(&display_handle);

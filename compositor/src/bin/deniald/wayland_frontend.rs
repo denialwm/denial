@@ -187,6 +187,9 @@ pub(super) use input_deck::{snapshot as input_deck_snapshot, synchronize_input_d
 #[path = "wayland_frontend/input_method.rs"]
 pub(super) mod input_method;
 #[cfg(feature = "flutter")]
+#[path = "wayland_frontend/exact_placement.rs"]
+mod exact_placement;
+#[cfg(feature = "flutter")]
 #[path = "wayland_frontend/insets.rs"]
 mod insets;
 #[path = "wayland_frontend/managed_window.rs"]
@@ -1098,6 +1101,9 @@ mod window_geometry_intent_tests {
 #[derive(Clone, Copy)]
 struct SurfaceTreeContext {
     location: Point<i32, Logical>,
+    /// The parent's unrounded rectangle; differs from `location` and its
+    /// viewport size only under an exact placement.
+    exact: (Point<f64, Logical>, Size<f64, Logical>),
     parent_surface_id: u64,
 }
 
