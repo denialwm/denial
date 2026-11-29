@@ -1018,7 +1018,11 @@ class _LockNotificationPressState extends State<_LockNotificationPress>
     super.dispose();
   }
 
-  void _release() => _press.reverse();
+  // A quick tap releases after the press finishes, when the card may
+  // already be gone with the lock screen.
+  void _release() {
+    if (mounted) _press.reverse();
+  }
 
   @override
   Widget build(BuildContext context) {
