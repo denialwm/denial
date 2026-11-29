@@ -8,6 +8,10 @@
 //! the next charger silently not charging. With apps it holds while one of
 //! them is on screen, and stays on across chargers.
 //!
+//! Each power supply event also tells the shell, on `denial/power_supply`,
+//! to read the battery again: a plug, a pull and a hold show at once rather
+//! than at its next look.
+//!
 //! The battery's driver holds the charge through its `charge_behaviour`, and
 //! charges anyway below its own floor. The device's packaging lets Denial
 //! write that attribute with a udev rule. Batteries are looked up at each
@@ -24,6 +28,9 @@ use smithay::reexports::udev;
 use super::RuntimeState;
 
 const SUPPLIES: &str = "/sys/class/power_supply";
+/// An empty message on it: a power supply changed.
+#[cfg(feature = "flutter")]
+pub(super) const CHANGED_CHANNEL: &std::ffi::CStr = c"denial/power_supply";
 
 /// Follows the power supplies' events, which come with each plug and each
 /// change of the battery's level, to see a charger pulled.
@@ -35,6 +42,7 @@ pub(super) fn watch(handle: &LoopHandle<'_, RuntimeState>) -> Result<(), Box<dyn
         Generic::new(monitor, Interest::READ, Mode::Level),
         |_, monitor, state: &mut RuntimeState| {
             for _ in monitor.iter() {}
+            state.charge_hold.changed = true;
             charger_event(state);
             Ok(PostAction::Continue)
         },
@@ -58,6 +66,19 @@ fn charger_event(state: &mut RuntimeState) {
         Ok(()) => tracing::info!("charger pulled: bypass charging is off"),
         Err(error) => tracing::warn!(%error, "could not turn bypass charging off"),
     }
+}
+
+/// Tells the shell a power supply changed, once for the events since the
+/// last time.
+#[cfg(feature = "flutter")]
+pub(super) fn publish(
+    runtime: &mut super::flutter_runtime::FlutterRuntime,
+    state: &mut RuntimeState,
+) -> Result<(), Box<dyn Error>> {
+    if std::mem::take(&mut state.charge_hold.changed) {
+        runtime.publish_power_supply_changed()?;
+    }
+    Ok(())
 }
 
 /// Holds the charge as the settings and the apps on screen ask, when either
@@ -108,6 +129,8 @@ pub(super) struct ChargeHold {
     revision: Option<u64>,
     /// Whether a charger was attached at the last power supply event.
     charger: Option<bool>,
+    /// Whether a power supply changed since the shell was last told.
+    changed: bool,
 }
 
 impl Default for ChargeHold {
@@ -123,6 +146,7 @@ impl ChargeHold {
             held: None,
             revision: None,
             charger: None,
+            changed: false,
         }
     }
 

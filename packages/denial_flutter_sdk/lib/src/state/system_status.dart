@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
@@ -119,8 +120,10 @@ mixin _PeriodicRefresh<StateT> on Notifier<StateT> {
 
   /// Samples every [interval] while someone can see the result. A [followUp]
   /// adds one sample that long after the first, for values such as a load
-  /// that need two samples before they show anything.
-  void startPeriodicRefresh(
+  /// that need two samples before they show anything. Returns what samples
+  /// at once, for a change heard of; one heard during a sample takes another
+  /// after it.
+  void Function() startPeriodicRefresh(
     Duration interval,
     Future<void> Function(int generation) refresh, {
     Duration? followUp,
@@ -130,18 +133,23 @@ mixin _PeriodicRefresh<StateT> on Notifier<StateT> {
 
     var listened = true;
     var visible = ref.read(_outputsVisibleProvider);
+    var again = false;
     Timer? followUpTimer;
 
     Future<void> run() async {
-      if (!isRefreshActive(generation) ||
-          _refreshing ||
-          !listened ||
-          !visible) {
+      if (!isRefreshActive(generation) || !listened || !visible) {
+        return;
+      }
+      if (_refreshing) {
+        again = true;
         return;
       }
       _refreshing = true;
       try {
-        await refresh(generation);
+        do {
+          again = false;
+          await refresh(generation);
+        } while (again && isRefreshActive(generation));
       } finally {
         if (generation == _refreshGeneration) {
           _refreshing = false;
@@ -194,6 +202,7 @@ mixin _PeriodicRefresh<StateT> on Notifier<StateT> {
         _refreshing = false;
       }
     });
+    return () => unawaited(run());
   }
 
   bool isRefreshActive(int generation) =>
@@ -206,11 +215,21 @@ class BatteryController extends Notifier<BatteryStatus>
   @override
   BatteryStatus build() {
     _service = ref.watch(batteryServiceProvider);
-    startPeriodicRefresh(_interval, _refresh);
+    final now = startPeriodicRefresh(_interval, _refresh);
+    // Denial says when a power supply changes: a plug, a pull, a hold.
+    _changes.setMessageHandler((_) async {
+      now();
+      return ByteData(0);
+    });
+    ref.onDispose(() => _changes.setMessageHandler(null));
     return BatteryStatus.unknown;
   }
 
   static const Duration _interval = Duration(seconds: 15);
+  static const _changes = BasicMessageChannel<ByteData>(
+    'denial/power_supply',
+    BinaryCodec(),
+  );
 
   late BatteryService _service;
 

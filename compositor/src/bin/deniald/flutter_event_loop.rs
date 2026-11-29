@@ -215,6 +215,7 @@ fn synchronize_periodic_shell_services(
     synchronize_xembed_tray(runtime, events)?;
     synchronize_shell_keyboard(runtime, events)?;
     synchronize_settings(runtime, events)?;
+    crate::charge_hold::publish(runtime, events)?;
     Ok(())
 }
 
