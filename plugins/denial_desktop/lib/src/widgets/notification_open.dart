@@ -59,8 +59,8 @@ void openLockNotification(WidgetRef ref) {
   }
 }
 
-/// Shows the playing media's app; one that has to start grows out of
-/// [from], the card in global coordinates, or the shell's launch card. A player that can raise itself
+/// Shows the playing media's app. One not on screen grows out of [from], the
+/// card in global coordinates, or the shell's launch card. A player that can raise itself
 /// picks the screen, such as an Android app's player activity; its open
 /// window, when its desktop entry finds one, comes up too. Otherwise the app
 /// its desktop entry names comes up or starts.
@@ -82,8 +82,8 @@ void openMediaPlayer(WidgetRef ref, {Rect? from}) {
 }
 
 /// Focuses the app [desktopEntry] names, or starts it unless [launch] is
-/// false. With [transition] an app that starts grows out of [from] as from a
-/// home icon; an open one just comes forward.
+/// false. With [transition] the app grows out of [from] as from a home icon,
+/// unless it is on screen already.
 void openApplication(
   WidgetRef ref,
   String desktopEntry, {
@@ -101,6 +101,7 @@ void openApplication(
       launcher: ref.read(appLauncherProvider),
       shell: ref.read(referenceShellProvider.notifier),
       windows: ref.read(referenceShellProvider).allOpenAppWindows,
+      foreground: ref.read(referenceShellProvider).foregroundObjectId,
     ),
   );
 }
@@ -114,13 +115,24 @@ Future<void> _openApp(
   required AppLauncher launcher,
   required ReferenceShellController shell,
   required Iterable<DenialWindow> windows,
+  required int? foreground,
 }) async {
   final app = await repository.loadApplication(desktopEntry);
   if (app == null) return;
   final running = launcher.findOpenWindow(app, windows);
   if (running != null) {
-    // An open app just comes forward; only a start grows out of [from].
-    shell.focusWindow(running);
+    // On screen already, it stays as it is; from the background it grows
+    // out of [from].
+    final flight = transition && running.objectId != foreground
+        ? shell.activateAppFromLauncher(
+            window: running,
+            appName: app.name,
+            iconPath: app.iconPath,
+            sourceRect: from,
+          )
+        : null;
+    // Another launch in flight or the lock screen: no transition.
+    if (flight == null) shell.focusWindow(running);
   } else if (launch) {
     final requestId = transition
         ? shell.beginAppLaunch(
