@@ -1821,6 +1821,11 @@ impl FlutterGlHandler {
                 }
             }
         }
+        // The driver lets go of the deleted textures' storage only when the
+        // context next flushes, which may be long after the last client
+        // that needed GLES went away: until then a closed app's buffers stay.
+        // SAFETY: the Flutter render context is current, as above.
+        unsafe { (self.gl.flush)() };
     }
 
     /// Reserves a cache hit for the immediately following Flutter texture
