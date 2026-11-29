@@ -2772,6 +2772,24 @@ impl SceneComposer {
                         staged.note_cover(&draw, (width, height), || {
                             draw.why_no_cover(opaque, None, (width, height))
                         });
+                        // Diagnostic: the first few clips that keep a client over
+                        // the whole output from covering it.
+                        if staged.full_cover == Some(Some("clipped")) {
+                            static SEEN: std::sync::atomic::AtomicU32 =
+                                std::sync::atomic::AtomicU32::new(0);
+                            if SEEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 6 {
+                                info!(
+                                    texture_id,
+                                    clips = ?&scene.clips[local.clips.clone()],
+                                    screen = ?record::screen_in_scene(&scene.output_from_scene, (width, height)),
+                                    output_from_scene = ?scene.output_from_scene,
+                                    scene_from_local = ?local.scene_from_local,
+                                    bounds = ?bounds,
+                                    placement = ?client.placement,
+                                    "a clipped client over the whole output"
+                                );
+                            }
+                        }
                         let index = staged.draws.len() as u32;
                         staged.client_draws.push((
                             crate::native_window::surface_texture(
