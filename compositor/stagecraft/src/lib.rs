@@ -2888,6 +2888,23 @@ impl SceneComposer {
                             (Some(_), Some(_)) => Some("window over a material"),
                             (Some(_), None) => draw.why_no_cover(opaque, surface, (width, height)),
                         });
+                        // Diagnostic, as for textures.
+                        if staged.full_cover == Some(Some("clipped")) {
+                            static SEEN: std::sync::atomic::AtomicU32 =
+                                std::sync::atomic::AtomicU32::new(0);
+                            if SEEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 6 {
+                                info!(
+                                    texture_id,
+                                    clips = ?&scene.clips[local.clips.clone()],
+                                    screen = ?record::screen_in_scene(&scene.output_from_scene, (width, height)),
+                                    output_from_scene = ?scene.output_from_scene,
+                                    scene_from_local = ?local.scene_from_local,
+                                    bounds = ?style.bounds,
+                                    content = ?style.content_bounds,
+                                    "a clipped window over the whole output"
+                                );
+                            }
+                        }
                         if image.is_some() {
                             staged.client_draws.push((
                                 crate::native_window::surface_texture(

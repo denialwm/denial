@@ -439,9 +439,15 @@ impl FlutterGlHandler {
     }
     pub(in crate::flutter_runtime) fn remove_native_window(&self, texture_id: i64) {
         let mut state = lock(&self.native_clients);
-        state.registry.remove(texture_id);
+        let window = state.registry.remove(texture_id);
         state.images.remove(&texture_id);
         state.damage_revisions.remove(&texture_id);
+        // Free merge targets were sized for the windows of their time: a
+        // window that goes would leave its own resident until Denial stops.
+        // The others allocate again when they next merge.
+        if window && let Some(pool) = &state.pool {
+            pool.clear_free();
+        }
         drop(state);
         if let Some(composer) = &self.scene_composer {
             composer.forget_texture(texture_id);

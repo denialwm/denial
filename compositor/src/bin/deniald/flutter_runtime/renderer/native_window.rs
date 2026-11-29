@@ -522,17 +522,20 @@ impl NativeWindowRegistry {
         self.plans.get(&texture_id).map(Arc::clone)
     }
 
-    pub(super) fn remove(&mut self, texture_id: i64) {
-        if let Some(previous) = self.plans.remove(&texture_id) {
-            for layer in &previous.plan.layers {
-                if let Some(dependents) = self.dependents.get_mut(&layer.texture_id) {
-                    dependents.remove(&texture_id);
-                    if dependents.is_empty() {
-                        self.dependents.remove(&layer.texture_id);
-                    }
+    /// Forgets the window of `texture_id`; true when it was one.
+    pub(super) fn remove(&mut self, texture_id: i64) -> bool {
+        let Some(previous) = self.plans.remove(&texture_id) else {
+            return false;
+        };
+        for layer in &previous.plan.layers {
+            if let Some(dependents) = self.dependents.get_mut(&layer.texture_id) {
+                dependents.remove(&texture_id);
+                if dependents.is_empty() {
+                    self.dependents.remove(&layer.texture_id);
                 }
             }
         }
+        true
     }
 
     pub(super) fn include_dependents(&self, changed: &mut Vec<i64>) {
