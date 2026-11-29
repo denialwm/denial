@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:flutter/foundation.dart' show debugPrint;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import 'package:denial_flutter_sdk/applications.dart';
@@ -67,6 +68,10 @@ void openMediaPlayer(WidgetRef ref) {
   final playback = service.current;
   if (!playback.available) return;
   final entry = playback.desktopEntry;
+  debugPrint(
+    'MEDIA-OPEN-PROBE entry=$entry canRaise=${playback.canRaise} '
+    'windows=${ref.read(referenceShellProvider).allOpenAppWindows.map((w) => '${w.appId}/${w.isUserApp}').join(',')}',
+  );
   if (!playback.canRaise) {
     if (entry.isNotEmpty) openApplication(ref, entry);
     return;
@@ -99,8 +104,10 @@ Future<void> _openApp(
   required Iterable<DenialWindow> windows,
 }) async {
   final app = await repository.loadApplication(desktopEntry);
+  debugPrint('MEDIA-OPEN-PROBE app=${app?.id} wmClass=${app?.startupWmClass}');
   if (app == null) return;
   final running = launcher.findOpenWindow(app, windows);
+  debugPrint('MEDIA-OPEN-PROBE running=${running?.appId} launch=$launch');
   if (running != null) {
     shell.focusWindow(running);
   } else if (launch) {
