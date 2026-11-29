@@ -1,6 +1,7 @@
 //! The shell declares one fixed texture. Its content, hotspot and destination
 //! are a compositor decision, independent of Flutter pointer event routing.
 use super::*;
+use crate::frame_scheduler::FrameCursor;
 use denial_flutter_engine::ExternalTexturePresentation;
 use renderer::native_window::{ClientRect, NativeWindowPlan};
 use serde::Deserialize;
@@ -53,6 +54,9 @@ pub(super) struct CursorScene {
     /// Outputs whose cursor plane shows the cursor: every output it touches,
     /// or none, when the scene draws it.
     pub(super) plane_outputs: Vec<OutputId>,
+    /// A capture that wants no cursor waits while neither plane nor scene
+    /// shows it.
+    withheld: bool,
     moves: u64,
     renders: u64,
 }
@@ -79,6 +83,7 @@ impl CursorScene {
             client_image: None,
             plain_client_texture: None,
             plane_outputs: Vec::new(),
+            withheld: false,
             moves: 0,
             renders: 0,
         }
@@ -120,6 +125,13 @@ impl CursorScene {
                 "Stagecraft cursor render"
             );
         }
+    }
+
+    /// Where the scene draws the cursor: nowhere while a plane shows it or a
+    /// capture holds it back.
+    pub(super) fn scene_placement(&self) -> Option<ExternalTexturePresentation> {
+        self.placement
+            .filter(|_| self.plane_outputs.is_empty() && !self.withheld)
     }
 
     pub(super) fn configured(&self) -> bool {
@@ -281,7 +293,7 @@ impl CursorScene {
     pub(super) fn damage(&mut self, outputs: impl Iterator<Item = OutputId>) -> Vec<[f64; 4]> {
         let mut damage = Vec::new();
         for output in outputs {
-            let placement = self.placement.filter(|_| self.plane_outputs.is_empty());
+            let placement = self.scene_placement();
             let previous = self.submitted.insert(output, placement).flatten();
             for p in [previous, placement].into_iter().flatten() {
                 let [x, y, w, h] = p.destination;
@@ -367,13 +379,59 @@ impl FlutterRuntime {
             return;
         }
         let previous = std::mem::replace(&mut self.cursor_scene.plane_outputs, outputs);
-        let composed = self.cursor_scene.plane_outputs.is_empty();
         let changed = previous
             .iter()
             .chain(&self.cursor_scene.plane_outputs)
             .copied()
             .collect::<std::collections::BTreeSet<_>>();
-        for id in changed {
+        self.redraw_cursor_outputs(changed);
+    }
+
+    /// Holds the cursor out of the scene for captures that want none, or
+    /// gives it back. The plane, when it shows the cursor, keeps showing it.
+    pub(crate) fn withhold_cursor(&mut self, withheld: bool) {
+        if self.cursor_scene.withheld == withheld {
+            return;
+        }
+        self.cursor_scene.withheld = withheld;
+        if withheld {
+            info!("cursor held out of the scene for a capture");
+        }
+        let touched = self.cursor_outputs();
+        self.redraw_cursor_outputs(touched);
+    }
+
+    /// Outputs the cursor's placement touches, whoever shows it.
+    pub(crate) fn cursor_outputs(&self) -> Vec<OutputId> {
+        let Some(placement) = self.cursor_scene.placement else {
+            return Vec::new();
+        };
+        let [x, y, w, h] = placement.destination;
+        self.render_outputs
+            .iter()
+            .filter(|output| output.intersects(x, y, w, h))
+            .map(|output| output.output_id)
+            .collect()
+    }
+
+    /// Where the frame about to render on `output` shows the cursor.
+    pub(super) fn frame_cursor(&self, output: OutputId) -> FrameCursor {
+        if !self.cursor_outputs().contains(&output) {
+            FrameCursor::Absent
+        } else if self.cursor_scene.plane_outputs.contains(&output) {
+            FrameCursor::Plane
+        } else if self.cursor_scene.scene_placement().is_some() {
+            FrameCursor::Image
+        } else {
+            FrameCursor::Withheld
+        }
+    }
+
+    // The scene stops or starts drawing the cursor on these outputs: repaint
+    // it there, with fresh cursor sources when the scene draws it again.
+    fn redraw_cursor_outputs(&mut self, outputs: impl IntoIterator<Item = OutputId>) {
+        let composed = self.cursor_scene.scene_placement().is_some();
+        for id in outputs {
             let updates = self.pending_output_updates.entry(id).or_default();
             updates.insert(TEXTURE);
             updates.insert(ARTWORK);

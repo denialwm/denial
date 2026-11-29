@@ -12,7 +12,7 @@ use smithay::reexports::calloop::ping::Ping;
 use tracing::{info, warn};
 
 use super::flutter_runtime::{FlutterRuntime, ReadyOutputFrame};
-use super::frame_scheduler::{FrameTick, OutputFrameRequest};
+use super::frame_scheduler::{CaptureCursorDemand, FrameCursor, FrameTick, OutputFrameRequest};
 use super::kms_render::output_plane_state;
 use super::kms_state::{OutputSwapchains, Scanout};
 use super::{
@@ -68,7 +68,6 @@ struct OutputFrame {
     delivery: Option<DeliveryFrame>,
     index: usize,
     capture_revision: u64,
-    screenshot_request_id: Option<u64>,
     request: OutputFrameRequest,
     submitted_at: Instant,
     feedback: Vec<crate::surface_feedback::SurfaceFeedback>,
@@ -97,9 +96,6 @@ impl ProductionEstimate {
 }
 
 fn ready_target_elapsed(frame: &OutputFrame, presented_at: Instant) -> bool {
-    if frame.screenshot_request_id.is_some() {
-        return false;
-    }
     let tolerance = ELAPSED_READY_TARGET_TOLERANCE.min(frame.request.tick.interval / 4);
     frame
         .request
@@ -421,7 +417,8 @@ struct OutputPipeline {
     output_id: OutputId,
     scanout_index: usize,
     scanning: usize,
-    scanning_screenshot_request_id: Option<u64>,
+    /// Where the frame on screen shows the cursor.
+    scanning_cursor: FrameCursor,
     frames: OutputPipelineFrames,
     powering_off: bool,
     wake_modeset: Option<WakeModeset>,
@@ -479,11 +476,10 @@ impl OutputPipeline {
     fn renders_ahead(&self) -> bool {
         !self.vrr
             && self.frames.ready.as_ref().is_some_and(|ready| {
-                ready.screenshot_request_id.is_none()
-                    && !self.production.reaches_next_edge(
-                        ready.request.tick.interval,
-                        kms_submit_lead(self.blanking, ready.request.tick.nominal_interval),
-                    )
+                !self.production.reaches_next_edge(
+                    ready.request.tick.interval,
+                    kms_submit_lead(self.blanking, ready.request.tick.nominal_interval),
+                )
             })
     }
 }
@@ -1221,12 +1217,16 @@ impl OutputScheduler {
     /// Shows the cursor on the cursor plane of every output it touches, or on
     /// none: the scene draws it everywhere or nowhere. Across a seam each
     /// output places the same image partly beyond its edge.
+    ///
+    /// Captures decide the rest. One that wants the cursor gets it drawn into
+    /// the image. One that wants none takes a plane frame as it is; without a
+    /// plane, the scene holds the cursor back until it has been served.
     pub(super) fn sync_cursor(
         &mut self,
         runtime: &mut FlutterRuntime,
         pools: &OutputSwapchains,
         events: &RuntimeState,
-        capture: bool,
+        demand: &CaptureCursorDemand,
     ) {
         let sprites = runtime.plane_cursors();
         let eligible = |pipe: &OutputPipeline| {
@@ -1234,9 +1234,8 @@ impl OutputScheduler {
             pipe.cursor.is_some()
                 && !pipe.powering_off
                 && pipe.wake_modeset.is_none()
-                && !capture
+                && !demand.wants_cursor(id)
                 && !events.fingerprint.exclusive_for(id)
-                && !events.frontend().needs_composited_cursor(id)
                 && crate::output_color::hdr_output(id).is_none()
         };
         let all_eligible = !sprites.is_empty()
@@ -1287,7 +1286,13 @@ impl OutputScheduler {
             }
             selected.clear();
         }
+        let withhold = selected.is_empty() && {
+            let touched = runtime.cursor_outputs();
+            touched.iter().any(|id| demand.wants_none(*id))
+                && !touched.iter().any(|id| demand.wants_cursor(*id))
+        };
         runtime.select_cursor_planes(selected);
+        runtime.withhold_cursor(withhold);
     }
 
     /// An idle variable refresh output shows its current frame again before
@@ -1438,7 +1443,7 @@ impl OutputScheduler {
                     output_id: scanout.output.id,
                     scanout_index,
                     scanning: pool.current,
-                    scanning_screenshot_request_id: None,
+                    scanning_cursor: FrameCursor::Absent,
                     frames: OutputPipelineFrames::default(),
                     powering_off: false,
                     wake_modeset: None,
@@ -1590,7 +1595,6 @@ impl OutputScheduler {
             fence,
             damage: _,
             capture_revision,
-            screenshot_request_id,
             rendered_at,
             raster_transaction: _,
             request,
@@ -1618,7 +1622,6 @@ impl OutputScheduler {
                     delivery,
                     index,
                     capture_revision,
-                    screenshot_request_id,
                     request,
                     submitted_at: Instant::now(),
                     feedback,
@@ -1797,7 +1800,7 @@ impl OutputScheduler {
                 .iter()
                 .position(|pool| pool.output_id == pipeline.output_id)
                 .ok_or("output pipeline lost its render-fence pool")?;
-            if frame.request.hardware_cursor
+            if frame.request.hardware_cursor()
                 != pipeline.cursor.as_ref().is_some_and(HardwareCursor::wanted)
                 || frame.request.fingerprint_epoch
                     != events.fingerprint.epoch_for(pipeline.output_id)
@@ -1925,7 +1928,7 @@ impl OutputScheduler {
                 .unwrap_or_default();
             let submit_lead = kms_submit_lead(blanking, frame.request.tick.nominal_interval);
             let queued_at = frame.delivery.is_some().then(Instant::now);
-            let hardware = frame.request.hardware_cursor;
+            let hardware = frame.request.hardware_cursor();
             let request = pipeline
                 .cursor
                 .as_ref()
@@ -2043,10 +2046,10 @@ impl OutputScheduler {
             events.pending.remove(&completion.crtc);
             let previous = pipeline.scanning;
             if let Some(c) = pipeline.cursor.as_mut() {
-                c.presented(presented.request.hardware_cursor);
+                c.presented(presented.request.hardware_cursor());
             }
             pipeline.scanning = presented.index;
-            pipeline.scanning_screenshot_request_id = presented.screenshot_request_id;
+            pipeline.scanning_cursor = presented.request.cursor;
             pipeline.last_scanout_at = Instant::now();
             if let Err(error) = runtime.release_output(pipeline.output_id, previous) {
                 processing_error = Some(error);
@@ -2193,13 +2196,9 @@ impl OutputScheduler {
         if !frontend.has_pending_screencopy_for_output(tick.output) {
             return Ok(());
         }
-        if frontend.needs_composited_cursor(tick.output)
-            && self.pipelines.iter().any(|p| {
-                p.output_id == tick.output && p.cursor.as_ref().is_some_and(|c| c.scanning)
-            })
-        {
+        let Some(cursor) = self.scanning_cursor(tick.output, scanouts) else {
             return Ok(());
-        }
+        };
         let timestamp = frontend.screencopy_clock_now();
         let buffer = swapchains
             .for_output(tick.output)
@@ -2209,6 +2208,7 @@ impl OutputScheduler {
             renderer,
             buffer.scene_dmabuf(),
             tick.output,
+            cursor,
             timestamp,
             || runtime.retain_output(tick.output, buffer_index),
         )
@@ -2227,20 +2227,19 @@ impl OutputScheduler {
             .map(|pipeline| pipeline.scanning)
     }
 
-    pub(super) fn screenshot_framebuffer_for_output(
+    /// Where the frame on `output`'s screen shows the cursor; none while the
+    /// output is off.
+    pub(super) fn scanning_cursor(
         &self,
         output: OutputId,
-        request_id: u64,
         scanouts: &[Scanout],
-    ) -> Option<usize> {
+    ) -> Option<FrameCursor> {
         self.pipelines
             .iter()
             .find(|pipeline| {
-                !pipeline.powering_off
-                    && scanouts[pipeline.scanout_index].output.id == output
-                    && pipeline.scanning_screenshot_request_id == Some(request_id)
+                !pipeline.powering_off && scanouts[pipeline.scanout_index].output.id == output
             })
-            .map(|pipeline| pipeline.scanning)
+            .map(|pipeline| pipeline.scanning_cursor)
     }
 
     pub(super) fn has_submitted(&self) -> bool {
@@ -2374,6 +2373,23 @@ impl OutputScheduler {
         Ok(())
     }
 
+    /// Outputs that are on, whose frames a capture can wait for.
+    pub(super) fn screen_outputs(&self) -> impl Iterator<Item = OutputId> + '_ {
+        self.pipelines
+            .iter()
+            .filter(|pipeline| !pipeline.powering_off)
+            .map(|pipeline| pipeline.output_id)
+    }
+
+    /// Whether every output that is on shows a frame a capture that does or
+    /// does not want the cursor can take as it is.
+    pub(super) fn screens_serve(&self, wants_cursor: bool) -> bool {
+        self.pipelines
+            .iter()
+            .filter(|pipeline| !pipeline.powering_off)
+            .all(|pipeline| pipeline.scanning_cursor.serves(wants_cursor))
+    }
+
     pub(super) fn stable_framebuffer_index(&self, output: OutputId) -> Option<usize> {
         self.pipelines
             .iter()
@@ -2435,7 +2451,7 @@ impl OutputScheduler {
             output_id: output.output.id,
             scanout_index,
             scanning: framebuffer_index,
-            scanning_screenshot_request_id: None,
+            scanning_cursor: FrameCursor::Absent,
             frames: OutputPipelineFrames::default(),
             powering_off: false,
             wake_modeset: Some(WakeModeset::new(Instant::now())),

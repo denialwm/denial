@@ -94,6 +94,8 @@ use super::managed_window::ManagedWindow;
 #[cfg(feature = "flutter")]
 use super::super::{egl_context, flutter_runtime::OutputBufferLease};
 use super::{RuntimeState, WaylandFrontend};
+#[cfg(feature = "flutter")]
+use crate::frame_scheduler::{CaptureCursorDemand, FrameCursor};
 
 const PROTOCOL_VERSION: u32 = 3;
 const BYTES_PER_PIXEL: i32 = 4;
@@ -102,6 +104,11 @@ const MAX_COPIES_PER_PRESENTATION: usize = 4;
 const MAX_TOPLEVEL_COPIES_PER_DISPATCH: usize = 4;
 #[cfg(feature = "flutter")]
 const MAX_IN_FLIGHT_SCREENCOPIES: usize = 4;
+/// A capture without cursor that follows another on the same output this soon
+/// belongs to a stream. Streams take the frames as they come: holding the
+/// cursor back for each of them would hide it from the screen.
+#[cfg(feature = "flutter")]
+const CURSOR_FREE_STREAM_GAP: Duration = Duration::from_millis(250);
 
 pub(crate) struct OutputCompositeSource {
     pub(crate) dmabuf: Dmabuf,
@@ -145,6 +152,12 @@ pub(super) struct CaptureHistory(Arc<Mutex<HashMap<CaptureTargetKind, CaptureSta
 impl CaptureHistory {
     fn needs_capture(&self, stamp: &CaptureStamp) -> bool {
         self.0.lock().unwrap().get(&stamp.target.kind) != Some(stamp)
+    }
+
+    /// Whether this stream already delivered a frame of `kind`.
+    #[cfg(feature = "flutter")]
+    fn delivered(&self, kind: CaptureTargetKind) -> bool {
+        self.0.lock().unwrap().contains_key(&kind)
     }
 
     fn completed(&self, stamp: CaptureStamp) {
@@ -678,6 +691,9 @@ pub(super) struct ScreencopyManager {
     #[cfg(feature = "flutter")]
     snapshots: HashMap<CaptureTargetKind, Vec<GlesTexture>>,
     output_revisions: HashMap<OutputId, u64>,
+    /// When each output last served a capture without cursor.
+    #[cfg(feature = "flutter")]
+    cursor_free_served: HashMap<OutputId, Instant>,
 }
 
 impl ScreencopyManager {
@@ -706,6 +722,8 @@ impl ScreencopyManager {
             #[cfg(feature = "flutter")]
             snapshots: HashMap::new(),
             output_revisions: HashMap::new(),
+            #[cfg(feature = "flutter")]
+            cursor_free_served: HashMap::new(),
         }
     }
 }
@@ -1781,12 +1799,40 @@ impl WaylandFrontend {
         !self.screencopy.pending.is_empty()
     }
 
+    /// Adds what the waiting output captures need from the cursor.
     #[cfg(feature = "flutter")]
-    pub(crate) fn needs_composited_cursor(&self, id: OutputId) -> bool {
-        self.screencopy
-            .pending
-            .iter()
-            .any(|r| r.target.output() == Some(id) && r.target.overlay_cursor)
+    pub(crate) fn screencopy_cursor_demand(&self, demand: &mut CaptureCursorDemand) {
+        let now = Instant::now();
+        for request in &self.screencopy.pending {
+            let Some(output) = request.target.output() else {
+                continue;
+            };
+            if request.target.overlay_cursor || !self.streams_cursor_free(request, output, now) {
+                demand.want(output, request.target.overlay_cursor);
+            }
+        }
+    }
+
+    /// A capture without cursor that continues a stream takes any frame.
+    #[cfg(feature = "flutter")]
+    fn streams_cursor_free(
+        &self,
+        request: &PendingScreencopy,
+        output: OutputId,
+        now: Instant,
+    ) -> bool {
+        !request.target.overlay_cursor
+            && (request
+                .history
+                .as_ref()
+                .is_some_and(|history| history.delivered(request.target.kind))
+                || self
+                    .screencopy
+                    .cursor_free_served
+                    .get(&output)
+                    .is_some_and(|served| {
+                        now.saturating_duration_since(*served) < CURSOR_FREE_STREAM_GAP
+                    }))
     }
 
     pub(crate) fn has_pending_screencopy_for_output(&self, output: OutputId) -> bool {
@@ -2179,6 +2225,7 @@ impl WaylandFrontend {
         renderer: &mut GlesRenderer,
         output_buffer: &Dmabuf,
         output: OutputId,
+        cursor: FrameCursor,
         presented: Duration,
         mut retain_source: impl FnMut() -> Result<OutputBufferLease, Box<dyn Error>>,
     ) -> Result<(), Box<dyn Error>> {
@@ -2198,12 +2245,15 @@ impl WaylandFrontend {
         let mut snapshot: Option<(GlesTexture, SyncPoint)> = None;
         let mut retained = Vec::with_capacity(self.screencopy.pending.len());
         let mut queued = 0;
+        let now = Instant::now();
         for request in std::mem::take(&mut self.screencopy.pending) {
             let stamp = CaptureStamp {
                 target: request.target,
                 revision: revision.clone(),
             };
+            let wants_cursor = request.target.overlay_cursor;
             if request.target.output() != Some(output)
+                || !(cursor.serves(wants_cursor) || self.streams_cursor_free(&request, output, now))
                 || queued >= MAX_COPIES_PER_PRESENTATION
                 || self.screencopy.in_flight.len() >= MAX_IN_FLIGHT_SCREENCOPIES
                 || request
@@ -2261,6 +2311,9 @@ impl WaylandFrontend {
             })();
             match result {
                 Ok(Some((texture, ready))) => {
+                    if !wants_cursor {
+                        self.screencopy.cursor_free_served.insert(output, now);
+                    }
                     if let Some(request) = self.submit_screencopy(
                         request,
                         stamp,

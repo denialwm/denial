@@ -174,10 +174,6 @@ impl FlutterRuntime {
         self.system_commands.take_screenshot_requested()
     }
 
-    pub fn take_screenshot_prepared(&mut self) -> Option<std::num::NonZeroU64> {
-        self.system_commands.take_screenshot_prepared()
-    }
-
     pub fn take_screenshot_cancelled(&mut self) -> Option<std::num::NonZeroU64> {
         self.system_commands.take_screenshot_cancelled()
     }

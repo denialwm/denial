@@ -590,7 +590,6 @@ pub struct FlutterRuntime {
     render_texture_scratch: Vec<i64>,
     scene_change_scratch: Vec<(i64, Instant)>,
     screenshot_texture_id: Option<i64>,
-    pending_screenshot_frame: Option<(OutputId, u64)>,
     scene_texture_id_scratch: Vec<i64>,
     window_close_texture_leases: WindowCloseTextureLeases,
     /// Merged native window images no longer published, by unregistration

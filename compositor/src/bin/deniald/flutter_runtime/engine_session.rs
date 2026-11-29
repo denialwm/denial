@@ -337,7 +337,6 @@ impl FlutterRuntime {
             render_texture_scratch: Vec::new(),
             scene_change_scratch: Vec::new(),
             screenshot_texture_id: None,
-            pending_screenshot_frame: None,
             scene_texture_id_scratch: Vec::new(),
             window_close_texture_leases: WindowCloseTextureLeases::default(),
             retiring_native_textures: HashMap::new(),

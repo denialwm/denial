@@ -135,11 +135,6 @@ class DenialShell extends ConsumerWidget {
       unfocusedWindowOpacity: appearance.unfocusedWindowOpacity,
       liquidAnimations: appearance.liquidAnimations,
     );
-    final hideCursor = ref.watch(
-      screenshotSelectionProvider.select(
-        (session) => session?.hidesCursor ?? false,
-      ),
-    );
     final scene = effectivePresentation == ReferenceShellProfile.mobile
         ? _PhoneDeskScene(
             split: split,
@@ -170,7 +165,6 @@ class DenialShell extends ConsumerWidget {
         benchmarkSocket: ref.watch(
           startupEnvironmentProvider,
         )['DENIAL_CURSOR_BENCHMARK_SOCKET'],
-        hidden: hideCursor,
         size: appearance.cursorSize,
         child: ShellOverlayHost(child: scene),
       ),

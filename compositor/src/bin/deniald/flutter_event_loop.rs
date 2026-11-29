@@ -542,7 +542,7 @@ impl Session<'_, '_> {
                     self.schedule_next_flutter_frame()?;
                     self.dispatch_output_ticks()?;
                 }
-                self.freeze_prepared_screenshot_frame()?;
+                self.capture_waiting_screenshots()?;
             }
             if let Some(error) = self.events.error.take() {
                 return Err(format!("DRM event error in Flutter event loop: {error}").into());
@@ -643,13 +643,24 @@ impl Session<'_, '_> {
                 background_services_due,
                 &mut self.events,
             )?;
+            let mut cursor_demand = frame_scheduler::CaptureCursorDemand::default();
+            self.events
+                .frontend()
+                .screencopy_cursor_demand(&mut cursor_demand);
+            if self
+                .screenshot_manager
+                .as_ref()
+                .is_some_and(|manager| manager.waiting_since().is_some())
+            {
+                for output in self.scheduler.screen_outputs() {
+                    cursor_demand.want(output, false);
+                }
+            }
             self.scheduler.sync_cursor(
                 self.flutter,
                 self.swapchain.outputs().ok_or("missing output pools")?,
                 &self.events,
-                self.screenshot_manager
-                    .as_ref()
-                    .is_some_and(|m| m.request_id().is_some()),
+                &cursor_demand,
             );
             collect_flutter_output_damage(self.flutter, &mut self.frame_scheduler);
             if dispatch_when_background_slice_expires(
@@ -659,7 +670,6 @@ impl Session<'_, '_> {
             )? {
                 continue;
             }
-            let screenshot_prepared = self.flutter.take_screenshot_prepared();
             let screenshot_cancelled = self.flutter.take_screenshot_cancelled();
             let screenshot_request = self.flutter.take_screenshot_requested().or_else(|| {
                 std::mem::take(&mut self.events.screenshot_requested).then_some(
@@ -702,9 +712,7 @@ impl Session<'_, '_> {
             frontend.process_pending_dmabufs(self.renderer)?;
             frontend.process_toplevel_screencopies(self.renderer)?;
 
-            if self.begin_pending_screenshot_selection()?
-                || self.handle_prepared_screenshot(screenshot_prepared)?
-            {
+            if self.begin_pending_screenshot_selection()? {
                 continue;
             }
             self.handle_cancelled_screenshot(screenshot_cancelled)?;

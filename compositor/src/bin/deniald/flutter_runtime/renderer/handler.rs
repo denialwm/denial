@@ -790,18 +790,6 @@ impl FlutterGlHandler {
         lock(&self.broker).retain_output(output, index)
     }
 
-    pub(in crate::flutter_runtime) fn tag_next_frame_for_screenshot(
-        &self,
-        output: OutputId,
-        request_id: u64,
-    ) -> Result<(), &'static str> {
-        lock(&self.broker).tag_next_frame_for_screenshot(output, request_id)
-    }
-
-    pub(in crate::flutter_runtime) fn cancel_screenshot_frame(&self, request_id: u64) {
-        lock(&self.broker).cancel_screenshot_frame(request_id);
-    }
-
     pub(in crate::flutter_runtime) fn set_external_texture_sources(
         &self,
         frames: impl IntoIterator<Item = ExternalTextureFrame>,
