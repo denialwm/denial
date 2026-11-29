@@ -2689,10 +2689,14 @@ impl SceneComposer {
             // stored once in the frame's clip buffer; consecutive entries
             // with the same clips share them.
             let screen = record::screen_in_scene(&scene.output_from_scene, (width, height));
+            // A 64th of a pixel: far below what an edge's coverage shows.
+            let slack = screen.map_or(0.0, |screen| {
+                (screen[2] - screen[0]) / width.max(1) as f32 / 64.0
+            });
             let mut reduced = Vec::new();
             let mut last_clips = ClipSpan::default();
             let mut reduce = |range: std::ops::Range<usize>, records: &mut Vec<ClipRecord>| {
-                record::reduce_clips(&scene.clips[range], screen, &mut reduced);
+                record::reduce_clips(&scene.clips[range], screen, slack, &mut reduced);
                 last_clips = record::intern_clips(&reduced, last_clips, records);
                 last_clips
             };
