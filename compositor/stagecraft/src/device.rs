@@ -206,12 +206,14 @@ pub(super) fn vulkan_format(fourcc: Fourcc) -> Option<(vk::Format, bool)> {
     })
 }
 
-/// The Vulkan format of a two-plane YCbCr fourcc, which the composer
-/// samples through a conversion to RGB.
+/// The Vulkan format of a two- or three-plane YCbCr fourcc, which the
+/// composer samples through a conversion to RGB.
 pub(super) fn ycbcr_format(fourcc: Fourcc) -> Option<vk::Format> {
     match fourcc {
         Fourcc::Nv12 => Some(vk::Format::G8_B8R8_2PLANE_420_UNORM),
         Fourcc::P010 => Some(vk::Format::G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16),
+        // Planes Y, Cr, Cb: the conversion swaps the chroma back.
+        Fourcc::Yvu420 => Some(vk::Format::G8_B8_R8_3PLANE_420_UNORM),
         _ => None,
     }
 }
@@ -222,6 +224,8 @@ struct YcbcrKey {
     format: vk::Format,
     model: vk::SamplerYcbcrModelConversion,
     range: vk::SamplerYcbcrRange,
+    /// The format stores Cr before Cb (YVU420).
+    swapped: bool,
     x_offset: vk::ChromaLocation,
     y_offset: vk::ChromaLocation,
     filter: vk::Filter,
@@ -273,6 +277,7 @@ fn ycbcr_key(
     features: vk::FormatFeatureFlags,
     (width, height): (u32, u32),
     matrix: Option<(u32, u32)>,
+    swapped: bool,
 ) -> YcbcrKey {
     let hd = width.min(height) >= 720 || width.max(height) >= 1280;
     let model = match matrix.map(|(coefficients, _)| coefficients) {
@@ -306,6 +311,7 @@ fn ycbcr_key(
         format,
         model,
         range,
+        swapped,
         x_offset,
         y_offset,
         filter: if linear {
@@ -1114,7 +1120,13 @@ impl GpuInner {
             .format(key.format)
             .ycbcr_model(key.model)
             .ycbcr_range(key.range)
-            .components(vk::ComponentMapping::default())
+            .components(if key.swapped {
+                vk::ComponentMapping::default()
+                    .r(vk::ComponentSwizzle::B)
+                    .b(vk::ComponentSwizzle::R)
+            } else {
+                vk::ComponentMapping::default()
+            })
             .x_chroma_offset(key.x_offset)
             .y_chroma_offset(key.y_offset)
             .chroma_filter(key.filter)
@@ -1531,7 +1543,14 @@ impl Gpu {
         unsafe { d.bind_image_memory(image, imported.memory, 0) }
             .map_err(|e| vk_error("bind memory", e))?;
         if yuv.is_ok() {
-            let ycbcr = gpu.ycbcr(ycbcr_key(vk_format, features, (width, height), matrix))?;
+            let swapped = format.code == Fourcc::Yvu420;
+            let ycbcr = gpu.ycbcr(ycbcr_key(
+                vk_format,
+                features,
+                (width, height),
+                matrix,
+                swapped,
+            ))?;
             imported.ycbcr = Some(ycbcr);
             // A converted view keeps identity components: the conversion
             // gives alpha one.
@@ -3893,15 +3912,16 @@ mod ycbcr_tests {
     fn a_named_matrix_beats_the_size_guess() {
         let format = vk::Format::G8_B8R8_2PLANE_420_UNORM;
         let features = vk::FormatFeatureFlags::empty();
-        let guess = ycbcr_key(format, features, (640, 480), None);
+        let guess = ycbcr_key(format, features, (640, 480), None, false);
         assert_eq!(guess.model, vk::SamplerYcbcrModelConversion::YCBCR_601);
         assert_eq!(guess.range, vk::SamplerYcbcrRange::ITU_NARROW);
-        let hd = ycbcr_key(format, features, (1920, 1080), None);
+        let hd = ycbcr_key(format, features, (1920, 1080), None, false);
         assert_eq!(hd.model, vk::SamplerYcbcrModelConversion::YCBCR_709);
-        let named = ycbcr_key(format, features, (640, 480), Some((6, 1)));
+        let named = ycbcr_key(format, features, (640, 480), Some((6, 1)), true);
         assert_eq!(named.model, vk::SamplerYcbcrModelConversion::YCBCR_2020);
         assert_eq!(named.range, vk::SamplerYcbcrRange::ITU_FULL);
-        let bt601 = ycbcr_key(format, features, (1920, 1080), Some((4, 2)));
+        assert!(named.swapped);
+        let bt601 = ycbcr_key(format, features, (1920, 1080), Some((4, 2)), false);
         assert_eq!(bt601.model, vk::SamplerYcbcrModelConversion::YCBCR_601);
         assert_eq!(bt601.range, vk::SamplerYcbcrRange::ITU_NARROW);
     }
