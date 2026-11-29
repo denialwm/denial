@@ -415,6 +415,9 @@ impl Session<'_, '_> {
         timeout = events.power_button.limit_dispatch_timeout(now, timeout);
         timeout = events.dpms_topology.limit_dispatch_timeout(now, timeout);
         timeout = events.ambient_display.limit_dispatch_timeout(now, timeout);
+        if let Some(release) = events.frontend().capture_snapshots_release_at() {
+            timeout = timeout.min(release.saturating_duration_since(now));
+        }
         if let Some(expiry) = events
             .control
             .system_waits
@@ -712,6 +715,7 @@ impl Session<'_, '_> {
             let frontend = self.events.frontend_mut();
             frontend.process_pending_dmabufs(self.renderer)?;
             frontend.process_toplevel_screencopies(self.renderer)?;
+            frontend.release_idle_capture_snapshots(self.renderer, Instant::now())?;
 
             if self.begin_pending_screenshot_selection()? {
                 continue;

@@ -104,6 +104,11 @@ const MAX_COPIES_PER_PRESENTATION: usize = 4;
 const MAX_TOPLEVEL_COPIES_PER_DISPATCH: usize = 4;
 #[cfg(feature = "flutter")]
 const MAX_IN_FLIGHT_SCREENCOPIES: usize = 4;
+/// How long a capture source keeps its snapshot textures after its last
+/// capture. A recorder or a screen share captures far more often and keeps
+/// reusing them; a screenshot's full-output texture goes soon after.
+#[cfg(feature = "flutter")]
+const SNAPSHOT_IDLE: Duration = Duration::from_secs(2);
 /// A capture without cursor that follows another on the same output this soon
 /// belongs to a stream. Streams take the frames as they come: holding the
 /// cursor back for each of them would hide it from the screen.
@@ -689,11 +694,20 @@ pub(super) struct ScreencopyManager {
     #[cfg(feature = "flutter")]
     source_reads: HashMap<u64, FenceOwned<CaptureSourceRead>>,
     #[cfg(feature = "flutter")]
-    snapshots: HashMap<CaptureTargetKind, Vec<GlesTexture>>,
+    snapshots: HashMap<CaptureTargetKind, SnapshotPool>,
     output_revisions: HashMap<OutputId, u64>,
     /// When each output last served a capture without cursor.
     #[cfg(feature = "flutter")]
     cursor_free_served: HashMap<OutputId, Instant>,
+}
+
+/// A capture source's snapshot textures, reused from capture to capture.
+#[cfg(feature = "flutter")]
+struct SnapshotPool {
+    textures: Vec<GlesTexture>,
+    /// The last capture that took one, or the last check that found one
+    /// still read.
+    used: Instant,
 }
 
 impl ScreencopyManager {
@@ -1954,7 +1968,17 @@ impl WaylandFrontend {
         size: Size<i32, Physical>,
     ) -> Result<Option<GlesTexture>, Box<dyn Error>> {
         let size: Size<i32, BufferCoords> = (size.w, size.h).into();
-        let pool = self.screencopy.snapshots.entry(source).or_default();
+        let now = Instant::now();
+        let pool = self
+            .screencopy
+            .snapshots
+            .entry(source)
+            .or_insert_with(|| SnapshotPool {
+                textures: Vec::new(),
+                used: now,
+            });
+        pool.used = now;
+        let pool = &mut pool.textures;
         pool.retain_mut(|texture| texture.size() == size || !texture.is_unique_reference());
         for texture in pool.iter_mut() {
             if texture.is_unique_reference() {
@@ -1971,6 +1995,50 @@ impl WaylandFrontend {
         )?;
         pool.push(texture.clone());
         Ok(Some(texture))
+    }
+
+    /// Drops the snapshot textures of capture sources that have not captured
+    /// for [`SNAPSHOT_IDLE`]: without this, one screenshot kept a texture the
+    /// size of the output for the rest of the session.
+    #[cfg(feature = "flutter")]
+    pub(crate) fn release_idle_capture_snapshots(
+        &mut self,
+        renderer: &mut GlesRenderer,
+        now: Instant,
+    ) -> Result<(), Box<dyn Error>> {
+        let before = self.screencopy.snapshots.len();
+        self.screencopy.snapshots.retain(|_, pool| {
+            if now.saturating_duration_since(pool.used) < SNAPSHOT_IDLE {
+                return true;
+            }
+            let read = pool
+                .textures
+                .iter_mut()
+                .any(|texture| !texture.is_unique_reference());
+            if read {
+                // A capture still reads it: look again later, not at once.
+                pool.used = now;
+            }
+            read
+        });
+        if self.screencopy.snapshots.len() == before {
+            return Ok(());
+        }
+        // Smithay deletes the dropped textures at its next cleanup, and the
+        // driver frees their storage only when the context next flushes.
+        renderer.cleanup_texture_cache()?;
+        renderer.with_context(|gl| unsafe { gl.Flush() })?;
+        Ok(())
+    }
+
+    /// When [`Self::release_idle_capture_snapshots`] next has work.
+    #[cfg(feature = "flutter")]
+    pub(crate) fn capture_snapshots_release_at(&self) -> Option<Instant> {
+        self.screencopy
+            .snapshots
+            .values()
+            .map(|pool| pool.used + SNAPSHOT_IDLE)
+            .min()
     }
 
     #[cfg(feature = "flutter")]
