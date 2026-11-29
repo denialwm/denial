@@ -200,8 +200,8 @@ class _MobileNotificationHistoryState
                         showDetails: preview == NotificationPreviewMode.full,
                         onOpen: locked
                             ? null
-                            : () {
-                                openMediaPlayer(ref);
+                            : (from) {
+                                openMediaPlayer(ref, from: from);
                                 ref
                                     .read(referenceShellProvider.notifier)
                                     .closeQuickSettings();
@@ -404,7 +404,7 @@ class _HistoryMedia extends ConsumerWidget {
   const _HistoryMedia({required this.showDetails, this.onOpen, super.key});
 
   final bool showDetails;
-  final VoidCallback? onOpen;
+  final ValueChanged<Rect?>? onOpen;
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {

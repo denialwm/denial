@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:ui' show Rect;
 
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
@@ -58,30 +59,43 @@ void openLockNotification(WidgetRef ref) {
   }
 }
 
-/// Shows the playing media's app. A player that can raise itself picks the
-/// screen, such as an Android app's player activity; its open window, when
-/// its desktop entry finds one, is focused too. Otherwise the app its desktop
-/// entry names is focused or started.
-void openMediaPlayer(WidgetRef ref) {
+/// Shows the playing media's app, growing out of [from], the card in global
+/// coordinates, or the shell's launch card. A player that can raise itself
+/// picks the screen, such as an Android app's player activity; its open
+/// window, when its desktop entry finds one, comes up too. Otherwise the app
+/// its desktop entry names comes up or starts.
+void openMediaPlayer(WidgetRef ref, {Rect? from}) {
   final service = ref.read(mediaPlayerServiceProvider);
   final playback = service.current;
   if (!playback.available) return;
   final entry = playback.desktopEntry;
   if (!playback.canRaise) {
-    if (entry.isNotEmpty) openApplication(ref, entry);
+    if (entry.isNotEmpty) {
+      openApplication(ref, entry, transition: true, from: from);
+    }
     return;
   }
   unawaited(service.raise());
-  if (entry.isNotEmpty) openApplication(ref, entry, launch: false);
+  if (entry.isNotEmpty) {
+    openApplication(ref, entry, launch: false, transition: true, from: from);
+  }
 }
 
 /// Focuses the app [desktopEntry] names, or starts it unless [launch] is
-/// false.
-void openApplication(WidgetRef ref, String desktopEntry, {bool launch = true}) {
+/// false. With [transition] the app grows out of [from] as from a home icon.
+void openApplication(
+  WidgetRef ref,
+  String desktopEntry, {
+  bool launch = true,
+  bool transition = false,
+  Rect? from,
+}) {
   unawaited(
     _openApp(
       desktopEntry,
       launch: launch,
+      transition: transition,
+      from: from,
       repository: ref.read(desktopAppsRepositoryProvider),
       launcher: ref.read(appLauncherProvider),
       shell: ref.read(referenceShellProvider.notifier),
@@ -93,6 +107,8 @@ void openApplication(WidgetRef ref, String desktopEntry, {bool launch = true}) {
 Future<void> _openApp(
   String desktopEntry, {
   required bool launch,
+  required bool transition,
+  required Rect? from,
   required DesktopAppsRepository repository,
   required AppLauncher launcher,
   required ReferenceShellController shell,
@@ -102,8 +118,26 @@ Future<void> _openApp(
   if (app == null) return;
   final running = launcher.findOpenWindow(app, windows);
   if (running != null) {
-    shell.focusWindow(running);
+    final flight = transition
+        ? shell.activateAppFromLauncher(
+            window: running,
+            appName: app.name,
+            iconPath: app.iconPath,
+            sourceRect: from,
+          )
+        : null;
+    // Another launch in flight or the lock screen: no transition.
+    if (flight == null) shell.focusWindow(running);
   } else if (launch) {
-    await launcher.launch(app);
+    final requestId = transition
+        ? shell.beginAppLaunch(
+            appName: app.name,
+            iconPath: app.iconPath,
+            expectedAppIds: launcher.expectedWindowAppIds(app),
+            sourceRect: from,
+          )
+        : null;
+    final started = await launcher.launch(app, launchRequestId: requestId);
+    if (!started && requestId != null) shell.failAppLaunch(requestId);
   }
 }

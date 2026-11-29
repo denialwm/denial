@@ -26,7 +26,8 @@ class MobileMediaCard extends ConsumerStatefulWidget {
   /// The card's own fade, glass included: [NotificationCard.fade].
   final Animation<double>? fade;
 
-  final VoidCallback? onOpen;
+  /// Runs with the card's rect in global coordinates.
+  final ValueChanged<Rect?>? onOpen;
 
   @override
   ConsumerState<MobileMediaCard> createState() => _MobileMediaCardState();
@@ -291,7 +292,14 @@ class _MobileMediaCardState extends ConsumerState<MobileMediaCard> {
           ? content
           : _NotificationActivator(
               semanticLabel: l10n.notificationOpen(app),
-              onActivate: open,
+              onActivate: () {
+                final box = context.findRenderObject();
+                open(
+                  box is RenderBox && box.hasSize
+                      ? box.localToGlobal(Offset.zero) & box.size
+                      : null,
+                );
+              },
               borderRadius: radius,
               child: content,
             ),
