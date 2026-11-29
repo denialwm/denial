@@ -1,3 +1,4 @@
+import 'dart:math' as math;
 import 'dart:ui';
 
 import 'input_deck_settings.dart';
@@ -704,6 +705,8 @@ class ShellPowerSettings {
     this.idleSuspendEnabled = false,
     this.idleSuspendTimeoutSeconds = 30 * 60,
     this.suspendMode = SuspendMode.deep,
+    this.idleSleep = IdleSleep.suspend,
+    this.onBattery = const ShellBatteryIdleSettings(),
     this.screenOffLockDelaySeconds = 0,
   });
 
@@ -726,6 +729,13 @@ class ShellPowerSettings {
   final int idleSuspendTimeoutSeconds;
   final SuspendMode suspendMode;
 
+  /// What the idle sleep timeout puts the system into.
+  final IdleSleep idleSleep;
+
+  /// Display-off and sleep while a computer with a battery runs on it. Each
+  /// value left unset follows the plugged-in one.
+  final ShellBatteryIdleSettings onBattery;
+
   /// On a phone, seconds a dark screen stays unlocked, by the power button
   /// or the idle timeout; 0 locks with the screen. `idleLockEnabled` turns
   /// locking on or off there, and the idle lock timeout has no say.
@@ -741,6 +751,8 @@ class ShellPowerSettings {
     bool? idleSuspendEnabled,
     int? idleSuspendTimeoutSeconds,
     SuspendMode? suspendMode,
+    IdleSleep? idleSleep,
+    ShellBatteryIdleSettings? onBattery,
     int? screenOffLockDelaySeconds,
   }) {
     return ShellPowerSettings(
@@ -757,6 +769,8 @@ class ShellPowerSettings {
       idleSuspendTimeoutSeconds:
           idleSuspendTimeoutSeconds ?? this.idleSuspendTimeoutSeconds,
       suspendMode: suspendMode ?? this.suspendMode,
+      idleSleep: idleSleep ?? this.idleSleep,
+      onBattery: onBattery ?? this.onBattery,
       screenOffLockDelaySeconds:
           screenOffLockDelaySeconds ?? this.screenOffLockDelaySeconds,
     );
@@ -774,6 +788,8 @@ class ShellPowerSettings {
         other.idleSuspendEnabled == idleSuspendEnabled &&
         other.idleSuspendTimeoutSeconds == idleSuspendTimeoutSeconds &&
         other.suspendMode == suspendMode &&
+        other.idleSleep == idleSleep &&
+        other.onBattery == onBattery &&
         other.screenOffLockDelaySeconds == screenOffLockDelaySeconds;
   }
 
@@ -788,8 +804,118 @@ class ShellPowerSettings {
     idleSuspendEnabled,
     idleSuspendTimeoutSeconds,
     suspendMode,
+    idleSleep,
+    onBattery,
     screenOffLockDelaySeconds,
   );
+
+  /// The idle timeouts that apply now: the battery ones while a computer
+  /// with a battery runs on it, the plugged-in ones otherwise.
+  ShellIdleTimeouts idleTimeouts({required bool onBattery}) {
+    final battery = this.onBattery;
+    final dpmsSeconds = onBattery
+        ? battery.idleDpmsTimeoutSeconds ?? idleDpmsTimeoutSeconds
+        : idleDpmsTimeoutSeconds;
+    // Sleep never comes before the screen goes off, and the lock never
+    // after the sleep, as for the plugged-in values.
+    final suspendSeconds = math.max(
+      onBattery
+          ? battery.idleSuspendTimeoutSeconds ?? idleSuspendTimeoutSeconds
+          : idleSuspendTimeoutSeconds,
+      dpmsSeconds,
+    );
+    return ShellIdleTimeouts(
+      dpmsEnabled: onBattery
+          ? battery.idleDpmsEnabled ?? idleDpmsEnabled
+          : idleDpmsEnabled,
+      dpmsTimeoutSeconds: dpmsSeconds,
+      suspendEnabled: onBattery
+          ? battery.idleSuspendEnabled ?? idleSuspendEnabled
+          : idleSuspendEnabled,
+      suspendTimeoutSeconds: suspendSeconds,
+      lockTimeoutSeconds: math.min(idleLockTimeoutSeconds, suspendSeconds),
+    );
+  }
+}
+
+/// Battery overrides for the idle display-off and sleep. A null value
+/// follows the plugged-in setting, so nothing changes until one is set.
+@immutable
+class ShellBatteryIdleSettings {
+  const ShellBatteryIdleSettings({
+    this.idleDpmsEnabled,
+    this.idleDpmsTimeoutSeconds,
+    this.idleSuspendEnabled,
+    this.idleSuspendTimeoutSeconds,
+  });
+
+  factory ShellBatteryIdleSettings.fromJson(Object? json) {
+    final map = _map(json);
+    int? seconds(Object? value) => value is int
+        ? value
+              .clamp(
+                ShellPowerSettings.minimumIdleTimeoutSeconds,
+                ShellPowerSettings.maximumIdleTimeoutSeconds,
+              )
+              .toInt()
+        : null;
+    return ShellBatteryIdleSettings(
+      idleDpmsEnabled: map['idleDpmsEnabled'] is bool
+          ? map['idleDpmsEnabled'] as bool
+          : null,
+      idleDpmsTimeoutSeconds: seconds(map['idleDpmsTimeoutSeconds']),
+      idleSuspendEnabled: map['idleSuspendEnabled'] is bool
+          ? map['idleSuspendEnabled'] as bool
+          : null,
+      idleSuspendTimeoutSeconds: seconds(map['idleSuspendTimeoutSeconds']),
+    );
+  }
+
+  final bool? idleDpmsEnabled;
+  final int? idleDpmsTimeoutSeconds;
+  final bool? idleSuspendEnabled;
+  final int? idleSuspendTimeoutSeconds;
+
+  Map<String, Object> toJson() => <String, Object>{
+    'idleDpmsEnabled': ?idleDpmsEnabled,
+    'idleDpmsTimeoutSeconds': ?idleDpmsTimeoutSeconds,
+    'idleSuspendEnabled': ?idleSuspendEnabled,
+    'idleSuspendTimeoutSeconds': ?idleSuspendTimeoutSeconds,
+  };
+
+  @override
+  bool operator ==(Object other) =>
+      other is ShellBatteryIdleSettings &&
+      other.idleDpmsEnabled == idleDpmsEnabled &&
+      other.idleDpmsTimeoutSeconds == idleDpmsTimeoutSeconds &&
+      other.idleSuspendEnabled == idleSuspendEnabled &&
+      other.idleSuspendTimeoutSeconds == idleSuspendTimeoutSeconds;
+
+  @override
+  int get hashCode => Object.hash(
+    idleDpmsEnabled,
+    idleDpmsTimeoutSeconds,
+    idleSuspendEnabled,
+    idleSuspendTimeoutSeconds,
+  );
+}
+
+/// The idle display-off, sleep and lock timeouts that apply now.
+@immutable
+class ShellIdleTimeouts {
+  const ShellIdleTimeouts({
+    required this.dpmsEnabled,
+    required this.dpmsTimeoutSeconds,
+    required this.suspendEnabled,
+    required this.suspendTimeoutSeconds,
+    required this.lockTimeoutSeconds,
+  });
+
+  final bool dpmsEnabled;
+  final int dpmsTimeoutSeconds;
+  final bool suspendEnabled;
+  final int suspendTimeoutSeconds;
+  final int lockTimeoutSeconds;
 }
 
 const int applicationEnvironmentMaximumNameBytes = 256;
@@ -1498,6 +1624,12 @@ class ShellSettings {
       if (power.suspendMode != before.suspendMode) {
         section['suspendMode'] = power.suspendMode.name;
       }
+      if (power.idleSleep != before.idleSleep) {
+        section['idleSleep'] = power.idleSleep.name;
+      }
+      if (power.onBattery != before.onBattery) {
+        section['onBattery'] = power.onBattery.toJson();
+      }
       if (power.screenOffLockDelaySeconds != before.screenOffLockDelaySeconds) {
         section['screenOffLockDelaySeconds'] = power.screenOffLockDelaySeconds;
       }
@@ -1616,6 +1748,8 @@ class ShellSettings {
         'idleSuspendEnabled': power.idleSuspendEnabled,
         'idleSuspendTimeoutSeconds': power.idleSuspendTimeoutSeconds,
         'suspendMode': power.suspendMode.name,
+        'idleSleep': power.idleSleep.name,
+        'onBattery': power.onBattery.toJson(),
         'screenOffLockDelaySeconds': power.screenOffLockDelaySeconds,
       },
       'notifications': notifications.toJson(),
@@ -2025,6 +2159,12 @@ class ShellSettings {
           powerJson['suspendMode'],
           defaults.power.suspendMode,
         ),
+        idleSleep: _enumValue(
+          IdleSleep.values,
+          powerJson['idleSleep'],
+          defaults.power.idleSleep,
+        ),
+        onBattery: ShellBatteryIdleSettings.fromJson(powerJson['onBattery']),
         screenOffLockDelaySeconds: _integer(
           powerJson['screenOffLockDelaySeconds'],
           defaults.power.screenOffLockDelaySeconds,

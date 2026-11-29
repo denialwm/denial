@@ -113,6 +113,8 @@ export 'src/state/shortcut_configuration.dart'
         ShortcutConfigurationState,
         shortcutConfigurationProvider;
 export 'src/state/suspend_modes.dart' show suspendModeCapabilitiesProvider;
+export 'src/state/power_source.dart'
+    show PowerSource, PowerSourceController, powerSourceProvider;
 export 'src/state/system_status.dart'
     show
         BatteryController,

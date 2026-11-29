@@ -648,11 +648,12 @@ impl SystemControls {
         self.brightness_commands.try_send(command).is_ok()
     }
 
+    /// Puts the system to sleep after inactivity, as the idle policy says.
     #[cfg(feature = "flutter")]
-    pub fn suspend(&self) -> bool {
+    pub fn sleep(&self, sleep: crate::idle_policy::IdleSleep) -> bool {
         self.session_commands
             .try_send(SessionCommand::Power {
-                action: crate::idle_policy::PowerButtonAction::Suspend,
+                action: sleep.power_action(),
                 interactive: false,
             })
             .is_ok()

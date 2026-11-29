@@ -1,5 +1,16 @@
 enum SuspendMode { systemDefault, s2idle, shallow, deep }
 
+/// What the system does once it has been idle for the sleep timeout.
+enum IdleSleep {
+  suspend,
+  hibernate,
+
+  /// logind suspends, then hibernates after its own delay.
+  suspendThenHibernate;
+
+  int get wireValue => index;
+}
+
 extension SuspendModeKernelValue on SuspendMode {
   String? get kernelValue => switch (this) {
     SuspendMode.systemDefault => null,

@@ -91,6 +91,11 @@ class _ShellRuntimeBindingsState extends ConsumerState<ShellRuntimeBindings> {
       (_, power) => _schedulePowerSync(power),
       fireImmediately: true,
     );
+    // Unplugging switches to the battery timeouts at once.
+    ref.listenManual(
+      powerSourceProvider,
+      (_, _) => _schedulePowerSync(ref.read(shellSettingsProvider).power),
+    );
     ref.listenManual(
       shellAccentProvider,
       (_, accent) => _scheduleAccentSync(accent),
@@ -216,6 +221,10 @@ class _ShellRuntimeBindingsState extends ConsumerState<ShellRuntimeBindings> {
       if (!mounted) {
         return;
       }
+      final source = ref.read(powerSourceProvider);
+      final idle = power.idleTimeouts(
+        onBattery: source.hasBattery && source.onBattery,
+      );
       ref
           .read(denialBridgeProvider)
           .setIdlePolicy(
@@ -226,12 +235,13 @@ class _ShellRuntimeBindingsState extends ConsumerState<ShellRuntimeBindings> {
             lockEnabled:
                 power.idleLockEnabled &&
                 (!widget.mobilePresentation || widget.deskBeside),
-            lockTimeout: Duration(seconds: power.idleLockTimeoutSeconds),
-            dpmsEnabled: power.idleDpmsEnabled,
-            dpmsTimeout: Duration(seconds: power.idleDpmsTimeoutSeconds),
-            suspendEnabled: power.idleSuspendEnabled,
-            suspendTimeout: Duration(seconds: power.idleSuspendTimeoutSeconds),
+            lockTimeout: Duration(seconds: idle.lockTimeoutSeconds),
+            dpmsEnabled: idle.dpmsEnabled,
+            dpmsTimeout: Duration(seconds: idle.dpmsTimeoutSeconds),
+            suspendEnabled: idle.suspendEnabled,
+            suspendTimeout: Duration(seconds: idle.suspendTimeoutSeconds),
             suspendMode: power.suspendMode,
+            idleSleep: power.idleSleep,
             lockAfterScreenOff:
                 power.idleLockEnabled && widget.mobilePresentation
                 ? Duration(seconds: power.screenOffLockDelaySeconds)
