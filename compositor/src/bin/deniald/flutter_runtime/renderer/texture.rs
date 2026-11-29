@@ -32,6 +32,11 @@ impl ExternalTextureResourceBudget {
             budget: Arc::clone(self),
         })
     }
+
+    /// Bindings and engine leases alive now.
+    pub(in crate::flutter_runtime) fn live(&self) -> usize {
+        self.live.load(Ordering::Relaxed)
+    }
 }
 
 pub(in crate::flutter_runtime) struct ExternalTextureResourcePermit {
@@ -379,6 +384,19 @@ impl<O: Eq + Hash, K: Eq, V: Clone> PartitionedRecencyCache<O, K, V> {
             .entry(owner)
             .or_insert_with(|| RecencyCache::new(capacity))
             .insert(key, value)
+    }
+
+    /// Entries of every owner, and how many of them match.
+    pub(in crate::flutter_runtime) fn count(
+        &self,
+        mut predicate: impl FnMut(&K) -> bool,
+    ) -> (usize, usize) {
+        self.partitions
+            .values()
+            .flat_map(|partition| partition.entries.iter())
+            .fold((0, 0), |(all, matching), entry| {
+                (all + 1, matching + usize::from(predicate(&entry.key)))
+            })
     }
 
     pub(in crate::flutter_runtime) fn remove(&mut self, owner: &O) -> Vec<V> {

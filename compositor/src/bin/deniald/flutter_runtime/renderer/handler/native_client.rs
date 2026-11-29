@@ -4,8 +4,8 @@ use super::super::super::native_window::{
     reproduces_presentation,
 };
 use super::super::super::native_window_gl::{NativeWindowGl, NativeWindowInput};
-use denial_stagecraft::native_window_pool::{NativeWindowPool, NativeWindowStorage};
 use super::*;
+use denial_stagecraft::native_window_pool::{NativeWindowPool, NativeWindowStorage};
 
 #[derive(Clone)]
 enum PixelIdentity {
@@ -222,7 +222,12 @@ impl FlutterGlHandler {
             })
             .collect::<Vec<_>>();
         images.sort_unstable_by_key(|image| image["texture_id"].as_i64());
-        serde_json::json!({"enabled":state.pass.is_some(), "cache_hits":state.hits,
+        // Client buffers the GLES pass holds imported, and those of them
+        // whose buffer is gone: the latter only wait for a prune.
+        let (dmabuf_bindings, gone_bindings) =
+            lock(&self.dmabuf_texture_cache).count(WeakDmabuf::is_gone);
+        serde_json::json!({"dmabuf_bindings":dmabuf_bindings,"gone_dmabuf_bindings":gone_bindings,
+            "live_external_resources":self.external_texture_resource_budget.live(),"enabled":state.pass.is_some(), "cache_hits":state.hits,
             "compositions":state.misses,"layer_draws":state.draws,"cached_windows":state.images.len(),
             "cached_images":images,"probe_modifier":state.probe_modifier.map(|m|format!("{m:?}")),
             "disabled_texture_ids":disabled,"live_allocation_bytes":state.pool.as_ref().map_or(0,|pool|pool.live_bytes())})

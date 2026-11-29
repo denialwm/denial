@@ -847,7 +847,7 @@ impl WaylandFrontend {
         &mut self,
         renderer: &mut GlesRenderer,
     ) -> Result<(), Box<dyn Error>> {
-        if self.pending_dmabuf_imports.is_empty() {
+        if self.pending_dmabuf_imports.is_empty() && !self.destroyed_buffers_unpruned {
             return Ok(());
         }
         for (dmabuf, notifier) in self.pending_dmabuf_imports.drain(..) {
@@ -872,10 +872,18 @@ impl WaylandFrontend {
         // explicit cleanup here, every client buffer ever validated remains
         // resident through the renderer's dma-buf cache for the lifetime of
         // the compositor.
+        // A destroyed buffer prunes too: the next import may be long after.
         renderer.cleanup_texture_cache()?;
+        self.destroyed_buffers_unpruned = false;
         self.dmabuf_import_queue_saturated = false;
         self.display_handle.flush_clients()?;
         Ok(())
+    }
+
+    /// A client destroyed a buffer: the next loop pass prunes the test
+    /// imports of destroyed buffers.
+    pub fn buffer_destroyed(&mut self) {
+        self.destroyed_buffers_unpruned = true;
     }
 
     /// Queues a client buffer for a test import on the next loop pass.

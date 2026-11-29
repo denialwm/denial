@@ -341,6 +341,7 @@ impl WaylandFrontend {
             dmabuf_render_node: None,
             pending_dmabuf_imports: Vec::new(),
             dmabuf_import_queue_saturated: false,
+            destroyed_buffers_unpruned: false,
             buffered_surfaces: HashSet::new(),
             #[cfg(feature = "flutter")]
             surface_shm_frames: HashMap::new(),

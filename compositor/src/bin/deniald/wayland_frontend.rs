@@ -481,6 +481,9 @@ pub(super) struct WaylandFrontend {
     dmabuf_render_node: Option<DrmNode>,
     pending_dmabuf_imports: Vec<(Dmabuf, ImportNotifier)>,
     dmabuf_import_queue_saturated: bool,
+    /// A client destroyed a buffer since the renderer's dma-buf cache was
+    /// last pruned: its test import holds the buffer's memory until then.
+    destroyed_buffers_unpruned: bool,
     /// Surfaces with an attached buffer. Destroying a released buffer
     /// keeps its contents (wl_surface.attach), so only a null attach or
     /// the surface's destruction removes an entry.

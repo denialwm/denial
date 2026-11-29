@@ -1690,6 +1690,7 @@ impl BufferHandler for RuntimeState {
         // surface keeps those contents, so it stays buffered. Republishing
         // the scene also drops the renderer's binding of a destroyed dma-buf.
         self.scene_sync.mark_dirty();
+        self.frontend_mut().buffer_destroyed();
     }
 }
 
