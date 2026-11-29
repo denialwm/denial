@@ -1,7 +1,11 @@
 //! ICC display profiles, read without a color management module: the
 //! matrix/TRC part (colorants and tone curves) and the `vcgt` calibration
-//! curves. LUT-based parts (`A2B0`, `B2A0`) are not read; a profile that has
-//! only those still loads its calibration curves.
+//! curves. A profile with only lookup tables gets the same model measured
+//! from its device-to-PCS table (`A2B1`, else `A2B0`): each channel's
+//! colorant at full drive and its tone curve along its own ramp, as
+//! ArgyllCMS and colord approximate one. Denial applies a gamut matrix and
+//! per-channel curves, so any interaction between channels that the table
+//! holds and that model cannot is left out.
 //!
 //! The scene is gamma 2.2 encoded with sRGB primaries. A profiled display
 //! gets the scene's linear sRGB moved to its colorants (relative
@@ -9,7 +13,10 @@
 //! light encoded through the inverse of its measured tone curve and finally
 //! the calibration curve, which the profile was measured through.
 
-use super::color_space::{Matrix, SRGB, apply, bradford, invert, multiply, rgb_to_xyz, xyz};
+use super::color_space::{
+    ImageDescription, Matrix, SRGB, TransferFunction, apply, bradford, invert, multiply,
+    rgb_to_xyz, tf, xyz,
+};
 
 /// The color-management protocol's limit, and far above any display profile.
 pub const MAX_PROFILE_BYTES: usize = 32 << 20;
@@ -99,6 +106,9 @@ pub struct Profile {
     pub colorants: Option<Matrix>,
     /// The tone curve of each channel, device value to relative light.
     pub trc: Option<[Curve; 3]>,
+    /// The colorants and tone curves were measured from a lookup table: the
+    /// profile has no matrix/TRC part.
+    pub from_table: bool,
     /// The calibration curve of each channel, loaded into the video card.
     pub vcgt: Option<[Curve; 3]>,
 }
@@ -197,15 +207,345 @@ pub fn parse(data: &[u8]) -> Result<Profile, String> {
     let vcgt = tag(b"vcgt")
         .map(|body| read_vcgt(body).ok_or_else(|| invalid("vcgt")))
         .transpose()?;
+    // A matrix without its curves, or curves without a matrix, is no
+    // matrix/TRC part.
+    let mut colorants = colorants.filter(|_| trc.is_some());
+    let mut trc = trc;
+    let mut from_table = false;
+    if colorants.is_none() {
+        let pcs = match &data[20..24] {
+            b"XYZ " => Some(Pcs::Xyz),
+            b"Lab " => Some(Pcs::Lab),
+            _ => None,
+        };
+        for name in ["A2B1", "A2B0"] {
+            let signature: [u8; 4] = name.as_bytes().try_into().expect("four-letter tag");
+            let Some(body) = tag(&signature) else {
+                continue;
+            };
+            let pcs = pcs.ok_or("the profile connects through neither XYZ nor Lab")?;
+            let table = DeviceTable::read(body, pcs).ok_or_else(|| invalid(name))?;
+            let (measured, curves) = table
+                .measure()
+                .ok_or_else(|| format!("the {name} table shows no rising red, green and blue"))?;
+            (colorants, trc, from_table) = (Some(measured), Some(curves), true);
+            break;
+        }
+    }
     Ok(Profile {
         version,
         description,
-        // A matrix without its curves, or curves without a matrix, is no
-        // matrix/TRC part.
-        colorants: colorants.filter(|_| trc.is_some()),
+        colorants,
         trc,
+        from_table,
         vcgt,
     })
+}
+
+/// How a table's output reaches the D50 PCS.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Pcs {
+    Xyz,
+    Lab,
+}
+
+/// Samples of a channel's curve drawn from a table for the matrix model.
+const MEASURED_SAMPLES: usize = 1024;
+
+/// A device-to-PCS lookup table for three device channels: input curves,
+/// a grid, then in `mAB` the M curves and a matrix, then output curves.
+struct DeviceTable {
+    input: [Curve; 3],
+    grid: [usize; 3],
+    /// Output triples, the first input channel slowest, over 0..1.
+    clut: Vec<[f64; 3]>,
+    middle: Option<([Curve; 3], [f64; 12])>,
+    output: [Curve; 3],
+    /// Maps the output, 0..1 per channel, to D50 XYZ.
+    encoding: Encoding,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Encoding {
+    Xyz,
+    /// lut16's Lab: 0xff00 is L 100 and a, b 127.
+    LegacyLab,
+    Lab,
+}
+
+impl DeviceTable {
+    fn read(body: &[u8], pcs: Pcs) -> Option<Self> {
+        let (inputs, outputs) = (*body.get(8)?, *body.get(9)?);
+        if inputs != 3 || outputs != 3 {
+            return None;
+        }
+        let kind: &[u8] = &body[..4];
+        let encoding = match (pcs, kind) {
+            (Pcs::Xyz, _) => Encoding::Xyz,
+            (Pcs::Lab, b"mft2") => Encoding::LegacyLab,
+            (Pcs::Lab, _) => Encoding::Lab,
+        };
+        match kind {
+            b"mft1" | b"mft2" => {
+                // lut8 and lut16: the matrix applies to XYZ input only.
+                let points = usize::from(*body.get(10)?);
+                let wide = kind == b"mft2";
+                let (input_entries, output_entries, mut at) = if wide {
+                    (
+                        usize::from(be16(body, 48)?),
+                        usize::from(be16(body, 50)?),
+                        52,
+                    )
+                } else {
+                    (256, 256, 48)
+                };
+                if points < 2 || input_entries < 2 || output_entries < 2 {
+                    return None;
+                }
+                let sample = |at: usize| -> Option<f64> {
+                    Some(if wide {
+                        f64::from(be16(body, at)?) / 65535.0
+                    } else {
+                        f64::from(*body.get(at)?) / 255.0
+                    })
+                };
+                let width = if wide { 2 } else { 1 };
+                let table = |at: &mut usize, entries: usize| -> Option<[Curve; 3]> {
+                    let mut curves = Vec::with_capacity(3);
+                    for _ in 0..3 {
+                        let values = (0..entries)
+                            .map(|index| sample(*at + index * width))
+                            .collect::<Option<Vec<_>>>()?;
+                        *at += entries * width;
+                        curves.push(Curve::Table(values));
+                    }
+                    curves.try_into().ok()
+                };
+                let input = table(&mut at, input_entries)?;
+                let nodes = points.checked_pow(3)?;
+                let clut = (0..nodes)
+                    .map(|node| {
+                        let base = at + node * 3 * width;
+                        Some([
+                            sample(base)?,
+                            sample(base + width)?,
+                            sample(base + 2 * width)?,
+                        ])
+                    })
+                    .collect::<Option<Vec<_>>>()?;
+                at += nodes * 3 * width;
+                let output = table(&mut at, output_entries)?;
+                Some(Self {
+                    input,
+                    grid: [points; 3],
+                    clut,
+                    middle: None,
+                    output,
+                    encoding,
+                })
+            }
+            b"mAB " => {
+                let offset = |at: usize| be32(body, at).map(|offset| offset as usize);
+                let (b, matrix, m, clut, a) = (
+                    offset(12)?,
+                    offset(16)?,
+                    offset(20)?,
+                    offset(24)?,
+                    offset(28)?,
+                );
+                let identity = || [Curve::Gamma(1.0), Curve::Gamma(1.0), Curve::Gamma(1.0)];
+                let curves = |at: usize| -> Option<[Curve; 3]> {
+                    let mut at = at;
+                    let mut curves = Vec::with_capacity(3);
+                    for _ in 0..3 {
+                        let (curve, length) = curve_element(body.get(at..)?)?;
+                        curves.push(curve);
+                        at += length.next_multiple_of(4);
+                    }
+                    curves.try_into().ok()
+                };
+                // B curves are required; the rest may be absent.
+                let output = curves((b != 0).then_some(b)?)?;
+                let input = if a != 0 { curves(a)? } else { identity() };
+                let middle = if m != 0 && matrix != 0 {
+                    let values: [f64; 12] = (0..12)
+                        .map(|index| s15f16(body, matrix + index * 4))
+                        .collect::<Option<Vec<_>>>()?
+                        .try_into()
+                        .ok()?;
+                    Some((curves(m)?, values))
+                } else {
+                    None
+                };
+                let (grid, clut) = if clut != 0 {
+                    let grid = [
+                        usize::from(*body.get(clut)?),
+                        usize::from(*body.get(clut + 1)?),
+                        usize::from(*body.get(clut + 2)?),
+                    ];
+                    if grid.iter().any(|&points| points < 2) {
+                        return None;
+                    }
+                    let width = usize::from(*body.get(clut + 16)?);
+                    if width != 1 && width != 2 {
+                        return None;
+                    }
+                    let sample = |at: usize| -> Option<f64> {
+                        Some(if width == 2 {
+                            f64::from(be16(body, at)?) / 65535.0
+                        } else {
+                            f64::from(*body.get(at)?) / 255.0
+                        })
+                    };
+                    let nodes = grid[0].checked_mul(grid[1])?.checked_mul(grid[2])?;
+                    let data = clut + 20;
+                    let values = (0..nodes)
+                        .map(|node| {
+                            let base = data + node * 3 * width;
+                            Some([
+                                sample(base)?,
+                                sample(base + width)?,
+                                sample(base + 2 * width)?,
+                            ])
+                        })
+                        .collect::<Option<Vec<_>>>()?;
+                    (grid, values)
+                } else {
+                    // No grid: the input passes through.
+                    (
+                        [2; 3],
+                        (0..8)
+                            .map(|node| [(node >> 2) & 1, (node >> 1) & 1, node & 1].map(f64::from))
+                            .collect(),
+                    )
+                };
+                Some(Self {
+                    input,
+                    grid,
+                    clut,
+                    middle,
+                    output,
+                    encoding,
+                })
+            }
+            _ => None,
+        }
+    }
+
+    /// The D50 XYZ that device values `rgb` show.
+    fn eval(&self, rgb: [f64; 3]) -> [f64; 3] {
+        let input: [f64; 3] = std::array::from_fn(|channel| self.input[channel].eval(rgb[channel]));
+        let mut value = self.lookup(input);
+        if let Some((curves, matrix)) = &self.middle {
+            let curved: [f64; 3] =
+                std::array::from_fn(|channel| curves[channel].eval(value[channel]));
+            value = std::array::from_fn(|row| {
+                (0..3)
+                    .map(|column| matrix[row * 3 + column] * curved[column])
+                    .sum::<f64>()
+                    + matrix[9 + row]
+            });
+        }
+        let out: [f64; 3] =
+            std::array::from_fn(|channel| self.output[channel].eval(value[channel]));
+        match self.encoding {
+            Encoding::Xyz => out.map(|value| value * 65535.0 / 32768.0),
+            Encoding::LegacyLab => lab_to_xyz(out.map(|value| value * 65535.0 / 65280.0)),
+            Encoding::Lab => lab_to_xyz(out),
+        }
+    }
+
+    /// The grid, trilinearly interpolated.
+    fn lookup(&self, input: [f64; 3]) -> [f64; 3] {
+        let mut low = [0usize; 3];
+        let mut fraction = [0.0f64; 3];
+        for channel in 0..3 {
+            let position = input[channel].clamp(0.0, 1.0) * (self.grid[channel] - 1) as f64;
+            low[channel] = (position.floor() as usize).min(self.grid[channel] - 2);
+            fraction[channel] = position - low[channel] as f64;
+        }
+        let mut value = [0.0; 3];
+        for corner in 0..8 {
+            let step = [(corner >> 2) & 1, (corner >> 1) & 1, corner & 1];
+            let weight: f64 = (0..3)
+                .map(|channel| {
+                    if step[channel] == 1 {
+                        fraction[channel]
+                    } else {
+                        1.0 - fraction[channel]
+                    }
+                })
+                .product();
+            if weight == 0.0 {
+                continue;
+            }
+            let node = ((low[0] + step[0]) * self.grid[1] + low[1] + step[1]) * self.grid[2]
+                + low[2]
+                + step[2];
+            for (sum, sample) in value.iter_mut().zip(self.clut[node]) {
+                *sum += weight * sample;
+            }
+        }
+        value
+    }
+
+    /// The matrix model of the table: each channel's colorant at full drive
+    /// above black, as the columns of an RGB-to-XYZ matrix, and its tone
+    /// curve as its light along that colorant. None when a channel adds no
+    /// light.
+    fn measure(&self) -> Option<(Matrix, [Curve; 3])> {
+        let black = self.eval([0.0; 3]);
+        let above = |rgb: [f64; 3]| -> [f64; 3] {
+            let xyz = self.eval(rgb);
+            std::array::from_fn(|index| xyz[index] - black[index])
+        };
+        let mut columns = [[0.0; 3]; 3];
+        let mut curves = Vec::with_capacity(3);
+        for channel in 0..3 {
+            let mut full = [0.0; 3];
+            full[channel] = 1.0;
+            let colorant = above(full);
+            let length = colorant.iter().map(|value| value * value).sum::<f64>();
+            if !(length.is_finite() && length > 1e-8 && colorant[1] > 0.0) {
+                return None;
+            }
+            columns[channel] = colorant;
+            let mut highest = 0.0f64;
+            let table = (0..MEASURED_SAMPLES)
+                .map(|index| {
+                    let mut drive = [0.0; 3];
+                    drive[channel] = index as f64 / (MEASURED_SAMPLES - 1) as f64;
+                    let light = above(drive);
+                    let along =
+                        (0..3).map(|axis| light[axis] * colorant[axis]).sum::<f64>() / length;
+                    // A running maximum keeps the inverse well defined.
+                    highest = highest.max(along.clamp(0.0, 1.0));
+                    highest
+                })
+                .collect();
+            curves.push(Curve::Table(table));
+        }
+        let matrix = std::array::from_fn(|row| std::array::from_fn(|column| columns[column][row]));
+        Some((matrix, curves.try_into().ok()?))
+    }
+}
+
+/// CIE Lab, encoded over 0..1 per channel (L 0..100, a and b -128..127),
+/// to XYZ with the D50 white.
+fn lab_to_xyz(encoded: [f64; 3]) -> [f64; 3] {
+    const WHITE: [f64; 3] = [0.9642, 1.0, 0.8249];
+    let l = encoded[0] * 100.0;
+    let (a, b) = (encoded[1] * 255.0 - 128.0, encoded[2] * 255.0 - 128.0);
+    let fy = (l + 16.0) / 116.0;
+    let f = [fy + a / 500.0, fy, fy - b / 200.0];
+    let inverse = |t: f64| {
+        if t > 6.0 / 29.0 {
+            t * t * t
+        } else {
+            3.0 * (6.0f64 / 29.0).powi(2) * (t - 4.0 / 29.0)
+        }
+    };
+    std::array::from_fn(|index| WHITE[index] * inverse(f[index]))
 }
 
 fn read_xyz(body: &[u8]) -> Option<[f64; 3]> {
@@ -216,26 +556,42 @@ fn read_xyz(body: &[u8]) -> Option<[f64; 3]> {
 }
 
 fn read_curve(body: &[u8]) -> Option<Curve> {
-    match &body[..4] {
+    match curve_element(body)?.0 {
+        // Measured curves can wobble; a running maximum keeps the inverse
+        // well defined.
+        Curve::Table(table) => {
+            let mut highest = 0.0f64;
+            Some(Curve::Table(
+                table
+                    .into_iter()
+                    .map(|value| {
+                        highest = highest.max(value);
+                        highest
+                    })
+                    .collect(),
+            ))
+        }
+        curve => Some(curve),
+    }
+}
+
+/// A `curv` or `para` element as stored, and the bytes it takes before its
+/// padding.
+fn curve_element(body: &[u8]) -> Option<(Curve, usize)> {
+    match body.get(..4)? {
         b"curv" => {
             let count = be32(body, 8)? as usize;
-            match count {
-                0 => Some(Curve::Gamma(1.0)),
-                1 => Some(Curve::Gamma(f64::from(be16(body, 12)?) / 256.0)),
-                _ => {
-                    // Measured curves can wobble; a running maximum keeps the
-                    // inverse well defined.
-                    let mut highest = 0.0f64;
-                    let table = (0..count)
-                        .map(|index| {
-                            let value = f64::from(be16(body, 12 + index * 2)?) / 65535.0;
-                            highest = highest.max(value);
-                            Some(highest)
-                        })
-                        .collect::<Option<Vec<_>>>()?;
-                    Some(Curve::Table(table))
-                }
-            }
+            let length = count.checked_mul(2)?.checked_add(12)?;
+            let curve = match count {
+                0 => Curve::Gamma(1.0),
+                1 => Curve::Gamma(f64::from(be16(body, 12)?) / 256.0),
+                _ => Curve::Table(
+                    (0..count)
+                        .map(|index| Some(f64::from(be16(body, 12 + index * 2)?) / 65535.0))
+                        .collect::<Option<Vec<_>>>()?,
+                ),
+            };
+            Some((curve, length))
         }
         b"para" => {
             let kind = be16(body, 8)?;
@@ -250,7 +606,7 @@ fn read_curve(body: &[u8]) -> Option<Curve> {
             if !(g.is_finite() && g > 0.0) || (divides_by_a && a == 0.0) {
                 return None;
             }
-            Some(Curve::Parametric(kind, params))
+            Some((Curve::Parametric(kind, params), 12 + used * 4))
         }
         _ => None,
     }
@@ -355,6 +711,105 @@ fn text(body: &[u8]) -> Option<String> {
     };
     let text = text.trim_matches(|c: char| c.is_whitespace() || c == '\0');
     (!text.is_empty()).then(|| text.chars().take(200).collect())
+}
+
+/// How far, in relative light, a tone curve may stray from the transfer
+/// function it is named as: a few steps of an 8-bit signal.
+const CURVE_TOLERANCE: f64 = 0.004;
+
+/// The image description an application's ICC profile stands for, as
+/// `wp_image_description_creator_icc_v1` hands it over: its primaries,
+/// adapted to D65 as relative colorimetric intent does, and its tone curve
+/// as the transfer function it matches. A profile whose three curves differ,
+/// or follow none of a pure power, the sRGB curve or BT.1886, is refused.
+pub fn client_description(data: &[u8]) -> Result<ImageDescription, String> {
+    if !matches!(data.get(12..16), Some(b"mntr" | b"spac")) {
+        return Err("only display and color space profiles describe pixels".into());
+    }
+    let profile = parse(data)?;
+    let (Some(colorants), Some(trc)) = (profile.colorants, profile.trc.as_ref()) else {
+        return Err("the profile has neither a matrix/TRC part nor a device-to-PCS table".into());
+    };
+    let tf = transfer_function(trc)
+        .ok_or("the profile's tone curves follow no transfer function Denial can show")?;
+    let white = apply(colorants, [1.0; 3]);
+    let to_d65 = multiply(
+        bradford(white, xyz(SRGB[3])).ok_or("the profile has no usable white")?,
+        colorants,
+    );
+    let mut primaries = [SRGB[3]; 4];
+    for (channel, primary) in primaries.iter_mut().take(3).enumerate() {
+        let column = [to_d65[0][channel], to_d65[1][channel], to_d65[2][channel]];
+        let sum: f64 = column.iter().sum();
+        if !(sum.is_finite() && sum > 0.0) {
+            return Err("a colorant of the profile holds no light".into());
+        }
+        // In millionths, as clients send primaries; the profile's 16.16
+        // fixed point can put a primary on the spectrum's edge a hair past
+        // it.
+        let x = (column[0] / sum * 1e6).round() / 1e6;
+        let y = (column[1] / sum * 1e6).round() / 1e6;
+        *primary = (x, y.min(1.0 - x));
+    }
+    let luminances = tf.default_luminances();
+    let description = ImageDescription {
+        tf,
+        primaries,
+        primaries_named: None,
+        luminances,
+        target_primaries: primaries,
+        target_luminance: (luminances.min, luminances.max),
+        max_cll: None,
+        max_fall: None,
+    };
+    if description.supported() {
+        Ok(description)
+    } else {
+        Err("the profile's primaries do not describe a color space".into())
+    }
+}
+
+/// The transfer function three tone curves follow, when they are one curve:
+/// the sRGB curve or the pure power through the curve's middle, whichever
+/// lies closer (they differ by little more than the tolerance). BT.1886 on
+/// a display with a true black is the power 2.4.
+fn transfer_function(trc: &[Curve; 3]) -> Option<TransferFunction> {
+    let samples = || (1..=64).map(|index| f64::from(index) / 64.0);
+    let distance = |f: &dyn Fn(f64) -> f64| {
+        samples()
+            .map(|x| (trc[0].eval(x) - f(x)).abs())
+            .fold(0.0, f64::max)
+    };
+    let same = samples().all(|x| {
+        let red = trc[0].eval(x);
+        (trc[1].eval(x) - red).abs() <= CURVE_TOLERANCE
+            && (trc[2].eval(x) - red).abs() <= CURVE_TOLERANCE
+    });
+    if !same {
+        return None;
+    }
+    let srgb = distance(&|x: f64| {
+        if x <= 0.04045 {
+            x / 12.92
+        } else {
+            ((x + 0.055) / 1.055).powf(2.4)
+        }
+    });
+    let middle = trc[0].eval(0.5);
+    let power = (middle > 0.0 && middle < 1.0)
+        .then(|| (middle.ln() / 0.5f64.ln() * 10_000.0).round())
+        .filter(|exponent| (10_000.0..=100_000.0).contains(exponent))
+        .map(|exponent| {
+            let gamma = exponent / 10_000.0;
+            (exponent as u32, distance(&|x: f64| x.powf(gamma)))
+        });
+    match power {
+        Some((exponent, error)) if error <= CURVE_TOLERANCE && error < srgb => {
+            Some(TransferFunction::Power(exponent))
+        }
+        _ if srgb <= CURVE_TOLERANCE => Some(TransferFunction::Named(tf::COMPOUND_POWER_2_4)),
+        _ => None,
+    }
 }
 
 impl Profile {
@@ -666,6 +1121,196 @@ pub(crate) mod tests {
             body.extend_from_slice(&unit.to_be_bytes());
         }
         assert_eq!(text(&body).as_deref(), Some("Display"));
+    }
+
+    /// XYZ (D50) to Lab, encoded over 0..1 as v4 stores it.
+    fn xyz_to_lab(xyz: [f64; 3]) -> [f64; 3] {
+        let f = |t: f64| {
+            if t > (6.0f64 / 29.0).powi(3) {
+                t.cbrt()
+            } else {
+                t / (3.0 * (6.0f64 / 29.0).powi(2)) + 4.0 / 29.0
+            }
+        };
+        let [fx, fy, fz] = std::array::from_fn(|index| f(xyz[index] / D50[index]));
+        [
+            (116.0 * fy - 16.0) / 100.0,
+            (500.0 * (fx - fy) + 128.0) / 255.0,
+            (200.0 * (fy - fz) + 128.0) / 255.0,
+        ]
+    }
+
+    /// The light a Display P3 panel with gamma `gamma` shows, in D50 XYZ.
+    fn panel(gamma: f64) -> impl Fn([f64; 3]) -> [f64; 3] {
+        let [r, g, b] = colorants(DISPLAY_P3);
+        move |rgb| {
+            let light = rgb.map(|value| value.powf(gamma));
+            std::array::from_fn(|row| r[row] * light[0] + g[row] * light[1] + b[row] * light[2])
+        }
+    }
+
+    /// The grid of `light` at `points` nodes, the first channel slowest.
+    fn grid(points: usize, light: impl Fn([f64; 3]) -> [f64; 3]) -> Vec<[f64; 3]> {
+        let last = (points - 1) as f64;
+        let mut nodes = Vec::new();
+        for r in 0..points {
+            for g in 0..points {
+                for b in 0..points {
+                    nodes.push(light([r as f64 / last, g as f64 / last, b as f64 / last]));
+                }
+            }
+        }
+        nodes
+    }
+
+    fn u16s(values: impl IntoIterator<Item = f64>) -> Vec<u8> {
+        values
+            .into_iter()
+            .flat_map(|value| ((value.clamp(0.0, 1.0) * 65535.0).round() as u16).to_be_bytes())
+            .collect()
+    }
+
+    /// Checks the measured model against the panel the table was drawn
+    /// from: the P3 gamut matrix and a gamma 2.2 tone curve.
+    fn matches_the_panel(profile: &Profile) {
+        assert!(profile.from_table);
+        let reference = parse(&matrix_profile(DISPLAY_P3, gamma_tag(2.2), vec![])).unwrap();
+        let (measured, expected) = (
+            profile.srgb_to_display().unwrap(),
+            reference.srgb_to_display().unwrap(),
+        );
+        for row in 0..3 {
+            for column in 0..3 {
+                assert!(
+                    (measured[row][column] - expected[row][column]).abs() < 0.01,
+                    "{measured:?} {expected:?}"
+                );
+            }
+        }
+        let trc = profile.trc.as_ref().unwrap();
+        for channel in 0..3 {
+            for x in [0.1, 0.25, 0.5, 0.8] {
+                let light = trc[channel].eval(x);
+                assert!((light - x.powf(2.2)).abs() < 0.01, "{channel} {x}: {light}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_lut16_lab_profile_is_measured_into_the_matrix_model() {
+        // Linear input curves and a 33-point grid of the gamma 2.2 panel in
+        // lut16's legacy Lab.
+        let points = 33;
+        let light = panel(2.2);
+        let mut body = b"mft2\0\0\0\0".to_vec();
+        body.extend_from_slice(&[3, 3, points as u8, 0]);
+        for row in 0..3 {
+            for column in 0..3 {
+                body.extend_from_slice(&fixed(if row == column { 1.0 } else { 0.0 }));
+            }
+        }
+        body.extend_from_slice(&2u16.to_be_bytes());
+        body.extend_from_slice(&2u16.to_be_bytes());
+        for _ in 0..3 {
+            body.extend(u16s([0.0, 1.0]));
+        }
+        for node in grid(points, light) {
+            body.extend(u16s(
+                xyz_to_lab(node).map(|value| value * 65280.0 / 65535.0),
+            ));
+        }
+        for _ in 0..3 {
+            body.extend(u16s([0.0, 1.0]));
+        }
+        let mut data = profile_bytes(2, &[(b"A2B0", body)]);
+        data[20..24].copy_from_slice(b"Lab ");
+        matches_the_panel(&parse(&data).unwrap());
+    }
+
+    #[test]
+    fn an_mab_xyz_profile_with_curves_is_measured_into_the_matrix_model() {
+        // The tone curve as the A curves, the gamut in a linear grid.
+        let mut body = b"mAB \0\0\0\0".to_vec();
+        body.extend_from_slice(&[3, 3, 0, 0]);
+        let curve = |gamma: f64| {
+            let mut element = b"para\0\0\0\0\0\0\0\0".to_vec();
+            element.extend_from_slice(&fixed(gamma));
+            element
+        };
+        let points = 2;
+        let mut clut = vec![points as u8; 3];
+        clut.resize(16, 0);
+        clut.extend_from_slice(&[2, 0, 0, 0]);
+        for node in grid(points, panel(1.0)) {
+            clut.extend(u16s(node.map(|value| value * 32768.0 / 65535.0)));
+        }
+        let b_curves: Vec<u8> = (0..3).flat_map(|_| curve(1.0)).collect();
+        let a_curves: Vec<u8> = (0..3).flat_map(|_| curve(2.2)).collect();
+        let b_at = 32;
+        let clut_at = b_at + b_curves.len();
+        let a_at = clut_at + clut.len().next_multiple_of(4);
+        for offset in [b_at, 0, 0, clut_at, a_at] {
+            body.extend_from_slice(&(offset as u32).to_be_bytes());
+        }
+        body.extend(b_curves);
+        clut.resize(clut.len().next_multiple_of(4), 0);
+        body.extend(clut);
+        body.extend(a_curves);
+        matches_the_panel(&parse(&profile_bytes(4, &[(b"A2B1", body)])).unwrap());
+    }
+
+    #[test]
+    fn a_matrix_profile_keeps_its_matrix_beside_a_table() {
+        let mut table = b"mft2\0\0\0\0".to_vec();
+        table.extend_from_slice(&[1, 3, 2, 0]);
+        let profile = parse(&matrix_profile(
+            SRGB,
+            gamma_tag(2.2),
+            vec![(b"A2B0", table)],
+        ))
+        .unwrap();
+        assert!(!profile.from_table && profile.colorants.is_some());
+    }
+
+    #[test]
+    fn a_client_profile_becomes_its_primaries_and_transfer_function() {
+        let p3 = client_description(&matrix_profile(DISPLAY_P3, gamma_tag(2.2), vec![])).unwrap();
+        assert_eq!(p3.tf, TransferFunction::Power(21992));
+        for (got, want) in p3.primaries.iter().zip(DISPLAY_P3) {
+            assert!(
+                (got.0 - want.0).abs() < 1e-3 && (got.1 - want.1).abs() < 1e-3,
+                "{got:?} {want:?}"
+            );
+        }
+        let srgb_curve = {
+            let mut body = b"para\0\0\0\0\0\x03\0\0".to_vec();
+            for value in [2.4, 1.0 / 1.055, 0.055 / 1.055, 1.0 / 12.92, 0.04045] {
+                body.extend_from_slice(&fixed(value));
+            }
+            body
+        };
+        let srgb = client_description(&matrix_profile(SRGB, srgb_curve, vec![])).unwrap();
+        assert_eq!(srgb.tf, TransferFunction::Named(tf::COMPOUND_POWER_2_4));
+    }
+
+    #[test]
+    fn client_profiles_that_cannot_be_shown_are_refused() {
+        // Red with a different curve from green and blue.
+        let mut mixed = matrix_profile(SRGB, gamma_tag(2.2), vec![]);
+        let at = mixed
+            .windows(4)
+            .position(|window| window == b"curv")
+            .unwrap();
+        mixed[at + 12..at + 14].copy_from_slice(&((1.8f64 * 256.0) as u16).to_be_bytes());
+        assert!(
+            client_description(&mixed)
+                .unwrap_err()
+                .contains("transfer function")
+        );
+        // An input profile describes a camera, not pixels.
+        let mut input = matrix_profile(SRGB, gamma_tag(2.2), vec![]);
+        input[12..16].copy_from_slice(b"scnr");
+        assert!(client_description(&input).is_err());
     }
 
     #[test]

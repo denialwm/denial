@@ -533,6 +533,45 @@ pub fn set_displays(displays: Vec<ProfiledDisplay>) {
     *DISPLAYS.lock().unwrap_or_else(PoisonError::into_inner) = displays;
 }
 
+/// Where a display's calibration curves went, as the gamma controller last
+/// applied them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CalibrationStatus {
+    /// In the output's `GAMMA_LUT`.
+    GammaLut,
+    /// The driver refused the table.
+    Refused,
+    /// The output's CRTC has no `GAMMA_LUT`.
+    NoGammaLut,
+}
+
+impl CalibrationStatus {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::GammaLut => "gamma_lut",
+            Self::Refused => "refused",
+            Self::NoGammaLut => "no_gamma_lut",
+        }
+    }
+}
+
+static CALIBRATION_STATUS: Mutex<Vec<(OutputId, CalibrationStatus)>> = Mutex::new(Vec::new());
+
+pub fn set_calibration_status(status: Vec<(OutputId, CalibrationStatus)>) {
+    *CALIBRATION_STATUS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner) = status;
+}
+
+pub fn calibration_status(id: OutputId) -> Option<CalibrationStatus> {
+    CALIBRATION_STATUS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .iter()
+        .find(|(output, _)| *output == id)
+        .map(|&(_, status)| status)
+}
+
 /// The profile whose curves the output's `GAMMA_LUT` carries: its display's,
 /// while correction is on and the output shows SDR.
 pub fn calibration(id: OutputId) -> Option<Arc<DisplayProfile>> {

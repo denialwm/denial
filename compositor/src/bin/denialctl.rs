@@ -1745,11 +1745,25 @@ fn print_icc(result: &Value) {
         .filter(|(_, key)| profile[*key].as_bool() == Some(true))
         .map(|(part, _)| part)
         .collect::<Vec<_>>();
-        let parts = if parts.is_empty() {
+        let mut parts = if parts.is_empty() {
             "nothing to apply".to_owned()
         } else {
             parts.join(", ")
         };
+        if profile["gamut_from_table"].as_bool() == Some(true) {
+            parts.push_str(" (gamut and tone curves measured from its lookup table)");
+        }
+        if let Some(curves) = profile["curves"].as_str() {
+            let place = match curves {
+                "gamma_lut" => "in the GAMMA_LUT",
+                "refused" => "refused by the driver's GAMMA_LUT",
+                "no_gamma_lut" => "not applied: the output has no GAMMA_LUT",
+                "correction_off" => "not applied: correction is off",
+                "hdr" => "not applied: the output shows HDR",
+                _ => "not applied yet",
+            };
+            parts.push_str(&format!("; curves {place}"));
+        }
         println!("ICC: {name} ({display}) {title}: {parts}");
     }
 }

@@ -815,13 +815,29 @@ fn icc_state() -> Value {
                 .as_deref()
                 .and_then(super::output_color::display_profile)
                 .map(|profile| {
+                    let curves = profile.profile.trc.is_some() || profile.profile.vcgt.is_some();
+                    // Where the curves are now: off with correction or in
+                    // HDR, otherwise as the gamma controller last applied
+                    // them (pending until it has).
+                    let curves = curves.then(|| {
+                        if !super::output_color::correction_enabled() {
+                            "correction_off"
+                        } else if super::output_color::hdr_output(display.id).is_some() {
+                            "hdr"
+                        } else {
+                            super::output_color::calibration_status(display.id)
+                                .map_or("pending", |status| status.name())
+                        }
+                    });
                     json!({
                         "path": profile.path,
                         "description": profile.profile.description,
                         "matrix": profile.profile.colorants.is_some(),
+                        "gamut_from_table": profile.profile.from_table,
                         "gamut_correction": profile.correction.is_some(),
                         "tone_curves": profile.profile.trc.is_some(),
                         "calibration": profile.profile.vcgt.is_some(),
+                        "curves": curves,
                     })
                 });
             json!({
@@ -883,8 +899,8 @@ fn load_icc(path: &Path) -> Result<super::output_color::DisplayProfile, (&'stati
         return Err((
             "invalid_profile",
             format!(
-                "{}: the profile has no matrix/TRC part and no calibration curves; \
-                 profiles made only of lookup tables are not supported",
+                "{}: the profile has no matrix/TRC part, no device-to-PCS table \
+                 and no calibration curves",
                 path.display()
             ),
         ));

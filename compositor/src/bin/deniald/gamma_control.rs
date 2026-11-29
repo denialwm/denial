@@ -94,6 +94,8 @@ struct OutputGamma {
     /// profile's curves at this LUT's size, channel after channel.
     calibration_source: Option<Arc<output_color::DisplayProfile>>,
     calibration: Option<Vec<u16>>,
+    /// The driver refused the last LUT.
+    failed: bool,
     dirty: bool,
 }
 
@@ -108,6 +110,8 @@ pub(super) struct GammaController {
     outputs: BTreeMap<OutputId, OutputGamma>,
     unsupported: BTreeMap<OutputId, crtc::Handle>,
     internal_levels: BTreeMap<OutputId, f64>,
+    /// What `color.icc.get` reads changed since it was last published.
+    unpublished: bool,
 }
 
 #[derive(Debug, Default)]
@@ -149,6 +153,7 @@ impl GammaController {
             return None;
         }
 
+        self.unpublished = true;
         self.unsupported
             .retain(|output, _| scanouts.iter().any(|scanout| scanout.output.id == *output));
         if force_reapply {
@@ -226,9 +231,38 @@ impl GammaController {
         internal_requests: &[SoftwareDimmingRequest],
     ) -> GammaApplyOutcome {
         self.refresh_calibration(output_color::calibration);
-        self.apply_with(external_changes, internal_requests, |state, level| {
+        let changed = self.unpublished || self.outputs.values().any(|state| state.dirty);
+        let outcome = self.apply_with(external_changes, internal_requests, |state, level| {
             apply_output(drm, state, level)
-        })
+        });
+        if changed {
+            self.publish();
+        }
+        outcome
+    }
+
+    /// Tells the control side where each display's calibration stands.
+    fn publish(&mut self) {
+        self.unpublished = false;
+        output_color::set_calibration_status(
+            self.outputs
+                .iter()
+                .filter(|(_, state)| state.calibration.is_some())
+                .map(|(&output, state)| {
+                    let status = if state.failed {
+                        output_color::CalibrationStatus::Refused
+                    } else {
+                        output_color::CalibrationStatus::GammaLut
+                    };
+                    (output, status)
+                })
+                .chain(
+                    self.unsupported
+                        .keys()
+                        .map(|&output| (output, output_color::CalibrationStatus::NoGammaLut)),
+                )
+                .collect(),
+        );
     }
 
     /// Takes each output's current calibration, rebuilding the curves only
@@ -293,13 +327,17 @@ impl GammaController {
                 .unwrap_or(1.0)
                 .clamp(0.0, 1.0);
             let had_external = state.external_ramp.is_some();
-            if let Err(error) = apply(state, level) {
+            let result = apply(state, level);
+            state.failed = result.is_err();
+            if let Err(error) = result {
                 warn!(?output, %error, "could not apply DRM gamma LUT");
                 outcome.failed_outputs.insert(output);
                 if had_external {
                     outcome.failed_external.push(output);
                     state.external_ramp = None;
-                    if let Err(reset_error) = apply(state, level) {
+                    let reset = apply(state, level);
+                    state.failed = reset.is_err();
+                    if let Err(reset_error) = reset {
                         warn!(?output, %reset_error, "could not restore the internal gamma layer after a client failure");
                     }
                 }
@@ -497,6 +535,7 @@ fn probe_output(drm: &DrmDevice, scanout: &Scanout) -> Result<OutputGamma, Box<d
         external_ramp: None,
         calibration_source: None,
         calibration: None,
+        failed: false,
         dirty: replace_inherited,
     })
 }
@@ -662,6 +701,7 @@ mod tests {
                 external_ramp: None,
                 calibration_source: None,
                 calibration: None,
+                failed: false,
                 dirty: false,
             },
         );
@@ -701,6 +741,7 @@ mod tests {
                 external_ramp: None,
                 calibration_source: None,
                 calibration: None,
+                failed: false,
                 dirty: false,
             },
         );
@@ -811,6 +852,7 @@ mod tests {
             external_ramp: None,
             calibration_source: None,
             calibration: None,
+            failed: false,
             dirty: false,
         };
         assert_eq!(
@@ -838,6 +880,7 @@ mod tests {
             external_ramp: None,
             calibration_source: None,
             calibration,
+            failed: false,
             dirty: false,
         }
     }
@@ -855,6 +898,7 @@ mod tests {
                 description: None,
                 colorants: None,
                 trc: None,
+                from_table: false,
                 vcgt: Some([Curve::Gamma(2.0), Curve::Gamma(1.0), Curve::Gamma(1.0)]),
             },
         ));
