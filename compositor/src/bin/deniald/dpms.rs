@@ -395,6 +395,7 @@ pub(super) fn synchronize_idle_dpms_configuration(
             .suspend_mode
             .kernel_value()
             .unwrap_or("system-default"),
+        idle_sleep = ?configuration.idle_sleep,
         power_button_action = ?configuration.power_button_action,
         "configured automatic inactivity policy"
     );
