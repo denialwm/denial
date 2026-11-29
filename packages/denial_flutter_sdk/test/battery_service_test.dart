@@ -45,4 +45,26 @@ void main() {
 
     expect((await service().read()).capacity, 55);
   });
+
+  test('a battery plugged in and not charging is held', () async {
+    supply('battery', {
+      'type': 'Battery',
+      'capacity': '45',
+      'status': 'Not charging',
+    });
+
+    final status = await service().read();
+    expect(status.held, isTrue);
+    expect(status.charging, isFalse);
+  });
+
+  test('a battery charging is not held', () async {
+    supply('battery', {
+      'type': 'Battery',
+      'capacity': '45',
+      'status': 'Charging',
+    });
+
+    expect((await service().read()).held, isFalse);
+  });
 }

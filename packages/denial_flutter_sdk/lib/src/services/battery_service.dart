@@ -41,15 +41,18 @@ class BatteryService {
     var capacityTotal = 0.0;
     var weightTotal = 0.0;
     var charging = false;
+    var held = false;
     for (final sample in samples) {
       final weight = weighted ? sample.weight!.value : 1.0;
       capacityTotal += sample.capacity * weight;
       weightTotal += weight;
       charging |= sample.charging;
+      held |= sample.held;
     }
     return BatteryStatus(
       capacity: (capacityTotal / weightTotal).round().clamp(0, 100),
       charging: charging,
+      held: held && !charging,
     );
   }
 
@@ -85,6 +88,7 @@ class BatteryService {
           _BatterySample(
             capacity: capacity,
             charging: status?.toLowerCase() == 'charging',
+            held: status?.toLowerCase() == 'not charging',
             weight: weight,
           ),
         );
@@ -121,5 +125,6 @@ typedef _BatteryWeight = ({double value, _BatteryWeightKind kind});
 class const _BatterySample({
   required final int capacity,
   required final bool charging,
+  required final bool held,
   required final _BatteryWeight? weight,
 });

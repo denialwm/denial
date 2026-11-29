@@ -76,7 +76,11 @@ class ShellPowerStatus {
       return this;
     }
     return ShellPowerStatus(
-      state: battery.charging ? 'charging' : 'discharging',
+      state: battery.charging
+          ? 'charging'
+          : battery.held
+          ? 'not charging'
+          : 'discharging',
       capacity: battery.capacity,
       fastCharge: fastCharge,
       voocCharging: voocCharging,
@@ -104,7 +108,11 @@ class ShellPowerStatus {
   }
 
   BatteryStatus get batteryStatus {
-    return BatteryStatus(capacity: capacity, charging: charging);
+    return BatteryStatus(
+      capacity: capacity,
+      charging: charging,
+      held: !charging && state == 'not charging',
+    );
   }
 
   ShellChargeProtocol? get chargeProtocol {

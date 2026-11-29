@@ -11,12 +11,14 @@ import 'package:denial_flutter_sdk/shell_theme.dart';
 import 'package:denial_flutter_sdk/tokens.dart';
 
 /// iOS-style rounded battery capsule with a level fill, charge nub, and an
-/// optional centered charging bolt.
+/// optional centered mark: a bolt while charging, a plug while the device
+/// runs from the charger and the battery is held.
 class _BatteryCapsule extends StatelessWidget {
   const _BatteryCapsule({
     required this.level,
     required this.fill,
     required this.charging,
+    required this.held,
     required this.scale,
     required this.foreground,
   });
@@ -24,6 +26,7 @@ class _BatteryCapsule extends StatelessWidget {
   final double level;
   final Color fill;
   final bool charging;
+  final bool held;
   final double scale;
   final Color foreground;
 
@@ -71,12 +74,12 @@ class _BatteryCapsule extends StatelessWidget {
               ),
             ),
           ),
-          if (charging)
+          if (charging || held)
             Positioned.fill(
               right: 3.4 * s,
               child: Center(
                 child: Icon(
-                  Icons.bolt_rounded,
+                  charging ? Icons.bolt_rounded : Icons.power_rounded,
                   size: 11 * s,
                   color: ShellMediaColors.contrastLight,
                 ),
@@ -144,6 +147,7 @@ class BatteryMark extends StatelessWidget {
           level: level,
           fill: _batteryFill(status, foreground),
           charging: status.charging,
+          held: status.held,
           scale: scale,
           foreground: foreground,
         ),
@@ -173,6 +177,7 @@ class BatteryIconMark extends StatelessWidget {
       level: level,
       fill: _batteryFill(status, foreground),
       charging: status.charging,
+      held: status.held,
       scale: scale,
       foreground: foreground,
     );
