@@ -23,9 +23,12 @@ use super::{
 mod delivery_trace;
 #[path = "output_scheduler/hardware_cursor.rs"]
 mod hardware_cursor;
+#[path = "output_scheduler/plane_probe.rs"]
+mod plane_probe;
 use delivery_trace::{DeliveryFrame, DeliveryTrace, Outcome as DeliveryOutcome};
 pub(crate) use hardware_cursor::CursorSprite;
 use hardware_cursor::HardwareCursor;
+use plane_probe::PlaneProbe;
 
 const OUTPUT_SCHEDULER_AUDIT_INTERVAL: Duration = Duration::from_secs(1);
 /// A nonblocking atomic commit should retire on the next display edge.  Give
@@ -414,6 +417,8 @@ fn plane_commit(scanout: &Scanout, size: PixelSize) -> Result<PlaneCommit, Box<d
 
 struct OutputPipeline {
     cursor: Option<HardwareCursor>,
+    /// Direct scanout, block 2: what a plane could have shown.
+    planes: PlaneProbe,
     output_id: OutputId,
     scanout_index: usize,
     scanning: usize,
@@ -1440,6 +1445,7 @@ impl OutputScheduler {
                     .ok_or("output scheduler has no native framebuffer pool")?;
                 Ok(OutputPipeline {
                     cursor: HardwareCursor::discover(scanout),
+                    planes: PlaneProbe::new(scanout),
                     output_id: scanout.output.id,
                     scanout_index,
                     scanning: pool.current,
@@ -1828,6 +1834,11 @@ impl OutputScheduler {
                     stale,
                 )?;
                 continue;
+            }
+            if let Some(scanout) = scanouts.get(pipeline.scanout_index) {
+                pipeline
+                    .planes
+                    .check(scanout, ready_fences[fence_pool_index].render_view_id);
             }
             let ready_fence = ready_fences[fence_pool_index]
                 .slots
@@ -2448,6 +2459,7 @@ impl OutputScheduler {
         }
         self.pipelines.push(OutputPipeline {
             cursor: HardwareCursor::discover(output),
+            planes: PlaneProbe::new(output),
             output_id: output.output.id,
             scanout_index,
             scanning: framebuffer_index,

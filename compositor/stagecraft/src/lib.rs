@@ -91,6 +91,8 @@ mod device;
 mod material;
 #[path = "memory_ledger.rs"]
 mod memory_ledger;
+#[path = "plane_candidates.rs"]
+pub mod plane_candidates;
 #[path = "record.rs"]
 mod record;
 #[path = "shell_queue.rs"]
@@ -390,17 +392,19 @@ impl Staged {
     }
 
     /// Diagnostic: notes whether `draw`, when it reaches over the whole
-    /// target, covers it.
+    /// target, covers it, and returns that finding.
     fn note_cover(
         &mut self,
         draw: &Draw,
         size: (u32, u32),
         why: impl FnOnce() -> Option<&'static str>,
-    ) {
+    ) -> Option<Option<&'static str>> {
         let target = [0, 0, size.0 as i32, size.1 as i32];
         if record::pixels_contain(draw.bounds(size), target) {
             self.full_cover = Some(why());
+            return self.full_cover;
         }
+        None
     }
 }
 
@@ -2652,6 +2656,9 @@ impl SceneComposer {
                 hidden_textures: Vec::new(),
                 full_cover: None,
             };
+            let observing = denial_core::environment::planes()
+                == denial_core::environment::Planes::Observe;
+            let mut observer = plane_candidates::Observer::default();
             let push = |staged: &mut Staged,
                         draw: Draw,
                         image: &Arc<Image>,
@@ -2755,6 +2762,7 @@ impl SceneComposer {
                         let client = resolve.client(*texture_id, *bounds)?;
                         let content = client.content();
                         let tracked = client.damage_tracked();
+                        let plane = observing.then(|| plane_candidates::source(&client)).flatten();
                         let Some(mut client) =
                             self.resolved_image(&mut state, &mut staged, client, resolve)?
                         else {
@@ -2773,9 +2781,21 @@ impl SceneComposer {
                         .with_look(client.look.is_some());
                         let layers = client.layer(&mut draw, &mut staged.draws)?;
                         let image = client.image;
-                        staged.note_cover(&draw, (width, height), || {
+                        let cover = staged.note_cover(&draw, (width, height), || {
                             draw.why_no_cover(opaque, None, (width, height))
                         });
+                        if let Some(plane) = plane {
+                            let shown = &client.placement.destination;
+                            observer.client(
+                                plane,
+                                &draw,
+                                Some([shown.left, shown.top, shown.right, shown.bottom]),
+                                cover,
+                                staged.draws.len() as u32,
+                                staged.glasses.len() as u32,
+                                (width, height),
+                            );
+                        }
                         // Diagnostic: the first few clips that keep a client over
                         // the whole output from covering it.
                         if staged.full_cover == Some(Some("clipped")) {
@@ -2831,6 +2851,7 @@ impl SceneComposer {
                         let client = resolve.client(*texture_id, *texture_bounds)?;
                         let content = client.content();
                         let tracked = client.damage_tracked();
+                        let plane = observing.then(|| plane_candidates::source(&client)).flatten();
                         let mut client =
                             self.resolved_image(&mut state, &mut staged, client, resolve)?;
                         let look = client.as_mut().and_then(|client| client.look.take());
@@ -2887,11 +2908,29 @@ impl SceneComposer {
                                 .then(|| record::window_surface(texture_transform, placement))
                                 .flatten()
                         });
-                        staged.note_cover(&draw, (width, height), || match (&image, &behind) {
-                            (None, _) => Some("window without a client image"),
-                            (Some(_), Some(_)) => Some("window over a material"),
-                            (Some(_), None) => draw.why_no_cover(opaque, surface, (width, height)),
+                        let cover = staged.note_cover(&draw, (width, height), || {
+                            match (&image, &behind) {
+                                (None, _) => Some("window without a client image"),
+                                (Some(_), Some(_)) => Some("window over a material"),
+                                (Some(_), None) => {
+                                    draw.why_no_cover(opaque, surface, (width, height))
+                                }
+                            }
                         });
+                        if let Some(plane) = plane {
+                            let shown = image.as_ref().and_then(|(_, placement)| {
+                                record::window_surface(texture_transform, placement)
+                            });
+                            observer.client(
+                                plane,
+                                &draw,
+                                shown,
+                                cover,
+                                staged.draws.len() as u32,
+                                staged.glasses.len() as u32,
+                                (width, height),
+                            );
+                        }
                         // Diagnostic, as for textures.
                         if staged.full_cover == Some(Some("clipped")) {
                             static SEEN: std::sync::atomic::AtomicU32 =
@@ -3035,6 +3074,9 @@ impl SceneComposer {
                 }
             }
             cull(&mut staged, (width, height));
+            if observing {
+                observer.finish(&staged);
+            }
             if !self.gpu.records_fit(
                 staged.draws.len(),
                 staged.glasses.len(),

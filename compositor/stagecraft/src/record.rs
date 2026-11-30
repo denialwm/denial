@@ -136,6 +136,12 @@ impl Draw {
         Some([x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1)])
     }
 
+    /// Target pixels `rect` (the draw's local frame) lands on; None when
+    /// the draw projects it.
+    pub(super) fn target_of(&self, rect: [f32; 4], size: (u32, u32)) -> Option<[f32; 4]> {
+        self.target_rect(rect, size)
+    }
+
     /// Target pixels the draw can change, rounded out; the whole target
     /// when it projects its quad.
     pub(super) fn bounds(&self, size: (u32, u32)) -> [i32; 4] {

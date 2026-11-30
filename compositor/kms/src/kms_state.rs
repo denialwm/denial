@@ -436,10 +436,16 @@ pub struct RestoreAttempt {
 
 /// Owns the KMS framebuffer independently of the allocation. GBM owns its own
 /// GEM handles; only the split-device PRIME path gives us handles to close.
-struct ScanoutFramebuffer {
+pub struct ScanoutFramebuffer {
     handle: framebuffer::Handle,
     drm: DrmDeviceFd,
     imported_handles: Vec<BufferHandle>,
+}
+
+impl ScanoutFramebuffer {
+    pub fn handle(&self) -> framebuffer::Handle {
+        self.handle
+    }
 }
 
 impl Drop for ScanoutFramebuffer {
@@ -977,7 +983,7 @@ fn framebuffer_from_scanout_bo(
 
 /// Display-only DRM nodes may lack GBM import support for a scanout modifier.
 /// Import GEM handles directly through PRIME and register them with ADDFB2.
-fn framebuffer_from_prime_dmabuf(
+pub fn framebuffer_from_prime_dmabuf(
     drm: &DrmDeviceFd,
     dmabuf: &Dmabuf,
 ) -> Result<ScanoutFramebuffer, Box<dyn Error>> {
