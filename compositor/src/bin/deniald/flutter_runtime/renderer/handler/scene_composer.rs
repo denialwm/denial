@@ -467,6 +467,7 @@ impl FlutterGlHandler {
                 }
             }
         };
+        let wait = with_pending_acquires(wait, &staged, direct.as_ref());
         match composer.submit(&mut staged, framebuffer, damage, wait) {
             Ok(submitted) => {
                 // Every later GLES command, whatever it samples (cached
@@ -735,6 +736,45 @@ impl Resolve for StageResolver<'_> {
     fn copy(&mut self, sampled: &SampledClient) -> Result<Option<Arc<Image>>, Decline> {
         self.handler.composer_convert(sampled, None)
     }
+}
+
+/// `wait`, and every client the submission samples whose commit applied
+/// before its producer finished it (`ScanoutLatch`): the GPU waits for those
+/// fences too. The cover a plane shows is not sampled. Should a merge fail,
+/// the CPU waits for that client.
+fn with_pending_acquires(
+    mut wait: Option<OwnedFd>,
+    staged: &Staged,
+    direct: Option<&Direct>,
+) -> Option<OwnedFd> {
+    for client in &staged.clients {
+        let ExternalTextureSource::Dmabuf {
+            dmabuf,
+            buffer_guard: Some(guard),
+            ..
+        } = &client.source
+        else {
+            continue;
+        };
+        if direct.is_some_and(|direct| direct.buffer.dmabuf == *dmabuf) {
+            continue;
+        }
+        let Some(fence) = guard.pending_acquire() else {
+            continue;
+        };
+        let merged = match &wait {
+            Some(earlier) => crate::client_release::merge(earlier, fence),
+            None => fence.try_clone(),
+        };
+        match merged {
+            Ok(merged) => wait = Some(merged),
+            Err(error) => {
+                warn!(%error, "could not wait for a client on the GPU; waiting here");
+                guard.wait_acquire();
+            }
+        }
+    }
+    wait
 }
 
 /// `DENIAL_VULKAN_FORCE_FALLBACK=N`: every Nth scene of the Vulkan shell is

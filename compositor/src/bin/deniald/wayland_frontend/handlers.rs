@@ -647,6 +647,17 @@ fn install_surface_readiness_hook(surface: &WlSurface) {
             return;
         };
 
+        // A surface on a plane latches unsignaled: the commit applies now and
+        // the flip waits for its acquire fence (`ScanoutLatch`).
+        #[cfg(feature = "flutter")]
+        if acquire_point.is_some() && crate::client_release::latches_unsignaled(surface) {
+            if let Some(target) = frame_target {
+                state
+                    .frontend_mut()
+                    .frame_target_ready(target, surface.id());
+            }
+            return;
+        }
         if let Some(acquire_point) = acquire_point {
             let (blocker, source) = match acquire_point.generate_blocker() {
                 Ok(pair) => pair,
@@ -1309,6 +1320,11 @@ impl CompositorHandler for RuntimeState {
             }
         }
         let attached_release = crate::client_release::take_attached(surface);
+        // Read before the renderer state takes the commit's sync points.
+        #[cfg(feature = "flutter")]
+        if buffer_attached || buffer_removed {
+            crate::client_release::replace_acquire(surface);
+        }
         on_commit_buffer_handler::<Self>(surface);
         if buffer_attached || buffer_removed {
             crate::client_release::replace(surface, attached_release);

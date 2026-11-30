@@ -37,6 +37,15 @@ impl FlutterGlHandler {
         source: ExternalTextureSource,
     ) -> Option<PreparedExternalTexture> {
         self.destroy_retired_external_bindings();
+        // GLES reads it as the CPU returns: a buffer latched before its
+        // producer finished it must be finished first (`ScanoutLatch`).
+        if let ExternalTextureSource::Dmabuf {
+            buffer_guard: Some(guard),
+            ..
+        } = &source
+        {
+            guard.wait_acquire();
+        }
         let source_generation = source.generation();
         let feedback = source.feedback();
         let color = source.color();

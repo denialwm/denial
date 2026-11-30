@@ -118,6 +118,10 @@ pub struct PlaneCommit {
     values: [u64; MAX_REQUEST_PROPERTIES],
     property_count: usize,
     fence_index: Option<usize>,
+    /// What the primary plane's buffer waits for before the flip: a client
+    /// buffer latched before its producer finished it. The descriptor stays
+    /// open with the request until its ioctl.
+    in_fence: Option<Arc<OwnedFd>>,
     /// A refusal reports `Event::CursorRejected` rather than failing: the
     /// commit carries something the compositor can show without (a direct
     /// frame's buffers).
@@ -134,6 +138,7 @@ impl PlaneCommit {
             values: [0; MAX_REQUEST_PROPERTIES],
             property_count: 0,
             fence_index: None,
+            in_fence: None,
             optional: false,
         };
         request.push(properties.framebuffer, 0);
@@ -223,6 +228,29 @@ impl PlaneCommit {
     }
 
     /// The request, marked as carrying a direct frame (`optional`).
+    /// The request with the primary plane's flip waiting for `fence`, where
+    /// the plane takes one (`IN_FENCE_FD`); without, its buffer must be
+    /// finished already.
+    pub fn with_in_fence(mut self, fence: Arc<OwnedFd>) -> Self {
+        if self.fence_index.is_some() {
+            self.in_fence = Some(fence);
+        }
+        self
+    }
+
+    /// IN_FENCE_FD's value: the fence's descriptor, or -1 (it is signed).
+    fn in_fence_value(&self) -> u64 {
+        use std::os::fd::AsRawFd;
+        self.in_fence
+            .as_ref()
+            .map_or(u64::MAX, |fence| fence.as_raw_fd() as u64)
+    }
+
+    /// Whether the primary plane's flip can wait for a fence.
+    pub const fn takes_in_fence(&self) -> bool {
+        self.fence_index.is_some()
+    }
+
     pub fn optional(mut self) -> Self {
         self.optional = true;
         self
@@ -283,7 +311,7 @@ impl PlaneCommit {
     fn submit(&mut self, drm: BorrowedFd<'_>, framebuffer: framebuffer::Handle) -> io::Result<()> {
         self.values[0] = u64::from(u32::from(framebuffer));
         if let Some(index) = self.fence_index {
-            self.values[index] = u64::MAX;
+            self.values[index] = self.in_fence_value();
         }
         let objects = self.planes();
         drm_mode::atomic_commit(
@@ -869,15 +897,15 @@ mod submit_lead_tests {
             [0; 10],
         ] {
             let joined = primary.with_cursor(CursorCommit { plane, values });
-            assert_eq!(joined.objects, [1, 9, 0]);
-            assert_eq!(joined.property_counts, [7, 10, 0]);
+            assert_eq!(joined.objects, [1, 9, 0, 0]);
+            assert_eq!(joined.property_counts, [7, 10, 0, 0]);
             assert_eq!(joined.property_count, 17);
             assert_eq!(joined.fence_index, primary.fence_index);
             assert_eq!(&joined.values[..7], &primary.values[..7]);
             assert_eq!(&joined.values[7..17], &values);
-            assert_eq!(primary.property_counts, [7, 0, 0]);
+            assert_eq!(primary.property_counts, [7, 0, 0, 0]);
             let both = joined.with_cursor(CursorCommit { plane, values });
-            assert_eq!(both.property_counts, [7, 10, 10]);
+            assert_eq!(both.property_counts, [7, 10, 10, 0]);
             assert_eq!(both.planes(), 3);
         }
 
@@ -885,15 +913,61 @@ mod submit_lead_tests {
         // the overlay after it.
         let colour = [(property(20), 1), (property(21), 0)];
         let video = primary.with_primary([5 << 16, 0, 579 << 16, 1280 << 16], &colour);
-        assert_eq!(video.property_counts, [9, 0, 0]);
+        assert_eq!(video.property_counts, [9, 0, 0, 0]);
         assert_eq!(&video.values[1..5], &[5 << 16, 0, 579 << 16, 1280 << 16]);
         assert_eq!(&video.properties[7..9], &[20, 21]);
         assert_eq!(video.fence_index, primary.fence_index);
         let values = [0; 10];
         let joined = video.with_cursor(CursorCommit { plane, values });
-        assert_eq!(joined.property_counts, [9, 10, 0]);
+        assert_eq!(joined.property_counts, [9, 10, 0, 0]);
         assert_eq!(joined.property_count, 19);
         assert_eq!(primary.values[1..5], [0, 0, 1920 << 16, 1200 << 16]);
+    }
+
+    #[test]
+    fn a_latched_client_fence_rides_on_the_primary_plane_only_where_it_takes_one() {
+        use smithay::reexports::drm::control::from_u32;
+        let property = |n| from_u32(n).unwrap();
+        let properties = |in_fence_fd| PlaneProperties {
+            framebuffer: property(2),
+            source_x: property(3),
+            source_y: property(4),
+            source_width: property(5),
+            source_height: property(6),
+            rotation: None,
+            in_fence_fd,
+        };
+        let rect = PixelRect {
+            x: 0,
+            y: 0,
+            width: 1216,
+            height: 2688,
+        };
+        let fence = Arc::new(OwnedFd::from(std::fs::File::open("/dev/null").unwrap()));
+        let primary = PlaneCommit::new(from_u32(1).unwrap(), properties(Some(property(8))), rect);
+        assert!(primary.takes_in_fence());
+        assert_eq!(primary.in_fence_value(), u64::MAX);
+        let latched = primary
+            .with_primary([0, 0, 1080 << 16, 2386 << 16], &[])
+            .with_in_fence(Arc::clone(&fence));
+        {
+            use std::os::fd::AsRawFd;
+            assert_eq!(latched.in_fence_value(), fence.as_raw_fd() as u64);
+        }
+        // An overlay joined after keeps the primary plane's fence.
+        let plane = CursorPlane {
+            object: from_u32(9).unwrap(),
+            properties: std::array::from_fn(|i| property(10 + i as u32)),
+        };
+        let joined = latched.with_cursor(CursorCommit {
+            plane,
+            values: [0; 10],
+        });
+        assert_eq!(joined.in_fence_value(), latched.in_fence_value());
+        // A plane without IN_FENCE_FD never carries one.
+        let bare = PlaneCommit::new(from_u32(1).unwrap(), properties(None), rect);
+        assert!(!bare.takes_in_fence());
+        assert_eq!(bare.with_in_fence(fence).in_fence_value(), u64::MAX);
     }
 
     #[test]

@@ -1014,6 +1014,7 @@ impl WaylandFrontend {
                     .cloned();
                 let buffer_guard = dmabuf.as_ref().and_then(|_| renderer_buffer.cloned());
                 let release = crate::client_release::current(states);
+                let latched = crate::client_release::latched(states);
                 let (texture_id, width, height) = if let (Some(dmabuf), Some(buffer_guard)) =
                     (dmabuf, buffer_guard)
                 {
@@ -1032,6 +1033,7 @@ impl WaylandFrontend {
                         dmabuf,
                         buffer_guard,
                         release,
+                        latched,
                         revision,
                         expects_sample,
                     );
@@ -1203,6 +1205,7 @@ impl WaylandFrontend {
             )
         })?;
         let release = with_states(surface, crate::client_release::current);
+        let latched = with_states(surface, crate::client_release::latched);
         if !renderable {
             return None;
         }
@@ -1229,6 +1232,7 @@ impl WaylandFrontend {
                 dmabuf,
                 buffer_guard,
                 release,
+                latched,
                 revision,
                 expects_sample,
             )

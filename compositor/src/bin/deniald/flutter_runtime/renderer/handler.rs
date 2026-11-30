@@ -1874,6 +1874,15 @@ impl FlutterGlHandler {
         let Some(source) = self.current_external_texture(texture_id) else {
             return false;
         };
+        // The engine samples it: a buffer latched before its producer
+        // finished it must be finished first (`ScanoutLatch`).
+        if let ExternalTextureSource::Dmabuf {
+            buffer_guard: Some(guard),
+            ..
+        } = &source
+        {
+            guard.wait_acquire();
+        }
         let color = source.color();
         // So does a surface whose pixels need converting.
         if color

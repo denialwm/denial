@@ -115,6 +115,12 @@ impl DirectHold {
             height: self.direct.buffer.target[3] as u32,
             kept: self.direct.kept,
             key: self.direct.key,
+            acquire: self
+                .direct
+                .buffer
+                .guard
+                .as_ref()
+                .and_then(|guard| guard.pending_acquire().cloned()),
         }
     }
 }
@@ -135,6 +141,9 @@ struct DirectCommit<'a> {
     height: u32,
     kept: bool,
     key: Option<u64>,
+    /// The client's buffer latched before its producer finished it: the
+    /// flip waits for this fence.
+    acquire: Option<Arc<std::os::fd::OwnedFd>>,
 }
 
 impl std::fmt::Debug for DirectHold {
@@ -500,6 +509,9 @@ struct OutputPipeline {
     scanning: usize,
     /// The frame on screen is direct: its client buffer, held.
     scanning_direct: Option<DirectHold>,
+    /// The latch of the surface the last direct frame published showed,
+    /// set while this output scans it out (`ScanoutLatch`).
+    latched: Option<Arc<denial_kms::client_release::ScanoutLatch>>,
     /// Whether the last commit queued left the overlay plane on.
     overlay_on: bool,
     /// What the overlay plane shows (`Direct::key`), when a frame may keep
@@ -1543,6 +1555,7 @@ impl OutputScheduler {
                     scanout_index,
                     scanning: pool.current,
                     scanning_direct: None,
+                    latched: None,
                     overlay_on: false,
                     overlay_key: None,
                     scanning_cursor: FrameCursor::Absent,
@@ -1761,6 +1774,24 @@ impl OutputScheduler {
             .expect("prevalidated Flutter fence slot changed during publication");
         if let Some(pipeline_index) = pipeline_index {
             let pipeline = &mut self.pipelines[pipeline_index];
+            // The surface a direct frame shows latches unsignaled from now on,
+            // where the primary plane's flip can wait for its fence.
+            let latch = direct
+                .as_ref()
+                .filter(|_| pipeline.request.takes_in_fence())
+                .and_then(|direct| direct.buffer.guard.as_ref()?.latch().cloned());
+            if !match (&pipeline.latched, &latch) {
+                (Some(old), Some(new)) => Arc::ptr_eq(old, new),
+                (old, new) => old.is_none() && new.is_none(),
+            } {
+                if let Some(old) = pipeline.latched.take() {
+                    old.set(false);
+                }
+                if let Some(new) = &latch {
+                    new.set(true);
+                }
+                pipeline.latched = latch;
+            }
             pipeline
                 .frames
                 .install_ready(OutputFrame {
@@ -2281,6 +2312,20 @@ impl OutputScheduler {
             let switching = switched.is_some();
             if switching {
                 request = switched;
+            }
+            // A cover latched before its producer finished it: the flip waits
+            // for the fence. A plane that takes none never latches one, but a
+            // buffer that comes anyway is finished here first.
+            if let Some(fence) = direct.as_ref().and_then(|direct| direct.acquire.clone()) {
+                if base.takes_in_fence() {
+                    request = Some(request.unwrap_or_else(|| base.clone()).with_in_fence(fence));
+                } else if let Some(guard) = frame
+                    .direct
+                    .as_ref()
+                    .and_then(|hold| hold.direct.buffer.guard.as_ref())
+                {
+                    guard.wait_acquire();
+                }
             }
             let submission = presentation.submit_for_target_with_lead(
                 commit,
@@ -2848,6 +2893,7 @@ impl OutputScheduler {
             scanout_index,
             scanning: framebuffer_index,
             scanning_direct: None,
+            latched: None,
             overlay_on: false,
             overlay_key: None,
             scanning_cursor: FrameCursor::Absent,
