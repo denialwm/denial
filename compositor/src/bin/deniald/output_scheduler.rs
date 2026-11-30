@@ -2465,6 +2465,16 @@ impl OutputScheduler {
         let Some(buffer_index) = self.framebuffer_index_for_output(tick.output, scanouts) else {
             return Ok(());
         };
+        // A direct frame's output buffer is not what the screen shows: the
+        // capture waits for the next composed frame, which it asks for
+        // (`plane_candidates::block`).
+        if self
+            .pipelines
+            .iter()
+            .any(|pipeline| pipeline.output_id == tick.output && pipeline.scanning_direct.is_some())
+        {
+            return Ok(());
+        }
         let Some(frontend) = events.wayland.as_mut() else {
             return Ok(());
         };
