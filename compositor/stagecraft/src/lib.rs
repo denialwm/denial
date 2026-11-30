@@ -2921,7 +2921,7 @@ impl SceneComposer {
                                 plane,
                                 &draw,
                                 Some([shown.left, shown.top, shown.right, shown.bottom]),
-                                draw.upright(),
+                                true,
                                 cover,
                                 staged.draws.len() as u32,
                                 staged.glasses.len() as u32,
@@ -3052,13 +3052,8 @@ impl SceneComposer {
                                 record::window_surface(texture_transform, placement)
                             });
                             let [a, b, _, d, e, _, g, h, _] = texture_transform.0;
-                            let upright = draw.upright()
-                                && a > 0.0
-                                && e > 0.0
-                                && b == 0.0
-                                && d == 0.0
-                                && g == 0.0
-                                && h == 0.0;
+                            let upright =
+                                a > 0.0 && e > 0.0 && b == 0.0 && d == 0.0 && g == 0.0 && h == 0.0;
                             observer.client(
                                 plane,
                                 &draw,

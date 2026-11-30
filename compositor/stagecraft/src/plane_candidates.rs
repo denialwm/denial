@@ -228,8 +228,8 @@ impl std::fmt::Debug for Direct {
 
 impl Cover {
     /// The direct frame this cover allows: no cursor above, and a buffer
-    /// exactly the output's size on it, or a YCbCr buffer the plane crops
-    /// and scales over the whole output. Without a `transparent` overlay
+    /// the plane crops and scales over the whole output (YCbCr on even
+    /// source pixels). Without a `transparent` overlay
     /// buffer, only flat draws lie above, within under half the output (the
     /// composer draws it opaque, the cover below included: a larger one
     /// saves little). With one, glass may lie above too, its frosts reading
@@ -262,13 +262,16 @@ impl Cover {
         {
             return None;
         }
+        // Over the whole output, the plane crops and scales the buffer (block 4:
+        // a game rendering below the screen's size); `TEST_ONLY` judges whether
+        // the display engine can.
+        if !whole {
+            return None;
+        }
         let source = if buffer.ycbcr.is_some() {
-            whole.then(|| even_source(buffer.source, size)).flatten()?
+            even_source(buffer.source, size)?
         } else {
-            let fits = size == output
-                && whole
-                && buffer.source == [0.0, 0.0, size.0 as f32, size.1 as f32];
-            fits.then_some(buffer.source)?
+            buffer.source
         };
         buffer.guard.is_some().then(|| Direct {
             buffer: PlaneBuffer {
@@ -601,9 +604,9 @@ fn yuv(fourcc: Fourcc) -> bool {
 /// them, else why none, and its videos.
 pub(crate) struct Source {
     shown: [f32; 4],
-    /// The buffer, its pixels shown, its guard and its surface's YCbCr
-    /// matrix and range codes.
-    whole: Result<(Dmabuf, [f32; 4], Option<ExternalBufferGuard>, Matrix), &'static str>,
+    /// The buffer, its pixels at the corners of `shown`, its guard and its
+    /// surface's YCbCr matrix and range codes.
+    whole: Result<(Dmabuf, Corners, Option<ExternalBufferGuard>, Matrix), &'static str>,
     /// Buffer, its pixels shown, the image pixels they fill, the layers of
     /// the window above it and its matrix.
     videos: Vec<(Dmabuf, [f32; 4], [f32; 4], u32, Matrix)>,
@@ -614,6 +617,46 @@ type Matrix = Option<(u32, u32)>;
 
 fn matrix(source: &ExternalTextureSource) -> Matrix {
     source.color().and_then(|color| color.ycbcr)
+}
+
+/// Buffer pixels at a rect's upper left, upper right and lower left
+/// corners: a turned or mirrored buffer puts them anywhere.
+type Corners = [[f32; 2]; 3];
+
+/// The corners of an upright `crop` of buffer pixels.
+fn upright_corners(crop: [f32; 4]) -> Corners {
+    [[crop[0], crop[1]], [crop[2], crop[1]], [crop[0], crop[3]]]
+}
+
+/// A layer's buffer pixels at the corners of `rect` (image pixels), from
+/// its quad and texture coordinates; None when the quad is degenerate.
+fn layer_corners(
+    [left, top, right, bottom]: [f32; 4],
+    [upper_left, upper_right, lower_left]: [[f32; 2]; 3],
+    rect: [f32; 4],
+    (width, height): (u32, u32),
+) -> Option<Corners> {
+    if right <= left || bottom <= top {
+        return None;
+    }
+    let at = |x: f32, y: f32| {
+        let (u, v) = ((x - left) / (right - left), (y - top) / (bottom - top));
+        [
+            (upper_left[0]
+                + u * (upper_right[0] - upper_left[0])
+                + v * (lower_left[0] - upper_left[0]))
+                * width as f32,
+            (upper_left[1]
+                + u * (upper_right[1] - upper_left[1])
+                + v * (lower_left[1] - upper_left[1]))
+                * height as f32,
+        ]
+    };
+    Some([
+        at(rect[0], rect[1]),
+        at(rect[2], rect[1]),
+        at(rect[0], rect[3]),
+    ])
 }
 
 /// A layer's buffer pixels, when its texture coordinates keep it upright.
@@ -671,7 +714,12 @@ pub(crate) fn source(client: &Client) -> Option<Source> {
                     } else if dmabuf.y_inverted() {
                         Err("buffer stored bottom up")
                     } else {
-                        Ok((dmabuf.clone(), shown, buffer_guard.clone(), matrix))
+                        Ok((
+                            dmabuf.clone(),
+                            upright_corners(shown),
+                            buffer_guard.clone(),
+                            matrix,
+                        ))
                     };
                     (whole, videos)
                 }
@@ -727,14 +775,19 @@ pub(crate) fn source(client: &Client) -> Option<Source> {
                             dmabuf,
                             buffer_guard,
                             ..
-                        } => match layer_crop(&layer.uv, (dmabuf.width(), dmabuf.height())) {
-                            Some(crop) => Ok((
+                        } => match layer_corners(
+                            layer.quad,
+                            layer.uv,
+                            placement.source,
+                            (dmabuf.width(), dmabuf.height()),
+                        ) {
+                            Some(corners) => Ok((
                                 dmabuf.clone(),
-                                crop,
+                                corners,
                                 buffer_guard.clone(),
                                 matrix(&layer.sampled.source),
                             )),
-                            None => Err("app layer turned or flipped"),
+                            None => Err("app layer of no size"),
                         },
                     }
                 }
@@ -750,52 +803,110 @@ pub(crate) fn source(client: &Client) -> Option<Source> {
     }
 }
 
-/// `crop` of a buffer filling `rect` (image pixels) of a client whose draw
-/// shows image pixels `shown` at `local` in its frame: the buffer pixels on
-/// the output and where they land, clipped to it. None when none land.
+/// A buffer filling `rect` (image pixels), `corners` its pixels at the
+/// rect's corners, of a client whose draw shows image pixels `shown` at
+/// `local` in its frame: the buffer pixels on the output and where they
+/// land, clipped to it. The draw and the buffer may each turn or mirror;
+/// together they must not, as a plane only crops and scales.
 #[allow(clippy::too_many_arguments)]
 fn place(
     dmabuf: &Dmabuf,
     matrix: Matrix,
-    crop: [f32; 4],
+    corners: Corners,
     rect: [f32; 4],
     shown: [f32; 4],
     local: [f32; 4],
     draw: &Draw,
     (width, height): (u32, u32),
-) -> Option<PlaneBuffer> {
-    let scale =
-        |a: [f32; 4], b: [f32; 4]| ((b[2] - b[0]) / (a[2] - a[0]), (b[3] - b[1]) / (a[3] - a[1]));
-    let (lx, ly) = scale(shown, local);
-    let in_local = [
-        local[0] + (rect[0] - shown[0]) * lx,
-        local[1] + (rect[1] - shown[1]) * ly,
-        local[0] + (rect[2] - shown[0]) * lx,
-        local[1] + (rect[3] - shown[1]) * ly,
-    ];
-    let target = draw.target_of(in_local, (width, height))?;
+) -> Result<PlaneBuffer, &'static str> {
+    let (lx, ly) = (
+        (local[2] - local[0]) / (shown[2] - shown[0]),
+        (local[3] - local[1]) / (shown[3] - shown[1]),
+    );
+    let target = |x: f32, y: f32| {
+        draw.output_point(
+            [
+                local[0] + (x - shown[0]) * lx,
+                local[1] + (y - shown[1]) * ly,
+            ],
+            (width, height),
+        )
+    };
+    let projected = "client projected";
+    let origin = target(rect[0], rect[1]).ok_or(projected)?;
+    let across = target(rect[2], rect[1]).ok_or(projected)?;
+    let down = target(rect[0], rect[3]).ok_or(projected)?;
+    let buffer = buffer_from_target(
+        [[origin.0, origin.1], [across.0, across.1], [down.0, down.1]],
+        corners,
+    )
+    .ok_or("client and buffer turned or flipped together")?;
+    // Upright on the target: the opposite corner bounds it with `origin`.
+    let opposite = (across.0 + down.0 - origin.0, across.1 + down.1 - origin.1);
     let clipped = [
-        target[0].max(0.0),
-        target[1].max(0.0),
-        target[2].min(width as f32),
-        target[3].min(height as f32),
+        origin.0.min(opposite.0).max(0.0),
+        origin.1.min(opposite.1).max(0.0),
+        origin.0.max(opposite.0).min(width as f32),
+        origin.1.max(opposite.1).min(height as f32),
     ];
     if clipped[0] >= clipped[2] || clipped[1] >= clipped[3] {
-        return None;
+        return Err("client off the output");
     }
-    let (sx, sy) = scale(target, crop);
-    Some(PlaneBuffer {
+    let [left, top] = buffer([clipped[0], clipped[1]]);
+    let [right, bottom] = buffer([clipped[2], clipped[3]]);
+    Ok(PlaneBuffer {
         dmabuf: dmabuf.clone(),
         guard: None,
-        source: [
-            crop[0] + (clipped[0] - target[0]) * sx,
-            crop[1] + (clipped[1] - target[1]) * sy,
-            crop[2] - (target[2] - clipped[2]) * sx,
-            crop[3] - (target[3] - clipped[3]) * sy,
-        ],
+        source: [left, top, right, bottom],
         target: clipped.map(|value| value.round() as i32),
         ycbcr: yuv(dmabuf.format().code)
             .then(|| Ycbcr::of((dmabuf.width(), dmabuf.height()), matrix)),
+    })
+}
+
+/// The map from target pixels to buffer pixels that takes the target
+/// corners `target` to the buffer corners `buffer` (upper left, upper
+/// right, lower left of one rect), when it only scales and translates:
+/// buffer columns grow with target columns, rows with rows, and the rect
+/// lands upright. None when it turns, mirrors, shears or collapses.
+fn buffer_from_target(target: Corners, buffer: Corners) -> Option<impl Fn([f32; 2]) -> [f32; 2]> {
+    let edge = |corners: Corners, to: usize| {
+        [
+            corners[to][0] - corners[0][0],
+            corners[to][1] - corners[0][1],
+        ]
+    };
+    let (e1, e2) = (edge(target, 1), edge(target, 2));
+    let (f1, f2) = (edge(buffer, 1), edge(buffer, 2));
+    let det = e1[0] * e2[1] - e2[0] * e1[1];
+    if det.abs() < 1e-6 {
+        return None;
+    }
+    // [f1 f2] · [e1 e2]⁻¹
+    let m = [
+        (f1[0] * e2[1] - f2[0] * e1[1]) / det,
+        (f2[0] * e1[0] - f1[0] * e2[0]) / det,
+        (f1[1] * e2[1] - f2[1] * e1[1]) / det,
+        (f2[1] * e1[0] - f1[1] * e2[0]) / det,
+    ];
+    // Float turns leave crumbs where a zero belongs.
+    let crumb = |value: f32, scale: f32| value.abs() <= scale * 1e-4;
+    let axis = |e: [f32; 2]| crumb(e[0].abs().min(e[1].abs()), e[0].abs().max(e[1].abs()));
+    let diagonal = m[0].abs() + m[3].abs();
+    (m[0] > 0.0
+        && m[3] > 0.0
+        && crumb(m[1], diagonal)
+        && crumb(m[2], diagonal)
+        && axis(e1)
+        && axis(e2))
+    .then(|| {
+        let origin = (target[0], buffer[0]);
+        move |p: [f32; 2]| {
+            [
+                origin.1[0] + m[0] * (p[0] - origin.0[0]),
+                origin.1[1] + m[3] * (p[1] - origin.0[1]),
+            ]
+        }
     })
 }
 
@@ -810,9 +921,11 @@ pub(crate) struct Observer {
 
 impl Observer {
     /// A client drawn by `draw`, the frame's draw number `index`, its image
-    /// at `local` in the draw's frame (None when turned or projected), shown
-    /// upright or not. `cover` is `Staged::note_cover`'s finding for this
-    /// draw.
+    /// at `local` in the draw's frame (None when turned or projected),
+    /// `upright` when the image lands on `local` without a turn or mirror
+    /// (the draw may still turn it onto the output: `place` checks the
+    /// draw and the buffer together). `cover` is `Staged::note_cover`'s
+    /// finding for this draw.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn client(
         &mut self,
@@ -830,11 +943,11 @@ impl Observer {
                 (Some(why), _, _) => Err(why),
                 (None, Err(why), _) => Err(*why),
                 (None, Ok(_), None) => Err("client turned or projected"),
-                (None, Ok(_), Some(_)) if !upright => Err("client turned or flipped"),
-                (None, Ok((dmabuf, crop, guard, matrix)), Some(local)) => place(
+                (None, Ok(_), Some(_)) if !upright => Err("client image turned in its draw"),
+                (None, Ok((dmabuf, corners, guard, matrix)), Some(local)) => place(
                     dmabuf,
                     *matrix,
-                    *crop,
+                    *corners,
                     source.shown,
                     source.shown,
                     local,
@@ -844,18 +957,24 @@ impl Observer {
                 .map(|buffer| PlaneBuffer {
                     guard: guard.clone(),
                     ..buffer
-                })
-                .ok_or("client off the output"),
+                }),
             };
             self.cover = Some((index, glasses, buffer));
         }
-        let Some(local) = local else {
+        let Some(local) = local.filter(|_| upright) else {
             return;
         };
         for (dmabuf, crop, rect, layers, matrix) in source.videos {
-            if let Some(buffer) =
-                place(&dmabuf, matrix, crop, rect, source.shown, local, draw, size)
-            {
+            if let Ok(buffer) = place(
+                &dmabuf,
+                matrix,
+                upright_corners(crop),
+                rect,
+                source.shown,
+                local,
+                draw,
+                size,
+            ) {
                 self.videos.push((index, buffer, layers));
             }
         }
@@ -1081,5 +1200,51 @@ mod tests {
             Some([0.0, 0.0, 720.0, 1280.0])
         );
         assert_eq!(even_source([3.2, 0.0, 4.4, 8.0], (720, 1280)), None);
+    }
+
+    #[test]
+    fn a_pre_turned_buffer_on_a_turned_output_crops_and_scales() {
+        // Endfield on the RedMagic: a 2688x1216 window drawn a quarter turn
+        // onto the 1216x2688 panel, its game buffer 1080x2386, turned the
+        // same way by the transform hint. Window upper left, upper right and
+        // lower left on the panel:
+        let target = [[1216.0, 0.0], [1216.0, 2688.0], [0.0, 0.0]];
+        let buffer = [[1080.0, 0.0], [1080.0, 2386.0], [0.0, 0.0]];
+        let map = buffer_from_target(target, buffer).expect("upright together");
+        assert_eq!(map([0.0, 0.0]), [0.0, 0.0]);
+        assert_eq!(map([1216.0, 2688.0]), [1080.0, 2386.0]);
+        // Turned the other way, the buffer would need the plane to turn it.
+        let against = [[0.0, 2386.0], [0.0, 0.0], [1080.0, 2386.0]];
+        assert!(buffer_from_target(target, against).is_none());
+        // Mirrored, likewise.
+        let mirrored = [[1080.0, 2386.0], [1080.0, 0.0], [0.0, 2386.0]];
+        assert!(buffer_from_target(target, mirrored).is_none());
+        // Upright both, scaled: a 1080p game in a 1440p window.
+        let upright = buffer_from_target(
+            [[0.0, 0.0], [2560.0, 0.0], [0.0, 1440.0]],
+            [[0.0, 0.0], [1920.0, 0.0], [0.0, 1080.0]],
+        )
+        .expect("upright");
+        assert_eq!(upright([1280.0, 720.0]), [960.0, 540.0]);
+    }
+
+    #[test]
+    fn layer_corners_follow_turned_texture_coordinates() {
+        // A buffer turned a quarter in its layer: texture x runs down the
+        // quad, texture y left to right.
+        let quad = [0.0, 0.0, 2688.0, 1216.0];
+        let uv = [[1.0, 0.0], [1.0, 1.0], [0.0, 0.0]];
+        assert_eq!(
+            layer_corners(quad, uv, quad, (1080, 2386)),
+            Some([[1080.0, 0.0], [1080.0, 2386.0], [0.0, 0.0]])
+        );
+        assert_eq!(
+            layer_corners(quad, uv, [1344.0, 0.0, 2688.0, 608.0], (1080, 2386)),
+            Some([[1080.0, 1193.0], [1080.0, 2386.0], [540.0, 1193.0]])
+        );
+        assert_eq!(
+            layer_corners([0.0, 0.0, 0.0, 1.0], uv, quad, (1080, 2386)),
+            None
+        );
     }
 }

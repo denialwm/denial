@@ -38,7 +38,7 @@ impl WaylandFrontend {
         // the buffer grows only while a client lags, so others pay nothing.
         display_handle.set_default_max_buffer_size(CLIENT_MAX_BUFFER_BYTES);
         let loop_handle = event_loop.handle();
-        let compositor_state = CompositorState::new::<RuntimeState>(&display_handle);
+        let compositor_state = CompositorState::new_v6::<RuntimeState>(&display_handle);
         let xdg_shell_state = XdgShellState::new::<RuntimeState>(&display_handle);
         let xdg_foreign_state = XdgForeignState::new::<RuntimeState>(&display_handle);
         let layer_shell_state = WlrLayerShellState::new::<RuntimeState>(&display_handle);

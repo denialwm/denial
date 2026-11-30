@@ -1028,11 +1028,23 @@ impl WaylandFrontend {
                     .fractional_scale()
             })
             .unwrap_or(1.0);
+        // The output's transform, so a client can draw its buffers already
+        // turned for the panel (Android's transform hint, through Droidloom):
+        // such a buffer then goes on a plane without rotation.
+        let output_transform = output_index
+            .map(|index| self.outputs[index].output.current_transform())
+            .unwrap_or(smithay::utils::Transform::Normal);
         window.with_surfaces(|surface, states| {
             let preferred_scale = Self::client_preferred_scale(surface, output_scale);
             with_fractional_scale(states, |fractional_scale| {
                 fractional_scale.set_preferred_scale(preferred_scale);
             });
+            smithay::wayland::compositor::send_surface_state(
+                surface,
+                states,
+                preferred_scale.ceil() as i32,
+                output_transform,
+            );
         });
         self.refresh_color_feedback();
         if let Some(toplevel) = window.toplevel() {
