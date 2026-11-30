@@ -10,9 +10,16 @@
 //!
 //! The semantic hint worker knows when the user interacts before any frame
 //! work starts. For the same hold time as the CPU floors, the GPU's minimum
-//! frequency becomes its highest operating point, and the previous minimum
-//! returns afterwards. Thermal limits still apply: devfreq never raises the
-//! minimum above the current maximum.
+//! frequency becomes its highest operating point, and afterwards Denial
+//! withdraws its minimum (writes 0, devfreq's "no minimum"). It restores no
+//! value read back: `min_freq` reads the effective minimum, which includes
+//! the GPU driver's own short boosts, so a minimum read before raising and
+//! written back afterwards kept msm GPUs at twice an idle clock for good
+//! (684 MHz on a Xiaomi 17, 922 MHz on a RedMagic 11 Pro). The system grants
+//! the write to Denial alone, so no one else's minimum is lost; Denial also
+//! withdraws any minimum when it starts, such as one an earlier Denial left
+//! raised when it exited. Thermal limits still apply: devfreq never raises
+//! the minimum above the current maximum.
 //!
 //! Only a GPU devfreq device whose `min_freq` Denial may write is used. The
 //! system grants that permission with a udev rule (the phone image does for
@@ -28,23 +35,18 @@ const DEVFREQ: &str = "/sys/class/devfreq";
 /// Kernel drivers whose devfreq device is a GPU. The msm driver binds its
 /// Adreno GPU as a separate platform device named "adreno".
 const GPU_DRIVERS: &[&str] = &["adreno"];
-/// Records the minimum to restore while a floor is raised, so a later Denial
-/// can undo the floor of one that exited before restoring it.
-const RECORD: &str = "denial-gpu-floor";
 
 pub(super) struct GpuFloor {
     device: PathBuf,
     min_freq: File,
     boost: u64,
-    raised_from: Option<u64>,
-    record: Option<PathBuf>,
+    raised: bool,
 }
 
 impl GpuFloor {
     /// Finds the first GPU devfreq device Denial may raise. Returns `None`
     /// without a log line when the system has no such GPU at all.
     pub(super) fn discover() -> Option<Self> {
-        let record = std::env::var_os("XDG_RUNTIME_DIR").map(|dir| Path::new(&dir).join(RECORD));
         let mut entries = fs::read_dir(DEVFREQ)
             .ok()?
             .flatten()
@@ -77,14 +79,13 @@ impl GpuFloor {
             else {
                 continue;
             };
-            let mut floor = Self {
+            let floor = Self {
                 device,
                 min_freq,
                 boost,
-                raised_from: None,
-                record: record.clone(),
+                raised: false,
             };
-            floor.recover();
+            floor.withdraw();
             tracing::info!(
                 device = %floor.device.display(),
                 boost_hz = floor.boost,
@@ -97,9 +98,9 @@ impl GpuFloor {
     }
 
     /// Raises the minimum frequency for an interaction. A minimum that is
-    /// already at least the boost, set by someone else, is left alone.
+    /// already at least the boost is left alone.
     pub(super) fn raise(&mut self) {
-        if self.raised_from.is_some() {
+        if self.raised {
             return;
         }
         let Some(current) = self.current() else {
@@ -108,63 +109,23 @@ impl GpuFloor {
         if current >= self.boost {
             return;
         }
-        if let Some(record) = &self.record {
-            let contents = format_record(&self.device, current, self.boost);
-            if let Err(error) = fs::write(record, contents) {
-                tracing::debug!(%error, "could not record the GPU minimum before raising it");
-            }
-        }
         match self.write(self.boost) {
-            Ok(()) => self.raised_from = Some(current),
-            Err(error) => {
-                tracing::debug!(%error, "could not raise the GPU interaction floor");
-                self.forget();
-            }
+            Ok(()) => self.raised = true,
+            Err(error) => tracing::debug!(%error, "could not raise the GPU interaction floor"),
         }
     }
 
-    /// Restores the minimum that [`Self::raise`] replaced.
+    /// Withdraws the minimum that [`Self::raise`] set.
     pub(super) fn lower(&mut self) {
-        let Some(previous) = self.raised_from.take() else {
-            return;
-        };
-        if let Err(error) = self.write(previous) {
-            tracing::warn!(%error, previous_hz = previous, "could not restore the GPU minimum frequency");
-            return;
+        if std::mem::take(&mut self.raised) {
+            self.withdraw();
         }
-        self.forget();
     }
 
-    /// Undoes a floor that an earlier Denial raised and never lowered. A
-    /// minimum that has changed since then belongs to someone else.
-    fn recover(&mut self) {
-        let Some(record) = &self.record else {
-            return;
-        };
-        let Some((device, previous, boost)) = fs::read_to_string(record)
-            .ok()
-            .and_then(|contents| parse_record(&contents))
-        else {
-            return;
-        };
-        if device == self.device && self.current() == Some(boost) {
-            match self.write(previous) {
-                Ok(()) => tracing::info!(
-                    previous_hz = previous,
-                    "restored a GPU minimum frequency left raised by an earlier Denial"
-                ),
-                Err(error) => {
-                    tracing::warn!(%error, "could not restore an earlier GPU minimum frequency");
-                    return;
-                }
-            }
-        }
-        self.forget();
-    }
-
-    fn forget(&self) {
-        if let Some(record) = &self.record {
-            let _ = fs::remove_file(record);
+    /// Leaves the GPU without a minimum from Denial: devfreq reads 0 as none.
+    fn withdraw(&self) {
+        if let Err(error) = self.write(0) {
+            tracing::warn!(%error, "could not withdraw the GPU minimum frequency");
         }
     }
 
@@ -201,18 +162,6 @@ fn highest_frequency(list: &str) -> Option<u64> {
         .max()
 }
 
-fn format_record(device: &Path, previous: u64, boost: u64) -> String {
-    format!("{}\n{previous}\n{boost}\n", device.display())
-}
-
-fn parse_record(contents: &str) -> Option<(PathBuf, u64, u64)> {
-    let mut lines = contents.lines();
-    let device = PathBuf::from(lines.next()?);
-    let previous = lines.next()?.parse().ok()?;
-    let boost = lines.next()?.parse().ok()?;
-    Some((device, previous, boost))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -222,19 +171,5 @@ mod tests {
         let list = "259000000 355000000 600000000 900000000 1150000000 975000000\n";
         assert_eq!(highest_frequency(list), Some(1_150_000_000));
         assert_eq!(highest_frequency(" \n"), None);
-    }
-
-    #[test]
-    fn record_round_trips() {
-        let device = Path::new("/sys/class/devfreq/3d00000.gpu");
-        let record = format_record(device, 900_000_000, 1_150_000_000);
-        assert_eq!(
-            parse_record(&record),
-            Some((device.to_owned(), 900_000_000, 1_150_000_000))
-        );
-        assert_eq!(
-            parse_record("/sys/class/devfreq/x\nnot a number\n1\n"),
-            None
-        );
     }
 }
