@@ -268,10 +268,9 @@ fn image_bindings(immutable: Option<&[vk::Sampler]>) -> [vk::DescriptorSetLayout
 
 /// How a `size` image of the YCbCr `format`, whose modifier has `features`,
 /// converts to RGB: with the surface's matrix and range
-/// (`wp_color_representation_surface_v1` codes) when it names them. Without
-/// them this guesses as players do: BT.709 from HD up, BT.601 below, narrow
-/// range. Chroma is sited left (MPEG-2 and later) where the device takes it,
-/// else between samples.
+/// (`wp_color_representation_surface_v1` codes) when it names them, else
+/// the guess `Ycbcr::of` makes. Chroma is sited left (MPEG-2 and later)
+/// where the device takes it, else between samples.
 fn ycbcr_key(
     format: vk::Format,
     features: vk::FormatFeatureFlags,
@@ -279,17 +278,16 @@ fn ycbcr_key(
     matrix: Option<(u32, u32)>,
     swapped: bool,
 ) -> YcbcrKey {
-    let hd = width.min(height) >= 720 || width.max(height) >= 1280;
-    let model = match matrix.map(|(coefficients, _)| coefficients) {
-        Some(2) => vk::SamplerYcbcrModelConversion::YCBCR_709,
-        Some(4) => vk::SamplerYcbcrModelConversion::YCBCR_601,
-        Some(6) => vk::SamplerYcbcrModelConversion::YCBCR_2020,
-        _ if hd => vk::SamplerYcbcrModelConversion::YCBCR_709,
-        _ => vk::SamplerYcbcrModelConversion::YCBCR_601,
+    let ycbcr = crate::plane_candidates::Ycbcr::of((width, height), matrix);
+    let model = match ycbcr.encoding {
+        crate::plane_candidates::Encoding::Bt601 => vk::SamplerYcbcrModelConversion::YCBCR_601,
+        crate::plane_candidates::Encoding::Bt709 => vk::SamplerYcbcrModelConversion::YCBCR_709,
+        crate::plane_candidates::Encoding::Bt2020 => vk::SamplerYcbcrModelConversion::YCBCR_2020,
     };
-    let range = match matrix {
-        Some((_, 1)) => vk::SamplerYcbcrRange::ITU_FULL,
-        _ => vk::SamplerYcbcrRange::ITU_NARROW,
+    let range = if ycbcr.full_range {
+        vk::SamplerYcbcrRange::ITU_FULL
+    } else {
+        vk::SamplerYcbcrRange::ITU_NARROW
     };
     let cosited = features.contains(vk::FormatFeatureFlags::COSITED_CHROMA_SAMPLES);
     let midpoint = features.contains(vk::FormatFeatureFlags::MIDPOINT_CHROMA_SAMPLES);

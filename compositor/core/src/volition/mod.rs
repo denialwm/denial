@@ -30,7 +30,9 @@ use smithay::reexports::drm::control::{
 
 use crate::topology::PixelRect;
 
-const MAX_ATOMIC_PLANE_PROPERTIES: usize = 7;
+/// The primary plane's seven, and a direct frame's two colour properties
+/// (`PlaneCommit::with_primary`).
+const MAX_ATOMIC_PLANE_PROPERTIES: usize = 9;
 /// The primary plane and up to two planes of ten properties: the cursor and
 /// a direct frame's overlay.
 const MAX_PLANES: usize = 3;
@@ -161,6 +163,26 @@ impl PlaneCommit {
             .iter()
             .take_while(|&&count| count != 0)
             .count()
+    }
+
+    /// The request with the primary plane showing `source` (SRC_X, SRC_Y,
+    /// SRC_W, SRC_H in 16.16) of its framebuffer, and `extra` properties of
+    /// that plane set (a YCbCr buffer's `COLOR_ENCODING` and `COLOR_RANGE`).
+    /// Before any other plane is added.
+    pub fn with_primary(&self, source: [u64; 4], extra: &[(property::Handle, u64)]) -> Self {
+        assert_eq!(
+            self.planes(),
+            1,
+            "the primary plane's properties come first"
+        );
+        let mut request = self.clone();
+        request.values[1..5].copy_from_slice(&source);
+        for &(property, value) in extra {
+            request.push(property, value);
+        }
+        request.property_counts[0] =
+            u32::try_from(request.property_count).expect("atomic plane property count fits u32");
+        request
     }
 
     /// The request with `cursor` (any plane of ten properties: the cursor
@@ -820,6 +842,20 @@ mod submit_lead_tests {
             assert_eq!(both.property_counts, [7, 10, 10]);
             assert_eq!(both.planes(), 3);
         }
+
+        // A YCbCr direct frame: its source and colour on the primary plane,
+        // the overlay after it.
+        let colour = [(property(20), 1), (property(21), 0)];
+        let video = primary.with_primary([5 << 16, 0, 579 << 16, 1280 << 16], &colour);
+        assert_eq!(video.property_counts, [9, 0, 0]);
+        assert_eq!(&video.values[1..5], &[5 << 16, 0, 579 << 16, 1280 << 16]);
+        assert_eq!(&video.properties[7..9], &[20, 21]);
+        assert_eq!(video.fence_index, primary.fence_index);
+        let values = [0; 10];
+        let joined = video.with_cursor(CursorCommit { plane, values });
+        assert_eq!(joined.property_counts, [9, 10, 0]);
+        assert_eq!(joined.property_count, 19);
+        assert_eq!(primary.values[1..5], [0, 0, 1920 << 16, 1200 << 16]);
     }
 
     #[test]

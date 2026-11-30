@@ -421,8 +421,9 @@ impl FlutterGlHandler {
 
     /// Draws a staged frame into `framebuffer`: its completion fence (None
     /// when it already completed), or Err when the frame is lost. A direct
-    /// frame (block 3) draws only its overlay region, nothing without one,
-    /// and comes back with how it goes direct.
+    /// frame (block 3) draws only its overlay region, nothing without one or
+    /// when it keeps the overlay on screen (block 8), and comes back with
+    /// how it goes direct.
     pub(super) fn composer_submit(
         &self,
         mut staged: Staged,
@@ -431,11 +432,12 @@ impl FlutterGlHandler {
     ) -> Result<(Submitted, Option<Direct>), ()> {
         let composer: &SceneComposer = self.scene_composer.as_ref().ok_or(())?;
         let direct = staged.direct().cloned();
-        if direct
-            .as_ref()
-            .is_some_and(|direct| direct.overlay.is_none())
+        if let Some(undrawn) = &direct
+            && (undrawn.overlay.is_none() || undrawn.kept)
         {
-            // Nothing lies above the client: nothing to draw.
+            // Nothing lies above the client, or the overlay on screen shows
+            // it already: nothing to draw.
+            composer.direct_undrawn(staged.view_id(), undrawn.kept);
             self.composer_sampled_by_frame(&staged);
             return Ok((
                 Submitted {

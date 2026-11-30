@@ -2467,7 +2467,7 @@ where
         .ok_or_else(|| format!("missing atomic property {expected_name}").into())
 }
 
-fn optional_named_property<H>(
+pub fn optional_named_property<H>(
     drm: &impl ControlDevice,
     object: H,
     expected_name: &str,

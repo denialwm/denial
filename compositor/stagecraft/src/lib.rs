@@ -394,6 +394,10 @@ impl Staged {
         self.direct.as_ref()
     }
 
+    pub fn view_id(&self) -> i64 {
+        self.view_id
+    }
+
     pub fn shows_cursor(&self) -> bool {
         self.shown_textures
             .contains(&(crate::cursor::WINDOW as i64))
@@ -477,6 +481,7 @@ impl State {
     /// `view_id` showed a frame the composer did not draw.
     fn unaccount(&mut self, view_id: i64) {
         crate::client_visibility::forget(view_id);
+        plane_candidates::overlay_lost(view_id);
         self.partly_drawn(view_id);
     }
 
@@ -972,6 +977,16 @@ impl SceneComposer {
     /// The view's last frame never reached the screen.
     pub fn frame_lost(&self, view_id: i64) {
         lock(&self.state).unaccount(view_id);
+    }
+
+    /// A direct frame of `view_id` the composer did not draw: none of its
+    /// output buffer shows, unless it `kept` the overlay already on screen.
+    pub fn direct_undrawn(&self, view_id: i64, kept: bool) {
+        let mut state = lock(&self.state);
+        state.partly_drawn(view_id);
+        if !kept {
+            plane_candidates::overlay_lost(view_id);
+        }
     }
 
     /// Why the composer did not draw a staged frame.
@@ -1572,6 +1587,7 @@ impl SceneComposer {
         state.last_completion = completion.as_ref().and_then(share);
         if region.is_some() {
             state.partly_drawn(view_id);
+            plane_candidates::overlay_drawn(view_id, staged.direct.as_ref().and_then(|d| d.key));
         } else if staged.scene_revision & ENGINE_COMPOSED != 0 {
             // The engine drew this frame: the next one the composer draws
             // redraws and reports the whole target, so no pixels of two
@@ -1579,6 +1595,7 @@ impl SceneComposer {
             state.unaccount(view_id);
         } else {
             state.unaccounted.retain(|&view| view != view_id);
+            plane_candidates::overlay_lost(view_id);
         }
         let added = (region.is_none() && !record::pixels_empty(added))
             .then(|| scene_rect(&output_from_scene, added))

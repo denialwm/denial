@@ -86,6 +86,46 @@ struct OutputFrame {
 struct DirectHold {
     direct: denial_stagecraft::plane_candidates::Direct,
     framebuffer: Option<Arc<crate::kms_state::ScanoutFramebuffer>>,
+    /// The primary plane's colour properties for a YCbCr cover.
+    colour: Vec<(smithay::reexports::drm::control::property::Handle, u64)>,
+}
+
+impl DirectHold {
+    /// What the frame's commit sets: the client's buffer on the primary
+    /// plane, its pixels shown and its colour conversion, and the output
+    /// buffer's region above it on the overlay, or the overlay as it is.
+    fn commit(&self) -> DirectCommit<'_> {
+        let fixed = |value: f32| (f64::from(value) * 65536.0).round() as u64;
+        let [l, t, r, b] = self.direct.buffer.source;
+        DirectCommit {
+            client: self
+                .framebuffer
+                .as_ref()
+                .expect("a direct frame's framebuffer is made before its commit")
+                .handle(),
+            source: [fixed(l), fixed(t), fixed(r - l), fixed(b - t)],
+            colour: &self.colour,
+            overlay: self.direct.overlay.filter(|_| !self.direct.kept),
+            height: self.direct.buffer.target[3] as u32,
+            kept: self.direct.kept,
+            key: self.direct.key,
+        }
+    }
+}
+
+/// A direct frame's commit (`DirectHold::commit`).
+struct DirectCommit<'a> {
+    client: smithay::reexports::drm::control::framebuffer::Handle,
+    /// SRC_X, SRC_Y, SRC_W, SRC_H in 16.16.
+    source: [u64; 4],
+    colour: &'a [(smithay::reexports::drm::control::property::Handle, u64)],
+    /// The region to draw on the overlay (Stagecraft's target pixels);
+    /// None when nothing lies above or the overlay keeps its buffer.
+    overlay: Option<[i32; 4]>,
+    /// The output's height, which turns target rows into memory rows.
+    height: u32,
+    kept: bool,
+    key: Option<u64>,
 }
 
 impl std::fmt::Debug for DirectHold {
@@ -453,6 +493,9 @@ struct OutputPipeline {
     scanning_direct: Option<DirectHold>,
     /// Whether the last commit queued left the overlay plane on.
     overlay_on: bool,
+    /// What the overlay plane shows (`Direct::key`), when a frame may keep
+    /// it; `scanning` is its output buffer once that frame is on screen.
+    overlay_key: Option<u64>,
     /// Where the frame on screen shows the cursor.
     scanning_cursor: FrameCursor,
     frames: OutputPipelineFrames,
@@ -1485,6 +1528,7 @@ impl OutputScheduler {
                     scanning: pool.current,
                     scanning_direct: None,
                     overlay_on: false,
+                    overlay_key: None,
                     scanning_cursor: FrameCursor::Absent,
                     frames: OutputPipelineFrames::default(),
                     powering_off: false,
@@ -1671,6 +1715,7 @@ impl OutputScheduler {
                     direct: direct.map(|direct| DirectHold {
                         direct,
                         framebuffer: None,
+                        colour: Vec::new(),
                     }),
                 })
                 .expect("prevalidated output Ready slot changed during publication");
@@ -1879,12 +1924,19 @@ impl OutputScheduler {
                         if hold.direct.overlay.is_some() && !pipeline.planes.has_overlay() {
                             return Err("no overlay plane was tried".to_owned());
                         }
+                        let colour = pipeline
+                            .planes
+                            .primary_colour(scanout, &hold.direct.buffer)?;
                         pipeline
                             .planes
                             .framebuffer(scanout, &hold.direct.buffer.dmabuf)
+                            .map(|framebuffer| (framebuffer, colour))
                     });
                 match imported {
-                    Ok(framebuffer) => hold.framebuffer = Some(framebuffer),
+                    Ok((framebuffer, colour)) => {
+                        hold.framebuffer = Some(framebuffer);
+                        hold.colour = colour;
+                    }
                     Err(error) => {
                         // Its output buffer holds only the region above the
                         // cover: show nothing of it, and compose this
@@ -1932,8 +1984,19 @@ impl OutputScheduler {
                 .iter()
                 .position(|pool| pool.output_id == pipeline.output_id)
                 .ok_or("output pipeline lost its render-fence pool")?;
-            if frame.request.hardware_cursor()
-                != pipeline.cursor.as_ref().is_some_and(HardwareCursor::wanted)
+            // A frame keeping the overlay needs that overlay on screen, as
+            // the last commit left it; else its output buffer, never drawn,
+            // shows nothing and the next frame draws the overlay again.
+            let overlay_gone = frame.direct.as_ref().is_some_and(|hold| {
+                hold.direct.kept
+                    && !(pipeline.overlay_on && pipeline.overlay_key == hold.direct.key)
+            });
+            if overlay_gone {
+                plane_candidates::overlay_lost(ready_fences[fence_pool_index].render_view_id.get());
+            }
+            if overlay_gone
+                || frame.request.hardware_cursor()
+                    != pipeline.cursor.as_ref().is_some_and(HardwareCursor::wanted)
                 || frame.request.fingerprint_epoch
                     != events.fingerprint.epoch_for(pipeline.output_id)
                 || (pipeline.wake_frame_pending
@@ -2075,53 +2138,44 @@ impl OutputScheduler {
             let submit_lead = kms_submit_lead(blanking, frame.request.tick.nominal_interval);
             let queued_at = frame.delivery.is_some().then(Instant::now);
             let hardware = frame.request.hardware_cursor();
+            let direct = frame.direct.as_ref().map(DirectHold::commit);
+            let base = match &direct {
+                Some(direct) => pipeline.request.with_primary(direct.source, direct.colour),
+                None => pipeline.request.clone(),
+            };
             let mut request = pipeline
                 .cursor
                 .as_ref()
                 .and_then(|cursor| cursor.update(hardware))
-                .map(|cursor| pipeline.request.with_cursor(cursor));
-            // A direct frame: the client's buffer on the primary plane, the
-            // output buffer's region above it on the overlay.
-            let direct = frame.direct.as_ref().map(|hold| {
-                let client = hold
-                    .framebuffer
-                    .as_ref()
-                    .expect("a direct frame's framebuffer is made before its commit");
-                (
-                    client.handle(),
-                    hold.direct.overlay,
-                    hold.direct.buffer.target[3],
-                )
-            });
+                .map(|cursor| base.with_cursor(cursor));
             let scanout = &scanouts[pipeline.scanout_index];
-            let overlay = match direct {
-                Some((_, Some(rect), height)) => pipeline.planes.overlay_commit(
+            let kept = direct.as_ref().is_some_and(|direct| direct.kept);
+            let overlay = match &direct {
+                Some(DirectCommit {
+                    overlay: Some(rect),
+                    height,
+                    ..
+                }) => pipeline.planes.overlay_commit(
                     scanout,
-                    Some((framebuffer, plane_probe::memory_rect(rect, height as u32))),
+                    Some((framebuffer, plane_probe::memory_rect(*rect, *height))),
                 ),
+                // The overlay keeps the buffer it shows.
+                _ if kept => None,
                 _ if pipeline.overlay_on => pipeline.planes.overlay_commit(scanout, None),
                 _ => None,
             };
             if let Some(overlay) = overlay {
-                request = Some(
-                    request
-                        .as_ref()
-                        .unwrap_or(&pipeline.request)
-                        .with_cursor(overlay),
-                );
+                request = Some(request.as_ref().unwrap_or(&base).with_cursor(overlay));
             }
             if direct.is_some() {
                 // A refusal turns planes off instead of failing Denial.
-                request = Some(
-                    request
-                        .unwrap_or_else(|| pipeline.request.clone())
-                        .optional(),
-                );
+                request = Some(request.unwrap_or_else(|| base.clone()).optional());
             }
+            let key = direct.as_ref().and_then(|direct| direct.key);
             let submission = presentation.submit_for_target_with_lead(
                 commit,
-                request.as_ref().unwrap_or(&pipeline.request),
-                direct.map_or(framebuffer, |(client, _, _)| client),
+                request.as_ref().unwrap_or(&base),
+                direct.as_ref().map_or(framebuffer, |direct| direct.client),
                 presentation_target,
                 submit_lead,
             )?;
@@ -2131,6 +2185,9 @@ impl OutputScheduler {
                 }
                 if let Some(overlay) = overlay {
                     pipeline.overlay_on = overlay.values[0] != 0;
+                    pipeline.overlay_key = key.filter(|_| pipeline.overlay_on);
+                } else if !kept {
+                    pipeline.overlay_key = None;
                 }
                 pipeline.frames.schedule_ready(commit, queued_at)?;
                 ready_fence.release_user()?;
@@ -2235,17 +2292,28 @@ impl OutputScheduler {
             if let Some(c) = pipeline.cursor.as_mut() {
                 c.presented(presented.request.hardware_cursor());
             }
-            pipeline.scanning = presented.index;
             let direct = presented.direct.is_some();
+            // A frame that kept the overlay never showed its output buffer:
+            // that goes back, and the overlay's stays on screen.
+            let kept = presented
+                .direct
+                .as_ref()
+                .is_some_and(|hold| hold.direct.kept);
+            let released = if kept { presented.index } else { previous };
+            if !kept {
+                pipeline.scanning = presented.index;
+            }
             // The previous direct frame's client buffer goes back now.
             pipeline.scanning_direct = presented.direct;
             pipeline.scanning_cursor = presented.request.cursor;
             pipeline.last_scanout_at = Instant::now();
-            if let Err(error) = runtime.release_output(pipeline.output_id, previous) {
+            if let Err(error) = runtime.release_output(pipeline.output_id, released) {
                 processing_error = Some(error);
                 break;
             }
-            swapchains.present(pipeline.output_id, presented.index)?;
+            if !kept {
+                swapchains.present(pipeline.output_id, presented.index)?;
+            }
             // A direct frame's output buffer is not the screen: a capture
             // waits for the next composed frame (`plane_candidates::block`).
             if !direct && let Some(frontend) = events.wayland.as_mut() {
@@ -2649,6 +2717,7 @@ impl OutputScheduler {
             scanning: framebuffer_index,
             scanning_direct: None,
             overlay_on: false,
+            overlay_key: None,
             scanning_cursor: FrameCursor::Absent,
             frames: OutputPipelineFrames::default(),
             powering_off: false,

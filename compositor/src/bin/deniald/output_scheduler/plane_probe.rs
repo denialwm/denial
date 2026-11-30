@@ -6,11 +6,13 @@
 //! would be committed, the cover on the primary plane and the region above
 //! it on an overlay plane, and tells Stagecraft which it may draw direct;
 //! it also holds the framebuffers of client buffers and the overlay plane.
+//! A YCbCr cover (block 8) has the primary plane convert it with
+//! `COLOR_ENCODING` and `COLOR_RANGE`, as Stagecraft would.
 use super::*;
 use crate::kms_state::{ScanoutFramebuffer, framebuffer_from_client_dmabuf, opaque_fourcc};
 use crate::{AtomicCommitFlags, ControlDevice, DrmDeviceFd, RawResourceHandle};
 use denial_core::environment::{Planes, planes};
-use denial_stagecraft::plane_candidates::{self, Cover, Direct, PlaneBuffer};
+use denial_stagecraft::plane_candidates::{self, Cover, Direct, Encoding, PlaneBuffer, Ycbcr};
 use smithay::backend::allocator::dmabuf::{Dmabuf, WeakDmabuf};
 use smithay::backend::allocator::gbm::GbmDevice;
 use smithay::backend::allocator::{Buffer as _, Format};
@@ -49,6 +51,16 @@ impl Shape {
     }
 }
 
+/// A plane's `COLOR_ENCODING` and `COLOR_RANGE`, and their values for
+/// BT.601, BT.709 and BT.2020, and for limited and full range.
+#[derive(Clone, Copy)]
+struct Colour {
+    encoding: property::Handle,
+    range: property::Handle,
+    encodings: [Option<u64>; 3],
+    ranges: [Option<u64>; 2],
+}
+
 /// The overlay plane direct frames show the region above the cover on.
 struct Overlay {
     plane: volition::CursorPlane,
@@ -65,6 +77,8 @@ pub(super) struct PlaneProbe {
     /// Imports them (`framebuffer_from_client_dmabuf`), made on first use.
     gbm: Option<GbmDevice<DrmDeviceFd>>,
     overlay: Option<Overlay>,
+    /// The primary plane's colour properties, read on first use.
+    colour: Option<Option<Colour>>,
     /// Direct arrangements refused in a row.
     refusals: u32,
 }
@@ -108,6 +122,42 @@ impl PlaneProbe {
         }
         self.framebuffers.push((dmabuf.weak(), framebuffer.clone()));
         Ok(framebuffer)
+    }
+
+    /// The primary plane's properties that convert `buffer` as Stagecraft
+    /// would: none for RGB, and none for BT.601 limited range, the
+    /// display's own default, on a plane without them.
+    pub(super) fn primary_colour(
+        &mut self,
+        scanout: &Scanout,
+        buffer: &PlaneBuffer,
+    ) -> Result<Vec<(property::Handle, u64)>, String> {
+        let Some(ycbcr) = buffer.ycbcr else {
+            return Ok(Vec::new());
+        };
+        let colour = *self.colour.get_or_insert_with(|| {
+            colour_properties(scanout.surface.device_fd(), scanout.surface.plane())
+        });
+        let default = Ycbcr {
+            encoding: Encoding::Bt601,
+            full_range: false,
+        };
+        let Some(colour) = colour else {
+            return if ycbcr == default {
+                Ok(Vec::new())
+            } else {
+                Err("the primary plane has no COLOR_ENCODING and COLOR_RANGE".into())
+            };
+        };
+        let encoding = colour.encodings[match ycbcr.encoding {
+            Encoding::Bt601 => 0,
+            Encoding::Bt709 => 1,
+            Encoding::Bt2020 => 2,
+        }]
+        .ok_or_else(|| format!("the primary plane has no {:?} encoding", ycbcr.encoding))?;
+        let range = colour.ranges[usize::from(ycbcr.full_range)]
+            .ok_or("the primary plane lacks that range")?;
+        Ok(vec![(colour.encoding, encoding), (colour.range, range)])
     }
 
     /// Whether direct frames have an overlay plane.
@@ -237,6 +287,7 @@ impl PlaneProbe {
         let buffer = &direct.buffer;
         let primary = scanout.surface.plane();
         let framebuffer = self.framebuffer(scanout, &buffer.dmabuf)?;
+        let colour = self.primary_colour(scanout, buffer)?;
         let fd = scanout.surface.device_fd();
         let mut request = AtomicModeReq::new();
         add_plane(
@@ -245,6 +296,9 @@ impl PlaneProbe {
             primary,
             plane_values(scanout, framebuffer.handle(), buffer.source, buffer.target),
         )?;
+        for (property, value) in colour {
+            request.add_raw_property(primary.into(), property, value);
+        }
         let Some(rect) = direct.overlay else {
             if let Some(overlay) = &self.overlay {
                 add_plane(&mut request, fd, overlay.plane.object, [0; 10])?;
@@ -411,6 +465,46 @@ fn plane_values(
         (x1 - x0) as u64,
         (y1 - y0) as u64,
     ]
+}
+
+/// `plane`'s colour properties, when it has both.
+fn colour_properties(fd: &DrmDeviceFd, plane: plane::Handle) -> Option<Colour> {
+    let named = |name| {
+        crate::kms_state::optional_named_property(fd, plane, name)
+            .ok()
+            .flatten()
+    };
+    let (encoding, range) = (named("COLOR_ENCODING")?, named("COLOR_RANGE")?);
+    let values = |property: property::Handle, names: &[&str]| -> Vec<Option<u64>> {
+        let entries = match fd.get_property(property).map(|info| info.value_type()) {
+            Ok(property::ValueType::Enum(values)) => values.values().1.to_vec(),
+            _ => Vec::new(),
+        };
+        names
+            .iter()
+            .map(|name| {
+                entries
+                    .iter()
+                    .find(|entry| entry.name().to_str() == Ok(*name))
+                    .map(|entry| entry.value())
+            })
+            .collect()
+    };
+    let encodings = values(
+        encoding,
+        &[
+            "ITU-R BT.601 YCbCr",
+            "ITU-R BT.709 YCbCr",
+            "ITU-R BT.2020 YCbCr",
+        ],
+    );
+    let ranges = values(range, &["YCbCr limited range", "YCbCr full range"]);
+    Some(Colour {
+        encoding,
+        range,
+        encodings: [encodings[0], encodings[1], encodings[2]],
+        ranges: [ranges[0], ranges[1]],
+    })
 }
 
 fn plane_properties(

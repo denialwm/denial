@@ -13,9 +13,16 @@
 //! the arrangement and it held for `SETTLE`: the frame's `Staged::direct`
 //! names the buffer for the primary plane and the region of the output
 //! buffer, where the composer draws only that region, for an overlay.
+//!
+//! A YCbCr cover goes direct the same way, cropped and scaled by the plane,
+//! which converts it as the composer would. While the overlay's pixels stay
+//! the same (its `Direct::key`: the cover's below them count too, as the
+//! output buffer has no alpha), a frame keeps the overlay buffer already on
+//! screen and draws nothing at all.
 
-use std::sync::Mutex;
+use std::hash::{DefaultHasher, Hasher};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use smithay::backend::allocator::Buffer as _;
@@ -24,6 +31,7 @@ use smithay::backend::allocator::{Format, Fourcc, Modifier};
 use tracing::info;
 
 use crate::client_buffer::ExternalBufferGuard;
+use crate::device::Step;
 use crate::record::Draw;
 use crate::{Client, ExternalTextureSource, Staged};
 
@@ -32,6 +40,43 @@ const SETTLE: Duration = Duration::from_millis(500);
 /// Overlay regions round out to this grid, so a handle that moves by a
 /// pixel keeps its arrangement.
 const OVERLAY_GRID: i32 = 32;
+
+/// A YCbCr matrix, as `COLOR_ENCODING` names it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Encoding {
+    Bt601,
+    Bt709,
+    Bt2020,
+}
+
+/// How a YCbCr buffer's samples become RGB.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Ycbcr {
+    pub encoding: Encoding,
+    /// Full range, else limited (`COLOR_RANGE`).
+    pub full_range: bool,
+}
+
+impl Ycbcr {
+    /// A `size` buffer's conversion, from its surface's matrix and range
+    /// (`wp_color_representation_surface_v1` codes) when it names them.
+    /// Without them this guesses as players do: BT.709 from HD up, BT.601
+    /// below, limited range. The composer and planes both convert by it.
+    pub fn of((width, height): (u32, u32), matrix: Option<(u32, u32)>) -> Self {
+        let hd = width.min(height) >= 720 || width.max(height) >= 1280;
+        let encoding = match matrix.map(|(coefficients, _)| coefficients) {
+            Some(2) => Encoding::Bt709,
+            Some(4) => Encoding::Bt601,
+            Some(6) => Encoding::Bt2020,
+            _ if hd => Encoding::Bt709,
+            _ => Encoding::Bt601,
+        };
+        Self {
+            encoding,
+            full_range: matches!(matrix, Some((_, 1))),
+        }
+    }
+}
 
 /// A client buffer as a plane would show it.
 #[derive(Clone)]
@@ -43,6 +88,8 @@ pub struct PlaneBuffer {
     pub source: [f32; 4],
     /// Output pixels they land on: left, top, right, bottom.
     pub target: [i32; 4],
+    /// A YCbCr buffer's conversion; None for RGB.
+    pub ycbcr: Option<Ycbcr>,
 }
 
 impl PlaneBuffer {
@@ -61,6 +108,7 @@ impl PlaneBuffer {
                 == (other.dmabuf.width(), other.dmabuf.height())
             && self.source == other.source
             && self.target == other.target
+            && self.ycbcr == other.ycbcr
     }
 
     /// The output pixels match the buffer pixels one to one.
@@ -82,8 +130,29 @@ impl std::fmt::Display for PlaneBuffer {
             self.modifier(),
             self.dmabuf.width(),
             self.dmabuf.height(),
-        )
+        )?;
+        if let Some(ycbcr) = self.ycbcr {
+            let range = if ycbcr.full_range { "full" } else { "limited" };
+            write!(f, " {:?} {range}", ycbcr.encoding)?;
+        }
+        Ok(())
     }
+}
+
+/// `source` on whole even pixels of a `size` buffer, each edge on the
+/// nearest: a display takes a YCbCr source in whole pixels, and its chroma
+/// in pairs of them (the DPU refuses odd ones). None when nothing is left.
+fn even_source(source: [f32; 4], (width, height): (u32, u32)) -> Option<[f32; 4]> {
+    let even =
+        |value: f32, limit: u32| ((value / 2.0).round() * 2.0).clamp(0.0, (limit & !1) as f32);
+    let [l, t, r, b] = source;
+    let even = [
+        even(l, width),
+        even(t, height),
+        even(r, width),
+        even(b, height),
+    ];
+    (even[0] < even[2] && even[1] < even[3]).then_some(even)
 }
 
 /// The topmost client over the whole output.
@@ -112,17 +181,32 @@ pub enum Cover {
 pub struct Direct {
     pub buffer: PlaneBuffer,
     pub overlay: Option<[i32; 4]>,
+    /// What the overlay holds (`overlay_key`); None when what lies above
+    /// cannot be followed, and the overlay is drawn every frame.
+    pub key: Option<u64>,
+    /// The overlay buffer on screen already holds `key`: the composer draws
+    /// nothing, and the overlay plane keeps that buffer.
+    pub kept: bool,
 }
 
 impl std::fmt::Debug for Direct {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "Direct({}, overlay {:?})", self.buffer, self.overlay)
+        write!(
+            f,
+            "Direct({}, overlay {:?}{})",
+            self.buffer,
+            self.overlay,
+            if self.kept { ", kept" } else { "" }
+        )
     }
 }
 
 impl Cover {
-    /// The direct frame this cover allows: a buffer exactly the output's
-    /// size on it, nothing but flat draws above, no cursor.
+    /// The direct frame this cover allows: nothing but flat draws above, no
+    /// cursor, an overlay under half the output (the composer draws it
+    /// opaque, the cover below included: a larger one saves little), and a
+    /// buffer exactly the output's size on it, or a YCbCr buffer the plane
+    /// crops and scales over the whole output.
     pub fn direct(&self, output: (u32, u32)) -> Option<Direct> {
         let Self::Buffer {
             buffer,
@@ -135,13 +219,28 @@ impl Cover {
             return None;
         };
         let size = (buffer.dmabuf.width(), buffer.dmabuf.height());
-        (size == output
-            && buffer.guard.is_some()
-            && buffer.source == [0.0, 0.0, size.0 as f32, size.1 as f32]
-            && buffer.target == [0, 0, size.0 as i32, size.1 as i32])
-        .then(|| Direct {
-            buffer: buffer.clone(),
+        let whole = buffer.target == [0, 0, output.0 as i32, output.1 as i32];
+        if let Some([l, t, r, b]) = *overlay
+            && 2 * i64::from(r - l) * i64::from(b - t) >= i64::from(output.0) * i64::from(output.1)
+        {
+            return None;
+        }
+        let source = if buffer.ycbcr.is_some() {
+            whole.then(|| even_source(buffer.source, size)).flatten()?
+        } else {
+            let fits = size == output
+                && whole
+                && buffer.source == [0.0, 0.0, size.0 as f32, size.1 as f32];
+            fits.then_some(buffer.source)?
+        };
+        buffer.guard.is_some().then(|| Direct {
+            buffer: PlaneBuffer {
+                source,
+                ..buffer.clone()
+            },
             overlay: *overlay,
+            key: None,
+            kept: false,
         })
     }
 }
@@ -244,6 +343,9 @@ struct View {
     since: Instant,
     /// The arrangement deniald's `TEST_ONLY` accepted, by serial.
     accepted: u64,
+    /// The key of the overlay the composer last drew for a direct frame,
+    /// while nothing else was drawn or lost since.
+    overlay: Option<u64>,
 }
 
 /// Why direct frames wait: [`Block`] bits.
@@ -278,6 +380,23 @@ pub fn block(reason: Block, blocked: bool) {
         BLOCKED.fetch_or(reason as u8, Ordering::Relaxed);
     } else {
         BLOCKED.fetch_and(!(reason as u8), Ordering::Relaxed);
+    }
+}
+
+/// The composer drew `view_id`'s overlay holding `key` (None: a key it
+/// cannot tell).
+pub(crate) fn overlay_drawn(view_id: i64, key: Option<u64>) {
+    if let Some(view) = views().iter_mut().find(|view| view.view_id == view_id) {
+        view.overlay = key;
+    }
+}
+
+/// `view_id`'s output buffers hold no overlay a frame may keep: the
+/// composer drew a whole frame, or a frame was lost, or deniald does not
+/// show the overlay a frame would keep.
+pub fn overlay_lost(view_id: i64) {
+    if let Some(view) = views().iter_mut().find(|view| view.view_id == view_id) {
+        view.overlay = None;
     }
 }
 
@@ -336,8 +455,14 @@ fn views() -> std::sync::MutexGuard<'static, Vec<View>> {
 
 /// What `view_id`'s composed frame showed. The serial moves on, and the
 /// arrangement is logged, only when the arrangement changes. The frame goes
-/// direct when its arrangement allows it, was accepted and held.
-fn publish(view_id: i64, observed: Observed, output: (u32, u32)) -> Option<Direct> {
+/// direct when its arrangement allows it, was accepted and held; it keeps
+/// the overlay on screen when that holds its overlay's `key`.
+fn publish(
+    view_id: i64,
+    observed: Observed,
+    key: Option<u64>,
+    output: (u32, u32),
+) -> Option<Direct> {
     let mut views = views();
     let now = Instant::now();
     let view = match views.iter_mut().position(|view| view.view_id == view_id) {
@@ -359,6 +484,7 @@ fn publish(view_id: i64, observed: Observed, output: (u32, u32)) -> Option<Direc
                 observed,
                 since: now,
                 accepted: 0,
+                overlay: None,
             });
             views.last_mut().expect("pushed")
         }
@@ -371,6 +497,11 @@ fn publish(view_id: i64, observed: Observed, output: (u32, u32)) -> Option<Direc
     .then(|| view.observed.cover.direct(output))
     .flatten()
     .filter(|direct| !is_refused(&direct.buffer))
+    .map(|direct| Direct {
+        key,
+        kept: direct.overlay.is_some() && key.is_some() && view.overlay == key,
+        ..direct
+    })
 }
 
 /// `view_id`'s arrangement, when it changed since `seen` (0 at first).
@@ -401,10 +532,19 @@ fn yuv(fourcc: Fourcc) -> bool {
 /// them, else why none, and its videos.
 pub(crate) struct Source {
     shown: [f32; 4],
-    whole: Result<(Dmabuf, [f32; 4], Option<ExternalBufferGuard>), &'static str>,
-    /// Buffer, its pixels shown, the image pixels they fill and the layers
-    /// of the window above it.
-    videos: Vec<(Dmabuf, [f32; 4], [f32; 4], u32)>,
+    /// The buffer, its pixels shown, its guard and its surface's YCbCr
+    /// matrix and range codes.
+    whole: Result<(Dmabuf, [f32; 4], Option<ExternalBufferGuard>, Matrix), &'static str>,
+    /// Buffer, its pixels shown, the image pixels they fill, the layers of
+    /// the window above it and its matrix.
+    videos: Vec<(Dmabuf, [f32; 4], [f32; 4], u32, Matrix)>,
+}
+
+/// A surface's YCbCr matrix and range (`SurfaceColor::ycbcr`).
+type Matrix = Option<(u32, u32)>;
+
+fn matrix(source: &ExternalTextureSource) -> Matrix {
+    source.color().and_then(|color| color.ycbcr)
 }
 
 /// A layer's buffer pixels, when its texture coordinates keep it upright.
@@ -451,8 +591,9 @@ pub(crate) fn source(client: &Client) -> Option<Source> {
                     buffer_guard,
                     ..
                 } => {
+                    let matrix = matrix(&sampled.source);
                     let videos = if yuv(dmabuf.format().code) {
-                        vec![(dmabuf.clone(), shown, shown, 0)]
+                        vec![(dmabuf.clone(), shown, shown, 0, matrix)]
                     } else {
                         Vec::new()
                     };
@@ -461,7 +602,7 @@ pub(crate) fn source(client: &Client) -> Option<Source> {
                     } else if dmabuf.y_inverted() {
                         Err("buffer stored bottom up")
                     } else {
-                        Ok((dmabuf.clone(), shown, buffer_guard.clone()))
+                        Ok((dmabuf.clone(), shown, buffer_guard.clone(), matrix))
                     };
                     (whole, videos)
                 }
@@ -494,6 +635,7 @@ pub(crate) fn source(client: &Client) -> Option<Source> {
                         crop,
                         layer.quad,
                         (visible.len() - index - 1) as u32,
+                        matrix(&layer.sampled.source),
                     ));
                 }
             }
@@ -517,7 +659,12 @@ pub(crate) fn source(client: &Client) -> Option<Source> {
                             buffer_guard,
                             ..
                         } => match layer_crop(&layer.uv, (dmabuf.width(), dmabuf.height())) {
-                            Some(crop) => Ok((dmabuf.clone(), crop, buffer_guard.clone())),
+                            Some(crop) => Ok((
+                                dmabuf.clone(),
+                                crop,
+                                buffer_guard.clone(),
+                                matrix(&layer.sampled.source),
+                            )),
                             None => Err("app layer turned or flipped"),
                         },
                     }
@@ -537,8 +684,10 @@ pub(crate) fn source(client: &Client) -> Option<Source> {
 /// `crop` of a buffer filling `rect` (image pixels) of a client whose draw
 /// shows image pixels `shown` at `local` in its frame: the buffer pixels on
 /// the output and where they land, clipped to it. None when none land.
+#[allow(clippy::too_many_arguments)]
 fn place(
     dmabuf: &Dmabuf,
+    matrix: Matrix,
     crop: [f32; 4],
     rect: [f32; 4],
     shown: [f32; 4],
@@ -576,6 +725,8 @@ fn place(
             crop[3] - (target[3] - clipped[3]) * sy,
         ],
         target: clipped.map(|value| value.round() as i32),
+        ycbcr: yuv(dmabuf.format().code)
+            .then(|| Ycbcr::of((dmabuf.width(), dmabuf.height()), matrix)),
     })
 }
 
@@ -611,22 +762,31 @@ impl Observer {
                 (None, Err(why), _) => Err(*why),
                 (None, Ok(_), None) => Err("client turned or projected"),
                 (None, Ok(_), Some(_)) if !upright => Err("client turned or flipped"),
-                (None, Ok((dmabuf, crop, guard)), Some(local)) => {
-                    place(dmabuf, *crop, source.shown, source.shown, local, draw, size)
-                        .map(|buffer| PlaneBuffer {
-                            guard: guard.clone(),
-                            ..buffer
-                        })
-                        .ok_or("client off the output")
-                }
+                (None, Ok((dmabuf, crop, guard, matrix)), Some(local)) => place(
+                    dmabuf,
+                    *matrix,
+                    *crop,
+                    source.shown,
+                    source.shown,
+                    local,
+                    draw,
+                    size,
+                )
+                .map(|buffer| PlaneBuffer {
+                    guard: guard.clone(),
+                    ..buffer
+                })
+                .ok_or("client off the output"),
             };
             self.cover = Some((index, glasses, buffer));
         }
         let Some(local) = local else {
             return;
         };
-        for (dmabuf, crop, rect, layers) in source.videos {
-            if let Some(buffer) = place(&dmabuf, crop, rect, source.shown, local, draw, size) {
+        for (dmabuf, crop, rect, layers, matrix) in source.videos {
+            if let Some(buffer) =
+                place(&dmabuf, matrix, crop, rect, source.shown, local, draw, size)
+            {
                 self.videos.push((index, buffer, layers));
             }
         }
@@ -649,15 +809,18 @@ impl Observer {
             let cursor = cursor.is_some_and(|cursor| cursor > index);
             (count - u32::from(cursor), cursor)
         };
+        let mut key = None;
         let cover = match self.cover {
             None => Cover::Absent,
             Some((_, _, Err(why))) => Cover::Refused(why),
             Some((index, glasses, Ok(buffer))) => {
                 let (above, cursor) = above(index);
+                let overlay = overlay(staged, index, cursor_index(staged), size);
+                key = overlay.and_then(|overlay| overlay_key(staged, index, overlay));
                 Cover::Buffer {
                     buffer,
                     above,
-                    overlay: overlay(staged, index, cursor_index(staged), size),
+                    overlay,
                     glass: staged.glasses.len() as u32 - glasses,
                     cursor,
                 }
@@ -672,8 +835,40 @@ impl Observer {
                 above: above(index).0,
             })
             .collect();
-        publish(staged.view_id, Observed { cover, videos }, size)
+        publish(staged.view_id, Observed { cover, videos }, key, size)
     }
+}
+
+/// What a direct frame's overlay `region` holds when the cover is draw
+/// `cover`: equal keys, equal pixels. The region is drawn opaque, the cover
+/// within it included (the output buffer has no alpha), so the cover and
+/// each draw above count, with what decides their pixels as the frost
+/// cache counts it (`resolve_frosts`): record and clips, image content,
+/// look and filter. None when one samples a layered window, which the key
+/// does not follow.
+fn overlay_key(staged: &Staged, cover: u32, region: [i32; 4]) -> Option<u64> {
+    let mut key = DefaultHasher::new();
+    region.iter().for_each(|&value| key.write_i32(value));
+    for step in &staged.steps {
+        let Step::Draws(batch) = step else {
+            // Direct frames have no glass above the cover.
+            continue;
+        };
+        let end = batch.first + batch.count;
+        if end <= cover {
+            continue;
+        }
+        if batch.layers.is_some() {
+            return None;
+        }
+        key.write_u64(batch.content);
+        key.write_usize(Arc::as_ptr(&batch.look) as usize);
+        key.write_u8(u8::from(batch.nearest));
+        for draw in &staged.draws[batch.first.max(cover) as usize..end as usize] {
+            draw.hash_into(&staged.clips, &staged.edges, &mut key);
+        }
+    }
+    Some(key.finish())
 }
 
 fn cursor_index(staged: &Staged) -> Option<u32> {
@@ -707,4 +902,41 @@ fn overlay(staged: &Staged, index: u32, cursor: Option<u32>, size: (u32, u32)) -
         [down(l), down(t), up(r), up(b)],
         output,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ycbcr_follows_the_surface_else_guesses_from_the_size() {
+        let named = |coefficients, range| Ycbcr::of((720, 1280), Some((coefficients, range)));
+        assert_eq!(named(4, 1).encoding, Encoding::Bt601);
+        assert!(named(4, 1).full_range);
+        assert_eq!(named(2, 2).encoding, Encoding::Bt709);
+        assert!(!named(2, 2).full_range);
+        assert_eq!(named(6, 2).encoding, Encoding::Bt2020);
+        // The video wallpaper names nothing: HD, so BT.709, limited range.
+        let hd = Ycbcr::of((720, 1280), None);
+        assert_eq!((hd.encoding, hd.full_range), (Encoding::Bt709, false));
+        let sd = Ycbcr::of((640, 480), None);
+        assert_eq!(sd.encoding, Encoding::Bt601);
+        // A matrix planes cannot take falls back to the guess, as the
+        // composer's does.
+        assert_eq!(named(5, 2).encoding, Encoding::Bt709);
+    }
+
+    #[test]
+    fn a_video_source_lands_on_the_nearest_even_pixels() {
+        // The video wallpaper's crop of its 720x1280 buffer.
+        assert_eq!(
+            even_source([70.47266, 0.0, 649.51953, 1280.0], (720, 1280)),
+            Some([70.0, 0.0, 650.0, 1280.0])
+        );
+        assert_eq!(
+            even_source([0.0, 0.0, 721.0, 1281.0], (721, 1281)),
+            Some([0.0, 0.0, 720.0, 1280.0])
+        );
+        assert_eq!(even_source([3.2, 0.0, 4.4, 8.0], (720, 1280)), None);
+    }
 }
