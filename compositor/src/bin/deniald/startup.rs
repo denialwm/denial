@@ -325,6 +325,10 @@ pub(super) fn run(options: Options) -> Result<(), Box<dyn Error>> {
                     }
                     wayland_frontend::reset_all_input_devices(state);
                     state.lifecycle.pause_session();
+                    // Another session has the seat: bypass charging may hold
+                    // for it.
+                    #[cfg(feature = "flutter")]
+                    crate::charge_hold::follow(state);
                 }
                 SessionEvent::ActivateSession => {
                     if let Some(frontend) = state.wayland.as_mut() {
@@ -340,6 +344,8 @@ pub(super) fn run(options: Options) -> Result<(), Box<dyn Error>> {
                     #[cfg(feature = "flutter")]
                     state.lid.request_reading();
                     state.lifecycle.activate_session();
+                    #[cfg(feature = "flutter")]
+                    crate::charge_hold::follow(state);
                 }
             })?;
         event_loop.handle().insert_source(

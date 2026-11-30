@@ -40,11 +40,16 @@ boundaries may change before 1.0.
 
 - Bypass charging belongs to Denial: the charger runs the device and the
   battery neither charges nor drains, on a battery whose driver offers
-  `inhibit-charge`. Turned on with no app (`charging.bypass`), it holds the
+  `inhibit-charge`. Switched on for now (`charging.bypass`), it holds the
   charge until the charger is pulled, which turns it off, so a later charger
-  is not left silently not charging. With apps (`charging.bypassApps`, the
-  app ids of their windows) it holds only while one of them is on screen,
-  and stays on across chargers. Denial writes the battery's
+  is not left silently not charging. For apps (`charging.bypassForApps`) it
+  holds while one of them (`charging.bypassApps`, the app ids of their
+  windows) is on screen, or, with `charging.bypassOtherSessions`, while
+  another session has the seat, as a game started on a display of its own;
+  that stays on across chargers. Either one holds. A game that draws more
+  than the charger gives drains a held battery: below
+  `charging.bypassFloor` (20 %) it charges, `charging.bypassMargin` (10)
+  points up, and holds again. Denial writes the battery's
   `charge_behaviour`, which the device's packaging lets it do.
 - The always-on display can be turned off: Settings, Display, Always-on
   display, Show the clock while locked

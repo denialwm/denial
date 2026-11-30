@@ -1013,14 +1013,27 @@ impl SettingsManager {
         }
     }
 
-    /// Bypass charging (`charging.bypass`) and the apps it holds for
-    /// (`charging.bypassApps`). Off by default.
+    /// Bypass charging: the switch for now (`charging.bypass`), the app rule
+    /// (`charging.bypassForApps`) with its apps (`charging.bypassApps`) and
+    /// other sessions (`charging.bypassOtherSessions`), and the floor
+    /// (`charging.bypassFloor`, `charging.bypassMargin`). Off by default.
     #[cfg(feature = "flutter")]
     pub(super) fn charging(&self) -> super::charge_hold::ChargingSettings {
+        use super::charge_hold::{DEFAULT_FLOOR, DEFAULT_MARGIN};
         let section = self.document.get("charging").and_then(Value::as_object);
         let field = |key: &str| section.and_then(|section| section.get(key));
+        let flag = |key: &str| field(key).and_then(Value::as_bool).unwrap_or(false);
+        let percent = |key: &str, default: u8, range: std::ops::RangeInclusive<u8>| {
+            field(key).and_then(Value::as_u64).map_or(default, |value| {
+                value.clamp(u64::from(*range.start()), u64::from(*range.end())) as u8
+            })
+        };
         super::charge_hold::ChargingSettings {
-            bypass: field("bypass").and_then(Value::as_bool).unwrap_or(false),
+            bypass: flag("bypass"),
+            for_apps: flag("bypassForApps"),
+            other_sessions: flag("bypassOtherSessions"),
+            floor: percent("bypassFloor", DEFAULT_FLOOR, 0..=90),
+            margin: percent("bypassMargin", DEFAULT_MARGIN, 1..=50),
             apps: field("bypassApps")
                 .and_then(Value::as_array)
                 .into_iter()
