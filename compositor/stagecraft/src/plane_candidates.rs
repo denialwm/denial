@@ -16,9 +16,16 @@
 //!
 //! A YCbCr cover goes direct the same way, cropped and scaled by the plane,
 //! which converts it as the composer would. While the overlay's pixels stay
-//! the same (its `Direct::key`: the cover's below them count too, as the
-//! output buffer has no alpha), a frame keeps the overlay buffer already on
+//! the same (its `Direct::key`), a frame keeps the overlay buffer already on
 //! screen and draws nothing at all.
+//!
+//! A view whose output buffers each have a transparent overlay buffer beside
+//! them (`transparent`) draws only what lies above the cover into it, and the
+//! cover shows through: the overlay's pixels do not follow the cover, and a
+//! video under a still shell draws nothing. Otherwise the overlay region of
+//! the output buffer is drawn opaque, the cover within it included, so the
+//! key follows the cover too, and only an overlay under half the output
+//! goes direct.
 
 use std::hash::{DefaultHasher, Hasher};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
@@ -181,6 +188,11 @@ pub enum Cover {
 pub struct Direct {
     pub buffer: PlaneBuffer,
     pub overlay: Option<[i32; 4]>,
+    /// The overlay is drawn into the transparent buffer beside the output
+    /// buffer, the draws above the cover alone.
+    pub transparent: bool,
+    /// The cover's draw.
+    pub(crate) cover: u32,
     /// What the overlay holds (`overlay_key`); None when what lies above
     /// cannot be followed, and the overlay is drawn every frame.
     pub key: Option<u64>,
@@ -193,9 +205,14 @@ impl std::fmt::Debug for Direct {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "Direct({}, overlay {:?}{})",
+            "Direct({}, overlay {:?}{}{})",
             self.buffer,
             self.overlay,
+            if self.transparent {
+                ", transparent"
+            } else {
+                ""
+            },
             if self.kept { ", kept" } else { "" }
         )
     }
@@ -203,11 +220,12 @@ impl std::fmt::Debug for Direct {
 
 impl Cover {
     /// The direct frame this cover allows: nothing but flat draws above, no
-    /// cursor, an overlay under half the output (the composer draws it
-    /// opaque, the cover below included: a larger one saves little), and a
-    /// buffer exactly the output's size on it, or a YCbCr buffer the plane
-    /// crops and scales over the whole output.
-    pub fn direct(&self, output: (u32, u32)) -> Option<Direct> {
+    /// cursor, and a buffer exactly the output's size on it, or a YCbCr
+    /// buffer the plane crops and scales over the whole output. Without a
+    /// `transparent` overlay buffer, the overlay is under half the output
+    /// (the composer draws it opaque, the cover below included: a larger one
+    /// saves little).
+    pub fn direct(&self, output: (u32, u32), transparent: bool) -> Option<Direct> {
         let Self::Buffer {
             buffer,
             overlay,
@@ -221,6 +239,7 @@ impl Cover {
         let size = (buffer.dmabuf.width(), buffer.dmabuf.height());
         let whole = buffer.target == [0, 0, output.0 as i32, output.1 as i32];
         if let Some([l, t, r, b]) = *overlay
+            && !transparent
             && 2 * i64::from(r - l) * i64::from(b - t) >= i64::from(output.0) * i64::from(output.1)
         {
             return None;
@@ -239,6 +258,8 @@ impl Cover {
                 ..buffer.clone()
             },
             overlay: *overlay,
+            transparent,
+            cover: 0,
             key: None,
             kept: false,
         })
@@ -400,6 +421,29 @@ pub fn overlay_lost(view_id: i64) {
     }
 }
 
+/// Views whose output buffers each have a transparent overlay buffer.
+static TRANSPARENT: Mutex<Vec<i64>> = Mutex::new(Vec::new());
+
+/// Whether `view_id`'s output buffers each have a transparent overlay
+/// buffer the composer can draw into.
+pub fn transparent(view_id: i64, has: bool) {
+    let mut views = TRANSPARENT
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    views.retain(|&view| view != view_id);
+    if has {
+        views.push(view_id);
+    }
+    info!(view = view_id, transparent = has, "planes: overlay buffers");
+}
+
+pub fn is_transparent(view_id: i64) -> bool {
+    TRANSPARENT
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .contains(&view_id)
+}
+
 /// What a buffer shape refused on a plane is known by: its format, size and
 /// placement.
 type RefusedShape = (Format, (u32, u32), [f32; 4], [i32; 4]);
@@ -461,6 +505,8 @@ fn publish(
     view_id: i64,
     observed: Observed,
     key: Option<u64>,
+    cover: u32,
+    transparent: bool,
     output: (u32, u32),
 ) -> Option<Direct> {
     let mut views = views();
@@ -494,10 +540,11 @@ fn publish(
         && now.saturating_duration_since(view.since) >= SETTLE
         && BLOCKED.load(Ordering::Relaxed) == 0
         && !DISABLED.load(Ordering::Relaxed))
-    .then(|| view.observed.cover.direct(output))
+    .then(|| view.observed.cover.direct(output, transparent))
     .flatten()
     .filter(|direct| !is_refused(&direct.buffer))
     .map(|direct| Direct {
+        cover,
         key,
         kept: direct.overlay.is_some() && key.is_some() && view.overlay == key,
         ..direct
@@ -810,13 +857,18 @@ impl Observer {
             (count - u32::from(cursor), cursor)
         };
         let mut key = None;
+        let transparent = is_transparent(staged.view_id);
+        let cover_index = self.cover.as_ref().map_or(0, |&(index, _, _)| index);
         let cover = match self.cover {
             None => Cover::Absent,
             Some((_, _, Err(why))) => Cover::Refused(why),
             Some((index, glasses, Ok(buffer))) => {
                 let (above, cursor) = above(index);
                 let overlay = overlay(staged, index, cursor_index(staged), size);
-                key = overlay.and_then(|overlay| overlay_key(staged, index, overlay));
+                // A transparent overlay holds the draws above the cover
+                // alone; an opaque one the cover's pixels too.
+                let from = index + u32::from(transparent);
+                key = overlay.and_then(|overlay| overlay_key(staged, from, overlay));
                 Cover::Buffer {
                     buffer,
                     above,
@@ -835,18 +887,24 @@ impl Observer {
                 above: above(index).0,
             })
             .collect();
-        publish(staged.view_id, Observed { cover, videos }, key, size)
+        publish(
+            staged.view_id,
+            Observed { cover, videos },
+            key,
+            cover_index,
+            transparent,
+            size,
+        )
     }
 }
 
-/// What a direct frame's overlay `region` holds when the cover is draw
-/// `cover`: equal keys, equal pixels. The region is drawn opaque, the cover
-/// within it included (the output buffer has no alpha), so the cover and
-/// each draw above count, with what decides their pixels as the frost
-/// cache counts it (`resolve_frosts`): record and clips, image content,
-/// look and filter. None when one samples a layered window, which the key
-/// does not follow.
-fn overlay_key(staged: &Staged, cover: u32, region: [i32; 4]) -> Option<u64> {
+/// What a direct frame's overlay `region` holds when it is drawn from draw
+/// `from` up (the cover's for an opaque overlay, the one above it for a
+/// transparent one): equal keys, equal pixels. Each draw counts with what
+/// decides its pixels as the frost cache counts it (`resolve_frosts`):
+/// record and clips, image content, look and filter. None when one samples
+/// a layered window, which the key does not follow.
+fn overlay_key(staged: &Staged, from: u32, region: [i32; 4]) -> Option<u64> {
     let mut key = DefaultHasher::new();
     region.iter().for_each(|&value| key.write_i32(value));
     for step in &staged.steps {
@@ -855,7 +913,7 @@ fn overlay_key(staged: &Staged, cover: u32, region: [i32; 4]) -> Option<u64> {
             continue;
         };
         let end = batch.first + batch.count;
-        if end <= cover {
+        if end <= from {
             continue;
         }
         if batch.layers.is_some() {
@@ -864,7 +922,7 @@ fn overlay_key(staged: &Staged, cover: u32, region: [i32; 4]) -> Option<u64> {
         key.write_u64(batch.content);
         key.write_usize(Arc::as_ptr(&batch.look) as usize);
         key.write_u8(u8::from(batch.nearest));
-        for draw in &staged.draws[batch.first.max(cover) as usize..end as usize] {
+        for draw in &staged.draws[batch.first.max(from) as usize..end as usize] {
             draw.hash_into(&staged.clips, &staged.edges, &mut key);
         }
     }

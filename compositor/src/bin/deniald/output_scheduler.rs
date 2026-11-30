@@ -106,6 +106,7 @@ impl DirectHold {
             source: [fixed(l), fixed(t), fixed(r - l), fixed(b - t)],
             colour: &self.colour,
             overlay: self.direct.overlay.filter(|_| !self.direct.kept),
+            transparent: self.direct.transparent,
             height: self.direct.buffer.target[3] as u32,
             kept: self.direct.kept,
             key: self.direct.key,
@@ -122,6 +123,9 @@ struct DirectCommit<'a> {
     /// The region to draw on the overlay (Stagecraft's target pixels);
     /// None when nothing lies above or the overlay keeps its buffer.
     overlay: Option<[i32; 4]>,
+    /// The overlay was drawn into the output buffer's transparent overlay
+    /// buffer, not into the output buffer.
+    transparent: bool,
     /// The output's height, which turns target rows into memory rows.
     height: u32,
     kept: bool,
@@ -2031,12 +2035,16 @@ impl OutputScheduler {
                 scanouts.get(pipeline.scanout_index),
                 swapchains.for_output(pipeline.output_id),
             ) {
-                pipeline.planes.check(
-                    scanout,
-                    ready_fences[fence_pool_index].render_view_id,
-                    (pool.size.width, pool.size.height),
-                    swapchains.framebuffer(pipeline.output_id, pipeline.scanning),
-                );
+                // The overlay's stand-in: the buffer it would show.
+                let view = ready_fences[fence_pool_index].render_view_id;
+                let shown = if plane_candidates::is_transparent(view.get()) {
+                    swapchains.overlay_framebuffer(pipeline.output_id, pipeline.scanning)
+                } else {
+                    swapchains.framebuffer(pipeline.output_id, pipeline.scanning)
+                };
+                pipeline
+                    .planes
+                    .check(scanout, view, (pool.size.width, pool.size.height), shown);
             }
             let ready_fence = ready_fences[fence_pool_index]
                 .slots
@@ -2153,12 +2161,19 @@ impl OutputScheduler {
             let overlay = match &direct {
                 Some(DirectCommit {
                     overlay: Some(rect),
+                    transparent,
                     height,
                     ..
-                }) => pipeline.planes.overlay_commit(
-                    scanout,
-                    Some((framebuffer, plane_probe::memory_rect(*rect, *height))),
-                ),
+                }) => {
+                    let shown = transparent
+                        .then(|| swapchains.overlay_framebuffer(pipeline.output_id, frame_index))
+                        .flatten()
+                        .unwrap_or(framebuffer);
+                    pipeline.planes.overlay_commit(
+                        scanout,
+                        Some((shown, plane_probe::memory_rect(*rect, *height))),
+                    )
+                }
                 // The overlay keeps the buffer it shows.
                 _ if kept => None,
                 _ if pipeline.overlay_on => pipeline.planes.overlay_commit(scanout, None),

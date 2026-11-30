@@ -429,6 +429,9 @@ struct MergedWindow {
 
 struct State {
     targets: HashMap<u32, Arc<Image>>,
+    /// The transparent overlay buffer beside each output buffer, by the
+    /// output buffer's framebuffer: what direct frames draw into.
+    overlays: HashMap<u32, Arc<Image>>,
     slices: HashMap<u64, Slice>,
     clients: HashMap<WeakDmabuf, ClientImport>,
     /// By texture ID.
@@ -842,6 +845,7 @@ impl SceneComposer {
             slice_pool: SlicePool::new(),
             state: Mutex::new(State {
                 targets: HashMap::new(),
+                overlays: HashMap::new(),
                 slices: HashMap::new(),
                 clients: HashMap::new(),
                 uploads: HashMap::new(),
@@ -876,6 +880,21 @@ impl SceneComposer {
                 lock(&self.state).targets.insert(framebuffer, image);
             }
             Err(error) => warn!(framebuffer, %error, "output buffer stays on GLES composition"),
+        }
+    }
+
+    /// Imports the transparent overlay buffer beside output buffer
+    /// `framebuffer`, which its direct frames draw into. Whether it could.
+    pub fn add_overlay(&self, framebuffer: u32, dmabuf: &Dmabuf) -> bool {
+        match self.gpu.import(dmabuf, Usage::Target, None) {
+            Ok(image) => {
+                lock(&self.state).overlays.insert(framebuffer, image);
+                true
+            }
+            Err(error) => {
+                warn!(framebuffer, %error, "overlay buffer not imported; direct frames draw opaque");
+                false
+            }
         }
     }
 
@@ -1384,11 +1403,21 @@ impl SceneComposer {
         damage: FrameDamage<'_>,
         wait: Option<OwnedFd>,
     ) -> Result<Submitted, String> {
-        let target = state
-            .targets
-            .get(&framebuffer)
-            .cloned()
-            .ok_or("staged frame for an output buffer Stagecraft did not import")?;
+        // A transparent direct frame draws into the overlay buffer beside
+        // the output buffer, from the draw above its cover.
+        let from = staged
+            .direct
+            .as_ref()
+            .filter(|direct| direct.transparent)
+            .map_or(0, |direct| direct.cover + 1);
+        let transparent = from > 0;
+        let target = if transparent {
+            state.overlays.get(&framebuffer)
+        } else {
+            state.targets.get(&framebuffer)
+        }
+        .cloned()
+        .ok_or("staged frame for an output buffer Stagecraft did not import")?;
         let index = match state.frames.iter_mut().position(Frame::idle) {
             Some(index) => index,
             None if state.frames.len() < MAX_FRAMES => {
@@ -1476,11 +1505,14 @@ impl SceneComposer {
             &staged.steps,
             &staged.uploads,
             area,
+            from,
             repair,
             wait,
         )?;
         state.serial = serial;
-        state.shown.insert(view_id, Arc::clone(&target));
+        if !transparent {
+            state.shown.insert(view_id, Arc::clone(&target));
+        }
         state.tally.repaired += u64::from(!repair_rects.is_empty());
         let coverage = |rect: [i32; 4]| {
             if record::pixels_empty(rect) {
@@ -1759,6 +1791,7 @@ impl SceneComposer {
         state.frosts.clear();
         state.shown.clear();
         state.targets.clear();
+        state.overlays.clear();
         drop(state);
         self.shutdown_conversions(gl, display);
     }

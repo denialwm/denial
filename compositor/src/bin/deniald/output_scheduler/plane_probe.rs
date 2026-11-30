@@ -201,7 +201,8 @@ impl PlaneProbe {
         };
         self.seen = serial;
         if mode == Planes::On {
-            if let (Some(direct), Some(shown)) = (observed.cover.direct(size), shown) {
+            let transparent = plane_candidates::is_transparent(view.get());
+            if let (Some(direct), Some(shown)) = (observed.cover.direct(size, transparent), shown) {
                 self.try_direct(scanout, view, serial, &direct, size, shown);
             }
             return;

@@ -267,6 +267,7 @@ impl FlutterGlHandler {
             }
 
             let target_start = targets.len();
+            let mut transparent = true;
             for (buffer_index, (scanout_dmabuf, render_dmabuf)) in
                 pool.dmabufs.into_iter().enumerate()
             {
@@ -542,8 +543,24 @@ impl FlutterGlHandler {
                         target.render_framebuffer,
                         render_dmabuf.unwrap_or(scanout_dmabuf),
                     );
+                    // Direct frames draw into the transparent buffer beside
+                    // it; the view has them when every buffer has one.
+                    transparent &= pool
+                        .overlays
+                        .get(buffer_index)
+                        .copied()
+                        .flatten()
+                        .is_some_and(|overlay| {
+                            composer.add_overlay(target.render_framebuffer, overlay)
+                        });
                 }
                 targets.push(target);
+            }
+            if scene_composer.is_some() {
+                denial_stagecraft::plane_candidates::transparent(
+                    pool.render_view_id.get(),
+                    transparent,
+                );
             }
             let framebuffers = targets[target_start..]
                 .iter()

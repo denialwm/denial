@@ -188,6 +188,7 @@ fn check(bottom_up: bool) {
             &batches,
             &[],
             WHOLE,
+            0,
             None,
             None,
         )
@@ -518,6 +519,7 @@ fn shm_upload_draws_exactly_and_is_overwritten() {
                 &steps,
                 &[upload],
                 WHOLE,
+                0,
                 None,
                 None,
             )
@@ -561,6 +563,7 @@ fn time(label: &str, slices: usize, bands: u32) {
                 &batches,
                 &[],
                 WHOLE,
+                0,
                 None,
                 None,
             )
@@ -689,6 +692,7 @@ fn submit_area_and_wait(
             steps,
             &[],
             area,
+            0,
             None,
             None,
         )
@@ -787,6 +791,7 @@ fn material_timing() {
                     &steps,
                     &[],
                     WHOLE,
+                    0,
                     None,
                     None,
                 )
@@ -1330,6 +1335,7 @@ fn a_draw_reads_any_number_of_clips_from_its_own_run() {
             &batches,
             &[],
             WHOLE,
+            0,
             None,
             None,
         )
@@ -1467,6 +1473,7 @@ fn native_window_layers_merge_as_the_gles_pass() {
             &steps,
             &uploads,
             WHOLE,
+            0,
             None,
             None,
         )
@@ -1534,6 +1541,7 @@ fn native_window_layers_merge_as_the_gles_pass() {
             &steps,
             &[],
             WHOLE,
+            0,
             None,
             None,
         )
@@ -1696,6 +1704,7 @@ fn native_window_layers_draw_without_a_merge() {
                     steps,
                     uploads,
                     WHOLE,
+                    0,
                     None,
                     None,
                 )
@@ -1883,6 +1892,7 @@ fn a_path_clip_fills_by_its_rule_at_pixel_centres() {
                 &batches,
                 &[],
                 WHOLE,
+                0,
                 None,
                 None,
             )
@@ -2501,6 +2511,7 @@ fn a_frame_copies_earlier_changes_from_the_shown_buffer() {
                     &steps,
                     &[],
                     area,
+                    0,
                     repair,
                     None,
                 )

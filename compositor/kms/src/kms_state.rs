@@ -828,6 +828,39 @@ impl SceneRenderBuffer {
     }
 }
 
+/// A transparent buffer beside an output buffer: a direct frame draws what
+/// lies above its client into it, for an overlay plane to show.
+struct OverlayBuffer {
+    framebuffer: ScanoutFramebuffer,
+    dmabuf: Dmabuf,
+    _buffer: GbmBuffer,
+}
+
+impl OverlayBuffer {
+    fn allocate(
+        allocator: &mut GbmAllocator<DrmDeviceFd>,
+        drm_fd: &DrmDeviceFd,
+        cross_device: bool,
+        size: PixelSize,
+        modifiers: &[Modifier],
+    ) -> Result<Self, Box<dyn Error>> {
+        let buffer =
+            allocator.create_buffer(size.width, size.height, Fourcc::Argb8888, modifiers)?;
+        let dmabuf = buffer.export()?;
+        // As the output buffer beside it (`ScanoutBuffer::allocate_gbm`).
+        let framebuffer = if cross_device {
+            framebuffer_from_prime_dmabuf(drm_fd, &dmabuf)?
+        } else {
+            framebuffer_from_scanout_bo(drm_fd, &buffer, Fourcc::Argb8888)?
+        };
+        Ok(Self {
+            framebuffer,
+            dmabuf,
+            _buffer: buffer,
+        })
+    }
+}
+
 pub struct ScanoutBuffer {
     // Release framebuffer ownership before its backing allocation. An active
     // KMS plane independently pins the storage during a compositor handoff.
@@ -835,6 +868,7 @@ pub struct ScanoutBuffer {
     pub dmabuf: Dmabuf,
     format: Format,
     render_target: Option<SceneRenderBuffer>,
+    overlay: Option<OverlayBuffer>,
     _buffer: GbmBuffer,
     #[cfg(feature = "flutter")]
     scene_transfer: Option<SceneTransferBuffers>,
@@ -871,6 +905,7 @@ impl ScanoutBuffer {
             dmabuf,
             format,
             render_target: None,
+            overlay: None,
             _buffer: buffer,
             #[cfg(feature = "flutter")]
             scene_transfer: None,
@@ -883,6 +918,18 @@ impl ScanoutBuffer {
 
     pub fn format(&self) -> Format {
         self.format
+    }
+
+    /// The transparent overlay buffer beside this one, with planes on.
+    pub fn overlay_framebuffer(&self) -> Option<framebuffer::Handle> {
+        self.overlay
+            .as_ref()
+            .map(|overlay| overlay.framebuffer.handle)
+    }
+
+    #[cfg(feature = "flutter")]
+    pub fn overlay_dmabuf(&self) -> Option<&Dmabuf> {
+        self.overlay.as_ref().map(|overlay| &overlay.dmabuf)
     }
 
     /// The composed scene before any output correction: what captures read.
@@ -907,6 +954,9 @@ impl ScanoutBuffer {
         let mut buffers = vec![&self.dmabuf];
         if let Some(render) = &self.render_target {
             buffers.push(&render.dmabuf);
+        }
+        if let Some(overlay) = &self.overlay {
+            buffers.push(&overlay.dmabuf);
         }
         if let Some(transfer) = &self.scene_transfer {
             buffers.push(&transfer.source);
@@ -945,7 +995,7 @@ fn framebuffer_from_scanout_bo(
     buffer: &GbmBuffer,
     code: Fourcc,
 ) -> Result<ScanoutFramebuffer, Box<dyn Error>> {
-    // This allocator requests opaque XR30 or XR24 only. Register the existing
+    // This allocator requests XR30, XR24 or, for overlays, AR24. Register the existing
     // GBM handles directly: PRIME-importing them back onto the same DRM fd
     // could return GBM's handles and incorrectly make us responsible for
     // closing them.
@@ -955,7 +1005,11 @@ fn framebuffer_from_scanout_bo(
         )
         .into());
     }
-    let depth = if code == Fourcc::Xrgb2101010 { 30 } else { 24 };
+    let depth = match code {
+        Fourcc::Xrgb2101010 => 30,
+        Fourcc::Argb8888 => 32,
+        _ => 24,
+    };
     let flags = if PlanarBuffer::modifier(buffer).is_some() {
         FbCmd2Flags::MODIFIERS
     } else {
@@ -1170,6 +1224,7 @@ impl OutputSwapchains {
 
         let mut outputs = Vec::with_capacity(plans.len());
         let mut allocated_bytes = 0u64;
+        let egl_render_formats = render_formats;
         let mut hdr_displays = Vec::new();
         let mut displays = Vec::new();
         for plan in plans {
@@ -1292,7 +1347,7 @@ impl OutputSwapchains {
                 }
                 Err::<_, Box<dyn Error>>("no output pool format allocated".into())
             };
-            let (buffers, mut color, scene_target) = match allocate_pool(hdr) {
+            let (mut buffers, mut color, scene_target) = match allocate_pool(hdr) {
                 Err(error) if hdr.is_some() => {
                     warn!(output = %scanout.output.name, %error, "could not allocate a half-float scene; showing SDR");
                     hdr = None;
@@ -1329,6 +1384,67 @@ impl OutputSwapchains {
                     display: capability,
                     active: hdr.map(denial_color::output_color::HdrOutput::mode),
                 });
+            }
+            // Direct frames draw what lies above their client into a
+            // transparent buffer beside each output buffer, which an overlay
+            // plane shows: the client below shows through it.
+            // Only where the scene renders straight into the output buffers,
+            // as the overlay buffers are rendered the same way.
+            if denial_core::environment::planes() == denial_core::environment::Planes::On
+                && buffers.iter().all(|buffer| buffer.scene_transfer.is_none())
+            {
+                let render_formats = allocator
+                    .transfer
+                    .as_ref()
+                    .map_or(egl_render_formats, |transfer| {
+                        transfer.device.render_formats()
+                    });
+                // An overlay plane shows them: an output without one that
+                // takes AR24 gets none.
+                let modifiers = scanout
+                    .surface
+                    .planes()
+                    .overlay
+                    .iter()
+                    .map(|info| {
+                        compatible_modifiers(Fourcc::Argb8888, &[&info.formats], render_formats)
+                    })
+                    .find(|modifiers| !modifiers.is_empty())
+                    .unwrap_or_default();
+                let overlays = (!modifiers.is_empty())
+                    .then(|| {
+                        buffers
+                            .iter()
+                            .map(|_| {
+                                OverlayBuffer::allocate(
+                                    &mut allocator.allocator,
+                                    &allocator.drm_fd,
+                                    allocator.cross_device,
+                                    plan.target_size,
+                                    &modifiers,
+                                )
+                            })
+                            .collect::<Result<Vec<_>, _>>()
+                    })
+                    .transpose();
+                match overlays {
+                    Ok(Some(overlays)) => {
+                        info!(
+                            output = %scanout.output.name,
+                            modifier = ?overlays.first().map(|overlay| overlay.dmabuf.format().modifier),
+                            "allocated transparent overlay buffers"
+                        );
+                        for (buffer, overlay) in buffers.iter_mut().zip(overlays) {
+                            buffer.overlay = Some(overlay);
+                        }
+                    }
+                    Ok(None) => {
+                        info!(output = %scanout.output.name, "no overlay plane takes AR24: no overlay buffers")
+                    }
+                    Err(error) => {
+                        warn!(output = %scanout.output.name, %error, "could not allocate overlay buffers")
+                    }
+                }
             }
             let actual_bytes = buffers.iter().try_fold(0u64, |bytes, buffer| {
                 bytes
@@ -1379,6 +1495,17 @@ impl OutputSwapchains {
             .buffers
             .get(index)
             .map(ScanoutBuffer::framebuffer)
+    }
+
+    pub fn overlay_framebuffer(
+        &self,
+        output: OutputId,
+        index: usize,
+    ) -> Option<framebuffer::Handle> {
+        self.for_output(output)?
+            .buffers
+            .get(index)
+            .and_then(ScanoutBuffer::overlay_framebuffer)
     }
 
     pub fn present(&mut self, output: OutputId, index: usize) -> Result<(), &'static str> {

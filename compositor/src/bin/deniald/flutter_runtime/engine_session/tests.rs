@@ -25,6 +25,7 @@ fn configuration(buffers: &[Dmabuf]) -> PreparedRendererConfiguration {
             initial_scanout: 0,
             color: None,
             dmabufs: buffers.iter().map(|buffer| (buffer, None)).collect(),
+            overlays: buffers.iter().map(|_| None).collect(),
         }],
         PixelSize::new(1920, 1080),
         false,
@@ -86,6 +87,7 @@ fn prepared_blit_pool_requires_the_same_render_allocation() {
         initial_scanout: 0,
         color: None,
         dmabufs: vec![(&scanout, render)],
+        overlays: vec![None],
     };
     let config =
         |pool| PreparedRendererConfiguration::new(&[pool], PixelSize::new(1920, 1080), true);

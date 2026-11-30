@@ -2890,6 +2890,7 @@ impl Frame {
         steps: &[Step],
         uploads: &[Upload],
         area: [i32; 4],
+        from: u32,
         repair: Option<Repair<'_>>,
         wait: Option<OwnedFd>,
     ) -> Result<Option<OwnedFd>> {
@@ -3519,9 +3520,19 @@ impl Frame {
                 );
             };
             let mut bound: Option<(vk::ImageView, bool, vk::ImageView)> = None;
+            // A transparent overlay draws from draw `from` up: whatever lies
+            // below, materials included, shows on another plane.
+            let mut reached = from == 0;
             for step in steps {
                 match step {
+                    Step::Draws(batch) if batch.first + batch.count <= from => continue,
+                    Step::Material(_) if !reached => continue,
+                    _ => reached = true,
+                }
+                match step {
                     Step::Draws(batch) => {
+                        let first = batch.first.max(from);
+                        let count = batch.first + batch.count - first;
                         let key = (batch.image.view, batch.nearest, batch.look.view);
                         if let Some(layers) = &batch.layers {
                             use_pipeline(compose_layered);
@@ -3540,9 +3551,9 @@ impl Frame {
                                 bound = Some(key);
                             }
                         }
-                        d.cmd_draw(command, 4, batch.count, 0, batch.first);
-                        instances += batch.count;
-                        stamp(Some(match draws[batch.first as usize].kind() {
+                        d.cmd_draw(command, 4, count, 0, first);
+                        instances += count;
+                        stamp(Some(match draws[first as usize].kind() {
                             super::record::KIND_SLICE if batch.nearest => gpu_timing::DRAWS,
                             super::record::KIND_SLICE => gpu_timing::DRAWS_PLACED,
                             super::record::KIND_TEXTURE => gpu_timing::DRAWS_TEXTURE,
