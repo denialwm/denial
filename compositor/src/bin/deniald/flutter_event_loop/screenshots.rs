@@ -132,6 +132,12 @@ impl Session<'_, '_> {
         let Some(manager) = manager.as_mut() else {
             return Ok(());
         };
+        // The screenshot reads output buffers, which direct frames leave
+        // unfinished: it waits for composed ones.
+        denial_stagecraft::plane_candidates::block(
+            denial_stagecraft::plane_candidates::Block::Screenshot,
+            manager.waiting_since().is_some(),
+        );
         if manager.waiting_since().is_none() {
             return Ok(());
         }

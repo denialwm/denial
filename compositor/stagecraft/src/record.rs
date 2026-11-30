@@ -136,6 +136,20 @@ impl Draw {
         Some([x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1)])
     }
 
+    /// Whether the draw maps its local frame onto the output's memory rows
+    /// by scale and translation alone, without a turn or a mirror: local x
+    /// and y grow with the buffer's columns and rows.
+    pub(super) fn upright(&self) -> bool {
+        let [x, y, w] = self.ndc;
+        w[0] == 0.0
+            && w[1] == 0.0
+            && w[2] > 0.0
+            && x[0] > 0.0
+            && x[1] == 0.0
+            && y[0] == 0.0
+            && y[1] > 0.0
+    }
+
     /// Target pixels `rect` (the draw's local frame) lands on; None when
     /// the draw projects it.
     pub(super) fn target_of(&self, rect: [f32; 4], size: (u32, u32)) -> Option<[f32; 4]> {
@@ -2357,10 +2371,7 @@ pub(super) mod tests {
         assert_eq!(hash(&draw), plain);
     }
 
-    pub fn glass_material(
-        shape: [f32; 4],
-        radii: [[f32; 2]; 4],
-    ) -> Material {
+    pub fn glass_material(shape: [f32; 4], radii: [[f32; 2]; 4]) -> Material {
         let rect = Rect {
             left: shape[0],
             top: shape[1],

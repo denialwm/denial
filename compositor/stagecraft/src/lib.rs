@@ -383,9 +383,17 @@ pub struct Staged {
     /// Diagnostic: whether the topmost client drawn over the whole target
     /// covers it, else why not; None without such a client.
     full_cover: Option<Option<&'static str>>,
+    /// The frame goes direct (`plane_candidates`): the composer draws only
+    /// its overlay region.
+    direct: Option<plane_candidates::Direct>,
 }
 
 impl Staged {
+    /// Whether the frame goes direct, and how.
+    pub fn direct(&self) -> Option<&plane_candidates::Direct> {
+        self.direct.as_ref()
+    }
+
     pub fn shows_cursor(&self) -> bool {
         self.shown_textures
             .contains(&(crate::cursor::WINDOW as i64))
@@ -469,6 +477,13 @@ impl State {
     /// `view_id` showed a frame the composer did not draw.
     fn unaccount(&mut self, view_id: i64) {
         crate::client_visibility::forget(view_id);
+        self.partly_drawn(view_id);
+    }
+
+    /// `view_id`'s last buffer holds only part of its frame (a direct
+    /// frame's overlay region): the next composed frame redraws everything.
+    /// What it showed and hid is still known.
+    fn partly_drawn(&mut self, view_id: i64) {
         self.frosts.retain(|&(view, _), _| view != view_id);
         self.shown.remove(&view_id);
         if !self.unaccounted.contains(&view_id) {
@@ -935,10 +950,7 @@ impl SceneComposer {
 
     /// None unless every buffer in `framebuffers` (at least one) was
     /// imported; then whether materials can copy from all of them.
-    pub fn targets_copyable(
-        &self,
-        framebuffers: impl IntoIterator<Item = u32>,
-    ) -> Option<bool> {
+    pub fn targets_copyable(&self, framebuffers: impl IntoIterator<Item = u32>) -> Option<bool> {
         let state = lock(&self.state);
         let mut copyable = None;
         for framebuffer in framebuffers {
@@ -1390,6 +1402,10 @@ impl SceneComposer {
         // frame after one the composer did not draw redraws and reports the
         // whole target.
         let whole = [0, 0, size.0 as i32, size.1 as i32];
+        // A direct frame draws its overlay region alone: the rest of the
+        // buffer is never shown, and the next composed frame redraws it.
+        let region = staged.direct.as_ref().map(|direct| direct.overlay);
+        let unaccounted = unaccounted && region.is_none();
         let mut added = if unaccounted { whole } else { [0; 4] };
         let mut inputs = [0; 4];
         for step in &staged.steps {
@@ -1409,7 +1425,7 @@ impl SceneComposer {
         let previous = state
             .shown
             .get(&view_id)
-            .filter(|_| !state.redraw_catch_up && !record::pixels_empty(own));
+            .filter(|_| region.is_none() && !state.redraw_catch_up && !record::pixels_empty(own));
         let mut repair_rects = Vec::new();
         if previous.is_some() {
             let own_f = own.map(|v| v as f32);
@@ -1420,9 +1436,10 @@ impl SceneComposer {
                 repair_rects.extend(pieces.iter().map(|piece| piece.map(|v| v as i32)));
             }
         }
-        let area = match previous {
-            Some(_) => own,
-            None => to_target(damage.buffer).fold(own, record::pixels_union),
+        let area = match (region, previous) {
+            (Some(region), _) => region.unwrap_or([0; 4]),
+            (None, Some(_)) => own,
+            (None, None) => to_target(damage.buffer).fold(own, record::pixels_union),
         };
         let repair = previous.map(|source| device::Repair {
             source,
@@ -1553,7 +1570,9 @@ impl SceneComposer {
             .frosts
             .retain(|&(view, order), _| view != staged.view_id || order < count);
         state.last_completion = completion.as_ref().and_then(share);
-        if staged.scene_revision & ENGINE_COMPOSED != 0 {
+        if region.is_some() {
+            state.partly_drawn(view_id);
+        } else if staged.scene_revision & ENGINE_COMPOSED != 0 {
             // The engine drew this frame: the next one the composer draws
             // redraws and reports the whole target, so no pixels of two
             // renderers mix.
@@ -1561,7 +1580,7 @@ impl SceneComposer {
         } else {
             state.unaccounted.retain(|&view| view != view_id);
         }
-        let added = (!record::pixels_empty(added))
+        let added = (region.is_none() && !record::pixels_empty(added))
             .then(|| scene_rect(&output_from_scene, added))
             .flatten();
         Ok(Submitted { completion, added })
@@ -2655,9 +2674,10 @@ impl SceneComposer {
                 shown_textures: Vec::new(),
                 hidden_textures: Vec::new(),
                 full_cover: None,
+                direct: None,
             };
-            let observing = denial_core::environment::planes()
-                == denial_core::environment::Planes::Observe;
+            let observing =
+                denial_core::environment::planes() != denial_core::environment::Planes::Off;
             let mut observer = plane_candidates::Observer::default();
             let push = |staged: &mut Staged,
                         draw: Draw,
@@ -2762,7 +2782,9 @@ impl SceneComposer {
                         let client = resolve.client(*texture_id, *bounds)?;
                         let content = client.content();
                         let tracked = client.damage_tracked();
-                        let plane = observing.then(|| plane_candidates::source(&client)).flatten();
+                        let plane = observing
+                            .then(|| plane_candidates::source(&client))
+                            .flatten();
                         let Some(mut client) =
                             self.resolved_image(&mut state, &mut staged, client, resolve)?
                         else {
@@ -2790,6 +2812,7 @@ impl SceneComposer {
                                 plane,
                                 &draw,
                                 Some([shown.left, shown.top, shown.right, shown.bottom]),
+                                draw.upright(),
                                 cover,
                                 staged.draws.len() as u32,
                                 staged.glasses.len() as u32,
@@ -2815,12 +2838,9 @@ impl SceneComposer {
                             }
                         }
                         let index = staged.draws.len() as u32;
-                        staged.client_draws.push((
-                            crate::native_window::surface_texture(
-                                *texture_id,
-                            ),
-                            index,
-                        ));
+                        staged
+                            .client_draws
+                            .push((crate::native_window::surface_texture(*texture_id), index));
                         if opaque {
                             for cover in draw.opaque(None, (width, height)).into_iter().flatten() {
                                 staged.covers.push((index, cover));
@@ -2851,7 +2871,9 @@ impl SceneComposer {
                         let client = resolve.client(*texture_id, *texture_bounds)?;
                         let content = client.content();
                         let tracked = client.damage_tracked();
-                        let plane = observing.then(|| plane_candidates::source(&client)).flatten();
+                        let plane = observing
+                            .then(|| plane_candidates::source(&client))
+                            .flatten();
                         let mut client =
                             self.resolved_image(&mut state, &mut staged, client, resolve)?;
                         let look = client.as_mut().and_then(|client| client.look.take());
@@ -2908,23 +2930,31 @@ impl SceneComposer {
                                 .then(|| record::window_surface(texture_transform, placement))
                                 .flatten()
                         });
-                        let cover = staged.note_cover(&draw, (width, height), || {
-                            match (&image, &behind) {
+                        let cover =
+                            staged.note_cover(&draw, (width, height), || match (&image, &behind) {
                                 (None, _) => Some("window without a client image"),
                                 (Some(_), Some(_)) => Some("window over a material"),
                                 (Some(_), None) => {
                                     draw.why_no_cover(opaque, surface, (width, height))
                                 }
-                            }
-                        });
+                            });
                         if let Some(plane) = plane {
                             let shown = image.as_ref().and_then(|(_, placement)| {
                                 record::window_surface(texture_transform, placement)
                             });
+                            let [a, b, _, d, e, _, g, h, _] = texture_transform.0;
+                            let upright = draw.upright()
+                                && a > 0.0
+                                && e > 0.0
+                                && b == 0.0
+                                && d == 0.0
+                                && g == 0.0
+                                && h == 0.0;
                             observer.client(
                                 plane,
                                 &draw,
                                 shown,
+                                upright,
                                 cover,
                                 staged.draws.len() as u32,
                                 staged.glasses.len() as u32,
@@ -2950,9 +2980,7 @@ impl SceneComposer {
                         }
                         if image.is_some() {
                             staged.client_draws.push((
-                                crate::native_window::surface_texture(
-                                    *texture_id,
-                                ),
+                                crate::native_window::surface_texture(*texture_id),
                                 staged.draws.len() as u32,
                             ));
                         }
@@ -3075,7 +3103,7 @@ impl SceneComposer {
             }
             cull(&mut staged, (width, height));
             if observing {
-                observer.finish(&staged);
+                staged.direct = observer.finish(&staged, (width, height));
             }
             if !self.gpu.records_fit(
                 staged.draws.len(),

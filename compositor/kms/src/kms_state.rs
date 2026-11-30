@@ -1050,6 +1050,72 @@ pub fn framebuffer_from_prime_dmabuf(
     })
 }
 
+/// The opaque format of the same layout: the display then ignores the
+/// alpha bits of a buffer whose pixels are all opaque anyway.
+pub fn opaque_fourcc(code: Fourcc) -> Fourcc {
+    match code {
+        Fourcc::Argb8888 => Fourcc::Xrgb8888,
+        Fourcc::Abgr8888 => Fourcc::Xbgr8888,
+        Fourcc::Rgba8888 => Fourcc::Rgbx8888,
+        Fourcc::Bgra8888 => Fourcc::Bgrx8888,
+        Fourcc::Argb2101010 => Fourcc::Xrgb2101010,
+        Fourcc::Abgr2101010 => Fourcc::Xbgr2101010,
+        Fourcc::Rgba1010102 => Fourcc::Rgbx1010102,
+        Fourcc::Bgra1010102 => Fourcc::Bgrx1010102,
+        Fourcc::Abgr16161616f => Fourcc::Xbgr16161616f,
+        Fourcc::Argb16161616f => Fourcc::Xrgb16161616f,
+        other => other,
+    }
+}
+
+/// A framebuffer showing a client's `dmabuf` as `code` (same layout).
+///
+/// The buffer is imported through `gbm`, a GBM device on `drm`'s file. The
+/// kernel gives one GEM handle per buffer and DRM file, and Mesa, which
+/// imports the same client buffers for GL on that file, closes the handles
+/// it holds when it lets them go. Importing through GBM leaves the handle
+/// in Mesa's table (Mesa shares one screen per file), so it is never closed
+/// twice; the framebuffer keeps the buffer alive on its own.
+pub fn framebuffer_from_client_dmabuf(
+    drm: &DrmDeviceFd,
+    gbm: &GbmDevice<DrmDeviceFd>,
+    dmabuf: &Dmabuf,
+    code: Fourcc,
+) -> Result<ScanoutFramebuffer, Box<dyn Error>> {
+    let bo = dmabuf
+        .import_to(gbm, GbmBufferFlags::SCANOUT)
+        .map_err(|error| format!("GBM import: {error}"))?;
+    let mut pitches = [0; 4];
+    for (index, stride) in dmabuf.strides().enumerate() {
+        pitches[index] = stride;
+    }
+    let mut offsets = [0; 4];
+    for (index, offset) in dmabuf.offsets().enumerate() {
+        offsets[index] = offset;
+    }
+    let format = AllocatorBuffer::format(dmabuf);
+    let modifier = (format.modifier != Modifier::Invalid).then_some(format.modifier);
+    let planar = AliasedPlanarBuffer {
+        size: (dmabuf.width(), dmabuf.height()),
+        format: code,
+        modifier,
+        pitches,
+        handles: PlanarBuffer::handles(&bo),
+        offsets,
+    };
+    let flags = if modifier.is_some() {
+        FbCmd2Flags::MODIFIERS
+    } else {
+        FbCmd2Flags::empty()
+    };
+    let handle = drm.add_planar_framebuffer(&planar, flags)?;
+    Ok(ScanoutFramebuffer {
+        handle,
+        drm: drm.clone(),
+        imported_handles: Vec::new(),
+    })
+}
+
 fn close_prime_handles(drm: &DrmDeviceFd, handles: &mut Vec<BufferHandle>) {
     for handle in handles.drain(..) {
         if let Err(error) = drm.close_buffer(handle) {

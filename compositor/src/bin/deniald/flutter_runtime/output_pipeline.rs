@@ -70,6 +70,8 @@ pub(super) struct OutputBufferSlot {
     pub(super) ready_transaction: u64,
     pub(super) feedback: Vec<crate::surface_feedback::SurfaceFeedback>,
     pub(super) request: Option<OutputFrameRequest>,
+    /// The Ready generation goes direct (block 3).
+    pub(super) direct: Option<denial_stagecraft::plane_candidates::Direct>,
 }
 
 #[derive(Debug)]
@@ -112,6 +114,9 @@ pub struct ReadyOutputFrame {
     pub(crate) raster_transaction: u64,
     pub request: OutputFrameRequest,
     pub(crate) feedback: Vec<crate::surface_feedback::SurfaceFeedback>,
+    /// The game buffer for the primary plane and the region of this buffer
+    /// for an overlay; only that region of this buffer was drawn.
+    pub(crate) direct: Option<denial_stagecraft::plane_candidates::Direct>,
 }
 
 /// What a slot keeps once its frame is rendered: the fence that signals
@@ -120,6 +125,7 @@ pub(super) struct FrameCompletion {
     pub(super) fence: Option<OwnedFd>,
     pub(super) rendered_at: Option<Instant>,
     pub(super) feedback: Vec<crate::surface_feedback::SurfaceFeedback>,
+    pub(super) direct: Option<denial_stagecraft::plane_candidates::Direct>,
 }
 
 impl OutputBufferBroker {
@@ -164,6 +170,7 @@ impl OutputBufferBroker {
                     ready_transaction: 0,
                     feedback: Vec::new(),
                     request: None,
+                    direct: None,
                 })
                 .collect();
             pools.push(OutputBufferPool {
@@ -206,6 +213,7 @@ impl OutputBufferBroker {
                     slot.rendered_at = None;
                     slot.ready_transaction = 0;
                     slot.request = None;
+                    slot.direct = None;
                     retired += 1;
                 }
             }
@@ -344,6 +352,7 @@ impl OutputBufferBroker {
         slot.ready_damage = None;
         slot.rendered_at = None;
         slot.ready_transaction = 0;
+        slot.direct = None;
         slot.request = Some(authorization.request);
         Ok(slot.framebuffer)
     }
@@ -434,6 +443,7 @@ impl OutputBufferBroker {
         slot.fence = completion.fence;
         slot.rendered_at = completion.rendered_at;
         slot.feedback = completion.feedback;
+        slot.direct = completion.direct;
         slot.ready_transaction = self.transaction;
         true
     }
@@ -478,6 +488,7 @@ impl OutputBufferBroker {
                 raster_transaction,
                 request,
                 feedback: std::mem::take(&mut slot.feedback),
+                direct: slot.direct.take(),
             });
         }
         outputs
@@ -642,6 +653,7 @@ mod capture_tests {
                 fence: Some(final_fence),
                 rendered_at: None,
                 feedback: Vec::new(),
+                direct: None,
             },
         ));
         let mut ready = broker.finish_transfer(framebuffer);
@@ -832,6 +844,7 @@ mod capture_tests {
                     fence: None,
                     rendered_at: None,
                     feedback: Vec::new(),
+                    direct: None,
                 },
             ));
             let ready = broker.finish_transaction().pop().unwrap();

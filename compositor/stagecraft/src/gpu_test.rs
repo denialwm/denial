@@ -244,6 +244,7 @@ fn empty_staged(view_id: i64) -> super::Staged {
         shown_textures: Vec::new(),
         hidden_textures: Vec::new(),
         full_cover: None,
+        direct: None,
     }
 }
 

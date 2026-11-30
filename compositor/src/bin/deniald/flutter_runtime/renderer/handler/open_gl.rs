@@ -915,6 +915,7 @@ impl OpenGlHandler for FlutterGlHandler {
             // into this buffer.
             // Some(None): composed, and already complete.
             let mut added_damage = None;
+            let mut direct = None;
             let composed = match self.composer_take_staged(view_id) {
                 Some(staged) => match self.composer_submit(
                     staged,
@@ -924,8 +925,9 @@ impl OpenGlHandler for FlutterGlHandler {
                         buffer: frame.buffer_damage,
                     },
                 ) {
-                    Ok(submitted) => {
+                    Ok((submitted, frame_direct)) => {
                         added_damage = submitted.added;
+                        direct = frame_direct;
                         Some(submitted.completion)
                     }
                     Err(()) => return false,
@@ -964,6 +966,16 @@ impl OpenGlHandler for FlutterGlHandler {
                 .iter()
                 .find(|target| target.render_framebuffer == framebuffer)
                 .is_some_and(|target| target.needs_blit());
+            if direct.is_some() && (needs_blit || self.transfers.contains_key(&framebuffer)) {
+                // The display reads a copy of this buffer, which a direct
+                // frame drew only in part: never again this session.
+                denial_stagecraft::plane_candidates::disable("output buffer copied for scanout");
+                self.composer_wait_idle();
+                let sampled = self.seal_sampled_buffers();
+                self.gles_finish();
+                let _ = self.publish_sampled_buffer_release(None, sampled);
+                return false;
+            }
             // GLES already waits for the submission (composer_submit), so the
             // copy to scanout reads what Vulkan drew.
             let scanout_area = {
@@ -1087,6 +1099,7 @@ impl OpenGlHandler for FlutterGlHandler {
                                 fence: Some(final_fence),
                                 rendered_at,
                                 feedback: sampled_feedback,
+                                direct: None,
                             };
                             if !broker.mark_ready_with_feedback(view_id, framebuffer,
                                 &frame_damage, &buffer_damage, completion) {
@@ -1132,6 +1145,7 @@ impl OpenGlHandler for FlutterGlHandler {
                     fence,
                     rendered_at,
                     feedback: sampled_feedback,
+                    direct,
                 },
             ) {
                 error!(

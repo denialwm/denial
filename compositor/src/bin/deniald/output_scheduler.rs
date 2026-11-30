@@ -26,6 +26,7 @@ mod hardware_cursor;
 #[path = "output_scheduler/plane_probe.rs"]
 mod plane_probe;
 use delivery_trace::{DeliveryFrame, DeliveryTrace, Outcome as DeliveryOutcome};
+use denial_stagecraft::plane_candidates;
 pub(crate) use hardware_cursor::CursorSprite;
 use hardware_cursor::HardwareCursor;
 use plane_probe::PlaneProbe;
@@ -74,6 +75,32 @@ struct OutputFrame {
     request: OutputFrameRequest,
     submitted_at: Instant,
     feedback: Vec<crate::surface_feedback::SurfaceFeedback>,
+    /// A direct frame: the cover on the primary plane, the output buffer's
+    /// region above it on an overlay plane.
+    direct: Option<DirectHold>,
+}
+
+/// A direct frame's client buffer and its framebuffer. Held while the frame
+/// is on its way and on screen, so the client gets the buffer back only once
+/// the flip replacing it completes.
+struct DirectHold {
+    direct: denial_stagecraft::plane_candidates::Direct,
+    framebuffer: Option<Arc<crate::kms_state::ScanoutFramebuffer>>,
+}
+
+impl std::fmt::Debug for DirectHold {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DirectHold")
+            .field("direct", &self.direct)
+            .field(
+                "framebuffer",
+                &self
+                    .framebuffer
+                    .as_ref()
+                    .map(|framebuffer| framebuffer.handle()),
+            )
+            .finish()
+    }
 }
 
 /// How long recent frames took from their tick to the end of rendering. It
@@ -422,6 +449,10 @@ struct OutputPipeline {
     output_id: OutputId,
     scanout_index: usize,
     scanning: usize,
+    /// The frame on screen is direct: its client buffer, held.
+    scanning_direct: Option<DirectHold>,
+    /// Whether the last commit queued left the overlay plane on.
+    overlay_on: bool,
     /// Where the frame on screen shows the cursor.
     scanning_cursor: FrameCursor,
     frames: OutputPipelineFrames,
@@ -1317,6 +1348,8 @@ impl OutputScheduler {
                 || pipeline.wake_modeset.is_some()
                 || pipeline.frames.in_flight.is_some()
                 || pipeline.frames.ready.is_some()
+                // The refresh would show the output buffer, not the client's.
+                || pipeline.scanning_direct.is_some()
                 || now.saturating_duration_since(pipeline.last_scanout_at) < hold
             {
                 continue;
@@ -1384,9 +1417,10 @@ impl OutputScheduler {
         let Some(c) = p.cursor.as_mut() else {
             return;
         };
+        // A flip would show the output buffer over a direct frame's client.
         let flip = p
             .vrr_hold
-            .and(p.wake_modeset.is_none().then_some(()))
+            .and((p.wake_modeset.is_none() && p.scanning_direct.is_none()).then_some(()))
             .and_then(|()| {
                 Some((
                     scanouts.get(p.scanout_index)?,
@@ -1449,6 +1483,8 @@ impl OutputScheduler {
                     output_id: scanout.output.id,
                     scanout_index,
                     scanning: pool.current,
+                    scanning_direct: None,
+                    overlay_on: false,
                     scanning_cursor: FrameCursor::Absent,
                     frames: OutputPipelineFrames::default(),
                     powering_off: false,
@@ -1605,6 +1641,7 @@ impl OutputScheduler {
             raster_transaction: _,
             request,
             feedback,
+            direct,
         } = output;
         if let Some(audit) = self.audit.as_mut() {
             let audit_index = fence_pool_index * self.audit_stride + index;
@@ -1631,6 +1668,10 @@ impl OutputScheduler {
                     request,
                     submitted_at: Instant::now(),
                     feedback,
+                    direct: direct.map(|direct| DirectHold {
+                        direct,
+                        framebuffer: None,
+                    }),
                 })
                 .expect("prevalidated output Ready slot changed during publication");
         } else {
@@ -1751,12 +1792,29 @@ impl OutputScheduler {
                         .iter_mut()
                         .find(|p| p.frames.scheduled_commit() == Some(id))
                         .ok_or("rejected cursor commit has no scheduled frame")?;
-                    if let Some(c) = p.cursor.as_mut() {
+                    // A flip that carried a direct frame: the planes, not
+                    // the cursor, are what the display refused.
+                    let direct = if let Some(InFlightFrame::Scheduled(scheduled)) =
+                        &p.frames.in_flight
+                        && let Some(hold) = &scheduled.frame.direct
+                    {
+                        warn!(%failure, "planes: the display refused a direct frame");
+                        denial_stagecraft::plane_candidates::refuse(
+                            &hold.direct.buffer,
+                            "a direct flip was refused",
+                        );
+                        true
+                    } else {
+                        false
+                    };
+                    if !direct && let Some(c) = p.cursor.as_mut() {
                         c.submission_rejected(&failure);
                     }
                     p.frames.in_flight.take();
                     runtime.release_output(p.output_id, id.frame)?;
-                    runtime.select_cursor_planes(Vec::new());
+                    if !direct {
+                        runtime.select_cursor_planes(Vec::new());
+                    }
                 }
                 volition::Event::Stalled(failure) => {
                     // Keep the pending frame and its Flutter ownership intact.
@@ -1788,12 +1846,80 @@ impl OutputScheduler {
             &mut self.delivery_trace,
         );
         let mut directly_submitted = Vec::new();
+        // A capture reads the output buffer, and a wake commits it: frames
+        // drawn meanwhile are composed whole.
+        plane_candidates::block(
+            plane_candidates::Block::Output,
+            events
+                .wayland
+                .as_ref()
+                .is_some_and(|frontend| frontend.has_pending_screencopies())
+                || pipelines
+                    .iter()
+                    .any(|pipeline| pipeline.wake_modeset.is_some() || pipeline.wake_frame_pending),
+        );
         for (pipeline_index, pipeline) in pipelines.iter_mut().enumerate() {
             if pipeline.powering_off
                 || pipeline.frames.in_flight.is_some()
                 || pipeline.frames.ready.is_none()
             {
                 continue;
+            }
+            if let Some(hold) = pipeline
+                .frames
+                .ready
+                .as_mut()
+                .and_then(|frame| frame.direct.as_mut())
+                && hold.framebuffer.is_none()
+            {
+                let imported = scanouts
+                    .get(pipeline.scanout_index)
+                    .ok_or_else(|| "the output has no scanout".to_owned())
+                    .and_then(|scanout| {
+                        if hold.direct.overlay.is_some() && !pipeline.planes.has_overlay() {
+                            return Err("no overlay plane was tried".to_owned());
+                        }
+                        pipeline
+                            .planes
+                            .framebuffer(scanout, &hold.direct.buffer.dmabuf)
+                    });
+                match imported {
+                    Ok(framebuffer) => hold.framebuffer = Some(framebuffer),
+                    Err(error) => {
+                        // Its output buffer holds only the region above the
+                        // cover: show nothing of it, and compose this
+                        // buffer's shape from now on.
+                        warn!(%error, "planes: cannot show a direct frame");
+                        plane_candidates::refuse(
+                            &hold.direct.buffer,
+                            "a direct frame could not be shown",
+                        );
+                        let fence_pool_index = ready_fences
+                            .iter()
+                            .position(|pool| pool.output_id == pipeline.output_id)
+                            .ok_or("output pipeline lost its render-fence pool")?;
+                        let stale = pipeline
+                            .frames
+                            .take_ready()
+                            .expect("checked direct output frame");
+                        if let Some(trace) = delivery_trace.as_mut() {
+                            trace.finish(
+                                stale.delivery,
+                                DeliveryOutcome::InvalidWakeOrFingerprint,
+                                None,
+                                None,
+                                None,
+                            );
+                        }
+                        discard_ready_frame(
+                            runtime,
+                            pipeline.output_id,
+                            &mut ready_fences[fence_pool_index].slots,
+                            stale,
+                        )?;
+                        continue;
+                    }
+                }
             }
             let frame = pipeline
                 .frames
@@ -1813,6 +1939,9 @@ impl OutputScheduler {
                 || (pipeline.wake_frame_pending
                     && !events.fingerprint.exclusive_for(pipeline.output_id)
                     && !runtime.permits_wake_frame(frame.request.lock_frame_token))
+                // A wake commits the output buffer, which a direct frame
+                // drew only in part.
+                || (pipeline.wake_modeset.is_some() && frame.direct.is_some())
             {
                 let stale = pipeline
                     .frames
@@ -1835,10 +1964,16 @@ impl OutputScheduler {
                 )?;
                 continue;
             }
-            if let Some(scanout) = scanouts.get(pipeline.scanout_index) {
-                pipeline
-                    .planes
-                    .check(scanout, ready_fences[fence_pool_index].render_view_id);
+            if let (Some(scanout), Some(pool)) = (
+                scanouts.get(pipeline.scanout_index),
+                swapchains.for_output(pipeline.output_id),
+            ) {
+                pipeline.planes.check(
+                    scanout,
+                    ready_fences[fence_pool_index].render_view_id,
+                    (pool.size.width, pool.size.height),
+                    swapchains.framebuffer(pipeline.output_id, pipeline.scanning),
+                );
             }
             let ready_fence = ready_fences[fence_pool_index]
                 .slots
@@ -1940,21 +2075,62 @@ impl OutputScheduler {
             let submit_lead = kms_submit_lead(blanking, frame.request.tick.nominal_interval);
             let queued_at = frame.delivery.is_some().then(Instant::now);
             let hardware = frame.request.hardware_cursor();
-            let request = pipeline
+            let mut request = pipeline
                 .cursor
                 .as_ref()
                 .and_then(|cursor| cursor.update(hardware))
                 .map(|cursor| pipeline.request.with_cursor(cursor));
+            // A direct frame: the client's buffer on the primary plane, the
+            // output buffer's region above it on the overlay.
+            let direct = frame.direct.as_ref().map(|hold| {
+                let client = hold
+                    .framebuffer
+                    .as_ref()
+                    .expect("a direct frame's framebuffer is made before its commit");
+                (
+                    client.handle(),
+                    hold.direct.overlay,
+                    hold.direct.buffer.target[3],
+                )
+            });
+            let scanout = &scanouts[pipeline.scanout_index];
+            let overlay = match direct {
+                Some((_, Some(rect), height)) => pipeline.planes.overlay_commit(
+                    scanout,
+                    Some((framebuffer, plane_probe::memory_rect(rect, height as u32))),
+                ),
+                _ if pipeline.overlay_on => pipeline.planes.overlay_commit(scanout, None),
+                _ => None,
+            };
+            if let Some(overlay) = overlay {
+                request = Some(
+                    request
+                        .as_ref()
+                        .unwrap_or(&pipeline.request)
+                        .with_cursor(overlay),
+                );
+            }
+            if direct.is_some() {
+                // A refusal turns planes off instead of failing Denial.
+                request = Some(
+                    request
+                        .unwrap_or_else(|| pipeline.request.clone())
+                        .optional(),
+                );
+            }
             let submission = presentation.submit_for_target_with_lead(
                 commit,
                 request.as_ref().unwrap_or(&pipeline.request),
-                framebuffer,
+                direct.map_or(framebuffer, |(client, _, _)| client),
                 presentation_target,
                 submit_lead,
             )?;
             if submission == Submission::Queued {
                 if let Some(c) = pipeline.cursor.as_mut() {
                     c.scheduled(hardware);
+                }
+                if let Some(overlay) = overlay {
+                    pipeline.overlay_on = overlay.values[0] != 0;
                 }
                 pipeline.frames.schedule_ready(commit, queued_at)?;
                 ready_fence.release_user()?;
@@ -2060,6 +2236,9 @@ impl OutputScheduler {
                 c.presented(presented.request.hardware_cursor());
             }
             pipeline.scanning = presented.index;
+            let direct = presented.direct.is_some();
+            // The previous direct frame's client buffer goes back now.
+            pipeline.scanning_direct = presented.direct;
             pipeline.scanning_cursor = presented.request.cursor;
             pipeline.last_scanout_at = Instant::now();
             if let Err(error) = runtime.release_output(pipeline.output_id, previous) {
@@ -2067,7 +2246,9 @@ impl OutputScheduler {
                 break;
             }
             swapchains.present(pipeline.output_id, presented.index)?;
-            if let Some(frontend) = events.wayland.as_mut() {
+            // A direct frame's output buffer is not the screen: a capture
+            // waits for the next composed frame (`plane_candidates::block`).
+            if !direct && let Some(frontend) = events.wayland.as_mut() {
                 frontend
                     .screencopy_output_presented(pipeline.output_id, presented.capture_revision);
             }
@@ -2398,7 +2579,10 @@ impl OutputScheduler {
         self.pipelines
             .iter()
             .filter(|pipeline| !pipeline.powering_off)
-            .all(|pipeline| pipeline.scanning_cursor.serves(wants_cursor))
+            // A direct frame's output buffer is not what the screen shows.
+            .all(|pipeline| {
+                pipeline.scanning_cursor.serves(wants_cursor) && pipeline.scanning_direct.is_none()
+            })
     }
 
     pub(super) fn stable_framebuffer_index(&self, output: OutputId) -> Option<usize> {
@@ -2463,6 +2647,8 @@ impl OutputScheduler {
             output_id: output.output.id,
             scanout_index,
             scanning: framebuffer_index,
+            scanning_direct: None,
+            overlay_on: false,
             scanning_cursor: FrameCursor::Absent,
             frames: OutputPipelineFrames::default(),
             powering_off: false,

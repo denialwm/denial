@@ -7,6 +7,7 @@ use super::stagecraft::{
 };
 use super::*;
 use denial_flutter_engine::scene::{Rect, SceneSource, SliceKey};
+use denial_stagecraft::plane_candidates::Direct;
 
 /// The composer when Vulkan opens the raster context's GPU: the shell then
 /// renders with Vulkan too. Otherwise everything renders with GLES.
@@ -419,14 +420,31 @@ impl FlutterGlHandler {
     }
 
     /// Draws a staged frame into `framebuffer`: its completion fence (None
-    /// when it already completed), or Err when the frame is lost.
+    /// when it already completed), or Err when the frame is lost. A direct
+    /// frame (block 3) draws only its overlay region, nothing without one,
+    /// and comes back with how it goes direct.
     pub(super) fn composer_submit(
         &self,
         mut staged: Staged,
         framebuffer: u32,
         damage: FrameDamage<'_>,
-    ) -> Result<Submitted, ()> {
+    ) -> Result<(Submitted, Option<Direct>), ()> {
         let composer: &SceneComposer = self.scene_composer.as_ref().ok_or(())?;
+        let direct = staged.direct().cloned();
+        if direct
+            .as_ref()
+            .is_some_and(|direct| direct.overlay.is_none())
+        {
+            // Nothing lies above the client: nothing to draw.
+            self.composer_sampled_by_frame(&staged);
+            return Ok((
+                Submitted {
+                    completion: None,
+                    added: None,
+                },
+                direct,
+            ));
+        }
         let wait = match composer.producer_wait() {
             ProducerWait::None => None,
             ProducerWait::Existing(fence) => Some(fence),
@@ -449,40 +467,14 @@ impl FlutterGlHandler {
         };
         match composer.submit(&mut staged, framebuffer, damage, wait) {
             Ok(submitted) => {
-                if staged.shows_cursor() {
-                    self.record_cursor_submit();
-                }
                 // Every later GLES command, whatever it samples (cached
                 // client images included) and whichever output it renders,
                 // runs after this submission: one GPU-side wait.
                 if let Some(completion) = &submitted.completion {
                     self.composer_gles_owe(completion);
                 }
-                for client in staged.clients {
-                    if let ExternalTextureSource::Dmabuf {
-                        buffer_guard: Some(guard),
-                        ..
-                    } = &client.source
-                    {
-                        self.record_sampled_buffer(
-                            client.texture_id,
-                            client.generation,
-                            guard.clone(),
-                        );
-                    }
-                    self.record_sampled_feedback(client.source.feedback());
-                    self.mark_external_texture_sampled(client.texture_id, client.generation);
-                }
-                // Merged windows shown again from their image: their inputs
-                // reach the screen, but the GPU read them earlier.
-                for client in staged.credits {
-                    self.record_sampled_feedback(client.source.feedback());
-                    self.mark_external_texture_sampled(client.texture_id, client.generation);
-                }
-                for client in staged.omitted {
-                    self.mark_external_texture_sampled(client.texture_id, client.generation);
-                }
-                Ok(submitted)
+                self.composer_sampled_by_frame(&staged);
+                Ok((submitted, direct))
             }
             Err(error) => {
                 if composer.broken() {
@@ -492,6 +484,34 @@ impl FlutterGlHandler {
                 }
                 Err(())
             }
+        }
+    }
+
+    /// What a frame's clients learn once it is submitted: their buffers are
+    /// held until the frame's fence, and their frames were shown.
+    fn composer_sampled_by_frame(&self, staged: &Staged) {
+        if staged.shows_cursor() {
+            self.record_cursor_submit();
+        }
+        for client in &staged.clients {
+            if let ExternalTextureSource::Dmabuf {
+                buffer_guard: Some(guard),
+                ..
+            } = &client.source
+            {
+                self.record_sampled_buffer(client.texture_id, client.generation, guard.clone());
+            }
+            self.record_sampled_feedback(client.source.feedback());
+            self.mark_external_texture_sampled(client.texture_id, client.generation);
+        }
+        // Merged windows shown again from their image: their inputs reach
+        // the screen, but the GPU read them earlier.
+        for client in &staged.credits {
+            self.record_sampled_feedback(client.source.feedback());
+            self.mark_external_texture_sampled(client.texture_id, client.generation);
+        }
+        for client in &staged.omitted {
+            self.mark_external_texture_sampled(client.texture_id, client.generation);
         }
     }
 

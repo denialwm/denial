@@ -31,6 +31,10 @@ use smithay::reexports::drm::control::{
 use crate::topology::PixelRect;
 
 const MAX_ATOMIC_PLANE_PROPERTIES: usize = 7;
+/// The primary plane and up to two planes of ten properties: the cursor and
+/// a direct frame's overlay.
+const MAX_PLANES: usize = 3;
+const MAX_REQUEST_PROPERTIES: usize = MAX_ATOMIC_PLANE_PROPERTIES + 10 * (MAX_PLANES - 1);
 /// Submit far enough ahead of the target for the driver to latch the atomic
 /// state for that edge.  The ioctl itself is cheap, but several DRM drivers
 /// close their scanout latch materially earlier than the physical vblank.
@@ -103,24 +107,29 @@ impl CursorCommit {
 /// be retained by Denial and cloned into a Volition lookahead job.
 #[derive(Clone, Debug)]
 pub struct PlaneCommit {
-    objects: [u32; 2],
-    property_counts: [u32; 2],
-    properties: [u32; MAX_ATOMIC_PLANE_PROPERTIES + 10],
-    values: [u64; MAX_ATOMIC_PLANE_PROPERTIES + 10],
+    objects: [u32; MAX_PLANES],
+    property_counts: [u32; MAX_PLANES],
+    properties: [u32; MAX_REQUEST_PROPERTIES],
+    values: [u64; MAX_REQUEST_PROPERTIES],
     property_count: usize,
     fence_index: Option<usize>,
+    /// A refusal reports `Event::CursorRejected` rather than failing: the
+    /// commit carries something the compositor can show without (a direct
+    /// frame's buffers).
+    optional: bool,
 }
 
 impl PlaneCommit {
     pub fn new(plane: plane::Handle, properties: PlaneProperties, source: PixelRect) -> Self {
         let plane: RawResourceHandle = plane.into();
         let mut request = Self {
-            objects: [u32::from(plane), 0],
-            property_counts: [0; 2],
-            properties: [0; MAX_ATOMIC_PLANE_PROPERTIES + 10],
-            values: [0; MAX_ATOMIC_PLANE_PROPERTIES + 10],
+            objects: [u32::from(plane), 0, 0],
+            property_counts: [0; MAX_PLANES],
+            properties: [0; MAX_REQUEST_PROPERTIES],
+            values: [0; MAX_REQUEST_PROPERTIES],
             property_count: 0,
             fence_index: None,
+            optional: false,
         };
         request.push(properties.framebuffer, 0);
         request.push(properties.source_x, u64::from(source.x) << 16);
@@ -146,16 +155,37 @@ impl PlaneCommit {
         self.property_count += 1;
     }
 
+    /// The planes the request names.
+    fn planes(&self) -> usize {
+        self.property_counts
+            .iter()
+            .take_while(|&&count| count != 0)
+            .count()
+    }
+
+    /// The request with `cursor` (any plane of ten properties: the cursor
+    /// or an overlay) added as its next plane.
     pub fn with_cursor(&self, cursor: CursorCommit) -> Self {
         let mut request = self.clone();
-        request.objects[1] = cursor.plane.object.into();
-        request.property_counts[1] = 10;
+        let slot = request.planes();
+        assert!(
+            slot < MAX_PLANES,
+            "an atomic request names at most {MAX_PLANES} planes"
+        );
+        request.objects[slot] = cursor.plane.object.into();
+        request.property_counts[slot] = 10;
         let end = request.property_count + 10;
         request.properties[request.property_count..end]
             .copy_from_slice(&cursor.plane.properties.map(u32::from));
         request.values[request.property_count..end].copy_from_slice(&cursor.values);
         request.property_count = end;
         request
+    }
+
+    /// The request, marked as carrying a direct frame (`optional`).
+    pub fn optional(mut self) -> Self {
+        self.optional = true;
+        self
     }
 
     /// Shows `framebuffer` again outside the lookahead, with a cursor
@@ -178,7 +208,7 @@ impl PlaneCommit {
         if let Some(index) = request.fence_index {
             request.values[index] = u64::MAX;
         }
-        let planes = if cursor.is_some() { 2 } else { 1 };
+        let planes = request.planes();
         let count = request.property_count;
         drm_mode::atomic_commit(
             drm,
@@ -195,7 +225,7 @@ impl PlaneCommit {
         if let Some(index) = self.fence_index {
             self.values[index] = u64::MAX;
         }
-        let objects = if self.property_counts[1] == 0 { 1 } else { 2 };
+        let objects = self.planes();
         drm_mode::atomic_commit(
             drm,
             commit_flags().bits(),
@@ -541,10 +571,11 @@ fn run_scheduler(
                 },
             ),
             Err(source)
-                if scheduled.job.request.property_counts[1] != 0
-                    && scheduled.job.request.values
-                        [scheduled.job.request.property_counts[0] as usize]
-                        != 0
+                if (scheduled.job.request.optional
+                    || scheduled.job.request.property_counts[1] != 0
+                        && scheduled.job.request.values
+                            [scheduled.job.request.property_counts[0] as usize]
+                            != 0)
                     && !is_retryable_lookahead_error(&source) =>
             {
                 finish_job(
@@ -778,13 +809,16 @@ mod submit_lead_tests {
             [0; 10],
         ] {
             let joined = primary.with_cursor(CursorCommit { plane, values });
-            assert_eq!(joined.objects, [1, 9]);
-            assert_eq!(joined.property_counts, [7, 10]);
+            assert_eq!(joined.objects, [1, 9, 0]);
+            assert_eq!(joined.property_counts, [7, 10, 0]);
             assert_eq!(joined.property_count, 17);
             assert_eq!(joined.fence_index, primary.fence_index);
             assert_eq!(&joined.values[..7], &primary.values[..7]);
-            assert_eq!(&joined.values[7..], &values);
-            assert_eq!(primary.property_counts, [7, 0]);
+            assert_eq!(&joined.values[7..17], &values);
+            assert_eq!(primary.property_counts, [7, 0, 0]);
+            let both = joined.with_cursor(CursorCommit { plane, values });
+            assert_eq!(both.property_counts, [7, 10, 10]);
+            assert_eq!(both.planes(), 3);
         }
     }
 

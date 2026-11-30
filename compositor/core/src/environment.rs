@@ -53,13 +53,18 @@ pub enum Planes {
     /// Composition only; which client would go on a plane, and whether the
     /// display accepts it, is logged.
     Observe,
+    /// As observe, and a full-screen client the display accepts goes on the
+    /// primary plane (block 3).
+    On,
 }
 
-/// `DENIAL_PLANES`: `off` or `observe` (the default while block 2 runs).
+/// `DENIAL_PLANES`: `off`, `observe` (the default while the blocks are
+/// proved) or `on`.
 pub fn planes() -> Planes {
     static PLANES: std::sync::OnceLock<Planes> = std::sync::OnceLock::new();
     *PLANES.get_or_init(|| match var("DENIAL_PLANES").as_deref().map(str::trim) {
         Ok("off") => Planes::Off,
+        Ok("on") => Planes::On,
         _ => Planes::Observe,
     })
 }

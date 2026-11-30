@@ -1,16 +1,32 @@
-//! Direct scanout, block 2 (`docs/direct_scanout_plan.md`): lists each
-//! output's planes once, and tries each new arrangement Stagecraft observed
-//! (`denial_stagecraft::plane_candidates`) with `TEST_ONLY`, which never
-//! changes what the display shows. Logs only.
+//! Direct scanout (`docs/direct_scanout_plan.md`). Lists each output's
+//! planes once. Observing (block 2), it tries each new arrangement
+//! Stagecraft observed (`denial_stagecraft::plane_candidates`) with
+//! `TEST_ONLY`, which never changes what the display shows, and logs it.
+//! With planes on (block 3), it tries each new direct arrangement as it
+//! would be committed, the cover on the primary plane and the region above
+//! it on an overlay plane, and tells Stagecraft which it may draw direct;
+//! it also holds the framebuffers of client buffers and the overlay plane.
 use super::*;
+use crate::kms_state::{ScanoutFramebuffer, framebuffer_from_client_dmabuf, opaque_fourcc};
 use crate::{AtomicCommitFlags, ControlDevice, DrmDeviceFd, RawResourceHandle};
-use denial_stagecraft::plane_candidates::{self, Cover, PlaneBuffer};
+use denial_core::environment::{Planes, planes};
+use denial_stagecraft::plane_candidates::{self, Cover, Direct, PlaneBuffer};
+use smithay::backend::allocator::dmabuf::{Dmabuf, WeakDmabuf};
+use smithay::backend::allocator::gbm::GbmDevice;
 use smithay::backend::allocator::{Buffer as _, Format};
-use smithay::backend::drm::PlaneInfo;
-use smithay::reexports::drm::control::{atomic::AtomicModeReq, plane};
+use smithay::backend::drm::{PlaneClaim, PlaneInfo};
+use smithay::reexports::drm::control::{atomic::AtomicModeReq, framebuffer, plane, property};
 
 /// Arrangements tried, kept so each is tried and logged once.
 const TRIED: usize = 256;
+/// Framebuffers kept for client buffers: a game's swapchain and a few more.
+const FRAMEBUFFERS: usize = 16;
+/// Direct arrangements `TEST_ONLY` refuses in a row before planes are off.
+const REFUSALS: u32 = 8;
+/// A plane's properties for a buffer, in Volition's cursor plane order.
+const PLANE_PROPERTIES: [&str; 10] = [
+    "FB_ID", "CRTC_ID", "SRC_X", "SRC_Y", "SRC_W", "SRC_H", "CRTC_X", "CRTC_Y", "CRTC_W", "CRTC_H",
+];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Shape {
@@ -33,30 +49,113 @@ impl Shape {
     }
 }
 
+/// The overlay plane direct frames show the region above the cover on.
+struct Overlay {
+    plane: volition::CursorPlane,
+    _claim: PlaneClaim,
+}
+
 #[derive(Default)]
 pub(super) struct PlaneProbe {
     /// The last arrangement serial tried.
     seen: u64,
     tried: Vec<Shape>,
+    /// Client buffers' framebuffers, imported once each, oldest first.
+    framebuffers: Vec<(WeakDmabuf, Arc<ScanoutFramebuffer>)>,
+    /// Imports them (`framebuffer_from_client_dmabuf`), made on first use.
+    gbm: Option<GbmDevice<DrmDeviceFd>>,
+    overlay: Option<Overlay>,
+    /// Direct arrangements refused in a row.
+    refusals: u32,
 }
 
 impl PlaneProbe {
     pub(super) fn new(scanout: &Scanout) -> Self {
-        if denial_core::environment::planes() == denial_core::environment::Planes::Observe {
+        if planes() != Planes::Off {
             list_planes(scanout);
         }
         Self::default()
     }
 
-    /// Tries the arrangement `view` last observed, when it is new.
-    pub(super) fn check(&mut self, scanout: &Scanout, view: RenderViewId) {
-        if denial_core::environment::planes() != denial_core::environment::Planes::Observe {
+    /// The framebuffer showing `dmabuf`, opaque (a cover's pixels are), made
+    /// on first use and kept while the buffer lives.
+    pub(super) fn framebuffer(
+        &mut self,
+        scanout: &Scanout,
+        dmabuf: &Dmabuf,
+    ) -> Result<Arc<ScanoutFramebuffer>, String> {
+        self.framebuffers.retain(|(buffer, _)| !buffer.is_gone());
+        if let Some((_, framebuffer)) = self
+            .framebuffers
+            .iter()
+            .find(|(buffer, _)| buffer.upgrade().as_ref() == Some(dmabuf))
+        {
+            return Ok(framebuffer.clone());
+        }
+        let fd = scanout.surface.device_fd();
+        let gbm = match &mut self.gbm {
+            Some(gbm) => gbm,
+            empty => empty.insert(
+                GbmDevice::new(fd.clone()).map_err(|error| format!("no GBM device: {error}"))?,
+            ),
+        };
+        let code = opaque_fourcc(dmabuf.format().code);
+        let framebuffer = framebuffer_from_client_dmabuf(fd, gbm, dmabuf, code)
+            .map_err(|error| format!("no framebuffer: {error}"))?;
+        let framebuffer = Arc::new(framebuffer);
+        if self.framebuffers.len() == FRAMEBUFFERS {
+            self.framebuffers.remove(0);
+        }
+        self.framebuffers.push((dmabuf.weak(), framebuffer.clone()));
+        Ok(framebuffer)
+    }
+
+    /// Whether direct frames have an overlay plane.
+    pub(super) fn has_overlay(&self) -> bool {
+        self.overlay.is_some()
+    }
+
+    /// The overlay plane's part of a commit: `framebuffer`'s `rect` (memory
+    /// rows, the same on screen), or the plane off. None while direct frames
+    /// have not needed an overlay.
+    pub(super) fn overlay_commit(
+        &self,
+        scanout: &Scanout,
+        shown: Option<(framebuffer::Handle, [i32; 4])>,
+    ) -> Option<volition::CursorCommit> {
+        let overlay = self.overlay.as_ref()?;
+        Some(volition::CursorCommit {
+            plane: overlay.plane,
+            values: shown.map_or([0; 10], |(framebuffer, rect)| {
+                plane_values(scanout, framebuffer, rect.map(|v| v as f32), rect)
+            }),
+        })
+    }
+
+    /// Tries the arrangement `view` last observed, when it is new: on its
+    /// own while observing, as a direct frame with planes on. `size` is the
+    /// output's, `shown` the framebuffer on screen (the overlay's stand-in).
+    pub(super) fn check(
+        &mut self,
+        scanout: &Scanout,
+        view: RenderViewId,
+        size: (u32, u32),
+        shown: Option<framebuffer::Handle>,
+    ) {
+        let mode = planes();
+        if mode == Planes::Off {
             return;
         }
         let Some((serial, observed)) = plane_candidates::changed(view.get(), self.seen) else {
             return;
         };
         self.seen = serial;
+        if mode == Planes::On {
+            if let (Some(direct), Some(shown)) = (observed.cover.direct(size), shown) {
+                self.try_direct(scanout, view, serial, &direct, size, shown);
+            }
+            return;
+        }
         let planes = scanout.surface.planes();
         if let Cover::Buffer { buffer, .. } = &observed.cover {
             let primary = planes
@@ -66,7 +165,7 @@ impl PlaneProbe {
             if let Some(primary) = primary
                 && self.first(Shape::of(buffer, false))
             {
-                let result = try_aligned(scanout, primary, buffer);
+                let result = try_aligned(self, scanout, primary, buffer);
                 report(scanout, "primary", buffer, &result);
             }
         }
@@ -80,13 +179,112 @@ impl PlaneProbe {
                 video.buffer.modifier()
             ));
             for overlay in &planes.overlay {
-                result = try_aligned(scanout, overlay, &video.buffer);
+                result = try_aligned(self, scanout, overlay, &video.buffer);
                 if result.is_ok() {
                     break;
                 }
             }
             report(scanout, "overlay", &video.buffer, &result);
         }
+    }
+
+    /// Tries `direct` as it would be committed; on success Stagecraft may
+    /// draw this arrangement direct.
+    fn try_direct(
+        &mut self,
+        scanout: &Scanout,
+        view: RenderViewId,
+        serial: u64,
+        direct: &Direct,
+        size: (u32, u32),
+        shown: framebuffer::Handle,
+    ) {
+        let result = self.test_direct(scanout, direct, size, shown);
+        match &result {
+            Ok(plane) => {
+                self.refusals = 0;
+                plane_candidates::accept(view.get(), serial);
+                info!(
+                    output = scanout.output.name,
+                    overlay = ?plane,
+                    "planes: TEST_ONLY accepts direct {}",
+                    direct.buffer
+                );
+            }
+            Err(error) => {
+                self.refusals += 1;
+                info!(
+                    output = scanout.output.name,
+                    %error,
+                    "planes: TEST_ONLY refuses direct {}",
+                    direct.buffer
+                );
+                if self.refusals == REFUSALS {
+                    plane_candidates::disable("TEST_ONLY refused direct arrangements in a row");
+                }
+            }
+        }
+    }
+
+    /// The overlay plane a direct arrangement needs, when it needs one.
+    fn test_direct(
+        &mut self,
+        scanout: &Scanout,
+        direct: &Direct,
+        size: (u32, u32),
+        shown: framebuffer::Handle,
+    ) -> Result<Option<u32>, String> {
+        let buffer = &direct.buffer;
+        let primary = scanout.surface.plane();
+        let framebuffer = self.framebuffer(scanout, &buffer.dmabuf)?;
+        let fd = scanout.surface.device_fd();
+        let mut request = AtomicModeReq::new();
+        add_plane(
+            &mut request,
+            fd,
+            primary,
+            plane_values(scanout, framebuffer.handle(), buffer.source, buffer.target),
+        )?;
+        let Some(rect) = direct.overlay else {
+            if let Some(overlay) = &self.overlay {
+                add_plane(&mut request, fd, overlay.plane.object, [0; 10])?;
+            }
+            fd.atomic_commit(AtomicCommitFlags::TEST_ONLY, request)
+                .map_err(|error| error.to_string())?;
+            return Ok(None);
+        };
+        let rect = memory_rect(rect, size.1);
+        let values = plane_values(scanout, shown, rect.map(|v| v as f32), rect);
+        if let Some(overlay) = &self.overlay {
+            let mut request = request;
+            add_plane(&mut request, fd, overlay.plane.object, values)?;
+            fd.atomic_commit(AtomicCommitFlags::TEST_ONLY, request)
+                .map_err(|error| error.to_string())?;
+            return Ok(Some(u32::from(overlay.plane.object)));
+        }
+        let mut error = "no overlay plane".to_owned();
+        for info in &scanout.surface.planes().overlay {
+            let mut attempt = request.clone();
+            add_plane(&mut attempt, fd, info.handle, values)?;
+            match fd.atomic_commit(AtomicCommitFlags::TEST_ONLY, attempt) {
+                Ok(()) => {
+                    let Some(claim) = scanout.surface.claim_plane(info.handle) else {
+                        error = format!("overlay plane {} is taken", u32::from(info.handle));
+                        continue;
+                    };
+                    self.overlay = Some(Overlay {
+                        plane: volition::CursorPlane {
+                            object: info.handle,
+                            properties: plane_properties(fd, info.handle)?,
+                        },
+                        _claim: claim,
+                    });
+                    return Ok(Some(u32::from(info.handle)));
+                }
+                Err(refused) => error = format!("overlay planes refuse it: {refused}"),
+            }
+        }
+        Err(error)
     }
 
     /// Whether `shape` was not tried before; remembers it.
@@ -106,16 +304,17 @@ impl PlaneProbe {
 /// off whole even pixels, again with the even pixels inside it (YUV planes
 /// often need them): whether it was moved, and the plane's handle.
 fn try_aligned(
+    probe: &mut PlaneProbe,
     scanout: &Scanout,
     info: &PlaneInfo,
     buffer: &PlaneBuffer,
 ) -> Result<(bool, u32), String> {
-    let error = match try_on(scanout, info, buffer) {
+    let error = match try_on(probe, scanout, info, buffer) {
         Ok(handle) => return Ok((false, handle)),
         Err(error) => error,
     };
-    let even_in = |value: f32| ((value / 2.0).ceil() * 2.0);
-    let even_out = |value: f32| ((value / 2.0).floor() * 2.0);
+    let even_in = |value: f32| (value / 2.0).ceil() * 2.0;
+    let even_out = |value: f32| (value / 2.0).floor() * 2.0;
     let [l, t, r, b] = buffer.source;
     let source = [even_in(l), even_in(t), even_out(r), even_out(b)];
     if source == buffer.source || source[0] >= source[2] || source[1] >= source[3] {
@@ -125,7 +324,7 @@ fn try_aligned(
         source,
         ..buffer.clone()
     };
-    try_on(scanout, info, &aligned)
+    try_on(probe, scanout, info, &aligned)
         .map(|handle| (true, handle))
         .map_err(|_| error)
 }
@@ -154,38 +353,90 @@ fn report(
 
 /// Tries `buffer` alone on `info`'s plane with `TEST_ONLY`: the plane's
 /// handle when the display accepts it.
-fn try_on(scanout: &Scanout, info: &PlaneInfo, buffer: &PlaneBuffer) -> Result<u32, String> {
-    if !info.formats.contains(&buffer.dmabuf.format()) {
+fn try_on(
+    probe: &mut PlaneProbe,
+    scanout: &Scanout,
+    info: &PlaneInfo,
+    buffer: &PlaneBuffer,
+) -> Result<u32, String> {
+    let format = buffer.dmabuf.format();
+    let opaque = Format {
+        code: opaque_fourcc(format.code),
+        ..format
+    };
+    if !info.formats.contains(&opaque) {
         return Err("the plane does not list the format and modifier".into());
     }
+    let framebuffer = probe.framebuffer(scanout, &buffer.dmabuf)?;
     let fd = scanout.surface.device_fd();
-    let framebuffer = crate::kms_state::framebuffer_from_prime_dmabuf(fd, &buffer.dmabuf)
-        .map_err(|error| format!("no framebuffer: {error}"))?;
-    let fixed = |value: f32| (f64::from(value) * 65536.0).round() as u64;
-    let [l, t, r, b] = buffer.source;
-    let [x0, y0, x1, y1] = buffer.target;
-    let values = [
-        ("FB_ID", u64::from(u32::from(framebuffer.handle()))),
-        ("CRTC_ID", u64::from(u32::from(scanout.output.crtc))),
-        ("SRC_X", fixed(l)),
-        ("SRC_Y", fixed(t)),
-        ("SRC_W", fixed(r - l)),
-        ("SRC_H", fixed(b - t)),
-        ("CRTC_X", i64::from(x0) as u64),
-        ("CRTC_Y", i64::from(y0) as u64),
-        ("CRTC_W", (x1 - x0) as u64),
-        ("CRTC_H", (y1 - y0) as u64),
-    ];
-    let object: RawResourceHandle = info.handle.into();
     let mut request = AtomicModeReq::new();
-    for (name, value) in values {
-        let property = crate::kms_state::named_property(fd, info.handle, name)
-            .map_err(|error| error.to_string())?;
-        request.add_raw_property(object, property, value);
-    }
+    add_plane(
+        &mut request,
+        fd,
+        info.handle,
+        plane_values(scanout, framebuffer.handle(), buffer.source, buffer.target),
+    )?;
     fd.atomic_commit(AtomicCommitFlags::TEST_ONLY, request)
         .map_err(|error| error.to_string())?;
     Ok(u32::from(info.handle))
+}
+
+/// `rect` in Stagecraft's target pixels (rows from the bottom) as memory
+/// rows of a `height` high output buffer, which the display shows upright.
+pub(super) fn memory_rect([l, t, r, b]: [i32; 4], height: u32) -> [i32; 4] {
+    let height = height as i32;
+    [l, height - b, r, height - t]
+}
+
+/// Values for [`PLANE_PROPERTIES`]: `source` buffer pixels of `framebuffer`
+/// shown at `target` output pixels.
+fn plane_values(
+    scanout: &Scanout,
+    framebuffer: framebuffer::Handle,
+    source: [f32; 4],
+    target: [i32; 4],
+) -> [u64; 10] {
+    let fixed = |value: f32| (f64::from(value) * 65536.0).round() as u64;
+    let [l, t, r, b] = source;
+    let [x0, y0, x1, y1] = target;
+    [
+        u64::from(u32::from(framebuffer)),
+        u64::from(u32::from(scanout.output.crtc)),
+        fixed(l),
+        fixed(t),
+        fixed(r - l),
+        fixed(b - t),
+        i64::from(x0) as u64,
+        i64::from(y0) as u64,
+        (x1 - x0) as u64,
+        (y1 - y0) as u64,
+    ]
+}
+
+fn plane_properties(
+    fd: &DrmDeviceFd,
+    plane: plane::Handle,
+) -> Result<[property::Handle; 10], String> {
+    let mut properties = Vec::with_capacity(PLANE_PROPERTIES.len());
+    for name in PLANE_PROPERTIES {
+        properties.push(
+            crate::kms_state::named_property(fd, plane, name).map_err(|error| error.to_string())?,
+        );
+    }
+    Ok(properties.try_into().expect("ten plane properties"))
+}
+
+fn add_plane(
+    request: &mut AtomicModeReq,
+    fd: &DrmDeviceFd,
+    plane: plane::Handle,
+    values: [u64; 10],
+) -> Result<(), String> {
+    let object: RawResourceHandle = plane.into();
+    for (property, value) in plane_properties(fd, plane)?.into_iter().zip(values) {
+        request.add_raw_property(object, property, value);
+    }
+    Ok(())
 }
 
 /// Logs the planes `scanout`'s CRTC can use, once per output name.
