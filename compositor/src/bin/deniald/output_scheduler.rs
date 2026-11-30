@@ -9,7 +9,7 @@ use denial_core::volition::{self, CommitId, PlaneCommit, PlaneProperties, Submis
 use smithay::backend::drm::DrmDevice;
 use smithay::backend::renderer::gles::GlesRenderer;
 use smithay::reexports::calloop::ping::Ping;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use super::flutter_runtime::{FlutterRuntime, ReadyOutputFrame};
 use super::frame_scheduler::{CaptureCursorDemand, FrameCursor, FrameTick, OutputFrameRequest};
@@ -1996,6 +1996,11 @@ impl OutputScheduler {
                     && !(pipeline.overlay_on && pipeline.overlay_key == hold.direct.key)
             });
             if overlay_gone {
+                debug!(
+                    output = ?pipeline.output_id,
+                    on = pipeline.overlay_on,
+                    "planes: a frame keeping the overlay finds it gone; discarded"
+                );
                 plane_candidates::overlay_lost(ready_fences[fence_pool_index].render_view_id.get());
             }
             if overlay_gone
