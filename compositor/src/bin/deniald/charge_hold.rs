@@ -1,12 +1,19 @@
 //! Bypass charging: the charger runs the device and the battery keeps its
 //! charge, neither charging nor draining.
 //!
-//! The user turns it on in Settings (`charging.bypass`) and may name apps
-//! (`charging.bypassApps`, the app ids their windows carry). With no app the
-//! charge is held while the switch is on, and pulling the charger turns the
-//! switch off: a bypass switched on for now is not left on by mistake, with
-//! the next charger silently not charging. With apps it holds while one of
-//! them is on screen, and stays on across chargers.
+//! Settings offers two ways, and either holds the charge:
+//!
+//! - `charging.bypass` holds it now, and pulling the charger turns it off: a
+//!   bypass switched on for now is not left on by mistake, with the next
+//!   charger silently not charging.
+//! - `charging.bypassForApps` holds it while one of `charging.bypassApps`
+//!   (the app ids their windows carry) is on screen, and with
+//!   `charging.bypassOtherSessions` while another session has the seat, as a
+//!   game started on a display of its own. It stays on across chargers.
+//!
+//! A game can draw more than the charger gives, and a held battery then
+//! drains. Below `charging.bypassFloor` percent it charges, until it is
+//! `charging.bypassMargin` points above, and then holds again.
 //!
 //! Each power supply event also tells the shell, on `denial/power_supply`,
 //! to read the battery again: a plug, a pull and a hold show at once rather
@@ -44,13 +51,16 @@ pub(super) fn watch(handle: &LoopHandle<'_, RuntimeState>) -> Result<(), Box<dyn
             for _ in monitor.iter() {}
             state.charge_hold.changed = true;
             charger_event(state);
+            // The level moved, or a charger came or went: the floor follows,
+            // also while another session has the seat and no frame runs.
+            follow(state);
             Ok(PostAction::Continue)
         },
     )?;
     Ok(())
 }
 
-/// A charger pulled ends a bypass that holds with no app.
+/// A charger pulled ends the bypass switched on for now.
 fn charger_event(state: &mut RuntimeState) {
     if !state.charge_hold.charger_pulled() {
         return;
@@ -89,30 +99,70 @@ pub(super) fn synchronize(state: &mut RuntimeState) {
     if !windows_changed && !state.charge_hold.stale(revision) {
         return;
     }
-    let frontend = state.frontend();
+    follow(state);
+}
+
+/// Holds the charge as the settings, the apps on screen, the seat and the
+/// battery's level ask now: on a power supply event and when the session is
+/// paused or comes back.
+pub(super) fn follow(state: &mut RuntimeState) {
+    let Some(frontend) = state.wayland.as_ref() else {
+        return;
+    };
+    let revision = frontend.settings.revision();
     let settings = frontend.settings.charging();
     let shown =
-        settings.bypass && !settings.apps.is_empty() && frontend.charge_hold_app_shown(&settings);
-    state.charge_hold.sync(revision, settings.holds(shown));
+        settings.for_apps && !settings.apps.is_empty() && frontend.charge_hold_app_shown(&settings);
+    let away = !state.lifecycle.seat_active();
+    let wanted = settings.wants(shown, away);
+    state.charge_hold.sync(revision, wanted, &settings);
 }
 
 /// What the user chose in Settings.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct ChargingSettings {
+    /// Held now, until the charger is pulled.
     pub(super) bypass: bool,
-    /// Window app ids; empty for a bypass that holds whatever is on screen.
+    /// Held while one of the apps is on screen, or another session has the
+    /// seat when `other_sessions`.
+    pub(super) for_apps: bool,
+    /// Window app ids.
     pub(super) apps: Vec<String>,
+    pub(super) other_sessions: bool,
+    /// Below it, in percent, a held battery charges.
+    pub(super) floor: u8,
+    /// How many points above the floor it charges before it holds again.
+    pub(super) margin: u8,
 }
 
+impl Default for ChargingSettings {
+    fn default() -> Self {
+        Self {
+            bypass: false,
+            for_apps: false,
+            apps: Vec::new(),
+            other_sessions: false,
+            floor: DEFAULT_FLOOR,
+            margin: DEFAULT_MARGIN,
+        }
+    }
+}
+
+/// The floor and margin Settings starts from: a game drains the battery to
+/// 20 %, it charges to 30 % and holds again.
+pub(super) const DEFAULT_FLOOR: u8 = 20;
+pub(super) const DEFAULT_MARGIN: u8 = 10;
+
 impl ChargingSettings {
-    /// Whether the charge is held, given whether one of the apps is on screen.
-    pub(super) fn holds(&self, app_shown: bool) -> bool {
-        self.bypass && (self.apps.is_empty() || app_shown)
+    /// Whether the charge is to be held, given whether one of the apps is on
+    /// screen and whether another session has the seat.
+    pub(super) fn wants(&self, app_shown: bool, session_away: bool) -> bool {
+        self.bypass || (self.for_apps && (app_shown || (self.other_sessions && session_away)))
     }
 
-    /// Whether pulling the charger turns the bypass off: on, with no app.
+    /// Whether pulling the charger turns the bypass off: switched on for now.
     pub(super) fn ends_with_charger(&self) -> bool {
-        self.bypass && self.apps.is_empty()
+        self.bypass
     }
 
     /// Whether `app_id`, a window's, is one of the apps.
@@ -129,6 +179,9 @@ pub(super) struct ChargeHold {
     revision: Option<u64>,
     /// Whether a charger was attached at the last power supply event.
     charger: Option<bool>,
+    /// The battery fell below the floor and has not yet charged the margin
+    /// above it: a wanted hold charges.
+    recharging: bool,
     /// Whether a power supply changed since the shell was last told.
     changed: bool,
 }
@@ -146,6 +199,7 @@ impl ChargeHold {
             held: None,
             revision: None,
             charger: None,
+            recharging: false,
             changed: false,
         }
     }
@@ -155,9 +209,31 @@ impl ChargeHold {
         self.revision != Some(revision)
     }
 
-    /// Holds the charge or lets it go; writes only when that changes.
-    pub(super) fn sync(&mut self, revision: u64, held: bool) {
+    /// Holds the charge when `wanted` and the battery is above the floor, or
+    /// lets it go; writes only when that changes.
+    pub(super) fn sync(&mut self, revision: u64, wanted: bool, settings: &ChargingSettings) {
         self.revision = Some(revision);
+        let level = level(&self.supplies);
+        let recharging = wanted
+            && match level {
+                Some(level) if level < u32::from(settings.floor) => true,
+                Some(level) if level >= u32::from(settings.floor) + u32::from(settings.margin) => {
+                    false
+                }
+                _ => self.recharging,
+            };
+        if recharging != self.recharging {
+            self.recharging = recharging;
+            if wanted {
+                tracing::info!(
+                    level = ?level,
+                    floor = settings.floor,
+                    recharging,
+                    "bypass charging follows the floor"
+                );
+            }
+        }
+        let held = wanted && !recharging;
         // At start too: a Denial that stopped without letting go left the
         // hold on.
         if self.held == Some(held) {
@@ -202,6 +278,14 @@ fn batteries(supplies: &Path) -> Vec<PathBuf> {
                 .any(|behaviour| behaviour.trim_matches(['[', ']']) == "inhibit-charge")
         })
         .collect()
+}
+
+/// The lowest charge level, in percent, of the batteries that offer the hold.
+fn level(supplies: &Path) -> Option<u32> {
+    batteries(supplies)
+        .iter()
+        .filter_map(|attribute| read(&attribute.with_file_name("capacity")).parse().ok())
+        .min()
 }
 
 /// Whether any supply that is not a battery is online.
@@ -270,23 +354,92 @@ mod tests {
     }
 
     #[test]
-    fn a_bypass_with_apps_holds_while_one_is_shown() {
+    fn the_switch_and_the_app_rule_each_hold() {
+        let apps = ChargingSettings {
+            for_apps: true,
+            apps: vec!["com.example.Game".to_owned()],
+            ..ChargingSettings::default()
+        };
+        assert!(apps.wants(true, false));
+        assert!(!apps.wants(false, false));
+        assert!(
+            !apps.wants(false, true),
+            "another session counts only when asked"
+        );
+        assert!(apps.names("COM.example.game"));
+        assert!(!apps.names(""));
+        assert!(!apps.ends_with_charger());
+        let sessions = ChargingSettings {
+            other_sessions: true,
+            ..apps.clone()
+        };
+        assert!(sessions.wants(false, true));
+        let disarmed = ChargingSettings {
+            for_apps: false,
+            ..sessions.clone()
+        };
+        assert!(!disarmed.wants(true, true));
+        let forced = ChargingSettings {
+            bypass: true,
+            ..disarmed
+        };
+        assert!(forced.wants(false, false));
+        assert!(forced.ends_with_charger());
+        assert!(!ChargingSettings::default().wants(true, true));
+    }
+
+    #[test]
+    fn under_the_floor_a_held_battery_charges_up_the_margin() {
+        let supplies = Supplies::new("floor");
+        let battery = supplies.supply(
+            "bat",
+            &[
+                ("type", "Battery\n"),
+                ("charge_behaviour", "[auto] inhibit-charge\n"),
+                ("capacity", "40\n"),
+            ],
+        );
+        let attribute = battery.join("charge_behaviour");
+        let capacity = battery.join("capacity");
         let settings = ChargingSettings {
             bypass: true,
-            apps: vec!["com.example.Game".to_owned()],
+            ..ChargingSettings::default()
         };
-        assert!(settings.holds(true));
-        assert!(!settings.holds(false));
-        assert!(settings.names("COM.example.game"));
-        assert!(!settings.names(""));
-        assert!(!settings.ends_with_charger());
-        let alone = ChargingSettings {
-            bypass: true,
-            apps: Vec::new(),
+        // What Denial wrote, the attribute then listing every behaviour as
+        // the driver does.
+        let written = || {
+            let value = read(&attribute);
+            let listed = if value == "auto" {
+                "[auto] inhibit-charge"
+            } else {
+                "auto [inhibit-charge]"
+            };
+            fs::write(&attribute, listed).unwrap();
+            value
         };
-        assert!(alone.holds(false));
-        assert!(alone.ends_with_charger());
-        assert!(!ChargingSettings::default().holds(true));
+        let mut hold = ChargeHold::with_supplies(&supplies.0);
+        hold.sync(1, true, &settings);
+        assert_eq!(written(), "inhibit-charge");
+        fs::write(&capacity, "19\n").unwrap();
+        hold.sync(1, true, &settings);
+        assert_eq!(written(), "auto", "under 20 % it charges");
+        fs::write(&capacity, "25\n").unwrap();
+        hold.sync(1, true, &settings);
+        assert_eq!(
+            read(&attribute),
+            "[auto] inhibit-charge",
+            "and goes on up to 30 %"
+        );
+        fs::write(&capacity, "30\n").unwrap();
+        hold.sync(1, true, &settings);
+        assert_eq!(written(), "inhibit-charge");
+        fs::write(&capacity, "25\n").unwrap();
+        hold.sync(1, true, &settings);
+        assert_eq!(
+            read(&attribute),
+            "auto [inhibit-charge]",
+            "above the floor it holds"
+        );
     }
 
     #[test]
@@ -305,19 +458,20 @@ mod tests {
         );
         let attribute = battery.join("charge_behaviour");
 
+        let settings = ChargingSettings::default();
         let mut hold = ChargeHold::with_supplies(&supplies.0);
         fs::write(&attribute, "auto [inhibit-charge]").unwrap();
-        hold.sync(1, false);
+        hold.sync(1, false, &settings);
         assert_eq!(read(&attribute), "auto", "a hold left behind goes at start");
         assert!(!hold.stale(1));
         assert!(hold.stale(2));
         // The driver lists every behaviour it offers, the chosen one marked.
         fs::write(&attribute, "[auto] inhibit-charge").unwrap();
-        hold.sync(2, true);
+        hold.sync(2, true, &settings);
         assert_eq!(read(&attribute), "inhibit-charge");
         assert_eq!(read(&plain.join("charge_behaviour")), "[auto]");
         fs::write(&attribute, "x").unwrap();
-        hold.sync(3, true);
+        hold.sync(3, true, &settings);
         assert_eq!(read(&attribute), "x", "an unchanged hold writes nothing");
         fs::write(&attribute, "auto [inhibit-charge]").unwrap();
         drop(hold);
