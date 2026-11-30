@@ -170,13 +170,15 @@ pub enum Cover {
     /// One does, and why it could not go on a plane.
     Refused(&'static str),
     /// One could, under `above` draws that change pixels (the cursor not
-    /// counted) within `overlay` (output pixels, on `OVERLAY_GRID`),
-    /// `glass` materials and the cursor when `cursor`.
+    /// counted) within `overlay` (output pixels, on `OVERLAY_GRID`, glass
+    /// included), `glass` materials whose frosts read `reads` (output
+    /// pixels) and the cursor when `cursor`.
     Buffer {
         buffer: PlaneBuffer,
         above: u32,
         overlay: Option<[i32; 4]>,
         glass: u32,
+        reads: [i32; 4],
         cursor: bool,
     },
 }
@@ -199,6 +201,12 @@ pub struct Direct {
     /// The overlay buffer on screen already holds `key`: the composer draws
     /// nothing, and the overlay plane keeps that buffer.
     pub kept: bool,
+    /// Under glass, what the overlay holds but the glass's frosts, which
+    /// change with the cover (`overlay_key`, the glass records counted),
+    /// and where that glass draws (output pixels, on `OVERLAY_GRID`): an
+    /// overlay buffer that holds the key already is drawn again there
+    /// alone.
+    pub(crate) held: Option<(u64, [i32; 4])>,
 }
 
 impl std::fmt::Debug for Direct {
@@ -219,17 +227,20 @@ impl std::fmt::Debug for Direct {
 }
 
 impl Cover {
-    /// The direct frame this cover allows: nothing but flat draws above, no
-    /// cursor, and a buffer exactly the output's size on it, or a YCbCr
-    /// buffer the plane crops and scales over the whole output. Without a
-    /// `transparent` overlay buffer, the overlay is under half the output
-    /// (the composer draws it opaque, the cover below included: a larger one
-    /// saves little).
+    /// The direct frame this cover allows: no cursor above, and a buffer
+    /// exactly the output's size on it, or a YCbCr buffer the plane crops
+    /// and scales over the whole output. Without a `transparent` overlay
+    /// buffer, only flat draws lie above, within under half the output (the
+    /// composer draws it opaque, the cover below included: a larger one
+    /// saves little). With one, glass may lie above too, its frosts reading
+    /// under half the output (they draw what lies there twice: once for the
+    /// frosts, once for the overlay).
     pub fn direct(&self, output: (u32, u32), transparent: bool) -> Option<Direct> {
         let Self::Buffer {
             buffer,
             overlay,
-            glass: 0,
+            glass,
+            reads,
             cursor: false,
             ..
         } = self
@@ -238,9 +249,16 @@ impl Cover {
         };
         let size = (buffer.dmabuf.width(), buffer.dmabuf.height());
         let whole = buffer.target == [0, 0, output.0 as i32, output.1 as i32];
-        if let Some([l, t, r, b]) = *overlay
+        let half = |[l, t, r, b]: [i32; 4]| {
+            2 * i64::from(r - l).max(0) * i64::from(b - t).max(0)
+                >= i64::from(output.0) * i64::from(output.1)
+        };
+        if *glass > 0 && (!transparent || half(*reads)) {
+            return None;
+        }
+        if let Some(overlay) = *overlay
             && !transparent
-            && 2 * i64::from(r - l) * i64::from(b - t) >= i64::from(output.0) * i64::from(output.1)
+            && half(overlay)
         {
             return None;
         }
@@ -262,6 +280,7 @@ impl Cover {
             cover: 0,
             key: None,
             kept: false,
+            held: None,
         })
     }
 }
@@ -333,6 +352,7 @@ impl std::fmt::Display for Observed {
                 overlay,
                 glass,
                 cursor,
+                ..
             } => {
                 write!(
                     f,
@@ -505,6 +525,7 @@ fn publish(
     view_id: i64,
     observed: Observed,
     key: Option<u64>,
+    held: Option<(u64, [i32; 4])>,
     cover: u32,
     transparent: bool,
     output: (u32, u32),
@@ -547,6 +568,7 @@ fn publish(
         cover,
         key,
         kept: direct.overlay.is_some() && key.is_some() && view.overlay == key,
+        held: held.filter(|_| transparent),
         ..direct
     })
 }
@@ -856,7 +878,7 @@ impl Observer {
             let cursor = cursor.is_some_and(|cursor| cursor > index);
             (count - u32::from(cursor), cursor)
         };
-        let mut key = None;
+        let (mut key, mut held) = (None, None);
         let transparent = is_transparent(staged.view_id);
         let cover_index = self.cover.as_ref().map_or(0, |&(index, _, _)| index);
         let cover = match self.cover {
@@ -864,16 +886,44 @@ impl Observer {
             Some((_, _, Err(why))) => Cover::Refused(why),
             Some((index, glasses, Ok(buffer))) => {
                 let (above, cursor) = above(index);
-                let overlay = overlay(staged, index, cursor_index(staged), size);
+                // The materials above the cover: where they draw, and where
+                // their frosts read.
+                let output = [0, 0, size.0 as i32, size.1 as i32];
+                let mut glass = 0;
+                let (mut drawn, mut reads) = (None, [0; 4]);
+                for step in &staged.steps {
+                    let Step::Material(material) = step else {
+                        continue;
+                    };
+                    if material.record < glasses {
+                        continue;
+                    }
+                    glass += 1;
+                    let bounds = staged.outputs[material.record as usize];
+                    drawn = Some(
+                        drawn.map_or(bounds, |drawn| crate::record::pixels_union(drawn, bounds)),
+                    );
+                    if material.frozen.is_none() {
+                        reads = crate::record::pixels_union(reads, material.plan.region);
+                    }
+                }
+                let reads = crate::record::pixels_intersect(reads, output);
+                let overlay = overlay(staged, index, cursor_index(staged), drawn, size);
                 // A transparent overlay holds the draws above the cover
-                // alone; an opaque one the cover's pixels too.
+                // alone; an opaque one the cover's pixels too. Under glass
+                // it changes with the cover: drawn every frame.
                 let from = index + u32::from(transparent);
-                key = overlay.and_then(|overlay| overlay_key(staged, from, overlay));
+                let whole = overlay.and_then(|overlay| overlay_key(staged, from, overlay));
+                match drawn.filter(|_| glass > 0) {
+                    None => key = whole,
+                    Some(drawn) => held = whole.zip(on_grid(drawn, size)),
+                }
                 Cover::Buffer {
                     buffer,
                     above,
                     overlay,
-                    glass: staged.glasses.len() as u32 - glasses,
+                    glass,
+                    reads,
                     cursor,
                 }
             }
@@ -891,6 +941,7 @@ impl Observer {
             staged.view_id,
             Observed { cover, videos },
             key,
+            held,
             cover_index,
             transparent,
             size,
@@ -902,17 +953,36 @@ impl Observer {
 /// `from` up (the cover's for an opaque overlay, the one above it for a
 /// transparent one): equal keys, equal pixels. Each draw counts with what
 /// decides its pixels as the frost cache counts it (`resolve_frosts`):
-/// record and clips, image content, look and filter. None when one samples
-/// a layered window, which the key does not follow.
+/// record and clips, image content, look and filter. Glass above counts
+/// with its record and clips, a frozen one with its content too: equal
+/// keys, equal pixels but where live glass draws. None when a draw samples
+/// a layered window or glass draws one, which the key does not follow.
 fn overlay_key(staged: &Staged, from: u32, region: [i32; 4]) -> Option<u64> {
     let mut key = DefaultHasher::new();
     region.iter().for_each(|&value| key.write_i32(value));
+    let mut reached = from == 0;
     for step in &staged.steps {
-        let Step::Draws(batch) = step else {
-            // Direct frames have no glass above the cover.
-            continue;
+        let batch = match step {
+            Step::Draws(batch) => batch,
+            Step::Material(material) if reached => {
+                if material.window.is_some() {
+                    return None;
+                }
+                if let Some((_, content)) = &material.frozen {
+                    key.write_u64(*content);
+                }
+                key.write_u32(material.record);
+                staged.glasses[material.record as usize].hash_into(
+                    &staged.clips,
+                    &staged.edges,
+                    &mut key,
+                );
+                continue;
+            }
+            Step::Material(_) => continue,
         };
         let end = batch.first + batch.count;
+        reached |= end >= from;
         if end <= from {
             continue;
         }
@@ -937,12 +1007,20 @@ fn cursor_index(staged: &Staged) -> Option<u32> {
         .map(|&(_, index)| index)
 }
 
-/// Where the draws above draw `index` (the cursor's left out) change
-/// pixels: output pixels rounded out to `OVERLAY_GRID`, within the output.
-/// None when nothing does.
-fn overlay(staged: &Staged, index: u32, cursor: Option<u32>, size: (u32, u32)) -> Option<[i32; 4]> {
+/// Where the draws above draw `index` (the cursor's left out) and `glass`
+/// change pixels: output pixels rounded out to `OVERLAY_GRID`, within the
+/// output. None when nothing does.
+fn overlay(
+    staged: &Staged,
+    index: u32,
+    cursor: Option<u32>,
+    glass: Option<[i32; 4]>,
+    size: (u32, u32),
+) -> Option<[i32; 4]> {
     let output = [0, 0, size.0 as i32, size.1 as i32];
-    let mut region: Option<[i32; 4]> = None;
+    let mut region = glass
+        .map(|glass| crate::record::pixels_intersect(glass, output))
+        .filter(|glass| !crate::record::pixels_empty(*glass));
     for (at, draw) in staged.draws.iter().enumerate().skip(index as usize + 1) {
         if draw.hidden() || Some(at as u32) == cursor {
             continue;
@@ -953,13 +1031,20 @@ fn overlay(staged: &Staged, index: u32, cursor: Option<u32>, size: (u32, u32)) -
         }
         region = Some(region.map_or(bounds, |region| crate::record::pixels_union(region, bounds)));
     }
-    let [l, t, r, b] = region?;
+    on_grid(region?, size)
+}
+
+/// Output pixels `region` rounded out to `OVERLAY_GRID`, within the output;
+/// None when that is empty.
+fn on_grid([l, t, r, b]: [i32; 4], size: (u32, u32)) -> Option<[i32; 4]> {
+    let output = [0, 0, size.0 as i32, size.1 as i32];
     let down = |value: i32| value.div_euclid(OVERLAY_GRID) * OVERLAY_GRID;
     let up = |value: i32| (value + OVERLAY_GRID - 1).div_euclid(OVERLAY_GRID) * OVERLAY_GRID;
     Some(crate::record::pixels_intersect(
         [down(l), down(t), up(r), up(b)],
         output,
     ))
+    .filter(|region| !crate::record::pixels_empty(*region))
 }
 
 #[cfg(test)]

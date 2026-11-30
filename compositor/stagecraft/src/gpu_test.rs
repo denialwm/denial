@@ -191,6 +191,7 @@ fn check(bottom_up: bool) {
             0,
             None,
             None,
+            None,
         )
         .expect("submit");
     if let Some(done) = done {
@@ -522,6 +523,7 @@ fn shm_upload_draws_exactly_and_is_overwritten() {
                 0,
                 None,
                 None,
+                None,
             )
             .expect("submit");
         if let Some(done) = done {
@@ -564,6 +566,7 @@ fn time(label: &str, slices: usize, bands: u32) {
                 &[],
                 WHOLE,
                 0,
+                None,
                 None,
                 None,
             )
@@ -695,6 +698,7 @@ fn submit_area_and_wait(
             0,
             None,
             None,
+            None,
         )
         .expect("submit");
     if let Some(done) = done {
@@ -719,6 +723,76 @@ fn unblurred_material_reproduces_its_backdrop() {
         let (count, first) = mismatches(&rig.target_buffer);
         assert_eq!(count, 0, "fresh {fresh}: first mismatch {first:?}");
     }
+}
+
+/// Glass above a cover, drawn into a transparent overlay from the draw
+/// above the cover: its frost is made from the backdrop, where the cover is
+/// drawn, and the overlay holds the glass alone, the cover's pixels inside
+/// it and nothing outside.
+#[test]
+#[ignore = "needs a GPU"]
+fn glass_above_a_cover_reads_the_backdrop_into_a_transparent_overlay() {
+    let rig = rig(1, false);
+    let fd = node();
+    let gbm = GbmDevice::new(DrmDeviceFd::new(smithay::utils::DeviceFd::from(fd))).expect("GBM");
+    let overlay_buffer = allocate(&gbm);
+    let overlay = rig
+        .gpu
+        .import(&overlay_buffer.export().unwrap(), Usage::Target, None)
+        .expect("overlay import");
+    let mut frame = Frame::new(&rig.gpu).expect("frame");
+    let rect = [37.0, 21.0, 201.0, 99.0];
+    let (draws, glasses, steps) = material_scene(&rig, rect, 0.0, &mut None, true);
+    let Step::Material(material) = &steps[1] else {
+        unreachable!("the scene's second step is its material");
+    };
+    let reads = material.plan.region;
+    let done = frame
+        .submit(
+            1,
+            &overlay,
+            &draws,
+            &glasses,
+            &[],
+            &[],
+            &[],
+            &steps,
+            &[],
+            WHOLE,
+            1,
+            Some((&rig.target, reads)),
+            None,
+            None,
+        )
+        .expect("submit");
+    if let Some(done) = done {
+        assert!(wait_fd(done.as_fd(), 5000), "submission did not complete");
+    }
+    assert!(frame.idle());
+    let (glass, wrong) = overlay_buffer
+        .map(0, 0, W, H, |mapping| {
+            let stride = mapping.stride() as usize;
+            let bytes = mapping.buffer();
+            let (mut glass, mut wrong) = (0, None);
+            for y in 0..H {
+                for x in 0..W {
+                    let at = y as usize * stride + x as usize * 4;
+                    let got: [u8; 4] = bytes[at..at + 4].try_into().unwrap();
+                    if got == [0; 4] {
+                        continue;
+                    }
+                    glass += 1;
+                    let inside = (37..201).contains(&x);
+                    if got != pattern(x, H - 1 - y) || !inside {
+                        wrong.get_or_insert((x, y, got));
+                    }
+                }
+            }
+            (glass, wrong)
+        })
+        .expect("map overlay");
+    assert_eq!(wrong, None, "a pixel neither clear nor the cover's");
+    assert_eq!(glass, 164 * 78, "the glass's pixels");
 }
 
 /// A blurred uniform color stays that color: the weights are normalized and
@@ -792,6 +866,7 @@ fn material_timing() {
                     &[],
                     WHOLE,
                     0,
+                    None,
                     None,
                     None,
                 )
@@ -1338,6 +1413,7 @@ fn a_draw_reads_any_number_of_clips_from_its_own_run() {
             0,
             None,
             None,
+            None,
         )
         .expect("submit");
     if let Some(done) = done {
@@ -1476,6 +1552,7 @@ fn native_window_layers_merge_as_the_gles_pass() {
             0,
             None,
             None,
+            None,
         )
         .expect("submit");
     if let Some(done) = done {
@@ -1542,6 +1619,7 @@ fn native_window_layers_merge_as_the_gles_pass() {
             &[],
             WHOLE,
             0,
+            None,
             None,
             None,
         )
@@ -1705,6 +1783,7 @@ fn native_window_layers_draw_without_a_merge() {
                     uploads,
                     WHOLE,
                     0,
+                    None,
                     None,
                     None,
                 )
@@ -1893,6 +1972,7 @@ fn a_path_clip_fills_by_its_rule_at_pixel_centres() {
                 &[],
                 WHOLE,
                 0,
+                None,
                 None,
                 None,
             )
@@ -2512,6 +2592,7 @@ fn a_frame_copies_earlier_changes_from_the_shown_buffer() {
                     &[],
                     area,
                     0,
+                    None,
                     repair,
                     None,
                 )

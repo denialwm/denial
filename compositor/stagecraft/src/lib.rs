@@ -432,6 +432,8 @@ struct State {
     /// The transparent overlay buffer beside each output buffer, by the
     /// output buffer's framebuffer: what direct frames draw into.
     overlays: HashMap<u32, Arc<Image>>,
+    /// What each overlay buffer holds but its glass (`Direct::held`).
+    overlay_held: HashMap<u32, u64>,
     slices: HashMap<u64, Slice>,
     clients: HashMap<WeakDmabuf, ClientImport>,
     /// By texture ID.
@@ -485,14 +487,23 @@ impl State {
     fn unaccount(&mut self, view_id: i64) {
         crate::client_visibility::forget(view_id);
         plane_candidates::overlay_lost(view_id);
+        self.frosts.retain(|&(view, _), _| view != view_id);
         self.partly_drawn(view_id);
     }
 
     /// `view_id`'s last buffer holds only part of its frame (a direct
     /// frame's overlay region): the next composed frame redraws everything.
-    /// What it showed and hid is still known.
+    /// What it showed and hid is still known. Its frosts are made again,
+    /// in the images they have: a direct frame with glass above its video
+    /// makes them every frame.
     fn partly_drawn(&mut self, view_id: i64) {
-        self.frosts.retain(|&(view, _), _| view != view_id);
+        for (_, cached) in self
+            .frosts
+            .iter_mut()
+            .filter(|((view, _), _)| *view == view_id)
+        {
+            cached.stale = true;
+        }
         self.shown.remove(&view_id);
         if !self.unaccounted.contains(&view_id) {
             self.unaccounted.push(view_id);
@@ -775,6 +786,9 @@ struct CachedFrost {
     /// The submission it was made for: what the materials above it read of
     /// it.
     made: u64,
+    /// Made from a frame the next one does not build on (`partly_drawn`):
+    /// only its images are reused.
+    stale: bool,
 }
 
 pub struct SceneComposer {
@@ -846,6 +860,7 @@ impl SceneComposer {
             state: Mutex::new(State {
                 targets: HashMap::new(),
                 overlays: HashMap::new(),
+                overlay_held: HashMap::new(),
                 slices: HashMap::new(),
                 clients: HashMap::new(),
                 uploads: HashMap::new(),
@@ -888,7 +903,9 @@ impl SceneComposer {
     pub fn add_overlay(&self, framebuffer: u32, dmabuf: &Dmabuf) -> bool {
         match self.gpu.import(dmabuf, Usage::Target, None) {
             Ok(image) => {
-                lock(&self.state).overlays.insert(framebuffer, image);
+                let mut state = lock(&self.state);
+                state.overlays.insert(framebuffer, image);
+                state.overlay_held.remove(&framebuffer);
                 true
             }
             Err(error) => {
@@ -1040,10 +1057,9 @@ impl SceneComposer {
         let view_id = state.ticket_view;
         ticket == state.ticket
             && !state.unaccounted.contains(&view_id)
-            && state
-                .frosts
-                .iter()
-                .any(|(&(view, _), cached)| view == view_id && cached.engine_token == Some(token))
+            && state.frosts.iter().any(|(&(view, _), cached)| {
+                view == view_id && !cached.stale && cached.engine_token == Some(token)
+            })
     }
 
     /// A begun frame the composer will not draw: the engine composes it or
@@ -1452,14 +1468,36 @@ impl SceneComposer {
         let unaccounted = unaccounted && region.is_none();
         let mut added = if unaccounted { whole } else { [0; 4] };
         let mut inputs = [0; 4];
+        // What the materials above a transparent frame's cover read.
+        let mut reads = [0; 4];
+        let mut above = false;
         for step in &staged.steps {
-            if let Step::Material(material) = step
-                && material.fresh
-            {
-                added = record::pixels_union(added, staged.outputs[material.record as usize]);
-                inputs = record::pixels_union(inputs, material.plan.region);
+            match step {
+                Step::Draws(batch) => above |= batch.first + batch.count >= from,
+                Step::Material(material) if material.fresh => {
+                    added = record::pixels_union(added, staged.outputs[material.record as usize]);
+                    inputs = record::pixels_union(inputs, material.plan.region);
+                    if above {
+                        reads = record::pixels_union(reads, material.plan.region);
+                    }
+                }
+                Step::Material(_) => {}
             }
         }
+        // Their frosts read the client below, which the overlay does not
+        // hold: the frame first draws everything where they read into the
+        // output buffer, unseen beside it, and makes them from that.
+        let backdrop = match transparent && !record::pixels_empty(reads) {
+            true => Some((
+                state
+                    .targets
+                    .get(&framebuffer)
+                    .cloned()
+                    .ok_or("staged frame for an output buffer Stagecraft did not import")?,
+                reads,
+            )),
+            false => None,
+        };
         // What changed in earlier frames, which this buffer has not shown
         // yet, is copied from the buffer shown last, which holds it: the
         // frame draws only its own damage. A wallpaper that changes the whole
@@ -1480,8 +1518,21 @@ impl SceneComposer {
                 repair_rects.extend(pieces.iter().map(|piece| piece.map(|v| v as i32)));
             }
         }
+        // An overlay buffer holding what lies above already but the glass
+        // draws the glass's area alone.
+        let held = staged
+            .direct
+            .as_ref()
+            .and_then(|direct| direct.held)
+            .filter(|_| transparent);
+        let partial = held
+            .filter(|&(key, _)| state.overlay_held.get(&framebuffer) == Some(&key))
+            .map(|(_, glass)| glass);
+        if transparent {
+            state.overlay_held.remove(&framebuffer);
+        }
         let area = match (region, previous) {
-            (Some(region), _) => region.unwrap_or([0; 4]),
+            (Some(region), _) => partial.or(region).unwrap_or([0; 4]),
             (None, Some(_)) => own,
             (None, None) => to_target(damage.buffer).fold(own, record::pixels_union),
         };
@@ -1506,12 +1557,15 @@ impl SceneComposer {
             &staged.uploads,
             area,
             from,
+            backdrop.as_ref().map(|(image, reads)| (image, *reads)),
             repair,
             wait,
         )?;
         state.serial = serial;
         if !transparent {
             state.shown.insert(view_id, Arc::clone(&target));
+        } else if let Some((key, _)) = held {
+            state.overlay_held.insert(framebuffer, key);
         }
         state.tally.repaired += u64::from(!repair_rects.is_empty());
         let coverage = |rect: [i32; 4]| {
@@ -1605,6 +1659,7 @@ impl SceneComposer {
                                 engine_token: staged.engine_tokens[material.record as usize],
                                 below: material.below,
                                 made: material.made,
+                                stale: false,
                             },
                         );
                     }
@@ -1725,9 +1780,12 @@ impl SceneComposer {
             let below_changed = remade
                 .iter()
                 .any(|&output| record::pixels_overlap(output, region));
-            let unchanged = |cached: &CachedFrost| match token {
-                Some(_) => cached.backdrop_token == token,
-                None => cached.below == below && !damaged,
+            let unchanged = |cached: &CachedFrost| {
+                !cached.stale
+                    && match token {
+                        Some(_) => cached.backdrop_token == token,
+                        None => cached.below == below && !damaged,
+                    }
             };
             // Diagnostic: why a cached frost is made again.
             remade_why[match cached {
@@ -1792,6 +1850,7 @@ impl SceneComposer {
         state.shown.clear();
         state.targets.clear();
         state.overlays.clear();
+        state.overlay_held.clear();
         drop(state);
         self.shutdown_conversions(gl, display);
     }
