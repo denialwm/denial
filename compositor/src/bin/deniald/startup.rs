@@ -539,6 +539,7 @@ pub(super) fn run(options: Options) -> Result<(), Box<dyn Error>> {
             source_rect,
             original_mode,
             powered: true,
+            refresh_mode: None,
         });
     }
     drop(inherited_planes);

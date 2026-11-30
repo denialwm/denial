@@ -167,7 +167,9 @@ impl Session<'_, '_> {
         let pools = swapchain
             .outputs_mut()
             .ok_or("page-flip completion has no physical output pools")?;
+        request_refresh_rates(scheduler, scanouts, frame_scheduler, events);
         scheduler.handle_completions(runtime, pools, scanouts, events)?;
+        follow_refresh_switches(scheduler, scanouts, frame_scheduler, events);
         // After completions, so a color commit waits for as few flips as
         // possible.
         synchronize_plane_color(drm, pools, events);
@@ -455,4 +457,82 @@ fn synchronize_plane_color(
         events.kms_reconfigure_requested = true;
         events.topology_dirty = true;
     }
+}
+
+/// Asks each output for the rate its fullscreen client's content wants, or
+/// for the user's rate (`output_scheduler::refresh_switch`).
+fn request_refresh_rates(
+    scheduler: &mut output_scheduler::OutputScheduler,
+    scanouts: &[Scanout],
+    frame_scheduler: &mut frame_scheduler::FrameScheduler,
+    events: &mut RuntimeState,
+) {
+    let Some(frontend) = events.wayland.as_mut() else {
+        return;
+    };
+    if let Some(announcement) = scheduler.take_refresh_announcement() {
+        for scanout in scanouts {
+            let rates = announcement
+                .iter()
+                .find(|(output, _)| *output == scanout.output.id)
+                .map(|(_, rates)| rates.clone())
+                .unwrap_or_default();
+            frontend.set_output_refresh_rates(scanout.output.id, rates);
+        }
+    }
+    let votes = frontend.refresh_votes();
+    for scanout in scanouts.iter().filter(|scanout| scanout.powered) {
+        let output = scanout.output.id;
+        let vote = votes
+            .iter()
+            .find(|(id, _)| *id == output)
+            .map(|(_, rate)| *rate);
+        if scheduler.request_refresh(output, vote) {
+            info!(
+                output = scanout.output.name,
+                frame_rate_millihertz = vote,
+                "refresh: switching for fullscreen content"
+            );
+            frame_scheduler.mark_output_dirty(output);
+        }
+    }
+}
+
+/// The outputs whose flip switched their refresh: their frame clock,
+/// presentation timing and wl_output follow.
+fn follow_refresh_switches(
+    scheduler: &mut output_scheduler::OutputScheduler,
+    scanouts: &mut [Scanout],
+    frame_scheduler: &mut frame_scheduler::FrameScheduler,
+    events: &mut RuntimeState,
+) {
+    let changes = scheduler.take_refresh_changes();
+    if changes.is_empty() {
+        return;
+    }
+    for (output, mode) in changes {
+        let Some(scanout) = scanouts
+            .iter_mut()
+            .find(|scanout| scanout.output.id == output)
+        else {
+            continue;
+        };
+        scanout.refresh_mode = (mode != scanout.output.mode).then_some(mode);
+        events
+            .presentation_timings
+            .insert(scanout.output.crtc, presentation_clock::mode_timing(&mode));
+        if let Some(frontend) = events.wayland.as_mut() {
+            frontend.output_refresh_shown(
+                output,
+                output_scheduler::millihertz(mode),
+                output_scheduler::millihertz(scanout.output.mode),
+            );
+        }
+        info!(
+            output = scanout.output.name,
+            refresh = mode.vrefresh(),
+            "refresh: output switched without a modeset"
+        );
+    }
+    frame_scheduler.reconfigure(scanouts, Instant::now());
 }

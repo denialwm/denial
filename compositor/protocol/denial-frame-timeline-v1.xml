@@ -31,7 +31,7 @@
     released like any other.
   </description>
 
-  <interface name="denial_frame_timeline_manager_v1" version="1">
+  <interface name="denial_frame_timeline_manager_v1" version="2">
     <description summary="frame timeline factory">
       The global is optional. Clients requiring exact presentation must fail
       closed when it is absent rather than synthesize another clock.
@@ -57,7 +57,7 @@
     <request name="destroy" type="destructor"/>
   </interface>
 
-  <interface name="denial_output_frame_timeline_v1" version="1">
+  <interface name="denial_output_frame_timeline_v1" version="2">
     <description summary="demand-driven grants for one output"/>
 
     <enum name="error">
@@ -102,9 +102,19 @@
       <arg name="epoch_hi" type="uint"/>
       <arg name="epoch_lo" type="uint"/>
     </event>
+
+    <event name="refresh_rates" since="2">
+      <description summary="refresh rates the output switches between">
+        The rates, as an array of uint in mHz, the output can show without a
+        modeset, the user's rate first; the output shows one of them at a
+        time, and grants carry its period. Sent when the timeline is created
+        and whenever the set changes. An output with one rate sends none.
+      </description>
+      <arg name="rates" type="array"/>
+    </event>
   </interface>
 
-  <interface name="denial_surface_frame_timeline_v1" version="1">
+  <interface name="denial_surface_frame_timeline_v1" version="2">
     <description summary="exact target for an ordinary wl_surface commit">
       set_target is double-buffered surface state and applies to the next
       wl_surface.commit. It is consumed by that commit. An expired, unissued,
@@ -134,5 +144,17 @@
     </request>
 
     <request name="destroy" type="destructor"/>
+
+    <request name="set_frame_rate" since="2">
+      <description summary="the rate the surface's content is made at">
+        The frame rate in mHz the client produces this surface's content at,
+        or zero for none. While the surface's window is fullscreen on an
+        output, the compositor may switch that output, without a modeset, to
+        the same rate or a whole multiple of it (refresh_rates), and back to
+        the user's rate when the window leaves. Applies at once, not with a
+        commit.
+      </description>
+      <arg name="millihertz" type="uint"/>
+    </request>
   </interface>
 </protocol>

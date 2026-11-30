@@ -25,11 +25,16 @@ mod delivery_trace;
 mod hardware_cursor;
 #[path = "output_scheduler/plane_probe.rs"]
 mod plane_probe;
+#[path = "output_scheduler/refresh_switch.rs"]
+mod refresh_switch;
 use delivery_trace::{DeliveryFrame, DeliveryTrace, Outcome as DeliveryOutcome};
 use denial_stagecraft::plane_candidates;
 pub(crate) use hardware_cursor::CursorSprite;
 use hardware_cursor::HardwareCursor;
 use plane_probe::PlaneProbe;
+use refresh_switch::RefreshSwitch;
+pub(super) use refresh_switch::millihertz;
+use smithay::reexports::drm::control::Mode;
 
 const OUTPUT_SCHEDULER_AUDIT_INTERVAL: Duration = Duration::from_secs(1);
 /// A nonblocking atomic commit should retire on the next display edge.  Give
@@ -1294,6 +1299,13 @@ pub(super) struct OutputScheduler {
     presented_frames: u64,
     delivery_trace: Option<DeliveryTrace>,
     render_ahead: bool,
+    /// Seamless refresh switching, per output that has rates to switch
+    /// between; kept while the output is off.
+    refresh: Vec<(OutputId, RefreshSwitch)>,
+    /// Outputs whose shown mode changed, for the caller to follow.
+    refresh_changes: Vec<(OutputId, Mode)>,
+    /// Whether clients heard of the rates since this scheduler began.
+    refresh_announced: bool,
 }
 
 impl OutputScheduler {
@@ -1603,6 +1615,16 @@ impl OutputScheduler {
         if render_ahead {
             info!("outputs render ahead while frames take longer than a refresh");
         }
+        let refresh = pipelines
+            .iter()
+            .filter_map(|pipeline| {
+                let scanout = &scanouts[pipeline.scanout_index];
+                let pool = swapchains.for_output(pipeline.output_id)?;
+                let framebuffer = pool.buffers.get(pool.current)?.framebuffer();
+                RefreshSwitch::discover(drm, scanout, &pipeline.request, framebuffer)
+                    .map(|switch| (pipeline.output_id, switch))
+            })
+            .collect();
         Ok(Self {
             volition: presentation,
             pipelines,
@@ -1614,7 +1636,39 @@ impl OutputScheduler {
             presented_frames: 0,
             delivery_trace: DeliveryTrace::from_environment(),
             render_ahead,
+            refresh,
+            refresh_changes: Vec::new(),
+            refresh_announced: false,
         })
+    }
+
+    /// Once per scheduler: the rates each output switches between without
+    /// a modeset (mHz, the user's first), for clients to hear of.
+    pub(super) fn take_refresh_announcement(&mut self) -> Option<Vec<(OutputId, Vec<u32>)>> {
+        if std::mem::replace(&mut self.refresh_announced, true) {
+            return None;
+        }
+        Some(
+            self.refresh
+                .iter()
+                .map(|(output, switch)| (*output, switch.rates()))
+                .collect(),
+        )
+    }
+
+    /// Asks `output` for the rate that suits content at `frame_rate` mHz,
+    /// or for the user's rate. Whether that changed what it wants: the next
+    /// flip carries the switch.
+    pub(super) fn request_refresh(&mut self, output: OutputId, frame_rate: Option<u32>) -> bool {
+        self.refresh
+            .iter_mut()
+            .find(|(id, _)| *id == output)
+            .is_some_and(|(_, switch)| switch.request(frame_rate))
+    }
+
+    /// The outputs whose shown mode changed since the last call.
+    pub(super) fn take_refresh_changes(&mut self) -> Vec<(OutputId, Mode)> {
+        std::mem::take(&mut self.refresh_changes)
     }
 
     pub(super) fn publish_ready(
@@ -1860,6 +1914,13 @@ impl OutputScheduler {
                         c.submission_rejected(&failure);
                     }
                     p.frames.in_flight.take();
+                    if let Some((_, switch)) = self
+                        .refresh
+                        .iter_mut()
+                        .find(|(output, _)| *output == p.output_id)
+                    {
+                        switch.dropped();
+                    }
                     runtime.release_output(p.output_id, id.frame)?;
                     if !direct {
                         runtime.select_cursor_planes(Vec::new());
@@ -1887,12 +1948,22 @@ impl OutputScheduler {
         events: &mut RuntimeState,
     ) -> Result<(), Box<dyn Error>> {
         let audit_stride = self.audit_stride;
-        let (pipelines, ready_fences, presentation, audit, delivery_trace) = (
+        let (
+            pipelines,
+            ready_fences,
+            presentation,
+            audit,
+            delivery_trace,
+            refresh,
+            refresh_changes,
+        ) = (
             &mut self.pipelines,
             &mut self.ready_fences,
             &mut self.volition,
             &mut self.audit,
             &mut self.delivery_trace,
+            &mut self.refresh,
+            &mut self.refresh_changes,
         );
         let mut directly_submitted = Vec::new();
         // A capture reads the output buffer, and a wake commits it: frames
@@ -2122,6 +2193,14 @@ impl OutputScheduler {
                     .acknowledge_submission(commit, submitted_at)?;
                 debug_assert_eq!(submitted_frame, frame_index);
                 pipeline.wake_modeset = None;
+                // Smithay's commit set the user's mode.
+                if let Some(mode) = refresh
+                    .iter_mut()
+                    .find(|(id, _)| *id == pipeline.output_id)
+                    .and_then(|(_, switch)| switch.reset())
+                {
+                    refresh_changes.push((pipeline.output_id, mode));
+                }
                 ready_fence.release_user()?;
                 if ready_fence.users == 0 {
                     debug_assert!(ready_fence.fence.is_none());
@@ -2192,6 +2271,17 @@ impl OutputScheduler {
                 request = Some(request.unwrap_or_else(|| base.clone()).optional());
             }
             let key = direct.as_ref().and_then(|direct| direct.key);
+            let switch = refresh
+                .iter_mut()
+                .find(|(id, _)| *id == pipeline.output_id)
+                .map(|(_, switch)| switch);
+            let switched = switch
+                .as_ref()
+                .and_then(|switch| switch.apply(request.as_ref().unwrap_or(&base)));
+            let switching = switched.is_some();
+            if switching {
+                request = switched;
+            }
             let submission = presentation.submit_for_target_with_lead(
                 commit,
                 request.as_ref().unwrap_or(&base),
@@ -2202,6 +2292,9 @@ impl OutputScheduler {
             if submission == Submission::Queued {
                 if let Some(c) = pipeline.cursor.as_mut() {
                     c.scheduled(hardware);
+                }
+                if switching && let Some(switch) = switch {
+                    switch.queued();
                 }
                 if let Some(overlay) = overlay {
                     pipeline.overlay_on = overlay.values[0] != 0;
@@ -2308,6 +2401,15 @@ impl OutputScheduler {
                 CompletionRetirement::Stale => continue,
             };
             events.pending.remove(&completion.crtc);
+            let output_id = pipeline.output_id;
+            if let Some(mode) = self
+                .refresh
+                .iter_mut()
+                .find(|(id, _)| *id == output_id)
+                .and_then(|(_, switch)| switch.presented())
+            {
+                self.refresh_changes.push((output_id, mode));
+            }
             let previous = pipeline.scanning;
             if let Some(c) = pipeline.cursor.as_mut() {
                 c.presented(presented.request.hardware_cursor());

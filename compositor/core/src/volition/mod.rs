@@ -36,7 +36,10 @@ const MAX_ATOMIC_PLANE_PROPERTIES: usize = 9;
 /// The primary plane and up to two planes of ten properties: the cursor and
 /// a direct frame's overlay.
 const MAX_PLANES: usize = 3;
-const MAX_REQUEST_PROPERTIES: usize = MAX_ATOMIC_PLANE_PROPERTIES + 10 * (MAX_PLANES - 1);
+/// The planes and the CRTC, whose `MODE_ID` a seamless refresh switch sets
+/// (`PlaneCommit::with_mode`).
+const MAX_OBJECTS: usize = MAX_PLANES + 1;
+const MAX_REQUEST_PROPERTIES: usize = MAX_ATOMIC_PLANE_PROPERTIES + 10 * (MAX_PLANES - 1) + 1;
 /// Submit far enough ahead of the target for the driver to latch the atomic
 /// state for that edge.  The ioctl itself is cheap, but several DRM drivers
 /// close their scanout latch materially earlier than the physical vblank.
@@ -109,8 +112,8 @@ impl CursorCommit {
 /// be retained by Denial and cloned into a Volition lookahead job.
 #[derive(Clone, Debug)]
 pub struct PlaneCommit {
-    objects: [u32; MAX_PLANES],
-    property_counts: [u32; MAX_PLANES],
+    objects: [u32; MAX_OBJECTS],
+    property_counts: [u32; MAX_OBJECTS],
     properties: [u32; MAX_REQUEST_PROPERTIES],
     values: [u64; MAX_REQUEST_PROPERTIES],
     property_count: usize,
@@ -125,8 +128,8 @@ impl PlaneCommit {
     pub fn new(plane: plane::Handle, properties: PlaneProperties, source: PixelRect) -> Self {
         let plane: RawResourceHandle = plane.into();
         let mut request = Self {
-            objects: [u32::from(plane), 0, 0],
-            property_counts: [0; MAX_PLANES],
+            objects: [u32::from(plane), 0, 0, 0],
+            property_counts: [0; MAX_OBJECTS],
             properties: [0; MAX_REQUEST_PROPERTIES],
             values: [0; MAX_REQUEST_PROPERTIES],
             property_count: 0,
@@ -204,6 +207,21 @@ impl PlaneCommit {
         request
     }
 
+    /// The request with the CRTC switched to the mode in property blob
+    /// `blob`, after every plane: a refresh that differs from the mode on
+    /// screen only in the vertical blank, which the driver applies with the
+    /// flip, without a modeset (no `ALLOW_MODESET` is ever sent).
+    pub fn with_mode(&self, crtc: RawResourceHandle, mode_id: property::Handle, blob: u64) -> Self {
+        let mut request = self.clone();
+        let slot = request.planes();
+        request.objects[slot] = u32::from(crtc);
+        request.property_counts[slot] = 1;
+        request.properties[request.property_count] = u32::from(mode_id);
+        request.values[request.property_count] = blob;
+        request.property_count += 1;
+        request
+    }
+
     /// The request, marked as carrying a direct frame (`optional`).
     pub fn optional(mut self) -> Self {
         self.optional = true;
@@ -237,6 +255,26 @@ impl PlaneCommit {
             AtomicCommitFlags::NONBLOCK.bits(),
             &mut request.objects[..planes],
             &mut request.property_counts[..planes],
+            &mut request.properties[..count],
+            &mut request.values[..count],
+        )
+    }
+
+    /// Whether KMS would take the request with `framebuffer` on the primary
+    /// plane (`TEST_ONLY`, never `ALLOW_MODESET`).
+    pub fn test(&self, drm: BorrowedFd<'_>, framebuffer: framebuffer::Handle) -> io::Result<()> {
+        let mut request = self.clone();
+        request.values[0] = u64::from(u32::from(framebuffer));
+        if let Some(index) = request.fence_index {
+            request.values[index] = u64::MAX;
+        }
+        let objects = request.planes();
+        let count = request.property_count;
+        drm_mode::atomic_commit(
+            drm,
+            AtomicCommitFlags::TEST_ONLY.bits(),
+            &mut request.objects[..objects],
+            &mut request.property_counts[..objects],
             &mut request.properties[..count],
             &mut request.values[..count],
         )

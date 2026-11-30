@@ -20,6 +20,7 @@ use smithay::reexports::wayland_server::{
 };
 use smithay::wayland::compositor::with_states;
 use smithay::wayland::compositor::{Blocker, BlockerState};
+use smithay::wayland::seat::WaylandFocus;
 use tracing::{debug, warn};
 
 use super::super::frame_scheduler::FrameTick;
@@ -132,19 +133,58 @@ pub(super) struct FrameTimelineManager {
     grants: HashMap<FrameToken, GrantRecord>,
     cadence: HashMap<OutputId, OutputCadence>,
     epochs: HashMap<OutputId, OutputEpoch>,
+    /// The rates each output switches between without a modeset (mHz, the
+    /// user's first); only outputs with more than one.
+    refresh_rates: HashMap<OutputId, Vec<u32>>,
+    /// The frame rate each surface's content is made at (mHz).
+    frame_rates: HashMap<ObjectId, (WlSurface, u32)>,
 }
 
 impl FrameTimelineManager {
     pub(super) fn new(display: &DisplayHandle) -> Self {
         Self {
-            _global: display.create_global::<RuntimeState, DenialFrameTimelineManagerV1, _>(1, ()),
+            _global: display.create_global::<RuntimeState, DenialFrameTimelineManagerV1, _>(2, ()),
             last_epoch: 0,
             next_sequence: 0,
             subscriptions: HashMap::new(),
             grants: HashMap::new(),
             cadence: HashMap::new(),
             epochs: HashMap::new(),
+            refresh_rates: HashMap::new(),
+            frame_rates: HashMap::new(),
         }
+    }
+
+    /// `output` switches between `rates` (mHz, the user's first) without a
+    /// modeset; fewer than two means it does not switch.
+    pub(super) fn set_refresh_rates(&mut self, output: OutputId, rates: Vec<u32>) {
+        let rates = (rates.len() > 1).then_some(rates);
+        if self.refresh_rates.get(&output) == rates.as_ref() {
+            return;
+        }
+        let announced = rates.clone().unwrap_or_default();
+        match rates {
+            Some(rates) => self.refresh_rates.insert(output, rates),
+            None => self.refresh_rates.remove(&output),
+        };
+        for subscription in self
+            .subscriptions
+            .values()
+            .filter(|subscription| subscription.output == Some(output))
+        {
+            send_refresh_rates(&subscription.resource, &announced);
+        }
+    }
+
+    /// Surfaces and the frame rate of their content (mHz).
+    pub(super) fn frame_rates(&self) -> impl Iterator<Item = (&WlSurface, u32)> {
+        self.frame_rates
+            .values()
+            .map(|(surface, rate)| (surface, *rate))
+    }
+
+    pub(super) fn has_frame_rates(&self) -> bool {
+        !self.frame_rates.is_empty()
     }
 
     pub(super) fn has_active_subscription(&self) -> bool {
@@ -235,6 +275,9 @@ impl FrameTimelineManager {
     }
 
     fn register(&mut self, output: Option<OutputId>, resource: DenialOutputFrameTimelineV1) {
+        if let Some(rates) = output.and_then(|output| self.refresh_rates.get(&output)) {
+            send_refresh_rates(&resource, rates);
+        }
         self.subscriptions.insert(
             resource.id(),
             OutputSubscription {
@@ -566,6 +609,95 @@ fn lock_surface_state(
 }
 
 impl WaylandFrontend {
+    /// The frame rates fullscreen windows' surfaces ask their outputs for
+    /// (`set_frame_rate`): for each output, the highest.
+    pub(crate) fn refresh_votes(&mut self) -> Vec<(OutputId, u32)> {
+        if !self.frame_timeline.has_frame_rates() {
+            return Vec::new();
+        }
+        self.frame_timeline
+            .frame_rates
+            .retain(|_, (surface, _)| surface.is_alive());
+        let mut votes: Vec<(OutputId, u32)> = Vec::new();
+        for (surface, rate) in self.frame_timeline.frame_rates() {
+            let Some(output) = self.fullscreen_output_of(surface) else {
+                continue;
+            };
+            match votes.iter_mut().find(|(id, _)| *id == output) {
+                Some((_, highest)) => *highest = (*highest).max(rate),
+                None => votes.push((output, rate)),
+            }
+        }
+        votes
+    }
+
+    /// The output `surface`'s window fills as a fullscreen window, when it
+    /// is one and is shown.
+    #[cfg(feature = "flutter")]
+    fn fullscreen_output_of(&self, surface: &WlSurface) -> Option<OutputId> {
+        let mut root = surface.clone();
+        while let Some(parent) = smithay::wayland::compositor::get_parent(&root) {
+            root = parent;
+        }
+        let window = self
+            .space
+            .elements()
+            .find(|window| window.wl_surface().as_deref() == Some(&root))?;
+        if !self.managed_window_presentation(window).fullscreen
+            || self.surface_is_minimized(&root.id())
+        {
+            return None;
+        }
+        let geometry = self.space.element_geometry(window)?;
+        let center = geometry.loc + geometry.size.downscale(2).to_point();
+        self.outputs
+            .iter()
+            .find(|entry| entry.logical_geometry.contains(center))
+            .map(|entry| entry.id)
+    }
+
+    #[cfg(not(feature = "flutter"))]
+    fn fullscreen_output_of(&self, _surface: &WlSurface) -> Option<OutputId> {
+        None
+    }
+
+    /// `output` switches between `rates` (mHz, the user's first).
+    pub(crate) fn set_output_refresh_rates(&mut self, output: OutputId, rates: Vec<u32>) {
+        self.frame_timeline.set_refresh_rates(output, rates);
+    }
+
+    /// `output` now shows `millihertz`: its wl_output mode says so, and
+    /// presentation feedback carries that period. `user` is the rate (mHz)
+    /// the user chose, which stays listed.
+    pub(crate) fn output_refresh_shown(&mut self, output: OutputId, millihertz: u32, user: u32) {
+        let Some(entry) = self.outputs.iter().find(|entry| entry.id == output) else {
+            return;
+        };
+        let Some(current) = entry.output.current_mode() else {
+            return;
+        };
+        let Ok(refresh) = i32::try_from(millihertz) else {
+            return;
+        };
+        if current.refresh == refresh {
+            return;
+        }
+        let mode = smithay::output::Mode {
+            size: current.size,
+            refresh,
+        };
+        entry
+            .output
+            .change_current_state(Some(mode), None, None, None);
+        // The preferred mode and the user's stay listed; a switched-to rate
+        // goes when the output leaves it.
+        if entry.output.preferred_mode() != Some(current)
+            && u32::try_from(current.refresh).ok() != Some(user)
+        {
+            entry.output.delete_mode(current);
+        }
+    }
+
     pub(super) fn invalidate_frame_timeline(&mut self) {
         self.frame_timeline.reset();
     }
@@ -1056,6 +1188,17 @@ impl Dispatch<DenialSurfaceFrameTimelineV1, SurfaceTimelineUserData> for Runtime
                     );
                 }
             }
+            denial_surface_frame_timeline_v1::Request::SetFrameRate { millihertz } => {
+                if let Some(frontend) = state.wayland.as_mut() {
+                    let rates = &mut frontend.frame_timeline.frame_rates;
+                    if millihertz == 0 {
+                        rates.remove(&data.surface.id());
+                    } else {
+                        rates.insert(data.surface.id(), (data.surface.clone(), millihertz));
+                    }
+                    debug!(surface = ?data.surface.id(), millihertz, "surface frame rate");
+                }
+            }
             denial_surface_frame_timeline_v1::Request::Destroy => {}
         }
     }
@@ -1067,8 +1210,18 @@ impl Dispatch<DenialSurfaceFrameTimelineV1, SurfaceTimelineUserData> for Runtime
         data: &SurfaceTimelineUserData,
     ) {
         if let Some(frontend) = state.wayland.as_mut() {
+            frontend
+                .frame_timeline
+                .frame_rates
+                .remove(&data.surface.id());
             frontend.unregister_surface_timeline(&data.surface, resource);
         }
+    }
+}
+
+fn send_refresh_rates(resource: &DenialOutputFrameTimelineV1, rates: &[u32]) {
+    if resource.version() >= 2 {
+        resource.refresh_rates(rates.iter().flat_map(|rate| rate.to_ne_bytes()).collect());
     }
 }
 

@@ -1028,7 +1028,7 @@ fn timeline_source(scanout: &Scanout) -> TimelineSource {
 }
 
 fn refresh_interval(scanout: &Scanout) -> Duration {
-    let refresh_millihz = u64::try_from(OutputMode::from(scanout.output.mode).refresh)
+    let refresh_millihz = u64::try_from(OutputMode::from(scanout.shown_mode()).refresh)
         .ok()
         .filter(|refresh| *refresh > 0)
         .unwrap_or(60_000);

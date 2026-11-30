@@ -118,6 +118,10 @@ pub struct Scanout {
     /// Whether this logical output currently owns an active KMS pipeline.
     /// DPMS-off outputs deliberately remain in the topology and scanout list.
     pub powered: bool,
+    /// The mode KMS shows when a seamless refresh switch moved the CRTC off
+    /// `output.mode`: same link timing, another vertical blank. Smithay
+    /// keeps `output.mode` pending, so its next commit returns to it.
+    pub refresh_mode: Option<Mode>,
 }
 
 pub struct PreviousScanoutState {
@@ -378,6 +382,11 @@ impl AtlasPlaneProperties {
 }
 
 impl Scanout {
+    /// The mode on screen: `output.mode`, or the refresh it switched to.
+    pub fn shown_mode(&self) -> Mode {
+        self.refresh_mode.unwrap_or(self.output.mode)
+    }
+
     pub fn rotation_property(
         &self,
         transform: OutputTransform,
@@ -392,6 +401,30 @@ impl Scanout {
             .into()),
         }
     }
+}
+
+/// The modes `mode` can switch to without a modeset: the same pixels, pixel
+/// clock and horizontal timing, only the vertical blank (so the refresh)
+/// differs. A driver that can retime the panel accepts such a switch
+/// without `ALLOW_MODESET`; `TEST_ONLY` decides. Ordered by refresh, highest
+/// first, one per refresh, `mode` itself left out.
+pub fn seamless_refresh_modes(mode: Mode, modes: &[Mode]) -> Vec<Mode> {
+    let mut found: Vec<Mode> = modes
+        .iter()
+        .copied()
+        .filter(|candidate| {
+            candidate.clock() == mode.clock()
+                && candidate.size() == mode.size()
+                && candidate.hsync() == mode.hsync()
+                && candidate.hskew() == mode.hskew()
+                && candidate.vscan() == mode.vscan()
+                && candidate.flags() == mode.flags()
+                && candidate.vsync().2 != mode.vsync().2
+        })
+        .collect();
+    found.sort_by_key(|candidate| std::cmp::Reverse(candidate.vrefresh()));
+    found.dedup_by_key(|candidate| candidate.vrefresh());
+    found
 }
 
 const fn drm_rotation(transform: OutputTransform) -> u64 {

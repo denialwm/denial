@@ -147,7 +147,7 @@ fn create_frame_schedulers(
         .map(|s| {
             (
                 s.output.crtc,
-                presentation_clock::mode_timing(&s.output.mode),
+                presentation_clock::mode_timing(&s.shown_mode()),
             )
         })
         .collect();
