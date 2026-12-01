@@ -531,6 +531,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "denial-frame-demand"
+version = "0.1.0"
+
+[[package]]
 name = "denial-kms"
 version = "0.0.0"
 dependencies = [
@@ -555,6 +559,7 @@ dependencies = [
  "calloop",
  "denial-core",
  "denial-flutter-engine",
+ "denial-frame-demand",
  "libc",
  "tracing",
  "zbus",

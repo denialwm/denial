@@ -1,0 +1,9 @@
+[package]
+name = "denial-frame-demand"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+publish = false
+description = "The CPU clock a game's frames demand, from the cycles its threads spend on each frame"
+
+[dependencies]

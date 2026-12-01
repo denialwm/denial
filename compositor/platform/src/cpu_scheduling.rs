@@ -14,6 +14,8 @@
 
 #[path = "cpu_scheduling/capacity.rs"]
 mod capacity;
+#[path = "cpu_scheduling/game.rs"]
+mod game;
 #[path = "cpu_scheduling/gpu_floor.rs"]
 mod gpu_floor;
 #[path = "cpu_scheduling/hints.rs"]
@@ -21,6 +23,7 @@ mod hints;
 #[path = "cpu_scheduling/placement.rs"]
 mod placement;
 
+pub use denial_frame_demand::Clamp;
 use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::fs;
@@ -75,9 +78,7 @@ pub fn initialize_placement() -> Option<String> {
 }
 
 #[cfg(feature = "xwayland")]
-pub fn with_application_affinity<T>(
-    launch: impl FnOnce() -> io::Result<T>,
-) -> io::Result<T> {
+pub fn with_application_affinity<T>(launch: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
     placement::with_application_affinity(launch)
 }
 
@@ -232,6 +233,55 @@ pub fn initialize() {
 /// Keyboard focus moved to the Wayland client with this PID, or to no client.
 pub fn focus_changed(pid: Option<libc::pid_t>) {
     hints::focus_changed(pid);
+}
+
+/// The focused fullscreen window, `key`, is a game from now on: Denial
+/// floors the threads of process `pid` itself, or, with `None`, the threads
+/// its client hands over (`game_thread`), whose floors `game_floors` gives.
+pub fn game_started(key: u64, pid: Option<libc::pid_t>) {
+    hints::game_started(key, pid);
+}
+
+/// The game `key` ended: its window lost focus or left fullscreen.
+pub fn game_stopped(key: u64) {
+    hints::game_stopped(key);
+}
+
+/// The client of game `key` handed over a cycle counter of its thread
+/// `tid`, or, with `None`, took the thread back.
+pub fn game_thread(key: u64, tid: u32, counter: Option<std::os::fd::OwnedFd>) {
+    hints::game_thread(key, tid, counter);
+}
+
+/// Game `key` showed a frame at `at`, on an output that refreshes every
+/// `refresh`, for content that names its frame `rate` period or none.
+pub fn game_frame(
+    key: u64,
+    at: std::time::Instant,
+    refresh: std::time::Duration,
+    rate: Option<std::time::Duration>,
+) {
+    hints::game_frame(key, at, refresh, rate);
+}
+
+/// The clamps of game `key`'s handed-over threads that changed since the
+/// last call; a released thread has floor 0 and ceiling 1024.
+pub fn game_floors(key: u64) -> Option<Vec<Clamp>> {
+    hints::game_floors(key)
+}
+
+/// Whether the focused window is fullscreen content paced to a frame rate it
+/// named, whose frames have a floor of their own: input then raises neither
+/// its threads' floor nor the GPU's.
+pub fn paced_content(paced: bool) {
+    hints::paced_content(paced);
+}
+
+/// The utilization floor the semantic hints give the focused application's
+/// frame threads now, for a client that passes it on to the process that
+/// makes its content. None when the CPU hints are off.
+pub fn focused_floor() -> Option<u32> {
+    hints::focused_floor()
 }
 
 /// The user produced an input event.

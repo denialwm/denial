@@ -21,7 +21,7 @@ use smithay::reexports::wayland_server::{
 use smithay::wayland::compositor::with_states;
 use smithay::wayland::compositor::{Blocker, BlockerState};
 use smithay::wayland::seat::WaylandFocus;
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 
 use super::super::frame_scheduler::FrameTick;
 use super::{RuntimeState, WaylandFrontend};
@@ -138,12 +138,57 @@ pub(super) struct FrameTimelineManager {
     refresh_rates: HashMap<OutputId, Vec<u32>>,
     /// The frame rate each surface's content is made at (mHz).
     frame_rates: HashMap<ObjectId, (WlSurface, u32)>,
+    /// Window surfaces whose clients take a CPU floor (`cpu_floor`), by
+    /// surface.
+    cpu_floors: HashMap<ObjectId, CpuFloorTarget>,
+    /// The window surface that has keyboard focus, and the process that
+    /// owns its window.
+    focused_root: Option<WlSurface>,
+    focused_pid: Option<libc::pid_t>,
+    cpu_floors_checked: Option<Instant>,
+    /// The focused fullscreen window, whose threads have the floors its
+    /// frames demand (`cpu_scheduling::game_started`).
+    game: Option<GameWindow>,
+    next_game: u64,
 }
+
+/// How often the CPU floors follow focus, interaction and the frames made.
+const CPU_FLOOR_INTERVAL: Duration = Duration::from_millis(100);
+
+/// A window surface whose client passes a CPU floor on to the threads that
+/// make its content.
+#[derive(Debug)]
+struct CpuFloorTarget {
+    surface: WlSurface,
+    resource: DenialSurfaceFrameTimelineV1,
+    sent: u32,
+}
+
+/// The focused fullscreen window.
+#[derive(Debug)]
+struct GameWindow {
+    key: u64,
+    surface: WlSurface,
+    /// The timeline of a client that hands over its content's threads
+    /// (frame timeline v4); none for a game Denial floors itself.
+    remote: Option<DenialSurfaceFrameTimelineV1>,
+    /// The surface of the window whose frames are the content: the one that
+    /// made the most in the last `CONTENT_SPAN`.
+    content: Option<ObjectId>,
+    counts: HashMap<ObjectId, u32>,
+    counted_since: Instant,
+    /// The output's refresh period, and the frame period the content names.
+    refresh: Duration,
+    rate: Option<Duration>,
+}
+
+/// How long the window's surfaces' frames are counted to tell its content.
+const CONTENT_SPAN: Duration = Duration::from_secs(1);
 
 impl FrameTimelineManager {
     pub(super) fn new(display: &DisplayHandle) -> Self {
         Self {
-            _global: display.create_global::<RuntimeState, DenialFrameTimelineManagerV1, _>(2, ()),
+            _global: display.create_global::<RuntimeState, DenialFrameTimelineManagerV1, _>(4, ()),
             last_epoch: 0,
             next_sequence: 0,
             subscriptions: HashMap::new(),
@@ -152,6 +197,12 @@ impl FrameTimelineManager {
             epochs: HashMap::new(),
             refresh_rates: HashMap::new(),
             frame_rates: HashMap::new(),
+            cpu_floors: HashMap::new(),
+            focused_root: None,
+            focused_pid: None,
+            cpu_floors_checked: None,
+            game: None,
+            next_game: 1,
         }
     }
 
@@ -635,10 +686,7 @@ impl WaylandFrontend {
     /// is one and is shown.
     #[cfg(feature = "flutter")]
     fn fullscreen_output_of(&self, surface: &WlSurface) -> Option<OutputId> {
-        let mut root = surface.clone();
-        while let Some(parent) = smithay::wayland::compositor::get_parent(&root) {
-            root = parent;
-        }
+        let root = root_surface(surface);
         let window = self
             .space
             .elements()
@@ -659,6 +707,212 @@ impl WaylandFrontend {
     #[cfg(not(feature = "flutter"))]
     fn fullscreen_output_of(&self, _surface: &WlSurface) -> Option<OutputId> {
         None
+    }
+
+    /// Keyboard focus moved to `surface`, whose window process `pid` owns,
+    /// or to no client surface.
+    pub(super) fn cpu_floor_focus(
+        &mut self,
+        surface: Option<&WlSurface>,
+        pid: Option<libc::pid_t>,
+    ) {
+        self.frame_timeline.focused_root = surface.map(root_surface);
+        self.frame_timeline.focused_pid = pid;
+        self.frame_timeline.cpu_floors_checked = None;
+    }
+
+    /// Whether frames of the window `surface` belongs to are a game's.
+    pub(super) fn counts_game_frames(&self, surface: &WlSurface) -> bool {
+        self.frame_timeline
+            .game
+            .as_ref()
+            .is_some_and(|game| game.surface == root_surface(surface))
+    }
+
+    /// A frame of the window `surface` belongs to is ready. Call it when the
+    /// frame is ready, not when it is committed: see
+    /// `count_game_frame_when_ready`.
+    pub(super) fn count_game_frame(&mut self, surface: &WlSurface) {
+        let root = root_surface(surface);
+        let Some(game) = self
+            .frame_timeline
+            .game
+            .as_mut()
+            .filter(|game| game.surface == root)
+        else {
+            return;
+        };
+        let now = Instant::now();
+        let id = surface.id();
+        *game.counts.entry(id.clone()).or_default() += 1;
+        if now.duration_since(game.counted_since) >= CONTENT_SPAN {
+            game.content = game
+                .counts
+                .iter()
+                .max_by_key(|(_, count)| **count)
+                .map(|(surface, _)| surface.clone());
+            game.counts.clear();
+            game.counted_since = now;
+        }
+        let content = game.content.get_or_insert(id.clone());
+        if *content == id {
+            crate::cpu_scheduling::game_frame(game.key, now, game.refresh, game.rate);
+        }
+    }
+
+    /// Follows which window is a game, passes a remote game's thread clamps
+    /// on, and gives each window surface's client the focused application's
+    /// floor while the user interacts with its window. Runs on every frame;
+    /// does most of its work every `CPU_FLOOR_INTERVAL`.
+    pub(crate) fn update_cpu_floors(&mut self) {
+        if let Some(game) = &self.frame_timeline.game
+            && let Some(resource) = &game.remote
+            && let Some(floors) = crate::cpu_scheduling::game_floors(game.key)
+        {
+            for clamp in floors {
+                resource.thread_floor(clamp.thread, clamp.floor, clamp.ceiling);
+            }
+        }
+        let now = Instant::now();
+        if self
+            .frame_timeline
+            .cpu_floors_checked
+            .is_some_and(|checked| now.duration_since(checked) < CPU_FLOOR_INTERVAL)
+        {
+            return;
+        }
+        self.frame_timeline.cpu_floors_checked = Some(now);
+        self.update_game();
+        crate::cpu_scheduling::paced_content(self.frame_timeline.game.is_some());
+        if self.frame_timeline.cpu_floors.is_empty() {
+            return;
+        }
+        let Some(focused_floor) = crate::cpu_scheduling::focused_floor() else {
+            return;
+        };
+        self.frame_timeline
+            .cpu_floors
+            .retain(|_, target| target.surface.is_alive() && target.resource.is_alive());
+        let game = self
+            .frame_timeline
+            .game
+            .as_ref()
+            .map(|game| game.surface.clone());
+        let focused = self.frame_timeline.focused_root.clone();
+        for target in self.frame_timeline.cpu_floors.values_mut() {
+            // A game's threads have the floors its frames demand, and input
+            // that drives it never stops: interaction adds nothing.
+            let floor = if focused.as_ref() == Some(&target.surface)
+                && game.as_ref() != Some(&target.surface)
+            {
+                focused_floor
+            } else {
+                0
+            };
+            if floor != target.sent {
+                target.resource.cpu_floor(floor);
+                target.sent = floor;
+            }
+        }
+    }
+
+    /// The focused window is a game while it is fullscreen.
+    fn update_game(&mut self) {
+        let candidate = self
+            .frame_timeline
+            .focused_root
+            .clone()
+            .filter(|surface| surface.is_alive())
+            .and_then(|surface| {
+                let output = self.fullscreen_output_of(&surface)?;
+                Some((surface, output))
+            });
+        let Some((surface, output)) = candidate else {
+            self.stop_game();
+            return;
+        };
+        let refresh = self
+            .outputs
+            .iter()
+            .find(|entry| entry.id == output)
+            .and_then(|entry| entry.output.current_mode())
+            .and_then(|mode| u64::try_from(mode.refresh).ok())
+            .filter(|millihertz| *millihertz > 0)
+            .map(|millihertz| Duration::from_nanos(1_000_000_000_000 / millihertz));
+        // The content may name its rate on a subsurface of the window, as
+        // refresh_votes counts it.
+        let rate = self
+            .frame_timeline
+            .frame_rates()
+            .filter(|(timeline, rate)| *rate > 0 && root_surface(timeline) == surface)
+            .map(|(_, rate)| rate)
+            .max()
+            .map(|rate| Duration::from_nanos(1_000_000_000_000 / u64::from(rate)));
+        let Some(refresh) = refresh else {
+            self.stop_game();
+            return;
+        };
+        if let Some(game) = self
+            .frame_timeline
+            .game
+            .as_mut()
+            .filter(|game| game.surface == surface)
+        {
+            game.refresh = refresh;
+            game.rate = rate;
+            return;
+        }
+        self.stop_game();
+        let remote = self
+            .frame_timeline
+            .cpu_floors
+            .get(&surface.id())
+            .map(|target| target.resource.clone())
+            .filter(|resource| resource.is_alive() && resource.version() >= 4);
+        let pid = match remote {
+            Some(_) => None,
+            None => match self.frame_timeline.focused_pid {
+                Some(pid) => Some(pid),
+                None => return,
+            },
+        };
+        let key = self.frame_timeline.next_game;
+        self.frame_timeline.next_game += 1;
+        crate::cpu_scheduling::game_started(key, pid);
+        if let Some(resource) = &remote {
+            resource.content_threads(1);
+        }
+        info!(surface = ?surface.id(), key, pid, remote = remote.is_some(), "game: fullscreen window in focus");
+        self.frame_timeline.game = Some(GameWindow {
+            key,
+            surface,
+            remote,
+            content: None,
+            counts: HashMap::new(),
+            counted_since: Instant::now(),
+            refresh,
+            rate,
+        });
+    }
+
+    fn stop_game(&mut self) {
+        let Some(game) = self.frame_timeline.game.take() else {
+            return;
+        };
+        crate::cpu_scheduling::game_stopped(game.key);
+        if let Some(resource) = game.remote.filter(|resource| resource.is_alive()) {
+            resource.content_threads(0);
+        }
+        info!(key = game.key, "game: window left focus or fullscreen");
+    }
+
+    /// The game whose client hands over its threads through `resource`.
+    fn remote_game(&self, resource: &DenialSurfaceFrameTimelineV1) -> Option<u64> {
+        self.frame_timeline
+            .game
+            .as_ref()
+            .filter(|game| game.remote.as_ref() == Some(resource))
+            .map(|game| game.key)
     }
 
     /// `output` switches between `rates` (mHz, the user's first).
@@ -1102,6 +1356,18 @@ impl Dispatch<DenialFrameTimelineManagerV1, ()> for RuntimeState {
                         denial_surface_frame_timeline_v1::Error::InvalidIdentity,
                         "surface already has an exact frame timeline".to_owned(),
                     );
+                } else if resource.version() >= 3
+                    && smithay::wayland::compositor::get_parent(&surface).is_none()
+                    && let Some(frontend) = state.wayland.as_mut()
+                {
+                    frontend.frame_timeline.cpu_floors.insert(
+                        surface.id(),
+                        CpuFloorTarget {
+                            surface: surface.clone(),
+                            resource,
+                            sent: 0,
+                        },
+                    );
                 }
             }
             denial_frame_timeline_manager_v1::Request::Destroy => {}
@@ -1199,6 +1465,24 @@ impl Dispatch<DenialSurfaceFrameTimelineV1, SurfaceTimelineUserData> for Runtime
                     debug!(surface = ?data.surface.id(), millihertz, "surface frame rate");
                 }
             }
+            denial_surface_frame_timeline_v1::Request::AddContentThread { tid, counter } => {
+                if let Some(key) = state
+                    .wayland
+                    .as_ref()
+                    .and_then(|frontend| frontend.remote_game(resource))
+                {
+                    crate::cpu_scheduling::game_thread(key, tid, Some(counter));
+                }
+            }
+            denial_surface_frame_timeline_v1::Request::RemoveContentThread { tid } => {
+                if let Some(key) = state
+                    .wayland
+                    .as_ref()
+                    .and_then(|frontend| frontend.remote_game(resource))
+                {
+                    crate::cpu_scheduling::game_thread(key, tid, None);
+                }
+            }
             denial_surface_frame_timeline_v1::Request::Destroy => {}
         }
     }
@@ -1214,6 +1498,18 @@ impl Dispatch<DenialSurfaceFrameTimelineV1, SurfaceTimelineUserData> for Runtime
                 .frame_timeline
                 .frame_rates
                 .remove(&data.surface.id());
+            frontend
+                .frame_timeline
+                .cpu_floors
+                .retain(|_, target| target.resource != *resource);
+            if frontend
+                .frame_timeline
+                .game
+                .as_ref()
+                .is_some_and(|game| game.remote.as_ref() == Some(resource))
+            {
+                frontend.stop_game();
+            }
             frontend.unregister_surface_timeline(&data.surface, resource);
         }
     }
@@ -1223,6 +1519,15 @@ fn send_refresh_rates(resource: &DenialOutputFrameTimelineV1, rates: &[u32]) {
     if resource.version() >= 2 {
         resource.refresh_rates(rates.iter().flat_map(|rate| rate.to_ne_bytes()).collect());
     }
+}
+
+/// The window surface `surface` belongs to.
+fn root_surface(surface: &WlSurface) -> WlSurface {
+    let mut root = surface.clone();
+    while let Some(parent) = smithay::wayland::compositor::get_parent(&root) {
+        root = parent;
+    }
+    root
 }
 
 const fn join_u64(high: u32, low: u32) -> u64 {

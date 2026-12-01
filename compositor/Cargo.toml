@@ -16,6 +16,7 @@ members = [
     "denial-portal",
     "flutter-engine",
     "kms",
+    "frame-demand",
     "platform",
     "polling",
     "stagecraft",

@@ -480,6 +480,7 @@ fn request_refresh_rates(
             frontend.set_output_refresh_rates(scanout.output.id, rates);
         }
     }
+    frontend.update_cpu_floors();
     let votes = frontend.refresh_votes();
     for scanout in scanouts.iter().filter(|scanout| scanout.powered) {
         let output = scanout.output.id;

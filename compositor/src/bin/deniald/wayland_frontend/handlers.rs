@@ -578,6 +578,51 @@ fn install_frame_deadline_blocker(
     })
 }
 
+/// Counts a frame toward its window's CPU floor once the frame is ready: when
+/// its acquire fence signals. A game commits each frame while its GPU work
+/// still runs, and a surface on a plane is shown only once that fence
+/// signals, so the commit's own time would hide every late frame. False when
+/// there is no fence to watch; the frame is ready at commit then.
+#[cfg(feature = "flutter")]
+fn count_game_frame_when_ready(
+    loop_handle: &LoopHandle<'static, RuntimeState>,
+    surface: &WlSurface,
+    acquire_point: Option<&smithay::wayland::drm_syncobj::DrmSyncPoint>,
+    dmabuf: Option<&Dmabuf>,
+) -> bool {
+    let counted = surface.clone();
+    let count = move |state: &mut RuntimeState| {
+        if counted.is_alive() {
+            state.frontend_mut().count_game_frame(&counted);
+        }
+    };
+    let watched = if let Some(point) = acquire_point {
+        point.generate_blocker().ok().and_then(|(_, source)| {
+            loop_handle
+                .insert_source(source, move |_, _, state| {
+                    count(state);
+                    Ok(())
+                })
+                .ok()
+        })
+    } else if let Some(dmabuf) = dmabuf {
+        dmabuf
+            .generate_blocker(Interest::READ)
+            .ok()
+            .and_then(|(_, source)| {
+                loop_handle
+                    .insert_source(source, move |_, _, state| {
+                        count(state);
+                        Ok(())
+                    })
+                    .ok()
+            })
+    } else {
+        None
+    };
+    watched.is_some()
+}
+
 fn install_surface_readiness_hook(surface: &WlSurface) {
     add_pre_commit_hook::<RuntimeState, _>(surface, |state, _display, surface| {
         // LoopHandle is deliberately fetched at invocation time: Smithay's
@@ -622,6 +667,18 @@ fn install_surface_readiness_hook(surface: &WlSurface) {
             let _ = (has_damage, has_frame_callbacks);
             (acquire_point, dmabuf, has_new_buffer)
         });
+        #[cfg(feature = "flutter")]
+        if has_new_buffer
+            && state.frontend().counts_game_frames(surface)
+            && !count_game_frame_when_ready(
+                &loop_handle,
+                surface,
+                acquire_point.as_ref(),
+                dmabuf.as_ref(),
+            )
+        {
+            state.frontend_mut().count_game_frame(surface);
+        }
         #[cfg(feature = "flutter")]
         let frame_target = state
             .frontend_mut()
@@ -1834,6 +1891,8 @@ impl SeatHandler for RuntimeState {
                 .map(|credentials| credentials.pid),
         };
         crate::cpu_scheduling::focus_changed(focused_process);
+        self.frontend_mut()
+            .cpu_floor_focus(focused_surface.as_ref(), focused_process);
         set_data_device_focus(&display_handle, seat, client);
         #[cfg(feature = "flutter")]
         {
