@@ -254,7 +254,7 @@ pub(super) fn run(options: Options) -> Result<(), Box<dyn Error>> {
         let event_loop = EventLoop::<RuntimeState>::try_new()?;
         let mut presentation_clocks = HashMap::<
             crtc::Handle,
-            (presentation_clock::FeedbackClock, Option<Instant>, bool),
+            (presentation_clock::FeedbackClock, Option<Instant>, u32),
         >::new();
         event_loop
             .handle()
@@ -275,15 +275,28 @@ pub(super) fn run(options: Options) -> Result<(), Box<dyn Error>> {
                     });
                     let raw_sequence = metadata.as_ref().map(|metadata| metadata.sequence);
                     let now = monotonic_now();
-                    let (clock, last_report, warned) = presentation_clocks.entry(crtc).or_default();
+                    let (clock, last_report, invalid_run) = presentation_clocks.entry(crtc).or_default();
                     let timing = state.presentation_timings
                         .get(&crtc).copied().unwrap_or_default();
                     let feedback = clock.observe(now, raw_timestamp, raw_sequence, timing);
-                    if raw_timestamp.is_some() && feedback.timestamp.is_none() && !*warned {
-                        warn!(?crtc, ?raw_timestamp, ?raw_sequence,
-                            reason = feedback.timestamp_status,
-                            "invalid DRM presentation timestamp; clients get the refresh edge after the last physical one, the output clock gets no feedback");
-                        *warned = true;
+                    // A lone invalid stamp is a startup or wake transient. A
+                    // run of them means the kernel's vblank counter stopped,
+                    // which leaves the output clock untrained until it moves
+                    // again: say so once per run, and when it recovers.
+                    const STALE_FLIPS: u32 = 120;
+                    if raw_timestamp.is_some() && feedback.timestamp.is_none() {
+                        *invalid_run = invalid_run.saturating_add(1);
+                        if *invalid_run == STALE_FLIPS {
+                            warn!(?crtc, ?raw_timestamp, ?raw_sequence,
+                                reason = feedback.timestamp_status, flips = STALE_FLIPS,
+                                "DRM presentation timestamps stopped advancing; clients get the refresh edge after the last physical one, the output clock gets no feedback");
+                        }
+                    } else if feedback.timestamp.is_some() {
+                        if *invalid_run >= STALE_FLIPS {
+                            info!(?crtc, invalid_flips = *invalid_run,
+                                "DRM presentation timestamps advance again");
+                        }
+                        *invalid_run = 0;
                     }
                     #[cfg(feature = "flutter")]
                     if render_audit_enabled() && (state.vblank_events <= 8
