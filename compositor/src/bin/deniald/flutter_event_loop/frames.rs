@@ -299,7 +299,9 @@ impl Session<'_, '_> {
             })
         });
         if let frame_scheduler::FrameAction::Render { flutter_output } = frame_action
-            && runtime.render_authorized_outputs(
+            && let frame_scheduler::FrameAction::Render {
+                flutter_output: Some(_),
+            } = runtime.render_authorized_outputs(
                 frame_scheduler.render_requests(),
                 frame_scheduler.render_texture_ids(),
                 flutter_output,

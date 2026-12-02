@@ -49,7 +49,7 @@ use tracing::{debug, error, info, warn};
 
 use super::ambient_display;
 use super::egl_context;
-use super::frame_scheduler::{OutputFrameRequest, PendingFrame};
+use super::frame_scheduler::{FrameAction, OutputFrameRequest, PendingFrame};
 use super::idle_policy;
 use super::render_audit_enabled;
 use super::wire::{self, WireBridge};
