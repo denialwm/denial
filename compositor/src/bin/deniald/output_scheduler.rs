@@ -1669,14 +1669,19 @@ impl OutputScheduler {
         )
     }
 
-    /// Asks `output` for the rate that suits content at `frame_rate` mHz,
-    /// or for the user's rate. Whether that changed what it wants: the next
-    /// flip carries the switch.
-    pub(super) fn request_refresh(&mut self, output: OutputId, frame_rate: Option<u32>) -> bool {
+    /// Asks `output` for the held rate, else the rate that suits content at
+    /// `frame_rate` mHz, else the user's rate. Whether that changed what it
+    /// wants: the next flip carries the switch.
+    pub(super) fn request_refresh(
+        &mut self,
+        output: OutputId,
+        frame_rate: Option<u32>,
+        hold: Option<u32>,
+    ) -> bool {
         self.refresh
             .iter_mut()
             .find(|(id, _)| *id == output)
-            .is_some_and(|(_, switch)| switch.request(frame_rate))
+            .is_some_and(|(_, switch)| switch.request(frame_rate, hold))
     }
 
     /// The outputs whose shown mode changed since the last call.

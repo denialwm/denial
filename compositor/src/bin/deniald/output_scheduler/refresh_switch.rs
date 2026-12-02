@@ -1,6 +1,5 @@
 //! Seamless refresh switching: an output shows another refresh rate of the
-//! user's mode, one that differs only in the vertical blank, without a
-//! modeset. The CRTC's `MODE_ID` rides on an ordinary flip, never with
+//! user's mode, the same picture with other blanking, without a modeset. The CRTC's `MODE_ID` rides on an ordinary flip, never with
 //! `ALLOW_MODESET`; `TEST_ONLY` decides which rates the driver retimes that
 //! way, and a rate it refuses is never offered.
 //!
@@ -9,6 +8,10 @@
 //! same rate when it has it, otherwise the highest whole multiple up to the
 //! user's rate, otherwise stays at the user's rate. When no fullscreen client
 //! asks any more, it goes back to the user's rate.
+//!
+//! A hold (`refresh.hold` on the control socket, for a built-in panel) wins
+//! over both while the output has its exact rate: a stylus that syncs only
+//! at one rate gets it for as long as it is in use.
 
 use std::os::fd::AsFd;
 
@@ -122,12 +125,11 @@ impl RefreshSwitch {
             .collect()
     }
 
-    /// Asks for the rate that suits content made at `frame_rate` mHz, or the
-    /// user's rate for None. Whether that changes what the output wants.
-    pub(super) fn request(&mut self, frame_rate: Option<u32>) -> bool {
-        let wanted = frame_rate
-            .and_then(|rate| choose(&self.rates(), rate))
-            .unwrap_or(0);
+    /// Asks for `hold` mHz when the output has that rate, else for the rate
+    /// that suits content made at `frame_rate` mHz, else the user's rate.
+    /// Whether that changes what the output wants.
+    pub(super) fn request(&mut self, frame_rate: Option<u32>, hold: Option<u32>) -> bool {
+        let wanted = pick(&self.rates(), frame_rate, hold);
         let changed = wanted != self.wanted;
         self.wanted = wanted;
         changed
@@ -195,6 +197,24 @@ pub(in super::super) fn millihertz(mode: Mode) -> u32 {
     u32::try_from(OutputMode::from(mode).refresh).unwrap_or(0)
 }
 
+/// Which whole multiple of `frame_rate` mHz `rate` mHz is, if any.
+fn multiple(rate: u32, frame_rate: u32) -> Option<u32> {
+    if frame_rate == 0 {
+        return None;
+    }
+    let ratio = f64::from(rate) / f64::from(frame_rate);
+    let whole = ratio.round();
+    (whole >= 1.0 && (ratio - whole).abs() <= RATE_TOLERANCE * whole).then_some(whole as u32)
+}
+
+/// Which of `rates` (mHz, the user's first) to show: `hold`'s own rate,
+/// else what suits content at `frame_rate`, else the user's.
+fn pick(rates: &[u32], frame_rate: Option<u32>, hold: Option<u32>) -> usize {
+    hold.and_then(|rate| rates.iter().position(|&r| multiple(r, rate) == Some(1)))
+        .or_else(|| frame_rate.and_then(|rate| choose(rates, rate)))
+        .unwrap_or(0)
+}
+
 /// Which of `rates` (mHz, the user's first) suits content at `frame_rate`
 /// mHz: the same rate, else the highest whole multiple up to the user's
 /// rate, else none.
@@ -203,25 +223,23 @@ fn choose(rates: &[u32], frame_rate: u32) -> Option<usize> {
     if frame_rate == 0 {
         return None;
     }
-    let multiple = |rate: u32| {
-        let ratio = f64::from(rate) / f64::from(frame_rate);
-        let whole = ratio.round();
-        (whole >= 1.0 && (ratio - whole).abs() <= RATE_TOLERANCE * whole).then_some(whole as u32)
-    };
-    if let Some(equal) = rates.iter().position(|&rate| multiple(rate) == Some(1)) {
+    if let Some(equal) = rates
+        .iter()
+        .position(|&rate| multiple(rate, frame_rate) == Some(1))
+    {
         return Some(equal);
     }
     rates
         .iter()
         .enumerate()
-        .filter(|&(_, &rate)| rate <= user + user / 100 && multiple(rate).is_some())
+        .filter(|&(_, &rate)| rate <= user + user / 100 && multiple(rate, frame_rate).is_some())
         .max_by_key(|&(_, &rate)| rate)
         .map(|(index, _)| index)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::choose;
+    use super::{choose, pick};
 
     const PANEL: [u32; 4] = [144_000, 120_000, 90_000, 60_000];
 
@@ -242,5 +260,15 @@ mod tests {
         assert_eq!(choose(&user_60, 30_000), Some(0));
         assert_eq!(choose(&user_60, 120_000), Some(2));
         assert_eq!(choose(&user_60, 40_000), None);
+    }
+
+    #[test]
+    fn a_hold_wins_only_with_its_own_rate() {
+        let pad = [144_253, 120_002, 60_001];
+        assert_eq!(pick(&pad, Some(60_000), Some(120_000)), 1);
+        assert_eq!(pick(&pad, None, Some(120_000)), 1);
+        assert_eq!(pick(&pad, Some(60_000), Some(90_000)), 2);
+        assert_eq!(pick(&pad, None, Some(240_000)), 0);
+        assert_eq!(pick(&pad, None, None), 0);
     }
 }

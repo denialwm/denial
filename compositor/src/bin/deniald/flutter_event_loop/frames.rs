@@ -514,8 +514,9 @@ fn synchronize_plane_color(
     }
 }
 
-/// Asks each output for the rate its fullscreen client's content wants, or
-/// for the user's rate (`output_scheduler::refresh_switch`).
+/// Asks each output for the held rate, the rate its fullscreen client's
+/// content wants, or the user's rate (`output_scheduler::refresh_switch`).
+/// A hold (`refresh.hold`) is for the built-in panels; the latest wins.
 fn request_refresh_rates(
     scheduler: &mut output_scheduler::OutputScheduler,
     scanouts: &[Scanout],
@@ -537,17 +538,32 @@ fn request_refresh_rates(
     }
     frontend.update_cpu_floors();
     let votes = frontend.refresh_votes();
+    // A holder that exited without letting go loses its hold.
+    events.control.refresh_holds.retain(|hold| {
+        let alive = hold.alive();
+        if !alive {
+            info!(holder = %hold.holder, "refresh: hold ended with its process");
+        }
+        alive
+    });
+    let held = events
+        .control
+        .refresh_holds
+        .last()
+        .map(|hold| hold.millihertz);
     for scanout in scanouts.iter().filter(|scanout| scanout.powered) {
         let output = scanout.output.id;
         let vote = votes
             .iter()
             .find(|(id, _)| *id == output)
             .map(|(_, rate)| *rate);
-        if scheduler.request_refresh(output, vote) {
+        let hold = held.filter(|_| crate::output_policy::is_internal_panel(&scanout.output.name));
+        if scheduler.request_refresh(output, vote, hold) {
             info!(
                 output = scanout.output.name,
                 frame_rate_millihertz = vote,
-                "refresh: switching for fullscreen content"
+                hold_millihertz = hold,
+                "refresh: switching for a hold or fullscreen content"
             );
             frame_scheduler.mark_output_dirty(output);
         }

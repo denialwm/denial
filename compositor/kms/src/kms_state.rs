@@ -403,23 +403,21 @@ impl Scanout {
     }
 }
 
-/// The modes `mode` can switch to without a modeset: the same pixels, pixel
-/// clock and horizontal timing, only the vertical blank (so the refresh)
-/// differs. A driver that can retime the panel accepts such a switch
-/// without `ALLOW_MODESET`; `TEST_ONLY` decides. Ordered by refresh, highest
-/// first, one per refresh, `mode` itself left out.
+/// The modes `mode` might switch to without a modeset: the same pixels and
+/// flags at another refresh rate. A command mode panel retimes its vertical
+/// blank, a video mode panel its porches at a constant link rate; only the
+/// driver knows which pairs it switches between, so it accepts those
+/// without `ALLOW_MODESET` and `TEST_ONLY` decides. Ordered by refresh,
+/// highest first, one per refresh, `mode` itself left out.
 pub fn seamless_refresh_modes(mode: Mode, modes: &[Mode]) -> Vec<Mode> {
     let mut found: Vec<Mode> = modes
         .iter()
         .copied()
         .filter(|candidate| {
-            candidate.clock() == mode.clock()
-                && candidate.size() == mode.size()
-                && candidate.hsync() == mode.hsync()
-                && candidate.hskew() == mode.hskew()
+            candidate.size() == mode.size()
                 && candidate.vscan() == mode.vscan()
                 && candidate.flags() == mode.flags()
-                && candidate.vsync().2 != mode.vsync().2
+                && candidate.vrefresh() != mode.vrefresh()
         })
         .collect();
     found.sort_by_key(|candidate| std::cmp::Reverse(candidate.vrefresh()));
