@@ -313,6 +313,55 @@ impl Session<'_, '_> {
         Ok(())
     }
 
+    /// Reuse an unspent logical tick only after the accepted direct buffer
+    /// dirtied its texture. A synchronized child may precede its parent.
+    ///
+    /// The slot's latch bounds when a buffer is accepted, not when this wake
+    /// renders it: a buffer accepted just before it is still rendered for
+    /// the same flip. Without one, the slot ends at the latch.
+    pub(super) fn service_direct_slot(&mut self) -> Result<(), Box<dyn Error>> {
+        let Some(until) = self.events.frontend().direct_slot_deadline() else {
+            return Ok(());
+        };
+        let expired = Instant::now() >= until;
+        let rendered = self.render_direct_slot()?;
+        if rendered || expired {
+            self.events.frontend_mut().close_direct_slot(rendered)?;
+        }
+        Ok(())
+    }
+
+    /// Whether the open slot's buffer was handed to the engine.
+    fn render_direct_slot(&mut self) -> Result<bool, Box<dyn Error>> {
+        let Some((tick, texture)) = self.events.frontend().ready_direct_slot() else {
+            return Ok(false);
+        };
+        if output_transaction_waiting(
+            self.ready_output_apply.is_some(),
+            !self.events.control.output_applies.is_empty(),
+            self.events.resident_geometry_reconfigure_requested,
+        ) || !self.scheduler.render_available(tick.output)
+            || !self
+                .flutter
+                .with_frame_readiness(|_, available| available(tick.output))
+        {
+            return Ok(false);
+        }
+        try_synchronize_flutter_buffers(self.flutter, &mut self.events)?;
+        collect_flutter_output_damage(self.flutter, &mut self.frame_scheduler);
+        let Some(request) = self
+            .frame_scheduler
+            .direct_slot_request(tick, texture, Instant::now())
+        else {
+            return Ok(false);
+        };
+        Ok(matches!(
+            self.flutter
+                .render_authorized_outputs(&[request], [texture], None)?,
+            frame_scheduler::FrameAction::Render { .. }
+        ))
+    }
+
     pub(super) fn dispatch_output_ticks(&mut self) -> Result<(), Box<dyn Error>> {
         let Self {
             renderer,
@@ -325,11 +374,11 @@ impl Session<'_, '_> {
             ..
         } = self;
         for tick in frame_scheduler.output_ticks().iter().copied() {
-            if !frame_scheduler
+            let unused = !frame_scheduler
                 .render_requests()
                 .iter()
-                .any(|r| r.tick.output == tick.output)
-            {
+                .any(|r| r.tick.output == tick.output);
+            if unused {
                 scheduler.cursor_tick(
                     tick.output,
                     swapchain
@@ -339,7 +388,11 @@ impl Session<'_, '_> {
                     Instant::now(),
                 );
             }
-            events.frontend_mut().frame_tick(tick)?;
+            events.frontend_mut().frame_tick(
+                tick,
+                scheduler.direct_submit_lead(tick),
+                unused && !frame_scheduler.output_dirty(tick.output),
+            )?;
             scheduler.process_screencopies_at_tick(
                 tick,
                 renderer,

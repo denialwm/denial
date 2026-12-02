@@ -680,9 +680,12 @@ fn install_surface_readiness_hook(surface: &WlSurface) {
             state.frontend_mut().count_game_frame(surface);
         }
         #[cfg(feature = "flutter")]
-        let frame_target = state
-            .frontend_mut()
-            .accept_frame_timeline_commit(surface, has_new_buffer);
+        let on_plane = dmabuf.is_some() && crate::client_release::latches_unsignaled(surface);
+        #[cfg(feature = "flutter")]
+        let frame_target =
+            state
+                .frontend_mut()
+                .accept_frame_timeline_commit(surface, has_new_buffer, on_plane);
         let Some(dmabuf) = dmabuf else {
             #[cfg(feature = "flutter")]
             if let Some(target) = frame_target {
@@ -707,7 +710,7 @@ fn install_surface_readiness_hook(surface: &WlSurface) {
         // A surface on a plane latches unsignaled: the commit applies now and
         // the flip waits for its acquire fence (`ScanoutLatch`).
         #[cfg(feature = "flutter")]
-        if acquire_point.is_some() && crate::client_release::latches_unsignaled(surface) {
+        if on_plane && acquire_point.is_some() {
             if let Some(target) = frame_target {
                 state
                     .frontend_mut()

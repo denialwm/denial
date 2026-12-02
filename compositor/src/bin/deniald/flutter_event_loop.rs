@@ -410,6 +410,9 @@ impl Session<'_, '_> {
         let deadline = *deadline;
         let mut timeout =
             frame_scheduler.limit_dispatch_timeout(now, runtime.next_dispatch_timeout(now));
+        if let Some(until) = events.frontend().direct_slot_deadline() {
+            timeout = timeout.min(until.saturating_duration_since(now));
+        }
         timeout = background.limit_dispatch_timeout(now, timeout);
         timeout = events.idle_policy.limit_dispatch_timeout(now, timeout);
         timeout = events.power_button.limit_dispatch_timeout(now, timeout);
@@ -527,6 +530,7 @@ impl Session<'_, '_> {
             // iteration; the stale scheduler then immediately redetects the same
             // submitted frame and can spin in KMS recovery with every CRTC off.
             if scanout_rebased {
+                self.events.frontend_mut().close_direct_slot(false)?;
                 cancel_active_screenshot(
                     &mut self.screenshot_manager,
                     self.flutter,
@@ -538,6 +542,7 @@ impl Session<'_, '_> {
                     continue;
                 }
                 self.publish_completed_flutter_frames()?;
+                self.service_direct_slot()?;
 
                 // The output timeline is driven by its own dispatch deadline.
                 // An unrelated Wayland, input, or acquire-fence wake cannot

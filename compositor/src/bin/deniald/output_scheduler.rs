@@ -2365,6 +2365,23 @@ impl OutputScheduler {
         Ok(())
     }
 
+    /// How long before a flip the commit for it enters KMS, on an output that
+    /// shows a client's buffer on its primary plane and can pass that
+    /// buffer's fence to KMS. Denial renders nothing of such a buffer, so the
+    /// buffer makes a flip until that long before it. None while the output
+    /// composes, and on a variable refresh output, which has no fixed flip.
+    pub(super) fn direct_submit_lead(&self, tick: FrameTick) -> Option<Duration> {
+        self.pipelines
+            .iter()
+            .find(|p| {
+                p.output_id == tick.output
+                    && !p.vrr
+                    && p.latched.is_some()
+                    && p.scanning_direct.is_some()
+            })
+            .map(|p| kms_submit_lead(p.blanking, tick.nominal_interval))
+    }
+
     /// The per-output pipeline is the sole authority for successor production.
     /// An output may raster one following frame only while it has no completed
     /// successor waiting for Volition. A scheduled or submitted generation does
