@@ -1314,6 +1314,9 @@ pub(super) struct OutputScheduler {
     /// Seamless refresh switching, per output that has rates to switch
     /// between; kept while the output is off.
     refresh: Vec<(OutputId, RefreshSwitch)>,
+    /// Outputs whose rates were looked for, once each: at the start for the
+    /// outputs that are on, at the first lit frame for the others.
+    refresh_probed: Vec<OutputId>,
     /// Outputs whose shown mode changed, for the caller to follow.
     refresh_changes: Vec<(OutputId, Mode)>,
     /// Whether clients heard of the rates since this scheduler began.
@@ -1628,6 +1631,10 @@ impl OutputScheduler {
         if render_ahead {
             info!("outputs render ahead while frames take longer than a refresh");
         }
+        let refresh_probed = pipelines
+            .iter()
+            .map(|pipeline| pipeline.output_id)
+            .collect();
         let refresh = pipelines
             .iter()
             .filter_map(|pipeline| {
@@ -1650,9 +1657,46 @@ impl OutputScheduler {
             delivery_trace: DeliveryTrace::from_environment(),
             render_ahead,
             refresh,
+            refresh_probed,
             refresh_changes: Vec::new(),
             refresh_announced: false,
         })
+    }
+
+    /// Looks for the rates of an output that was off when this scheduler
+    /// began, once its wake frame is on screen: TEST_ONLY needs it lit.
+    /// Clients hear of the rates again.
+    pub(super) fn discover_refresh(
+        &mut self,
+        drm: &DrmDevice,
+        scanouts: &[Scanout],
+        swapchains: &OutputSwapchains,
+    ) {
+        for pipeline in &self.pipelines {
+            if pipeline.wake_modeset.is_some()
+                || pipeline.wake_frame_pending
+                || self.refresh_probed.contains(&pipeline.output_id)
+            {
+                continue;
+            }
+            self.refresh_probed.push(pipeline.output_id);
+            let Some(scanout) = scanouts.get(pipeline.scanout_index) else {
+                continue;
+            };
+            let Some(framebuffer) = swapchains
+                .for_output(pipeline.output_id)
+                .and_then(|pool| pool.buffers.get(pool.current))
+                .map(|buffer| buffer.framebuffer())
+            else {
+                continue;
+            };
+            if let Some(switch) =
+                RefreshSwitch::discover(drm, scanout, &pipeline.request, framebuffer)
+            {
+                self.refresh.push((pipeline.output_id, switch));
+                self.refresh_announced = false;
+            }
+        }
     }
 
     /// Once per scheduler: the rates each output switches between without

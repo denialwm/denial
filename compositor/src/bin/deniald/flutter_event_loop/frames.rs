@@ -167,6 +167,7 @@ impl Session<'_, '_> {
         let pools = swapchain
             .outputs_mut()
             .ok_or("page-flip completion has no physical output pools")?;
+        scheduler.discover_refresh(drm, scanouts, pools);
         request_refresh_rates(scheduler, scanouts, frame_scheduler, events);
         scheduler.handle_completions(runtime, pools, scanouts, events)?;
         follow_refresh_switches(scheduler, scanouts, frame_scheduler, events);
