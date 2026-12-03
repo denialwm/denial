@@ -10,9 +10,7 @@ use std::sync::Arc;
 use denial_core::topology::{LogicalPoint, OutputId, OutputTransform, PixelRect, PixelSize};
 use smithay::backend::allocator::dmabuf::{AsDmabuf, Dmabuf};
 use smithay::backend::allocator::format::FormatSet;
-#[cfg(feature = "flutter")]
-use smithay::backend::allocator::gbm::GbmDevice;
-use smithay::backend::allocator::gbm::{GbmAllocator, GbmBuffer, GbmBufferFlags};
+use smithay::backend::allocator::gbm::{GbmAllocator, GbmBuffer, GbmBufferFlags, GbmDevice};
 use smithay::backend::allocator::{Allocator, Buffer as AllocatorBuffer, Format, Fourcc, Modifier};
 use smithay::backend::drm::{DrmDevice, DrmDeviceFd, DrmSurface, PlaneConfig, PlaneState};
 #[cfg(feature = "flutter")]
