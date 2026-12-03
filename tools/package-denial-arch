@@ -187,6 +187,17 @@ validate_denial_package() (
         return 1
       }
   done
+  for protection in \
+    usr/lib/denial/denial-protect-session \
+    usr/lib/systemd/system/denial-protect@.service \
+    usr/share/polkit-1/rules.d/50-denial-protect.rules; do
+    [[ -f "$validation_root/$protection" ]] \
+      || {
+        printf 'package-denial-arch: memory protection is missing: %s\n' \
+          "$protection" >&2
+        return 1
+      }
+  done
   for suspend_hook in \
     usr/lib/systemd/system-sleep/denial-suspend-mode \
     usr/lib/elogind/system-sleep/denial-suspend-mode; do

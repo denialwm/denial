@@ -17,6 +17,8 @@ use denial_color::color_grade;
 use denial_color::icc;
 use denial_color::color_space;
 use denial_platform::cpu_scheduling;
+#[path = "deniald/memory_protection.rs"]
+mod memory_protection;
 #[path = "deniald/open_file_limit.rs"]
 mod open_file_limit;
 #[cfg(feature = "flutter")]

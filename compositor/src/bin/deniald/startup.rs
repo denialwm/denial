@@ -144,6 +144,10 @@ pub(super) fn run(options: Options) -> Result<(), Box<dyn Error>> {
         None
     };
 
+    if runtime_limit == RuntimeLimit::UntilLogout && options.wayland {
+        memory_protection::protect_session();
+    }
+
     // Before this login takes the display, let the previous login's session
     // services finish stopping, so the session target starts them afresh.
     if runtime_limit == RuntimeLimit::UntilLogout

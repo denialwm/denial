@@ -1,0 +1,67 @@
+#!/bin/sh
+
+# denial-protect@PID.service runs this as root when a Denial session starts.
+# It exempts that compositor from the kernel's OOM killer and systemd-oomd:
+# every open window would go with it. What Denial launches stays killable.
+
+pid="$1"
+case "$pid" in
+  ''|*[!0-9]*) echo "denial-protect-session: expected deniald's PID" >&2; exit 2 ;;
+esac
+
+name_of() { read -r name 2>/dev/null < "/proc/$1/comm" && echo "$name"; }
+
+cgroup_of() {
+  while IFS= read -r line; do
+    case "$line" in 0::*) echo "${line#0::}" ;; esac
+  done 2>/dev/null < "/proc/$1/cgroup"
+}
+
+parent_of() {
+  while read -r key value _rest; do
+    [ "$key" = PPid: ] && echo "$value"
+  done 2>/dev/null < "/proc/$1/status"
+}
+
+if [ "$(name_of "$pid")" != deniald ]; then
+  echo "denial-protect-session: process $pid is not deniald" >&2
+  exit 1
+fi
+cgroup="$(cgroup_of "$pid")"
+
+# Xwayland, if it runs already: every X11 window goes with it. Later ones
+# inherit the exemption.
+for task in "/proc/$pid/task"/*; do
+  [ -r "$task/children" ] || continue
+  read -r children < "$task/children"
+  for child in $children; do
+    [ "$(name_of "$child")" = Xwayland ] || continue
+    echo -1000 > "/proc/$child/oom_score_adj"
+  done
+done
+
+# Denial, and what started it in the same login: the session ends with any of
+# them. A user's systemd that runs Denial as a service is one.
+process="$pid"
+while [ "${process:-0}" -gt 1 ]; do
+  case "$(cgroup_of "$process")" in
+    "$cgroup"|*/user@*.service/init.scope) ;;
+    *) break ;;
+  esac
+  echo -1000 > "/proc/$process/oom_score_adj" || exit 1
+  process="$(parent_of "$process")"
+done
+
+# systemd-oomd takes whole control groups, and spares a marked one only when
+# root owns it.
+case "$cgroup" in
+  */user@*.service/*)
+    # Denial runs as the user's service and marked the group itself.
+    chown root "/sys/fs/cgroup$cgroup"
+    ;;
+  *.scope|*.service)
+    # systemd writes the mark together with a resource setting, not alone.
+    systemctl set-property --runtime "${cgroup##*/}" \
+      ManagedOOMPreference=omit MemoryAccounting=yes
+    ;;
+esac

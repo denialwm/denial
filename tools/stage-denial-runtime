@@ -237,6 +237,11 @@ install -Dm755 "$ROOT/packaging/denial-suspend-mode" \
   "$denial_root/usr/lib/systemd/system-sleep/denial-suspend-mode"
 install -Dm755 "$ROOT/packaging/denial-suspend-mode" \
   "$denial_root/usr/lib/elogind/system-sleep/denial-suspend-mode"
+sh -n "$ROOT/packaging/denial-protect-session"
+install -Dm755 "$ROOT/packaging/denial-protect-session" \
+  "$denial_root/usr/lib/denial/denial-protect-session"
+install -Dm644 "$ROOT/packaging/denial-protect@.service" \
+  "$denial_root/usr/lib/systemd/system/denial-protect@.service"
 install -d -m 0755 "$denial_root/usr/lib/denial/flutter/data"
 cp -a -- "$BUNDLE/data/flutter_assets" \
   "$denial_root/usr/lib/denial/flutter/data/flutter_assets"
@@ -262,6 +267,8 @@ install -Dm644 "$ROOT/packaging/arch/xdg-desktop-portal-wlr-Denial" \
   "$denial_root/etc/xdg/xdg-desktop-portal-wlr/Denial"
 install -Dm644 "$ROOT/packaging/denial-fingerprint.rules" \
   "$denial_root/usr/share/polkit-1/rules.d/50-denial-fingerprint.rules"
+install -Dm644 "$ROOT/packaging/denial-protect.rules" \
+  "$denial_root/usr/share/polkit-1/rules.d/50-denial-protect.rules"
 # GeoClue takes the agents this file names: denial-portal among them.
 install -Dm644 "$ROOT/packaging/geoclue-denial.conf" \
   "$denial_root/etc/geoclue/conf.d/90-denial.conf"

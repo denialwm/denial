@@ -136,6 +136,8 @@ fi
 /usr/lib/denial/flutter/.denial-ui-source.json
 /usr/lib/elogind/system-sleep/denial-suspend-mode
 /usr/lib/systemd/system-sleep/denial-suspend-mode
+/usr/lib/denial/denial-protect-session
+/usr/lib/systemd/system/denial-protect@.service
 /usr/lib/systemd/user/denial-session.target
 /usr/lib/systemd/user/denial-portal.service
 /usr/share/dbus-1/services/org.freedesktop.impl.portal.desktop.denial.service
@@ -152,6 +154,7 @@ fi
 /usr/share/xdg-desktop-portal/denial-portals.conf
 /usr/share/xdg-desktop-portal/portals/denial.portal
 /usr/share/polkit-1/rules.d/50-denial-fingerprint.rules
+/usr/share/polkit-1/rules.d/50-denial-protect.rules
 %{?runtime_version_path:%{runtime_version_path}}
 
 %files -n denial-flutter-engine

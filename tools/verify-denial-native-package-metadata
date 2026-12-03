@@ -120,6 +120,13 @@ verify_deb() {
         grep -Fxq "$portal_artifact" <<<"$payload_listing" \
           || fail "Debian package lacks $portal_artifact"
       done
+      for protection in \
+        ./usr/lib/denial/denial-protect-session \
+        ./usr/lib/systemd/system/denial-protect@.service \
+        ./usr/share/polkit-1/rules.d/50-denial-protect.rules; do
+        grep -Fxq "$protection" <<<"$payload_listing" \
+          || fail "Debian package lacks $protection"
+      done
       for suspend_hook in \
         ./usr/lib/systemd/system-sleep/denial-suspend-mode \
         ./usr/lib/elogind/system-sleep/denial-suspend-mode; do
@@ -246,6 +253,13 @@ verify_rpm() {
         /usr/share/xdg-desktop-portal/portals/denial.portal; do
         grep -Fxq "$portal_artifact" <<<"$package_files" \
           || fail "Denial RPM lacks $portal_artifact"
+      done
+      for protection in \
+        /usr/lib/denial/denial-protect-session \
+        /usr/lib/systemd/system/denial-protect@.service \
+        /usr/share/polkit-1/rules.d/50-denial-protect.rules; do
+        grep -Fxq "$protection" <<<"$package_files" \
+          || fail "Denial RPM lacks $protection"
       done
       for suspend_hook in \
         /usr/lib/systemd/system-sleep/denial-suspend-mode \
