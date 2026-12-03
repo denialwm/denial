@@ -58,13 +58,12 @@ pub enum Planes {
     On,
 }
 
-/// `DENIAL_PLANES`: `off`, `observe` (the default while the blocks are
-/// proved) or `on`.
+/// `DENIAL_PLANES`: `off`, `observe` or `on` (the default).
 pub fn planes() -> Planes {
     static PLANES: std::sync::OnceLock<Planes> = std::sync::OnceLock::new();
     *PLANES.get_or_init(|| match var("DENIAL_PLANES").as_deref().map(str::trim) {
         Ok("off") => Planes::Off,
-        Ok("on") => Planes::On,
-        _ => Planes::Observe,
+        Ok("observe") => Planes::Observe,
+        _ => Planes::On,
     })
 }

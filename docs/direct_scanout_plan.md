@@ -34,7 +34,8 @@ bound. Denial composing the screen is the largest cost after the app itself.
   second; leave on the very next frame when they break. No flapping.
 - **Kill switch.** Repeated `TEST_ONLY` failures turn planes off for the
   session; a failed page flip composes that buffer's shape for the
-  session. Each is logged once.
+  session. Each is logged once. Planes are on by default since
+  2026-12-03; `DENIAL_PLANES=observe` or `off` composes every frame.
 - **Proof per block.** The RedMagic's writeback connector (`Writeback-1`)
   captures what the display really shows; a test mode compares it with
   Stagecraft's composed frame. Each block is measured for GPU time and power
