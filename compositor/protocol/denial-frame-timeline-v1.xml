@@ -31,7 +31,7 @@
     released like any other.
   </description>
 
-  <interface name="denial_frame_timeline_manager_v1" version="1">
+  <interface name="denial_frame_timeline_manager_v1" version="4">
     <description summary="frame timeline factory">
       The global is optional. Clients requiring exact presentation must fail
       closed when it is absent rather than synthesize another clock.
@@ -57,7 +57,7 @@
     <request name="destroy" type="destructor"/>
   </interface>
 
-  <interface name="denial_output_frame_timeline_v1" version="1">
+  <interface name="denial_output_frame_timeline_v1" version="4">
     <description summary="demand-driven grants for one output"/>
 
     <enum name="error">
@@ -102,9 +102,19 @@
       <arg name="epoch_hi" type="uint"/>
       <arg name="epoch_lo" type="uint"/>
     </event>
+
+    <event name="refresh_rates" since="2">
+      <description summary="refresh rates the output switches between">
+        The rates, as an array of uint in mHz, the output can show without a
+        modeset, the user's rate first; the output shows one of them at a
+        time, and grants carry its period. Sent when the timeline is created
+        and whenever the set changes. An output with one rate sends none.
+      </description>
+      <arg name="rates" type="array"/>
+    </event>
   </interface>
 
-  <interface name="denial_surface_frame_timeline_v1" version="1">
+  <interface name="denial_surface_frame_timeline_v1" version="4">
     <description summary="exact target for an ordinary wl_surface commit">
       set_target is double-buffered surface state and applies to the next
       wl_surface.commit. It is consumed by that commit. An expired, unissued,
@@ -134,5 +144,74 @@
     </request>
 
     <request name="destroy" type="destructor"/>
+
+    <request name="set_frame_rate" since="2">
+      <description summary="the rate the surface's content is made at">
+        The frame rate in mHz the client produces this surface's content at,
+        or zero for none. While the surface's window is fullscreen on an
+        output, the compositor may switch that output, without a modeset, to
+        the same rate or a whole multiple of it (refresh_rates), and back to
+        the user's rate when the window leaves. Applies at once, not with a
+        commit.
+      </description>
+      <arg name="millihertz" type="uint"/>
+    </request>
+
+    <event name="cpu_floor" since="3">
+      <description summary="CPU floor for the work that makes the content">
+        The minimum CPU utilization, 0 to 1024 as Linux's sched_util_min, the
+        compositor asks for the threads that make this surface's content, or
+        zero for none, while the user interacts with the surface's window. A
+        client whose content another process makes passes it on to that
+        process. Sent when it changes.
+      </description>
+      <arg name="utilization" type="uint"/>
+    </event>
+
+    <event name="content_threads" since="4">
+      <description summary="whether the compositor wants the content's threads">
+        Nonzero while the surface's window is a game to the compositor: it
+        has focus and is fullscreen. The compositor then floors the threads
+        that make the content, each to the clock its frames need, from the
+        cycles those threads spend on each frame. A client whose content
+        another process makes hands over cycle counters of that process's
+        busy threads (add_content_thread) and passes the floors it gets
+        (thread_floor) on to them. At zero, the client drops the counters
+        and every floor thread_floor gave.
+      </description>
+      <arg name="wanted" type="uint"/>
+    </event>
+
+    <request name="add_content_thread" since="4">
+      <description summary="a counter of a thread that makes the content">
+        A perf event counting the user-space CPU cycles of thread tid, as the
+        compositor's pid namespace numbers it. A thread whose cycles several
+        counters count, one for each kind of CPU core, is added once for
+        each; the compositor adds them up. Anything but a perf event is
+        ignored.
+      </description>
+      <arg name="tid" type="uint"/>
+      <arg name="counter" type="fd"/>
+    </request>
+
+    <request name="remove_content_thread" since="4">
+      <description summary="a thread no longer makes the content">
+        The compositor closes the thread's counters and sends it no floor.
+      </description>
+      <arg name="tid" type="uint"/>
+    </request>
+
+    <event name="thread_floor" since="4">
+      <description summary="CPU clamps for one thread that makes the content">
+        The minimum and maximum CPU utilization, 0 to 1024 as Linux's
+        sched_util_min and sched_util_max, for thread tid, which the client
+        handed over. The ceiling is never below the utilization. A thread
+        Denial no longer clamps gets utilization 0 and ceiling 1024. Sent when
+        either changes.
+      </description>
+      <arg name="tid" type="uint"/>
+      <arg name="utilization" type="uint"/>
+      <arg name="ceiling" type="uint"/>
+    </event>
   </interface>
 </protocol>

@@ -281,6 +281,11 @@ pub enum ExternalBufferGuard {
         // Drops first: wl_buffer.release precedes the release point.
         _guard: RendererBufferGuard,
         release: Option<Arc<denial_kms::client_release::ClientRelease>>,
+        /// The client's acquire fence, when the commit applied before it
+        /// signalled (`denial_kms::client_release::ScanoutLatch`).
+        acquire: Option<Arc<OwnedFd>>,
+        /// The surface's latch.
+        latch: Option<Arc<denial_kms::client_release::ScanoutLatch>>,
     },
     OwnedShm {
         frame: ShmTextureFrame,
@@ -298,6 +303,42 @@ impl ExternalBufferGuard {
             && let Some(release) = release.take()
         {
             release.sampled_by(fence);
+        }
+    }
+
+    /// The client's acquire fence when the buffer was latched before it
+    /// signalled and it has not signalled yet.
+    pub fn pending_acquire(&self) -> Option<&Arc<OwnedFd>> {
+        match self {
+            Self::Wayland {
+                acquire: Some(fence),
+                ..
+            } if !signalled(fence) => Some(fence),
+            _ => None,
+        }
+    }
+
+    /// Wait on the CPU for a pending acquire fence: for a renderer that
+    /// samples the buffer and cannot wait for it on the GPU.
+    pub fn wait_acquire(&self) {
+        use std::os::fd::AsRawFd;
+        if let Some(fence) = self.pending_acquire() {
+            let mut poll = libc::pollfd {
+                fd: fence.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: one valid pollfd for a live descriptor; EINTR retries.
+            while unsafe { libc::poll(&mut poll, 1, -1) } < 0
+                && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted
+            {}
+        }
+    }
+
+    pub fn latch(&self) -> Option<&Arc<denial_kms::client_release::ScanoutLatch>> {
+        match self {
+            Self::Wayland { latch, .. } => latch.as_ref(),
+            _ => None,
         }
     }
 
@@ -512,3 +553,14 @@ impl DamageHistory {
     }
 }
 
+/// Whether a sync_file has signalled, without waiting.
+fn signalled(fence: &OwnedFd) -> bool {
+    use std::os::fd::AsRawFd;
+    let mut poll = libc::pollfd {
+        fd: fence.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: one valid pollfd for a live descriptor, no timeout.
+    unsafe { libc::poll(&mut poll, 1, 0) == 1 }
+}

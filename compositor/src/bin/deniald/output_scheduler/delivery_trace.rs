@@ -308,6 +308,7 @@ mod tests {
                 request: record.request,
                 submitted_at: now,
                 feedback: Vec::new(),
+                direct: None,
             })
             .unwrap();
         let commit = CommitId {

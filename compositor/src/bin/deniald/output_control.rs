@@ -735,12 +735,27 @@ pub(super) enum ControlEvent {
     ReapplyGamma,
     /// An app's look changed: its windows are sampled again.
     RepaintApp(String),
+    /// `holder` holds the built-in panels at `millihertz` while they switch
+    /// to it without a modeset, or lets go (None). `owner` is the process
+    /// that asked, as a pidfd: its hold ends when it does.
+    RefreshHold {
+        holder: String,
+        millihertz: Option<u32>,
+        owner: Option<std::os::fd::OwnedFd>,
+    },
     /// A display color change to keep for the next start.
     SaveColor(ColorChange),
     /// Show the color tuning editor.
     OpenColorTuning,
     /// Show it again once the shell restarted for the desktop look.
     ReopenColorTuning,
+}
+
+#[derive(Debug, Deserialize)]
+struct RefreshHoldParams {
+    holder: String,
+    #[serde(default)]
+    millihertz: Option<u32>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1526,6 +1541,36 @@ fn serve(
     }
 }
 
+/// A pidfd of the process on the other end of `stream`, which becomes
+/// readable once that process exits.
+fn peer_pidfd(stream: &UnixStream) -> Option<std::os::fd::OwnedFd> {
+    use std::os::fd::FromRawFd;
+    let mut credentials = libc::ucred {
+        pid: 0,
+        uid: 0,
+        gid: 0,
+    };
+    let mut length = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    // SAFETY: credentials and length are valid for the call and sized for
+    // SO_PEERCRED.
+    let result = unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            (&raw mut credentials).cast(),
+            &raw mut length,
+        )
+    };
+    if result != 0 || credentials.pid <= 0 {
+        return None;
+    }
+    // SAFETY: pidfd_open takes a pid and flags and returns a new descriptor.
+    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, credentials.pid, 0) };
+    // SAFETY: the kernel just returned this descriptor, owned from here.
+    (fd >= 0).then(|| unsafe { std::os::fd::OwnedFd::from_raw_fd(fd as libc::c_int) })
+}
+
 fn handle_connection(
     mut stream: UnixStream,
     publisher: &OutputControlPublisher,
@@ -1682,6 +1727,54 @@ fn handle_connection(
                     success_response(request.id, json!({"enabled": params.enabled}))
                 }
                 Err(error) => error_response(Some(request.id), "invalid_params", error.to_string()),
+            }
+        }
+        "refresh.hold" | "refresh.release" => {
+            let hold = request.method == "refresh.hold";
+            let parameters = match parse_settings_params::<RefreshHoldParams>(
+                request.id,
+                request.params,
+            ) {
+                Ok(parameters)
+                    if !parameters.holder.is_empty()
+                        && parameters.holder.len() <= 64
+                        && (!hold || parameters.millihertz.is_some_and(|rate| rate > 0)) =>
+                {
+                    parameters
+                }
+                Ok(_) => {
+                    return write_response(
+                        &mut stream,
+                        &error_response(
+                            Some(request.id),
+                            "invalid_params",
+                            "a refresh hold names its holder (1-64 bytes) and, to hold, a positive rate in millihertz",
+                        ),
+                    );
+                }
+                Err(response) => return write_response(&mut stream, &response),
+            };
+            let millihertz = parameters.millihertz.filter(|_| hold);
+            let event = ControlEvent::RefreshHold {
+                holder: parameters.holder.clone(),
+                millihertz,
+                owner: millihertz.and_then(|_| peer_pidfd(&stream)),
+            };
+            match events.try_send(event) {
+                Ok(()) => success_response(
+                    request.id,
+                    json!({ "holder": parameters.holder, "millihertz": millihertz }),
+                ),
+                Err(mpsc::TrySendError::Full(_)) => error_response(
+                    Some(request.id),
+                    "busy",
+                    "the compositor control queue is full",
+                ),
+                Err(mpsc::TrySendError::Disconnected(_)) => error_response(
+                    Some(request.id),
+                    "unavailable",
+                    "the compositor control queue is unavailable",
+                ),
             }
         }
         "denial.version" => success_response(

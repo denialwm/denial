@@ -980,6 +980,7 @@ impl ExternalTextureFrame {
         dmabuf: Dmabuf,
         buffer_guard: RendererBufferGuard,
         release: Option<Arc<crate::client_release::ClientRelease>>,
+        latched: crate::client_release::Latched,
         revision: u64,
         expects_sample: bool,
     ) -> Self {
@@ -991,6 +992,8 @@ impl ExternalTextureFrame {
                 buffer_guard: Some(ExternalBufferGuard::Wayland {
                     _guard: buffer_guard,
                     release,
+                    acquire: latched.acquire,
+                    latch: latched.latch,
                 }),
                 revision,
                 feedback: None,

@@ -740,6 +740,36 @@ impl FrameScheduler {
             .any(|timeline| now >= timeline.next_tick)
     }
 
+    pub(super) fn output_dirty(&self, output: OutputId) -> bool {
+        self.dirty_outputs.contains_key(&output)
+    }
+
+    /// A client-only render for the same output generation. It never advances
+    /// the clock or consumes a Dart vsync baton.
+    pub(super) fn direct_slot_request(
+        &self,
+        tick: FrameTick,
+        texture: i64,
+        start: Instant,
+    ) -> Option<OutputFrameRequest> {
+        let dirty = self.dirty_outputs.get(&tick.output)?;
+        // Leave mixed damage and a newer output-wide change to the regular tick.
+        if dirty.texture_ids.len() != 1 || dirty.texture_ids.get(&texture) != Some(&dirty.serial) {
+            return None;
+        }
+        Some(OutputFrameRequest {
+            tick: FrameTick {
+                render_deadline: start,
+                interval: tick.presentation_target.checked_duration_since(start)?,
+                ..tick
+            },
+            dirty_serial: dirty.serial,
+            lock_frame_token: 0,
+            fingerprint_epoch: 0,
+            cursor: Default::default(),
+        })
+    }
+
     pub(super) fn render_requests(&self) -> &[OutputFrameRequest] {
         &self.render_requests
     }
@@ -1028,7 +1058,7 @@ fn timeline_source(scanout: &Scanout) -> TimelineSource {
 }
 
 fn refresh_interval(scanout: &Scanout) -> Duration {
-    let refresh_millihz = u64::try_from(OutputMode::from(scanout.output.mode).refresh)
+    let refresh_millihz = u64::try_from(OutputMode::from(scanout.shown_mode()).refresh)
         .ok()
         .filter(|refresh| *refresh > 0)
         .unwrap_or(60_000);
@@ -1038,6 +1068,45 @@ fn refresh_interval(scanout: &Scanout) -> Duration {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn late_client_damage_keeps_the_tick_identity_and_atomic_target() {
+        let now = Instant::now();
+        let output = OutputId(7);
+        let interval = Duration::from_millis(16);
+        let tick = FrameTick {
+            output,
+            sequence: 43,
+            render_deadline: now,
+            presentation_target: now + interval,
+            interval,
+            nominal_interval: interval,
+        };
+        let mut scheduler = FrameScheduler::new(&[], now);
+        scheduler.configured_outputs.insert(output);
+        scheduler.mark_app_dirty(output, [10]);
+        let start = now + Duration::from_millis(5);
+        assert!(scheduler.direct_slot_request(tick, 11, start).is_none());
+        scheduler.mark_app_dirty(output, [11]);
+        assert!(scheduler.direct_slot_request(tick, 11, start).is_none());
+        let serial = scheduler.dirty_outputs[&output].serial;
+        scheduler.complete_render(output, serial);
+        scheduler.mark_app_dirty(output, [11]);
+        let req = scheduler.direct_slot_request(tick, 11, start).unwrap();
+        assert_eq!(req.tick.sequence, tick.sequence);
+        assert_eq!(req.tick.render_deadline, start);
+        assert_eq!(
+            req.tick.render_deadline + req.tick.interval,
+            tick.presentation_target
+        );
+        assert_eq!(req.tick.presentation_target, tick.presentation_target);
+        scheduler.mark_app_dirty(output, [11]);
+        scheduler.complete_render(output, req.dirty_serial);
+        assert!(
+            scheduler.output_dirty(output),
+            "successor damage survives publication"
+        );
+    }
 
     #[test]
     fn completing_an_older_render_retires_only_its_texture_updates() {

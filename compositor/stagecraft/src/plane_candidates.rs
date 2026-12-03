@@ -1,0 +1,1250 @@
+//! Direct scanout (`docs/direct_scanout_plan.md`): which client buffer each
+//! output's composed frame could show on a hardware plane, and why not when
+//! none could. deniald reads what each view last observed and tries it with
+//! `TEST_ONLY` (block 2).
+//!
+//! Two arrangements are watched:
+//! - a cover: the topmost client over the whole output, opaque, from one
+//!   DMA-BUF (the primary plane, blocks 3 and 4);
+//! - videos: YUV buffers a frame shows (an overlay or underlay, block 8).
+//!
+//! With `DENIAL_PLANES=on`, a cover exactly the output's size with only flat
+//! draws above it goes direct (block 3) once deniald's `TEST_ONLY` accepted
+//! the arrangement and it held for `SETTLE`: the frame's `Staged::direct`
+//! names the buffer for the primary plane and the region of the output
+//! buffer, where the composer draws only that region, for an overlay.
+//!
+//! A YCbCr cover goes direct the same way, cropped and scaled by the plane,
+//! which converts it as the composer would. While the overlay's pixels stay
+//! the same (its `Direct::key`), a frame keeps the overlay buffer already on
+//! screen and draws nothing at all.
+//!
+//! A view whose output buffers each have a transparent overlay buffer beside
+//! them (`transparent`) draws only what lies above the cover into it, and the
+//! cover shows through: the overlay's pixels do not follow the cover, and a
+//! video under a still shell draws nothing. Otherwise the overlay region of
+//! the output buffer is drawn opaque, the cover within it included, so the
+//! key follows the cover too, and only an overlay under half the output
+//! goes direct.
+
+use std::hash::{DefaultHasher, Hasher};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use smithay::backend::allocator::Buffer as _;
+use smithay::backend::allocator::dmabuf::Dmabuf;
+use smithay::backend::allocator::{Format, Fourcc, Modifier};
+use tracing::info;
+
+use crate::client_buffer::ExternalBufferGuard;
+use crate::device::Step;
+use crate::record::Draw;
+use crate::{Client, ExternalTextureSource, Staged};
+
+/// How long an arrangement holds before it goes direct.
+const SETTLE: Duration = Duration::from_millis(500);
+/// Overlay regions round out to this grid, so a handle that moves by a
+/// pixel keeps its arrangement.
+const OVERLAY_GRID: i32 = 32;
+
+/// A YCbCr matrix, as `COLOR_ENCODING` names it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Encoding {
+    Bt601,
+    Bt709,
+    Bt2020,
+}
+
+/// How a YCbCr buffer's samples become RGB.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Ycbcr {
+    pub encoding: Encoding,
+    /// Full range, else limited (`COLOR_RANGE`).
+    pub full_range: bool,
+}
+
+impl Ycbcr {
+    /// A `size` buffer's conversion, from its surface's matrix and range
+    /// (`wp_color_representation_surface_v1` codes) when it names them.
+    /// Without them this guesses as players do: BT.709 from HD up, BT.601
+    /// below, limited range. The composer and planes both convert by it.
+    pub fn of((width, height): (u32, u32), matrix: Option<(u32, u32)>) -> Self {
+        let hd = width.min(height) >= 720 || width.max(height) >= 1280;
+        let encoding = match matrix.map(|(coefficients, _)| coefficients) {
+            Some(2) => Encoding::Bt709,
+            Some(4) => Encoding::Bt601,
+            Some(6) => Encoding::Bt2020,
+            _ if hd => Encoding::Bt709,
+            _ => Encoding::Bt601,
+        };
+        Self {
+            encoding,
+            full_range: matches!(matrix, Some((_, 1))),
+        }
+    }
+}
+
+/// A client buffer as a plane would show it.
+#[derive(Clone)]
+pub struct PlaneBuffer {
+    pub dmabuf: Dmabuf,
+    /// Holds the client's buffer: a plane shows it until a flip replaces it.
+    pub guard: Option<ExternalBufferGuard>,
+    /// Buffer pixels shown: left, top, right, bottom.
+    pub source: [f32; 4],
+    /// Output pixels they land on: left, top, right, bottom.
+    pub target: [i32; 4],
+    /// A YCbCr buffer's conversion; None for RGB.
+    pub ycbcr: Option<Ycbcr>,
+}
+
+impl PlaneBuffer {
+    pub fn fourcc(&self) -> Fourcc {
+        self.dmabuf.format().code
+    }
+
+    pub fn modifier(&self) -> Modifier {
+        self.dmabuf.format().modifier
+    }
+
+    /// Same format, layout, size and placement: what `TEST_ONLY` judges.
+    pub fn same_shape(&self, other: &Self) -> bool {
+        self.dmabuf.format() == other.dmabuf.format()
+            && (self.dmabuf.width(), self.dmabuf.height())
+                == (other.dmabuf.width(), other.dmabuf.height())
+            && self.source == other.source
+            && self.target == other.target
+            && self.ycbcr == other.ycbcr
+    }
+
+    /// The output pixels match the buffer pixels one to one.
+    pub fn unscaled(&self) -> bool {
+        let [l, t, r, b] = self.source;
+        let [x0, y0, x1, y1] = self.target;
+        (r - l - (x1 - x0) as f32).abs() < 0.5 && (b - t - (y1 - y0) as f32).abs() < 0.5
+    }
+}
+
+impl std::fmt::Display for PlaneBuffer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let [l, t, r, b] = self.source;
+        let [x0, y0, x1, y1] = self.target;
+        write!(
+            f,
+            "{:?} {:?} {}x{} [{l},{t} {r},{b}] onto [{x0},{y0} {x1},{y1}]",
+            self.fourcc(),
+            self.modifier(),
+            self.dmabuf.width(),
+            self.dmabuf.height(),
+        )?;
+        if let Some(ycbcr) = self.ycbcr {
+            let range = if ycbcr.full_range { "full" } else { "limited" };
+            write!(f, " {:?} {range}", ycbcr.encoding)?;
+        }
+        Ok(())
+    }
+}
+
+/// `source` on whole even pixels of a `size` buffer, each edge on the
+/// nearest: a display takes a YCbCr source in whole pixels, and its chroma
+/// in pairs of them (the DPU refuses odd ones). None when nothing is left.
+fn even_source(source: [f32; 4], (width, height): (u32, u32)) -> Option<[f32; 4]> {
+    let even =
+        |value: f32, limit: u32| ((value / 2.0).round() * 2.0).clamp(0.0, (limit & !1) as f32);
+    let [l, t, r, b] = source;
+    let even = [
+        even(l, width),
+        even(t, height),
+        even(r, width),
+        even(b, height),
+    ];
+    (even[0] < even[2] && even[1] < even[3]).then_some(even)
+}
+
+/// The topmost client over the whole output.
+#[derive(Clone)]
+pub enum Cover {
+    /// No client reaches over the whole output.
+    Absent,
+    /// One does, and why it could not go on a plane.
+    Refused(&'static str),
+    /// One could, under `above` draws that change pixels (the cursor not
+    /// counted) within `overlay` (output pixels, on `OVERLAY_GRID`, glass
+    /// included), `glass` materials whose frosts read `reads` (output
+    /// pixels) and the cursor when `cursor`.
+    Buffer {
+        buffer: PlaneBuffer,
+        above: u32,
+        overlay: Option<[i32; 4]>,
+        glass: u32,
+        reads: [i32; 4],
+        cursor: bool,
+    },
+}
+
+/// A frame that goes direct: `buffer` on the primary plane, and the output
+/// buffer's `overlay` region (output pixels), which the composer draws
+/// alone, on an overlay plane.
+#[derive(Clone)]
+pub struct Direct {
+    pub buffer: PlaneBuffer,
+    pub overlay: Option<[i32; 4]>,
+    /// The overlay is drawn into the transparent buffer beside the output
+    /// buffer, the draws above the cover alone.
+    pub transparent: bool,
+    /// The cover's draw.
+    pub(crate) cover: u32,
+    /// What the overlay holds (`overlay_key`); None when what lies above
+    /// cannot be followed, and the overlay is drawn every frame.
+    pub key: Option<u64>,
+    /// The overlay buffer on screen already holds `key`: the composer draws
+    /// nothing, and the overlay plane keeps that buffer.
+    pub kept: bool,
+    /// Under glass, what the overlay holds but the glass's frosts, which
+    /// change with the cover (`overlay_key`, the glass records counted),
+    /// and where that glass draws (output pixels, on `OVERLAY_GRID`): an
+    /// overlay buffer that holds the key already is drawn again there
+    /// alone.
+    pub(crate) held: Option<(u64, [i32; 4])>,
+}
+
+impl std::fmt::Debug for Direct {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Direct({}, overlay {:?}{}{})",
+            self.buffer,
+            self.overlay,
+            if self.transparent {
+                ", transparent"
+            } else {
+                ""
+            },
+            if self.kept { ", kept" } else { "" }
+        )
+    }
+}
+
+impl Cover {
+    /// The direct frame this cover allows: no cursor above, and a buffer
+    /// the plane crops and scales over the whole output (YCbCr on even
+    /// source pixels). Without a `transparent` overlay
+    /// buffer, only flat draws lie above, within under half the output (the
+    /// composer draws it opaque, the cover below included: a larger one
+    /// saves little). With one, glass may lie above too, its frosts reading
+    /// under half the output (they draw what lies there twice: once for the
+    /// frosts, once for the overlay).
+    pub fn direct(&self, output: (u32, u32), transparent: bool) -> Option<Direct> {
+        let Self::Buffer {
+            buffer,
+            overlay,
+            glass,
+            reads,
+            cursor: false,
+            ..
+        } = self
+        else {
+            return None;
+        };
+        let size = (buffer.dmabuf.width(), buffer.dmabuf.height());
+        let whole = buffer.target == [0, 0, output.0 as i32, output.1 as i32];
+        let half = |[l, t, r, b]: [i32; 4]| {
+            2 * i64::from(r - l).max(0) * i64::from(b - t).max(0)
+                >= i64::from(output.0) * i64::from(output.1)
+        };
+        if *glass > 0 && (!transparent || half(*reads)) {
+            return None;
+        }
+        if let Some(overlay) = *overlay
+            && !transparent
+            && half(overlay)
+        {
+            return None;
+        }
+        // Over the whole output, the plane crops and scales the buffer (block 4:
+        // a game rendering below the screen's size); `TEST_ONLY` judges whether
+        // the display engine can.
+        if !whole {
+            return None;
+        }
+        let source = if buffer.ycbcr.is_some() {
+            even_source(buffer.source, size)?
+        } else {
+            buffer.source
+        };
+        buffer.guard.is_some().then(|| Direct {
+            buffer: PlaneBuffer {
+                source,
+                ..buffer.clone()
+            },
+            overlay: *overlay,
+            transparent,
+            cover: 0,
+            key: None,
+            kept: false,
+            held: None,
+        })
+    }
+}
+
+/// A YUV buffer a frame shows, under `layers` of its own window and `above`
+/// draws over that window.
+#[derive(Clone)]
+pub struct Video {
+    pub buffer: PlaneBuffer,
+    pub layers: u32,
+    pub above: u32,
+}
+
+#[derive(Clone)]
+pub struct Observed {
+    pub cover: Cover,
+    pub videos: Vec<Video>,
+}
+
+impl Observed {
+    /// Same arrangement, whatever buffers it holds. Of what lies above,
+    /// only whether anything does counts: the shell's draw count changes
+    /// with every animation.
+    fn same(&self, other: &Self) -> bool {
+        let cover = match (&self.cover, &other.cover) {
+            (Cover::Absent, Cover::Absent) => true,
+            (Cover::Refused(a), Cover::Refused(b)) => a == b,
+            (
+                Cover::Buffer {
+                    buffer: a,
+                    overlay: a_overlay,
+                    glass: a_glass,
+                    cursor: a_cursor,
+                    ..
+                },
+                Cover::Buffer {
+                    buffer: b,
+                    overlay: b_overlay,
+                    glass: b_glass,
+                    cursor: b_cursor,
+                    ..
+                },
+            ) => {
+                // Under glass the frame composes whatever lies above, so a
+                // moving overlay (the volume slider sliding in) is no change.
+                a.same_shape(b)
+                    && (*a_glass > 0, a_cursor) == (*b_glass > 0, b_cursor)
+                    && (*a_glass > 0 || a_overlay == b_overlay)
+            }
+            _ => false,
+        };
+        cover
+            && self.videos.len() == other.videos.len()
+            && self.videos.iter().zip(&other.videos).all(|(a, b)| {
+                a.buffer.same_shape(&b.buffer)
+                    && (a.layers > 0, a.above > 0) == (b.layers > 0, b.above > 0)
+            })
+    }
+}
+
+impl std::fmt::Display for Observed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.cover {
+            Cover::Absent => write!(f, "no cover")?,
+            Cover::Refused(why) => write!(f, "cover refused: {why}")?,
+            Cover::Buffer {
+                buffer,
+                above,
+                overlay,
+                glass,
+                cursor,
+                ..
+            } => {
+                write!(
+                    f,
+                    "cover {buffer}{}, {above} draws and {glass} glass above{}",
+                    if buffer.unscaled() { "" } else { " scaled" },
+                    if *cursor { ", cursor above" } else { "" }
+                )?;
+                if let Some([l, t, r, b]) = overlay {
+                    write!(f, " within [{l},{t} {r},{b}]")?;
+                }
+            }
+        }
+        for video in &self.videos {
+            write!(
+                f,
+                "; video {} under {} app layers and {} draws",
+                video.buffer, video.layers, video.above
+            )?;
+        }
+        Ok(())
+    }
+}
+
+struct View {
+    view_id: i64,
+    serial: u64,
+    observed: Observed,
+    /// When the arrangement last changed.
+    since: Instant,
+    /// The arrangement deniald's `TEST_ONLY` accepted, by serial.
+    accepted: u64,
+    /// The key of the overlay the composer last drew for a direct frame,
+    /// while nothing else was drawn or lost since.
+    overlay: Option<u64>,
+}
+
+/// Why direct frames wait: [`Block`] bits.
+static BLOCKED: AtomicU8 = AtomicU8::new(0);
+/// Direct frames are off for the session (`TEST_ONLY` refusing them in a row).
+static DISABLED: AtomicBool = AtomicBool::new(false);
+
+fn direct_mode() -> bool {
+    denial_core::environment::planes() == denial_core::environment::Planes::On
+}
+
+/// deniald's `TEST_ONLY` accepted `view_id`'s arrangement `serial`.
+pub fn accept(view_id: i64, serial: u64) {
+    if let Some(view) = views().iter_mut().find(|view| view.view_id == view_id) {
+        view.accepted = serial;
+    }
+}
+
+/// What wants composed frames for a while.
+#[derive(Clone, Copy, Debug)]
+pub enum Block {
+    /// A Wayland capture waits, or an output wakes: they read or commit
+    /// the output buffer.
+    Output = 1,
+    /// Denial's screenshot waits for its frame.
+    Screenshot = 2,
+}
+
+/// While any `reason` is `blocked`, every frame is composed.
+pub fn block(reason: Block, blocked: bool) {
+    if blocked {
+        BLOCKED.fetch_or(reason as u8, Ordering::Relaxed);
+    } else {
+        BLOCKED.fetch_and(!(reason as u8), Ordering::Relaxed);
+    }
+}
+
+/// The composer drew `view_id`'s overlay holding `key` (None: a key it
+/// cannot tell).
+pub(crate) fn overlay_drawn(view_id: i64, key: Option<u64>) {
+    if let Some(view) = views().iter_mut().find(|view| view.view_id == view_id) {
+        view.overlay = key;
+    }
+}
+
+/// `view_id`'s output buffers hold no overlay a frame may keep: the
+/// composer drew a whole frame, or a frame was lost, or deniald does not
+/// show the overlay a frame would keep.
+pub fn overlay_lost(view_id: i64) {
+    if let Some(view) = views().iter_mut().find(|view| view.view_id == view_id) {
+        view.overlay = None;
+    }
+}
+
+/// Views whose output buffers each have a transparent overlay buffer.
+static TRANSPARENT: Mutex<Vec<i64>> = Mutex::new(Vec::new());
+
+/// Whether `view_id`'s output buffers each have a transparent overlay
+/// buffer the composer can draw into.
+pub fn transparent(view_id: i64, has: bool) {
+    let mut views = TRANSPARENT
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    views.retain(|&view| view != view_id);
+    if has {
+        views.push(view_id);
+    }
+    info!(view = view_id, transparent = has, "planes: overlay buffers");
+}
+
+pub fn is_transparent(view_id: i64) -> bool {
+    TRANSPARENT
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .contains(&view_id)
+}
+
+/// What a buffer shape refused on a plane is known by: its format, size and
+/// placement.
+type RefusedShape = (Format, (u32, u32), [f32; 4], [i32; 4]);
+
+/// Buffer shapes a direct frame could not show, or whose flip the display
+/// refused: they compose for the rest of the session, others still go direct.
+static REFUSED: Mutex<Vec<RefusedShape>> = Mutex::new(Vec::new());
+
+fn refused_shape(buffer: &PlaneBuffer) -> RefusedShape {
+    (
+        buffer.dmabuf.format(),
+        (buffer.dmabuf.width(), buffer.dmabuf.height()),
+        buffer.source,
+        buffer.target,
+    )
+}
+
+/// Composes every frame whose cover has `buffer`'s shape, for the rest of
+/// the session.
+pub fn refuse(buffer: &PlaneBuffer, why: &str) {
+    let shape = refused_shape(buffer);
+    let mut refused = REFUSED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if !refused.contains(&shape) {
+        tracing::warn!(why, "planes: {buffer} composes for this session");
+        refused.push(shape);
+    }
+}
+
+fn is_refused(buffer: &PlaneBuffer) -> bool {
+    let shape = refused_shape(buffer);
+    REFUSED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .contains(&shape)
+}
+
+/// Composes every frame for the rest of the session.
+pub fn disable(why: &str) {
+    if !DISABLED.swap(true, Ordering::Relaxed) {
+        tracing::warn!(why, "planes: direct frames are off for this session");
+    }
+}
+
+static VIEWS: Mutex<Vec<View>> = Mutex::new(Vec::new());
+
+fn views() -> std::sync::MutexGuard<'static, Vec<View>> {
+    VIEWS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// What `view_id`'s composed frame showed. The serial moves on, and the
+/// arrangement is logged, only when the arrangement changes. The frame goes
+/// direct when its arrangement allows it, was accepted and held; it keeps
+/// the overlay on screen when that holds its overlay's `key`.
+fn publish(
+    view_id: i64,
+    observed: Observed,
+    key: Option<u64>,
+    held: Option<(u64, [i32; 4])>,
+    cover: u32,
+    transparent: bool,
+    output: (u32, u32),
+) -> Option<Direct> {
+    let mut views = views();
+    let now = Instant::now();
+    let view = match views.iter_mut().position(|view| view.view_id == view_id) {
+        Some(index) => {
+            let view = &mut views[index];
+            if !view.observed.same(&observed) {
+                info!(view = view_id, "planes: {observed}");
+                view.serial += 1;
+                view.since = now;
+            }
+            view.observed = observed;
+            view
+        }
+        None => {
+            info!(view = view_id, "planes: {observed}");
+            views.push(View {
+                view_id,
+                serial: 1,
+                observed,
+                since: now,
+                accepted: 0,
+                overlay: None,
+            });
+            views.last_mut().expect("pushed")
+        }
+    };
+    (direct_mode()
+        && view.accepted == view.serial
+        && now.saturating_duration_since(view.since) >= SETTLE
+        && BLOCKED.load(Ordering::Relaxed) == 0
+        && !DISABLED.load(Ordering::Relaxed))
+    .then(|| view.observed.cover.direct(output, transparent))
+    .flatten()
+    .filter(|direct| !is_refused(&direct.buffer))
+    .map(|direct| Direct {
+        cover,
+        key,
+        kept: direct.overlay.is_some() && key.is_some() && view.overlay == key,
+        held: held.filter(|_| transparent),
+        ..direct
+    })
+}
+
+/// `view_id`'s arrangement, when it changed since `seen` (0 at first).
+pub fn changed(view_id: i64, seen: u64) -> Option<(u64, Observed)> {
+    views()
+        .iter()
+        .find(|view| view.view_id == view_id && view.serial != seen)
+        .map(|view| (view.serial, view.observed.clone()))
+}
+
+fn yuv(fourcc: Fourcc) -> bool {
+    matches!(
+        fourcc,
+        Fourcc::Nv12
+            | Fourcc::Nv21
+            | Fourcc::Nv16
+            | Fourcc::Nv61
+            | Fourcc::P010
+            | Fourcc::P012
+            | Fourcc::P016
+            | Fourcc::Yuv420
+            | Fourcc::Yvu420
+    )
+}
+
+/// What a client could put on a plane, taken before the composer resolves
+/// it: the image pixels its draw shows (`shown`), the buffer behind all of
+/// them, else why none, and its videos.
+pub(crate) struct Source {
+    shown: [f32; 4],
+    /// The buffer, its pixels at the corners of `shown`, its guard and its
+    /// surface's YCbCr matrix and range codes.
+    whole: Result<(Dmabuf, Corners, Option<ExternalBufferGuard>, Matrix), &'static str>,
+    /// Buffer, its pixels shown, the image pixels they fill, the layers of
+    /// the window above it and its matrix.
+    videos: Vec<(Dmabuf, [f32; 4], [f32; 4], u32, Matrix)>,
+}
+
+/// A surface's YCbCr matrix and range (`SurfaceColor::ycbcr`).
+type Matrix = Option<(u32, u32)>;
+
+fn matrix(source: &ExternalTextureSource) -> Matrix {
+    source.color().and_then(|color| color.ycbcr)
+}
+
+/// Buffer pixels at a rect's upper left, upper right and lower left
+/// corners: a turned or mirrored buffer puts them anywhere.
+type Corners = [[f32; 2]; 3];
+
+/// The corners of an upright `crop` of buffer pixels.
+fn upright_corners(crop: [f32; 4]) -> Corners {
+    [[crop[0], crop[1]], [crop[2], crop[1]], [crop[0], crop[3]]]
+}
+
+/// A layer's buffer pixels at the corners of `rect` (image pixels), from
+/// its quad and texture coordinates; None when the quad is degenerate.
+fn layer_corners(
+    [left, top, right, bottom]: [f32; 4],
+    [upper_left, upper_right, lower_left]: [[f32; 2]; 3],
+    rect: [f32; 4],
+    (width, height): (u32, u32),
+) -> Option<Corners> {
+    if right <= left || bottom <= top {
+        return None;
+    }
+    let at = |x: f32, y: f32| {
+        let (u, v) = ((x - left) / (right - left), (y - top) / (bottom - top));
+        [
+            (upper_left[0]
+                + u * (upper_right[0] - upper_left[0])
+                + v * (lower_left[0] - upper_left[0]))
+                * width as f32,
+            (upper_left[1]
+                + u * (upper_right[1] - upper_left[1])
+                + v * (lower_left[1] - upper_left[1]))
+                * height as f32,
+        ]
+    };
+    Some([
+        at(rect[0], rect[1]),
+        at(rect[2], rect[1]),
+        at(rect[0], rect[3]),
+    ])
+}
+
+/// A layer's buffer pixels, when its texture coordinates keep it upright.
+fn layer_crop(uv: &[[f32; 2]; 3], (width, height): (u32, u32)) -> Option<[f32; 4]> {
+    let [upper_left, upper_right, lower_left] = *uv;
+    (upper_left[1] == upper_right[1]
+        && upper_left[0] == lower_left[0]
+        && upper_right[0] > upper_left[0]
+        && lower_left[1] > upper_left[1])
+        .then(|| {
+            [
+                upper_left[0] * width as f32,
+                upper_left[1] * height as f32,
+                upper_right[0] * width as f32,
+                lower_left[1] * height as f32,
+            ]
+        })
+}
+
+pub(crate) fn source(client: &Client) -> Option<Source> {
+    match client {
+        Client::Missing => None,
+        Client::Omitted(sampled) => {
+            let (width, height) = sampled.source.pixel_size();
+            Some(Source {
+                shown: [0.0, 0.0, width as f32, height as f32],
+                whole: Err("a buffer the composer cannot read"),
+                videos: Vec::new(),
+            })
+        }
+        Client::Converted { placement, .. } => Some(Source {
+            shown: placement.source,
+            whole: Err("converted by GLES"),
+            videos: Vec::new(),
+        }),
+        Client::Image {
+            placement, sampled, ..
+        } => {
+            let shown = placement.source;
+            let (whole, videos) = match &sampled.source {
+                ExternalTextureSource::Shm(_) => (Err("shared memory buffer"), Vec::new()),
+                ExternalTextureSource::Dmabuf {
+                    dmabuf,
+                    buffer_guard,
+                    ..
+                } => {
+                    let matrix = matrix(&sampled.source);
+                    let videos = if yuv(dmabuf.format().code) {
+                        vec![(dmabuf.clone(), shown, shown, 0, matrix)]
+                    } else {
+                        Vec::new()
+                    };
+                    let whole = if placement.strip.is_some() {
+                        Err("backing strip")
+                    } else if dmabuf.y_inverted() {
+                        Err("buffer stored bottom up")
+                    } else {
+                        Ok((
+                            dmabuf.clone(),
+                            upright_corners(shown),
+                            buffer_guard.clone(),
+                            matrix,
+                        ))
+                    };
+                    (whole, videos)
+                }
+            };
+            Some(Source {
+                shown,
+                whole,
+                videos,
+            })
+        }
+        Client::Merged {
+            placement, merged, ..
+        } => {
+            let visible: Vec<_> = merged
+                .layers
+                .iter()
+                .filter(|layer| layer.opacity > 0.0 && !layer.sampled.source.shows_nothing())
+                .collect();
+            let mut videos = Vec::new();
+            for (index, layer) in visible.iter().enumerate() {
+                let ExternalTextureSource::Dmabuf { dmabuf, .. } = &layer.sampled.source else {
+                    continue;
+                };
+                if !yuv(dmabuf.format().code) {
+                    continue;
+                }
+                if let Some(crop) = layer_crop(&layer.uv, (dmabuf.width(), dmabuf.height())) {
+                    videos.push((
+                        dmabuf.clone(),
+                        crop,
+                        layer.quad,
+                        (visible.len() - index - 1) as u32,
+                        matrix(&layer.sampled.source),
+                    ));
+                }
+            }
+            let whole = match visible.as_slice() {
+                [] => Err("no app layer shows"),
+                [layer] => {
+                    let [width, height] = [merged.size.0 as f32, merged.size.1 as f32];
+                    let fills = layer.quad[0] <= 0.0
+                        && layer.quad[1] <= 0.0
+                        && layer.quad[2] >= width
+                        && layer.quad[3] >= height;
+                    match &layer.sampled.source {
+                        _ if layer.opacity < 1.0 => Err("app layer with opacity"),
+                        _ if !fills => Err("app layer short of its window"),
+                        ExternalTextureSource::Shm(_) => Err("shared memory buffer"),
+                        ExternalTextureSource::Dmabuf { dmabuf, .. } if dmabuf.y_inverted() => {
+                            Err("buffer stored bottom up")
+                        }
+                        ExternalTextureSource::Dmabuf {
+                            dmabuf,
+                            buffer_guard,
+                            ..
+                        } => match layer_corners(
+                            layer.quad,
+                            layer.uv,
+                            placement.source,
+                            (dmabuf.width(), dmabuf.height()),
+                        ) {
+                            Some(corners) => Ok((
+                                dmabuf.clone(),
+                                corners,
+                                buffer_guard.clone(),
+                                matrix(&layer.sampled.source),
+                            )),
+                            None => Err("app layer of no size"),
+                        },
+                    }
+                }
+                [_, _] => Err("two app layers show"),
+                _ => Err("three or more app layers show"),
+            };
+            Some(Source {
+                shown: placement.source,
+                whole,
+                videos,
+            })
+        }
+    }
+}
+
+/// A buffer filling `rect` (image pixels), `corners` its pixels at the
+/// rect's corners, of a client whose draw shows image pixels `shown` at
+/// `local` in its frame: the buffer pixels on the output and where they
+/// land, clipped to it. The draw and the buffer may each turn or mirror;
+/// together they must not, as a plane only crops and scales.
+#[allow(clippy::too_many_arguments)]
+fn place(
+    dmabuf: &Dmabuf,
+    matrix: Matrix,
+    corners: Corners,
+    rect: [f32; 4],
+    shown: [f32; 4],
+    local: [f32; 4],
+    draw: &Draw,
+    (width, height): (u32, u32),
+) -> Result<PlaneBuffer, &'static str> {
+    let (lx, ly) = (
+        (local[2] - local[0]) / (shown[2] - shown[0]),
+        (local[3] - local[1]) / (shown[3] - shown[1]),
+    );
+    let target = |x: f32, y: f32| {
+        draw.output_point(
+            [
+                local[0] + (x - shown[0]) * lx,
+                local[1] + (y - shown[1]) * ly,
+            ],
+            (width, height),
+        )
+    };
+    let projected = "client projected";
+    let origin = target(rect[0], rect[1]).ok_or(projected)?;
+    let across = target(rect[2], rect[1]).ok_or(projected)?;
+    let down = target(rect[0], rect[3]).ok_or(projected)?;
+    let buffer = buffer_from_target(
+        [[origin.0, origin.1], [across.0, across.1], [down.0, down.1]],
+        corners,
+    )
+    .ok_or("client and buffer turned or flipped together")?;
+    // Upright on the target: the opposite corner bounds it with `origin`.
+    let opposite = (across.0 + down.0 - origin.0, across.1 + down.1 - origin.1);
+    let clipped = [
+        origin.0.min(opposite.0).max(0.0),
+        origin.1.min(opposite.1).max(0.0),
+        origin.0.max(opposite.0).min(width as f32),
+        origin.1.max(opposite.1).min(height as f32),
+    ];
+    if clipped[0] >= clipped[2] || clipped[1] >= clipped[3] {
+        return Err("client off the output");
+    }
+    let [left, top] = buffer([clipped[0], clipped[1]]);
+    let [right, bottom] = buffer([clipped[2], clipped[3]]);
+    Ok(PlaneBuffer {
+        dmabuf: dmabuf.clone(),
+        guard: None,
+        source: [left, top, right, bottom],
+        target: clipped.map(|value| value.round() as i32),
+        ycbcr: yuv(dmabuf.format().code)
+            .then(|| Ycbcr::of((dmabuf.width(), dmabuf.height()), matrix)),
+    })
+}
+
+/// The map from target pixels to buffer pixels that takes the target
+/// corners `target` to the buffer corners `buffer` (upper left, upper
+/// right, lower left of one rect), when it only scales and translates:
+/// buffer columns grow with target columns, rows with rows, and the rect
+/// lands upright. None when it turns, mirrors, shears or collapses.
+fn buffer_from_target(target: Corners, buffer: Corners) -> Option<impl Fn([f32; 2]) -> [f32; 2]> {
+    let edge = |corners: Corners, to: usize| {
+        [
+            corners[to][0] - corners[0][0],
+            corners[to][1] - corners[0][1],
+        ]
+    };
+    let (e1, e2) = (edge(target, 1), edge(target, 2));
+    let (f1, f2) = (edge(buffer, 1), edge(buffer, 2));
+    let det = e1[0] * e2[1] - e2[0] * e1[1];
+    if det.abs() < 1e-6 {
+        return None;
+    }
+    // [f1 f2] · [e1 e2]⁻¹
+    let m = [
+        (f1[0] * e2[1] - f2[0] * e1[1]) / det,
+        (f2[0] * e1[0] - f1[0] * e2[0]) / det,
+        (f1[1] * e2[1] - f2[1] * e1[1]) / det,
+        (f2[1] * e1[0] - f1[1] * e2[0]) / det,
+    ];
+    // Float turns leave crumbs where a zero belongs.
+    let crumb = |value: f32, scale: f32| value.abs() <= scale * 1e-4;
+    let axis = |e: [f32; 2]| crumb(e[0].abs().min(e[1].abs()), e[0].abs().max(e[1].abs()));
+    let diagonal = m[0].abs() + m[3].abs();
+    (m[0] > 0.0
+        && m[3] > 0.0
+        && crumb(m[1], diagonal)
+        && crumb(m[2], diagonal)
+        && axis(e1)
+        && axis(e2))
+    .then(|| {
+        let origin = (target[0], buffer[0]);
+        move |p: [f32; 2]| {
+            [
+                origin.1[0] + m[0] * (p[0] - origin.0[0]),
+                origin.1[1] + m[3] * (p[1] - origin.0[1]),
+            ]
+        }
+    })
+}
+
+/// One staged frame's candidates, in draw order.
+#[derive(Default)]
+pub(crate) struct Observer {
+    /// The topmost client over the whole output: its draw, the glass
+    /// records before it, and its buffer or why none.
+    cover: Option<(u32, u32, Result<PlaneBuffer, &'static str>)>,
+    videos: Vec<(u32, PlaneBuffer, u32)>,
+}
+
+impl Observer {
+    /// A client drawn by `draw`, the frame's draw number `index`, its image
+    /// at `local` in the draw's frame (None when turned or projected),
+    /// `upright` when the image lands on `local` without a turn or mirror
+    /// (the draw may still turn it onto the output: `place` checks the
+    /// draw and the buffer together). `cover` is `Staged::note_cover`'s
+    /// finding for this draw.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn client(
+        &mut self,
+        source: Source,
+        draw: &Draw,
+        local: Option<[f32; 4]>,
+        upright: bool,
+        cover: Option<Option<&'static str>>,
+        index: u32,
+        glasses: u32,
+        size: (u32, u32),
+    ) {
+        if let Some(why) = cover {
+            let buffer = match (why, &source.whole, local) {
+                (Some(why), _, _) => Err(why),
+                (None, Err(why), _) => Err(*why),
+                (None, Ok(_), None) => Err("client turned or projected"),
+                (None, Ok(_), Some(_)) if !upright => Err("client image turned in its draw"),
+                (None, Ok((dmabuf, corners, guard, matrix)), Some(local)) => place(
+                    dmabuf,
+                    *matrix,
+                    *corners,
+                    source.shown,
+                    source.shown,
+                    local,
+                    draw,
+                    size,
+                )
+                .map(|buffer| PlaneBuffer {
+                    guard: guard.clone(),
+                    ..buffer
+                }),
+            };
+            self.cover = Some((index, glasses, buffer));
+        }
+        let Some(local) = local.filter(|_| upright) else {
+            return;
+        };
+        for (dmabuf, crop, rect, layers, matrix) in source.videos {
+            if let Ok(buffer) = place(
+                &dmabuf,
+                matrix,
+                upright_corners(crop),
+                rect,
+                source.shown,
+                local,
+                draw,
+                size,
+            ) {
+                self.videos.push((index, buffer, layers));
+            }
+        }
+    }
+
+    /// Publishes the frame's candidates once culling settled which draws
+    /// show, and returns the direct frame they allow.
+    pub(crate) fn finish(self, staged: &Staged, size: (u32, u32)) -> Option<Direct> {
+        let cursor = staged
+            .client_draws
+            .iter()
+            .find(|(texture, _)| *texture == crate::cursor::WINDOW as i64)
+            .map(|&(_, index)| index)
+            .filter(|&index| !staged.draws[index as usize].hidden());
+        let above = |index: u32| {
+            let count = staged.draws[index as usize + 1..]
+                .iter()
+                .filter(|draw| !draw.hidden())
+                .count() as u32;
+            let cursor = cursor.is_some_and(|cursor| cursor > index);
+            (count - u32::from(cursor), cursor)
+        };
+        let (mut key, mut held) = (None, None);
+        let transparent = is_transparent(staged.view_id);
+        let cover_index = self.cover.as_ref().map_or(0, |&(index, _, _)| index);
+        let cover = match self.cover {
+            None => Cover::Absent,
+            Some((_, _, Err(why))) => Cover::Refused(why),
+            Some((index, glasses, Ok(buffer))) => {
+                let (above, cursor) = above(index);
+                // The materials above the cover: where they draw, and where
+                // their frosts read.
+                let output = [0, 0, size.0 as i32, size.1 as i32];
+                let mut glass = 0;
+                let (mut drawn, mut reads) = (None, [0; 4]);
+                for step in &staged.steps {
+                    let Step::Material(material) = step else {
+                        continue;
+                    };
+                    if material.record < glasses {
+                        continue;
+                    }
+                    glass += 1;
+                    let bounds = staged.outputs[material.record as usize];
+                    drawn = Some(
+                        drawn.map_or(bounds, |drawn| crate::record::pixels_union(drawn, bounds)),
+                    );
+                    if material.frozen.is_none() {
+                        reads = crate::record::pixels_union(reads, material.plan.region);
+                    }
+                }
+                let reads = crate::record::pixels_intersect(reads, output);
+                let overlay = overlay(staged, index, cursor_index(staged), drawn, size);
+                // A transparent overlay holds the draws above the cover
+                // alone; an opaque one the cover's pixels too. Under glass
+                // it changes with the cover: drawn every frame.
+                let from = index + u32::from(transparent);
+                let whole = overlay.and_then(|overlay| overlay_key(staged, from, overlay));
+                match drawn.filter(|_| glass > 0) {
+                    None => key = whole,
+                    Some(drawn) => held = whole.zip(on_grid(drawn, size)),
+                }
+                Cover::Buffer {
+                    buffer,
+                    above,
+                    overlay,
+                    glass,
+                    reads,
+                    cursor,
+                }
+            }
+        };
+        let videos = self
+            .videos
+            .into_iter()
+            .map(|(index, buffer, layers)| Video {
+                buffer,
+                layers,
+                above: above(index).0,
+            })
+            .collect();
+        publish(
+            staged.view_id,
+            Observed { cover, videos },
+            key,
+            held,
+            cover_index,
+            transparent,
+            size,
+        )
+    }
+}
+
+/// What a direct frame's overlay `region` holds when it is drawn from draw
+/// `from` up (the cover's for an opaque overlay, the one above it for a
+/// transparent one): equal keys, equal pixels. Each draw counts with what
+/// decides its pixels as the frost cache counts it (`resolve_frosts`):
+/// record and clips, image content, look and filter. Glass above counts
+/// with its record and clips, a frozen one with its content too: equal
+/// keys, equal pixels but where live glass draws. None when a draw samples
+/// a layered window or glass draws one, which the key does not follow.
+fn overlay_key(staged: &Staged, from: u32, region: [i32; 4]) -> Option<u64> {
+    let mut key = DefaultHasher::new();
+    region.iter().for_each(|&value| key.write_i32(value));
+    let mut reached = from == 0;
+    for step in &staged.steps {
+        let batch = match step {
+            Step::Draws(batch) => batch,
+            Step::Material(material) if reached => {
+                if material.window.is_some() {
+                    return None;
+                }
+                if let Some((_, content)) = &material.frozen {
+                    key.write_u64(*content);
+                }
+                key.write_u32(material.record);
+                staged.glasses[material.record as usize].hash_into(
+                    &staged.clips,
+                    &staged.edges,
+                    &mut key,
+                );
+                continue;
+            }
+            Step::Material(_) => continue,
+        };
+        let end = batch.first + batch.count;
+        reached |= end >= from;
+        if end <= from {
+            continue;
+        }
+        if batch.layers.is_some() {
+            return None;
+        }
+        key.write_u64(batch.content);
+        key.write_usize(Arc::as_ptr(&batch.look) as usize);
+        key.write_u8(u8::from(batch.nearest));
+        for draw in &staged.draws[batch.first.max(from) as usize..end as usize] {
+            draw.hash_into(&staged.clips, &staged.edges, &mut key);
+        }
+    }
+    Some(key.finish())
+}
+
+fn cursor_index(staged: &Staged) -> Option<u32> {
+    staged
+        .client_draws
+        .iter()
+        .find(|(texture, _)| *texture == crate::cursor::WINDOW as i64)
+        .map(|&(_, index)| index)
+}
+
+/// Where the draws above draw `index` (the cursor's left out) and `glass`
+/// change pixels: output pixels rounded out to `OVERLAY_GRID`, within the
+/// output. None when nothing does.
+fn overlay(
+    staged: &Staged,
+    index: u32,
+    cursor: Option<u32>,
+    glass: Option<[i32; 4]>,
+    size: (u32, u32),
+) -> Option<[i32; 4]> {
+    let output = [0, 0, size.0 as i32, size.1 as i32];
+    let mut region = glass
+        .map(|glass| crate::record::pixels_intersect(glass, output))
+        .filter(|glass| !crate::record::pixels_empty(*glass));
+    for (at, draw) in staged.draws.iter().enumerate().skip(index as usize + 1) {
+        if draw.hidden() || Some(at as u32) == cursor {
+            continue;
+        }
+        let bounds = crate::record::pixels_intersect(draw.bounds(size), output);
+        if crate::record::pixels_empty(bounds) {
+            continue;
+        }
+        region = Some(region.map_or(bounds, |region| crate::record::pixels_union(region, bounds)));
+    }
+    on_grid(region?, size)
+}
+
+/// Output pixels `region` rounded out to `OVERLAY_GRID`, within the output;
+/// None when that is empty.
+fn on_grid([l, t, r, b]: [i32; 4], size: (u32, u32)) -> Option<[i32; 4]> {
+    let output = [0, 0, size.0 as i32, size.1 as i32];
+    let down = |value: i32| value.div_euclid(OVERLAY_GRID) * OVERLAY_GRID;
+    let up = |value: i32| (value + OVERLAY_GRID - 1).div_euclid(OVERLAY_GRID) * OVERLAY_GRID;
+    Some(crate::record::pixels_intersect(
+        [down(l), down(t), up(r), up(b)],
+        output,
+    ))
+    .filter(|region| !crate::record::pixels_empty(*region))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ycbcr_follows_the_surface_else_guesses_from_the_size() {
+        let named = |coefficients, range| Ycbcr::of((720, 1280), Some((coefficients, range)));
+        assert_eq!(named(4, 1).encoding, Encoding::Bt601);
+        assert!(named(4, 1).full_range);
+        assert_eq!(named(2, 2).encoding, Encoding::Bt709);
+        assert!(!named(2, 2).full_range);
+        assert_eq!(named(6, 2).encoding, Encoding::Bt2020);
+        // The video wallpaper names nothing: HD, so BT.709, limited range.
+        let hd = Ycbcr::of((720, 1280), None);
+        assert_eq!((hd.encoding, hd.full_range), (Encoding::Bt709, false));
+        let sd = Ycbcr::of((640, 480), None);
+        assert_eq!(sd.encoding, Encoding::Bt601);
+        // A matrix planes cannot take falls back to the guess, as the
+        // composer's does.
+        assert_eq!(named(5, 2).encoding, Encoding::Bt709);
+    }
+
+    #[test]
+    fn a_video_source_lands_on_the_nearest_even_pixels() {
+        // The video wallpaper's crop of its 720x1280 buffer.
+        assert_eq!(
+            even_source([70.47266, 0.0, 649.51953, 1280.0], (720, 1280)),
+            Some([70.0, 0.0, 650.0, 1280.0])
+        );
+        assert_eq!(
+            even_source([0.0, 0.0, 721.0, 1281.0], (721, 1281)),
+            Some([0.0, 0.0, 720.0, 1280.0])
+        );
+        assert_eq!(even_source([3.2, 0.0, 4.4, 8.0], (720, 1280)), None);
+    }
+
+    #[test]
+    fn a_pre_turned_buffer_on_a_turned_output_crops_and_scales() {
+        // Endfield on the RedMagic: a 2688x1216 window drawn a quarter turn
+        // onto the 1216x2688 panel, its game buffer 1080x2386, turned the
+        // same way by the transform hint. Window upper left, upper right and
+        // lower left on the panel:
+        let target = [[1216.0, 0.0], [1216.0, 2688.0], [0.0, 0.0]];
+        let buffer = [[1080.0, 0.0], [1080.0, 2386.0], [0.0, 0.0]];
+        let map = buffer_from_target(target, buffer).expect("upright together");
+        assert_eq!(map([0.0, 0.0]), [0.0, 0.0]);
+        assert_eq!(map([1216.0, 2688.0]), [1080.0, 2386.0]);
+        // Turned the other way, the buffer would need the plane to turn it.
+        let against = [[0.0, 2386.0], [0.0, 0.0], [1080.0, 2386.0]];
+        assert!(buffer_from_target(target, against).is_none());
+        // Mirrored, likewise.
+        let mirrored = [[1080.0, 2386.0], [1080.0, 0.0], [0.0, 2386.0]];
+        assert!(buffer_from_target(target, mirrored).is_none());
+        // Upright both, scaled: a 1080p game in a 1440p window.
+        let upright = buffer_from_target(
+            [[0.0, 0.0], [2560.0, 0.0], [0.0, 1440.0]],
+            [[0.0, 0.0], [1920.0, 0.0], [0.0, 1080.0]],
+        )
+        .expect("upright");
+        assert_eq!(upright([1280.0, 720.0]), [960.0, 540.0]);
+    }
+
+    #[test]
+    fn layer_corners_follow_turned_texture_coordinates() {
+        // A buffer turned a quarter in its layer: texture x runs down the
+        // quad, texture y left to right.
+        let quad = [0.0, 0.0, 2688.0, 1216.0];
+        let uv = [[1.0, 0.0], [1.0, 1.0], [0.0, 0.0]];
+        assert_eq!(
+            layer_corners(quad, uv, quad, (1080, 2386)),
+            Some([[1080.0, 0.0], [1080.0, 2386.0], [0.0, 0.0]])
+        );
+        assert_eq!(
+            layer_corners(quad, uv, [1344.0, 0.0, 2688.0, 608.0], (1080, 2386)),
+            Some([[1080.0, 1193.0], [1080.0, 2386.0], [540.0, 1193.0]])
+        );
+        assert_eq!(
+            layer_corners([0.0, 0.0, 0.0, 1.0], uv, quad, (1080, 2386)),
+            None
+        );
+    }
+}

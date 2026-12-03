@@ -24,6 +24,7 @@ struct PreparedOutputPool {
     // Keep the native allocations alive and compare their identity, not just
     // dimensions/format: a newly allocated pool requires newly imported FBOs.
     dmabufs: Vec<(Dmabuf, Option<Dmabuf>)>,
+    overlays: Vec<Option<Dmabuf>>,
     transfer_ids: Vec<usize>,
 }
 
@@ -62,6 +63,11 @@ impl PreparedRendererConfiguration {
                         .dmabufs
                         .iter()
                         .map(|(scanout, render)| ((*scanout).clone(), render.map(Clone::clone)))
+                        .collect(),
+                    overlays: pool
+                        .overlays
+                        .iter()
+                        .map(|overlay| overlay.map(Clone::clone))
                         .collect(),
                 })
                 .collect(),

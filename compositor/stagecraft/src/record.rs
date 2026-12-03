@@ -119,21 +119,32 @@ impl Draw {
 
     /// Target pixels of `rect` (the draw's local frame), as the corners
     /// the vertex shader places; None when the draw projects them.
-    fn target_rect(&self, rect: [f32; 4], (width, height): (u32, u32)) -> Option<[f32; 4]> {
+    fn target_rect(&self, rect: [f32; 4], size: (u32, u32)) -> Option<[f32; 4]> {
+        let (x0, y0) = self.target_point([rect[0], rect[1]], size)?;
+        let (x1, y1) = self.target_point([rect[2], rect[3]], size)?;
+        Some([x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1)])
+    }
+
+    /// Target pixel of `point` (the draw's local frame), as the vertex
+    /// shader places it; None when the draw projects it.
+    fn target_point(&self, [cx, cy]: [f32; 2], (width, height): (u32, u32)) -> Option<(f32, f32)> {
         let [x, y, w] = self.ndc;
         if w[0] != 0.0 || w[1] != 0.0 || w[2] <= 0.0 {
             return None;
         }
-        let corner = |cx: f32, cy: f32| {
-            let ndc = |row: [f32; 4]| (row[0] * cx + row[1] * cy + row[2]) / w[2];
-            (
-                (ndc(x) + 1.0) * width as f32 * 0.5,
-                (1.0 - ndc(y)) * height as f32 * 0.5,
-            )
-        };
-        let (x0, y0) = corner(rect[0], rect[1]);
-        let (x1, y1) = corner(rect[2], rect[3]);
-        Some([x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1)])
+        let ndc = |row: [f32; 4]| (row[0] * cx + row[1] * cy + row[2]) / w[2];
+        Some((
+            (ndc(x) + 1.0) * width as f32 * 0.5,
+            (1.0 - ndc(y)) * height as f32 * 0.5,
+        ))
+    }
+
+    /// Where `point` (the draw's local frame) lands in the output's memory,
+    /// column and row, as a display plane's rectangle counts them: target
+    /// row `y` is memory row `H - y`. None when the draw projects it.
+    pub(super) fn output_point(&self, point: [f32; 2], size: (u32, u32)) -> Option<(f32, f32)> {
+        let (x, y) = self.target_point(point, size)?;
+        Some((x, size.1 as f32 - y))
     }
 
     /// Target pixels the draw can change, rounded out; the whole target
@@ -666,26 +677,26 @@ pub(super) fn reduce_clips(
     for clip in clips {
         let m = &clip.scene_to_clip.0;
         let hard = clip.path.is_none() && clip.radii.iter().all(|[x, y]| *x <= 0.0 || *y <= 0.0);
-        let axis_aligned = m[1] == 0.0
-            && m[3] == 0.0
-            && m[6] == 0.0
-            && m[7] == 0.0
-            && m[8] == 1.0
-            && m[0] != 0.0
-            && m[4] != 0.0;
-        if !(hard && axis_aligned) {
+        let affine = m[6] == 0.0 && m[7] == 0.0 && m[8] == 1.0;
+        let upright = m[1] == 0.0 && m[3] == 0.0 && m[0] != 0.0 && m[4] != 0.0;
+        // A quarter turn (a rotated window's clips): x' follows y, y' follows x.
+        let turned = m[0] == 0.0 && m[4] == 0.0 && m[1] != 0.0 && m[3] != 0.0;
+        if !(hard && affine && (upright || turned)) {
             out.push(*clip);
             continue;
         }
-        // Clip space to scene: x = (x' - m[2]) / m[0].
-        let (x0, x1) = (
-            (clip.rect.left - m[2]) / m[0],
-            (clip.rect.right - m[2]) / m[0],
-        );
-        let (y0, y1) = (
-            (clip.rect.top - m[5]) / m[4],
-            (clip.rect.bottom - m[5]) / m[4],
-        );
+        // Clip space to scene: x = (x' - m[2]) / m[0] upright,
+        // y = (x' - m[2]) / m[1] and x = (y' - m[5]) / m[3] turned.
+        let across = |a: f32, b: f32, offset: f32, factor: f32| {
+            ((a - offset) / factor, (b - offset) / factor)
+        };
+        let horizontal = across(clip.rect.left, clip.rect.right, m[2], m[0] + m[1]);
+        let vertical = across(clip.rect.top, clip.rect.bottom, m[5], m[3] + m[4]);
+        let ((x0, x1), (y0, y1)) = if upright {
+            (horizontal, vertical)
+        } else {
+            (vertical, horizontal)
+        };
         let rect = [x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1)];
         merged = Some(match merged {
             None => rect,
@@ -1981,6 +1992,63 @@ pub(super) mod tests {
         assert_eq!(out.len(), 1);
     }
 
+    #[test]
+    fn turned_clips_of_the_whole_screen_are_dropped() {
+        // Endfield in landscape on the RedMagic's portrait panel: the
+        // output's own clip, the turned window's, and its contents' at a
+        // logical scale of 2.
+        let clip = |m: [f32; 9], right: f32, bottom: f32| Clip {
+            scene_to_clip: Matrix3(m),
+            rect: Rect {
+                left: 0.0,
+                top: 0.0,
+                right,
+                bottom,
+            },
+            radii: [[0.0; 2]; 4],
+            path: None,
+        };
+        let output = clip(
+            [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
+            1216.0,
+            2688.0,
+        );
+        let window = clip(
+            [0.0, 1.0, 0.0, -1.0, 0.0, 1216.0, 0.0, 0.0, 1.0],
+            2688.0,
+            1216.0,
+        );
+        let content = clip(
+            [0.0, 0.5, 0.0, -0.5, 0.0, 608.0, 0.0, 0.0, 1.0],
+            1344.0,
+            608.0,
+        );
+        let screen = Some([-0.0, 0.0, 1216.0, 2688.0]);
+        let mut out = Vec::new();
+        reduce_clips(
+            &[output, window, content, content],
+            screen,
+            1.0 / 64.0,
+            &mut out,
+        );
+        assert!(out.is_empty());
+        // A turned clip one logical pixel short keeps cutting.
+        let short = clip(
+            [0.0, 0.5, 0.0, -0.5, 0.0, 608.0, 0.0, 0.0, 1.0],
+            1343.0,
+            608.0,
+        );
+        reduce_clips(&[output, short], screen, 1.0 / 64.0, &mut out);
+        assert_eq!(out.len(), 1);
+        let [x0, y0, x1, y1] = [
+            out[0].rect.left,
+            out[0].rect.top,
+            out[0].rect.right,
+            out[0].rect.bottom,
+        ];
+        assert_eq!([x0, y0, x1, y1], [0.0, 0.0, 1216.0, 2686.0]);
+    }
+
     fn apply(m: &Matrix3, x: f32, y: f32) -> (f32, f32) {
         let m = &m.0;
         let w = m[6] * x + m[7] * y + m[8];
@@ -2351,10 +2419,7 @@ pub(super) mod tests {
         assert_eq!(hash(&draw), plain);
     }
 
-    pub fn glass_material(
-        shape: [f32; 4],
-        radii: [[f32; 2]; 4],
-    ) -> Material {
+    pub fn glass_material(shape: [f32; 4], radii: [[f32; 2]; 4]) -> Material {
         let rect = Rect {
             left: shape[0],
             top: shape[1],
@@ -2840,6 +2905,36 @@ pub(super) mod tests {
         )
         .unwrap();
         assert_eq!(tilted.opaque(None, (200, 100)), [None, None]);
+    }
+
+    #[test]
+    fn an_upright_window_lands_on_the_same_memory_rows() {
+        let style = WindowStyle {
+            bounds: rect(0.0, 0.0, 100.0, 100.0),
+            content_bounds: rect(0.0, 0.0, 100.0, 100.0),
+            material_bounds: None,
+            radius: 0.0,
+            frame_color: 0xff000000,
+            direct_texture: true,
+        };
+        // The scene's rows run down the screen; the target's count up.
+        let output_from_scene = Matrix3([1.0, 0.0, 0.0, 0.0, -1.0, 100.0, 0.0, 0.0, 1.0]);
+        let ndc = ndc_from_target(100, 100).then(&output_from_scene);
+        let draw = window(
+            &whole(1.0),
+            ClipSpan::default(),
+            &ndc,
+            &style,
+            &Matrix3::IDENTITY,
+            1.0,
+            None,
+        )
+        .unwrap();
+        let (x, y) = draw.output_point([10.0, 20.0], (100, 100)).unwrap();
+        assert!(
+            (x - 10.0).abs() < 1e-4 && (y - 20.0).abs() < 1e-4,
+            "({x}, {y})"
+        );
     }
 
     #[test]

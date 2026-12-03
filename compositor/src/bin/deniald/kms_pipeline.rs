@@ -146,6 +146,14 @@ pub(super) fn apply_resident_mode_topology(
 
     events.pending.clear();
     let mut committed = 0usize;
+    // Smithay's commit sets the user's mode, whatever refresh was shown.
+    for candidate in reconciliation
+        .candidate
+        .iter_mut()
+        .filter(|candidate| candidate.powered && changed_outputs.contains(&candidate.output.id))
+    {
+        candidate.refresh_mode = None;
+    }
     for candidate in reconciliation
         .scanouts()
         .iter()
@@ -267,7 +275,7 @@ pub(super) fn apply_hotplug_topology(
     let old_framebuffers = scanout_rollback_framebuffers(swapchain)?;
     let old_snapshot = topology.snapshot();
     let mut progress = HotplugProgress::default();
-    let reconciliation = reconcile_scanouts(drm, scanouts, restore_state, outputs, &atlas)?;
+    let mut reconciliation = reconcile_scanouts(drm, scanouts, restore_state, outputs, &atlas)?;
     #[cfg(feature = "flutter")]
     let linear_render_targets = flutter_launcher
         .as_deref()
@@ -428,6 +436,14 @@ pub(super) fn apply_hotplug_topology(
     // transaction (or its rollback) reaches the next event-loop boundary.
     events.gamma_reapply_requested = true;
     events.pending.clear();
+    // Smithay's commit sets the user's mode, whatever refresh was shown.
+    for candidate in reconciliation
+        .candidate
+        .iter_mut()
+        .filter(|candidate| candidate.powered)
+    {
+        candidate.refresh_mode = None;
+    }
     for candidate in reconciliation
         .scanouts()
         .iter()
@@ -794,6 +810,7 @@ pub(super) fn reconcile_scanouts<'a>(
                         .iter()
                         .find(|scanout| scanout.output.id == output.id)
                         .is_none_or(|scanout| scanout.powered),
+                    refresh_mode: None,
                 },
             );
         }

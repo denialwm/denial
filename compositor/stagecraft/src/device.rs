@@ -268,10 +268,9 @@ fn image_bindings(immutable: Option<&[vk::Sampler]>) -> [vk::DescriptorSetLayout
 
 /// How a `size` image of the YCbCr `format`, whose modifier has `features`,
 /// converts to RGB: with the surface's matrix and range
-/// (`wp_color_representation_surface_v1` codes) when it names them. Without
-/// them this guesses as players do: BT.709 from HD up, BT.601 below, narrow
-/// range. Chroma is sited left (MPEG-2 and later) where the device takes it,
-/// else between samples.
+/// (`wp_color_representation_surface_v1` codes) when it names them, else
+/// the guess `Ycbcr::of` makes. Chroma is sited left (MPEG-2 and later)
+/// where the device takes it, else between samples.
 fn ycbcr_key(
     format: vk::Format,
     features: vk::FormatFeatureFlags,
@@ -279,17 +278,16 @@ fn ycbcr_key(
     matrix: Option<(u32, u32)>,
     swapped: bool,
 ) -> YcbcrKey {
-    let hd = width.min(height) >= 720 || width.max(height) >= 1280;
-    let model = match matrix.map(|(coefficients, _)| coefficients) {
-        Some(2) => vk::SamplerYcbcrModelConversion::YCBCR_709,
-        Some(4) => vk::SamplerYcbcrModelConversion::YCBCR_601,
-        Some(6) => vk::SamplerYcbcrModelConversion::YCBCR_2020,
-        _ if hd => vk::SamplerYcbcrModelConversion::YCBCR_709,
-        _ => vk::SamplerYcbcrModelConversion::YCBCR_601,
+    let ycbcr = crate::plane_candidates::Ycbcr::of((width, height), matrix);
+    let model = match ycbcr.encoding {
+        crate::plane_candidates::Encoding::Bt601 => vk::SamplerYcbcrModelConversion::YCBCR_601,
+        crate::plane_candidates::Encoding::Bt709 => vk::SamplerYcbcrModelConversion::YCBCR_709,
+        crate::plane_candidates::Encoding::Bt2020 => vk::SamplerYcbcrModelConversion::YCBCR_2020,
     };
-    let range = match matrix {
-        Some((_, 1)) => vk::SamplerYcbcrRange::ITU_FULL,
-        _ => vk::SamplerYcbcrRange::ITU_NARROW,
+    let range = if ycbcr.full_range {
+        vk::SamplerYcbcrRange::ITU_FULL
+    } else {
+        vk::SamplerYcbcrRange::ITU_NARROW
     };
     let cosited = features.contains(vk::FormatFeatureFlags::COSITED_CHROMA_SAMPLES);
     let midpoint = features.contains(vk::FormatFeatureFlags::MIDPOINT_CHROMA_SAMPLES);
@@ -2143,6 +2141,15 @@ pub(super) struct Repair<'a> {
     pub(super) rects: &'a [[i32; 4]],
 }
 
+/// The composer's pipelines for one target format.
+struct Pipelines {
+    compose: vk::Pipeline,
+    glass: vk::Pipeline,
+    window_glass: vk::Pipeline,
+    compose_layered: vk::Pipeline,
+    window_glass_layered: vk::Pipeline,
+}
+
 /// A native window's layers merged into its image before the frame draws:
 /// `batches` name the layers' draw records, in paint order.
 pub(super) struct Merge {
@@ -2880,6 +2887,11 @@ impl Frame {
     /// first: `steps` in order, drawing `draws` and `glasses`. `wait` is a
     /// sync_file the submission waits for before any command. Returns the
     /// submission's completion sync_file. The frame must be idle.
+    ///
+    /// A transparent overlay draws from draw `from` up. Its materials' frosts
+    /// are made from `backdrop`, an image of the target's size and use, into
+    /// whose area (as `area`) the steps first draw from the start, up to the
+    /// last material made again.
     pub(super) fn submit(
         &mut self,
         serial: u64,
@@ -2892,6 +2904,8 @@ impl Frame {
         steps: &[Step],
         uploads: &[Upload],
         area: [i32; 4],
+        from: u32,
+        backdrop: Option<(&Arc<Image>, [i32; 4])>,
         repair: Option<Repair<'_>>,
         wait: Option<OwnedFd>,
     ) -> Result<Option<OwnedFd>> {
@@ -2916,23 +2930,30 @@ impl Frame {
             area[0] <= 0 && area[1] <= 0 && area[2] >= width as i32 && area[3] >= height as i32;
         // Target rows count up from the bottom (`record::ndc_from_target`):
         // Vulkan row H - y, as the frost copies map them.
-        let [left, top, right, bottom] = [
-            area[0].clamp(0, width as i32),
-            area[1].clamp(0, height as i32),
-            area[2].clamp(0, width as i32),
-            area[3].clamp(0, height as i32),
-        ];
-        let area = vk::Rect2D {
-            offset: vk::Offset2D {
-                x: left,
-                y: height as i32 - bottom,
-            },
-            extent: vk::Extent2D {
-                width: (right - left).max(0) as u32,
-                height: (bottom - top).max(0) as u32,
-            },
+        let rect = |area: [i32; 4]| {
+            let [left, top, right, bottom] = [
+                area[0].clamp(0, width as i32),
+                area[1].clamp(0, height as i32),
+                area[2].clamp(0, width as i32),
+                area[3].clamp(0, height as i32),
+            ];
+            vk::Rect2D {
+                offset: vk::Offset2D {
+                    x: left,
+                    y: height as i32 - bottom,
+                },
+                extent: vk::Extent2D {
+                    width: (right - left).max(0) as u32,
+                    height: (bottom - top).max(0) as u32,
+                },
+            }
         };
-        let draws_target = area.extent.width > 0 && area.extent.height > 0;
+        let empty = |rect: vk::Rect2D| rect.extent.width == 0 || rect.extent.height == 0;
+        let area = rect(area);
+        let draws_target = !empty(area);
+        let backdrop = backdrop
+            .map(|(image, reads)| (image, rect(reads)))
+            .filter(|&(image, reads)| draws_target && !empty(reads) && image.size == target.size);
         // The rest of what the frame changes comes from the buffer shown
         // before it, copied in before the frame draws.
         let repair = repair.filter(|repair| {
@@ -3033,9 +3054,6 @@ impl Frame {
         }
         let gpu = Arc::clone(&self.gpu);
         let d = &gpu.device;
-        let compose = gpu.pipeline(Program::Compose, target.format)?;
-        let glass = gpu.pipeline(Program::Glass, target.format)?;
-        let window_glass = gpu.pipeline(Program::WindowGlass, target.format)?;
         let command = self.command;
         // Everything the submission reads or writes, target first.
         self.keep.clear();
@@ -3107,21 +3125,55 @@ impl Frame {
                 }
             }
         }
-        // Made when a frame first draws a window from its layers.
-        let (compose_layered, window_glass_layered) = if layered {
-            (
-                gpu.pipeline(Program::ComposeLayered, target.format)?,
-                gpu.pipeline(Program::WindowGlassLayered, target.format)?,
-            )
-        } else {
-            (vk::Pipeline::null(), vk::Pipeline::null())
+        let pipelines = |format: vk::Format| -> Result<Pipelines> {
+            Ok(Pipelines {
+                compose: gpu.pipeline(Program::Compose, format)?,
+                glass: gpu.pipeline(Program::Glass, format)?,
+                window_glass: gpu.pipeline(Program::WindowGlass, format)?,
+                // Made when a frame first draws a window from its layers.
+                compose_layered: match layered {
+                    true => gpu.pipeline(Program::ComposeLayered, format)?,
+                    false => vk::Pipeline::null(),
+                },
+                window_glass_layered: match layered {
+                    true => gpu.pipeline(Program::WindowGlassLayered, format)?,
+                    false => vk::Pipeline::null(),
+                },
+            })
+        };
+        let target_pipelines = pipelines(target.format)?;
+        let backdrop_pipelines = match backdrop {
+            Some((image, _)) => Some(pipelines(image.format)?),
+            None => None,
         };
         let fresh_frost = steps
             .iter()
             .any(|step| matches!(step, Step::Material(material) if material.fresh));
-        if fresh_frost && !target.copyable {
+        if fresh_frost && !backdrop.map_or(target, |(image, _)| image).copyable {
             return Err("Stagecraft: materials on a target it cannot copy".into());
         }
+        // The backdrop's old contents are never shown again: discarded.
+        let backdrop_barrier = |release: bool| {
+            let barrier = vk::ImageMemoryBarrier2::default()
+                .image(backdrop.map_or(vk::Image::null(), |(image, _)| image.image))
+                .subresource_range(color_range());
+            match release {
+                false => barrier
+                    .old_layout(vk::ImageLayout::UNDEFINED)
+                    .new_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .dst_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
+                    .dst_access_mask(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE),
+                true => barrier
+                    .old_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                    .new_layout(vk::ImageLayout::GENERAL)
+                    .src_queue_family_index(gpu.family)
+                    .dst_queue_family_index(vk::QUEUE_FAMILY_FOREIGN_EXT)
+                    .src_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
+                    .src_access_mask(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE),
+            }
+        };
         let foreign = vk::QUEUE_FAMILY_FOREIGN_EXT;
         // Sampled images stay GENERAL: ownership moves, the layout does not,
         // so the barriers carry no decompression.
@@ -3185,6 +3237,7 @@ impl Frame {
             .filter(|image| image.external)
             .map(|image| sampled_barrier(image.image, true))
             .chain(draws_target.then_some(target_acquire))
+            .chain(backdrop.map(|_| backdrop_barrier(false)))
             .collect();
         let release: Vec<_> = self.keep[1..]
             .iter()
@@ -3201,6 +3254,7 @@ impl Frame {
                     .image(target.image)
                     .subresource_range(color_range())
             }))
+            .chain(backdrop.map(|_| backdrop_barrier(true)))
             .collect();
         let mut release = release;
         if let Some(repair) = &repair {
@@ -3216,9 +3270,13 @@ impl Frame {
             );
             self.keep.push(Arc::clone(repair.source));
         }
-        let attachment = |load: vk::AttachmentLoadOp| {
+        // Kept after the barriers above: it is drawn, not sampled.
+        if let Some((image, _)) = backdrop {
+            self.keep.push(Arc::clone(image));
+        }
+        let attachment = |into: &Image, load: vk::AttachmentLoadOp| {
             [vk::RenderingAttachmentInfo::default()
-                .image_view(target.view)
+                .image_view(into.view)
                 .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
                 .load_op(load)
                 .store_op(vk::AttachmentStoreOp::STORE)
@@ -3226,11 +3284,11 @@ impl Frame {
                     color: vk::ClearColorValue { float32: [0.0; 4] },
                 })]
         };
-        // Renders into the target's area: cleared at the start, loaded after
-        // a material's frost passes.
-        let begin_target = |load: vk::AttachmentLoadOp| {
-            let color = attachment(load);
-            // SAFETY: recording; the target is COLOR_ATTACHMENT_OPTIMAL.
+        // Renders into `into`'s `area` (the target's, or the backdrop's):
+        // cleared at the start, loaded after a material's frost passes.
+        let begin = |into: &Image, area: vk::Rect2D, load: vk::AttachmentLoadOp| {
+            let color = attachment(into, load);
+            // SAFETY: recording; `into` is COLOR_ATTACHMENT_OPTIMAL.
             unsafe {
                 d.cmd_begin_rendering(
                     command,
@@ -3493,15 +3551,8 @@ impl Frame {
                 record_merges(d, command, merges, merge_pipeline, &push_images);
             }
             stamp(Some(gpu_timing::MERGES));
-            // Nothing changed: the target already shows the frame.
-            let steps = if draws_target {
-                begin_target(vk::AttachmentLoadOp::CLEAR);
-                steps
-            } else {
-                &[]
-            };
             stamp(Some(gpu_timing::CLEAR));
-            let mut instances = 0u32;
+            let instances = std::cell::Cell::new(0u32);
             // The bound pipeline; null when unknown.
             let pipeline = std::cell::Cell::new(vk::Pipeline::null());
             let use_pipeline = |wanted: vk::Pipeline| {
@@ -3520,100 +3571,161 @@ impl Frame {
                     &record.to_ne_bytes(),
                 );
             };
-            let mut bound: Option<(vk::ImageView, bool, vk::ImageView)> = None;
-            for step in steps {
-                match step {
-                    Step::Draws(batch) => {
-                        let key = (batch.image.view, batch.nearest, batch.look.view);
-                        if let Some(layers) = &batch.layers {
-                            use_pipeline(compose_layered);
-                            push_images(&batch.image, batch.nearest, Some(&batch.look), None);
-                            push_layers(layers, batch.nearest);
-                            bound = Some(key);
-                        } else {
-                            use_pipeline(match batch.image.ycbcr {
-                                Some(_) => {
-                                    gpu.pipeline_for(Program::Compose, target.format, &batch.image)?
-                                }
-                                None => compose,
-                            });
-                            if bound != Some(key) {
+            // Records `steps` into `into`'s `area` from draw `from` up, with
+            // its format's `pipelines`; a material made again makes its
+            // frost from `into` when `frosts`, else from the backdrop
+            // before.
+            let run = |into: &Image,
+                       area: vk::Rect2D,
+                       pipelines: &Pipelines,
+                       from: u32,
+                       frosts: bool,
+                       steps: &[Step]|
+             -> Result<()> {
+                let &Pipelines {
+                    compose,
+                    glass,
+                    window_glass,
+                    compose_layered,
+                    window_glass_layered,
+                } = pipelines;
+                begin(into, area, vk::AttachmentLoadOp::CLEAR);
+                pipeline.set(vk::Pipeline::null());
+                let mut bound: Option<(vk::ImageView, bool, vk::ImageView)> = None;
+                // A transparent overlay draws from draw `from` up: whatever lies
+                // below, materials included, shows on another plane. Materials
+                // count from the cover's batch on.
+                let mut reached = from == 0;
+                for step in steps {
+                    if let Step::Draws(batch) = step {
+                        reached |= batch.first + batch.count >= from;
+                    }
+                    match step {
+                        Step::Draws(batch) if batch.first + batch.count <= from => continue,
+                        Step::Material(_) if !reached => continue,
+                        _ => {}
+                    }
+                    match step {
+                        Step::Draws(batch) => {
+                            let first = batch.first.max(from);
+                            let count = batch.first + batch.count - first;
+                            let key = (batch.image.view, batch.nearest, batch.look.view);
+                            if let Some(layers) = &batch.layers {
+                                use_pipeline(compose_layered);
                                 push_images(&batch.image, batch.nearest, Some(&batch.look), None);
+                                push_layers(layers, batch.nearest);
                                 bound = Some(key);
-                            }
-                        }
-                        d.cmd_draw(command, 4, batch.count, 0, batch.first);
-                        instances += batch.count;
-                        stamp(Some(match draws[batch.first as usize].kind() {
-                            super::record::KIND_SLICE if batch.nearest => gpu_timing::DRAWS,
-                            super::record::KIND_SLICE => gpu_timing::DRAWS_PLACED,
-                            super::record::KIND_TEXTURE => gpu_timing::DRAWS_TEXTURE,
-                            _ => gpu_timing::DRAWS_WINDOW,
-                        }));
-                    }
-                    Step::Material(MaterialStep {
-                        frozen: Some((image, _)),
-                        record,
-                        ..
-                    }) => {
-                        bound = None;
-                        use_pipeline(glass);
-                        push_images(image, false, None, None);
-                        push_glass(*record);
-                        d.cmd_draw(command, 4, 1, 0, *record);
-                        stamp(Some(gpu_timing::GLASS));
-                    }
-                    Step::Material(material) => {
-                        let Some(frost) = &material.frost else {
-                            unreachable!("checked above");
-                        };
-                        if material.fresh {
-                            d.cmd_end_rendering(command);
-                            material::record(&gpu, command, target, frost, &material.plan)?;
-                            stamp(Some(gpu_timing::FROST));
-                            // The frost passes bound the blur pipeline.
-                            pipeline.set(vk::Pipeline::null());
-                            begin_target(vk::AttachmentLoadOp::LOAD);
-                        }
-                        bound = None;
-                        if let Some(window) = &material.window {
-                            match &window.layers {
-                                Some(layers) => {
-                                    use_pipeline(window_glass_layered);
-                                    push_layers(layers, window.nearest);
+                            } else {
+                                use_pipeline(match batch.image.ycbcr {
+                                    Some(_) => gpu.pipeline_for(
+                                        Program::Compose,
+                                        into.format,
+                                        &batch.image,
+                                    )?,
+                                    None => compose,
+                                });
+                                if bound != Some(key) {
+                                    push_images(
+                                        &batch.image,
+                                        batch.nearest,
+                                        Some(&batch.look),
+                                        None,
+                                    );
+                                    bound = Some(key);
                                 }
-                                None if window.image.ycbcr.is_some() => {
-                                    use_pipeline(gpu.pipeline_for(
-                                        Program::WindowGlass,
-                                        target.format,
-                                        &window.image,
-                                    )?)
-                                }
-                                None => use_pipeline(window_glass),
                             }
-                            push_images(
-                                &window.image,
-                                window.nearest,
-                                Some(&window.look),
-                                Some(&frost.tile),
-                            );
-                            d.cmd_draw(command, 4, 1, 0, window.draw);
-                            stamp(Some(gpu_timing::WINDOW_GLASS));
-                        } else {
+                            d.cmd_draw(command, 4, count, 0, first);
+                            instances.set(instances.get() + count);
+                            stamp(Some(match draws[first as usize].kind() {
+                                super::record::KIND_SLICE if batch.nearest => gpu_timing::DRAWS,
+                                super::record::KIND_SLICE => gpu_timing::DRAWS_PLACED,
+                                super::record::KIND_TEXTURE => gpu_timing::DRAWS_TEXTURE,
+                                _ => gpu_timing::DRAWS_WINDOW,
+                            }));
+                        }
+                        Step::Material(MaterialStep {
+                            frozen: Some((image, _)),
+                            record,
+                            ..
+                        }) => {
+                            bound = None;
                             use_pipeline(glass);
-                            push_images(&frost.tile, false, None, None);
-                            push_glass(material.record);
-                            d.cmd_draw(command, 4, 1, 0, material.record);
+                            push_images(image, false, None, None);
+                            push_glass(*record);
+                            d.cmd_draw(command, 4, 1, 0, *record);
                             stamp(Some(gpu_timing::GLASS));
+                        }
+                        Step::Material(material) => {
+                            let Some(frost) = &material.frost else {
+                                unreachable!("checked above");
+                            };
+                            if material.fresh && frosts {
+                                d.cmd_end_rendering(command);
+                                material::record(&gpu, command, into, frost, &material.plan)?;
+                                stamp(Some(gpu_timing::FROST));
+                                // The frost passes bound the blur pipeline.
+                                pipeline.set(vk::Pipeline::null());
+                                begin(into, area, vk::AttachmentLoadOp::LOAD);
+                            }
+                            bound = None;
+                            if let Some(window) = &material.window {
+                                match &window.layers {
+                                    Some(layers) => {
+                                        use_pipeline(window_glass_layered);
+                                        push_layers(layers, window.nearest);
+                                    }
+                                    None if window.image.ycbcr.is_some() => {
+                                        use_pipeline(gpu.pipeline_for(
+                                            Program::WindowGlass,
+                                            into.format,
+                                            &window.image,
+                                        )?)
+                                    }
+                                    None => use_pipeline(window_glass),
+                                }
+                                push_images(
+                                    &window.image,
+                                    window.nearest,
+                                    Some(&window.look),
+                                    Some(&frost.tile),
+                                );
+                                d.cmd_draw(command, 4, 1, 0, window.draw);
+                                stamp(Some(gpu_timing::WINDOW_GLASS));
+                            } else {
+                                use_pipeline(glass);
+                                push_images(&frost.tile, false, None, None);
+                                push_glass(material.record);
+                                d.cmd_draw(command, 4, 1, 0, material.record);
+                                stamp(Some(gpu_timing::GLASS));
+                            }
                         }
                     }
                 }
-            }
-            if draws_target {
                 d.cmd_end_rendering(command);
+                Ok(())
+            };
+            // Nothing changed: the target already shows the frame.
+            if draws_target {
+                if let (Some((image, reads)), Some(pipelines)) = (backdrop, &backdrop_pipelines) {
+                    let last = steps
+                        .iter()
+                        .rposition(
+                            |step| matches!(step, Step::Material(material) if material.fresh),
+                        )
+                        .map_or(0, |last| last + 1);
+                    run(image, reads, pipelines, 0, true, &steps[..last])?;
+                }
+                run(
+                    target,
+                    area,
+                    &target_pipelines,
+                    from,
+                    backdrop.is_none(),
+                    steps,
+                )?;
             }
             self.query_kinds = kinds.into_inner();
-            self.query_instances = instances;
+            self.query_instances = instances.get();
             d.cmd_pipeline_barrier2(
                 command,
                 &vk::DependencyInfo::default().image_memory_barriers(&release),

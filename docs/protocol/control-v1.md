@@ -328,6 +328,25 @@ capture buffers. A read returns `supported: false` when the active CRTC has no
 usable `GAMMA_LUT`; a set then returns `unavailable`. The setting is runtime
 state and Denial restores the inherited CRTC gamma blob during shutdown.
 
+## Refresh hold
+
+A device service can hold the built-in panels at one refresh rate, such as a
+stylus that syncs with the panel only at 120 Hz. Denial switches to that rate
+only where the display switches without a modeset, so the screen never blanks;
+a panel that cannot keeps its rate.
+
+| Method | Parameters | Result or effect |
+| --- | --- | --- |
+| `refresh.hold` | `{"holder":"stylus-link","millihertz":120000}` | Hold the built-in panels at this rate |
+| `refresh.release` | `{"holder":"stylus-link"}` | Drop this holder's hold |
+
+`holder` names the caller (1–64 bytes); holding again replaces its rate. While
+holds exist the newest wins, over the user's rate and over the rate a
+fullscreen client's content asks for. Once none is left, the panel goes back
+to what it showed without them. Holds are runtime state: Denial forgets them
+when it restarts, and a holder that restarts releases before it holds again.
+The result echoes `holder` and `millihertz` (null after a release).
+
 ## Flutter UI lifecycle and recovery
 
 UI-development methods are executed by the compositor event loop. They do not

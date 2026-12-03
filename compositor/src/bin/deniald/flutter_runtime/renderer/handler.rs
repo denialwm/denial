@@ -267,6 +267,7 @@ impl FlutterGlHandler {
             }
 
             let target_start = targets.len();
+            let mut transparent = true;
             for (buffer_index, (scanout_dmabuf, render_dmabuf)) in
                 pool.dmabufs.into_iter().enumerate()
             {
@@ -542,8 +543,24 @@ impl FlutterGlHandler {
                         target.render_framebuffer,
                         render_dmabuf.unwrap_or(scanout_dmabuf),
                     );
+                    // Direct frames draw into the transparent buffer beside
+                    // it; the view has them when every buffer has one.
+                    transparent &= pool
+                        .overlays
+                        .get(buffer_index)
+                        .copied()
+                        .flatten()
+                        .is_some_and(|overlay| {
+                            composer.add_overlay(target.render_framebuffer, overlay)
+                        });
                 }
                 targets.push(target);
+            }
+            if scene_composer.is_some() {
+                denial_stagecraft::plane_candidates::transparent(
+                    pool.render_view_id.get(),
+                    transparent,
+                );
             }
             let framebuffers = targets[target_start..]
                 .iter()
@@ -1857,6 +1874,15 @@ impl FlutterGlHandler {
         let Some(source) = self.current_external_texture(texture_id) else {
             return false;
         };
+        // The engine samples it: a buffer latched before its producer
+        // finished it must be finished first (`ScanoutLatch`).
+        if let ExternalTextureSource::Dmabuf {
+            buffer_guard: Some(guard),
+            ..
+        } = &source
+        {
+            guard.wait_acquire();
+        }
         let color = source.color();
         // So does a surface whose pixels need converting.
         if color

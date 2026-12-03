@@ -415,9 +415,14 @@ impl WaylandFrontend {
     }
 
     #[cfg(feature = "flutter")]
-    pub fn frame_tick(&mut self, tick: FrameTick) -> Result<(), Box<dyn Error>> {
+    pub fn frame_tick(
+        &mut self,
+        tick: FrameTick,
+        direct_lead: Option<std::time::Duration>,
+        unused: bool,
+    ) -> Result<(), Box<dyn Error>> {
         let callback_time = self.presentation.timeline_time(tick.render_deadline);
-        let mut sent = self.publish_frame_grant(tick);
+        let mut sent = self.publish_frame_grant(tick, direct_lead, unused);
         if !self.pending_frame_callback_windows.is_empty() {
             for window in self.output_window_membership.windows(tick.output) {
                 let Some(root) = window.wl_surface() else {

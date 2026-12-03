@@ -33,15 +33,18 @@
 //! - _PIN=0 keeps the caps but never changes affinity.
 //! - _THREADS adds comma-separated frame thread names.
 use super::capacity::SchedAttr;
+use super::game::{Game, Source};
 use super::gpu_floor::GpuFloor;
 use denial_core::cpu_affinity::{self, CpuSet, Groups, Pid, sched_getaffinity, sched_setaffinity};
-use std::collections::{HashMap, HashSet, VecDeque};
+use denial_frame_demand::Clamp;
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::io;
+use std::os::fd::OwnedFd;
 use std::os::unix::fs::MetadataExt;
-use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 const DEFAULT_HOLD: Duration = Duration::from_millis(1500);
@@ -72,11 +75,100 @@ static INTERACTING: AtomicBool = AtomicBool::new(false);
 /// Set once a GPU floor exists, so animation reports cost nothing elsewhere.
 static GPU_FLOOR: AtomicBool = AtomicBool::new(false);
 static ANIMATING: AtomicBool = AtomicBool::new(false);
+/// Whether the CPU hints run, and the floor the focused application's frame
+/// threads have while the user interacts, for clients that pass it on to the
+/// threads that make their content (`focused_floor`). Between interactions it
+/// is 0: the idle focus floor keeps a UI thread off a little core's lowest
+/// clock, but on every thread of a game it holds clocks high for nothing, and
+/// a fullscreen window's frame rate has a floor of its own.
+static CPU_HINTS: AtomicBool = AtomicBool::new(false);
+static FOCUSED_FLOOR: AtomicU32 = AtomicU32::new(0);
+/// A focused fullscreen window paces its frames to a rate it named. Its
+/// frames have a floor of their own (`deadline`), and the input that drives
+/// a game never stops, so an interaction raises its GPU nothing: the GPU's
+/// governor and the deadline boosts of its kernel driver follow the game's
+/// load instead of holding the top clock for as long as it is played.
+static PACED: AtomicBool = AtomicBool::new(false);
+
+/// The floors of a game's handed-over threads not yet passed to its client,
+/// by game; `REMOTE_PENDING` says whether there are any.
+static REMOTE_FLOORS: Mutex<Option<(u64, BTreeMap<u32, Clamp>)>> = Mutex::new(None);
+static REMOTE_PENDING: AtomicBool = AtomicBool::new(false);
 
 enum Event {
     Focus(Option<libc::pid_t>),
     Interaction,
     Animation(bool),
+    GameStart {
+        key: u64,
+        pid: Option<libc::pid_t>,
+    },
+    GameStop(u64),
+    GameThread {
+        key: u64,
+        tid: u32,
+        counter: Option<OwnedFd>,
+    },
+    GameFrame {
+        key: u64,
+        at: Instant,
+        refresh: Duration,
+        rate: Option<Duration>,
+    },
+}
+
+fn send(event: Event) {
+    if let Some(sender) = SENDER.get() {
+        let _ = sender.send(event);
+    }
+}
+
+pub(super) fn game_started(key: u64, pid: Option<libc::pid_t>) {
+    send(Event::GameStart { key, pid });
+}
+
+pub(super) fn game_stopped(key: u64) {
+    send(Event::GameStop(key));
+}
+
+pub(super) fn game_thread(key: u64, tid: u32, counter: Option<OwnedFd>) {
+    send(Event::GameThread { key, tid, counter });
+}
+
+pub(super) fn game_frame(key: u64, at: Instant, refresh: Duration, rate: Option<Duration>) {
+    send(Event::GameFrame {
+        key,
+        at,
+        refresh,
+        rate,
+    });
+}
+
+pub(super) fn game_floors(key: u64) -> Option<Vec<Clamp>> {
+    if !REMOTE_PENDING.load(Ordering::Acquire) {
+        return None;
+    }
+    let mut slot = REMOTE_FLOORS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    if slot.as_ref().is_none_or(|(pending, _)| *pending != key) {
+        return None;
+    }
+    REMOTE_PENDING.store(false, Ordering::Release);
+    slot.take()
+        .map(|(_, clamps)| clamps.into_values().collect())
+}
+
+fn publish_remote(key: u64, clamps: Vec<Clamp>) {
+    let mut slot = REMOTE_FLOORS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let by_thread = clamps.into_iter().map(|clamp| (clamp.thread, clamp));
+    match slot.as_mut() {
+        Some((pending, map)) if *pending == key => map.extend(by_thread),
+        _ => *slot = Some((key, by_thread.collect())),
+    }
+    REMOTE_PENDING.store(true, Ordering::Release);
 }
 
 /// Starts the hint worker. This runs on the startup thread before
@@ -102,6 +194,16 @@ pub(super) fn start() {
         }
         Err(error) => tracing::warn!(%error, "could not start the semantic CPU hint worker"),
     }
+}
+
+pub(super) fn paced_content(paced: bool) {
+    PACED.store(paced, Ordering::Relaxed);
+}
+
+pub(super) fn focused_floor() -> Option<u32> {
+    CPU_HINTS
+        .load(Ordering::Relaxed)
+        .then(|| FOCUSED_FLOOR.load(Ordering::Relaxed))
 }
 
 /// Called on every keyboard focus change. It receives the focused client's
@@ -376,6 +478,7 @@ struct Worker {
     uid: u32,
     own_pid: libc::pid_t,
     warned: bool,
+    game: Option<Game>,
 }
 
 impl Worker {
@@ -395,6 +498,7 @@ impl Worker {
             uid: unsafe { libc::getuid() },
             own_pid: std::process::id() as libc::pid_t,
             warned: false,
+            game: None,
         }
     }
 
@@ -406,6 +510,7 @@ impl Worker {
         if !self.config.cpu && self.gpu.is_none() {
             return;
         }
+        CPU_HINTS.store(self.config.cpu, Ordering::Relaxed);
         loop {
             let event = match self.next_deadline() {
                 Some(deadline) => {
@@ -417,6 +522,19 @@ impl Worker {
                 Ok(Event::Focus(pid)) => self.focus(pid),
                 Ok(Event::Interaction) => self.interaction_started(),
                 Ok(Event::Animation(active)) => self.animation(active),
+                Ok(Event::GameStart { key, pid }) => self.game_start(key, pid),
+                Ok(Event::GameStop(key)) => self.game_stop(key),
+                Ok(Event::GameThread { key, tid, counter }) => {
+                    if let Some(game) = self.game.as_mut().filter(|game| game.key() == key) {
+                        game.remote_thread(tid, counter);
+                    }
+                }
+                Ok(Event::GameFrame {
+                    key,
+                    at,
+                    refresh,
+                    rate,
+                }) => self.game_frame(key, at, refresh, rate),
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => return,
             }
@@ -513,12 +631,17 @@ impl Worker {
             self.pending
                 .push((previous, Instant::now() + self.config.demote_delay));
         }
+        let mut focused_floor = 0;
         if let Some(process) = next {
             self.pending.retain(|(pending, _)| *pending != process);
             let floor = self.current_floor(&topology);
             self.apply_frame_floor(process, floor);
             self.restore_focused(process, &topology);
+            if self.boosting {
+                focused_floor = floor;
+            }
         }
+        FOCUSED_FLOOR.store(focused_floor, Ordering::Relaxed);
         self.focused = next;
     }
 
@@ -533,6 +656,56 @@ impl Worker {
         if self.config.cpu {
             let topology = self.topology();
             self.apply_floors(self.boost_for(&topology));
+        }
+    }
+
+    fn game_start(&mut self, key: u64, pid: Option<libc::pid_t>) {
+        if !self.config.cpu {
+            return;
+        }
+        if self.game.as_ref().is_some_and(|game| game.key() == key) {
+            return;
+        }
+        if let Some(previous) = self.game.as_ref().map(Game::key) {
+            self.game_stop(previous);
+        }
+        let source = match pid {
+            Some(pid) if pid > 0 && pid != self.own_pid && self.owned(pid) => Source::Native(pid),
+            Some(_) => return,
+            None => Source::Remote,
+        };
+        self.game = Some(Game::new(key, source));
+    }
+
+    fn game_stop(&mut self, key: u64) {
+        let Some(mut game) = self.game.take_if(|game| game.key() == key) else {
+            return;
+        };
+        let floors = game.release();
+        match game.source() {
+            Source::Native(pid) => {
+                game.apply_native(&floors);
+                // The application's own floor comes back.
+                if let Some(process) = self.focused.filter(|process| process.pid == pid) {
+                    let topology = self.topology();
+                    let floor = self.current_floor(&topology);
+                    self.apply_frame_floor(process, floor);
+                }
+            }
+            Source::Remote => publish_remote(key, floors),
+        }
+    }
+
+    fn game_frame(&mut self, key: u64, at: Instant, refresh: Duration, rate: Option<Duration>) {
+        let Some(game) = self.game.as_mut().filter(|game| game.key() == key) else {
+            return;
+        };
+        let Some(floors) = game.frame(at, refresh, rate) else {
+            return;
+        };
+        match game.source() {
+            Source::Native(_) => game.apply_native(&floors),
+            Source::Remote => publish_remote(key, floors),
         }
     }
 
@@ -557,7 +730,7 @@ impl Worker {
             .animation
             .is_some_and(|start| now < start + ANIMATION_LIMIT)
             || self.animation_hold.is_some();
-        if self.boosting || animating {
+        if (self.boosting && !PACED.load(Ordering::Relaxed)) || animating {
             gpu.raise();
         } else {
             gpu.lower();
@@ -568,6 +741,7 @@ impl Worker {
         self.apply_compositor_floor(floor);
         if let Some(process) = self.focused {
             self.apply_frame_floor(process, floor);
+            FOCUSED_FLOOR.store(if self.boosting { floor } else { 0 }, Ordering::Relaxed);
         }
     }
 
@@ -630,6 +804,14 @@ impl Worker {
     }
 
     fn apply_frame_floor(&mut self, process: Process, floor: u32) {
+        // A game's threads have the floors its frames demand.
+        if self
+            .game
+            .as_ref()
+            .is_some_and(|game| game.owns(process.pid))
+        {
+            return;
+        }
         let now = Instant::now();
         self.frame_threads
             .retain(|_, (scanned, _)| now.duration_since(*scanned) < FRAME_THREAD_REFRESH);
@@ -913,7 +1095,7 @@ fn threads(pid: libc::pid_t) -> Vec<(libc::pid_t, String)> {
         .collect()
 }
 
-fn policy(tid: libc::pid_t) -> Option<libc::c_int> {
+pub(super) fn policy(tid: libc::pid_t) -> Option<libc::c_int> {
     get_attr(tid).map(|attr| attr.sched_policy as libc::c_int)
 }
 
@@ -929,7 +1111,7 @@ fn get_attr(tid: libc::pid_t) -> Option<SchedAttr> {
 /// value or priority. With `reset_on_fork`, an ordinary thread also gains
 /// SCHED_RESET_ON_FORK, so threads it creates later start without the floor.
 /// Other threads keep the reset state they already have.
-fn set_clamp(
+pub(super) fn set_clamp(
     tid: libc::pid_t,
     minimum: Option<u32>,
     maximum: Option<u32>,

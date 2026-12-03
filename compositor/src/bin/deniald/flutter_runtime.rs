@@ -49,7 +49,7 @@ use tracing::{debug, error, info, warn};
 
 use super::ambient_display;
 use super::egl_context;
-use super::frame_scheduler::{OutputFrameRequest, PendingFrame};
+use super::frame_scheduler::{FrameAction, OutputFrameRequest, PendingFrame};
 use super::idle_policy;
 use super::render_audit_enabled;
 use super::wire::{self, WireBridge};
@@ -186,6 +186,8 @@ pub(super) struct OutputRenderTargetPool<'a> {
     /// Gamut correction for the copy from an off-screen target to scanout.
     pub color: Option<crate::output_color::OutputColor>,
     pub dmabufs: Vec<(&'a Dmabuf, Option<&'a Dmabuf>)>,
+    /// Each buffer's transparent overlay buffer, which direct frames draw.
+    pub overlays: Vec<Option<&'a Dmabuf>>,
     /// None preserves direct same-device rendering. Source slots and final
     /// scanout slots share an index, but have distinct storage and completion.
     pub transfers: Vec<Option<Arc<crate::gpu_transfer::TransferTarget>>>,

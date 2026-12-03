@@ -167,7 +167,10 @@ impl Session<'_, '_> {
         let pools = swapchain
             .outputs_mut()
             .ok_or("page-flip completion has no physical output pools")?;
+        scheduler.discover_refresh(drm, scanouts, pools);
+        request_refresh_rates(scheduler, scanouts, frame_scheduler, events);
         scheduler.handle_completions(runtime, pools, scanouts, events)?;
+        follow_refresh_switches(scheduler, scanouts, frame_scheduler, events);
         // After completions, so a color commit waits for as few flips as
         // possible.
         synchronize_plane_color(drm, pools, events);
@@ -297,7 +300,9 @@ impl Session<'_, '_> {
             })
         });
         if let frame_scheduler::FrameAction::Render { flutter_output } = frame_action
-            && runtime.render_authorized_outputs(
+            && let frame_scheduler::FrameAction::Render {
+                flutter_output: Some(_),
+            } = runtime.render_authorized_outputs(
                 frame_scheduler.render_requests(),
                 frame_scheduler.render_texture_ids(),
                 flutter_output,
@@ -307,6 +312,55 @@ impl Session<'_, '_> {
             *delivered_vsyncs = delivered_vsyncs.saturating_add(1);
         }
         Ok(())
+    }
+
+    /// Reuse an unspent logical tick only after the accepted direct buffer
+    /// dirtied its texture. A synchronized child may precede its parent.
+    ///
+    /// The slot's latch bounds when a buffer is accepted, not when this wake
+    /// renders it: a buffer accepted just before it is still rendered for
+    /// the same flip. Without one, the slot ends at the latch.
+    pub(super) fn service_direct_slot(&mut self) -> Result<(), Box<dyn Error>> {
+        let Some(until) = self.events.frontend().direct_slot_deadline() else {
+            return Ok(());
+        };
+        let expired = Instant::now() >= until;
+        let rendered = self.render_direct_slot()?;
+        if rendered || expired {
+            self.events.frontend_mut().close_direct_slot(rendered)?;
+        }
+        Ok(())
+    }
+
+    /// Whether the open slot's buffer was handed to the engine.
+    fn render_direct_slot(&mut self) -> Result<bool, Box<dyn Error>> {
+        let Some((tick, texture)) = self.events.frontend().ready_direct_slot() else {
+            return Ok(false);
+        };
+        if output_transaction_waiting(
+            self.ready_output_apply.is_some(),
+            !self.events.control.output_applies.is_empty(),
+            self.events.resident_geometry_reconfigure_requested,
+        ) || !self.scheduler.render_available(tick.output)
+            || !self
+                .flutter
+                .with_frame_readiness(|_, available| available(tick.output))
+        {
+            return Ok(false);
+        }
+        try_synchronize_flutter_buffers(self.flutter, &mut self.events)?;
+        collect_flutter_output_damage(self.flutter, &mut self.frame_scheduler);
+        let Some(request) = self
+            .frame_scheduler
+            .direct_slot_request(tick, texture, Instant::now())
+        else {
+            return Ok(false);
+        };
+        Ok(matches!(
+            self.flutter
+                .render_authorized_outputs(&[request], [texture], None)?,
+            frame_scheduler::FrameAction::Render { .. }
+        ))
     }
 
     pub(super) fn dispatch_output_ticks(&mut self) -> Result<(), Box<dyn Error>> {
@@ -321,11 +375,11 @@ impl Session<'_, '_> {
             ..
         } = self;
         for tick in frame_scheduler.output_ticks().iter().copied() {
-            if !frame_scheduler
+            let unused = !frame_scheduler
                 .render_requests()
                 .iter()
-                .any(|r| r.tick.output == tick.output)
-            {
+                .any(|r| r.tick.output == tick.output);
+            if unused {
                 scheduler.cursor_tick(
                     tick.output,
                     swapchain
@@ -335,7 +389,11 @@ impl Session<'_, '_> {
                     Instant::now(),
                 );
             }
-            events.frontend_mut().frame_tick(tick)?;
+            events.frontend_mut().frame_tick(
+                tick,
+                scheduler.direct_submit_lead(tick),
+                unused && !frame_scheduler.output_dirty(tick.output),
+            )?;
             scheduler.process_screencopies_at_tick(
                 tick,
                 renderer,
@@ -455,4 +513,99 @@ fn synchronize_plane_color(
         events.kms_reconfigure_requested = true;
         events.topology_dirty = true;
     }
+}
+
+/// Asks each output for the held rate, the rate its fullscreen client's
+/// content wants, or the user's rate (`output_scheduler::refresh_switch`).
+/// A hold (`refresh.hold`) is for the built-in panels; the latest wins.
+fn request_refresh_rates(
+    scheduler: &mut output_scheduler::OutputScheduler,
+    scanouts: &[Scanout],
+    frame_scheduler: &mut frame_scheduler::FrameScheduler,
+    events: &mut RuntimeState,
+) {
+    let Some(frontend) = events.wayland.as_mut() else {
+        return;
+    };
+    if let Some(announcement) = scheduler.take_refresh_announcement() {
+        for scanout in scanouts {
+            let rates = announcement
+                .iter()
+                .find(|(output, _)| *output == scanout.output.id)
+                .map(|(_, rates)| rates.clone())
+                .unwrap_or_default();
+            frontend.set_output_refresh_rates(scanout.output.id, rates);
+        }
+    }
+    frontend.update_cpu_floors();
+    let votes = frontend.refresh_votes();
+    // A holder that exited without letting go loses its hold.
+    events.control.refresh_holds.retain(|hold| {
+        let alive = hold.alive();
+        if !alive {
+            info!(holder = %hold.holder, "refresh: hold ended with its process");
+        }
+        alive
+    });
+    let held = events
+        .control
+        .refresh_holds
+        .last()
+        .map(|hold| hold.millihertz);
+    for scanout in scanouts.iter().filter(|scanout| scanout.powered) {
+        let output = scanout.output.id;
+        let vote = votes
+            .iter()
+            .find(|(id, _)| *id == output)
+            .map(|(_, rate)| *rate);
+        let hold = held.filter(|_| crate::output_policy::is_internal_panel(&scanout.output.name));
+        if scheduler.request_refresh(output, vote, hold) {
+            info!(
+                output = scanout.output.name,
+                frame_rate_millihertz = vote,
+                hold_millihertz = hold,
+                "refresh: switching for a hold or fullscreen content"
+            );
+            frame_scheduler.mark_output_dirty(output);
+        }
+    }
+}
+
+/// The outputs whose flip switched their refresh: their frame clock,
+/// presentation timing and wl_output follow.
+fn follow_refresh_switches(
+    scheduler: &mut output_scheduler::OutputScheduler,
+    scanouts: &mut [Scanout],
+    frame_scheduler: &mut frame_scheduler::FrameScheduler,
+    events: &mut RuntimeState,
+) {
+    let changes = scheduler.take_refresh_changes();
+    if changes.is_empty() {
+        return;
+    }
+    for (output, mode) in changes {
+        let Some(scanout) = scanouts
+            .iter_mut()
+            .find(|scanout| scanout.output.id == output)
+        else {
+            continue;
+        };
+        scanout.refresh_mode = (mode != scanout.output.mode).then_some(mode);
+        events
+            .presentation_timings
+            .insert(scanout.output.crtc, presentation_clock::mode_timing(&mode));
+        if let Some(frontend) = events.wayland.as_mut() {
+            frontend.output_refresh_shown(
+                output,
+                output_scheduler::millihertz(mode),
+                output_scheduler::millihertz(scanout.output.mode),
+            );
+        }
+        info!(
+            output = scanout.output.name,
+            refresh = mode.vrefresh(),
+            "refresh: output switched without a modeset"
+        );
+    }
+    frame_scheduler.reconfigure(scanouts, Instant::now());
 }

@@ -391,12 +391,12 @@ impl FlutterRuntime {
         requests: &[OutputFrameRequest],
         texture_ids: impl IntoIterator<Item = i64>,
         flutter_output: Option<OutputId>,
-    ) -> Result<bool, Box<dyn Error>> {
+    ) -> Result<FrameAction, Box<dyn Error>> {
         if !self.kms_frame_clock_enabled {
             return Err("the KMS Flutter frame clock is not enabled".into());
         }
         if requests.is_empty() {
-            return Ok(false);
+            return Ok(FrameAction::Skip);
         }
 
         let mut tagged_requests = requests.to_vec();
@@ -419,7 +419,7 @@ impl FlutterRuntime {
             completion_id,
         );
         if self.render_view_scratch.is_empty() {
-            return Ok(false);
+            return Ok(FrameAction::Skip);
         }
 
         let flutter_tick = flutter_output.and_then(|output_id| {
@@ -590,7 +590,9 @@ impl FlutterRuntime {
                 .cancel_output_authorizations(&self.render_view_scratch);
             return Err(error.into());
         }
-        Ok(baton.is_some())
+        Ok(FrameAction::Render {
+            flutter_output: flutter_tick.map(|tick| tick.output),
+        })
     }
 }
 

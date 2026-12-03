@@ -28,6 +28,11 @@ fn flutter_render_target_pools(
                 .iter()
                 .map(ScanoutBuffer::flutter_target_dmabufs)
                 .collect(),
+            overlays: pool
+                .buffers
+                .iter()
+                .map(ScanoutBuffer::overlay_dmabuf)
+                .collect(),
         })
         .collect()
 }
