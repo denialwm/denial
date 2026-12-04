@@ -274,7 +274,9 @@ fn resolve_system_control_waits(
                 })).collect::<Vec<_>>(),
             }),
         ),
-        system_controls::SystemControlEvent::BrightnessLevel { monitor_id, level } => (
+        system_controls::SystemControlEvent::BrightnessLevel {
+            monitor_id, level, ..
+        } => (
             SystemControlWaitKind::Brightness(*monitor_id),
             json!({
                 "monitor_id": monitor_id,

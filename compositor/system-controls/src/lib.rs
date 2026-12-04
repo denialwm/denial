@@ -77,6 +77,8 @@ pub enum SystemControlEvent {
     BrightnessLevel {
         monitor_id: i64,
         level: f64,
+        /// The light around the device moved it, not the user.
+        automatic: bool,
     },
 }
 
@@ -296,6 +298,13 @@ enum BrightnessCommand {
     Fade {
         connector: String,
         toward: BrightnessFade,
+    },
+    /// The light around the panel in lux; without it, the panel no longer
+    /// follows the light.
+    Light {
+        connector: String,
+        monitor_id: i64,
+        lux: Option<f64>,
     },
     Stop,
 }
@@ -726,6 +735,17 @@ impl SystemControls {
         let _ = self
             .brightness_commands
             .try_send(BrightnessCommand::Fade { connector, toward });
+    }
+
+    /// Sets the panel to the brightness `lux` around it asks for, or stops
+    /// following the light.
+    #[cfg_attr(not(feature = "flutter"), allow(dead_code))]
+    pub fn follow_light(&self, connector: String, monitor_id: i64, lux: Option<f64>) {
+        let _ = self.brightness_commands.try_send(BrightnessCommand::Light {
+            connector,
+            monitor_id,
+            lux,
+        });
     }
 
     fn adjust_brightness(&self, connector: String, monitor_id: i64, delta: f64) {

@@ -54,10 +54,14 @@ class DenialBrightnessState {
     required this.monitorId,
     required this.level,
     this.completesRead = false,
+    this.automatic = false,
   });
 
   final int monitorId;
   final double level;
+
+  /// Whether the light around the device moved the level, not the user.
+  final bool automatic;
 
   /// Whether this update satisfied an explicit state read from Dart.
   ///

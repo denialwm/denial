@@ -951,6 +951,15 @@ impl SettingsManager {
             .unwrap_or(true)
     }
 
+    /// Whether the built-in panel's brightness follows the light around it.
+    pub(super) fn automatic_brightness(&self) -> bool {
+        self.document
+            .get("display")
+            .and_then(|display| display.get("automaticBrightness"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+    }
+
     /// The desktop entry of the calls app, the one app whose call window may
     /// show over the lock screen while its call notification stands.
     pub(super) fn calls_app(&self) -> &str {

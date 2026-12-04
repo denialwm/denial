@@ -160,7 +160,9 @@ class SystemLevelHudController extends Notifier<SystemLevelHudState?>
   bool? _lastAudioMuted;
 
   void _handleBrightnessState(DenialBrightnessState update, int generation) {
-    if (!isBuildGenerationActive(generation) || update.completesRead) {
+    if (!isBuildGenerationActive(generation) ||
+        update.completesRead ||
+        update.automatic) {
       return;
     }
     _show(

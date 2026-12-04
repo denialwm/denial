@@ -96,6 +96,15 @@ mod options;
 #[cfg(feature = "flutter")]
 #[path = "deniald/orientation_sensor.rs"]
 mod orientation_sensor;
+#[cfg(feature = "flutter")]
+#[path = "deniald/system_sensor.rs"]
+mod system_sensor;
+#[cfg(feature = "flutter")]
+#[path = "deniald/automatic_brightness.rs"]
+mod automatic_brightness;
+#[cfg(feature = "flutter")]
+#[path = "deniald/call_proximity.rs"]
+mod call_proximity;
 use denial_color::output_color;
 #[cfg(feature = "flutter")]
 use denial_color::plane_color;

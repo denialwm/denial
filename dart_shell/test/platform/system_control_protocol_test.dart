@@ -123,13 +123,14 @@ void main() {
     expect(SystemControlProtocol.decodeBrightness(data), (
       monitorId: 0,
       level: 1.0,
+      automatic: true,
     ));
     expect(SystemControlProtocol.decodeSoftwareDimming(data), isNull);
     data.setInt64(0, 0x100000007, Endian.little);
-    expect(SystemControlProtocol.decodeBrightness(data), (
-      monitorId: 0x100000007,
-      level: 1.0,
-    ));
+    expect(
+      SystemControlProtocol.decodeBrightness(ByteData.sublistView(data, 0, 9)),
+      (monitorId: 0x100000007, level: 1.0, automatic: false),
+    );
     expect(SystemControlProtocol.decodeSoftwareDimming(data), (
       monitorId: 0x100000007,
       level: 1.0,

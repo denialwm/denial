@@ -228,6 +228,11 @@ impl AmbientDisplay {
         self.refresh.is_some_and(|refresh| refresh.output == output)
     }
 
+    /// The always-on picture is on the output, or on its way there.
+    pub(super) fn covers(&self, output: OutputId) -> bool {
+        self.entered.contains(&output)
+    }
+
     pub(super) fn refresh_under_way(&self) -> bool {
         self.refresh.is_some()
     }
@@ -419,6 +424,9 @@ fn power_off_to_hold(
         .iter()
         .find(|scanout| scanout.output.name == name && scanout.powered)?;
     let output = scanout.output.id;
+    if events.call_proximity.keeps_dark(output) {
+        return None;
+    }
     (events.output_power_requests.get(&output) == Some(&false)).then_some((output, beside_desk))
 }
 

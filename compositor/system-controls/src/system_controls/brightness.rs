@@ -15,12 +15,64 @@ trait BrightnessProvider {
 /// Fade steps: about one per frame at 120 Hz.
 const FADE_STEP: Duration = Duration::from_millis(8);
 
+/// Steps of a fade that follows the light: slow enough for 60 Hz.
+const LIGHT_STEP: Duration = Duration::from_millis(16);
+/// Into the light the panel must be readable soon; into the dark it goes
+/// gently, and a passing shadow hardly moves it.
+const BRIGHTEN: Duration = Duration::from_millis(600);
+const DARKEN: Duration = Duration::from_millis(2500);
+/// No light takes the panel lower than this.
+const DARKEST: f64 = 0.01;
+
+/// How bright a panel is in which light, before the user has a say.
+const LIGHT_LEVELS: [(f64, f64); 7] = [
+    (0.0, 0.03),
+    (10.0, 0.10),
+    (50.0, 0.18),
+    (200.0, 0.32),
+    (1_000.0, 0.55),
+    (5_000.0, 0.85),
+    (10_000.0, 1.0),
+];
+
+/// A panel that follows the light.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct FollowedLight {
+    lux: f64,
+    /// How much brighter than [`LIGHT_LEVELS`] the user wants the panel.
+    preference: f64,
+}
+
+impl FollowedLight {
+    fn level(self) -> f64 {
+        (level_in_light(self.lux) * self.preference).clamp(DARKEST, 1.0)
+    }
+
+    /// The user chose `level` in this light.
+    fn prefer(&mut self, level: f64) {
+        self.preference = (level / level_in_light(self.lux)).clamp(0.2, 5.0);
+    }
+}
+
+/// Follows [`LIGHT_LEVELS`] between its points, by the ratio of the light as
+/// the eye does.
+fn level_in_light(lux: f64) -> f64 {
+    let above = LIGHT_LEVELS.partition_point(|(point, _)| *point <= lux);
+    let (low, from) = LIGHT_LEVELS[above.saturating_sub(1)];
+    let Some(&(high, to)) = LIGHT_LEVELS.get(above) else {
+        return from;
+    };
+    let t = (lux.ln_1p() - low.ln_1p()) / (high.ln_1p() - low.ln_1p());
+    perceptual_mix(from, to, t)
+}
+
 struct BrightnessProviders {
     providers: Vec<Box<dyn BrightnessProvider>>,
     desired: HashMap<String, f64>,
     failure_latched: HashMap<String, bool>,
     /// The level a dim left, until the restore or the user's next change.
     dimmed: HashMap<String, f64>,
+    light: HashMap<String, FollowedLight>,
 }
 
 impl BrightnessProviders {
@@ -57,6 +109,7 @@ impl BrightnessProviders {
             desired: HashMap::new(),
             failure_latched: HashMap::new(),
             dimmed: HashMap::new(),
+            light: HashMap::new(),
         })
     }
 
@@ -126,6 +179,7 @@ impl BrightnessProviders {
             let _ = events.try_send(SystemControlEvent::BrightnessLevel {
                 monitor_id,
                 level: actual,
+                automatic: false,
             });
             return;
         };
@@ -139,6 +193,7 @@ impl BrightnessProviders {
         let _ = events.try_send(SystemControlEvent::BrightnessLevel {
             monitor_id,
             level: target,
+            automatic: false,
         });
         if let Err(error) = provider.set(connector, target) {
             self.log_failure_once(
@@ -148,12 +203,108 @@ impl BrightnessProviders {
             let _ = events.try_send(SystemControlEvent::BrightnessLevel {
                 monitor_id,
                 level: actual,
+                automatic: false,
             });
             self.desired.insert(connector.to_owned(), actual);
             return;
         }
         self.desired.insert(connector.to_owned(), target);
         self.failure_latched.insert(connector.to_owned(), false);
+        if let Some(light) = self.light.get_mut(connector) {
+            light.prefer(target);
+        }
+    }
+
+    /// Fades the panel to the level its light asks for. Newer light turns the
+    /// fade, and the user's own change ends it. False on Stop.
+    fn follow_light(
+        &mut self,
+        connector: &str,
+        monitor_id: i64,
+        lux: Option<f64>,
+        commands: &Receiver<BrightnessCommand>,
+        deferred: &mut VecDeque<BrightnessCommand>,
+        events: &SystemControlEventSender,
+    ) -> bool {
+        let Some(mut lux) = lux else {
+            self.light.remove(connector);
+            return true;
+        };
+        let Some(index) = self
+            .providers
+            .iter_mut()
+            .position(|provider| provider.controls(connector))
+        else {
+            return true;
+        };
+        'light: loop {
+            let light = self
+                .light
+                .entry(connector.to_owned())
+                .or_insert(FollowedLight {
+                    lux,
+                    preference: 1.0,
+                });
+            light.lux = lux;
+            let to = light.level();
+            if let Some(kept) = self.dimmed.get_mut(connector) {
+                *kept = to;
+                return true;
+            }
+            let Ok(from) = self.providers[index].read(connector) else {
+                return true;
+            };
+            let duration = if to > from { BRIGHTEN } else { DARKEN };
+            let start = Instant::now();
+            loop {
+                let progress = (start.elapsed().as_secs_f64() / duration.as_secs_f64()).min(1.0);
+                let level = perceptual_mix(from, to, ease_in_out_cubic(progress));
+                if let Err(error) = self.providers[index].set(connector, level) {
+                    self.log_failure_once(
+                        connector,
+                        &format!("following the light failed: {error}"),
+                    );
+                    return true;
+                }
+                if progress >= 1.0 {
+                    self.desired.insert(connector.to_owned(), to);
+                    let _ = events.try_send(SystemControlEvent::BrightnessLevel {
+                        monitor_id,
+                        level: to,
+                        automatic: true,
+                    });
+                    return true;
+                }
+                match commands.recv_timeout(LIGHT_STEP) {
+                    Ok(BrightnessCommand::Light {
+                        connector: next,
+                        lux: Some(newer),
+                        ..
+                    }) if next == connector => {
+                        lux = newer;
+                        continue 'light;
+                    }
+                    Ok(BrightnessCommand::Stop) | Err(RecvTimeoutError::Disconnected) => {
+                        return false;
+                    }
+                    Ok(command) => {
+                        self.desired.insert(connector.to_owned(), level);
+                        // A read leaves the fade unfinished: it goes on after.
+                        let read = matches!(command, BrightnessCommand::Read { .. });
+                        deferred.push_back(command);
+                        if read {
+                            deferred.push_back(BrightnessCommand::Light {
+                                connector: connector.to_owned(),
+                                monitor_id,
+                                lux: Some(lux),
+                            });
+                        }
+                        return true;
+                    }
+                    Err(RecvTimeoutError::Timeout) => {}
+                }
+            }
+        }
     }
 
     /// Runs a fade to its end, taking a newer fade of the same output on
@@ -1012,7 +1163,9 @@ fn brightness_command_parts(
             PendingBrightnessCommand::Adjust(delta),
         )),
         // Callers take fades out first.
-        BrightnessCommand::Stop | BrightnessCommand::Fade { .. } => None,
+        BrightnessCommand::Stop
+        | BrightnessCommand::Fade { .. }
+        | BrightnessCommand::Light { .. } => None,
     }
 }
 
@@ -1054,7 +1207,7 @@ fn receive_brightness_batch(
     loop {
         let timeout = deadline.saturating_duration_since(Instant::now());
         match commands.recv_timeout(timeout) {
-            Ok(command @ BrightnessCommand::Fade { .. }) => {
+            Ok(command @ (BrightnessCommand::Fade { .. } | BrightnessCommand::Light { .. })) => {
                 // A fade starts now: the batch so far goes first.
                 deferred.push_back(command);
                 return Some(pending);
@@ -1086,12 +1239,32 @@ pub(super) fn run_brightness_worker(
         let Some(first) = deferred.pop_front().or_else(|| commands.recv().ok()) else {
             break;
         };
-        if let BrightnessCommand::Fade { connector, toward } = first {
-            if !worker.fade(&connector, toward, &commands, &mut deferred) {
-                break;
+        let first = match first {
+            BrightnessCommand::Fade { connector, toward } => {
+                if !worker.fade(&connector, toward, &commands, &mut deferred) {
+                    break;
+                }
+                continue;
             }
-            continue;
-        }
+            BrightnessCommand::Light {
+                connector,
+                monitor_id,
+                lux,
+            } => {
+                if !worker.follow_light(
+                    &connector,
+                    monitor_id,
+                    lux,
+                    &commands,
+                    &mut deferred,
+                    &events,
+                ) {
+                    break;
+                }
+                continue;
+            }
+            command => command,
+        };
         let Some(batch) = receive_brightness_batch(first, &commands, &mut deferred) else {
             break;
         };

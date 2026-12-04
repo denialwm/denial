@@ -633,10 +633,15 @@ impl FlutterRuntime {
                     .engine()
                     .send_platform_message(AUDIO_DEVICES_STATE_CHANNEL, &packet)?;
             }
-            crate::system_controls::SystemControlEvent::BrightnessLevel { monitor_id, level } => {
-                let mut packet = [0u8; 9];
+            crate::system_controls::SystemControlEvent::BrightnessLevel {
+                monitor_id,
+                level,
+                automatic,
+            } => {
+                let mut packet = [0u8; 10];
                 packet[..8].copy_from_slice(&monitor_id.to_le_bytes());
                 packet[8] = (level.clamp(0.0, 1.0) * 100.0).round() as u8;
+                packet[9] = u8::from(*automatic);
                 self.host()
                     .engine()
                     .send_platform_message(BRIGHTNESS_STATE_CHANNEL, &packet)?;

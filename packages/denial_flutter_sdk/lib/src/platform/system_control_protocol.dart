@@ -102,11 +102,17 @@ abstract final class SystemControlProtocol {
     return UnmodifiableListView(devices);
   }
 
-  static ({int monitorId, double level})? decodeBrightness(ByteData? data) {
+  static ({int monitorId, double level, bool automatic})? decodeBrightness(
+    ByteData? data,
+  ) {
     if (data == null || data.lengthInBytes < 9) return null;
     final monitorId = data.getInt64(0, Endian.little);
     if (monitorId < 0) return null;
-    return (monitorId: monitorId, level: _percent(data, 8));
+    return (
+      monitorId: monitorId,
+      level: _percent(data, 8),
+      automatic: data.lengthInBytes > 9 && data.getUint8(9) != 0,
+    );
   }
 
   static ({int monitorId, double level, bool supported})? decodeSoftwareDimming(

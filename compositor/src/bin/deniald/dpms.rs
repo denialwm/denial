@@ -137,6 +137,13 @@ pub(super) fn synchronize_wake_key(scanouts: &[Scanout], events: &mut RuntimeSta
     if !std::mem::take(&mut events.wake_key_pressed) {
         return;
     }
+    // At the ear during a call the tap is a cheek's.
+    if scanouts
+        .iter()
+        .any(|scanout| events.call_proximity.keeps_dark(scanout.output.id))
+    {
+        return;
+    }
     let panel = scanouts
         .iter()
         .find(|scanout| output_policy::is_internal_panel(&scanout.output.name))
