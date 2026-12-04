@@ -465,7 +465,7 @@ pub(super) fn activate_topmost_window(state: &mut RuntimeState) -> bool {
 /// equivalent native stack; they remain a last-resort target for workspaces
 /// that contain no activatable client window.
 #[cfg(feature = "flutter")]
-fn activate_workspace_fallback(
+pub(super) fn activate_workspace_fallback(
     state: &mut RuntimeState,
     monitor_id: i64,
     workspace_id: u8,

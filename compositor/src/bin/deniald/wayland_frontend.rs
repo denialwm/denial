@@ -263,6 +263,9 @@ mod window_place;
 #[cfg(feature = "flutter")]
 #[path = "wayland_frontend/window_presentation.rs"]
 mod window_presentation;
+#[cfg(feature = "flutter")]
+#[path = "wayland_frontend/window_rules.rs"]
+mod window_rules;
 #[path = "wayland_frontend/window_registry.rs"]
 mod window_registry;
 #[path = "wayland_frontend/window_state.rs"]
@@ -315,6 +318,8 @@ pub(super) use window_management::{
 #[cfg(feature = "flutter")]
 use window_management::{shell_content_geometry, shell_frame_geometry};
 use window_registry::{WindowId, WindowRegistry};
+#[cfg(feature = "flutter")]
+pub(crate) use window_rules::WindowRule;
 
 const MAX_PENDING_DMABUF_IMPORTS: usize = 128;
 const XDG_ACTIVATION_TOKEN_LIFETIME: Duration = Duration::from_secs(10);
@@ -697,6 +702,8 @@ pub(super) struct WaylandFrontend {
     #[cfg(feature = "flutter")]
     workspace_focus_history: HashMap<(OutputId, u8), u64>,
     window_placements: WindowPlacementStore,
+    #[cfg(feature = "flutter")]
+    window_rules: Vec<window_rules::WindowRule>,
     pub _output_manager_state: OutputManagerState,
     pub seat_state: SeatState<RuntimeState>,
     pub data_device_state: DataDeviceState,
@@ -832,6 +839,8 @@ fn initial_xdg_placement_policy(
 struct PendingClientSizedPlacement {
     requested_location: Point<i32, Logical>,
     output_id: OutputId,
+    /// Where a window rule puts it instead, from -1 to 1 across the work area.
+    position: Option<(f64, f64)>,
 }
 
 #[derive(Clone, Copy)]

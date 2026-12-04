@@ -6,6 +6,7 @@ import 'package:denial_flutter_sdk/lock_screen.dart';
 import 'package:denial_flutter_sdk/pets.dart';
 import 'package:denial_flutter_sdk/plugin_settings.dart';
 import 'package:denial_flutter_sdk/window_frames.dart';
+import 'package:denial_flutter_sdk/window_rules.dart';
 
 import '../../core/denial_shell.dart';
 
@@ -44,6 +45,7 @@ class DenialShellApp extends StatelessWidget {
     this.quickTiles = const [],
     this.lockWidgets = const [],
     this.settingsPages = const [],
+    this.windowRules = const [],
     this.desktopPetHolds,
     this.desktopPetShadows,
     this.desktopWindowFrame,
@@ -59,6 +61,7 @@ class DenialShellApp extends StatelessWidget {
   final List<ShellQuickTile> quickTiles;
   final List<ShellLockWidget> lockWidgets;
   final List<ShellSettingsPage> settingsPages;
+  final List<ShellWindowRules> windowRules;
   final ShellPetHolds? desktopPetHolds;
   final ShellPetShadows? desktopPetShadows;
   final ShellWindowFrame? desktopWindowFrame;
@@ -80,6 +83,7 @@ class DenialShellApp extends StatelessWidget {
       ],
       child: DenialShell(
         settingsPages: settingsPages,
+        windowRules: windowRules,
         desktopWorkAreas: desktopWorkAreas,
         mobile: const DenialShellScene(
           content: MobileApplicationScene(),

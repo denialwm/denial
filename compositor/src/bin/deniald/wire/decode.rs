@@ -114,6 +114,15 @@ impl WireBridge {
                     Some(crate::plugin_actions::settings_pages(json).ok_or(WireError::Payload)?);
                 Ok(None)
             }
+            fb::Payload::PluginWindowRules => {
+                let json = envelope
+                    .payload_as_plugin_window_rules()
+                    .and_then(|rules| rules.rules_json())
+                    .ok_or(WireError::Payload)?;
+                self.pending_window_rules =
+                    Some(serde_json::from_str(json).map_err(|_| WireError::Payload)?);
+                Ok(None)
+            }
             fb::Payload::ThemeState => {
                 if envelope.request_id() != 0 {
                     return Err(WireError::RequestId);

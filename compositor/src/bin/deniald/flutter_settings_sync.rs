@@ -34,6 +34,9 @@ pub(super) fn synchronize_flutter_window_management(
     if let Some(pages) = runtime.take_settings_pages() {
         events.plugin_settings_pages = pages;
     }
+    if let Some(rules) = runtime.take_window_rules() {
+        events.frontend_mut().set_window_rules(rules);
+    }
     if events.secure_session_locked() {
         events.plugin_actions.pending.clear();
         events.pending_shell_actions.clear();

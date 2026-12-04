@@ -37,6 +37,7 @@ import '../widgets/input_deck/input_deck_layer.dart';
 import '../widgets/screenshot_selection_layer.dart';
 
 import 'package:denial_flutter_sdk/shell.dart';
+import 'package:denial_flutter_sdk/window_rules.dart';
 
 import 'shell_runtime_bindings.dart';
 import 'shell_secure_stage.dart';
@@ -67,6 +68,7 @@ class DenialShell extends ConsumerWidget {
     this.onLocked,
     this.desktopWorkAreas = const [],
     this.settingsPages = const [],
+    this.windowRules = const [],
   });
 
   final DenialShellScene mobile;
@@ -75,6 +77,7 @@ class DenialShell extends ConsumerWidget {
   final DenialShellEffect? onLocked;
   final List<ShellWorkArea> desktopWorkAreas;
   final List<ShellSettingsPage> settingsPages;
+  final List<ShellWindowRules> windowRules;
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
@@ -196,12 +199,15 @@ class DenialShell extends ConsumerWidget {
               profile: effectivePresentation,
               child: ShellSettingsPagesBinding(
                 pages: settingsPages,
-                child: DesktopBenchmarkBinding(
-                  // Over everything, the lock screen and cursor included,
-                  // while the session ends.
-                  child: Stack(
-                    fit: StackFit.expand,
-                    children: [content, const SessionEndingScreen()],
+                child: ShellWindowRulesBinding(
+                  rules: windowRules,
+                  child: DesktopBenchmarkBinding(
+                    // Over everything, the lock screen and cursor included,
+                    // while the session ends.
+                    child: Stack(
+                      fit: StackFit.expand,
+                      children: [content, const SessionEndingScreen()],
+                    ),
                   ),
                 ),
               ),

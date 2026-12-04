@@ -3003,10 +3003,10 @@ impl flatbuffers::SimpleToVerifyInSlice for PetRequestKind {}
 #[deprecated(since = "2.0.0", note = "Use associated constants instead. This will no longer be generated in 2021.")]
 pub const ENUM_MIN_PAYLOAD: u8 = 0;
 #[deprecated(since = "2.0.0", note = "Use associated constants instead. This will no longer be generated in 2021.")]
-pub const ENUM_MAX_PAYLOAD: u8 = 25;
+pub const ENUM_MAX_PAYLOAD: u8 = 26;
 #[deprecated(since = "2.0.0", note = "Use associated constants instead. This will no longer be generated in 2021.")]
 #[allow(non_camel_case_types)]
-pub const ENUM_VALUES_PAYLOAD: [Payload; 26] = [
+pub const ENUM_VALUES_PAYLOAD: [Payload; 27] = [
   Payload::NONE,
   Payload::InputLayout,
   Payload::WindowSnapshot,
@@ -3033,6 +3033,7 @@ pub const ENUM_VALUES_PAYLOAD: [Payload; 26] = [
   Payload::TextPredictionRequest,
   Payload::TextPrediction,
   Payload::PluginSettingsPages,
+  Payload::PluginWindowRules,
 ];
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
@@ -3066,9 +3067,10 @@ impl Payload {
   pub const TextPredictionRequest: Self = Self(23);
   pub const TextPrediction: Self = Self(24);
   pub const PluginSettingsPages: Self = Self(25);
+  pub const PluginWindowRules: Self = Self(26);
 
   pub const ENUM_MIN: u8 = 0;
-  pub const ENUM_MAX: u8 = 25;
+  pub const ENUM_MAX: u8 = 26;
   pub const ENUM_VALUES: &'static [Self] = &[
     Self::NONE,
     Self::InputLayout,
@@ -3096,6 +3098,7 @@ impl Payload {
     Self::TextPredictionRequest,
     Self::TextPrediction,
     Self::PluginSettingsPages,
+    Self::PluginWindowRules,
   ];
   /// Returns the variant's name or "" if unknown.
   pub fn variant_name(self) -> Option<&'static str> {
@@ -3126,6 +3129,7 @@ impl Payload {
       Self::TextPredictionRequest => Some("TextPredictionRequest"),
       Self::TextPrediction => Some("TextPrediction"),
       Self::PluginSettingsPages => Some("PluginSettingsPages"),
+      Self::PluginWindowRules => Some("PluginWindowRules"),
       _ => None,
     }
   }
@@ -13221,6 +13225,103 @@ impl core::fmt::Debug for PluginSettingsPages<'_> {
       ds.finish()
   }
 }
+pub enum PluginWindowRulesOffset {}
+#[derive(Copy, Clone, PartialEq)]
+
+pub struct PluginWindowRules<'a> {
+  pub _tab: flatbuffers::Table<'a>,
+}
+
+impl<'a> flatbuffers::Follow<'a> for PluginWindowRules<'a> {
+  type Inner = PluginWindowRules<'a>;
+  #[inline]
+  unsafe fn follow(buf: &'a [u8], loc: usize) -> Self::Inner {
+    Self { _tab: unsafe { flatbuffers::Table::new(buf, loc) } }
+  }
+}
+
+impl<'a> PluginWindowRules<'a> {
+  pub const VT_RULES_JSON: flatbuffers::VOffsetT = 4;
+
+  #[inline]
+  pub unsafe fn init_from_table(table: flatbuffers::Table<'a>) -> Self {
+    PluginWindowRules { _tab: table }
+  }
+  #[allow(unused_mut)]
+  pub fn create<'bldr: 'args, 'args: 'mut_bldr, 'mut_bldr, A: flatbuffers::Allocator + 'bldr>(
+    _fbb: &'mut_bldr mut flatbuffers::FlatBufferBuilder<'bldr, A>,
+    args: &'args PluginWindowRulesArgs<'args>
+  ) -> flatbuffers::WIPOffset<PluginWindowRules<'bldr>> {
+    let mut builder = PluginWindowRulesBuilder::new(_fbb);
+    if let Some(x) = args.rules_json { builder.add_rules_json(x); }
+    builder.finish()
+  }
+
+
+  #[inline]
+  pub fn rules_json(&self) -> Option<&'a str> {
+    // Safety:
+    // Created from valid Table for this object
+    // which contains a valid value in this slot
+    unsafe { self._tab.get::<flatbuffers::ForwardsUOffset<&str>>(PluginWindowRules::VT_RULES_JSON, None)}
+  }
+}
+
+impl flatbuffers::Verifiable for PluginWindowRules<'_> {
+  #[inline]
+  fn run_verifier(
+    v: &mut flatbuffers::Verifier, pos: usize
+  ) -> Result<(), flatbuffers::InvalidFlatbuffer> {
+    use self::flatbuffers::Verifiable;
+    v.visit_table(pos)?
+     .visit_field::<flatbuffers::ForwardsUOffset<&str>>("rules_json", Self::VT_RULES_JSON, false)?
+     .finish();
+    Ok(())
+  }
+}
+pub struct PluginWindowRulesArgs<'a> {
+    pub rules_json: Option<flatbuffers::WIPOffset<&'a str>>,
+}
+impl<'a> Default for PluginWindowRulesArgs<'a> {
+  #[inline]
+  fn default() -> Self {
+    PluginWindowRulesArgs {
+      rules_json: None,
+    }
+  }
+}
+
+pub struct PluginWindowRulesBuilder<'a: 'b, 'b, A: flatbuffers::Allocator + 'a> {
+  fbb_: &'b mut flatbuffers::FlatBufferBuilder<'a, A>,
+  start_: flatbuffers::WIPOffset<flatbuffers::TableUnfinishedWIPOffset>,
+}
+impl<'a: 'b, 'b, A: flatbuffers::Allocator + 'a> PluginWindowRulesBuilder<'a, 'b, A> {
+  #[inline]
+  pub fn add_rules_json(&mut self, rules_json: flatbuffers::WIPOffset<&'b  str>) {
+    self.fbb_.push_slot_always::<flatbuffers::WIPOffset<_>>(PluginWindowRules::VT_RULES_JSON, rules_json);
+  }
+  #[inline]
+  pub fn new(_fbb: &'b mut flatbuffers::FlatBufferBuilder<'a, A>) -> PluginWindowRulesBuilder<'a, 'b, A> {
+    let start = _fbb.start_table();
+    PluginWindowRulesBuilder {
+      fbb_: _fbb,
+      start_: start,
+    }
+  }
+  #[inline]
+  pub fn finish(self) -> flatbuffers::WIPOffset<PluginWindowRules<'a>> {
+    let o = self.fbb_.end_table(self.start_);
+    flatbuffers::WIPOffset::new(o.value())
+  }
+}
+
+impl core::fmt::Debug for PluginWindowRules<'_> {
+  fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+    let mut ds = f.debug_struct("PluginWindowRules");
+      ds.field("rules_json", &self.rules_json());
+      ds.finish()
+  }
+}
 pub enum PluginActionInvocationOffset {}
 #[derive(Copy, Clone, PartialEq)]
 
@@ -14002,6 +14103,21 @@ impl<'a> Envelope<'a> {
     }
   }
 
+  #[inline]
+  #[allow(non_snake_case)]
+  pub fn payload_as_plugin_window_rules(&self) -> Option<PluginWindowRules<'a>> {
+    if self.payload_type() == Payload::PluginWindowRules {
+      self.payload().map(|t| {
+       // Safety:
+       // Created from a valid Table for this object
+       // Which contains a valid union in this slot
+       unsafe { PluginWindowRules::init_from_table(t) }
+     })
+    } else {
+      None
+    }
+  }
+
 }
 
 impl flatbuffers::Verifiable for Envelope<'_> {
@@ -14041,6 +14157,7 @@ impl flatbuffers::Verifiable for Envelope<'_> {
           Payload::TextPredictionRequest => v.verify_union_variant::<flatbuffers::ForwardsUOffset<TextPredictionRequest>>("Payload::TextPredictionRequest", pos),
           Payload::TextPrediction => v.verify_union_variant::<flatbuffers::ForwardsUOffset<TextPrediction>>("Payload::TextPrediction", pos),
           Payload::PluginSettingsPages => v.verify_union_variant::<flatbuffers::ForwardsUOffset<PluginSettingsPages>>("Payload::PluginSettingsPages", pos),
+          Payload::PluginWindowRules => v.verify_union_variant::<flatbuffers::ForwardsUOffset<PluginWindowRules>>("Payload::PluginWindowRules", pos),
           _ => Ok(()),
         }
      })?
@@ -14286,6 +14403,13 @@ impl core::fmt::Debug for Envelope<'_> {
         },
         Payload::PluginSettingsPages => {
           if let Some(x) = self.payload_as_plugin_settings_pages() {
+            ds.field("payload", &x)
+          } else {
+            ds.field("payload", &"InvalidFlatbuffer: Union discriminant does not match value.")
+          }
+        },
+        Payload::PluginWindowRules => {
+          if let Some(x) = self.payload_as_plugin_window_rules() {
             ds.field("payload", &x)
           } else {
             ds.field("payload", &"InvalidFlatbuffer: Union discriminant does not match value.")

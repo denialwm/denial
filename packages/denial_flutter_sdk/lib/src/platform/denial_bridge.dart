@@ -128,6 +128,9 @@ class DenialBridge {
   void publishSettingsPages(String pagesJson) =>
       _events.publishSettingsPages(pagesJson);
 
+  void publishWindowRules(String rulesJson) =>
+      _events.publishWindowRules(rulesJson);
+
   void publishPluginActions(
     int generation,
     List<Map<String, Object>> actions,

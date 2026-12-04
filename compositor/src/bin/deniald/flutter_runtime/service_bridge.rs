@@ -106,6 +106,10 @@ impl FlutterRuntime {
         self.wire.take_settings_pages()
     }
 
+    pub fn take_window_rules(&mut self) -> Option<Vec<crate::wayland_frontend::WindowRule>> {
+        self.wire.take_window_rules()
+    }
+
     pub fn send_plugin_action(
         &mut self,
         generation: u64,

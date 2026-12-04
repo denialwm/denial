@@ -1024,6 +1024,12 @@ table PluginSettingsPages {
   pages_json:string;
 }
 
+// The running plugins' rules for new windows: a JSON array that deniald's
+// window_rules.rs reads.
+table PluginWindowRules {
+  rules_json:string;
+}
+
 table PluginActionInvocation {
   generation:ulong;
   id:string;
@@ -1081,7 +1087,8 @@ union Payload {
   PetRequest,
   TextPredictionRequest,
   TextPrediction,
-  PluginSettingsPages
+  PluginSettingsPages,
+  PluginWindowRules
 }
 
 table Envelope {

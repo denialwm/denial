@@ -1426,6 +1426,8 @@ impl CompositorHandler for RuntimeState {
         #[cfg(feature = "flutter")]
         let mut restored_window_state = None;
         #[cfg(feature = "flutter")]
+        let mut opened_away = None;
+        #[cfg(feature = "flutter")]
         let mut client_sized_window_state = None;
         #[cfg(feature = "flutter")]
         let mut auxiliary_toplevel_state = None;
@@ -1533,6 +1535,10 @@ impl CompositorHandler for RuntimeState {
                 // immediately before the first configure. Normal toplevels
                 // retain only Denial's location intent and receive a zero-size
                 // configure so the client can reveal its own dimensions.
+                #[cfg(feature = "flutter")]
+                if root_committed {
+                    opened_away = frontend.open_by_rule(&window);
+                }
                 frontend.reconcile_window_layout(&window);
                 if root_committed {
                     // After reconciliation: hints sent with the first buffer
@@ -1669,6 +1675,10 @@ impl CompositorHandler for RuntimeState {
         let layer_geometry_changed = frontend.commit_layer_surface(surface);
         #[cfg(not(feature = "flutter"))]
         let _ = layer_geometry_changed;
+        #[cfg(feature = "flutter")]
+        if let Some(opened) = opened_away {
+            super::window_rules::settle(self, opened);
+        }
         #[cfg(feature = "flutter")]
         if let Some((window, restored, target)) = restored_window_state {
             queue_restored_window_state(self, &window, restored, target);

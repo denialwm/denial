@@ -905,9 +905,17 @@ fn map_x11_window(state: &mut RuntimeState, surface: X11Surface, override_redire
                 .unwrap_or(frontend.desktop_bounds);
             let initial =
                 initial_managed_x11_geometry(geometry, output, transient_parent.unwrap_or(output));
+            #[cfg(feature = "flutter")]
+            let placed = frontend
+                .window_rule(&window)
+                .and_then(|rule| frontend.rule_geometry(&rule, initial));
+            #[cfg(not(feature = "flutter"))]
+            let placed = None;
             let identity = WindowIdentity::x11(&surface.class());
             let restored = identity.and_then(|identity| {
-                (transient_parent.is_none() && !frontend.window_layout_manages_geometry())
+                (transient_parent.is_none()
+                    && placed.is_none()
+                    && !frontend.window_layout_manages_geometry())
                     .then(|| frontend.restored_placement_for_identity(&identity, output))
                     .flatten()
                     .map(|restored| (identity, restored))
@@ -934,7 +942,7 @@ fn map_x11_window(state: &mut RuntimeState, surface: X11Surface, override_redire
                     let target = restored.geometry;
                     (target, Some((identity, restored)))
                 }
-                None => (initial, None),
+                None => (placed.unwrap_or(initial), None),
             }
         };
         // Override-redirect surfaces are client-owned popups. Mapping one may
@@ -985,6 +993,8 @@ fn map_x11_window(state: &mut RuntimeState, surface: X11Surface, override_redire
             .set_window_geometry_target(&window, configured);
         #[cfg(feature = "flutter")]
         import_x11_above(state.frontend_mut(), &surface);
+        #[cfg(feature = "flutter")]
+        let opened_away = assign_x11_by_rule(state.frontend_mut(), &window);
         state.frontend_mut().reconcile_window_layout(&window);
         #[cfg(feature = "flutter")]
         state.frontend_mut().configure_mobile_window(&window);
@@ -993,9 +1003,7 @@ fn map_x11_window(state: &mut RuntimeState, surface: X11Surface, override_redire
             queue_restored_window_state(state, &window, restored, configured);
         }
         import_x11_client_state(state, &window, &surface);
-    }
 
-    if !override_redirect {
         let keyboard = state
             .frontend()
             .seat
@@ -1017,6 +1025,11 @@ fn map_x11_window(state: &mut RuntimeState, surface: X11Surface, override_redire
                 .window_events
                 .pending
                 .push(PendingWindowEvent::Activated(window_id));
+        }
+        // Last: a window opened on a hidden workspace gives the focus back.
+        #[cfg(feature = "flutter")]
+        if let Some(opened) = opened_away {
+            super::window_rules::settle(state, opened);
         }
     }
     state.scene_sync.mark_dirty();
@@ -1103,6 +1116,16 @@ fn import_x11_above(frontend: &mut super::WaylandFrontend, surface: &X11Surface)
             .ensure(super::WindowId::new(window_id))
             .pinned = true;
     }
+}
+
+/// Gives an X11 window what its rule says, once it has its window id.
+#[cfg(feature = "flutter")]
+fn assign_x11_by_rule(
+    frontend: &mut super::WaylandFrontend,
+    window: &Window,
+) -> Option<super::window_rules::OpenedAway> {
+    let rule = frontend.window_rule(window)?;
+    frontend.assign_by_rule(window, &rule)
 }
 
 fn unmap_x11_window(state: &mut RuntimeState, surface: &X11Surface) {
@@ -1201,6 +1224,8 @@ impl XWaylandShellHandler for RuntimeState {
                 .find(|window| window.x11_surface() == Some(&surface))
                 .cloned()
         };
+        #[cfg(feature = "flutter")]
+        let mut opened_away = None;
         if let Some(window) = mapped_window.as_ref() {
             // Xwayland may map the X11 window before its wl_surface becomes
             // associated. The initial map cannot index a root surface in that
@@ -1211,6 +1236,10 @@ impl XWaylandShellHandler for RuntimeState {
             }
             #[cfg(feature = "flutter")]
             import_x11_above(frontend, &surface);
+            #[cfg(feature = "flutter")]
+            if !surface.is_override_redirect() {
+                opened_away = assign_x11_by_rule(frontend, window);
+            }
             frontend.reconcile_window_layout(window);
             #[cfg(feature = "flutter")]
             frontend.configure_mobile_window(window);
@@ -1238,6 +1267,10 @@ impl XWaylandShellHandler for RuntimeState {
             self.window_events
                 .pending
                 .push(PendingWindowEvent::Activated(stable_id));
+        }
+        #[cfg(feature = "flutter")]
+        if let Some(opened) = opened_away {
+            super::window_rules::settle(self, opened);
         }
         #[cfg(not(feature = "flutter"))]
         let _ = stable_id;

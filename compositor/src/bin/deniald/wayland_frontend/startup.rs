@@ -521,6 +521,8 @@ impl WaylandFrontend {
             #[cfg(feature = "flutter")]
             workspace_focus_history: HashMap::new(),
             window_placements,
+            #[cfg(feature = "flutter")]
+            window_rules: Vec::new(),
             _output_manager_state: output_manager_state,
             seat_state,
             data_device_state,

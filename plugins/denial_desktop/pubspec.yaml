@@ -58,6 +58,10 @@ denial_plugin:
     label: Settings pages
     min: 0
     max: null
+  - contract: package:denial_flutter_sdk/window_rules.dart#ShellWindowRules
+    label: Window rules
+    min: 0
+    max: null
   - contract: package:denial_flutter_sdk/pets.dart#ShellPetHolds
     label: Pet holds
     min: 0

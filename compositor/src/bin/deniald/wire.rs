@@ -972,6 +972,7 @@ pub struct WireBridge {
     pending_theme_accent: Option<u32>,
     pending_plugin_actions: Option<crate::plugin_actions::ActionCatalog>,
     pending_settings_pages: Option<Vec<serde_json::Value>>,
+    pending_window_rules: Option<Vec<crate::wayland_frontend::WindowRule>>,
     pending_work_area: Option<WorkAreaOptions>,
     next_sequence: u64,
 }
@@ -1015,6 +1016,7 @@ impl WireBridge {
             pending_theme_accent: None,
             pending_plugin_actions: None,
             pending_settings_pages: None,
+            pending_window_rules: None,
             pending_work_area: None,
             next_sequence: 1,
         })
@@ -1072,6 +1074,10 @@ impl WireBridge {
 
     pub fn take_settings_pages(&mut self) -> Option<Vec<serde_json::Value>> {
         self.pending_settings_pages.take()
+    }
+
+    pub fn take_window_rules(&mut self) -> Option<Vec<crate::wayland_frontend::WindowRule>> {
+        self.pending_window_rules.take()
     }
 
     /// Takes the latest resolved shell accent. Theme state is intentionally

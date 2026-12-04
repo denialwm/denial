@@ -408,6 +408,7 @@ impl Session<'_, '_> {
         }
         events.plugin_actions = Default::default();
         events.plugin_settings_pages = Default::default();
+        events.frontend_mut().set_window_rules(Vec::new());
         events
             .native_escape_shortcut
             .set_plugin_actions(&events.plugin_actions);
