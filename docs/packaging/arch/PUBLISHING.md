@@ -1089,9 +1089,9 @@ public/
 ├── apt/
 │   ├── pool/main/d/denial/
 │   └── dists/{trixie,noble}/
-├── rpm/fedora/44/{x86_64,aarch64}/
-│   ├── Packages/
-│   └── repodata/
+├── rpm/fedora/
+│   ├── 44/{x86_64,aarch64}/{Packages,repodata}/
+│   └── 45/{x86_64,aarch64}/repodata/
 ├── downloads/{x86_64,aarch64}/
 ├── aarch64/
 ├── x86_64/
@@ -1385,7 +1385,7 @@ The workflow itself:
   each direct-download format;
 - creates and verifies signed `denial.db` and `denial.files` databases;
 - creates and verifies trixie/noble APT indexes, signed Release metadata,
-  Fedora 44 DNF metadata, and embedded RPM signatures;
+  Fedora 44 and 45 DNF metadata, and embedded RPM signatures;
 - materializes every Pages alias as a regular file;
 - re-verifies the complete signed tree in a job with no secret key;
 - uploads the tree to `packages.denialwm.org`, creates a draft GitHub

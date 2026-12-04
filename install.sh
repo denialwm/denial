@@ -238,7 +238,7 @@ case "$os_id:$os_version:$os_codename" in
     suite='noble'
     install_command='sudo apt update && sudo apt install denial'
     ;;
-  fedora:44:*)
+  fedora:44:* | fedora:45:*)
     mode='dnf'
     install_command='sudo dnf install denial'
     ;;
@@ -267,7 +267,7 @@ if [ -z "$mode" ]; then
       compatibility_note="$os_id uses the Debian 13 package repository on a best-effort basis."
       ;;
     *)
-      fail "Unsupported distribution: ${os_id:-unknown} ${os_version:-unknown} (${os_codename:-no-codename}). Supported: Arch, Debian 13, Ubuntu 24.04, Fedora 44, and derivatives of Arch, Debian and Ubuntu."
+      fail "Unsupported distribution: ${os_id:-unknown} ${os_version:-unknown} (${os_codename:-no-codename}). Supported: Arch, Debian 13, Ubuntu 24.04, Fedora 44 and 45, and derivatives of Arch, Debian and Ubuntu."
       ;;
   esac
 fi

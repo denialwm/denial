@@ -42,6 +42,8 @@ boundaries may change before 1.0.
   hand over the threads of another process (version 4).
 - `wl_compositor` version 6: surfaces are told their output's buffer
   transform and integer scale.
+- Fedora 45 has a package repository, and the setup script recognizes it
+  ([#351](https://github.com/denialwm/denial/issues/351)).
 
 ### Changed
 

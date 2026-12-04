@@ -81,7 +81,7 @@ curl -fsSL https://install.denialwm.org | sh
 | --- | --- |
 | Arch Linux / CachyOS / Omarchy 4.0 | `sudo pacman -Syu denial` |
 | Debian 13 / Ubuntu 24.04 LTS | `sudo apt update && sudo apt install denial` |
-| Fedora 44 | `sudo dnf install denial` |
+| Fedora 44 / 45 | `sudo dnf install denial` |
 
 Alpine Linux 3.24 提供[已签名的 APK 软件包下载](docs/INSTALL.md#alpine-linux-324)。
 ARM64 支持[从源码构建](docs/BUILDING.md)；NixOS 和 Void Linux 也经过测试，

@@ -23,6 +23,7 @@ the same compositor, Flutter engine, and shell from source.
 | Debian 13 (trixie) | ✅ | ✅ |
 | Ubuntu 24.04 LTS (noble) | ✅ | ✅ |
 | Fedora 44 | ✅ | ✅ |
+| Fedora 45 | Installs; session not yet validated | ✅ |
 | openSUSE Tumbleweed | ✅ | ❌ |
 | Alpine Linux 3.24 | ✅ | ✅ |
 | NixOS 26.05 | ✅ | ✅ |
@@ -30,7 +31,7 @@ the same compositor, Flutter engine, and shell from source.
 
 Debian-family, Fedora, and openSUSE package adapters consume one byte-identical
 runtime staging tree. Signed APT repositories serve Debian 13 and Ubuntu
-24.04, and a signed DNF repository serves Fedora 44; the same packages are
+24.04, and signed DNF repositories serve Fedora 44 and 45; the same packages are
 retained as direct GitHub Release downloads. The openSUSE adapter currently
 produces local RPMs but is not yet part of a published Zypper repository or
 GitHub Release. Arch Linux, CachyOS, and Omarchy use the signed Pacman

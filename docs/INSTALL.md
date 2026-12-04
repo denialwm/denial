@@ -1,7 +1,7 @@
 # Install Denial
 
 Denial publishes signed first-party x86-64 repositories for Arch Linux and
-CachyOS, Debian 13 (trixie), Ubuntu 24.04 LTS (noble), and Fedora 44. Alpine
+CachyOS, Debian 13 (trixie), Ubuntu 24.04 LTS (noble), and Fedora 44 and 45. Alpine
 Linux 3.24 receives signed direct APK downloads from each GitHub Release;
 NixOS 26.05 has a first-party source flake and module, and Void Linux is
 runtime-tested without a first-party package. openSUSE Tumbleweed has a native
@@ -49,7 +49,7 @@ sudo pacman -Syu denial
 sudo apt update && sudo apt install denial
 ```
 
-### Fedora 44
+### Fedora 44 or 45
 
 ```sh
 sudo dnf install denial
@@ -146,7 +146,7 @@ The guided setup installs these exact configurations:
   rolling target has not completed Denial's full runtime validation;
 - Ubuntu 24.04: the same APT root, suite `noble`, component `main`, and the same
   scoped keyring;
-- Fedora 44: `https://packages.denialwm.org/rpm/fedora/$releasever/$basearch`,
+- Fedora 44 and 45: `https://packages.denialwm.org/rpm/fedora/$releasever/$basearch`,
   with both `gpgcheck=1` for embedded RPM signatures and `repo_gpgcheck=1` for
   signed repository metadata;
 - Alpine 3.24: versioned GitHub Release APKs with adjacent OpenPGP signatures;

@@ -3,6 +3,8 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd -- "$SCRIPT_DIR/.." && pwd)"
+# shellcheck source=lib/denial-fedora-releases.sh
+source "$SCRIPT_DIR/lib/denial-fedora-releases.sh"
 
 fail() {
   printf 'test-denial-repository-setup: %s\n' "$*" >&2
@@ -177,24 +179,27 @@ run_setup "$work_root/ubuntu-noble"
 grep -Fxq 'URIs: https://packages.denialwm.org/apt' "$apt_sources" \
   || fail 'APT setup did not move the GitHub Pages repository'
 
-fedora_root="$work_root/fedora"
-install -d -m 0755 "$fedora_root"
-printf 'ID=fedora\nVERSION_ID=44\n' >"$fedora_root/os-release"
-: >"$fedora_root/pacman.conf"
-: >"$fedora_root/admin.log"
-: >"$fedora_root/package.log"
-run_setup "$fedora_root"
-grep -Fxq 'gpgcheck=1' "$fedora_root/yum.repos.d/denial.repo"
-grep -Fxq 'repo_gpgcheck=1' "$fedora_root/yum.repos.d/denial.repo"
-grep -Fxq \
-  "gpgkey=file://$fedora_root/rpm-gpg/RPM-GPG-KEY-denial" \
-  "$fedora_root/yum.repos.d/denial.repo"
-# shellcheck disable=SC2016
-grep -Fxq 'baseurl=https://packages.denialwm.org/rpm/fedora/$releasever/$basearch' \
-  "$fedora_root/yum.repos.d/denial.repo"
-run_setup "$fedora_root"
-[[ ! -s "$fedora_root/package.log" ]] \
-  || fail 'Fedora setup invoked DNF'
+for fedora_release in "${DENIAL_FEDORA_RELEASES[@]}"; do
+  fedora_root="$work_root/fedora-$fedora_release"
+  install -d -m 0755 "$fedora_root"
+  printf 'ID=fedora\nVERSION_ID=%s\n' "$fedora_release" \
+    >"$fedora_root/os-release"
+  : >"$fedora_root/pacman.conf"
+  : >"$fedora_root/admin.log"
+  : >"$fedora_root/package.log"
+  run_setup "$fedora_root"
+  grep -Fxq 'gpgcheck=1' "$fedora_root/yum.repos.d/denial.repo"
+  grep -Fxq 'repo_gpgcheck=1' "$fedora_root/yum.repos.d/denial.repo"
+  grep -Fxq \
+    "gpgkey=file://$fedora_root/rpm-gpg/RPM-GPG-KEY-denial" \
+    "$fedora_root/yum.repos.d/denial.repo"
+  # shellcheck disable=SC2016
+  grep -Fxq 'baseurl=https://packages.denialwm.org/rpm/fedora/$releasever/$basearch' \
+    "$fedora_root/yum.repos.d/denial.repo"
+  run_setup "$fedora_root"
+  [[ ! -s "$fedora_root/package.log" ]] \
+    || fail "Fedora $fedora_release setup invoked DNF"
+done
 
 # A repository written for GitHub Pages moves to the new host.
 sed -i 's|^baseurl=.*|baseurl=https://denialwm.github.io/denial/rpm/fedora/$releasever/$basearch|' \

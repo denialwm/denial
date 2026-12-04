@@ -58,3 +58,16 @@ graphical-session targets were active. GNOME Text Editor launched as a native
 client, and `grim` captured a 1920x1200 PNG through the packaged compositor.
 This validates the native RPM transaction and graphical session independently
 of the earlier manual runtime port.
+
+## Fedora 45
+
+The published Denial 0.6.13 RPMs install unchanged in a Fedora 45 container
+(glibc 2.44, systemd 262, Xwayland 24.1.15, xdg-desktop-portal-wlr 0.9.0,
+libddcutil 3.0.2), so Fedora 45 needs no build of its own. DNF resolved the
+complete dependency set for x86-64 and AArch64 with signature checks on. On
+x86-64 the packages also installed: every installed ELF file resolved its
+libraries and symbols, `libddcutil.so.5` still carries the symbols Denial
+loads, and `deniald` ran and reported its version.
+
+A graphical session on Fedora 45, and any run on AArch64, have not been
+validated yet.

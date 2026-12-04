@@ -83,7 +83,7 @@ finishes, install Denial with the command for your distribution:
 | --- | --- |
 | Arch Linux / CachyOS / Omarchy 4.0 | `sudo pacman -Syu denial` |
 | Debian 13 / Ubuntu 24.04 LTS | `sudo apt update && sudo apt install denial` |
-| Fedora 44 | `sudo dnf install denial` |
+| Fedora 44 / 45 | `sudo dnf install denial` |
 
 Alpine Linux 3.24 has [signed x86-64 APK downloads](docs/INSTALL.md#alpine-linux-324).
 NixOS has a [first-party source flake and module](packaging/nixos/README.md).
