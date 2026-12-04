@@ -316,6 +316,9 @@ final class DesktopShellServices implements ShellServices {
   ProviderListenable<AsyncValue<MprisPlaybackState>> get media =>
       mediaPlaybackProvider;
   @override
+  ProviderListenable<AsyncValue<List<MprisPlaybackState>>> get mediaPlayers =>
+      mediaPlayersProvider;
+  @override
   ProviderListenable<MediaCommands> get mediaCommands => _mediaCommands;
   @override
   ProviderListenable<Color> get accent => _accent;
@@ -466,6 +469,10 @@ final class _MediaCommands implements MediaCommands {
   Future<void> playPause() => service.playPause();
   @override
   Future<void> next() => service.next();
+  @override
+  Future<void> seek(Duration position) => service.seek(position);
+  @override
+  Future<void> choosePlayer(String? serviceName) => service.choose(serviceName);
 }
 
 // Instances are created during build and not retained by the adapter.

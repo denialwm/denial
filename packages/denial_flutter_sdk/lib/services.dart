@@ -65,6 +65,14 @@ abstract interface class MediaCommands {
   Future<void> previous();
   Future<void> playPause();
   Future<void> next();
+
+  /// Moves the current track to [position]; nothing happens unless the player
+  /// is [MprisPlaybackState.seekable].
+  Future<void> seek(Duration position);
+
+  /// Controls the player with this [MprisPlaybackState.serviceName] for as long
+  /// as it runs. With null, the player that plays.
+  Future<void> choosePlayer(String? serviceName);
 }
 
 /// Window projections and presentation actions supplied by the host.
@@ -149,6 +157,9 @@ abstract interface class ShellConnectivityServices {
 /// Media playback state and semantic controls.
 abstract interface class ShellMediaServices {
   ProviderListenable<AsyncValue<MprisPlaybackState>> get media;
+
+  /// Every player there is, for [MediaCommands.choosePlayer].
+  ProviderListenable<AsyncValue<List<MprisPlaybackState>>> get mediaPlayers;
   ProviderListenable<MediaCommands> get mediaCommands;
 }
 
