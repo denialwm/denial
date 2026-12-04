@@ -5055,6 +5055,7 @@ impl<'a> Window<'a> {
   pub const VT_CLIENT_TEXTURE: flatbuffers::VOffsetT = 106;
   pub const VT_KEYBOARD_INSET: flatbuffers::VOffsetT = 108;
   pub const VT_CLIENT_TITLE_BAR: flatbuffers::VOffsetT = 110;
+  pub const VT_WANTS_ATTENTION: flatbuffers::VOffsetT = 112;
 
   #[inline]
   pub unsafe fn init_from_table(table: flatbuffers::Table<'a>) -> Self {
@@ -5105,6 +5106,7 @@ impl<'a> Window<'a> {
     builder.add_width(args.width);
     if let Some(x) = args.app_id { builder.add_app_id(x); }
     if let Some(x) = args.title { builder.add_title(x); }
+    builder.add_wants_attention(args.wants_attention);
     builder.add_client_title_bar(args.client_title_bar);
     builder.add_keyboard_inset(args.keyboard_inset);
     builder.add_pet_dragged(args.pet_dragged);
@@ -5502,6 +5504,13 @@ impl<'a> Window<'a> {
     // which contains a valid value in this slot
     unsafe { self._tab.get::<bool>(Window::VT_CLIENT_TITLE_BAR, Some(false)).unwrap()}
   }
+  #[inline]
+  pub fn wants_attention(&self) -> bool {
+    // Safety:
+    // Created from valid Table for this object
+    // which contains a valid value in this slot
+    unsafe { self._tab.get::<bool>(Window::VT_WANTS_ATTENTION, Some(false)).unwrap()}
+  }
 }
 
 impl flatbuffers::Verifiable for Window<'_> {
@@ -5565,6 +5574,7 @@ impl flatbuffers::Verifiable for Window<'_> {
      .visit_field::<flatbuffers::ForwardsUOffset<ClientTexture>>("client_texture", Self::VT_CLIENT_TEXTURE, false)?
      .visit_field::<bool>("keyboard_inset", Self::VT_KEYBOARD_INSET, false)?
      .visit_field::<bool>("client_title_bar", Self::VT_CLIENT_TITLE_BAR, false)?
+     .visit_field::<bool>("wants_attention", Self::VT_WANTS_ATTENTION, false)?
      .finish();
     Ok(())
   }
@@ -5624,6 +5634,7 @@ pub struct WindowArgs<'a> {
     pub client_texture: Option<flatbuffers::WIPOffset<ClientTexture<'a>>>,
     pub keyboard_inset: bool,
     pub client_title_bar: bool,
+    pub wants_attention: bool,
 }
 impl<'a> Default for WindowArgs<'a> {
   #[inline]
@@ -5683,6 +5694,7 @@ impl<'a> Default for WindowArgs<'a> {
       client_texture: None,
       keyboard_inset: false,
       client_title_bar: false,
+      wants_attention: false,
     }
   }
 }
@@ -5909,6 +5921,10 @@ impl<'a: 'b, 'b, A: flatbuffers::Allocator + 'a> WindowBuilder<'a, 'b, A> {
     self.fbb_.push_slot::<bool>(Window::VT_CLIENT_TITLE_BAR, client_title_bar, false);
   }
   #[inline]
+  pub fn add_wants_attention(&mut self, wants_attention: bool) {
+    self.fbb_.push_slot::<bool>(Window::VT_WANTS_ATTENTION, wants_attention, false);
+  }
+  #[inline]
   pub fn new(_fbb: &'b mut flatbuffers::FlatBufferBuilder<'a, A>) -> WindowBuilder<'a, 'b, A> {
     let start = _fbb.start_table();
     WindowBuilder {
@@ -5980,6 +5996,7 @@ impl core::fmt::Debug for Window<'_> {
       ds.field("client_texture", &self.client_texture());
       ds.field("keyboard_inset", &self.keyboard_inset());
       ds.field("client_title_bar", &self.client_title_bar());
+      ds.field("wants_attention", &self.wants_attention());
       ds.finish()
   }
 }

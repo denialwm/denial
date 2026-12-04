@@ -11,8 +11,8 @@ use smithay::reexports::calloop::channel::Event as ChannelEvent;
 use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
 use smithay::reexports::calloop::{EventLoop, LoopHandle, RegistrationToken};
 use smithay::reexports::wayland_server::Resource;
-use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::reexports::wayland_server::backend::ClientId;
+use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::reexports::wayland_server::{Client, DisplayHandle};
 use smithay::utils::{Logical, Point, Rectangle, SERIAL_COUNTER, Size};
 use smithay::wayland::compositor::{CompositorClientState, add_pre_commit_hook, with_states};
@@ -1408,6 +1408,11 @@ impl XwmHandler for RuntimeState {
     fn property_notify(&mut self, _xwm: XwmId, window: X11Surface, property: WmWindowProperty) {
         if let Some(element) = window_for_x11(self, &window) {
             self.frontend_mut().update_foreign_toplevel(&element);
+            if matches!(property, WmWindowProperty::Hints)
+                && window.hints().is_some_and(|hints| hints.urgent)
+            {
+                self.frontend_mut().set_wants_attention(&element, true);
+            }
         }
         if matches!(
             property,
@@ -1420,6 +1425,24 @@ impl XwmHandler for RuntimeState {
             self.frontend_mut().reconcile_window_layout(&element);
         }
         self.scene_sync.mark_dirty();
+    }
+
+    fn demands_attention_request(&mut self, _xwm: XwmId, window: X11Surface) {
+        if let Some(element) = window_for_x11(self, &window)
+            && self.frontend_mut().set_wants_attention(&element, true)
+        {
+            let _ = window.set_demands_attention(true);
+            self.scene_sync.mark_dirty();
+        }
+    }
+
+    fn undemands_attention_request(&mut self, _xwm: XwmId, window: X11Surface) {
+        if let Some(element) = window_for_x11(self, &window)
+            && self.frontend_mut().set_wants_attention(&element, false)
+        {
+            let _ = window.set_demands_attention(false);
+            self.scene_sync.mark_dirty();
+        }
     }
 
     fn maximize_request(&mut self, _xwm: XwmId, window: X11Surface) {

@@ -30,12 +30,16 @@ class ApplicationWindow {
     required this.minimized,
     this.tiled = false,
     this.previewSize = Size.zero,
+    this.wantsAttention = false,
   });
   final int id;
   final String appId;
   final String title;
   final bool active;
   final bool minimized;
+
+  /// The app asked for the user and the window has not had the focus since.
+  final bool wantsAttention;
 
   /// The desktop layout manages this window as a tile.
   final bool tiled;

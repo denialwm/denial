@@ -857,6 +857,8 @@ pub struct WindowDescription {
     /// The client draws its own title bar; the shell's frame leaves its
     /// title bar out.
     pub client_title_bar: bool,
+    /// The client asked for the user and has not had the focus since.
+    pub wants_attention: bool,
 }
 
 /// A desktop pet (denial-pet-v1) as the shell knows it. A held pet is drawn

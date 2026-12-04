@@ -1875,7 +1875,10 @@ impl SeatHandler for RuntimeState {
             );
             frontend.synchronize_input_method()
         };
-        if input_method_changed {
+        let attention_changed = self
+            .frontend_mut()
+            .attention_focus_changed(focused_surface.as_ref());
+        if input_method_changed || attention_changed {
             self.scene_sync.mark_dirty();
         }
         self.frontend_mut()
@@ -2548,6 +2551,9 @@ impl XdgShellHandler for RuntimeState {
     }
 }
 
+/// Marks an activation token that came without user interaction.
+struct AttentionOnly;
+
 impl XdgActivationHandler for RuntimeState {
     fn activation_state(&mut self) -> &mut XdgActivationState {
         &mut self.frontend_mut().xdg_activation_state
@@ -2557,19 +2563,26 @@ impl XdgActivationHandler for RuntimeState {
         if !self.client_activation_permitted() {
             return false;
         }
-        let Some((serial, seat_resource)) = data.serial else {
-            // Tokens minted by clients must prove recent user interaction.
-            // Shell launch tokens bypass this callback and are trusted by
-            // construction through create_external_token.
-            return false;
-        };
-        let frontend = self.frontend();
-        Seat::from_resource(&seat_resource) == Some(frontend.seat.clone())
-            && frontend
-                .seat
-                .get_keyboard()
-                .and_then(|keyboard| keyboard.last_enter())
-                .is_some_and(|last_enter| serial.is_no_older_than(&last_enter))
+        // Tokens minted by clients must prove recent user interaction to move
+        // the focus. Shell launch tokens bypass this callback and are trusted
+        // by construction through create_external_token.
+        let frontend = self.frontend_mut();
+        let interacted = data.serial.is_some_and(|(serial, seat_resource)| {
+            Seat::from_resource(&seat_resource) == Some(frontend.seat.clone())
+                && frontend
+                    .seat
+                    .get_keyboard()
+                    .and_then(|keyboard| keyboard.last_enter())
+                    .is_some_and(|last_enter| serial.is_no_older_than(&last_enter))
+        });
+        if !interacted {
+            data.user_data
+                .insert_if_missing_threadsafe(|| AttentionOnly);
+            frontend
+                .xdg_activation_state
+                .retain_tokens(|_, data| data.timestamp.elapsed() <= XDG_ACTIVATION_TOKEN_LIFETIME);
+        }
+        true
     }
 
     fn request_activation(
@@ -2581,10 +2594,8 @@ impl XdgActivationHandler for RuntimeState {
         // Activation tokens are capabilities. Consume every recognized token
         // exactly once, including rejected or stale requests.
         self.activation_state().remove_token(&token);
-        if !self.client_activation_permitted()
-            || data.timestamp.elapsed() > XDG_ACTIVATION_TOKEN_LIFETIME
-        {
-            debug!(app_id = ?data.app_id, "rejected stale or locked XDG activation request");
+        if !self.client_activation_permitted() {
+            debug!(app_id = ?data.app_id, "rejected locked XDG activation request");
             return;
         }
 
@@ -2600,7 +2611,14 @@ impl XdgActivationHandler for RuntimeState {
             debug!(app_id = ?data.app_id, "ignored XDG activation for an unmanaged surface");
             return;
         };
-        if activate_window(self, &window, SERIAL_COUNTER.next_serial()) {
+        if data.user_data.get::<AttentionOnly>().is_some()
+            || data.timestamp.elapsed() > XDG_ACTIVATION_TOKEN_LIFETIME
+        {
+            // The app may not take the focus, but the user can hear about it.
+            if self.frontend_mut().set_wants_attention(&window, true) {
+                self.scene_sync.mark_dirty();
+            }
+        } else if activate_window(self, &window, SERIAL_COUNTER.next_serial()) {
             debug!(app_id = ?data.app_id, "honored XDG activation request");
         }
     }

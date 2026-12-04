@@ -149,6 +149,8 @@ use super::wire::{
 mod app_scale;
 #[path = "wayland_frontend/app_specific.rs"]
 mod app_specific;
+#[path = "wayland_frontend/attention.rs"]
+mod attention;
 #[path = "wayland_frontend/own_dialogs.rs"]
 mod own_dialogs;
 #[path = "wayland_frontend/clipboard.rs"]
@@ -464,6 +466,8 @@ pub(super) struct WaylandFrontend {
     pub xdg_shell_state: XdgShellState,
     pub xdg_foreign_state: XdgForeignState,
     pub xdg_activation_state: XdgActivationState,
+    /// Windows that ask for the user; see `attention`.
+    attention: Vec<Window>,
     pub(crate) xwayland: xwayland::XWaylandState,
     pub _relative_pointer_manager_state: RelativePointerManagerState,
     pub _pointer_constraints_state: PointerConstraintsState,

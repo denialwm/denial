@@ -145,6 +145,7 @@ final _windows = Provider.autoDispose.family<List<ApplicationWindow>, int>((
           minimized: window.minimized,
           tiled: tiled,
           previewSize: window.presentationCoordinateRect.size,
+          wantsAttention: window.wantsAttention,
         ),
   ]);
 });

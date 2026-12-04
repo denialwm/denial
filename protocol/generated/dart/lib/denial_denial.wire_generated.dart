@@ -2360,10 +2360,11 @@ class Window {
   ClientTexture? get clientTexture => ClientTexture.reader.vTableGetNullable(_bc, _bcOffset, 106);
   bool get keyboardInset => const fb.BoolReader().vTableGet(_bc, _bcOffset, 108, false);
   bool get clientTitleBar => const fb.BoolReader().vTableGet(_bc, _bcOffset, 110, false);
+  bool get wantsAttention => const fb.BoolReader().vTableGet(_bc, _bcOffset, 112, false);
 
   @override
   String toString() {
-    return 'Window{objectId: ${objectId}, objectKind: ${objectKind}, surfaceId: ${surfaceId}, windowId: ${windowId}, textureId: ${textureId}, title: ${title}, appId: ${appId}, width: ${width}, height: ${height}, surfaceX: ${surfaceX}, surfaceY: ${surfaceY}, surfaceWidth: ${surfaceWidth}, surfaceHeight: ${surfaceHeight}, textureSourceX: ${textureSourceX}, textureSourceY: ${textureSourceY}, textureSourceWidth: ${textureSourceWidth}, textureSourceHeight: ${textureSourceHeight}, geometryX: ${geometryX}, geometryY: ${geometryY}, geometryWidth: ${geometryWidth}, geometryHeight: ${geometryHeight}, monitorId: ${monitorId}, transform: ${transform}, scale120: ${scale120}, statusColorArgb: ${statusColorArgb}, hasStatusColor: ${hasStatusColor}, contentX: ${contentX}, contentY: ${contentY}, contentWidth: ${contentWidth}, contentHeight: ${contentHeight}, surfaces: ${surfaces}, pinned: ${pinned}, suppressAnimations: ${suppressAnimations}, serverSideDecorated: ${serverSideDecorated}, opacity: ${opacity}, contentKind: ${contentKind}, opacityClass: ${opacityClass}, workspaceId: ${workspaceId}, minimized: ${minimized}, fullscreen: ${fullscreen}, maximized: ${maximized}, transientParentId: ${transientParentId}, heldByWindowId: ${heldByWindowId}, heldHold: ${heldHold}, heldShare: ${heldShare}, petAnchorX: ${petAnchorX}, petAnchorY: ${petAnchorY}, petBelow: ${petBelow}, pet: ${pet}, petHolds: ${petHolds}, petDragged: ${petDragged}, clientTexture: ${clientTexture}, keyboardInset: ${keyboardInset}, clientTitleBar: ${clientTitleBar}}';
+    return 'Window{objectId: ${objectId}, objectKind: ${objectKind}, surfaceId: ${surfaceId}, windowId: ${windowId}, textureId: ${textureId}, title: ${title}, appId: ${appId}, width: ${width}, height: ${height}, surfaceX: ${surfaceX}, surfaceY: ${surfaceY}, surfaceWidth: ${surfaceWidth}, surfaceHeight: ${surfaceHeight}, textureSourceX: ${textureSourceX}, textureSourceY: ${textureSourceY}, textureSourceWidth: ${textureSourceWidth}, textureSourceHeight: ${textureSourceHeight}, geometryX: ${geometryX}, geometryY: ${geometryY}, geometryWidth: ${geometryWidth}, geometryHeight: ${geometryHeight}, monitorId: ${monitorId}, transform: ${transform}, scale120: ${scale120}, statusColorArgb: ${statusColorArgb}, hasStatusColor: ${hasStatusColor}, contentX: ${contentX}, contentY: ${contentY}, contentWidth: ${contentWidth}, contentHeight: ${contentHeight}, surfaces: ${surfaces}, pinned: ${pinned}, suppressAnimations: ${suppressAnimations}, serverSideDecorated: ${serverSideDecorated}, opacity: ${opacity}, contentKind: ${contentKind}, opacityClass: ${opacityClass}, workspaceId: ${workspaceId}, minimized: ${minimized}, fullscreen: ${fullscreen}, maximized: ${maximized}, transientParentId: ${transientParentId}, heldByWindowId: ${heldByWindowId}, heldHold: ${heldHold}, heldShare: ${heldShare}, petAnchorX: ${petAnchorX}, petAnchorY: ${petAnchorY}, petBelow: ${petBelow}, pet: ${pet}, petHolds: ${petHolds}, petDragged: ${petDragged}, clientTexture: ${clientTexture}, keyboardInset: ${keyboardInset}, clientTitleBar: ${clientTitleBar}, wantsAttention: ${wantsAttention}}';
   }
 }
 
@@ -2381,7 +2382,7 @@ class WindowBuilder {
   final fb.Builder fbBuilder;
 
   void begin() {
-    fbBuilder.startTable(54);
+    fbBuilder.startTable(55);
   }
 
   int addObjectId(int? objectId) {
@@ -2600,6 +2601,10 @@ class WindowBuilder {
     fbBuilder.addBool(53, clientTitleBar);
     return fbBuilder.offset;
   }
+  int addWantsAttention(bool? wantsAttention) {
+    fbBuilder.addBool(54, wantsAttention);
+    return fbBuilder.offset;
+  }
 
   int finish() {
     return fbBuilder.endTable();
@@ -2661,6 +2666,7 @@ class WindowObjectBuilder extends fb.ObjectBuilder {
   final ClientTextureObjectBuilder? _clientTexture;
   final bool? _keyboardInset;
   final bool? _clientTitleBar;
+  final bool? _wantsAttention;
 
   WindowObjectBuilder({
     int? objectId,
@@ -2717,6 +2723,7 @@ class WindowObjectBuilder extends fb.ObjectBuilder {
     ClientTextureObjectBuilder? clientTexture,
     bool? keyboardInset,
     bool? clientTitleBar,
+    bool? wantsAttention,
   })
       : _objectId = objectId,
         _objectKind = objectKind,
@@ -2771,7 +2778,8 @@ class WindowObjectBuilder extends fb.ObjectBuilder {
         _petDragged = petDragged,
         _clientTexture = clientTexture,
         _keyboardInset = keyboardInset,
-        _clientTitleBar = clientTitleBar;
+        _clientTitleBar = clientTitleBar,
+        _wantsAttention = wantsAttention;
 
   /// Finish building, and store into the [fbBuilder].
   @override
@@ -2783,7 +2791,7 @@ class WindowObjectBuilder extends fb.ObjectBuilder {
     final int? surfacesOffset = _surfaces == null ? null
         : fbBuilder.writeList(_surfaces!.map((b) => b.getOrCreateOffset(fbBuilder)).toList());
     final int? clientTextureOffset = _clientTexture?.getOrCreateOffset(fbBuilder);
-    fbBuilder.startTable(54);
+    fbBuilder.startTable(55);
     fbBuilder.addUint64(0, _objectId);
     fbBuilder.addUint8(1, _objectKind?.value);
     fbBuilder.addUint64(2, _surfaceId);
@@ -2838,6 +2846,7 @@ class WindowObjectBuilder extends fb.ObjectBuilder {
     fbBuilder.addOffset(51, clientTextureOffset);
     fbBuilder.addBool(52, _keyboardInset);
     fbBuilder.addBool(53, _clientTitleBar);
+    fbBuilder.addBool(54, _wantsAttention);
     return fbBuilder.endTable();
   }
 

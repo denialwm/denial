@@ -239,6 +239,7 @@ class DenialWindow {
     this.pet,
     this.keyboardInset = false,
     this.clientTitleBar = false,
+    this.wantsAttention = false,
   });
 
   final int objectId;
@@ -298,6 +299,10 @@ class DenialWindow {
   /// decorations). A decorated window's frame then leaves its title bar out
   /// and keeps the rest: its top edge is as wide as its side ones.
   final bool clientTitleBar;
+
+  /// The app asked for the user while another window had the focus, and this
+  /// window has not had it since.
+  final bool wantsAttention;
 
   /// The window holding this layer surface, if it is a pet one holds. A held
   /// pet is drawn and hit with that window instead of in its layer's plane.
@@ -511,6 +516,7 @@ class DenialWindow {
         other.restoredAcrossFlutterRestart == restoredAcrossFlutterRestart &&
         other.serverSideDecorated == serverSideDecorated &&
         other.clientTitleBar == clientTitleBar &&
+        other.wantsAttention == wantsAttention &&
         other.contentKind == contentKind &&
         other.heldBy?.windowId == heldBy?.windowId &&
         other.pet?.below == pet?.below;
@@ -557,6 +563,7 @@ class DenialWindow {
         other.restoredAcrossFlutterRestart == restoredAcrossFlutterRestart &&
         other.serverSideDecorated == serverSideDecorated &&
         other.clientTitleBar == clientTitleBar &&
+        other.wantsAttention == wantsAttention &&
         other.opacity == opacity &&
         other.statusColorArgb == statusColorArgb &&
         other.contentX == contentX &&
@@ -615,6 +622,7 @@ class DenialWindow {
     restoredAcrossFlutterRestart,
     serverSideDecorated,
     clientTitleBar,
+    wantsAttention,
     opacity,
     statusColorArgb,
     contentX,

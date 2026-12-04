@@ -538,6 +538,9 @@ table Window {
   // for client-side decorations): a decorated window's frame then leaves its
   // title bar out, its top edge as wide as its side ones, and keeps the rest.
   client_title_bar:bool;
+  // Appended for compatibility. The client asked for the user while another
+  // window had the focus, and has not had it since.
+  wants_attention:bool;
 }
 
 table WindowSnapshot {

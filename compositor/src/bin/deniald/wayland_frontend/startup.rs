@@ -324,6 +324,7 @@ impl WaylandFrontend {
             xdg_shell_state,
             xdg_foreign_state,
             xdg_activation_state,
+            attention: Vec::new(),
             xwayland,
             _relative_pointer_manager_state: relative_pointer_manager_state,
             _pointer_constraints_state: pointer_constraints_state,
