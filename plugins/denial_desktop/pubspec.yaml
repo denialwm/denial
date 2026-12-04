@@ -54,6 +54,10 @@ denial_plugin:
     label: Lock screen widgets
     min: 0
     max: null
+  - contract: package:denial_flutter_sdk/plugin_settings.dart#ShellSettingsPage
+    label: Settings pages
+    min: 0
+    max: null
   - contract: package:denial_flutter_sdk/pets.dart#ShellPetHolds
     label: Pet holds
     min: 0

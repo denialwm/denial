@@ -125,6 +125,9 @@ class DenialBridge {
   Stream<({int generation, String id, int? monitorId})> get pluginActions =>
       _events.pluginActions;
 
+  void publishSettingsPages(String pagesJson) =>
+      _events.publishSettingsPages(pagesJson);
+
   void publishPluginActions(
     int generation,
     List<Map<String, Object>> actions,

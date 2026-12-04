@@ -1018,6 +1018,12 @@ table PluginActionCatalog {
   actions_json:string;
 }
 
+// The settings pages of the running plugins, for Settings: a JSON array that
+// docs/protocol/control-v1.md describes.
+table PluginSettingsPages {
+  pages_json:string;
+}
+
 table PluginActionInvocation {
   generation:ulong;
   id:string;
@@ -1074,7 +1080,8 @@ union Payload {
   PluginActionInvocation,
   PetRequest,
   TextPredictionRequest,
-  TextPrediction
+  TextPrediction,
+  PluginSettingsPages
 }
 
 table Envelope {

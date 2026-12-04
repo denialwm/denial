@@ -11,6 +11,7 @@ import 'package:denial_flutter_sdk/launcher.dart';
 import 'package:denial_flutter_sdk/lock_screen.dart';
 import 'package:denial_flutter_sdk/pets.dart';
 import 'package:denial_flutter_sdk/actions.dart';
+import 'package:denial_flutter_sdk/plugin_settings.dart';
 import 'package:denial_flutter_sdk/window_frames.dart';
 import 'package:denial_sdk/composition.dart';
 import 'package:flutter/widgets.dart';
@@ -27,6 +28,7 @@ class ReferenceDesktop implements ShellApplication {
     this.dashboardCards = const [],
     this.quickTiles = const [],
     this.lockWidgets = const [],
+    this.settingsPages = const [],
     this.petHolds,
     this.petShadows,
     this.windowFrame,
@@ -39,6 +41,7 @@ class ReferenceDesktop implements ShellApplication {
   final List<ShellDashboardCard> dashboardCards;
   final List<ShellQuickTile> quickTiles;
   final List<ShellLockWidget> lockWidgets;
+  final List<ShellSettingsPage> settingsPages;
 
   /// Which window holds a desktop pet the user drags. Without one, pets are
   /// only ever let go free.
@@ -69,6 +72,7 @@ class ReferenceDesktop implements ShellApplication {
       dashboardCards: dashboardCards,
       quickTiles: quickTiles,
       lockWidgets: lockWidgets,
+      settingsPages: settingsPages,
       desktopPetHolds: petHolds,
       desktopPetShadows: petShadows,
       desktopWindowFrame: windowFrame,

@@ -174,6 +174,9 @@ pub(super) struct RuntimeState {
     #[cfg(feature = "flutter")]
     pub(super) pending_shell_actions: VecDeque<PendingShellAction>,
     pub(super) plugin_actions: plugin_actions::ActionCatalog,
+    /// The running plugins' settings pages.
+    #[cfg(feature = "flutter")]
+    pub(super) plugin_settings_pages: Vec<serde_json::Value>,
     /// The color tuning editor shows again once the restarted shell
     /// publishes its actions.
     #[cfg(feature = "flutter")]

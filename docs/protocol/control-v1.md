@@ -257,6 +257,7 @@ for mutations, after the native live update and persistent commit succeed.
 | `settings.keyboard.apply` | revision plus a `keyboard` object | Compile/install XKB state and commit it atomically |
 | `settings.input.get` | none | Input-device availability/preferences and read-only `input_deck` touch-output discovery |
 | `settings.touchpad.apply` | revision plus a `touchpad` object | Apply touchpad preferences and commit them |
+| `settings.plugins.get` | none | The running plugins' settings pages |
 | `settings.shortcuts.get` | none | Bindings, supported actions/inputs, and revision |
 | `settings.shortcuts.validate` | `shortcut` and optional `existing_shortcut` | Canonical validation result without mutation |
 | `settings.shortcuts.add` | revision and `shortcut` | Add and commit a binding |
@@ -562,6 +563,16 @@ Native `supported_actions` no longer advertises legacy `openApplications`.
 Schema 11 migrates saved uses to `denial_launcher.openApplications`; new default
 bindings use that plugin target. `ui status` advertises the generic bridge as
 `pluginActionsV1` in `capabilities`.
+
+### Plugin settings pages
+
+`settings.plugins.get` returns `{"pages":[{"id","title","rows":[...]}]}`, with
+titles and labels in the shell's language. A row is
+`{id,label,description,kind,initial}`; `kind` is `switch`, `slider` (with `min`,
+`max`, `unit` and an optional `step`), `choice` (with `choices`, an array of
+`{value,label}`) or `text`. The user's value is `plugins.<row id>` in the
+settings document, where the ID is one key, dot included. Without it the value
+is `initial`.
 
 ### Plugin compositions in `ui status`
 

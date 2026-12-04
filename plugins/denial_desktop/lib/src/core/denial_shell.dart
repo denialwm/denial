@@ -2,6 +2,7 @@ import 'package:denial_desktop/src/state/reference_shell_controller.dart';
 import 'package:denial_desktop/src/state/reference_shell_profile.dart';
 import 'package:denial_desktop/src/state/reference_shell_presentation.dart';
 
+import 'package:denial_flutter_sdk/plugin_settings.dart';
 import 'package:denial_flutter_sdk/popups.dart';
 import 'package:denial_flutter_sdk/surfaces.dart';
 import 'package:flutter/gestures.dart' show PointerDeviceKind;
@@ -65,6 +66,7 @@ class DenialShell extends ConsumerWidget {
     this.pairingSurfaceBuilder,
     this.onLocked,
     this.desktopWorkAreas = const [],
+    this.settingsPages = const [],
   });
 
   final DenialShellScene mobile;
@@ -72,6 +74,7 @@ class DenialShell extends ConsumerWidget {
   final DenialPairingSurfaceBuilder? pairingSurfaceBuilder;
   final DenialShellEffect? onLocked;
   final List<ShellWorkArea> desktopWorkAreas;
+  final List<ShellSettingsPage> settingsPages;
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
@@ -191,12 +194,15 @@ class DenialShell extends ConsumerWidget {
           child: LowBatteryNotificationBinding(
             child: _ShellEnvironment(
               profile: effectivePresentation,
-              child: DesktopBenchmarkBinding(
-                // Over everything, the lock screen and cursor included, while
-                // the session ends.
-                child: Stack(
-                  fit: StackFit.expand,
-                  children: [content, const SessionEndingScreen()],
+              child: ShellSettingsPagesBinding(
+                pages: settingsPages,
+                child: DesktopBenchmarkBinding(
+                  // Over everything, the lock screen and cursor included,
+                  // while the session ends.
+                  child: Stack(
+                    fit: StackFit.expand,
+                    children: [content, const SessionEndingScreen()],
+                  ),
                 ),
               ),
             ),

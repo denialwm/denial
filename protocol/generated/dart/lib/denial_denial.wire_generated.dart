@@ -1280,7 +1280,8 @@ enum PayloadTypeId {
   PluginActionInvocation(21),
   PetRequest(22),
   TextPredictionRequest(23),
-  TextPrediction(24);
+  TextPrediction(24),
+  PluginSettingsPages(25);
 
   final int value;
   const PayloadTypeId(this.value);
@@ -1312,6 +1313,7 @@ enum PayloadTypeId {
       case 22: return PayloadTypeId.PetRequest;
       case 23: return PayloadTypeId.TextPredictionRequest;
       case 24: return PayloadTypeId.TextPrediction;
+      case 25: return PayloadTypeId.PluginSettingsPages;
       default: throw StateError('Invalid value $value for bit flag enum');
     }
   }
@@ -1320,7 +1322,7 @@ enum PayloadTypeId {
       value == null ? null : PayloadTypeId.fromValue(value);
 
   static const int minValue = 0;
-  static const int maxValue = 24;
+  static const int maxValue = 25;
   static const fb.Reader<PayloadTypeId> reader = _PayloadTypeIdReader();
 }
 
@@ -7575,6 +7577,79 @@ class PluginActionCatalogObjectBuilder extends fb.ObjectBuilder {
     return fbBuilder.buffer;
   }
 }
+class PluginSettingsPages {
+  PluginSettingsPages._(this._bc, this._bcOffset);
+  factory PluginSettingsPages(List<int> bytes) {
+    final rootRef = fb.BufferContext.fromBytes(bytes);
+    return reader.read(rootRef, 0);
+  }
+
+  static const fb.Reader<PluginSettingsPages> reader = _PluginSettingsPagesReader();
+
+  final fb.BufferContext _bc;
+  final int _bcOffset;
+
+  String? get pagesJson => const fb.StringReader().vTableGetNullable(_bc, _bcOffset, 4);
+
+  @override
+  String toString() {
+    return 'PluginSettingsPages{pagesJson: ${pagesJson}}';
+  }
+}
+
+class _PluginSettingsPagesReader extends fb.TableReader<PluginSettingsPages> {
+  const _PluginSettingsPagesReader();
+
+  @override
+  PluginSettingsPages createObject(fb.BufferContext bc, int offset) => 
+    PluginSettingsPages._(bc, offset);
+}
+
+class PluginSettingsPagesBuilder {
+  PluginSettingsPagesBuilder(this.fbBuilder);
+
+  final fb.Builder fbBuilder;
+
+  void begin() {
+    fbBuilder.startTable(1);
+  }
+
+  int addPagesJsonOffset(int? offset) {
+    fbBuilder.addOffset(0, offset);
+    return fbBuilder.offset;
+  }
+
+  int finish() {
+    return fbBuilder.endTable();
+  }
+}
+
+class PluginSettingsPagesObjectBuilder extends fb.ObjectBuilder {
+  final String? _pagesJson;
+
+  PluginSettingsPagesObjectBuilder({
+    String? pagesJson,
+  })
+      : _pagesJson = pagesJson;
+
+  /// Finish building, and store into the [fbBuilder].
+  @override
+  int finish(fb.Builder fbBuilder) {
+    final int? pagesJsonOffset = _pagesJson == null ? null
+        : fbBuilder.writeString(_pagesJson!);
+    fbBuilder.startTable(1);
+    fbBuilder.addOffset(0, pagesJsonOffset);
+    return fbBuilder.endTable();
+  }
+
+  /// Convenience method to serialize to byte list.
+  @override
+  Uint8List toBytes([String? fileIdentifier]) {
+    final fbBuilder = fb.Builder(deduplicateTables: false);
+    fbBuilder.finish(finish(fbBuilder), fileIdentifier);
+    return fbBuilder.buffer;
+  }
+}
 class PluginActionInvocation {
   PluginActionInvocation._(this._bc, this._bcOffset);
   factory PluginActionInvocation(List<int> bytes) {
@@ -7833,6 +7908,7 @@ class Envelope {
       case 22: return PetRequest.reader.vTableGetNullable(_bc, _bcOffset, 12);
       case 23: return TextPredictionRequest.reader.vTableGetNullable(_bc, _bcOffset, 12);
       case 24: return TextPrediction.reader.vTableGetNullable(_bc, _bcOffset, 12);
+      case 25: return PluginSettingsPages.reader.vTableGetNullable(_bc, _bcOffset, 12);
       default: return null;
     }
   }

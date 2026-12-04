@@ -31,6 +31,9 @@ pub(super) fn synchronize_flutter_window_management(
             events.plugin_actions.queue(id, None);
         }
     }
+    if let Some(pages) = runtime.take_settings_pages() {
+        events.plugin_settings_pages = pages;
+    }
     if events.secure_session_locked() {
         events.plugin_actions.pending.clear();
         events.pending_shell_actions.clear();
@@ -810,6 +813,9 @@ fn synchronize_control_settings(
                 expected_revision,
                 mouse,
             } => apply_control_mouse(events, expected_revision, mouse),
+            SettingsControlCommand::ReadPluginPages => {
+                Ok(json!({ "pages": events.plugin_settings_pages }))
+            }
             SettingsControlCommand::ReadShortcuts => control_shortcut_snapshot(events),
             SettingsControlCommand::ValidateShortcut {
                 shortcut,

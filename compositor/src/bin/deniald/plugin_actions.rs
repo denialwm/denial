@@ -84,6 +84,14 @@ impl ActionCatalog {
     }
 }
 
+/// The plugins' settings pages as the shell describes them, which only
+/// Settings reads.
+pub fn settings_pages(json: &str) -> Option<Vec<serde_json::Value>> {
+    (json.len() <= MAX_CATALOG_BYTES)
+        .then(|| serde_json::from_str(json).ok())
+        .flatten()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -261,6 +261,12 @@ final class BridgeEventsClient {
     if (bytes != null) _context.sendWire(bytes);
   }
 
+  void publishSettingsPages(String pagesJson) {
+    if (_context.useControlSocket) return;
+    final bytes = _context.codec.encodeSettingsPages(pagesJson);
+    if (bytes != null) _context.sendWire(bytes);
+  }
+
   bool dismissNotification(int notificationId) {
     return _sendNotificationCommand(
       wire.DesktopNotificationCommandKind.Dismiss,

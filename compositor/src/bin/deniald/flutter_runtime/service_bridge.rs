@@ -102,6 +102,10 @@ impl FlutterRuntime {
         self.wire.take_plugin_actions()
     }
 
+    pub fn take_settings_pages(&mut self) -> Option<Vec<serde_json::Value>> {
+        self.wire.take_settings_pages()
+    }
+
     pub fn send_plugin_action(
         &mut self,
         generation: u64,

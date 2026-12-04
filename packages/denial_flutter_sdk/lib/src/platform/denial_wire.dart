@@ -118,6 +118,11 @@ class DenialWireCodec {
     ),
   );
 
+  Uint8List? encodeSettingsPages(String pagesJson) => _encodeEnvelope(
+    generated.PayloadTypeId.PluginSettingsPages,
+    generated.PluginSettingsPagesObjectBuilder(pagesJson: pagesJson),
+  );
+
   /// The hold a pet the user drags takes if let go now, or none.
   Uint8List? encodePetHold(int petId, DenialPetHold? hold) {
     if (petId <= 0 ||

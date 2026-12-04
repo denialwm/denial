@@ -407,6 +407,7 @@ impl Session<'_, '_> {
             return Ok(FlutterReloadOutcome::Retained);
         }
         events.plugin_actions = Default::default();
+        events.plugin_settings_pages = Default::default();
         events
             .native_escape_shortcut
             .set_plugin_actions(&events.plugin_actions);
