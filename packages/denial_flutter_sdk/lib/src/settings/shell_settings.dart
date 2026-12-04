@@ -129,6 +129,7 @@ class ShellAppearanceSettings {
     this.applicationThemingEnabled = true,
     this.liquidAnimations = true,
     this.appsRealGlass = true,
+    this.homeLabelSize = defaultHomeLabelSize,
     this.focusedWindowBorderEnabled = true,
     this.focusedWindowOpacity = 1,
     this.unfocusedWindowOpacity = 1,
@@ -167,6 +168,12 @@ class ShellAppearanceSettings {
   /// instead of over a frost taken once (`appearance.appsRealGlass`). On by
   /// default.
   final bool appsRealGlass;
+
+  /// The text size of the names under a phone's home screen and drawer icons
+  /// (`appearance.homeLabelSize`).
+  final double homeLabelSize;
+
+  static const double defaultHomeLabelSize = 13;
   final bool focusedWindowBorderEnabled;
   final double focusedWindowOpacity;
   final double unfocusedWindowOpacity;
@@ -196,6 +203,7 @@ class ShellAppearanceSettings {
     bool? applicationThemingEnabled,
     bool? liquidAnimations,
     bool? appsRealGlass,
+    double? homeLabelSize,
     bool? focusedWindowBorderEnabled,
     double? focusedWindowOpacity,
     double? unfocusedWindowOpacity,
@@ -225,6 +233,7 @@ class ShellAppearanceSettings {
           applicationThemingEnabled ?? this.applicationThemingEnabled,
       liquidAnimations: liquidAnimations ?? this.liquidAnimations,
       appsRealGlass: appsRealGlass ?? this.appsRealGlass,
+      homeLabelSize: homeLabelSize ?? this.homeLabelSize,
       focusedWindowBorderEnabled:
           focusedWindowBorderEnabled ?? this.focusedWindowBorderEnabled,
       focusedWindowOpacity: focusedWindowOpacity ?? this.focusedWindowOpacity,
@@ -256,6 +265,7 @@ class ShellAppearanceSettings {
         other.applicationThemingEnabled == applicationThemingEnabled &&
         other.liquidAnimations == liquidAnimations &&
         other.appsRealGlass == appsRealGlass &&
+        other.homeLabelSize == homeLabelSize &&
         other.focusedWindowBorderEnabled == focusedWindowBorderEnabled &&
         other.focusedWindowOpacity == focusedWindowOpacity &&
         other.unfocusedWindowOpacity == unfocusedWindowOpacity &&
@@ -279,7 +289,12 @@ class ShellAppearanceSettings {
     backdropBlurLevel,
     backdropBlurOpacityThreshold,
     glass,
-    Object.hash(applicationThemingEnabled, liquidAnimations, appsRealGlass),
+    Object.hash(
+      applicationThemingEnabled,
+      liquidAnimations,
+      appsRealGlass,
+      homeLabelSize,
+    ),
     focusedWindowBorderEnabled,
     focusedWindowOpacity,
     unfocusedWindowOpacity,
@@ -1415,6 +1430,9 @@ class ShellSettings {
       if (appearance.appsRealGlass != before.appsRealGlass) {
         section['appsRealGlass'] = appearance.appsRealGlass;
       }
+      if (appearance.homeLabelSize != before.homeLabelSize) {
+        section['homeLabelSize'] = appearance.homeLabelSize;
+      }
       if (appearance.glass != before.glass) {
         section['glass'] = appearance.glass.toJson();
       }
@@ -1682,6 +1700,7 @@ class ShellSettings {
         'applicationThemingEnabled': appearance.applicationThemingEnabled,
         'liquidAnimations': appearance.liquidAnimations,
         'appsRealGlass': appearance.appsRealGlass,
+        'homeLabelSize': appearance.homeLabelSize,
         'focusedWindowBorderEnabled': appearance.focusedWindowBorderEnabled,
         'focusedWindowOpacity': appearance.focusedWindowOpacity,
         'unfocusedWindowOpacity': appearance.unfocusedWindowOpacity,
@@ -1909,6 +1928,12 @@ class ShellSettings {
         appsRealGlass: appearanceJson['appsRealGlass'] is bool
             ? appearanceJson['appsRealGlass'] as bool
             : defaults.appearance.appsRealGlass,
+        homeLabelSize: _number(
+          appearanceJson['homeLabelSize'],
+          defaults.appearance.homeLabelSize,
+          11,
+          18,
+        ),
         focusedWindowBorderEnabled:
             appearanceJson['focusedWindowBorderEnabled'] is bool
             ? appearanceJson['focusedWindowBorderEnabled'] as bool

@@ -5,6 +5,7 @@ import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import 'package:denial_flutter_sdk/applications.dart';
+import 'package:denial_flutter_sdk/settings.dart';
 
 import 'home_app_tile.dart';
 
@@ -31,6 +32,11 @@ class HomeGridItemCard extends ConsumerWidget {
         item: item,
         merging: merging,
         iconHidden: iconHidden,
+        labelSize: ref.watch(
+          shellSettingsProvider.select(
+            (settings) => settings.appearance.homeLabelSize,
+          ),
+        ),
       ),
     };
   }
