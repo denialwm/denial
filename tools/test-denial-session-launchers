@@ -247,6 +247,39 @@ sys.exit(int(os.environ.get('TEST_STATUS', '0')))
     assert 'waiting' not in result.stderr, result.stderr
     assert 'args:--device /dev/null ' in log, log
 
+    # A system-on-chip's GPU apart from its display controller.
+    def add_device(root, name, bus, nodes):
+        device = root / 'sys/devices' / name
+        (device / 'drm').mkdir(parents=True)
+        (root / 'sys/bus' / bus).mkdir(parents=True, exist_ok=True)
+        (device / 'subsystem').symlink_to(root / 'sys/bus' / bus)
+        for node in nodes:
+            (device / 'drm' / node).mkdir()
+            entry = root / 'sys/class/drm' / node
+            entry.mkdir(exist_ok=True)
+            (entry / 'device').symlink_to(device)
+
+    def render_args(name, display_bus, display_nodes, gpu_bus):
+        command, env, events, root = display_fixture(name)
+        add_card(root, 'card2', '/dev/null', connected=True)
+        add_device(root, 'display', display_bus, display_nodes)
+        # The launcher looks the card up by its resolved name.
+        (root / 'sys/class/drm/null').symlink_to('card2')
+        add_device(root, 'gpu', gpu_bus, ['card0', 'renderD128'])
+        (root / 'dev/dri/card0').symlink_to('/dev/full')
+        (root / 'dev/dri/renderD128').symlink_to('/dev/zero')
+        result, log = run(command, env, events, 0)
+        assert 'args:--device /dev/null ' in log, log
+        return log
+
+    log = render_args('separate-gpu', 'platform', ['card2'], 'platform')
+    assert '--render-device /dev/zero' in log, log
+    log = render_args('own-render-node', 'platform', ['card2', 'renderD129'], 'platform')
+    assert '--render-device' not in log, log
+    log = render_args('add-in-card', 'platform', ['card2'], 'pci')
+    assert '--render-device' not in log, log
+    print('PASS: packaged launcher finds a GPU apart from the display controller')
+
     command, env, events, root = display_fixture('bad-display-wait')
     env['DENIAL_DISPLAY_WAIT'] = 'soon'
     result, log = run(command, env, events, 2)
