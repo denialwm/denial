@@ -1293,7 +1293,9 @@ Two rules decide whether deniald loads a composition:
    engine rebuilds keep that name, so they never turn plugins away.
 2. **The engine accepts it, proven by starting it.** The shell must show its
    first frame. When it does not, deniald goes back to the desktop it was
-   running and reports the error.
+   running and reports the error. Nothing draws while every screen is off: the
+   start then waits (`plugin_waits_for_screen` in `ui status`), and its 20
+   seconds count from when a screen is lit.
 
 A confirmed composition that fails rule 1 is rebuilt (section 21); it is never
 an error. The engine is not compared before starting. The manifest's

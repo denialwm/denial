@@ -656,6 +656,10 @@ impl FlutterRuntime {
     pub(super) fn has_produced_frame(&self) -> bool {
         self.first_frame_received
     }
+
+    pub(super) fn screens_off(&self) -> bool {
+        self.outputs_visible == Some(false)
+    }
 }
 
 impl Drop for FlutterRuntime {
