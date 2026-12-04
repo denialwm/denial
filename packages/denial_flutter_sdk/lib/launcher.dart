@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:denial_sdk/composition.dart';
 import 'package:flutter/widgets.dart';
 
@@ -6,6 +8,36 @@ import 'package:flutter/widgets.dart';
 @ExtensionPoint(cardinality: ContributionCardinality.zeroOrOne)
 abstract interface class ShellLauncher {
   Widget build(BuildContext context, {required LauncherContext launcher});
+}
+
+/// Adds results to the launcher's search, whichever launcher is selected.
+@ExtensionPoint(cardinality: ContributionCardinality.zeroOrMore)
+abstract interface class ShellLauncherSource {
+  /// Unique, package-qualified identity.
+  String get id;
+
+  /// What [query], trimmed and never empty, finds. Called for every change of
+  /// the search; an answer that comes after the next change is dropped.
+  FutureOr<List<LauncherResult>> search(String query);
+}
+
+/// Something a [ShellLauncherSource] found.
+@immutable
+class LauncherResult {
+  const LauncherResult({
+    required this.id,
+    required this.name,
+    required this.buildIcon,
+    required this.onActivate,
+  });
+
+  /// Unique within the source.
+  final String id;
+  final String name;
+  final WidgetBuilder buildIcon;
+
+  /// Called after the launcher closed.
+  final VoidCallback onActivate;
 }
 
 /// A launchable application. IDs are opaque and shared with recent history.
@@ -38,6 +70,7 @@ class LauncherContext {
     required this.onDismiss,
     required this.onLaunch,
     required this.buildIcon,
+    required this.search,
     required this.strings,
     required this.linkCursor,
     required this.textCursor,
@@ -57,6 +90,10 @@ class LauncherContext {
   /// Launch by opaque ID; the host records history and dismisses the surface.
   final ValueChanged<String> onLaunch;
   final Widget Function(BuildContext context, String applicationId) buildIcon;
+
+  /// What the selected [ShellLauncherSource]s find for a query. [onLaunch] and
+  /// [buildIcon] take a result's ID until the next search.
+  final Future<List<LauncherApplication>> Function(String query) search;
   final LauncherStrings strings;
   final MouseCursor linkCursor;
   final MouseCursor textCursor;

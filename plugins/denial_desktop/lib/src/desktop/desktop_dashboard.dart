@@ -23,6 +23,7 @@ import 'package:denial_flutter_sdk/controls.dart';
 import 'desktop_app_volume_manager.dart';
 import 'desktop_audio_device_dropdown.dart';
 import 'desktop_dashboard_bluetooth.dart';
+import '../features/default_shell/panel_composition.dart';
 import 'desktop_dashboard_controls.dart';
 import 'desktop_dashboard_power_modes.dart';
 import 'desktop_workspace.dart';
@@ -356,6 +357,13 @@ class DesktopDashboardCardLayout extends ConsumerWidget {
           powerModes,
           if (bluetoothShown)
             SizedBox(height: _dashboardBluetoothMaxHeight, child: bluetooth),
+          for (final card in ref.watch(dashboardCardsProvider)) ...[
+            const SizedBox(height: 12),
+            DashboardCard(
+              key: ValueKey(card.id),
+              child: Builder(builder: card.build),
+            ),
+          ],
         ],
       ),
     );

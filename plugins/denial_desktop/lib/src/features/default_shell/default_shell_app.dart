@@ -1,6 +1,8 @@
 import 'package:denial_flutter_sdk/actions.dart';
 import 'package:denial_flutter_sdk/surfaces.dart';
+import 'package:denial_flutter_sdk/dashboard.dart';
 import 'package:denial_flutter_sdk/launcher.dart';
+import 'package:denial_flutter_sdk/lock_screen.dart';
 import 'package:denial_flutter_sdk/pets.dart';
 import 'package:denial_flutter_sdk/window_frames.dart';
 
@@ -36,6 +38,10 @@ class DenialShellApp extends StatelessWidget {
     this.desktopWorkAreas = const [],
     this.desktopLauncher,
     this.actions = const [],
+    this.launcherSources = const [],
+    this.dashboardCards = const [],
+    this.quickTiles = const [],
+    this.lockWidgets = const [],
     this.desktopPetHolds,
     this.desktopPetShadows,
     this.desktopWindowFrame,
@@ -46,6 +52,10 @@ class DenialShellApp extends StatelessWidget {
   final List<ShellWorkArea> desktopWorkAreas;
   final ShellLauncher? desktopLauncher;
   final List<ShellAction> actions;
+  final List<ShellLauncherSource> launcherSources;
+  final List<ShellDashboardCard> dashboardCards;
+  final List<ShellQuickTile> quickTiles;
+  final List<ShellLockWidget> lockWidgets;
   final ShellPetHolds? desktopPetHolds;
   final ShellPetShadows? desktopPetShadows;
   final ShellWindowFrame? desktopWindowFrame;
@@ -57,6 +67,10 @@ class DenialShellApp extends StatelessWidget {
         desktopSurfacesProvider.overrideWithValue(desktopSurfaces),
         desktopLauncherProvider.overrideWithValue(desktopLauncher),
         desktopActionsProvider.overrideWithValue(actions),
+        launcherSourcesProvider.overrideWithValue(launcherSources),
+        dashboardCardsProvider.overrideWithValue(dashboardCards),
+        quickTilesProvider.overrideWithValue(quickTiles),
+        lockWidgetsProvider.overrideWithValue(lockWidgets),
         desktopPetHoldsProvider.overrideWithValue(desktopPetHolds),
         desktopPetShadowsProvider.overrideWithValue(desktopPetShadows),
         pluginWindowFrameProvider.overrideWithValue(desktopWindowFrame),
