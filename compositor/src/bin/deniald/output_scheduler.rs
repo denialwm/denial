@@ -512,8 +512,6 @@ struct OutputPipeline {
     /// The latch of the surface the last direct frame published showed,
     /// set while this output scans it out (`ScanoutLatch`).
     latched: Option<Arc<denial_kms::client_release::ScanoutLatch>>,
-    /// Whether the last commit queued left the overlay plane on.
-    overlay_on: bool,
     /// What the overlay plane shows (`Direct::key`), when a frame may keep
     /// it; `scanning` is its output buffer once that frame is on screen.
     overlay_key: Option<u64>,
@@ -1559,7 +1557,6 @@ impl OutputScheduler {
                     scanning: pool.current,
                     scanning_direct: None,
                     latched: None,
-                    overlay_on: false,
                     overlay_key: None,
                     scanning_cursor: FrameCursor::Absent,
                     frames: OutputPipelineFrames::default(),
@@ -2076,7 +2073,7 @@ impl OutputScheduler {
                     .get(pipeline.scanout_index)
                     .ok_or_else(|| "the output has no scanout".to_owned())
                     .and_then(|scanout| {
-                        if hold.direct.overlay.is_some() && !pipeline.planes.has_overlay() {
+                        if hold.direct.overlay.is_some() && scanout.overlay.get().is_none() {
                             return Err("no overlay plane was tried".to_owned());
                         }
                         let colour = pipeline
@@ -2142,14 +2139,17 @@ impl OutputScheduler {
             // A frame keeping the overlay needs that overlay on screen, as
             // the last commit left it; else its output buffer, never drawn,
             // shows nothing and the next frame draws the overlay again.
+            let overlay_on = scanouts[pipeline.scanout_index]
+                .overlay
+                .get()
+                .is_some_and(|overlay| overlay.on.get());
             let overlay_gone = frame.direct.as_ref().is_some_and(|hold| {
-                hold.direct.kept
-                    && !(pipeline.overlay_on && pipeline.overlay_key == hold.direct.key)
+                hold.direct.kept && !(overlay_on && pipeline.overlay_key == hold.direct.key)
             });
             if overlay_gone {
                 debug!(
                     output = ?pipeline.output_id,
-                    on = pipeline.overlay_on,
+                    on = overlay_on,
                     "planes: a frame keeping the overlay finds it gone; discarded"
                 );
                 plane_candidates::overlay_lost(ready_fences[fence_pool_index].render_view_id.get());
@@ -2333,14 +2333,14 @@ impl OutputScheduler {
                         .then(|| swapchains.overlay_framebuffer(pipeline.output_id, frame_index))
                         .flatten()
                         .unwrap_or(framebuffer);
-                    pipeline.planes.overlay_commit(
+                    plane_probe::overlay_commit(
                         scanout,
                         Some((shown, plane_probe::memory_rect(*rect, *height))),
                     )
                 }
                 // The overlay keeps the buffer it shows.
                 _ if kept => None,
-                _ if pipeline.overlay_on => pipeline.planes.overlay_commit(scanout, None),
+                _ if overlay_on => plane_probe::overlay_commit(scanout, None),
                 _ => None,
             };
             if let Some(overlay) = overlay {
@@ -2390,9 +2390,10 @@ impl OutputScheduler {
                 if switching && let Some(switch) = switch {
                     switch.queued();
                 }
-                if let Some(overlay) = overlay {
-                    pipeline.overlay_on = overlay.values[0] != 0;
-                    pipeline.overlay_key = key.filter(|_| pipeline.overlay_on);
+                if let (Some(plane), Some(overlay)) = (scanout.overlay.get(), overlay) {
+                    let on = overlay.values[0] != 0;
+                    plane.on.set(on);
+                    pipeline.overlay_key = key.filter(|_| on);
                 } else if !kept {
                     pipeline.overlay_key = None;
                 }
@@ -2960,7 +2961,6 @@ impl OutputScheduler {
             scanning: framebuffer_index,
             scanning_direct: None,
             latched: None,
-            overlay_on: false,
             overlay_key: None,
             scanning_cursor: FrameCursor::Absent,
             frames: OutputPipelineFrames::default(),

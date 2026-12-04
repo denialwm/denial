@@ -504,7 +504,7 @@ pub(super) fn apply_output_power_requests(
         let mut cleared = Vec::with_capacity(targets.len());
         let mut failure = None;
         for &(output, scanout_index, framebuffer_index) in &targets {
-            match scanouts[scanout_index].surface.clear() {
+            match scanouts[scanout_index].power_off() {
                 Ok(()) => {
                     // The wake (or a rollback) commits the user's mode.
                     scanouts[scanout_index].refresh_mode = None;
