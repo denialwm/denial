@@ -2050,18 +2050,26 @@ impl WlrDataControlHandler for RuntimeState {
 impl DndGrabHandler for RuntimeState {
     fn dropped(
         &mut self,
-        _target: Option<smithay::input::dnd::DndTarget<'_, Self>>,
-        _validated: bool,
+        target: Option<smithay::input::dnd::DndTarget<'_, Self>>,
+        validated: bool,
         _seat: Seat<Self>,
         _location: Point<f64, Logical>,
     ) {
         #[cfg(feature = "flutter")]
-        self.frontend_mut().finish_drag();
+        {
+            super::shell_drop::finish(self, target.is_none(), validated);
+            self.frontend_mut().finish_drag();
+        }
+        #[cfg(not(feature = "flutter"))]
+        let _ = (target, validated);
     }
 
     fn cancelled(&mut self, _seat: Seat<Self>, _location: Point<f64, Logical>) {
         #[cfg(feature = "flutter")]
-        self.frontend_mut().finish_drag();
+        {
+            super::shell_drop::finish(self, false, false);
+            self.frontend_mut().finish_drag();
+        }
     }
 }
 
@@ -2092,6 +2100,8 @@ impl WaylandDndGrabHandler for RuntimeState {
                     return;
                 };
                 let display_handle = self.frontend().display_handle.clone();
+                #[cfg(feature = "flutter")]
+                let source = self.frontend_mut().shell_drops.start(source);
                 let grab = DnDGrab::new_pointer(&display_handle, start_data, source, seat);
                 pointer.set_grab(self, grab, serial, Focus::Keep);
                 #[cfg(feature = "flutter")]

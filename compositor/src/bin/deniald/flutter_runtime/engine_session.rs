@@ -314,6 +314,7 @@ impl FlutterRuntime {
             pending_software_dimming_requests: VecDeque::with_capacity(16),
             pending_ui_development_commands: VecDeque::with_capacity(8),
             input_deck_commands: VecDeque::new(),
+            shell_drop_reply: None,
             input_deck_snapshot: None,
             pending_idle_policy: None,
             pending_display_power: None,

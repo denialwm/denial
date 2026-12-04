@@ -84,7 +84,7 @@ impl WaylandFrontend {
         }
         let managed = ManagedWindow::new(window)?;
         let identity = managed.identity()?;
-        let title = managed.title();
+        let title = managed.metadata().0;
         self.window_rules
             .iter()
             .find(|rule| rule.matches(identity.app_id(), &title))

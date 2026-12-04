@@ -29,6 +29,7 @@ import 'bridge/displays_client.dart';
 import 'bridge/events_client.dart';
 import 'bridge/input_client.dart';
 import 'bridge/input_deck_client.dart';
+import 'bridge/shell_drop_client.dart';
 export 'bridge/input_deck_client.dart' show InputDeckSnapshot;
 import 'bridge/platform_transport.dart';
 import 'bridge/session_client.dart';
@@ -68,6 +69,7 @@ class DenialBridge {
     _displays = BridgeDisplaysClient(_context);
     _input = BridgeInputClient(_context);
     _inputDeck = BridgeInputDeckClient(_context);
+    shellDrops = BridgeShellDropClient(_context);
     _brightness = BridgeBrightnessClient(_context);
     _audio = BridgeAudioClient(_context);
     _session = BridgeSessionClient(_context);
@@ -82,6 +84,7 @@ class DenialBridge {
 
     platform.bind({
       'denial/input_deck_state': _inputDeck.handleState,
+      'denial/shell_drop_events': shellDrops.handleEvent,
       wire.denialWireToFlutterChannel: _events.handleMessage,
       'denial/call_volume_state': _audio.handleCallVolume,
       'denial/audio_state': _audio.handleState,
@@ -105,6 +108,7 @@ class DenialBridge {
   late final BridgeDisplaysClient _displays;
   late final BridgeInputClient _input;
   late final BridgeInputDeckClient _inputDeck;
+  late final BridgeShellDropClient shellDrops;
   late final BridgeBrightnessClient _brightness;
   late final BridgeAudioClient _audio;
   late final BridgeSessionClient _session;
@@ -771,6 +775,7 @@ class DenialBridge {
     if (_context.platform.isDisposed) return;
     releaseInputDeck();
     _inputDeck.dispose();
+    shellDrops.dispose();
     _context.platform.dispose();
     _settingsDocument.dispose();
     _configuration.dispose();

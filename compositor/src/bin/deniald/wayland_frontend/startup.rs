@@ -451,6 +451,8 @@ impl WaylandFrontend {
             #[cfg(feature = "flutter")]
             client_drag_active: false,
             #[cfg(feature = "flutter")]
+            shell_drops: Default::default(),
+            #[cfg(feature = "flutter")]
             drag_icon: None,
             #[cfg(feature = "flutter")]
             drag_icon_offset: Point::from((0, 0)),

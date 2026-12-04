@@ -916,9 +916,9 @@ fn map_x11_window(state: &mut RuntimeState, surface: X11Surface, override_redire
                 (transient_parent.is_none()
                     && placed.is_none()
                     && !frontend.window_layout_manages_geometry())
-                    .then(|| frontend.restored_placement_for_identity(&identity, output))
-                    .flatten()
-                    .map(|restored| (identity, restored))
+                .then(|| frontend.restored_placement_for_identity(&identity, output))
+                .flatten()
+                .map(|restored| (identity, restored))
             });
             match restored {
                 Some((identity, mut restored)) => {

@@ -37,6 +37,7 @@ pub(super) fn synchronize_flutter_window_management(
     if let Some(rules) = runtime.take_window_rules() {
         events.frontend_mut().set_window_rules(rules);
     }
+    wayland_frontend::synchronize_shell_drops(runtime, events)?;
     if events.secure_session_locked() {
         events.plugin_actions.pending.clear();
         events.pending_shell_actions.clear();

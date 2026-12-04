@@ -564,6 +564,7 @@ pub struct FlutterRuntime {
     pending_ui_development_commands: VecDeque<super::ui_development::UiDevelopmentCommand>,
     pub(super) input_deck_commands: VecDeque<super::input_deck::Command>,
     pub(super) input_deck_snapshot: Option<super::input_deck::Snapshot>,
+    pub(super) shell_drop_reply: Option<crate::wayland_frontend::ShellDropReply>,
     pending_idle_policy: Option<idle_policy::IdlePolicyConfiguration>,
     pending_display_power: Option<idle_policy::DisplayPowerRequest>,
     pending_ambient_display_ready: bool,

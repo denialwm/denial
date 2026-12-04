@@ -266,6 +266,9 @@ mod window_presentation;
 #[cfg(feature = "flutter")]
 #[path = "wayland_frontend/window_rules.rs"]
 mod window_rules;
+#[cfg(feature = "flutter")]
+#[path = "wayland_frontend/shell_drop.rs"]
+mod shell_drop;
 #[path = "wayland_frontend/window_registry.rs"]
 mod window_registry;
 #[path = "wayland_frontend/window_state.rs"]
@@ -303,6 +306,10 @@ use output_power::OutputPowerManager;
 use surface_snapshot::{rgba_payload_len, shm_cache_budget_for_atlas, snapshot_shm_buffer};
 pub(crate) use text_input::SoftwareKeyboardState;
 use text_input::{SeatFocusKind, TextInputManager};
+#[cfg(feature = "flutter")]
+pub(crate) use shell_drop::{
+    REPLY_CHANNEL as SHELL_DROP_REPLY_CHANNEL, ShellDropReply, synchronize_shell_drops,
+};
 pub(super) use topology::saturating_point_add;
 use topology::{
     centered_transient_geometry, choose_popup_output, clamp_window_geometry, configure_output,
@@ -621,6 +628,8 @@ pub(super) struct WaylandFrontend {
     clipboard_drag_active: bool,
     #[cfg(feature = "flutter")]
     client_drag_active: bool,
+    #[cfg(feature = "flutter")]
+    shell_drops: shell_drop::ShellDrops,
     #[cfg(feature = "flutter")]
     drag_icon: Option<WlSurface>,
     #[cfg(feature = "flutter")]

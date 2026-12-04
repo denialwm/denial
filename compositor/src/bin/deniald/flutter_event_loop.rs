@@ -90,6 +90,10 @@ fn interactive_service_work_pending(events: &RuntimeState) -> bool {
         || !events.pending_shell_actions.is_empty()
         || !events.pending_shortcut_launches.is_empty()
         || !events.window_events.pending.is_empty()
+        || events
+            .wayland
+            .as_ref()
+            .is_some_and(wayland_frontend::WaylandFrontend::has_shell_drop_events)
 }
 
 fn output_transaction_waiting(

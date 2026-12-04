@@ -700,6 +700,15 @@ impl FlutterRuntime {
         Ok(())
     }
 
+    pub(crate) fn send_shell_drop_event(
+        &self,
+        channel: &CStr,
+        event: &[u8],
+    ) -> Result<(), Box<dyn Error>> {
+        self.host().engine().send_platform_message(channel, event)?;
+        Ok(())
+    }
+
     pub(crate) fn publish_input_deck(
         &self,
         snapshot: &crate::input_deck::Snapshot,

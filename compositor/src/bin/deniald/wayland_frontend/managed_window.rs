@@ -376,24 +376,6 @@ impl<'a> ManagedWindow<'a> {
         }
     }
 
-    #[cfg(feature = "flutter")]
-    pub(super) fn title(&self) -> String {
-        match self.protocol {
-            ManagedWindowProtocol::Xdg(toplevel) => with_states(toplevel.wl_surface(), |states| {
-                states
-                    .data_map
-                    .get::<XdgToplevelSurfaceData>()?
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .title
-                    .clone()
-            })
-            .unwrap_or_default(),
-            #[cfg(feature = "xwayland")]
-            ManagedWindowProtocol::X11(surface) => surface.title(),
-        }
-    }
-
     pub(super) fn can_store_client_restore(&self) -> bool {
         match self.protocol {
             ManagedWindowProtocol::Xdg(toplevel) => toplevel.is_initial_configure_sent(),
