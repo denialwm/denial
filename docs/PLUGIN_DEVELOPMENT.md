@@ -561,8 +561,8 @@ or `ShellMediaServices` for playback controls. The supplied `ShellServices` bund
 implements all of them, so existing plugin calls remain valid.
 
 `ShellAudioServices` supplies output volume, whether an audio service has
-reported it (`volumeAvailable`; show the volume as unavailable until then) and
-begin/change/commit interactions;
+reported it (`volumeAvailable`; show the volume as unavailable until then),
+begin/change/commit interactions, and muting;
 `ShellConnectivityServices` supplies the connected Wi-Fi network and its current
 signal strength. `controls.dart` exposes the shared themed `RangeBar`,
 `VerticalRangeBar` and `WifiStatusIcon` for consistent desktop/mobile controls.
@@ -579,6 +579,27 @@ Pub dependencies, so plugins and standalone clients need no runtime asset copies
 New plugin-owned assets belong in that plugin's manifest and package namespace.
 For low-level analysis use `tools/denial-pc plugin-check`: upstream Flutter's cached
 `dart:ui` declarations do not contain Denial's native window-plane API.
+
+## Control sound and microphones
+
+`state.dart` has one provider each for what plays, the outputs and the
+microphones:
+
+```dart
+final apps = ref.watch(appAudioProvider).streams;
+final controller = ref.read(appAudioProvider.notifier);
+controller.setMuted(apps.first.id, true); // keeps its level
+controller.sendTo(apps.first.id, ref.read(audioDevicesProvider).devices.last);
+
+final microphones = ref.watch(microphonesProvider);
+final recording = microphones?.recordings.map((app) => app.name);
+ref.read(microphonesProvider.notifier).setMuted(true);
+```
+
+`AppAudioStream.appId` is the app id of the window the sound comes from, so it
+matches `DenialWindow.appId` and `buildApplicationIcon` takes it. It is what the
+app calls itself when it has no window. Call `appAudioProvider.notifier.refresh`
+before the first use: the list is empty until something asks for it.
 
 ## Place and drag windows
 

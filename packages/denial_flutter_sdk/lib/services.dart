@@ -132,6 +132,10 @@ abstract interface class ShellAudioServices {
   /// Whether an audio service has reported the volume. Until it has, show the
   /// volume as unavailable: interactions are ignored.
   ProviderListenable<bool> get volumeAvailable;
+
+  /// Whether the output is muted. Muting keeps [volume] as it is.
+  ProviderListenable<bool> get muted;
+  void setMuted(bool value);
   void beginVolumeInteraction();
   void setVolume(double value);
   void commitVolume(double value);

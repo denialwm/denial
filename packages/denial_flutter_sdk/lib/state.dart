@@ -10,6 +10,8 @@ export 'src/state/app_audio.dart'
     show AppAudioController, AppAudioState, appAudioProvider;
 export 'src/state/audio_devices.dart'
     show AudioDevicesController, AudioDevicesState, audioDevicesProvider;
+export 'src/state/microphones.dart'
+    show MicrophonesController, microphonesProvider;
 export 'src/state/authentication.dart'
     show
         AuthenticationController,

@@ -104,6 +104,7 @@ class AudioDevicesController extends Notifier<AudioDevicesState>
       devices: List<AudioOutputDevice>.unmodifiable(
         state.devices.map(
           (device) => AudioOutputDevice(
+            id: device.id,
             name: device.name,
             description: device.description,
             active: device.name == name,

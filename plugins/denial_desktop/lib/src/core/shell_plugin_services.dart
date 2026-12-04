@@ -292,6 +292,12 @@ final class DesktopShellServices implements ShellServices {
   @override
   ProviderListenable<WifiNetwork?> get connectedWifi => _connectedWifi;
   @override
+  ProviderListenable<bool> get muted =>
+      quickSettingsProvider.select((state) => state.muted);
+  @override
+  void setMuted(bool value) =>
+      ref.read(quickSettingsProvider.notifier).setMuted(value);
+  @override
   void beginVolumeInteraction() =>
       ref.read(quickSettingsProvider.notifier).beginVolumeInteraction();
   @override

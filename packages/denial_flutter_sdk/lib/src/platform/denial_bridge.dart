@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/services.dart';
 
 import '../input/input_layout.dart';
+import '../models/audio.dart';
 import '../models/denial_cursor_state.dart';
 import '../models/denial_drag_icon.dart';
 import '../models/denial_pet.dart';
@@ -86,6 +87,7 @@ class DenialBridge {
       'denial/audio_state': _audio.handleState,
       'denial/audio_streams_state': _audio.handleStreams,
       'denial/audio_devices_state': _audio.handleDevices,
+      'denial/audio_inputs_state': _audio.handleInputs,
       'denial/brightness_state': _brightness.handleBrightnessState,
       'denial/software_dimming_state': _brightness.handleSoftwareDimmingState,
       denialUiDevelopmentStateChannel: _session.handleDevelopmentState,
@@ -744,6 +746,20 @@ class DenialBridge {
   void requestAudioDevices() => _audio.requestAudioDevices();
 
   void setAudioDevice(String name) => _audio.setAudioDevice(name);
+
+  void setAudioMuted(AudioMuteTarget target, bool muted, {int streamId = 0}) =>
+      _audio.setMuted(target, muted, streamId: streamId);
+
+  void setAudioStreamDevice(int streamId, String name) =>
+      _audio.setStreamDevice(streamId, name);
+
+  Stream<AudioInputState> get audioInputs => _audio.inputs;
+
+  void requestAudioInputs() => _audio.requestInputs();
+
+  void setAudioInputDevice(String name) => _audio.setInputDevice(name);
+
+  void setAudioInputLevel(int percent) => _audio.setInputLevel(percent);
 
   void dispose() {
     if (_context.platform.isDisposed) return;

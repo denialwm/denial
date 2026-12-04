@@ -8,7 +8,12 @@ export 'package:denial_sdk/system.dart'
     show MprisPlaybackState, MprisPlaybackStatus;
 
 export 'src/models/audio.dart'
-    show AppAudioStream, AudioLevelState, AudioOutputDevice;
+    show
+        AppAudioStream,
+        AudioDevice,
+        AudioInputState,
+        AudioLevelState,
+        AudioOutputDevice;
 export 'src/models/logind.dart'
     show
         LogindAction,

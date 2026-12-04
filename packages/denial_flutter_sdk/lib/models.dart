@@ -9,7 +9,12 @@ export 'package:denial_sdk/windows.dart' show DenialWindowAction;
 export 'panels.dart' show PanelEdge;
 export 'src/models/app_launch_request.dart' show AppLaunchRequest;
 export 'src/models/audio.dart'
-    show AppAudioStream, AudioLevelState, AudioOutputDevice;
+    show
+        AppAudioStream,
+        AudioDevice,
+        AudioInputState,
+        AudioLevelState,
+        AudioOutputDevice;
 export 'src/models/clipboard_history.dart'
     show
         ClipboardHistoryContentKind,
