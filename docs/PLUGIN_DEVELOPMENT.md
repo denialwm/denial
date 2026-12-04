@@ -601,6 +601,103 @@ matches `DenialWindow.appId` and `buildApplicationIcon` takes it. It is what the
 app calls itself when it has no window. Call `appAudioProvider.notifier.refresh`
 before the first use: the list is empty until something asks for it.
 
+## Control media players
+
+`ShellMediaServices.mediaPlayers` lists every player. Pass one's `serviceName` to
+`choosePlayer` and the shell's media controls follow it for as long as it runs;
+null goes back to the player that plays. `seek` moves within the current track
+when the player allows it:
+
+```dart
+final media = ref.read(services.mediaCommands);
+await media.choosePlayer(player.serviceName);
+await media.seek(const Duration(minutes: 1));
+```
+
+## Show windows that want attention
+
+`DenialWindow.wantsAttention` is true after an app asked for the user while
+another window had the focus, until its window is focused.
+
+## Add to the dashboard, quick settings, search and lock screen
+
+Each of these takes any number of contributions, and the reference desktop shows
+them all:
+
+| Contract | Library | What it adds |
+|---|---|---|
+| `ShellDashboardCard` | `dashboard.dart` | A card in the desktop's dashboard |
+| `ShellQuickTile` | `dashboard.dart` | A tile in the phone's quick settings |
+| `ShellLauncherSource` | `launcher.dart` | Results in the launcher's search |
+| `ShellLockWidget` | `lock_screen.dart` | A widget on the lock screen |
+
+Anyone can read the lock screen: show nothing private there.
+
+## Offer options in Settings
+
+Declare each option once, list it on a `ShellSettingsPage`, and watch it where it
+is used. Settings draws the page under Plugins and saves the values in Denial's
+settings document.
+
+```dart
+const showSeconds = SwitchOption('example_plugin.showSeconds');
+
+@Provides(ShellSettingsPage)
+final class ExampleSettings implements ShellSettingsPage {
+  const ExampleSettings();
+
+  @override
+  String get id => 'example_plugin.settings';
+  @override
+  String title(BuildContext context) => 'Example';
+  @override
+  List<SettingsRow> rows(BuildContext context) => const [
+    SettingsRow(showSeconds, label: 'Show seconds'),
+  ];
+}
+
+// In a ConsumerWidget:
+final seconds = showSeconds.watch(ref);
+```
+
+`SliderOption`, `ChoiceOption` and `TextOption` work the same way. All of them
+are in `plugin_settings.dart`.
+
+## Choose where new windows open
+
+`ShellWindowRules` in `window_rules.dart` gives the compositor rules it applies
+as a window opens:
+
+```dart
+@Provides(ShellWindowRules)
+final class ExampleRules implements ShellWindowRules {
+  const ExampleRules();
+
+  @override
+  List<WindowRule> watch(WidgetRef ref) => const [
+    WindowRule(appId: 'mpv', floating: true, size: Size(960, 540)),
+    WindowRule(appId: 'discord', output: 'DP-2', workspace: 3, follow: false),
+  ];
+}
+```
+
+The first rule that matches counts. Phones ignore them.
+
+## Take files dragged from an application
+
+Put an `ApplicationDropTarget` from `drops.dart` in a surface that takes input:
+
+```dart
+ApplicationDropTarget(
+  mimeTypes: const ['text/uri-list'],
+  onDrop: (drop) => open(drop.uris),
+  builder: (context, hovered) => Shelf(highlighted: hovered),
+)
+```
+
+The application keeps what it dragged. Drags from X11 applications and drags by
+touch do not reach the shell.
+
 ## Place and drag windows
 
 A shell says where a window belongs and the compositor turns that into pixels.
