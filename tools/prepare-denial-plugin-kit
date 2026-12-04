@@ -276,7 +276,8 @@ def main():
     sdk = output / 'flutter'
     dart_version = (flutter / 'bin/cache/dart-sdk/version').read_text().strip()
     dart_major, dart_minor, *_ = map(int, dart_version.split('.')[:3])
-    dart_constraint = f'>={dart_major}.{dart_minor}.0 <{dart_major + 1}.0.0'
+    # The engine reads only the kernel format of its own Dart's minor version.
+    dart_constraint = f'>={dart_major}.{dart_minor}.0 <{dart_major}.{dart_minor + 1}.0'
     for path in ['AUTHORS', 'LICENSE', 'PATENT_GRANT', 'bin/internal',
                  'bin/cache/artifacts/material_fonts',
                  'packages/flutter/lib', 'packages/flutter/pubspec.yaml', 'packages/flutter/LICENSE',

@@ -19,12 +19,10 @@ sudo pacman -S denial-plugin-manager
 ```
 
 The package includes Denial's matching Flutter tools, public SDK sources,
-generated protocol package, and release compiler inputs. It uses a compatible
-system Dart SDK instead of shipping a private copy. The Arch package declares
-`dart` as a dependency. On package formats without a suitable native Dart
-package, install Dart with the system's supported package source and make sure
-`dart` is available in `PATH`. Plugins shows an install warning when Dart is
-missing and a compatibility warning when its version does not match Denial.
+generated protocol package, release compiler inputs, and the Dart that Denial's
+engine was built with: the engine does not load what another Dart version
+compiles. On Alpine the package uses the `dart` in `PATH`; Plugins shows a warning
+when it is missing or its version does not match Denial.
 
 On native Linux packages the installed kit is at
 `/usr/lib/denial/plugin-build-kit`; Nix and source builds locate it through
@@ -186,7 +184,7 @@ Create `.vscode/settings.json` in the plugin project. Replace
 ```
 
 For another editor, select those same Flutter and Dart SDK directories in its
-language-server settings. The Dart SDK is the compatible system installation;
+language-server settings. The Dart SDK is the one Denial installs;
 the Flutter path is Denial's prepared compiler kit with its generated `dart:ui`
 declarations. An unrelated system Flutter installation can report missing Denial APIs.
 Reload the editor's analysis server after changing SDK paths.

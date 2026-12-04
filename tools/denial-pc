@@ -950,7 +950,7 @@ print(json.dumps(dict(zip(
             "$LOCAL_ENGINE_TARGET" "$DENIAL_FLUTTER_PLATFORM")"
     fi
     # A build kit runs this SDK's Dart here; an installed package runs the
-    # Dart on PATH.
+    # one it carries.
     local kit_dart=''
     ((DENIAL_CROSS)) || kit_dart="$dart"
     python3 - "$BUILD_ROOT/plugin-manager" "$RUST_RELEASE/denialctl" \
@@ -1019,6 +1019,13 @@ build_plugin_kit() (
     fi
     ln -s "build-kits/$kit_id" "$staging/build-kit"
     mv -Tf -- "$staging/build-kit" "$BUILD_ROOT/plugin-manager/build-kit"
+    # The packages carry the target's build of the engine's own Dart.
+    local checkout="$FLUTTER_SDK_ROOT" dart
+    ((!FLUTTER_SDK_MANAGED)) || checkout="$FLUTTER_ENGINE_CACHE_ROOT/checkout"
+    dart="$checkout/engine/src/flutter/prebuilts/$DENIAL_FLUTTER_PLATFORM/dart-sdk"
+    cmp -s -- "$dart/revision" "$FLUTTER_SDK_ROOT/bin/cache/dart-sdk/revision" \
+        || die "the engine checkout's $DENIAL_FLUTTER_PLATFORM Dart SDK is missing or not the engine's: $dart"
+    ln -sfn -- "$dart" "$BUILD_ROOT/plugin-manager/dart-sdk"
     # A release shell is the Denial this kit builds plugins for.
     if ((FLUTTER_SDK_MANAGED)); then
         require_file "$BUNDLE/lib/libapp.so"

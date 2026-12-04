@@ -70,10 +70,10 @@ Summary:        Plugin development and composition tools for Denial
 License:        GPL-3.0-or-later
 Requires:       denial = %{version}-%{release}
 Requires:       git
+Requires:       which
 
 %description -n denial-plugin-manager
 Installs the plugin backend and Denial's compiler kit for Settings' Plugins page.
-A compatible Dart SDK must be available in PATH before compiling plugins.
 
 %prep
 
@@ -94,6 +94,7 @@ test -x %{buildroot}/usr/bin/denial-settings
 test -x %{buildroot}/usr/bin/denial-plugins
 test -f %{buildroot}/usr/bin/denial-plugins.installation.json
 test -f %{buildroot}/usr/lib/denial/plugin-build-kit/kit.json
+test -x %{buildroot}/usr/lib/denial/dart-sdk/bin/dart
 test -f %{buildroot}/usr/lib/denial/flutter/lib/libapp.so
 test -f %{buildroot}/usr/lib/denial/flutter/lib/libflutter_engine.so
 test -x %{buildroot}/usr/lib/denial-apps/settings
@@ -167,6 +168,7 @@ fi
 %files -n denial-plugin-manager
 /usr/bin/denial-plugins
 /usr/bin/denial-plugins.installation.json
+/usr/lib/denial/dart-sdk
 /usr/lib/denial/plugin-build-kit
 /usr/share/doc/denial-plugin-manager
 %license /usr/share/licenses/denial-plugin-manager/*

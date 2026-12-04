@@ -320,12 +320,8 @@ validate_plugin_manager_package() (
     printf 'package-denial-arch: Plugin Manager build kit is missing\n' >&2
     return 1
   }
-  [[ ! -e "$validation_root/usr/lib/denial/plugin-build-kit/flutter/bin/cache/dart-sdk" ]] || {
-    printf 'package-denial-arch: Plugin Manager embeds the Dart SDK\n' >&2
-    return 1
-  }
-  grep -Fqx 'depend = dart' "$validation_root/.PKGINFO" || {
-    printf 'package-denial-arch: Plugin Manager does not require dart\n' >&2
+  [[ -x "$validation_root/usr/lib/denial/dart-sdk/bin/dart" ]] || {
+    printf 'package-denial-arch: Plugin Manager lacks its Dart SDK\n' >&2
     return 1
   }
   grep -Fqx "depend = denial=$package_version-$PACKAGE_RELEASE" \

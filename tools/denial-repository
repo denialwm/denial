@@ -270,8 +270,8 @@ check_package_set() {
           || fail "unexpected Plugin Manager package version: $package_version"
         grep -Fqx "depend = denial=${release_version}-1" <<<"$package_info" \
           || fail 'Plugin Manager package does not require matching Denial'
-        grep -Fqx 'depend = dart' <<<"$package_info" \
-          || fail 'Plugin Manager package does not require Dart'
+        bsdtar -tf "$package" usr/lib/denial/dart-sdk/bin/dart >/dev/null 2>&1 \
+          || fail 'Plugin Manager package does not bring its Dart'
         plugin_manager_packages=$((plugin_manager_packages + 1))
         ;;
       *)

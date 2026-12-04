@@ -15,7 +15,7 @@ Outputs are written below
 
 The two required desktop packages are `denial-flutter-engine` and `denial`.
 `denial-plugin-manager` is an optional third package for plugin development and
-installation; it checks for the compatible Dart SDK in `PATH`. Install a
+installation; it carries the Dart that Denial's engine was built with. Install a
 locally built pair together so Zypper can resolve their exact version lock:
 
 ```sh

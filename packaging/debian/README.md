@@ -15,7 +15,7 @@ default.
 
 The two required desktop packages are `denial-flutter-engine` and `denial`.
 `denial-plugin-manager` is an optional third package for plugin development and
-installation; it checks for the compatible Dart SDK in `PATH`. Clean
+installation; it carries the Dart that Denial's engine was built with. Clean
 Debian package installation, reinstall, configuration preservation, and a
 real GDM session are recorded in [VALIDATION.md](VALIDATION.md).
 

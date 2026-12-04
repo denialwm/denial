@@ -154,6 +154,11 @@ package() {
 		--add-needed libdenial-resolver-bridge.so.0 \
 		--add-needed libdenial-pthread-stack.so.0 \
 		"$pkgdir/usr/bin/denial-plugins"
+	# The engine's Dart is a glibc build; Alpine runs the dart in PATH.
+	rm -rf "$pkgdir/usr/lib/denial/dart-sdk" \
+		"$pkgdir/usr/share/licenses/denial-plugin-manager/LICENSE.dart"
+	sed -i 's|"dart":"[^"]*",||' \
+		"$pkgdir/usr/bin/denial-plugins.installation.json"
 	python3 "$srcdir/denial-plugin-kit-adapt.py" \
 		"$pkgdir/usr/lib/denial/plugin-build-kit"
 

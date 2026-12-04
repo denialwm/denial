@@ -194,16 +194,13 @@ for package in "${packages[@]}"; do
       plugin_manager_arch_package="$package"
       test "$package_filename" = \
         "denial-plugin-manager-${package_version}-${architecture}.pkg.tar.zst"
-      grep -Fxq 'depend = dart' <<<"$package_info"
       grep -Fxq "depend = denial=${denial_version}" \
         <<<"$package_info"
       bsdtar -tf "$package" | grep -Fxq usr/bin/denial-plugins
       bsdtar -tf "$package" \
         | grep -Fxq usr/lib/denial/plugin-build-kit/kit.json
-      if bsdtar -tf "$package" \
-          | grep -q '^usr/lib/denial/plugin-build-kit/flutter/bin/cache/dart-sdk/'; then
-        fail "Plugin Manager package embeds Dart: $package"
-      fi
+      bsdtar -tf "$package" \
+        | grep -Fxq usr/lib/denial/dart-sdk/bin/dart
       ;;
     *)
       fail "unexpected package name: $package_name"
