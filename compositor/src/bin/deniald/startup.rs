@@ -111,7 +111,7 @@ fn wait_for_seat_activation(
 
 /// Card and render-node aliases share one physical sysfs device. Paths and
 /// DRM minor numbers identify nodes, not GPU ownership.
-fn physical_drm_identity(path: &Path) -> Result<std::path::PathBuf, Box<dyn Error>> {
+pub(super) fn physical_drm_identity(path: &Path) -> Result<std::path::PathBuf, Box<dyn Error>> {
     let device = std::fs::metadata(path)?.rdev();
     let (major, minor) = (libc::major(device), libc::minor(device));
     Ok(std::fs::canonicalize(format!(

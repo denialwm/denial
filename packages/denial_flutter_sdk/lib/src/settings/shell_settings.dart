@@ -129,6 +129,7 @@ class ShellAppearanceSettings {
     this.applicationThemingEnabled = true,
     this.liquidAnimations = true,
     this.appsRealGlass = true,
+    this.windowTransparencyAccepted = false,
     this.homeLabelSize = defaultHomeLabelSize,
     this.focusedWindowBorderEnabled = true,
     this.focusedWindowOpacity = 1,
@@ -169,6 +170,11 @@ class ShellAppearanceSettings {
   /// default.
   final bool appsRealGlass;
 
+  /// Whether the user accepted, in Settings, that translucent windows are heavy
+  /// on a machine with little memory. Until then the window opacity does not
+  /// apply there (`appearance.windowTransparencyAccepted`).
+  final bool windowTransparencyAccepted;
+
   /// The text size of the names under a phone's home screen and drawer icons
   /// (`appearance.homeLabelSize`).
   final double homeLabelSize;
@@ -203,6 +209,7 @@ class ShellAppearanceSettings {
     bool? applicationThemingEnabled,
     bool? liquidAnimations,
     bool? appsRealGlass,
+    bool? windowTransparencyAccepted,
     double? homeLabelSize,
     bool? focusedWindowBorderEnabled,
     double? focusedWindowOpacity,
@@ -233,6 +240,8 @@ class ShellAppearanceSettings {
           applicationThemingEnabled ?? this.applicationThemingEnabled,
       liquidAnimations: liquidAnimations ?? this.liquidAnimations,
       appsRealGlass: appsRealGlass ?? this.appsRealGlass,
+      windowTransparencyAccepted:
+          windowTransparencyAccepted ?? this.windowTransparencyAccepted,
       homeLabelSize: homeLabelSize ?? this.homeLabelSize,
       focusedWindowBorderEnabled:
           focusedWindowBorderEnabled ?? this.focusedWindowBorderEnabled,
@@ -265,6 +274,7 @@ class ShellAppearanceSettings {
         other.applicationThemingEnabled == applicationThemingEnabled &&
         other.liquidAnimations == liquidAnimations &&
         other.appsRealGlass == appsRealGlass &&
+        other.windowTransparencyAccepted == windowTransparencyAccepted &&
         other.homeLabelSize == homeLabelSize &&
         other.focusedWindowBorderEnabled == focusedWindowBorderEnabled &&
         other.focusedWindowOpacity == focusedWindowOpacity &&
@@ -293,6 +303,7 @@ class ShellAppearanceSettings {
       applicationThemingEnabled,
       liquidAnimations,
       appsRealGlass,
+      windowTransparencyAccepted,
       homeLabelSize,
     ),
     focusedWindowBorderEnabled,
@@ -1434,6 +1445,11 @@ class ShellSettings {
       if (appearance.appsRealGlass != before.appsRealGlass) {
         section['appsRealGlass'] = appearance.appsRealGlass;
       }
+      if (appearance.windowTransparencyAccepted !=
+          before.windowTransparencyAccepted) {
+        section['windowTransparencyAccepted'] =
+            appearance.windowTransparencyAccepted;
+      }
       if (appearance.homeLabelSize != before.homeLabelSize) {
         section['homeLabelSize'] = appearance.homeLabelSize;
       }
@@ -1711,6 +1727,7 @@ class ShellSettings {
         'applicationThemingEnabled': appearance.applicationThemingEnabled,
         'liquidAnimations': appearance.liquidAnimations,
         'appsRealGlass': appearance.appsRealGlass,
+        'windowTransparencyAccepted': appearance.windowTransparencyAccepted,
         'homeLabelSize': appearance.homeLabelSize,
         'focusedWindowBorderEnabled': appearance.focusedWindowBorderEnabled,
         'focusedWindowOpacity': appearance.focusedWindowOpacity,
@@ -1940,6 +1957,10 @@ class ShellSettings {
         appsRealGlass: appearanceJson['appsRealGlass'] is bool
             ? appearanceJson['appsRealGlass'] as bool
             : defaults.appearance.appsRealGlass,
+        windowTransparencyAccepted:
+            appearanceJson['windowTransparencyAccepted'] is bool
+            ? appearanceJson['windowTransparencyAccepted'] as bool
+            : defaults.appearance.windowTransparencyAccepted,
         homeLabelSize: _number(
           appearanceJson['homeLabelSize'],
           defaults.appearance.homeLabelSize,

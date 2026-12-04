@@ -47,6 +47,7 @@ void main() {
         focusedWindowBorderEnabled: false,
         focusedWindowOpacity: 0.96,
         unfocusedWindowOpacity: 0.72,
+        windowTransparencyAccepted: true,
         cursorSize: 44,
         homeLabelSize: 16,
         cursorThemeId: 'imported-theme-sha256',

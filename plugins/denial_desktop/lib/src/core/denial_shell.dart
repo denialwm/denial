@@ -124,6 +124,10 @@ class DenialShell extends ConsumerWidget {
         : appearance.colorSchemePreference.effectiveBrightness ==
               Brightness.light;
     final colors = light ? ShellColorScheme.light : ShellColorScheme.dark;
+    // deniald sets it where translucent windows are too heavy for the memory.
+    final opaqueWindows =
+        !appearance.windowTransparencyAccepted &&
+        ref.watch(startupEnvironmentProvider).flag('DENIAL_OPAQUE_WINDOWS');
     final theme = ShellThemeData(
       colors: colors,
       accent: accent,
@@ -137,8 +141,10 @@ class DenialShell extends ConsumerWidget {
       backdropBlurOpacityThreshold: appearance.backdropBlurOpacityThreshold,
       glass: appearance.glass,
       focusedWindowBorderEnabled: appearance.focusedWindowBorderEnabled,
-      focusedWindowOpacity: appearance.focusedWindowOpacity,
-      unfocusedWindowOpacity: appearance.unfocusedWindowOpacity,
+      focusedWindowOpacity: opaqueWindows ? 1 : appearance.focusedWindowOpacity,
+      unfocusedWindowOpacity: opaqueWindows
+          ? 1
+          : appearance.unfocusedWindowOpacity,
       liquidAnimations: appearance.liquidAnimations,
     );
     final scene = effectivePresentation == ReferenceShellProfile.mobile
