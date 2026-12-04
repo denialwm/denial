@@ -185,3 +185,61 @@ fn brightness_attribute_receives_one_complete_numeric_write() {
         assert_eq!(attribute.0, [value]);
     }
 }
+
+#[test]
+fn fallback_provider_is_not_queried_for_backlight_controlled_outputs() {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+
+    struct FixedProvider {
+        connector: &'static str,
+        level: f64,
+        probed: Arc<AtomicBool>,
+    }
+    impl BrightnessProvider for FixedProvider {
+        fn name(&self) -> &'static str {
+            "test"
+        }
+        fn controls(&mut self, connector: &str) -> bool {
+            self.probed.store(true, Ordering::Relaxed);
+            connector == self.connector
+        }
+        fn read(&mut self, _connector: &str) -> Result<f64, String> {
+            Ok(self.level)
+        }
+        fn set(&mut self, _connector: &str, level: f64) -> Result<(), String> {
+            self.level = level;
+            Ok(())
+        }
+    }
+
+    let backlight_probed = Arc::new(AtomicBool::new(false));
+    let ddc_probed = Arc::new(AtomicBool::new(false));
+    let mut providers = BrightnessProviders {
+        providers: vec![
+            Box::new(FixedProvider {
+                connector: "DSI-1",
+                level: 0.5,
+                probed: Arc::clone(&backlight_probed),
+            }),
+            Box::new(FixedProvider {
+                connector: "DP-1",
+                level: 0.7,
+                probed: Arc::clone(&ddc_probed),
+            }),
+        ],
+        desired: HashMap::new(),
+        failure_latched: HashMap::new(),
+        dimmed: HashMap::new(),
+    };
+    let (tx, _rx) = std::sync::mpsc::sync_channel(8);
+    let events = SystemControlEventSender::new(tx, Arc::new(AtomicBool::new(false)));
+
+    providers.read("DSI-1", 1, &events);
+    providers.set("DSI-1", 1, 0.8, &events);
+    assert!(backlight_probed.load(Ordering::Relaxed));
+    assert!(!ddc_probed.load(Ordering::Relaxed));
+
+    providers.read("DP-1", 2, &events);
+    assert!(ddc_probed.load(Ordering::Relaxed));
+}

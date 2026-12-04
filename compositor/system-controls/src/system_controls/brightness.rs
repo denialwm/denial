@@ -29,12 +29,21 @@ impl BrightnessProviders {
         let mut failures = Vec::new();
 
         match BacklightWorker::start() {
-            Ok(provider) => providers.push(Box::new(provider)),
-            Err(error) => failures.push(format!("kernel backlight: {error}")),
-        }
-        match DdcWorker::start() {
-            Ok(provider) => providers.push(Box::new(provider)),
-            Err(error) => failures.push(format!("DDC/CI: {error}")),
+            Ok(provider) => {
+                providers.push(Box::new(provider));
+                // Defer libddcutil until an output is not controlled by a
+                // kernel backlight: ddca_init2 spawns libddcutil's 2 Hz
+                // sleep_watch_thread unconditionally, so phones and laptops
+                // without external monitors avoid loading it at all.
+                providers.push(Box::new(DdcWorker::lazy()));
+            }
+            Err(error) => {
+                failures.push(format!("kernel backlight: {error}"));
+                match DdcWorker::start() {
+                    Ok(provider) => providers.push(Box::new(provider)),
+                    Err(ddc_error) => failures.push(format!("DDC/CI: {ddc_error}")),
+                }
+            }
         }
 
         if providers.is_empty() {
@@ -746,12 +755,12 @@ fn connector_for_stable_display(
     matches.next().is_none().then(|| connector.name.clone())
 }
 
-struct DdcWorker {
+struct DdcActive {
     api: DdcApi,
     displays: HashMap<String, DdcDisplayRef>,
 }
 
-impl DdcWorker {
+impl DdcActive {
     fn start() -> Result<Self, String> {
         let api = DdcApi::load()?;
         // DDCA_SYSLOG_NEVER=0 and DISABLE_CONFIG_FILE=1 keep this embedded
@@ -764,18 +773,18 @@ impl DdcWorker {
                 api.describe_status(status)
             ));
         }
-        let mut worker = Self {
+        let mut active = Self {
             api,
             displays: HashMap::new(),
         };
-        let outputs = worker
+        let outputs = active
             .refresh_displays(false)
-            .map_or(0, |()| worker.displays.len());
+            .map_or(0, |()| active.displays.len());
         info!(
             outputs,
             "Denial brightness registered the native DDC/CI provider"
         );
-        Ok(worker)
+        Ok(active)
     }
 
     fn refresh_displays(&mut self, redetect: bool) -> Result<(), String> {
@@ -891,21 +900,69 @@ impl DdcWorker {
     }
 }
 
+enum DdcState {
+    Uninitialized,
+    Ready(DdcActive),
+    Unavailable,
+}
+
+struct DdcWorker {
+    state: DdcState,
+}
+
+impl DdcWorker {
+    fn lazy() -> Self {
+        Self {
+            state: DdcState::Uninitialized,
+        }
+    }
+
+    fn start() -> Result<Self, String> {
+        Ok(Self {
+            state: DdcState::Ready(DdcActive::start()?),
+        })
+    }
+
+    fn active(&mut self) -> Option<&mut DdcActive> {
+        if matches!(self.state, DdcState::Uninitialized) {
+            match DdcActive::start() {
+                Ok(active) => self.state = DdcState::Ready(active),
+                Err(error) => {
+                    info!(
+                        unavailable = %format!("DDC/CI: {error}"),
+                        "some brightness providers are unavailable"
+                    );
+                    self.state = DdcState::Unavailable;
+                }
+            }
+        }
+        match &mut self.state {
+            DdcState::Ready(active) => Some(active),
+            DdcState::Uninitialized | DdcState::Unavailable => None,
+        }
+    }
+}
+
 impl BrightnessProvider for DdcWorker {
     fn name(&self) -> &'static str {
         "DDC/CI"
     }
 
     fn controls(&mut self, connector: &str) -> bool {
-        self.display(connector).is_some()
+        self.active()
+            .is_some_and(|active| active.display(connector).is_some())
     }
 
     fn read(&mut self, connector: &str) -> Result<f64, String> {
-        self.read_level(connector)
+        self.active()
+            .ok_or_else(|| "DDC/CI provider is unavailable".to_owned())?
+            .read_level(connector)
     }
 
     fn set(&mut self, connector: &str, level: f64) -> Result<(), String> {
-        self.set_level(connector, level)
+        self.active()
+            .ok_or_else(|| "DDC/CI provider is unavailable".to_owned())?
+            .set_level(connector, level)
     }
 }
 
