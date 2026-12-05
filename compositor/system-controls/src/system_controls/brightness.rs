@@ -632,6 +632,17 @@ fn discover_backlights(backlight_root: &Path, drm_root: &Path) -> HashMap<String
     displays
 }
 
+/// Reads the current raw kernel backlight code for an internal connector, if one
+/// is unambiguously attached.
+pub fn read_backlight_raw(connector: &str) -> Option<u32> {
+    let displays = discover_backlights(
+        Path::new("/sys/class/backlight"),
+        Path::new("/sys/class/drm"),
+    );
+    let device = displays.get(connector)?;
+    read_u32(&device.path.join("brightness")).ok()
+}
+
 type DdcDisplayRef = *mut c_void;
 type DdcDisplayHandle = *mut c_void;
 

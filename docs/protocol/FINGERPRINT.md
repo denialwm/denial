@@ -43,6 +43,14 @@ Enable presentation with a root-owned, non-writable-by-others regular file at
 (508,2338,204,204), connector HBM value 2 for fingerprint illumination and 0
 for normal mode. Global maximum backlight is not a fallback. This board path
 checks the panel identity through `/sys/class/drm/card0-DSI-1/panelName`.
+For OLED panels whose hardware fingerprint HBM command brightens the entire
+display rather than a local window, the profile may also include a sorted
+`dim_layer` array of `[raw_brightness, alpha]` pairs (`alpha` 0..=255): while
+acquiring on a lit screen, Denial reads the panel's current raw backlight code,
+interpolates the table, and draws a translucent black scrim behind the
+fingerprint target for the HBM window so only the sensor circle shines at full
+HBM brightness. HBM comes on with the first dimmed frame and goes off as the
+contact stops.
 
 The hardware profile and illumination backend are the device-specific parts.
 Additional panels need validated profiles/backends; the protocol and fprintd

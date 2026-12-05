@@ -92,6 +92,13 @@ class _FingerprintStageState extends State<FingerprintStage> {
                   Positioned.fromRect(
                     rect: _blackRect,
                     child: const ColoredBox(color: Color(0xff000000)),
+                  )
+                else if (scene.dimAlpha > 0)
+                  Positioned.fromRect(
+                    rect: scene.output,
+                    child: ColoredBox(
+                      color: Color.fromRGBO(0, 0, 0, scene.dimAlpha),
+                    ),
                   ),
                 if (scene.texture case final texture?)
                   Positioned.fromRect(

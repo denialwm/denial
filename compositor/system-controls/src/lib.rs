@@ -896,6 +896,7 @@ mod call_volume;
 mod session;
 
 use audio::run_audio_worker;
+pub use brightness::read_backlight_raw;
 use brightness::run_brightness_worker;
 #[cfg(feature = "flutter")]
 use session::{run_session_worker, run_sleep_monitor};

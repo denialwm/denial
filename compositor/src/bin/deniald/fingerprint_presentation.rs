@@ -88,6 +88,10 @@ pub(super) struct Profile {
     illumination_on: u64,
     #[serde(default)]
     illumination_off: u64,
+    /// Optional piecewise-linear [raw_brightness, alpha_0_to_255] dim-layer
+    /// table for OLED panels whose fingerprint HBM brightens the whole screen.
+    #[serde(default)]
+    dim_layer: Vec<[u32; 2]>,
 }
 
 impl Profile {
@@ -119,10 +123,35 @@ impl Profile {
                 && (!self.illumination_property.is_empty()
                     || self.illumination_on != 0
                     || self.illumination_off != 0))
+            || self.dim_layer.len() > 64
+            || self.dim_layer.iter().any(|&[_, alpha]| alpha > 255)
+            || !self.dim_layer.windows(2).all(|w| w[1][0] > w[0][0])
         {
             return Err("invalid fingerprint profile geometry or illumination policy");
         }
         Ok(())
+    }
+
+    /// The dim layer's opacity at a raw backlight level: the table's value,
+    /// interpolated between its entries and held beyond its ends.
+    fn dim_alpha(&self, brightness: u32) -> u8 {
+        let (Some(&[first, first_alpha]), Some(&[last, last_alpha])) =
+            (self.dim_layer.first(), self.dim_layer.last())
+        else {
+            return 0;
+        };
+        if brightness <= first {
+            return first_alpha as u8;
+        }
+        if brightness >= last {
+            return last_alpha as u8;
+        }
+        let upper = self.dim_layer.partition_point(|&[b, _]| b < brightness);
+        let [b0, a0] = self.dim_layer[upper - 1];
+        let [b1, a1] = self.dim_layer[upper];
+        let t = f64::from(brightness - b0) / f64::from(b1 - b0);
+        let alpha = f64::from(a0) + (f64::from(a1) - f64::from(a0)) * t;
+        alpha.round() as u8
     }
 
     fn load(path: &Path) -> Result<Self, Box<dyn Error>> {
@@ -351,6 +380,7 @@ impl Dispatch<DenialFingerprintSessionV1, ()> for RuntimeState {
                         controller.retain_after_stop = true;
                         controller.hbm = None;
                         controller.prepared = false;
+                        controller.dim_alpha = 0;
                         controller.reveal_home = false;
                         controller.fade_target = false;
                     }
@@ -376,11 +406,21 @@ impl Dispatch<DenialFingerprintSessionV1, ()> for RuntimeState {
 struct IlluminationRestore {
     drm: DrmDeviceFd,
     control: IlluminationControl,
+    restored: bool,
 }
 
 impl IlluminationRestore {
-    fn restore(&self) -> std::io::Result<()> {
-        self.control.restore(&self.drm)
+    fn restore(&mut self) -> std::io::Result<()> {
+        if self.restored {
+            return Ok(());
+        }
+        self.control.restore(&self.drm)?;
+        self.restored = true;
+        Ok(())
+    }
+
+    fn disarm(&mut self) {
+        self.restored = true;
     }
 }
 
@@ -405,8 +445,9 @@ pub(super) struct Controller {
     prepared: bool,
     illumination_restore: Option<IlluminationRestore>,
     texture_registered: bool,
-    layout_key: Option<(u64, bool, bool, bool, bool)>,
+    layout_key: Option<(u64, bool, u8, bool, bool, bool)>,
     layout_epoch: u64,
+    dim_alpha: u8,
     reveal_home: bool,
     fade_target: bool,
     // Presentation-only pixels may bridge the brief fprintd/PAM handoff.
@@ -422,6 +463,7 @@ impl Controller {
         // Preparation belongs to a contact and its delegated capability. A
         // later client must supply its own descriptor before first present.
         self.prepared = false;
+        self.dim_alpha = 0;
         self.hbm = None;
         self.illumination_fd = None;
         Ok(())
@@ -443,6 +485,70 @@ impl Controller {
         }
     }
 
+    /// True while scanout must wait for the exact acknowledged fingerprint
+    /// layout (acquisition or screen-off black guard). Awake teardown drops
+    /// the gate so the first undimmed Flutter frame scans out immediately.
+    pub(super) fn strict_epoch_for(&self, output: OutputId) -> bool {
+        self.output == Some(output)
+            && (self.ambient_until.is_some()
+                || self.reveal_home
+                || (self.prepared
+                    && self
+                        .session
+                        .contact
+                        .as_ref()
+                        .is_some_and(|c| c.phase != Phase::Stopping)))
+    }
+
+    /// Volition submitted a frame. With a dim layer, global HBM comes on with
+    /// the first dimmed frame, inside its VSYNC window: a frame later, the
+    /// whole screen would flash bright.
+    pub(super) fn submitted(&mut self, output: OutputId, epoch: u64, drm: &DrmDevice) {
+        if self.output != Some(output)
+            || self.dim_alpha == 0
+            || epoch == 0
+            || epoch != self.layout_epoch
+        {
+            return;
+        }
+        let preparing = self
+            .session
+            .contact
+            .as_ref()
+            .is_some_and(|c| c.phase == Phase::Preparing && !c.illumination_enabled);
+        if let Some(control) = self.hbm.clone()
+            && preparing
+        {
+            self.light_panel(control, drm, "dimmed frame submitted");
+        }
+    }
+
+    /// Turns the panel's HBM on under a guard that restores it on every path,
+    /// and stops the contact when that fails. The contact counts as lit either
+    /// way: a failed ioctl may still have changed the hardware.
+    fn light_panel(&mut self, control: IlluminationControl, drm: &DrmDevice, moment: &str) -> bool {
+        self.illumination_restore = Some(IlluminationRestore {
+            drm: drm.device_fd().clone(),
+            control: control.clone(),
+            restored: false,
+        });
+        let result = control.enable(drm.device_fd());
+        if let Some(contact) = self.session.contact.as_mut() {
+            contact.illumination_enabled = true;
+        }
+        match result {
+            Ok(()) => {
+                info!(moment, "fingerprint local illumination enabled");
+                true
+            }
+            Err(error) => {
+                warn!(%error, moment, "fingerprint local illumination failed");
+                self.session.stop(StopReason::Unavailable);
+                false
+            }
+        }
+    }
+
     pub(super) fn presented(&mut self, output: OutputId, epoch: u64) {
         if self.output == Some(output) && epoch == self.layout_epoch && epoch != 0 {
             self.session.presented(self.session.epoch());
@@ -451,6 +557,7 @@ impl Controller {
 
     pub(super) fn independent_wake(&mut self) {
         self.ambient_until = None;
+        self.dim_alpha = 0;
         self.reveal_home = false;
         self.fade_target = false;
         self.visual_until = None;
@@ -544,11 +651,26 @@ impl Controller {
         contact.restore_off = !scanout.powered || self.ambient_until.is_some();
         if contact.restore_off {
             self.ambient_until = Some(Instant::now() + Duration::from_secs(3));
+            self.dim_alpha = 0;
+        } else if !profile.dim_layer.is_empty() {
+            match super::system_controls::read_backlight_raw(&profile.output) {
+                Some(raw) => self.dim_alpha = profile.dim_alpha(raw),
+                None => {
+                    warn!(
+                        output = %profile.output,
+                        "fingerprint dim_layer configured but backlight brightness is unavailable"
+                    );
+                    self.dim_alpha = 0;
+                }
+            }
+        } else {
+            self.dim_alpha = 0;
         }
         self.prepared = true;
         info!(
             serial = contact.serial,
             screen_off = contact.restore_off,
+            dim_alpha = self.dim_alpha,
             "fingerprint contact prepared"
         );
         Ok(!scanout.powered)
@@ -635,37 +757,22 @@ impl Controller {
             .as_ref()
             .is_some_and(|c| c.phase == Phase::Presented)
         {
-            let control = self
-                .hbm
-                .as_ref()
-                .ok_or("presented fingerprint lacks HBM control")?
-                .clone();
             let profile = self.profile.as_ref().unwrap();
-            self.illumination_restore = Some(IlluminationRestore {
-                drm: drm.device_fd().clone(),
-                control: control.clone(),
-            });
-            match control.enable(&drm.device_fd()) {
-                Ok(()) => {
-                    if !self.session.illumination_enabled(
-                        Instant::now(),
-                        Duration::from_millis(profile.settle_ms.into()),
-                    ) {
-                        if let Some(contact) = self.session.contact.as_mut() {
-                            contact.illumination_enabled = true;
-                        }
-                        self.session.stop(StopReason::Timeout);
-                    }
-                    info!("fingerprint local illumination enabled after image scanout");
-                }
-                Err(error) => {
-                    warn!(%error, "fingerprint local illumination failed");
-                    // An unsuccessful ioctl may have partially changed hardware.
-                    if let Some(contact) = self.session.contact.as_mut() {
-                        contact.illumination_enabled = true;
-                    }
-                    self.session.stop(StopReason::Unavailable);
-                }
+            let settle = Duration::from_millis(profile.settle_ms.into());
+            let lit = self
+                .session
+                .contact
+                .as_ref()
+                .is_some_and(|c| c.illumination_enabled);
+            let lit = lit || {
+                let control = self
+                    .hbm
+                    .clone()
+                    .ok_or("presented fingerprint lacks HBM control")?;
+                self.light_panel(control, drm, "image scanned out")
+            };
+            if lit && !self.session.illumination_enabled(Instant::now(), settle) {
+                self.session.stop(StopReason::Timeout);
             }
         }
         if let Some(serial) = self.session.ready(Instant::now()) {
@@ -680,6 +787,12 @@ impl Controller {
             .as_ref()
             .is_some_and(|c| c.phase == Phase::Stopping)
         {
+            let output_off = self.output.is_none_or(|id| {
+                scanouts
+                    .iter()
+                    .find(|s| s.output.id == id)
+                    .is_none_or(|s| !s.powered)
+            });
             if self.session.contact.as_ref().unwrap().illumination_enabled {
                 let control = self
                     .hbm
@@ -689,16 +802,12 @@ impl Controller {
                 // unconfirmed illumination state is never an acceptable fallback.
                 control.restore(&drm.device_fd())?;
                 // The guard also covers an early return or renderer failure.
-                self.illumination_restore.take();
+                if let Some(mut guard) = self.illumination_restore.take() {
+                    guard.disarm();
+                }
                 self.session.contact.as_mut().unwrap().illumination_enabled = false;
                 info!("fingerprint local illumination restored");
             }
-            let output_off = self.output.is_none_or(|id| {
-                scanouts
-                    .iter()
-                    .find(|s| s.output.id == id)
-                    .is_none_or(|s| !s.powered)
-            });
             let contact = self.session.contact.as_ref().unwrap();
             if contact.restore_off && !output_off {
                 self.ambient_until = Some(now + Duration::from_secs(3));
@@ -761,9 +870,15 @@ impl Controller {
                 .is_some_and(|c| c.phase != Phase::Stopping);
         let visible = acquiring || self.visual_until.is_some();
         let black = self.ambient_until.is_some();
+        let dim_alpha = if acquiring && !black {
+            self.dim_alpha
+        } else {
+            0
+        };
         let key = (
             self.session.epoch(),
             black,
+            dim_alpha,
             visible,
             self.reveal_home,
             self.fade_target,
@@ -809,6 +924,7 @@ impl Controller {
             crate::flutter_runtime::FingerprintLayout {
                 epoch: self.layout_epoch,
                 black,
+                dim_alpha: f64::from(dim_alpha) / 255.0,
                 image: visible,
                 reveal: self.reveal_home,
                 fade: self.fade_target,
@@ -938,6 +1054,37 @@ mod protocol_tests {
         assert!(controller.fade_target);
         assert!(!controller.reveal_home);
         assert!(controller.visual_until.is_some());
+    }
+
+    #[test]
+    fn dim_layer_validates_and_interpolates_brightness_table() {
+        let mut profile: Profile = serde_json::from_str(
+            r#"{
+                "sensor":"goodix-g3s", "output":"DSI-1", "panel_name":"samsung,ams643ag01",
+                "panel_width":1080, "panel_height":2400, "x":445, "y":2112,
+                "width":190, "height":190, "max_duration_ms":3000, "settle_ms":50,
+                "illumination_backend":"panel_fd",
+                "dim_layer":[[4, 238], [500, 205], [1000, 155], [2047, 35]]
+            }"#,
+        )
+        .unwrap();
+        assert!(profile.validate().is_ok());
+        assert_eq!(profile.dim_alpha(0), 238);
+        assert_eq!(profile.dim_alpha(4), 238);
+        assert_eq!(profile.dim_alpha(500), 205);
+        assert_eq!(profile.dim_alpha(750), 180);
+        assert_eq!(profile.dim_alpha(2047), 35);
+        assert_eq!(profile.dim_alpha(4095), 35);
+
+        profile.dim_layer = vec![[500, 200], [500, 100]];
+        assert!(profile.validate().is_err());
+
+        profile.dim_layer = vec![[100, 256]];
+        assert!(profile.validate().is_err());
+
+        profile.dim_layer.clear();
+        assert!(profile.validate().is_ok());
+        assert_eq!(profile.dim_alpha(500), 0);
     }
 
     #[test]

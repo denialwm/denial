@@ -1923,6 +1923,7 @@ impl OutputScheduler {
 
     pub(super) fn acknowledge_volition_events(
         &mut self,
+        drm: &DrmDevice,
         runtime: &mut FlutterRuntime,
         volition_events: impl IntoIterator<Item = volition::Event>,
         scanouts: &[Scanout],
@@ -1948,6 +1949,13 @@ impl OutputScheduler {
                     let frame_index = self.pipelines[pipeline_index]
                         .frames
                         .acknowledge_submission(commit, submitted_at)?;
+                    if let Some(frame) = self.pipelines[pipeline_index].frames.submitted() {
+                        events.fingerprint.submitted(
+                            output_id,
+                            frame.request.fingerprint_epoch,
+                            drm,
+                        );
+                    }
                     let audit_buffer_index = self
                         .ready_fences
                         .iter()
@@ -2157,8 +2165,9 @@ impl OutputScheduler {
             if overlay_gone
                 || frame.request.hardware_cursor()
                     != pipeline.cursor.as_ref().is_some_and(HardwareCursor::wanted)
-                || frame.request.fingerprint_epoch
-                    != events.fingerprint.epoch_for(pipeline.output_id)
+                || (events.fingerprint.strict_epoch_for(pipeline.output_id)
+                    && frame.request.fingerprint_epoch
+                        != events.fingerprint.epoch_for(pipeline.output_id))
                 || (pipeline.wake_frame_pending
                     && !events.fingerprint.exclusive_for(pipeline.output_id)
                     && !runtime.permits_wake_frame(frame.request.lock_frame_token))
