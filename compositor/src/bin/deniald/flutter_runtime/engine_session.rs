@@ -299,6 +299,7 @@ impl FlutterRuntime {
             handler,
             wire,
             text_input: text_input::TextInputPlugin::default(),
+            unanswered_key_events: VecDeque::new(),
             platform: platform::PlatformPlugin::new(clipboard.clone()),
             mouse_cursor: mouse_cursor::MouseCursorPlugin::default(),
             clipboard,
@@ -475,20 +476,34 @@ impl FlutterRuntime {
     ) -> Result<(), Box<dyn Error>> {
         encode_key_event(event, key_message);
         self.host()
-            .engine()
-            .send_platform_message(FLUTTER_KEY_EVENT_CHANNEL, key_message)?;
-        if event.pressed
-            && !(event.unicode != 0 && event.modifiers & (GLFW_MOD_CONTROL | GLFW_MOD_ALT) != 0)
+            .send_key_event(FLUTTER_KEY_EVENT_CHANNEL, key_message)?;
+        self.unanswered_key_events.push_back(event);
+        Ok(())
+    }
+
+    /// The framework answered the oldest key event still waiting. A key a
+    /// widget handled, such as Ctrl+Backspace through the shell's text
+    /// editing shortcuts, is done; one it did not handle is typed into the
+    /// focused field here, as Flutter's own Linux embedder does. Waiting for
+    /// the answer keeps the two from editing the same text twice.
+    fn finish_key_event(&mut self, handled: bool) -> Result<(), Box<dyn Error>> {
+        let Some(event) = self.unanswered_key_events.pop_front() else {
+            return Ok(());
+        };
+        if handled
+            || !event.pressed
+            || (event.unicode != 0 && event.modifiers & (GLFW_MOD_CONTROL | GLFW_MOD_ALT) != 0)
         {
-            let engine = self
-                .host
-                .as_ref()
-                .expect("Flutter runtime is shutting down")
-                .engine();
-            let text_messages = self.text_input.on_key_pressed(event.keycode, event.unicode);
-            for message in text_messages {
-                engine.send_platform_message(text_input::CHANNEL, message)?;
-            }
+            return Ok(());
+        }
+        let engine = self
+            .host
+            .as_ref()
+            .expect("Flutter runtime is shutting down")
+            .engine();
+        let text_messages = self.text_input.on_key_pressed(event.keycode, event.unicode);
+        for message in text_messages {
+            engine.send_platform_message(text_input::CHANNEL, message)?;
         }
         Ok(())
     }
@@ -547,6 +562,12 @@ impl FlutterRuntime {
                     event: EngineEvent::PlatformMessage(message),
                 } if generation == self.generation => {
                     self.handle_platform_message(message)?;
+                }
+                RuntimeEvent::Engine {
+                    generation,
+                    event: EngineEvent::KeyEventReply { handled },
+                } if generation == self.generation => {
+                    self.finish_key_event(handled)?;
                 }
                 RuntimeEvent::FrameReady { generation } if generation == self.generation => {
                     self.handler.acknowledge_frame_ready();

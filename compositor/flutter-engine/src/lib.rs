@@ -497,6 +497,8 @@ impl EngineLibrary {
         require_proc!(SendKeyEvent);
         require_proc!(SendPlatformMessage);
         require_proc!(SendPlatformMessageResponse);
+        require_proc!(PlatformMessageCreateResponseHandle);
+        require_proc!(PlatformMessageReleaseResponseHandle);
         require_proc!(RegisterExternalTexture);
         require_proc!(UnregisterExternalTexture);
         require_proc!(MarkExternalTextureFrameAvailable);
@@ -962,6 +964,56 @@ impl RunningEngine {
         check_result("SendPlatformMessage", unsafe {
             function(self.handle, &message)
         })
+    }
+
+    /// Sends a platform message whose reply Flutter passes to `callback`
+    /// with `user_data`, on the platform task runner; an unanswered message
+    /// gets an empty reply.
+    ///
+    /// # Safety
+    ///
+    /// `user_data` must stay valid until `callback` has run or the engine is
+    /// shut down.
+    pub(crate) unsafe fn send_platform_message_with_reply(
+        &self,
+        channel: &CStr,
+        data: &[u8],
+        callback: unsafe extern "C" fn(*const u8, usize, *mut c_void),
+        user_data: *mut c_void,
+    ) -> Result<(), EngineError> {
+        let table = &self.library.table;
+        let create = table
+            .PlatformMessageCreateResponseHandle
+            .expect("validated Flutter proc table");
+        let release = table
+            .PlatformMessageReleaseResponseHandle
+            .expect("validated Flutter proc table");
+        let send = table
+            .SendPlatformMessage
+            .expect("validated Flutter proc table");
+        let mut response_handle: *mut sys::FlutterPlatformMessageResponseHandle = ptr::null_mut();
+        // SAFETY: the caller keeps `user_data` alive for the callback.
+        check_result("PlatformMessageCreateResponseHandle", unsafe {
+            create(self.handle, Some(callback), user_data, &mut response_handle)
+        })?;
+        let message = sys::FlutterPlatformMessage {
+            struct_size: mem::size_of::<sys::FlutterPlatformMessage>(),
+            channel: channel.as_ptr(),
+            message: data.as_ptr(),
+            message_size: data.len(),
+            response_handle,
+        };
+        // SAFETY: all pointers in `message` remain valid for the call.
+        let sent = check_result("SendPlatformMessage", unsafe {
+            send(self.handle, &message)
+        });
+        // The sent message holds its own reference to the response; this one
+        // is the embedder's and is released whether or not the send worked.
+        // SAFETY: `response_handle` came from the create call above.
+        let released = check_result("PlatformMessageReleaseResponseHandle", unsafe {
+            release(self.handle, response_handle)
+        });
+        sent.and(released)
     }
 
     pub fn send_platform_message_response(

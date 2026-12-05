@@ -115,3 +115,10 @@ fn inbound_strings_and_payloads_are_bounded_before_copying() {
         .is_none()
     );
 }
+
+#[test]
+fn key_event_reply_reads_handled() {
+    assert!(key_event_handled(br#"{"handled":true}"#));
+    assert!(!key_event_handled(br#"{"handled":false}"#));
+    assert!(!key_event_handled(b""));
+}

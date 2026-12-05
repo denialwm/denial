@@ -552,6 +552,9 @@ pub struct FlutterRuntime {
     handler: Arc<FlutterGlHandler>,
     wire: WireBridge,
     text_input: text_input::TextInputPlugin,
+    /// Key events sent to the framework whose reply has not come yet, oldest
+    /// first. A key no widget handled goes to the text input afterwards.
+    unanswered_key_events: VecDeque<KeyboardRecord>,
     platform: platform::PlatformPlugin,
     mouse_cursor: mouse_cursor::MouseCursorPlugin,
     clipboard: super::clipboard::ClipboardManager,

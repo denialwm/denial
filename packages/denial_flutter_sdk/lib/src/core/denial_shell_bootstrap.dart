@@ -93,7 +93,11 @@ Future<void> runDenialShell({
               const <LocalFlutterApplication>[],
         ),
       ],
-      child: shell,
+      // The shell has no WidgetsApp, which is what normally brings these:
+      // word moves and deletes, select all, copy and paste in every field.
+      // deniald types a key into the focused field only when no shortcut
+      // took it.
+      child: DefaultTextEditingShortcuts(child: shell),
     ),
   );
 }

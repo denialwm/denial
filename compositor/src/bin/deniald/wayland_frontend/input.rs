@@ -2480,7 +2480,13 @@ pub(super) fn dispatch_focused_flutter_key(
     state
         .flutter_input
         .handle_keyboard_with_unicode(raw_keycode, key_state, &modifiers, unicode);
-    if repeatable && !input_method_owns_repeat {
+    // A repeat comes back through here as a press of the same key: starting
+    // the timer again would wait the whole delay before every repeat.
+    let already_repeating = state
+        .wayland
+        .as_ref()
+        .is_some_and(|frontend| frontend.flutter_repeat_key == Some(raw_keycode));
+    if repeatable && !input_method_owns_repeat && !already_repeating {
         start_flutter_repeat(state, raw_keycode);
     } else if matches!(key_state, KeyState::Released)
         && state
