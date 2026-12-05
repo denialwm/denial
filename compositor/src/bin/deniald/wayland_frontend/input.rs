@@ -5,8 +5,9 @@ use std::ffi::OsStr;
 use denial_core::topology::OutputTransform;
 use smithay::backend::input::{
     AbsolutePositionEvent, Axis, AxisSource, ButtonState, Device, DeviceCapability, Event,
-    GestureBeginEvent, GestureEndEvent, GestureSwipeUpdateEvent, InputEvent, InputTime, KeyState,
-    KeyboardKeyEvent, PointerAxisEvent, PointerButtonEvent, PointerMotionEvent, TouchEvent,
+    GestureBeginEvent, GestureEndEvent, GestureSwipeUpdateEvent, InputBackend, InputEvent,
+    InputTime, KeyState, KeyboardKeyEvent, PointerAxisEvent, PointerButtonEvent,
+    PointerMotionEvent, TouchEvent,
 };
 #[cfg(feature = "flutter")]
 use smithay::backend::input::{Switch, SwitchState, SwitchToggleEvent};
@@ -76,6 +77,9 @@ use super::touch_gestures::{
 #[cfg(feature = "flutter")]
 #[path = "input/edge_swipe.rs"]
 pub(super) mod edge_swipe;
+#[cfg(feature = "flutter")]
+#[path = "input/eis.rs"]
+pub(super) mod eis;
 #[path = "input/flutter_route.rs"]
 pub(super) mod flutter_route;
 #[path = "input/tablet.rs"]
@@ -2232,6 +2236,7 @@ pub(in super::super) fn install_keyboard_settings(
         i32::try_from(settings.repeat_rate_hz)?,
         i32::try_from(settings.repeat_delay_ms)?,
     );
+    state.frontend().refresh_eis_keymaps();
     Ok(layout_names)
 }
 

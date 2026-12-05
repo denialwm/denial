@@ -508,6 +508,8 @@ impl WaylandFrontend {
             #[cfg(feature = "flutter")]
             cursor_entered_window: None,
             #[cfg(feature = "flutter")]
+            eis_connections: Vec::new(),
+            #[cfg(feature = "flutter")]
             flutter_repeat_generation: 0,
             #[cfg(feature = "flutter")]
             flutter_repeat_token: None,

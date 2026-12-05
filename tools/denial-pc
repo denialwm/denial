@@ -1689,6 +1689,7 @@ show_session_state() {
     elif grep -Fqx "# Installed by $SCRIPT_DIR/denial-pc" "$PORTAL_FILE" \
         && grep -Fqx "org.freedesktop.impl.portal.Settings=denial;gtk" "$PORTAL_FILE" \
         && grep -Fqx "org.freedesktop.impl.portal.Access=denial;gtk" "$PORTAL_FILE" \
+        && grep -Fqx "org.freedesktop.impl.portal.RemoteDesktop=denial" "$PORTAL_FILE" \
         && grep -Fqx "org.freedesktop.impl.portal.ScreenCast=wlr" "$PORTAL_FILE" \
         && grep -Fqx "org.freedesktop.impl.portal.Screenshot=wlr" "$PORTAL_FILE"; then
         printf 'ok       %-18s %s\n' "portal routing" "$PORTAL_FILE"

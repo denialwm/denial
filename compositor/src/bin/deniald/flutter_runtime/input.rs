@@ -192,51 +192,7 @@ impl InputQueue {
                 self.handle_pointer_button(event.button_code(), event.state())
             }
             SmithayInputEvent::PointerAxis { event, .. } => {
-                if event.source() == AxisSource::Finger {
-                    self.handle_touchpad_pan_sample(
-                        event.amount(Axis::Horizontal),
-                        event.amount(Axis::Vertical),
-                        scroll_speed_factor,
-                    );
-                    return;
-                }
-                self.finish_touchpad_pan();
-                self.ensure_mouse_added();
-                let scroll_x = flutter_application_scroll_delta(
-                    event.amount(Axis::Horizontal),
-                    event.amount_v120(Axis::Horizontal),
-                    event.source(),
-                    scroll_speed_factor,
-                );
-                let scroll_y = flutter_application_scroll_delta(
-                    event.amount(Axis::Vertical),
-                    event.amount_v120(Axis::Vertical),
-                    event.source(),
-                    scroll_speed_factor,
-                );
-                if scroll_x != 0.0 || scroll_y != 0.0 {
-                    self.push(InputRecord::Pointer(PointerRecord {
-                        phase: if self.pointer_buttons == 0 {
-                            sys::FlutterPointerPhase_kHover
-                        } else {
-                            sys::FlutterPointerPhase_kMove
-                        },
-                        x: self.pointer_x,
-                        y: self.pointer_y,
-                        device: 0,
-                        signal_kind: sys::FlutterPointerSignalKind_kFlutterPointerSignalKindScroll,
-                        scroll_x,
-                        scroll_y,
-                        pan_x: 0.0,
-                        pan_y: 0.0,
-                        scale: 0.0,
-                        rotation: 0.0,
-                        device_kind: sys::FlutterPointerDeviceKind_kFlutterPointerDeviceKindMouse,
-                        buttons: self.pointer_buttons,
-                        replaceable_motion: false,
-                        sampled_at_micros: None,
-                    }));
-                }
+                self.handle_pointer_axis(event, scroll_speed_factor)
             }
             SmithayInputEvent::TouchDown { event, .. } => {
                 let position = event.position_transformed(self.size);
@@ -318,6 +274,59 @@ impl InputQueue {
                 );
             }
             _ => {}
+        }
+    }
+
+    /// A scroll from any input backend: libinput, or an emulated device.
+    pub fn handle_pointer_axis<B: InputBackend, E: PointerAxisEvent<B>>(
+        &mut self,
+        event: &E,
+        scroll_speed_factor: f64,
+    ) {
+        if event.source() == AxisSource::Finger {
+            self.handle_touchpad_pan_sample(
+                event.amount(Axis::Horizontal),
+                event.amount(Axis::Vertical),
+                scroll_speed_factor,
+            );
+            return;
+        }
+        self.finish_touchpad_pan();
+        self.ensure_mouse_added();
+        let scroll_x = flutter_application_scroll_delta(
+            event.amount(Axis::Horizontal),
+            event.amount_v120(Axis::Horizontal),
+            event.source(),
+            scroll_speed_factor,
+        );
+        let scroll_y = flutter_application_scroll_delta(
+            event.amount(Axis::Vertical),
+            event.amount_v120(Axis::Vertical),
+            event.source(),
+            scroll_speed_factor,
+        );
+        if scroll_x != 0.0 || scroll_y != 0.0 {
+            self.push(InputRecord::Pointer(PointerRecord {
+                phase: if self.pointer_buttons == 0 {
+                    sys::FlutterPointerPhase_kHover
+                } else {
+                    sys::FlutterPointerPhase_kMove
+                },
+                x: self.pointer_x,
+                y: self.pointer_y,
+                device: 0,
+                signal_kind: sys::FlutterPointerSignalKind_kFlutterPointerSignalKindScroll,
+                scroll_x,
+                scroll_y,
+                pan_x: 0.0,
+                pan_y: 0.0,
+                scale: 0.0,
+                rotation: 0.0,
+                device_kind: sys::FlutterPointerDeviceKind_kFlutterPointerDeviceKindMouse,
+                buttons: self.pointer_buttons,
+                replaceable_motion: false,
+                sampled_at_micros: None,
+            }));
         }
     }
 

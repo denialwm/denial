@@ -200,6 +200,8 @@ mod managed_window;
 pub(super) use focus::{restore_shell_keyboard_focus, suspend_keyboard_focus_for_shell};
 #[cfg(feature = "flutter")]
 pub(super) use input::{dispatch_shell_keyboard, reconcile_flutter_pointer_route};
+#[cfg(feature = "flutter")]
+pub(super) use input::eis::command as eis_command;
 #[path = "wayland_frontend/input_source.rs"]
 mod input_source;
 #[path = "wayland_frontend/layer_shell.rs"]
@@ -700,6 +702,9 @@ pub(super) struct WaylandFrontend {
     /// The window the cursor last entered, for `layout.focusFollowsCursor`.
     #[cfg(feature = "flutter")]
     cursor_entered_window: Option<u64>,
+    /// The emulated-input connections, oldest first.
+    #[cfg(feature = "flutter")]
+    eis_connections: Vec<input::eis::EisConnection>,
     #[cfg(feature = "flutter")]
     flutter_repeat_generation: u64,
     #[cfg(feature = "flutter")]

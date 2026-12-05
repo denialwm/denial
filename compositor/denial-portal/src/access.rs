@@ -32,16 +32,16 @@ use tracing::{info, warn};
 use zbus::object_server::ObjectServer;
 use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
 
-const SCHEMA: u32 = 1;
+pub(crate) const SCHEMA: u32 = 1;
 const MAX_MESSAGE_BYTES: usize = 16_384;
 /// The dialog connects within moments of starting. The bound only ends a
 /// request whose dialog never came up.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
 
-const RESPONSE_GRANTED: u32 = 0;
-const RESPONSE_DENIED: u32 = 1;
-const RESPONSE_ENDED: u32 = 2;
+pub(crate) const RESPONSE_GRANTED: u32 = 0;
+pub(crate) const RESPONSE_DENIED: u32 = 1;
+pub(crate) const RESPONSE_ENDED: u32 = 2;
 
 pub(crate) struct AccessInterface {
     /// The program that draws the dialog when started with `--access`.
@@ -95,31 +95,7 @@ impl AccessInterface {
             })).collect::<Vec<_>>(),
         });
 
-        let (closed, close_requested) = async_channel::bounded(1);
-        let (answered, answer) = async_channel::bounded(1);
-        if let Err(error) = server.at(&handle, RequestInterface { closed }).await {
-            warn!(%error, handle = %handle, "could not export the access request");
-            return (RESPONSE_ENDED, HashMap::new());
-        }
-        let dialog = self.dialog.clone();
-        let worker = std::thread::Builder::new()
-            .name("access-dialog".to_owned())
-            .spawn(move || {
-                let outcome = ask(&dialog, &request, &close_requested).unwrap_or_else(|error| {
-                    warn!(%error, "access dialog failed");
-                    Outcome::Ended
-                });
-                let _ = answered.send_blocking(outcome);
-            });
-        let outcome = match worker {
-            Ok(_) => answer.recv().await.unwrap_or(Outcome::Ended),
-            Err(error) => {
-                warn!(%error, "could not start the access dialog");
-                Outcome::Ended
-            }
-        };
-        let _ = server.remove::<RequestInterface, _>(&handle).await;
-
+        let outcome = ask_user(server, &handle, &self.dialog, request).await;
         let Outcome::Answered { granted, selected } = outcome else {
             return (RESPONSE_ENDED, HashMap::new());
         };
@@ -151,6 +127,41 @@ impl AccessInterface {
     }
 }
 
+/// Show the dialog for `request` and wait for its answer, with a Request
+/// object at `handle` while it is up.
+pub(crate) async fn ask_user(
+    server: &ObjectServer,
+    handle: &OwnedObjectPath,
+    dialog: &std::path::Path,
+    request: Json,
+) -> Outcome {
+    let (closed, close_requested) = async_channel::bounded(1);
+    let (answered, answer) = async_channel::bounded(1);
+    if let Err(error) = server.at(handle, RequestInterface { closed }).await {
+        warn!(%error, handle = %handle, "could not export the access request");
+        return Outcome::Ended;
+    }
+    let dialog = dialog.to_owned();
+    let worker = std::thread::Builder::new()
+        .name("access-dialog".to_owned())
+        .spawn(move || {
+            let outcome = ask(&dialog, &request, &close_requested).unwrap_or_else(|error| {
+                warn!(%error, "access dialog failed");
+                Outcome::Ended
+            });
+            let _ = answered.send_blocking(outcome);
+        });
+    let outcome = match worker {
+        Ok(_) => answer.recv().await.unwrap_or(Outcome::Ended),
+        Err(error) => {
+            warn!(%error, "could not start the access dialog");
+            Outcome::Ended
+        }
+    };
+    let _ = server.remove::<RequestInterface, _>(handle).await;
+    outcome
+}
+
 /// `org.freedesktop.impl.portal.Request` at the caller's handle, so the
 /// caller can withdraw a question the user has not answered yet.
 struct RequestInterface {
@@ -168,7 +179,7 @@ impl RequestInterface {
     }
 }
 
-enum Outcome {
+pub(crate) enum Outcome {
     Answered {
         granted: bool,
         selected: HashMap<String, String>,

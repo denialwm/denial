@@ -183,93 +183,24 @@ pub(super) fn process_flutter_input_event(
     debug_assert!(!matches!(&event, InputEvent::Keyboard { .. }));
     let secure_locked = state.secure_session_locked();
     match &event {
-        InputEvent::PointerMotion { event: motion, .. } => {
-            let flutter_captured = state.flutter_input.pointer_captured();
-            let delta = motion.delta();
-            let delta_unaccel = motion.delta_unaccel();
-            let (position, target, relative) = {
-                let frontend = state.frontend_mut();
-                frontend.set_pointer_cursor_visible(true);
-                let scale = frontend.atlas_scale.max(f64::EPSILON);
-                let delta = Point::from((delta.x / scale, delta.y / scale));
-                let position = frontend.clamp_pointer(frontend.pointer_location + delta);
-                let target =
-                    if secure_locked || (flutter_captured && !frontend.clipboard_drag_active) {
-                        PointerMotionTarget::FLUTTER
-                    } else if let Some(route) = frontend.client_pointer_capture.as_ref() {
-                        PointerMotionTarget::client(route, position)
-                    } else {
-                        frontend.pointer_motion_target(position)
-                    };
-                let relative = RelativeMotionEvent {
-                    delta,
-                    delta_unaccel: Point::from((delta_unaccel.x / scale, delta_unaccel.y / scale)),
-                    time: motion.time(),
-                };
-                (position, target, relative)
-            };
-            let routed =
-                route_pointer_motion(state, position, target, motion.time(), Some(relative));
-            focus_window_under_cursor(state, position);
-            routed
-        }
+        InputEvent::PointerMotion { event: motion, .. } => route_relative_pointer_motion(
+            state,
+            motion.delta(),
+            motion.delta_unaccel(),
+            motion.time(),
+        ),
         InputEvent::PointerMotionAbsolute { event: motion, .. } => {
-            let flutter_captured = state.flutter_input.pointer_captured();
-            let (position, target) = {
-                let frontend = state.frontend_mut();
-                frontend.set_pointer_cursor_visible(true);
-                let local = motion.position_transformed(frontend.desktop_bounds.size);
-                let position = frontend.clamp_pointer(local + frontend.desktop_bounds.loc.to_f64());
-                let target =
-                    if secure_locked || (flutter_captured && !frontend.clipboard_drag_active) {
-                        PointerMotionTarget::FLUTTER
-                    } else if let Some(route) = frontend.client_pointer_capture.as_ref() {
-                        PointerMotionTarget::client(route, position)
-                    } else {
-                        frontend.pointer_motion_target(position)
-                    };
-                (position, target)
+            let position = {
+                let frontend = state.frontend();
+                motion.position_transformed(frontend.desktop_bounds.size)
+                    + frontend.desktop_bounds.loc.to_f64()
             };
-            let routed = route_pointer_motion(state, position, target, motion.time(), None);
-            focus_window_under_cursor(state, position);
-            routed
+            route_absolute_pointer_motion(state, position, motion.time())
         }
         InputEvent::PointerButton { event: button, .. } => {
             route_pointer_button(state, button.button_code(), button.state(), button.time())
         }
-        InputEvent::PointerAxis { event: axis, .. } => {
-            state.frontend_mut().set_pointer_cursor_visible(true);
-            let pointer_grabbed = state
-                .frontend()
-                .seat
-                .get_pointer()
-                .expect("seat has no pointer")
-                .is_grabbed();
-            let flutter_captured = state.flutter_input.pointer_captured();
-            let flutter_target = {
-                let frontend = state.frontend_mut();
-                if secure_locked || flutter_captured {
-                    true
-                } else if frontend.client_pointer_capture.is_some() {
-                    false
-                } else {
-                    let position = frontend.pointer_location;
-                    frontend.input_route(position).is_none()
-                }
-            };
-            if flutter_target && (secure_locked || !pointer_grabbed) {
-                state.synchronize_flutter_pointer_position();
-                let scroll_speed_factor = state.frontend().settings.touchpad().scroll_speed_factor;
-                state
-                    .flutter_input
-                    .handle_with_scroll_speed_factor(&event, scroll_speed_factor);
-                false
-            } else {
-                state.flutter_input.finish_touchpad_pan();
-                route_pointer_axis(state, axis);
-                true
-            }
-        }
+        InputEvent::PointerAxis { event: axis, .. } => route_scroll(state, axis),
         InputEvent::TouchDown {
             event: touch_event, ..
         } => {
@@ -662,6 +593,109 @@ pub(super) fn deliver_routed_flutter_pointer_motion(
     }
 }
 
+/// Pointer motion by a device delta, in device units before the scene scale.
+#[cfg(feature = "flutter")]
+pub(super) fn route_relative_pointer_motion(
+    state: &mut RuntimeState,
+    delta: Point<f64, Logical>,
+    delta_unaccel: Point<f64, Logical>,
+    time: InputTime,
+) -> bool {
+    let secure_locked = state.secure_session_locked();
+    let flutter_captured = state.flutter_input.pointer_captured();
+    let (position, target, relative) = {
+        let frontend = state.frontend_mut();
+        frontend.set_pointer_cursor_visible(true);
+        let scale = frontend.atlas_scale.max(f64::EPSILON);
+        let delta = Point::from((delta.x / scale, delta.y / scale));
+        let position = frontend.clamp_pointer(frontend.pointer_location + delta);
+        let target = if secure_locked || (flutter_captured && !frontend.clipboard_drag_active) {
+            PointerMotionTarget::FLUTTER
+        } else if let Some(route) = frontend.client_pointer_capture.as_ref() {
+            PointerMotionTarget::client(route, position)
+        } else {
+            frontend.pointer_motion_target(position)
+        };
+        let relative = RelativeMotionEvent {
+            delta,
+            delta_unaccel: Point::from((delta_unaccel.x / scale, delta_unaccel.y / scale)),
+            time,
+        };
+        (position, target, relative)
+    };
+    let routed = route_pointer_motion(state, position, target, time, Some(relative));
+    focus_window_under_cursor(state, position);
+    routed
+}
+
+/// Pointer motion to a desktop position, in global logical coordinates.
+#[cfg(feature = "flutter")]
+pub(super) fn route_absolute_pointer_motion(
+    state: &mut RuntimeState,
+    position: Point<f64, Logical>,
+    time: InputTime,
+) -> bool {
+    let secure_locked = state.secure_session_locked();
+    let flutter_captured = state.flutter_input.pointer_captured();
+    let (position, target) = {
+        let frontend = state.frontend_mut();
+        frontend.set_pointer_cursor_visible(true);
+        let position = frontend.clamp_pointer(position);
+        let target = if secure_locked || (flutter_captured && !frontend.clipboard_drag_active) {
+            PointerMotionTarget::FLUTTER
+        } else if let Some(route) = frontend.client_pointer_capture.as_ref() {
+            PointerMotionTarget::client(route, position)
+        } else {
+            frontend.pointer_motion_target(position)
+        };
+        (position, target)
+    };
+    let routed = route_pointer_motion(state, position, target, time, None);
+    focus_window_under_cursor(state, position);
+    routed
+}
+
+/// A scroll from any input backend, to the shell or the client under the
+/// pointer. Returns whether clients need a flush.
+#[cfg(feature = "flutter")]
+pub(super) fn route_scroll<B: InputBackend, E: PointerAxisEvent<B>>(
+    state: &mut RuntimeState,
+    axis: &E,
+) -> bool {
+    let secure_locked = state.secure_session_locked();
+    state.frontend_mut().set_pointer_cursor_visible(true);
+    let pointer_grabbed = state
+        .frontend()
+        .seat
+        .get_pointer()
+        .expect("seat has no pointer")
+        .is_grabbed();
+    let flutter_captured = state.flutter_input.pointer_captured();
+    let flutter_target = {
+        let frontend = state.frontend_mut();
+        if secure_locked || flutter_captured {
+            true
+        } else if frontend.client_pointer_capture.is_some() {
+            false
+        } else {
+            let position = frontend.pointer_location;
+            frontend.input_route(position).is_none()
+        }
+    };
+    if flutter_target && (secure_locked || !pointer_grabbed) {
+        state.synchronize_flutter_pointer_position();
+        let scroll_speed_factor = state.frontend().settings.touchpad().scroll_speed_factor;
+        state
+            .flutter_input
+            .handle_pointer_axis(axis, scroll_speed_factor);
+        false
+    } else {
+        state.flutter_input.finish_touchpad_pan();
+        route_pointer_axis(state, axis);
+        true
+    }
+}
+
 #[cfg(feature = "flutter")]
 pub(in super::super) fn route_pointer_motion(
     state: &mut RuntimeState,
@@ -874,7 +908,7 @@ pub(super) fn pointer_constraint_reactivation_suppressed(
 }
 
 #[cfg(feature = "flutter")]
-fn route_super_scrolling_layout_wheel<E: PointerAxisEvent<LibinputInputBackend>>(
+fn route_super_scrolling_layout_wheel<B: InputBackend, E: PointerAxisEvent<B>>(
     state: &mut RuntimeState,
     event: &E,
 ) -> bool {
@@ -914,7 +948,7 @@ fn route_super_scrolling_layout_wheel<E: PointerAxisEvent<LibinputInputBackend>>
     true
 }
 
-pub(super) fn route_pointer_axis<E: PointerAxisEvent<LibinputInputBackend>>(
+pub(super) fn route_pointer_axis<B: InputBackend, E: PointerAxisEvent<B>>(
     state: &mut RuntimeState,
     event: &E,
 ) {

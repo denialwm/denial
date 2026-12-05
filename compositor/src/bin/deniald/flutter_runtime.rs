@@ -36,8 +36,8 @@ use smithay::backend::egl::display::EGLDisplayHandle;
 use smithay::backend::egl::fence::EGLFence;
 use smithay::backend::egl::{EGLContext, ffi as egl_ffi, get_proc_address};
 use smithay::backend::input::{
-    AbsolutePositionEvent, Axis, AxisSource, ButtonState, InputEvent as SmithayInputEvent,
-    KeyState, PointerAxisEvent, PointerButtonEvent, TouchEvent,
+    AbsolutePositionEvent, Axis, AxisSource, ButtonState, InputBackend,
+    InputEvent as SmithayInputEvent, KeyState, PointerAxisEvent, PointerButtonEvent, TouchEvent,
 };
 use smithay::backend::libinput::LibinputInputBackend;
 use smithay::backend::renderer::gles::ffi as gl;

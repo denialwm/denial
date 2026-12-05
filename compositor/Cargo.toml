@@ -45,6 +45,7 @@ flutter = [
     "dep:denial-text-prediction",
     "dep:png",
     "dep:sha2",
+    "smithay/backend_libei",
     "wire",
 ]
 xwayland = [
