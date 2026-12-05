@@ -1,12 +1,37 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
+#ifdef SINGLE_DRAW
+#include "draw.glsl"
+#else
 #include "clip.glsl"
+#endif
 #include "clip_coverage.glsl"
 
 layout(set = 1, binding = 0) uniform sampler2D surface_texture;
 
+#ifdef SINGLE_DRAW
+// Single-instance draw: uniform index pushed per draw so Adreno hoists the
+// draw record into the preamble instead of holding 20 flat varyings in GPRs.
+layout(push_constant) uniform SingleDrawPass {
+  uint draw;
+} pass;
+layout(location = 0) in vec2 v_local;
+layout(location = 1) in vec3 v_scene;
+layout(location = 2) in vec2 v_uv;
+#define DRAW draws[pass.draw]
+#define WIN_PARAMS DRAW.params
+#define WIN_FLAGS DRAW.flags
+#define WIN_LIMITS DRAW.limits
+#define WIN_COVERAGE DRAW.coverage
+#define WIN_WINDOW DRAW.window
+#define WIN_CONTENT DRAW.content
+#define WIN_FRAME DRAW.frame
+#define WIN_STRIP DRAW.strip
+#define WIN_STRIP_TEXEL vec2(DRAW.strip_u, DRAW.strip_v)
+#else
 #define DRAW_VARYING in
 #include "draw_varyings.glsl"
+#endif
 layout(location = 0) out vec4 frag_color;
 
 const uint kSlice = 0u;
@@ -16,13 +41,22 @@ const uint kWindow = 2u;
 #include "window.glsl"
 
 void main() {
-  const uvec4 flags = v_flags;
-  const vec4 params = v_params;
+  const uvec4 flags = WIN_FLAGS;
+  const vec4 params = WIN_PARAMS;
+#ifdef SINGLE_DRAW
   const float clip =
-      drawClipsCoverage(DRAW_CLIP_HEAD, v_clip_first, flags.y, v_scene.xy / v_scene.z);
+      flags.y > 0u
+          ? clipsCoverage(DRAW.clip_first, flags.y, v_scene.xy / v_scene.z)
+          : 1.0;
+#else
+  const float clip =
+      flags.y > 0u
+          ? drawClipsCoverage(DRAW_CLIP_HEAD, v_clip_first, flags.y, v_scene.xy / v_scene.z)
+          : 1.0;
+#endif
   // No discard: derivatives stay defined for the whole quad, and a
   // transparent premultiplied result leaves the target unchanged.
-  const vec4 limits = v_limits;
+  const vec4 limits = WIN_LIMITS;
   const vec2 uv = v_uv;
 #ifdef LAYERED
   if (flags.x == kTexture) {
@@ -39,12 +73,12 @@ void main() {
     const float alpha = past ? 0.0 : params.y * clip;
     // A texture beside its backing strip covers only its destination; the
     // strip takes its texel, the rest of the quad stays clear.
-    if (v_strip.z > v_strip.x && !inCoverage(uv)) {
+    if (WIN_STRIP.z > WIN_STRIP.x && !inCoverage(uv)) {
       frag_color = inStrip(uv) ? stripColor() * alpha : vec4(0.0);
       return;
     }
     // A slice inside a material carries the material's clips and opacity.
-    frag_color = graded(texture(surface_texture, clamp(uv, limits.xy, limits.zw))) * alpha;
+    frag_color = graded(textureLod(surface_texture, clamp(uv, limits.xy, limits.zw), 0.0)) * alpha;
     return;
   }
   float outer;
@@ -52,5 +86,5 @@ void main() {
   windowCoverage(v_local, outer, inner);
   const vec4 surface = windowSurface(uv, inner);
   // Disjoint coverages avoid double blending at the inner AA edge.
-  frag_color = (surface * inner + v_frame * (outer - inner)) * params.y * clip;
+  frag_color = (surface * inner + WIN_FRAME * (outer - inner)) * params.y * clip;
 }

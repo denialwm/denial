@@ -49,6 +49,6 @@ struct Draw {
 
 // Binding 1 holds glass records (glass.glsl), binding 2 clips
 // (clip_coverage.glsl).
-layout(std430, set = 0, binding = 0) readonly buffer Draws {
+layout(std430, set = 0, binding = 0) restrict readonly buffer Draws {
   Draw draws[];
 };

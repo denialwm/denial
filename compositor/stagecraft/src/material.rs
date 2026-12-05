@@ -210,6 +210,7 @@ pub(super) unsafe fn record(
         }
     };
     let whole = level_range(0, 1);
+    let last_range = level_range(last, 1);
     dependency(&[
         barrier(target.image, whole, ATTACHMENT, BLIT_SOURCE),
         barrier(tile, level_range(0, levels), DISCARDED, BLIT_DESTINATION),
@@ -306,7 +307,7 @@ pub(super) unsafe fn record(
         );
     }
     dependency(&[
-        barrier(tile, level_range(last, 1), BLIT_DESTINATION, SAMPLED),
+        barrier(tile, last_range, BLIT_DESTINATION, SAMPLED),
         barrier(frost.scratch.image, whole, DISCARDED, ATTACHMENT),
         barrier(target.image, whole, BLIT_SOURCE, ATTACHMENT),
     ]);
@@ -365,17 +366,50 @@ pub(super) unsafe fn record(
     // image's edges.
     let (storage_width, storage_height) = frost.last_storage();
     let (sw, sh) = (storage_width as f32, storage_height as f32);
-    let constants = |step: [f32; 2], sigma: f32, radius: f32| BlurPass {
-        limits: [
-            0.5 / sw,
-            0.5 / sh,
-            (width as f32 - 0.5) / sw,
-            (height as f32 - 0.5) / sh,
-        ],
-        step,
-        scale: [width as f32 / sw, height as f32 / sh],
-        sigma: sigma.max(0.0001),
-        radius: radius.clamp(0.0, 64.0),
+    let constants = |step: [f32; 2], sigma: f32, radius: f32| {
+        let sigma = sigma.max(0.0001);
+        let radius = radius.clamp(0.0, 64.0);
+        let mut pairs = [[0.0f32; 2]; 10];
+        let mut pair_count = 0u32;
+        let mut center_weight = 1.0f32;
+        if radius <= 20.0 {
+            let falloff = -0.5 / (sigma * sigma);
+            let mut total = 1.0f32;
+            let mut i = 1.0f32;
+            while i <= radius {
+                let near = (i * i * falloff).exp();
+                let far = if i + 1.0 <= radius {
+                    ((i + 1.0) * (i + 1.0) * falloff).exp()
+                } else {
+                    0.0
+                };
+                let weight = near + far;
+                pairs[pair_count as usize] = [i + far / weight, weight];
+                total += 2.0 * weight;
+                pair_count += 1;
+                i += 2.0;
+            }
+            let inv_total = 1.0 / total;
+            center_weight = inv_total;
+            for pair in &mut pairs[..pair_count as usize] {
+                pair[1] *= inv_total;
+            }
+        }
+        BlurPass {
+            limits: [
+                0.5 / sw,
+                0.5 / sh,
+                (width as f32 - 0.5) / sw,
+                (height as f32 - 0.5) / sh,
+            ],
+            step,
+            scale: [width as f32 / sw, height as f32 / sh],
+            sigma,
+            radius,
+            center_weight,
+            pair_count,
+            pairs,
+        }
     };
     // SAFETY: upheld by the caller.
     unsafe {
@@ -401,13 +435,13 @@ pub(super) unsafe fn record(
     );
     dependency(&[
         barrier(frost.scratch.image, whole, ATTACHMENT, SAMPLED),
-        barrier(tile, level_range(last, 1), SAMPLED, ATTACHMENT),
+        barrier(tile, last_range, SAMPLED, ATTACHMENT),
     ]);
     pass(
         &frost.tile,
         &frost.scratch,
         constants([0.0, 1.0 / sh], plan.sigma[1], plan.radius[1]),
     );
-    dependency(&[barrier(tile, level_range(last, 1), ATTACHMENT, SAMPLED)]);
+    dependency(&[barrier(tile, last_range, ATTACHMENT, SAMPLED)]);
     Ok(())
 }
