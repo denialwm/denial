@@ -76,6 +76,8 @@ pub(super) enum Program {
     Glass,
     /// One direction of the frost's Gaussian; renders frost images.
     Blur,
+    /// Single-instance `Compose`: reads `draws[pass.draw]` in the preamble.
+    ComposeSingle,
     /// A window over its material: the client and the frost in one draw.
     WindowGlass,
     /// `Compose` for a native window drawn from its layers (`Layers`).
@@ -85,8 +87,9 @@ pub(super) enum Program {
 }
 
 impl Program {
-    pub(super) const ALL: [Self; 6] = [
+    pub(super) const ALL: [Self; 7] = [
         Self::Compose,
+        Self::ComposeSingle,
         Self::Glass,
         Self::Blur,
         Self::WindowGlass,
@@ -100,6 +103,10 @@ impl Program {
                 include_bytes!("shaders/compose.vert.spv"),
                 include_bytes!("shaders/compose.frag.spv"),
             ),
+            Self::ComposeSingle => (
+                include_bytes!("shaders/window_glass.vert.spv"),
+                include_bytes!("shaders/compose_single.frag.spv"),
+            ),
             Self::Glass => (
                 include_bytes!("shaders/glass.vert.spv"),
                 include_bytes!("shaders/glass.frag.spv"),
@@ -109,7 +116,7 @@ impl Program {
                 include_bytes!("shaders/blur.frag.spv"),
             ),
             Self::WindowGlass => (
-                include_bytes!("shaders/compose.vert.spv"),
+                include_bytes!("shaders/window_glass.vert.spv"),
                 include_bytes!("shaders/window_glass.frag.spv"),
             ),
             Self::ComposeLayered => (
@@ -117,7 +124,7 @@ impl Program {
                 include_bytes!("shaders/compose_layered.frag.spv"),
             ),
             Self::WindowGlassLayered => (
-                include_bytes!("shaders/compose_layered.vert.spv"),
+                include_bytes!("shaders/window_glass_layered.vert.spv"),
                 include_bytes!("shaders/window_glass_layered.frag.spv"),
             ),
         }
@@ -137,7 +144,7 @@ const LAYERED_COMPONENTS: u32 = (20 + LAYERS as u32 * 3 + 1) * 4;
 /// Frost images are always this format; a blit converts from the target's.
 pub(super) const FROST_FORMAT: vk::Format = vk::Format::R8G8B8A8_UNORM;
 
-/// The blur pass's push constants (`Pass` in blur.frag).
+/// The blur pass's push constants (`Pass` in blur.frag): 128 bytes.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub(super) struct BlurPass {
@@ -146,7 +153,12 @@ pub(super) struct BlurPass {
     pub(super) scale: [f32; 2],
     pub(super) sigma: f32,
     pub(super) radius: f32,
+    pub(super) center_weight: f32,
+    pub(super) pair_count: u32,
+    pub(super) pairs: [[f32; 2]; 10],
 }
+
+const _: () = assert!(std::mem::size_of::<BlurPass>() == 128);
 const DMA_BUF: vk::ExternalMemoryHandleTypeFlags = vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT;
 
 /// How an imported image is used.
@@ -466,7 +478,7 @@ pub(super) struct GpuInner {
     /// blur push constants.
     pub(super) layout: vk::PipelineLayout,
     /// Vertex and fragment module per program, in `Program::ALL` order.
-    modules: [(vk::ShaderModule, vk::ShaderModule); 6],
+    modules: [(vk::ShaderModule, vk::ShaderModule); 7],
     /// Nearest, linear.
     pub(super) samplers: [vk::Sampler; 2],
     command_pool: vk::CommandPool,
@@ -826,7 +838,7 @@ impl Gpu {
             draws_layout: vk::DescriptorSetLayout::null(),
             image_layout: vk::DescriptorSetLayout::null(),
             layout: vk::PipelineLayout::null(),
-            modules: [(vk::ShaderModule::null(), vk::ShaderModule::null()); 6],
+            modules: [(vk::ShaderModule::null(), vk::ShaderModule::null()); 7],
             samplers: [vk::Sampler::null(); 2],
             command_pool: vk::CommandPool::null(),
             descriptor_pool: vk::DescriptorPool::null(),
@@ -2144,6 +2156,7 @@ pub(super) struct Repair<'a> {
 /// The composer's pipelines for one target format.
 struct Pipelines {
     compose: vk::Pipeline,
+    compose_single: vk::Pipeline,
     glass: vk::Pipeline,
     window_glass: vk::Pipeline,
     compose_layered: vk::Pipeline,
@@ -3128,6 +3141,7 @@ impl Frame {
         let pipelines = |format: vk::Format| -> Result<Pipelines> {
             Ok(Pipelines {
                 compose: gpu.pipeline(Program::Compose, format)?,
+                compose_single: gpu.pipeline(Program::ComposeSingle, format)?,
                 glass: gpu.pipeline(Program::Glass, format)?,
                 window_glass: gpu.pipeline(Program::WindowGlass, format)?,
                 // Made when a frame first draws a window from its layers.
@@ -3561,7 +3575,8 @@ impl Frame {
                     pipeline.set(wanted);
                 }
             };
-            // The glass program's record index (glass.frag's `GlassPass`).
+            // The glass program's record index (glass.frag's `GlassPass`), and
+            // window glass's material + draw indices (`WindowGlassPass`).
             let push_glass = |record: u32| {
                 d.cmd_push_constants(
                     command,
@@ -3569,6 +3584,18 @@ impl Frame {
                     vk::ShaderStageFlags::FRAGMENT,
                     0,
                     &record.to_ne_bytes(),
+                );
+            };
+            let push_window_glass = |record: u32, draw: u32| {
+                let mut bytes = [0u8; 8];
+                bytes[..4].copy_from_slice(&record.to_ne_bytes());
+                bytes[4..].copy_from_slice(&draw.to_ne_bytes());
+                d.cmd_push_constants(
+                    command,
+                    gpu.layout,
+                    vk::ShaderStageFlags::FRAGMENT,
+                    0,
+                    &bytes,
                 );
             };
             // Records `steps` into `into`'s `area` from draw `from` up, with
@@ -3584,6 +3611,7 @@ impl Frame {
              -> Result<()> {
                 let &Pipelines {
                     compose,
+                    compose_single,
                     glass,
                     window_glass,
                     compose_layered,
@@ -3596,7 +3624,23 @@ impl Frame {
                 // below, materials included, shows on another plane. Materials
                 // count from the cover's batch on.
                 let mut reached = from == 0;
-                for step in steps {
+                let mut frost_done = vec![false; steps.len()];
+                let push_step_bounds = |step: &Step, written: &mut Vec<[i32; 4]>| match step {
+                    Step::Draws(batch) => {
+                        let first = batch.first.max(from);
+                        for index in first..batch.first + batch.count {
+                            written.push(draws[index as usize].bounds((width, height)));
+                        }
+                    }
+                    Step::Material(m) => {
+                        if let Some(w) = &m.window {
+                            written.push(draws[w.draw as usize].bounds((width, height)));
+                        } else {
+                            written.push(glasses[m.record as usize].output_bounds((width, height)));
+                        }
+                    }
+                };
+                for (step_index, step) in steps.iter().enumerate() {
                     if let Step::Draws(batch) = step {
                         reached |= batch.first + batch.count >= from;
                     }
@@ -3616,14 +3660,26 @@ impl Frame {
                                 push_layers(layers, batch.nearest);
                                 bound = Some(key);
                             } else {
-                                use_pipeline(match batch.image.ycbcr {
-                                    Some(_) => gpu.pipeline_for(
-                                        Program::Compose,
-                                        into.format,
-                                        &batch.image,
-                                    )?,
-                                    None => compose,
-                                });
+                                if count == 1 {
+                                    use_pipeline(match batch.image.ycbcr {
+                                        Some(_) => gpu.pipeline_for(
+                                            Program::ComposeSingle,
+                                            into.format,
+                                            &batch.image,
+                                        )?,
+                                        None => compose_single,
+                                    });
+                                    push_glass(first);
+                                } else {
+                                    use_pipeline(match batch.image.ycbcr {
+                                        Some(_) => gpu.pipeline_for(
+                                            Program::Compose,
+                                            into.format,
+                                            &batch.image,
+                                        )?,
+                                        None => compose,
+                                    });
+                                }
                                 if bound != Some(key) {
                                     push_images(
                                         &batch.image,
@@ -3659,10 +3715,42 @@ impl Frame {
                             let Some(frost) = &material.frost else {
                                 unreachable!("checked above");
                             };
-                            if material.fresh && frosts {
+                            if material.fresh && frosts && !frost_done[step_index] {
                                 d.cmd_end_rendering(command);
                                 material::record(&gpu, command, into, frost, &material.plan)?;
                                 stamp(Some(gpu_timing::FROST));
+                                frost_done[step_index] = true;
+                                // Batch any later fresh frosts whose read region
+                                // is untouched by intervening draws or materials,
+                                // avoiding extra main render-pass flushes/loads.
+                                let mut written = Vec::new();
+                                push_step_bounds(step, &mut written);
+                                for (later_index, later) in
+                                    steps.iter().enumerate().skip(step_index + 1)
+                                {
+                                    if let Step::Material(other) = later
+                                        && other.fresh
+                                        && other.frozen.is_none()
+                                        && !frost_done[later_index]
+                                        && !written.iter().any(|&w| {
+                                            super::record::pixels_overlap(w, other.plan.region)
+                                        })
+                                    {
+                                        let Some(other_frost) = &other.frost else {
+                                            unreachable!("checked above");
+                                        };
+                                        material::record(
+                                            &gpu,
+                                            command,
+                                            into,
+                                            other_frost,
+                                            &other.plan,
+                                        )?;
+                                        stamp(Some(gpu_timing::FROST));
+                                        frost_done[later_index] = true;
+                                    }
+                                    push_step_bounds(later, &mut written);
+                                }
                                 // The frost passes bound the blur pipeline.
                                 pipeline.set(vk::Pipeline::null());
                                 begin(into, area, vk::AttachmentLoadOp::LOAD);
@@ -3689,6 +3777,7 @@ impl Frame {
                                     Some(&window.look),
                                     Some(&frost.tile),
                                 );
+                                push_window_glass(material.record, window.draw);
                                 d.cmd_draw(command, 4, 1, 0, window.draw);
                                 stamp(Some(gpu_timing::WINDOW_GLASS));
                             } else {

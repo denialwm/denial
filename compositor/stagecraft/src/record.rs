@@ -1232,10 +1232,22 @@ pub(super) struct Glass {
     overlay: [f32; 4],
     /// Fades the material under the overlay; 1 for every other material.
     material_opacity: f32,
-    _pad_end: [u32; 3],
+    /// Non-zero when tint, saturation and brightness leave interior pixels unchanged.
+    color_identity: u32,
+    _pad_end: [u32; 2],
+    /// Flat-interior half-extents: xy = half_size - max(bevel, 2),
+    /// zw = half_size - max_clamped_radius.
+    interior: [f32; 4],
+    /// Precomputed 3x4 affine color transform (tint -> saturation -> brightness)
+    /// for flat interior pixels.
+    color_r: [f32; 4],
+    color_g: [f32; 4],
+    color_b: [f32; 4],
+    /// xy = half_size, zw = (cos(light_angle), sin(light_angle)).
+    half_size_light: [f32; 4],
 }
 
-const _: () = assert!(std::mem::size_of::<Glass>() == 368);
+const _: () = assert!(std::mem::size_of::<Glass>() == 448);
 
 /// A record the composer fingerprints whole: `repr(C)` and only 4-byte
 /// fields, so every byte is a field and none is padding.
@@ -1310,24 +1322,50 @@ impl Draw {
 }
 
 impl Glass {
+    /// Stores the target-to-frost map: `uv = (target - frost.xy) * frost.zw`.
+    fn set_frost_rect(&mut self, left: f32, top: f32, right: f32, bottom: f32) {
+        let inv_w = if right != left {
+            1.0 / (right - left)
+        } else {
+            0.0
+        };
+        let inv_h = if bottom != top {
+            1.0 / (bottom - top)
+        } else {
+            0.0
+        };
+        self.frost = [left, top, inv_w, inv_h];
+    }
+
     /// Maps the glass onto its frost, `plan`'s last level at the top left of
     /// `storage` texels (the frost images' last level).
     pub(super) fn place_frost(&mut self, plan: &FrostPlan, storage: (u32, u32)) {
         let (width, height) = plan.level_size(plan.levels() - 1);
         let [left, top, right, bottom] = plan.covered();
         let (sw, sh) = (storage.0 as f32, storage.1 as f32);
-        self.frost = [
+        self.set_frost_rect(
             left,
             top,
             left + (right - left) * sw / width as f32,
             top + (bottom - top) * sh / height as f32,
-        ];
+        );
         self.frost_limits = [
             0.5 / sw,
             0.5 / sh,
             (width as f32 - 0.5) / sw,
             (height as f32 - 0.5) / sh,
         ];
+    }
+
+    /// Target pixel bounds this standalone material can write (left, top,
+    /// right, bottom, rounded out by 1 px for antialiasing).
+    pub(super) fn output_bounds(&self, target: (u32, u32)) -> [i32; 4] {
+        [
+            (self.quad[0].floor() as i32 - 1).max(0),
+            (self.quad[1].floor() as i32 - 1).max(0),
+            (self.quad[2].ceil() as i32 + 1).min(target.0 as i32),
+            (self.quad[3].ceil() as i32 + 1).min(target.1 as i32),
+        ]
     }
 
     /// Feeds everything that decides the glass's pixels but its frost into
@@ -1552,6 +1590,66 @@ fn maximum_displacement(glass: &denial_flutter_engine::scene::Glass, thickness: 
 fn straight(argb: u32) -> [f32; 4] {
     let channel = |shift: u32| ((argb >> shift) & 0xff) as f32 / 255.0;
     [channel(16), channel(8), channel(0), channel(24)]
+}
+
+/// The glass shader's tint, saturation and brightness as a 3x4 affine matrix
+/// over straight RGB, plus whether it is the identity transform.
+fn glass_color_matrix(
+    tint: [f32; 4],
+    tint_strength: f32,
+    saturation: f32,
+    brightness: f32,
+) -> ([f32; 4], [f32; 4], [f32; 4], bool) {
+    let strength = (tint_strength * tint[3]).clamp(0.0, 1.0);
+    if strength == 0.0 && saturation == 1.0 && brightness == 0.0 {
+        return (
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            true,
+        );
+    }
+    let tint_luma = 0.299 * tint[0] + 0.587 * tint[1] + 0.114 * tint[2];
+    let multiply = tint_luma < 0.5;
+    let m = [
+        if multiply {
+            1.0 - strength + 2.0 * strength * tint[0]
+        } else {
+            1.0 - strength * tint[0]
+        },
+        if multiply {
+            1.0 - strength + 2.0 * strength * tint[1]
+        } else {
+            1.0 - strength * tint[1]
+        },
+        if multiply {
+            1.0 - strength + 2.0 * strength * tint[2]
+        } else {
+            1.0 - strength * tint[2]
+        },
+    ];
+    let o = if multiply {
+        [0.0; 3]
+    } else {
+        [strength * tint[0], strength * tint[1], strength * tint[2]]
+    };
+    const LUMA: [f32; 3] = [0.2126, 0.7152, 0.0722];
+    let a = if brightness >= 0.0 {
+        1.0 - brightness
+    } else {
+        1.0 + brightness
+    };
+    let d = if brightness >= 0.0 { brightness } else { 0.0 };
+    let row = |r: usize| -> [f32; 4] {
+        let s = |c: usize| (if r == c { saturation } else { 0.0 }) + (1.0 - saturation) * LUMA[c];
+        [
+            a * s(0) * m[0],
+            a * s(1) * m[1],
+            a * s(2) * m[2],
+            a * (s(0) * o[0] + s(1) * o[1] + s(2) * o[2]) + d,
+        ]
+    };
+    (row(0), row(1), row(2), false)
 }
 
 fn intersect(a: [f32; 4], b: [f32; 4]) -> Option<[f32; 4]> {
@@ -1829,6 +1927,35 @@ fn material_over(
             record.saturation = glass.saturation;
             record.tint_strength = glass.tint_strength;
             record.brightness = glass.brightness;
+            // Precompute interior fast-path bounds, light vector and affine
+            // color transform (tint -> saturation -> brightness) once per draw.
+            let half_x = (width * 0.5).max(0.0001);
+            let half_y = (height * 0.5).max(0.0001);
+            let bevel = thickness.max(0.0001) * record.bevel_width_scale;
+            let inset = bevel.max(2.0);
+            let max_radius = record
+                .radii
+                .into_iter()
+                .fold(0.0f32, f32::max)
+                .clamp(0.0, half_x.min(half_y));
+            record.interior = [
+                half_x - inset,
+                half_y - inset,
+                half_x - max_radius,
+                half_y - max_radius,
+            ];
+            let (sin_l, cos_l) = glass.light_angle.sin_cos();
+            record.half_size_light = [half_x, half_y, cos_l, sin_l];
+            let (color_r, color_g, color_b, identity) = glass_color_matrix(
+                record.tint,
+                record.tint_strength,
+                record.saturation,
+                record.brightness,
+            );
+            record.color_r = color_r;
+            record.color_g = color_g;
+            record.color_b = color_b;
+            record.color_identity = u32::from(identity);
             // Refraction moves samples inward, at most `ray` from where they
             // start: past the opposite edge only when the shape is thinner
             // than that (DlGlassImageFilter's inward input bounds).
@@ -1904,7 +2031,7 @@ fn frozen_material(
         storage_width as f32 / width as f32,
         storage_height as f32 / height as f32,
     );
-    record.frost = [x0, y0, x0 + (x1 - x0) * across, y0 + (y1 - y0) * down];
+    record.set_frost_rect(x0, y0, x0 + (x1 - x0) * across, y0 + (y1 - y0) * down);
     let (sw, sh) = (storage_width as f32, storage_height as f32);
     record.frost_limits = [
         0.5 / sw,
@@ -2976,5 +3103,74 @@ pub(super) mod tests {
         );
         assert_eq!(draw(0.5).opaque(surface, (100, 100)), [None, None]);
         assert_eq!(draw(1.0).opaque(None, (100, 100)), [None, None]);
+    }
+
+    #[test]
+    fn glass_color_matrix_matches_shader_pipeline() {
+        let reference = |premul: [f32; 4],
+                         tint: [f32; 4],
+                         tint_strength: f32,
+                         saturation: f32,
+                         brightness: f32| {
+            let a = premul[3];
+            let inv_a = 1.0 / a.max(0.00001);
+            let mut rgb = [premul[0] * inv_a, premul[1] * inv_a, premul[2] * inv_a];
+            let s = (tint_strength * tint[3]).clamp(0.0, 1.0);
+            let tint_luma = 0.299 * tint[0] + 0.587 * tint[1] + 0.114 * tint[2];
+            for c in 0..3 {
+                rgb[c] = if tint_luma < 0.5 {
+                    rgb[c] * (1.0 - s) + (rgb[c] * tint[c] * 2.0) * s
+                } else {
+                    rgb[c] * (1.0 - s) + (1.0 - (1.0 - rgb[c]) * (1.0 - tint[c])) * s
+                };
+            }
+            let luma = 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2];
+            for c in 0..3 {
+                rgb[c] = luma + (rgb[c] - luma) * saturation;
+                rgb[c] += if brightness >= 0.0 {
+                    brightness * (1.0 - rgb[c])
+                } else {
+                    brightness * rgb[c]
+                };
+                rgb[c] = rgb[c].clamp(0.0, 1.0) * a;
+            }
+            [rgb[0], rgb[1], rgb[2], a]
+        };
+        let cases = [
+            ([1.0, 1.0, 1.0, 1.0], 0.0, 1.0, 0.0, true),
+            ([0.8, 0.6, 1.0, 1.0], 0.1, 1.0, 0.0, false),
+            ([0.2, 0.1, 0.3, 0.8], 0.35, 1.4, 0.12, false),
+            ([0.9, 0.8, 0.7, 1.0], 0.25, 0.6, -0.15, false),
+        ];
+        let samples = [
+            [0.2, 0.5, 0.8, 1.0],
+            [0.15, 0.3, 0.45, 0.5],
+            [0.0, 0.0, 0.0, 0.0],
+        ];
+        for (tint, strength, sat, bright, expected_identity) in cases {
+            let (r, g, b, identity) = glass_color_matrix(tint, strength, sat, bright);
+            assert_eq!(identity, expected_identity);
+            for sample in samples {
+                let want = reference(sample, tint, strength, sat, bright);
+                let got = if identity {
+                    sample
+                } else {
+                    let dot = |row: [f32; 4]| {
+                        (row[0] * sample[0]
+                            + row[1] * sample[1]
+                            + row[2] * sample[2]
+                            + row[3] * sample[3])
+                            .clamp(0.0, sample[3])
+                    };
+                    [dot(r), dot(g), dot(b), sample[3]]
+                };
+                for c in 0..4 {
+                    assert!(
+                        (got[c] - want[c]).abs() < 1e-5,
+                        "mismatch channel {c}: got {got:?}, want {want:?}"
+                    );
+                }
+            }
+        }
     }
 }

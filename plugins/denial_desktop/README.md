@@ -8,6 +8,7 @@ The package depends on the SDKs and ordinary Dart/Flutter packages, never on
 
 It consumes `List<ShellSurface>`, an optional `ShellWorkArea`, an optional
 `ShellLauncher`, and `List<ShellAction>` through generated constructor injection.
+`pubspec.yaml` lists every contract it consumes.
 Surfaces own their bounds/output/visibility decisions; this plugin supplies scene
 facts and mounts the SDK planes. A missing work-area provider removes native
 reservations. Other root plugins can use these same SDK contracts.

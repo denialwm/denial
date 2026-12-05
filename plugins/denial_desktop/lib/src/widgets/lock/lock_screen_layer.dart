@@ -21,6 +21,9 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:denial_flutter_sdk/input.dart';
 import 'package:denial_flutter_sdk/applications.dart';
 
+import 'package:denial_flutter_sdk/lock_screen.dart' show ShellLockWidget;
+
+import '../../features/default_shell/panel_composition.dart';
 import '../../launcher/widgets/home_tiles.dart';
 
 import 'package:denial_flutter_sdk/localization.dart';

@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:typed_data';
 
+import '../../models/audio.dart';
 import '../denial_bridge_models.dart';
 import '../system_control_protocol.dart';
 import 'context.dart';
@@ -21,6 +22,36 @@ final class BridgeAudioClient {
       StreamController<List<DenialAudioStream>>.broadcast(sync: true);
   final StreamController<List<DenialAudioDevice>> _audioDeviceStates =
       StreamController<List<DenialAudioDevice>>.broadcast(sync: true);
+
+  final _inputs = StreamController<AudioInputState>.broadcast(sync: true);
+  Stream<AudioInputState> get inputs => _inputs.stream;
+
+  void _send(ByteData? packet) {
+    if (packet == null) return;
+    _context.platform
+        .send(_audioChannel, packet)
+        ?.catchError((Object _) => null);
+  }
+
+  void setMuted(AudioMuteTarget target, bool muted, {int streamId = 0}) =>
+      _send(SystemControlProtocol.setMuted(target, muted, streamId: streamId));
+
+  void setStreamDevice(int streamId, String name) =>
+      _send(SystemControlProtocol.setStreamDevice(streamId, name));
+
+  void requestInputs() => _send(SystemControlProtocol.requestInputs());
+
+  void setInputDevice(String name) =>
+      _send(SystemControlProtocol.setInputDevice(name));
+
+  void setInputLevel(int percent) =>
+      _send(SystemControlProtocol.setInputLevel(percent));
+
+  Future<ByteData?> handleInputs(ByteData? data) async {
+    final inputs = SystemControlProtocol.decodeAudioInputs(data);
+    if (inputs != null && !_inputs.isClosed) _inputs.add(inputs);
+    return null;
+  }
 
   Future<double?> readAudioLevel() async {
     if (!_context.useControlSocket) return _readAudioLevelFromPlatform();
@@ -354,6 +385,7 @@ final class BridgeAudioClient {
       if (!pending.isCompleted) pending.complete(null);
     }
     _pendingAudioReads.clear();
+    unawaited(_inputs.close());
     unawaited(_callVolumes.close());
     unawaited(_audioStates.close());
     unawaited(_audioStreamStates.close());

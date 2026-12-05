@@ -3,6 +3,8 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd -- "$SCRIPT_DIR/.." && pwd)"
+# shellcheck source=lib/denial-fedora-releases.sh
+source "$SCRIPT_DIR/lib/denial-fedora-releases.sh"
 
 fail() {
   printf 'generate-denial-dnf-repository: %s\n' "$*" >&2
@@ -78,7 +80,7 @@ for package_root in "${package_roots[@]}"; do
     || fail "two package roots hold $architecture packages"
   architectures+=("$architecture")
 
-  repository_root="$OUTPUT_ROOT/fedora/44/$architecture"
+  repository_root="$OUTPUT_ROOT/fedora/$DENIAL_FEDORA_PACKAGES_RELEASE/$architecture"
   package_output="$repository_root/Packages"
   install -d -m 0755 "$package_output"
   package_names=()
@@ -119,22 +121,34 @@ for package_root in "${package_roots[@]}"; do
     'denial denial-flutter-engine denial-plugin-manager' ]] \
     || fail "$architecture RPM package set is incomplete"
 
-  createrepo_c \
-    --checksum sha256 \
-    --unique-md-filenames \
-    "$repository_root"
-  repomd="$repository_root/repodata/repomd.xml"
-  [[ -s "$repomd" ]] || fail 'createrepo_c produced no repomd.xml'
-  gpg \
-    --batch \
-    --yes \
-    --armor \
-    --local-user "$FINGERPRINT" \
-    --digest-algo SHA256 \
-    --detach-sign \
-    --output "$repomd.asc" \
-    "$repomd"
-  gpg --batch --verify "$repomd.asc" "$repomd"
+  for fedora_release in "${DENIAL_FEDORA_RELEASES[@]}"; do
+    metadata_root="$OUTPUT_ROOT/fedora/$fedora_release/$architecture"
+    location_prefix=()
+    if [[ "$fedora_release" != "$DENIAL_FEDORA_PACKAGES_RELEASE" ]]; then
+      install -d -m 0755 "$metadata_root"
+      location_prefix=(
+        --location-prefix "../../$DENIAL_FEDORA_PACKAGES_RELEASE/$architecture"
+      )
+    fi
+    createrepo_c \
+      --checksum sha256 \
+      --unique-md-filenames \
+      --outputdir "$metadata_root" \
+      "${location_prefix[@]}" \
+      "$repository_root"
+    repomd="$metadata_root/repodata/repomd.xml"
+    [[ -s "$repomd" ]] || fail 'createrepo_c produced no repomd.xml'
+    gpg \
+      --batch \
+      --yes \
+      --armor \
+      --local-user "$FINGERPRINT" \
+      --digest-algo SHA256 \
+      --detach-sign \
+      --output "$repomd.asc" \
+      "$repomd"
+    gpg --batch --verify "$repomd.asc" "$repomd"
+  done
 done
 
 cat >"$OUTPUT_ROOT/denial-fedora.repo" <<'EOF'
@@ -152,5 +166,5 @@ find "$OUTPUT_ROOT" -type d -exec chmod 0755 {} +
 find "$OUTPUT_ROOT" -type f -exec chmod 0644 {} +
 cleanup
 trap - EXIT
-printf 'Generated signed Fedora 44 DNF repositories for %s: %s\n' \
-  "${architectures[*]}" "$OUTPUT_ROOT"
+printf 'Generated signed Fedora %s DNF repositories for %s: %s\n' \
+  "${DENIAL_FEDORA_RELEASES[*]}" "${architectures[*]}" "$OUTPUT_ROOT"

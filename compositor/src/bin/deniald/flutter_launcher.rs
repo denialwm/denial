@@ -344,7 +344,7 @@ impl FlutterLauncher {
     ) -> Result<bool, Box<dyn Error>> {
         let health = self
             .ui_development
-            .poll_plugin_health(runtime.has_produced_frame());
+            .poll_plugin_health(runtime.has_produced_frame(), runtime.screens_off());
         let vm_service_uri = runtime.take_vm_service_uri();
         let vm_service_changed = vm_service_uri.is_some();
         let commands = runtime.drain_ui_development_commands().collect::<Vec<_>>();

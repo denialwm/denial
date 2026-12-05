@@ -57,6 +57,7 @@ class _DesktopApplicationLauncherState
   final ScrollController _gridController = ScrollController();
   String _lastSearchText = '';
   String? _selectedTargetId;
+  List<LauncherApplication> _results = const [];
   List<LauncherApplication>? _cachedInstalledApps;
   List<LauncherApplication>? _cachedSource;
   List<LauncherApplication>? _cachedFilteredSource;
@@ -89,8 +90,23 @@ class _DesktopApplicationLauncherState
       return;
     }
     _lastSearchText = searchText;
-    setState(() => _selectedTargetId = null);
+    setState(() {
+      _selectedTargetId = null;
+      for (final result in _results) {
+        _tileKeys.remove(_catalogLauncherTargetId(result.id));
+      }
+      _results = const [];
+    });
     _resetGridScroll();
+    unawaited(_search(searchText));
+  }
+
+  /// Shows what plugins find after the applications that match.
+  Future<void> _search(String searchText) async {
+    final results = await widget.launcher.search(searchText);
+    if (mounted && searchText == _lastSearchText && results.isNotEmpty) {
+      setState(() => _results = results);
+    }
   }
 
   @override
@@ -371,7 +387,8 @@ class _DesktopApplicationLauncherState
   Widget _buildLauncher(BuildContext context) {
     final recentEntryIds = widget.launcher.recentApplicationIds;
     final allApps = _resolveInstalledApps();
-    final apps = _resolveFilteredApps(allApps, _searchController.text);
+    final matches = _resolveFilteredApps(allApps, _searchController.text);
+    final apps = _results.isEmpty ? matches : [...matches, ..._results];
     final theme = ShellTheme.of(context);
     return MouseRegion(
       onEnter: (_) => widget.launcher.onEnter(),
@@ -419,7 +436,7 @@ class _DesktopApplicationLauncherState
                           constraints.maxWidth,
                         );
                         final suggestedApps = _resolveSuggestedApps(
-                          apps,
+                          matches,
                           recentEntryIds,
                           columnCount,
                         );

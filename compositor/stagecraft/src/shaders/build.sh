@@ -3,10 +3,12 @@
 # editing a shader.
 set -eu
 cd "$(dirname "$0")"
-for shader in compose.vert compose.frag glass.vert glass.frag blur.vert blur.frag window_glass.frag; do
+for shader in compose.vert compose.frag glass.vert glass.frag blur.vert blur.frag window_glass.vert window_glass.frag; do
   glslc -O --target-env=vulkan1.3 "$shader" -o "$shader.spv"
 done
+# Single-instance compose: reads draws[pass.draw] in the preamble without flat varyings.
+glslc -O --target-env=vulkan1.3 -DSINGLE_DRAW compose.frag -o compose_single.frag.spv
 # The same programs for a native window drawn from its layers.
-for shader in compose.vert compose.frag window_glass.frag; do
+for shader in compose.vert compose.frag window_glass.vert window_glass.frag; do
   glslc -O --target-env=vulkan1.3 -DLAYERED "$shader" -o "${shader%.*}_layered.${shader##*.}.spv"
 done

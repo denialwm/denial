@@ -2,15 +2,20 @@
 # Stage existing artifacts only; safe for a package root, never a live install.
 set -euo pipefail
 ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
-[[ $# == 3 && "$1" == /* && "$1" != / ]] || {
-    printf 'Usage: stage-denial-plugin-manager ABSOLUTE_PACKAGE_ROOT BACKEND BUILD_KIT\n' >&2
+[[ $# == 4 && "$1" == /* && "$1" != / ]] || {
+    printf 'Usage: stage-denial-plugin-manager ABSOLUTE_PACKAGE_ROOT BACKEND BUILD_KIT DART_SDK\n' >&2
     exit 2
 }
 destination="$1"
 backend="$2"
 kit="$3"
+dart="$4"
 [[ -f "$kit/kit.json" && -f "$kit/runtime/.denial-ui-source.json" ]] || {
     printf 'Missing Plugin Manager build kit: %s\n' "$kit" >&2
+    exit 1
+}
+[[ -x "$dart/bin/dart" ]] || {
+    printf 'Missing Dart SDK for the Plugin Manager: %s\n' "$dart" >&2
     exit 1
 }
 [[ -x "$backend" ]] || {
@@ -23,6 +28,24 @@ install -Dm755 "$backend" "$destination/usr/bin/denial-plugins"
 install -d -m755 "$destination/usr/lib/denial/plugin-build-kit"
 cp -a -- "$kit/." "$destination/usr/lib/denial/plugin-build-kit/"
 chmod -R u=rwX,go=rX "$destination/usr/lib/denial/plugin-build-kit"
+
+# The engine takes only what its own Dart compiles, so the kit brings that Dart
+# instead of using the distribution's. Compiling, Pub, formatting and analysis
+# need these parts; the web compilers stay out.
+staged_dart="$destination/usr/lib/denial/dart-sdk"
+install -d -m755 "$staged_dart"
+tar -C "$dart" --exclude='lib/_internal/dart2*.dill' \
+    --exclude='lib/_internal/ddc_*.dill' -cf - \
+    LICENSE version revision lib \
+    bin/dart bin/dartvm bin/dartaotruntime \
+    bin/snapshots/analysis_server_aot.dart.snapshot \
+    bin/snapshots/dartdev_aot.dart.snapshot \
+    bin/snapshots/frontend_server_aot.dart.snapshot \
+    bin/snapshots/kernel-service.dart.snapshot \
+    | tar -C "$staged_dart" --no-same-owner -xf -
+chmod -R u=rwX,go=rX "$staged_dart"
+install -Dm644 "$dart/LICENSE" \
+    "$destination/usr/share/licenses/denial-plugin-manager/LICENSE.dart"
 install -Dm644 "$ROOT/LICENSE" \
     "$destination/usr/share/licenses/denial-plugin-manager/LICENSE"
 install -Dm644 "$ROOT/docs/PLUGIN_DEVELOPMENT.md" \
@@ -30,6 +53,6 @@ install -Dm644 "$ROOT/docs/PLUGIN_DEVELOPMENT.md" \
 
 # Installation-owned discovery; users never supply backend/compiler paths.
 cat > "$destination/usr/bin/denial-plugins.installation.json" <<'JSON'
-{"schema":1,"buildKit":"../lib/denial/plugin-build-kit","denialctl":"denialctl"}
+{"schema":1,"buildKit":"../lib/denial/plugin-build-kit","dart":"../lib/denial/dart-sdk/bin/dart","denialctl":"denialctl"}
 JSON
 chmod 644 "$destination/usr/bin/denial-plugins.installation.json"

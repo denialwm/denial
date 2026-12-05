@@ -44,6 +44,9 @@ class MediaPlayerService {
   final StreamController<MprisPlaybackState> _snapshots =
       StreamController<MprisPlaybackState>.broadcast(sync: true);
 
+  final StreamController<List<MprisPlaybackState>> _playerLists =
+      StreamController<List<MprisPlaybackState>>.broadcast(sync: true);
+
   StreamSubscription<DBusNameOwnerChangedEvent>? _ownerSubscription;
   StreamSubscription<DBusPropertiesChangedSignal>? _propertiesSubscription;
   StreamSubscription<DBusSignal>? _seekedSubscription;
@@ -53,6 +56,8 @@ class MediaPlayerService {
   Timer? _unavailableTimer;
   DBusRemoteObject? _activeObject;
   MprisPlaybackState _current = MprisPlaybackState.unavailable();
+  List<MprisPlaybackState> _players = const [];
+  String? _chosen;
   bool _started = false;
   bool _disposed = false;
   Completer<void>? _refreshCompletion;
@@ -63,6 +68,19 @@ class MediaPlayerService {
   Stream<MprisPlaybackState> get snapshots => _snapshots.stream;
 
   MprisPlaybackState get current => _current;
+
+  /// Every player there is, as of the last change of what plays. Only
+  /// [current] follows its track and position as they change.
+  List<MprisPlaybackState> get players => _players;
+
+  Stream<List<MprisPlaybackState>> get playerLists => _playerLists.stream;
+
+  /// Makes [serviceName] the [current] player for as long as it runs. With
+  /// null, the one that plays is.
+  Future<void> choose(String? serviceName) {
+    _chosen = serviceName;
+    return refresh();
+  }
 
   Future<void> start() {
     if (_disposed) return Future<void>.value();
@@ -105,21 +123,27 @@ class MediaPlayerService {
         try {
           final names = await _listPlayerNames();
           if (_disposed) break;
+          if (!names.contains(_chosen)) _chosen = null;
           final reads = await Future.wait(names.map(_readPlayer));
           if (_disposed) break;
           // Only the winner is needed. Keep the existing status/name ordering
           // without allocating and sorting a second candidate list.
           final shown = _activeObject?.name;
           _MprisCandidate? candidate;
+          final players = <MprisPlaybackState>[];
           for (final read in reads) {
             if (read == null) continue;
             final state = read.resolve();
             if (state == null) continue;
+            if (state.available) players.add(state);
             final next = _MprisCandidate(object: read.object, state: state);
-            if (candidate == null || _ranksBefore(next, candidate, shown)) {
+            if (candidate == null ||
+                _ranksBefore(next, candidate, shown, _chosen)) {
               candidate = next;
             }
           }
+          _players = List.unmodifiable(players);
+          _playerLists.add(_players);
           if (candidate == null || !candidate.state.available) {
             await _handleUnavailable();
           } else {
@@ -198,7 +222,8 @@ class MediaPlayerService {
   Future<Iterable<String>> _listPlayerNames() async {
     return (await _client.listNames().timeout(_readTimeout))
         .where((name) => name.startsWith(_servicePrefix))
-        .take(_maxPlayers);
+        .take(_maxPlayers)
+        .toList();
   }
 
   Future<_MprisRead?> _readPlayer(String serviceName) async {
@@ -364,6 +389,7 @@ class MediaPlayerService {
     await _propertiesSubscription?.cancel();
     await _seekedSubscription?.cancel();
     await _snapshots.close();
+    await _playerLists.close();
     await _client.close();
   }
 }
@@ -399,10 +425,19 @@ int _statusPriority(MprisPlaybackStatus status) => switch (status) {
   MprisPlaybackStatus.stopped => 2,
 };
 
-/// Playing before paused. On equal status the player already [shown] keeps
+/// The player the user chose, then playing before paused. On equal status the player already [shown] keeps
 /// its place, so rescans never swap two paused players; identity decides the
 /// rest.
-bool _ranksBefore(_MprisCandidate left, _MprisCandidate right, String? shown) {
+bool _ranksBefore(
+  _MprisCandidate left,
+  _MprisCandidate right,
+  String? shown,
+  String? chosen,
+) {
+  if (chosen != null && left.state.available && right.state.available) {
+    if (left.object.name == chosen) return true;
+    if (right.object.name == chosen) return false;
+  }
   final byStatus =
       _statusPriority(left.state.status) - _statusPriority(right.state.status);
   if (byStatus != 0) return byStatus < 0;

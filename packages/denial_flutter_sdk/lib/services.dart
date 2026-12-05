@@ -30,12 +30,16 @@ class ApplicationWindow {
     required this.minimized,
     this.tiled = false,
     this.previewSize = Size.zero,
+    this.wantsAttention = false,
   });
   final int id;
   final String appId;
   final String title;
   final bool active;
   final bool minimized;
+
+  /// The app asked for the user and the window has not had the focus since.
+  final bool wantsAttention;
 
   /// The desktop layout manages this window as a tile.
   final bool tiled;
@@ -65,6 +69,14 @@ abstract interface class MediaCommands {
   Future<void> previous();
   Future<void> playPause();
   Future<void> next();
+
+  /// Moves the current track to [position]; nothing happens unless the player
+  /// is [MprisPlaybackState.seekable].
+  Future<void> seek(Duration position);
+
+  /// Controls the player with this [MprisPlaybackState.serviceName] for as long
+  /// as it runs. With null, the player that plays.
+  Future<void> choosePlayer(String? serviceName);
 }
 
 /// Window projections and presentation actions supplied by the host.
@@ -132,6 +144,10 @@ abstract interface class ShellAudioServices {
   /// Whether an audio service has reported the volume. Until it has, show the
   /// volume as unavailable: interactions are ignored.
   ProviderListenable<bool> get volumeAvailable;
+
+  /// Whether the output is muted. Muting keeps [volume] as it is.
+  ProviderListenable<bool> get muted;
+  void setMuted(bool value);
   void beginVolumeInteraction();
   void setVolume(double value);
   void commitVolume(double value);
@@ -145,6 +161,9 @@ abstract interface class ShellConnectivityServices {
 /// Media playback state and semantic controls.
 abstract interface class ShellMediaServices {
   ProviderListenable<AsyncValue<MprisPlaybackState>> get media;
+
+  /// Every player there is, for [MediaCommands.choosePlayer].
+  ProviderListenable<AsyncValue<List<MprisPlaybackState>>> get mediaPlayers;
   ProviderListenable<MediaCommands> get mediaCommands;
 }
 

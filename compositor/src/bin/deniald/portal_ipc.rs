@@ -3,6 +3,12 @@
 //! The compositor owns a private `SOCK_SEQPACKET` listener. A worker handles
 //! peer authentication and I/O so a missing or stalled portal backend can
 //! never delay input, rendering, or settings commits.
+//!
+//! The same peer asks for emulated-input (EIS) connections once the user has
+//! allowed an app in the RemoteDesktop portal. The worker makes a socket pair,
+//! hands one end to the main loop, which serves EIS on it, and returns the
+//! other to the portal, which passes it to the app. The portal ends each
+//! connection with its session; when the portal goes, every one ends.
 
 use std::error::Error;
 use std::fs::{self, DirBuilder, File, OpenOptions, Permissions};
@@ -20,6 +26,7 @@ use denial_core::portal_protocol::{
     ClientMessage, DesktopAccentColor, DesktopThemeSnapshot, MAX_MESSAGE_BYTES, PORTAL_SOCKET_FILE,
     ServerMessage, decode_client_message, encode_server_message,
 };
+use smithay::reexports::calloop::channel::Sender;
 use tracing::{info, warn};
 
 const SOCKET_DIRECTORY: &str = "denial";
@@ -80,6 +87,22 @@ impl PortalIpcPublisher {
     }
 }
 
+/// What the portal asks of emulated input, for the main loop.
+pub(super) enum EisCommand {
+    /// Serve EIS on deniald's end of the socket, with the devices,
+    /// `EIS_DEVICE_*` bits, the user allowed. `request` names it for `Close`.
+    Open {
+        request: u32,
+        socket: OwnedFd,
+        devices: u32,
+    },
+    Close {
+        request: u32,
+    },
+    /// The portal went: its sessions did too.
+    CloseAll,
+}
+
 pub(super) struct PortalIpcServer {
     socket_path: PathBuf,
     socket_device: u64,
@@ -89,7 +112,10 @@ pub(super) struct PortalIpcServer {
 }
 
 impl PortalIpcServer {
-    pub(super) fn start(initial: DesktopThemeSnapshot) -> Result<Self, Box<dyn Error>> {
+    pub(super) fn start(
+        initial: DesktopThemeSnapshot,
+        eis: Sender<EisCommand>,
+    ) -> Result<Self, Box<dyn Error>> {
         let socket_path = default_socket_path()?;
         let accent_state_path = default_accent_state_path();
         let initial = match accent_state_path.as_deref().map(load_accent_state) {
@@ -100,13 +126,14 @@ impl PortalIpcServer {
                 initial
             }
         };
-        Self::start_at_with_state(socket_path, initial, accent_state_path)
+        Self::start_at_with_state(socket_path, initial, accent_state_path, eis)
     }
 
     fn start_at_with_state(
         socket_path: PathBuf,
         initial: DesktopThemeSnapshot,
         accent_state_path: Option<PathBuf>,
+        eis: Sender<EisCommand>,
     ) -> Result<Self, Box<dyn Error>> {
         prepare_socket_path(&socket_path)?;
         let listener = bind_seqpacket_listener(&socket_path)?;
@@ -126,7 +153,7 @@ impl PortalIpcServer {
             .name("denial-portal-ipc".into())
             .spawn(move || {
                 crate::cpu_scheduling::normalize_current_worker("portal-ipc");
-                serve(listener, state, accent_state_path);
+                serve(listener, state, accent_state_path, eis);
             })?;
         info!(
             path = %socket_path.display(),
@@ -171,7 +198,12 @@ impl Drop for PortalIpcServer {
     }
 }
 
-fn serve(listener: OwnedFd, state: Arc<PublisherState>, accent_state_path: Option<PathBuf>) {
+fn serve(
+    listener: OwnedFd,
+    state: Arc<PublisherState>,
+    accent_state_path: Option<PathBuf>,
+    eis: Sender<EisCommand>,
+) {
     let mut client: Option<Client> = None;
     // Generation zero is the persisted baseline established at startup. Do
     // not sample the current generation here: publishers may win the worker
@@ -267,6 +299,16 @@ fn serve(listener: OwnedFd, state: Arc<PublisherState>, accent_state_path: Optio
                 Ok(ClientMessage::Hello) if !active.ready => {
                     active.ready = true;
                     active.pending = true;
+                    active.eis = Some(eis.clone());
+                }
+                Ok(ClientMessage::ConnectEis { request, devices }) if active.ready => {
+                    if let Err(error) = grant_eis(active.fd.as_raw_fd(), &eis, request, devices) {
+                        warn!(%error, "portal IPC client disconnected during an EIS grant");
+                        client = None;
+                    }
+                }
+                Ok(ClientMessage::CloseEis { request }) if active.ready => {
+                    let _ = eis.send(EisCommand::Close { request });
                 }
                 Ok(_) => client = None,
                 Err(error) => {
@@ -327,6 +369,8 @@ struct Client {
     fd: OwnedFd,
     ready: bool,
     pending: bool,
+    /// Set once the peer said hello: its EIS connections end with it.
+    eis: Option<Sender<EisCommand>>,
 }
 
 impl Client {
@@ -335,6 +379,15 @@ impl Client {
             fd,
             ready: false,
             pending: false,
+            eis: None,
+        }
+    }
+}
+
+impl Drop for Client {
+    fn drop(&mut self) {
+        if let Some(eis) = self.eis.take() {
+            let _ = eis.send(EisCommand::CloseAll);
         }
     }
 }
@@ -362,6 +415,94 @@ fn receive_client_message(fd: RawFd) -> io::Result<ClientMessage> {
     }
     decode_client_message(&bytes[..received as usize])
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+}
+
+/// Answer an EIS request: a new socket pair, deniald's end to the main loop,
+/// the app's end to the portal. A refusal, when the pair or the main loop
+/// fails, still answers so the portal does not wait.
+fn grant_eis(fd: RawFd, eis: &Sender<EisCommand>, request: u32, devices: u32) -> io::Result<()> {
+    let client_end = match socket_pair() {
+        Ok((ours, theirs)) => match eis.send(EisCommand::Open {
+            request,
+            socket: ours,
+            devices,
+        }) {
+            Ok(()) => Some(theirs),
+            Err(_) => {
+                warn!("the main loop no longer takes EIS connections");
+                None
+            }
+        },
+        Err(error) => {
+            warn!(%error, "could not make an EIS socket pair");
+            None
+        }
+    };
+    let bytes = encode_server_message(ServerMessage::EisContext {
+        request,
+        granted: client_end.is_some(),
+    });
+    send_with_descriptor(fd, &bytes, client_end.as_ref().map(AsRawFd::as_raw_fd))
+}
+
+fn socket_pair() -> io::Result<(OwnedFd, OwnedFd)> {
+    let mut fds = [-1; 2];
+    // SAFETY: `fds` is writable for the two descriptors socketpair returns.
+    if unsafe {
+        libc::socketpair(
+            libc::AF_UNIX,
+            libc::SOCK_STREAM | libc::SOCK_CLOEXEC,
+            0,
+            fds.as_mut_ptr(),
+        )
+    } < 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: socketpair returned two unique descriptors, adopted once each.
+    Ok(unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) })
+}
+
+/// Send one record, with `descriptor` as its only `SCM_RIGHTS` entry when
+/// present. The record is tiny and rare, so a full socket is an error.
+fn send_with_descriptor(fd: RawFd, bytes: &[u8], descriptor: Option<RawFd>) -> io::Result<()> {
+    let mut iov = libc::iovec {
+        iov_base: bytes.as_ptr().cast_mut().cast(),
+        iov_len: bytes.len(),
+    };
+    // SAFETY: CMSG_SPACE only computes a size.
+    let space = unsafe { libc::CMSG_SPACE(std::mem::size_of::<RawFd>() as u32) } as usize;
+    let mut control = vec![0u8; space];
+    // SAFETY: zero is a valid msghdr; the fields used are set below.
+    let mut message: libc::msghdr = unsafe { std::mem::zeroed() };
+    message.msg_iov = &mut iov;
+    message.msg_iovlen = 1;
+    if let Some(descriptor) = descriptor {
+        message.msg_control = control.as_mut_ptr().cast();
+        message.msg_controllen = space as _;
+        // SAFETY: msg_control points at `space` writable bytes, enough for
+        // one header and one descriptor, so the first header exists.
+        unsafe {
+            let header = libc::CMSG_FIRSTHDR(&message);
+            (*header).cmsg_level = libc::SOL_SOCKET;
+            (*header).cmsg_type = libc::SCM_RIGHTS;
+            (*header).cmsg_len = libc::CMSG_LEN(std::mem::size_of::<RawFd>() as u32) as _;
+            std::ptr::write_unaligned(libc::CMSG_DATA(header).cast::<RawFd>(), descriptor);
+        }
+    }
+    // SAFETY: every pointer in `message` stays valid for the call and `fd` is
+    // a connected seqpacket descriptor. MSG_NOSIGNAL contains peer teardown.
+    let sent = unsafe { libc::sendmsg(fd, &message, libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL) };
+    if sent < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if sent as usize != bytes.len() {
+        return Err(io::Error::new(
+            io::ErrorKind::WriteZero,
+            "partial seqpacket write",
+        ));
+    }
+    Ok(())
 }
 
 fn send_snapshot(fd: RawFd, snapshot: DesktopThemeSnapshot) -> io::Result<bool> {
@@ -688,5 +829,159 @@ fn prepare_socket_path(path: &Path) -> Result<(), Box<dyn Error>> {
         Ok(())
     } else {
         Err(format!("could not inspect stale portal socket: {error}").into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use denial_core::portal_protocol::{
+        DesktopColorSchemePreference, EIS_DEVICE_KEYBOARD, decode_server_message,
+        encode_client_message,
+    };
+    use smithay::reexports::calloop::EventLoop;
+    use smithay::reexports::calloop::channel::{Event as ChannelEvent, channel};
+
+    fn connect(path: &Path) -> OwnedFd {
+        let socket = create_seqpacket_socket().expect("socket");
+        let (address, length) = unix_address(path).expect("address");
+        // SAFETY: the address is initialized and the socket stays owned.
+        let result = unsafe {
+            libc::connect(
+                socket.as_raw_fd(),
+                (&address as *const libc::sockaddr_un).cast(),
+                length,
+            )
+        };
+        assert_eq!(result, 0, "{}", io::Error::last_os_error());
+        socket
+    }
+
+    fn send(fd: &OwnedFd, message: ClientMessage) {
+        let bytes = encode_client_message(message);
+        // SAFETY: bytes is readable for its length and fd is connected.
+        let sent = unsafe { libc::send(fd.as_raw_fd(), bytes.as_ptr().cast(), bytes.len(), 0) };
+        assert_eq!(sent as usize, bytes.len());
+    }
+
+    /// One record and the descriptor it carries, waiting up to two seconds.
+    fn receive(fd: &OwnedFd) -> (ServerMessage, Option<OwnedFd>) {
+        let mut poll_fd = libc::pollfd {
+            fd: fd.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: poll_fd is initialized and fd stays owned.
+        assert_eq!(unsafe { libc::poll(&mut poll_fd, 1, 2000) }, 1);
+        let mut bytes = [0u8; MAX_MESSAGE_BYTES];
+        let mut iov = libc::iovec {
+            iov_base: bytes.as_mut_ptr().cast(),
+            iov_len: bytes.len(),
+        };
+        // SAFETY: CMSG_SPACE only computes a size.
+        let space = unsafe { libc::CMSG_SPACE(std::mem::size_of::<RawFd>() as u32) } as usize;
+        let mut control = vec![0u8; space];
+        // SAFETY: zero is a valid msghdr; the fields used are set below.
+        let mut message: libc::msghdr = unsafe { std::mem::zeroed() };
+        message.msg_iov = &mut iov;
+        message.msg_iovlen = 1;
+        message.msg_control = control.as_mut_ptr().cast();
+        message.msg_controllen = space as _;
+        // SAFETY: every pointer in message is valid for the call.
+        let received = unsafe { libc::recvmsg(fd.as_raw_fd(), &mut message, 0) };
+        assert!(received > 0, "{}", io::Error::last_os_error());
+        // SAFETY: the kernel filled control; a descriptor follows a header.
+        let descriptor = unsafe {
+            let header = libc::CMSG_FIRSTHDR(&message);
+            (!header.is_null()).then(|| {
+                OwnedFd::from_raw_fd(std::ptr::read_unaligned(
+                    libc::CMSG_DATA(header).cast::<RawFd>(),
+                ))
+            })
+        };
+        let decoded = decode_server_message(&bytes[..received as usize]).expect("decode");
+        (decoded, descriptor)
+    }
+
+    fn commands(event_loop: &mut EventLoop<'_, Vec<EisCommand>>) -> Vec<EisCommand> {
+        let mut received = Vec::new();
+        event_loop
+            .dispatch(Some(Duration::from_secs(2)), &mut received)
+            .expect("dispatch");
+        received
+    }
+
+    #[test]
+    fn a_granted_eis_connection_joins_the_app_and_the_main_loop() {
+        let directory =
+            std::env::temp_dir().join(format!("deniald-portal-ipc-{}", std::process::id()));
+        fs::create_dir_all(&directory).expect("test directory");
+        let path = directory.join(PORTAL_SOCKET_FILE);
+        let (sender, source) = channel();
+        let mut event_loop = EventLoop::<Vec<EisCommand>>::try_new().expect("event loop");
+        event_loop
+            .handle()
+            .insert_source(source, |event, _, received| {
+                if let ChannelEvent::Msg(command) = event {
+                    received.push(command);
+                }
+            })
+            .expect("channel source");
+        let server = PortalIpcServer::start_at_with_state(
+            path.clone(),
+            DesktopThemeSnapshot::new(1, DesktopColorSchemePreference::PreferDark),
+            None,
+            sender,
+        )
+        .expect("server");
+
+        let portal = connect(&path);
+        send(&portal, ClientMessage::Hello);
+        assert!(matches!(
+            receive(&portal).0,
+            ServerMessage::ThemeSnapshot(_)
+        ));
+        send(
+            &portal,
+            ClientMessage::ConnectEis {
+                request: 9,
+                devices: EIS_DEVICE_KEYBOARD,
+            },
+        );
+        let (answer, app_end) = receive(&portal);
+        assert_eq!(
+            answer,
+            ServerMessage::EisContext {
+                request: 9,
+                granted: true
+            }
+        );
+        let mut app_end = std::os::unix::net::UnixStream::from(app_end.expect("app end"));
+        let Some(EisCommand::Open {
+            request: 9,
+            socket,
+            devices: EIS_DEVICE_KEYBOARD,
+        }) = commands(&mut event_loop).pop()
+        else {
+            panic!("the main loop got no connection");
+        };
+        let mut ours = std::os::unix::net::UnixStream::from(socket);
+        ours.write_all(b"ei").expect("write");
+        let mut read = [0u8; 2];
+        app_end.read_exact(&mut read).expect("read");
+        assert_eq!(&read, b"ei");
+
+        send(&portal, ClientMessage::CloseEis { request: 9 });
+        assert!(matches!(
+            commands(&mut event_loop).as_slice(),
+            [EisCommand::Close { request: 9 }]
+        ));
+        drop(portal);
+        assert!(matches!(
+            commands(&mut event_loop).as_slice(),
+            [EisCommand::CloseAll]
+        ));
+        drop(server);
+        let _ = fs::remove_dir_all(&directory);
     }
 }

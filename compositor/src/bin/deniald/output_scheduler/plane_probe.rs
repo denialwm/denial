@@ -9,14 +9,16 @@
 //! A YCbCr cover (block 8) has the primary plane convert it with
 //! `COLOR_ENCODING` and `COLOR_RANGE`, as Stagecraft would.
 use super::*;
-use crate::kms_state::{ScanoutFramebuffer, framebuffer_from_client_dmabuf, opaque_fourcc};
+use crate::kms_state::{
+    Overlay, ScanoutFramebuffer, framebuffer_from_client_dmabuf, opaque_fourcc,
+};
 use crate::{AtomicCommitFlags, ControlDevice, DrmDeviceFd, RawResourceHandle};
 use denial_core::environment::{Planes, planes};
 use denial_stagecraft::plane_candidates::{self, Cover, Direct, Encoding, PlaneBuffer, Ycbcr};
 use smithay::backend::allocator::dmabuf::{Dmabuf, WeakDmabuf};
 use smithay::backend::allocator::gbm::GbmDevice;
 use smithay::backend::allocator::{Buffer as _, Format};
-use smithay::backend::drm::{PlaneClaim, PlaneInfo};
+use smithay::backend::drm::PlaneInfo;
 use smithay::reexports::drm::control::{atomic::AtomicModeReq, framebuffer, plane, property};
 
 /// Arrangements tried, kept so each is tried and logged once.
@@ -61,12 +63,6 @@ struct Colour {
     ranges: [Option<u64>; 2],
 }
 
-/// The overlay plane direct frames show the region above the cover on.
-struct Overlay {
-    plane: volition::CursorPlane,
-    _claim: PlaneClaim,
-}
-
 #[derive(Default)]
 pub(super) struct PlaneProbe {
     /// The last arrangement serial tried.
@@ -76,7 +72,6 @@ pub(super) struct PlaneProbe {
     framebuffers: Vec<(WeakDmabuf, Arc<ScanoutFramebuffer>)>,
     /// Imports them (`framebuffer_from_client_dmabuf`), made on first use.
     gbm: Option<GbmDevice<DrmDeviceFd>>,
-    overlay: Option<Overlay>,
     /// The primary plane's colour properties, read on first use.
     colour: Option<Option<Colour>>,
     /// Direct arrangements refused in a row.
@@ -158,28 +153,6 @@ impl PlaneProbe {
         let range = colour.ranges[usize::from(ycbcr.full_range)]
             .ok_or("the primary plane lacks that range")?;
         Ok(vec![(colour.encoding, encoding), (colour.range, range)])
-    }
-
-    /// Whether direct frames have an overlay plane.
-    pub(super) fn has_overlay(&self) -> bool {
-        self.overlay.is_some()
-    }
-
-    /// The overlay plane's part of a commit: `framebuffer`'s `rect` (memory
-    /// rows, the same on screen), or the plane off. None while direct frames
-    /// have not needed an overlay.
-    pub(super) fn overlay_commit(
-        &self,
-        scanout: &Scanout,
-        shown: Option<(framebuffer::Handle, [i32; 4])>,
-    ) -> Option<volition::CursorCommit> {
-        let overlay = self.overlay.as_ref()?;
-        Some(volition::CursorCommit {
-            plane: overlay.plane,
-            values: shown.map_or([0; 10], |(framebuffer, rect)| {
-                plane_values(scanout, framebuffer, rect.map(|v| v as f32), rect)
-            }),
-        })
     }
 
     /// Tries the arrangement `view` last observed, when it is new: on its
@@ -301,7 +274,7 @@ impl PlaneProbe {
             request.add_raw_property(primary.into(), property, value);
         }
         let Some(rect) = direct.overlay else {
-            if let Some(overlay) = &self.overlay {
+            if let Some(overlay) = scanout.overlay.get() {
                 add_plane(&mut request, fd, overlay.plane.object, [0; 10])?;
             }
             fd.atomic_commit(AtomicCommitFlags::TEST_ONLY, request)
@@ -310,7 +283,7 @@ impl PlaneProbe {
         };
         let rect = memory_rect(rect, size.1);
         let values = plane_values(scanout, shown, rect.map(|v| v as f32), rect);
-        if let Some(overlay) = &self.overlay {
+        if let Some(overlay) = scanout.overlay.get() {
             let mut request = request;
             add_plane(&mut request, fd, overlay.plane.object, values)?;
             fd.atomic_commit(AtomicCommitFlags::TEST_ONLY, request)
@@ -327,13 +300,11 @@ impl PlaneProbe {
                         error = format!("overlay plane {} is taken", u32::from(info.handle));
                         continue;
                     };
-                    self.overlay = Some(Overlay {
-                        plane: volition::CursorPlane {
-                            object: info.handle,
-                            properties: plane_properties(fd, info.handle)?,
-                        },
-                        _claim: claim,
-                    });
+                    let plane = volition::CursorPlane {
+                        object: info.handle,
+                        properties: plane_properties(fd, info.handle)?,
+                    };
+                    scanout.overlay.get_or_init(|| Overlay::new(plane, claim));
                     return Ok(Some(u32::from(info.handle)));
                 }
                 Err(refused) => error = format!("overlay planes refuse it: {refused}"),
@@ -353,6 +324,21 @@ impl PlaneProbe {
         self.tried.push(shape);
         true
     }
+}
+
+/// The overlay plane's part of a commit: `framebuffer`'s `rect` (memory
+/// rows, the same on screen), or the plane off. None while direct frames
+/// have not needed an overlay.
+pub(super) fn overlay_commit(
+    scanout: &Scanout,
+    shown: Option<(framebuffer::Handle, [i32; 4])>,
+) -> Option<volition::CursorCommit> {
+    Some(volition::CursorCommit {
+        plane: scanout.overlay.get()?.plane,
+        values: shown.map_or([0; 10], |(framebuffer, rect)| {
+            plane_values(scanout, framebuffer, rect.map(|v| v as f32), rect)
+        }),
+    })
 }
 
 /// Tries `buffer` on `info`'s plane, and when the display refuses a source

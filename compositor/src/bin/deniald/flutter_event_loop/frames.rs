@@ -59,8 +59,13 @@ impl Session<'_, '_> {
             return Ok(false);
         }
         let volition_events = std::mem::take(&mut events.volition_events);
-        let Some(stall) =
-            scheduler.acknowledge_volition_events(flutter, volition_events, scanouts, events)?
+        let Some(stall) = scheduler.acknowledge_volition_events(
+            drm,
+            flutter,
+            volition_events,
+            scanouts,
+            events,
+        )?
         else {
             return Ok(false);
         };

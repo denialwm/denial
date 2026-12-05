@@ -10,6 +10,9 @@ abstract final class HomeTileMetrics {
   static const double icon = 85;
   static const double labelGap = 9;
 
+  /// Two lines of a name at its usual size.
+  static const double label = 28;
+
   /// Width over height of a cell on a phone.
   static const double cellAspectRatio = 0.78;
 

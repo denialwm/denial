@@ -356,6 +356,9 @@ pub(super) fn run_worker(
             );
         }
         publish_scanning(shared, false);
+        if result != Verification::Cancelled || armed_at.get().is_some() {
+            lock_unpoisoned(&shared.state).fingerprint_tried = true;
+        }
         // Between scans the reader is not listening; the sensor mark shows
         // that until the next attempt arms it.
         publish_readiness(shared, false);

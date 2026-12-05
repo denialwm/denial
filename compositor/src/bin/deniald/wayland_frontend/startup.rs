@@ -324,6 +324,7 @@ impl WaylandFrontend {
             xdg_shell_state,
             xdg_foreign_state,
             xdg_activation_state,
+            attention: Vec::new(),
             xwayland,
             _relative_pointer_manager_state: relative_pointer_manager_state,
             _pointer_constraints_state: pointer_constraints_state,
@@ -450,6 +451,8 @@ impl WaylandFrontend {
             #[cfg(feature = "flutter")]
             client_drag_active: false,
             #[cfg(feature = "flutter")]
+            shell_drops: Default::default(),
+            #[cfg(feature = "flutter")]
             drag_icon: None,
             #[cfg(feature = "flutter")]
             drag_icon_offset: Point::from((0, 0)),
@@ -503,6 +506,10 @@ impl WaylandFrontend {
             #[cfg(feature = "flutter")]
             flutter_repeat_key: None,
             #[cfg(feature = "flutter")]
+            cursor_entered_window: None,
+            #[cfg(feature = "flutter")]
+            eis_connections: Vec::new(),
+            #[cfg(feature = "flutter")]
             flutter_repeat_generation: 0,
             #[cfg(feature = "flutter")]
             flutter_repeat_token: None,
@@ -520,6 +527,8 @@ impl WaylandFrontend {
             #[cfg(feature = "flutter")]
             workspace_focus_history: HashMap::new(),
             window_placements,
+            #[cfg(feature = "flutter")]
+            window_rules: Vec::new(),
             _output_manager_state: output_manager_state,
             seat_state,
             data_device_state,

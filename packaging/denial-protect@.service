@@ -1,0 +1,9 @@
+[Unit]
+Description=Protect Denial from running out of memory
+Documentation=https://github.com/denialwm/denial
+
+[Service]
+Type=oneshot
+# The instance is deniald's PID. Denial starts this itself; the package's
+# polkit rule allows it.
+ExecStart=/bin/sh /usr/lib/denial/denial-protect-session %i

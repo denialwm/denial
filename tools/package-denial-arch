@@ -187,6 +187,17 @@ validate_denial_package() (
         return 1
       }
   done
+  for protection in \
+    usr/lib/denial/denial-protect-session \
+    usr/lib/systemd/system/denial-protect@.service \
+    usr/share/polkit-1/rules.d/50-denial-protect.rules; do
+    [[ -f "$validation_root/$protection" ]] \
+      || {
+        printf 'package-denial-arch: memory protection is missing: %s\n' \
+          "$protection" >&2
+        return 1
+      }
+  done
   for suspend_hook in \
     usr/lib/systemd/system-sleep/denial-suspend-mode \
     usr/lib/elogind/system-sleep/denial-suspend-mode; do
@@ -309,12 +320,8 @@ validate_plugin_manager_package() (
     printf 'package-denial-arch: Plugin Manager build kit is missing\n' >&2
     return 1
   }
-  [[ ! -e "$validation_root/usr/lib/denial/plugin-build-kit/flutter/bin/cache/dart-sdk" ]] || {
-    printf 'package-denial-arch: Plugin Manager embeds the Dart SDK\n' >&2
-    return 1
-  }
-  grep -Fqx 'depend = dart' "$validation_root/.PKGINFO" || {
-    printf 'package-denial-arch: Plugin Manager does not require dart\n' >&2
+  [[ -x "$validation_root/usr/lib/denial/dart-sdk/bin/dart" ]] || {
+    printf 'package-denial-arch: Plugin Manager lacks its Dart SDK\n' >&2
     return 1
   }
   grep -Fqx "depend = denial=$package_version-$PACKAGE_RELEASE" \

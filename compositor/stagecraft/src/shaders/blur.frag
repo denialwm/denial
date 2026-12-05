@@ -17,6 +17,11 @@ layout(push_constant) uniform Pass {
   float sigma;
   // Texels on each side.
   float radius;
+  // Precomputed normalized center weight and (offset, weight) pairs when
+  // radius <= 20; pair_count == 0 falls back to the dynamic exp() loop.
+  float center_weight;
+  uint pair_count;
+  vec2 pairs[10];
 }
 pass;
 
@@ -24,11 +29,20 @@ layout(location = 0) in vec2 v_uv;
 layout(location = 0) out vec4 frag_color;
 
 vec4 tap(vec2 uv) {
-  return texture(source, clamp(uv, pass.limits.xy, pass.limits.zw));
+  return textureLod(source, clamp(uv, pass.limits.xy, pass.limits.zw), 0.0);
 }
 
 void main() {
   const vec2 uv = v_uv * pass.scale;
+  if (pass.pair_count > 0u) {
+    vec4 sum = tap(uv) * pass.center_weight;
+    for (uint k = 0u; k < pass.pair_count; ++k) {
+      const vec2 offset = pass.step * pass.pairs[k].x;
+      sum += pass.pairs[k].y * (tap(uv + offset) + tap(uv - offset));
+    }
+    frag_color = sum;
+    return;
+  }
   vec4 sum = tap(uv);
   float total = 1.0;
   const float falloff = -0.5 / (pass.sigma * pass.sigma);

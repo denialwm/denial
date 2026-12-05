@@ -46,7 +46,8 @@ to deniald's private appearance-state socket before owning the Settings portal
 bus name, then stops when the compositor disconnects. XDG desktop portal
 routing selects it for `org.freedesktop.impl.portal.Settings` with GTK as the
 fallback for keys Denial does not implement, and for
-`org.freedesktop.impl.portal.Access` with GTK as the fallback. No portal process is placed on
+`org.freedesktop.impl.portal.Access` with GTK as the fallback, and for
+`org.freedesktop.impl.portal.RemoteDesktop`. No portal process is placed on
 the compositor render or input path.
 
 On a system without a systemd user manager, such as a runit system using
@@ -126,6 +127,31 @@ not published to systemd or D-Bus activation. Consequently, they do not affect
 applications launched through `xdg-desktop-autostart.target`. Put variables in
 the login environment instead when every process in the graphical session must
 inherit them.
+
+## Running out of memory
+
+Every open window goes with the compositor, so running out of memory never
+ends a Denial session. At startup `deniald` asks systemd for
+`denial-protect@PID.service`, which the package's polkit rule allows without a
+password. It runs `denial-protect-session` as root, which
+
+- sets `oom_score_adj` to -1000 for `deniald`, Xwayland and what started them
+  in the same login, so the kernel's OOM killer never picks them;
+- marks their control group for systemd-oomd with `ManagedOOMPreference=omit`.
+
+The exemption is Denial's alone. An application it launches gets 200, as the
+user's own systemd services do, and a scope of its own under `app.slice`
+(`denial-NAME-PID.scope`), so both killers take the program that used up the
+memory. Those scopes belong to the user's systemd: a program left running at
+logout ends with it unless the user lingers (`loginctl enable-linger`).
+
+Without systemd there is no systemd-oomd, and the kernel takes every launched
+application before Denial.
+
+```sh
+systemctl status 'denial-protect@*'
+cat /proc/$(pgrep -x deniald)/oom_score_adj   # -1000
+```
 
 ## Clipboard display boundary
 

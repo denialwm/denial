@@ -185,3 +185,90 @@ fn brightness_attribute_receives_one_complete_numeric_write() {
         assert_eq!(attribute.0, [value]);
     }
 }
+
+#[test]
+fn fallback_provider_is_not_queried_for_backlight_controlled_outputs() {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+
+    struct FixedProvider {
+        connector: &'static str,
+        level: f64,
+        probed: Arc<AtomicBool>,
+    }
+    impl BrightnessProvider for FixedProvider {
+        fn name(&self) -> &'static str {
+            "test"
+        }
+        fn controls(&mut self, connector: &str) -> bool {
+            self.probed.store(true, Ordering::Relaxed);
+            connector == self.connector
+        }
+        fn read(&mut self, _connector: &str) -> Result<f64, String> {
+            Ok(self.level)
+        }
+        fn set(&mut self, _connector: &str, level: f64) -> Result<(), String> {
+            self.level = level;
+            Ok(())
+        }
+    }
+
+    let backlight_probed = Arc::new(AtomicBool::new(false));
+    let ddc_probed = Arc::new(AtomicBool::new(false));
+    let mut providers = BrightnessProviders {
+        light: HashMap::new(),
+        providers: vec![
+            Box::new(FixedProvider {
+                connector: "DSI-1",
+                level: 0.5,
+                probed: Arc::clone(&backlight_probed),
+            }),
+            Box::new(FixedProvider {
+                connector: "DP-1",
+                level: 0.7,
+                probed: Arc::clone(&ddc_probed),
+            }),
+        ],
+        desired: HashMap::new(),
+        failure_latched: HashMap::new(),
+        dimmed: HashMap::new(),
+    };
+    let (tx, _rx) = std::sync::mpsc::sync_channel(8);
+    let events = SystemControlEventSender::new(tx, Arc::new(AtomicBool::new(false)));
+
+    providers.read("DSI-1", 1, &events);
+    providers.set("DSI-1", 1, 0.8, &events);
+    assert!(backlight_probed.load(Ordering::Relaxed));
+    assert!(!ddc_probed.load(Ordering::Relaxed));
+
+    providers.read("DP-1", 2, &events);
+    assert!(ddc_probed.load(Ordering::Relaxed));
+}
+
+#[test]
+fn light_levels_rise_with_the_light() {
+    let mut last = 0.0;
+    for lux in [
+        0.0, 1.0, 10.0, 60.0, 300.0, 2_000.0, 9_000.0, 10_000.0, 80_000.0,
+    ] {
+        let level = level_in_light(lux);
+        assert!(level >= last, "{lux} lux: {level} < {last}");
+        last = level;
+    }
+    assert!((level_in_light(200.0) - 0.32).abs() < 1e-9);
+    assert_eq!(last, 1.0);
+}
+
+#[test]
+fn the_users_level_carries_into_other_light() {
+    let mut light = FollowedLight {
+        lux: 200.0,
+        preference: 1.0,
+    };
+    light.prefer(0.48);
+    assert!((light.level() - 0.48).abs() < 1e-9);
+    light.lux = 50.0;
+    assert!((light.level() - 0.27).abs() < 1e-9);
+    light.lux = 50_000.0;
+    assert_eq!(light.level(), 1.0);
+}

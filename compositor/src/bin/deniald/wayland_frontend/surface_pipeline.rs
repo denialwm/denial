@@ -1757,6 +1757,7 @@ impl WaylandFrontend {
                 pet: None,
                 keyboard_inset: self.keyboard_inset_surface(&surface),
                 client_title_bar: presentation.client_title_bar,
+                wants_attention: self.wants_attention(window),
             };
             if let Some(previous) = windows.get_mut(window_count) {
                 *previous = description;
@@ -1867,6 +1868,7 @@ impl WaylandFrontend {
                 pet: None,
                 keyboard_inset: false,
                 client_title_bar: false,
+                wants_attention: false,
             };
             if let Some(previous) = windows.get_mut(window_count) {
                 *previous = description;
@@ -2050,6 +2052,7 @@ impl WaylandFrontend {
                     pet,
                     keyboard_inset: false,
                     client_title_bar: false,
+                    wants_attention: false,
                 };
                 if let Some(previous) = windows.get_mut(window_count) {
                     *previous = description;
@@ -2207,6 +2210,7 @@ impl WaylandFrontend {
                     pet: None,
                     keyboard_inset: false,
                     client_title_bar: false,
+                    wants_attention: false,
                 };
                 if let Some(previous) = windows.get_mut(window_count) {
                     *previous = description;

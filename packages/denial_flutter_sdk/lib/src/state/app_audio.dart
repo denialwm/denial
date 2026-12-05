@@ -94,6 +94,25 @@ class AppAudioController extends Notifier<AppAudioState>
     _flushPendingVolumes();
   }
 
+  /// Mutes an app and keeps its level for when it is heard again.
+  void setMuted(int streamId, bool muted) {
+    // A level above zero unmutes: let no change still on its way undo this.
+    final pending = _pendingVolumes.remove(streamId);
+    if (pending != null) _audio.applyAppStream(streamId, pending);
+    _desiredVolumes.remove(streamId);
+    _audio.muteAppStream(streamId, muted);
+    state = state.copyWith(
+      streams: List.unmodifiable([
+        for (final stream in state.streams)
+          stream.id == streamId ? stream.copyWith(muted: muted) : stream,
+      ]),
+    );
+  }
+
+  /// Plays an app on one output, whichever output the rest plays on.
+  void sendTo(int streamId, AudioDevice output) =>
+      _audio.sendAppStreamTo(streamId, output.name);
+
   void _recordVolume(int streamId, double value) {
     final percent = (value.clamp(0.0, 1.0) * 100).round().clamp(0, 100);
     _pendingVolumes[streamId] = percent;

@@ -16,6 +16,7 @@ import 'package:denial_flutter_sdk/shell_color_scheme.dart';
 import 'package:denial_flutter_sdk/shell_theme.dart';
 import 'package:denial_flutter_sdk/tokens.dart';
 
+import '../burn_in_shift.dart';
 import 'shade_expansion_motion.dart';
 import 'shade_reference_geometry.dart';
 import 'status_glyphs.dart';
@@ -206,23 +207,25 @@ class ShadeStatusBar extends ConsumerWidget {
         child: _StatusBarSlide(
           hidden: hidden,
           distance: geometry.closedHitHeight,
-          builder: (context, gone) => RepaintBoundary(
-            child: AnimatedBuilder(
-              animation: progress,
-              // Only the change to and from closed rebuilds the row.
-              builder: (context, _) =>
-                  (underSheet
-                          ? progress.value *
-                                    MediaQuery.sizeOf(context).height >=
-                                geometry.closedHitHeight
-                          : progress.value > 0) ||
-                      gone
-                  ? const SizedBox.expand()
-                  : Stack(
-                      fit: StackFit.expand,
-                      clipBehavior: Clip.none,
-                      children: geometry.foreground(context, 0, foreground),
-                    ),
+          builder: (context, gone) => BurnInShift(
+            child: RepaintBoundary(
+              child: AnimatedBuilder(
+                animation: progress,
+                // Only the change to and from closed rebuilds the row.
+                builder: (context, _) =>
+                    (underSheet
+                            ? progress.value *
+                                      MediaQuery.sizeOf(context).height >=
+                                  geometry.closedHitHeight
+                            : progress.value > 0) ||
+                        gone
+                    ? const SizedBox.expand()
+                    : Stack(
+                        fit: StackFit.expand,
+                        clipBehavior: Clip.none,
+                        children: geometry.foreground(context, 0, foreground),
+                      ),
+              ),
             ),
           ),
         ),

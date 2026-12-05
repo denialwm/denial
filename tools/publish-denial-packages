@@ -4,6 +4,8 @@ set -euo pipefail
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd -- "$SCRIPT_DIR/.." && pwd)"
 readonly ROOT
+# shellcheck source=lib/denial-fedora-releases.sh
+source "$SCRIPT_DIR/lib/denial-fedora-releases.sh"
 
 fail() {
   printf 'publish-denial-packages: %s\n' "$*" >&2
@@ -65,10 +67,14 @@ else
     x86_64/denial.db x86_64/denial.db.sig
     aarch64/denial.db aarch64/denial.db.sig
     apt/dists/trixie/InRelease apt/dists/noble/InRelease
-    rpm/fedora/44/x86_64/repodata/repomd.xml
-    rpm/fedora/44/aarch64/repodata/repomd.xml
     denial-repo-key.asc install.sh index.html
   )
+  for fedora_release in "${DENIAL_FEDORA_RELEASES[@]}"; do
+    indexes+=(
+      "rpm/fedora/$fedora_release/x86_64/repodata/repomd.xml"
+      "rpm/fedora/$fedora_release/aarch64/repodata/repomd.xml"
+    )
+  done
 fi
 
 [[ -d "$SIGNED_ROOT" ]] || fail "not a directory: $SIGNED_ROOT"

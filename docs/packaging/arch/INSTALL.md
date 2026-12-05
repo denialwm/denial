@@ -134,7 +134,7 @@ packaged Flutter engine is a Slimpeller build and does not include a
 Skia/Ganesh compatibility renderer.
 
 Install the separate Plugin Manager only when you want to discover, install, or
-develop plugins. Pacman installs its Dart dependency with it:
+develop plugins:
 
 ```sh
 sudo pacman -S denial-plugin-manager

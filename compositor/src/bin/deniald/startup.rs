@@ -111,7 +111,7 @@ fn wait_for_seat_activation(
 
 /// Card and render-node aliases share one physical sysfs device. Paths and
 /// DRM minor numbers identify nodes, not GPU ownership.
-fn physical_drm_identity(path: &Path) -> Result<std::path::PathBuf, Box<dyn Error>> {
+pub(super) fn physical_drm_identity(path: &Path) -> Result<std::path::PathBuf, Box<dyn Error>> {
     let device = std::fs::metadata(path)?.rdev();
     let (major, minor) = (libc::major(device), libc::minor(device));
     Ok(std::fs::canonicalize(format!(
@@ -143,6 +143,10 @@ pub(super) fn run(options: Options) -> Result<(), Box<dyn Error>> {
     } else {
         None
     };
+
+    if runtime_limit == RuntimeLimit::UntilLogout && options.wayland {
+        memory_protection::protect_session();
+    }
 
     // Before this login takes the display, let the previous login's session
     // services finish stopping, so the session target starts them afresh.
@@ -186,13 +190,18 @@ pub(super) fn run(options: Options) -> Result<(), Box<dyn Error>> {
         output_control::restore_color(settings.color());
     }
 
+    // The portal worker's emulated-input requests reach the frame loop,
+    // which serves the connections, through this channel.
+    #[cfg(feature = "flutter")]
+    let (eis_commands, eis_command_source) =
+        smithay::reexports::calloop::channel::channel::<crate::portal_ipc::EisCommand>();
     #[cfg(feature = "flutter")]
     let portal_ipc_server = if options.flutter_bundle.is_some() && options.wayland {
         let initial = settings
             .as_ref()
             .expect("Wayland settings were loaded before portal IPC startup")
             .theme_snapshot();
-        Some(PortalIpcServer::start(initial)?)
+        Some(PortalIpcServer::start(initial, eis_commands)?)
     } else {
         None
     };
@@ -553,6 +562,7 @@ pub(super) fn run(options: Options) -> Result<(), Box<dyn Error>> {
             original_mode,
             powered: true,
             refresh_mode: None,
+            overlay: Default::default(),
         });
     }
     drop(inherited_planes);
@@ -784,6 +794,23 @@ pub(super) fn run(options: Options) -> Result<(), Box<dyn Error>> {
     } else {
         None
     };
+
+    #[cfg(feature = "flutter")]
+    if portal_ipc_server.is_some() {
+        use smithay::reexports::calloop::channel::Event as ChannelEvent;
+
+        frame_event_loop
+            .as_mut()
+            .ok_or("emulated input has no event loop")?
+            .handle()
+            .insert_source(eis_command_source, |event, _, state: &mut RuntimeState| {
+                if let ChannelEvent::Msg(command) = event
+                    && state.wayland.is_some()
+                {
+                    wayland_frontend::eis_command(state, command);
+                }
+            })?;
+    }
 
     #[cfg(feature = "flutter")]
     let mut flutter_launcher = if let Some(bundle) = options.flutter_bundle.as_deref() {

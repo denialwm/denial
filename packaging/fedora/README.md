@@ -15,12 +15,20 @@ default.
 
 The two required desktop packages are `denial-flutter-engine` and `denial`.
 `denial-plugin-manager` is an optional third package for plugin development and
-installation; it checks for the compatible Dart SDK in `PATH`. Clean
+installation; it carries the Dart that Denial's engine was built with. Clean
 Fedora installation, reinstall, configuration preservation, and a real GDM
 session are recorded in [VALIDATION.md](VALIDATION.md).
 
-Signed releases attach both RPMs and adjacent `.sig` files to the GitHub
-Release. Import `denial-repo-key.asc`, then verify each download with
-`gpg --verify PACKAGE.sig PACKAGE` before installation. This is currently a
-signed direct-download lane, not a DNF repository or an embedded RPM-signature
-claim.
+Signed releases publish the RPMs in the DNF repositories of every release that
+`tools/lib/denial-fedora-releases.sh` lists, now Fedora 44 and 45. All of them
+get the same packages: the Fedora 44 repository holds the files, and the later
+ones are signed metadata that points at them.
+
+To add a Fedora release, first install the published packages on it in a
+container. When every dependency resolves, add the release to that list and to
+`install.sh`. Drop a release the same way; the packages then move to the next
+one in the list.
+
+The RPMs and adjacent `.sig` files are also attached to the GitHub Release.
+Import `denial-repo-key.asc`, then verify a direct download with
+`gpg --verify PACKAGE.sig PACKAGE` before installation.

@@ -70,10 +70,10 @@ Summary:        Plugin development and composition tools for Denial
 License:        GPL-3.0-or-later
 Requires:       denial = %{version}-%{release}
 Requires:       git
+Requires:       which
 
 %description -n denial-plugin-manager
 Installs the plugin backend and Denial's compiler kit for Settings' Plugins page.
-A compatible Dart SDK must be available in PATH before compiling plugins.
 
 %prep
 
@@ -94,6 +94,7 @@ test -x %{buildroot}/usr/bin/denial-settings
 test -x %{buildroot}/usr/bin/denial-plugins
 test -f %{buildroot}/usr/bin/denial-plugins.installation.json
 test -f %{buildroot}/usr/lib/denial/plugin-build-kit/kit.json
+test -x %{buildroot}/usr/lib/denial/dart-sdk/bin/dart
 test -f %{buildroot}/usr/lib/denial/flutter/lib/libapp.so
 test -f %{buildroot}/usr/lib/denial/flutter/lib/libflutter_engine.so
 test -x %{buildroot}/usr/lib/denial-apps/settings
@@ -136,6 +137,8 @@ fi
 /usr/lib/denial/flutter/.denial-ui-source.json
 /usr/lib/elogind/system-sleep/denial-suspend-mode
 /usr/lib/systemd/system-sleep/denial-suspend-mode
+/usr/lib/denial/denial-protect-session
+/usr/lib/systemd/system/denial-protect@.service
 /usr/lib/systemd/user/denial-session.target
 /usr/lib/systemd/user/denial-portal.service
 /usr/share/dbus-1/services/org.freedesktop.impl.portal.desktop.denial.service
@@ -152,6 +155,7 @@ fi
 /usr/share/xdg-desktop-portal/denial-portals.conf
 /usr/share/xdg-desktop-portal/portals/denial.portal
 /usr/share/polkit-1/rules.d/50-denial-fingerprint.rules
+/usr/share/polkit-1/rules.d/50-denial-protect.rules
 %{?runtime_version_path:%{runtime_version_path}}
 
 %files -n denial-flutter-engine
@@ -164,6 +168,7 @@ fi
 %files -n denial-plugin-manager
 /usr/bin/denial-plugins
 /usr/bin/denial-plugins.installation.json
+/usr/lib/denial/dart-sdk
 /usr/lib/denial/plugin-build-kit
 /usr/share/doc/denial-plugin-manager
 %license /usr/share/licenses/denial-plugin-manager/*

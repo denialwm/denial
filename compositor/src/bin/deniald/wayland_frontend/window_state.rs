@@ -737,6 +737,7 @@ impl WaylandFrontend {
             record.pending_client_sized_placement = Some(PendingClientSizedPlacement {
                 requested_location: restored.geometry.loc,
                 output_id,
+                position: None,
             });
             record.restored_position = true;
             info!(
@@ -809,6 +810,7 @@ impl WaylandFrontend {
         record.pending_client_sized_placement = Some(PendingClientSizedPlacement {
             requested_location: geometry.loc,
             output_id,
+            position: None,
         });
         true
     }
@@ -826,16 +828,23 @@ impl WaylandFrontend {
         if committed.size.w <= 0 || committed.size.h <= 0 {
             return None;
         }
-        let output_geometry = self
+        let output = self
             .outputs
             .iter()
-            .find(|output| output.id == pending.output_id)
+            .find(|output| output.id == pending.output_id);
+        let output_geometry = output
             .map(|output| output.logical_geometry)
             .or_else(|| self.fallback_output_geometry())?;
         let target = clamp_window_geometry(
             Rectangle::new(pending.requested_location, committed.size),
             output_geometry,
         );
+        #[cfg(feature = "flutter")]
+        let target = pending.position.map_or(target, |position| {
+            let area =
+                self.maximize_work_area(output.map(|output| &output.output), output_geometry);
+            super::window_rules::aligned(committed.size, area, position)
+        });
         self.space.relocate_element(window, target.loc);
         self.update_window_output_membership(window);
         self.window_record_for_surface_mut(&object_id)?

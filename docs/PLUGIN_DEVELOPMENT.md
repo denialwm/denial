@@ -19,12 +19,10 @@ sudo pacman -S denial-plugin-manager
 ```
 
 The package includes Denial's matching Flutter tools, public SDK sources,
-generated protocol package, and release compiler inputs. It uses a compatible
-system Dart SDK instead of shipping a private copy. The Arch package declares
-`dart` as a dependency. On package formats without a suitable native Dart
-package, install Dart with the system's supported package source and make sure
-`dart` is available in `PATH`. Plugins shows an install warning when Dart is
-missing and a compatibility warning when its version does not match Denial.
+generated protocol package, release compiler inputs, and the Dart that Denial's
+engine was built with: the engine does not load what another Dart version
+compiles. On Alpine the package uses the `dart` in `PATH`; Plugins shows a warning
+when it is missing or its version does not match Denial.
 
 On native Linux packages the installed kit is at
 `/usr/lib/denial/plugin-build-kit`; Nix and source builds locate it through
@@ -186,7 +184,7 @@ Create `.vscode/settings.json` in the plugin project. Replace
 ```
 
 For another editor, select those same Flutter and Dart SDK directories in its
-language-server settings. The Dart SDK is the compatible system installation;
+language-server settings. The Dart SDK is the one Denial installs;
 the Flutter path is Denial's prepared compiler kit with its generated `dart:ui`
 declarations. An unrelated system Flutter installation can report missing Denial APIs.
 Reload the editor's analysis server after changing SDK paths.
@@ -561,8 +559,8 @@ or `ShellMediaServices` for playback controls. The supplied `ShellServices` bund
 implements all of them, so existing plugin calls remain valid.
 
 `ShellAudioServices` supplies output volume, whether an audio service has
-reported it (`volumeAvailable`; show the volume as unavailable until then) and
-begin/change/commit interactions;
+reported it (`volumeAvailable`; show the volume as unavailable until then),
+begin/change/commit interactions, and muting;
 `ShellConnectivityServices` supplies the connected Wi-Fi network and its current
 signal strength. `controls.dart` exposes the shared themed `RangeBar`,
 `VerticalRangeBar` and `WifiStatusIcon` for consistent desktop/mobile controls.
@@ -579,6 +577,124 @@ Pub dependencies, so plugins and standalone clients need no runtime asset copies
 New plugin-owned assets belong in that plugin's manifest and package namespace.
 For low-level analysis use `tools/denial-pc plugin-check`: upstream Flutter's cached
 `dart:ui` declarations do not contain Denial's native window-plane API.
+
+## Control sound and microphones
+
+`state.dart` has one provider each for what plays, the outputs and the
+microphones:
+
+```dart
+final apps = ref.watch(appAudioProvider).streams;
+final controller = ref.read(appAudioProvider.notifier);
+controller.setMuted(apps.first.id, true); // keeps its level
+controller.sendTo(apps.first.id, ref.read(audioDevicesProvider).devices.last);
+
+final microphones = ref.watch(microphonesProvider);
+final recording = microphones?.recordings.map((app) => app.name);
+ref.read(microphonesProvider.notifier).setMuted(true);
+```
+
+`AppAudioStream.appId` is the app id of the window the sound comes from, so it
+matches `DenialWindow.appId` and `buildApplicationIcon` takes it. It is what the
+app calls itself when it has no window. Call `appAudioProvider.notifier.refresh`
+before the first use: the list is empty until something asks for it.
+
+## Control media players
+
+`ShellMediaServices.mediaPlayers` lists every player. Pass one's `serviceName` to
+`choosePlayer` and the shell's media controls follow it for as long as it runs;
+null goes back to the player that plays. `seek` moves within the current track
+when the player allows it:
+
+```dart
+final media = ref.read(services.mediaCommands);
+await media.choosePlayer(player.serviceName);
+await media.seek(const Duration(minutes: 1));
+```
+
+## Show windows that want attention
+
+`DenialWindow.wantsAttention` is true after an app asked for the user while
+another window had the focus, until its window is focused.
+
+## Add to the dashboard, quick settings, search and lock screen
+
+Each of these takes any number of contributions, and the reference desktop shows
+them all:
+
+| Contract | Library | What it adds |
+|---|---|---|
+| `ShellDashboardCard` | `dashboard.dart` | A card in the desktop's dashboard |
+| `ShellQuickTile` | `dashboard.dart` | A tile in the phone's quick settings |
+| `ShellLauncherSource` | `launcher.dart` | Results in the launcher's search |
+| `ShellLockWidget` | `lock_screen.dart` | A widget on the lock screen |
+
+Anyone can read the lock screen: show nothing private there.
+
+## Offer options in Settings
+
+Declare each option once, list it on a `ShellSettingsPage`, and watch it where it
+is used. Settings draws the page under Plugins and saves the values in Denial's
+settings document.
+
+```dart
+const showSeconds = SwitchOption('example_plugin.showSeconds');
+
+@Provides(ShellSettingsPage)
+final class ExampleSettings implements ShellSettingsPage {
+  const ExampleSettings();
+
+  @override
+  String get id => 'example_plugin.settings';
+  @override
+  String title(BuildContext context) => 'Example';
+  @override
+  List<SettingsRow> rows(BuildContext context) => const [
+    SettingsRow(showSeconds, label: 'Show seconds'),
+  ];
+}
+
+// In a ConsumerWidget:
+final seconds = showSeconds.watch(ref);
+```
+
+`SliderOption`, `ChoiceOption` and `TextOption` work the same way. All of them
+are in `plugin_settings.dart`.
+
+## Choose where new windows open
+
+`ShellWindowRules` in `window_rules.dart` gives the compositor rules it applies
+as a window opens:
+
+```dart
+@Provides(ShellWindowRules)
+final class ExampleRules implements ShellWindowRules {
+  const ExampleRules();
+
+  @override
+  List<WindowRule> watch(WidgetRef ref) => const [
+    WindowRule(appId: 'mpv', floating: true, size: Size(960, 540)),
+    WindowRule(appId: 'discord', output: 'DP-2', workspace: 3, follow: false),
+  ];
+}
+```
+
+The first rule that matches counts. Phones ignore them.
+
+## Take files dragged from an application
+
+Put an `ApplicationDropTarget` from `drops.dart` in a surface that takes input:
+
+```dart
+ApplicationDropTarget(
+  mimeTypes: const ['text/uri-list'],
+  onDrop: (drop) => open(drop.uris),
+  builder: (context, hovered) => Shelf(highlighted: hovered),
+)
+```
+
+The application keeps what it dragged. Drags from X11 applications and drags by
+touch do not reach the shell.
 
 ## Place and drag windows
 

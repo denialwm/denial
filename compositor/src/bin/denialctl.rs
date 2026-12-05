@@ -22,6 +22,7 @@ const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 const IO_TIMEOUT: Duration = Duration::from_secs(25);
 const MODE_SWITCH_TIMEOUT: Duration = Duration::from_secs(30);
 const POLL_INTERVAL: Duration = Duration::from_millis(75);
+const SCREEN_POLL_INTERVAL: Duration = Duration::from_secs(1);
 const DENIAL_GIT_REMOTE: &str = "https://github.com/denialwm/denial.git";
 const UI_SOURCE_MARKER: &str = ".denial-ui-source.json";
 const MAX_SOURCE_MARKER_BYTES: usize = 64 * 1024;
@@ -1139,16 +1140,24 @@ fn finish_ui_action(
         return Ok(response.result);
     }
 
-    let deadline = Instant::now() + MODE_SWITCH_TIMEOUT;
+    let mut deadline = Instant::now() + MODE_SWITCH_TIMEOUT;
+    let mut interval = POLL_INTERVAL;
     loop {
         if Instant::now() >= deadline {
             return Err(CliError::new(format!(
                 "timed out waiting for UI runtime mode {expected_mode}"
             )));
         }
-        thread::sleep(POLL_INTERVAL);
+        thread::sleep(interval);
         let current = client.request("ui.get", Value::Null)?;
         let state = decode_ui_state(&current.result)?;
+        // Plugins start once a screen is lit, however long that takes.
+        interval = if state.plugin_waits_for_screen {
+            deadline = Instant::now() + MODE_SWITCH_TIMEOUT;
+            SCREEN_POLL_INTERVAL
+        } else {
+            POLL_INTERVAL
+        };
         if !state.error.is_empty() {
             if json_output {
                 print_json(&current.result)?;
@@ -1325,6 +1334,9 @@ struct UiState {
     error: String,
     diagnostics: Vec<UiDiagnostic>,
     progress_basis_points: Option<u16>,
+    /// Not sent by a deniald from before an update.
+    #[serde(default)]
+    plugin_waits_for_screen: bool,
 }
 
 #[derive(Deserialize)]

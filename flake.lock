@@ -3,17 +3,17 @@
     "denialApps": {
       "flake": false,
       "locked": {
-        "lastModified": 1795999454,
-        "narHash": "sha256-9N7m/o5u1z1c8QcMbYDtpETG2EAfY03wBWOskV0ASBU=",
+        "lastModified": 1796497037,
+        "narHash": "sha256-Y3DW4ZBUN4HiXRkE42epWh/zdoK+qBuNEQj8TjD/Hf0=",
         "owner": "denialwm",
         "repo": "denial-apps",
-        "rev": "7bc75edd92f346eb2ab216afcbfab606575930fc",
+        "rev": "6c3e7fed5c307572cc3e77c1f94b8eb9eb5e5dcc",
         "type": "github"
       },
       "original": {
         "owner": "denialwm",
         "repo": "denial-apps",
-        "rev": "7bc75edd92f346eb2ab216afcbfab606575930fc",
+        "rev": "6c3e7fed5c307572cc3e77c1f94b8eb9eb5e5dcc",
         "type": "github"
       }
     },
@@ -37,17 +37,17 @@
     "gpuiTouch": {
       "flake": false,
       "locked": {
-        "lastModified": 1795815489,
-        "narHash": "sha256-e38SPsX9bEbIvCK7pAxbwTPE9qh2ypkQ2YPtCFPfGzo=",
+        "lastModified": 1796495244,
+        "narHash": "sha256-yZ8ovQm1GS3In6D6ZilG2IOTZ/awHSBYLY/+3VYTs6Q=",
         "owner": "denialwm",
         "repo": "gpui-touch",
-        "rev": "c43cd83e664437d70fff17aaf631e6a714e9cd3c",
+        "rev": "4604f2cdeb124fe58c854d6b7fc29b9cf351870f",
         "type": "github"
       },
       "original": {
         "owner": "denialwm",
         "repo": "gpui-touch",
-        "rev": "c43cd83e664437d70fff17aaf631e6a714e9cd3c",
+        "rev": "4604f2cdeb124fe58c854d6b7fc29b9cf351870f",
         "type": "github"
       }
     },

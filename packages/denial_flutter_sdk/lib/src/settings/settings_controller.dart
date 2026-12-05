@@ -519,6 +519,17 @@ class ShellSettingsController extends Notifier<ShellSettings> {
     );
   }
 
+  /// Keeps a plugin's own option; see `plugin_settings.dart`.
+  void setPluginOption(String id, Object value) {
+    _update(
+      state.copyWith(
+        plugins: ShellPluginSettings(
+          values: Map.unmodifiable({...state.plugins.values, id: value}),
+        ),
+      ),
+    );
+  }
+
   void setIdleDpmsEnabled(bool value) {
     _update(
       state.copyWith(power: state.power.copyWith(idleDpmsEnabled: value)),

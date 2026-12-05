@@ -112,6 +112,36 @@ struct PaSinkInputInfoPrefix {
     proplist: *mut PaProplist,
 }
 
+#[repr(C)]
+struct PaSourceOutputInfoPrefix {
+    index: u32,
+    name: *const c_char,
+    owner_module: u32,
+    client: u32,
+    source: u32,
+    sample_spec: PaSampleSpec,
+    channel_map: PaChannelMap,
+    buffer_usec: u64,
+    source_usec: u64,
+    resample_method: *const c_char,
+    driver: *const c_char,
+    proplist: *mut PaProplist,
+    corked: c_int,
+    volume: PaCVolume,
+    mute: c_int,
+}
+
+#[repr(C)]
+struct PaClientInfo {
+    index: u32,
+    name: *const c_char,
+    owner_module: u32,
+    driver: *const c_char,
+    proplist: *mut PaProplist,
+}
+
+type ClientInfoCallback =
+    Option<unsafe extern "C" fn(*mut PaContext, *const PaClientInfo, c_int, *mut c_void)>;
 type ContextStateCallback = Option<unsafe extern "C" fn(*mut PaContext, *mut c_void)>;
 type ServerInfoCallback =
     Option<unsafe extern "C" fn(*mut PaContext, *const PaServerInfo, *mut c_void)>;
@@ -119,6 +149,9 @@ type SinkInfoCallback =
     Option<unsafe extern "C" fn(*mut PaContext, *const PaSinkInfoPrefix, c_int, *mut c_void)>;
 type SinkInputInfoCallback =
     Option<unsafe extern "C" fn(*mut PaContext, *const PaSinkInputInfoPrefix, c_int, *mut c_void)>;
+type SourceOutputInfoCallback = Option<
+    unsafe extern "C" fn(*mut PaContext, *const PaSourceOutputInfoPrefix, c_int, *mut c_void),
+>;
 type SuccessCallback = Option<unsafe extern "C" fn(*mut PaContext, c_int, *mut c_void)>;
 type SubscriptionCallback = Option<unsafe extern "C" fn(*mut PaContext, u32, u32, *mut c_void)>;
 
@@ -207,6 +240,41 @@ struct PulseApi {
         SuccessCallback,
         *mut c_void,
     ) -> *mut PaOperation,
+    /// A source record has the same layout as a sink record: its
+    /// `monitor_source` is the output the source listens to.
+    context_get_source_info_list:
+        unsafe extern "C" fn(*mut PaContext, SinkInfoCallback, *mut c_void) -> *mut PaOperation,
+    context_get_source_output_info_list: unsafe extern "C" fn(
+        *mut PaContext,
+        SourceOutputInfoCallback,
+        *mut c_void,
+    ) -> *mut PaOperation,
+    context_set_default_source: unsafe extern "C" fn(
+        *mut PaContext,
+        *const c_char,
+        SuccessCallback,
+        *mut c_void,
+    ) -> *mut PaOperation,
+    context_set_source_volume_by_name: unsafe extern "C" fn(
+        *mut PaContext,
+        *const c_char,
+        *const PaCVolume,
+        SuccessCallback,
+        *mut c_void,
+    ) -> *mut PaOperation,
+    context_set_source_mute_by_name: unsafe extern "C" fn(
+        *mut PaContext,
+        *const c_char,
+        c_int,
+        SuccessCallback,
+        *mut c_void,
+    ) -> *mut PaOperation,
+    context_get_client_info: unsafe extern "C" fn(
+        *mut PaContext,
+        u32,
+        ClientInfoCallback,
+        *mut c_void,
+    ) -> *mut PaOperation,
     operation_unref: unsafe extern "C" fn(*mut PaOperation),
     cvolume_avg: unsafe extern "C" fn(*const PaCVolume) -> u32,
     cvolume_set: unsafe extern "C" fn(*mut PaCVolume, u32, u32) -> *mut PaCVolume,
@@ -256,6 +324,14 @@ impl PulseApi {
                 context_set_sink_input_volume: symbol!("pa_context_set_sink_input_volume"),
                 context_set_sink_input_mute: symbol!("pa_context_set_sink_input_mute"),
                 context_move_sink_input_by_name: symbol!("pa_context_move_sink_input_by_name"),
+                context_get_source_info_list: symbol!("pa_context_get_source_info_list"),
+                context_get_source_output_info_list: symbol!(
+                    "pa_context_get_source_output_info_list"
+                ),
+                context_set_default_source: symbol!("pa_context_set_default_source"),
+                context_set_source_volume_by_name: symbol!("pa_context_set_source_volume_by_name"),
+                context_set_source_mute_by_name: symbol!("pa_context_set_source_mute_by_name"),
+                context_get_client_info: symbol!("pa_context_get_client_info"),
                 operation_unref: symbol!("pa_operation_unref"),
                 cvolume_avg: symbol!("pa_cvolume_avg"),
                 cvolume_set: symbol!("pa_cvolume_set"),
@@ -276,15 +352,20 @@ struct PulseSubscription {
 }
 
 const PA_SUBSCRIPTION_MASK_SINK: u32 = 1 << 0;
+const PA_SUBSCRIPTION_MASK_SOURCE: u32 = 1 << 1;
 const PA_SUBSCRIPTION_MASK_SINK_INPUT: u32 = 1 << 2;
+const PA_SUBSCRIPTION_MASK_SOURCE_OUTPUT: u32 = 1 << 3;
 const PA_SUBSCRIPTION_MASK_SERVER: u32 = 1 << 7;
 const PA_SUBSCRIPTION_EVENT_FACILITY_MASK: u32 = 0x0f;
 const PA_SUBSCRIPTION_EVENT_TYPE_MASK: u32 = 0x30;
 const PA_SUBSCRIPTION_EVENT_CHANGE: u32 = 0x10;
 const PA_SUBSCRIPTION_EVENT_SINK: u32 = 0;
+const PA_SUBSCRIPTION_EVENT_SOURCE: u32 = 1;
 const PA_SUBSCRIPTION_EVENT_SINK_INPUT: u32 = 2;
+const PA_SUBSCRIPTION_EVENT_SOURCE_OUTPUT: u32 = 3;
 const PA_SUBSCRIPTION_EVENT_SERVER: u32 = 7;
 const PA_PORT_AVAILABLE_NO: c_int = 1;
+const PA_INVALID_INDEX: u32 = u32::MAX;
 
 unsafe extern "C" fn on_subscription_event(
     _context: *mut PaContext,
@@ -308,6 +389,10 @@ unsafe extern "C" fn on_subscription_event(
         PA_SUBSCRIPTION_EVENT_SERVER => {
             let _ = subscription.commands.try_send(AudioCommand::ReadLevel);
             let _ = subscription.commands.try_send(AudioCommand::RequestDevices);
+            let _ = subscription.commands.try_send(AudioCommand::InputsChanged);
+        }
+        PA_SUBSCRIPTION_EVENT_SOURCE | PA_SUBSCRIPTION_EVENT_SOURCE_OUTPUT => {
+            let _ = subscription.commands.try_send(AudioCommand::InputsChanged);
         }
         PA_SUBSCRIPTION_EVENT_SINK_INPUT => {
             let _ = subscription.commands.try_send(AudioCommand::RequestStreams);
@@ -407,7 +492,9 @@ impl PulseConnection {
             let operation = (api.context_subscribe)(
                 context,
                 PA_SUBSCRIPTION_MASK_SINK
+                    | PA_SUBSCRIPTION_MASK_SOURCE
                     | PA_SUBSCRIPTION_MASK_SINK_INPUT
+                    | PA_SUBSCRIPTION_MASK_SOURCE_OUTPUT
                     | PA_SUBSCRIPTION_MASK_SERVER,
                 Some(on_success),
                 (&query as *const SuccessQuery).cast_mut().cast(),
@@ -463,6 +550,7 @@ struct ServerQuery {
 struct ServerQueryState {
     done: bool,
     sink: Option<CString>,
+    source: Option<CString>,
 }
 
 fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -491,6 +579,12 @@ unsafe extern "C" fn on_server_info(
             // SAFETY: PulseAudio strings are NUL-terminated for callback life.
             state.sink = Some(unsafe { CStr::from_ptr(sink) }.to_owned());
         }
+        // SAFETY: as for the sink's name.
+        let source = unsafe { (*info).default_source_name };
+        if !source.is_null() {
+            // SAFETY: PulseAudio strings are NUL-terminated for callback life.
+            state.source = Some(unsafe { CStr::from_ptr(source) }.to_owned());
+        }
     }
     state.done = true;
     drop(state);
@@ -510,6 +604,7 @@ struct SinkQueryState {
 }
 
 struct PulseSinkState {
+    index: u32,
     volume: PaCVolume,
     channels: u8,
     muted: bool,
@@ -584,6 +679,7 @@ unsafe extern "C" fn on_sink_list(
             let name = unsafe { CStr::from_ptr(info.name) };
             let description = sink_description(info, name);
             state.devices.push(AudioDeviceState {
+                id: info.index,
                 name: truncate_utf8(
                     name.to_string_lossy().into_owned(),
                     MAX_AUDIO_DEVICE_NAME_BYTES,
@@ -626,6 +722,7 @@ unsafe extern "C" fn on_sink_info(
         };
         if channels > 0 {
             state.sink = Some(PulseSinkState {
+                index: info.index,
                 volume: info.volume,
                 channels,
                 muted: info.mute != 0,
@@ -706,6 +803,8 @@ struct SinkInputListQueryState {
     done: bool,
     success: bool,
     streams: Vec<AudioStreamState>,
+    /// The client behind each of `streams`.
+    clients: Vec<u32>,
 }
 
 unsafe extern "C" fn on_sink_input_list(
@@ -730,10 +829,16 @@ unsafe extern "C" fn on_sink_input_list(
         let info = unsafe { &*info };
         // SAFETY: volume is a complete pa_cvolume copied from libpulse.
         let average = unsafe { (query.cvolume_avg)(&info.volume) };
+        state.clients.push(info.client);
         state.streams.push(AudioStreamState {
             id: info.index,
             // SAFETY: every inspected string is owned by libpulse for callback life.
-            name: unsafe { pulse_stream_name(query.proplist_gets, info) },
+            name: unsafe { pulse_stream_name(query.proplist_gets, info.proplist, info.name) },
+            // SAFETY: as for the name.
+            app_id: unsafe { pulse_stream_app(query.proplist_gets, info.proplist) },
+            // SAFETY: as for the name.
+            processes: unsafe { pulse_stream_processes(query.proplist_gets, info.proplist) },
+            device: info.sink,
             level_percent: ((f64::from(average) / 65_536.0).clamp(0.0, 1.0) * 100.0).round() as u8,
             muted: info.mute != 0,
         });
@@ -748,13 +853,14 @@ unsafe extern "C" fn on_sink_input_list(
 
 unsafe fn pulse_stream_name(
     proplist_gets: unsafe extern "C" fn(*const PaProplist, *const c_char) -> *const c_char,
-    info: &PaSinkInputInfoPrefix,
+    proplist: *const PaProplist,
+    fallback: *const c_char,
 ) -> String {
     let mut selected = ptr::null();
-    if !info.proplist.is_null() {
+    if !proplist.is_null() {
         for property in [c"application.name", c"media.name", c"application.id"] {
             // SAFETY: proplist and property are valid for the active callback.
-            let value = unsafe { proplist_gets(info.proplist, property.as_ptr()) };
+            let value = unsafe { proplist_gets(proplist, property.as_ptr()) };
             if !value.is_null() {
                 selected = value;
                 break;
@@ -762,7 +868,7 @@ unsafe fn pulse_stream_name(
         }
     }
     if selected.is_null() {
-        selected = info.name;
+        selected = fallback;
     }
     let name = if selected.is_null() {
         "Unknown application".into()
@@ -773,6 +879,75 @@ unsafe fn pulse_stream_name(
             .into_owned()
     };
     truncate_utf8(name, MAX_AUDIO_STREAM_NAME_BYTES)
+}
+
+/// The text a stream gives for `property`.
+///
+/// # Safety
+/// `proplist` is null or the property list of the active callback's record.
+unsafe fn pulse_property(
+    proplist_gets: unsafe extern "C" fn(*const PaProplist, *const c_char) -> *const c_char,
+    proplist: *const PaProplist,
+    property: &CStr,
+) -> Option<String> {
+    if proplist.is_null() {
+        return None;
+    }
+    // SAFETY: the caller passes a live property list.
+    pulse_description(unsafe { proplist_gets(proplist, property.as_ptr()) })
+}
+
+/// # Safety
+/// As for [`pulse_property`].
+unsafe fn pulse_stream_app(
+    proplist_gets: unsafe extern "C" fn(*const PaProplist, *const c_char) -> *const c_char,
+    proplist: *const PaProplist,
+) -> String {
+    [c"pipewire.access.portal.app_id", c"application.id"]
+        .into_iter()
+        // SAFETY: the caller passes a live property list.
+        .find_map(|property| unsafe { pulse_property(proplist_gets, proplist, property) })
+        .map(|app| truncate_utf8(app, MAX_AUDIO_STREAM_NAME_BYTES))
+        .unwrap_or_default()
+}
+
+/// The stream's process and its ancestors: a browser plays sound from a child
+/// of the process that owns its windows.
+///
+/// # Safety
+/// As for [`pulse_property`].
+unsafe fn pulse_stream_processes(
+    proplist_gets: unsafe extern "C" fn(*const PaProplist, *const c_char) -> *const c_char,
+    proplist: *const PaProplist,
+) -> Vec<i32> {
+    // SAFETY: the caller passes a live property list.
+    let process = unsafe { pulse_property(proplist_gets, proplist, c"application.process.id") }
+        .and_then(|process| process.parse::<i32>().ok());
+    // SAFETY: as above.
+    let binary = unsafe { pulse_property(proplist_gets, proplist, c"application.process.binary") };
+    let (Some(process), Some(binary)) = (process, binary) else {
+        return Vec::new();
+    };
+    // A sandboxed app counts its processes from 1, so its number can name
+    // another process here: believe it only for the same program.
+    let executable = std::fs::read_link(format!("/proc/{process}/exe"));
+    if !executable.is_ok_and(|path| path.file_name().is_some_and(|name| name == binary.as_str())) {
+        return Vec::new();
+    }
+    process_ancestry(process)
+}
+
+fn process_ancestry(process: i32) -> Vec<i32> {
+    const MAX_ANCESTORS: usize = 8;
+    let parent = |process: &i32| {
+        let stat = std::fs::read_to_string(format!("/proc/{process}/stat")).ok()?;
+        // The program's name, in parentheses, may itself contain any of them.
+        let parent = stat.rsplit_once(')')?.1.split_whitespace().nth(1)?;
+        parent.parse::<i32>().ok().filter(|parent| *parent > 1)
+    };
+    std::iter::successors(Some(process), parent)
+        .take(MAX_ANCESTORS)
+        .collect()
 }
 
 fn truncate_utf8(mut value: String, maximum: usize) -> String {
@@ -813,6 +988,18 @@ unsafe extern "C" fn on_success(_context: *mut PaContext, success: c_int, userda
 }
 
 fn query_default_sink(api: &PulseApi, connection: &PulseConnection) -> Option<CString> {
+    query_defaults(api, connection)?.0
+}
+
+fn query_default_source(api: &PulseApi, connection: &PulseConnection) -> Option<CString> {
+    query_defaults(api, connection)?.1
+}
+
+/// The default output and the default input.
+fn query_defaults(
+    api: &PulseApi,
+    connection: &PulseConnection,
+) -> Option<(Option<CString>, Option<CString>)> {
     // SAFETY: the threaded mainloop lock serializes every context operation;
     // the stack query stays live until its operation is complete or the
     // context leaves a usable state.
@@ -823,6 +1010,7 @@ fn query_default_sink(api: &PulseApi, connection: &PulseConnection) -> Option<CS
             state: Mutex::new(ServerQueryState {
                 done: false,
                 sink: None,
+                source: None,
             }),
         };
         (api.mainloop_lock)(connection.mainloop);
@@ -842,7 +1030,8 @@ fn query_default_sink(api: &PulseApi, connection: &PulseConnection) -> Option<CS
         }
         (api.operation_unref)(operation);
         (api.mainloop_unlock)(connection.mainloop);
-        lock_unpoisoned(&query.state).sink.take()
+        let mut state = lock_unpoisoned(&query.state);
+        Some((state.sink.take(), state.source.take()))
     }
 }
 
@@ -977,6 +1166,7 @@ fn query_sink_inputs(
                 done: false,
                 success: false,
                 streams: Vec::with_capacity(16),
+                clients: Vec::with_capacity(16),
             }),
         };
         (api.mainloop_lock)(connection.mainloop);
@@ -996,8 +1186,7 @@ fn query_sink_inputs(
         }
         (api.operation_unref)(operation);
         (api.mainloop_unlock)(connection.mainloop);
-        let mut state = lock_unpoisoned(&query.state);
-        state.success.then(|| std::mem::take(&mut state.streams))
+        take_streams(api, connection, &query)
     }
 }
 
@@ -1023,27 +1212,113 @@ fn wait_for_success(
     lock_unpoisoned(&query.state).success
 }
 
-fn read_pulse_state(api: &PulseApi, connection: &PulseConnection) -> Option<(f64, bool)> {
-    let sink = query_default_sink(api, connection)?;
-    let state = query_sink(api, connection, &sink)?;
-    // SAFETY: state.volume is a complete pa_cvolume copied from libpulse.
-    let current = unsafe { (api.cvolume_avg)(&state.volume) } as f64 / 65_536.0;
-    Some((current.clamp(0.0, 1.0), state.muted))
+/// The streams a finished list query found.
+fn take_streams(
+    api: &PulseApi,
+    connection: &PulseConnection,
+    query: &SinkInputListQuery,
+) -> Option<Vec<AudioStreamState>> {
+    let mut state = lock_unpoisoned(&query.state);
+    if !state.success {
+        return None;
+    }
+    let mut streams = std::mem::take(&mut state.streams);
+    let clients = std::mem::take(&mut state.clients);
+    drop(state);
+    // PipeWire's own clients say who they are once, not on every stream.
+    for (stream, client) in streams.iter_mut().zip(clients) {
+        if stream.processes.is_empty() && client != PA_INVALID_INDEX {
+            name_stream_client(api, connection, client, stream);
+        }
+    }
+    Some(streams)
 }
 
-fn set_pulse_level(api: &PulseApi, connection: &PulseConnection, target: f64) -> Option<f64> {
-    let sink = query_default_sink(api, connection)?;
-    let state = query_sink(api, connection, &sink)?;
-    let target = target.clamp(0.0, MAX_AUDIO_LEVEL);
-    let pulse_level = (target * 65_536.0).round() as u32;
-    let mut volume = PaCVolume::default();
-    // SAFETY: volume is a complete pa_cvolume and channels came from the
-    // validated server record. The context stays locked through completion.
-    unsafe {
-        (api.cvolume_set)(&mut volume, u32::from(state.channels), pulse_level);
-        (api.mainloop_lock)(connection.mainloop);
+struct ClientQuery {
+    mainloop: *mut PaThreadedMainloop,
+    signal: unsafe extern "C" fn(*mut PaThreadedMainloop, c_int),
+    proplist_gets: unsafe extern "C" fn(*const PaProplist, *const c_char) -> *const c_char,
+    state: Mutex<ClientQueryState>,
+}
+
+#[derive(Default)]
+struct ClientQueryState {
+    done: bool,
+    app_id: String,
+    processes: Vec<i32>,
+}
+
+unsafe extern "C" fn on_client_info(
+    _context: *mut PaContext,
+    info: *const PaClientInfo,
+    end_of_list: c_int,
+    userdata: *mut c_void,
+) {
+    if userdata.is_null() {
+        return;
     }
-    let volume_query = SuccessQuery {
+    // SAFETY: query remains live until the operation completes.
+    let query = unsafe { &*userdata.cast::<ClientQuery>() };
+    let mut state = lock_unpoisoned(&query.state);
+    if end_of_list != 0 {
+        state.done = true;
+    } else if !info.is_null() {
+        // SAFETY: libpulse supplies this record for callback life.
+        unsafe {
+            state.app_id = pulse_stream_app(query.proplist_gets, (*info).proplist);
+            state.processes = pulse_stream_processes(query.proplist_gets, (*info).proplist);
+        }
+    }
+    let done = state.done;
+    drop(state);
+    if done {
+        // SAFETY: this is the live mainloop associated with the query.
+        unsafe { (query.signal)(query.mainloop, 0) };
+    }
+}
+
+fn name_stream_client(
+    api: &PulseApi,
+    connection: &PulseConnection,
+    client: u32,
+    stream: &mut AudioStreamState,
+) {
+    let query = ClientQuery {
+        mainloop: connection.mainloop,
+        signal: api.mainloop_signal,
+        proplist_gets: api.proplist_gets,
+        state: Mutex::default(),
+    };
+    run_list(
+        api,
+        connection,
+        || lock_unpoisoned(&query.state).done,
+        |context| {
+            // SAFETY: the query lives through run_list's wait.
+            unsafe {
+                (api.context_get_client_info)(
+                    context,
+                    client,
+                    Some(on_client_info),
+                    (&query as *const ClientQuery).cast_mut().cast(),
+                )
+            }
+        },
+    );
+    let mut state = lock_unpoisoned(&query.state);
+    stream.processes = std::mem::take(&mut state.processes);
+    if stream.app_id.is_empty() {
+        stream.app_id = std::mem::take(&mut state.app_id);
+    }
+}
+
+/// Runs one operation that only answers whether it worked.
+fn apply_operation(
+    api: &PulseApi,
+    connection: &PulseConnection,
+    start: impl FnOnce(*mut PaContext, SuccessCallback, *mut c_void) -> *mut PaOperation,
+) -> bool {
+    let query = SuccessQuery {
         mainloop: connection.mainloop,
         signal: api.mainloop_signal,
         state: Mutex::new(SuccessQueryState {
@@ -1051,53 +1326,61 @@ fn set_pulse_level(api: &PulseApi, connection: &PulseConnection, target: f64) ->
             success: false,
         }),
     };
-    // SAFETY: sink and volume remain live through the synchronous wait.
-    let volume_operation = unsafe {
-        (api.context_set_sink_volume_by_name)(
-            connection.context,
-            sink.as_ptr(),
-            &volume,
-            Some(on_success),
-            (&volume_query as *const SuccessQuery).cast_mut().cast(),
-        )
-    };
-    let volume_applied = wait_for_success(api, connection, volume_operation, &volume_query);
+    // SAFETY: the threaded-mainloop lock serializes the context operation, and
+    // the query and everything `start` borrows live through the wait.
+    unsafe { (api.mainloop_lock)(connection.mainloop) };
+    let operation = start(
+        connection.context,
+        Some(on_success),
+        (&query as *const SuccessQuery).cast_mut().cast(),
+    );
+    let applied = wait_for_success(api, connection, operation, &query);
     // SAFETY: balances the lock acquired above.
     unsafe { (api.mainloop_unlock)(connection.mainloop) };
-    if !volume_applied {
+    applied
+}
+
+fn read_pulse_state(api: &PulseApi, connection: &PulseConnection) -> Option<(f64, bool)> {
+    let sink = query_default_sink(api, connection)?;
+    let state = query_sink(api, connection, &sink)?;
+    Some((pulse_level(api, &state.volume), state.muted))
+}
+
+fn pulse_volume(api: &PulseApi, channels: u8, level: f64) -> PaCVolume {
+    let mut volume = PaCVolume::default();
+    // SAFETY: volume is a complete pa_cvolume and the channel count came from
+    // a server record.
+    unsafe {
+        (api.cvolume_set)(
+            &mut volume,
+            u32::from(channels),
+            (level * 65_536.0).round() as u32,
+        );
+    }
+    volume
+}
+
+fn pulse_level(api: &PulseApi, volume: &PaCVolume) -> f64 {
+    // SAFETY: volume is a complete pa_cvolume copied from libpulse.
+    (f64::from(unsafe { (api.cvolume_avg)(volume) }) / 65_536.0).clamp(0.0, 1.0)
+}
+
+fn set_pulse_level(api: &PulseApi, connection: &PulseConnection, target: f64) -> Option<f64> {
+    let sink = query_default_sink(api, connection)?;
+    let state = query_sink(api, connection, &sink)?;
+    let target = target.clamp(0.0, MAX_AUDIO_LEVEL);
+    let volume = pulse_volume(api, state.channels, target);
+    // SAFETY: see apply_operation.
+    let applied = apply_operation(api, connection, |context, done, data| unsafe {
+        (api.context_set_sink_volume_by_name)(context, sink.as_ptr(), &volume, done, data)
+    });
+    if !applied {
         return None;
     }
-
-    if target > 0.0 && state.muted {
-        // Raising a level is an explicit request to hear that output.
-        // SAFETY: the context operation is serialized by the mainloop lock.
-        unsafe { (api.mainloop_lock)(connection.mainloop) };
-        let mute_query = SuccessQuery {
-            mainloop: connection.mainloop,
-            signal: api.mainloop_signal,
-            state: Mutex::new(SuccessQueryState {
-                done: false,
-                success: false,
-            }),
-        };
-        // SAFETY: sink remains live through the synchronous wait.
-        let mute_operation = unsafe {
-            (api.context_set_sink_mute_by_name)(
-                connection.context,
-                sink.as_ptr(),
-                0,
-                Some(on_success),
-                (&mute_query as *const SuccessQuery).cast_mut().cast(),
-            )
-        };
-        let unmuted = wait_for_success(api, connection, mute_operation, &mute_query);
-        // SAFETY: balances the lock acquired above.
-        unsafe { (api.mainloop_unlock)(connection.mainloop) };
-        if !unmuted {
-            return None;
-        }
+    // Raising a level is an explicit request to hear that output.
+    if target > 0.0 && state.muted && !mute_pulse_sink(api, connection, &sink, false) {
+        return None;
     }
-
     Some(target.clamp(0.0, 1.0))
 }
 
@@ -1110,38 +1393,29 @@ fn adjust_pulse_level(api: &PulseApi, connection: &PulseConnection, delta: f64) 
     set_pulse_level(api, connection, target)
 }
 
-fn toggle_pulse_mute(api: &PulseApi, connection: &PulseConnection) -> Option<f64> {
+fn mute_pulse_sink(api: &PulseApi, connection: &PulseConnection, sink: &CStr, muted: bool) -> bool {
+    // SAFETY: see apply_operation.
+    apply_operation(api, connection, |context, done, data| unsafe {
+        (api.context_set_sink_mute_by_name)(context, sink.as_ptr(), c_int::from(muted), done, data)
+    })
+}
+
+fn toggle_pulse_mute(api: &PulseApi, connection: &PulseConnection) -> Option<()> {
     let sink = query_default_sink(api, connection)?;
     let state = query_sink(api, connection, &sink)?;
-    // SAFETY: the context operation is serialized by the threaded-mainloop lock.
-    unsafe { (api.mainloop_lock)(connection.mainloop) };
-    let query = SuccessQuery {
-        mainloop: connection.mainloop,
-        signal: api.mainloop_signal,
-        state: Mutex::new(SuccessQueryState {
-            done: false,
-            success: false,
-        }),
-    };
-    // SAFETY: sink remains live through the synchronous wait.
-    let operation = unsafe {
-        (api.context_set_sink_mute_by_name)(
-            connection.context,
-            sink.as_ptr(),
-            if state.muted { 0 } else { 1 },
-            Some(on_success),
-            (&query as *const SuccessQuery).cast_mut().cast(),
-        )
-    };
-    let applied = wait_for_success(api, connection, operation, &query);
-    // SAFETY: balances the lock acquired above.
-    unsafe { (api.mainloop_unlock)(connection.mainloop) };
-    if !applied {
-        return None;
-    }
-    // SAFETY: state.volume is a valid server-provided pa_cvolume.
-    let level = unsafe { (api.cvolume_avg)(&state.volume) } as f64 / 65_536.0;
-    Some(level.clamp(0.0, 1.0))
+    mute_pulse_sink(api, connection, &sink, !state.muted).then_some(())
+}
+
+fn mute_pulse_stream(
+    api: &PulseApi,
+    connection: &PulseConnection,
+    stream_id: u32,
+    muted: bool,
+) -> bool {
+    // SAFETY: see apply_operation.
+    apply_operation(api, connection, |context, done, data| unsafe {
+        (api.context_set_sink_input_mute)(context, stream_id, c_int::from(muted), done, data)
+    })
 }
 
 fn set_pulse_stream_level(
@@ -1152,69 +1426,16 @@ fn set_pulse_stream_level(
 ) -> Option<()> {
     let state = query_sink_input(api, connection, stream_id)?;
     let target = target.clamp(0.0, 1.0);
-    let mut volume = PaCVolume::default();
-    // SAFETY: volume is a complete pa_cvolume and the channel count came from
-    // the queried sink-input record.
-    unsafe {
-        (api.cvolume_set)(
-            &mut volume,
-            u32::from(state.channels),
-            (target * 65_536.0).round() as u32,
-        );
-        (api.mainloop_lock)(connection.mainloop);
-    }
-    let volume_query = SuccessQuery {
-        mainloop: connection.mainloop,
-        signal: api.mainloop_signal,
-        state: Mutex::new(SuccessQueryState {
-            done: false,
-            success: false,
-        }),
-    };
-    // SAFETY: volume remains live through the synchronous wait.
-    let operation = unsafe {
-        (api.context_set_sink_input_volume)(
-            connection.context,
-            stream_id,
-            &volume,
-            Some(on_success),
-            (&volume_query as *const SuccessQuery).cast_mut().cast(),
-        )
-    };
-    let applied = wait_for_success(api, connection, operation, &volume_query);
-    // SAFETY: balances the lock acquired above.
-    unsafe { (api.mainloop_unlock)(connection.mainloop) };
+    let volume = pulse_volume(api, state.channels, target);
+    // SAFETY: see apply_operation.
+    let applied = apply_operation(api, connection, |context, done, data| unsafe {
+        (api.context_set_sink_input_volume)(context, stream_id, &volume, done, data)
+    });
     if !applied {
         return None;
     }
-
-    if target > 0.0 && state.muted {
-        // SAFETY: the context operation is serialized by the mainloop lock.
-        unsafe { (api.mainloop_lock)(connection.mainloop) };
-        let mute_query = SuccessQuery {
-            mainloop: connection.mainloop,
-            signal: api.mainloop_signal,
-            state: Mutex::new(SuccessQueryState {
-                done: false,
-                success: false,
-            }),
-        };
-        // SAFETY: no borrowed callback data escapes the wait.
-        let operation = unsafe {
-            (api.context_set_sink_input_mute)(
-                connection.context,
-                stream_id,
-                0,
-                Some(on_success),
-                (&mute_query as *const SuccessQuery).cast_mut().cast(),
-            )
-        };
-        let unmuted = wait_for_success(api, connection, operation, &mute_query);
-        // SAFETY: balances the lock acquired above.
-        unsafe { (api.mainloop_unlock)(connection.mainloop) };
-        if !unmuted {
-            return None;
-        }
+    if target > 0.0 && state.muted && !mute_pulse_stream(api, connection, stream_id, false) {
+        return None;
     }
     Some(())
 }
@@ -1225,30 +1446,10 @@ fn move_pulse_stream(
     stream_id: u32,
     sink: &CStr,
 ) -> bool {
-    // SAFETY: the context operation is serialized by the threaded-mainloop lock.
-    unsafe { (api.mainloop_lock)(connection.mainloop) };
-    let query = SuccessQuery {
-        mainloop: connection.mainloop,
-        signal: api.mainloop_signal,
-        state: Mutex::new(SuccessQueryState {
-            done: false,
-            success: false,
-        }),
-    };
-    // SAFETY: sink and query remain live through the synchronous wait.
-    let operation = unsafe {
-        (api.context_move_sink_input_by_name)(
-            connection.context,
-            stream_id,
-            sink.as_ptr(),
-            Some(on_success),
-            (&query as *const SuccessQuery).cast_mut().cast(),
-        )
-    };
-    let moved = wait_for_success(api, connection, operation, &query);
-    // SAFETY: balances the lock acquired above.
-    unsafe { (api.mainloop_unlock)(connection.mainloop) };
-    moved
+    // SAFETY: see apply_operation.
+    apply_operation(api, connection, |context, done, data| unsafe {
+        (api.context_move_sink_input_by_name)(context, stream_id, sink.as_ptr(), done, data)
+    })
 }
 
 fn set_pulse_output_device(api: &PulseApi, connection: &PulseConnection, name: &str) -> Option<()> {
@@ -1260,41 +1461,325 @@ fn set_pulse_output_device(api: &PulseApi, connection: &PulseConnection, name: &
         // reconcile any client that attempted the unavailable selection.
         return Some(());
     }
+    let previous = query_default_sink(api, connection)
+        .and_then(|previous| query_sink(api, connection, &previous))
+        .map(|previous| previous.index);
+    let streams = query_sink_inputs(api, connection).unwrap_or_default();
 
-    // SAFETY: the context operation is serialized by the threaded-mainloop lock.
-    unsafe { (api.mainloop_lock)(connection.mainloop) };
-    let query = SuccessQuery {
-        mainloop: connection.mainloop,
-        signal: api.mainloop_signal,
-        state: Mutex::new(SuccessQueryState {
-            done: false,
-            success: false,
-        }),
-    };
-    // SAFETY: sink and query remain live through the synchronous wait.
-    let operation = unsafe {
-        (api.context_set_default_sink)(
-            connection.context,
-            sink.as_ptr(),
-            Some(on_success),
-            (&query as *const SuccessQuery).cast_mut().cast(),
-        )
-    };
-    let selected = wait_for_success(api, connection, operation, &query);
-    // SAFETY: balances the lock acquired above.
-    unsafe { (api.mainloop_unlock)(connection.mainloop) };
+    // SAFETY: see apply_operation.
+    let selected = apply_operation(api, connection, |context, done, data| unsafe {
+        (api.context_set_default_sink)(context, sink.as_ptr(), done, data)
+    });
     if !selected {
         return None;
     }
 
-    // A default sink affects new streams. Move current application streams as
-    // well so the Dashboard selection is audible immediately.
-    if let Some(streams) = query_sink_inputs(api, connection) {
-        for stream in streams {
+    // A default sink affects new streams. Move what was playing on the previous
+    // one as well, so the selection is audible immediately; an app sent to an
+    // output of its own stays there.
+    for stream in streams {
+        if previous.is_none_or(|previous| previous == stream.device) {
             let _ = move_pulse_stream(api, connection, stream.id, &sink);
         }
     }
     Some(())
+}
+
+struct SourceListQuery {
+    mainloop: *mut PaThreadedMainloop,
+    signal: unsafe extern "C" fn(*mut PaThreadedMainloop, c_int),
+    default_source: Option<CString>,
+    state: Mutex<SourceListQueryState>,
+}
+
+#[derive(Default)]
+struct SourceListQueryState {
+    done: bool,
+    success: bool,
+    devices: Vec<AudioDeviceState>,
+    active: Option<PulseSinkState>,
+}
+
+unsafe extern "C" fn on_source_list(
+    _context: *mut PaContext,
+    info: *const PaSinkInfoPrefix,
+    end_of_list: c_int,
+    userdata: *mut c_void,
+) {
+    if userdata.is_null() {
+        return;
+    }
+    // SAFETY: query remains live until the list operation completes.
+    let query = unsafe { &*userdata.cast::<SourceListQuery>() };
+    let mut state = lock_unpoisoned(&query.state);
+    if end_of_list != 0 {
+        state.done = true;
+        state.success = end_of_list > 0;
+    } else if !info.is_null() && state.devices.len() < MAX_AUDIO_DEVICES {
+        // SAFETY: libpulse supplies this record and its strings for callback life.
+        let info = unsafe { &*info };
+        // What listens to an output is no microphone.
+        if !info.name.is_null() && info.monitor_source == PA_INVALID_INDEX {
+            // SAFETY: PulseAudio callback strings are NUL-terminated.
+            let name = unsafe { CStr::from_ptr(info.name) };
+            let active = query.default_source.as_deref() == Some(name);
+            if active {
+                state.active = Some(PulseSinkState {
+                    index: info.index,
+                    volume: info.volume,
+                    channels: info.volume.channels,
+                    muted: info.mute != 0,
+                    available: sink_is_available(info),
+                });
+            }
+            state.devices.push(AudioDeviceState {
+                id: info.index,
+                name: truncate_utf8(
+                    name.to_string_lossy().into_owned(),
+                    MAX_AUDIO_DEVICE_NAME_BYTES,
+                ),
+                description: truncate_utf8(
+                    sink_description(info, name),
+                    MAX_AUDIO_DEVICE_DESCRIPTION_BYTES,
+                ),
+                active,
+                available: sink_is_available(info),
+            });
+        }
+    }
+    let done = state.done;
+    drop(state);
+    if done {
+        // SAFETY: this is the live mainloop associated with the query.
+        unsafe { (query.signal)(query.mainloop, 0) };
+    }
+}
+
+/// The microphones, and the state of the one in use.
+fn query_sources(
+    api: &PulseApi,
+    connection: &PulseConnection,
+) -> Option<(Vec<AudioDeviceState>, Option<PulseSinkState>)> {
+    let query = SourceListQuery {
+        mainloop: connection.mainloop,
+        signal: api.mainloop_signal,
+        default_source: query_default_source(api, connection),
+        state: Mutex::default(),
+    };
+    run_list(
+        api,
+        connection,
+        || lock_unpoisoned(&query.state).done,
+        |context| {
+            // SAFETY: the query lives through run_list's wait.
+            unsafe {
+                (api.context_get_source_info_list)(
+                    context,
+                    Some(on_source_list),
+                    (&query as *const SourceListQuery).cast_mut().cast(),
+                )
+            }
+        },
+    );
+    let mut state = lock_unpoisoned(&query.state);
+    state
+        .devices
+        .sort_by_cached_key(|device| device.description.to_lowercase());
+    state
+        .success
+        .then(|| (std::mem::take(&mut state.devices), state.active.take()))
+}
+
+unsafe extern "C" fn on_source_output_list(
+    _context: *mut PaContext,
+    info: *const PaSourceOutputInfoPrefix,
+    end_of_list: c_int,
+    userdata: *mut c_void,
+) {
+    if userdata.is_null() {
+        return;
+    }
+    // SAFETY: query remains live until the list operation completes.
+    let query = unsafe { &*userdata.cast::<SinkInputListQuery>() };
+    let mut state = lock_unpoisoned(&query.state);
+    if end_of_list != 0 {
+        state.done = true;
+        state.success = end_of_list > 0;
+    } else if !info.is_null() && state.streams.len() < MAX_AUDIO_STREAMS {
+        // SAFETY: libpulse supplies the stable source-output prefix for callback life.
+        let info = unsafe { &*info };
+        // SAFETY: every inspected value is owned by libpulse for callback life.
+        state.clients.push(info.client);
+        state.streams.push(unsafe {
+            AudioStreamState {
+                id: info.index,
+                name: pulse_stream_name(query.proplist_gets, info.proplist, info.name),
+                app_id: pulse_stream_app(query.proplist_gets, info.proplist),
+                processes: pulse_stream_processes(query.proplist_gets, info.proplist),
+                device: info.source,
+                level_percent: ((f64::from((query.cvolume_avg)(&info.volume)) / 65_536.0)
+                    .clamp(0.0, 1.0)
+                    * 100.0)
+                    .round() as u8,
+                muted: info.mute != 0,
+            }
+        });
+    }
+    let done = state.done;
+    drop(state);
+    if done {
+        // SAFETY: this is the live mainloop associated with the query.
+        unsafe { (query.signal)(query.mainloop, 0) };
+    }
+}
+
+fn query_source_outputs(
+    api: &PulseApi,
+    connection: &PulseConnection,
+) -> Option<Vec<AudioStreamState>> {
+    let query = SinkInputListQuery {
+        mainloop: connection.mainloop,
+        signal: api.mainloop_signal,
+        proplist_gets: api.proplist_gets,
+        cvolume_avg: api.cvolume_avg,
+        state: Mutex::new(SinkInputListQueryState {
+            done: false,
+            success: false,
+            streams: Vec::new(),
+            clients: Vec::new(),
+        }),
+    };
+    run_list(
+        api,
+        connection,
+        || lock_unpoisoned(&query.state).done,
+        |context| {
+            // SAFETY: the query lives through run_list's wait.
+            unsafe {
+                (api.context_get_source_output_info_list)(
+                    context,
+                    Some(on_source_output_list),
+                    (&query as *const SinkInputListQuery).cast_mut().cast(),
+                )
+            }
+        },
+    );
+    take_streams(api, connection, &query)
+}
+
+/// Starts a list operation and waits until its callback reports the end.
+fn run_list(
+    api: &PulseApi,
+    connection: &PulseConnection,
+    done: impl Fn() -> bool,
+    start: impl FnOnce(*mut PaContext) -> *mut PaOperation,
+) {
+    // SAFETY: the threaded-mainloop lock serializes the context operation.
+    unsafe {
+        (api.mainloop_lock)(connection.mainloop);
+        let operation = start(connection.context);
+        if !operation.is_null() {
+            while !done() && context_state_is_good((api.context_get_state)(connection.context)) {
+                (api.mainloop_wait)(connection.mainloop);
+            }
+            (api.operation_unref)(operation);
+        }
+        (api.mainloop_unlock)(connection.mainloop);
+    }
+}
+
+fn read_pulse_inputs(api: &PulseApi, connection: &PulseConnection) -> Option<AudioInputState> {
+    let (devices, active) = query_sources(api, connection)?;
+    let mut streams = query_source_outputs(api, connection)?;
+    // A screen recorder or a visualizer listens to an output, not to the user.
+    streams.retain(|stream| devices.iter().any(|device| device.id == stream.device));
+    Some(AudioInputState {
+        level_percent: active.as_ref().map_or(0, |active| {
+            (pulse_level(api, &active.volume) * 100.0).round() as u8
+        }),
+        muted: active.is_some_and(|active| active.muted),
+        devices,
+        streams,
+    })
+}
+
+/// Applies one change. What it names may be gone by now, so a refusal says
+/// nothing about the connection: the state read afterwards tells what is true.
+fn apply_audio_change(api: &PulseApi, connection: &PulseConnection, change: &AudioChange) {
+    match change {
+        AudioChange::Mute {
+            target: AudioTarget::Output,
+            muted,
+        } => {
+            if let Some(sink) = query_default_sink(api, connection) {
+                mute_pulse_sink(api, connection, &sink, *muted);
+            }
+        }
+        AudioChange::Mute {
+            target: AudioTarget::Stream(stream_id),
+            muted,
+        } => {
+            mute_pulse_stream(api, connection, *stream_id, *muted);
+        }
+        AudioChange::Mute {
+            target: AudioTarget::Input,
+            muted,
+        } => {
+            if let Some(source) = query_default_source(api, connection) {
+                mute_pulse_source(api, connection, &source, *muted);
+            }
+        }
+        AudioChange::StreamDevice { stream_id, name } => {
+            if let Ok(sink) = CString::new(name.as_str()) {
+                move_pulse_stream(api, connection, *stream_id, &sink);
+            }
+        }
+        AudioChange::InputDevice { name } => {
+            if let Ok(source) = CString::new(name.as_str()) {
+                // SAFETY: see apply_operation.
+                apply_operation(api, connection, |context, done, data| unsafe {
+                    (api.context_set_default_source)(context, source.as_ptr(), done, data)
+                });
+            }
+        }
+        AudioChange::InputLevel { percent } => {
+            let Some(source) = query_default_source(api, connection) else {
+                return;
+            };
+            let Some((_, Some(active))) = query_sources(api, connection) else {
+                return;
+            };
+            let volume = pulse_volume(api, active.channels, f64::from(*percent) / 100.0);
+            // SAFETY: see apply_operation.
+            apply_operation(api, connection, |context, done, data| unsafe {
+                (api.context_set_source_volume_by_name)(
+                    context,
+                    source.as_ptr(),
+                    &volume,
+                    done,
+                    data,
+                )
+            });
+        }
+    }
+}
+
+fn mute_pulse_source(
+    api: &PulseApi,
+    connection: &PulseConnection,
+    source: &CStr,
+    muted: bool,
+) -> bool {
+    // SAFETY: see apply_operation.
+    apply_operation(api, connection, |context, done, data| unsafe {
+        (api.context_set_source_mute_by_name)(
+            context,
+            source.as_ptr(),
+            c_int::from(muted),
+            done,
+            data,
+        )
+    })
 }
 
 pub(super) fn run_audio_worker(
@@ -1310,6 +1795,8 @@ pub(super) fn run_audio_worker(
     let mut calls = call_volume::CallVolume::default();
     let mut connection: Option<PulseConnection> = None;
     let mut failure_latched = false;
+    // Nobody hears about microphones before someone asked for them.
+    let mut inputs_watched = false;
     'worker: while let Ok(first) = commands.recv() {
         let mut level = None;
         let mut delta = 0.0;
@@ -1321,6 +1808,8 @@ pub(super) fn run_audio_worker(
         let mut stream_levels = HashMap::<u32, f64>::new();
         let mut devices_requested = false;
         let mut selected_device = None;
+        let mut inputs_requested = false;
+        let mut changes = Vec::new();
 
         let mut absorb = |command: AudioCommand| -> bool {
             match command {
@@ -1372,6 +1861,34 @@ pub(super) fn run_audio_worker(
                     state_requested = true;
                     streams_requested = true;
                 }
+                AudioCommand::RequestInputs => {
+                    inputs_watched = true;
+                    inputs_requested = true;
+                }
+                AudioCommand::InputsChanged => inputs_requested |= inputs_watched,
+                AudioCommand::Change(change) => {
+                    match &change {
+                        AudioChange::Mute {
+                            target: AudioTarget::Output,
+                            ..
+                        } => state_requested = true,
+                        AudioChange::Mute {
+                            target: AudioTarget::Stream(_),
+                            ..
+                        }
+                        | AudioChange::StreamDevice { .. } => streams_requested = true,
+                        AudioChange::Mute {
+                            target: AudioTarget::Input,
+                            ..
+                        }
+                        | AudioChange::InputDevice { .. }
+                        | AudioChange::InputLevel { .. } => {
+                            inputs_watched = true;
+                            inputs_requested = true;
+                        }
+                    }
+                    changes.push(change);
+                }
                 AudioCommand::Stop => return false,
             }
             true
@@ -1385,7 +1902,7 @@ pub(super) fn run_audio_worker(
                 break 'worker;
             }
         }
-        if !(state_requested || streams_requested || devices_requested) {
+        if !(state_requested || streams_requested || devices_requested || inputs_requested) {
             continue;
         }
         let Some(api) = &api else { continue };
@@ -1426,6 +1943,11 @@ pub(super) fn run_audio_worker(
         if !operation_failed && let Some(name) = selected_device {
             operation_failed |= set_pulse_output_device(api, active, &name).is_none();
         }
+        if !operation_failed {
+            for change in &changes {
+                apply_audio_change(api, active, change);
+            }
+        }
         if !operation_failed && state_requested {
             if let Some((level, muted)) = read_pulse_state(api, active) {
                 let _ = events.try_send(SystemControlEvent::AudioLevel {
@@ -1449,6 +1971,13 @@ pub(super) fn run_audio_worker(
         if !operation_failed && devices_requested {
             if let Some(devices) = query_audio_devices(api, active) {
                 let _ = events.try_send(SystemControlEvent::AudioDevices(devices));
+            } else {
+                operation_failed = true;
+            }
+        }
+        if !operation_failed && inputs_requested {
+            if let Some(inputs) = read_pulse_inputs(api, active) {
+                let _ = events.try_send(SystemControlEvent::AudioInputs(inputs));
             } else {
                 operation_failed = true;
             }

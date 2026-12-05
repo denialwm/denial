@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=lib/denial-fedora-releases.sh
+source "$SCRIPT_DIR/lib/denial-fedora-releases.sh"
+
 fail() {
   printf 'verify-denial-published-repositories-common: %s\n' "$*" >&2
   exit 1
@@ -222,11 +226,13 @@ for package_architecture in "${release_architectures[@]}"; do
 done
 
 for architecture in "${architectures[@]}"; do
-  rpm_repository="$SIGNED_ROOT/rpm/fedora/44/$architecture"
-  repomd="$rpm_repository/repodata/repomd.xml"
-  [[ -f "$repomd" && -f "$repomd.asc" ]] \
-    || fail "signed $architecture DNF repomd.xml is incomplete"
-  gpg --batch --verify "$repomd.asc" "$repomd"
+  for fedora_release in "${DENIAL_FEDORA_RELEASES[@]}"; do
+    repomd="$SIGNED_ROOT/rpm/fedora/$fedora_release/$architecture/repodata/repomd.xml"
+    [[ -f "$repomd" && -f "$repomd.asc" ]] \
+      || fail "signed Fedora $fedora_release $architecture DNF repomd.xml is incomplete"
+    gpg --batch --verify "$repomd.asc" "$repomd"
+  done
+  rpm_repository="$SIGNED_ROOT/rpm/fedora/$DENIAL_FEDORA_PACKAGES_RELEASE/$architecture"
   mapfile -d '' repository_rpms < <(
     find "$rpm_repository/Packages" \
       -maxdepth 1 -type f -name '*.rpm' -print0 | sort -z

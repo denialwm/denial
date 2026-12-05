@@ -16,6 +16,7 @@ import '../state/clipboard_tray.dart';
 import 'package:denial_flutter_sdk/controls.dart';
 
 import 'desktop_audio_device_dropdown.dart';
+import 'desktop_dashboard_controls.dart';
 
 class DashboardMixer extends ConsumerStatefulWidget {
   const DashboardMixer({super.key});
@@ -175,6 +176,7 @@ class _DashboardMixerStreams extends ConsumerWidget {
             stream: stream,
             onChanged: (value) => controller.setVolume(stream.id, value),
             onChangeEnd: (value) => controller.commitVolume(stream.id, value),
+            onMuted: (muted) => controller.setMuted(stream.id, muted),
           );
         },
       ),
@@ -188,11 +190,13 @@ class _AppVolumeRow extends StatefulWidget {
     required this.stream,
     required this.onChanged,
     required this.onChangeEnd,
+    required this.onMuted,
   });
 
   final AppAudioStream stream;
   final ValueChanged<double> onChanged;
   final ValueChanged<double> onChangeEnd;
+  final ValueChanged<bool> onMuted;
 
   @override
   State<_AppVolumeRow> createState() => _AppVolumeRowState();
@@ -282,13 +286,30 @@ class _AppVolumeRowState extends State<_AppVolumeRow> {
                   ],
                 ),
                 const SizedBox(height: 4),
-                RangeBar(
-                  value: widget.stream.level,
-                  activeColor: accent,
-                  inactiveColor: context.shellColors.volumeTrack,
-                  onChanged: widget.onChanged,
-                  onChangeEnd: widget.onChangeEnd,
-                  height: 30,
+                Row(
+                  children: [
+                    DashboardIconButton(
+                      semanticLabel: l10n.settingsShortcutActionVolumeMute,
+                      icon: widget.stream.muted
+                          ? Icons.volume_off_rounded
+                          : Icons.volume_up_rounded,
+                      active: widget.stream.muted,
+                      onTap: () => widget.onMuted(!widget.stream.muted),
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: RangeBar(
+                        value: widget.stream.level,
+                        activeColor: widget.stream.muted
+                            ? context.shellColors.glyphInactive
+                            : accent,
+                        inactiveColor: context.shellColors.volumeTrack,
+                        onChanged: widget.onChanged,
+                        onChangeEnd: widget.onChangeEnd,
+                        height: 30,
+                      ),
+                    ),
+                  ],
                 ),
               ],
             ),

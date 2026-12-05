@@ -3,6 +3,7 @@
 
 mod access;
 mod location;
+mod remote_desktop;
 
 use std::collections::HashMap;
 use std::error::Error;
@@ -134,6 +135,8 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     let dialog = dialog_argument()?;
     let (socket, initial) = connect_to_compositor(CONNECT_TIMEOUT)?;
+    let socket = Arc::new(socket);
+    let broker = Arc::new(remote_desktop::EisBroker::new(Arc::clone(&socket)));
     let cache = Arc::new(RwLock::new(Cache { snapshot: initial }));
     let connection = ConnectionBuilder::session()?
         .name(SERVICE_NAME)?
@@ -143,7 +146,16 @@ fn main() -> Result<(), Box<dyn Error>> {
                 cache: Arc::clone(&cache),
             },
         )?
-        .serve_at(OBJECT_PATH, access::AccessInterface { dialog })?
+        .serve_at(
+            OBJECT_PATH,
+            access::AccessInterface {
+                dialog: dialog.clone(),
+            },
+        )?
+        .serve_at(
+            OBJECT_PATH,
+            remote_desktop::RemoteDesktopInterface::new(dialog, Arc::clone(&broker)),
+        )?
         .build()?;
     info!(
         service = SERVICE_NAME,
@@ -154,7 +166,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     );
 
     location::spawn();
-    receive_updates(socket, &connection, &cache)
+    receive_updates(&socket, &connection, &cache, &broker)
 }
 
 /// `--dialog PROGRAM`: the program Access requests start as
@@ -189,17 +201,25 @@ fn dialog_argument() -> Result<PathBuf, Box<dyn Error>> {
 }
 
 fn receive_updates(
-    socket: OwnedFd,
+    socket: &OwnedFd,
     connection: &Connection,
     cache: &RwLock<Cache>,
+    broker: &remote_desktop::EisBroker,
 ) -> Result<(), Box<dyn Error>> {
     loop {
-        let Some(snapshot) = receive_snapshot(socket.as_raw_fd())? else {
+        let Some((message, descriptor)) = receive_message(socket.as_raw_fd())? else {
             return Err(io::Error::new(
                 io::ErrorKind::ConnectionReset,
                 "Denial compositor disconnected from portal backend",
             )
             .into());
+        };
+        let snapshot = match message {
+            ServerMessage::ThemeSnapshot(snapshot) => snapshot,
+            ServerMessage::EisContext { request, granted } => {
+                broker.answer(request, descriptor.filter(|_| granted));
+                continue;
+            }
         };
         let changed = apply_snapshot(cache, snapshot);
         if changed.color_scheme {
@@ -315,38 +335,87 @@ fn connect_once(path: &Path, deadline: Instant) -> io::Result<(OwnedFd, DesktopT
     let hello = encode_client_message(ClientMessage::Hello);
     send_record(socket.as_raw_fd(), &hello)?;
     wait_readable(socket.as_raw_fd(), deadline)?;
-    let snapshot = receive_snapshot(socket.as_raw_fd())?.ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::ConnectionReset,
-            "Denial closed portal IPC during handshake",
-        )
-    })?;
+    let snapshot = match receive_message(socket.as_raw_fd())? {
+        Some((ServerMessage::ThemeSnapshot(snapshot), _)) => snapshot,
+        Some(_) => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Denial sent no theme during the portal handshake",
+            ));
+        }
+        None => {
+            return Err(io::Error::new(
+                io::ErrorKind::ConnectionReset,
+                "Denial closed portal IPC during handshake",
+            ));
+        }
+    };
     Ok((socket, snapshot))
 }
 
-fn receive_snapshot(fd: RawFd) -> io::Result<Option<DesktopThemeSnapshot>> {
+/// One record from deniald and the descriptor it carries, if any. `None`
+/// when deniald closed the socket.
+fn receive_message(fd: RawFd) -> io::Result<Option<(ServerMessage, Option<OwnedFd>)>> {
     let mut bytes = [0u8; MAX_MESSAGE_BYTES + 1];
-    // SAFETY: bytes is writable for its full length and fd is a connected
-    // seqpacket descriptor owned by this process.
-    let received = unsafe { libc::recv(fd, bytes.as_mut_ptr().cast(), bytes.len(), 0) };
+    let mut iov = libc::iovec {
+        iov_base: bytes.as_mut_ptr().cast(),
+        iov_len: bytes.len(),
+    };
+    // SAFETY: CMSG_SPACE only computes a size.
+    let space = unsafe { libc::CMSG_SPACE(std::mem::size_of::<RawFd>() as u32) } as usize;
+    let mut control = vec![0u8; space];
+    // SAFETY: zero is a valid msghdr; the fields used are set below.
+    let mut message: libc::msghdr = unsafe { std::mem::zeroed() };
+    message.msg_iov = &mut iov;
+    message.msg_iovlen = 1;
+    message.msg_control = control.as_mut_ptr().cast();
+    message.msg_controllen = space as _;
+    let received = loop {
+        // SAFETY: every pointer in `message` stays valid for the call and fd
+        // is a connected seqpacket descriptor owned by this process.
+        let received = unsafe { libc::recvmsg(fd, &mut message, libc::MSG_CMSG_CLOEXEC) };
+        if received < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+            continue;
+        }
+        break received;
+    };
+    if received < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // Adopt every descriptor first, so none leaks whatever the record says.
+    let mut descriptors = Vec::new();
+    // SAFETY: the kernel filled `control` up to msg_controllen; the CMSG
+    // macros walk only within it.
+    unsafe {
+        let mut header = libc::CMSG_FIRSTHDR(&message);
+        while !header.is_null() {
+            if (*header).cmsg_level == libc::SOL_SOCKET && (*header).cmsg_type == libc::SCM_RIGHTS {
+                let data = libc::CMSG_DATA(header).cast::<RawFd>();
+                let count = ((*header).cmsg_len as usize - libc::CMSG_LEN(0) as usize)
+                    / std::mem::size_of::<RawFd>();
+                for index in 0..count {
+                    let raw = std::ptr::read_unaligned(data.add(index));
+                    descriptors.push(OwnedFd::from_raw_fd(raw));
+                }
+            }
+            header = libc::CMSG_NXTHDR(&message, header);
+        }
+    }
     if received == 0 {
         return Ok(None);
     }
-    if received < 0 {
-        let error = io::Error::last_os_error();
-        if error.kind() == io::ErrorKind::Interrupted {
-            return receive_snapshot(fd);
-        }
-        return Err(error);
+    if message.msg_flags & (libc::MSG_TRUNC | libc::MSG_CTRUNC) != 0 || descriptors.len() > 1 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "oversized portal IPC record",
+        ));
     }
-    match decode_server_message(&bytes[..received as usize])
-        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?
-    {
-        ServerMessage::ThemeSnapshot(snapshot) => Ok(Some(snapshot)),
-    }
+    let decoded = decode_server_message(&bytes[..received as usize])
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    Ok(Some((decoded, descriptors.pop())))
 }
 
-fn send_record(fd: RawFd, bytes: &[u8]) -> io::Result<()> {
+pub(crate) fn send_record(fd: RawFd, bytes: &[u8]) -> io::Result<()> {
     // SAFETY: bytes is readable for the supplied length and fd is connected.
     let sent = unsafe { libc::send(fd, bytes.as_ptr().cast(), bytes.len(), libc::MSG_NOSIGNAL) };
     if sent < 0 {

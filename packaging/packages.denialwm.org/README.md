@@ -7,7 +7,7 @@ fills it with `tools/publish-denial-packages`; nothing else writes to it.
 |---|---|
 | `arch/$arch/` | Pacman repository `denial`, x86_64 and aarch64 |
 | `apt/` | APT repository, suites `trixie` and `noble` |
-| `rpm/fedora/$releasever/$basearch/` | DNF repository |
+| `rpm/fedora/$releasever/$basearch/` | DNF repository; only the oldest Fedora release's holds the packages |
 | `denial-repo-key.asc` | the signing key |
 | `install.sh`, `denial-*.sources`, `denial-fedora.repo` | repository setup |
 | `.manifest` | the files of the release the server holds |

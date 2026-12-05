@@ -145,6 +145,7 @@ final _windows = Provider.autoDispose.family<List<ApplicationWindow>, int>((
           minimized: window.minimized,
           tiled: tiled,
           previewSize: window.presentationCoordinateRect.size,
+          wantsAttention: window.wantsAttention,
         ),
   ]);
 });
@@ -292,6 +293,12 @@ final class DesktopShellServices implements ShellServices {
   @override
   ProviderListenable<WifiNetwork?> get connectedWifi => _connectedWifi;
   @override
+  ProviderListenable<bool> get muted =>
+      quickSettingsProvider.select((state) => state.muted);
+  @override
+  void setMuted(bool value) =>
+      ref.read(quickSettingsProvider.notifier).setMuted(value);
+  @override
   void beginVolumeInteraction() =>
       ref.read(quickSettingsProvider.notifier).beginVolumeInteraction();
   @override
@@ -309,6 +316,9 @@ final class DesktopShellServices implements ShellServices {
   @override
   ProviderListenable<AsyncValue<MprisPlaybackState>> get media =>
       mediaPlaybackProvider;
+  @override
+  ProviderListenable<AsyncValue<List<MprisPlaybackState>>> get mediaPlayers =>
+      mediaPlayersProvider;
   @override
   ProviderListenable<MediaCommands> get mediaCommands => _mediaCommands;
   @override
@@ -460,6 +470,10 @@ final class _MediaCommands implements MediaCommands {
   Future<void> playPause() => service.playPause();
   @override
   Future<void> next() => service.next();
+  @override
+  Future<void> seek(Duration position) => service.seek(position);
+  @override
+  Future<void> choosePlayer(String? serviceName) => service.choose(serviceName);
 }
 
 // Instances are created during build and not retained by the adapter.

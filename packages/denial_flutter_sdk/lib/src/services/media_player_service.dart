@@ -21,3 +21,13 @@ final mediaPlaybackProvider = StreamProvider<MprisPlaybackState>((ref) async* {
   yield service.current;
   yield* service.snapshots;
 });
+
+/// Every media player there is.
+final mediaPlayersProvider = StreamProvider<List<MprisPlaybackState>>((
+  ref,
+) async* {
+  final service = ref.watch(mediaPlayerServiceProvider);
+  await service.start();
+  yield service.players;
+  yield* service.playerLists;
+});

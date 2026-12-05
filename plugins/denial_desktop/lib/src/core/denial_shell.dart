@@ -2,6 +2,7 @@ import 'package:denial_desktop/src/state/reference_shell_controller.dart';
 import 'package:denial_desktop/src/state/reference_shell_profile.dart';
 import 'package:denial_desktop/src/state/reference_shell_presentation.dart';
 
+import 'package:denial_flutter_sdk/plugin_settings.dart';
 import 'package:denial_flutter_sdk/popups.dart';
 import 'package:denial_flutter_sdk/surfaces.dart';
 import 'package:flutter/gestures.dart' show PointerDeviceKind;
@@ -36,6 +37,7 @@ import '../widgets/input_deck/input_deck_layer.dart';
 import '../widgets/screenshot_selection_layer.dart';
 
 import 'package:denial_flutter_sdk/shell.dart';
+import 'package:denial_flutter_sdk/window_rules.dart';
 
 import 'shell_runtime_bindings.dart';
 import 'shell_secure_stage.dart';
@@ -65,6 +67,8 @@ class DenialShell extends ConsumerWidget {
     this.pairingSurfaceBuilder,
     this.onLocked,
     this.desktopWorkAreas = const [],
+    this.settingsPages = const [],
+    this.windowRules = const [],
   });
 
   final DenialShellScene mobile;
@@ -72,6 +76,8 @@ class DenialShell extends ConsumerWidget {
   final DenialPairingSurfaceBuilder? pairingSurfaceBuilder;
   final DenialShellEffect? onLocked;
   final List<ShellWorkArea> desktopWorkAreas;
+  final List<ShellSettingsPage> settingsPages;
+  final List<ShellWindowRules> windowRules;
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
@@ -118,6 +124,10 @@ class DenialShell extends ConsumerWidget {
         : appearance.colorSchemePreference.effectiveBrightness ==
               Brightness.light;
     final colors = light ? ShellColorScheme.light : ShellColorScheme.dark;
+    // deniald sets it where translucent windows are too heavy for the memory.
+    final opaqueWindows =
+        !appearance.windowTransparencyAccepted &&
+        ref.watch(startupEnvironmentProvider).flag('DENIAL_OPAQUE_WINDOWS');
     final theme = ShellThemeData(
       colors: colors,
       accent: accent,
@@ -131,8 +141,10 @@ class DenialShell extends ConsumerWidget {
       backdropBlurOpacityThreshold: appearance.backdropBlurOpacityThreshold,
       glass: appearance.glass,
       focusedWindowBorderEnabled: appearance.focusedWindowBorderEnabled,
-      focusedWindowOpacity: appearance.focusedWindowOpacity,
-      unfocusedWindowOpacity: appearance.unfocusedWindowOpacity,
+      focusedWindowOpacity: opaqueWindows ? 1 : appearance.focusedWindowOpacity,
+      unfocusedWindowOpacity: opaqueWindows
+          ? 1
+          : appearance.unfocusedWindowOpacity,
       liquidAnimations: appearance.liquidAnimations,
     );
     final scene = effectivePresentation == ReferenceShellProfile.mobile
@@ -191,12 +203,18 @@ class DenialShell extends ConsumerWidget {
           child: LowBatteryNotificationBinding(
             child: _ShellEnvironment(
               profile: effectivePresentation,
-              child: DesktopBenchmarkBinding(
-                // Over everything, the lock screen and cursor included, while
-                // the session ends.
-                child: Stack(
-                  fit: StackFit.expand,
-                  children: [content, const SessionEndingScreen()],
+              child: ShellSettingsPagesBinding(
+                pages: settingsPages,
+                child: ShellWindowRulesBinding(
+                  rules: windowRules,
+                  child: DesktopBenchmarkBinding(
+                    // Over everything, the lock screen and cursor included,
+                    // while the session ends.
+                    child: Stack(
+                      fit: StackFit.expand,
+                      children: [content, const SessionEndingScreen()],
+                    ),
+                  ),
                 ),
               ),
             ),

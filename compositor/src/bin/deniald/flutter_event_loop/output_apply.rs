@@ -606,12 +606,19 @@ impl Session<'_, '_> {
         Ok(true)
     }
 
-    /// The orientation sensor runs only while a panel that follows it is lit.
-    pub(super) fn synchronize_orientation_demand(&self) {
-        if let Some(sensor) = &self.orientation_sensor {
+    /// Each sensor runs only while something follows it: the orientation sensor
+    /// while a panel that turns with it is lit.
+    pub(super) fn synchronize_sensors(&mut self) {
+        if let Some(sensor) = &self.sensors.orientation {
             sensor.set_wanted(self.scanouts.iter().any(|scanout| {
                 scanout.powered && output_topology::orientation_sensor_output(&scanout.output.name)
             }));
+        }
+        if let Some(sensor) = &self.sensors.light {
+            automatic_brightness::synchronize(sensor, &self.scanouts, &mut self.events);
+        }
+        if let Some(sensor) = &self.sensors.proximity {
+            call_proximity::synchronize(sensor, &self.scanouts, &mut self.events);
         }
     }
 

@@ -40,4 +40,27 @@ class AudioService {
   }
 
   void selectOutputDevice(String name) => _bridge.setAudioDevice(name);
+
+  void muteOutput(bool muted) =>
+      _bridge.setAudioMuted(AudioMuteTarget.output, muted);
+
+  /// Mutes one app's stream and keeps its level.
+  void muteAppStream(int streamId, bool muted) =>
+      _bridge.setAudioMuted(AudioMuteTarget.stream, muted, streamId: streamId);
+
+  /// Plays one app's stream on the output called [name].
+  void sendAppStreamTo(int streamId, String name) =>
+      _bridge.setAudioStreamDevice(streamId, name);
+
+  /// The microphones, from the first [requestInputs] on.
+  Stream<AudioInputState> get inputStates => _bridge.audioInputs;
+
+  void requestInputs() => _bridge.requestAudioInputs();
+
+  void selectInputDevice(String name) => _bridge.setAudioInputDevice(name);
+
+  void applyInputLevel(int percent) => _bridge.setAudioInputLevel(percent);
+
+  void muteInput(bool muted) =>
+      _bridge.setAudioMuted(AudioMuteTarget.input, muted);
 }

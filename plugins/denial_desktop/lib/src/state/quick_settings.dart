@@ -18,6 +18,7 @@ class QuickSettingsState {
     required this.volume,
     required this.profile,
     required this.screenshotRunning,
+    this.muted = false,
   });
 
   factory QuickSettingsState.initial() => const QuickSettingsState(
@@ -34,8 +35,10 @@ class QuickSettingsState {
   /// answered: the shade then shows no power tile.
   final String? profile;
   final bool screenshotRunning;
+  final bool muted;
 
   QuickSettingsState copyWith({
+    bool? muted,
     double? volume,
     String? profile,
     bool clearProfile = false,
@@ -45,6 +48,7 @@ class QuickSettingsState {
       volume: volume ?? this.volume,
       profile: clearProfile ? null : profile ?? this.profile,
       screenshotRunning: screenshotRunning ?? this.screenshotRunning,
+      muted: muted ?? this.muted,
     );
   }
 }
@@ -76,9 +80,12 @@ class QuickSettingsController extends Notifier<QuickSettingsState>
     _deferredAudioState = null;
     _buildGeneration = beginBuildGeneration();
     final generation = _buildGeneration;
-    final subscription = _audio.states.listen(
-      (update) => _handleAudioState(update, generation),
-    );
+    final subscription = _audio.states.listen((update) {
+      if (update.muted != state.muted) {
+        state = state.copyWith(muted: update.muted);
+      }
+      _handleAudioState(update, generation);
+    });
     cancelOnDispose(subscription);
     ref.onDispose(() {
       _volumeTimer?.cancel();
@@ -140,6 +147,11 @@ class QuickSettingsController extends Notifier<QuickSettingsState>
     if (isBuildGenerationActive(generation) && profile != null) {
       state = state.copyWith(profile: profile);
     }
+  }
+
+  void setMuted(bool muted) {
+    state = state.copyWith(muted: muted);
+    _audio.muteOutput(muted);
   }
 
   void beginVolumeInteraction() {

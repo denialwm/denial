@@ -699,6 +699,10 @@ fn launch_application(
                 None
             }
         });
+    let name = launch
+        .desktop_file_id
+        .unwrap_or(&launch.arguments[0])
+        .to_owned();
     let mut command = application_command(
         launch,
         session,
@@ -709,6 +713,7 @@ fn launch_application(
     let pid = child.id();
     let mut tracked = TrackedChild {
         child,
+        name,
         _permit: permit,
         reaped: false,
         exited: None,
@@ -930,6 +935,7 @@ fn application_command(
             }
             crate::cpu_scheduling::reset_application_scheduling()?;
             crate::open_file_limit::restore_in_child()?;
+            crate::memory_protection::drop_in_child();
             Ok(())
         });
     }
@@ -947,6 +953,8 @@ fn application_command(
 
 struct TrackedChild {
     child: Child,
+    /// Its desktop file, or the program it was launched as.
+    name: String,
     _permit: LaunchPermit<'static>,
     reaped: bool,
     /// Readable once the child exits; the reaper opens it on arrival.
@@ -1103,10 +1111,12 @@ fn terminate_application_group(child: &mut Child) -> io::Result<()> {
 fn reap_children(receiver: Receiver<TrackedChild>, arrivals: &OwnedFd) {
     let mut children = ReaperChildren(Vec::with_capacity(MAX_TRACKED_APPLICATIONS));
     let mut disconnected = false;
+    let scopes = crate::memory_protection::ApplicationScopes::connect();
     loop {
         loop {
             match receiver.try_recv() {
                 Ok(mut tracked) => {
+                    scopes.place(tracked.child.id(), &tracked.name);
                     tracked.exited = open_pidfd(tracked.child.id());
                     children.0.push(tracked);
                 }

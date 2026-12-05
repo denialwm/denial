@@ -174,6 +174,9 @@ pub(super) struct RuntimeState {
     #[cfg(feature = "flutter")]
     pub(super) pending_shell_actions: VecDeque<PendingShellAction>,
     pub(super) plugin_actions: plugin_actions::ActionCatalog,
+    /// The running plugins' settings pages.
+    #[cfg(feature = "flutter")]
+    pub(super) plugin_settings_pages: Vec<serde_json::Value>,
     /// The color tuning editor shows again once the restarted shell
     /// publishes its actions.
     #[cfg(feature = "flutter")]
@@ -196,14 +199,18 @@ pub(super) struct RuntimeState {
     pub(super) resolved_theme_accent: DesktopAccentColor,
     #[cfg(feature = "flutter")]
     pub(super) pending_notification_events: VecDeque<notification_server::NotificationEvent>,
-    /// The call notifications that stand, with the desktop entry each names:
-    /// the calls app's window shows over the lock screen while one does.
+    /// The call notifications that stand: the calls app's window shows over
+    /// the lock screen while one does.
     #[cfg(feature = "flutter")]
-    pub(super) call_notifications: HashMap<u32, String>,
+    pub(super) call_notifications: HashMap<u32, CallNotification>,
     #[cfg(feature = "flutter")]
     pub(super) control: ControlRequests,
     #[cfg(feature = "flutter")]
     pub(super) pending_orientation: Option<orientation_sensor::Orientation>,
+    #[cfg(feature = "flutter")]
+    pub(super) automatic_brightness: automatic_brightness::AutomaticBrightness,
+    #[cfg(feature = "flutter")]
+    pub(super) call_proximity: call_proximity::CallProximity,
     /// Power plus Volume Down asked for a full-screen screenshot.
     #[cfg(feature = "flutter")]
     pub(super) screenshot_requested: bool,
@@ -338,8 +345,13 @@ impl RuntimeState {
                 Some(notification)
                     if matches!(notification.category.as_str(), "call.incoming" | "call") =>
                 {
-                    self.call_notifications
-                        .insert(event.notification_id, notification.desktop_entry.clone());
+                    self.call_notifications.insert(
+                        event.notification_id,
+                        CallNotification {
+                            app: notification.desktop_entry.clone(),
+                            ringing: notification.category == "call.incoming",
+                        },
+                    );
                 }
                 _ => {
                     self.call_notifications.remove(&event.notification_id);
@@ -359,8 +371,24 @@ impl RuntimeState {
         let calls_app = frontend.settings.calls_app();
         self.call_notifications
             .values()
-            .any(|entry| entry == calls_app)
+            .any(|call| call.app == calls_app)
             .then(|| calls_app.to_owned())
+    }
+
+    /// Whether a call of the calls app goes on, past its ringing, on a phone.
+    #[cfg(feature = "flutter")]
+    pub(super) fn phone_call_under_way(&self) -> bool {
+        if self.call_notifications.is_empty() {
+            return false;
+        }
+        self.wayland.as_ref().is_some_and(|frontend| {
+            let calls_app = frontend.settings.calls_app();
+            frontend.mobile_shell()
+                && self
+                    .call_notifications
+                    .values()
+                    .any(|call| !call.ringing && call.app == calls_app)
+        })
     }
 
     pub(super) fn queue_shell_action(
@@ -522,6 +550,13 @@ impl RuntimeState {
                 .insert(request.output, request.powered);
         }
     }
+}
+
+/// A call's notification, and the desktop entry it names.
+#[cfg(feature = "flutter")]
+pub(super) struct CallNotification {
+    pub(super) app: String,
+    pub(super) ringing: bool,
 }
 
 #[cfg(feature = "flutter")]

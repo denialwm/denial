@@ -272,10 +272,36 @@ resolve_drm_device() {
     || die "no usable DRM card was found below $DRM_SYSFS"
 }
 
+on_platform_bus() {
+  local subsystem
+  subsystem="$(readlink -f -- "$1/device/subsystem" 2>/dev/null)" || return 1
+  [[ "${subsystem##*/}" == platform ]]
+}
+
+# The GPU of a system-on-chip can be a device apart from the display
+# controller, whose card then has no render node. Prints that GPU's render
+# node, or nothing where the card renders for itself.
+separate_render_device() {
+  local sys_card="$DRM_SYSFS/${1##*/}"
+  local node
+  on_platform_bus "$sys_card" || return 0
+  for node in "$sys_card"/device/drm/renderD[0-9]*; do
+    [[ ! -e "$node" ]] || return 0
+  done
+  for node in "$DRM_SYSFS"/renderD[0-9]*; do
+    if on_platform_bus "$node" && card_device "$node"; then
+      return 0
+    fi
+  done
+}
+
 resolve_render_device() {
   local configured="${DENIAL_RENDER_DEVICE:-}"
   local resolved
-  [[ -n "$configured" ]] || return 0
+  if [[ -z "$configured" ]]; then
+    separate_render_device "$1"
+    return
+  fi
   resolved="$(readlink -f -- "$configured")" \
     || die "configured render device does not exist: $configured"
   [[ -c "$resolved" ]] \
@@ -385,7 +411,7 @@ if [[ "${1:-}" != --check ]]; then
   wait_for_display
 fi
 drm_device="$(resolve_drm_device)"
-render_device="$(resolve_render_device)"
+render_device="$(resolve_render_device "$drm_device")"
 effective_render_device="${render_device:-$drm_device}"
 render_driver="$(drm_kernel_driver "$effective_render_device" || true)"
 software_rendering=0

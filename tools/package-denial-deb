@@ -121,7 +121,6 @@ Depends: denial (= $PACKAGE_VERSION-$PACKAGE_RELEASE), git, libc6 (>= $GLIBC_BAS
 Homepage: https://github.com/denialwm/denial
 Description: plugin development and composition tools for Denial
  Installs the plugin backend and Denial's compiler kit for Settings' Plugins page.
- A compatible Dart SDK must be available in PATH before compiling plugins.
 EOF
 )"
 

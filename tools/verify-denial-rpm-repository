@@ -14,7 +14,7 @@ if (($# != 6)); then
 fi
 
 for command_name in \
-  awk basename cmp dnf find gpg gpgconf grep install mktemp paste realpath \
+  awk basename cmp dirname dnf gpg gpgconf grep install mktemp paste realpath \
   rm rpm rpmkeys sort; do
   command -v "$command_name" >/dev/null 2>&1 \
     || fail "$command_name is required"
@@ -35,9 +35,12 @@ readonly \
   || fail 'version is not valid for RPM metadata'
 [[ "$RELEASE" =~ ^[0-9]+$ ]] \
   || fail 'release must be numeric'
-# A Fedora repository directory is named by its architecture.
+# A repository directory is FEDORA_RELEASE/ARCHITECTURE.
 ARCHITECTURE="$(basename -- "$REPOSITORY_ROOT")"
-readonly ARCHITECTURE
+FEDORA_RELEASE="$(basename -- "$(dirname -- "$REPOSITORY_ROOT")")"
+readonly ARCHITECTURE FEDORA_RELEASE
+[[ "$FEDORA_RELEASE" =~ ^[0-9]+$ ]] \
+  || fail "repository directory names no Fedora release: $REPOSITORY_ROOT"
 [[ "$ARCHITECTURE" == x86_64 || "$ARCHITECTURE" == aarch64 ]] \
   || fail "repository directory names no supported architecture: $REPOSITORY_ROOT"
 
@@ -76,34 +79,11 @@ gpg --batch --verify "$repomd.asc" "$repomd"
 rpm_db="$work_root/rpm-db"
 install -d -m 0700 "$rpm_db"
 rpmkeys --dbpath "$rpm_db" --import "$PUBLIC_KEY"
-mapfile -d '' repository_rpms < <(
-  find "$REPOSITORY_ROOT/Packages" \
-    -maxdepth 1 -type f -name '*.rpm' -print0 | sort -z
-)
-((${#repository_rpms[@]} == 3)) \
-  || fail "expected three DNF packages, found ${#repository_rpms[@]}"
-for package in "${repository_rpms[@]}"; do
-  direct="$DIRECT_ROOT/$(basename -- "$package")"
-  [[ -f "$direct" ]] || fail "direct RPM package is missing: $direct"
-  cmp -- "$package" "$direct"
-  signature_report="$(
-    rpmkeys --dbpath "$rpm_db" --checksig --verbose "$package"
-  )"
-  grep -Eiq 'signature.*: OK' <<<"$signature_report" \
-    || fail "RPM signature was not verified: $package"
-  [[ "$(rpm --dbpath "$rpm_db" -qp --qf '%{VERSION}-%{RELEASE}' "$package")" \
-    == "$VERSION-$RELEASE" ]] \
-    || fail "DNF package has the wrong version: $package"
-  [[ "$(rpm --dbpath "$rpm_db" -qp --qf '%{ARCH}' "$package")" \
-    == "$ARCHITECTURE" ]] \
-    || fail "DNF package has the wrong architecture: $package"
-done
-
 dnf_root="$work_root/dnf-client"
 install -d -m 0755 "$dnf_root"
 dnf_common=(
   --installroot "$dnf_root"
-  --releasever 44
+  --releasever "$FEDORA_RELEASE"
   --forcearch "$ARCHITECTURE"
   --setopt "cachedir=$work_root/dnf-cache"
   --setopt "persistdir=$work_root/dnf-persist"
@@ -130,6 +110,37 @@ dnf_names="$(
 )"
 [[ "$dnf_names" == 'denial denial-flutter-engine denial-plugin-manager' ]] \
   || fail "DNF client resolved the wrong package set: $dnf_names"
+
+# The packages the metadata names, which another Fedora release's repository
+# may hold.
+mapfile -t repository_rpms < <(
+  dnf \
+    --quiet \
+    "${dnf_common[@]}" \
+    repoquery \
+    --available \
+    --location \
+    | sort -u
+)
+((${#repository_rpms[@]} == 3)) \
+  || fail "expected three DNF packages, found ${#repository_rpms[@]}"
+for location in "${repository_rpms[@]}"; do
+  package="$(realpath -e -- "${location#file://}")"
+  direct="$DIRECT_ROOT/$(basename -- "$package")"
+  [[ -f "$direct" ]] || fail "direct RPM package is missing: $direct"
+  cmp -- "$package" "$direct"
+  signature_report="$(
+    rpmkeys --dbpath "$rpm_db" --checksig --verbose "$package"
+  )"
+  grep -Eiq 'signature.*: OK' <<<"$signature_report" \
+    || fail "RPM signature was not verified: $package"
+  [[ "$(rpm --dbpath "$rpm_db" -qp --qf '%{VERSION}-%{RELEASE}' "$package")" \
+    == "$VERSION-$RELEASE" ]] \
+    || fail "DNF package has the wrong version: $package"
+  [[ "$(rpm --dbpath "$rpm_db" -qp --qf '%{ARCH}' "$package")" \
+    == "$ARCHITECTURE" ]] \
+    || fail "DNF package has the wrong architecture: $package"
+done
 
 printf 'Verified embedded RPM signatures and DNF client behavior: %s\n' \
   "$REPOSITORY_ROOT"

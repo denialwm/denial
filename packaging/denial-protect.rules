@@ -1,0 +1,10 @@
+// Denial asks for this when its session starts, so that running out of memory
+// never ends the session. The service takes a deniald's PID and nothing else.
+polkit.addRule(function (action, subject) {
+    if (action.id == "org.freedesktop.systemd1.manage-units" &&
+            action.lookup("verb") == "start" &&
+            /^denial-protect@[0-9]+\.service$/.test(action.lookup("unit")) &&
+            subject.local) {
+        return polkit.Result.YES;
+    }
+});

@@ -855,6 +855,43 @@ fn scrolling_swap_size_setting_is_validated_and_persisted() {
 }
 
 #[test]
+fn focus_follows_cursor_is_off_until_set_and_persists() {
+    let temporary = TemporaryDirectory::new("settings-focus-follows-cursor");
+    let path = temporary.settings_path();
+    let mut manager = SettingsManager::load_path(path.clone()).unwrap();
+    assert!(!manager.focus_follows_cursor());
+    for enabled in [true, false] {
+        let update = manager
+            .prepare_shell_update(
+                manager.revision(),
+                &shell_document(serde_json::json!({
+                    "appearance": {"colorSchemePreference": "preferDark"},
+                    "layout": {"focusFollowsCursor": enabled}
+                })),
+            )
+            .unwrap();
+        manager.commit(update).unwrap();
+        assert_eq!(manager.focus_follows_cursor(), enabled);
+        assert_eq!(
+            SettingsManager::load_path(path.clone())
+                .unwrap()
+                .focus_follows_cursor(),
+            enabled
+        );
+    }
+    for invalid in [Value::Null, Value::from(1), Value::from("true")] {
+        let document = shell_document(serde_json::json!({
+            "appearance": {"colorSchemePreference": "preferDark"},
+            "layout": {"focusFollowsCursor": invalid}
+        }));
+        assert!(matches!(
+            manager.prepare_shell_update(manager.revision(), &document),
+            Err(SettingsError::Document(_))
+        ));
+    }
+}
+
+#[test]
 fn keyboard_resize_step_defaults_and_validates_on_load_and_update() {
     use super::super::keyboard_resize::ResizeStep;
     let temporary = TemporaryDirectory::new("keyboard-resize-step");

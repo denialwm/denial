@@ -7,6 +7,9 @@ pub(super) const CHANNEL: &CStr = c"denial/fingerprint_scene";
 pub(crate) struct FingerprintLayout {
     pub(crate) epoch: u64,
     pub(crate) black: bool,
+    /// Translucent black scrim opacity (0.0..=1.0) drawn behind the target
+    /// while awake on panels whose HBM brightens the whole display.
+    pub(crate) dim_alpha: f64,
     pub(crate) image: bool,
     pub(crate) reveal: bool,
     pub(crate) fade: bool,
@@ -81,6 +84,7 @@ impl FlutterRuntime {
         let FingerprintLayout {
             epoch,
             black,
+            dim_alpha,
             image,
             reveal,
             fade,
@@ -100,7 +104,7 @@ impl FlutterRuntime {
         let sx = geometry.logical_width / panel[0];
         let sy = geometry.logical_height / panel[1];
         let message = serde_json::to_vec(&serde_json::json!({
-            "epoch": epoch, "black": black, "reveal": reveal, "fade": fade,
+            "epoch": epoch, "black": black, "dimAlpha": dim_alpha, "reveal": reveal, "fade": fade,
             "texture": if image { self.fingerprint_scene.texture } else { None },
             "x": geometry.logical_x + rectangle[0] * sx,
             "y": geometry.logical_y + rectangle[1] * sy,

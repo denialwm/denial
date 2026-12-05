@@ -12,11 +12,15 @@ class HomeAppTile extends StatelessWidget {
   const HomeAppTile({
     super.key,
     required this.item,
+    required this.labelSize,
     this.merging = false,
     this.iconHidden = false,
   });
 
   final HomeGridItem item;
+
+  /// The text size of its name.
+  final double labelSize;
 
   /// A dragged app rests on this one: a folder plate grows behind it.
   final bool merging;
@@ -37,7 +41,6 @@ class HomeAppTile extends StatelessWidget {
 
   static const TextStyle labelStyle = TextStyle(
     color: ShellMediaColors.lightForeground,
-    fontSize: 13,
     height: 1.06,
     fontWeight: FontWeight.w600,
     letterSpacing: 0,
@@ -76,12 +79,20 @@ class HomeAppTile extends StatelessWidget {
             ),
           ),
           const SizedBox(height: HomeTileMetrics.labelGap),
-          Text(
-            name,
-            maxLines: 2,
-            overflow: TextOverflow.ellipsis,
-            textAlign: TextAlign.center,
-            style: labelStyle,
+          // Larger names reach into the gap below; the grid stays.
+          SizedBox(
+            height: HomeTileMetrics.label,
+            child: OverflowBox(
+              alignment: Alignment.topCenter,
+              maxHeight: double.infinity,
+              child: Text(
+                name,
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+                textAlign: TextAlign.center,
+                style: labelStyle.copyWith(fontSize: labelSize),
+              ),
+            ),
           ),
         ],
       ),

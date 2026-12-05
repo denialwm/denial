@@ -24,10 +24,13 @@ layout(location = 0) out vec4 frag_color;
 
 void main() {
   glass_index = pass.record;
-  const vec3 p = vec3(v_target, 1.0);
-  const vec3 scene = vec3(dot(GLASS.scene0.xyz, p), dot(GLASS.scene1.xyz, p),
-                          dot(GLASS.scene2.xyz, p));
-  const float clip = clipsCoverage(GLASS.clip_first, GLASS.clip_count, scene.xy / scene.z);
+  float clip = 1.0;
+  if (GLASS.clip_count > 0u) {
+    const vec3 p = vec3(v_target, 1.0);
+    const vec3 scene = vec3(dot(GLASS.scene0.xyz, p), dot(GLASS.scene1.xyz, p),
+                            dot(GLASS.scene2.xyz, p));
+    clip = clipsCoverage(GLASS.clip_first, GLASS.clip_count, scene.xy / scene.z);
+  }
   // No discard: derivatives stay defined for the whole quad.
   // A turned blur's edge, antialiased over one physical pixel as
   // Impeller's analytic edges; before any branch, it takes derivatives.

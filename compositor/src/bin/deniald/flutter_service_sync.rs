@@ -162,7 +162,9 @@ pub(super) fn synchronize_system_control_events(
                         system_controls::AudioRequest::RequestDevices => {
                             Some(SystemControlWaitKind::AudioDevices)
                         }
-                        system_controls::AudioRequest::SetLevel { .. }
+                        system_controls::AudioRequest::RequestInputs
+                        | system_controls::AudioRequest::Change(_)
+                        | system_controls::AudioRequest::SetLevel { .. }
                         | system_controls::AudioRequest::SetCallVolume(_)
                         | system_controls::AudioRequest::SetStreamLevel { .. }
                         | system_controls::AudioRequest::SetDevice { .. } => None,
@@ -203,7 +205,17 @@ pub(super) fn synchronize_system_control_events(
         }
     }
     if controls.take_event_signal() {
-        while let Some(event) = controls.try_event() {
+        while let Some(mut event) = controls.try_event() {
+            if let (
+                Some(wayland),
+                system_controls::SystemControlEvent::AudioStreams(streams)
+                | system_controls::SystemControlEvent::AudioInputs(
+                    system_controls::AudioInputState { streams, .. },
+                ),
+            ) = (events.wayland.as_ref(), &mut event)
+            {
+                wayland.name_stream_apps(streams);
+            }
             resolve_system_control_waits(&mut events.control.system_waits, &event);
             runtime.send_system_control_event(&event)?;
         }
@@ -236,7 +248,8 @@ fn resolve_system_control_waits(
     update: &system_controls::SystemControlEvent,
 ) {
     let (kind, result) = match update {
-        system_controls::SystemControlEvent::CallVolume { .. } => return,
+        system_controls::SystemControlEvent::CallVolume { .. }
+        | system_controls::SystemControlEvent::AudioInputs(_) => return,
         system_controls::SystemControlEvent::AudioLevel {
             level,
             muted,
@@ -274,7 +287,9 @@ fn resolve_system_control_waits(
                 })).collect::<Vec<_>>(),
             }),
         ),
-        system_controls::SystemControlEvent::BrightnessLevel { monitor_id, level } => (
+        system_controls::SystemControlEvent::BrightnessLevel {
+            monitor_id, level, ..
+        } => (
             SystemControlWaitKind::Brightness(*monitor_id),
             json!({
                 "monitor_id": monitor_id,

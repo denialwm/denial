@@ -329,8 +329,9 @@ no suitable hardware is connected.
 
 `denial-portal` owns
 `org.freedesktop.impl.portal.desktop.denial` and implements
-`org.freedesktop.impl.portal.Settings` and
-`org.freedesktop.impl.portal.Access` at
+`org.freedesktop.impl.portal.Settings`,
+`org.freedesktop.impl.portal.Access` and
+`org.freedesktop.impl.portal.RemoteDesktop` at
 `/org/freedesktop/portal/desktop`. Its authoritative appearance keys are
 `org.freedesktop.appearance/color-scheme` and `accent-color`; unknown keys
 return the standard portal `NotFound` error. Portal routing selects
@@ -346,6 +347,22 @@ becomes once-or-always buttons for both answers: "Always allow", "Allow once",
 "Never allow" and "Decline once". Its value is reported with a denial too,
 where `true` means "never". The request handle exports
 `org.freedesktop.impl.portal.Request`, whose `Close` withdraws the dialog.
+
+RemoteDesktop offers input only: a keyboard and a pointer over EIS (libei),
+which is what remote-desktop servers, input sharing such as Input Leap, and
+automation tools use. Start asks the user through the same dialog every time;
+nothing is remembered. ConnectToEIS asks deniald over the portal socket
+(`ConnectEis`), which makes a socket pair, serves EIS on one end in its frame
+loop and returns the other as `SCM_RIGHTS`; the portal passes it to the app.
+The connection offers only the devices the user allowed: a keyboard with the
+session's keymap, and a relative and an absolute pointer whose regions are the
+outputs' logical rectangles, renewed when outputs change. Its events take the
+physical input routes, so focus, grabs and shortcuts apply, and are dropped
+while the session is locked. Closing the session sends `CloseEis`, and the
+portal leaving ends every connection; keys and buttons still held are
+released. The `Notify*` methods and screen sharing inside a remote-desktop
+session are not offered: ScreenCast stays with the wlroots backend, which
+cannot join a RemoteDesktop session.
 
 ### Keyboard shortcuts inhibition
 

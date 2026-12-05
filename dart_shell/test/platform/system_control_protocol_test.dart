@@ -38,6 +38,8 @@ void main() {
       (7, 'café 日本語', 0.8, true),
       (9, '', 1.0, false),
     ]);
+    expect(streams.first.appId, 'app');
+    expect(streams.first.deviceId, 41);
     expect(() => streams.clear(), throwsUnsupportedError);
   });
 
@@ -54,6 +56,22 @@ void main() {
       ('headset', '', false, true),
     ]);
     expect(() => devices.clear(), throwsUnsupportedError);
+  });
+
+  test('microphone packets carry the level, the devices and who records', () {
+    final bytes = Uint8List.fromList([50, 1, ..._devices(), ..._streams()]);
+    final inputs = SystemControlProtocol.decodeAudioInputs(
+      ByteData.sublistView(bytes),
+    )!;
+    expect((inputs.level, inputs.muted), (0.5, true));
+    expect(inputs.devices, hasLength(2));
+    expect(inputs.recordings, hasLength(2));
+    expect(
+      SystemControlProtocol.decodeAudioInputs(
+        ByteData.sublistView(bytes, 0, bytes.length - 1),
+      ),
+      isNull,
+    );
   });
 
   test('all truncations of multi-entry packets reject the entire snapshot', () {
@@ -101,15 +119,15 @@ void main() {
     expect(SystemControlProtocol.decodeAudioStreams(impossible), isNull);
     expect(SystemControlProtocol.decodeAudioDevices(impossible), isNull);
     final streams = ByteData.sublistView(_streams())
-      ..setUint16(10, 65535, Endian.little);
+      ..setUint16(14, 65535, Endian.little);
     expect(SystemControlProtocol.decodeAudioStreams(streams), isNull);
     final devices = ByteData.sublistView(_devices())
-      ..setUint16(8, 65535, Endian.little);
+      ..setUint16(10, 65535, Endian.little);
     expect(SystemControlProtocol.decodeAudioDevices(devices), isNull);
   });
 
   test('malformed UTF-8 keeps replacement semantics', () {
-    final bytes = _streams()..[12] = 0xff;
+    final bytes = _streams()..[16] = 0xff;
     final streams = SystemControlProtocol.decodeAudioStreams(
       ByteData.sublistView(bytes),
     )!;
@@ -123,13 +141,14 @@ void main() {
     expect(SystemControlProtocol.decodeBrightness(data), (
       monitorId: 0,
       level: 1.0,
+      automatic: true,
     ));
     expect(SystemControlProtocol.decodeSoftwareDimming(data), isNull);
     data.setInt64(0, 0x100000007, Endian.little);
-    expect(SystemControlProtocol.decodeBrightness(data), (
-      monitorId: 0x100000007,
-      level: 1.0,
-    ));
+    expect(
+      SystemControlProtocol.decodeBrightness(ByteData.sublistView(data, 0, 9)),
+      (monitorId: 0x100000007, level: 1.0, automatic: false),
+    );
     expect(SystemControlProtocol.decodeSoftwareDimming(data), (
       monitorId: 0x100000007,
       level: 1.0,
@@ -166,14 +185,16 @@ Uint8List _streams() {
     (9, '', 255, 0),
   ]) {
     final text = utf8.encode(name);
-    final header = ByteData(8)
+    final header = ByteData(12)
       ..setUint32(0, id, Endian.little)
-      ..setUint8(4, level)
-      ..setUint8(5, muted)
-      ..setUint16(6, text.length, Endian.little);
+      ..setUint32(4, 41, Endian.little)
+      ..setUint8(8, level)
+      ..setUint8(9, muted)
+      ..setUint16(10, text.length, Endian.little);
     result
       ..add(header.buffer.asUint8List())
-      ..add(text);
+      ..add(text)
+      ..add(const [3, 0, 0x61, 0x70, 0x70]);
   }
   return result.takeBytes();
 }
@@ -186,14 +207,15 @@ Uint8List _devices() {
     ('headset', '', 0),
   ]) {
     final a = utf8.encode(name), b = utf8.encode(description);
-    final header = ByteData(6)
-      ..setUint8(0, active)
-      ..setUint8(1, 1)
-      ..setUint16(2, a.length, Endian.little)
-      ..setUint16(4, b.length, Endian.little);
+    final header = ByteData(8)
+      ..setUint32(0, 41, Endian.little)
+      ..setUint8(4, active)
+      ..setUint8(5, 1)
+      ..setUint16(6, a.length, Endian.little);
     result
       ..add(header.buffer.asUint8List())
       ..add(a)
+      ..add([b.length, 0])
       ..add(b);
   }
   return result.takeBytes();

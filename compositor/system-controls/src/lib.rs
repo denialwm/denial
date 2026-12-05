@@ -46,16 +46,33 @@ const MAX_BRIGHTNESS_CONNECTOR_BYTES: usize = 128;
 pub struct AudioStreamState {
     pub id: u32,
     pub name: String,
+    /// The app behind the stream: what the stream says, until the compositor
+    /// finds the window of one of its `processes`.
+    pub app_id: String,
+    /// The stream's process and the processes it descends from.
+    pub processes: Vec<i32>,
+    /// The `AudioDeviceState::id` the stream plays on or records from.
+    pub device: u32,
     pub level_percent: u8,
     pub muted: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AudioDeviceState {
+    pub id: u32,
     pub name: String,
     pub description: String,
     pub active: bool,
     pub available: bool,
+}
+
+/// The microphones, the level of the one in use, and what records from them.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct AudioInputState {
+    pub level_percent: u8,
+    pub muted: bool,
+    pub devices: Vec<AudioDeviceState>,
+    pub streams: Vec<AudioStreamState>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -74,9 +91,12 @@ pub enum SystemControlEvent {
     },
     AudioStreams(Vec<AudioStreamState>),
     AudioDevices(Vec<AudioDeviceState>),
+    AudioInputs(AudioInputState),
     BrightnessLevel {
         monitor_id: i64,
         level: f64,
+        /// The light around the device moved it, not the user.
+        automatic: bool,
     },
 }
 
@@ -89,6 +109,27 @@ pub enum AudioRequest {
     SetStreamLevel { stream_id: u32, level: f64 },
     RequestDevices,
     SetDevice { name: String },
+    RequestInputs,
+    Change(AudioChange),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AudioTarget {
+    /// The output in use.
+    Output,
+    /// One app's sound.
+    Stream(u32),
+    /// The microphone in use.
+    Input,
+}
+
+/// A change that keeps its place among others: none of them replaces another.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum AudioChange {
+    Mute { target: AudioTarget, muted: bool },
+    StreamDevice { stream_id: u32, name: String },
+    InputDevice { name: String },
+    InputLevel { percent: u8 },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -109,6 +150,16 @@ impl fmt::Display for AudioRequestDecodeError {
 }
 
 impl Error for AudioRequestDecodeError {}
+
+fn decode_audio_device_name(packet: &[u8], name: &[u8]) -> Result<String, AudioRequestDecodeError> {
+    std::str::from_utf8(name)
+        .ok()
+        .filter(|name| {
+            !name.is_empty() && name.len() <= MAX_AUDIO_DEVICE_NAME_BYTES && !name.contains('\0')
+        })
+        .map(str::to_owned)
+        .ok_or(AudioRequestDecodeError::InvalidSize(packet.len()))
+}
 
 pub fn decode_audio_request(packet: &[u8]) -> Result<AudioRequest, AudioRequestDecodeError> {
     match packet {
@@ -160,7 +211,26 @@ pub fn decode_audio_request(packet: &[u8]) -> Result<AudioRequest, AudioRequestD
         [6, a, b, c, d] => Ok(AudioRequest::SetCallVolume(u32::from_le_bytes([
             *a, *b, *c, *d,
         ]))),
-        [command, ..] if matches!(*command, 0..=6) || packet.is_empty() => {
+        [7, target @ 0..=2, muted, a, b, c, d] => Ok(AudioRequest::Change(AudioChange::Mute {
+            target: match target {
+                0 => AudioTarget::Output,
+                1 => AudioTarget::Stream(u32::from_le_bytes([*a, *b, *c, *d])),
+                _ => AudioTarget::Input,
+            },
+            muted: *muted != 0,
+        })),
+        [8, a, b, c, d, name @ ..] => Ok(AudioRequest::Change(AudioChange::StreamDevice {
+            stream_id: u32::from_le_bytes([*a, *b, *c, *d]),
+            name: decode_audio_device_name(packet, name)?,
+        })),
+        [9] => Ok(AudioRequest::RequestInputs),
+        [10, name @ ..] => Ok(AudioRequest::Change(AudioChange::InputDevice {
+            name: decode_audio_device_name(packet, name)?,
+        })),
+        [11, percent] => Ok(AudioRequest::Change(AudioChange::InputLevel {
+            percent: (*percent).min(100),
+        })),
+        [command, ..] if matches!(*command, 0..=11) || packet.is_empty() => {
             Err(AudioRequestDecodeError::InvalidSize(packet.len()))
         }
         [command, ..] => Err(AudioRequestDecodeError::UnsupportedCommand(*command)),
@@ -275,6 +345,10 @@ enum AudioCommand {
     SetDevice {
         name: String,
     },
+    RequestInputs,
+    /// The audio service reports a change to a microphone or a recording.
+    InputsChanged,
+    Change(AudioChange),
     Stop,
 }
 
@@ -296,6 +370,13 @@ enum BrightnessCommand {
     Fade {
         connector: String,
         toward: BrightnessFade,
+    },
+    /// The light around the panel in lux; without it, the panel no longer
+    /// follows the light.
+    Light {
+        connector: String,
+        monitor_id: i64,
+        lux: Option<f64>,
     },
     Stop,
 }
@@ -622,6 +703,8 @@ impl SystemControls {
             }
             AudioRequest::RequestDevices => AudioCommand::RequestDevices,
             AudioRequest::SetDevice { name } => AudioCommand::SetDevice { name },
+            AudioRequest::RequestInputs => AudioCommand::RequestInputs,
+            AudioRequest::Change(change) => AudioCommand::Change(change),
         };
         self.audio_commands.try_send(command).is_ok()
     }
@@ -728,6 +811,17 @@ impl SystemControls {
             .try_send(BrightnessCommand::Fade { connector, toward });
     }
 
+    /// Sets the panel to the brightness `lux` around it asks for, or stops
+    /// following the light.
+    #[cfg_attr(not(feature = "flutter"), allow(dead_code))]
+    pub fn follow_light(&self, connector: String, monitor_id: i64, lux: Option<f64>) {
+        let _ = self.brightness_commands.try_send(BrightnessCommand::Light {
+            connector,
+            monitor_id,
+            lux,
+        });
+    }
+
     fn adjust_brightness(&self, connector: String, monitor_id: i64, delta: f64) {
         let _ = self
             .brightness_commands
@@ -802,9 +896,45 @@ mod call_volume;
 mod session;
 
 use audio::run_audio_worker;
+pub use brightness::read_backlight_raw;
 use brightness::run_brightness_worker;
 #[cfg(feature = "flutter")]
 use session::{run_session_worker, run_sleep_monitor};
+
+#[cfg(test)]
+mod audio_request_tests {
+    use super::*;
+
+    #[test]
+    fn changes_decode_whole_packets_only() {
+        assert_eq!(
+            decode_audio_request(&[7, 1, 1, 4, 0, 0, 0]),
+            Ok(AudioRequest::Change(AudioChange::Mute {
+                target: AudioTarget::Stream(4),
+                muted: true,
+            }))
+        );
+        assert_eq!(
+            decode_audio_request(b"\x08\x04\0\0\0hdmi"),
+            Ok(AudioRequest::Change(AudioChange::StreamDevice {
+                stream_id: 4,
+                name: "hdmi".into(),
+            }))
+        );
+        for packet in [
+            &[7, 3, 1, 4, 0, 0, 0][..],
+            &[7, 1, 1],
+            &[8, 4, 0, 0, 0],
+            &[10],
+            &[11],
+        ] {
+            assert_eq!(
+                decode_audio_request(packet),
+                Err(AudioRequestDecodeError::InvalidSize(packet.len()))
+            );
+        }
+    }
+}
 
 #[cfg(all(test, feature = "flutter"))]
 mod sleep_readiness_tests {

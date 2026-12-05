@@ -162,6 +162,12 @@ SESSION_TARGET_SOURCE="$ROOT/packaging/denial-session.target"
 SESSION_TARGET_FILE="${DENIAL_SESSION_TARGET_FILE:-/usr/local/lib/systemd/user/denial-session.target}"
 SUSPEND_MODE_HOOK_SOURCE="$ROOT/packaging/denial-suspend-mode"
 SUSPEND_MODE_HOOK_FILE="${DENIAL_SUSPEND_MODE_HOOK_FILE:-/usr/lib/systemd/system-sleep/denial-suspend-mode}"
+PROTECT_SOURCE="$ROOT/packaging/denial-protect-session"
+PROTECT_UNIT_SOURCE="$ROOT/packaging/denial-protect@.service"
+PROTECT_RULES_SOURCE="$ROOT/packaging/denial-protect.rules"
+PROTECT_PROGRAM=/usr/local/lib/denial/denial-protect-session
+PROTECT_UNIT=/usr/local/lib/systemd/system/denial-protect@.service
+PROTECT_RULES=/etc/polkit-1/rules.d/50-denial-protect.rules
 PORTAL_TEMPLATE="$ROOT/dev/denial-portals.conf.in"
 PORTAL_FILE="${DENIAL_PORTAL_FILE:-/usr/share/xdg-desktop-portal/denial-portals.conf}"
 DENIAL_PORTAL_DESCRIPTOR_SOURCE="$ROOT/packaging/arch/denial.portal"
@@ -944,7 +950,7 @@ print(json.dumps(dict(zip(
             "$LOCAL_ENGINE_TARGET" "$DENIAL_FLUTTER_PLATFORM")"
     fi
     # A build kit runs this SDK's Dart here; an installed package runs the
-    # Dart on PATH.
+    # one it carries.
     local kit_dart=''
     ((DENIAL_CROSS)) || kit_dart="$dart"
     python3 - "$BUILD_ROOT/plugin-manager" "$RUST_RELEASE/denialctl" \
@@ -1013,6 +1019,13 @@ build_plugin_kit() (
     fi
     ln -s "build-kits/$kit_id" "$staging/build-kit"
     mv -Tf -- "$staging/build-kit" "$BUILD_ROOT/plugin-manager/build-kit"
+    # The packages carry the target's build of the engine's own Dart.
+    local checkout="$FLUTTER_SDK_ROOT" dart
+    ((!FLUTTER_SDK_MANAGED)) || checkout="$FLUTTER_ENGINE_CACHE_ROOT/checkout"
+    dart="$checkout/engine/src/flutter/prebuilts/$DENIAL_FLUTTER_PLATFORM/dart-sdk"
+    cmp -s -- "$dart/revision" "$FLUTTER_SDK_ROOT/bin/cache/dart-sdk/revision" \
+        || die "the engine checkout's $DENIAL_FLUTTER_PLATFORM Dart SDK is missing or not the engine's: $dart"
+    ln -sfn -- "$dart" "$BUILD_ROOT/plugin-manager/dart-sdk"
     # A release shell is the Denial this kit builds plugins for.
     if ((FLUTTER_SDK_MANAGED)); then
         require_file "$BUNDLE/lib/libapp.so"
@@ -1654,6 +1667,18 @@ show_session_state() {
             "suspend mode hook" "$SUSPEND_MODE_HOOK_FILE"
     fi
 
+    # The packaged unit does as well. The rules folder is root's to read.
+    if [[ -e /usr/lib/systemd/system/denial-protect@.service ]]; then
+        printf 'ok       %-18s %s\n' "memory protection" \
+            /usr/lib/systemd/system/denial-protect@.service
+    elif [[ -e "$PROTECT_UNIT" ]] \
+        && cmp -s -- "$PROTECT_SOURCE" "$PROTECT_PROGRAM"; then
+        printf 'ok       %-18s %s\n' "memory protection" "$PROTECT_UNIT"
+    else
+        printf 'stale    %-18s %s (run install-session)\n' \
+            "memory protection" "$PROTECT_UNIT"
+    fi
+
     if [[ -e "$LEGACY_SESSION_FILE" ]]; then
         printf 'stale    %-18s %s (removed by install-session)\n' \
             "legacy SDDM entry" "$LEGACY_SESSION_FILE"
@@ -1664,6 +1689,7 @@ show_session_state() {
     elif grep -Fqx "# Installed by $SCRIPT_DIR/denial-pc" "$PORTAL_FILE" \
         && grep -Fqx "org.freedesktop.impl.portal.Settings=denial;gtk" "$PORTAL_FILE" \
         && grep -Fqx "org.freedesktop.impl.portal.Access=denial;gtk" "$PORTAL_FILE" \
+        && grep -Fqx "org.freedesktop.impl.portal.RemoteDesktop=denial" "$PORTAL_FILE" \
         && grep -Fqx "org.freedesktop.impl.portal.ScreenCast=wlr" "$PORTAL_FILE" \
         && grep -Fqx "org.freedesktop.impl.portal.Screenshot=wlr" "$PORTAL_FILE"; then
         printf 'ok       %-18s %s\n' "portal routing" "$PORTAL_FILE"
@@ -1735,6 +1761,9 @@ install_session() {
     require_file "$SESSION_TEMPLATE"
     require_file "$SESSION_TARGET_SOURCE"
     require_file "$SUSPEND_MODE_HOOK_SOURCE"
+    require_file "$PROTECT_SOURCE"
+    require_file "$PROTECT_UNIT_SOURCE"
+    require_file "$PROTECT_RULES_SOURCE"
     require_file "$PORTAL_TEMPLATE"
     require_file "$DENIAL_PORTAL_DESCRIPTOR_SOURCE"
     require_file "$DENIAL_PORTAL_DBUS_TEMPLATE"
@@ -1761,7 +1790,11 @@ install_session() {
     fi
 
     local rendered portal_rendered wlr_portal_rendered dbus_rendered unit_rendered polkit_rendered
+    local protect_rendered
     rendered="$(mktemp)"
+    protect_rendered="$(mktemp)"
+    sed "s|/usr/lib/denial/denial-protect-session|$PROTECT_PROGRAM|" \
+        "$PROTECT_UNIT_SOURCE" > "$protect_rendered"
     portal_rendered="$(mktemp)"
     wlr_portal_rendered="$(mktemp)"
     dbus_rendered="$(mktemp)"
@@ -1779,9 +1812,13 @@ install_session() {
     sed -e "s|@PORTAL_BINARY@|$PORTAL_BINARY|g" -e "s|@DIALOG_PROGRAM@|$POLKIT_BINARY|g" \
         "$DENIAL_PORTAL_UNIT_TEMPLATE" > "$unit_rendered"
     sh -n "$SUSPEND_MODE_HOOK_SOURCE"
+    sh -n "$PROTECT_SOURCE"
     if as_root install -Dm644 "$rendered" "$SESSION_FILE" \
         && as_root install -Dm644 "$SESSION_TARGET_SOURCE" "$SESSION_TARGET_FILE" \
         && as_root install -Dm755 "$SUSPEND_MODE_HOOK_SOURCE" "$SUSPEND_MODE_HOOK_FILE" \
+        && as_root install -Dm755 "$PROTECT_SOURCE" "$PROTECT_PROGRAM" \
+        && as_root install -Dm644 "$protect_rendered" "$PROTECT_UNIT" \
+        && as_root install -Dm644 "$PROTECT_RULES_SOURCE" "$PROTECT_RULES" \
         && as_root install -Dm644 "$portal_rendered" "$PORTAL_FILE" \
         && as_root install -Dm644 "$wlr_portal_rendered" "$WLR_PORTAL_CONFIG" \
         && as_root install -Dm644 "$DENIAL_PORTAL_DESCRIPTOR_SOURCE" "$DENIAL_PORTAL_DESCRIPTOR" \
@@ -1792,11 +1829,11 @@ install_session() {
     else
         local status=$?
         rm -f -- "$rendered" "$portal_rendered" "$wlr_portal_rendered" \
-            "$dbus_rendered" "$unit_rendered" "$polkit_rendered"
+            "$dbus_rendered" "$unit_rendered" "$polkit_rendered" "$protect_rendered"
         return "$status"
     fi
     rm -f -- "$rendered" "$portal_rendered" "$wlr_portal_rendered" \
-        "$dbus_rendered" "$unit_rendered" "$polkit_rendered"
+        "$dbus_rendered" "$unit_rendered" "$polkit_rendered" "$protect_rendered"
     systemctl --user daemon-reload >/dev/null 2>&1 || true
     remove_legacy_session_entry
     printf 'Installed %s\nInstalled %s\nInstalled %s\nInstalled %s\nInstalled %s\nInstalled %s\nInstalled %s\nInstalled %s\n' \

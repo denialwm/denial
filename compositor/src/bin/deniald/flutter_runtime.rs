@@ -36,8 +36,8 @@ use smithay::backend::egl::display::EGLDisplayHandle;
 use smithay::backend::egl::fence::EGLFence;
 use smithay::backend::egl::{EGLContext, ffi as egl_ffi, get_proc_address};
 use smithay::backend::input::{
-    AbsolutePositionEvent, Axis, AxisSource, ButtonState, InputEvent as SmithayInputEvent,
-    KeyState, PointerAxisEvent, PointerButtonEvent, TouchEvent,
+    AbsolutePositionEvent, Axis, AxisSource, ButtonState, InputBackend,
+    InputEvent as SmithayInputEvent, KeyState, PointerAxisEvent, PointerButtonEvent, TouchEvent,
 };
 use smithay::backend::libinput::LibinputInputBackend;
 use smithay::backend::renderer::gles::ffi as gl;
@@ -552,6 +552,9 @@ pub struct FlutterRuntime {
     handler: Arc<FlutterGlHandler>,
     wire: WireBridge,
     text_input: text_input::TextInputPlugin,
+    /// Key events sent to the framework whose reply has not come yet, oldest
+    /// first. A key no widget handled goes to the text input afterwards.
+    unanswered_key_events: VecDeque<KeyboardRecord>,
     platform: platform::PlatformPlugin,
     mouse_cursor: mouse_cursor::MouseCursorPlugin,
     clipboard: super::clipboard::ClipboardManager,
@@ -564,6 +567,7 @@ pub struct FlutterRuntime {
     pending_ui_development_commands: VecDeque<super::ui_development::UiDevelopmentCommand>,
     pub(super) input_deck_commands: VecDeque<super::input_deck::Command>,
     pub(super) input_deck_snapshot: Option<super::input_deck::Snapshot>,
+    pub(super) shell_drop_reply: Option<crate::wayland_frontend::ShellDropReply>,
     pending_idle_policy: Option<idle_policy::IdlePolicyConfiguration>,
     pending_display_power: Option<idle_policy::DisplayPowerRequest>,
     pending_ambient_display_ready: bool,
@@ -654,6 +658,10 @@ fn encode_key_event(event: KeyboardRecord, output: &mut Vec<u8>) {
 impl FlutterRuntime {
     pub(super) fn has_produced_frame(&self) -> bool {
         self.first_frame_received
+    }
+
+    pub(super) fn screens_off(&self) -> bool {
+        self.outputs_visible == Some(false)
     }
 }
 

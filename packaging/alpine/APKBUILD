@@ -154,14 +154,22 @@ package() {
 		--add-needed libdenial-resolver-bridge.so.0 \
 		--add-needed libdenial-pthread-stack.so.0 \
 		"$pkgdir/usr/bin/denial-plugins"
+	# The engine's Dart is a glibc build; Alpine runs the dart in PATH.
+	rm -rf "$pkgdir/usr/lib/denial/dart-sdk" \
+		"$pkgdir/usr/share/licenses/denial-plugin-manager/LICENSE.dart"
+	sed -i 's|"dart":"[^"]*",||' \
+		"$pkgdir/usr/bin/denial-plugins.installation.json"
 	python3 "$srcdir/denial-plugin-kit-adapt.py" \
 		"$pkgdir/usr/lib/denial/plugin-build-kit"
 
-	# This target has meaning only to a systemd user manager.  Alpine uses the
+	# These have meaning only to systemd.  Alpine uses the
 	# launcher's already-supported direct-child lifecycle instead.
 	rm -f \
 		"$pkgdir/usr/lib/systemd/user/denial-session.target" \
-		"$pkgdir/usr/lib/systemd/user/denial-portal.service"
+		"$pkgdir/usr/lib/systemd/user/denial-portal.service" \
+		"$pkgdir/usr/lib/systemd/system/denial-protect@.service" \
+		"$pkgdir/usr/lib/denial/denial-protect-session" \
+		"$pkgdir/usr/share/polkit-1/rules.d/50-denial-protect.rules"
 	rmdir -p --ignore-fail-on-non-empty \
 		"$pkgdir/usr/lib/systemd/user" 2>/dev/null || true
 }

@@ -14,6 +14,7 @@ class FingerprintScene {
   const FingerprintScene({
     this.epoch = 0,
     this.black = false,
+    this.dimAlpha = 0.0,
     this.reveal = false,
     this.fade = false,
     this.texture,
@@ -22,6 +23,7 @@ class FingerprintScene {
   });
   final int epoch;
   final bool black;
+  final double dimAlpha;
   final bool reveal;
   final bool fade;
   bool get fading => reveal || fade;
@@ -65,6 +67,7 @@ class FingerprintSceneController extends Notifier<FingerprintScene> {
     state = FingerprintScene(
       epoch: epoch,
       black: data['black'] as bool,
+      dimAlpha: ((data['dimAlpha'] as num?)?.toDouble() ?? 0.0).clamp(0.0, 1.0),
       reveal: data['reveal'] as bool,
       fade: data['fade'] as bool? ?? false,
       texture: data['texture'] as int?,

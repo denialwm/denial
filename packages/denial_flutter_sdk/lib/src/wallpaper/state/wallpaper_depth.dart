@@ -106,6 +106,12 @@ class WallpaperDepth extends Notifier<int> {
       final program = _program(paths);
       if (program == null || await _cached(paths, wallpaper)) return;
       final process = await Process.start(program, ['mask', wallpaper]);
+      // The shell never dies for memory; its tools may.
+      try {
+        File('/proc/${process.pid}/oom_score_adj').writeAsStringSync('200');
+      } on FileSystemException {
+        // It already ended.
+      }
       unawaited(process.stdout.drain<void>());
       final errors = process.stderr.transform(utf8.decoder).join();
       final code = await process.exitCode;

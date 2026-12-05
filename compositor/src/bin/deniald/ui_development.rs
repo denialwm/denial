@@ -294,6 +294,8 @@ pub(super) struct UiDevelopmentState {
     progress_basis_points: Option<u16>,
     plugin_bundle: Option<PathBuf>,
     plugin_healthy: bool,
+    /// Every screen is off, so the starting composition has drawn nothing yet.
+    plugin_waits_for_screen: bool,
     /// The composition deniald would go back to; the manager keeps no record
     /// of its own.
     plugin_previous: Option<PathBuf>,
@@ -614,6 +616,7 @@ impl UiDevelopmentController {
                 progress_basis_points: None,
                 plugin_bundle: None,
                 plugin_healthy: false,
+                plugin_waits_for_screen: false,
                 plugin_previous,
                 plugin_engine_differs,
                 plugin_rebuild,
@@ -799,6 +802,9 @@ impl UiDevelopmentController {
     /// confirms after 3 s with a frame, and fails after 20 s without one.
     pub(super) fn plugin_health_deadline(&self, now: Instant) -> Option<Instant> {
         let started = self.plugin_start?;
+        if self.state.plugin_waits_for_screen {
+            return None;
+        }
         [PLUGIN_CONFIRM_DELAY, PLUGIN_START_TIMEOUT]
             .into_iter()
             .map(|delay| started + delay)
@@ -808,8 +814,21 @@ impl UiDevelopmentController {
     pub(super) fn poll_plugin_health(
         &mut self,
         produced_frame: bool,
+        screens_off: bool,
     ) -> Option<UiDevelopmentEffect> {
         let started = self.plugin_start?;
+        // Nothing draws while every screen is off: the time to the first frame
+        // counts from when one is lit.
+        let waits = screens_off && !produced_frame;
+        if waits != self.state.plugin_waits_for_screen {
+            self.state.plugin_waits_for_screen = waits;
+            self.plugin_start = Some(Instant::now());
+            self.bump_revision();
+            return Some(UiDevelopmentEffect::None);
+        }
+        if waits {
+            return None;
+        }
         if produced_frame && started.elapsed() >= PLUGIN_CONFIRM_DELAY {
             match self.plugins.confirm() {
                 Ok(()) => {
@@ -1042,6 +1061,7 @@ impl UiDevelopmentController {
             None
         };
         self.state.plugin_healthy = false;
+        self.state.plugin_waits_for_screen = false;
         self.plugin_start = self.state.plugin_bundle.as_ref().map(|_| Instant::now());
         if self.plugin_start.is_some() {
             self.state.operation = UiDevelopmentOperation::SwitchingRuntime;
@@ -1663,7 +1683,7 @@ mod tests {
         controller.runtime_started(UiRuntimeMode::CustomOptimized, 2);
         controller.plugin_start = Some(Instant::now() - Duration::from_secs(4));
         assert_eq!(
-            controller.poll_plugin_health(true),
+            controller.poll_plugin_health(true, false),
             Some(UiDevelopmentEffect::None)
         );
         assert!(!controller.plugin_rebuild_needed());
@@ -1718,10 +1738,10 @@ mod tests {
             controller.release_bundle.as_deref(),
             Some(Path::new("/candidate"))
         );
-        assert_eq!(controller.poll_plugin_health(false), None);
+        assert_eq!(controller.poll_plugin_health(false, false), None);
         assert!(!controller.state.plugin_healthy);
         assert_eq!(
-            controller.poll_plugin_health(true),
+            controller.poll_plugin_health(true, false),
             Some(UiDevelopmentEffect::None)
         );
         assert!(controller.state.plugin_healthy);
@@ -1732,9 +1752,23 @@ mod tests {
             .unwrap();
         controller.release_bundle = Some(PathBuf::from("/broken"));
         controller.runtime_started(UiRuntimeMode::CustomOptimized, 8);
+        // With every screen off it waits, and the time starts with the light.
         controller.plugin_start = Some(Instant::now() - Duration::from_secs(21));
         assert_eq!(
-            controller.poll_plugin_health(false),
+            controller.poll_plugin_health(false, true),
+            Some(UiDevelopmentEffect::None)
+        );
+        controller.plugin_start = Some(Instant::now() - Duration::from_secs(21));
+        assert_eq!(controller.poll_plugin_health(false, true), None);
+        assert_eq!(controller.plugin_health_deadline(Instant::now()), None);
+        assert_eq!(
+            controller.poll_plugin_health(false, false),
+            Some(UiDevelopmentEffect::None)
+        );
+        assert_eq!(controller.poll_plugin_health(false, false), None);
+        controller.plugin_start = Some(Instant::now() - Duration::from_secs(21));
+        assert_eq!(
+            controller.poll_plugin_health(false, false),
             Some(UiDevelopmentEffect::Reload(
                 UiRuntimeMode::OfficialOptimized
             ))

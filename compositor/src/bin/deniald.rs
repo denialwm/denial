@@ -17,6 +17,8 @@ use denial_color::color_grade;
 use denial_color::icc;
 use denial_color::color_space;
 use denial_platform::cpu_scheduling;
+#[path = "deniald/memory_protection.rs"]
+mod memory_protection;
 #[path = "deniald/open_file_limit.rs"]
 mod open_file_limit;
 #[cfg(feature = "flutter")]
@@ -60,6 +62,8 @@ mod frame_loop;
 mod frame_scheduler;
 #[path = "deniald/gamma_control.rs"]
 mod gamma_control;
+#[path = "deniald/graphics_memory.rs"]
+mod graphics_memory;
 #[cfg(feature = "flutter")]
 use denial_kms::gpu_transfer;
 use denial_kms::hotplug_transaction;
@@ -94,6 +98,15 @@ mod options;
 #[cfg(feature = "flutter")]
 #[path = "deniald/orientation_sensor.rs"]
 mod orientation_sensor;
+#[cfg(feature = "flutter")]
+#[path = "deniald/system_sensor.rs"]
+mod system_sensor;
+#[cfg(feature = "flutter")]
+#[path = "deniald/automatic_brightness.rs"]
+mod automatic_brightness;
+#[cfg(feature = "flutter")]
+#[path = "deniald/call_proximity.rs"]
+mod call_proximity;
 use denial_color::output_color;
 #[cfg(feature = "flutter")]
 use denial_color::plane_color;
@@ -481,6 +494,20 @@ fn denial_main() -> Result<(), Box<dyn Error>> {
         match application_cpus {
             Some(cpus) => std::env::set_var(denial_core::cpu_affinity::APPLICATION_CPUS_ENV, cpus),
             None => std::env::remove_var(denial_core::cpu_affinity::APPLICATION_CPUS_ENV),
+        }
+    }
+    let render_device = options.render_device.as_deref().unwrap_or(&options.device);
+    let opaque_windows = startup::physical_drm_identity(render_device)
+        .is_ok_and(|device| graphics_memory::windows_stay_opaque(&device));
+    if opaque_windows {
+        info!("windows stay opaque: too little memory for translucent ones");
+    }
+    // SAFETY: as above. The shell reads it, and Settings inherits it.
+    unsafe {
+        if opaque_windows {
+            std::env::set_var(graphics_memory::OPAQUE_WINDOWS_ENV, "1");
+        } else {
+            std::env::remove_var(graphics_memory::OPAQUE_WINDOWS_ENV);
         }
     }
     run(options)

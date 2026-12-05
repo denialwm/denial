@@ -14,6 +14,7 @@ import 'package:denial_flutter_sdk/system_services.dart';
 import 'package:denial_flutter_sdk/settings.dart';
 import 'package:denial_flutter_sdk/state.dart';
 
+import '../../features/default_shell/panel_composition.dart';
 import '../../state/phone_triggers.dart';
 import '../../state/quick_settings.dart';
 import '../../state/reference_shell_presentation.dart';
@@ -996,6 +997,18 @@ class _QuickSettingsTilesSection extends ConsumerWidget {
             ref.read(referenceShellPresentationProvider.notifier).toggle();
           },
         ),
+      for (final tile in ref.watch(quickTilesProvider))
+        if (tile.watch(context, ref) case final state?)
+          QuickTile(
+            key: ValueKey(tile.id),
+            icon: state.icon,
+            title: state.title,
+            subtitle: state.subtitle,
+            active: state.active,
+            enabled: state.enabled,
+            busy: state.busy,
+            onTap: () => tile.activate(ref),
+          ),
     ];
     final triggerTile = triggerApp == null
         ? null

@@ -21,16 +21,26 @@ class AudioLevelState {
   final bool completesRead;
 }
 
+/// What one app plays, or records from a microphone.
 class AppAudioStream {
   const AppAudioStream({
     required this.id,
     required this.name,
     required this.level,
     required this.muted,
+    this.appId = '',
+    this.deviceId = 0,
   });
 
   final int id;
   final String name;
+
+  /// The app id of the app's window, or what the app calls itself when it has
+  /// no window; empty when neither is known.
+  final String appId;
+
+  /// The [AudioDevice.id] the stream plays on or records from.
+  final int deviceId;
   final double level;
   final bool muted;
 
@@ -44,9 +54,14 @@ class AppAudioStream {
       name: name,
       level: level ?? this.level,
       muted: muted ?? this.muted,
+      appId: appId,
+      deviceId: deviceId,
     );
   }
 }
+
+/// An output or a microphone.
+typedef AudioDevice = AudioOutputDevice;
 
 class AudioOutputDevice {
   const AudioOutputDevice({
@@ -54,10 +69,44 @@ class AudioOutputDevice {
     required this.description,
     required this.active,
     required this.available,
+    this.id = 0,
   });
 
+  final int id;
   final String name;
   final String description;
   final bool active;
   final bool available;
 }
+
+/// The microphones, the level of the one in use, and what records from them.
+class AudioInputState {
+  const AudioInputState({
+    required this.level,
+    required this.muted,
+    required this.devices,
+    required this.recordings,
+  });
+
+  final double level;
+  final bool muted;
+  final List<AudioDevice> devices;
+
+  /// One entry per app that records from a microphone right now.
+  final List<AppAudioStream> recordings;
+
+  AudioInputState copyWith({
+    double? level,
+    bool? muted,
+    List<AudioDevice>? devices,
+  }) => AudioInputState(
+    level: level ?? this.level,
+    muted: muted ?? this.muted,
+    devices: devices ?? this.devices,
+    recordings: recordings,
+  );
+}
+
+/// What a mute applies to: the output in use, one app's stream, or the
+/// microphone in use.
+enum AudioMuteTarget { output, stream, input }

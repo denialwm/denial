@@ -811,6 +811,7 @@ pub(super) fn reconcile_scanouts<'a>(
                         .find(|scanout| scanout.output.id == output.id)
                         .is_none_or(|scanout| scanout.powered),
                     refresh_mode: None,
+                    overlay: Default::default(),
                 },
             );
         }

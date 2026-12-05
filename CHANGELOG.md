@@ -6,6 +6,63 @@ boundaries may change before 1.0.
 
 ## [Unreleased]
 
+### Added
+
+- Direct scanout: when a fullscreen client's buffer is opaque, covers a
+  whole output and has no cursor above it, Denial shows that buffer on the
+  display's primary plane instead of drawing it into its own frame. It does
+  so once the driver has accepted the arrangement in a test commit and the
+  arrangement has held for half a second. What the shell draws above it,
+  such as the gesture handle, goes in a transparent buffer on an overlay
+  plane. YCbCr video, such as the video wallpaper, and scaled or
+  pre-rotated buffers can go direct too. Screen captures, screenshots and
+  screen wakes still get composed frames. A buffer the display refuses is
+  composed for the rest of the session, and eight refused arrangements in
+  a row turn direct scanout off until Denial restarts. It is on by
+  default; `DENIAL_PLANES=observe` or `off` composes every frame.
+- Refresh rate switching without a modeset: where the driver switches an
+  output between refresh rates of its mode on an ordinary flip, a
+  fullscreen window whose content names its frame rate gets that rate, or
+  the highest whole multiple of it up to the user's rate. The output goes
+  back to the user's rate when the window leaves fullscreen. Only rates
+  the driver accepts this way are used, so the screen does not blank.
+  Device services can hold the built-in panels at one of those rates with
+  `refresh.hold` and `refresh.release` on the control socket; a hold ends
+  with the process that asked for it.
+- CPU floors for fullscreen games: for the focused fullscreen window,
+  Denial measures the CPU cycles its busy threads spend per frame and
+  sets a utilization floor (`sched_util_min`) on them. The floor rises at
+  once when a frame misses and moves slowly otherwise. Native games are
+  handled for Wayland and X11 windows; a client that draws for another
+  process, such as Droidloom, names that process's threads through the
+  frame timeline protocol.
+- `denial_frame_timeline_v1` version 4: outputs announce the rates they
+  switch between and surfaces name their frame rate (version 2), a
+  window's content makers get its CPU floor (version 3), and clients can
+  hand over the threads of another process (version 4).
+- `wl_compositor` version 6: surfaces are told their output's buffer
+  transform and integer scale.
+- Fedora 45 has a package repository, and the setup script recognizes it
+  ([#351](https://github.com/denialwm/denial/issues/351)).
+
+### Changed
+
+- A focused fullscreen window that paces its frames to its own rate no
+  longer gets the interaction CPU floor on its threads or the GPU floor
+  from input.
+
+### Fixed
+
+- A touch during the GPU driver's own short boost could leave the GPU's
+  minimum frequency raised for good, at about twice its idle clock. Denial
+  now clears the minimum after an interaction and when it starts, which
+  also clears a minimum an earlier Denial left raised.
+
+## [0.6.12] - 2026-11-30
+
+Everything since 0.5.1. Releases 0.6.0 through 0.6.12 each published this
+section as it stood at their tag.
+
 ### Changed
 
 - The `denial` package requires the engine with per-output frames and

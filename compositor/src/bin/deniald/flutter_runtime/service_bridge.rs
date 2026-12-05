@@ -102,6 +102,14 @@ impl FlutterRuntime {
         self.wire.take_plugin_actions()
     }
 
+    pub fn take_settings_pages(&mut self) -> Option<Vec<serde_json::Value>> {
+        self.wire.take_settings_pages()
+    }
+
+    pub fn take_window_rules(&mut self) -> Option<Vec<crate::wayland_frontend::WindowRule>> {
+        self.wire.take_window_rules()
+    }
+
     pub fn send_plugin_action(
         &mut self,
         generation: u64,
@@ -573,70 +581,36 @@ impl FlutterRuntime {
                     .send_platform_message(c"denial/call_volume_state", &packet)?;
             }
             crate::system_controls::SystemControlEvent::AudioStreams(streams) => {
-                let payload_size = streams.iter().try_fold(size_of::<u32>(), |size, stream| {
-                    size.checked_add(8)?.checked_add(stream.name.len())
-                });
-                let Some(payload_size) = payload_size else {
-                    return Err("audio stream-state packet size overflow".into());
-                };
-                let mut packet = Vec::with_capacity(payload_size);
-                packet.extend_from_slice(
-                    &u32::try_from(streams.len())
-                        .map_err(|_| "too many audio streams for the platform packet")?
-                        .to_le_bytes(),
-                );
-                for stream in streams {
-                    let name = stream.name.as_bytes();
-                    let name_length = u16::try_from(name.len())
-                        .map_err(|_| "audio stream name exceeds the platform packet limit")?;
-                    packet.extend_from_slice(&stream.id.to_le_bytes());
-                    packet.push(stream.level_percent.min(100));
-                    packet.push(u8::from(stream.muted));
-                    packet.extend_from_slice(&name_length.to_le_bytes());
-                    packet.extend_from_slice(name);
-                }
+                let mut packet = Vec::new();
+                push_audio_streams(&mut packet, streams)?;
                 self.host()
                     .engine()
                     .send_platform_message(AUDIO_STREAMS_STATE_CHANNEL, &packet)?;
             }
             crate::system_controls::SystemControlEvent::AudioDevices(devices) => {
-                let payload_size = devices.iter().try_fold(size_of::<u32>(), |size, device| {
-                    size.checked_add(6)?
-                        .checked_add(device.name.len())?
-                        .checked_add(device.description.len())
-                });
-                let Some(payload_size) = payload_size else {
-                    return Err("audio device-state packet size overflow".into());
-                };
-                let mut packet = Vec::with_capacity(payload_size);
-                packet.extend_from_slice(
-                    &u32::try_from(devices.len())
-                        .map_err(|_| "too many audio devices for the platform packet")?
-                        .to_le_bytes(),
-                );
-                for device in devices {
-                    let name = device.name.as_bytes();
-                    let description = device.description.as_bytes();
-                    let name_length = u16::try_from(name.len())
-                        .map_err(|_| "audio device name exceeds the platform packet limit")?;
-                    let description_length = u16::try_from(description.len()).map_err(
-                        |_| "audio device description exceeds the platform packet limit",
-                    )?;
-                    packet.push(u8::from(device.active));
-                    packet.push(u8::from(device.available));
-                    packet.extend_from_slice(&name_length.to_le_bytes());
-                    packet.extend_from_slice(&description_length.to_le_bytes());
-                    packet.extend_from_slice(name);
-                    packet.extend_from_slice(description);
-                }
+                let mut packet = Vec::new();
+                push_audio_devices(&mut packet, devices)?;
                 self.host()
                     .engine()
                     .send_platform_message(AUDIO_DEVICES_STATE_CHANNEL, &packet)?;
             }
-            crate::system_controls::SystemControlEvent::BrightnessLevel { monitor_id, level } => {
-                let mut packet = [0u8; 9];
+            crate::system_controls::SystemControlEvent::AudioInputs(inputs) => {
+                let mut packet = vec![inputs.level_percent.min(100), u8::from(inputs.muted)];
+                push_audio_devices(&mut packet, &inputs.devices)?;
+                push_audio_streams(&mut packet, &inputs.streams)?;
+                self.host()
+                    .engine()
+                    .send_platform_message(c"denial/audio_inputs_state", &packet)?;
+            }
+            crate::system_controls::SystemControlEvent::BrightnessLevel {
+                monitor_id,
+                level,
+                automatic,
+            } => {
+                let mut packet = [0u8; 10];
                 packet[..8].copy_from_slice(&monitor_id.to_le_bytes());
                 packet[8] = (level.clamp(0.0, 1.0) * 100.0).round() as u8;
+                packet[9] = u8::from(*automatic);
                 self.host()
                     .engine()
                     .send_platform_message(BRIGHTNESS_STATE_CHANNEL, &packet)?;
@@ -726,6 +700,15 @@ impl FlutterRuntime {
         Ok(())
     }
 
+    pub(crate) fn send_shell_drop_event(
+        &self,
+        channel: &CStr,
+        event: &[u8],
+    ) -> Result<(), Box<dyn Error>> {
+        self.host().engine().send_platform_message(channel, event)?;
+        Ok(())
+    }
+
     pub(crate) fn publish_input_deck(
         &self,
         snapshot: &crate::input_deck::Snapshot,
@@ -736,4 +719,48 @@ impl FlutterRuntime {
         )?;
         Ok(())
     }
+}
+
+fn push_audio_count(packet: &mut Vec<u8>, count: usize) -> Result<(), Box<dyn Error>> {
+    let count = u32::try_from(count).map_err(|_| "too many audio entries for a packet")?;
+    packet.extend_from_slice(&count.to_le_bytes());
+    Ok(())
+}
+
+fn push_audio_text(packet: &mut Vec<u8>, text: &str) -> Result<(), Box<dyn Error>> {
+    let length = u16::try_from(text.len()).map_err(|_| "audio text exceeds the packet limit")?;
+    packet.extend_from_slice(&length.to_le_bytes());
+    packet.extend_from_slice(text.as_bytes());
+    Ok(())
+}
+
+fn push_audio_streams(
+    packet: &mut Vec<u8>,
+    streams: &[crate::system_controls::AudioStreamState],
+) -> Result<(), Box<dyn Error>> {
+    push_audio_count(packet, streams.len())?;
+    for stream in streams {
+        packet.extend_from_slice(&stream.id.to_le_bytes());
+        packet.extend_from_slice(&stream.device.to_le_bytes());
+        packet.push(stream.level_percent.min(100));
+        packet.push(u8::from(stream.muted));
+        push_audio_text(packet, &stream.name)?;
+        push_audio_text(packet, &stream.app_id)?;
+    }
+    Ok(())
+}
+
+fn push_audio_devices(
+    packet: &mut Vec<u8>,
+    devices: &[crate::system_controls::AudioDeviceState],
+) -> Result<(), Box<dyn Error>> {
+    push_audio_count(packet, devices.len())?;
+    for device in devices {
+        packet.extend_from_slice(&device.id.to_le_bytes());
+        packet.push(u8::from(device.active));
+        packet.push(u8::from(device.available));
+        push_audio_text(packet, &device.name)?;
+        push_audio_text(packet, &device.description)?;
+    }
+    Ok(())
 }

@@ -832,6 +832,7 @@ fn create_window_snapshot<'a>(
                 pet_dragged: description.pet.is_some_and(|pet| pet.dragged),
                 keyboard_inset: description.keyboard_inset,
                 client_title_bar: description.client_title_bar,
+                wants_attention: description.wants_attention,
                 ..Default::default()
             },
         ));

@@ -129,6 +129,8 @@ class ShellAppearanceSettings {
     this.applicationThemingEnabled = true,
     this.liquidAnimations = true,
     this.appsRealGlass = true,
+    this.windowTransparencyAccepted = false,
+    this.homeLabelSize = defaultHomeLabelSize,
     this.focusedWindowBorderEnabled = true,
     this.focusedWindowOpacity = 1,
     this.unfocusedWindowOpacity = 1,
@@ -167,6 +169,17 @@ class ShellAppearanceSettings {
   /// instead of over a frost taken once (`appearance.appsRealGlass`). On by
   /// default.
   final bool appsRealGlass;
+
+  /// Whether the user accepted, in Settings, that translucent windows are heavy
+  /// on a machine with little memory. Until then the window opacity does not
+  /// apply there (`appearance.windowTransparencyAccepted`).
+  final bool windowTransparencyAccepted;
+
+  /// The text size of the names under a phone's home screen and drawer icons
+  /// (`appearance.homeLabelSize`).
+  final double homeLabelSize;
+
+  static const double defaultHomeLabelSize = 13;
   final bool focusedWindowBorderEnabled;
   final double focusedWindowOpacity;
   final double unfocusedWindowOpacity;
@@ -196,6 +209,8 @@ class ShellAppearanceSettings {
     bool? applicationThemingEnabled,
     bool? liquidAnimations,
     bool? appsRealGlass,
+    bool? windowTransparencyAccepted,
+    double? homeLabelSize,
     bool? focusedWindowBorderEnabled,
     double? focusedWindowOpacity,
     double? unfocusedWindowOpacity,
@@ -225,6 +240,9 @@ class ShellAppearanceSettings {
           applicationThemingEnabled ?? this.applicationThemingEnabled,
       liquidAnimations: liquidAnimations ?? this.liquidAnimations,
       appsRealGlass: appsRealGlass ?? this.appsRealGlass,
+      windowTransparencyAccepted:
+          windowTransparencyAccepted ?? this.windowTransparencyAccepted,
+      homeLabelSize: homeLabelSize ?? this.homeLabelSize,
       focusedWindowBorderEnabled:
           focusedWindowBorderEnabled ?? this.focusedWindowBorderEnabled,
       focusedWindowOpacity: focusedWindowOpacity ?? this.focusedWindowOpacity,
@@ -256,6 +274,8 @@ class ShellAppearanceSettings {
         other.applicationThemingEnabled == applicationThemingEnabled &&
         other.liquidAnimations == liquidAnimations &&
         other.appsRealGlass == appsRealGlass &&
+        other.windowTransparencyAccepted == windowTransparencyAccepted &&
+        other.homeLabelSize == homeLabelSize &&
         other.focusedWindowBorderEnabled == focusedWindowBorderEnabled &&
         other.focusedWindowOpacity == focusedWindowOpacity &&
         other.unfocusedWindowOpacity == unfocusedWindowOpacity &&
@@ -279,7 +299,13 @@ class ShellAppearanceSettings {
     backdropBlurLevel,
     backdropBlurOpacityThreshold,
     glass,
-    Object.hash(applicationThemingEnabled, liquidAnimations, appsRealGlass),
+    Object.hash(
+      applicationThemingEnabled,
+      liquidAnimations,
+      appsRealGlass,
+      windowTransparencyAccepted,
+      homeLabelSize,
+    ),
     focusedWindowBorderEnabled,
     focusedWindowOpacity,
     unfocusedWindowOpacity,
@@ -1287,6 +1313,7 @@ class ShellSettings {
     this.sound = const ShellSoundSettings(),
     this.applicationEnvironment = const ShellApplicationEnvironmentSettings(),
     this.phoneTriggers = const ShellPhoneTriggerSettings(),
+    this.plugins = const ShellPluginSettings(),
   });
 
   // Blur levels are additive in schema 9. Keep emitting the derived legacy
@@ -1305,6 +1332,7 @@ class ShellSettings {
   final ShellSoundSettings sound;
   final ShellApplicationEnvironmentSettings applicationEnvironment;
   final ShellPhoneTriggerSettings phoneTriggers;
+  final ShellPluginSettings plugins;
 
   ShellSettings copyWith({
     InputDeckSettings? inputDeck,
@@ -1319,6 +1347,7 @@ class ShellSettings {
     ShellSoundSettings? sound,
     ShellApplicationEnvironmentSettings? applicationEnvironment,
     ShellPhoneTriggerSettings? phoneTriggers,
+    ShellPluginSettings? plugins,
   }) {
     return ShellSettings(
       inputDeck: inputDeck ?? this.inputDeck,
@@ -1334,6 +1363,7 @@ class ShellSettings {
       applicationEnvironment:
           applicationEnvironment ?? this.applicationEnvironment,
       phoneTriggers: phoneTriggers ?? this.phoneTriggers,
+      plugins: plugins ?? this.plugins,
     );
   }
 
@@ -1414,6 +1444,14 @@ class ShellSettings {
       }
       if (appearance.appsRealGlass != before.appsRealGlass) {
         section['appsRealGlass'] = appearance.appsRealGlass;
+      }
+      if (appearance.windowTransparencyAccepted !=
+          before.windowTransparencyAccepted) {
+        section['windowTransparencyAccepted'] =
+            appearance.windowTransparencyAccepted;
+      }
+      if (appearance.homeLabelSize != before.homeLabelSize) {
+        section['homeLabelSize'] = appearance.homeLabelSize;
       }
       if (appearance.glass != before.glass) {
         section['glass'] = appearance.glass.toJson();
@@ -1654,6 +1692,13 @@ class ShellSettings {
       patch['phoneTriggers'] = phoneTriggers.toJson();
     }
 
+    if (plugins != previous.plugins) {
+      patch['plugins'] = <String, Object>{
+        for (final MapEntry(:key, :value) in plugins.values.entries)
+          if (value != previous.plugins.values[key]) key: value,
+      };
+    }
+
     return patch;
   }
 
@@ -1682,6 +1727,8 @@ class ShellSettings {
         'applicationThemingEnabled': appearance.applicationThemingEnabled,
         'liquidAnimations': appearance.liquidAnimations,
         'appsRealGlass': appearance.appsRealGlass,
+        'windowTransparencyAccepted': appearance.windowTransparencyAccepted,
+        'homeLabelSize': appearance.homeLabelSize,
         'focusedWindowBorderEnabled': appearance.focusedWindowBorderEnabled,
         'focusedWindowOpacity': appearance.focusedWindowOpacity,
         'unfocusedWindowOpacity': appearance.unfocusedWindowOpacity,
@@ -1757,6 +1804,7 @@ class ShellSettings {
       'inputDeck': inputDeck.toJson(),
       'applicationEnvironment': applicationEnvironment.toJson(),
       'phoneTriggers': phoneTriggers.toJson(),
+      'plugins': <String, Object>{...plugins.values},
     };
   }
 
@@ -1909,6 +1957,16 @@ class ShellSettings {
         appsRealGlass: appearanceJson['appsRealGlass'] is bool
             ? appearanceJson['appsRealGlass'] as bool
             : defaults.appearance.appsRealGlass,
+        windowTransparencyAccepted:
+            appearanceJson['windowTransparencyAccepted'] is bool
+            ? appearanceJson['windowTransparencyAccepted'] as bool
+            : defaults.appearance.windowTransparencyAccepted,
+        homeLabelSize: _number(
+          appearanceJson['homeLabelSize'],
+          defaults.appearance.homeLabelSize,
+          11,
+          18,
+        ),
         focusedWindowBorderEnabled:
             appearanceJson['focusedWindowBorderEnabled'] is bool
             ? appearanceJson['focusedWindowBorderEnabled'] as bool
@@ -2179,6 +2237,7 @@ class ShellSettings {
         json['applicationEnvironment'],
       ),
       phoneTriggers: ShellPhoneTriggerSettings.fromJson(json['phoneTriggers']),
+      plugins: ShellPluginSettings.fromJson(json['plugins']),
     );
   }
 
@@ -2196,7 +2255,8 @@ class ShellSettings {
         other.notifications == notifications &&
         other.sound == sound &&
         other.applicationEnvironment == applicationEnvironment &&
-        other.phoneTriggers == phoneTriggers;
+        other.phoneTriggers == phoneTriggers &&
+        other.plugins == plugins;
   }
 
   @override
@@ -2213,6 +2273,36 @@ class ShellSettings {
     sound,
     applicationEnvironment,
     phoneTriggers,
+    plugins,
+  );
+}
+
+/// What the user picked in the plugins' settings pages, by option id.
+@immutable
+class ShellPluginSettings {
+  const ShellPluginSettings({this.values = const {}});
+
+  final Map<String, Object> values;
+
+  factory ShellPluginSettings.fromJson(Object? json) {
+    if (json is! Map) return const ShellPluginSettings();
+    return ShellPluginSettings(
+      values: Map<String, Object>.unmodifiable({
+        for (final MapEntry(:key, :value) in json.entries)
+          if (key is String &&
+              (value is bool || value is num || value is String))
+            key: value as Object,
+      }),
+    );
+  }
+
+  @override
+  bool operator ==(Object other) =>
+      other is ShellPluginSettings && mapEquals(other.values, values);
+
+  @override
+  int get hashCode => Object.hashAllUnordered(
+    values.entries.map((entry) => Object.hash(entry.key, entry.value)),
   );
 }
 

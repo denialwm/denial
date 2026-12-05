@@ -1065,6 +1065,7 @@ source_audit() {
     "$ROOT/tools/verify-denial-package-payload" \
     "$ROOT/tools/verify-denial-native-package-metadata" \
     "$ROOT/tools/lib/denial-architecture.sh" \
+    "$ROOT/tools/lib/denial-fedora-releases.sh" \
     "$ROOT/tools/verify-denial-published-apk-packages" \
     "$ROOT/tools/verify-denial-rpm-repository" \
     "$ROOT/tools/verify-denial-published-repositories" \

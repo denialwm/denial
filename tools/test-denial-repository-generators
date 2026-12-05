@@ -3,6 +3,8 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd -- "$SCRIPT_DIR/.." && pwd)"
+# shellcheck source=lib/denial-fedora-releases.sh
+source "$SCRIPT_DIR/lib/denial-fedora-releases.sh"
 
 fail() {
   printf 'test-denial-repository-generators: %s\n' "$*" >&2
@@ -82,18 +84,21 @@ for suite in trixie noble; do
   gpg --batch --verify "$release_root/Release.gpg" "$release_root/Release"
 done
 
-for rpm_repository in "$work_root"/rpm/fedora/44/*; do
+packages_root="$work_root/rpm/fedora/$DENIAL_FEDORA_PACKAGES_RELEASE"
+for rpm_repository in "$packages_root"/*; do
   architecture="$(basename -- "$rpm_repository")"
   rpm_direct="$work_root/rpm-direct/$architecture"
   install -d -m 0755 "$rpm_direct"
   cp -a -- "$rpm_repository/Packages/." "$rpm_direct/"
-  "$ROOT/tools/verify-denial-rpm-repository" \
-    "$rpm_repository" \
-    "$rpm_direct" \
-    "$work_root/key.asc" \
-    "$fingerprint" \
-    "$VERSION" \
-    "$RELEASE"
+  for fedora_release in "${DENIAL_FEDORA_RELEASES[@]}"; do
+    "$ROOT/tools/verify-denial-rpm-repository" \
+      "$work_root/rpm/fedora/$fedora_release/$architecture" \
+      "$rpm_direct" \
+      "$work_root/key.asc" \
+      "$fingerprint" \
+      "$VERSION" \
+      "$RELEASE"
+  done
 done
 
 for binary_root in "$work_root"/apt/dists/trixie/main/binary-*; do
@@ -138,12 +143,12 @@ if gpg --batch --verify \
     >/dev/null 2>&1; then
   fail 'tampered APT Release metadata retained a valid signature'
 fi
-printf '\n' >>"$work_root/rpm/fedora/44/x86_64/repodata/repomd.xml"
-if gpg --batch --verify \
-    "$work_root/rpm/fedora/44/x86_64/repodata/repomd.xml.asc" \
-    "$work_root/rpm/fedora/44/x86_64/repodata/repomd.xml" \
-    >/dev/null 2>&1; then
-  fail 'tampered DNF repository metadata retained a valid signature'
-fi
+for fedora_release in "${DENIAL_FEDORA_RELEASES[@]}"; do
+  repomd="$work_root/rpm/fedora/$fedora_release/x86_64/repodata/repomd.xml"
+  printf '\n' >>"$repomd"
+  if gpg --batch --verify "$repomd.asc" "$repomd" >/dev/null 2>&1; then
+    fail "tampered Fedora $fedora_release DNF metadata retained a valid signature"
+  fi
+done
 
 printf 'APT and DNF repository generator tests passed.\n'

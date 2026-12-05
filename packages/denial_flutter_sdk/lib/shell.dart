@@ -7,6 +7,9 @@ export 'src/core/denial_shell_bootstrap.dart'
     show DenialLocalApplicationsBuilder, runDenialShell;
 export 'src/core/fingerprint_stage.dart' show FingerprintStage;
 export 'src/core/shell_actions_binding.dart' show ShellActionsBinding;
+export 'src/core/shell_settings_pages_binding.dart'
+    show ShellSettingsPagesBinding;
+export 'src/core/shell_window_rules_binding.dart' show ShellWindowRulesBinding;
 export 'src/core/shell_overlay_host.dart' show ShellOverlayHost;
 export 'src/core/shell_scene.dart' show DenialShellScene;
 export 'src/core/shell_window_providers.dart' show userAppWindowsProvider;

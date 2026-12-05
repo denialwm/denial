@@ -137,6 +137,13 @@ pub(super) fn synchronize_wake_key(scanouts: &[Scanout], events: &mut RuntimeSta
     if !std::mem::take(&mut events.wake_key_pressed) {
         return;
     }
+    // At the ear during a call the tap is a cheek's.
+    if scanouts
+        .iter()
+        .any(|scanout| events.call_proximity.keeps_dark(scanout.output.id))
+    {
+        return;
+    }
     let panel = scanouts
         .iter()
         .find(|scanout| output_policy::is_internal_panel(&scanout.output.name))
@@ -497,7 +504,7 @@ pub(super) fn apply_output_power_requests(
         let mut cleared = Vec::with_capacity(targets.len());
         let mut failure = None;
         for &(output, scanout_index, framebuffer_index) in &targets {
-            match scanouts[scanout_index].surface.clear() {
+            match scanouts[scanout_index].power_off() {
                 Ok(()) => {
                     // The wake (or a rollback) commits the user's mode.
                     scanouts[scanout_index].refresh_mode = None;

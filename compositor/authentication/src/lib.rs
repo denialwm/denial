@@ -863,6 +863,10 @@ struct AuthenticationState {
     /// The reader has armed since deniald started, so the lock screen keeps
     /// marking the sensor while it re-arms between scans.
     fingerprint_known: bool,
+    /// A verification has ended with an answer from the reader (armed or
+    /// not) since deniald started; until then `fingerprint_known` is unknown
+    /// rather than false.
+    fingerprint_tried: bool,
     /// The lock screen shows its fingerprint face rather than a typed
     /// credential; the reader is armed only then.
     fingerprint_offered: bool,
@@ -1044,6 +1048,7 @@ impl AuthenticationController {
                 fingerprint_ready: false,
                 fingerprint_scanning: false,
                 fingerprint_known: false,
+                fingerprint_tried: false,
                 fingerprint_offered: true,
                 fingerprint_enabled: true,
                 fingerprint_sensor: None,
@@ -1189,10 +1194,13 @@ impl AuthenticationController {
 
     /// The lock screen marks the fingerprint sensor on the screen: a reader
     /// with prints has armed, fingerprint unlock is on and the sensor sits
-    /// under the display.
+    /// under the display. Before the reader's first answer it counts as
+    /// marked: the first lock arms it only after the screen goes dark.
     pub fn fingerprint_marked(&self) -> bool {
         let state = lock_unpoisoned(&self.shared.state);
-        state.fingerprint_known && state.fingerprint_allowed() && state.fingerprint_sensor.is_some()
+        (state.fingerprint_known || !state.fingerprint_tried)
+            && state.fingerprint_allowed()
+            && state.fingerprint_sensor.is_some()
     }
 
     /// Explicit locks remain unconditional. An account without any credential

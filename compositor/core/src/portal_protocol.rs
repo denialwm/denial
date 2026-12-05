@@ -3,17 +3,35 @@
 //! Each message is one `SOCK_SEQPACKET` record. The fixed representation keeps
 //! parsing independent from the user-editable settings document and leaves no
 //! ambiguity about partial reads or unbounded allocation.
+//!
+//! Version 3 adds input emulation: the portal asks for an EIS connection on
+//! behalf of an app the user allowed, and deniald answers with one end of a
+//! new socket pair, attached as `SCM_RIGHTS`, or a refusal. The portal closes
+//! it when the session ends; deniald closes them all when the portal goes.
 
 use std::fmt;
 
 pub const PORTAL_SOCKET_FILE: &str = "portal.sock";
-pub const PROTOCOL_VERSION: u16 = 2;
+pub const PROTOCOL_VERSION: u16 = 3;
 const MAGIC: [u8; 8] = *b"DENIALP\0";
 const HEADER_BYTES: usize = 16;
 const SNAPSHOT_PAYLOAD_BYTES: usize = 20;
 pub const MAX_MESSAGE_BYTES: usize = HEADER_BYTES + SNAPSHOT_PAYLOAD_BYTES;
 const KIND_HELLO: u16 = 1;
 const KIND_THEME_SNAPSHOT: u16 = 2;
+const KIND_CONNECT_EIS: u16 = 3;
+const KIND_EIS_CONTEXT: u16 = 4;
+const KIND_CLOSE_EIS: u16 = 5;
+const CONNECT_EIS_PAYLOAD_BYTES: usize = 8;
+const CLOSE_EIS_PAYLOAD_BYTES: usize = 4;
+const EIS_CONTEXT_PAYLOAD_BYTES: usize = 5;
+
+/// Input devices an emulated-input connection may create, as the
+/// RemoteDesktop portal numbers them.
+pub const EIS_DEVICE_KEYBOARD: u32 = 1;
+pub const EIS_DEVICE_POINTER: u32 = 2;
+pub const EIS_DEVICE_TOUCHSCREEN: u32 = 4;
+const EIS_DEVICES: u32 = EIS_DEVICE_KEYBOARD | EIS_DEVICE_POINTER | EIS_DEVICE_TOUCHSCREEN;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u8)]
@@ -169,16 +187,43 @@ impl DesktopThemeSnapshot {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ClientMessage {
     Hello,
+    /// Ask for an EIS connection limited to `devices`, a set of the
+    /// `EIS_DEVICE_*` bits. `request` comes back in the answer.
+    ConnectEis {
+        request: u32,
+        devices: u32,
+    },
+    /// End the connection `ConnectEis` with this `request` made.
+    CloseEis {
+        request: u32,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ServerMessage {
     ThemeSnapshot(DesktopThemeSnapshot),
+    /// The answer to `ConnectEis`. When granted, the record carries the
+    /// client end of the connection as its only `SCM_RIGHTS` descriptor.
+    EisContext {
+        request: u32,
+        granted: bool,
+    },
 }
 
-pub fn encode_client_message(message: ClientMessage) -> [u8; HEADER_BYTES] {
+pub fn encode_client_message(message: ClientMessage) -> Vec<u8> {
     match message {
-        ClientMessage::Hello => encode_header(KIND_HELLO, 0),
+        ClientMessage::Hello => encode_header(KIND_HELLO, 0).to_vec(),
+        ClientMessage::ConnectEis { request, devices } => {
+            let mut bytes = encode_header(KIND_CONNECT_EIS, CONNECT_EIS_PAYLOAD_BYTES).to_vec();
+            bytes.extend_from_slice(&request.to_le_bytes());
+            bytes.extend_from_slice(&devices.to_le_bytes());
+            bytes
+        }
+        ClientMessage::CloseEis { request } => {
+            let mut bytes = encode_header(KIND_CLOSE_EIS, CLOSE_EIS_PAYLOAD_BYTES).to_vec();
+            bytes.extend_from_slice(&request.to_le_bytes());
+            bytes
+        }
     }
 }
 
@@ -186,15 +231,28 @@ pub fn decode_client_message(bytes: &[u8]) -> Result<ClientMessage, ProtocolErro
     let (kind, payload) = decode_header(bytes)?;
     match (kind, payload.len()) {
         (KIND_HELLO, 0) => Ok(ClientMessage::Hello),
-        (KIND_HELLO, length) => Err(ProtocolError::InvalidPayloadLength(length)),
+        (KIND_CONNECT_EIS, CONNECT_EIS_PAYLOAD_BYTES) => {
+            let request = u32::from_le_bytes(payload[..4].try_into().expect("request width"));
+            let devices = u32::from_le_bytes(payload[4..].try_into().expect("devices width"));
+            if devices == 0 || devices & !EIS_DEVICES != 0 {
+                return Err(ProtocolError::InvalidDevices(devices));
+            }
+            Ok(ClientMessage::ConnectEis { request, devices })
+        }
+        (KIND_CLOSE_EIS, CLOSE_EIS_PAYLOAD_BYTES) => Ok(ClientMessage::CloseEis {
+            request: u32::from_le_bytes(payload.try_into().expect("request width")),
+        }),
+        (KIND_HELLO | KIND_CONNECT_EIS | KIND_CLOSE_EIS, length) => {
+            Err(ProtocolError::InvalidPayloadLength(length))
+        }
         (kind, _) => Err(ProtocolError::UnexpectedKind(kind)),
     }
 }
 
-pub fn encode_server_message(message: ServerMessage) -> [u8; MAX_MESSAGE_BYTES] {
+pub fn encode_server_message(message: ServerMessage) -> Vec<u8> {
     match message {
         ServerMessage::ThemeSnapshot(snapshot) => {
-            let mut bytes = [0; MAX_MESSAGE_BYTES];
+            let mut bytes = vec![0; MAX_MESSAGE_BYTES];
             bytes[..HEADER_BYTES]
                 .copy_from_slice(&encode_header(KIND_THEME_SNAPSHOT, SNAPSHOT_PAYLOAD_BYTES));
             bytes[HEADER_BYTES..HEADER_BYTES + 8].copy_from_slice(&snapshot.revision.to_le_bytes());
@@ -207,11 +265,29 @@ pub fn encode_server_message(message: ServerMessage) -> [u8; MAX_MESSAGE_BYTES] 
             bytes[HEADER_BYTES + 16] = snapshot.accent_color.blue;
             bytes
         }
+        ServerMessage::EisContext { request, granted } => {
+            let mut bytes = encode_header(KIND_EIS_CONTEXT, EIS_CONTEXT_PAYLOAD_BYTES).to_vec();
+            bytes.extend_from_slice(&request.to_le_bytes());
+            bytes.push(u8::from(granted));
+            bytes
+        }
     }
 }
 
 pub fn decode_server_message(bytes: &[u8]) -> Result<ServerMessage, ProtocolError> {
     let (kind, payload) = decode_header(bytes)?;
+    if kind == KIND_EIS_CONTEXT {
+        if payload.len() != EIS_CONTEXT_PAYLOAD_BYTES {
+            return Err(ProtocolError::InvalidPayloadLength(payload.len()));
+        }
+        let request = u32::from_le_bytes(payload[..4].try_into().expect("request width"));
+        let granted = match payload[4] {
+            0 => false,
+            1 => true,
+            value => return Err(ProtocolError::InvalidGrant(value)),
+        };
+        return Ok(ServerMessage::EisContext { request, granted });
+    }
     if kind != KIND_THEME_SNAPSHOT {
         return Err(ProtocolError::UnexpectedKind(kind));
     }
@@ -293,6 +369,8 @@ pub enum ProtocolError {
     InvalidPreference(u8),
     InvalidBrightness(u8),
     InconsistentSnapshot,
+    InvalidDevices(u32),
+    InvalidGrant(u8),
 }
 
 impl fmt::Display for ProtocolError {
@@ -321,8 +399,75 @@ impl fmt::Display for ProtocolError {
             Self::InconsistentSnapshot => {
                 formatter.write_str("portal snapshot derived values are inconsistent")
             }
+            Self::InvalidDevices(devices) => {
+                write!(formatter, "invalid EIS device set {devices:#x}")
+            }
+            Self::InvalidGrant(value) => write!(formatter, "invalid EIS grant {value}"),
         }
     }
 }
 
 impl std::error::Error for ProtocolError {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_message_round_trips() {
+        for message in [
+            ClientMessage::Hello,
+            ClientMessage::ConnectEis {
+                request: 7,
+                devices: EIS_DEVICE_KEYBOARD | EIS_DEVICE_POINTER,
+            },
+            ClientMessage::CloseEis { request: 7 },
+        ] {
+            assert_eq!(
+                decode_client_message(&encode_client_message(message)),
+                Ok(message)
+            );
+        }
+        let snapshot = DesktopThemeSnapshot::new(3, DesktopColorSchemePreference::PreferLight)
+            .with_accent(DesktopAccentColor::new(1, 2, 3));
+        for message in [
+            ServerMessage::ThemeSnapshot(snapshot),
+            ServerMessage::EisContext {
+                request: u32::MAX,
+                granted: true,
+            },
+            ServerMessage::EisContext {
+                request: 0,
+                granted: false,
+            },
+        ] {
+            let bytes = encode_server_message(message);
+            assert!(bytes.len() <= MAX_MESSAGE_BYTES);
+            assert_eq!(decode_server_message(&bytes), Ok(message));
+        }
+    }
+
+    #[test]
+    fn an_eis_request_names_known_devices() {
+        for devices in [0, 8, EIS_DEVICE_KEYBOARD | 16] {
+            let bytes = encode_client_message(ClientMessage::ConnectEis {
+                request: 1,
+                devices,
+            });
+            assert_eq!(
+                decode_client_message(&bytes),
+                Err(ProtocolError::InvalidDevices(devices))
+            );
+        }
+    }
+
+    #[test]
+    fn an_older_peer_is_refused() {
+        let mut bytes = encode_client_message(ClientMessage::Hello);
+        bytes[8..10].copy_from_slice(&2u16.to_le_bytes());
+        assert_eq!(
+            decode_client_message(&bytes),
+            Err(ProtocolError::UnsupportedVersion(2))
+        );
+    }
+}

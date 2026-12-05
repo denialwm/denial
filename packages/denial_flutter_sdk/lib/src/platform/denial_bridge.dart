@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/services.dart';
 
 import '../input/input_layout.dart';
+import '../models/audio.dart';
 import '../models/denial_cursor_state.dart';
 import '../models/denial_drag_icon.dart';
 import '../models/denial_pet.dart';
@@ -28,6 +29,7 @@ import 'bridge/displays_client.dart';
 import 'bridge/events_client.dart';
 import 'bridge/input_client.dart';
 import 'bridge/input_deck_client.dart';
+import 'bridge/shell_drop_client.dart';
 export 'bridge/input_deck_client.dart' show InputDeckSnapshot;
 import 'bridge/platform_transport.dart';
 import 'bridge/session_client.dart';
@@ -67,6 +69,7 @@ class DenialBridge {
     _displays = BridgeDisplaysClient(_context);
     _input = BridgeInputClient(_context);
     _inputDeck = BridgeInputDeckClient(_context);
+    shellDrops = BridgeShellDropClient(_context);
     _brightness = BridgeBrightnessClient(_context);
     _audio = BridgeAudioClient(_context);
     _session = BridgeSessionClient(_context);
@@ -81,11 +84,13 @@ class DenialBridge {
 
     platform.bind({
       'denial/input_deck_state': _inputDeck.handleState,
+      'denial/shell_drop_events': shellDrops.handleEvent,
       wire.denialWireToFlutterChannel: _events.handleMessage,
       'denial/call_volume_state': _audio.handleCallVolume,
       'denial/audio_state': _audio.handleState,
       'denial/audio_streams_state': _audio.handleStreams,
       'denial/audio_devices_state': _audio.handleDevices,
+      'denial/audio_inputs_state': _audio.handleInputs,
       'denial/brightness_state': _brightness.handleBrightnessState,
       'denial/software_dimming_state': _brightness.handleSoftwareDimmingState,
       denialUiDevelopmentStateChannel: _session.handleDevelopmentState,
@@ -103,6 +108,7 @@ class DenialBridge {
   late final BridgeDisplaysClient _displays;
   late final BridgeInputClient _input;
   late final BridgeInputDeckClient _inputDeck;
+  late final BridgeShellDropClient shellDrops;
   late final BridgeBrightnessClient _brightness;
   late final BridgeAudioClient _audio;
   late final BridgeSessionClient _session;
@@ -122,6 +128,12 @@ class DenialBridge {
 
   Stream<({int generation, String id, int? monitorId})> get pluginActions =>
       _events.pluginActions;
+
+  void publishSettingsPages(String pagesJson) =>
+      _events.publishSettingsPages(pagesJson);
+
+  void publishWindowRules(String rulesJson) =>
+      _events.publishWindowRules(rulesJson);
 
   void publishPluginActions(
     int generation,
@@ -745,10 +757,25 @@ class DenialBridge {
 
   void setAudioDevice(String name) => _audio.setAudioDevice(name);
 
+  void setAudioMuted(AudioMuteTarget target, bool muted, {int streamId = 0}) =>
+      _audio.setMuted(target, muted, streamId: streamId);
+
+  void setAudioStreamDevice(int streamId, String name) =>
+      _audio.setStreamDevice(streamId, name);
+
+  Stream<AudioInputState> get audioInputs => _audio.inputs;
+
+  void requestAudioInputs() => _audio.requestInputs();
+
+  void setAudioInputDevice(String name) => _audio.setInputDevice(name);
+
+  void setAudioInputLevel(int percent) => _audio.setInputLevel(percent);
+
   void dispose() {
     if (_context.platform.isDisposed) return;
     releaseInputDeck();
     _inputDeck.dispose();
+    shellDrops.dispose();
     _context.platform.dispose();
     _settingsDocument.dispose();
     _configuration.dispose();

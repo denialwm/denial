@@ -120,6 +120,13 @@ verify_deb() {
         grep -Fxq "$portal_artifact" <<<"$payload_listing" \
           || fail "Debian package lacks $portal_artifact"
       done
+      for protection in \
+        ./usr/lib/denial/denial-protect-session \
+        ./usr/lib/systemd/system/denial-protect@.service \
+        ./usr/share/polkit-1/rules.d/50-denial-protect.rules; do
+        grep -Fxq "$protection" <<<"$payload_listing" \
+          || fail "Debian package lacks $protection"
+      done
       for suspend_hook in \
         ./usr/lib/systemd/system-sleep/denial-suspend-mode \
         ./usr/lib/elogind/system-sleep/denial-suspend-mode; do
@@ -139,14 +146,11 @@ verify_deb() {
       for plugin_artifact in \
         ./usr/bin/denial-plugins \
         ./usr/bin/denial-plugins.installation.json \
-        ./usr/lib/denial/plugin-build-kit/kit.json; do
+        ./usr/lib/denial/plugin-build-kit/kit.json \
+        ./usr/lib/denial/dart-sdk/bin/dart; do
         grep -Fxq "$plugin_artifact" <<<"$payload_listing" \
           || fail "Debian Plugin Manager lacks $plugin_artifact"
       done
-      if grep -Fq './usr/lib/denial/plugin-build-kit/flutter/bin/cache/dart-sdk/' \
-          <<<"$payload_listing"; then
-        fail 'Debian Plugin Manager embeds the Dart SDK'
-      fi
       ;;
     denial-flutter-engine)
       has_deb_relation "$package_dependencies" "libc6 (>= $glibc_baseline)" \
@@ -247,6 +251,13 @@ verify_rpm() {
         grep -Fxq "$portal_artifact" <<<"$package_files" \
           || fail "Denial RPM lacks $portal_artifact"
       done
+      for protection in \
+        /usr/lib/denial/denial-protect-session \
+        /usr/lib/systemd/system/denial-protect@.service \
+        /usr/share/polkit-1/rules.d/50-denial-protect.rules; do
+        grep -Fxq "$protection" <<<"$package_files" \
+          || fail "Denial RPM lacks $protection"
+      done
       for suspend_hook in \
         /usr/lib/systemd/system-sleep/denial-suspend-mode \
         /usr/lib/elogind/system-sleep/denial-suspend-mode; do
@@ -273,14 +284,11 @@ verify_rpm() {
       for plugin_artifact in \
         /usr/bin/denial-plugins \
         /usr/bin/denial-plugins.installation.json \
-        /usr/lib/denial/plugin-build-kit/kit.json; do
+        /usr/lib/denial/plugin-build-kit/kit.json \
+        /usr/lib/denial/dart-sdk/bin/dart; do
         grep -Fxq "$plugin_artifact" <<<"$package_files" \
           || fail "Plugin Manager RPM lacks $plugin_artifact"
       done
-      if grep -Fq '/usr/lib/denial/plugin-build-kit/flutter/bin/cache/dart-sdk/' \
-          <<<"$package_files"; then
-        fail 'Plugin Manager RPM embeds the Dart SDK'
-      fi
       ;;
     denial-flutter-engine)
       [[ "$package_epoch" == 1 ]] \

@@ -768,6 +768,8 @@ struct TypedSettings {
     color: ColorSettings,
     color_scheme_preference: DesktopColorSchemePreference,
     allow_client_cursor_surfaces: bool,
+    /// `layout.focusFollowsCursor`, read on every pointer motion.
+    focus_follows_cursor: bool,
 }
 
 pub(super) struct SettingsManager {
@@ -872,6 +874,11 @@ impl SettingsManager {
         self.typed.allow_client_cursor_surfaces
     }
 
+    /// The window the cursor enters takes the keyboard focus.
+    pub(super) fn focus_follows_cursor(&self) -> bool {
+        self.typed.focus_follows_cursor
+    }
+
     pub(super) fn cursor_size(&self) -> u32 {
         parse_cursor_size(&self.document).unwrap_or(DEFAULT_CURSOR_SIZE)
     }
@@ -949,6 +956,15 @@ impl SettingsManager {
             .and_then(|lock| lock.get(key))
             .and_then(Value::as_bool)
             .unwrap_or(true)
+    }
+
+    /// Whether the built-in panel's brightness follows the light around it.
+    pub(super) fn automatic_brightness(&self) -> bool {
+        self.document
+            .get("display")
+            .and_then(|display| display.get("automaticBrightness"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
     }
 
     /// The desktop entry of the calls app, the one app whose call window may
@@ -1171,11 +1187,13 @@ impl SettingsManager {
         parse_scrolling_layout_wheel_settings(&incoming)?;
         parse_scrolling_layout_preserve_swap_sizes(&incoming)?;
         parse_workspace_settings(&incoming)?;
+        let focus_follows_cursor = parse_focus_follows_cursor(&incoming)?;
         self.prepare(
             incoming,
             TypedSettings {
                 color_scheme_preference,
                 allow_client_cursor_surfaces,
+                focus_follows_cursor,
                 ..self.typed.clone()
             },
         )
@@ -1724,6 +1742,7 @@ fn parse_document(bytes: &[u8]) -> Result<ParsedSettingsDocument, SettingsError>
         WorkspaceSettings::default()
     };
     set_workspace_settings(&mut document, workspace_settings)?;
+    let focus_follows_cursor = parse_focus_follows_cursor(&document)?;
     migrate_idle_timeouts(&mut document);
     let migrated = version != SETTINGS_SCHEMA_VERSION
         || !document.contains_key("revision")
@@ -1767,6 +1786,7 @@ fn parse_document(bytes: &[u8]) -> Result<ParsedSettingsDocument, SettingsError>
             color,
             color_scheme_preference,
             allow_client_cursor_surfaces,
+            focus_follows_cursor,
         },
         application_environment,
         migrated,
@@ -1832,6 +1852,7 @@ fn default_document(mobile: bool) -> (Map<String, Value>, u64, TypedSettings) {
         color,
         color_scheme_preference,
         allow_client_cursor_surfaces,
+        focus_follows_cursor: false,
     };
     (document, revision, typed)
 }
@@ -2087,6 +2108,20 @@ fn set_window_layout_kind(
         Value::String(kind.settings_name().to_owned()),
     );
     Ok(())
+}
+
+/// `layout.focusFollowsCursor`: off when absent.
+fn parse_focus_follows_cursor(document: &Map<String, Value>) -> Result<bool, SettingsError> {
+    match document
+        .get("layout")
+        .and_then(Value::as_object)
+        .and_then(|layout| layout.get("focusFollowsCursor"))
+    {
+        None => Ok(false),
+        Some(value) => value.as_bool().ok_or_else(|| {
+            SettingsError::Document("layout.focusFollowsCursor must be a boolean".to_owned())
+        }),
+    }
 }
 
 fn parse_scrolling_layout_preserve_swap_sizes(

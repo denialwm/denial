@@ -1,5 +1,6 @@
 //! Ownership and rollback state for DRM scanouts and render-target buffers.
 
+use std::cell::{Cell, OnceCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 #[cfg(feature = "flutter")]
@@ -8,11 +9,14 @@ use std::os::fd::AsRawFd;
 use std::sync::Arc;
 
 use denial_core::topology::{LogicalPoint, OutputId, OutputTransform, PixelRect, PixelSize};
+use denial_core::volition::CursorPlane;
 use smithay::backend::allocator::dmabuf::{AsDmabuf, Dmabuf};
 use smithay::backend::allocator::format::FormatSet;
 use smithay::backend::allocator::gbm::{GbmAllocator, GbmBuffer, GbmBufferFlags, GbmDevice};
 use smithay::backend::allocator::{Allocator, Buffer as AllocatorBuffer, Format, Fourcc, Modifier};
-use smithay::backend::drm::{DrmDevice, DrmDeviceFd, DrmSurface, PlaneConfig, PlaneState};
+use smithay::backend::drm::{
+    DrmDevice, DrmDeviceFd, DrmError, DrmSurface, PlaneClaim, PlaneConfig, PlaneState,
+};
 #[cfg(feature = "flutter")]
 use smithay::backend::renderer::Bind;
 #[cfg(feature = "flutter")]
@@ -120,6 +124,50 @@ pub struct Scanout {
     /// `output.mode`: same link timing, another vertical blank. Smithay
     /// keeps `output.mode` pending, so its next commit returns to it.
     pub refresh_mode: Option<Mode>,
+    /// The overlay plane, once a direct frame needed one. The output keeps
+    /// it, as replacing the shell leaves the plane on.
+    pub overlay: OnceCell<Overlay>,
+}
+
+/// The plane direct frames show the region above their cover on.
+pub struct Overlay {
+    pub plane: CursorPlane,
+    /// Whether the last commit queued left it on.
+    pub on: Cell<bool>,
+    _claim: PlaneClaim,
+}
+
+impl Overlay {
+    pub fn new(plane: CursorPlane, claim: PlaneClaim) -> Self {
+        Self {
+            plane,
+            on: Cell::new(false),
+            _claim: claim,
+        }
+    }
+}
+
+impl Scanout {
+    /// Turns the output off. Smithay turns off only the planes it commits,
+    /// so the overlay goes after the CRTC: turned off first, it takes the
+    /// shell off a lit screen, and a panel that keeps its last picture (the
+    /// always-on display) keeps the frame without it.
+    pub fn power_off(&self) -> Result<(), DrmError> {
+        self.surface.clear()?;
+        if let Some(overlay) = self.overlay.get().filter(|overlay| overlay.on.get()) {
+            // The output is off either way; a plane still on is turned off
+            // by the next frame, which finds `on` set.
+            match self.surface.clear_plane(overlay.plane.object) {
+                Ok(()) => overlay.on.set(false),
+                Err(error) => warn!(
+                    output = %self.output.name,
+                    %error,
+                    "could not turn the overlay plane off after the output"
+                ),
+            }
+        }
+        Ok(())
+    }
 }
 
 pub struct PreviousScanoutState {
@@ -176,7 +224,7 @@ impl ScanoutReconciliation<'_> {
     pub fn clear_retired(&self) -> Vec<String> {
         let mut failures = Vec::new();
         for scanout in self.retired.iter().flatten() {
-            if let Err(error) = scanout.surface.clear() {
+            if let Err(error) = scanout.power_off() {
                 failures.push(format!(
                     "{} retired CRTC clear failed: {error}",
                     scanout.output.name
@@ -247,7 +295,7 @@ impl ScanoutReconciliation<'_> {
                                 "{} ownership journal has an invalid destination slot",
                                 scanout.output.name
                             ));
-                            if let Err(error) = scanout.surface.clear() {
+                            if let Err(error) = scanout.power_off() {
                                 failures.push(format!(
                                     "{} orphaned CRTC clear failed: {error}",
                                     scanout.output.name
@@ -258,7 +306,7 @@ impl ScanoutReconciliation<'_> {
                     }
                 }
                 ReconciledScanoutOrigin::Created => {
-                    if let Err(error) = scanout.surface.clear() {
+                    if let Err(error) = scanout.power_off() {
                         failures.push(format!(
                             "{} created CRTC clear failed: {error}",
                             scanout.output.name
@@ -2341,7 +2389,7 @@ impl RestoreState {
                 continue;
             };
             let Some(framebuffer) = output.framebuffer else {
-                if let Err(error) = scanout.surface.clear() {
+                if let Err(error) = scanout.power_off() {
                     failures.push(format!(
                         "{} originally-inactive output disable failed: {error}",
                         scanout.output.name

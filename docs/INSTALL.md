@@ -1,7 +1,7 @@
 # Install Denial
 
 Denial publishes signed first-party x86-64 repositories for Arch Linux and
-CachyOS, Debian 13 (trixie), Ubuntu 24.04 LTS (noble), and Fedora 44. Alpine
+CachyOS, Debian 13 (trixie), Ubuntu 24.04 LTS (noble), and Fedora 44 and 45. Alpine
 Linux 3.24 receives signed direct APK downloads from each GitHub Release;
 NixOS 26.05 has a first-party source flake and module, and Void Linux is
 runtime-tested without a first-party package. openSUSE Tumbleweed has a native
@@ -49,7 +49,7 @@ sudo pacman -Syu denial
 sudo apt update && sudo apt install denial
 ```
 
-### Fedora 44
+### Fedora 44 or 45
 
 ```sh
 sudo dnf install denial
@@ -68,18 +68,15 @@ requirements, output path, and command.
 The plugin backend and the release compiler kit, which Settings' Plugins page
 uses, are distributed as the separate `denial-plugin-manager` package. It is not part of the Denial desktop
 package. Install the matching package when you want to discover, install, or
-develop plugins. On Arch Linux, CachyOS, and Omarchy the package also installs its
-`dart` dependency:
+develop plugins. On Arch Linux, CachyOS, and Omarchy:
 
 ```sh
 sudo pacman -S denial-plugin-manager
 ```
 
-Other package formats keep Dart external where no simple native dependency is
-available. Plugins checks `PATH` and tells the user to install the required Dart
-version before it prepares a compiler cache. NixOS users can set
-`programs.denial.plugins.enable = true`; the Nix package supplies its exact Dart
-derivation automatically. The complete authoring and installation workflow is in
+The package brings the Dart that Denial's engine was built with. Alpine's uses the
+`dart` in `PATH`, and Plugins tells the user which version to install. NixOS users
+can set `programs.denial.plugins.enable = true`. The complete authoring and installation workflow is in
 [Developing Denial plugins](PLUGIN_DEVELOPMENT.md).
 
 ### Alpine Linux 3.24
@@ -146,7 +143,7 @@ The guided setup installs these exact configurations:
   rolling target has not completed Denial's full runtime validation;
 - Ubuntu 24.04: the same APT root, suite `noble`, component `main`, and the same
   scoped keyring;
-- Fedora 44: `https://packages.denialwm.org/rpm/fedora/$releasever/$basearch`,
+- Fedora 44 and 45: `https://packages.denialwm.org/rpm/fedora/$releasever/$basearch`,
   with both `gpgcheck=1` for embedded RPM signatures and `repo_gpgcheck=1` for
   signed repository metadata;
 - Alpine 3.24: versioned GitHub Release APKs with adjacent OpenPGP signatures;

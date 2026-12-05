@@ -4,6 +4,8 @@ set -euo pipefail
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd -- "$SCRIPT_DIR/.." && pwd)"
 readonly ROOT
+# shellcheck source=lib/denial-fedora-releases.sh
+source "$SCRIPT_DIR/lib/denial-fedora-releases.sh"
 
 fail() {
   printf 'denial-repository: %s\n' "$*" >&2
@@ -268,8 +270,8 @@ check_package_set() {
           || fail "unexpected Plugin Manager package version: $package_version"
         grep -Fqx "depend = denial=${release_version}-1" <<<"$package_info" \
           || fail 'Plugin Manager package does not require matching Denial'
-        grep -Fqx 'depend = dart' <<<"$package_info" \
-          || fail 'Plugin Manager package does not require Dart'
+        bsdtar -tf "$package" usr/lib/denial/dart-sdk/bin/dart >/dev/null 2>&1 \
+          || fail 'Plugin Manager package does not bring its Dart'
         plugin_manager_packages=$((plugin_manager_packages + 1))
         ;;
       *)
@@ -616,7 +618,7 @@ done
 # The RPM downloads are the packages the DNF repositories signed.
 for architecture in "${architectures[@]}"; do
   mapfile -d '' signed_rpm_packages < <(
-    find "$RPM_ROOT/fedora/44/${architecture}/Packages" \
+    find "$RPM_ROOT/fedora/${DENIAL_FEDORA_PACKAGES_RELEASE}/${architecture}/Packages" \
       -maxdepth 1 \
       -type f \
       -name '*.rpm' \
@@ -636,6 +638,7 @@ for architecture in "${architectures[@]}"; do
   done
 done
 
+fedora_releases="${DENIAL_FEDORA_RELEASES[*]}"
 if [[ -n "${unsigned_roots[aarch64]+set}" ]]; then
   architecture_label='x86-64 and AArch64'
   cross_build_note='
@@ -702,7 +705,7 @@ This is a signed ${architecture_label} public-beta release of Denial.
 - Every direct package has an adjacent detached OpenPGP signature
 - APT repository: Debian 13 (trixie) and Ubuntu 24.04 (noble)
 - Pacman repository: ${architecture_label}
-- DNF repository: Fedora 44 ${architecture_label}
+- DNF repository: Fedora ${fedora_releases// / and } ${architecture_label}
 
 ${release_changes}
 

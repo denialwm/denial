@@ -47,7 +47,9 @@ void main() {
         focusedWindowBorderEnabled: false,
         focusedWindowOpacity: 0.96,
         unfocusedWindowOpacity: 0.72,
+        windowTransparencyAccepted: true,
         cursorSize: 44,
+        homeLabelSize: 16,
         cursorThemeId: 'imported-theme-sha256',
         allowClientCursorSurfaces: false,
       ),
@@ -140,6 +142,7 @@ void main() {
         'interfaceCornerRadiusScale': -3,
         'panelOpacity': 0.01,
         'cursorSize': 400,
+        'homeLabelSize': 400,
         'cursorThemeId': '\u0000invalid',
         'allowClientCursorSurfaces': 'sometimes',
       },
@@ -172,6 +175,7 @@ void main() {
     );
     expect(settings.appearance.panelOpacity, ShellOpacity.minimumPanel);
     expect(settings.appearance.cursorSize, shellCursorMaximumSize);
+    expect(settings.appearance.homeLabelSize, 18);
     expect(settings.appearance.cursorThemeId, 'bibata_modern_ice');
     expect(settings.appearance.allowClientCursorSurfaces, isTrue);
     expect(settings.layout.windowLayout, DesktopWindowLayout.stacking);

@@ -86,8 +86,52 @@ class _DesktopApplicationLauncherHostState
     ]);
   }
 
+  /// What the launcher sources found for the last search, by result ID.
+  Map<String, LauncherResult> _results = const {};
+  int _searches = 0;
+
+  Future<List<LauncherApplication>> _search(String query) async {
+    final search = ++_searches;
+    final trimmed = query.trim();
+    if (trimmed.isEmpty) {
+      _results = const {};
+      return const [];
+    }
+    final found = await Future.wait([
+      for (final source in ref.read(launcherSourcesProvider))
+        Future(() => source.search(trimmed))
+            .then(
+              (results) => [
+                for (final result in results)
+                  ('result:${source.id}:${result.id}', result),
+              ],
+            )
+            // One failing source must not hide what the others found.
+            .catchError((Object error) {
+              debugPrint('Launcher source ${source.id} failed: $error');
+              return const <(String, LauncherResult)>[];
+            }),
+    ]);
+    if (search != _searches) return const [];
+    _results = {
+      for (final results in found)
+        for (final (id, result) in results) id: result,
+    };
+    return List.unmodifiable([
+      for (final MapEntry(key: id, value: result) in _results.entries)
+        LauncherApplication(
+          id: id,
+          name: result.name,
+          searchableText: result.name.toLowerCase(),
+        ),
+    ]);
+  }
+
   void _launch(String id) {
-    if (_desktopApps[id] case final app?) {
+    if (_results[id] case final result?) {
+      widget.onDismiss();
+      result.onActivate();
+    } else if (_desktopApps[id] case final app?) {
       widget.onLaunch(app);
     } else if (_localApps[id] case final app?) {
       widget.onLaunchLocal(app);
@@ -95,6 +139,7 @@ class _DesktopApplicationLauncherHostState
   }
 
   Widget _buildIcon(BuildContext context, String id) {
+    if (_results[id] case final result?) return result.buildIcon(context);
     if (_localApps[id] case final app?) {
       return ExcludeSemantics(
         child: Icon(
@@ -132,6 +177,7 @@ class _DesktopApplicationLauncherHostState
         onDismiss: widget.onDismiss,
         onLaunch: _launch,
         buildIcon: _buildIcon,
+        search: _search,
         strings: _RuntimeLauncherStrings(context.l10n),
         linkCursor: ShellMouseCursors.link,
         textCursor: ShellMouseCursors.text,

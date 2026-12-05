@@ -23,7 +23,8 @@ struct Glass {
   // right, lower left.
   vec4 shape;
   vec4 radii;
-  // The target pixels the frost covers, and its texture coordinate limits.
+  // Target pixels to frost UV: uv = (target - frost.xy) * frost.zw,
+  // and frost texture coordinate limits.
   vec4 frost;
   vec4 frost_limits;
   // Non-premultiplied tint.
@@ -68,9 +69,19 @@ struct Glass {
   vec4 overlay;
   // Fades the material under the overlay; 1 for every other material.
   float material_opacity;
+  uint color_identity;
   uint pad2;
   uint pad3;
-  uint pad4;
+  // Flat-interior half-extents: xy = half_size - max(bevel, 2),
+  // zw = half_size - max_clamped_radius.
+  vec4 interior;
+  // Precomputed 3x4 affine color transform (tint -> saturation -> brightness)
+  // for flat interior pixels.
+  vec4 color_r;
+  vec4 color_g;
+  vec4 color_b;
+  // xy = half_size, zw = (cos(light_angle), sin(light_angle)).
+  vec4 half_size_light;
 };
 
 layout(std430, set = 0, binding = 1) restrict readonly buffer Glasses {

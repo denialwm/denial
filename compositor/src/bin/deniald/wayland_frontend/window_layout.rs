@@ -1405,7 +1405,10 @@ impl WaylandFrontend {
             false
         };
         #[cfg(feature = "flutter")]
-        let pinned = self.window_is_pinned(window);
+        let pinned = self.window_is_pinned(window)
+            || self
+                .window_record_for_surface(&root.id())
+                .is_some_and(|record| record.floating);
         #[cfg(not(feature = "flutter"))]
         let pinned = false;
         let Some(facts) = ManagedWindow::new(window).map(|window| window.facts()) else {

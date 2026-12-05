@@ -358,18 +358,18 @@ Additional implementation now present:
   tool dependencies, a preferred Dart version and supported version constraint,
   and existing release compiler artifacts. The
   manager's `prepare` operation verifies the manifest and copies tools into a
-  user-owned cache, then links the Dart SDK resolved from `PATH` into the two
+  user-owned cache, then links the Dart SDK its package names into the two
   internal locations expected by Flutter. It never rebuilds Rust/the engine or
   modifies installed tools. A Dart loads only the snapshots its own SDK wrote,
   so the kit carries the Flutter tool's sources, not a compiled tool: the
   kit's `flutter` launcher compiles it with the linked Dart on first use, in
   the user's cache, and again whenever that Dart's version or revision
-  changes. A distribution Dart built with a real SDK hash (Arch Linux ARM)
-  works the same as one built without (CachyOS).
+  changes. That Dart must be of the engine's minor version: a 3.14 writes a
+  kernel format the 3.13 engine does not read.
 - Native packages distribute the manager app, CLI, and compiler kit as
-  `denial-plugin-manager`, separate from `denial`. Arch declares `dart` directly;
-  Nix supplies its exact Dart derivation; other formats rely on the app's missing
-  or incompatible Dart warning where no simple native Dart dependency exists.
+  `denial-plugin-manager`, separate from `denial`. Native packages carry the
+  engine's own Dart in `/usr/lib/denial/dart-sdk`; Nix supplies its exact Dart
+  derivation; Alpine uses the `dart` in `PATH`.
 - The compiled CLI successfully planned and built the reference desktop/top bar
   with the original Flutter checkout and engine output hidden; compilation ran
   without network access. The real sealed bundle passed native validation against
@@ -1293,7 +1293,9 @@ Two rules decide whether deniald loads a composition:
    engine rebuilds keep that name, so they never turn plugins away.
 2. **The engine accepts it, proven by starting it.** The shell must show its
    first frame. When it does not, deniald goes back to the desktop it was
-   running and reports the error.
+   running and reports the error. Nothing draws while every screen is off: the
+   start then waits (`plugin_waits_for_screen` in `ui status`), and its 20
+   seconds count from when a screen is lit.
 
 A confirmed composition that fails rule 1 is rebuilt (section 21); it is never
 an error. The engine is not compared before starting. The manifest's

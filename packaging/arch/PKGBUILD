@@ -75,6 +75,9 @@ source=(
   "denial-session.target::file://$startdir/../denial-session.target"
   "denial-suspend-mode::file://$startdir/../denial-suspend-mode"
   "denial-fingerprint.rules::file://$startdir/../denial-fingerprint.rules"
+  "denial-protect-session::file://$startdir/../denial-protect-session"
+  "denial-protect@.service::file://$startdir/../denial-protect@.service"
+  "denial-protect.rules::file://$startdir/../denial-protect.rules"
   'denial.desktop'
   'denial-portal.service'
   'denial.portal'
@@ -86,18 +89,21 @@ source=(
   'xdg-desktop-portal-wlr-Denial'
 )
 sha256sums=(
-  '325d8937b3a8eb992ce1c275c73dc625c42f18bab4d0e454d188a5bcfdf76f26'
+  '48e13da8f8210a4bf09a524774f2e6cd2540b76ae5dd97bd658a360e3c0f301b'
   '8b1c2b2dfa189319666cf4aaefa0c1cceab8940e795240baf2201f4e04bb0a84'
   '57c146e3579dd87e12c332a180cca32c17602c823fcd39767a7c737f2688fc71'
   'd48446ddc4b6e040c3b76b8a3b3cee63cb1faaa5e81c4d13b0960b310f04cde7'
+  'f91cd64ddc1dcb0532daf25b068a22557b132d4fba29917ce055e292b0a9b901'
+  'e761dc694c39813cb928ab506a0aa8023d36b264838395ba6ca40f06e7e79bb5'
+  'd81aee0d0318c1fee1839bd13922b71ea13634992ccb86eb826d77fb9973540e'
   'b4fa50a715fdf36737a72241596c307534cb8665d42b8a947b28df54ab04a0b1'
   'e0b01affe089a35821475cba9f8e2d982e0abbeafcdfe320fa43411d77c82390'
-  'ccc136decb96a6d0ef58e0c53827cf39ca6a7d7b810fa0be4196e5db7ade36e3'
-  '81d87c497aa4b4c47d2104d3f2be34eac482655a3addfba686a7d9f3e5fe341c'
+  '35f61e0a2002f77b8dd7923f230942d671cfd274c2d9ba2d38b62fd69cb8db21'
+  '44384c1fa9564e11dbc8c46fca6beb0d0c5c7dcf34603aaf2e9c8d4d472b71e0'
   'dcc77f0ceb2f5fb936ad54169d910a8728a5837ca2f48f9b1593829d71942c71'
   '4a60d3ff767caf9d84c1a35b0d76d04e9e135cbabc384d1daac3f358398760de'
   '7b7e463f4156ded01e5dde1cefd288c0798cb06299e79aba29732fbdbd743524'
-  'ca697476cf4c7a09ef5dfd5bb7fb8d9e1af821cc67f79a07b986cc1e91ae6148'
+  '83d105c862cb9b5d8eb86e9d69fdbc1d2ee661d59c59a07f9cec1d069da667b5'
   'c555e40d258c9875ba70266084bd373983534abf769be872398f25a60462052f'
 )
 
@@ -205,6 +211,12 @@ package() {
     "$pkgdir/etc/xdg/xdg-desktop-portal-wlr/Denial"
   install -Dm644 "$srcdir/denial-fingerprint.rules" \
     "$pkgdir/usr/share/polkit-1/rules.d/50-denial-fingerprint.rules"
+  install -Dm755 "$srcdir/denial-protect-session" \
+    "$pkgdir/usr/lib/denial/denial-protect-session"
+  install -Dm644 "$srcdir/denial-protect@.service" \
+    "$pkgdir/usr/lib/systemd/system/denial-protect@.service"
+  install -Dm644 "$srcdir/denial-protect.rules" \
+    "$pkgdir/usr/share/polkit-1/rules.d/50-denial-protect.rules"
   install -Dm644 "$srcdir/outputs.conf" "$pkgdir/etc/denial/outputs.conf"
   install -Dm644 "$srcdir/session.conf" "$pkgdir/etc/denial/session.conf"
 

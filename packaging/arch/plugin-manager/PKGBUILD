@@ -9,8 +9,8 @@ url='https://github.com/denialwm/denial'
 license=('GPL-3.0-or-later')
 depends=(
   "denial=$pkgver-$pkgrel"
-  'dart'
   'git'
+  'which'
 )
 options=('!strip' '!debug')
 source=()
@@ -32,5 +32,6 @@ package() {
 
   "$repository_root/tools/stage-denial-plugin-manager" "$pkgdir" \
     "${DENIAL_PACKAGE_PLUGIN_MANAGER_BACKEND:-$cache_root/denial/pc-build/plugin-manager/denial-plugins}" \
-    "${DENIAL_PACKAGE_PLUGIN_BUILD_KIT:-$cache_root/denial/pc-build/plugin-manager/build-kit}"
+    "${DENIAL_PACKAGE_PLUGIN_BUILD_KIT:-$cache_root/denial/pc-build/plugin-manager/build-kit}" \
+    "${DENIAL_PACKAGE_PLUGIN_DART_SDK:-$cache_root/denial/pc-build/plugin-manager/dart-sdk}"
 }

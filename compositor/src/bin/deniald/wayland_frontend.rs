@@ -149,6 +149,8 @@ use super::wire::{
 mod app_scale;
 #[path = "wayland_frontend/app_specific.rs"]
 mod app_specific;
+#[path = "wayland_frontend/attention.rs"]
+mod attention;
 #[path = "wayland_frontend/own_dialogs.rs"]
 mod own_dialogs;
 #[path = "wayland_frontend/clipboard.rs"]
@@ -198,6 +200,8 @@ mod managed_window;
 pub(super) use focus::{restore_shell_keyboard_focus, suspend_keyboard_focus_for_shell};
 #[cfg(feature = "flutter")]
 pub(super) use input::{dispatch_shell_keyboard, reconcile_flutter_pointer_route};
+#[cfg(feature = "flutter")]
+pub(super) use input::eis::command as eis_command;
 #[path = "wayland_frontend/input_source.rs"]
 mod input_source;
 #[path = "wayland_frontend/layer_shell.rs"]
@@ -261,6 +265,12 @@ mod window_place;
 #[cfg(feature = "flutter")]
 #[path = "wayland_frontend/window_presentation.rs"]
 mod window_presentation;
+#[cfg(feature = "flutter")]
+#[path = "wayland_frontend/window_rules.rs"]
+mod window_rules;
+#[cfg(feature = "flutter")]
+#[path = "wayland_frontend/shell_drop.rs"]
+mod shell_drop;
 #[path = "wayland_frontend/window_registry.rs"]
 mod window_registry;
 #[path = "wayland_frontend/window_state.rs"]
@@ -298,6 +308,10 @@ use output_power::OutputPowerManager;
 use surface_snapshot::{rgba_payload_len, shm_cache_budget_for_atlas, snapshot_shm_buffer};
 pub(crate) use text_input::SoftwareKeyboardState;
 use text_input::{SeatFocusKind, TextInputManager};
+#[cfg(feature = "flutter")]
+pub(crate) use shell_drop::{
+    REPLY_CHANNEL as SHELL_DROP_REPLY_CHANNEL, ShellDropReply, synchronize_shell_drops,
+};
 pub(super) use topology::saturating_point_add;
 use topology::{
     centered_transient_geometry, choose_popup_output, clamp_window_geometry, configure_output,
@@ -313,6 +327,8 @@ pub(super) use window_management::{
 #[cfg(feature = "flutter")]
 use window_management::{shell_content_geometry, shell_frame_geometry};
 use window_registry::{WindowId, WindowRegistry};
+#[cfg(feature = "flutter")]
+pub(crate) use window_rules::WindowRule;
 
 const MAX_PENDING_DMABUF_IMPORTS: usize = 128;
 const XDG_ACTIVATION_TOKEN_LIFETIME: Duration = Duration::from_secs(10);
@@ -464,6 +480,8 @@ pub(super) struct WaylandFrontend {
     pub xdg_shell_state: XdgShellState,
     pub xdg_foreign_state: XdgForeignState,
     pub xdg_activation_state: XdgActivationState,
+    /// Windows that ask for the user; see `attention`.
+    attention: Vec<Window>,
     pub(crate) xwayland: xwayland::XWaylandState,
     pub _relative_pointer_manager_state: RelativePointerManagerState,
     pub _pointer_constraints_state: PointerConstraintsState,
@@ -613,6 +631,8 @@ pub(super) struct WaylandFrontend {
     #[cfg(feature = "flutter")]
     client_drag_active: bool,
     #[cfg(feature = "flutter")]
+    shell_drops: shell_drop::ShellDrops,
+    #[cfg(feature = "flutter")]
     drag_icon: Option<WlSurface>,
     #[cfg(feature = "flutter")]
     drag_icon_offset: Point<i32, Logical>,
@@ -679,6 +699,12 @@ pub(super) struct WaylandFrontend {
     flutter_compose: Option<xkb::compose::State>,
     #[cfg(feature = "flutter")]
     flutter_repeat_key: Option<u32>,
+    /// The window the cursor last entered, for `layout.focusFollowsCursor`.
+    #[cfg(feature = "flutter")]
+    cursor_entered_window: Option<u64>,
+    /// The emulated-input connections, oldest first.
+    #[cfg(feature = "flutter")]
+    eis_connections: Vec<input::eis::EisConnection>,
     #[cfg(feature = "flutter")]
     flutter_repeat_generation: u64,
     #[cfg(feature = "flutter")]
@@ -693,6 +719,8 @@ pub(super) struct WaylandFrontend {
     #[cfg(feature = "flutter")]
     workspace_focus_history: HashMap<(OutputId, u8), u64>,
     window_placements: WindowPlacementStore,
+    #[cfg(feature = "flutter")]
+    window_rules: Vec<window_rules::WindowRule>,
     pub _output_manager_state: OutputManagerState,
     pub seat_state: SeatState<RuntimeState>,
     pub data_device_state: DataDeviceState,
@@ -828,6 +856,8 @@ fn initial_xdg_placement_policy(
 struct PendingClientSizedPlacement {
     requested_location: Point<i32, Logical>,
     output_id: OutputId,
+    /// Where a window rule puts it instead, from -1 to 1 across the work area.
+    position: Option<(f64, f64)>,
 }
 
 #[derive(Clone, Copy)]

@@ -1,6 +1,8 @@
 import 'package:denial_flutter_sdk/actions.dart';
 import 'package:denial_flutter_sdk/surfaces.dart';
+import 'package:denial_flutter_sdk/dashboard.dart';
 import 'package:denial_flutter_sdk/launcher.dart';
+import 'package:denial_flutter_sdk/lock_screen.dart';
 import 'package:denial_flutter_sdk/pets.dart';
 import 'package:denial_flutter_sdk/settings.dart';
 import 'package:denial_flutter_sdk/window_frames.dart';
@@ -15,6 +17,18 @@ final desktopSurfacesProvider = Provider<List<ShellSurface>>((ref) => const []);
 final desktopLauncherProvider = Provider<ShellLauncher?>((ref) => null);
 
 final desktopActionsProvider = Provider<List<ShellAction>>((ref) => const []);
+
+final launcherSourcesProvider = Provider<List<ShellLauncherSource>>(
+  (ref) => const [],
+);
+
+final dashboardCardsProvider = Provider<List<ShellDashboardCard>>(
+  (ref) => const [],
+);
+
+final quickTilesProvider = Provider<List<ShellQuickTile>>((ref) => const []);
+
+final lockWidgetsProvider = Provider<List<ShellLockWidget>>((ref) => const []);
 
 /// Optional pet holds selected by the compiled application. Without one,
 /// desktop pets are only ever let go free.

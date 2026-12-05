@@ -8,7 +8,12 @@ export 'package:denial_sdk/system.dart'
     show MprisPlaybackState, MprisPlaybackStatus;
 
 export 'src/models/audio.dart'
-    show AppAudioStream, AudioLevelState, AudioOutputDevice;
+    show
+        AppAudioStream,
+        AudioDevice,
+        AudioInputState,
+        AudioLevelState,
+        AudioOutputDevice;
 export 'src/models/logind.dart'
     show
         LogindAction,
@@ -67,7 +72,10 @@ export 'src/services/linux_gpu_usage.dart' show GpuSample, GpuUsageService;
 export 'src/services/logind_service.dart' show logindServiceProvider;
 export 'src/services/media_player_backend.dart' show MediaPlayerService;
 export 'src/services/media_player_service.dart'
-    show mediaPlaybackProvider, mediaPlayerServiceProvider;
+    show
+        mediaPlaybackProvider,
+        mediaPlayerServiceProvider,
+        mediaPlayersProvider;
 export 'src/services/mobile_network_service.dart'
     show
         MobileNetworkService,

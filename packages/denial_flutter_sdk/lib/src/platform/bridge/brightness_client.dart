@@ -263,13 +263,14 @@ final class BridgeBrightnessClient {
     if (_brightnessStates.isClosed) return null;
     final update = SystemControlProtocol.decodeBrightness(data);
     if (update == null) return null;
-    final (:monitorId, :level) = update;
+    final (:monitorId, :level, :automatic) = update;
     final pending = _pendingBrightnessReads.remove(monitorId);
     _brightnessStates.add(
       DenialBrightnessState(
         monitorId: monitorId,
         level: level,
         completesRead: pending?.isNotEmpty ?? false,
+        automatic: automatic,
       ),
     );
     if (pending != null) {
