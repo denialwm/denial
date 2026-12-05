@@ -506,6 +506,8 @@ impl WaylandFrontend {
             #[cfg(feature = "flutter")]
             flutter_repeat_key: None,
             #[cfg(feature = "flutter")]
+            cursor_entered_window: None,
+            #[cfg(feature = "flutter")]
             flutter_repeat_generation: 0,
             #[cfg(feature = "flutter")]
             flutter_repeat_token: None,

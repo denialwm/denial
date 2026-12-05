@@ -697,6 +697,9 @@ pub(super) struct WaylandFrontend {
     flutter_compose: Option<xkb::compose::State>,
     #[cfg(feature = "flutter")]
     flutter_repeat_key: Option<u32>,
+    /// The window the cursor last entered, for `layout.focusFollowsCursor`.
+    #[cfg(feature = "flutter")]
+    cursor_entered_window: Option<u64>,
     #[cfg(feature = "flutter")]
     flutter_repeat_generation: u64,
     #[cfg(feature = "flutter")]
