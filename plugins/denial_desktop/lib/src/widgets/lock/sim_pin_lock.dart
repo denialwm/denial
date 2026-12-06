@@ -4,6 +4,7 @@ import 'package:denial_desktop/src/state/reference_shell_profile.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import 'package:denial_flutter_sdk/environment.dart';
 import 'package:denial_flutter_sdk/system_services.dart';
 
 /// "Later" on the SIM keypad: the lock screen stops asking until the SIM
@@ -29,9 +30,16 @@ class SimPinDeferral extends Notifier<bool> {
 
 /// The mobile shell owes the modem a SIM PIN: the session stays on the lock
 /// screen, which shows the SIM keypad before any device credential.
+///
+/// Setting `DENIAL_NO_SIM_PIN=1` (or starting Denial with `--no-sim-pin`)
+/// suppresses the SIM PIN prompt and prevents `MobileSimLockGuard` from
+/// locking the session on a locked SIM.
 final simPinPendingProvider = Provider<bool>((ref) {
   if (ref.watch(referenceShellProfileProvider) !=
       ReferenceShellProfile.mobile) {
+    return false;
+  }
+  if (ref.watch(startupEnvironmentProvider).flag('DENIAL_NO_SIM_PIN')) {
     return false;
   }
   final network = ref.watch(mobileNetworkProvider).value;

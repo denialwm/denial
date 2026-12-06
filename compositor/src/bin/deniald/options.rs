@@ -202,6 +202,8 @@ pub(super) struct Options {
     pub(super) flutter_debug_bundle: Option<PathBuf>,
     pub(super) flutter_ui_workspace: Option<PathBuf>,
     pub(super) start_locked: bool,
+    /// Suppress the mobile shell's SIM PIN prompt and SIM-triggered session lock.
+    pub(super) no_sim_pin: bool,
     pub(super) work_area: WorkAreaOptions,
     frames: u64,
 }
@@ -244,6 +246,7 @@ impl Options {
             flutter_debug_bundle: None,
             flutter_ui_workspace: None,
             start_locked: false,
+            no_sim_pin: false,
             work_area: WorkAreaOptions::default(),
             frames: 0,
         }
@@ -281,6 +284,7 @@ impl Options {
         let mut flutter_debug_bundle = None;
         let mut flutter_ui_workspace = None;
         let mut start_locked = false;
+        let mut no_sim_pin = false;
         let mut system_bar_argument = None;
         let mut maximize_padding_argument = None;
         let mut frames = 0;
@@ -359,6 +363,7 @@ impl Options {
                 "--wayland" => wayland = true,
                 "--no-xwayland" => xwayland = false,
                 "--no-polkit-agent" => polkit_agent = false,
+                "--no-sim-pin" => no_sim_pin = true,
                 "--start-locked" => start_locked = true,
                 "--flutter-bundle" => {
                     flutter_bundle = Some(PathBuf::from(
@@ -406,6 +411,7 @@ impl Options {
                          [--wayland] \
                          [--no-xwayland] \
                          [--no-polkit-agent] \
+                         [--no-sim-pin] \
                          [--flutter-bundle PATH] \
                          [--software-rendering] \
                          [--flutter-offscreen-blit] \
@@ -563,6 +569,7 @@ impl Options {
             flutter_debug_bundle,
             flutter_ui_workspace,
             start_locked,
+            no_sim_pin,
             work_area,
             frames,
         })
@@ -1557,6 +1564,15 @@ mod tests {
 
         assert!(default.polkit_agent);
         assert!(!disabled.polkit_agent);
+    }
+
+    #[test]
+    fn sim_pin_prompt_is_on_by_default_and_can_be_disabled() {
+        let default = Options::parse_from(Vec::<String>::new()).unwrap();
+        let disabled = Options::parse_from(["--no-sim-pin".to_owned()]).unwrap();
+
+        assert!(!default.no_sim_pin);
+        assert!(disabled.no_sim_pin);
     }
 
     #[test]

@@ -509,6 +509,9 @@ fn denial_main() -> Result<(), Box<dyn Error>> {
         } else {
             std::env::remove_var(graphics_memory::OPAQUE_WINDOWS_ENV);
         }
+        if options.no_sim_pin {
+            std::env::set_var("DENIAL_NO_SIM_PIN", "1");
+        }
     }
     run(options)
 }

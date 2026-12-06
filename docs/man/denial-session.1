@@ -39,6 +39,12 @@ without starting a compositor.
 Resolve and synchronize the effective writable output state, print its path,
 and exit. This diagnostic mode does not start a compositor.
 .TP
+.B \-\-no-sim-pin
+Suppress the mobile shell's SIM PIN prompt and prevent a locked SIM from
+locking the session (also available via
+.B DENIAL_NO_SIM_PIN=1
+in a service drop-in).
+.TP
 .B \-\-start-locked
 Start with Denial's native authentication gate locked. Use this for direct or
 autologin sessions that were not authenticated by a display manager.
