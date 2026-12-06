@@ -390,7 +390,6 @@ class _FullScreenShadeState extends State<_FullScreenShade> {
               !ShadeBackdropScene.sharesBlur(context) &&
               theme.effectivePanelOpacity < 1.0,
           strength: blur,
-          separateChild: true,
           borderRadius: radius,
           child: composedShade!,
         );

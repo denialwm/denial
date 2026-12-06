@@ -201,7 +201,6 @@ class _LiquidRangeBarState extends State<LiquidRangeBar>
                         // not inside the blur's own pass.
                         child: ShellBackdropBlur(
                           grouped: BackdropGroup.of(context) != null,
-                          separateChild: true,
                           blur:
                               _motion.level < 1 &&
                               theme.effectivePanelOpacity < 1,

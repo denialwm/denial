@@ -659,7 +659,6 @@ class _QuickTileState extends State<QuickTile>
         return ShellBackdropBlur(
           grouped: BackdropGroup.of(context) != null,
           blur: !widget.active && glass && theme.effectivePanelOpacity < 1,
-          separateChild: true,
           borderRadius: BorderRadius.circular(radius),
           // The painter rounds the tile itself.
           clipUnfiltered: false,
@@ -1161,7 +1160,6 @@ class _RoundButtonState extends State<_RoundButton> {
             blur:
                 theme.transparencyMode == ShellTransparencyMode.glass &&
                 theme.effectivePanelOpacity < 1,
-            separateChild: true,
             borderRadius: radius,
             clipUnfiltered: false,
             child: surface,
