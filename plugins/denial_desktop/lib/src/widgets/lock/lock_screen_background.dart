@@ -879,60 +879,63 @@ class _LockNotifications extends ConsumerWidget {
           physics: const NeverScrollableScrollPhysics(),
           // Above the clock, the newest card sits next to it.
           reverse: above,
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              // The media card sits next to the clock.
-              if (media && !above)
-                _LockMediaCard(
-                  showDetails: !hidden,
-                  fade: fade,
-                  onOpen: () => onOpen(mediaPlayerOpenKey),
-                ),
-              for (final group in above ? groups.reversed : groups)
-                Padding(
-                  key: ValueKey(group.key),
-                  padding: EdgeInsets.fromLTRB(
-                    metrics.visual(MobileNotificationCard.horizontalMargin),
-                    0,
-                    metrics.visual(MobileNotificationCard.horizontalMargin),
-                    metrics.visual(MobileNotificationMetrics.rowSpacing),
+          child: BackdropGroup(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                // The media card sits next to the clock.
+                if (media && !above)
+                  _LockMediaCard(
+                    showDetails: !hidden,
+                    fade: fade,
+                    onOpen: () => onOpen(mediaPlayerOpenKey),
                   ),
-                  // Swiped aside, it leaves the history; a swipe up still
-                  // opens the phone.
-                  child: Dismissible(
+                for (final group in above ? groups.reversed : groups)
+                  Padding(
                     key: ValueKey(group.key),
-                    direction: group.clearable
-                        ? MobileUiMetrics.notificationDismissDirection(context)
-                        : DismissDirection.none,
-                    confirmDismiss: (_) async {
-                      // The controller drops the rows when it can.
-                      notifications.dismissGroupFromHistory(group.key);
-                      return false;
-                    },
-                    child: _LockNotificationPress(
-                      onTap: () {
-                        ref.read(hapticsServiceProvider).pulse();
-                        onOpen(group.key);
+                    padding: EdgeInsets.fromLTRB(
+                      metrics.visual(MobileNotificationCard.horizontalMargin),
+                      0,
+                      metrics.visual(MobileNotificationCard.horizontalMargin),
+                      metrics.visual(MobileNotificationMetrics.rowSpacing),
+                    ),
+                    // Swiped aside, it leaves the history; a swipe up still
+                    // opens the phone.
+                    child: Dismissible(
+                      key: ValueKey(group.key),
+                      direction: group.clearable
+                          ? MobileUiMetrics.notificationDismissDirection(context)
+                          : DismissDirection.none,
+                      confirmDismiss: (_) async {
+                        // The controller drops the rows when it can.
+                        notifications.dismissGroupFromHistory(group.key);
+                        return false;
                       },
-                      child: MobileNotificationCard(
-                        notification: group.newest.notification,
-                        group: group,
-                        interactive: false,
-                        previewMode: state.lockPreview,
-                        fade: fade,
+                      child: _LockNotificationPress(
+                        onTap: () {
+                          ref.read(hapticsServiceProvider).pulse();
+                          onOpen(group.key);
+                        },
+                        child: MobileNotificationCard(
+                          notification: group.newest.notification,
+                          group: group,
+                          interactive: false,
+                          previewMode: state.lockPreview,
+                          groupedBackdrop: true,
+                          fade: fade,
+                        ),
                       ),
                     ),
                   ),
-                ),
-              if (media && above)
-                _LockMediaCard(
-                  showDetails: !hidden,
-                  fade: fade,
-                  onOpen: () => onOpen(mediaPlayerOpenKey),
-                ),
-            ],
+                if (media && above)
+                  _LockMediaCard(
+                    showDetails: !hidden,
+                    fade: fade,
+                    onOpen: () => onOpen(mediaPlayerOpenKey),
+                  ),
+              ],
+            ),
           ),
         ),
       ),
@@ -976,6 +979,7 @@ class _LockMediaCard extends ConsumerWidget {
         child: MobileMediaCard(
           playback: playback,
           showDetails: showDetails,
+          groupedBackdrop: true,
           fade: fade,
         ),
       ),
