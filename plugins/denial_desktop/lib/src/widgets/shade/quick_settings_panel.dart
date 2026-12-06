@@ -303,21 +303,19 @@ class _FullScreenShadeState extends State<_FullScreenShade> {
                         (1 - ShadeBackdropScene.dim.a),
               )
         : null;
-    final background = AnimatedBuilder(
-      animation: progress,
-      child: DecoratedBox(
-        decoration: backing != null
-            ? BoxDecoration(color: backing)
-            : BoxDecoration(
-                gradient: theme.panelGradient(
-                  context.shellColors.panelBackground,
-                  context.shellColors.panelBackgroundBottom,
+    final background = FadeTransition(
+      opacity: progress.drive(_blurFraction),
+      child: RepaintBoundary(
+        child: DecoratedBox(
+          decoration: backing != null
+              ? BoxDecoration(color: backing)
+              : BoxDecoration(
+                  gradient: theme.panelGradient(
+                    context.shellColors.panelBackground,
+                    context.shellColors.panelBackgroundBottom,
+                  ),
                 ),
-              ),
-      ),
-      builder: (context, background) => Opacity(
-        opacity: ColorOsShadeMotion.blurFraction(progress.value),
-        child: background,
+        ),
       ),
     );
     final cache = _frostedShadeBackdrop(context);

@@ -3764,7 +3764,7 @@ impl Frame {
                     if g.is_plain_flat() {
                         use_pipeline(glass_flat);
                         d.cmd_draw(command, 4, 1, 0, record);
-                    } else if let Some(interior) = g.flat_interior_rect() {
+                    } else if let Some(interior) = g.flat_interior_rect(clips) {
                         let outer =
                             intersect_rect(rect(g.output_bounds((width, height))), pass_area);
                         let inner = intersect_rect(rect(interior), outer);

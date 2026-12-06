@@ -94,7 +94,9 @@ class _HomePagerState extends State<HomePager> {
       _pagesGeometry = geometry;
     }
     return _pages[page] ??= _KeptAlivePage(
-      child: HomeGridPage(slots: slots, page: page, geometry: geometry),
+      child: RepaintBoundary(
+        child: HomeGridPage(slots: slots, page: page, geometry: geometry),
+      ),
     );
   }
 
@@ -161,11 +163,13 @@ class _HomePagerState extends State<HomePager> {
                   fit: StackFit.expand,
                   children: [
                     pager,
-                    HomeGridPage(
-                      slots: slots,
-                      page: 0,
-                      geometry: geometry,
-                      bottomRow: true,
+                    RepaintBoundary(
+                      child: HomeGridPage(
+                        slots: slots,
+                        page: 0,
+                        geometry: geometry,
+                        bottomRow: true,
+                      ),
                     ),
                   ],
                 )

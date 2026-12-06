@@ -49,6 +49,21 @@ impl ClipRecord {
             path: [0; 4],
         }
     }
+
+    pub(super) fn rrect(rect: [f32; 4], radii_top: [f32; 4], radii_bottom: [f32; 4]) -> Self {
+        Self {
+            radii_top,
+            radii_bottom,
+            ..Self::rect(rect)
+        }
+    }
+
+    pub(super) fn path_clip(bounds: [f32; 4], first: u32, count: u32) -> Self {
+        Self {
+            path: [first, count, 0, 1],
+            ..Self::rect(bounds)
+        }
+    }
 }
 
 /// One draw; std430 layout of `Draw` in `shaders/draw.glsl`.
@@ -1399,63 +1414,191 @@ impl Glass {
         self.mode != MODE_GLASS && self.clip_count == 0 && self.shaped_blur == 0
     }
 
-    /// Integer target-pixel rectangle strictly inside an unclipped axis-aligned
-    /// glass material's flat interior (no refraction, rim light or edge AA),
-    /// eligible for `GlassFlat` while up to four disjoint border strips use
-    /// full `Glass`. Returns `None` when the interior is too small to amortize
-    /// the extra border draws or the material is clipped/rotated.
-    pub(super) fn flat_interior_rect(&self) -> Option<[i32; 4]> {
-        if self.mode != MODE_GLASS || self.clip_count != 0 || self.shaped_blur != 0 {
+    /// Integer target-pixel rectangle strictly inside an axis-aligned material's
+    /// flat interior (no refraction, rim light, edge AA, or partial clip
+    /// coverage), eligible for `GlassFlat` while up to four disjoint border
+    /// strips use full `Glass`. Supports unclipped glass as well as glass or
+    /// plain blurs clipped by axis-aligned rectangles or rounded rectangles
+    /// (such as rounded bottom shade panels). Returns `None` when the safe
+    /// interior is too small to amortize the extra border draws or any clip is
+    /// a path/rotated/projective transform.
+    pub(super) fn flat_interior_rect(&self, clips: &[ClipRecord]) -> Option<[i32; 4]> {
+        if self.shaped_blur != 0 {
             return None;
         }
-        let ax = self.to_material0[0];
-        let ay = self.to_material1[1];
-        if self.to_material0[1].abs() > 1e-6
-            || self.to_material1[0].abs() > 1e-6
-            || ax.abs() <= 1e-6
-            || ay.abs() <= 1e-6
-        {
-            return None;
-        }
-        let [ix, iy, rx, ry] = self.interior;
-        if ix <= 0.0 || iy <= 0.0 {
-            return None;
-        }
-        // The cross-shaped flat interior satisfies |dx| <= ix, |dy| <= iy, and
-        // (|dx| <= rx || |dy| <= ry). Pick whichever axis-aligned rectangle
-        // inscribed in that cross has larger area.
-        let (hx_a, hy_a) = (ix.min(rx), iy);
-        let (hx_b, hy_b) = (ix, iy.min(ry));
-        let area_a = if hx_a > 0.0 && hy_a > 0.0 {
-            hx_a * hy_a
+        let (mut l, mut t, mut r, mut b) = if self.mode == MODE_GLASS {
+            let ax = self.to_material0[0];
+            let ay = self.to_material1[1];
+            if self.to_material0[1].abs() > 1e-6
+                || self.to_material1[0].abs() > 1e-6
+                || ax.abs() <= 1e-6
+                || ay.abs() <= 1e-6
+            {
+                return None;
+            }
+            let [ix, iy, rx, ry] = self.interior;
+            if ix <= 0.0 || iy <= 0.0 {
+                return None;
+            }
+            // The cross-shaped flat interior satisfies |dx| <= ix, |dy| <= iy,
+            // and (|dx| <= rx || |dy| <= ry). Pick whichever axis-aligned
+            // rectangle inscribed in that cross has larger area.
+            let (hx_a, hy_a) = (ix.min(rx), iy);
+            let (hx_b, hy_b) = (ix, iy.min(ry));
+            let area_a = if hx_a > 0.0 && hy_a > 0.0 {
+                hx_a * hy_a
+            } else {
+                0.0
+            };
+            let area_b = if hx_b > 0.0 && hy_b > 0.0 {
+                hx_b * hy_b
+            } else {
+                0.0
+            };
+            let (hw, hh) = if area_b > area_a {
+                (hx_b, hy_b)
+            } else {
+                (hx_a, hy_a)
+            };
+            if hw <= 0.0 || hh <= 0.0 {
+                return None;
+            }
+            let cx = self.half_size_light[0];
+            let cy = self.half_size_light[1];
+            let bx = self.to_material0[2];
+            let by = self.to_material1[2];
+            let tx0 = (cx - hw - bx) / ax;
+            let tx1 = (cx + hw - bx) / ax;
+            let ty0 = (cy - hh - by) / ay;
+            let ty1 = (cy + hh - by) / ay;
+            (
+                tx0.min(tx1).max(self.quad[0]),
+                ty0.min(ty1).max(self.quad[1]),
+                tx0.max(tx1).min(self.quad[2]),
+                ty0.max(ty1).min(self.quad[3]),
+            )
         } else {
-            0.0
+            (self.quad[0], self.quad[1], self.quad[2], self.quad[3])
         };
-        let area_b = if hx_b > 0.0 && hy_b > 0.0 {
-            hx_b * hy_b
-        } else {
-            0.0
-        };
-        let (hw, hh) = if area_b > area_a {
-            (hx_b, hy_b)
-        } else {
-            (hx_a, hy_a)
-        };
-        if hw <= 0.0 || hh <= 0.0 {
-            return None;
+
+        if self.clip_count > 0 {
+            let start = self.clip_first as usize;
+            let end = start.checked_add(self.clip_count as usize)?;
+            let run = clips.get(start..end)?;
+            for clip in run {
+                if clip.path[3] != 0 {
+                    return None;
+                }
+                let m = [clip.m0, clip.m1, clip.m2];
+                let mul = |row: usize, col: usize| {
+                    m[row][0] * self.scene[0][col]
+                        + m[row][1] * self.scene[1][col]
+                        + m[row][2] * self.scene[2][col]
+                };
+                let t20 = mul(2, 0);
+                let t21 = mul(2, 1);
+                let t22 = mul(2, 2);
+                if t20.abs() > 1e-6 || t21.abs() > 1e-6 || t22 <= 1e-6 {
+                    return None;
+                }
+                let inv_w = 1.0 / t22;
+                let t00 = mul(0, 0) * inv_w;
+                let t01 = mul(0, 1) * inv_w;
+                let t02 = mul(0, 2) * inv_w;
+                let t10 = mul(1, 0) * inv_w;
+                let t11 = mul(1, 1) * inv_w;
+                let t12 = mul(1, 2) * inv_w;
+
+                let upright = t01.abs() <= 1e-6
+                    && t10.abs() <= 1e-6
+                    && t00.abs() > 1e-6
+                    && t11.abs() > 1e-6;
+                let turned = t00.abs() <= 1e-6
+                    && t11.abs() <= 1e-6
+                    && t01.abs() > 1e-6
+                    && t10.abs() > 1e-6;
+                if !upright && !turned {
+                    return None;
+                }
+
+                // Maps a clip-space rectangle [qx0, qy0, qx1, qy1] back to
+                // target pixels and intersects it with [l, t, r, b].
+                let intersect_clip = |qx0: f32, qy0: f32, qx1: f32, qy1: f32| -> Option<[f32; 4]> {
+                    if qx1 <= qx0 || qy1 <= qy0 {
+                        return None;
+                    }
+                    let (x0, x1, y0, y1) = if upright {
+                        (
+                            (qx0 - t02) / t00,
+                            (qx1 - t02) / t00,
+                            (qy0 - t12) / t11,
+                            (qy1 - t12) / t11,
+                        )
+                    } else {
+                        (
+                            (qy0 - t12) / t10,
+                            (qy1 - t12) / t10,
+                            (qx0 - t02) / t01,
+                            (qx1 - t02) / t01,
+                        )
+                    };
+                    let nl = l.max(x0.min(x1));
+                    let nt = t.max(y0.min(y1));
+                    let nr = r.min(x0.max(x1));
+                    let nb = b.min(y0.max(y1));
+                    (nr > nl && nb > nt).then_some([nl, nt, nr, nb])
+                };
+
+                let [cl, ct, cr, cb] = clip.rect;
+                let sx = if upright { t00.abs() } else { t01.abs() };
+                let sy = if upright { t11.abs() } else { t10.abs() };
+                let hard = clip.radii_top == [0.0; 4] && clip.radii_bottom == [0.0; 4];
+                let next = if hard {
+                    // Inset by 1 target pixel in clip units so every pixel
+                    // centre strictly satisfies q.x in [cl, cr) and q.y in [ct, cb).
+                    intersect_clip(cl + sx, ct + sy, cr - sx, cb - sy)?
+                } else {
+                    // Two target pixels clear of both straight edges and corner
+                    // boxes guarantees fwidth(distance) across 2x2 quads stays
+                    // in the flat distance region with clipCoverage == 1.0.
+                    let margin = 2.0 * (sx + sy);
+                    let top_r = clip.radii_top[1].max(clip.radii_top[3]);
+                    let bot_r = clip.radii_bottom[1].max(clip.radii_bottom[3]);
+                    let left_r = clip.radii_top[0].max(clip.radii_bottom[2]);
+                    let right_r = clip.radii_top[2].max(clip.radii_bottom[0]);
+                    let horiz = intersect_clip(
+                        cl + margin,
+                        ct + top_r + margin,
+                        cr - margin,
+                        cb - bot_r - margin,
+                    );
+                    let vert = intersect_clip(
+                        cl + left_r + margin,
+                        ct + margin,
+                        cr - right_r - margin,
+                        cb - margin,
+                    );
+                    let area = |rect: Option<[f32; 4]>| {
+                        rect.map_or(0.0, |[x0, y0, x1, y1]| (x1 - x0) * (y1 - y0))
+                    };
+                    match (horiz, vert) {
+                        (Some(h), Some(v)) if area(Some(v)) > area(Some(h)) => v,
+                        (Some(h), _) => h,
+                        (None, Some(v)) => v,
+                        (None, None) => return None,
+                    }
+                };
+                l = next[0];
+                t = next[1];
+                r = next[2];
+                b = next[3];
+            }
         }
-        let cx = self.half_size_light[0];
-        let cy = self.half_size_light[1];
-        let bx = self.to_material0[2];
-        let by = self.to_material1[2];
-        let tx0 = (cx - hw - bx) / ax;
-        let tx1 = (cx + hw - bx) / ax;
-        let ty0 = (cy - hh - by) / ay;
-        let ty1 = (cy + hh - by) / ay;
-        let left = tx0.min(tx1).max(self.quad[0]).ceil() as i32;
-        let right = tx0.max(tx1).min(self.quad[2]).floor() as i32;
-        let top = ty0.min(ty1).max(self.quad[1]).ceil() as i32;
-        let bottom = ty0.max(ty1).min(self.quad[3]).floor() as i32;
+
+        let left = l.ceil() as i32;
+        let right = r.floor() as i32;
+        let top = t.ceil() as i32;
+        let bottom = b.floor() as i32;
         let w = right - left;
         let h = bottom - top;
         if w <= 0 || h <= 0 || (w as i64) * (h as i64) < 64 * 64 {

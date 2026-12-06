@@ -663,11 +663,13 @@ class _QuickTileState extends State<QuickTile>
           borderRadius: BorderRadius.circular(radius),
           // The painter rounds the tile itself.
           clipUnfiltered: false,
-          child: CustomPaint(
-            painter: _TileSurfacePainter(_pour, colors, radius),
-            child: Stack(
-              fit: StackFit.expand,
-              children: [layer(off, false, dry), layer(on, true, wet)],
+          child: RepaintBoundary(
+            child: CustomPaint(
+              painter: _TileSurfacePainter(_pour, colors, radius),
+              child: Stack(
+                fit: StackFit.expand,
+                children: [layer(off, false, dry), layer(on, true, wet)],
+              ),
             ),
           ),
         );
