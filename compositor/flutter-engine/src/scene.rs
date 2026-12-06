@@ -74,6 +74,7 @@ pub const ENTRY_WINDOW: u32 = 3;
 pub const ENTRY_MATERIAL_BEGIN: u32 = 4;
 pub const ENTRY_MATERIAL_END: u32 = 5;
 pub const ENTRY_WINDOW_MATERIAL: u32 = 6;
+pub const ENTRY_DIRECT: u32 = 7;
 
 /// `kDenialFlutterPlatformViewMutationTypeClipPath`.
 const MUTATION_CLIP_PATH: sys::FlutterPlatformViewMutationType = 0x4450_0001;
@@ -108,6 +109,125 @@ impl Sampling {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DirectClip {
+    pub kind: u32,
+    pub even_odd: u32,
+    pub edge_first: u32,
+    pub edge_count: u32,
+    pub rect: [f32; 4],
+    pub radii: [f32; 8],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DirectGradStop {
+    pub rgba: [f32; 4],
+    pub stop: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DirectShape {
+    pub kind: u32,
+    pub aa: u32,
+    pub even_odd: u32,
+    pub tile_mode: u32,
+    pub clip_first: u32,
+    pub clip_count: u32,
+    pub grad_first: u32,
+    pub grad_count: u32,
+    pub edge_first: u32,
+    pub edge_count: u32,
+    pub rect: [f32; 4],
+    pub radii: [f32; 8],
+    pub rgba: [f32; 4],
+    pub stroke_width: f32,
+    pub blur_sigma: f32,
+    pub opacity: f32,
+    pub grad_pts: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DirectTexQuad {
+    pub mode: u32,
+    pub image_idx: u32,
+    pub nearest: u32,
+    pub strict: u32,
+    pub clip_first: u32,
+    pub clip_count: u32,
+    pub use_alpha_channel: u32,
+    pub gamma_correct: u32,
+    pub dst: [f32; 4],
+    pub src: [f32; 4],
+    pub rgba: [f32; 4],
+    pub blur_sigma: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct DirectImage {
+    pub image: u64,
+    pub image_view: u64,
+    pub format: u32,
+    pub layout: u32,
+    pub width: u32,
+    pub height: u32,
+    pub content_id: u64,
+    pub retain: Option<unsafe extern "C" fn(*mut c_void) -> *mut c_void>,
+    pub release: Option<unsafe extern "C" fn(*mut c_void)>,
+    pub user_data: *mut c_void,
+}
+
+impl PartialEq for DirectImage {
+    fn eq(&self, other: &Self) -> bool {
+        self.image == other.image
+            && self.image_view == other.image_view
+            && self.format == other.format
+            && self.layout == other.layout
+            && self.width == other.width
+            && self.height == other.height
+            && self.content_id == other.content_id
+    }
+}
+
+// SAFETY: `DirectImage` pointers are only read synchronously during `stage` on
+// the raster thread while the engine's scene arrays are alive.
+unsafe impl Send for DirectImage {}
+unsafe impl Sync for DirectImage {}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DirectStep {
+    pub is_tex: u32,
+    pub image_idx: u32,
+    pub nearest: u32,
+    pub first: u32,
+    pub count: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct RawDirectSlice {
+    pub struct_size: usize,
+    pub shape_count: usize,
+    pub shapes: *const DirectShape,
+    pub grad_stop_count: usize,
+    pub grad_stops: *const DirectGradStop,
+    pub clip_count: usize,
+    pub clips: *const DirectClip,
+    pub edge_count: usize,
+    pub edges: *const [f32; 4],
+    pub tex_quad_count: usize,
+    pub tex_quads: *const DirectTexQuad,
+    pub image_count: usize,
+    pub images: *const DirectImage,
+    pub step_count: usize,
+    pub steps: *const DirectStep,
+}
+
+#[repr(C)]
 #[derive(Clone, Copy)]
 pub(crate) struct RawEntry {
     pub struct_size: usize,
@@ -136,6 +256,7 @@ pub(crate) struct RawEntry {
     pub material: *const RawMaterial,
     pub clip_path_count: usize,
     pub clip_paths: *const RawClipPath,
+    pub direct: *const RawDirectSlice,
 }
 
 /// `DenialFlutterClipPath`.
@@ -524,6 +645,16 @@ pub enum SceneEntry {
     },
     /// Closes the innermost open material.
     MaterialEnd,
+    /// Direct-drawn UI slice rendered straight into scanout by Stagecraft.
+    Direct {
+        shapes: std::ops::Range<usize>,
+        grad_stops: std::ops::Range<usize>,
+        clips: std::ops::Range<usize>,
+        edges: std::ops::Range<usize>,
+        tex_quads: std::ops::Range<usize>,
+        images: std::ops::Range<usize>,
+        steps: std::ops::Range<usize>,
+    },
 }
 
 /// One staged output frame. Kept by the embedder and refilled every frame,
@@ -543,6 +674,13 @@ pub struct Scene {
     /// along x are left out; they never cross a row.
     pub path_edges: Vec<[f32; 4]>,
     pub rewritten: Vec<SliceKey>,
+    pub direct_shapes: Vec<DirectShape>,
+    pub direct_grad_stops: Vec<DirectGradStop>,
+    pub direct_clips: Vec<DirectClip>,
+    pub direct_edges: Vec<[f32; 4]>,
+    pub direct_tex_quads: Vec<DirectTexQuad>,
+    pub direct_images: Vec<DirectImage>,
+    pub direct_steps: Vec<DirectStep>,
 }
 
 impl Default for Scene {
@@ -559,6 +697,13 @@ impl Default for Scene {
             clips: Vec::new(),
             path_edges: Vec::new(),
             rewritten: Vec::new(),
+            direct_shapes: Vec::new(),
+            direct_grad_stops: Vec::new(),
+            direct_clips: Vec::new(),
+            direct_edges: Vec::new(),
+            direct_tex_quads: Vec::new(),
+            direct_images: Vec::new(),
+            direct_steps: Vec::new(),
         }
     }
 }
@@ -720,6 +865,13 @@ unsafe fn copy_scene(raw: &RawScene, scene: &mut Scene) -> bool {
     scene.clips.clear();
     scene.path_edges.clear();
     scene.rewritten.clear();
+    scene.direct_shapes.clear();
+    scene.direct_grad_stops.clear();
+    scene.direct_clips.clear();
+    scene.direct_edges.clear();
+    scene.direct_tex_quads.clear();
+    scene.direct_images.clear();
+    scene.direct_steps.clear();
     scene.view_id = raw.view_id;
     scene.ticket = raw.ticket;
     scene.revision = raw.scene_revision;
@@ -730,21 +882,77 @@ unsafe fn copy_scene(raw: &RawScene, scene: &mut Scene) -> bool {
     scene
         .rewritten
         .extend_from_slice(unsafe { borrowed(raw.rewritten, raw.rewritten_count) });
-    // The engine's entry stride must be this build's before the array is
-    // read as RawEntry at all.
-    // SAFETY: upheld by the caller; struct_size leads every layout.
-    if raw.entry_count > 0
-        && (raw.entries.is_null()
-            || unsafe { raw.entries.cast::<usize>().read() } != std::mem::size_of::<RawEntry>())
-    {
+    if raw.entry_count > 0 && raw.entries.is_null() {
         return false;
     }
-    // SAFETY: upheld by the caller, with the stride checked above.
-    for entry in unsafe { borrowed(raw.entries, raw.entry_count) } {
-        if entry.struct_size != std::mem::size_of::<RawEntry>() {
+    const V1_ENTRY_SIZE: usize = std::mem::offset_of!(RawEntry, direct);
+    let entry_stride = if raw.entry_count > 0 {
+        let first_size = unsafe { raw.entries.cast::<usize>().read() };
+        if first_size != V1_ENTRY_SIZE && first_size != std::mem::size_of::<RawEntry>() {
             return false;
         }
+        first_size
+    } else {
+        std::mem::size_of::<RawEntry>()
+    };
+    for idx in 0..raw.entry_count {
+        let mut entry = unsafe { std::mem::zeroed::<RawEntry>() };
+        unsafe {
+            let src = raw.entries.cast::<u8>().add(idx * entry_stride);
+            let sz = src.cast::<usize>().read();
+            if sz != entry_stride {
+                return false;
+            }
+            std::ptr::copy_nonoverlapping(src, std::ptr::from_mut(&mut entry).cast::<u8>(), sz);
+        }
+        let entry = &entry;
         match entry.kind {
+            ENTRY_DIRECT => {
+                if entry.direct.is_null() {
+                    return false;
+                }
+                let raw_direct = unsafe { &*entry.direct };
+                if raw_direct.struct_size != std::mem::size_of::<RawDirectSlice>() {
+                    return false;
+                }
+                let shapes_start = scene.direct_shapes.len();
+                scene.direct_shapes.extend_from_slice(unsafe {
+                    borrowed(raw_direct.shapes, raw_direct.shape_count)
+                });
+                let grad_start = scene.direct_grad_stops.len();
+                scene.direct_grad_stops.extend_from_slice(unsafe {
+                    borrowed(raw_direct.grad_stops, raw_direct.grad_stop_count)
+                });
+                let clips_start = scene.direct_clips.len();
+                scene.direct_clips.extend_from_slice(unsafe {
+                    borrowed(raw_direct.clips, raw_direct.clip_count)
+                });
+                let edges_start = scene.direct_edges.len();
+                scene.direct_edges.extend_from_slice(unsafe {
+                    borrowed(raw_direct.edges, raw_direct.edge_count)
+                });
+                let tex_start = scene.direct_tex_quads.len();
+                scene.direct_tex_quads.extend_from_slice(unsafe {
+                    borrowed(raw_direct.tex_quads, raw_direct.tex_quad_count)
+                });
+                let img_start = scene.direct_images.len();
+                scene.direct_images.extend_from_slice(unsafe {
+                    borrowed(raw_direct.images, raw_direct.image_count)
+                });
+                let steps_start = scene.direct_steps.len();
+                scene.direct_steps.extend_from_slice(unsafe {
+                    borrowed(raw_direct.steps, raw_direct.step_count)
+                });
+                scene.entries.push(SceneEntry::Direct {
+                    shapes: shapes_start..scene.direct_shapes.len(),
+                    grad_stops: grad_start..scene.direct_grad_stops.len(),
+                    clips: clips_start..scene.direct_clips.len(),
+                    edges: edges_start..scene.direct_edges.len(),
+                    tex_quads: tex_start..scene.direct_tex_quads.len(),
+                    images: img_start..scene.direct_images.len(),
+                    steps: steps_start..scene.direct_steps.len(),
+                });
+            }
             ENTRY_SLICE => {
                 let first = scene.blits.len();
                 // SAFETY: upheld by the caller.
@@ -875,7 +1083,15 @@ mod tests {
         assert_eq!(std::mem::size_of::<SliceKey>(), 16);
         assert_eq!(std::mem::size_of::<SliceWriter>(), 40);
         assert_eq!(std::mem::size_of::<SliceBlit>(), 64);
-        assert_eq!(std::mem::size_of::<RawEntry>(), 360);
+        assert_eq!(std::mem::size_of::<RawEntry>(), 368);
+        assert_eq!(std::mem::offset_of!(RawEntry, direct), 360);
+        assert_eq!(std::mem::size_of::<DirectClip>(), 64);
+        assert_eq!(std::mem::size_of::<DirectGradStop>(), 20);
+        assert_eq!(std::mem::size_of::<DirectShape>(), 132);
+        assert_eq!(std::mem::size_of::<DirectTexQuad>(), 84);
+        assert_eq!(std::mem::size_of::<DirectImage>(), 64);
+        assert_eq!(std::mem::size_of::<DirectStep>(), 20);
+        assert_eq!(std::mem::size_of::<RawDirectSlice>(), 120);
         assert_eq!(std::mem::offset_of!(RawEntry, material), 336);
         assert_eq!(std::mem::offset_of!(RawEntry, clip_paths), 352);
         assert_eq!(std::mem::size_of::<RawClipPath>(), 40);

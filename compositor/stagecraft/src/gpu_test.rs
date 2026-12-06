@@ -221,6 +221,10 @@ fn empty_staged(view_id: i64) -> super::Staged {
         glasses: Vec::new(),
         clips: Vec::new(),
         edges: Vec::new(),
+        shapes: Vec::new(),
+        grad_stops: Vec::new(),
+        tex_quads: Vec::new(),
+        direct_ndc: [[0.0; 4]; 2],
         steps: Vec::new(),
         backdrop_tokens: Vec::new(),
         engine_tokens: Vec::new(),
@@ -2482,7 +2486,7 @@ fn a_draw_split_around_a_cover_draws_the_same_pixels() {
         .iter()
         .map(|step| match step {
             Step::Draws(batch) => batch.count,
-            Step::Material(_) => 0,
+            Step::Material(_) | Step::Shapes { .. } | Step::TexQuads { .. } => 0,
         })
         .sum();
     assert_eq!(drawn, 5);
@@ -4741,4 +4745,518 @@ fn sliding_flat_glass_and_solid_backdrop_keeps_interior_fingerprint() {
     ga.glass.hash_flat_interior(42, &mut hga);
     gb.glass.hash_flat_interior(42, &mut hgb);
     assert_eq!(hga.finish(), hgb.finish(), "sliding flat glass must keep interior hash");
+}
+
+/// Impeller Vulkan vs Stagecraft Vulkan differential pixel & GPU timing
+/// validation for Phase 1 & 2 direct-draw ops.
+///
+/// Run:
+/// 1. `VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/radeon_icd.x86_64.json /mnt/exty/denial-flutter-fork-3.44.7/engine/src/out/denial_host_debug/denial_dl_golden_bench /tmp/denial_op_golden.bin`
+/// 2. `DENIAL_COMPOSER_TEST_NODE=/dev/dri/renderD129 DENIAL_COMPOSER_GPU_TIMING=1 cargo test --manifest-path denial/compositor/Cargo.toml -p denial-stagecraft op_golden_differential_and_timing -- --ignored --nocapture`
+#[test]
+#[ignore]
+fn op_golden_differential_and_timing() {
+    let path = std::env::var("DENIAL_OP_GOLDEN_BIN")
+        .unwrap_or_else(|_| "/tmp/denial_op_golden.bin".to_string());
+    let data = std::fs::read(&path).unwrap_or_else(|e| {
+        panic!("Cannot read Impeller golden bundle at {path}: {e}");
+    });
+
+    struct Reader<'a> {
+        buf: &'a [u8],
+        pos: usize,
+    }
+    impl<'a> Reader<'a> {
+        fn u32(&mut self) -> u32 {
+            let v = u32::from_le_bytes(self.buf[self.pos..self.pos + 4].try_into().unwrap());
+            self.pos += 4;
+            v
+        }
+        fn f32(&mut self) -> f32 {
+            let v = f32::from_le_bytes(self.buf[self.pos..self.pos + 4].try_into().unwrap());
+            self.pos += 4;
+            v
+        }
+        fn f64(&mut self) -> f64 {
+            let v = f64::from_le_bytes(self.buf[self.pos..self.pos + 8].try_into().unwrap());
+            self.pos += 8;
+            v
+        }
+        fn bytes(&mut self, n: usize) -> &'a [u8] {
+            let s = &self.buf[self.pos..self.pos + n];
+            self.pos += n;
+            s
+        }
+    }
+
+    let mut r = Reader { buf: &data, pos: 0 };
+    assert_eq!(r.u32(), 0x444C_4732u32, "unexpected golden bundle magic (DLG2)");
+    let num_cases = r.u32() as usize;
+
+    let fd = node();
+    let gpu = Gpu::new(fd.as_fd()).expect("Stagecraft device");
+    let gbm = GbmDevice::new(DrmDeviceFd::new(smithay::utils::DeviceFd::from(fd))).expect("GBM");
+    let mut frame = Frame::new(&gpu).expect("Stagecraft frame");
+
+    println!();
+    println!(
+        "{:<34} | {:>5} | {:>7} {:>6} {:>6} {:>6} | {:>8} {:>8} {:>7} | {:>8} {:>8} {:>6}",
+        "Case",
+        "Ops",
+        "IntMax",
+        "MaxDf",
+        ">2px%",
+        "RMSE",
+        "ImpCPU",
+        "ScCPU",
+        "CPUx",
+        "ImpSync",
+        "ScSync",
+        "ScGPU"
+    );
+    println!("{}", "-".repeat(126));
+
+    let mut failures: Vec<String> = Vec::new();
+    let mut total_imp_cpu = 0.0f64;
+    let mut total_sc_cpu = 0.0f64;
+    let mut total_imp_sync = 0.0f64;
+    let mut total_sc_sync = 0.0f64;
+    let mut total_sc_gpu = 0.0f64;
+
+    for _ in 0..num_cases {
+        let name_len = r.u32() as usize;
+        let name = std::str::from_utf8(r.bytes(name_len)).unwrap().to_string();
+        let width = r.u32();
+        let height = r.u32();
+        let imp_cpu_us = r.f64();
+        let imp_sync_us = r.f64();
+
+        let n_shapes = r.u32() as usize;
+        let mut raw_shapes = Vec::with_capacity(n_shapes);
+        for _ in 0..n_shapes {
+            let kind = r.u32();
+            let aa = r.u32() != 0;
+            let even_odd = r.u32() != 0;
+            let tile_mode = r.u32();
+            let clip_first = r.u32();
+            let clip_count = r.u32();
+            let grad_first = r.u32();
+            let grad_count = r.u32();
+            let edge_first = r.u32();
+            let edge_count = r.u32();
+            let rect = [r.f32(), r.f32(), r.f32(), r.f32()];
+            let radii = [
+                [r.f32(), r.f32()],
+                [r.f32(), r.f32()],
+                [r.f32(), r.f32()],
+                [r.f32(), r.f32()],
+            ];
+            let rgba = [r.f32(), r.f32(), r.f32(), r.f32()];
+            let stroke_width = r.f32();
+            let blur_sigma = r.f32();
+            let opacity = r.f32();
+            let grad_pts = [r.f32(), r.f32(), r.f32(), r.f32()];
+            raw_shapes.push((
+                kind,
+                aa,
+                even_odd,
+                tile_mode,
+                clip_first,
+                clip_count,
+                grad_first,
+                grad_count,
+                edge_first,
+                edge_count,
+                rect,
+                radii,
+                rgba,
+                stroke_width,
+                blur_sigma,
+                opacity,
+                grad_pts,
+            ));
+        }
+
+        let n_stops = r.u32() as usize;
+        let mut raw_stops = Vec::with_capacity(n_stops);
+        for _ in 0..n_stops {
+            let rgba = [r.f32(), r.f32(), r.f32(), r.f32()];
+            let stop = r.f32();
+            raw_stops.push((stop, rgba));
+        }
+
+        let n_clips = r.u32() as usize;
+        let mut clips = Vec::with_capacity(n_clips);
+        for _ in 0..n_clips {
+            let kind = r.u32();
+            let even_odd = r.u32() != 0;
+            let edge_first = r.u32();
+            let edge_count = r.u32();
+            let rect = [r.f32(), r.f32(), r.f32(), r.f32()];
+            let rt = [r.f32(), r.f32(), r.f32(), r.f32()];
+            let rb = [r.f32(), r.f32(), r.f32(), r.f32()];
+            clips.push(match kind {
+                0 => record::ClipRecord::rect(rect),
+                1 => record::ClipRecord::rrect(rect, rt, rb),
+                2 => record::ClipRecord::oval(rect),
+                _ => record::ClipRecord::path_clip_fill(rect, edge_first, edge_count, even_odd),
+            });
+        }
+
+        let n_edges = r.u32() as usize;
+        let mut edges = Vec::with_capacity(n_edges);
+        for _ in 0..n_edges {
+            edges.push([r.f32(), r.f32(), r.f32(), r.f32()]);
+        }
+
+        let n_textures = r.u32() as usize;
+        let mut tex_images: Vec<(GbmBuffer, Arc<Image>)> = Vec::with_capacity(n_textures);
+        for _ in 0..n_textures {
+            let tw = r.u32();
+            let th = r.u32();
+            let rgba = r.bytes((tw as usize) * (th as usize) * 4);
+            let bo = gbm
+                .create_buffer_object_with_modifiers::<()>(
+                    tw,
+                    th,
+                    Fourcc::Abgr8888,
+                    [Modifier::Linear].into_iter(),
+                )
+                .expect("linear ABGR8888 texture");
+            let mut buf = GbmBuffer::from_bo(bo, false);
+            buf.map_mut(0, 0, tw, th, |mapping| {
+                let stride = mapping.stride() as usize;
+                let dst = mapping.buffer_mut();
+                let row_bytes = (tw as usize) * 4;
+                for y in 0..th as usize {
+                    dst[y * stride..y * stride + row_bytes]
+                        .copy_from_slice(&rgba[y * row_bytes..(y + 1) * row_bytes]);
+                }
+            })
+            .expect("upload texture");
+            let img = gpu
+                .import(&buf.export().unwrap(), Usage::Sampled, None)
+                .expect("import texture");
+            tex_images.push((buf, img));
+        }
+
+        let n_tex_quads = r.u32() as usize;
+        let mut tex_quads = Vec::with_capacity(n_tex_quads);
+        for _ in 0..n_tex_quads {
+            let mode = r.u32();
+            let tex_idx = r.u32();
+            let _nearest = r.u32();
+            let strict = r.u32() != 0;
+            let clip_first = r.u32();
+            let clip_count = r.u32();
+            let use_alpha = r.u32() != 0;
+            let gamma = r.u32() != 0;
+            let dst = [r.f32(), r.f32(), r.f32(), r.f32()];
+            let src = [r.f32(), r.f32(), r.f32(), r.f32()];
+            let rgba = [r.f32(), r.f32(), r.f32(), r.f32()];
+            let blur_sigma = r.f32();
+            let tex_size = tex_images[tex_idx as usize].1.size;
+            let mut q = match mode {
+                0 => record::TexQuad::image(dst, src, tex_size, rgba[3], strict),
+                1 => record::TexQuad::glyph(dst, src, tex_size, rgba, false, use_alpha, gamma),
+                2 => record::TexQuad::glyph(dst, src, tex_size, rgba, true, use_alpha, false),
+                _ => record::TexQuad::glyph_blur(dst, src, tex_size, rgba, blur_sigma, use_alpha),
+            };
+            if clip_count > 0 {
+                q = q.with_clips(ClipSpan {
+                    first: clip_first,
+                    count: clip_count,
+                });
+            }
+            tex_quads.push(q);
+        }
+
+        let n_steps = r.u32() as usize;
+        let mut steps: Vec<Step> = Vec::with_capacity(n_steps);
+        for _ in 0..n_steps {
+            let is_tex = r.u32() != 0;
+            let tex_idx = r.u32();
+            let nearest = r.u32() != 0;
+            let first = r.u32();
+            let count = r.u32();
+            if count == 0 {
+                continue;
+            }
+            if is_tex {
+                steps.push(Step::TexQuads {
+                    image: Arc::clone(&tex_images[tex_idx as usize].1),
+                    nearest,
+                    first,
+                    count,
+                    content: u64::from(tex_idx),
+                });
+            } else {
+                steps.push(Step::Shapes { first, count });
+            }
+        }
+
+        let golden = r.bytes((width as usize) * (height as usize) * 4);
+
+        // Build Stagecraft Shape & GradStop buffers.
+        let mut shapes = Vec::with_capacity(raw_shapes.len());
+        let mut grad_stops = Vec::new();
+        for (
+            kind,
+            aa,
+            even_odd,
+            tile_mode,
+            clip_first,
+            clip_count,
+            grad_first,
+            grad_count,
+            edge_first,
+            edge_count,
+            rect,
+            radii,
+            rgba,
+            stroke_width,
+            blur_sigma,
+            opacity,
+            grad_pts,
+        ) in raw_shapes
+        {
+            let mut sh = match kind {
+                0 => record::Shape::rect(rect, rgba, aa),
+                1 => record::Shape::rrect(rect, radii, rgba, stroke_width, aa),
+                2 => {
+                    let cx = 0.5 * (rect[0] + rect[2]);
+                    let cy = 0.5 * (rect[1] + rect[3]);
+                    let rad = 0.5 * (rect[2] - rect[0]);
+                    record::Shape::circle(cx, cy, rad, rgba, stroke_width, aa)
+                }
+                3 => record::Shape::oval(rect, rgba, stroke_width, aa),
+                4 => record::Shape::rrect_blur(rect, radii[0][0], blur_sigma, rgba),
+                _ => record::Shape::path(rect, edge_first, edge_count, even_odd, rgba, aa),
+            };
+            if grad_count > 0 {
+                let slice = &raw_stops[grad_first as usize..(grad_first + grad_count) as usize];
+                let (first, count) = record::push_grad_stops(slice, &mut grad_stops);
+                sh = sh.with_linear_gradient(
+                    [grad_pts[0], grad_pts[1]],
+                    [grad_pts[2], grad_pts[3]],
+                    tile_mode,
+                    rgba[3],
+                    first,
+                    count,
+                );
+            }
+            if clip_count > 0 {
+                sh = sh.with_clips(ClipSpan {
+                    first: clip_first,
+                    count: clip_count,
+                });
+            }
+            if (opacity - 1.0).abs() > 1e-6 {
+                sh = sh.with_opacity(opacity);
+            }
+            shapes.push(sh);
+        }
+
+        // Allocate GBM linear target of (width, height).
+        let bo = gbm
+            .create_buffer_object_with_modifiers::<()>(
+                width,
+                height,
+                Fourcc::Abgr8888,
+                [Modifier::Linear].into_iter(),
+            )
+            .expect("linear ABGR8888 target");
+        let target_buffer = GbmBuffer::from_bo(bo, false);
+        let target = gpu
+            .import(&target_buffer.export().unwrap(), Usage::Target, None)
+            .expect("import target");
+
+        let mut run_once = |serial: u64| -> (f64, f64, Option<f64>) {
+            let t0 = Instant::now();
+            let done = frame
+                .submit_with_shapes(
+                    serial,
+                    &target,
+                    &[],
+                    &[],
+                    &clips,
+                    &edges,
+                    &shapes,
+                    &grad_stops,
+                    &tex_quads,
+                    [[0.0; 4]; 2],
+                    &[],
+                    &steps,
+                    &[],
+                    WHOLE,
+                    0,
+                    None,
+                    None,
+                    None,
+                )
+                .expect("Stagecraft submit_with_shapes");
+            let t1 = Instant::now();
+            if let Some(done) = done {
+                assert!(wait_fd(done.as_fd(), 5000), "Stagecraft fence timeout");
+            }
+            let gpu_us = frame.wait_and_take_gpu_us();
+            let t2 = Instant::now();
+            (
+                t1.duration_since(t0).as_secs_f64() * 1e6,
+                t2.duration_since(t0).as_secs_f64() * 1e6,
+                gpu_us,
+            )
+        };
+
+        let mut serial = 1u64;
+        for _ in 0..5 {
+            run_once(serial);
+            serial += 1;
+        }
+        let iters = if width > 512 { 30 } else { 40 };
+        let mut sum_cpu = 0.0;
+        let mut sum_sync = 0.0;
+        let mut sum_gpu = 0.0;
+        let mut gpu_samples = 0u32;
+        for _ in 0..iters {
+            let (c, s, g) = run_once(serial);
+            serial += 1;
+            sum_cpu += c;
+            sum_sync += s;
+            if let Some(gu) = g {
+                sum_gpu += gu;
+                gpu_samples += 1;
+            }
+        }
+        let sc_cpu_us = sum_cpu / f64::from(iters);
+        let sc_sync_us = sum_sync / f64::from(iters);
+        let sc_gpu_us = if gpu_samples > 0 {
+            sum_gpu / f64::from(gpu_samples)
+        } else {
+            0.0
+        };
+
+        // Readback Stagecraft pixels (bottom-up memory row H - 1 - y corresponds
+        // to top-down Impeller row y).
+        let (max_diff, interior_max_diff, gt2_count, rmse, worst) = target_buffer
+            .map(0, 0, width, height, |mapping| {
+                let stride = mapping.stride() as usize;
+                let bytes = mapping.buffer();
+                let w = width as usize;
+                let h = height as usize;
+                let mut max_diff = 0u8;
+                let mut interior_max = 0u8;
+                let mut gt2 = 0usize;
+                let mut sq_sum = 0u64;
+                let mut worst: (usize, usize, [u8; 4], [u8; 4]) = (0, 0, [0; 4], [0; 4]);
+
+                let gold_px = |x: usize, y: usize| -> [u8; 4] {
+                    let i = (y * w + x) * 4;
+                    [golden[i], golden[i + 1], golden[i + 2], golden[i + 3]]
+                };
+
+                for y in 0..h {
+                    let mem_y = h - 1 - y;
+                    for x in 0..w {
+                        let at = mem_y * stride + x * 4;
+                        let got = [bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]];
+                        let exp = gold_px(x, y);
+                        let mut px_max = 0u8;
+                        for c in 0..4 {
+                            let d = got[c].abs_diff(exp[c]);
+                            px_max = px_max.max(d);
+                            sq_sum += u64::from(d) * u64::from(d);
+                        }
+                        if px_max > max_diff {
+                            max_diff = px_max;
+                            worst = (x, y, exp, got);
+                        }
+                        if px_max > 2 {
+                            gt2 += 1;
+                        }
+                        if x > 0 && x + 1 < w && y > 0 && y + 1 < h {
+                            let mut uniform = true;
+                            'nbr: for dy in [-1isize, 0, 1] {
+                                for dx in [-1isize, 0, 1] {
+                                    let nb = gold_px((x as isize + dx) as usize, (y as isize + dy) as usize);
+                                    for c in 0..4 {
+                                        if nb[c].abs_diff(exp[c]) > 2 {
+                                            uniform = false;
+                                            break 'nbr;
+                                        }
+                                    }
+                                }
+                            }
+                            if uniform {
+                                interior_max = interior_max.max(px_max);
+                            }
+                        }
+                    }
+                }
+                let rmse = (sq_sum as f64 / (w * h * 4) as f64).sqrt();
+                (max_diff, interior_max, gt2, rmse, worst)
+            })
+            .expect("map Stagecraft target");
+
+        let pct_gt2 = 100.0 * gt2_count as f64 / (width as f64 * height as f64);
+        let cpu_x = if sc_cpu_us > 0.0 {
+            imp_cpu_us / sc_cpu_us
+        } else {
+            0.0
+        };
+
+        println!(
+            "{:<34} | {:>5} | {:>7} {:>6} {:>5.2}% {:>6.2} | {:>6.1}us {:>6.1}us {:>6.1}x | {:>6.1}us {:>6.1}us {:>5.1}us",
+            name,
+            shapes.len() + tex_quads.len(),
+            interior_max_diff,
+            max_diff,
+            pct_gt2,
+            rmse,
+            imp_cpu_us,
+            sc_cpu_us,
+            cpu_x,
+            imp_sync_us,
+            sc_sync_us,
+            sc_gpu_us,
+        );
+
+        total_imp_cpu += imp_cpu_us;
+        total_sc_cpu += sc_cpu_us;
+        total_imp_sync += imp_sync_us;
+        total_sc_sync += sc_sync_us;
+        total_sc_gpu += sc_gpu_us;
+
+        let has_glyph_blur = tex_quads
+            .iter()
+            .any(|q| q.flags[0] == record::TEX_MODE_GLYPH_BLUR);
+        let max_interior = if has_glyph_blur { 8 } else { 2 };
+        if interior_max_diff > max_interior || rmse > 3.5 || pct_gt2 > 2.5 {
+            failures.push(format!(
+                "{name}: interior_max={interior_max_diff} max={max_diff} gt2={pct_gt2:.2}% rmse={rmse:.2} worst=@({},{}) exp={:?} got={:?}",
+                worst.0, worst.1, worst.2, worst.3
+            ));
+        }
+    }
+
+    println!("{}", "-".repeat(126));
+    println!(
+        "{:<34} | {:>5} | {:>28} | {:>6.1}us {:>6.1}us {:>6.1}x | {:>6.1}us {:>6.1}us {:>5.1}us",
+        "TOTAL ACROSS ALL CASES",
+        "",
+        "",
+        total_imp_cpu,
+        total_sc_cpu,
+        total_imp_cpu / total_sc_cpu.max(1e-6),
+        total_imp_sync,
+        total_sc_sync,
+        total_sc_gpu,
+    );
+    println!();
+
+    assert!(
+        failures.is_empty(),
+        "Differential validation failures:\n{}",
+        failures.join("\n")
+    );
 }

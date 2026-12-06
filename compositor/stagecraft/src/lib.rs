@@ -329,6 +329,14 @@ pub struct Staged {
     clips: Vec<ClipRecord>,
     /// The scene's path clip edges, which path clips name by index.
     edges: Vec<[f32; 4]>,
+    /// Direct-drawn shape records (`Step::Shapes`).
+    shapes: Vec<record::Shape>,
+    /// Linear gradient stops referenced by `shapes`.
+    grad_stops: Vec<record::GradStop>,
+    /// Direct-drawn textured quad records (`Step::TexQuads`).
+    tex_quads: Vec<record::TexQuad>,
+    /// Scene-to-NDC affine transform rows for direct-draw pipelines.
+    direct_ndc: [[f32; 4]; 2],
     steps: Vec<Step>,
     /// Each material's backdrop token when it tracks all the frost reads,
     /// by record.
@@ -1502,7 +1510,7 @@ impl SceneComposer {
                         }
                     }
                 }
-                Step::Material(_) => {}
+                Step::Material(_) | Step::Shapes { .. } | Step::TexQuads { .. } => {}
             }
         }
         // Their frosts read the client below, which the overlay does not
@@ -1566,13 +1574,17 @@ impl SceneComposer {
         // this one takes: start after it. (A GLES wait already follows it.)
         let wait = wait.or_else(|| state.last_completion.as_ref().and_then(share));
         let serial = state.serial + 1;
-        let completion = state.frames[index].submit(
+        let completion = state.frames[index].submit_with_shapes(
             serial,
             &target,
             &staged.draws,
             &staged.glasses,
             &staged.clips,
             &staged.edges,
+            &staged.shapes,
+            &staged.grad_stops,
+            &staged.tex_quads,
+            staged.direct_ndc,
             &staged.merges,
             &staged.steps,
             &staged.uploads,
@@ -1660,12 +1672,15 @@ impl SceneComposer {
                     .window
                     .as_ref()
                     .and_then(|window| window.layers.as_ref()),
+                Step::Shapes { .. } | Step::TexQuads { .. } => None,
             };
             for image in layers.into_iter().flat_map(|layers| layers.iter()) {
                 sampled(image);
             }
             match step {
                 Step::Draws(batch) => sampled(&batch.image),
+                Step::Shapes { .. } => {}
+                Step::TexQuads { image, .. } => sampled(image),
                 Step::Material(material) => {
                     if let Some(window) = &material.window {
                         sampled(&window.image);
@@ -1740,10 +1755,14 @@ impl SceneComposer {
         let serial = state.serial + 1;
         let Staged {
             view_id,
+            output_from_scene,
             draws,
             glasses,
             clips,
             edges,
+            shapes,
+            grad_stops,
+            tex_quads,
             steps,
             backdrop_tokens,
             backdrop_groups,
@@ -1805,7 +1824,7 @@ impl SceneComposer {
                         }
                     }
                 }
-                Step::Material(_) => {}
+                Step::Material(_) | Step::Shapes { .. } | Step::TexQuads { .. } => {}
             }
         }
         let shared_groups: HashMap<(bool, i64), (u32, FrostPlan)> = candidates
@@ -1872,6 +1891,132 @@ impl SceneComposer {
                     continue;
                 }
                 Step::Material(material) => material,
+                Step::Shapes { first, count } => {
+                    let scene_bounds_to_target = |quad: [f32; 4]| -> [i32; 4] {
+                        let m = output_from_scene.0;
+                        let pt = |x: f32, y: f32| (m[0] * x + m[1] * y + m[2], m[3] * x + m[4] * y + m[5]);
+                        let c0 = pt(quad[0], quad[1]);
+                        let c1 = pt(quad[2], quad[1]);
+                        let c2 = pt(quad[0], quad[3]);
+                        let c3 = pt(quad[2], quad[3]);
+                        [
+                            c0.0.min(c1.0).min(c2.0).min(c3.0).floor() as i32,
+                            c0.1.min(c1.1).min(c2.1).min(c3.1).floor() as i32,
+                            c0.0.max(c1.0).max(c2.0).max(c3.0).ceil() as i32,
+                            c0.1.max(c1.1).max(c2.1).max(c3.1).ceil() as i32,
+                        ]
+                    };
+                    for sh in &shapes[*first as usize..(*first + *count) as usize] {
+                        let mut h = DefaultHasher::new();
+                        h.write_u8(2);
+                        // SAFETY: Shape is #[repr(C)] plain f32/u32 with no padding.
+                        let bytes = unsafe {
+                            std::slice::from_raw_parts(
+                                (sh as *const record::Shape).cast::<u8>(),
+                                std::mem::size_of::<record::Shape>(),
+                            )
+                        };
+                        h.write(bytes);
+                        if sh.flags[1] > 0 {
+                            let c0 = sh.aux[0] as usize;
+                            let c1 = (c0 + sh.flags[1] as usize).min(clips.len());
+                            for cl in &clips[c0..c1] {
+                                let cb = unsafe {
+                                    std::slice::from_raw_parts(
+                                        (cl as *const ClipRecord).cast::<u8>(),
+                                        std::mem::size_of::<ClipRecord>(),
+                                    )
+                                };
+                                h.write(cb);
+                            }
+                        }
+                        if sh.flags[0] == record::SHAPE_KIND_RRECT && sh.flags[2] > 0 {
+                            let g0 = sh.aux[1] as usize;
+                            let g1 = (g0 + sh.flags[2] as usize).min(grad_stops.len());
+                            for gs in &grad_stops[g0..g1] {
+                                let gb = unsafe {
+                                    std::slice::from_raw_parts(
+                                        (gs as *const record::GradStop).cast::<u8>(),
+                                        std::mem::size_of::<record::GradStop>(),
+                                    )
+                                };
+                                h.write(gb);
+                            }
+                        } else if sh.flags[0] == record::SHAPE_KIND_PATH && sh.flags[2] > 0 {
+                            let e0 = sh.aux[1] as usize;
+                            let e1 = (e0 + sh.flags[2] as usize).min(edges.len());
+                            for e in &edges[e0..e1] {
+                                for v in e {
+                                    h.write_u32(v.to_bits());
+                                }
+                            }
+                        }
+                        drawn.push(DrawnEntry {
+                            bounds: scene_bounds_to_target(sh.quad),
+                            fingerprint: h.finish(),
+                            tracked: false,
+                            remade: false,
+                            interior: None,
+                        });
+                    }
+                    continue;
+                }
+                Step::TexQuads {
+                    nearest,
+                    first,
+                    count,
+                    content,
+                    ..
+                } => {
+                    let scene_bounds_to_target = |quad: [f32; 4]| -> [i32; 4] {
+                        let m = output_from_scene.0;
+                        let pt = |x: f32, y: f32| (m[0] * x + m[1] * y + m[2], m[3] * x + m[4] * y + m[5]);
+                        let c0 = pt(quad[0], quad[1]);
+                        let c1 = pt(quad[2], quad[1]);
+                        let c2 = pt(quad[0], quad[3]);
+                        let c3 = pt(quad[2], quad[3]);
+                        [
+                            c0.0.min(c1.0).min(c2.0).min(c3.0).floor() as i32,
+                            c0.1.min(c1.1).min(c2.1).min(c3.1).floor() as i32,
+                            c0.0.max(c1.0).max(c2.0).max(c3.0).ceil() as i32,
+                            c0.1.max(c1.1).max(c2.1).max(c3.1).ceil() as i32,
+                        ]
+                    };
+                    for tq in &tex_quads[*first as usize..(*first + *count) as usize] {
+                        let mut h = DefaultHasher::new();
+                        h.write_u8(3);
+                        h.write_u64(*content);
+                        h.write_u8(u8::from(*nearest));
+                        let bytes = unsafe {
+                            std::slice::from_raw_parts(
+                                (tq as *const record::TexQuad).cast::<u8>(),
+                                std::mem::size_of::<record::TexQuad>(),
+                            )
+                        };
+                        h.write(bytes);
+                        if tq.flags[1] > 0 {
+                            let c0 = tq.flags[2] as usize;
+                            let c1 = (c0 + tq.flags[1] as usize).min(clips.len());
+                            for cl in &clips[c0..c1] {
+                                let cb = unsafe {
+                                    std::slice::from_raw_parts(
+                                        (cl as *const ClipRecord).cast::<u8>(),
+                                        std::mem::size_of::<ClipRecord>(),
+                                    )
+                                };
+                                h.write(cb);
+                            }
+                        }
+                        drawn.push(DrawnEntry {
+                            bounds: scene_bounds_to_target(tq.quad),
+                            fingerprint: h.finish(),
+                            tracked: false,
+                            remade: false,
+                            interior: None,
+                        });
+                    }
+                    continue;
+                }
             };
             let record = material.record as usize;
             if let Some((_, content)) = &material.frozen {
@@ -3006,6 +3151,23 @@ impl SceneComposer {
                 glasses: Vec::new(),
                 clips: Vec::new(),
                 edges: scene.path_edges.clone(),
+                shapes: Vec::new(),
+                grad_stops: Vec::new(),
+                tex_quads: Vec::new(),
+                direct_ndc: [
+                    [
+                        ndc_from_scene.0[0],
+                        ndc_from_scene.0[1],
+                        ndc_from_scene.0[2],
+                        0.0,
+                    ],
+                    [
+                        ndc_from_scene.0[3],
+                        ndc_from_scene.0[4],
+                        ndc_from_scene.0[5],
+                        0.0,
+                    ],
+                ],
                 steps: Vec::new(),
                 backdrop_tokens: Vec::new(),
                 engine_tokens: Vec::new(),
@@ -3129,6 +3291,303 @@ impl SceneComposer {
                                 &self.no_look,
                                 !*linear,
                             );
+                        }
+                    }
+                    SceneEntry::Direct {
+                        shapes: s_range,
+                        grad_stops: g_range,
+                        clips: c_range,
+                        edges: e_range,
+                        tex_quads: t_range,
+                        images: i_range,
+                        steps: st_range,
+                    } => {
+                        let mat_open = open.last().copied();
+                        let mat_opacity = mat_open.map_or(1.0, |(_, op)| op);
+                        let edge_base = staged.edges.len() as u32;
+                        staged
+                            .edges
+                            .extend_from_slice(&scene.direct_edges[e_range.clone()]);
+
+                        // Convert slice-local clips into ClipRecords; if inside an
+                        // open material, prepend its clips to every clip run.
+                        let local_clips: Vec<ClipRecord> = scene.direct_clips[c_range.clone()]
+                            .iter()
+                            .map(|c| match c.kind {
+                                0 => ClipRecord::rect(c.rect),
+                                1 => ClipRecord::rrect(
+                                    c.rect,
+                                    [c.radii[0], c.radii[1], c.radii[2], c.radii[3]],
+                                    [c.radii[4], c.radii[5], c.radii[6], c.radii[7]],
+                                ),
+                                2 => ClipRecord::oval(c.rect),
+                                _ => ClipRecord::path_clip_fill(
+                                    c.rect,
+                                    edge_base + c.edge_first,
+                                    c.edge_count,
+                                    c.even_odd != 0,
+                                ),
+                            })
+                            .collect();
+                        let direct_clip_base = staged.clips.len() as u32;
+                        if mat_open.is_none() {
+                            staged.clips.extend_from_slice(&local_clips);
+                        }
+                        let resolve_direct_clips =
+                            |c_first: u32,
+                             c_count: u32,
+                             staged_clips: &mut Vec<ClipRecord>|
+                             -> ClipSpan {
+                                match mat_open {
+                                    None => {
+                                        if c_count == 0 {
+                                            ClipSpan::default()
+                                        } else {
+                                            ClipSpan {
+                                                first: direct_clip_base + c_first,
+                                                count: c_count,
+                                            }
+                                        }
+                                    }
+                                    Some((m_span, _)) => {
+                                        if c_count == 0 {
+                                            m_span
+                                        } else {
+                                            let first = staged_clips.len() as u32;
+                                            let m0 = m_span.first as usize;
+                                            let m1 = m0 + m_span.count as usize;
+                                            for i in m0..m1 {
+                                                let cl = staged_clips[i];
+                                                staged_clips.push(cl);
+                                            }
+                                            let l0 = c_first as usize;
+                                            let l1 = (l0 + c_count as usize).min(local_clips.len());
+                                            staged_clips.extend_from_slice(&local_clips[l0..l1]);
+                                            ClipSpan {
+                                                first,
+                                                count: staged_clips.len() as u32 - first,
+                                            }
+                                        }
+                                    }
+                                }
+                            };
+                        // Wrap borrowed Impeller Vulkan images zero-copy.
+                        let raw_imgs = &scene.direct_images[i_range.clone()];
+                        let mut wrapped_imgs: Vec<(Arc<device::Image>, u64)> =
+                            Vec::with_capacity(raw_imgs.len());
+                        for di in raw_imgs {
+                            let (Some(retain), Some(release)) = (di.retain, di.release) else {
+                                return Err("direct image missing lifetime hooks");
+                            };
+                            if di.image == 0 || di.image_view == 0 || di.width == 0 || di.height == 0
+                            {
+                                return Err("direct image invalid handle");
+                            }
+                            // SAFETY: engine's retain returns an owned token for release.
+                            let token = unsafe { retain(di.user_data) };
+                            if token.is_null() {
+                                return Err("direct image retain failed");
+                            }
+                            let img = unsafe {
+                                self.gpu.wrap_borrowed_vk_image(
+                                    di.image,
+                                    di.image_view,
+                                    di.format,
+                                    di.layout,
+                                    (di.width, di.height),
+                                    release,
+                                    token,
+                                )
+                            };
+                            wrapped_imgs.push((img, di.content_id));
+                        }
+
+                        // Build Shape records.
+                        let raw_stops = &scene.direct_grad_stops[g_range.clone()];
+                        let shape_base = staged.shapes.len() as u32;
+                        for ds in &scene.direct_shapes[s_range.clone()] {
+                            let radii = [
+                                [ds.radii[0], ds.radii[1]],
+                                [ds.radii[2], ds.radii[3]],
+                                [ds.radii[4], ds.radii[5]],
+                                [ds.radii[6], ds.radii[7]],
+                            ];
+                            let aa = ds.aa != 0;
+                            let mut sh = match ds.kind {
+                                0 => record::Shape::rect(ds.rect, ds.rgba, aa),
+                                1 => record::Shape::rrect(
+                                    ds.rect,
+                                    radii,
+                                    ds.rgba,
+                                    ds.stroke_width,
+                                    aa,
+                                ),
+                                2 => {
+                                    let cx = 0.5 * (ds.rect[0] + ds.rect[2]);
+                                    let cy = 0.5 * (ds.rect[1] + ds.rect[3]);
+                                    let rad = 0.5 * (ds.rect[2] - ds.rect[0]);
+                                    record::Shape::circle(
+                                        cx,
+                                        cy,
+                                        rad,
+                                        ds.rgba,
+                                        ds.stroke_width,
+                                        aa,
+                                    )
+                                }
+                                3 => record::Shape::oval(ds.rect, ds.rgba, ds.stroke_width, aa),
+                                4 => record::Shape::rrect_blur(
+                                    ds.rect,
+                                    ds.radii[0],
+                                    ds.blur_sigma,
+                                    ds.rgba,
+                                ),
+                                _ => record::Shape::path(
+                                    ds.rect,
+                                    edge_base + ds.edge_first,
+                                    ds.edge_count,
+                                    ds.even_odd != 0,
+                                    ds.rgba,
+                                    aa,
+                                ),
+                            };
+                            if ds.grad_count > 0 {
+                                let g0 = ds.grad_first as usize;
+                                let g1 = (g0 + ds.grad_count as usize).min(raw_stops.len());
+                                let pairs: Vec<(f32, [f32; 4])> = raw_stops[g0..g1]
+                                    .iter()
+                                    .map(|s| (s.stop, s.rgba))
+                                    .collect();
+                                let (first, count) =
+                                    record::push_grad_stops(&pairs, &mut staged.grad_stops);
+                                sh = sh.with_linear_gradient(
+                                    [ds.grad_pts[0], ds.grad_pts[1]],
+                                    [ds.grad_pts[2], ds.grad_pts[3]],
+                                    ds.tile_mode,
+                                    ds.rgba[3],
+                                    first,
+                                    count,
+                                );
+                            }
+                            let cspan = resolve_direct_clips(
+                                ds.clip_first,
+                                ds.clip_count,
+                                &mut staged.clips,
+                            );
+                            if !cspan.is_empty() {
+                                sh = sh.with_clips(cspan);
+                            }
+                            let total_op = ds.opacity * mat_opacity;
+                            if (total_op - 1.0).abs() > 1e-6 {
+                                sh = sh.with_opacity(total_op);
+                            }
+                            staged.shapes.push(sh);
+                        }
+
+                        // Build TexQuad records.
+                        let tex_base = staged.tex_quads.len() as u32;
+                        for dt in &scene.direct_tex_quads[t_range.clone()] {
+                            let Some((img, _)) = wrapped_imgs.get(dt.image_idx as usize) else {
+                                return Err("direct tex quad invalid image index");
+                            };
+                            let mut rgba = dt.rgba;
+                            rgba[3] *= mat_opacity;
+                            let mut tq = match dt.mode {
+                                0 => record::TexQuad::image(
+                                    dt.dst,
+                                    dt.src,
+                                    img.size,
+                                    rgba[3],
+                                    dt.strict != 0,
+                                ),
+                                1 => record::TexQuad::glyph(
+                                    dt.dst,
+                                    dt.src,
+                                    img.size,
+                                    rgba,
+                                    false,
+                                    dt.use_alpha_channel != 0,
+                                    dt.gamma_correct != 0,
+                                ),
+                                2 => record::TexQuad::glyph(
+                                    dt.dst,
+                                    dt.src,
+                                    img.size,
+                                    rgba,
+                                    true,
+                                    dt.use_alpha_channel != 0,
+                                    false,
+                                ),
+                                _ => record::TexQuad::glyph_blur(
+                                    dt.dst,
+                                    dt.src,
+                                    img.size,
+                                    rgba,
+                                    dt.blur_sigma,
+                                    dt.use_alpha_channel != 0,
+                                ),
+                            };
+                            let cspan = resolve_direct_clips(
+                                dt.clip_first,
+                                dt.clip_count,
+                                &mut staged.clips,
+                            );
+                            if !cspan.is_empty() {
+                                tq = tq.with_clips(cspan);
+                            }
+                            staged.tex_quads.push(tq);
+                        }
+
+                        // Emit Steps in exact paint order, merging adjacent shape batches.
+                        for st in &scene.direct_steps[st_range.clone()] {
+                            if st.count == 0 {
+                                continue;
+                            }
+                            if st.is_tex == 0 {
+                                let first = shape_base + st.first;
+                                if let Some(Step::Shapes {
+                                    first: prev_first,
+                                    count: prev_count,
+                                }) = staged.steps.last_mut()
+                                    && *prev_first + *prev_count == first
+                                {
+                                    *prev_count += st.count;
+                                } else {
+                                    staged.steps.push(Step::Shapes {
+                                        first,
+                                        count: st.count,
+                                    });
+                                }
+                            } else {
+                                let Some((img, content_id)) =
+                                    wrapped_imgs.get(st.image_idx as usize)
+                                else {
+                                    return Err("direct step invalid image index");
+                                };
+                                let first = tex_base + st.first;
+                                let nearest = st.nearest != 0;
+                                if let Some(Step::TexQuads {
+                                    image: prev_img,
+                                    nearest: prev_nearest,
+                                    first: prev_first,
+                                    count: prev_count,
+                                    ..
+                                }) = staged.steps.last_mut()
+                                    && prev_img.view == img.view
+                                    && *prev_nearest == nearest
+                                    && *prev_first + *prev_count == first
+                                {
+                                    *prev_count += st.count;
+                                } else {
+                                    staged.steps.push(Step::TexQuads {
+                                        image: Arc::clone(img),
+                                        nearest,
+                                        first,
+                                        count: st.count,
+                                        content: *content_id,
+                                    });
+                                }
+                            }
                         }
                     }
                     SceneEntry::Texture {
@@ -3686,6 +4145,24 @@ fn cull(staged: &mut Staged, size: (u32, u32)) {
                     kept.push(Step::Material(material));
                 }
             }
+            Step::Shapes { first, count } => {
+                kept.push(Step::Shapes { first, count });
+            }
+            Step::TexQuads {
+                image,
+                nearest,
+                first,
+                count,
+                content,
+            } => {
+                kept.push(Step::TexQuads {
+                    image,
+                    nearest,
+                    first,
+                    count,
+                    content,
+                });
+            }
         }
     }
     kept.reverse();
@@ -3890,6 +4367,24 @@ fn cull_after_frosts(staged: &mut Staged, size: (u32, u32)) {
                     }
                 }
                 kept.push(Step::Material(material));
+            }
+            Step::Shapes { first, count } => {
+                kept.push(Step::Shapes { first, count });
+            }
+            Step::TexQuads {
+                image,
+                nearest,
+                first,
+                count,
+                content,
+            } => {
+                kept.push(Step::TexQuads {
+                    image,
+                    nearest,
+                    first,
+                    count,
+                    content,
+                });
             }
         }
     }

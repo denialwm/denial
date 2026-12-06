@@ -24,7 +24,7 @@ use std::{
 
 use super::material::{self, Frost};
 use super::memory_ledger::{self, MemoryLedger};
-use super::record::{ClipRecord, Draw, FrostPlan, Glass};
+use super::record::{ClipRecord, Draw, FrostPlan, Glass, GradStop, Shape, TexQuad};
 use super::shell_queue;
 
 type Result<T> = std::result::Result<T, String>;
@@ -100,10 +100,16 @@ pub(super) enum Program {
     ComposeLayered,
     /// `WindowGlass` for a native window drawn from its layers.
     WindowGlassLayered,
+    /// Direct-draw analytical SDF shapes, gradients, blurred RRect shadows and
+    /// filled polygon paths.
+    Shape,
+    /// Direct-draw textured quads: images, alpha/color glyphs, and blurred
+    /// glyph shadows.
+    DirectTex,
 }
 
 impl Program {
-    pub(super) const ALL: [Self; 15] = [
+    pub(super) const ALL: [Self; 17] = [
         Self::Compose,
         Self::ComposeSingle,
         Self::SliceSimple,
@@ -119,6 +125,8 @@ impl Program {
         Self::WindowGlassFlatOpaque,
         Self::ComposeLayered,
         Self::WindowGlassLayered,
+        Self::Shape,
+        Self::DirectTex,
     ];
 
     fn spirv(self) -> (&'static [u8], &'static [u8]) {
@@ -170,6 +178,14 @@ impl Program {
             Self::WindowGlassLayered => (
                 include_bytes!("shaders/window_glass_layered.vert.spv"),
                 include_bytes!("shaders/window_glass_layered.frag.spv"),
+            ),
+            Self::Shape => (
+                include_bytes!("shaders/shape.vert.spv"),
+                include_bytes!("shaders/shape.frag.spv"),
+            ),
+            Self::DirectTex => (
+                include_bytes!("shaders/direct_tex.vert.spv"),
+                include_bytes!("shaders/direct_tex.frag.spv"),
             ),
         }
     }
@@ -987,8 +1003,17 @@ impl GpuInner {
                 .descriptor_count(1)
                 .stage_flags(stages)
         };
-        // Draws, glass records, clips, path clip edges.
-        let draws = [records(0), records(1), records(2), records(3)];
+        // Draws, glass records, clips, path clip edges, direct-draw shapes,
+        // gradient stops, direct-draw textured quads.
+        let draws = [
+            records(0),
+            records(1),
+            records(2),
+            records(3),
+            records(4),
+            records(5),
+            records(6),
+        ];
         // The sampled image; a window over its material also samples its
         // frost (binding 1, pushed only for that program); binding 2 is the
         // client's look; binding 3 holds a layered window's further layers
@@ -1069,7 +1094,7 @@ impl GpuInner {
                 .map_err(|e| vk_error("command pool", e))?;
             let sizes = [vk::DescriptorPoolSize::default()
                 .ty(vk::DescriptorType::STORAGE_BUFFER)
-                .descriptor_count(4 * MAX_FRAMES as u32)];
+                .descriptor_count(7 * MAX_FRAMES as u32)];
             self.descriptor_pool = d
                 .create_descriptor_pool(
                     &vk::DescriptorPoolCreateInfo::default()
@@ -1388,6 +1413,18 @@ impl GpuInner {
     }
 }
 
+/// Release hook for a Vulkan image borrowed zero-copy from Impeller on the
+/// shared Vulkan device.
+struct BorrowedRelease {
+    release: unsafe extern "C" fn(*mut std::ffi::c_void),
+    ctx: *mut std::ffi::c_void,
+}
+
+// SAFETY: the engine's texture release callback simply drops an Impeller
+// `std::shared_ptr<impeller::Texture>`, which is thread-safe.
+unsafe impl Send for BorrowedRelease {}
+unsafe impl Sync for BorrowedRelease {}
+
 /// An imported DMA-BUF. Destroyed when the last holder drops it; frames
 /// hold the images they sampled until their submission completed.
 pub struct Image {
@@ -1410,6 +1447,9 @@ pub struct Image {
     pub(super) opaque: bool,
     /// The conversion a YCbCr image is sampled through.
     pub(super) ycbcr: Option<Ycbcr>,
+    /// Present when this image is borrowed zero-copy from Impeller's Vulkan
+    /// context on the same device.
+    borrowed_release: Option<BorrowedRelease>,
 }
 
 impl Image {
@@ -1434,6 +1474,12 @@ impl Image {
 
 impl Drop for Image {
     fn drop(&mut self) {
+        if let Some(borrowed) = self.borrowed_release.take() {
+            // SAFETY: the last holder drops this wrapper only after every
+            // submission referencing the borrowed VkImageView completed.
+            unsafe { (borrowed.release)(borrowed.ctx) };
+            return;
+        }
         // SAFETY: the last holder drops the image only after every submission
         // that used it completed.
         unsafe {
@@ -1451,6 +1497,38 @@ impl Drop for Image {
 }
 
 impl Gpu {
+    /// Wraps an existing Vulkan image/view owned by Impeller on the same
+    /// Vulkan device without copying. `release(ctx)` is invoked once every
+    /// Stagecraft submission that sampled the image has completed.
+    #[allow(dead_code)]
+    pub(super) unsafe fn wrap_borrowed_vk_image(
+        &self,
+        image_raw: u64,
+        view_raw: u64,
+        format_raw: u32,
+        layout_raw: u32,
+        size: (u32, u32),
+        release: unsafe extern "C" fn(*mut std::ffi::c_void),
+        ctx: *mut std::ffi::c_void,
+    ) -> Arc<Image> {
+        use ash::vk::Handle;
+        Arc::new(Image {
+            gpu: Arc::clone(&self.0),
+            image: vk::Image::from_raw(image_raw),
+            memory: vk::DeviceMemory::null(),
+            allocation: None,
+            view: vk::ImageView::from_raw(view_raw),
+            format: vk::Format::from_raw(format_raw as i32),
+            size,
+            sampled_layout: vk::ImageLayout::from_raw(layout_raw as i32),
+            external: false,
+            copyable: false,
+            opaque: false,
+            ycbcr: None,
+            borrowed_release: Some(BorrowedRelease { release, ctx }),
+        })
+    }
+
     /// Whether a frame's record buffer can hold these records: each region
     /// must fit one storage descriptor.
     pub(super) fn records_fit(
@@ -1461,7 +1539,7 @@ impl Gpu {
         edges: usize,
     ) -> bool {
         Records::default()
-            .grown(draws, glasses, clips, edges)
+            .grown(draws, glasses, clips, edges, 1, 1, 1)
             .ranges()
             .iter()
             .all(|&(_, range)| range <= self.0.max_storage_range)
@@ -1591,6 +1669,7 @@ impl Gpu {
             copyable,
             opaque: opaque && usage == Usage::Sampled,
             ycbcr: None,
+            borrowed_release: None,
         };
         // SAFETY: queries on live objects.
         let requirements = unsafe { d.get_image_memory_requirements(image) };
@@ -1737,6 +1816,7 @@ impl Gpu {
             copyable: false,
             opaque: false,
             ycbcr: None,
+            borrowed_release: None,
         };
         // SAFETY: queries and allocation on the live device.
         unsafe {
@@ -1965,6 +2045,7 @@ impl Gpu {
             copyable: false,
             opaque: false,
             ycbcr: None,
+            borrowed_release: None,
         };
         let bytes = (texels.len() * 2) as vk::DeviceSize;
         // SAFETY: allocations on the live device; the staging buffer is
@@ -2249,6 +2330,8 @@ struct Pipelines {
     window_glass_flat_opaque: vk::Pipeline,
     compose_layered: vk::Pipeline,
     window_glass_layered: vk::Pipeline,
+    shape: vk::Pipeline,
+    direct_tex: vk::Pipeline,
 }
 
 /// A native window's layers merged into its image before the frame draws:
@@ -2374,6 +2457,16 @@ unsafe fn record_merges(
 pub(super) enum Step {
     Draws(Batch),
     Material(MaterialStep),
+    #[allow(dead_code)]
+    Shapes { first: u32, count: u32 },
+    #[allow(dead_code)]
+    TexQuads {
+        image: Arc<Image>,
+        nearest: bool,
+        first: u32,
+        count: u32,
+        content: u64,
+    },
 }
 
 /// SHM client pixels copied into a private image (`Gpu::upload_image`)
@@ -2398,6 +2491,9 @@ struct Records {
     glasses: usize,
     clips: usize,
     edges: usize,
+    shapes: usize,
+    grad_stops: usize,
+    tex_quads: usize,
 }
 
 /// A path clip edge: x0, y0, x1, y1 in its clip's space.
@@ -2407,35 +2503,77 @@ const _: () = assert!(std::mem::size_of::<Draw>() * 64 % 256 == 0);
 const _: () = assert!(std::mem::size_of::<Glass>() * 64 % 256 == 0);
 const _: () = assert!(std::mem::size_of::<ClipRecord>() * 64 % 256 == 0);
 const _: () = assert!(std::mem::size_of::<Edge>() * 64 % 256 == 0);
+const _: () = assert!(std::mem::size_of::<Shape>() * 64 % 256 == 0);
+const _: () = assert!(std::mem::size_of::<GradStop>() * 64 % 256 == 0);
+const _: () = assert!(std::mem::size_of::<TexQuad>() * 64 % 256 == 0);
 
 impl Records {
-    fn holds(self, draws: usize, glasses: usize, clips: usize, edges: usize) -> bool {
-        draws <= self.draws && glasses <= self.glasses && clips <= self.clips && edges <= self.edges
+    fn holds(
+        self,
+        draws: usize,
+        glasses: usize,
+        clips: usize,
+        edges: usize,
+        shapes: usize,
+        grad_stops: usize,
+        tex_quads: usize,
+    ) -> bool {
+        draws <= self.draws
+            && glasses <= self.glasses
+            && clips <= self.clips
+            && edges <= self.edges
+            && shapes <= self.shapes
+            && grad_stops <= self.grad_stops
+            && tex_quads <= self.tex_quads
     }
 
     /// Room for at least these records, never less than now.
-    fn grown(self, draws: usize, glasses: usize, clips: usize, edges: usize) -> Self {
+    fn grown(
+        self,
+        draws: usize,
+        glasses: usize,
+        clips: usize,
+        edges: usize,
+        shapes: usize,
+        grad_stops: usize,
+        tex_quads: usize,
+    ) -> Self {
         let room = |wanted: usize, now: usize| wanted.max(now).next_power_of_two().max(64);
         Self {
             draws: room(draws, self.draws),
             glasses: room(glasses, self.glasses),
             clips: room(clips, self.clips),
             edges: room(edges, self.edges),
+            shapes: room(shapes, self.shapes),
+            grad_stops: room(grad_stops, self.grad_stops),
+            tex_quads: room(tex_quads, self.tex_quads),
         }
     }
 
     /// Each region's byte offset and length: draws, glass records, clips,
-    /// edges.
-    fn ranges(self) -> [(u64, u64); 4] {
+    /// edges, direct-draw shapes, gradient stops, direct-draw textured quads.
+    fn ranges(self) -> [(u64, u64); 7] {
         let draws = (self.draws * std::mem::size_of::<Draw>()) as u64;
         let glasses = (self.glasses * std::mem::size_of::<Glass>()) as u64;
         let clips = (self.clips * std::mem::size_of::<ClipRecord>()) as u64;
         let edges = (self.edges * std::mem::size_of::<Edge>()) as u64;
+        let shapes = (self.shapes * std::mem::size_of::<Shape>()) as u64;
+        let grad_stops = (self.grad_stops * std::mem::size_of::<GradStop>()) as u64;
+        let tex_quads = (self.tex_quads * std::mem::size_of::<TexQuad>()) as u64;
+        let o1 = draws;
+        let o2 = o1 + glasses;
+        let o3 = o2 + clips;
+        let o4 = o3 + edges;
+        let o5 = o4 + shapes;
+        let o6 = o5 + grad_stops;
         [
             (0, draws),
-            (draws, glasses),
-            (draws + glasses, clips),
-            (draws + glasses + clips, edges),
+            (o1, glasses),
+            (o2, clips),
+            (o3, edges),
+            (o4, shapes),
+            (o5, grad_stops),
+            (o6, tex_quads),
         ]
     }
 
@@ -2482,6 +2620,8 @@ pub(super) struct Frame {
     query_kinds: Vec<u8>,
     /// Draw instances the pending submission draws.
     query_instances: u32,
+    /// Last completed submission's GPU duration in microseconds (when timing is enabled).
+    last_gpu_us: Option<f64>,
 }
 
 /// GPU timing, a diagnostic: a timestamp after each part of a submission,
@@ -2695,6 +2835,7 @@ impl Frame {
             queries: vk::QueryPool::null(),
             query_kinds: Vec::new(),
             query_instances: 0,
+            last_gpu_us: None,
         };
         // SAFETY: as above.
         unsafe {
@@ -2714,7 +2855,7 @@ impl Frame {
                 )
                 .map_err(|e| vk_error("draw descriptor set", e))?[0];
         }
-        frame.reserve(1, 1, 1, 1)?;
+        frame.reserve(1, 1, 1, 1, 1, 1, 1)?;
         if gpu.timing.is_some() {
             // SAFETY: a query pool on the live device; Drop destroys it.
             frame.queries = unsafe {
@@ -2846,6 +2987,12 @@ impl Frame {
                 }
                 .is_ok()
                 {
+                    if ticks.len() >= 2 {
+                        let elapsed = ticks[ticks.len() - 1].wrapping_sub(ticks[0]) as f64
+                            * f64::from(period)
+                            / 1000.0;
+                        self.last_gpu_us = Some(elapsed);
+                    }
                     gpu_timing::add(&ticks, &self.query_kinds, self.query_instances, period);
                 }
                 self.query_kinds.clear();
@@ -2854,11 +3001,33 @@ impl Frame {
         self.keep.clear();
     }
 
-    fn reserve(&mut self, draws: usize, glasses: usize, clips: usize, edges: usize) -> Result<()> {
-        if self.records.holds(draws, glasses, clips, edges) {
+    #[cfg(test)]
+    pub(super) fn wait_and_take_gpu_us(&mut self) -> Option<f64> {
+        if self.in_flight {
+            self.wait_fence();
+        }
+        self.last_gpu_us.take()
+    }
+
+    fn reserve(
+        &mut self,
+        draws: usize,
+        glasses: usize,
+        clips: usize,
+        edges: usize,
+        shapes: usize,
+        grad_stops: usize,
+        tex_quads: usize,
+    ) -> Result<()> {
+        if self
+            .records
+            .holds(draws, glasses, clips, edges, shapes, grad_stops, tex_quads)
+        {
             return Ok(());
         }
-        let records = self.records.grown(draws, glasses, clips, edges);
+        let records = self
+            .records
+            .grown(draws, glasses, clips, edges, shapes, grad_stops, tex_quads);
         let gpu = Arc::clone(&self.gpu);
         let d = &gpu.device;
         // SAFETY: the frame is idle (only called while recording); the old
@@ -2911,7 +3080,7 @@ impl Frame {
                     .offset(offset)
                     .range(range)]
             });
-            let writes: [_; 4] = std::array::from_fn(|binding| {
+            let writes: [_; 7] = std::array::from_fn(|binding| {
                 vk::WriteDescriptorSet::default()
                     .dst_set(self.draws_set)
                     .dst_binding(binding as u32)
@@ -2993,6 +3162,7 @@ impl Frame {
     /// are made from `backdrop`, an image of the target's size and use, into
     /// whose area (as `area`) the steps first draw from the start, up to the
     /// last material made again.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn submit(
         &mut self,
         serial: u64,
@@ -3001,6 +3171,50 @@ impl Frame {
         glasses: &[Glass],
         clips: &[ClipRecord],
         edges: &[Edge],
+        merges: &[Merge],
+        steps: &[Step],
+        uploads: &[Upload],
+        area: [i32; 4],
+        from: u32,
+        backdrop: Option<(&Arc<Image>, [i32; 4])>,
+        repair: Option<Repair<'_>>,
+        wait: Option<OwnedFd>,
+    ) -> Result<Option<OwnedFd>> {
+        self.submit_with_shapes(
+            serial,
+            target,
+            draws,
+            glasses,
+            clips,
+            edges,
+            &[],
+            &[],
+            &[],
+            [[0.0; 4]; 2],
+            merges,
+            steps,
+            uploads,
+            area,
+            from,
+            backdrop,
+            repair,
+            wait,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn submit_with_shapes(
+        &mut self,
+        serial: u64,
+        target: &Arc<Image>,
+        draws: &[Draw],
+        glasses: &[Glass],
+        clips: &[ClipRecord],
+        edges: &[Edge],
+        shapes: &[Shape],
+        grad_stops: &[GradStop],
+        tex_quads: &[TexQuad],
+        direct_ndc: [[f32; 4]; 2],
         merges: &[Merge],
         steps: &[Step],
         uploads: &[Upload],
@@ -3129,7 +3343,15 @@ impl Frame {
             })
             .collect();
         let repair = repair.filter(|_| !repair_regions.is_empty());
-        self.reserve(draws.len(), glasses.len(), clips.len(), edges.len())?;
+        self.reserve(
+            draws.len(),
+            glasses.len(),
+            clips.len(),
+            edges.len(),
+            shapes.len(),
+            grad_stops.len(),
+            tex_quads.len(),
+        )?;
         // Each upload's pixels, packed into staging in order.
         let mut copies = Vec::with_capacity(uploads.len());
         let mut staged_bytes = 0u64;
@@ -3156,7 +3378,7 @@ impl Frame {
         // SAFETY: each region of the mapping holds at least these records
         // (reserve), and no pending work reads it.
         unsafe {
-            let [draw_at, glass_at, clip_at, edge_at] =
+            let [draw_at, glass_at, clip_at, edge_at, shape_at, grad_at, tex_at] =
                 self.records.ranges().map(|(offset, _)| offset as usize);
             std::ptr::copy_nonoverlapping(
                 draws.as_ptr(),
@@ -3177,6 +3399,21 @@ impl Frame {
                 edges.as_ptr(),
                 self.mapped.add(edge_at).cast::<Edge>(),
                 edges.len(),
+            );
+            std::ptr::copy_nonoverlapping(
+                shapes.as_ptr(),
+                self.mapped.add(shape_at).cast::<Shape>(),
+                shapes.len(),
+            );
+            std::ptr::copy_nonoverlapping(
+                grad_stops.as_ptr(),
+                self.mapped.add(grad_at).cast::<GradStop>(),
+                grad_stops.len(),
+            );
+            std::ptr::copy_nonoverlapping(
+                tex_quads.as_ptr(),
+                self.mapped.add(tex_at).cast::<TexQuad>(),
+                tex_quads.len(),
             );
         }
         let gpu = Arc::clone(&self.gpu);
@@ -3218,6 +3455,7 @@ impl Frame {
                     .window
                     .as_ref()
                     .and_then(|window| window.layers.as_ref()),
+                Step::Shapes { .. } | Step::TexQuads { .. } => None,
             };
             for image in layers.into_iter().flat_map(|layers| layers.iter()) {
                 layered = true;
@@ -3227,6 +3465,8 @@ impl Frame {
             }
             let images: [Option<&Arc<Image>>; 2] = match step {
                 Step::Draws(batch) => [Some(&batch.image), Some(&batch.look)],
+                Step::Shapes { .. } => [None, None],
+                Step::TexQuads { image, .. } => [Some(image), None],
                 Step::Material(MaterialStep {
                     frozen: Some((image, _)),
                     ..
@@ -3273,6 +3513,14 @@ impl Frame {
                 window_glass_layered: match layered {
                     true => gpu.pipeline(Program::WindowGlassLayered, format)?,
                     false => vk::Pipeline::null(),
+                },
+                shape: match shapes.is_empty() {
+                    false => gpu.pipeline(Program::Shape, format)?,
+                    true => vk::Pipeline::null(),
+                },
+                direct_tex: match tex_quads.is_empty() {
+                    false => gpu.pipeline(Program::DirectTex, format)?,
+                    true => vk::Pipeline::null(),
                 },
             })
         };
@@ -3764,6 +4012,8 @@ impl Frame {
                     window_glass_flat_opaque,
                     compose_layered,
                     window_glass_layered,
+                    shape,
+                    direct_tex,
                 } = pipelines;
                 let area_rect = target_rect(area);
                 // Skip the initial target clear when the very first step is a
@@ -3823,11 +4073,45 @@ impl Frame {
                 // count from the cover's batch on.
                 let mut reached = from == 0;
                 let mut frost_done = vec![false; steps.len()];
+                let direct_ndc_rows: [[f32; 4]; 2] = if direct_ndc[0] == [0.0; 4] {
+                    [
+                        [2.0 / width as f32, 0.0, -1.0, 0.0],
+                        [0.0, -2.0 / height as f32, 1.0, 0.0],
+                    ]
+                } else {
+                    direct_ndc
+                };
+                let direct_target_bounds = |quad: [f32; 4]| -> [i32; 4] {
+                    let pt = |x: f32, y: f32| -> (f32, f32) {
+                        let nx = direct_ndc_rows[0][0] * x + direct_ndc_rows[0][1] * y + direct_ndc_rows[0][2];
+                        let ny = direct_ndc_rows[1][0] * x + direct_ndc_rows[1][1] * y + direct_ndc_rows[1][2];
+                        ((nx + 1.0) * width as f32 * 0.5, (1.0 - ny) * height as f32 * 0.5)
+                    };
+                    let c0 = pt(quad[0], quad[1]);
+                    let c1 = pt(quad[2], quad[1]);
+                    let c2 = pt(quad[0], quad[3]);
+                    let c3 = pt(quad[2], quad[3]);
+                    let l = c0.0.min(c1.0).min(c2.0).min(c3.0);
+                    let t = c0.1.min(c1.1).min(c2.1).min(c3.1);
+                    let r = c0.0.max(c1.0).max(c2.0).max(c3.0);
+                    let b = c0.1.max(c1.1).max(c2.1).max(c3.1);
+                    [l.floor() as i32, t.floor() as i32, r.ceil() as i32, b.ceil() as i32]
+                };
                 let push_step_bounds = |step: &Step, written: &mut Vec<[i32; 4]>| match step {
                     Step::Draws(batch) => {
                         let first = batch.first.max(from);
                         for index in first..batch.first + batch.count {
                             written.push(draws[index as usize].bounds((width, height)));
+                        }
+                    }
+                    Step::Shapes { first, count } => {
+                        for index in *first..*first + *count {
+                            written.push(direct_target_bounds(shapes[index as usize].quad));
+                        }
+                    }
+                    Step::TexQuads { first, count, .. } => {
+                        for index in *first..*first + *count {
+                            written.push(direct_target_bounds(tex_quads[index as usize].quad));
                         }
                     }
                     Step::Material(m) => {
@@ -3857,7 +4141,14 @@ impl Frame {
                             None => b,
                         });
                     };
+                    let mut seg_reached = from == 0
+                        || steps[..start].iter().any(|s| {
+                            matches!(s, Step::Draws(batch) if batch.first + batch.count >= from)
+                        });
                     for (idx, s) in steps.iter().enumerate().skip(start) {
+                        if let Step::Draws(batch) = s {
+                            seg_reached |= batch.first + batch.count >= from;
+                        }
                         if let Step::Material(m) = s
                             && m.fresh
                             && frosts
@@ -3883,7 +4174,31 @@ impl Frame {
                                     ]);
                                 }
                             }
-                            Step::Material(m) => {
+                            Step::Shapes { first, count } if seg_reached => {
+                                for index in *first..*first + *count {
+                                    let [l, t, r, b] =
+                                        direct_target_bounds(shapes[index as usize].quad);
+                                    include([
+                                        l.saturating_sub(1),
+                                        t.saturating_sub(1),
+                                        r.saturating_add(1),
+                                        b.saturating_add(1),
+                                    ]);
+                                }
+                            }
+                            Step::TexQuads { first, count, .. } if seg_reached => {
+                                for index in *first..*first + *count {
+                                    let [l, t, r, b] =
+                                        direct_target_bounds(tex_quads[index as usize].quad);
+                                    include([
+                                        l.saturating_sub(1),
+                                        t.saturating_sub(1),
+                                        r.saturating_add(1),
+                                        b.saturating_add(1),
+                                    ]);
+                                }
+                            }
+                            Step::Material(m) if seg_reached => {
                                 if !m.visible.is_empty() {
                                     for &vis in &m.visible {
                                         include(vis);
@@ -3902,6 +4217,9 @@ impl Frame {
                                     }
                                 }
                             }
+                            Step::Shapes { .. }
+                            | Step::TexQuads { .. }
+                            | Step::Material(_) => {}
                         }
                     }
                     match union {
@@ -4075,7 +4393,11 @@ impl Frame {
                     }
                     match step {
                         Step::Draws(batch) if batch.first + batch.count <= from => continue,
-                        Step::Material(_) if !reached => continue,
+                        Step::Material(_) | Step::Shapes { .. } | Step::TexQuads { .. }
+                            if !reached =>
+                        {
+                            continue;
+                        }
                         _ => {}
                     }
                     match step {
@@ -4084,6 +4406,58 @@ impl Frame {
                                 continue;
                             }
                             draw_batch(batch, &mut bound)?;
+                        }
+                        Step::Shapes { first, count } => {
+                            if !rendering || *count == 0 {
+                                continue;
+                            }
+                            use_pipeline(shape);
+                            let ndc: [[f32; 4]; 2] = if direct_ndc[0] == [0.0; 4] {
+                                [
+                                    [2.0 / width as f32, 0.0, -1.0, 0.0],
+                                    [0.0, -2.0 / height as f32, 1.0, 0.0],
+                                ]
+                            } else {
+                                direct_ndc
+                            };
+                            let bytes = std::slice::from_raw_parts(
+                                ndc.as_ptr().cast::<u8>(),
+                                std::mem::size_of::<[[f32; 4]; 2]>(),
+                            );
+                            d.cmd_push_constants(command, gpu.layout, push_stages, 0, bytes);
+                            d.cmd_draw(command, 4, *count, 0, *first);
+                            instances.set(instances.get() + *count);
+                            stamp(Some(gpu_timing::DRAWS));
+                        }
+                        Step::TexQuads {
+                            image,
+                            nearest,
+                            first,
+                            count,
+                            ..
+                        } => {
+                            if !rendering || *count == 0 {
+                                continue;
+                            }
+                            use_pipeline(direct_tex);
+                            bound = None;
+                            push_images(image, *nearest, None, None);
+                            let ndc: [[f32; 4]; 2] = if direct_ndc[0] == [0.0; 4] {
+                                [
+                                    [2.0 / width as f32, 0.0, -1.0, 0.0],
+                                    [0.0, -2.0 / height as f32, 1.0, 0.0],
+                                ]
+                            } else {
+                                direct_ndc
+                            };
+                            let bytes = std::slice::from_raw_parts(
+                                ndc.as_ptr().cast::<u8>(),
+                                std::mem::size_of::<[[f32; 4]; 2]>(),
+                            );
+                            d.cmd_push_constants(command, gpu.layout, push_stages, 0, bytes);
+                            d.cmd_draw(command, 4, *count, 0, *first);
+                            instances.set(instances.get() + *count);
+                            stamp(Some(gpu_timing::DRAWS));
                         }
                         Step::Material(MaterialStep {
                             frozen: Some((image, _)),

@@ -1098,7 +1098,89 @@ fn overlay_key(staged: &Staged, from: u32, region: [i32; 4]) -> Option<u64> {
                 );
                 continue;
             }
-            Step::Material(_) => continue,
+            Step::Shapes { first, count } if reached => {
+                key.write_u8(0x53);
+                for sh in &staged.shapes[*first as usize..(*first + *count) as usize] {
+                    // SAFETY: Shape is #[repr(C)] plain old data.
+                    let bytes = unsafe {
+                        std::slice::from_raw_parts(
+                            std::ptr::from_ref(sh).cast::<u8>(),
+                            std::mem::size_of::<crate::record::Shape>(),
+                        )
+                    };
+                    key.write(bytes);
+                    if sh.flags[1] > 0 {
+                        let c0 = sh.aux[0] as usize;
+                        let c1 = (c0 + sh.flags[1] as usize).min(staged.clips.len());
+                        for cl in &staged.clips[c0..c1] {
+                            let cb = unsafe {
+                                std::slice::from_raw_parts(
+                                    std::ptr::from_ref(cl).cast::<u8>(),
+                                    std::mem::size_of::<crate::record::ClipRecord>(),
+                                )
+                            };
+                            key.write(cb);
+                        }
+                    }
+                    if sh.flags[0] == crate::record::SHAPE_KIND_RRECT && sh.flags[2] > 0 {
+                        let g0 = sh.aux[1] as usize;
+                        let g1 = (g0 + sh.flags[2] as usize).min(staged.grad_stops.len());
+                        for st in &staged.grad_stops[g0..g1] {
+                            let sb = unsafe {
+                                std::slice::from_raw_parts(
+                                    std::ptr::from_ref(st).cast::<u8>(),
+                                    std::mem::size_of::<crate::record::GradStop>(),
+                                )
+                            };
+                            key.write(sb);
+                        }
+                    } else if sh.flags[0] == crate::record::SHAPE_KIND_PATH && sh.flags[2] > 0 {
+                        let e0 = sh.aux[1] as usize;
+                        let e1 = (e0 + sh.flags[2] as usize).min(staged.edges.len());
+                        for e in &staged.edges[e0..e1] {
+                            for v in e {
+                                key.write_u32(v.to_bits());
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+            Step::TexQuads {
+                nearest,
+                first,
+                count,
+                content,
+                ..
+            } if reached => {
+                key.write_u8(0x54);
+                key.write_u64(*content);
+                key.write_u8(u8::from(*nearest));
+                for tq in &staged.tex_quads[*first as usize..(*first + *count) as usize] {
+                    let bytes = unsafe {
+                        std::slice::from_raw_parts(
+                            std::ptr::from_ref(tq).cast::<u8>(),
+                            std::mem::size_of::<crate::record::TexQuad>(),
+                        )
+                    };
+                    key.write(bytes);
+                    if tq.flags[1] > 0 {
+                        let c0 = tq.flags[2] as usize;
+                        let c1 = (c0 + tq.flags[1] as usize).min(staged.clips.len());
+                        for cl in &staged.clips[c0..c1] {
+                            let cb = unsafe {
+                                std::slice::from_raw_parts(
+                                    std::ptr::from_ref(cl).cast::<u8>(),
+                                    std::mem::size_of::<crate::record::ClipRecord>(),
+                                )
+                            };
+                            key.write(cb);
+                        }
+                    }
+                }
+                continue;
+            }
+            Step::Material(_) | Step::Shapes { .. } | Step::TexQuads { .. } => continue,
         };
         let end = batch.first + batch.count;
         reached |= end >= from;
@@ -1149,6 +1231,57 @@ fn overlay(
             continue;
         }
         region = Some(region.map_or(bounds, |region| crate::record::pixels_union(region, bounds)));
+    }
+    let scene_quad_to_target = |quad: [f32; 4]| -> [i32; 4] {
+        let m = staged.output_from_scene.0;
+        let pt = |x: f32, y: f32| (m[0] * x + m[1] * y + m[2], m[3] * x + m[4] * y + m[5]);
+        let c0 = pt(quad[0], quad[1]);
+        let c1 = pt(quad[2], quad[1]);
+        let c2 = pt(quad[0], quad[3]);
+        let c3 = pt(quad[2], quad[3]);
+        [
+            c0.0.min(c1.0).min(c2.0).min(c3.0).floor() as i32,
+            c0.1.min(c1.1).min(c2.1).min(c3.1).floor() as i32,
+            c0.0.max(c1.0).max(c2.0).max(c3.0).ceil() as i32,
+            c0.1.max(c1.1).max(c2.1).max(c3.1).ceil() as i32,
+        ]
+    };
+    let mut above_index = false;
+    for step in &staged.steps {
+        match step {
+            Step::Draws(batch) => {
+                if batch.first + batch.count > index {
+                    above_index = true;
+                }
+            }
+            Step::Shapes { first, count } if above_index => {
+                for sh in &staged.shapes[*first as usize..(*first + *count) as usize] {
+                    let bounds = crate::record::pixels_intersect(
+                        scene_quad_to_target(sh.quad),
+                        output,
+                    );
+                    if !crate::record::pixels_empty(bounds) {
+                        region = Some(region.map_or(bounds, |r| {
+                            crate::record::pixels_union(r, bounds)
+                        }));
+                    }
+                }
+            }
+            Step::TexQuads { first, count, .. } if above_index => {
+                for tq in &staged.tex_quads[*first as usize..(*first + *count) as usize] {
+                    let bounds = crate::record::pixels_intersect(
+                        scene_quad_to_target(tq.quad),
+                        output,
+                    );
+                    if !crate::record::pixels_empty(bounds) {
+                        region = Some(region.map_or(bounds, |r| {
+                            crate::record::pixels_union(r, bounds)
+                        }));
+                    }
+                }
+            }
+            _ => {}
+        }
     }
     on_grid(region?, size)
 }

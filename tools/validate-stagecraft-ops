@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+# Builds and runs the Impeller Vulkan vs Stagecraft Vulkan differential pixel
+# accuracy and CPU/GPU timing validation suite on the same local GPU.
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+FLUTTER_OUT="${DENIAL_FLUTTER_HOST_OUT:-/mnt/exty/denial-flutter-fork-3.44.7/engine/src/out/denial_host_debug}"
+DEPOT_TOOLS="${DENIAL_DEPOT_TOOLS:-/mnt/exty/denial-flutter-fork-3.44.7/engine/src/flutter/third_party/depot_tools}"
+NODE="${DENIAL_COMPOSER_TEST_NODE:-/dev/dri/renderD129}"
+BUNDLE="${DENIAL_OP_GOLDEN_BIN:-/tmp/denial_op_golden.bin}"
+
+echo "==> 1/3 Building Stagecraft shaders"
+"$ROOT/compositor/stagecraft/src/shaders/build.sh"
+
+echo "==> 2/3 Building and running Impeller Vulkan golden + timing generator"
+PATH="$DEPOT_TOOLS:$PATH" ninja -C "$FLUTTER_OUT" denial_dl_golden_bench
+"$FLUTTER_OUT/denial_dl_golden_bench" "$BUNDLE"
+
+echo "==> 3/3 Running Stagecraft Vulkan differential pixel + timing validator on $NODE"
+DENIAL_COMPOSER_TEST_NODE="$NODE" \
+DENIAL_COMPOSER_GPU_TIMING=1 \
+DENIAL_OP_GOLDEN_BIN="$BUNDLE" \
+  cargo test --manifest-path "$ROOT/compositor/Cargo.toml" \
+    -p denial-stagecraft op_golden_differential_and_timing \
+    -- --ignored --nocapture

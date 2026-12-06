@@ -36,7 +36,7 @@ pub(super) struct ClipRecord {
     path: [u32; 4],
 }
 
-#[cfg(test)]
+#[allow(dead_code)]
 impl ClipRecord {
     pub(super) fn rect(rect: [f32; 4]) -> Self {
         Self {
@@ -51,16 +51,49 @@ impl ClipRecord {
     }
 
     pub(super) fn rrect(rect: [f32; 4], radii_top: [f32; 4], radii_bottom: [f32; 4]) -> Self {
+        let r = Rect {
+            left: rect[0],
+            top: rect[1],
+            right: rect[2],
+            bottom: rect[3],
+        };
+        let [ul, ur, lr, ll] = fitted_radii(
+            &r,
+            [
+                [radii_top[0], radii_top[1]],
+                [radii_top[2], radii_top[3]],
+                [radii_bottom[0], radii_bottom[1]],
+                [radii_bottom[2], radii_bottom[3]],
+            ],
+        );
         Self {
-            radii_top,
-            radii_bottom,
+            radii_top: [ul[0], ul[1], ur[0], ur[1]],
+            radii_bottom: [lr[0], lr[1], ll[0], ll[1]],
             ..Self::rect(rect)
         }
+    }
+
+    pub(super) fn oval(rect: [f32; 4]) -> Self {
+        let rx = (rect[2] - rect[0]).abs() * 0.5;
+        let ry = (rect[3] - rect[1]).abs() * 0.5;
+        Self::rrect(rect, [rx, ry, rx, ry], [rx, ry, rx, ry])
     }
 
     pub(super) fn path_clip(bounds: [f32; 4], first: u32, count: u32) -> Self {
         Self {
             path: [first, count, 0, 1],
+            ..Self::rect(bounds)
+        }
+    }
+
+    pub(super) fn path_clip_fill(
+        bounds: [f32; 4],
+        first: u32,
+        count: u32,
+        even_odd: bool,
+    ) -> Self {
+        Self {
+            path: [first, count, u32::from(even_odd), 1],
             ..Self::rect(bounds)
         }
     }
@@ -2833,6 +2866,426 @@ fn frozen_material(
         tracked: false,
         output,
     })
+}
+
+/// Direct-draw shape record; std430 layout of `Shape` in `shaders/shape.vert`
+/// and `shaders/shape.frag`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[allow(dead_code)]
+pub(super) struct Shape {
+    pub(super) quad: [f32; 4],
+    pub(super) rect: [f32; 4],
+    pub(super) radii_top: [f32; 4],
+    pub(super) radii_bottom: [f32; 4],
+    pub(super) color: [f32; 4],
+    pub(super) params0: [f32; 4],
+    pub(super) params1: [f32; 4],
+    pub(super) params2: [f32; 4],
+    pub(super) flags: [u32; 4],
+    pub(super) aux: [u32; 4],
+}
+
+const _: () = assert!(std::mem::size_of::<Shape>() == 160);
+
+/// Linear gradient color stop; std430 layout of `GradStop` in `shaders/shape.frag`.
+/// Color is stored straight (unpremultiplied) RGBA to match Impeller's gradient
+/// interpolation.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[allow(dead_code)]
+pub(super) struct GradStop {
+    pub(super) color: [f32; 4],
+    pub(super) stop: f32,
+    pub(super) inv_delta: f32,
+    pub(super) _pad: [f32; 2],
+}
+
+const _: () = assert!(std::mem::size_of::<GradStop>() == 32);
+
+#[allow(dead_code)]
+pub(super) const SHAPE_KIND_RRECT: u32 = 0;
+#[allow(dead_code)]
+pub(super) const SHAPE_KIND_RRECT_BLUR: u32 = 1;
+#[allow(dead_code)]
+pub(super) const SHAPE_KIND_PATH: u32 = 2;
+
+#[allow(dead_code)]
+fn premultiply_rgba(rgba: [f32; 4]) -> [f32; 4] {
+    [rgba[0] * rgba[3], rgba[1] * rgba[3], rgba[2] * rgba[3], rgba[3]]
+}
+
+#[allow(dead_code)]
+fn compute_erf7(mut x: f32) -> f32 {
+    const TWO_OVER_SQRT_PI: f32 = 1.1283791670955126;
+    x *= TWO_OVER_SQRT_PI;
+    let xx = x * x;
+    x += (0.24295 + (0.03395 + 0.0104 * xx) * xx) * (x * xx);
+    x / (1.0 + x * x).sqrt()
+}
+
+#[allow(dead_code)]
+impl Shape {
+    /// Axis-aligned solid filled rectangle. `rgba` is straight (unpremultiplied).
+    pub(super) fn rect(rect: [f32; 4], rgba: [f32; 4], aa: bool) -> Self {
+        let pad = if aa { 1.0 } else { 0.0 };
+        Self {
+            quad: [rect[0] - pad, rect[1] - pad, rect[2] + pad, rect[3] + pad],
+            rect,
+            color: premultiply_rgba(rgba),
+            params0: [0.0, if aa { 1.0 } else { 0.0 }, 0.0, 1.0],
+            flags: [SHAPE_KIND_RRECT, 0, 0, 0],
+            ..Self::default()
+        }
+    }
+
+    /// Rounded rectangle (fill or centered stroke when `stroke_width > 0`).
+    /// `radii` is `[ul, ur, lr, ll]` where each corner is `[rx, ry]`.
+    pub(super) fn rrect(
+        rect: [f32; 4],
+        radii: [[f32; 2]; 4],
+        rgba: [f32; 4],
+        stroke_width: f32,
+        aa: bool,
+    ) -> Self {
+        let r = Rect {
+            left: rect[0],
+            top: rect[1],
+            right: rect[2],
+            bottom: rect[3],
+        };
+        let [ul, ur, lr, ll] = fitted_radii(&r, radii);
+        let pad = (stroke_width * 0.5).max(0.0) + if aa { 1.0 } else { 0.0 };
+        Self {
+            quad: [rect[0] - pad, rect[1] - pad, rect[2] + pad, rect[3] + pad],
+            rect,
+            radii_top: [ul[0], ul[1], ur[0], ur[1]],
+            radii_bottom: [lr[0], lr[1], ll[0], ll[1]],
+            color: premultiply_rgba(rgba),
+            params0: [stroke_width.max(0.0), if aa { 1.0 } else { 0.0 }, 0.0, 1.0],
+            flags: [SHAPE_KIND_RRECT, 0, 0, 0],
+            ..Self::default()
+        }
+    }
+
+    /// Circle (fill or stroke).
+    pub(super) fn circle(
+        cx: f32,
+        cy: f32,
+        radius: f32,
+        rgba: [f32; 4],
+        stroke_width: f32,
+        aa: bool,
+    ) -> Self {
+        let rect = [cx - radius, cy - radius, cx + radius, cy + radius];
+        Self::rrect(rect, [[radius, radius]; 4], rgba, stroke_width, aa)
+    }
+
+    /// Oval (fill or stroke).
+    pub(super) fn oval(rect: [f32; 4], rgba: [f32; 4], stroke_width: f32, aa: bool) -> Self {
+        let rx = (rect[2] - rect[0]).abs() * 0.5;
+        let ry = (rect[3] - rect[1]).abs() * 0.5;
+        Self::rrect(rect, [[rx, ry]; 4], rgba, stroke_width, aa)
+    }
+
+    /// Rounded rectangle filled (or stroked) with a linear gradient whose stops
+    /// live in `grad_stops[stop_first..stop_first + stop_count]`.
+    /// `tile_mode`: 0=clamp, 1=repeat, 2=mirror, 3=decal.
+    pub(super) fn with_linear_gradient(
+        mut self,
+        start: [f32; 2],
+        end: [f32; 2],
+        tile_mode: u32,
+        paint_alpha: f32,
+        stop_first: u32,
+        stop_count: u32,
+    ) -> Self {
+        let dx = end[0] - start[0];
+        let dy = end[1] - start[1];
+        let denom = dx * dx + dy * dy;
+        let (dir_x, dir_y) = if denom > 1e-12 {
+            (dx / denom, dy / denom)
+        } else {
+            (0.0, 0.0)
+        };
+        self.color = [0.0, 0.0, 0.0, paint_alpha];
+        self.params0[2] = tile_mode as f32;
+        self.params1 = [start[0], start[1], dir_x, dir_y];
+        self.flags[2] = stop_count;
+        self.aux[1] = stop_first;
+        self
+    }
+
+    /// Analytical blurred rounded rectangle shadow (`drawRoundRect[blur_mask]`),
+    /// matching Impeller's `SolidRRectLikeBlurContents::PopulateFragContext`.
+    pub(super) fn rrect_blur(rect: [f32; 4], radius: f32, blur_sigma: f32, rgba: [f32; 4]) -> Self {
+        let w = (rect[2] - rect[0]).abs();
+        let h = (rect[3] - rect[1]).abs();
+        let sigma_clamped = blur_sigma.max(1e-4);
+        let pad_scalar = ((1.0 / 47.6) * sigma_clamped + 2.5).min(3.5);
+        let pad = sigma_clamped * pad_scalar;
+        let rad = radius.clamp(1e-4, (w * 0.5).min(h * 0.5).max(1e-4));
+
+        let sigma = (sigma_clamped * std::f32::consts::SQRT_2).max(1.0);
+        let center = [w * 0.5, h * 0.5];
+        let min_edge = w.min(h);
+        let r_max = 0.5 * f64::from(min_edge);
+        let r0 = f64::from(rad).hypot(f64::from(sigma) * 1.15).min(r_max);
+        let r1 = f64::from(rad).hypot(f64::from(sigma) * 2.0).min(r_max);
+        let exponent = (2.0 * r1 / r0) as f32;
+        let s_inv = 1.0 / sigma;
+
+        let vx = f64::from(w) * f64::from(s_inv) * 0.5;
+        let vy = f64::from(h) * f64::from(s_inv) * 0.5;
+        let ecc_x = (-(vx * vx)).exp();
+        let ecc_y = (-(vy * vy)).exp();
+        let delta = 1.25 * f64::from(sigma) * (ecc_x - ecc_y);
+        let adj_w = w + (delta.min(0.0) as f32);
+        let adj_h = h + (delta.max(0.0) as f32);
+        let adjust = [adj_w * 0.5 - r1 as f32, adj_h * 0.5 - r1 as f32];
+        let exponent_inv = 1.0 / exponent;
+        let scale = 0.5 * compute_erf7(s_inv * 0.5 * (adj_w.max(adj_h) - 0.5 * rad));
+
+        Self {
+            quad: [rect[0] - pad, rect[1] - pad, rect[2] + pad, rect[3] + pad],
+            rect,
+            color: premultiply_rgba(rgba),
+            params0: [center[0], center[1], adjust[0], adjust[1]],
+            params1: [r1 as f32, exponent, exponent_inv, 0.0],
+            params2: [s_inv, min_edge, scale, 1.0],
+            flags: [SHAPE_KIND_RRECT_BLUR, 0, 0, 0],
+            ..Self::default()
+        }
+    }
+
+    /// Solid filled polygon path backed by `edges[edge_first..edge_first + edge_count]`.
+    pub(super) fn path(
+        bounds: [f32; 4],
+        edge_first: u32,
+        edge_count: u32,
+        even_odd: bool,
+        rgba: [f32; 4],
+        aa: bool,
+    ) -> Self {
+        let pad = if aa { 1.0 } else { 0.0 };
+        Self {
+            quad: [bounds[0] - pad, bounds[1] - pad, bounds[2] + pad, bounds[3] + pad],
+            rect: bounds,
+            color: premultiply_rgba(rgba),
+            params0: [if aa { 1.0 } else { 0.0 }, 0.0, 0.0, 1.0],
+            flags: [SHAPE_KIND_PATH, 0, edge_count, u32::from(even_odd)],
+            aux: [0, edge_first, 0, 0],
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn with_clips(mut self, clips: ClipSpan) -> Self {
+        self.flags[1] = clips.count;
+        self.aux[0] = clips.first;
+        self
+    }
+
+    pub(super) fn with_opacity(mut self, opacity: f32) -> Self {
+        if self.flags[0] == SHAPE_KIND_RRECT_BLUR {
+            self.params2[3] = opacity;
+        } else {
+            self.params0[3] = opacity;
+        }
+        self
+    }
+
+    pub(super) fn bounds(&self) -> [i32; 4] {
+        [
+            self.quad[0].floor() as i32,
+            self.quad[1].floor() as i32,
+            self.quad[2].ceil() as i32,
+            self.quad[3].ceil() as i32,
+        ]
+    }
+}
+
+/// Builds `GradStop` entries from `(stop_t, straight_rgba)` pairs, computing
+/// `inv_delta` to match Impeller's linear gradient SSBO shader.
+#[allow(dead_code)]
+pub(super) fn push_grad_stops(
+    stops: &[(f32, [f32; 4])],
+    out: &mut Vec<GradStop>,
+) -> (u32, u32) {
+    let first = out.len() as u32;
+    let mut prev_t = 0.0f32;
+    for (i, &(t, color)) in stops.iter().enumerate() {
+        let delta = if i == 0 { 1.0 } else { t - prev_t };
+        let inv_delta = if delta.abs() < 1e-4 {
+            2000.0
+        } else {
+            1.0 / delta
+        };
+        out.push(GradStop {
+            color,
+            stop: t,
+            inv_delta,
+            _pad: [0.0; 2],
+        });
+        prev_t = t;
+    }
+    (first, stops.len() as u32)
+}
+
+/// Direct-draw textured quad record (96 bytes, std430 layout matching
+/// `shaders/direct_tex.vert` and `shaders/direct_tex.frag`).
+/// Covers `drawImageRect`, `drawText` (alpha & color glyphs), and
+/// `drawText[blur_mask]`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[allow(dead_code)]
+pub(super) struct TexQuad {
+    pub(super) quad: [f32; 4],
+    pub(super) uv_rect: [f32; 4],
+    pub(super) uv_limits: [f32; 4],
+    pub(super) color: [f32; 4],
+    pub(super) params: [f32; 4],
+    pub(super) flags: [u32; 4],
+}
+
+const _: () = assert!(std::mem::size_of::<TexQuad>() == 96);
+
+#[allow(dead_code)]
+pub(super) const TEX_MODE_IMAGE: u32 = 0;
+#[allow(dead_code)]
+pub(super) const TEX_MODE_GLYPH_MASK: u32 = 1;
+#[allow(dead_code)]
+pub(super) const TEX_MODE_GLYPH_COLOR: u32 = 2;
+#[allow(dead_code)]
+pub(super) const TEX_MODE_GLYPH_BLUR: u32 = 3;
+
+#[allow(dead_code)]
+impl TexQuad {
+    /// `drawImageRect`: draws `src` (texel coords) of a `tex_size` RGBA image
+    /// into `dst` (scene coords) with `opacity` and strict half-texel clamping.
+    pub(super) fn image(
+        dst: [f32; 4],
+        src: [f32; 4],
+        tex_size: (u32, u32),
+        opacity: f32,
+        strict: bool,
+    ) -> Self {
+        let tw = (tex_size.0.max(1)) as f32;
+        let th = (tex_size.1.max(1)) as f32;
+        let uv_rect = [src[0] / tw, src[1] / th, src[2] / tw, src[3] / th];
+        let uv_limits = texel_limits(src, (tw, th), strict);
+        Self {
+            quad: dst,
+            uv_rect,
+            uv_limits,
+            color: [1.0, 1.0, 1.0, opacity],
+            params: [1.0, 0.0, 1.0 / tw, 1.0 / th],
+            flags: [TEX_MODE_IMAGE, 0, 0, 0],
+        }
+    }
+
+    /// `drawText` alpha-mask or color glyph from Impeller's glyph atlas.
+    /// `rgba` is straight (unpremultiplied) text color.
+    pub(super) fn glyph(
+        dst: [f32; 4],
+        atlas_bounds: [f32; 4],
+        atlas_size: (u32, u32),
+        rgba: [f32; 4],
+        is_color: bool,
+        use_alpha_channel: bool,
+        gamma_correct: bool,
+    ) -> Self {
+        let tw = (atlas_size.0.max(1)) as f32;
+        let th = (atlas_size.1.max(1)) as f32;
+        let uv_rect = [
+            atlas_bounds[0] / tw,
+            atlas_bounds[1] / th,
+            atlas_bounds[2] / tw,
+            atlas_bounds[3] / th,
+        ];
+        let uv_limits = texel_limits(atlas_bounds, (tw, th), true);
+        let contrast = if !is_color && gamma_correct {
+            let luma = rgba[0] * 0.2126 + rgba[1] * 0.7152 + rgba[2] * 0.0722;
+            1.0 + luma * 1.2
+        } else {
+            1.0
+        };
+        Self {
+            quad: dst,
+            uv_rect,
+            uv_limits,
+            color: premultiply_rgba(rgba),
+            params: [contrast, 0.0, 1.0 / tw, 1.0 / th],
+            flags: [
+                if is_color {
+                    TEX_MODE_GLYPH_COLOR
+                } else {
+                    TEX_MODE_GLYPH_MASK
+                },
+                0,
+                0,
+                u32::from(use_alpha_channel),
+            ],
+        }
+    }
+
+    /// `drawText[blur_mask]`: expands destination quad and UV mapping by
+    /// `ceil(3 * sigma)` while clamping atlas sampling to `atlas_bounds` so
+    /// neighboring glyphs never bleed into the shadow.
+    pub(super) fn glyph_blur(
+        dst: [f32; 4],
+        atlas_bounds: [f32; 4],
+        atlas_size: (u32, u32),
+        rgba: [f32; 4],
+        blur_sigma: f32,
+        use_alpha_channel: bool,
+    ) -> Self {
+        let tw = (atlas_size.0.max(1)) as f32;
+        let th = (atlas_size.1.max(1)) as f32;
+        let pad = (blur_sigma * 3.0).ceil().max(1.0);
+        let dw = (dst[2] - dst[0]).max(1e-4);
+        let dh = (dst[3] - dst[1]).max(1e-4);
+        let sw = atlas_bounds[2] - atlas_bounds[0];
+        let sh = atlas_bounds[3] - atlas_bounds[1];
+        let pad_u = pad * (sw / dw) / tw;
+        let pad_v = pad * (sh / dh) / th;
+        let uv_rect = [
+            atlas_bounds[0] / tw - pad_u,
+            atlas_bounds[1] / th - pad_v,
+            atlas_bounds[2] / tw + pad_u,
+            atlas_bounds[3] / th + pad_v,
+        ];
+        // Tight cell boundaries (not half-texel inset) so outer blur samples
+        // drop cleanly to 0 outside the glyph cell.
+        let uv_limits = [
+            atlas_bounds[0] / tw,
+            atlas_bounds[1] / th,
+            atlas_bounds[2] / tw,
+            atlas_bounds[3] / th,
+        ];
+        Self {
+            quad: [dst[0] - pad, dst[1] - pad, dst[2] + pad, dst[3] + pad],
+            uv_rect,
+            uv_limits,
+            color: premultiply_rgba(rgba),
+            params: [1.0, blur_sigma, 1.0 / tw, 1.0 / th],
+            flags: [TEX_MODE_GLYPH_BLUR, 0, 0, u32::from(use_alpha_channel)],
+        }
+    }
+
+    pub(super) fn with_clips(mut self, clips: ClipSpan) -> Self {
+        self.flags[1] = clips.count;
+        self.flags[2] = clips.first;
+        self
+    }
+
+    pub(super) fn bounds(&self) -> [i32; 4] {
+        [
+            self.quad[0].floor() as i32,
+            self.quad[1].floor() as i32,
+            self.quad[2].ceil() as i32,
+            self.quad[3].ceil() as i32,
+        ]
+    }
 }
 
 #[cfg(test)]
