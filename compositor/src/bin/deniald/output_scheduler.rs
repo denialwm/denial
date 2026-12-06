@@ -1344,12 +1344,6 @@ impl OutputSchedulerAudit {
             self.sequence_samples = self.sequence_samples.saturating_add(1);
             self.sequence_delta_total = self.sequence_delta_total.saturating_add(u64::from(delta));
             self.sequence_delta_max = self.sequence_delta_max.max(delta);
-            self.missed_vblanks = self
-                .missed_vblanks
-                .saturating_add(u64::from(delta.saturating_sub(1)));
-            if let Some(missed) = self.missed_vblanks_by_output.get_mut(output_index) {
-                *missed = missed.saturating_add(u64::from(delta.saturating_sub(1)));
-            }
         }
         *last_sequence = Some(sequence);
     }
@@ -1366,6 +1360,14 @@ impl OutputSchedulerAudit {
         let interval_us = i64::try_from(tick.nominal_interval.as_micros()).unwrap_or(i64::MAX);
         if late_us < interval_us / 2 {
             return;
+        }
+        // Refreshes this frame missed after its own target. The sequence gap
+        // between two presentations would also count the refreshes an idle
+        // screen had nothing to show.
+        let missed = u64::try_from((late_us + interval_us / 2) / interval_us.max(1)).unwrap_or(0);
+        self.missed_vblanks = self.missed_vblanks.saturating_add(missed);
+        if let Some(count) = self.missed_vblanks_by_output.get_mut(output_index) {
+            *count = count.saturating_add(missed);
         }
         let stage = |times: &[Option<Instant>]| {
             buffer_index
@@ -4067,9 +4069,35 @@ mod feedback_audit_tests {
             true,
         );
         assert_eq!(audit.sequence_samples, 0);
-        assert_eq!(audit.missed_vblanks, 0);
+        // Two refreshes after its own target, not a gap bridged from the
+        // sequence before the estimate.
+        assert_eq!(audit.missed_vblanks, 2);
         assert_eq!(audit.presentation_interval.samples, 0);
         assert_eq!(audit.completion_interval.samples, 2);
+    }
+
+    #[test]
+    fn idle_refreshes_between_frames_are_not_missed() {
+        let start = Instant::now();
+        let mut audit = OutputSchedulerAudit::new(3, vec![OutputId(1)]);
+        audit.record_presentation(0, None, start, &tick(start, start), Some(10), true);
+        // Two seconds of a still screen at 4 ms, then a frame on its target.
+        let later = start + Duration::from_secs(2);
+        audit.record_presentation(0, None, later, &tick(later, later), Some(510), true);
+        assert_eq!(audit.sequence_delta_max, 500);
+        assert_eq!(audit.missed_vblanks, 0);
+        // A frame two refreshes after its target missed two.
+        let target = later + Duration::from_millis(4);
+        audit.record_presentation(
+            0,
+            None,
+            target + Duration::from_millis(8),
+            &tick(target, target),
+            Some(513),
+            true,
+        );
+        assert_eq!(audit.missed_vblanks, 2);
+        assert_eq!(audit.missed_vblanks_by_output[0], 2);
     }
 
     #[test]
