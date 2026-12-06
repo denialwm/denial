@@ -311,6 +311,37 @@ impl Draw {
             && self.strip[2] <= self.strip[0]
     }
 
+    /// Push constants for `slice_simple.frag` (zero SSBO traffic in fragment).
+    pub(super) fn slice_simple_pass(&self) -> SliceSimplePass {
+        SliceSimplePass {
+            limits: self.limits,
+            opacity: self.params[1],
+        }
+    }
+
+    /// Push constants for `window_glass_flat.vert` / `window_glass_flat.frag`
+    /// (zero SSBO traffic in fragment).
+    pub(super) fn window_glass_flat_pass(
+        &self,
+        glass: &Glass,
+        target: (u32, u32),
+    ) -> WindowGlassFlatPass {
+        let apply_color = u32::from(glass.mode == MODE_GLASS && glass.color_identity == 0);
+        WindowGlassFlatPass {
+            limits: self.limits,
+            frost_limits: glass.frost_limits,
+            color_r: glass.color_r,
+            color_g: glass.color_g,
+            color_b: glass.color_b,
+            frost: glass.frost,
+            target_size: [target.0 as f32, target.1 as f32],
+            surface_opacity: self.params[2],
+            layer_opacity: self.params[1],
+            alpha_threshold: glass.alpha_threshold,
+            apply_color,
+        }
+    }
+
     /// Integer target-pixel rectangle strictly inside an ungraded, axis-aligned
     /// translucent window's flat interior (inside its rounded content bounds,
     /// optional material bounds, axis-aligned clips, and backdrop glass's flat
@@ -325,6 +356,8 @@ impl Draw {
         if self.flags[0] != KIND_WINDOW
             || self.flags[2] != 1
             || self.params[3] != 0.0
+            || self.strip[2] > self.strip[0]
+            || self.ndc[2] != [0.0, 0.0, 1.0, 0.0]
             || glass.shaped_blur != 0
             || !glass.is_opaque_flat()
         {
@@ -399,6 +432,46 @@ impl Draw {
         let h = bottom - top;
         if w <= 0 || h <= 0 || (w as i64) * (h as i64) < 64 * 64 {
             return None;
+        }
+        // Verify every pixel center in `[left, top, right, bottom]` samples
+        // inside `self.coverage`, so `window_glass_flat.frag` can omit the
+        // per-pixel coverage and backing-strip branches.
+        let (tw, th) = (target.0 as f32, target.1 as f32);
+        let [nx, ny, _] = self.ndc;
+        let to_local = |tx: f32, ty: f32| -> Option<(f32, f32)> {
+            let ndc_x = 2.0 * tx / tw - 1.0;
+            let ndc_y = 1.0 - 2.0 * ty / th;
+            if nx[1] == 0.0 && ny[0] == 0.0 {
+                if nx[0] == 0.0 || ny[1] == 0.0 {
+                    return None;
+                }
+                Some(((ndc_x - nx[2]) / nx[0], (ndc_y - ny[2]) / ny[1]))
+            } else if nx[0] == 0.0 && ny[1] == 0.0 {
+                if nx[1] == 0.0 || ny[0] == 0.0 {
+                    return None;
+                }
+                Some(((ndc_y - ny[2]) / ny[0], (ndc_x - nx[2]) / nx[1]))
+            } else {
+                None
+            }
+        };
+        let corners = [
+            (left as f32 + 0.5, top as f32 + 0.5),
+            (right as f32 - 0.5, top as f32 + 0.5),
+            (left as f32 + 0.5, bottom as f32 - 0.5),
+            (right as f32 - 0.5, bottom as f32 - 0.5),
+        ];
+        for (tx, ty) in corners {
+            let (lx, ly) = to_local(tx, ty)?;
+            let u = self.uv_x[0] * lx + self.uv_x[1] * ly + self.uv_x[2];
+            let v = self.uv_y[0] * lx + self.uv_y[1] * ly + self.uv_y[2];
+            if u < self.coverage[0]
+                || u > self.coverage[2]
+                || v < self.coverage[1]
+                || v > self.coverage[3]
+            {
+                return None;
+            }
         }
         Some([left, top, right, bottom])
     }
@@ -1440,6 +1513,70 @@ pub(super) struct Glass {
 
 const _: () = assert!(std::mem::size_of::<Glass>() == 448);
 
+/// Push constants for `slice_simple.frag` (20 bytes).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(super) struct SliceSimplePass {
+    limits: [f32; 4],
+    opacity: f32,
+}
+
+const _: () = assert!(std::mem::size_of::<SliceSimplePass>() == 20);
+
+/// Push constants for `glass_flat.frag` (96 bytes).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(super) struct GlassFlatPass {
+    frost_limits: [f32; 4],
+    color_r: [f32; 4],
+    color_g: [f32; 4],
+    color_b: [f32; 4],
+    overlay: [f32; 4],
+    mat_op: f32,
+    op: f32,
+    apply_color: u32,
+    _pad: u32,
+}
+
+const _: () = assert!(std::mem::size_of::<GlassFlatPass>() == 96);
+
+/// Push constants for `window_glass_flat.vert` / `window_glass_flat.frag` (120 bytes).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(super) struct WindowGlassFlatPass {
+    limits: [f32; 4],
+    frost_limits: [f32; 4],
+    color_r: [f32; 4],
+    color_g: [f32; 4],
+    color_b: [f32; 4],
+    frost: [f32; 4],
+    target_size: [f32; 2],
+    surface_opacity: f32,
+    layer_opacity: f32,
+    alpha_threshold: f32,
+    apply_color: u32,
+}
+
+const _: () = assert!(std::mem::size_of::<WindowGlassFlatPass>() == 120);
+
+impl Glass {
+    /// Push constants for `glass_flat.frag` (zero SSBO traffic in fragment).
+    pub(super) fn flat_pass(&self) -> GlassFlatPass {
+        let is_glass = self.mode == MODE_GLASS;
+        GlassFlatPass {
+            frost_limits: self.frost_limits,
+            color_r: self.color_r,
+            color_g: self.color_g,
+            color_b: self.color_b,
+            overlay: if is_glass { self.overlay } else { [0.0; 4] },
+            mat_op: self.material_opacity,
+            op: self.opacity,
+            apply_color: u32::from(is_glass && self.color_identity == 0),
+            _pad: 0,
+        }
+    }
+}
+
 /// A record the composer fingerprints whole: `repr(C)` and only 4-byte
 /// fields, so every byte is a field and none is padding.
 trait Words: Copy {}
@@ -2066,6 +2203,30 @@ impl FrostPlan {
             && (self.sigma[0] - other.sigma[0]).abs() < 1e-4
             && (self.sigma[1] - other.sigma[1]).abs() < 1e-4
             && self.radius == other.radius
+    }
+
+    /// Whether a non-exact frost rendered for `self` produces identical blurred
+    /// texels across every pixel `needed` samples, so `self` can serve `needed`
+    /// without re-rendering when nothing under `self.region` changed.
+    pub(super) fn covers(&self, needed: &Self) -> bool {
+        if *self == *needed {
+            return true;
+        }
+        if !self.same_blur(needed)
+            || self.levels() != needed.levels()
+            || !pixels_contain(self.region, needed.region)
+        {
+            return false;
+        }
+        let cell = 1i32 << self.halvings;
+        if (self.region[0] - needed.region[0]).rem_euclid(cell) != 0
+            || (self.region[1] - needed.region[1]).rem_euclid(cell) != 0
+        {
+            return false;
+        }
+        let a = self.covered();
+        let b = needed.covered();
+        a[0] <= b[0] && a[1] <= b[1] && a[2] >= b[2] && a[3] >= b[3]
     }
 
     /// A plan covering `region` (clamped to `target`) with `self`'s blur

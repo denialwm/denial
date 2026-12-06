@@ -1894,50 +1894,94 @@ impl SceneComposer {
             if let Some((_, shared_plan)) = is_group_leader {
                 material.plan = shared_plan;
             }
-            let region = material.plan.region;
-            let mut below = DefaultHasher::new();
-            let mut damaged = false;
-            for &(bounds, fingerprint, tracked) in drawn
-                .iter()
-                .filter(|(bounds, ..)| record::pixels_overlap(*bounds, region))
-            {
-                below.write_u64(fingerprint);
-                damaged = damaged || (tracked && damage_reaches(damage, bounds, region));
-            }
-            let below = below.finish();
+            let below_for = |region: [i32; 4]| {
+                let mut below = DefaultHasher::new();
+                let mut damaged = false;
+                for &(bounds, fingerprint, tracked) in drawn
+                    .iter()
+                    .filter(|(bounds, ..)| record::pixels_overlap(*bounds, region))
+                {
+                    below.write_u64(fingerprint);
+                    damaged = damaged || (tracked && damage_reaches(damage, bounds, region));
+                }
+                let below_changed = remade
+                    .iter()
+                    .any(|&output| record::pixels_overlap(output, region));
+                (below.finish(), damaged, below_changed)
+            };
             let token = backdrop_tokens[record];
             let cached = state.frosts.get(&(*view_id, material.record));
-            let below_changed = remade
-                .iter()
-                .any(|&output| record::pixels_overlap(output, region));
-            let unchanged = |cached: &CachedFrost| {
+            let is_unchanged = |cached: &CachedFrost, below: u64, damaged: bool| {
                 !cached.stale
                     && match token {
                         Some(_) => cached.backdrop_token == token,
                         None => cached.below == below && !damaged,
                     }
             };
-            // Diagnostic: why a cached frost is made again.
-            remade_why[match cached {
-                Some(_) if below_changed => 0,
-                Some(cached) if cached.plan != material.plan => 1,
-                Some(cached) if !unchanged(cached) => 2 + usize::from(token.is_none()),
-                Some(_) => 4,
-                None => 5,
-            }] += 1;
-            let (frost, kept) = match cached {
-                Some(cached)
-                    if !below_changed && cached.plan == material.plan && unchanged(cached) =>
+            // A non-window cached frost covering a cell-aligned superset of the
+            // needed region (with the same blur kernel and unchanged backdrop
+            // under the whole cached region) serves moving/shrinking sheets
+            // without re-blurring.
+            let superset_hit = cached.and_then(|cached| {
+                let compatible = cached.plan == material.plan
+                    || (material.window.is_none() && cached.plan.covers(&material.plan));
+                if !compatible {
+                    return None;
+                }
+                let (c_below, c_damaged, c_below_changed) = below_for(cached.plan.region);
+                (!c_below_changed && is_unchanged(cached, c_below, c_damaged))
+                    .then_some((cached, c_below))
+            });
+            let (frost, kept, below) = if let Some((cached, c_below)) = superset_hit {
+                remade_why[4] += 1;
+                material.plan = cached.plan;
+                (Arc::clone(&cached.frost), Some(cached.made), c_below)
+            } else {
+                // When a non-window material with at least 1/4-scale blur
+                // misses only because its region moved or grew over a static
+                // backdrop, expand the frost once to the whole output so the
+                // rest of the slide/pull/push animation reuses it via the
+                // superset path above.
+                let mut expanded = false;
+                if material.window.is_none()
+                    && material.plan.halvings >= 2
+                    && let Some(cached) = cached
+                    && !cached.stale
+                    && cached.plan.same_blur(&material.plan)
+                    && !cached.plan.covers(&material.plan)
                 {
-                    (Arc::clone(&cached.frost), Some(cached.made))
+                    let (old_below, old_damaged, old_below_changed) =
+                        below_for(cached.plan.region);
+                    if !old_below_changed
+                        && is_unchanged(cached, old_below, old_damaged)
+                        && let Some(whole_plan) = material
+                            .plan
+                            .with_region([0, 0, size.0 as i32, size.1 as i32], size)
+                        && whole_plan.covers(&material.plan)
+                    {
+                        material.plan = whole_plan;
+                        expanded = true;
+                    }
                 }
-                Some(cached) if cached.frost.fits(&material.plan) => {
-                    (Arc::clone(&cached.frost), None)
-                }
-                _ => {
-                    *frosts_allocated += 1;
-                    (Arc::new(Frost::with_room(gpu, material.plan)?), None)
-                }
+                let (below, damaged, below_changed) = below_for(material.plan.region);
+                // Diagnostic: why a cached frost is made again.
+                remade_why[match cached {
+                    Some(_) if below_changed => 0,
+                    Some(cached) if expanded || cached.plan != material.plan => 1,
+                    Some(cached) if !is_unchanged(cached, below, damaged) => {
+                        2 + usize::from(token.is_none())
+                    }
+                    Some(_) => 4,
+                    None => 5,
+                }] += 1;
+                let frost = match cached {
+                    Some(cached) if cached.frost.fits(&material.plan) => Arc::clone(&cached.frost),
+                    _ => {
+                        *frosts_allocated += 1;
+                        Arc::new(Frost::with_room(gpu, material.plan)?)
+                    }
+                };
+                (frost, None, below)
             };
             if kept.is_none() {
                 remade.push(outputs[record]);
@@ -1945,10 +1989,10 @@ impl SceneComposer {
             glasses[record].place_frost(&material.plan, frost.last_storage());
             let fresh = kept.is_none();
             let made = kept.unwrap_or(serial);
-            if let Some((key, shared_plan)) = is_group_leader {
+            if let Some((key, _)) = is_group_leader {
                 shared_resolved.insert(
                     key,
-                    (Arc::clone(&frost), shared_plan, made, fresh, material.record),
+                    (Arc::clone(&frost), material.plan, made, fresh, material.record),
                 );
             }
             material.frost = Some(frost);

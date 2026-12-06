@@ -1,33 +1,36 @@
 #version 450
-#extension GL_GOOGLE_include_directive : require
 precision highp float;
 precision highp int;
 // Fast-path material shader for unclipped plain blurs and the flat interior of
-// axis-aligned glass surfaces: one frost lookup plus the precomputed affine
-// interior color transform and overlay, without refraction, rim lighting or
-// SDF/clip loops.
-#include "glass.glsl"
+// axis-aligned glass surfaces: reads only push constants (zero storage buffer
+// traffic in the fragment stage) and vertex-interpolated frost UVs.
 
 layout(set = 1, binding = 0) uniform sampler2D frost_texture;
 
-layout(push_constant) uniform GlassPass {
-  uint record;
+layout(push_constant) uniform GlassFlatPass {
+  vec4 frost_limits;
+  vec4 color_r;
+  vec4 color_g;
+  vec4 color_b;
+  vec4 overlay;
+  float mat_op;
+  float op;
+  uint apply_color;
+  uint _pad;
 } pass;
 
-layout(location = 0) in vec2 v_target;
+layout(location = 0) in vec2 v_frost_uv;
 layout(location = 0) out mediump vec4 frag_color;
 
 void main() {
-  const uint idx = pass.record;
-  const vec2 uv = (v_target - glasses[idx].frost.xy) * glasses[idx].frost.zw;
   mediump vec4 material = textureLod(
       frost_texture,
-      clamp(uv, glasses[idx].frost_limits.xy, glasses[idx].frost_limits.zw),
+      clamp(v_frost_uv, pass.frost_limits.xy, pass.frost_limits.zw),
       0.0);
-  if (glasses[idx].mode == kModeGlass && glasses[idx].color_identity == 0u) {
-    const mediump vec4 cr = glasses[idx].color_r;
-    const mediump vec4 cg = glasses[idx].color_g;
-    const mediump vec4 cb = glasses[idx].color_b;
+  if (pass.apply_color != 0u) {
+    const mediump vec4 cr = pass.color_r;
+    const mediump vec4 cg = pass.color_g;
+    const mediump vec4 cb = pass.color_b;
     const mediump vec3 rgb = vec3(
       dot(cr.xyz, material.rgb) + cr.w * material.a,
       dot(cg.xyz, material.rgb) + cg.w * material.a,
@@ -35,9 +38,8 @@ void main() {
     );
     material = vec4(clamp(rgb, vec3(0.0), vec3(material.a)), material.a);
   }
-  const mediump vec4 overlay =
-      glasses[idx].mode == kModeGlass ? glasses[idx].overlay : vec4(0.0);
-  const mediump float mat_op = glasses[idx].material_opacity;
-  const mediump float op = glasses[idx].opacity;
+  const mediump vec4 overlay = pass.overlay;
+  const mediump float mat_op = pass.mat_op;
+  const mediump float op = pass.op;
   frag_color = (overlay + material * mat_op * (1.0 - overlay.a)) * op;
 }

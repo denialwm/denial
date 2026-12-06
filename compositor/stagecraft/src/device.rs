@@ -129,7 +129,7 @@ impl Program {
                 include_bytes!("shaders/compose_single.frag.spv"),
             ),
             Self::SliceSimple => (
-                include_bytes!("shaders/window_glass.vert.spv"),
+                include_bytes!("shaders/slice_simple.vert.spv"),
                 include_bytes!("shaders/slice_simple.frag.spv"),
             ),
             Self::Glass => (
@@ -137,7 +137,7 @@ impl Program {
                 include_bytes!("shaders/glass.frag.spv"),
             ),
             Self::GlassFlat | Self::GlassFlatOpaque => (
-                include_bytes!("shaders/glass.vert.spv"),
+                include_bytes!("shaders/glass_flat.vert.spv"),
                 include_bytes!("shaders/glass_flat.frag.spv"),
             ),
             Self::Blur => (
@@ -153,7 +153,7 @@ impl Program {
                 include_bytes!("shaders/window_glass.frag.spv"),
             ),
             Self::WindowGlassFlat | Self::WindowGlassFlatOpaque => (
-                include_bytes!("shaders/window_glass.vert.spv"),
+                include_bytes!("shaders/window_glass_flat.vert.spv"),
                 include_bytes!("shaders/window_glass_flat.frag.spv"),
             ),
             Self::ComposeLayered => (
@@ -1011,7 +1011,7 @@ impl GpuInner {
                 .map_err(|e| vk_error("image set layout", e))?;
             let sets = [self.draws_layout, self.image_layout];
             let constants = [vk::PushConstantRange::default()
-                .stage_flags(vk::ShaderStageFlags::FRAGMENT)
+                .stage_flags(vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT)
                 .size(std::mem::size_of::<BlurPass>() as u32)];
             self.layout = d
                 .create_pipeline_layout(
@@ -1239,7 +1239,7 @@ impl GpuInner {
                 )?;
                 let sets = [self.draws_layout, ycbcr.image_layout];
                 let constants = [vk::PushConstantRange::default()
-                    .stage_flags(vk::ShaderStageFlags::FRAGMENT)
+                    .stage_flags(vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT)
                     .size(std::mem::size_of::<BlurPass>() as u32)];
                 ycbcr.layout = d.create_pipeline_layout(
                     &vk::PipelineLayoutCreateInfo::default()
@@ -3682,28 +3682,44 @@ impl Frame {
                     pipeline.set(wanted);
                 }
             };
-            // The glass program's record index (glass.frag's `GlassPass`), and
-            // window glass's material + draw indices (`WindowGlassPass`).
+            // Push constants for glass, window glass, and zero-SSBO flat/slice
+            // fast paths. All share the layout's VERTEX | FRAGMENT 128-byte range.
+            let push_stages = vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT;
             let push_glass = |record: u32| {
-                d.cmd_push_constants(
-                    command,
-                    gpu.layout,
-                    vk::ShaderStageFlags::FRAGMENT,
-                    0,
-                    &record.to_ne_bytes(),
-                );
+                d.cmd_push_constants(command, gpu.layout, push_stages, 0, &record.to_ne_bytes());
             };
             let push_window_glass = |record: u32, draw: u32| {
                 let mut bytes = [0u8; 8];
                 bytes[..4].copy_from_slice(&record.to_ne_bytes());
                 bytes[4..].copy_from_slice(&draw.to_ne_bytes());
-                d.cmd_push_constants(
-                    command,
-                    gpu.layout,
-                    vk::ShaderStageFlags::FRAGMENT,
-                    0,
-                    &bytes,
+                d.cmd_push_constants(command, gpu.layout, push_stages, 0, &bytes);
+            };
+            let push_slice_simple = |pass: &super::record::SliceSimplePass| {
+                // SAFETY: `SliceSimplePass` is a `#[repr(C)]` struct of plain
+                // `f32` fields with no padding bytes.
+                let bytes = std::slice::from_raw_parts(
+                    (pass as *const super::record::SliceSimplePass).cast::<u8>(),
+                    std::mem::size_of::<super::record::SliceSimplePass>(),
                 );
+                d.cmd_push_constants(command, gpu.layout, push_stages, 0, bytes);
+            };
+            let push_glass_flat = |pass: &super::record::GlassFlatPass| {
+                // SAFETY: `GlassFlatPass` is a `#[repr(C)]` struct of plain
+                // `f32`/`u32` fields with no padding bytes.
+                let bytes = std::slice::from_raw_parts(
+                    (pass as *const super::record::GlassFlatPass).cast::<u8>(),
+                    std::mem::size_of::<super::record::GlassFlatPass>(),
+                );
+                d.cmd_push_constants(command, gpu.layout, push_stages, 0, bytes);
+            };
+            let push_window_glass_flat = |pass: &super::record::WindowGlassFlatPass| {
+                // SAFETY: `WindowGlassFlatPass` is a `#[repr(C)]` struct of
+                // plain `f32`/`u32` fields with no padding bytes.
+                let bytes = std::slice::from_raw_parts(
+                    (pass as *const super::record::WindowGlassFlatPass).cast::<u8>(),
+                    std::mem::size_of::<super::record::WindowGlassFlatPass>(),
+                );
+                d.cmd_push_constants(command, gpu.layout, push_stages, 0, bytes);
             };
             // Records `steps` into `into`'s `area` from draw `from` up, with
             // its format's `pipelines`; a material made again makes its
@@ -3877,7 +3893,6 @@ impl Frame {
                             return;
                         }
                         push_images(image, false, None, None);
-                        push_glass(record);
                         let flat_pipeline = if opaque_frost && g.is_opaque_flat() {
                             glass_flat_opaque
                         } else {
@@ -3885,6 +3900,8 @@ impl Frame {
                         };
                         if g.is_plain_flat() {
                             use_pipeline(flat_pipeline);
+                            let flat_pass = g.flat_pass();
+                            push_glass_flat(&flat_pass);
                             d.cmd_set_scissor(command, 0, &[clipped]);
                             d.cmd_draw(command, 4, 1, 0, record);
                             d.cmd_set_scissor(command, 0, &[pass_area]);
@@ -3902,6 +3919,8 @@ impl Frame {
                                 let ix1 = ix0 + inner.extent.width as i32;
                                 let iy1 = iy0 + inner.extent.height as i32;
                                 use_pipeline(flat_pipeline);
+                                let flat_pass = g.flat_pass();
+                                push_glass_flat(&flat_pass);
                                 d.cmd_set_scissor(command, 0, &[inner]);
                                 d.cmd_draw(command, 4, 1, 0, record);
                                 let strips = [
@@ -3910,8 +3929,13 @@ impl Frame {
                                     memory_rect([ox0, iy0, ix0, iy1]),
                                     memory_rect([ix1, iy0, ox1, iy1]),
                                 ];
+                                let mut pushed_strip = false;
                                 for strip in strips {
                                     if !empty(strip) {
+                                        if !pushed_strip {
+                                            push_glass(record);
+                                            pushed_strip = true;
+                                        }
                                         use_pipeline(glass);
                                         d.cmd_set_scissor(command, 0, &[strip]);
                                         d.cmd_draw(command, 4, 1, 0, record);
@@ -3919,12 +3943,14 @@ impl Frame {
                                 }
                                 d.cmd_set_scissor(command, 0, &[pass_area]);
                             } else {
+                                push_glass(record);
                                 use_pipeline(glass);
                                 d.cmd_set_scissor(command, 0, &[clipped]);
                                 d.cmd_draw(command, 4, 1, 0, record);
                                 d.cmd_set_scissor(command, 0, &[pass_area]);
                             }
                         } else {
+                            push_glass(record);
                             use_pipeline(glass);
                             d.cmd_set_scissor(command, 0, &[clipped]);
                             d.cmd_draw(command, 4, 1, 0, record);
@@ -3945,16 +3971,25 @@ impl Frame {
                         *bound = Some(key);
                     } else {
                         if count == 1 {
-                            use_pipeline(match batch.image.ycbcr {
-                                Some(_) => gpu.pipeline_for(
-                                    Program::ComposeSingle,
-                                    into.format,
-                                    &batch.image,
-                                )?,
-                                None if draws[first as usize].is_simple_slice() => slice_simple,
-                                None => compose_single,
-                            });
-                            push_glass(first);
+                            match batch.image.ycbcr {
+                                Some(_) => {
+                                    use_pipeline(gpu.pipeline_for(
+                                        Program::ComposeSingle,
+                                        into.format,
+                                        &batch.image,
+                                    )?);
+                                    push_glass(first);
+                                }
+                                None if draws[first as usize].is_simple_slice() => {
+                                    use_pipeline(slice_simple);
+                                    let pass = draws[first as usize].slice_simple_pass();
+                                    push_slice_simple(&pass);
+                                }
+                                None => {
+                                    use_pipeline(compose_single);
+                                    push_glass(first);
+                                }
+                            }
                         } else {
                             use_pipeline(match batch.image.ycbcr {
                                 Some(_) => gpu.pipeline_for(
@@ -4187,7 +4222,8 @@ impl Frame {
                                         begin(into, inner_vk, vk::AttachmentLoadOp::DONT_CARE);
                                         pipeline.set(vk::Pipeline::null());
                                         push_images(&frost.tile, false, None, None);
-                                        push_glass(material.record);
+                                        let flat_pass = glasses[material.record as usize].flat_pass();
+                                        push_glass_flat(&flat_pass);
                                         use_pipeline(glass_flat_opaque);
                                         d.cmd_draw(command, 4, 1, 0, material.record);
                                         stamp(Some(gpu_timing::GLASS));
@@ -4262,7 +4298,6 @@ impl Frame {
                                     Some(&window.look),
                                     Some(&frost.tile),
                                 );
-                                push_window_glass(material.record, window.draw);
                                 let opaque_covers = if from == 0
                                     && window.layers.is_none()
                                     && window.image.ycbcr.is_none()
@@ -4283,10 +4318,12 @@ impl Frame {
                                         .any(|c| super::record::pixels_contain(c, rr))
                                 };
                                 if let Some(layers) = &window.layers {
+                                    push_window_glass(material.record, window.draw);
                                     use_pipeline(window_glass_layered);
                                     push_layers(layers, window.nearest);
                                     d.cmd_draw(command, 4, 1, 0, window.draw);
                                 } else if window.image.ycbcr.is_some() {
+                                    push_window_glass(material.record, window.draw);
                                     use_pipeline(gpu.pipeline_for(
                                         Program::WindowGlass,
                                         into.format,
@@ -4316,6 +4353,12 @@ impl Frame {
                                         let iy0 = inner.offset.y;
                                         let ix1 = ix0 + inner.extent.width as i32;
                                         let iy1 = iy0 + inner.extent.height as i32;
+                                        let flat_pass = draws[window.draw as usize]
+                                            .window_glass_flat_pass(
+                                                &glasses[material.record as usize],
+                                                (width, height),
+                                            );
+                                        push_window_glass_flat(&flat_pass);
                                         use_pipeline(if covers_vk(inner) {
                                             window_glass_flat_opaque
                                         } else {
@@ -4329,8 +4372,13 @@ impl Frame {
                                             memory_rect([ox0, iy0, ix0, iy1]),
                                             memory_rect([ix1, iy0, ox1, iy1]),
                                         ];
+                                        let mut pushed_strip = false;
                                         for strip in strips {
                                             if !empty(strip) {
+                                                if !pushed_strip {
+                                                    push_window_glass(material.record, window.draw);
+                                                    pushed_strip = true;
+                                                }
                                                 use_pipeline(if covers_vk(strip) {
                                                     window_glass_opaque
                                                 } else {
@@ -4342,6 +4390,7 @@ impl Frame {
                                         }
                                         d.cmd_set_scissor(command, 0, &[pass_area]);
                                     } else {
+                                        push_window_glass(material.record, window.draw);
                                         use_pipeline(if covers_vk(outer) {
                                             window_glass_opaque
                                         } else {
@@ -4354,6 +4403,7 @@ impl Frame {
                                         rect(draws[window.draw as usize].bounds((width, height))),
                                         pass_area,
                                     );
+                                    push_window_glass(material.record, window.draw);
                                     use_pipeline(if covers_vk(outer) {
                                         window_glass_opaque
                                     } else {

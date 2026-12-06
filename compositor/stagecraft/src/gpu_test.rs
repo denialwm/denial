@@ -4010,3 +4010,151 @@ fn asymmetric_window_glass_and_opaque_covers_match_unsplit_reference() {
         "partial-area cached-frost redraw inside asymmetric window must match reference bit-for-bit"
     );
 }
+
+/// Moving or resizing a non-window glass sheet over a static backdrop expands
+/// its frost once to the full target and reuses that superset frost on later
+/// positions (top vs bottom, shrunk or shifted) with bit-identical pixels.
+#[test]
+#[ignore = "needs a GPU"]
+fn moving_sheet_expands_and_reuses_superset_frost_bit_identically() {
+    let mut rig = rig(1, false);
+    fill_with(&mut rig.slices[0].0, |x, y| {
+        let top_half = y < H / 2;
+        if ((x / 8) + (y / 8)) % 2 == 0 {
+            if top_half {
+                [230, 50, 60, 255]
+            } else {
+                [40, 200, 90, 255]
+            }
+        } else if top_half {
+            [35, 110, 235, 255]
+        } else {
+            [235, 175, 45, 255]
+        }
+    });
+    let build_staged = |rect: [f32; 4]| {
+        let mut material = record::tests::glass_material(rect, [[10.0; 2]; 4]);
+        material.sigma = [16.0, 16.0];
+        let draw = record::material(
+            &material,
+            &record::tests::plain_local(),
+            ClipSpan::default(),
+            &Matrix3::IDENTITY,
+            rig.target.size,
+        )
+        .expect("supported material")
+        .expect("visible material");
+        assert!(draw.plan.halvings >= 2);
+        let (draws, mut steps) = scene(&rig, 1, false);
+        let mut staged = empty_staged(1);
+        staged.draws = draws;
+        staged.glasses.push(draw.glass);
+        staged.outputs.push(draw.output);
+        staged.backdrop_tokens.push(None);
+        staged.engine_tokens.push(None);
+        staged.backdrop_groups.push(None);
+        steps.push(Step::Material(MaterialStep {
+            record: 0,
+            plan: draw.plan,
+            frost: None,
+            fresh: false,
+            below: 0,
+            made: 0,
+            frozen: None,
+            shared_with_leader: None,
+            window: None,
+        }));
+        staged.steps = steps;
+        staged
+    };
+    let cache_from = |state: &mut super::State, staged: &super::Staged| {
+        if let Some(Step::Material(m)) = staged.steps.last() {
+            state.frosts.insert(
+                (staged.view_id, m.record),
+                super::CachedFrost {
+                    frost: Arc::clone(m.frost.as_ref().unwrap()),
+                    plan: m.plan,
+                    backdrop_token: None,
+                    engine_token: None,
+                    below: m.below,
+                    made: m.made,
+                    stale: false,
+                },
+            );
+        }
+    };
+    let read_target = |rig: &Rig| -> Vec<[u8; 4]> {
+        (0..H)
+            .flat_map(|y| (0..W).map(move |x| pixel(&rig.target_buffer, x, y)))
+            .collect()
+    };
+
+    let mut state = super::State::default();
+    let mut frame = Frame::new(&rig.gpu).expect("frame");
+
+    // Frame 1: sheet near the top.
+    let mut s1 = build_staged([16.0, 4.0, 200.0, 48.0]);
+    super::SceneComposer::resolve_frosts(&state, &rig.gpu, &mut s1, (W, H), 0, &[])
+        .expect("resolve frame 1");
+    let m1 = match s1.steps.last().unwrap() {
+        Step::Material(m) => m,
+        _ => unreachable!(),
+    };
+    assert!(m1.fresh, "frame 1 builds initial frost");
+    submit_and_wait(&rig, &mut frame, &s1.draws, &s1.glasses, &s1.steps);
+    state.serial = 1;
+    cache_from(&mut state, &s1);
+
+    // Frame 2: sheet grows vertically -> expands once to full target.
+    let mut s2 = build_staged([16.0, 4.0, 200.0, 76.0]);
+    super::SceneComposer::resolve_frosts(&state, &rig.gpu, &mut s2, (W, H), 0, &[])
+        .expect("resolve frame 2");
+    let m2 = match s2.steps.last().unwrap() {
+        Step::Material(m) => m,
+        _ => unreachable!(),
+    };
+    assert!(m2.fresh, "frame 2 expands to full-target frost");
+    assert_eq!(m2.plan.region, [0, 0, W as i32, H as i32]);
+    submit_and_wait(&rig, &mut frame, &s2.draws, &s2.glasses, &s2.steps);
+    state.serial = 2;
+    cache_from(&mut state, &s2);
+
+    // Frame 3: sheet moves asymmetrically to the bottom -> reuses superset frost!
+    let bottom_rect = [36.0, 68.0, 228.0, 120.0];
+    let mut s3 = build_staged(bottom_rect);
+    super::SceneComposer::resolve_frosts(&state, &rig.gpu, &mut s3, (W, H), 0, &[])
+        .expect("resolve frame 3");
+    let m3 = match s3.steps.last().unwrap() {
+        Step::Material(m) => m,
+        _ => unreachable!(),
+    };
+    assert!(!m3.fresh, "frame 3 must reuse expanded superset frost");
+    assert_eq!(m3.plan.region, [0, 0, W as i32, H as i32]);
+    assert_eq!(s3.remade_why[4], 1, "counted as frost cache reuse");
+    submit_and_wait(&rig, &mut frame, &s3.draws, &s3.glasses, &s3.steps);
+    let cached_pixels = read_target(&rig);
+
+    // Reference: render Frame 3 cold with no cached frost.
+    let mut s_ref = build_staged(bottom_rect);
+    super::SceneComposer::resolve_frosts(
+        &super::State::default(),
+        &rig.gpu,
+        &mut s_ref,
+        (W, H),
+        0,
+        &[],
+    )
+    .expect("resolve reference");
+    submit_and_wait(
+        &rig,
+        &mut frame,
+        &s_ref.draws,
+        &s_ref.glasses,
+        &s_ref.steps,
+    );
+    let ref_pixels = read_target(&rig);
+    assert_eq!(
+        cached_pixels, ref_pixels,
+        "superset cached frost at asymmetric bottom rect must match cold render bit-for-bit"
+    );
+}

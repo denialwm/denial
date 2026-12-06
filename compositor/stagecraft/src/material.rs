@@ -296,7 +296,7 @@ pub(super) unsafe fn record_batch(
             d.cmd_push_constants(
                 command,
                 gpu.layout,
-                vk::ShaderStageFlags::FRAGMENT,
+                vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,
                 0,
                 constants,
             );

@@ -3,7 +3,7 @@
 # editing a shader.
 set -eu
 cd "$(dirname "$0")"
-for shader in compose.vert compose.frag slice_simple.frag glass.vert glass.frag glass_flat.frag blur.vert blur.frag downsample.frag window_glass.vert window_glass.frag window_glass_flat.frag; do
+for shader in compose.vert compose.frag slice_simple.vert slice_simple.frag glass.vert glass.frag glass_flat.vert glass_flat.frag blur.vert blur.frag downsample.frag window_glass.vert window_glass.frag window_glass_flat.vert window_glass_flat.frag; do
   glslc -O --target-env=vulkan1.3 "$shader" -o "$shader.spv"
 done
 # Single-instance compose: reads draws[pass.draw] in the preamble without flat varyings.
