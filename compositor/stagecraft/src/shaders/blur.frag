@@ -1,4 +1,6 @@
 #version 450
+precision highp float;
+precision highp int;
 // One direction of a separable Gaussian. Taps clamp to the frost's texels,
 // as Impeller's kClamp frost clamps at its edges: the images may hold room
 // beyond them. Taps go in pairs: one linear read between two texels carries
@@ -26,24 +28,26 @@ layout(push_constant) uniform Pass {
 pass;
 
 layout(location = 0) in vec2 v_uv;
-layout(location = 0) out vec4 frag_color;
+layout(location = 0) out mediump vec4 frag_color;
 
-vec4 tap(vec2 uv) {
+mediump vec4 tap(vec2 uv) {
   return textureLod(source, clamp(uv, pass.limits.xy, pass.limits.zw), 0.0);
 }
 
 void main() {
   const vec2 uv = v_uv * pass.scale;
   if (pass.pair_count > 0u) {
-    vec4 sum = tap(uv) * pass.center_weight;
+    const mediump float center_w = pass.center_weight;
+    mediump vec4 sum = tap(uv) * center_w;
     for (uint k = 0u; k < pass.pair_count; ++k) {
       const vec2 offset = pass.step * pass.pairs[k].x;
-      sum += pass.pairs[k].y * (tap(uv + offset) + tap(uv - offset));
+      const mediump float w = pass.pairs[k].y;
+      sum += w * (tap(uv + offset) + tap(uv - offset));
     }
     frag_color = sum;
     return;
   }
-  vec4 sum = tap(uv);
+  vec4 sum = vec4(tap(uv));
   float total = 1.0;
   const float falloff = -0.5 / (pass.sigma * pass.sigma);
   for (float i = 1.0; i <= pass.radius; i += 2.0) {
@@ -51,7 +55,7 @@ void main() {
     const float far = i + 1.0 <= pass.radius ? exp((i + 1.0) * (i + 1.0) * falloff) : 0.0;
     const float weight = near + far;
     const vec2 offset = pass.step * (i + far / weight);
-    sum += weight * (tap(uv + offset) + tap(uv - offset));
+    sum += weight * vec4(tap(uv + offset) + tap(uv - offset));
     total += 2.0 * weight;
   }
   frag_color = sum / total;

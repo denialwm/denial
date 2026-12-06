@@ -3827,9 +3827,79 @@ impl Frame {
                         }
                         stamp(Some(gpu_timing::GLASS));
                     };
+                let draw_batch = |batch: &Batch,
+                                  bound: &mut Option<(vk::ImageView, bool, vk::ImageView)>|
+                 -> Result<()> {
+                    let first = batch.first.max(from);
+                    let count = batch.first + batch.count - first;
+                    let key = (batch.image.view, batch.nearest, batch.look.view);
+                    if let Some(layers) = &batch.layers {
+                        use_pipeline(compose_layered);
+                        push_images(&batch.image, batch.nearest, Some(&batch.look), None);
+                        push_layers(layers, batch.nearest);
+                        *bound = Some(key);
+                    } else {
+                        if count == 1 {
+                            use_pipeline(match batch.image.ycbcr {
+                                Some(_) => gpu.pipeline_for(
+                                    Program::ComposeSingle,
+                                    into.format,
+                                    &batch.image,
+                                )?,
+                                None if draws[first as usize].is_simple_slice() => slice_simple,
+                                None => compose_single,
+                            });
+                            push_glass(first);
+                        } else {
+                            use_pipeline(match batch.image.ycbcr {
+                                Some(_) => gpu.pipeline_for(
+                                    Program::Compose,
+                                    into.format,
+                                    &batch.image,
+                                )?,
+                                None => compose,
+                            });
+                        }
+                        if *bound != Some(key) {
+                            push_images(&batch.image, batch.nearest, Some(&batch.look), None);
+                            *bound = Some(key);
+                        }
+                    }
+                    d.cmd_draw(command, 4, count, 0, first);
+                    instances.set(instances.get() + count);
+                    stamp(Some(match draws[first as usize].kind() {
+                        super::record::KIND_SLICE if batch.nearest => gpu_timing::DRAWS,
+                        super::record::KIND_SLICE => gpu_timing::DRAWS_PLACED,
+                        super::record::KIND_TEXTURE => gpu_timing::DRAWS_TEXTURE,
+                        _ => gpu_timing::DRAWS_WINDOW,
+                    }));
+                    Ok(())
+                };
+                let batch_overlaps = |batch: &Batch, region: [i32; 4]| -> bool {
+                    if batch.first + batch.count <= from {
+                        return false;
+                    }
+                    let first = batch.first.max(from);
+                    (first..batch.first + batch.count).any(|index| {
+                        let [l, t, r, b] = draws[index as usize].bounds((width, height));
+                        super::record::pixels_overlap(
+                            [
+                                l.saturating_sub(1),
+                                t.saturating_sub(1),
+                                r.saturating_add(1),
+                                b.saturating_add(1),
+                            ],
+                            region,
+                        )
+                    })
+                };
+                let mut skip_until = 0usize;
                 for (step_index, step) in steps.iter().enumerate() {
                     if let Step::Draws(batch) = step {
                         reached |= batch.first + batch.count >= from;
+                    }
+                    if step_index < skip_until {
+                        continue;
                     }
                     match step {
                         Step::Draws(batch) if batch.first + batch.count <= from => continue,
@@ -3841,56 +3911,7 @@ impl Frame {
                             if !rendering {
                                 continue;
                             }
-                            let first = batch.first.max(from);
-                            let count = batch.first + batch.count - first;
-                            let key = (batch.image.view, batch.nearest, batch.look.view);
-                            if let Some(layers) = &batch.layers {
-                                use_pipeline(compose_layered);
-                                push_images(&batch.image, batch.nearest, Some(&batch.look), None);
-                                push_layers(layers, batch.nearest);
-                                bound = Some(key);
-                            } else {
-                                if count == 1 {
-                                    use_pipeline(match batch.image.ycbcr {
-                                        Some(_) => gpu.pipeline_for(
-                                            Program::ComposeSingle,
-                                            into.format,
-                                            &batch.image,
-                                        )?,
-                                        None if draws[first as usize].is_simple_slice() => {
-                                            slice_simple
-                                        }
-                                        None => compose_single,
-                                    });
-                                    push_glass(first);
-                                } else {
-                                    use_pipeline(match batch.image.ycbcr {
-                                        Some(_) => gpu.pipeline_for(
-                                            Program::Compose,
-                                            into.format,
-                                            &batch.image,
-                                        )?,
-                                        None => compose,
-                                    });
-                                }
-                                if bound != Some(key) {
-                                    push_images(
-                                        &batch.image,
-                                        batch.nearest,
-                                        Some(&batch.look),
-                                        None,
-                                    );
-                                    bound = Some(key);
-                                }
-                            }
-                            d.cmd_draw(command, 4, count, 0, first);
-                            instances.set(instances.get() + count);
-                            stamp(Some(match draws[first as usize].kind() {
-                                super::record::KIND_SLICE if batch.nearest => gpu_timing::DRAWS,
-                                super::record::KIND_SLICE => gpu_timing::DRAWS_PLACED,
-                                super::record::KIND_TEXTURE => gpu_timing::DRAWS_TEXTURE,
-                                _ => gpu_timing::DRAWS_WINDOW,
-                            }));
+                            draw_batch(batch, &mut bound)?;
                         }
                         Step::Material(MaterialStep {
                             frozen: Some((image, _)),
@@ -3963,7 +3984,12 @@ impl Frame {
                                 // tile loads/stores on untouched areas. If the
                                 // first step is an opaque flat glass that covers
                                 // the whole pass area on the main target, skip
-                                // the tile preload with DONT_CARE.
+                                // the tile preload with DONT_CARE. If its flat
+                                // interior covers most of the pass area (e.g. a
+                                // full-screen shade with rounded bottom corners
+                                // or edge bevels), run a 32x16 tile-aligned
+                                // DONT_CARE interior pass and tiny LOAD passes
+                                // on the disjoint border strips.
                                 let load_area = segment_area(step_index, &frost_done);
                                 if !empty(load_area) {
                                     let load_rect = [
@@ -3972,22 +3998,131 @@ impl Frame {
                                         load_area.offset.x + load_area.extent.width as i32,
                                         load_area.offset.y + load_area.extent.height as i32,
                                     ];
-                                    let opaque_cover = from == 0
+                                    let seg_end = steps
+                                        .iter()
+                                        .enumerate()
+                                        .skip(step_index + 1)
+                                        .find_map(|(idx, later)| {
+                                            matches!(
+                                                later,
+                                                Step::Material(other)
+                                                    if other.fresh
+                                                        && other.frozen.is_none()
+                                                        && !frost_done[idx]
+                                            )
+                                            .then_some(idx)
+                                        })
+                                        .unwrap_or(steps.len());
+                                    let g = &glasses[material.record as usize];
+                                    let flat_interior = (from == 0
                                         && material.window.is_none()
-                                        && {
-                                            let g = &glasses[material.record as usize];
-                                            g.is_opaque_flat()
-                                                && (if g.is_plain_flat() {
-                                                    super::record::pixels_contain(
-                                                        g.output_bounds((width, height)),
-                                                        load_rect,
-                                                    )
+                                        && g.is_opaque_flat())
+                                    .then(|| {
+                                        if g.is_plain_flat() {
+                                            Some(g.output_bounds((width, height)))
+                                        } else {
+                                            g.flat_interior_rect(clips)
+                                        }
+                                    })
+                                    .flatten();
+                                    let opaque_cover = flat_interior.is_some_and(|i| {
+                                        super::record::pixels_contain(i, load_rect)
+                                    });
+                                    let tiled_inner = if !opaque_cover
+                                        && steps[step_index + 1..seg_end]
+                                            .iter()
+                                            .all(|s| matches!(s, Step::Draws(_)))
+                                    {
+                                        flat_interior.and_then(|interior| {
+                                            let raw = super::record::pixels_intersect(
+                                                interior, load_rect,
+                                            );
+                                            let snap_lo = |v: i32, edge: i32, align: i32| {
+                                                if v <= edge {
+                                                    edge
                                                 } else {
-                                                    g.flat_interior_rect(clips).is_some_and(|i| {
-                                                        super::record::pixels_contain(i, load_rect)
-                                                    })
-                                                })
-                                        };
+                                                    ((v + align - 1) / align) * align
+                                                }
+                                            };
+                                            let snap_hi = |v: i32, edge: i32, align: i32| {
+                                                if v >= edge {
+                                                    edge
+                                                } else {
+                                                    (v / align) * align
+                                                }
+                                            };
+                                            let inner = [
+                                                snap_lo(raw[0], load_rect[0], 32),
+                                                snap_lo(raw[1], load_rect[1], 16),
+                                                snap_hi(raw[2], load_rect[2], 32),
+                                                snap_hi(raw[3], load_rect[3], 16),
+                                            ];
+                                            if inner[2] <= inner[0] || inner[3] <= inner[1] {
+                                                return None;
+                                            }
+                                            let inner_px = (inner[2] - inner[0]) as u64
+                                                * (inner[3] - inner[1]) as u64;
+                                            let load_px = load_area.extent.width as u64
+                                                * load_area.extent.height as u64;
+                                            (inner_px >= 128 * 128 && inner_px * 2 >= load_px)
+                                                .then_some(inner)
+                                        })
+                                    } else {
+                                        None
+                                    };
+                                    if let Some(inner) = tiled_inner {
+                                        let inner_vk = rect(inner);
+                                        begin(into, inner_vk, vk::AttachmentLoadOp::DONT_CARE);
+                                        pipeline.set(vk::Pipeline::null());
+                                        push_images(&frost.tile, false, None, None);
+                                        push_glass(material.record);
+                                        use_pipeline(glass_flat_opaque);
+                                        d.cmd_draw(command, 4, 1, 0, material.record);
+                                        stamp(Some(gpu_timing::GLASS));
+                                        bound = None;
+                                        for later in &steps[step_index + 1..seg_end] {
+                                            if let Step::Draws(later_batch) = later
+                                                && batch_overlaps(later_batch, inner)
+                                            {
+                                                draw_batch(later_batch, &mut bound)?;
+                                            }
+                                        }
+                                        d.cmd_end_rendering(command);
+                                        let [lx0, ly0, lx1, ly1] = load_rect;
+                                        let [ix0, iy0, ix1, iy1] = inner;
+                                        let borders = [
+                                            [lx0, ly0, lx1, iy0],
+                                            [lx0, iy1, lx1, ly1],
+                                            [lx0, iy0, ix0, iy1],
+                                            [ix1, iy0, lx1, iy1],
+                                        ];
+                                        for border in borders {
+                                            if border[2] <= border[0] || border[3] <= border[1] {
+                                                continue;
+                                            }
+                                            let border_vk = rect(border);
+                                            begin(into, border_vk, vk::AttachmentLoadOp::LOAD);
+                                            pipeline.set(vk::Pipeline::null());
+                                            draw_standalone_glass(
+                                                material.record,
+                                                &frost.tile,
+                                                border_vk,
+                                                true,
+                                            );
+                                            bound = None;
+                                            for later in &steps[step_index + 1..seg_end] {
+                                                if let Step::Draws(later_batch) = later
+                                                    && batch_overlaps(later_batch, border)
+                                                {
+                                                    draw_batch(later_batch, &mut bound)?;
+                                                }
+                                            }
+                                            d.cmd_end_rendering(command);
+                                        }
+                                        skip_until = seg_end;
+                                        rendering = false;
+                                        continue;
+                                    }
                                     let load_op = if opaque_cover {
                                         vk::AttachmentLoadOp::DONT_CARE
                                     } else {

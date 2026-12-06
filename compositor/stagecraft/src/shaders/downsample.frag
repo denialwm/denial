@@ -1,4 +1,6 @@
 #version 450
+precision highp float;
+precision highp int;
 // Exact multi-level 2^kx by 2^ky box downsample directly from the bottom-up
 // target into the frost's final level, replacing sequential 2x2 blit passes
 // and intermediate mip storage.
@@ -21,16 +23,19 @@ layout(push_constant) uniform DownsamplePass {
 pass;
 
 layout(location = 0) in vec2 v_uv;
-layout(location = 0) out vec4 frag_color;
+layout(location = 0) out mediump vec4 frag_color;
 
 void main() {
   const vec2 base = pass.origin + (gl_FragCoord.xy - vec2(0.5)) * pass.pixel_step;
-  vec4 sum = vec4(0.0);
+  mediump vec4 sum = vec4(0.0);
   for (uint iy = 0u; iy < pass.taps.y; ++iy) {
     const float v = base.y + float(iy) * pass.tap_step.y;
     for (uint ix = 0u; ix < pass.taps.x; ++ix) {
-      sum += textureLod(source, vec2(base.x + float(ix) * pass.tap_step.x, v), 0.0);
+      const mediump vec4 s =
+          textureLod(source, vec2(base.x + float(ix) * pass.tap_step.x, v), 0.0);
+      sum += s;
     }
   }
-  frag_color = sum * pass.inv_count;
+  const mediump float inv_count = pass.inv_count;
+  frag_color = sum * inv_count;
 }
