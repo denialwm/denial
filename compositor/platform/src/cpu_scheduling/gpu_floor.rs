@@ -23,8 +23,8 @@
 //!
 //! Only a GPU devfreq device whose `min_freq` Denial may write is used. The
 //! system grants that permission with a udev rule (the phone image does for
-//! every Adreno), so a GPU without devfreq, or one whose system does not opt
-//! in, is unchanged.
+//! Adreno and Mali GPUs), so a GPU without devfreq, or one whose system does
+//! not opt in, is unchanged.
 //! DENIAL_GPU_HINTS=0 disables the floor.
 use std::fs::{self, File, OpenOptions};
 use std::io;
@@ -33,8 +33,9 @@ use std::path::{Path, PathBuf};
 
 const DEVFREQ: &str = "/sys/class/devfreq";
 /// Kernel drivers whose devfreq device is a GPU. The msm driver binds its
-/// Adreno GPU as a separate platform device named "adreno".
-const GPU_DRIVERS: &[&str] = &["adreno"];
+/// Adreno GPU as "adreno"; ARM Mali GPUs bind as "panfrost" (Midgard, Bifrost
+/// and Valhall JM) or "panthor" (Valhall and 5th-generation CSF).
+const GPU_DRIVERS: &[&str] = &["adreno", "panfrost", "panthor"];
 
 pub(super) struct GpuFloor {
     device: PathBuf,

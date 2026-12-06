@@ -3601,13 +3601,17 @@ impl Frame {
             // Records `steps` into `into`'s `area` from draw `from` up, with
             // its format's `pipelines`; a material made again makes its
             // frost from `into` when `frosts`, else from the backdrop
-            // before.
+            // before. When `draw_after_last_frost` is false (the backdrop
+            // pass), stops as soon as every fresh frost is made instead of
+            // reopening a LOAD pass to draw the final material into an
+            // image nothing reads again.
             let run = |into: &Image,
                        area: vk::Rect2D,
                        pipelines: &Pipelines,
                        from: u32,
                        frosts: bool,
-                       steps: &[Step]|
+                       steps: &[Step],
+                       draw_after_last_frost: bool|
              -> Result<()> {
                 let &Pipelines {
                     compose,
@@ -3618,6 +3622,7 @@ impl Frame {
                     window_glass_layered,
                 } = pipelines;
                 begin(into, area, vk::AttachmentLoadOp::CLEAR);
+                let mut rendering = true;
                 pipeline.set(vk::Pipeline::null());
                 let mut bound: Option<(vk::ImageView, bool, vk::ImageView)> = None;
                 // A transparent overlay draws from draw `from` up: whatever lies
@@ -3640,6 +3645,69 @@ impl Frame {
                         }
                     }
                 };
+                // Conservative union bounds for a render pass segment starting
+                // at `start` up to (not including) the next un-done frost break.
+                // Draw bounds are padded by 1 pixel so sub-pixel edges are
+                // never clipped by the scoped renderArea/scissor.
+                let segment_area = |start: usize, frost_done: &[bool]| -> vk::Rect2D {
+                    let mut union: Option<[i32; 4]> = None;
+                    let mut include = |b: [i32; 4]| {
+                        union = Some(match union {
+                            Some([l, t, r, bot]) => [
+                                l.min(b[0]),
+                                t.min(b[1]),
+                                r.max(b[2]),
+                                bot.max(b[3]),
+                            ],
+                            None => b,
+                        });
+                    };
+                    for (idx, s) in steps.iter().enumerate().skip(start) {
+                        if let Step::Material(m) = s
+                            && m.fresh
+                            && frosts
+                            && m.frozen.is_none()
+                            && !frost_done[idx]
+                        {
+                            break;
+                        }
+                        match s {
+                            Step::Draws(batch) => {
+                                if batch.first + batch.count <= from {
+                                    continue;
+                                }
+                                let first = batch.first.max(from);
+                                for index in first..batch.first + batch.count {
+                                    let [l, t, r, b] =
+                                        draws[index as usize].bounds((width, height));
+                                    include([
+                                        l.saturating_sub(1),
+                                        t.saturating_sub(1),
+                                        r.saturating_add(1),
+                                        b.saturating_add(1),
+                                    ]);
+                                }
+                            }
+                            Step::Material(m) => {
+                                include(glasses[m.record as usize].output_bounds((width, height)));
+                                if let Some(w) = &m.window {
+                                    let [l, t, r, b] =
+                                        draws[w.draw as usize].bounds((width, height));
+                                    include([
+                                        l.saturating_sub(1),
+                                        t.saturating_sub(1),
+                                        r.saturating_add(1),
+                                        b.saturating_add(1),
+                                    ]);
+                                }
+                            }
+                        }
+                    }
+                    match union {
+                        Some(bounds) => intersect_rect(rect(bounds), area),
+                        None => vk::Rect2D::default(),
+                    }
+                };
                 for (step_index, step) in steps.iter().enumerate() {
                     if let Step::Draws(batch) = step {
                         reached |= batch.first + batch.count >= from;
@@ -3651,6 +3719,9 @@ impl Frame {
                     }
                     match step {
                         Step::Draws(batch) => {
+                            if !rendering {
+                                continue;
+                            }
                             let first = batch.first.max(from);
                             let count = batch.first + batch.count - first;
                             let key = (batch.image.view, batch.nearest, batch.look.view);
@@ -3704,6 +3775,9 @@ impl Frame {
                             record,
                             ..
                         }) => {
+                            if !rendering {
+                                continue;
+                            }
                             bound = None;
                             use_pipeline(glass);
                             push_images(image, false, None, None);
@@ -3716,7 +3790,10 @@ impl Frame {
                                 unreachable!("checked above");
                             };
                             if material.fresh && frosts && !frost_done[step_index] {
-                                d.cmd_end_rendering(command);
+                                if rendering {
+                                    d.cmd_end_rendering(command);
+                                    rendering = false;
+                                }
                                 material::record(&gpu, command, into, frost, &material.plan)?;
                                 stamp(Some(gpu_timing::FROST));
                                 frost_done[step_index] = true;
@@ -3753,7 +3830,32 @@ impl Frame {
                                 }
                                 // The frost passes bound the blur pipeline.
                                 pipeline.set(vk::Pipeline::null());
-                                begin(into, area, vk::AttachmentLoadOp::LOAD);
+                                if !draw_after_last_frost
+                                    && !steps.iter().enumerate().skip(step_index + 1).any(
+                                        |(idx, later)| {
+                                            matches!(
+                                                later,
+                                                Step::Material(other)
+                                                    if other.fresh
+                                                        && other.frozen.is_none()
+                                                        && !frost_done[idx]
+                                            )
+                                        },
+                                    )
+                                {
+                                    break;
+                                }
+                                // Scope the resumed LOAD pass to the union of
+                                // steps drawn before the next frost break,
+                                // avoiding tile loads/stores on untouched areas.
+                                let load_area = segment_area(step_index, &frost_done);
+                                if !empty(load_area) {
+                                    begin(into, load_area, vk::AttachmentLoadOp::LOAD);
+                                    rendering = true;
+                                }
+                            }
+                            if !rendering {
+                                continue;
                             }
                             bound = None;
                             if let Some(window) = &material.window {
@@ -3790,7 +3892,9 @@ impl Frame {
                         }
                     }
                 }
-                d.cmd_end_rendering(command);
+                if rendering {
+                    d.cmd_end_rendering(command);
+                }
                 Ok(())
             };
             // Nothing changed: the target already shows the frame.
@@ -3802,7 +3906,9 @@ impl Frame {
                             |step| matches!(step, Step::Material(material) if material.fresh),
                         )
                         .map_or(0, |last| last + 1);
-                    run(image, reads, pipelines, 0, true, &steps[..last])?;
+                    if last > 0 {
+                        run(image, reads, pipelines, 0, true, &steps[..last], false)?;
+                    }
                 }
                 run(
                     target,
@@ -3811,6 +3917,7 @@ impl Frame {
                     from,
                     backdrop.is_none(),
                     steps,
+                    true,
                 )?;
             }
             self.query_kinds = kinds.into_inner();
@@ -4105,6 +4212,23 @@ impl Drop for Transfer {
     }
 }
 
+/// Intersects two Vulkan rects in memory coordinates.
+fn intersect_rect(a: vk::Rect2D, b: vk::Rect2D) -> vk::Rect2D {
+    let left = a.offset.x.max(b.offset.x);
+    let top = a.offset.y.max(b.offset.y);
+    let right = (a.offset.x.saturating_add(a.extent.width as i32))
+        .min(b.offset.x.saturating_add(b.extent.width as i32));
+    let bottom = (a.offset.y.saturating_add(a.extent.height as i32))
+        .min(b.offset.y.saturating_add(b.extent.height as i32));
+    vk::Rect2D {
+        offset: vk::Offset2D { x: left, y: top },
+        extent: vk::Extent2D {
+            width: (right - left).max(0) as u32,
+            height: (bottom - top).max(0) as u32,
+        },
+    }
+}
+
 #[cfg(test)]
 mod ycbcr_tests {
     use super::*;
@@ -4125,5 +4249,42 @@ mod ycbcr_tests {
         let bt601 = ycbcr_key(format, features, (1920, 1080), Some((4, 2)), false);
         assert_eq!(bt601.model, vk::SamplerYcbcrModelConversion::YCBCR_601);
         assert_eq!(bt601.range, vk::SamplerYcbcrRange::ITU_NARROW);
+    }
+
+    #[test]
+    fn intersect_rect_clamps_and_detects_disjoint() {
+        let full = vk::Rect2D {
+            offset: vk::Offset2D { x: 100, y: 200 },
+            extent: vk::Extent2D {
+                width: 500,
+                height: 600,
+            },
+        };
+        let sub = vk::Rect2D {
+            offset: vk::Offset2D { x: 50, y: 300 },
+            extent: vk::Extent2D {
+                width: 200,
+                height: 700,
+            },
+        };
+        assert_eq!(
+            intersect_rect(full, sub),
+            vk::Rect2D {
+                offset: vk::Offset2D { x: 100, y: 300 },
+                extent: vk::Extent2D {
+                    width: 150,
+                    height: 500,
+                },
+            }
+        );
+        let disjoint = vk::Rect2D {
+            offset: vk::Offset2D { x: 700, y: 200 },
+            extent: vk::Extent2D {
+                width: 100,
+                height: 100,
+            },
+        };
+        let empty = intersect_rect(full, disjoint);
+        assert_eq!(empty.extent.width, 0);
     }
 }
