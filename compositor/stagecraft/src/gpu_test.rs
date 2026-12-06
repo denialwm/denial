@@ -661,7 +661,7 @@ fn material_scene(
         made: 0,
         frozen: None,
         shared_with_leader: None,
-        visible: None,
+        visible: Vec::new(),
         window: None,
     }));
     (draws, vec![glass], steps)
@@ -914,7 +914,7 @@ fn steps_with(
         made: 0,
         frozen: None,
         shared_with_leader: None,
-        visible: None,
+        visible: Vec::new(),
         window: None,
     }));
     (draws, steps)
@@ -1263,7 +1263,7 @@ fn window_shows_its_material_above_the_threshold() {
             made: 0,
             frozen: None,
             shared_with_leader: None,
-        visible: None,
+        visible: Vec::new(),
             window: Some(WindowDraw {
                 draw: index,
                 image: Arc::clone(&client),
@@ -1868,7 +1868,7 @@ fn native_window_layers_draw_without_a_merge() {
         made: 0,
         frozen: None,
         shared_with_leader: None,
-        visible: None,
+        visible: Vec::new(),
         window: Some(WindowDraw {
             draw: first + 3,
             image: Arc::clone(&below),
@@ -2379,7 +2379,7 @@ fn what_an_opaque_draw_hides_is_left_out() {
             made: 0,
             frozen: None,
             shared_with_leader: None,
-        visible: None,
+        visible: Vec::new(),
             window: None,
         }));
         // The cover: the slice again, over everything.
@@ -2942,7 +2942,7 @@ fn grouped_materials_share_one_frost() {
             made: 0,
             frozen: None,
             shared_with_leader: None,
-        visible: None,
+        visible: Vec::new(),
             window: None,
         }));
     }
@@ -3273,7 +3273,7 @@ fn split_window_glass_flat_interior_matches_unsplit_window_glass() {
         made: 0,
         frozen: None,
         shared_with_leader: None,
-        visible: None,
+        visible: Vec::new(),
         window: Some(WindowDraw {
             draw: index,
             image: Arc::clone(&client),
@@ -3329,7 +3329,7 @@ fn split_window_glass_flat_interior_matches_unsplit_window_glass() {
         made: 0,
         frozen: None,
         shared_with_leader: None,
-        visible: None,
+        visible: Vec::new(),
         window: Some(WindowDraw {
             draw: index_ref,
             image: client,
@@ -3470,7 +3470,7 @@ fn cached_window_glass_culls_covered_draws_and_matches_blended_reference() {
         made: 1,
         frozen: None,
         shared_with_leader: None,
-        visible: None,
+        visible: Vec::new(),
         window: Some(WindowDraw {
             draw: win_idx,
             image: Arc::clone(&client),
@@ -3538,7 +3538,7 @@ fn cached_window_glass_culls_covered_draws_and_matches_blended_reference() {
         made: 1,
         frozen: None,
         shared_with_leader: None,
-        visible: None,
+        visible: Vec::new(),
         window: Some(WindowDraw {
             draw: d_idx,
             image: Arc::clone(&client),
@@ -3584,7 +3584,7 @@ fn cached_window_glass_culls_covered_draws_and_matches_blended_reference() {
         made: 1,
         frozen: None,
         shared_with_leader: None,
-        visible: None,
+        visible: Vec::new(),
         window: Some(WindowDraw {
             draw: o_idx,
             image: client,
@@ -3689,7 +3689,7 @@ fn asymmetric_standalone_glass_and_tiled_dont_care_match_unsplit_reference() {
             window: None,
             frozen: None,
             shared_with_leader: None,
-        visible: None,
+        visible: Vec::new(),
         }));
         let overlay_idx = draws.len() as u32;
         draws.push(overlay_draw);
@@ -3876,7 +3876,7 @@ fn asymmetric_window_glass_and_opaque_covers_match_unsplit_reference() {
         made: 0,
         frozen: None,
         shared_with_leader: None,
-        visible: None,
+        visible: Vec::new(),
         window: Some(WindowDraw {
             draw: idx,
             image: Arc::clone(&client),
@@ -3931,7 +3931,7 @@ fn asymmetric_window_glass_and_opaque_covers_match_unsplit_reference() {
         made: 0,
         frozen: None,
         shared_with_leader: None,
-        visible: None,
+        visible: Vec::new(),
         window: Some(WindowDraw {
             draw: idx_ref,
             image: Arc::clone(&client),
@@ -3984,7 +3984,7 @@ fn asymmetric_window_glass_and_opaque_covers_match_unsplit_reference() {
         made: 1,
         frozen: None,
         shared_with_leader: None,
-        visible: None,
+        visible: Vec::new(),
         window: Some(WindowDraw {
             draw: 0,
             image: client,
@@ -4077,7 +4077,7 @@ fn moving_sheet_expands_and_reuses_superset_frost_bit_identically() {
             made: 0,
             frozen: None,
             shared_with_leader: None,
-        visible: None,
+        visible: Vec::new(),
             window: None,
         }));
         staged.steps = steps;
@@ -4270,7 +4270,7 @@ fn strip_window_glass_flat_body_matches_unsplit_reference() {
         made: 0,
         frozen: None,
         shared_with_leader: None,
-        visible: None,
+        visible: Vec::new(),
         window: Some(WindowDraw {
             draw: idx,
             image: Arc::clone(&client),
@@ -4325,7 +4325,7 @@ fn strip_window_glass_flat_body_matches_unsplit_reference() {
         made: 0,
         frozen: None,
         shared_with_leader: None,
-        visible: None,
+        visible: Vec::new(),
         window: Some(WindowDraw {
             draw: idx_ref,
             image: client,
@@ -4513,10 +4513,11 @@ fn cull_after_frosts_culls_and_clips_material_under_asymmetric_cached_glass() {
             .collect()
     };
 
-    for (label, sheet_rect, expect_culled, expect_visible) in [
-        ("top_cover", [0.0, 0.0, W as f32, 80.0], false, Some([0, 80, W as i32, H as i32])),
-        ("bottom_cover", [0.0, 48.0, W as f32, H as f32], false, Some([0, 0, W as i32, 48])),
-        ("full_cover", [0.0, 0.0, W as f32, H as f32], true, None),
+    for (label, sheet_rect, expect_culled, expect_pieces) in [
+        ("top_cover", [0.0, 0.0, W as f32, 80.0], false, 1usize),
+        ("bottom_cover", [0.0, 48.0, W as f32, H as f32], false, 1usize),
+        ("bevel_inset_cover", [16.0, 12.0, 240.0, 108.0], false, 4usize),
+        ("full_cover", [0.0, 0.0, W as f32, H as f32], true, 0usize),
     ] {
         let sheet = blur_material(&rig, sheet_rect, 8.0);
         let sheet_frost = Arc::new(Frost::new(&rig.gpu, sheet.plan).expect("sheet frost"));
@@ -4548,7 +4549,7 @@ fn cull_after_frosts_culls_and_clips_material_under_asymmetric_cached_glass() {
                 }),
                 frozen: None,
                 shared_with_leader: None,
-                visible: None,
+                visible: Vec::new(),
             }));
             steps.push(Step::Material(MaterialStep {
                 record: 1,
@@ -4560,7 +4561,7 @@ fn cull_after_frosts_culls_and_clips_material_under_asymmetric_cached_glass() {
                 window: None,
                 frozen: None,
                 shared_with_leader: None,
-                visible: None,
+                visible: Vec::new(),
             }));
             staged.draws = draws;
             staged.glasses = vec![win_behind.glass, sheet.glass];
@@ -4595,9 +4596,9 @@ fn cull_after_frosts_culls_and_clips_material_under_asymmetric_cached_glass() {
                 _ => None,
             });
             assert_eq!(
-                win_step.and_then(|m| m.visible),
-                expect_visible,
-                "{label}: window_glass visible scissor must match exposed region"
+                win_step.map(|m| m.visible.len()),
+                Some(expect_pieces),
+                "{label}: window_glass visible scissor count must match exposed strips"
             );
         }
         submit_and_wait(

@@ -3380,7 +3380,7 @@ impl SceneComposer {
                             made: 0,
                             frozen: None,
                             shared_with_leader: None,
-                            visible: None,
+                            visible: Vec::new(),
                             window: Some(WindowDraw {
                                 draw: index,
                                 image: bound,
@@ -3453,7 +3453,7 @@ impl SceneComposer {
                             window: None,
                             frozen,
                             shared_with_leader: None,
-                            visible: None,
+                            visible: Vec::new(),
                         }));
                     }
                     SceneEntry::MaterialEnd => {
@@ -3736,10 +3736,11 @@ fn cull_after_frosts(staged: &mut Staged, size: (u32, u32)) {
         }
     };
     // Subtracts all covers in `above` from `bounds` (clamped to `target`).
-    // Returns `Some(None)` if fully covered, `Some(Some(vis))` if a single
-    // smaller visible rectangle remains saving at least `MIN_MATERIAL_SPARED`,
-    // or `None` if nothing meaningful can be clipped.
-    let clip_against = |above: &[[i32; 4]], bounds: [i32; 4]| -> Option<Option<[i32; 4]>> {
+    // Returns `Some(empty)` if fully covered, `Some(pieces)` (1..=6 rects) if
+    // the exposed pieces save at least `MIN_MATERIAL_SPARED` pixels (for
+    // example the 4 thin bevel border strips around a full-screen rounded glass
+    // shade), or `None` if nothing meaningful can be clipped.
+    let clip_against = |above: &[[i32; 4]], bounds: [i32; 4]| -> Option<Vec<[i32; 4]>> {
         let clamped = record::pixels_intersect(bounds, target);
         if record::pixels_empty(clamped) || above.is_empty() {
             return None;
@@ -3748,7 +3749,7 @@ fn cull_after_frosts(staged: &mut Staged, size: (u32, u32)) {
             .iter()
             .any(|&cover| record::pixels_contain(cover, clamped))
         {
-            return Some(None);
+            return Some(Vec::new());
         }
         let mut pieces = vec![clamped];
         for &cover in above {
@@ -3760,17 +3761,17 @@ fn cull_after_frosts(staged: &mut Staged, size: (u32, u32)) {
                 subtract_rect_i32(piece, cover, &mut next);
             }
             if next.is_empty() {
-                return Some(None);
+                return Some(Vec::new());
             }
             if next.len() > 8 {
                 return None;
             }
             pieces = next;
         }
-        if pieces.len() == 1 {
-            let vis = pieces[0];
-            if rect_area(clamped) - rect_area(vis) >= MIN_MATERIAL_SPARED {
-                return Some(Some(vis));
+        if pieces.len() <= 6 {
+            let kept_area: i64 = pieces.iter().map(|&p| rect_area(p)).sum();
+            if rect_area(clamped) - kept_area >= MIN_MATERIAL_SPARED {
+                return Some(pieces);
             }
         }
         None
@@ -3857,15 +3858,15 @@ fn cull_after_frosts(staged: &mut Staged, size: (u32, u32)) {
                     None => output,
                 };
                 match clip_against(&above, bounds) {
-                    Some(None) => {
+                    Some(pieces) if pieces.is_empty() => {
                         staged.culled_materials += 1;
                         if let Some(window) = &material.window {
                             staged.draws[window.draw as usize].hide();
                         }
                         continue;
                     }
-                    Some(Some(vis)) => {
-                        material.visible = Some(vis);
+                    Some(pieces) => {
+                        material.visible = pieces;
                     }
                     None => {}
                 }
