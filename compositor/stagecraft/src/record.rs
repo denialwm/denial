@@ -1414,6 +1414,12 @@ impl Glass {
         self.mode != MODE_GLASS && self.clip_count == 0 && self.shaped_blur == 0
     }
 
+    /// True when `GlassFlat` writes full opacity (`alpha == 1.0`) for an
+    /// opaque frost, so hardware blending can be disabled on the main target.
+    pub(super) fn is_opaque_flat(&self) -> bool {
+        self.opacity >= 1.0 && (self.mode != MODE_GLASS || self.material_opacity >= 1.0)
+    }
+
     /// Integer target-pixel rectangle strictly inside an axis-aligned material's
     /// flat interior (no refraction, rim light, edge AA, or partial clip
     /// coverage), eligible for `GlassFlat` while up to four disjoint border

@@ -228,14 +228,23 @@ class _WaterShape extends ChangeNotifier implements ValueListenable<double> {
     }
 
     final path = Path();
-    for (var i = 0; i <= steps; i += 1) {
-      final t = i / steps;
-      final x = left + spread * t;
-      final y = surfaceAt(t);
-      if (i == 0) {
-        path.moveTo(x, y);
-      } else {
-        path.lineTo(x, y);
+    if (_top <= 0) {
+      // Opening frames have a flat horizontal top edge at y = 0; emit one
+      // segment instead of 12 collinear edges so path clip shaders do half
+      // the per-pixel edge tests.
+      path
+        ..moveTo(left, 0)
+        ..lineTo(left + spread, 0);
+    } else {
+      for (var i = 0; i <= steps; i += 1) {
+        final t = i / steps;
+        final x = left + spread * t;
+        final y = surfaceAt(t);
+        if (i == 0) {
+          path.moveTo(x, y);
+        } else {
+          path.lineTo(x, y);
+        }
       }
     }
     for (var i = steps; i >= 0; i -= 1) {

@@ -76,6 +76,8 @@ pub(super) enum Program {
     Glass,
     /// Unclipped plain blur or flat interior of an axis-aligned glass surface.
     GlassFlat,
+    /// `GlassFlat` with blending disabled for full-opacity glass interiors.
+    GlassFlatOpaque,
     /// One direction of the frost's Gaussian; renders frost images.
     Blur,
     /// Multi-level box downsample from the target into a frost's final level.
@@ -93,12 +95,13 @@ pub(super) enum Program {
 }
 
 impl Program {
-    pub(super) const ALL: [Self; 10] = [
+    pub(super) const ALL: [Self; 11] = [
         Self::Compose,
         Self::ComposeSingle,
         Self::SliceSimple,
         Self::Glass,
         Self::GlassFlat,
+        Self::GlassFlatOpaque,
         Self::Blur,
         Self::Downsample,
         Self::WindowGlass,
@@ -124,7 +127,7 @@ impl Program {
                 include_bytes!("shaders/glass.vert.spv"),
                 include_bytes!("shaders/glass.frag.spv"),
             ),
-            Self::GlassFlat => (
+            Self::GlassFlat | Self::GlassFlatOpaque => (
                 include_bytes!("shaders/glass.vert.spv"),
                 include_bytes!("shaders/glass_flat.frag.spv"),
             ),
@@ -1121,9 +1124,9 @@ impl GpuInner {
             .line_width(1.0);
         let multisample = vk::PipelineMultisampleStateCreateInfo::default()
             .rasterization_samples(vk::SampleCountFlags::TYPE_1);
-        // Premultiplied source over; the frost passes replace.
+        // Premultiplied source over; frost passes and opaque flat glass replace.
         let blend = [vk::PipelineColorBlendAttachmentState::default()
-            .blend_enable(!frost_pass)
+            .blend_enable(!frost_pass && program != Program::GlassFlatOpaque)
             .src_color_blend_factor(vk::BlendFactor::ONE)
             .dst_color_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
             .color_blend_op(vk::BlendOp::ADD)
@@ -2202,6 +2205,7 @@ struct Pipelines {
     slice_simple: vk::Pipeline,
     glass: vk::Pipeline,
     glass_flat: vk::Pipeline,
+    glass_flat_opaque: vk::Pipeline,
     window_glass: vk::Pipeline,
     compose_layered: vk::Pipeline,
     window_glass_layered: vk::Pipeline,
@@ -3189,6 +3193,7 @@ impl Frame {
                 slice_simple: gpu.pipeline(Program::SliceSimple, format)?,
                 glass: gpu.pipeline(Program::Glass, format)?,
                 glass_flat: gpu.pipeline(Program::GlassFlat, format)?,
+                glass_flat_opaque: gpu.pipeline(Program::GlassFlatOpaque, format)?,
                 window_glass: gpu.pipeline(Program::WindowGlass, format)?,
                 // Made when a frame first draws a window from its layers.
                 compose_layered: match layered {
@@ -3665,6 +3670,7 @@ impl Frame {
                     slice_simple,
                     glass,
                     glass_flat,
+                    glass_flat_opaque,
                     window_glass,
                     compose_layered,
                     window_glass_layered,
@@ -3757,53 +3763,60 @@ impl Frame {
                         None => vk::Rect2D::default(),
                     }
                 };
-                let draw_standalone_glass = |record: u32, image: &Image, pass_area: vk::Rect2D| {
-                    push_images(image, false, None, None);
-                    push_glass(record);
-                    let g = &glasses[record as usize];
-                    if g.is_plain_flat() {
-                        use_pipeline(glass_flat);
-                        d.cmd_draw(command, 4, 1, 0, record);
-                    } else if let Some(interior) = g.flat_interior_rect(clips) {
-                        let outer =
-                            intersect_rect(rect(g.output_bounds((width, height))), pass_area);
-                        let inner = intersect_rect(rect(interior), outer);
-                        if (inner.extent.width as u64) * (inner.extent.height as u64) >= 64 * 64 {
-                            let ox0 = outer.offset.x;
-                            let oy0 = outer.offset.y;
-                            let ox1 = ox0 + outer.extent.width as i32;
-                            let oy1 = oy0 + outer.extent.height as i32;
-                            let ix0 = inner.offset.x;
-                            let iy0 = inner.offset.y;
-                            let ix1 = ix0 + inner.extent.width as i32;
-                            let iy1 = iy0 + inner.extent.height as i32;
-                            use_pipeline(glass_flat);
-                            d.cmd_set_scissor(command, 0, &[inner]);
+                let draw_standalone_glass =
+                    |record: u32, image: &Image, pass_area: vk::Rect2D, opaque_frost: bool| {
+                        push_images(image, false, None, None);
+                        push_glass(record);
+                        let g = &glasses[record as usize];
+                        let flat_pipeline = if opaque_frost && g.is_opaque_flat() {
+                            glass_flat_opaque
+                        } else {
+                            glass_flat
+                        };
+                        if g.is_plain_flat() {
+                            use_pipeline(flat_pipeline);
                             d.cmd_draw(command, 4, 1, 0, record);
-                            let strips = [
-                                rect([ox0, oy0, ox1, iy0]),
-                                rect([ox0, iy1, ox1, oy1]),
-                                rect([ox0, iy0, ix0, iy1]),
-                                rect([ix1, iy0, ox1, iy1]),
-                            ];
-                            for strip in strips {
-                                if !empty(strip) {
-                                    use_pipeline(glass);
-                                    d.cmd_set_scissor(command, 0, &[strip]);
-                                    d.cmd_draw(command, 4, 1, 0, record);
+                        } else if let Some(interior) = g.flat_interior_rect(clips) {
+                            let outer =
+                                intersect_rect(rect(g.output_bounds((width, height))), pass_area);
+                            let inner = intersect_rect(rect(interior), outer);
+                            if (inner.extent.width as u64) * (inner.extent.height as u64) >= 64 * 64
+                            {
+                                let ox0 = outer.offset.x;
+                                let oy0 = outer.offset.y;
+                                let ox1 = ox0 + outer.extent.width as i32;
+                                let oy1 = oy0 + outer.extent.height as i32;
+                                let ix0 = inner.offset.x;
+                                let iy0 = inner.offset.y;
+                                let ix1 = ix0 + inner.extent.width as i32;
+                                let iy1 = iy0 + inner.extent.height as i32;
+                                use_pipeline(flat_pipeline);
+                                d.cmd_set_scissor(command, 0, &[inner]);
+                                d.cmd_draw(command, 4, 1, 0, record);
+                                let strips = [
+                                    rect([ox0, oy0, ox1, iy0]),
+                                    rect([ox0, iy1, ox1, oy1]),
+                                    rect([ox0, iy0, ix0, iy1]),
+                                    rect([ix1, iy0, ox1, iy1]),
+                                ];
+                                for strip in strips {
+                                    if !empty(strip) {
+                                        use_pipeline(glass);
+                                        d.cmd_set_scissor(command, 0, &[strip]);
+                                        d.cmd_draw(command, 4, 1, 0, record);
+                                    }
                                 }
+                                d.cmd_set_scissor(command, 0, &[pass_area]);
+                            } else {
+                                use_pipeline(glass);
+                                d.cmd_draw(command, 4, 1, 0, record);
                             }
-                            d.cmd_set_scissor(command, 0, &[pass_area]);
                         } else {
                             use_pipeline(glass);
                             d.cmd_draw(command, 4, 1, 0, record);
                         }
-                    } else {
-                        use_pipeline(glass);
-                        d.cmd_draw(command, 4, 1, 0, record);
-                    }
-                    stamp(Some(gpu_timing::GLASS));
-                };
+                        stamp(Some(gpu_timing::GLASS));
+                    };
                 for (step_index, step) in steps.iter().enumerate() {
                     if let Step::Draws(batch) = step {
                         reached |= batch.first + batch.count >= from;
@@ -3878,7 +3891,7 @@ impl Frame {
                                 continue;
                             }
                             bound = None;
-                            draw_standalone_glass(*record, image, pass_area);
+                            draw_standalone_glass(*record, image, pass_area, false);
                         }
                         Step::Material(material) => {
                             let Some(frost) = &material.frost else {
@@ -3935,12 +3948,42 @@ impl Frame {
                                 {
                                     break;
                                 }
-                                // Scope the resumed LOAD pass to the union of
-                                // steps drawn before the next frost break,
-                                // avoiding tile loads/stores on untouched areas.
+                                // Scope the resumed pass to the union of steps
+                                // drawn before the next frost break, avoiding
+                                // tile loads/stores on untouched areas. If the
+                                // first step is an opaque flat glass that covers
+                                // the whole pass area on the main target, skip
+                                // the tile preload with DONT_CARE.
                                 let load_area = segment_area(step_index, &frost_done);
                                 if !empty(load_area) {
-                                    begin(into, load_area, vk::AttachmentLoadOp::LOAD);
+                                    let load_rect = [
+                                        load_area.offset.x,
+                                        load_area.offset.y,
+                                        load_area.offset.x + load_area.extent.width as i32,
+                                        load_area.offset.y + load_area.extent.height as i32,
+                                    ];
+                                    let opaque_cover = from == 0
+                                        && material.window.is_none()
+                                        && {
+                                            let g = &glasses[material.record as usize];
+                                            g.is_opaque_flat()
+                                                && (if g.is_plain_flat() {
+                                                    super::record::pixels_contain(
+                                                        g.output_bounds((width, height)),
+                                                        load_rect,
+                                                    )
+                                                } else {
+                                                    g.flat_interior_rect(clips).is_some_and(|i| {
+                                                        super::record::pixels_contain(i, load_rect)
+                                                    })
+                                                })
+                                        };
+                                    let load_op = if opaque_cover {
+                                        vk::AttachmentLoadOp::DONT_CARE
+                                    } else {
+                                        vk::AttachmentLoadOp::LOAD
+                                    };
+                                    begin(into, load_area, load_op);
                                     pass_area = load_area;
                                     rendering = true;
                                 }
@@ -3974,7 +4017,12 @@ impl Frame {
                                 d.cmd_draw(command, 4, 1, 0, window.draw);
                                 stamp(Some(gpu_timing::WINDOW_GLASS));
                             } else {
-                                draw_standalone_glass(material.record, &frost.tile, pass_area);
+                                draw_standalone_glass(
+                                    material.record,
+                                    &frost.tile,
+                                    pass_area,
+                                    from == 0,
+                                );
                             }
                         }
                     }
