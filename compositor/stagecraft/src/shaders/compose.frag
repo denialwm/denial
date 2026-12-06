@@ -1,5 +1,7 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
+precision highp float;
+precision highp int;
 #ifdef SINGLE_DRAW
 #include "draw.glsl"
 #else
@@ -32,7 +34,7 @@ layout(location = 2) in vec2 v_uv;
 #define DRAW_VARYING in
 #include "draw_varyings.glsl"
 #endif
-layout(location = 0) out vec4 frag_color;
+layout(location = 0) out mediump vec4 frag_color;
 
 const uint kSlice = 0u;
 const uint kTexture = 1u;
@@ -70,7 +72,7 @@ void main() {
     // past its buffer, as the GLES merge pass discards there.
     const bool past = flags.z != 0u &&
                       (any(lessThan(uv, vec2(0.0))) || any(greaterThan(uv, vec2(1.0))));
-    const float alpha = past ? 0.0 : params.y * clip;
+    const mediump float alpha = past ? 0.0 : params.y * clip;
     // A texture beside its backing strip covers only its destination; the
     // strip takes its texel, the rest of the quad stays clear.
     if (WIN_STRIP.z > WIN_STRIP.x && !inCoverage(uv)) {
@@ -84,7 +86,11 @@ void main() {
   float outer;
   float inner;
   windowCoverage(v_local, outer, inner);
-  const vec4 surface = windowSurface(uv, inner);
+  const mediump vec4 surface = windowSurface(uv, inner);
+  const mediump vec4 frame_color = WIN_FRAME;
+  const mediump float in_cov = inner;
+  const mediump float frame_cov = outer - inner;
+  const mediump float total_op = params.y * clip;
   // Disjoint coverages avoid double blending at the inner AA edge.
-  frag_color = (surface * inner + WIN_FRAME * (outer - inner)) * params.y * clip;
+  frag_color = (surface * in_cov + frame_color * frame_cov) * total_op;
 }

@@ -23,12 +23,12 @@ layout(set = 1, binding = 2) uniform sampler3D look_texture;
 
 // A premultiplied client sample through its app look, as GLES grades the
 // copy: straight color, the look on the SDR range, premultiplied again.
-vec4 graded(vec4 color) {
+mediump vec4 graded(mediump vec4 color) {
   if (WIN_PARAMS.w == 0.0) {
     return color;
   }
-  const float alpha = color.a;
-  const vec3 rgb = color.rgb / max(alpha, 1.0 / 1024.0);
+  const float alpha = float(color.a);
+  const vec3 rgb = vec3(color.rgb) / max(alpha, 1.0 / 1024.0);
   // Sample texel centres: 0 and 1 land on the first and last entries.
   const float size = float(textureSize(look_texture, 0).x);
   const vec3 at = clamp(rgb, 0.0, 1.0) * ((size - 1.0) / size) + 0.5 / size;
@@ -92,7 +92,7 @@ bool inStrip(vec2 uv) {
 }
 
 // The strip's fill: its texel's centre, which linear sampling reads alone.
-vec4 stripColor() {
+mediump vec4 stripColor() {
   return graded(textureLod(surface_texture, WIN_STRIP_TEXEL, 0.0));
 }
 
@@ -108,7 +108,7 @@ layout(set = 1, binding = 3) uniform sampler2D layer_textures[3];
 
 // One layer where it covers: its buffer within its limits, times its
 // opacity; transparent elsewhere, as a quad of its own would leave it.
-vec4 layerColor(sampler2D image, vec2 uv, vec4 limits, vec4 coverage, float opacity) {
+mediump vec4 layerColor(sampler2D image, vec2 uv, vec4 limits, vec4 coverage, mediump float opacity) {
   if (opacity > 0.0 && all(greaterThanEqual(uv, coverage.xy)) &&
       all(lessThanEqual(uv, coverage.zw))) {
     return textureLod(image, clamp(uv, limits.xy, limits.zw), 0.0) * opacity;
@@ -118,11 +118,11 @@ vec4 layerColor(sampler2D image, vec2 uv, vec4 limits, vec4 coverage, float opac
 
 // The window's layers over each other, premultiplied: what a merge of
 // them into one image would hold at this point.
-vec4 layeredClient() {
-  const vec4 opacities = WIN_LAYER_OPACITY;
-  vec4 color = layerColor(surface_texture, v_uv, WIN_LIMITS, WIN_COVERAGE, opacities.x);
-  vec4 above = layerColor(layer_textures[0], v_layer_uv[0], WIN_LAYER_LIMITS(0),
-                          WIN_LAYER_COVERAGE(0), opacities.y);
+mediump vec4 layeredClient() {
+  const mediump vec4 opacities = WIN_LAYER_OPACITY;
+  mediump vec4 color = layerColor(surface_texture, v_uv, WIN_LIMITS, WIN_COVERAGE, opacities.x);
+  mediump vec4 above = layerColor(layer_textures[0], v_layer_uv[0], WIN_LAYER_LIMITS(0),
+                                  WIN_LAYER_COVERAGE(0), opacities.y);
   color = above + color * (1.0 - above.a);
   above = layerColor(layer_textures[1], v_layer_uv[1], WIN_LAYER_LIMITS(1),
                      WIN_LAYER_COVERAGE(1), opacities.z);
@@ -133,23 +133,25 @@ vec4 layeredClient() {
 }
 
 // The layers under the window's look and surface opacity.
-vec4 windowSurface(vec2 uv, float inner) {
+mediump vec4 windowSurface(vec2 uv, float inner) {
   if (inner > 0.0 && WIN_FLAGS.z != 0u) {
-    return graded(layeredClient()) * WIN_PARAMS.z;
+    const mediump float surface_op = WIN_PARAMS.z;
+    return graded(layeredClient()) * surface_op;
   }
   return vec4(0.0);
 }
 #else
 // The client at `uv`, with its surface opacity; its strip's fill beside
 // it, and transparent elsewhere outside the texture's coverage.
-vec4 windowSurface(vec2 uv, float inner) {
+mediump vec4 windowSurface(vec2 uv, float inner) {
   const vec4 limits = WIN_LIMITS;
   if (inner > 0.0 && WIN_FLAGS.z != 0u) {
+    const mediump float surface_op = WIN_PARAMS.z;
     if (inCoverage(uv)) {
-      return graded(textureLod(surface_texture, clamp(uv, limits.xy, limits.zw), 0.0)) * WIN_PARAMS.z;
+      return graded(textureLod(surface_texture, clamp(uv, limits.xy, limits.zw), 0.0)) * surface_op;
     }
     if (inStrip(uv)) {
-      return stripColor() * WIN_PARAMS.z;
+      return stripColor() * surface_op;
     }
   }
   return vec4(0.0);

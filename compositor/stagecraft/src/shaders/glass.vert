@@ -3,6 +3,7 @@
 #include "glass.glsl"
 
 layout(location = 0) out vec2 v_target;
+layout(location = 1) out vec3 v_scene;
 
 void main() {
   const uint index = gl_InstanceIndex;
@@ -14,4 +15,7 @@ void main() {
                      dot(glasses[index].ndc1.xyz, p), 0.0,
                      dot(glasses[index].ndc2.xyz, p));
   v_target = corner;
+  v_scene = vec3(dot(glasses[index].scene0.xyz, p),
+                 dot(glasses[index].scene1.xyz, p),
+                 dot(glasses[index].scene2.xyz, p));
 }

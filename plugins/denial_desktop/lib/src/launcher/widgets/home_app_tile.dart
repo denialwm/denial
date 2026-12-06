@@ -15,6 +15,7 @@ class HomeAppTile extends StatelessWidget {
     required this.labelSize,
     this.merging = false,
     this.iconHidden = false,
+    this.allowMerge = true,
   });
 
   final HomeGridItem item;
@@ -27,6 +28,9 @@ class HomeAppTile extends StatelessWidget {
 
   /// A window transition draws the icon in its place; the name stays.
   final bool iconHidden;
+
+  /// Whether this tile can receive a dragged app to form a folder.
+  final bool allowMerge;
 
   static String nameOf(BuildContext context, HomeGridItem item) =>
       item.folderName ??
@@ -63,17 +67,19 @@ class HomeAppTile extends StatelessWidget {
             child: Stack(
               alignment: Alignment.center,
               children: [
-                if (item.isApp) _MergePlate(visible: merging),
+                if (allowMerge && item.isApp) _MergePlate(visible: merging),
                 if (!iconHidden)
                   SizedBox.square(
                     dimension: HomeTileMetrics.icon,
-                    child: AnimatedScale(
-                      // A folder about to take an app swells to receive it.
-                      scale: merging && item.isFolder ? 1.1 : 1,
-                      duration: const Duration(milliseconds: 160),
-                      curve: Curves.easeOutCubic,
-                      child: HomeItemIcon(item: item),
-                    ),
+                    child: allowMerge && item.isFolder
+                        ? AnimatedScale(
+                            // A folder about to take an app swells to receive it.
+                            scale: merging ? 1.1 : 1,
+                            duration: const Duration(milliseconds: 160),
+                            curve: Curves.easeOutCubic,
+                            child: HomeItemIcon(item: item),
+                          )
+                        : HomeItemIcon(item: item),
                   ),
               ],
             ),

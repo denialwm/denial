@@ -1,5 +1,7 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
+precision highp float;
+precision highp int;
 // A backdrop material: the frost (the Gaussian-blurred scene below it),
 // drawn plain for a blur, or refracted and lit through a rounded glass
 // surface (glass_shading.glsl). The output is premultiplied and blended
@@ -18,7 +20,8 @@ layout(push_constant) uniform GlassPass {
 } pass;
 
 layout(location = 0) in vec2 v_target;
-layout(location = 0) out vec4 frag_color;
+layout(location = 1) in vec3 v_scene;
+layout(location = 0) out mediump vec4 frag_color;
 
 #include "glass_shading.glsl"
 
@@ -26,10 +29,7 @@ void main() {
   glass_index = pass.record;
   float clip = 1.0;
   if (GLASS.clip_count > 0u) {
-    const vec3 p = vec3(v_target, 1.0);
-    const vec3 scene = vec3(dot(GLASS.scene0.xyz, p), dot(GLASS.scene1.xyz, p),
-                            dot(GLASS.scene2.xyz, p));
-    clip = clipsCoverage(GLASS.clip_first, GLASS.clip_count, scene.xy / scene.z);
+    clip = clipsCoverage(GLASS.clip_first, GLASS.clip_count, v_scene.xy / v_scene.z);
   }
   // No discard: derivatives stay defined for the whole quad.
   // A turned blur's edge, antialiased over one physical pixel as
@@ -42,10 +42,12 @@ void main() {
     frag_color = vec4(0.0);
     return;
   }
-  const vec4 material = GLASS.mode == kModeGlass ? glass(v_target) : sampleFrost(v_target);
+  const mediump vec4 material = GLASS.mode == kModeGlass ? glass(v_target) : sampleFrost(v_target);
   // Frozen glass's overlay within the surface, over the faded material;
   // a no-op for every other material.
-  const vec4 overlay = GLASS.overlay * glass_coverage;
-  frag_color = (overlay + material * GLASS.material_opacity * (1.0 - overlay.a)) *
-               (GLASS.opacity * clip * bounds);
+  const mediump vec4 raw_overlay = GLASS.overlay;
+  const mediump vec4 overlay = raw_overlay * glass_coverage;
+  const mediump float mat_op = GLASS.material_opacity;
+  const mediump float total_op = GLASS.opacity * clip * bounds;
+  frag_color = (overlay + material * mat_op * (1.0 - overlay.a)) * total_op;
 }
