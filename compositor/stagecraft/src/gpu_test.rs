@@ -224,6 +224,7 @@ fn empty_staged(view_id: i64) -> super::Staged {
         steps: Vec::new(),
         backdrop_tokens: Vec::new(),
         engine_tokens: Vec::new(),
+        backdrop_groups: Vec::new(),
         outputs: Vec::new(),
         remade_why: [0; 6],
         frosts_allocated: 0,
@@ -618,6 +619,7 @@ fn blur_material(rig: &Rig, rect: [f32; 4], sigma: f32) -> record::MaterialDraw 
         },
         content_clip: None,
         backdrop_token: Some(1),
+        backdrop_group: None,
         alpha_threshold: 0.0,
         frozen: None,
     };
@@ -658,6 +660,7 @@ fn material_scene(
         below: 0,
         made: 0,
         frozen: None,
+        shared_with_leader: None,
         window: None,
     }));
     (draws, vec![glass], steps)
@@ -909,6 +912,7 @@ fn steps_with(
         below: 0,
         made: 0,
         frozen: None,
+        shared_with_leader: None,
         window: None,
     }));
     (draws, steps)
@@ -1256,6 +1260,7 @@ fn window_shows_its_material_above_the_threshold() {
             below: 0,
             made: 0,
             frozen: None,
+            shared_with_leader: None,
             window: Some(WindowDraw {
                 draw: index,
                 image: Arc::clone(&client),
@@ -1858,6 +1863,7 @@ fn native_window_layers_draw_without_a_merge() {
         below: 0,
         made: 0,
         frozen: None,
+        shared_with_leader: None,
         window: Some(WindowDraw {
             draw: first + 3,
             image: Arc::clone(&below),
@@ -2072,7 +2078,16 @@ fn a_partial_redraw_keeps_the_pixels_outside_it() {
 #[test]
 #[ignore = "needs a GPU"]
 fn a_frost_remade_in_a_partial_frame_matches_a_full_redraw() {
-    let rig = rig(1, false);
+    let mut rig = rig(1, false);
+    // A high-contrast non-linear pattern so blurring visibly changes the
+    // pixels (a pure linear ramp is mathematically invariant under blur).
+    fill_with(&mut rig.slices[0].0, |x, y| {
+        if ((x / 8) + (y / 8)) % 2 == 0 {
+            [240, 20, 40, 255]
+        } else {
+            [20, 220, 180, 255]
+        }
+    });
     let mut frame = Frame::new(&rig.gpu).expect("frame");
     let mut frost = None;
     // Low in the target, so its region is far from symmetric in rows.
@@ -2348,6 +2363,7 @@ fn what_an_opaque_draw_hides_is_left_out() {
         staged.outputs.push(material.output);
         staged.backdrop_tokens.push(Some(1));
         staged.engine_tokens.push(Some(1));
+        staged.backdrop_groups.push(None);
         steps.push(Step::Material(MaterialStep {
             record: 0,
             plan: material.plan,
@@ -2356,6 +2372,7 @@ fn what_an_opaque_draw_hides_is_left_out() {
             below: 0,
             made: 0,
             frozen: None,
+            shared_with_leader: None,
             window: None,
         }));
         // The cover: the slice again, over everything.
@@ -2881,4 +2898,73 @@ fn pipeline_build_times() {
         }
     }
     println!("all pipelines: {:.1} ms", total.as_secs_f64() * 1e3);
+}
+
+/// Sibling materials in the same `BackdropGroup` with matching blur parameters
+/// share one frost built over the union of their read regions: only the leader
+/// is fresh, and followers reuse its `Arc<Frost>` without extra frost passes.
+#[test]
+#[ignore = "needs a GPU"]
+fn grouped_materials_share_one_frost() {
+    let mut rig = rig(1, false);
+    fill_with(&mut rig.slices[0].0, |x, y| {
+        if ((x / 8) + (y / 8)) % 2 == 0 {
+            [220, 40, 60, 255]
+        } else {
+            [30, 180, 220, 255]
+        }
+    });
+    let (draws, mut steps) = scene(&rig, 1, false);
+    let m0 = blur_material(&rig, [20.0, 20.0, 90.0, 60.0], 6.0);
+    let m1 = blur_material(&rig, [96.0, 20.0, 166.0, 60.0], 6.0);
+    let m2 = blur_material(&rig, [172.0, 20.0, 236.0, 60.0], 6.0);
+    let mut staged = empty_staged(1);
+    staged.draws = draws;
+    for (record, m) in [m0, m1, m2].into_iter().enumerate() {
+        staged.glasses.push(m.glass);
+        staged.outputs.push(m.output);
+        staged.backdrop_tokens.push(None);
+        staged.engine_tokens.push(None);
+        staged.backdrop_groups.push(Some(77));
+        steps.push(Step::Material(MaterialStep {
+            record: record as u32,
+            plan: m.plan,
+            frost: None,
+            fresh: false,
+            below: 0,
+            made: 0,
+            frozen: None,
+            shared_with_leader: None,
+            window: None,
+        }));
+    }
+    staged.steps = steps;
+    let state = super::State::default();
+    super::SceneComposer::resolve_frosts(&state, &rig.gpu, &mut staged, (W, H), 0, &[])
+        .expect("resolve grouped frosts");
+    let materials: Vec<&MaterialStep> = staged
+        .steps
+        .iter()
+        .filter_map(|step| match step {
+            Step::Material(m) => Some(m),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(materials.len(), 3);
+    assert!(materials[0].fresh, "leader should build the shared frost");
+    assert!(!materials[1].fresh, "follower 1 must reuse the shared frost");
+    assert!(!materials[2].fresh, "follower 2 must reuse the shared frost");
+    assert_eq!(materials[1].shared_with_leader, Some(0));
+    assert_eq!(materials[2].shared_with_leader, Some(0));
+    assert!(Arc::ptr_eq(
+        materials[0].frost.as_ref().unwrap(),
+        materials[1].frost.as_ref().unwrap(),
+    ));
+    assert!(Arc::ptr_eq(
+        materials[0].frost.as_ref().unwrap(),
+        materials[2].frost.as_ref().unwrap(),
+    ));
+    assert_eq!(staged.frosts_allocated, 1);
+    let mut frame = Frame::new(&rig.gpu).expect("frame");
+    submit_and_wait(&rig, &mut frame, &staged.draws, &staged.glasses, &staged.steps);
 }

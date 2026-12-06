@@ -335,6 +335,8 @@ pub struct Staged {
     backdrop_tokens: Vec<Option<i64>>,
     /// Each material's backdrop token as the engine names it, by record.
     engine_tokens: Vec<Option<i64>>,
+    /// Each material's shared `BackdropGroup` identifier, by record.
+    backdrop_groups: Vec<Option<i64>>,
     /// Target pixels each material's draw can change, by record.
     outputs: Vec<[i32; 4]>,
     /// Diagnostic: cached frosts by why they were judged (a frost made
@@ -427,6 +429,7 @@ struct MergedWindow {
     drawn: bool,
 }
 
+#[derive(Default)]
 struct State {
     targets: HashMap<u32, Arc<Image>>,
     /// The transparent overlay buffer beside each output buffer, by the
@@ -1448,7 +1451,7 @@ impl SceneComposer {
         let view_id = staged.view_id;
         let unaccounted = state.unaccounted.contains(&view_id);
         let frame_damage: Vec<[i32; 4]> = to_target(damage.frame).collect();
-        Self::resolve_frosts(state, gpu, staged, size, &frame_damage)?;
+        Self::resolve_frosts(state, gpu, staged, size, from, &frame_damage)?;
         // What the frame redraws: the buffer's damage, and every frost made
         // again with all it reads, so its copy sees this frame below it
         // (outside the damage the target holds the previous frame, the
@@ -1470,15 +1473,30 @@ impl SceneComposer {
         let mut inputs = [0; 4];
         // What the materials above a transparent frame's cover read.
         let mut reads = [0; 4];
-        let mut above = false;
+        let fresh_leaders: Vec<u32> = staged
+            .steps
+            .iter()
+            .filter_map(|step| match step {
+                Step::Material(m) if m.fresh => Some(m.record),
+                _ => None,
+            })
+            .collect();
+        let mut above = from == 0;
         for step in &staged.steps {
             match step {
                 Step::Draws(batch) => above |= batch.first + batch.count >= from,
-                Step::Material(material) if material.fresh => {
+                Step::Material(material)
+                    if material.fresh
+                        || material
+                            .shared_with_leader
+                            .is_some_and(|leader| fresh_leaders.contains(&leader)) =>
+                {
                     added = record::pixels_union(added, staged.outputs[material.record as usize]);
-                    inputs = record::pixels_union(inputs, material.plan.region);
-                    if above {
-                        reads = record::pixels_union(reads, material.plan.region);
+                    if material.fresh {
+                        inputs = record::pixels_union(inputs, material.plan.region);
+                        if above {
+                            reads = record::pixels_union(reads, material.plan.region);
+                        }
                     }
                 }
                 Step::Material(_) => {}
@@ -1649,7 +1667,9 @@ impl SceneComposer {
                     if let Some(window) = &material.window {
                         sampled(&window.image);
                     }
-                    if let Some(frost) = &material.frost {
+                    if material.shared_with_leader.is_none()
+                        && let Some(frost) = &material.frost
+                    {
                         state.frosts.insert(
                             (staged.view_id, material.record),
                             CachedFrost {
@@ -1710,6 +1730,7 @@ impl SceneComposer {
         gpu: &Gpu,
         staged: &mut Staged,
         size: (u32, u32),
+        from: u32,
         damage: &[[i32; 4]],
     ) -> Result<(), String> {
         // The submission this frame becomes.
@@ -1722,20 +1743,92 @@ impl SceneComposer {
             edges,
             steps,
             backdrop_tokens,
+            backdrop_groups,
             outputs,
             remade_why,
             frosts_allocated,
             ..
         } = staged;
+        // Pre-scan for `BackdropGroup` siblings with matching blur parameters
+        // on the same side of any direct-overlay cover: they share one frost
+        // over the union of their read regions, avoiding per-tile frost passes
+        // and render-pass breaks.
+        struct GroupCandidate {
+            leader: u32,
+            base_plan: FrostPlan,
+            region: [i32; 4],
+            count: usize,
+            compatible: bool,
+        }
+        let mut candidates: HashMap<(bool, i64), GroupCandidate> = HashMap::new();
+        let mut scan_above = from == 0;
+        for step in steps.iter() {
+            match step {
+                Step::Draws(batch) => {
+                    scan_above |= batch.first + batch.count >= from;
+                }
+                Step::Material(material)
+                    if material.frozen.is_none() && material.window.is_none() =>
+                {
+                    let Some(gid) = backdrop_groups
+                        .get(material.record as usize)
+                        .copied()
+                        .flatten()
+                    else {
+                        continue;
+                    };
+                    let key = (scan_above, gid);
+                    match candidates.get_mut(&key) {
+                        Some(entry) => {
+                            if material.plan.same_blur(&entry.base_plan) {
+                                entry.region =
+                                    record::pixels_union(entry.region, material.plan.region);
+                                entry.count += 1;
+                            } else {
+                                entry.compatible = false;
+                            }
+                        }
+                        None => {
+                            candidates.insert(
+                                key,
+                                GroupCandidate {
+                                    leader: material.record,
+                                    base_plan: material.plan,
+                                    region: material.plan.region,
+                                    count: 1,
+                                    compatible: true,
+                                },
+                            );
+                        }
+                    }
+                }
+                Step::Material(_) => {}
+            }
+        }
+        let shared_groups: HashMap<(bool, i64), (u32, FrostPlan)> = candidates
+            .into_iter()
+            .filter_map(|(key, candidate)| {
+                if !candidate.compatible || candidate.count < 2 {
+                    return None;
+                }
+                let plan = candidate.base_plan.with_region(candidate.region, size)?;
+                Some((key, (candidate.leader, plan)))
+            })
+            .collect();
+        let mut shared_resolved: HashMap<(bool, i64), (Arc<Frost>, FrostPlan, u64, bool, u32)> =
+            HashMap::new();
+
         // What each step drew so far, in paint order: where, a fingerprint
         // of what, and whether its content changes are left to `damage`.
         let mut drawn: Vec<([i32; 4], u64, bool)> = Vec::new();
         // What materials whose frosts are made this frame draw: a tracked
         // token does not see it change.
         let mut remade: Vec<[i32; 4]> = Vec::new();
+        let mut above = from == 0;
         for step in steps.iter_mut() {
             let material = match step {
                 Step::Draws(batch) => {
+                    above |= batch.first + batch.count >= from;
                     let range = batch.first as usize..(batch.first + batch.count) as usize;
                     for draw in &draws[range] {
                         let mut fingerprint = DefaultHasher::new();
@@ -1763,6 +1856,40 @@ impl SceneComposer {
                 glasses[record].hash_into(clips, edges, &mut fingerprint);
                 drawn.push((outputs[record], fingerprint.finish(), false));
                 continue;
+            }
+            let group_key = (material.window.is_none())
+                .then(|| backdrop_groups.get(record).copied().flatten())
+                .flatten()
+                .map(|gid| (above, gid));
+            if let Some(key) = group_key
+                && let Some((shared_frost, shared_plan, leader_made, leader_fresh, leader_record)) =
+                    shared_resolved.get(&key)
+            {
+                glasses[record].place_frost(shared_plan, shared_frost.last_storage());
+                material.plan = *shared_plan;
+                material.frost = Some(Arc::clone(shared_frost));
+                material.fresh = false;
+                material.shared_with_leader = Some(*leader_record);
+                material.below = 0;
+                material.made = *leader_made;
+                remade_why[4] += 1;
+                if *leader_fresh {
+                    remade.push(outputs[record]);
+                }
+                let mut fingerprint = DefaultHasher::new();
+                fingerprint.write_u64(material.made);
+                glasses[record].hash_into(clips, edges, &mut fingerprint);
+                drawn.push((outputs[record], fingerprint.finish(), false));
+                continue;
+            }
+            let is_group_leader = group_key.and_then(|key| {
+                shared_groups
+                    .get(&key)
+                    .filter(|&&(leader, _)| leader == material.record)
+                    .map(|&(_, plan)| (key, plan))
+            });
+            if let Some((_, shared_plan)) = is_group_leader {
+                material.plan = shared_plan;
             }
             let region = material.plan.region;
             let mut below = DefaultHasher::new();
@@ -1813,10 +1940,19 @@ impl SceneComposer {
                 remade.push(outputs[record]);
             }
             glasses[record].place_frost(&material.plan, frost.last_storage());
+            let fresh = kept.is_none();
+            let made = kept.unwrap_or(serial);
+            if let Some((key, shared_plan)) = is_group_leader {
+                shared_resolved.insert(
+                    key,
+                    (Arc::clone(&frost), shared_plan, made, fresh, material.record),
+                );
+            }
             material.frost = Some(frost);
-            material.fresh = kept.is_none();
+            material.fresh = fresh;
+            material.shared_with_leader = None;
             material.below = below;
-            material.made = kept.unwrap_or(serial);
+            material.made = made;
             // What the material draws, for the materials above it.
             let mut fingerprint = DefaultHasher::new();
             fingerprint.write_u64(material.made);
@@ -2761,6 +2897,7 @@ impl SceneComposer {
                 steps: Vec::new(),
                 backdrop_tokens: Vec::new(),
                 engine_tokens: Vec::new(),
+                backdrop_groups: Vec::new(),
                 outputs: Vec::new(),
                 remade_why: [0; 6],
                 frosts_allocated: 0,
@@ -3120,6 +3257,7 @@ impl SceneComposer {
                             .backdrop_tokens
                             .push(material.backdrop_token.filter(|_| behind.tracked));
                         staged.engine_tokens.push(material.backdrop_token);
+                        staged.backdrop_groups.push(None);
                         staged.outputs.push(behind.output);
                         staged.steps.push(Step::Material(MaterialStep {
                             record,
@@ -3129,6 +3267,7 @@ impl SceneComposer {
                             below: 0,
                             made: 0,
                             frozen: None,
+                            shared_with_leader: None,
                             window: Some(WindowDraw {
                                 draw: index,
                                 image: bound,
@@ -3188,6 +3327,7 @@ impl SceneComposer {
                             .backdrop_tokens
                             .push(material.backdrop_token.filter(|_| draw.tracked));
                         staged.engine_tokens.push(material.backdrop_token);
+                        staged.backdrop_groups.push(material.backdrop_group);
                         staged.outputs.push(draw.output);
                         staged.steps.push(Step::Material(MaterialStep {
                             record,
@@ -3198,6 +3338,7 @@ impl SceneComposer {
                             made: 0,
                             window: None,
                             frozen,
+                            shared_with_leader: None,
                         }));
                     }
                     SceneEntry::MaterialEnd => {

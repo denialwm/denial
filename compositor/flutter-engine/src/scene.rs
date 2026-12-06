@@ -190,6 +190,8 @@ pub(crate) struct RawMaterial {
     pub frozen_frost_rect: sys::FlutterRect,
     pub frozen_overlay: [f64; 4],
     pub frozen_opacity: f64,
+    pub has_backdrop_group: bool,
+    pub backdrop_group: i64,
 }
 
 #[repr(C)]
@@ -397,6 +399,9 @@ pub struct Material {
     /// Changes whenever the scene below the material changes; None when the
     /// engine does not track it.
     pub backdrop_token: Option<i64>,
+    /// Shared backdrop group identifier when the material came from
+    /// `BackdropFilter.grouped`.
+    pub backdrop_group: Option<i64>,
     /// Behind a window: the client alpha the material needs, 0..1.
     pub alpha_threshold: f32,
     /// Glass over a frost made once for the scene, instead of the scene
@@ -438,6 +443,9 @@ impl Material {
             }
             _ => return None,
         };
+        let has_frozen_fields =
+            raw.struct_size >= std::mem::offset_of!(RawMaterial, has_backdrop_group);
+        let has_group_fields = raw.struct_size >= std::mem::size_of::<RawMaterial>();
         Some(Self {
             glass,
             sigma: [raw.sigma_x as f32, raw.sigma_y as f32],
@@ -447,21 +455,22 @@ impl Material {
                 .has_content_clip
                 .then(|| Rect::from_flutter(&raw.content_clip)),
             backdrop_token: raw.has_backdrop_token.then_some(raw.backdrop_token),
+            backdrop_group: (has_group_fields && raw.has_backdrop_group)
+                .then_some(raw.backdrop_group),
             alpha_threshold: raw.alpha_threshold as f32,
-            frozen: (raw.struct_size >= std::mem::size_of::<RawMaterial>()
-                && raw.has_frozen_frost
-                && glass.is_some())
-            .then(|| FrozenFrost {
-                key: raw.frozen_frost,
-                bottom_up: raw.frozen_frost_bottom_up,
-                storage_size: (
-                    raw.frozen_frost_storage_width,
-                    raw.frozen_frost_storage_height,
-                ),
-                size: (raw.frozen_frost_width, raw.frozen_frost_height),
-                rect: Rect::from_flutter(&raw.frozen_frost_rect),
-                overlay: raw.frozen_overlay.map(|v| v as f32),
-                opacity: raw.frozen_opacity as f32,
+            frozen: (has_frozen_fields && raw.has_frozen_frost && glass.is_some()).then(|| {
+                FrozenFrost {
+                    key: raw.frozen_frost,
+                    bottom_up: raw.frozen_frost_bottom_up,
+                    storage_size: (
+                        raw.frozen_frost_storage_width,
+                        raw.frozen_frost_storage_height,
+                    ),
+                    size: (raw.frozen_frost_width, raw.frozen_frost_height),
+                    rect: Rect::from_flutter(&raw.frozen_frost_rect),
+                    overlay: raw.frozen_overlay.map(|v| v as f32),
+                    opacity: raw.frozen_opacity as f32,
+                }
             }),
         })
     }
@@ -782,12 +791,23 @@ unsafe fn copy_scene(raw: &RawScene, scene: &mut Scene) -> bool {
                     if entry.material.is_null() {
                         return false;
                     }
-                    // SAFETY: upheld by the caller.
-                    let raw = unsafe { &*entry.material };
-                    if raw.struct_size != std::mem::size_of::<RawMaterial>() {
+                    // SAFETY: struct_size leads RawMaterial; accept both the
+                    // previous layout (without backdrop_group) and the current
+                    // one by copying only the prefix the engine initialized.
+                    const V1_SIZE: usize = std::mem::offset_of!(RawMaterial, has_backdrop_group);
+                    let struct_size = unsafe { entry.material.cast::<usize>().read() };
+                    if struct_size != V1_SIZE && struct_size != std::mem::size_of::<RawMaterial>() {
                         return false;
                     }
-                    let Some(material) = Material::from_raw(raw) else {
+                    let mut raw = unsafe { std::mem::zeroed::<RawMaterial>() };
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            entry.material.cast::<u8>(),
+                            std::ptr::from_mut(&mut raw).cast::<u8>(),
+                            struct_size,
+                        );
+                    }
+                    let Some(material) = Material::from_raw(&raw) else {
                         return false;
                     };
                     Some(material)
@@ -859,8 +879,10 @@ mod tests {
         assert_eq!(std::mem::offset_of!(RawEntry, material), 336);
         assert_eq!(std::mem::offset_of!(RawEntry, clip_paths), 352);
         assert_eq!(std::mem::size_of::<RawClipPath>(), 40);
-        assert_eq!(std::mem::size_of::<RawMaterial>(), 464);
+        assert_eq!(std::mem::size_of::<RawMaterial>(), 480);
         assert_eq!(std::mem::offset_of!(RawMaterial, has_frozen_frost), 344);
+        assert_eq!(std::mem::offset_of!(RawMaterial, has_backdrop_group), 464);
+        assert_eq!(std::mem::offset_of!(RawMaterial, backdrop_group), 472);
         assert_eq!(std::mem::offset_of!(RawMaterial, frozen_frost), 352);
         assert_eq!(
             std::mem::offset_of!(RawMaterial, frozen_frost_bottom_up),

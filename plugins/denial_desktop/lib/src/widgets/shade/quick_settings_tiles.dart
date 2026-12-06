@@ -657,6 +657,7 @@ class _QuickTileState extends State<QuickTile>
         // Only an off tile frosts its backdrop, as before the liquid: a lit
         // tile sloshing below its brim does not pay for a blur.
         return ShellBackdropBlur(
+          grouped: BackdropGroup.of(context) != null,
           blur: !widget.active && glass && theme.effectivePanelOpacity < 1,
           separateChild: true,
           borderRadius: BorderRadius.circular(radius),
@@ -1154,6 +1155,7 @@ class _RoundButtonState extends State<_RoundButton> {
           behavior: HitTestBehavior.opaque,
           onTap: widget.onPressed,
           child: ShellBackdropBlur(
+            grouped: BackdropGroup.of(context) != null,
             blur:
                 theme.transparencyMode == ShellTransparencyMode.glass &&
                 theme.effectivePanelOpacity < 1,

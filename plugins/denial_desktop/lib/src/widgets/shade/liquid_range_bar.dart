@@ -200,6 +200,7 @@ class _LiquidRangeBarState extends State<LiquidRangeBar>
                         // The bar paints above its glass, as the tiles do,
                         // not inside the blur's own pass.
                         child: ShellBackdropBlur(
+                          grouped: BackdropGroup.of(context) != null,
                           separateChild: true,
                           blur:
                               _motion.level < 1 &&

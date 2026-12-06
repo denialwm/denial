@@ -153,12 +153,17 @@ class QuickSettingsShade extends ConsumerWidget {
                           child: _ColorOsReferenceViewport(
                             child: ColorOsShadeContentTranslation(
                               progress: contents,
-                              child: _ShadeChrome(
-                                progress: contents,
-                                closed: closed,
-                                active: active,
-                                page: page,
-                                onPageChanged: onPageChanged,
+                              // Sibling tiles and sliders sit above the shade's
+                              // glass and backing tint without overlapping each
+                              // other, so they share one frosted backdrop here.
+                              child: BackdropGroup(
+                                child: _ShadeChrome(
+                                  progress: contents,
+                                  closed: closed,
+                                  active: active,
+                                  page: page,
+                                  onPageChanged: onPageChanged,
+                                ),
                               ),
                             ),
                           ),

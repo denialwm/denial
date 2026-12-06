@@ -76,6 +76,8 @@ pub(super) enum Program {
     Glass,
     /// One direction of the frost's Gaussian; renders frost images.
     Blur,
+    /// Multi-level box downsample from the target into a frost's final level.
+    Downsample,
     /// Single-instance `Compose`: reads `draws[pass.draw]` in the preamble.
     ComposeSingle,
     /// A window over its material: the client and the frost in one draw.
@@ -87,11 +89,12 @@ pub(super) enum Program {
 }
 
 impl Program {
-    pub(super) const ALL: [Self; 7] = [
+    pub(super) const ALL: [Self; 8] = [
         Self::Compose,
         Self::ComposeSingle,
         Self::Glass,
         Self::Blur,
+        Self::Downsample,
         Self::WindowGlass,
         Self::ComposeLayered,
         Self::WindowGlassLayered,
@@ -114,6 +117,10 @@ impl Program {
             Self::Blur => (
                 include_bytes!("shaders/blur.vert.spv"),
                 include_bytes!("shaders/blur.frag.spv"),
+            ),
+            Self::Downsample => (
+                include_bytes!("shaders/blur.vert.spv"),
+                include_bytes!("shaders/downsample.frag.spv"),
             ),
             Self::WindowGlass => (
                 include_bytes!("shaders/window_glass.vert.spv"),
@@ -159,6 +166,20 @@ pub(super) struct BlurPass {
 }
 
 const _: () = assert!(std::mem::size_of::<BlurPass>() == 128);
+
+/// The downsample pass's push constants (`DownsamplePass` in downsample.frag): 40 bytes.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub(super) struct DownsamplePass {
+    pub(super) origin: [f32; 2],
+    pub(super) pixel_step: [f32; 2],
+    pub(super) tap_step: [f32; 2],
+    pub(super) inv_count: f32,
+    pub(super) _pad: u32,
+    pub(super) taps: [u32; 2],
+}
+
+const _: () = assert!(std::mem::size_of::<DownsamplePass>() == 40);
 const DMA_BUF: vk::ExternalMemoryHandleTypeFlags = vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT;
 
 /// How an imported image is used.
@@ -191,10 +212,13 @@ impl Usage {
     }
 }
 
-/// What a target additionally needs for materials to copy from it.
-const COPY_USAGE: vk::ImageUsageFlags = vk::ImageUsageFlags::TRANSFER_SRC;
+/// What a target additionally needs for materials to sample and repair to copy from it.
+const COPY_USAGE: vk::ImageUsageFlags = vk::ImageUsageFlags::from_raw(
+    vk::ImageUsageFlags::TRANSFER_SRC.as_raw() | vk::ImageUsageFlags::SAMPLED.as_raw(),
+);
 const COPY_FEATURES: vk::FormatFeatureFlags = vk::FormatFeatureFlags::from_raw(
     vk::FormatFeatureFlags::BLIT_SRC.as_raw()
+        | vk::FormatFeatureFlags::SAMPLED_IMAGE.as_raw()
         | vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR.as_raw(),
 );
 
@@ -478,7 +502,7 @@ pub(super) struct GpuInner {
     /// blur push constants.
     pub(super) layout: vk::PipelineLayout,
     /// Vertex and fragment module per program, in `Program::ALL` order.
-    modules: [(vk::ShaderModule, vk::ShaderModule); 7],
+    modules: [(vk::ShaderModule, vk::ShaderModule); 8],
     /// Nearest, linear.
     pub(super) samplers: [vk::Sampler; 2],
     command_pool: vk::CommandPool,
@@ -838,7 +862,7 @@ impl Gpu {
             draws_layout: vk::DescriptorSetLayout::null(),
             image_layout: vk::DescriptorSetLayout::null(),
             layout: vk::PipelineLayout::null(),
-            modules: [(vk::ShaderModule::null(), vk::ShaderModule::null()); 7],
+            modules: [(vk::ShaderModule::null(), vk::ShaderModule::null()); 8],
             samplers: [vk::Sampler::null(); 2],
             command_pool: vk::CommandPool::null(),
             descriptor_pool: vk::DescriptorPool::null(),
@@ -1065,9 +1089,10 @@ impl GpuInner {
                 .name(c"main"),
         ];
         let vertex_input = vk::PipelineVertexInputStateCreateInfo::default();
-        // Quads are 4-vertex strips; the blur pass draws one triangle.
+        // Quads are 4-vertex strips; the frost passes draw one fullscreen triangle.
+        let frost_pass = matches!(program, Program::Blur | Program::Downsample);
         let assembly = vk::PipelineInputAssemblyStateCreateInfo::default().topology(
-            if program == Program::Blur {
+            if frost_pass {
                 vk::PrimitiveTopology::TRIANGLE_LIST
             } else {
                 vk::PrimitiveTopology::TRIANGLE_STRIP
@@ -1082,9 +1107,9 @@ impl GpuInner {
             .line_width(1.0);
         let multisample = vk::PipelineMultisampleStateCreateInfo::default()
             .rasterization_samples(vk::SampleCountFlags::TYPE_1);
-        // Premultiplied source over; the blur replaces.
+        // Premultiplied source over; the frost passes replace.
         let blend = [vk::PipelineColorBlendAttachmentState::default()
-            .blend_enable(program != Program::Blur)
+            .blend_enable(!frost_pass)
             .src_color_blend_factor(vk::BlendFactor::ONE)
             .dst_color_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
             .color_blend_op(vk::BlendOp::ADD)
@@ -2129,6 +2154,9 @@ pub(super) struct MaterialStep {
     /// Frozen glass: the slice holding its frost, which it samples instead
     /// of a frost made from the target, and that slice's content.
     pub(super) frozen: Option<(Arc<Image>, u64)>,
+    /// When set, this material shares the frost made by an earlier leader
+    /// material (record index) in the same `BackdropGroup`.
+    pub(super) shared_with_leader: Option<u32>,
 }
 
 /// A window drawn over its material (`Program::WindowGlass`).
@@ -3794,12 +3822,12 @@ impl Frame {
                                     d.cmd_end_rendering(command);
                                     rendering = false;
                                 }
-                                material::record(&gpu, command, into, frost, &material.plan)?;
-                                stamp(Some(gpu_timing::FROST));
+                                let mut batch: Vec<(&Frost, &FrostPlan)> =
+                                    vec![(frost, &material.plan)];
                                 frost_done[step_index] = true;
                                 // Batch any later fresh frosts whose read region
                                 // is untouched by intervening draws or materials,
-                                // avoiding extra main render-pass flushes/loads.
+                                // sharing one target transition and merged barriers.
                                 let mut written = Vec::new();
                                 push_step_bounds(step, &mut written);
                                 for (later_index, later) in
@@ -3816,19 +3844,14 @@ impl Frame {
                                         let Some(other_frost) = &other.frost else {
                                             unreachable!("checked above");
                                         };
-                                        material::record(
-                                            &gpu,
-                                            command,
-                                            into,
-                                            other_frost,
-                                            &other.plan,
-                                        )?;
-                                        stamp(Some(gpu_timing::FROST));
+                                        batch.push((other_frost, &other.plan));
                                         frost_done[later_index] = true;
                                     }
                                     push_step_bounds(later, &mut written);
                                 }
-                                // The frost passes bound the blur pipeline.
+                                material::record_batch(&gpu, command, into, &batch)?;
+                                stamp(Some(gpu_timing::FROST));
+                                // The frost passes bound the downsample/blur pipelines.
                                 pipeline.set(vk::Pipeline::null());
                                 if !draw_after_last_frost
                                     && !steps.iter().enumerate().skip(step_index + 1).any(

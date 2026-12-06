@@ -1569,6 +1569,40 @@ impl FrostPlan {
         let [left, top, ..] = self.region.map(|value| value as f32);
         [left, top, left + extent.0 as f32, top + extent.1 as f32]
     }
+
+    /// Whether `self` and `other` share the same blur kernel so their frosts
+    /// can be computed once over the union of their regions.
+    pub(super) fn same_blur(&self, other: &Self) -> bool {
+        self.halvings == other.halvings
+            && (self.sigma[0] - other.sigma[0]).abs() < 1e-4
+            && (self.sigma[1] - other.sigma[1]).abs() < 1e-4
+            && self.radius == other.radius
+    }
+
+    /// A plan covering `region` (clamped to `target`) with `self`'s blur
+    /// strength, when `region` keeps the same halving level count and scale.
+    pub(super) fn with_region(&self, region: [i32; 4], target: (u32, u32)) -> Option<Self> {
+        let cell = 1i32 << self.halvings;
+        let region = [
+            region[0].div_euclid(cell).max(0) * cell,
+            region[1].div_euclid(cell).max(0) * cell,
+            (-(-region[2]).div_euclid(cell) * cell).min(target.0 as i32),
+            (-(-region[3]).div_euclid(cell) * cell).min(target.1 as i32),
+        ];
+        if region[2] <= region[0] || region[3] <= region[1] {
+            return None;
+        }
+        let plan = Self {
+            region,
+            halvings: self.halvings,
+            sigma: self.sigma,
+            radius: self.radius,
+        };
+        if plan.levels() != self.levels() {
+            return None;
+        }
+        Some(plan)
+    }
 }
 
 /// How far refraction can move a sample, target pixels: the engine's
@@ -2578,6 +2612,7 @@ pub(super) mod tests {
             bounds: rect,
             content_clip: None,
             backdrop_token: Some(1),
+            backdrop_group: None,
             alpha_threshold: 0.0,
             frozen: None,
         }
