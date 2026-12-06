@@ -1452,6 +1452,9 @@ impl SceneComposer {
         let unaccounted = state.unaccounted.contains(&view_id);
         let frame_damage: Vec<[i32; 4]> = to_target(damage.frame).collect();
         Self::resolve_frosts(state, gpu, staged, size, from, &frame_damage)?;
+        if from == 0 {
+            cull_after_frosts(staged, size);
+        }
         // What the frame redraws: the buffer's damage, and every frost made
         // again with all it reads, so its copy sees this frame below it
         // (outside the damage the target holds the previous frame, the
@@ -3275,6 +3278,7 @@ impl SceneComposer {
                                 nearest,
                                 content,
                                 layers,
+                                opaque_surface: surface,
                             }),
                         }));
                     }
@@ -3591,6 +3595,84 @@ fn cull(staged: &mut Staged, size: (u32, u32)) {
             staged.hidden_textures.push(texture_id);
         }
     }
+}
+
+/// After `resolve_frosts`, leaves out draws completely covered by cached-frost
+/// (or frozen) opaque glass / window-glass steps above them on the main target.
+///
+/// A cached-frost material does not read the target below it, so any draw
+/// hidden beneath its opaque output rectangle changes no pixel of either the
+/// final target or any later fresh frost (which reads the target only after
+/// the opaque material has overwritten it). Covers that sit above a kept fresh
+/// frost are dropped for overlapping regions so the fresh frost still sees
+/// everything below it.
+fn cull_after_frosts(staged: &mut Staged, size: (u32, u32)) {
+    let target = [0, 0, size.0 as i32, size.1 as i32];
+    let is_covered = |above: &[[i32; 4]], bounds: [i32; 4]| {
+        let bounds = record::pixels_intersect(bounds, target);
+        !record::pixels_empty(bounds)
+            && above
+                .iter()
+                .any(|&cover| record::pixels_contain(cover, bounds))
+    };
+    let mut above: Vec<[i32; 4]> = Vec::new();
+    let mut steps = std::mem::take(&mut staged.steps);
+    let mut kept = Vec::with_capacity(steps.len());
+    while let Some(step) = steps.pop() {
+        match step {
+            Step::Draws(batch) => {
+                if above.is_empty() {
+                    kept.push(Step::Draws(batch));
+                    continue;
+                }
+                let mut shown = 0u32;
+                for index in batch.first..batch.first + batch.count {
+                    let draw = &mut staged.draws[index as usize];
+                    if is_covered(&above, draw.bounds(size)) {
+                        draw.hide();
+                        staged.culled_draws += 1;
+                    } else {
+                        shown += 1;
+                    }
+                }
+                if shown > 0 {
+                    kept.push(Step::Draws(batch));
+                }
+            }
+            Step::Material(material) => {
+                if material.fresh && material.frozen.is_none() {
+                    // Covers collected so far sit above this fresh frost, so
+                    // they must not hide draws that this frost needs to read.
+                    let region = material.plan.region;
+                    above.retain(|&cover| !record::pixels_overlap(cover, region));
+                    kept.push(Step::Material(material));
+                    continue;
+                }
+                let glass = &staged.glasses[material.record as usize];
+                if let Some(window) = &material.window {
+                    if window.layers.is_none() && window.image.ycbcr.is_none() {
+                        let covers = staged.draws[window.draw as usize]
+                            .window_glass_opaque_covers(glass, window.opaque_surface, size);
+                        for cover in covers.into_iter().flatten() {
+                            above.push(cover);
+                        }
+                    }
+                } else if glass.is_opaque_flat() {
+                    let cover = if glass.is_plain_flat() {
+                        Some(glass.output_bounds(size))
+                    } else {
+                        glass.flat_interior_rect(&staged.clips)
+                    };
+                    if let Some(cover) = cover {
+                        above.push(cover);
+                    }
+                }
+                kept.push(Step::Material(material));
+            }
+        }
+    }
+    kept.reverse();
+    staged.steps = kept;
 }
 
 #[cfg(test)]

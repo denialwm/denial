@@ -1268,6 +1268,7 @@ fn window_shows_its_material_above_the_threshold() {
                 nearest: true,
                 content: 0,
                 layers: None,
+                opaque_surface: None,
             }),
         }));
         submit_and_wait(&rig, &mut frame, &draws, &[behind.glass], &steps);
@@ -1871,6 +1872,7 @@ fn native_window_layers_draw_without_a_merge() {
             nearest: false,
             content: 0,
             layers: Some(Arc::clone(&further)),
+            opaque_surface: None,
         }),
     }));
     submit(&draws, &[behind.glass], &steps, &[]);
@@ -3272,6 +3274,7 @@ fn split_window_glass_flat_interior_matches_unsplit_window_glass() {
             nearest: true,
             content: 0,
             layers: None,
+            opaque_surface: None,
         }),
     }));
     let mut frame = Frame::new(&rig.gpu).expect("frame");
@@ -3326,6 +3329,7 @@ fn split_window_glass_flat_interior_matches_unsplit_window_glass() {
             nearest: true,
             content: 0,
             layers: None,
+            opaque_surface: None,
         }),
     }));
     while !frame.idle() {
@@ -3356,5 +3360,238 @@ fn split_window_glass_flat_interior_matches_unsplit_window_glass() {
     assert_eq!(
         split_pixels, ref_pixels,
         "WindowGlassFlat split must be bit-identical to WindowGlass"
+    );
+}
+
+/// A full-screen mobile glass window (`alpha_threshold < 0.0`) with a cached
+/// frost overwrites every pixel of the target, so `cull_after_frosts` drops
+/// covered draws below it and `WindowGlassFlatOpaque` / `WindowGlassOpaque`
+/// draw with `LOAD_OP_DONT_CARE` bit-identically to the unculled blended path.
+/// Desktop windows with `alpha_threshold >= 0.0` only cull when the client
+/// surface is opaque and `surface_opacity > alpha_threshold`.
+#[test]
+#[ignore = "needs a GPU"]
+fn cached_window_glass_culls_covered_draws_and_matches_blended_reference() {
+    use denial_flutter_engine::scene::WindowStyle;
+    let mut rig = rig(2, false);
+    fill_with(&mut rig.slices[0].0, |x, y| {
+        [
+            ((x * 7 + y * 3) & 0xff) as u8,
+            ((x * 5 + y * 11) & 0xff) as u8,
+            ((x * 13 + y * 2) & 0xff) as u8,
+            255,
+        ]
+    });
+    // Include fully transparent, semi-transparent, and opaque client pixels.
+    fill_with(&mut rig.slices[1].0, |x, y| {
+        let a: u8 = if x < 24 && y < 24 {
+            0
+        } else if ((x / 20) + (y / 20)) % 2 == 0 {
+            128
+        } else {
+            255
+        };
+        [
+            ((x * 3) as u8).min(a),
+            ((y * 5) as u8).min(a),
+            180u8.min(a),
+            a,
+        ]
+    });
+    let full_rect = Rect {
+        left: 0.0,
+        top: 0.0,
+        right: W as f32,
+        bottom: H as f32,
+    };
+    let style = WindowStyle {
+        bounds: full_rect,
+        content_bounds: full_rect,
+        material_bounds: None,
+        radius: 0.0,
+        frame_color: 0,
+        direct_texture: true,
+    };
+    let local = record::tests::plain_local();
+    let client = Arc::clone(&rig.slices[1].1);
+    let placement = record::Placement::new(full_rect, client.size, None).expect("placement");
+    let win_draw = record::window(
+        &local,
+        ClipSpan::default(),
+        &record::ndc_from_target(W, H),
+        &style,
+        &Matrix3::IDENTITY,
+        1.0,
+        Some((&placement, client.size)),
+    )
+    .expect("window draw")
+    .with_glass(0);
+
+    let mut material = record::tests::glass_material([0.0, 0.0, W as f32, H as f32], [[0.0; 2]; 4]);
+    material.alpha_threshold = -1.0;
+    let behind = record::window_material(
+        &material,
+        None,
+        &local,
+        ClipSpan::default(),
+        &Matrix3::IDENTITY,
+        rig.target.size,
+    )
+    .expect("window material")
+    .expect("in bounds");
+
+    let read_target = |rig: &Rig| -> Vec<[u8; 4]> {
+        (0..H)
+            .flat_map(|y| (0..W).map(move |x| pixel(&rig.target_buffer, x, y)))
+            .collect()
+    };
+
+    // 1) Produce the cached frost with a fresh frame first.
+    let (mut draws, mut steps) = scene(&rig, 1, false);
+    let win_idx = draws.len() as u32;
+    draws.push(win_draw);
+    let frost = Arc::new(Frost::with_room(&rig.gpu, behind.plan).expect("frost"));
+    let mut glass = behind.glass;
+    glass.place_frost(&behind.plan, frost.last_storage());
+    steps.push(Step::Material(MaterialStep {
+        record: 0,
+        plan: behind.plan,
+        frost: Some(Arc::clone(&frost)),
+        fresh: true,
+        below: 0,
+        made: 1,
+        frozen: None,
+        shared_with_leader: None,
+        window: Some(WindowDraw {
+            draw: win_idx,
+            image: Arc::clone(&client),
+            look: Arc::clone(&rig.no_look),
+            nearest: true,
+            content: 0,
+            layers: None,
+            opaque_surface: None,
+        }),
+    }));
+    let mut frame = Frame::new(&rig.gpu).expect("frame");
+    submit_and_wait(&rig, &mut frame, &draws, &[glass], &steps);
+    let fresh_ref = read_target(&rig);
+
+    // 2) Stage a cached-frost frame (`fresh: false`) and run `cull_after_frosts`.
+    // The full-screen background slice must be culled, leaving only the window step.
+    let mut staged = empty_staged(1);
+    staged.draws = draws;
+    staged.glasses = vec![glass];
+    staged.outputs = vec![behind.output];
+    let mut cached_steps = steps;
+    if let Step::Material(m) = cached_steps.last_mut().unwrap() {
+        m.fresh = false;
+    }
+    staged.steps = cached_steps;
+    super::cull_after_frosts(&mut staged, rig.target.size);
+    assert_eq!(
+        staged.culled_draws, 1,
+        "wallpaper below cached mobile glass must be culled"
+    );
+    assert_eq!(
+        staged.steps.len(),
+        1,
+        "only the cached window glass step should remain"
+    );
+    submit_and_wait(&rig, &mut frame, &staged.draws, &staged.glasses, &staged.steps);
+    let culled_pixels = read_target(&rig);
+    assert_eq!(
+        culled_pixels, fresh_ref,
+        "culled DONT_CARE WindowGlassFlatOpaque must be bit-identical to unculled blended WindowGlass"
+    );
+
+    // 3) Desktop AR24 window (`alpha_threshold >= 0.0`) without `opaque_surface` must NOT cull below.
+    let mut desktop_material = material;
+    desktop_material.alpha_threshold = 0.05;
+    let desktop_behind = record::window_material(
+        &desktop_material,
+        None,
+        &local,
+        ClipSpan::default(),
+        &Matrix3::IDENTITY,
+        rig.target.size,
+    )
+    .expect("desktop window material")
+    .expect("in bounds");
+    let (mut d_draws, mut d_steps) = scene(&rig, 1, false);
+    let d_idx = d_draws.len() as u32;
+    d_draws.push(win_draw);
+    d_steps.push(Step::Material(MaterialStep {
+        record: 0,
+        plan: desktop_behind.plan,
+        frost: Some(Arc::clone(&frost)),
+        fresh: false,
+        below: 0,
+        made: 1,
+        frozen: None,
+        shared_with_leader: None,
+        window: Some(WindowDraw {
+            draw: d_idx,
+            image: Arc::clone(&client),
+            look: Arc::clone(&rig.no_look),
+            nearest: true,
+            content: 0,
+            layers: None,
+            opaque_surface: None,
+        }),
+    }));
+    let mut desktop_staged = empty_staged(1);
+    desktop_staged.draws = d_draws;
+    desktop_staged.glasses = vec![desktop_behind.glass];
+    desktop_staged.outputs = vec![desktop_behind.output];
+    desktop_staged.steps = d_steps;
+    super::cull_after_frosts(&mut desktop_staged, rig.target.size);
+    assert_eq!(
+        desktop_staged.culled_draws, 0,
+        "AR24 desktop window with positive alpha_threshold must not cull draws below"
+    );
+
+    // 4) Desktop opaque window (`opaque_surface = Some(...)`, surface_opacity 0.5 > 0.05) DOES cull below.
+    let opaque_draw = record::window(
+        &local,
+        ClipSpan::default(),
+        &record::ndc_from_target(W, H),
+        &style,
+        &Matrix3::IDENTITY,
+        0.5,
+        Some((&placement, client.size)),
+    )
+    .expect("opaque window draw")
+    .with_glass(0);
+    let (mut o_draws, mut o_steps) = scene(&rig, 1, false);
+    let o_idx = o_draws.len() as u32;
+    o_draws.push(opaque_draw);
+    o_steps.push(Step::Material(MaterialStep {
+        record: 0,
+        plan: desktop_behind.plan,
+        frost: Some(frost),
+        fresh: false,
+        below: 0,
+        made: 1,
+        frozen: None,
+        shared_with_leader: None,
+        window: Some(WindowDraw {
+            draw: o_idx,
+            image: client,
+            look: Arc::clone(&rig.no_look),
+            nearest: true,
+            content: 0,
+            layers: None,
+            opaque_surface: Some([0.0, 0.0, W as f32, H as f32]),
+        }),
+    }));
+    let mut opaque_staged = empty_staged(1);
+    opaque_staged.draws = o_draws;
+    opaque_staged.glasses = vec![desktop_behind.glass];
+    opaque_staged.outputs = vec![desktop_behind.output];
+    opaque_staged.steps = o_steps;
+    super::cull_after_frosts(&mut opaque_staged, rig.target.size);
+    assert_eq!(
+        opaque_staged.culled_draws, 1,
+        "opaque desktop window with windowOpacity > alpha_threshold and cached frost must cull below"
     );
 }

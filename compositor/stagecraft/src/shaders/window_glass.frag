@@ -75,8 +75,9 @@ void main() {
   // Before any branch: it takes derivatives.
   const float material = materialCoverage();
   vec4 surface = windowSurface(v_uv, inner);
-  if (material > 0.0 && surface.a > 0.0 &&
-      surface.a * inner > GLASS.alpha_threshold &&
+  if (material > 0.0 && inner > 0.0 &&
+      (GLASS.alpha_threshold < 0.0 ||
+       (surface.a > 0.0 && surface.a * inner > GLASS.alpha_threshold)) &&
       surface.a < 1.0 - 1.0 / 1024.0) {
     // Fragment rows run top-down in memory, target pixels bottom-up.
     const vec2 target = vec2(gl_FragCoord.x, GLASS.target_height - gl_FragCoord.y);

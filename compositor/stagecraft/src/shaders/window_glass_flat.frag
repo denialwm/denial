@@ -46,8 +46,8 @@ void main() {
       surface = texel * surface_opacity;
     }
   }
-  if (surface.a > 0.0 &&
-      float(surface.a) > glasses[idx].alpha_threshold &&
+  if ((glasses[idx].alpha_threshold < 0.0 ||
+       (surface.a > 0.0 && float(surface.a) > glasses[idx].alpha_threshold)) &&
       surface.a < 1.0 - 1.0 / 1024.0) {
     const vec2 target =
         vec2(gl_FragCoord.x, glasses[idx].target_height - gl_FragCoord.y);

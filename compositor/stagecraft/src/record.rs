@@ -402,6 +402,64 @@ impl Draw {
         Some([left, top, right, bottom])
     }
 
+    /// Integer target-pixel rectangles where this window-over-material draw
+    /// writes opaque pixels (`frag_color.a == 1.0`) when composited onto an
+    /// opaque target (`from == 0`, so the frost's alpha is 1.0).
+    ///
+    /// True inside the unclipped window content rectangle when either:
+    /// - `glass.alpha_threshold < 0.0` (mobile stage: frosts every pixel inside
+    ///   the window regardless of client alpha), or
+    /// - `opaque_surface` is `Some(rect)` (the client surface is opaque inside
+    ///   `rect`) and `surface_opacity > glass.alpha_threshold.max(0.0)`.
+    pub(super) fn window_glass_opaque_covers(
+        &self,
+        glass: &Glass,
+        opaque_surface: Option<[f32; 4]>,
+        size: (u32, u32),
+    ) -> [Option<[i32; 4]>; 2] {
+        if self.flags[0] != KIND_WINDOW
+            || self.flags[1] != 0
+            || self.flags[2] != 1
+            || self.params[1] != 1.0
+            || glass.shaped_blur != 0
+            || glass.has_material_bounds != 0
+        {
+            return [None, None];
+        }
+        let mut rect = [
+            self.window[0].max(self.content[0]),
+            self.window[1].max(self.content[1]),
+            self.window[2].min(self.content[2]),
+            self.window[3].min(self.content[3]),
+        ];
+        if glass.alpha_threshold >= 0.0 {
+            let Some(surface) = opaque_surface else {
+                return [None, None];
+            };
+            if !(self.params[2] > 0.0 && self.params[2] > glass.alpha_threshold) {
+                return [None, None];
+            }
+            rect = [
+                rect[0].max(surface[0]),
+                rect[1].max(surface[1]),
+                rect[2].min(surface[2]),
+                rect[3].min(surface[3]),
+            ];
+        }
+        let [l, t, r, b] = rect;
+        if r <= l || b <= t {
+            return [None, None];
+        }
+        let radius = self.params[0].max(0.0);
+        if radius == 0.0 {
+            return [self.covered([l, t, r, b], size), None];
+        }
+        [
+            self.covered([l + radius, t, r - radius, b], size),
+            self.covered([l, t + radius, r, b - radius], size),
+        ]
+    }
+
     /// Whether `hide` left it out.
     pub(super) fn hidden(&self) -> bool {
         self.quad == [0.0; 4]
@@ -2436,8 +2494,14 @@ fn material_over(
     }
     // Only an exact window frost reads no more than the engine's input
     // (its content bounds): a blur's region adds padding and rounds out to
-    // its halving grid.
-    let tracked = window && clips.is_empty() && bounds == whole;
+    // its halving grid. Allow 0.05 target px slack for fractional scale
+    // rounding (e.g. 1.75x on 1080x2400) without accepting real crops.
+    let tracked = window
+        && clips.is_empty()
+        && (bounds[0] - whole[0]).abs() <= 0.05
+        && (bounds[1] - whole[1]).abs() <= 0.05
+        && (bounds[2] - whole[2]).abs() <= 0.05
+        && (bounds[3] - whole[3]).abs() <= 0.05;
     let sigma = affine.target_sigma(material.sigma.map(scale_sigma));
     let Some(plan) = FrostPlan::new(source, sigma, reach, window, target) else {
         return Ok(None);
@@ -3337,6 +3401,44 @@ pub(super) mod tests {
             ClipSpan::default(),
             &Matrix3::IDENTITY,
             (256, 128),
+        )
+        .unwrap()
+        .unwrap();
+        assert!(!draw.tracked);
+    }
+
+    #[test]
+    fn fractional_scale_window_glass_remains_tracked() {
+        // 1080x2400 at 1.75x logical scale produces tiny rounding overshoot
+        // past the target bounds; the window frost must remain token-tracked.
+        let scale = 1.75f32;
+        let logical_w = (1080.0f64 / 1.75) as f32;
+        let logical_h = (2400.0f64 / 1.75) as f32;
+        let material = glass_material([0.0, 0.0, logical_w + 0.01, logical_h + 0.01], [[0.0; 2]; 4]);
+        let local = EntryLocal {
+            scene_from_local: Matrix3([scale, 0.0, 0.0, 0.0, scale, 0.0, 0.0, 0.0, 1.0]),
+            ..plain_local()
+        };
+        let draw = super::window_material(
+            &material,
+            None,
+            &local,
+            ClipSpan::default(),
+            &Matrix3::IDENTITY,
+            (1080, 2400),
+        )
+        .unwrap()
+        .unwrap();
+        assert!(draw.tracked);
+        // A real crop past the edge (1+ target px) remains untracked.
+        let cropped = glass_material([0.0, 0.0, logical_w + 2.0, logical_h], [[0.0; 2]; 4]);
+        let draw = super::window_material(
+            &cropped,
+            None,
+            &local,
+            ClipSpan::default(),
+            &Matrix3::IDENTITY,
+            (1080, 2400),
         )
         .unwrap()
         .unwrap();
