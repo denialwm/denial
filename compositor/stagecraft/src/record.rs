@@ -326,6 +326,7 @@ impl Draw {
             || self.flags[2] != 1
             || self.params[3] != 0.0
             || glass.shaped_blur != 0
+            || !glass.is_opaque_flat()
         {
             return None;
         }
@@ -423,6 +424,7 @@ impl Draw {
             || self.params[1] != 1.0
             || glass.shaped_blur != 0
             || glass.has_material_bounds != 0
+            || !glass.is_opaque_flat()
         {
             return [None, None];
         }

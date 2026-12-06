@@ -3595,3 +3595,418 @@ fn cached_window_glass_culls_covered_draws_and_matches_blended_reference() {
         "opaque desktop window with windowOpacity > alpha_threshold and cached frost must cull below"
     );
 }
+
+/// An asymmetric standalone glass panel occupying only the upper part of the
+/// target (like a partially opened notification shade or top sheet), with a
+/// draw over it that triggers the tiled DONT_CARE interior / LOAD border split
+/// and draw_standalone_glass border strips, must match an unsplit `Glass`
+/// reference bit-for-bit across every pixel.
+#[test]
+#[ignore = "needs a GPU"]
+fn asymmetric_standalone_glass_and_tiled_dont_care_match_unsplit_reference() {
+    let mut rig = rig(2, false);
+    // Asymmetric colorful background so any vertical mirroring shows up
+    // immediately at top vs bottom rows.
+    fill_with(&mut rig.slices[0].0, |x, y| {
+        if y < H / 2 {
+            [230, 50, 40, 255]
+        } else if ((x / 8) + (y / 8)) % 2 == 0 {
+            [30, 190, 220, 255]
+        } else {
+            [40, 80, 230, 255]
+        }
+    });
+    // Overlay slice drawn over the panel (translucent badge spanning border + interior).
+    fill_with(&mut rig.slices[1].0, |x, y| {
+        if (20..236).contains(&x) && (12..116).contains(&y) {
+            [240, 220, 60, 160]
+        } else {
+            [0, 0, 0, 0]
+        }
+    });
+
+    // Target space is bottom-up: [0, 20, 256, 128] sits in the top 108 rows,
+    // leaving the bottom 20 rows uncovered (asymmetric: mirrored would be 0..108).
+    // With radius=8 and thickness=2, the flat interior is large enough (>= 128x128
+    // after 32x16 tile snapping) to exercise the tiled DONT_CARE split AND all
+    // disjoint LOAD border passes.
+    let mut material = record::tests::glass_material(
+        [0.0, 20.0, W as f32, H as f32],
+        [[0.0; 2], [0.0; 2], [8.0; 2], [8.0; 2]],
+    );
+    material.glass.as_mut().unwrap().thickness = 2.0;
+    let draw_split = record::material(
+        &material,
+        &record::tests::plain_local(),
+        ClipSpan::default(),
+        &Matrix3::IDENTITY,
+        rig.target.size,
+    )
+    .expect("supported material")
+    .expect("visible material");
+    let interior = draw_split
+        .glass
+        .flat_interior_rect(&[])
+        .expect("asymmetric glass panel must have a flat interior");
+    assert!(
+        (interior[2] - interior[0]) as u64 * (interior[3] - interior[1]) as u64 >= 128 * 128,
+        "interior {:?} should be large enough to trigger tiled DONT_CARE split",
+        interior
+    );
+
+    let frost = Arc::new(Frost::new(&rig.gpu, draw_split.plan).expect("frost"));
+    let ndc = record::ndc_from_target(W, H);
+    let full = [0.0, 0.0, f64::from(W), f64::from(H)];
+    let overlay_draw = record::slice_blit(
+        &SliceBlit {
+            source: full,
+            destination: full,
+        },
+        rig.slices[1].1.size,
+        false,
+        &ndc,
+    );
+    let build_scene = |glass_draw: &record::MaterialDraw, fresh: bool| {
+        let (mut draws, mut steps) = scene(&rig, 1, false);
+        steps.push(Step::Material(MaterialStep {
+            record: 0,
+            plan: glass_draw.plan,
+            frost: Some(Arc::clone(&frost)),
+            fresh,
+            below: 0,
+            made: 0,
+            window: None,
+            frozen: None,
+            shared_with_leader: None,
+        }));
+        let overlay_idx = draws.len() as u32;
+        draws.push(overlay_draw);
+        steps.push(Step::Draws(Batch {
+            first: overlay_idx,
+            count: 1,
+            image: Arc::clone(&rig.slices[1].1),
+            look: Arc::clone(&rig.no_look),
+            nearest: true,
+            content: 1,
+            damage_tracked: false,
+            layers: None,
+        }));
+        (draws, steps)
+    };
+
+    let (draws_split, steps_split) = build_scene(&draw_split, true);
+    let mut frame = Frame::new(&rig.gpu).expect("frame");
+    submit_and_wait(&rig, &mut frame, &draws_split, &[draw_split.glass], &steps_split);
+    let read_target = |rig: &Rig| -> Vec<[u8; 4]> {
+        (0..H)
+            .flat_map(|y| (0..W).map(move |x| pixel(&rig.target_buffer, x, y)))
+            .collect()
+    };
+    let split_pixels = read_target(&rig);
+
+    // Reference: full-screen path clip disables flat_interior_rect and tiled
+    // DONT_CARE split, forcing unsplit `Glass` over the exact same geometry.
+    let edges = [
+        [0.0, 0.0, W as f32, 0.0],
+        [W as f32, 0.0, W as f32, H as f32],
+        [W as f32, H as f32, 0.0, H as f32],
+        [0.0, H as f32, 0.0, 0.0],
+    ];
+    let clips_ref = [record::ClipRecord::path_clip(
+        [0.0, 0.0, W as f32, H as f32],
+        0,
+        4,
+    )];
+    let draw_ref = record::material(
+        &material,
+        &record::tests::plain_local(),
+        ClipSpan { first: 0, count: 1 },
+        &Matrix3::IDENTITY,
+        rig.target.size,
+    )
+    .expect("supported ref material")
+    .expect("visible ref material");
+    assert!(draw_ref.glass.flat_interior_rect(&clips_ref).is_none());
+    let (draws_ref, steps_ref) = build_scene(&draw_ref, false);
+    while !frame.idle() {
+        std::thread::yield_now();
+    }
+    let done = frame
+        .submit(
+            2,
+            &rig.target,
+            &draws_ref,
+            &[draw_ref.glass],
+            &clips_ref,
+            &edges,
+            &[],
+            &steps_ref,
+            &[],
+            WHOLE,
+            0,
+            None,
+            None,
+            None,
+        )
+        .expect("submit unsplit ref");
+    if let Some(done) = done {
+        assert!(wait_fd(done.as_fd(), 5000), "unsplit ref timed out");
+    }
+    let ref_pixels = read_target(&rig);
+    let mut diffs = Vec::new();
+    for y in 0..H {
+        for x in 0..W {
+            let idx = (y * W + x) as usize;
+            if split_pixels[idx] != ref_pixels[idx] {
+                diffs.push((x, y, split_pixels[idx], ref_pixels[idx]));
+            }
+        }
+    }
+    assert!(
+        diffs.is_empty(),
+        "asymmetric standalone glass + tiled DONT_CARE mismatch: {} pixels differ (first 10: {:?}, last 10: {:?})",
+        diffs.len(),
+        &diffs[..diffs.len().min(10)],
+        &diffs[diffs.len().saturating_sub(10)..],
+    );
+}
+
+/// An asymmetric translucent rounded window placed near the bottom of the
+/// target (like a vertically shifted recents card or app above an OSK) must
+/// match unsplit blended `WindowGlass` bit-for-bit, both across the whole
+/// target (testing border strips and `covers_vk`) and on a partial `area`
+/// inside its opaque cover (testing `first_overwrites` DONT_CARE).
+#[test]
+#[ignore = "needs a GPU"]
+fn asymmetric_window_glass_and_opaque_covers_match_unsplit_reference() {
+    use denial_flutter_engine::scene::WindowStyle;
+    let mut rig = rig(2, false);
+    fill_with(&mut rig.slices[0].0, |x, y| {
+        if y < H / 2 {
+            [220, 60, 140, 255]
+        } else if ((x / 8) + (y / 8)) % 2 == 0 {
+            [40, 180, 90, 255]
+        } else {
+            [35, 95, 225, 255]
+        }
+    });
+    // Translucent client with transparent pixels too (mobile alpha_threshold < 0).
+    fill_with(&mut rig.slices[1].0, |x, y| {
+        if (x + y) % 4 == 0 {
+            [0, 0, 0, 0]
+        } else if (x + y) % 4 == 1 {
+            [30, 50, 90, 128]
+        } else {
+            [180, 195, 210, 220]
+        }
+    });
+    // Bottom-aligned asymmetric window in target space: y in [2, 92] (H = 128).
+    // Mirroring vertically would shift it to [36, 126], 34 rows off.
+    let rect = Rect {
+        left: 8.0,
+        top: 2.0,
+        right: 248.0,
+        bottom: 92.0,
+    };
+    let style = WindowStyle {
+        bounds: rect,
+        content_bounds: rect,
+        material_bounds: None,
+        radius: 10.0,
+        frame_color: 0,
+        direct_texture: true,
+    };
+    let local = record::tests::plain_local();
+    let client = Arc::clone(&rig.slices[1].1);
+    let placement = record::Placement::new(rect, client.size, None).expect("placement");
+    let draw_split = record::window(
+        &local,
+        ClipSpan::default(),
+        &record::ndc_from_target(W, H),
+        &style,
+        &Matrix3::IDENTITY,
+        1.0,
+        Some((&placement, client.size)),
+    )
+    .expect("window draw")
+    .with_glass(0);
+    let mut material = record::tests::glass_material(
+        [rect.left, rect.top, rect.right, rect.bottom],
+        [[10.0; 2]; 4],
+    );
+    material.alpha_threshold = -1.0;
+    let behind = record::window_material(
+        &material,
+        None,
+        &local,
+        ClipSpan::default(),
+        &Matrix3::IDENTITY,
+        rig.target.size,
+    )
+    .expect("supported window material")
+    .expect("visible window material");
+    assert!(
+        draw_split
+            .window_glass_flat_interior(&behind.glass, &[], rig.target.size)
+            .is_some()
+    );
+    let frost = Arc::new(Frost::new(&rig.gpu, behind.plan).expect("frost"));
+
+    let (mut draws_split, mut steps_split) = scene(&rig, 1, false);
+    let idx = draws_split.len() as u32;
+    draws_split.push(draw_split);
+    steps_split.push(Step::Material(MaterialStep {
+        record: 0,
+        plan: behind.plan,
+        frost: Some(Arc::clone(&frost)),
+        fresh: true,
+        below: 0,
+        made: 0,
+        frozen: None,
+        shared_with_leader: None,
+        window: Some(WindowDraw {
+            draw: idx,
+            image: Arc::clone(&client),
+            look: Arc::clone(&rig.no_look),
+            nearest: true,
+            content: 0,
+            layers: None,
+            opaque_surface: None,
+        }),
+    }));
+    let mut frame = Frame::new(&rig.gpu).expect("frame");
+    submit_and_wait(&rig, &mut frame, &draws_split, &[behind.glass], &steps_split);
+    let read_target = |rig: &Rig| -> Vec<[u8; 4]> {
+        (0..H)
+            .flat_map(|y| (0..W).map(move |x| pixel(&rig.target_buffer, x, y)))
+            .collect()
+    };
+    let split_pixels = read_target(&rig);
+
+    // Reference: full-screen path clip forces unsplit blended `WindowGlass`.
+    let edges = [
+        [0.0, 0.0, W as f32, 0.0],
+        [W as f32, 0.0, W as f32, H as f32],
+        [W as f32, H as f32, 0.0, H as f32],
+        [0.0, H as f32, 0.0, 0.0],
+    ];
+    let clips_ref = [record::ClipRecord::path_clip(
+        [0.0, 0.0, W as f32, H as f32],
+        0,
+        4,
+    )];
+    let draw_ref = record::window(
+        &local,
+        ClipSpan { first: 0, count: 1 },
+        &record::ndc_from_target(W, H),
+        &style,
+        &Matrix3::IDENTITY,
+        1.0,
+        Some((&placement, client.size)),
+    )
+    .expect("ref window draw")
+    .with_glass(0);
+    let (mut draws_ref, mut steps_ref) = scene(&rig, 1, false);
+    let idx_ref = draws_ref.len() as u32;
+    draws_ref.push(draw_ref);
+    steps_ref.push(Step::Material(MaterialStep {
+        record: 0,
+        plan: behind.plan,
+        frost: Some(Arc::clone(&frost)),
+        fresh: false,
+        below: 0,
+        made: 0,
+        frozen: None,
+        shared_with_leader: None,
+        window: Some(WindowDraw {
+            draw: idx_ref,
+            image: Arc::clone(&client),
+            look: Arc::clone(&rig.no_look),
+            nearest: true,
+            content: 0,
+            layers: None,
+            opaque_surface: None,
+        }),
+    }));
+    while !frame.idle() {
+        std::thread::yield_now();
+    }
+    let done = frame
+        .submit(
+            2,
+            &rig.target,
+            &draws_ref,
+            &[behind.glass],
+            &clips_ref,
+            &edges,
+            &[],
+            &steps_ref,
+            &[],
+            WHOLE,
+            0,
+            None,
+            None,
+            None,
+        )
+        .expect("submit ref window");
+    if let Some(done) = done {
+        assert!(wait_fd(done.as_fd(), 5000), "ref window timed out");
+    }
+    let ref_pixels = read_target(&rig);
+    assert_eq!(
+        split_pixels, ref_pixels,
+        "asymmetric window glass flat interior + strips + covers_vk must match unsplit WindowGlass"
+    );
+
+    // Partial-area cached-frost redraw strictly inside the asymmetric window's
+    // opaque cover: exercises `first_overwrites` DONT_CARE with `target_rect(area)`.
+    let partial_area = [32, 16, 224, 76];
+    let steps_partial = vec![Step::Material(MaterialStep {
+        record: 0,
+        plan: behind.plan,
+        frost: Some(frost),
+        fresh: false,
+        below: 0,
+        made: 1,
+        frozen: None,
+        shared_with_leader: None,
+        window: Some(WindowDraw {
+            draw: 0,
+            image: client,
+            look: Arc::clone(&rig.no_look),
+            nearest: true,
+            content: 0,
+            layers: None,
+            opaque_surface: None,
+        }),
+    })];
+    while !frame.idle() {
+        std::thread::yield_now();
+    }
+    let done = frame
+        .submit(
+            3,
+            &rig.target,
+            &[draw_split],
+            &[behind.glass],
+            &[],
+            &[],
+            &[],
+            &steps_partial,
+            &[],
+            partial_area,
+            0,
+            None,
+            None,
+            None,
+        )
+        .expect("submit partial area");
+    if let Some(done) = done {
+        assert!(wait_fd(done.as_fd(), 5000), "partial area timed out");
+    }
+    let partial_pixels = read_target(&rig);
+    assert_eq!(
+        partial_pixels, ref_pixels,
+        "partial-area cached-frost redraw inside asymmetric window must match reference bit-for-bit"
+    );
+}

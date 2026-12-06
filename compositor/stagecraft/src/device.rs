@@ -3036,6 +3036,32 @@ impl Frame {
                 },
             }
         };
+        // Inverse of `rect`: memory-space vk::Rect2D (top-down y) back to
+        // target-space [left, top, right, bottom] (bottom-up y).
+        let target_rect = |r: vk::Rect2D| -> [i32; 4] {
+            [
+                r.offset.x,
+                height as i32 - (r.offset.y + r.extent.height as i32),
+                r.offset.x + r.extent.width as i32,
+                height as i32 - r.offset.y,
+            ]
+        };
+        // Clamped memory-space [x0, y0, x1, y1] -> vk::Rect2D without flipping y.
+        let memory_rect = |[x0, y0, x1, y1]: [i32; 4]| -> vk::Rect2D {
+            let [x0, y0, x1, y1] = [
+                x0.clamp(0, width as i32),
+                y0.clamp(0, height as i32),
+                x1.clamp(0, width as i32),
+                y1.clamp(0, height as i32),
+            ];
+            vk::Rect2D {
+                offset: vk::Offset2D { x: x0, y: y0 },
+                extent: vk::Extent2D {
+                    width: (x1 - x0).max(0) as u32,
+                    height: (y1 - y0).max(0) as u32,
+                },
+            }
+        };
         let empty = |rect: vk::Rect2D| rect.extent.width == 0 || rect.extent.height == 0;
         let area = rect(area);
         let draws_target = !empty(area);
@@ -3708,12 +3734,7 @@ impl Frame {
                     compose_layered,
                     window_glass_layered,
                 } = pipelines;
-                let area_rect = [
-                    area.offset.x,
-                    area.offset.y,
-                    area.offset.x + area.extent.width as i32,
-                    area.offset.y + area.extent.height as i32,
-                ];
+                let area_rect = target_rect(area);
                 // Skip the initial target clear when the very first step is a
                 // cached-frost opaque glass or window that overwrites every
                 // pixel of `area` with blending disabled.
@@ -3884,10 +3905,10 @@ impl Frame {
                                 d.cmd_set_scissor(command, 0, &[inner]);
                                 d.cmd_draw(command, 4, 1, 0, record);
                                 let strips = [
-                                    rect([ox0, oy0, ox1, iy0]),
-                                    rect([ox0, iy1, ox1, oy1]),
-                                    rect([ox0, iy0, ix0, iy1]),
-                                    rect([ix1, iy0, ox1, iy1]),
+                                    memory_rect([ox0, oy0, ox1, iy0]),
+                                    memory_rect([ox0, iy1, ox1, oy1]),
+                                    memory_rect([ox0, iy0, ix0, iy1]),
+                                    memory_rect([ix1, iy0, ox1, iy1]),
                                 ];
                                 for strip in strips {
                                     if !empty(strip) {
@@ -4076,12 +4097,7 @@ impl Frame {
                                 // on the disjoint border strips.
                                 let load_area = segment_area(step_index, &frost_done);
                                 if !empty(load_area) {
-                                    let load_rect = [
-                                        load_area.offset.x,
-                                        load_area.offset.y,
-                                        load_area.offset.x + load_area.extent.width as i32,
-                                        load_area.offset.y + load_area.extent.height as i32,
-                                    ];
+                                    let load_rect = target_rect(load_area);
                                     let seg_end = steps
                                         .iter()
                                         .enumerate()
@@ -4118,9 +4134,22 @@ impl Frame {
                                             .all(|s| matches!(s, Step::Draws(_)))
                                     {
                                         flat_interior.and_then(|interior| {
-                                            let raw = super::record::pixels_intersect(
-                                                interior, load_rect,
-                                            );
+                                            // Intersect and snap to 32x16 Vulkan tile
+                                            // boundaries directly in memory space so the
+                                            // DONT_CARE interior and LOAD borders form an
+                                            // exact disjoint partition of `load_area`.
+                                            let raw = intersect_rect(rect(interior), load_area);
+                                            if empty(raw) {
+                                                return None;
+                                            }
+                                            let lx0 = load_area.offset.x;
+                                            let ly0 = load_area.offset.y;
+                                            let lx1 = lx0 + load_area.extent.width as i32;
+                                            let ly1 = ly0 + load_area.extent.height as i32;
+                                            let rx0 = raw.offset.x;
+                                            let ry0 = raw.offset.y;
+                                            let rx1 = rx0 + raw.extent.width as i32;
+                                            let ry1 = ry0 + raw.extent.height as i32;
                                             let snap_lo = |v: i32, edge: i32, align: i32| {
                                                 if v <= edge {
                                                     edge
@@ -4135,27 +4164,26 @@ impl Frame {
                                                     (v / align) * align
                                                 }
                                             };
-                                            let inner = [
-                                                snap_lo(raw[0], load_rect[0], 32),
-                                                snap_lo(raw[1], load_rect[1], 16),
-                                                snap_hi(raw[2], load_rect[2], 32),
-                                                snap_hi(raw[3], load_rect[3], 16),
-                                            ];
-                                            if inner[2] <= inner[0] || inner[3] <= inner[1] {
+                                            let ix0 = snap_lo(rx0, lx0, 32);
+                                            let iy0 = snap_lo(ry0, ly0, 16);
+                                            let ix1 = snap_hi(rx1, lx1, 32);
+                                            let iy1 = snap_hi(ry1, ly1, 16);
+                                            if ix1 <= ix0 || iy1 <= iy0 {
                                                 return None;
                                             }
-                                            let inner_px = (inner[2] - inner[0]) as u64
-                                                * (inner[3] - inner[1]) as u64;
+                                            let inner_vk = memory_rect([ix0, iy0, ix1, iy1]);
+                                            let inner_px = inner_vk.extent.width as u64
+                                                * inner_vk.extent.height as u64;
                                             let load_px = load_area.extent.width as u64
                                                 * load_area.extent.height as u64;
                                             (inner_px >= 128 * 128 && inner_px * 2 >= load_px)
-                                                .then_some(inner)
+                                                .then_some(inner_vk)
                                         })
                                     } else {
                                         None
                                     };
-                                    if let Some(inner) = tiled_inner {
-                                        let inner_vk = rect(inner);
+                                    if let Some(inner_vk) = tiled_inner {
+                                        let inner_target = target_rect(inner_vk);
                                         begin(into, inner_vk, vk::AttachmentLoadOp::DONT_CARE);
                                         pipeline.set(vk::Pipeline::null());
                                         push_images(&frost.tile, false, None, None);
@@ -4166,25 +4194,31 @@ impl Frame {
                                         bound = None;
                                         for later in &steps[step_index + 1..seg_end] {
                                             if let Step::Draws(later_batch) = later
-                                                && batch_overlaps(later_batch, inner)
+                                                && batch_overlaps(later_batch, inner_target)
                                             {
                                                 draw_batch(later_batch, &mut bound)?;
                                             }
                                         }
                                         d.cmd_end_rendering(command);
-                                        let [lx0, ly0, lx1, ly1] = load_rect;
-                                        let [ix0, iy0, ix1, iy1] = inner;
+                                        let lx0 = load_area.offset.x;
+                                        let ly0 = load_area.offset.y;
+                                        let lx1 = lx0 + load_area.extent.width as i32;
+                                        let ly1 = ly0 + load_area.extent.height as i32;
+                                        let ix0 = inner_vk.offset.x;
+                                        let iy0 = inner_vk.offset.y;
+                                        let ix1 = ix0 + inner_vk.extent.width as i32;
+                                        let iy1 = iy0 + inner_vk.extent.height as i32;
                                         let borders = [
-                                            [lx0, ly0, lx1, iy0],
-                                            [lx0, iy1, lx1, ly1],
-                                            [lx0, iy0, ix0, iy1],
-                                            [ix1, iy0, lx1, iy1],
+                                            memory_rect([lx0, ly0, lx1, iy0]),
+                                            memory_rect([lx0, iy1, lx1, ly1]),
+                                            memory_rect([lx0, iy0, ix0, iy1]),
+                                            memory_rect([ix1, iy0, lx1, iy1]),
                                         ];
-                                        for border in borders {
-                                            if border[2] <= border[0] || border[3] <= border[1] {
+                                        for border_vk in borders {
+                                            if empty(border_vk) {
                                                 continue;
                                             }
-                                            let border_vk = rect(border);
+                                            let border_target = target_rect(border_vk);
                                             begin(into, border_vk, vk::AttachmentLoadOp::LOAD);
                                             pipeline.set(vk::Pipeline::null());
                                             draw_standalone_glass(
@@ -4196,7 +4230,7 @@ impl Frame {
                                             bound = None;
                                             for later in &steps[step_index + 1..seg_end] {
                                                 if let Step::Draws(later_batch) = later
-                                                    && batch_overlaps(later_batch, border)
+                                                    && batch_overlaps(later_batch, border_target)
                                                 {
                                                     draw_batch(later_batch, &mut bound)?;
                                                 }
@@ -4242,12 +4276,7 @@ impl Frame {
                                     [None, None]
                                 };
                                 let covers_vk = |r: vk::Rect2D| {
-                                    let rr = [
-                                        r.offset.x,
-                                        r.offset.y,
-                                        r.offset.x + r.extent.width as i32,
-                                        r.offset.y + r.extent.height as i32,
-                                    ];
+                                    let rr = target_rect(r);
                                     opaque_covers
                                         .into_iter()
                                         .flatten()
@@ -4295,10 +4324,10 @@ impl Frame {
                                         d.cmd_set_scissor(command, 0, &[inner]);
                                         d.cmd_draw(command, 4, 1, 0, window.draw);
                                         let strips = [
-                                            rect([ox0, oy0, ox1, iy0]),
-                                            rect([ox0, iy1, ox1, oy1]),
-                                            rect([ox0, iy0, ix0, iy1]),
-                                            rect([ix1, iy0, ox1, iy1]),
+                                            memory_rect([ox0, oy0, ox1, iy0]),
+                                            memory_rect([ox0, iy1, ox1, oy1]),
+                                            memory_rect([ox0, iy0, ix0, iy1]),
+                                            memory_rect([ix1, iy0, ox1, iy1]),
                                         ];
                                         for strip in strips {
                                             if !empty(strip) {
