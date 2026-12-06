@@ -207,15 +207,17 @@ class _LiquidRangeBarState extends State<LiquidRangeBar>
                           borderRadius: BorderRadius.circular(
                             math.min(radius, shape.shortestSide / 2),
                           ),
-                          child: CustomPaint(
-                            size: shape.size,
-                            painter: _LiquidBarPainter(
-                              motion: _motion,
-                              colors: palette,
-                              radius: radius,
-                              icon: widget.icon,
-                              iconSize: 24 * widget.iconScale,
-                              textDirection: Directionality.of(context),
+                          child: RepaintBoundary(
+                            child: CustomPaint(
+                              size: shape.size,
+                              painter: _LiquidBarPainter(
+                                motion: _motion,
+                                colors: palette,
+                                radius: radius,
+                                icon: widget.icon,
+                                iconSize: 24 * widget.iconScale,
+                                textDirection: Directionality.of(context),
+                              ),
                             ),
                           ),
                         ),

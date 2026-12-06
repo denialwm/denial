@@ -1162,7 +1162,7 @@ class _RoundButtonState extends State<_RoundButton> {
                 theme.effectivePanelOpacity < 1,
             borderRadius: radius,
             clipUnfiltered: false,
-            child: surface,
+            child: RepaintBoundary(child: surface),
           ),
         ),
       ),

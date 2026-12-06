@@ -209,22 +209,16 @@ class ShadeStatusBar extends ConsumerWidget {
           distance: geometry.closedHitHeight,
           builder: (context, gone) => BurnInShift(
             child: RepaintBoundary(
-              child: AnimatedBuilder(
-                animation: progress,
-                // Only the change to and from closed rebuilds the row.
-                builder: (context, _) =>
-                    (underSheet
-                            ? progress.value *
-                                      MediaQuery.sizeOf(context).height >=
-                                  geometry.closedHitHeight
-                            : progress.value > 0) ||
-                        gone
-                    ? const SizedBox.expand()
-                    : Stack(
-                        fit: StackFit.expand,
-                        clipBehavior: Clip.none,
-                        children: geometry.foreground(context, 0, foreground),
-                      ),
+              child: _StatusBarShadeSwitch(
+                progress: progress,
+                underSheet: underSheet,
+                closedHitHeight: geometry.closedHitHeight,
+                gone: gone,
+                child: Stack(
+                  fit: StackFit.expand,
+                  clipBehavior: Clip.none,
+                  children: geometry.foreground(context, 0, foreground),
+                ),
               ),
             ),
           ),
@@ -232,6 +226,75 @@ class ShadeStatusBar extends ConsumerWidget {
       ),
     );
   }
+}
+
+/// Hides the collapsed status row once the shade covers it, rebuilding only
+/// when that boolean flips rather than on every frame of the shade's motion.
+class _StatusBarShadeSwitch extends StatefulWidget {
+  const _StatusBarShadeSwitch({
+    required this.progress,
+    required this.underSheet,
+    required this.closedHitHeight,
+    required this.gone,
+    required this.child,
+  });
+
+  final Animation<double> progress;
+  final bool underSheet;
+  final double closedHitHeight;
+  final bool gone;
+  final Widget child;
+
+  @override
+  State<_StatusBarShadeSwitch> createState() => _StatusBarShadeSwitchState();
+}
+
+class _StatusBarShadeSwitchState extends State<_StatusBarShadeSwitch> {
+  double _screenHeight = 0;
+  bool _hidden = false;
+
+  bool _computeHidden() => widget.underSheet
+      ? widget.progress.value * _screenHeight >= widget.closedHitHeight
+      : widget.progress.value > 0;
+
+  @override
+  void initState() {
+    super.initState();
+    widget.progress.addListener(_onProgress);
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _screenHeight = MediaQuery.sizeOf(context).height;
+    _hidden = _computeHidden();
+  }
+
+  @override
+  void didUpdateWidget(covariant _StatusBarShadeSwitch oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.progress != widget.progress) {
+      oldWidget.progress.removeListener(_onProgress);
+      widget.progress.addListener(_onProgress);
+    }
+    _hidden = _computeHidden();
+  }
+
+  void _onProgress() {
+    final next = _computeHidden();
+    if (next == _hidden) return;
+    setState(() => _hidden = next);
+  }
+
+  @override
+  void dispose() {
+    widget.progress.removeListener(_onProgress);
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) =>
+      _hidden || widget.gone ? const SizedBox.expand() : widget.child;
 }
 
 /// Slides the status row up by [distance] while [hidden], and back down when
