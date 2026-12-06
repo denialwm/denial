@@ -311,6 +311,75 @@ impl Draw {
             && self.strip[2] <= self.strip[0]
     }
 
+    /// Integer target-pixel rectangle strictly inside an unclipped, ungraded,
+    /// axis-aligned translucent window's flat interior (both inside the window's
+    /// rounded content bounds and inside its backdrop glass's flat interior),
+    /// eligible for `WindowGlassFlat` while up to four disjoint border strips
+    /// use full `WindowGlass`.
+    pub(super) fn window_glass_flat_interior(
+        &self,
+        glass: &Glass,
+        target: (u32, u32),
+    ) -> Option<[i32; 4]> {
+        if self.flags[0] != KIND_WINDOW
+            || self.flags[1] != 0
+            || self.flags[2] != 1
+            || self.params[3] != 0.0
+            || self.strip[2] > self.strip[0]
+            || glass.has_material_bounds != 0
+            || glass.shaped_blur != 0
+        {
+            return None;
+        }
+        let [wl, wt, wr, wb] = [
+            self.window[0].max(self.content[0]),
+            self.window[1].max(self.content[1]),
+            self.window[2].min(self.content[2]),
+            self.window[3].min(self.content[3]),
+        ];
+        if wr <= wl || wb <= wt {
+            return None;
+        }
+        let radius = self.params[0].max(0.0);
+        let win_rect = if radius == 0.0 {
+            self.covered([wl, wt, wr, wb], target)?
+        } else {
+            let a = self.covered([wl + radius, wt, wr - radius, wb], target);
+            let b = self.covered([wl, wt + radius, wr, wb - radius], target);
+            let area = |r: Option<[i32; 4]>| {
+                r.map_or(0i64, |[x0, y0, x1, y1]| (x1 - x0) as i64 * (y1 - y0) as i64)
+            };
+            match (a, b) {
+                (Some(ra), Some(rb)) if area(Some(rb)) > area(Some(ra)) => rb,
+                (Some(ra), _) => ra,
+                (None, Some(rb)) => rb,
+                (None, None) => return None,
+            }
+        };
+        // Inset by 2 target pixels so windowCoverage's 1-pixel AA band never
+        // touches the interior scissor rectangle.
+        let mut l = (win_rect[0] + 2).max(0);
+        let mut t = (win_rect[1] + 2).max(0);
+        let mut r = (win_rect[2] - 2).min(target.0 as i32);
+        let mut b = (win_rect[3] - 2).min(target.1 as i32);
+        if r <= l || b <= t {
+            return None;
+        }
+        if glass.mode == MODE_GLASS {
+            let [gl, gt, gr, gb] = glass.glass_shape_flat_interior()?;
+            l = l.max(gl.ceil() as i32);
+            t = t.max(gt.ceil() as i32);
+            r = r.min(gr.floor() as i32);
+            b = b.min(gb.floor() as i32);
+        }
+        let w = r - l;
+        let h = b - t;
+        if w <= 0 || h <= 0 || (w as i64) * (h as i64) < 64 * 64 {
+            return None;
+        }
+        Some([l, t, r, b])
+    }
+
     /// Whether `hide` left it out.
     pub(super) fn hidden(&self) -> bool {
         self.quad == [0.0; 4]
@@ -1420,6 +1489,56 @@ impl Glass {
         self.opacity >= 1.0 && (self.mode != MODE_GLASS || self.material_opacity >= 1.0)
     }
 
+    /// Unclipped target-pixel flat interior of a glass surface's own shape
+    /// (without clamping to `self.quad`, which window materials leave empty).
+    fn glass_shape_flat_interior(&self) -> Option<[f32; 4]> {
+        let ax = self.to_material0[0];
+        let ay = self.to_material1[1];
+        if self.to_material0[1].abs() > 1e-6
+            || self.to_material1[0].abs() > 1e-6
+            || ax.abs() <= 1e-6
+            || ay.abs() <= 1e-6
+        {
+            return None;
+        }
+        let [ix, iy, rx, ry] = self.interior;
+        if ix <= 0.0 || iy <= 0.0 {
+            return None;
+        }
+        // The cross-shaped flat interior satisfies |dx| <= ix, |dy| <= iy,
+        // and (|dx| <= rx || |dy| <= ry). Pick whichever axis-aligned
+        // rectangle inscribed in that cross has larger area.
+        let (hx_a, hy_a) = (ix.min(rx), iy);
+        let (hx_b, hy_b) = (ix, iy.min(ry));
+        let area_a = if hx_a > 0.0 && hy_a > 0.0 {
+            hx_a * hy_a
+        } else {
+            0.0
+        };
+        let area_b = if hx_b > 0.0 && hy_b > 0.0 {
+            hx_b * hy_b
+        } else {
+            0.0
+        };
+        let (hw, hh) = if area_b > area_a {
+            (hx_b, hy_b)
+        } else {
+            (hx_a, hy_a)
+        };
+        if hw <= 0.0 || hh <= 0.0 {
+            return None;
+        }
+        let cx = self.half_size_light[0];
+        let cy = self.half_size_light[1];
+        let bx = self.to_material0[2];
+        let by = self.to_material1[2];
+        let tx0 = (cx - hw - bx) / ax;
+        let tx1 = (cx + hw - bx) / ax;
+        let ty0 = (cy - hh - by) / ay;
+        let ty1 = (cy + hh - by) / ay;
+        Some([tx0.min(tx1), ty0.min(ty1), tx0.max(tx1), ty0.max(ty1)])
+    }
+
     /// Integer target-pixel rectangle strictly inside an axis-aligned material's
     /// flat interior (no refraction, rim light, edge AA, or partial clip
     /// coverage), eligible for `GlassFlat` while up to four disjoint border
@@ -1433,55 +1552,12 @@ impl Glass {
             return None;
         }
         let (mut l, mut t, mut r, mut b) = if self.mode == MODE_GLASS {
-            let ax = self.to_material0[0];
-            let ay = self.to_material1[1];
-            if self.to_material0[1].abs() > 1e-6
-                || self.to_material1[0].abs() > 1e-6
-                || ax.abs() <= 1e-6
-                || ay.abs() <= 1e-6
-            {
-                return None;
-            }
-            let [ix, iy, rx, ry] = self.interior;
-            if ix <= 0.0 || iy <= 0.0 {
-                return None;
-            }
-            // The cross-shaped flat interior satisfies |dx| <= ix, |dy| <= iy,
-            // and (|dx| <= rx || |dy| <= ry). Pick whichever axis-aligned
-            // rectangle inscribed in that cross has larger area.
-            let (hx_a, hy_a) = (ix.min(rx), iy);
-            let (hx_b, hy_b) = (ix, iy.min(ry));
-            let area_a = if hx_a > 0.0 && hy_a > 0.0 {
-                hx_a * hy_a
-            } else {
-                0.0
-            };
-            let area_b = if hx_b > 0.0 && hy_b > 0.0 {
-                hx_b * hy_b
-            } else {
-                0.0
-            };
-            let (hw, hh) = if area_b > area_a {
-                (hx_b, hy_b)
-            } else {
-                (hx_a, hy_a)
-            };
-            if hw <= 0.0 || hh <= 0.0 {
-                return None;
-            }
-            let cx = self.half_size_light[0];
-            let cy = self.half_size_light[1];
-            let bx = self.to_material0[2];
-            let by = self.to_material1[2];
-            let tx0 = (cx - hw - bx) / ax;
-            let tx1 = (cx + hw - bx) / ax;
-            let ty0 = (cy - hh - by) / ay;
-            let ty1 = (cy + hh - by) / ay;
+            let [gl, gt, gr, gb] = self.glass_shape_flat_interior()?;
             (
-                tx0.min(tx1).max(self.quad[0]),
-                ty0.min(ty1).max(self.quad[1]),
-                tx0.max(tx1).min(self.quad[2]),
-                ty0.max(ty1).min(self.quad[3]),
+                gl.max(self.quad[0]),
+                gt.max(self.quad[1]),
+                gr.min(self.quad[2]),
+                gb.min(self.quad[3]),
             )
         } else {
             (self.quad[0], self.quad[1], self.quad[2], self.quad[3])

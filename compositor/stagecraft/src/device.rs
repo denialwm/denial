@@ -88,6 +88,8 @@ pub(super) enum Program {
     SliceSimple,
     /// A window over its material: the client and the frost in one draw.
     WindowGlass,
+    /// Flat-interior fast path for an unclipped, ungraded translucent window.
+    WindowGlassFlat,
     /// `Compose` for a native window drawn from its layers (`Layers`).
     ComposeLayered,
     /// `WindowGlass` for a native window drawn from its layers.
@@ -95,7 +97,7 @@ pub(super) enum Program {
 }
 
 impl Program {
-    pub(super) const ALL: [Self; 11] = [
+    pub(super) const ALL: [Self; 12] = [
         Self::Compose,
         Self::ComposeSingle,
         Self::SliceSimple,
@@ -105,6 +107,7 @@ impl Program {
         Self::Blur,
         Self::Downsample,
         Self::WindowGlass,
+        Self::WindowGlassFlat,
         Self::ComposeLayered,
         Self::WindowGlassLayered,
     ];
@@ -142,6 +145,10 @@ impl Program {
             Self::WindowGlass => (
                 include_bytes!("shaders/window_glass.vert.spv"),
                 include_bytes!("shaders/window_glass.frag.spv"),
+            ),
+            Self::WindowGlassFlat => (
+                include_bytes!("shaders/window_glass.vert.spv"),
+                include_bytes!("shaders/window_glass_flat.frag.spv"),
             ),
             Self::ComposeLayered => (
                 include_bytes!("shaders/compose_layered.vert.spv"),
@@ -2207,6 +2214,7 @@ struct Pipelines {
     glass_flat: vk::Pipeline,
     glass_flat_opaque: vk::Pipeline,
     window_glass: vk::Pipeline,
+    window_glass_flat: vk::Pipeline,
     compose_layered: vk::Pipeline,
     window_glass_layered: vk::Pipeline,
 }
@@ -3195,6 +3203,7 @@ impl Frame {
                 glass_flat: gpu.pipeline(Program::GlassFlat, format)?,
                 glass_flat_opaque: gpu.pipeline(Program::GlassFlatOpaque, format)?,
                 window_glass: gpu.pipeline(Program::WindowGlass, format)?,
+                window_glass_flat: gpu.pipeline(Program::WindowGlassFlat, format)?,
                 // Made when a frame first draws a window from its layers.
                 compose_layered: match layered {
                     true => gpu.pipeline(Program::ComposeLayered, format)?,
@@ -3672,6 +3681,7 @@ impl Frame {
                     glass_flat,
                     glass_flat_opaque,
                     window_glass,
+                    window_glass_flat,
                     compose_layered,
                     window_glass_layered,
                 } = pipelines;
@@ -3993,20 +4003,6 @@ impl Frame {
                             }
                             bound = None;
                             if let Some(window) = &material.window {
-                                match &window.layers {
-                                    Some(layers) => {
-                                        use_pipeline(window_glass_layered);
-                                        push_layers(layers, window.nearest);
-                                    }
-                                    None if window.image.ycbcr.is_some() => {
-                                        use_pipeline(gpu.pipeline_for(
-                                            Program::WindowGlass,
-                                            into.format,
-                                            &window.image,
-                                        )?)
-                                    }
-                                    None => use_pipeline(window_glass),
-                                }
                                 push_images(
                                     &window.image,
                                     window.nearest,
@@ -4014,7 +4010,64 @@ impl Frame {
                                     Some(&frost.tile),
                                 );
                                 push_window_glass(material.record, window.draw);
-                                d.cmd_draw(command, 4, 1, 0, window.draw);
+                                if let Some(layers) = &window.layers {
+                                    use_pipeline(window_glass_layered);
+                                    push_layers(layers, window.nearest);
+                                    d.cmd_draw(command, 4, 1, 0, window.draw);
+                                } else if window.image.ycbcr.is_some() {
+                                    use_pipeline(gpu.pipeline_for(
+                                        Program::WindowGlass,
+                                        into.format,
+                                        &window.image,
+                                    )?);
+                                    d.cmd_draw(command, 4, 1, 0, window.draw);
+                                } else if let Some(interior) = draws[window.draw as usize]
+                                    .window_glass_flat_interior(
+                                        &glasses[material.record as usize],
+                                        (width, height),
+                                    )
+                                {
+                                    let outer = intersect_rect(
+                                        rect(draws[window.draw as usize].bounds((width, height))),
+                                        pass_area,
+                                    );
+                                    let inner = intersect_rect(rect(interior), outer);
+                                    if (inner.extent.width as u64) * (inner.extent.height as u64)
+                                        >= 64 * 64
+                                    {
+                                        let ox0 = outer.offset.x;
+                                        let oy0 = outer.offset.y;
+                                        let ox1 = ox0 + outer.extent.width as i32;
+                                        let oy1 = oy0 + outer.extent.height as i32;
+                                        let ix0 = inner.offset.x;
+                                        let iy0 = inner.offset.y;
+                                        let ix1 = ix0 + inner.extent.width as i32;
+                                        let iy1 = iy0 + inner.extent.height as i32;
+                                        use_pipeline(window_glass_flat);
+                                        d.cmd_set_scissor(command, 0, &[inner]);
+                                        d.cmd_draw(command, 4, 1, 0, window.draw);
+                                        let strips = [
+                                            rect([ox0, oy0, ox1, iy0]),
+                                            rect([ox0, iy1, ox1, oy1]),
+                                            rect([ox0, iy0, ix0, iy1]),
+                                            rect([ix1, iy0, ox1, iy1]),
+                                        ];
+                                        for strip in strips {
+                                            if !empty(strip) {
+                                                use_pipeline(window_glass);
+                                                d.cmd_set_scissor(command, 0, &[strip]);
+                                                d.cmd_draw(command, 4, 1, 0, window.draw);
+                                            }
+                                        }
+                                        d.cmd_set_scissor(command, 0, &[pass_area]);
+                                    } else {
+                                        use_pipeline(window_glass);
+                                        d.cmd_draw(command, 4, 1, 0, window.draw);
+                                    }
+                                } else {
+                                    use_pipeline(window_glass);
+                                    d.cmd_draw(command, 4, 1, 0, window.draw);
+                                }
                                 stamp(Some(gpu_timing::WINDOW_GLASS));
                             } else {
                                 draw_standalone_glass(

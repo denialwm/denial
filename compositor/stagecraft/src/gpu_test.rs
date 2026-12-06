@@ -3177,3 +3177,178 @@ fn split_clipped_glass_flat_interior_matches_unsplit_glass() {
         "clipped GlassFlat split must be bit-identical to Glass"
     );
 }
+
+/// Splitting an unclipped translucent glass window into its flat interior
+/// (`WindowGlassFlat`) plus four disjoint border strips (`WindowGlass`)
+/// produces bit-identical pixels to running unsplit `WindowGlass`.
+#[test]
+#[ignore = "needs a GPU"]
+fn split_window_glass_flat_interior_matches_unsplit_window_glass() {
+    use denial_flutter_engine::scene::WindowStyle;
+    let mut rig = rig(2, false);
+    fill_with(&mut rig.slices[0].0, |x, y| {
+        if ((x / 8) + (y / 8)) % 2 == 0 {
+            [200, 75, 165, 255]
+        } else {
+            [45, 175, 225, 255]
+        }
+    });
+    // Mix translucent and opaque client pixels across the window.
+    fill_with(&mut rig.slices[1].0, |x, y| {
+        if (x + y) % 3 == 0 {
+            [40, 60, 80, 128]
+        } else if (x + y) % 3 == 1 {
+            [180, 190, 200, 255]
+        } else {
+            [10, 20, 30, 80]
+        }
+    });
+    let rect = Rect {
+        left: 8.0,
+        top: 6.0,
+        right: 248.0,
+        bottom: 122.0,
+    };
+    let style = WindowStyle {
+        bounds: rect,
+        content_bounds: rect,
+        material_bounds: None,
+        radius: 10.0,
+        frame_color: 0,
+        direct_texture: true,
+    };
+    let local = record::tests::plain_local();
+    let client = Arc::clone(&rig.slices[1].1);
+    let placement = record::Placement::new(rect, client.size, None).expect("placement");
+    let draw_split = record::window(
+        &local,
+        ClipSpan::default(),
+        &record::ndc_from_target(W, H),
+        &style,
+        &Matrix3::IDENTITY,
+        1.0,
+        Some((&placement, client.size)),
+    )
+    .expect("window draw")
+    .with_glass(0);
+    let mut material = record::tests::glass_material(
+        [rect.left, rect.top, rect.right, rect.bottom],
+        [[10.0; 2]; 4],
+    );
+    material.alpha_threshold = 0.05;
+    let behind = record::window_material(
+        &material,
+        None,
+        &local,
+        ClipSpan::default(),
+        &Matrix3::IDENTITY,
+        rig.target.size,
+    )
+    .expect("supported material")
+    .expect("visible material");
+    assert!(
+        draw_split
+            .window_glass_flat_interior(&behind.glass, rig.target.size)
+            .is_some(),
+        "large translucent glass window must use the WindowGlassFlat fast path"
+    );
+    let frost = Arc::new(Frost::new(&rig.gpu, behind.plan).expect("frost"));
+    let (mut draws_split, mut steps_split) = scene(&rig, 1, false);
+    let index = draws_split.len() as u32;
+    draws_split.push(draw_split);
+    steps_split.push(Step::Material(MaterialStep {
+        record: 0,
+        plan: behind.plan,
+        frost: Some(Arc::clone(&frost)),
+        fresh: true,
+        below: 0,
+        made: 0,
+        frozen: None,
+        shared_with_leader: None,
+        window: Some(WindowDraw {
+            draw: index,
+            image: Arc::clone(&client),
+            look: Arc::clone(&rig.no_look),
+            nearest: true,
+            content: 0,
+            layers: None,
+        }),
+    }));
+    let mut frame = Frame::new(&rig.gpu).expect("frame");
+    submit_and_wait(&rig, &mut frame, &draws_split, &[behind.glass], &steps_split);
+    let read_target = |rig: &Rig| -> Vec<[u8; 4]> {
+        (0..H)
+            .flat_map(|y| (0..W).map(move |x| pixel(&rig.target_buffer, x, y)))
+            .collect()
+    };
+    let split_pixels = read_target(&rig);
+
+    // Force unsplit `WindowGlass` with a full-screen clip on the window draw.
+    let clips_ref = [record::ClipRecord::rect([0.0, 0.0, W as f32, H as f32])];
+    let draw_ref = record::window(
+        &local,
+        ClipSpan { first: 0, count: 1 },
+        &record::ndc_from_target(W, H),
+        &style,
+        &Matrix3::IDENTITY,
+        1.0,
+        Some((&placement, client.size)),
+    )
+    .expect("window draw ref")
+    .with_glass(0);
+    assert!(
+        draw_ref
+            .window_glass_flat_interior(&behind.glass, rig.target.size)
+            .is_none()
+    );
+    let (mut draws_ref, mut steps_ref) = scene(&rig, 1, false);
+    let index_ref = draws_ref.len() as u32;
+    draws_ref.push(draw_ref);
+    steps_ref.push(Step::Material(MaterialStep {
+        record: 0,
+        plan: behind.plan,
+        frost: Some(frost),
+        fresh: false,
+        below: 0,
+        made: 0,
+        frozen: None,
+        shared_with_leader: None,
+        window: Some(WindowDraw {
+            draw: index_ref,
+            image: client,
+            look: Arc::clone(&rig.no_look),
+            nearest: true,
+            content: 0,
+            layers: None,
+        }),
+    }));
+    while !frame.idle() {
+        std::thread::yield_now();
+    }
+    let done = frame
+        .submit(
+            2,
+            &rig.target,
+            &draws_ref,
+            &[behind.glass],
+            &clips_ref,
+            &[],
+            &[],
+            &steps_ref,
+            &[],
+            WHOLE,
+            0,
+            None,
+            None,
+            None,
+        )
+        .expect("submit unsplit window glass");
+    if let Some(done) = done {
+        assert!(wait_fd(done.as_fd(), 5000), "unsplit window glass did not complete");
+    }
+    let ref_pixels = read_target(&rig);
+    assert_eq!(
+        split_pixels, ref_pixels,
+        "WindowGlassFlat split must be bit-identical to WindowGlass"
+    );
+}
