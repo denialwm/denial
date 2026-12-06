@@ -195,11 +195,12 @@ pub(super) struct BlurPass {
     pub(super) limits: [f32; 4],
     pub(super) step: [f32; 2],
     pub(super) scale: [f32; 2],
+    pub(super) origin: [f32; 2],
     pub(super) sigma: f32,
     pub(super) radius: f32,
     pub(super) center_weight: f32,
     pub(super) pair_count: u32,
-    pub(super) pairs: [[f32; 2]; 10],
+    pub(super) pairs: [[f32; 2]; 9],
 }
 
 const _: () = assert!(std::mem::size_of::<BlurPass>() == 128);
@@ -2202,6 +2203,9 @@ pub(super) struct MaterialStep {
     /// When set, this material shares the frost made by an earlier leader
     /// material (record index) in the same `BackdropGroup`.
     pub(super) shared_with_leader: Option<u32>,
+    /// Target-space visible scissor set by `cull_after_frosts` when a cached
+    /// material is partially covered by opaque cached glass above it.
+    pub(super) visible: Option<[i32; 4]>,
 }
 
 /// A window drawn over its material (`Program::WindowGlass`).
@@ -3780,6 +3784,10 @@ impl Frame {
                                     )
                                     .into_iter()
                                     .flatten()
+                                    .map(|c| match m.visible {
+                                        Some(vis) => super::record::pixels_intersect(c, vis),
+                                        None => c,
+                                    })
                                     .any(|c| super::record::pixels_contain(c, area_rect))
                         }
                         Some(Step::Material(m))
@@ -3788,9 +3796,13 @@ impl Frame {
                             let g = &glasses[m.record as usize];
                             g.is_opaque_flat()
                                 && (if g.is_plain_flat() {
-                                    Some(g.output_bounds((width, height)))
+                                    g.plain_flat_cover((width, height))
                                 } else {
                                     g.flat_interior_rect(clips)
+                                })
+                                .map(|c| match m.visible {
+                                    Some(vis) => super::record::pixels_intersect(c, vis),
+                                    None => c,
                                 })
                                 .is_some_and(|c| super::record::pixels_contain(c, area_rect))
                         }
@@ -3822,11 +3834,15 @@ impl Frame {
                         }
                     }
                     Step::Material(m) => {
-                        if let Some(w) = &m.window {
-                            written.push(draws[w.draw as usize].bounds((width, height)));
+                        let b = if let Some(w) = &m.window {
+                            draws[w.draw as usize].bounds((width, height))
                         } else {
-                            written.push(glasses[m.record as usize].output_bounds((width, height)));
-                        }
+                            glasses[m.record as usize].output_bounds((width, height))
+                        };
+                        written.push(match m.visible {
+                            Some(vis) => super::record::pixels_intersect(b, vis),
+                            None => b,
+                        });
                     }
                 };
                 // Conservative union bounds for a render pass segment starting
@@ -3873,16 +3889,20 @@ impl Frame {
                                 }
                             }
                             Step::Material(m) => {
-                                include(glasses[m.record as usize].output_bounds((width, height)));
-                                if let Some(w) = &m.window {
-                                    let [l, t, r, b] =
-                                        draws[w.draw as usize].bounds((width, height));
-                                    include([
-                                        l.saturating_sub(1),
-                                        t.saturating_sub(1),
-                                        r.saturating_add(1),
-                                        b.saturating_add(1),
-                                    ]);
+                                if let Some(vis) = m.visible {
+                                    include(vis);
+                                } else {
+                                    include(glasses[m.record as usize].output_bounds((width, height)));
+                                    if let Some(w) = &m.window {
+                                        let [l, t, r, b] =
+                                            draws[w.draw as usize].bounds((width, height));
+                                        include([
+                                            l.saturating_sub(1),
+                                            t.saturating_sub(1),
+                                            r.saturating_add(1),
+                                            b.saturating_add(1),
+                                        ]);
+                                    }
                                 }
                             }
                         }
@@ -4071,13 +4091,24 @@ impl Frame {
                         Step::Material(MaterialStep {
                             frozen: Some((image, _)),
                             record,
+                            visible,
                             ..
                         }) => {
                             if !rendering {
                                 continue;
                             }
+                            let mat_area = match visible {
+                                Some(vis) => intersect_rect(rect(*vis), pass_area),
+                                None => pass_area,
+                            };
+                            if empty(mat_area) {
+                                continue;
+                            }
                             bound = None;
-                            draw_standalone_glass(*record, image, pass_area, false);
+                            draw_standalone_glass(*record, image, mat_area, false);
+                            if mat_area != pass_area {
+                                d.cmd_set_scissor(command, 0, &[pass_area]);
+                            }
                         }
                         Step::Material(material) => {
                             let Some(frost) = &material.frost else {
@@ -4169,7 +4200,7 @@ impl Frame {
                                         && g.is_opaque_flat())
                                     .then(|| {
                                         if g.is_plain_flat() {
-                                            Some(g.output_bounds((width, height)))
+                                            g.plain_flat_cover((width, height))
                                         } else {
                                             g.flat_interior_rect(clips)
                                         }
@@ -4305,6 +4336,13 @@ impl Frame {
                             if !rendering {
                                 continue;
                             }
+                            let mat_area = match material.visible {
+                                Some(vis) => intersect_rect(rect(vis), pass_area),
+                                None => pass_area,
+                            };
+                            if empty(mat_area) {
+                                continue;
+                            }
                             bound = None;
                             if let Some(window) = &material.window {
                                 push_images(
@@ -4336,7 +4374,13 @@ impl Frame {
                                     push_window_glass(material.record, window.draw);
                                     use_pipeline(window_glass_layered);
                                     push_layers(layers, window.nearest);
+                                    if mat_area != pass_area {
+                                        d.cmd_set_scissor(command, 0, &[mat_area]);
+                                    }
                                     d.cmd_draw(command, 4, 1, 0, window.draw);
+                                    if mat_area != pass_area {
+                                        d.cmd_set_scissor(command, 0, &[pass_area]);
+                                    }
                                 } else if window.image.ycbcr.is_some() {
                                     push_window_glass(material.record, window.draw);
                                     use_pipeline(gpu.pipeline_for(
@@ -4344,7 +4388,13 @@ impl Frame {
                                         into.format,
                                         &window.image,
                                     )?);
+                                    if mat_area != pass_area {
+                                        d.cmd_set_scissor(command, 0, &[mat_area]);
+                                    }
                                     d.cmd_draw(command, 4, 1, 0, window.draw);
+                                    if mat_area != pass_area {
+                                        d.cmd_set_scissor(command, 0, &[pass_area]);
+                                    }
                                 } else if let Some(interior) = draws[window.draw as usize]
                                     .window_glass_flat_interior(
                                         &glasses[material.record as usize],
@@ -4354,7 +4404,7 @@ impl Frame {
                                 {
                                     let outer = intersect_rect(
                                         rect(draws[window.draw as usize].bounds((width, height))),
-                                        pass_area,
+                                        mat_area,
                                     );
                                     let inner = intersect_rect(rect(interior), outer);
                                     if (inner.extent.width as u64) * (inner.extent.height as u64)
@@ -4411,12 +4461,18 @@ impl Frame {
                                         } else {
                                             window_glass
                                         });
+                                        if mat_area != pass_area {
+                                            d.cmd_set_scissor(command, 0, &[mat_area]);
+                                        }
                                         d.cmd_draw(command, 4, 1, 0, window.draw);
+                                        if mat_area != pass_area {
+                                            d.cmd_set_scissor(command, 0, &[pass_area]);
+                                        }
                                     }
                                 } else {
                                     let outer = intersect_rect(
                                         rect(draws[window.draw as usize].bounds((width, height))),
-                                        pass_area,
+                                        mat_area,
                                     );
                                     push_window_glass(material.record, window.draw);
                                     use_pipeline(if covers_vk(outer) {
@@ -4424,16 +4480,25 @@ impl Frame {
                                     } else {
                                         window_glass
                                     });
+                                    if mat_area != pass_area {
+                                        d.cmd_set_scissor(command, 0, &[mat_area]);
+                                    }
                                     d.cmd_draw(command, 4, 1, 0, window.draw);
+                                    if mat_area != pass_area {
+                                        d.cmd_set_scissor(command, 0, &[pass_area]);
+                                    }
                                 }
                                 stamp(Some(gpu_timing::WINDOW_GLASS));
                             } else {
                                 draw_standalone_glass(
                                     material.record,
                                     &frost.tile,
-                                    pass_area,
+                                    mat_area,
                                     from == 0,
                                 );
+                                if mat_area != pass_area {
+                                    d.cmd_set_scissor(command, 0, &[pass_area]);
+                                }
                             }
                         }
                     }

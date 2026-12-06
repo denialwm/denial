@@ -1822,11 +1822,19 @@ impl SceneComposer {
             HashMap::new();
 
         // What each step drew so far, in paint order: where, a fingerprint
-        // of what, and whether its content changes are left to `damage`.
-        let mut drawn: Vec<([i32; 4], u64, bool)> = Vec::new();
-        // What materials whose frosts are made this frame draw: a tracked
-        // token does not see it change.
-        let mut remade: Vec<[i32; 4]> = Vec::new();
+        // of what, whether its content changes are left to `damage`, whether
+        // it is a material whose frost was remade this frame, and an optional
+        // target-space interior `(rect, fingerprint, opaque_overwrite)` where
+        // its pixels depend only on `interior_fingerprint` (not moving outer
+        // bounds/corners/clips).
+        struct DrawnEntry {
+            bounds: [i32; 4],
+            fingerprint: u64,
+            tracked: bool,
+            remade: bool,
+            interior: Option<([i32; 4], u64, bool)>,
+        }
+        let mut drawn: Vec<DrawnEntry> = Vec::new();
         let mut above = from == 0;
         for step in steps.iter_mut() {
             let material = match step {
@@ -1841,11 +1849,25 @@ impl SceneComposer {
                         fingerprint.write_usize(Arc::as_ptr(&batch.look) as usize);
                         fingerprint.write_u8(u8::from(batch.nearest));
                         draw.hash_into(clips, edges, &mut fingerprint);
-                        drawn.push((
-                            draw.bounds(size),
-                            fingerprint.finish(),
-                            batch.damage_tracked,
-                        ));
+                        let interior = (!batch.damage_tracked)
+                            .then(|| draw.constant_sample_interior(size))
+                            .flatten()
+                            .map(|rect| {
+                                let mut inner = DefaultHasher::new();
+                                inner.write_u8(1);
+                                inner.write_u64(batch.content);
+                                inner.write_usize(Arc::as_ptr(&batch.look) as usize);
+                                inner.write_u8(u8::from(batch.nearest));
+                                draw.hash_constant_sample(&mut inner);
+                                (rect, inner.finish(), false)
+                            });
+                        drawn.push(DrawnEntry {
+                            bounds: draw.bounds(size),
+                            fingerprint: fingerprint.finish(),
+                            tracked: batch.damage_tracked,
+                            remade: false,
+                            interior,
+                        });
                     }
                     continue;
                 }
@@ -1857,7 +1879,13 @@ impl SceneComposer {
                 let mut fingerprint = DefaultHasher::new();
                 fingerprint.write_u64(*content);
                 glasses[record].hash_into(clips, edges, &mut fingerprint);
-                drawn.push((outputs[record], fingerprint.finish(), false));
+                drawn.push(DrawnEntry {
+                    bounds: outputs[record],
+                    fingerprint: fingerprint.finish(),
+                    tracked: false,
+                    remade: false,
+                    interior: None,
+                });
                 continue;
             }
             let group_key = (material.window.is_none())
@@ -1876,13 +1904,16 @@ impl SceneComposer {
                 material.below = 0;
                 material.made = *leader_made;
                 remade_why[4] += 1;
-                if *leader_fresh {
-                    remade.push(outputs[record]);
-                }
                 let mut fingerprint = DefaultHasher::new();
                 fingerprint.write_u64(material.made);
                 glasses[record].hash_into(clips, edges, &mut fingerprint);
-                drawn.push((outputs[record], fingerprint.finish(), false));
+                drawn.push(DrawnEntry {
+                    bounds: outputs[record],
+                    fingerprint: fingerprint.finish(),
+                    tracked: false,
+                    remade: *leader_fresh,
+                    interior: None,
+                });
                 continue;
             }
             let is_group_leader = group_key.and_then(|key| {
@@ -1895,18 +1926,35 @@ impl SceneComposer {
                 material.plan = shared_plan;
             }
             let below_for = |region: [i32; 4]| {
+                // An opaque flat-interior glass covering all of `region`
+                // overwrites every pixel below it, so earlier entries cannot
+                // affect `region`.
+                let start = drawn
+                    .iter()
+                    .rposition(|entry| {
+                        entry.interior.is_some_and(|(rect, _, opaque)| {
+                            opaque && record::pixels_contain(rect, region)
+                        })
+                    })
+                    .unwrap_or(0);
                 let mut below = DefaultHasher::new();
                 let mut damaged = false;
-                for &(bounds, fingerprint, tracked) in drawn
+                let mut below_changed = false;
+                for entry in drawn[start..]
                     .iter()
-                    .filter(|(bounds, ..)| record::pixels_overlap(*bounds, region))
+                    .filter(|entry| record::pixels_overlap(entry.bounds, region))
                 {
-                    below.write_u64(fingerprint);
-                    damaged = damaged || (tracked && damage_reaches(damage, bounds, region));
+                    if let Some((rect, inner_fp, _)) = entry.interior
+                        && record::pixels_contain(rect, region)
+                    {
+                        below.write_u64(inner_fp);
+                    } else {
+                        below.write_u64(entry.fingerprint);
+                        damaged =
+                            damaged || (entry.tracked && damage_reaches(damage, entry.bounds, region));
+                    }
+                    below_changed |= entry.remade;
                 }
-                let below_changed = remade
-                    .iter()
-                    .any(|&output| record::pixels_overlap(output, region));
                 (below.finish(), damaged, below_changed)
             };
             let token = backdrop_tokens[record];
@@ -1983,9 +2031,6 @@ impl SceneComposer {
                 };
                 (frost, None, below)
             };
-            if kept.is_none() {
-                remade.push(outputs[record]);
-            }
             glasses[record].place_frost(&material.plan, frost.last_storage());
             let fresh = kept.is_none();
             let made = kept.unwrap_or(serial);
@@ -2005,15 +2050,35 @@ impl SceneComposer {
             fingerprint.write_u64(material.made);
             glasses[record].hash_into(clips, edges, &mut fingerprint);
             let mut bounds = outputs[record];
-            if let Some(window) = &material.window {
+            let interior = if let Some(window) = &material.window {
                 let draw = &draws[window.draw as usize];
                 fingerprint.write_u64(window.content);
                 fingerprint.write_usize(Arc::as_ptr(&window.look) as usize);
                 fingerprint.write_u8(u8::from(window.nearest));
                 draw.hash_into(clips, edges, &mut fingerprint);
                 bounds = record::pixels_union(bounds, draw.bounds(size));
-            }
-            drawn.push((bounds, fingerprint.finish(), false));
+                None
+            } else {
+                let glass = &glasses[record];
+                let flat_rect = if glass.is_plain_flat() {
+                    glass.plain_flat_cover(size)
+                } else {
+                    glass.flat_interior_rect(clips)
+                };
+                flat_rect.map(|rect| {
+                    let mut inner = DefaultHasher::new();
+                    inner.write_u8(2);
+                    glass.hash_flat_interior(material.made, &mut inner);
+                    (rect, inner.finish(), from == 0 && glass.is_opaque_flat())
+                })
+            };
+            drawn.push(DrawnEntry {
+                bounds,
+                fingerprint: fingerprint.finish(),
+                tracked: false,
+                remade: fresh,
+                interior,
+            });
         }
         Ok(())
     }
@@ -3315,6 +3380,7 @@ impl SceneComposer {
                             made: 0,
                             frozen: None,
                             shared_with_leader: None,
+                            visible: None,
                             window: Some(WindowDraw {
                                 draw: index,
                                 image: bound,
@@ -3387,6 +3453,7 @@ impl SceneComposer {
                             window: None,
                             frozen,
                             shared_with_leader: None,
+                            visible: None,
                         }));
                     }
                     SceneEntry::MaterialEnd => {
@@ -3641,17 +3708,73 @@ fn cull(staged: &mut Staged, size: (u32, u32)) {
     }
 }
 
-/// After `resolve_frosts`, leaves out draws completely covered by cached-frost
-/// (or frozen) opaque glass / window-glass steps above them on the main target.
+/// After `resolve_frosts`, leaves out or clips draws and cached materials
+/// covered by cached-frost (or frozen) opaque glass / window-glass steps above
+/// them on the main target.
 ///
-/// A cached-frost material does not read the target below it, so any draw
-/// hidden beneath its opaque output rectangle changes no pixel of either the
-/// final target or any later fresh frost (which reads the target only after
-/// the opaque material has overwritten it). Covers that sit above a kept fresh
-/// frost are dropped for overlapping regions so the fresh frost still sees
-/// everything below it.
+/// Invariant during the top-to-bottom scan: every rectangle in `above` will be
+/// completely overwritten by an opaque cached-frost material after the current
+/// step in paint order and before any fresh frost above reads it.
 fn cull_after_frosts(staged: &mut Staged, size: (u32, u32)) {
+    const MIN_MATERIAL_SPARED: i64 = 16384;
     let target = [0, 0, size.0 as i32, size.1 as i32];
+    let rect_area = |r: [i32; 4]| -> i64 {
+        i64::from((r[2] - r[0]).max(0)) * i64::from((r[3] - r[1]).max(0))
+    };
+    let subtract_rect_i32 = |r: [i32; 4], hole: [i32; 4], out: &mut Vec<[i32; 4]>| {
+        let mut pieces = Vec::new();
+        record::rect_subtract(
+            r.map(|v| v as f32),
+            hole.map(|v| v as f32),
+            &mut pieces,
+        );
+        for piece in pieces {
+            let p = piece.map(|v| v as i32);
+            if !record::pixels_empty(p) {
+                out.push(p);
+            }
+        }
+    };
+    // Subtracts all covers in `above` from `bounds` (clamped to `target`).
+    // Returns `Some(None)` if fully covered, `Some(Some(vis))` if a single
+    // smaller visible rectangle remains saving at least `MIN_MATERIAL_SPARED`,
+    // or `None` if nothing meaningful can be clipped.
+    let clip_against = |above: &[[i32; 4]], bounds: [i32; 4]| -> Option<Option<[i32; 4]>> {
+        let clamped = record::pixels_intersect(bounds, target);
+        if record::pixels_empty(clamped) || above.is_empty() {
+            return None;
+        }
+        if above
+            .iter()
+            .any(|&cover| record::pixels_contain(cover, clamped))
+        {
+            return Some(None);
+        }
+        let mut pieces = vec![clamped];
+        for &cover in above {
+            if !pieces.iter().any(|&p| record::pixels_overlap(p, cover)) {
+                continue;
+            }
+            let mut next = Vec::with_capacity(pieces.len() + 4);
+            for piece in pieces {
+                subtract_rect_i32(piece, cover, &mut next);
+            }
+            if next.is_empty() {
+                return Some(None);
+            }
+            if next.len() > 8 {
+                return None;
+            }
+            pieces = next;
+        }
+        if pieces.len() == 1 {
+            let vis = pieces[0];
+            if rect_area(clamped) - rect_area(vis) >= MIN_MATERIAL_SPARED {
+                return Some(Some(vis));
+            }
+        }
+        None
+    };
     let is_covered = |above: &[[i32; 4]], bounds: [i32; 4]| {
         let bounds = record::pixels_intersect(bounds, target);
         !record::pixels_empty(bounds)
@@ -3660,7 +3783,6 @@ fn cull_after_frosts(staged: &mut Staged, size: (u32, u32)) {
                 .any(|&cover| record::pixels_contain(cover, bounds))
     };
     let mut above: Vec<[i32; 4]> = Vec::new();
-    let mut reads: Vec<[i32; 4]> = Vec::new();
     let mut steps = std::mem::take(&mut staged.steps);
     let mut kept = Vec::with_capacity(steps.len());
     while let Some(step) = steps.pop() {
@@ -3680,7 +3802,9 @@ fn cull_after_frosts(staged: &mut Staged, size: (u32, u32)) {
                         staged.culled_draws += 1;
                     } else {
                         shown += 1;
-                        if let Some(pieces) = visible_pieces(draw, size, &above, &reads) {
+                        // `above` already excludes every higher fresh frost's
+                        // read region, so no `&reads` subtraction is needed.
+                        if let Some(pieces) = visible_pieces(draw, size, &above, &[]) {
                             let first = staged.draws.len() as u32;
                             let draw = staged.draws[index as usize];
                             staged.draws[index as usize] = draw.piece(pieces[0], size);
@@ -3710,15 +3834,40 @@ fn cull_after_frosts(staged: &mut Staged, size: (u32, u32)) {
                     }
                 }
             }
-            Step::Material(material) => {
+            Step::Material(mut material) => {
                 if material.fresh && material.frozen.is_none() {
                     // Covers collected so far sit above this fresh frost, so
-                    // they must not hide or split draws that this frost reads.
+                    // subtract its read region from them so everything below
+                    // still renders what this frost reads.
                     let region = material.plan.region;
-                    above.retain(|&cover| !record::pixels_overlap(cover, region));
-                    reads.push(region);
+                    let mut next = Vec::with_capacity(above.len());
+                    for cover in above.drain(..) {
+                        subtract_rect_i32(cover, region, &mut next);
+                    }
+                    above = next;
                     kept.push(Step::Material(material));
                     continue;
+                }
+                let output = staged.outputs[material.record as usize];
+                let bounds = match &material.window {
+                    Some(window) => record::pixels_union(
+                        output,
+                        staged.draws[window.draw as usize].bounds(size),
+                    ),
+                    None => output,
+                };
+                match clip_against(&above, bounds) {
+                    Some(None) => {
+                        staged.culled_materials += 1;
+                        if let Some(window) = &material.window {
+                            staged.draws[window.draw as usize].hide();
+                        }
+                        continue;
+                    }
+                    Some(Some(vis)) => {
+                        material.visible = Some(vis);
+                    }
+                    None => {}
                 }
                 let glass = &staged.glasses[material.record as usize];
                 if let Some(window) = &material.window {
@@ -3731,7 +3880,7 @@ fn cull_after_frosts(staged: &mut Staged, size: (u32, u32)) {
                     }
                 } else if glass.is_opaque_flat() {
                     let cover = if glass.is_plain_flat() {
-                        Some(glass.output_bounds(size))
+                        glass.plain_flat_cover(size)
                     } else {
                         glass.flat_interior_rect(&staged.clips)
                     };

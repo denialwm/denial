@@ -319,6 +319,39 @@ impl Draw {
         }
     }
 
+    /// Target-pixel rectangle strictly inside an axis-aligned simple slice that
+    /// clamps every sample to a single texel (a solid fill from
+    /// `DenialSolidCapture`). Inside this rectangle, every pixel has the exact
+    /// same color regardless of the quad's moving outer edges.
+    pub(super) fn constant_sample_interior(&self, size: (u32, u32)) -> Option<[i32; 4]> {
+        if !self.is_simple_slice()
+            || (self.limits[0] - self.limits[2]).abs() > 1e-6
+            || (self.limits[1] - self.limits[3]).abs() > 1e-6
+            || self.ndc[0][1] != 0.0
+            || self.ndc[1][0] != 0.0
+        {
+            return None;
+        }
+        let [l, t, r, b] = self.target_rect(self.quad, size)?;
+        let rect = [
+            (l.ceil() as i32).max(0),
+            (t.ceil() as i32).max(0),
+            (r.floor() as i32).min(size.0 as i32),
+            (b.floor() as i32).min(size.1 as i32),
+        ];
+        (!pixels_empty(rect)).then_some(rect)
+    }
+
+    /// Feeds everything that decides a constant-sample slice's interior color
+    /// into `state` (independent of its outer quad bounds).
+    pub(super) fn hash_constant_sample(&self, state: &mut impl std::hash::Hasher) {
+        state.write_u32(self.flags[0]);
+        state.write_u32(self.flags[2]);
+        state.write_u32(self.limits[0].to_bits());
+        state.write_u32(self.limits[1].to_bits());
+        state.write_u32(self.params[1].to_bits());
+    }
+
     /// Push constants for `window_glass_flat.vert` / `window_glass_flat.frag`
     /// (zero SSBO traffic in fragment).
     pub(super) fn window_glass_flat_pass(
@@ -1606,6 +1639,18 @@ impl Glass {
             _pad: 0,
         }
     }
+    /// Feeds everything that decides a flat glass interior's pixels at any
+    /// target coordinate (independent of outer shape, radii, bevels, or clips).
+    pub(super) fn hash_flat_interior(&self, made: u64, state: &mut impl std::hash::Hasher) {
+        state.write_u64(made);
+        for value in self.frost {
+            state.write_u32(value.to_bits());
+        }
+        let flat = self.flat_pass();
+        for &word in words(&flat) {
+            state.write_u32(word);
+        }
+    }
 }
 
 /// A record the composer fingerprints whole: `repr(C)` and only 4-byte
@@ -1614,6 +1659,7 @@ trait Words: Copy {}
 impl Words for ClipRecord {}
 impl Words for Draw {}
 impl Words for Glass {}
+impl Words for GlassFlatPass {}
 
 const _: () = assert!(std::mem::size_of::<ClipRecord>() == 112);
 
@@ -1919,6 +1965,18 @@ impl Glass {
     /// for a single `GlassFlat` draw.
     pub(super) fn is_plain_flat(&self) -> bool {
         self.mode != MODE_GLASS && self.clip_count == 0 && self.shaped_blur == 0
+    }
+
+    /// Target-pixel rectangle guaranteed to be wholly covered by a plain flat
+    /// blur's quad (`ceil` inside left/top, `floor` inside right/bottom).
+    pub(super) fn plain_flat_cover(&self, target: (u32, u32)) -> Option<[i32; 4]> {
+        let rect = [
+            (self.quad[0].ceil() as i32).max(0),
+            (self.quad[1].ceil() as i32).max(0),
+            (self.quad[2].floor() as i32).min(target.0 as i32),
+            (self.quad[3].floor() as i32).min(target.1 as i32),
+        ];
+        (!pixels_empty(rect)).then_some(rect)
     }
 
     /// True when `GlassFlat` writes full opacity (`alpha == 1.0`) for an

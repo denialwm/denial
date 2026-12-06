@@ -10,20 +10,23 @@ precision highp int;
 layout(set = 1, binding = 0) uniform sampler2D source;
 
 layout(push_constant) uniform Pass {
-  // Texture coordinates of the first and last texel centers of the frost.
+  // Texture coordinates of the first and last texel centers of the source.
   vec4 limits;
   // One texel along the blur direction, in texture coordinates.
   vec2 step;
   // The pass's area (uv 0..1) to texture coordinates.
   vec2 scale;
+  // Origin of the pass's area in texture coordinates (0,0 for frost tiles,
+  // target-region top-left with negative scale.y when sampling bottom-up target).
+  vec2 origin;
   float sigma;
   // Texels on each side.
   float radius;
   // Precomputed normalized center weight and (offset, weight) pairs when
-  // radius <= 20; pair_count == 0 falls back to the dynamic exp() loop.
+  // radius <= 18; pair_count == 0 falls back to the dynamic exp() loop.
   float center_weight;
   uint pair_count;
-  vec2 pairs[10];
+  vec2 pairs[9];
 }
 pass;
 
@@ -35,7 +38,7 @@ mediump vec4 tap(vec2 uv) {
 }
 
 void main() {
-  const vec2 uv = v_uv * pass.scale;
+  const vec2 uv = pass.origin + v_uv * pass.scale;
   if (pass.pair_count > 0u) {
     const mediump float center_w = pass.center_weight;
     mediump vec4 sum = tap(uv) * center_w;

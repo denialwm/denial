@@ -661,6 +661,7 @@ fn material_scene(
         made: 0,
         frozen: None,
         shared_with_leader: None,
+        visible: None,
         window: None,
     }));
     (draws, vec![glass], steps)
@@ -913,6 +914,7 @@ fn steps_with(
         made: 0,
         frozen: None,
         shared_with_leader: None,
+        visible: None,
         window: None,
     }));
     (draws, steps)
@@ -1261,6 +1263,7 @@ fn window_shows_its_material_above_the_threshold() {
             made: 0,
             frozen: None,
             shared_with_leader: None,
+        visible: None,
             window: Some(WindowDraw {
                 draw: index,
                 image: Arc::clone(&client),
@@ -1865,6 +1868,7 @@ fn native_window_layers_draw_without_a_merge() {
         made: 0,
         frozen: None,
         shared_with_leader: None,
+        visible: None,
         window: Some(WindowDraw {
             draw: first + 3,
             image: Arc::clone(&below),
@@ -2375,6 +2379,7 @@ fn what_an_opaque_draw_hides_is_left_out() {
             made: 0,
             frozen: None,
             shared_with_leader: None,
+        visible: None,
             window: None,
         }));
         // The cover: the slice again, over everything.
@@ -2937,6 +2942,7 @@ fn grouped_materials_share_one_frost() {
             made: 0,
             frozen: None,
             shared_with_leader: None,
+        visible: None,
             window: None,
         }));
     }
@@ -3267,6 +3273,7 @@ fn split_window_glass_flat_interior_matches_unsplit_window_glass() {
         made: 0,
         frozen: None,
         shared_with_leader: None,
+        visible: None,
         window: Some(WindowDraw {
             draw: index,
             image: Arc::clone(&client),
@@ -3322,6 +3329,7 @@ fn split_window_glass_flat_interior_matches_unsplit_window_glass() {
         made: 0,
         frozen: None,
         shared_with_leader: None,
+        visible: None,
         window: Some(WindowDraw {
             draw: index_ref,
             image: client,
@@ -3462,6 +3470,7 @@ fn cached_window_glass_culls_covered_draws_and_matches_blended_reference() {
         made: 1,
         frozen: None,
         shared_with_leader: None,
+        visible: None,
         window: Some(WindowDraw {
             draw: win_idx,
             image: Arc::clone(&client),
@@ -3529,6 +3538,7 @@ fn cached_window_glass_culls_covered_draws_and_matches_blended_reference() {
         made: 1,
         frozen: None,
         shared_with_leader: None,
+        visible: None,
         window: Some(WindowDraw {
             draw: d_idx,
             image: Arc::clone(&client),
@@ -3574,6 +3584,7 @@ fn cached_window_glass_culls_covered_draws_and_matches_blended_reference() {
         made: 1,
         frozen: None,
         shared_with_leader: None,
+        visible: None,
         window: Some(WindowDraw {
             draw: o_idx,
             image: client,
@@ -3678,6 +3689,7 @@ fn asymmetric_standalone_glass_and_tiled_dont_care_match_unsplit_reference() {
             window: None,
             frozen: None,
             shared_with_leader: None,
+        visible: None,
         }));
         let overlay_idx = draws.len() as u32;
         draws.push(overlay_draw);
@@ -3864,6 +3876,7 @@ fn asymmetric_window_glass_and_opaque_covers_match_unsplit_reference() {
         made: 0,
         frozen: None,
         shared_with_leader: None,
+        visible: None,
         window: Some(WindowDraw {
             draw: idx,
             image: Arc::clone(&client),
@@ -3918,6 +3931,7 @@ fn asymmetric_window_glass_and_opaque_covers_match_unsplit_reference() {
         made: 0,
         frozen: None,
         shared_with_leader: None,
+        visible: None,
         window: Some(WindowDraw {
             draw: idx_ref,
             image: Arc::clone(&client),
@@ -3970,6 +3984,7 @@ fn asymmetric_window_glass_and_opaque_covers_match_unsplit_reference() {
         made: 1,
         frozen: None,
         shared_with_leader: None,
+        visible: None,
         window: Some(WindowDraw {
             draw: 0,
             image: client,
@@ -4062,6 +4077,7 @@ fn moving_sheet_expands_and_reuses_superset_frost_bit_identically() {
             made: 0,
             frozen: None,
             shared_with_leader: None,
+        visible: None,
             window: None,
         }));
         staged.steps = steps;
@@ -4254,6 +4270,7 @@ fn strip_window_glass_flat_body_matches_unsplit_reference() {
         made: 0,
         frozen: None,
         shared_with_leader: None,
+        visible: None,
         window: Some(WindowDraw {
             draw: idx,
             image: Arc::clone(&client),
@@ -4308,6 +4325,7 @@ fn strip_window_glass_flat_body_matches_unsplit_reference() {
         made: 0,
         frozen: None,
         shared_with_leader: None,
+        visible: None,
         window: Some(WindowDraw {
             draw: idx_ref,
             image: client,
@@ -4419,4 +4437,307 @@ fn cull_after_frosts_splits_draw_behind_asymmetric_cached_glass_bit_identically(
         split_pixels, ref_pixels,
         "cull_after_frosts split background draw + SliceSimpleBatch must match unsplit render bit-for-bit"
     );
+}
+
+/// A cached-frost translucent `window_glass` underneath an asymmetric cached
+/// opaque glass sheet is scissor-clipped (`visible = Some(...)`) when partially
+/// covered (both top-covered and bottom-covered) and completely culled when
+/// fully covered, matching the unculled render bit-for-bit in every case.
+#[test]
+#[ignore = "needs a GPU"]
+fn cull_after_frosts_culls_and_clips_material_under_asymmetric_cached_glass() {
+    let mut rig = rig(2, false);
+    // Asymmetric colorful background (top red/green, bottom blue/yellow) so any
+    // vertical flip between target and memory coordinates fails immediately.
+    fill_with(&mut rig.slices[0].0, |x, y| {
+        if y < H / 2 {
+            [((x * 3) % 256) as u8, (200 - y) as u8, 20, 255]
+        } else {
+            [30, ((x + y) % 256) as u8, (120 + y) as u8, 255]
+        }
+    });
+    // Semi-transparent window texture with asymmetric top/bottom bands.
+    fill_with(&mut rig.slices[1].0, |x, y| {
+        if y < H / 2 {
+            [110, 40, ((x * 2) % 128) as u8, 128]
+        } else {
+            [30, 110, ((y * 2) % 128) as u8, 128]
+        }
+    });
+    let full_rect = Rect {
+        left: 0.0,
+        top: 0.0,
+        right: W as f32,
+        bottom: H as f32,
+    };
+    let style = denial_flutter_engine::scene::WindowStyle {
+        bounds: full_rect,
+        content_bounds: full_rect,
+        material_bounds: None,
+        radius: 0.0,
+        frame_color: 0,
+        direct_texture: true,
+    };
+    let local = record::tests::plain_local();
+    let mut win_mat = record::tests::glass_material([0.0, 0.0, W as f32, H as f32], [[0.0; 2]; 4]);
+    win_mat.sigma = [8.0, 8.0];
+    win_mat.alpha_threshold = -1.0;
+    let win_behind = record::window_material(
+        &win_mat,
+        None,
+        &local,
+        ClipSpan::default(),
+        &Matrix3::IDENTITY,
+        rig.target.size,
+    )
+    .expect("supported window material")
+    .expect("visible window material");
+    let client = Arc::clone(&rig.slices[1].1);
+    let placement = record::Placement::new(full_rect, client.size, None).expect("placement");
+    let win_draw = record::window(
+        &local,
+        ClipSpan::default(),
+        &record::ndc_from_target(W, H),
+        &style,
+        &Matrix3::IDENTITY,
+        1.0,
+        Some((&placement, client.size)),
+    )
+    .expect("window draw")
+    .with_glass(0);
+    let win_frost = Arc::new(Frost::new(&rig.gpu, win_behind.plan).expect("win frost"));
+    let mut frame = Frame::new(&rig.gpu).expect("frame");
+    let read_target = |rig: &Rig| -> Vec<[u8; 4]> {
+        (0..H)
+            .flat_map(|y| (0..W).map(move |x| pixel(&rig.target_buffer, x, y)))
+            .collect()
+    };
+
+    for (label, sheet_rect, expect_culled, expect_visible) in [
+        ("top_cover", [0.0, 0.0, W as f32, 80.0], false, Some([0, 80, W as i32, H as i32])),
+        ("bottom_cover", [0.0, 48.0, W as f32, H as f32], false, Some([0, 0, W as i32, 48])),
+        ("full_cover", [0.0, 0.0, W as f32, H as f32], true, None),
+    ] {
+        let sheet = blur_material(&rig, sheet_rect, 8.0);
+        let sheet_frost = Arc::new(Frost::new(&rig.gpu, sheet.plan).expect("sheet frost"));
+
+        let build = |fresh: bool| -> super::Staged {
+            let mut staged = empty_staged(2);
+            let (mut draws, mut steps) = scene(&rig, 1, false);
+            let win_idx = draws.len() as u32;
+            draws.push(win_draw);
+            let look = match &steps[0] {
+                Step::Draws(b) => Arc::clone(&b.look),
+                _ => unreachable!(),
+            };
+            steps.push(Step::Material(MaterialStep {
+                record: 0,
+                plan: win_behind.plan,
+                frost: Some(Arc::clone(&win_frost)),
+                fresh,
+                below: 0,
+                made: 1,
+                window: Some(WindowDraw {
+                    draw: win_idx,
+                    image: Arc::clone(&client),
+                    look,
+                    nearest: true,
+                    content: 2,
+                    layers: None,
+                    opaque_surface: None,
+                }),
+                frozen: None,
+                shared_with_leader: None,
+                visible: None,
+            }));
+            steps.push(Step::Material(MaterialStep {
+                record: 1,
+                plan: sheet.plan,
+                frost: Some(Arc::clone(&sheet_frost)),
+                fresh,
+                below: 0,
+                made: 1,
+                window: None,
+                frozen: None,
+                shared_with_leader: None,
+                visible: None,
+            }));
+            staged.draws = draws;
+            staged.glasses = vec![win_behind.glass, sheet.glass];
+            staged.outputs = vec![win_behind.output, sheet.output];
+            staged.steps = steps;
+            staged
+        };
+
+        // Frame 1: build both frosts and capture unculled reference.
+        let ref_staged = build(true);
+        submit_and_wait(
+            &rig,
+            &mut frame,
+            &ref_staged.draws,
+            &ref_staged.glasses,
+            &ref_staged.steps,
+        );
+        let ref_pixels = read_target(&rig);
+
+        // Frame 2: cached frosts + cull_after_frosts.
+        let mut opt_staged = build(false);
+        super::cull_after_frosts(&mut opt_staged, rig.target.size);
+        if expect_culled {
+            assert_eq!(
+                opt_staged.culled_materials, 1,
+                "{label}: full opaque sheet must cull window_glass completely"
+            );
+        } else {
+            assert_eq!(opt_staged.culled_materials, 0, "{label}: partial cover must keep material");
+            let win_step = opt_staged.steps.iter().find_map(|s| match s {
+                Step::Material(m) if m.record == 0 => Some(m),
+                _ => None,
+            });
+            assert_eq!(
+                win_step.and_then(|m| m.visible),
+                expect_visible,
+                "{label}: window_glass visible scissor must match exposed region"
+            );
+        }
+        submit_and_wait(
+            &rig,
+            &mut frame,
+            &opt_staged.draws,
+            &opt_staged.glasses,
+            &opt_staged.steps,
+        );
+        let opt_pixels = read_target(&rig);
+        assert_eq!(
+            opt_pixels, ref_pixels,
+            "{label}: culled/clipped window_glass must match unculled reference bit-for-bit"
+        );
+    }
+}
+
+/// Full-resolution (`halvings == 0`) direct horizontal blur from the bottom-up
+/// target into `frost.scratch` must produce the exact orientation and Gaussian
+/// blur for both asymmetric top-of-target and bottom-of-target glass regions.
+#[test]
+#[ignore = "needs a GPU"]
+fn halvings_zero_direct_blur_matches_asymmetric_top_and_bottom() {
+    let mut rig = rig(1, false);
+    // Strong top-vs-bottom color contrast: red top half, blue bottom half,
+    // with vertical green stripe on the left half so both axes are verified.
+    fill_with(&mut rig.slices[0].0, |x, y| {
+        let r = if y < H / 2 { 220 } else { 20 };
+        let g = if x < W / 2 { 180 } else { 40 };
+        let b = if y < H / 2 { 30 } else { 230 };
+        [r, g, b, 255]
+    });
+    let mut frame = Frame::new(&rig.gpu).expect("frame");
+    for (label, rect, expect_r_gt_b) in [
+        ("top_band", [16.0, 8.0, 240.0, 52.0], true),
+        ("bottom_band", [16.0, 76.0, 240.0, 120.0], false),
+    ] {
+        let draw = blur_material(&rig, rect, 2.5);
+        assert_eq!(
+            draw.plan.halvings, 0,
+            "{label}: sigma=2.5 must exercise the halvings == 0 direct blur path"
+        );
+        let frost = Arc::new(Frost::new(&rig.gpu, draw.plan).expect("frost"));
+        let (draws, steps) = steps_with(&rig, &draw, &frost, true);
+        submit_and_wait(&rig, &mut frame, &draws, &[draw.glass], &steps);
+
+        // Sample interior pixels on both left (high green) and right (low green)
+        // of the blurred band. `pixel()` indexes target memory rows (bottom-up:
+        // target y -> memory row H - 1 - y). Any y-flip would swap red and blue;
+        // any x error would break left vs right green.
+        let cy = ((rect[1] + rect[3]) * 0.5) as u32;
+        let mem_y = H - 1 - cy;
+        let left_px = pixel(&rig.target_buffer, 48, mem_y);
+        let right_px = pixel(&rig.target_buffer, 208, mem_y);
+        if expect_r_gt_b {
+            assert!(
+                left_px[0] > 180 && left_px[2] < 60 && left_px[1] > 140,
+                "{label} left pixel wrong (expected red+green): {left_px:?}"
+            );
+            assert!(
+                right_px[0] > 180 && right_px[2] < 60 && right_px[1] < 80,
+                "{label} right pixel wrong (expected red, low green): {right_px:?}"
+            );
+        } else {
+            assert!(
+                left_px[2] > 190 && left_px[0] < 60 && left_px[1] > 140,
+                "{label} left pixel wrong (expected blue+green): {left_px:?}"
+            );
+            assert!(
+                right_px[2] > 190 && right_px[0] < 60 && right_px[1] < 80,
+                "{label} right pixel wrong (expected blue, low green): {right_px:?}"
+            );
+        }
+        // Check the horizontal blur actually smoothed the x = W/2 transition
+        // (middle pixel green must sit midway between 180 and 40).
+        let mid_px = pixel(&rig.target_buffer, W / 2, mem_y);
+        assert!(
+            (85..=135).contains(&mid_px[1]),
+            "{label} horizontal blur did not smooth x=W/2 edge: {mid_px:?}"
+        );
+    }
+}
+
+/// Sliding a flat glass sheet and a constant-sample solid slice (1x1 clamped
+/// texel) vertically keeps their interior fingerprints invariant across target
+/// regions wholly inside them.
+#[test]
+fn sliding_flat_glass_and_solid_backdrop_keeps_interior_fingerprint() {
+    use std::hash::{DefaultHasher, Hasher};
+    let size = (W, H);
+    let region = [20, 20, 236, 70];
+    let ndc = record::ndc_from_target(W, H);
+    let solid_a = record::slice_blit(
+        &SliceBlit {
+            source: [31.5, 31.5, 32.5, 32.5],
+            destination: [0.0, 0.0, W as f64, 96.0],
+        },
+        (64, 64),
+        false,
+        &ndc,
+    );
+    let solid_b = record::slice_blit(
+        &SliceBlit {
+            source: [31.5, 31.5, 32.5, 32.5],
+            destination: [0.0, -10.0, W as f64, 110.0],
+        },
+        (64, 64),
+        false,
+        &ndc,
+    );
+    let ia = solid_a.constant_sample_interior(size).expect("solid_a interior");
+    let ib = solid_b.constant_sample_interior(size).expect("solid_b interior");
+    assert!(record::pixels_contain(ia, region));
+    assert!(record::pixels_contain(ib, region));
+    let mut ha = DefaultHasher::new();
+    let mut hb = DefaultHasher::new();
+    solid_a.hash_constant_sample(&mut ha);
+    solid_b.hash_constant_sample(&mut hb);
+    assert_eq!(ha.finish(), hb.finish(), "sliding solid slice must keep interior hash");
+
+    let mut mat_a = record::tests::glass_material([0.0, -20.0, W as f32, 108.0], [[8.0; 2]; 4]);
+    let mut mat_b = record::tests::glass_material([0.0, 0.0, W as f32, 128.0], [[8.0; 2]; 4]);
+    mat_a.sigma = [8.0, 8.0];
+    mat_b.sigma = [8.0, 8.0];
+    let mut ga = record::material(&mat_a, &record::tests::plain_local(), ClipSpan::default(), &Matrix3::IDENTITY, size)
+        .unwrap()
+        .unwrap();
+    let mut gb = record::material(&mat_b, &record::tests::plain_local(), ClipSpan::default(), &Matrix3::IDENTITY, size)
+        .unwrap()
+        .unwrap();
+    let whole_plan = ga.plan.with_region([0, 0, W as i32, H as i32], size).unwrap();
+    ga.glass.place_frost(&whole_plan, (64, 32));
+    gb.glass.place_frost(&whole_plan, (64, 32));
+    let fa = ga.glass.flat_interior_rect(&[]).expect("ga flat interior");
+    let fb = gb.glass.flat_interior_rect(&[]).expect("gb flat interior");
+    assert!(record::pixels_contain(fa, region));
+    assert!(record::pixels_contain(fb, region));
+    let mut hga = DefaultHasher::new();
+    let mut hgb = DefaultHasher::new();
+    ga.glass.hash_flat_interior(42, &mut hga);
+    gb.glass.hash_flat_interior(42, &mut hgb);
+    assert_eq!(hga.finish(), hgb.finish(), "sliding flat glass must keep interior hash");
 }
