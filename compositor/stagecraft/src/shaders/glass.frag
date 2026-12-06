@@ -35,6 +35,13 @@ void main() {
   // A turned blur's edge, antialiased over one physical pixel as
   // Impeller's analytic edges; before any branch, it takes derivatives.
   const float bounds = GLASS.shaped_blur != 0u ? edge(boundsDistance(v_target)) : 1.0;
+  // glass_shading.glsl uses explicit textureLod(..., 0.0) and analytic SDFs
+  // without derivatives, so pixels clipped out (e.g. outside a WaterReveal
+  // path) can skip all frost reads and lighting math safely.
+  if (clip <= 0.0 || bounds <= 0.0) {
+    frag_color = vec4(0.0);
+    return;
+  }
   const vec4 material = GLASS.mode == kModeGlass ? glass(v_target) : sampleFrost(v_target);
   // Frozen glass's overlay within the surface, over the faded material;
   // a no-op for every other material.

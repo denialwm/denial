@@ -1607,6 +1607,86 @@ impl Glass {
         ]
     }
 
+    /// `output_bounds` further intersected with the conservative target-pixel
+    /// bounding boxes of all axis-aligned clips (including path clips' outer
+    /// rects, padded by 2 px so 2x2 derivative quads near clip edges remain
+    /// intact).
+    pub(super) fn clipped_output_bounds(
+        &self,
+        clips: &[ClipRecord],
+        target: (u32, u32),
+    ) -> [i32; 4] {
+        let mut bounds = self.output_bounds(target);
+        if self.clip_count == 0 {
+            return bounds;
+        }
+        let start = self.clip_first as usize;
+        let Some(end) = start.checked_add(self.clip_count as usize) else {
+            return bounds;
+        };
+        let Some(run) = clips.get(start..end) else {
+            return bounds;
+        };
+        for clip in run {
+            let m = [clip.m0, clip.m1, clip.m2];
+            let mul = |row: usize, col: usize| {
+                m[row][0] * self.scene[0][col]
+                    + m[row][1] * self.scene[1][col]
+                    + m[row][2] * self.scene[2][col]
+            };
+            let t20 = mul(2, 0);
+            let t21 = mul(2, 1);
+            let t22 = mul(2, 2);
+            if t20.abs() > 1e-6 || t21.abs() > 1e-6 || t22 <= 1e-6 {
+                continue;
+            }
+            let inv_w = 1.0 / t22;
+            let t00 = mul(0, 0) * inv_w;
+            let t01 = mul(0, 1) * inv_w;
+            let t02 = mul(0, 2) * inv_w;
+            let t10 = mul(1, 0) * inv_w;
+            let t11 = mul(1, 1) * inv_w;
+            let t12 = mul(1, 2) * inv_w;
+            let upright =
+                t01.abs() <= 1e-6 && t10.abs() <= 1e-6 && t00.abs() > 1e-6 && t11.abs() > 1e-6;
+            let turned =
+                t00.abs() <= 1e-6 && t11.abs() <= 1e-6 && t01.abs() > 1e-6 && t10.abs() > 1e-6;
+            if !upright && !turned {
+                continue;
+            }
+            let [cl, ct, cr, cb] = clip.rect;
+            if cr <= cl || cb <= ct {
+                return [0, 0, 0, 0];
+            }
+            let (x0, x1, y0, y1) = if upright {
+                (
+                    (cl - t02) / t00,
+                    (cr - t02) / t00,
+                    (ct - t12) / t11,
+                    (cb - t12) / t11,
+                )
+            } else {
+                (
+                    (ct - t12) / t10,
+                    (cb - t12) / t10,
+                    (cl - t02) / t01,
+                    (cr - t02) / t01,
+                )
+            };
+            let clip_box = [
+                (x0.min(x1).floor() as i32 - 2).max(0),
+                (y0.min(y1).floor() as i32 - 2).max(0),
+                (x0.max(x1).ceil() as i32 + 2).min(target.0 as i32),
+                (y0.max(y1).ceil() as i32 + 2).min(target.1 as i32),
+            ];
+            bounds = pixels_intersect(bounds, clip_box);
+            if pixels_empty(bounds) {
+                return [0, 0, 0, 0];
+            }
+        }
+        bounds
+    }
+
     /// True when this material is an unclipped, unshaped plain blur eligible
     /// for a single `GlassFlat` draw.
     pub(super) fn is_plain_flat(&self) -> bool {

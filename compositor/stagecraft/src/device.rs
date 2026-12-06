@@ -3775,9 +3775,16 @@ impl Frame {
                 };
                 let draw_standalone_glass =
                     |record: u32, image: &Image, pass_area: vk::Rect2D, opaque_frost: bool| {
+                        let g = &glasses[record as usize];
+                        let clipped = intersect_rect(
+                            rect(g.clipped_output_bounds(clips, (width, height))),
+                            pass_area,
+                        );
+                        if empty(clipped) {
+                            return;
+                        }
                         push_images(image, false, None, None);
                         push_glass(record);
-                        let g = &glasses[record as usize];
                         let flat_pipeline = if opaque_frost && g.is_opaque_flat() {
                             glass_flat_opaque
                         } else {
@@ -3785,10 +3792,11 @@ impl Frame {
                         };
                         if g.is_plain_flat() {
                             use_pipeline(flat_pipeline);
+                            d.cmd_set_scissor(command, 0, &[clipped]);
                             d.cmd_draw(command, 4, 1, 0, record);
+                            d.cmd_set_scissor(command, 0, &[pass_area]);
                         } else if let Some(interior) = g.flat_interior_rect(clips) {
-                            let outer =
-                                intersect_rect(rect(g.output_bounds((width, height))), pass_area);
+                            let outer = clipped;
                             let inner = intersect_rect(rect(interior), outer);
                             if (inner.extent.width as u64) * (inner.extent.height as u64) >= 64 * 64
                             {
@@ -3819,11 +3827,15 @@ impl Frame {
                                 d.cmd_set_scissor(command, 0, &[pass_area]);
                             } else {
                                 use_pipeline(glass);
+                                d.cmd_set_scissor(command, 0, &[clipped]);
                                 d.cmd_draw(command, 4, 1, 0, record);
+                                d.cmd_set_scissor(command, 0, &[pass_area]);
                             }
                         } else {
                             use_pipeline(glass);
+                            d.cmd_set_scissor(command, 0, &[clipped]);
                             d.cmd_draw(command, 4, 1, 0, record);
+                            d.cmd_set_scissor(command, 0, &[pass_area]);
                         }
                         stamp(Some(gpu_timing::GLASS));
                     };
