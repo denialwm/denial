@@ -3248,7 +3248,7 @@ fn split_window_glass_flat_interior_matches_unsplit_window_glass() {
     .expect("visible material");
     assert!(
         draw_split
-            .window_glass_flat_interior(&behind.glass, rig.target.size)
+            .window_glass_flat_interior(&behind.glass, &[], rig.target.size)
             .is_some(),
         "large translucent glass window must use the WindowGlassFlat fast path"
     );
@@ -3283,8 +3283,14 @@ fn split_window_glass_flat_interior_matches_unsplit_window_glass() {
     };
     let split_pixels = read_target(&rig);
 
-    // Force unsplit `WindowGlass` with a full-screen clip on the window draw.
-    let clips_ref = [record::ClipRecord::rect([0.0, 0.0, W as f32, H as f32])];
+    // Force unsplit `WindowGlass` with a full-screen path clip on the window draw.
+    let edges_ref = [
+        [0.0, 0.0, W as f32, 0.0],
+        [W as f32, 0.0, W as f32, H as f32],
+        [W as f32, H as f32, 0.0, H as f32],
+        [0.0, H as f32, 0.0, 0.0],
+    ];
+    let clips_ref = [record::ClipRecord::path_clip([0.0, 0.0, W as f32, H as f32], 0, 4)];
     let draw_ref = record::window(
         &local,
         ClipSpan { first: 0, count: 1 },
@@ -3298,7 +3304,7 @@ fn split_window_glass_flat_interior_matches_unsplit_window_glass() {
     .with_glass(0);
     assert!(
         draw_ref
-            .window_glass_flat_interior(&behind.glass, rig.target.size)
+            .window_glass_flat_interior(&behind.glass, &clips_ref, rig.target.size)
             .is_none()
     );
     let (mut draws_ref, mut steps_ref) = scene(&rig, 1, false);
@@ -3332,7 +3338,7 @@ fn split_window_glass_flat_interior_matches_unsplit_window_glass() {
             &draws_ref,
             &[behind.glass],
             &clips_ref,
-            &[],
+            &edges_ref,
             &[],
             &steps_ref,
             &[],

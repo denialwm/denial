@@ -1,10 +1,10 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
-// Fast-path shader for the flat interior of an unclipped, ungraded,
-// axis-aligned translucent window over plain blur or glass: samples the
-// client surface and (only where translucent) the frost with the precomputed
-// affine color transform, without window/bevel SDFs, refraction, rim
-// lighting, clip loops, or 3D LUT grading.
+// Fast-path shader for the flat interior of an ungraded, axis-aligned
+// translucent window over plain blur or glass: samples the client surface (or
+// its backing strip) and (only where translucent) the frost with the
+// precomputed affine color transform, without window/bevel SDFs, refraction,
+// rim lighting, clip loops, or 3D LUT grading.
 #include "draw.glsl"
 #include "glass.glsl"
 
@@ -32,6 +32,16 @@ void main() {
     surface =
         textureLod(surface_texture, clamp(v_uv, limits.xy, limits.zw), 0.0) *
         draws[draw_idx].params.z;
+  } else {
+    const vec4 strip = draws[draw_idx].strip;
+    if (strip.z > strip.x && all(greaterThanEqual(v_uv, strip.xy)) &&
+        all(lessThan(v_uv, strip.zw))) {
+      surface = textureLod(
+                    surface_texture,
+                    vec2(draws[draw_idx].strip_u, draws[draw_idx].strip_v),
+                    0.0) *
+                draws[draw_idx].params.z;
+    }
   }
   if (surface.a > 0.0 &&
       surface.a > glasses[idx].alpha_threshold &&

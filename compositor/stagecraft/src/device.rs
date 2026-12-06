@@ -4024,6 +4024,7 @@ impl Frame {
                                 } else if let Some(interior) = draws[window.draw as usize]
                                     .window_glass_flat_interior(
                                         &glasses[material.record as usize],
+                                        clips,
                                         (width, height),
                                     )
                                 {
