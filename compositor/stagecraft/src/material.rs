@@ -57,14 +57,15 @@ impl Frost {
     }
 
     /// Whether `plan` can be made in these images: its final level fits, and
-    /// they hold no more than twice the room `with_room` would give it.
+    /// they either stay within a 512x512 (~1 MiB) floor or hold no more than
+    /// twice the room `with_room` would give it.
     pub(super) fn fits(&self, plan: &FrostPlan) -> bool {
         let (width, height) = plan.level_size(plan.levels() - 1);
         let (room_width, room_height) = room((width, height));
         let area = |(w, h): (u32, u32)| u64::from(w) * u64::from(h);
         width <= self.storage.0
             && height <= self.storage.1
-            && area(self.storage) <= 2 * area((room_width, room_height))
+            && area(self.storage) <= (512 * 512).max(2 * area((room_width, room_height)))
     }
 
     /// Texels the images hold: what the glass and blur passes map texture

@@ -356,8 +356,9 @@ impl Draw {
         if self.flags[0] != KIND_WINDOW
             || self.flags[2] != 1
             || self.params[3] != 0.0
-            || self.strip[2] > self.strip[0]
-            || self.ndc[2] != [0.0, 0.0, 1.0, 0.0]
+            || self.ndc[2][0] != 0.0
+            || self.ndc[2][1] != 0.0
+            || self.ndc[2][2] <= 0.0
             || glass.shaped_blur != 0
             || !glass.is_opaque_flat()
         {
@@ -367,6 +368,36 @@ impl Draw {
         let mut wt = self.window[1].max(self.content[1]);
         let mut wr = self.window[2].min(self.content[2]);
         let mut wb = self.window[3].min(self.content[3]);
+        // Confine the flat interior to the region where `v_uv` lies inside
+        // `self.coverage` (excluding any status-bar / resize backing strip,
+        // which stays on the border-strip `WindowGlass` path).
+        if self.uv_x[1] == 0.0 && self.uv_y[0] == 0.0 {
+            if self.uv_x[0] == 0.0 || self.uv_y[1] == 0.0 {
+                return None;
+            }
+            let lx0 = (self.coverage[0] - self.uv_x[2]) / self.uv_x[0];
+            let lx1 = (self.coverage[2] - self.uv_x[2]) / self.uv_x[0];
+            let ly0 = (self.coverage[1] - self.uv_y[2]) / self.uv_y[1];
+            let ly1 = (self.coverage[3] - self.uv_y[2]) / self.uv_y[1];
+            wl = wl.max(lx0.min(lx1));
+            wr = wr.min(lx0.max(lx1));
+            wt = wt.max(ly0.min(ly1));
+            wb = wb.min(ly0.max(ly1));
+        } else if self.uv_x[0] == 0.0 && self.uv_y[1] == 0.0 {
+            if self.uv_x[1] == 0.0 || self.uv_y[0] == 0.0 {
+                return None;
+            }
+            let ly0 = (self.coverage[0] - self.uv_x[2]) / self.uv_x[1];
+            let ly1 = (self.coverage[2] - self.uv_x[2]) / self.uv_x[1];
+            let lx0 = (self.coverage[1] - self.uv_y[2]) / self.uv_y[0];
+            let lx1 = (self.coverage[3] - self.uv_y[2]) / self.uv_y[0];
+            wl = wl.max(lx0.min(lx1));
+            wr = wr.min(lx0.max(lx1));
+            wt = wt.max(ly0.min(ly1));
+            wb = wb.min(ly0.max(ly1));
+        } else {
+            return None;
+        }
         if glass.has_material_bounds != 0 {
             wl = wl.max(glass.quad[0]);
             wt = wt.max(glass.quad[1]);
@@ -437,10 +468,10 @@ impl Draw {
         // inside `self.coverage`, so `window_glass_flat.frag` can omit the
         // per-pixel coverage and backing-strip branches.
         let (tw, th) = (target.0 as f32, target.1 as f32);
-        let [nx, ny, _] = self.ndc;
+        let [nx, ny, nw] = self.ndc;
         let to_local = |tx: f32, ty: f32| -> Option<(f32, f32)> {
-            let ndc_x = 2.0 * tx / tw - 1.0;
-            let ndc_y = 1.0 - 2.0 * ty / th;
+            let ndc_x = (2.0 * tx / tw - 1.0) * nw[2];
+            let ndc_y = (1.0 - 2.0 * ty / th) * nw[2];
             if nx[1] == 0.0 && ny[0] == 0.0 {
                 if nx[0] == 0.0 || ny[1] == 0.0 {
                     return None;

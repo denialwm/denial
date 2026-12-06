@@ -4158,3 +4158,193 @@ fn moving_sheet_expands_and_reuses_superset_frost_bit_identically() {
         "superset cached frost at asymmetric bottom rect must match cold render bit-for-bit"
     );
 }
+
+/// A fullscreen phone window with a top status-bar backing strip still takes
+/// `WindowGlassFlat` across its main body while the status-bar strip renders
+/// through the top border `WindowGlass` pass, matching unsplit `WindowGlass`
+/// bit-for-bit.
+#[test]
+#[ignore = "needs a GPU"]
+fn strip_window_glass_flat_body_matches_unsplit_reference() {
+    let mut rig = rig(2, false);
+    fill_with(&mut rig.slices[0].0, |x, y| {
+        if ((x / 8) + (y / 8)) % 2 == 0 {
+            [230, 70, 50, 255]
+        } else {
+            [40, 150, 225, 255]
+        }
+    });
+    fill_with(&mut rig.slices[1].0, |x, y| {
+        if y < 12 {
+            // Distinct top edge texels sampled by the status-bar strip.
+            [40, 20, 120, 140]
+        } else {
+            [((x * 3) % 180) as u8, ((y * 5) % 180) as u8, 100, 128]
+        }
+    });
+    let full_rect = Rect {
+        left: 0.0,
+        top: 0.0,
+        right: W as f32,
+        bottom: H as f32,
+    };
+    let presentation = denial_flutter_engine::ExternalTexturePresentation {
+        struct_size: std::mem::size_of::<denial_flutter_engine::ExternalTexturePresentation>(),
+        width: W as f64,
+        height: H as f64,
+        source: [0.0, 0.0, W as f64, (H - 16) as f64],
+        destination: [0.0, 16.0, W as f64, (H - 16) as f64],
+        background: [0.0, 0.0, W as f64, 16.0],
+        background_argb: 0,
+    };
+    let client = Arc::clone(&rig.slices[1].1);
+    let placement =
+        record::Placement::new(full_rect, client.size, Some(&presentation)).expect("strip placement");
+    assert!(placement.strip.is_some());
+    let style = denial_flutter_engine::scene::WindowStyle {
+        bounds: full_rect,
+        content_bounds: full_rect,
+        material_bounds: None,
+        radius: 12.0,
+        frame_color: 0,
+        direct_texture: true,
+    };
+    let local = record::tests::plain_local();
+    let mut glass_mat = record::tests::glass_material([0.0, 0.0, W as f32, H as f32], [[12.0; 2]; 4]);
+    glass_mat.sigma = [8.0, 8.0];
+    glass_mat.alpha_threshold = -1.0;
+    let behind = record::window_material(
+        &glass_mat,
+        None,
+        &local,
+        ClipSpan::default(),
+        &Matrix3::IDENTITY,
+        rig.target.size,
+    )
+    .expect("supported window material")
+    .expect("visible window material");
+    let draw_split = record::window(
+        &local,
+        ClipSpan::default(),
+        &record::ndc_from_target(W, H),
+        &style,
+        &Matrix3::IDENTITY,
+        1.0,
+        Some((&placement, client.size)),
+    )
+    .expect("split window draw")
+    .with_glass(0);
+    let interior = draw_split
+        .window_glass_flat_interior(&behind.glass, &[], rig.target.size)
+        .expect("phone window with status-bar strip must use WindowGlassFlat on its body");
+    assert!(
+        interior[1] >= 16,
+        "flat interior must stay below the 16px status-bar strip, got {interior:?}"
+    );
+    let frost = Arc::new(Frost::new(&rig.gpu, behind.plan).expect("frost"));
+    let (mut draws_split, mut steps_split) = scene(&rig, 1, false);
+    let idx = draws_split.len() as u32;
+    draws_split.push(draw_split);
+    steps_split.push(Step::Material(MaterialStep {
+        record: 0,
+        plan: behind.plan,
+        frost: Some(Arc::clone(&frost)),
+        fresh: true,
+        below: 0,
+        made: 0,
+        frozen: None,
+        shared_with_leader: None,
+        window: Some(WindowDraw {
+            draw: idx,
+            image: Arc::clone(&client),
+            look: Arc::clone(&rig.no_look),
+            nearest: true,
+            content: 0,
+            layers: None,
+            opaque_surface: None,
+        }),
+    }));
+    let mut frame = Frame::new(&rig.gpu).expect("frame");
+    submit_and_wait(&rig, &mut frame, &draws_split, &[behind.glass], &steps_split);
+    let read_target = |rig: &Rig| -> Vec<[u8; 4]> {
+        (0..H)
+            .flat_map(|y| (0..W).map(move |x| pixel(&rig.target_buffer, x, y)))
+            .collect()
+    };
+    let split_pixels = read_target(&rig);
+
+    // Reference: full-screen path clip forces unsplit blended `WindowGlass`.
+    let edges = [
+        [0.0, 0.0, W as f32, 0.0],
+        [W as f32, 0.0, W as f32, H as f32],
+        [W as f32, H as f32, 0.0, H as f32],
+        [0.0, H as f32, 0.0, 0.0],
+    ];
+    let clips_ref = [record::ClipRecord::path_clip(
+        [0.0, 0.0, W as f32, H as f32],
+        0,
+        4,
+    )];
+    let draw_ref = record::window(
+        &local,
+        ClipSpan { first: 0, count: 1 },
+        &record::ndc_from_target(W, H),
+        &style,
+        &Matrix3::IDENTITY,
+        1.0,
+        Some((&placement, client.size)),
+    )
+    .expect("ref window draw")
+    .with_glass(0);
+    let (mut draws_ref, mut steps_ref) = scene(&rig, 1, false);
+    let idx_ref = draws_ref.len() as u32;
+    draws_ref.push(draw_ref);
+    steps_ref.push(Step::Material(MaterialStep {
+        record: 0,
+        plan: behind.plan,
+        frost: Some(frost),
+        fresh: false,
+        below: 0,
+        made: 0,
+        frozen: None,
+        shared_with_leader: None,
+        window: Some(WindowDraw {
+            draw: idx_ref,
+            image: client,
+            look: Arc::clone(&rig.no_look),
+            nearest: true,
+            content: 0,
+            layers: None,
+            opaque_surface: None,
+        }),
+    }));
+    while !frame.idle() {
+        std::thread::yield_now();
+    }
+    let done = frame
+        .submit(
+            2,
+            &rig.target,
+            &draws_ref,
+            &[behind.glass],
+            &clips_ref,
+            &edges,
+            &[],
+            &steps_ref,
+            &[],
+            WHOLE,
+            0,
+            None,
+            None,
+            None,
+        )
+        .expect("submit ref strip window");
+    if let Some(done) = done {
+        assert!(wait_fd(done.as_fd(), 5000), "ref strip window timed out");
+    }
+    let ref_pixels = read_target(&rig);
+    assert_eq!(
+        split_pixels, ref_pixels,
+        "strip window WindowGlassFlat body + WindowGlass strip must match unsplit WindowGlass bit-for-bit"
+    );
+}
