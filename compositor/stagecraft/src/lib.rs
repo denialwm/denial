@@ -3660,6 +3660,7 @@ fn cull_after_frosts(staged: &mut Staged, size: (u32, u32)) {
                 .any(|&cover| record::pixels_contain(cover, bounds))
     };
     let mut above: Vec<[i32; 4]> = Vec::new();
+    let mut reads: Vec<[i32; 4]> = Vec::new();
     let mut steps = std::mem::take(&mut staged.steps);
     let mut kept = Vec::with_capacity(steps.len());
     while let Some(step) = steps.pop() {
@@ -3670,25 +3671,52 @@ fn cull_after_frosts(staged: &mut Staged, size: (u32, u32)) {
                     continue;
                 }
                 let mut shown = 0u32;
-                for index in batch.first..batch.first + batch.count {
+                let mut runs: Vec<(u32, u32)> = Vec::new();
+                let mut end = batch.first + batch.count;
+                for index in (batch.first..batch.first + batch.count).rev() {
                     let draw = &mut staged.draws[index as usize];
                     if is_covered(&above, draw.bounds(size)) {
                         draw.hide();
                         staged.culled_draws += 1;
                     } else {
                         shown += 1;
+                        if let Some(pieces) = visible_pieces(draw, size, &above, &reads) {
+                            let first = staged.draws.len() as u32;
+                            let draw = staged.draws[index as usize];
+                            staged.draws[index as usize] = draw.piece(pieces[0], size);
+                            staged
+                                .draws
+                                .extend(pieces[1..].iter().map(|&piece| draw.piece(piece, size)));
+                            staged.split_draws += 1;
+                            runs.push((index + 1, end - index - 1));
+                            runs.push((first, pieces.len() as u32 - 1));
+                            end = index + 1;
+                        }
                     }
                 }
+                runs.push((batch.first, end - batch.first));
                 if shown > 0 {
-                    kept.push(Step::Draws(batch));
+                    for (first, count) in runs.into_iter().filter(|&(_, count)| count > 0) {
+                        kept.push(Step::Draws(Batch {
+                            image: Arc::clone(&batch.image),
+                            look: Arc::clone(&batch.look),
+                            nearest: batch.nearest,
+                            first,
+                            count,
+                            content: batch.content,
+                            damage_tracked: batch.damage_tracked,
+                            layers: batch.layers.clone(),
+                        }));
+                    }
                 }
             }
             Step::Material(material) => {
                 if material.fresh && material.frozen.is_none() {
                     // Covers collected so far sit above this fresh frost, so
-                    // they must not hide draws that this frost needs to read.
+                    // they must not hide or split draws that this frost reads.
                     let region = material.plan.region;
                     above.retain(|&cover| !record::pixels_overlap(cover, region));
+                    reads.push(region);
                     kept.push(Step::Material(material));
                     continue;
                 }

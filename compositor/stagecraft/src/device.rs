@@ -86,6 +86,8 @@ pub(super) enum Program {
     ComposeSingle,
     /// Unclipped, ungraded single-instance slice or texture draw.
     SliceSimple,
+    /// Unclipped, ungraded multi-instance slice or texture batch.
+    SliceSimpleBatch,
     /// A window over its material: the client and the frost in one draw.
     WindowGlass,
     /// `WindowGlass` with blending disabled when output alpha is guaranteed 1.
@@ -101,10 +103,11 @@ pub(super) enum Program {
 }
 
 impl Program {
-    pub(super) const ALL: [Self; 14] = [
+    pub(super) const ALL: [Self; 15] = [
         Self::Compose,
         Self::ComposeSingle,
         Self::SliceSimple,
+        Self::SliceSimpleBatch,
         Self::Glass,
         Self::GlassFlat,
         Self::GlassFlatOpaque,
@@ -131,6 +134,10 @@ impl Program {
             Self::SliceSimple => (
                 include_bytes!("shaders/slice_simple.vert.spv"),
                 include_bytes!("shaders/slice_simple.frag.spv"),
+            ),
+            Self::SliceSimpleBatch => (
+                include_bytes!("shaders/slice_simple_batch.vert.spv"),
+                include_bytes!("shaders/slice_simple_batch.frag.spv"),
             ),
             Self::Glass => (
                 include_bytes!("shaders/glass.vert.spv"),
@@ -2227,6 +2234,7 @@ struct Pipelines {
     compose: vk::Pipeline,
     compose_single: vk::Pipeline,
     slice_simple: vk::Pipeline,
+    slice_simple_batch: vk::Pipeline,
     glass: vk::Pipeline,
     glass_flat: vk::Pipeline,
     glass_flat_opaque: vk::Pipeline,
@@ -3244,6 +3252,7 @@ impl Frame {
                 compose: gpu.pipeline(Program::Compose, format)?,
                 compose_single: gpu.pipeline(Program::ComposeSingle, format)?,
                 slice_simple: gpu.pipeline(Program::SliceSimple, format)?,
+                slice_simple_batch: gpu.pipeline(Program::SliceSimpleBatch, format)?,
                 glass: gpu.pipeline(Program::Glass, format)?,
                 glass_flat: gpu.pipeline(Program::GlassFlat, format)?,
                 glass_flat_opaque: gpu.pipeline(Program::GlassFlatOpaque, format)?,
@@ -3740,6 +3749,7 @@ impl Frame {
                     compose,
                     compose_single,
                     slice_simple,
+                    slice_simple_batch,
                     glass,
                     glass_flat,
                     glass_flat_opaque,
@@ -3997,6 +4007,11 @@ impl Frame {
                                     into.format,
                                     &batch.image,
                                 )?,
+                                None if (first..first + count)
+                                    .all(|i| draws[i as usize].is_simple_slice()) =>
+                                {
+                                    slice_simple_batch
+                                }
                                 None => compose,
                             });
                         }

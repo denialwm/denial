@@ -4348,3 +4348,75 @@ fn strip_window_glass_flat_body_matches_unsplit_reference() {
         "strip window WindowGlassFlat body + WindowGlass strip must match unsplit WindowGlass bit-for-bit"
     );
 }
+
+/// A partially-covered background draw beneath an asymmetric cached-frost
+/// opaque glass sheet is split by `cull_after_frosts` into its visible pieces
+/// (and drawn through `SliceSimpleBatch` when multi-rect), matching the
+/// unsplit render bit-for-bit.
+#[test]
+#[ignore = "needs a GPU"]
+fn cull_after_frosts_splits_draw_behind_asymmetric_cached_glass_bit_identically() {
+    let mut rig = rig(1, false);
+    fill_with(&mut rig.slices[0].0, |x, y| {
+        [
+            ((x * 3 + y) % 256) as u8,
+            ((y * 5 + 40) % 256) as u8,
+            ((x + y * 2) % 256) as u8,
+            255,
+        ]
+    });
+    // Asymmetric glass sheet covering the top ~84% of the target (flat interior > MIN_SPARED).
+    let mut mat = record::tests::glass_material([0.0, 0.0, W as f32, 108.0], [[4.0; 2]; 4]);
+    mat.sigma = [8.0, 8.0];
+    if let Some(glass) = mat.glass.as_mut() {
+        glass.thickness = 4.0;
+    }
+    let draw = record::material(
+        &mat,
+        &record::tests::plain_local(),
+        ClipSpan::default(),
+        &Matrix3::IDENTITY,
+        rig.target.size,
+    )
+    .expect("supported material")
+    .expect("visible material");
+    let frost = Arc::new(Frost::new(&rig.gpu, draw.plan).expect("frost"));
+
+    // First frame builds the frost cleanly.
+    let (draws_init, steps_init) = steps_with(&rig, &draw, &frost, true);
+    let mut frame = Frame::new(&rig.gpu).expect("frame");
+    submit_and_wait(&rig, &mut frame, &draws_init, &[draw.glass], &steps_init);
+    let read_target = |rig: &Rig| -> Vec<[u8; 4]> {
+        (0..H)
+            .flat_map(|y| (0..W).map(move |x| pixel(&rig.target_buffer, x, y)))
+            .collect()
+    };
+    let ref_pixels = read_target(&rig);
+
+    // Second frame reuses the cached frost (fresh = false) and runs
+    // `cull_after_frosts`, which must split the background draw around the
+    // asymmetric top glass sheet's flat interior.
+    let (draws_cached, steps_cached) = steps_with(&rig, &draw, &frost, false);
+    let mut staged = empty_staged(1);
+    staged.draws = draws_cached;
+    staged.glasses.push(draw.glass);
+    staged.outputs.push(draw.output);
+    staged.steps = steps_cached;
+    super::cull_after_frosts(&mut staged, rig.target.size);
+    assert!(
+        staged.split_draws >= 1,
+        "cull_after_frosts must split the full-screen background draw around the asymmetric top glass cover"
+    );
+    submit_and_wait(
+        &rig,
+        &mut frame,
+        &staged.draws,
+        &staged.glasses,
+        &staged.steps,
+    );
+    let split_pixels = read_target(&rig);
+    assert_eq!(
+        split_pixels, ref_pixels,
+        "cull_after_frosts split background draw + SliceSimpleBatch must match unsplit render bit-for-bit"
+    );
+}
