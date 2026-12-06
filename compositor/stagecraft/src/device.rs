@@ -74,12 +74,16 @@ pub(super) enum Program {
     Compose,
     /// A material's frost, plain or as glass.
     Glass,
+    /// Unclipped plain blur or flat interior of an axis-aligned glass surface.
+    GlassFlat,
     /// One direction of the frost's Gaussian; renders frost images.
     Blur,
     /// Multi-level box downsample from the target into a frost's final level.
     Downsample,
     /// Single-instance `Compose`: reads `draws[pass.draw]` in the preamble.
     ComposeSingle,
+    /// Unclipped, ungraded single-instance slice or texture draw.
+    SliceSimple,
     /// A window over its material: the client and the frost in one draw.
     WindowGlass,
     /// `Compose` for a native window drawn from its layers (`Layers`).
@@ -89,10 +93,12 @@ pub(super) enum Program {
 }
 
 impl Program {
-    pub(super) const ALL: [Self; 8] = [
+    pub(super) const ALL: [Self; 10] = [
         Self::Compose,
         Self::ComposeSingle,
+        Self::SliceSimple,
         Self::Glass,
+        Self::GlassFlat,
         Self::Blur,
         Self::Downsample,
         Self::WindowGlass,
@@ -110,9 +116,17 @@ impl Program {
                 include_bytes!("shaders/window_glass.vert.spv"),
                 include_bytes!("shaders/compose_single.frag.spv"),
             ),
+            Self::SliceSimple => (
+                include_bytes!("shaders/window_glass.vert.spv"),
+                include_bytes!("shaders/slice_simple.frag.spv"),
+            ),
             Self::Glass => (
                 include_bytes!("shaders/glass.vert.spv"),
                 include_bytes!("shaders/glass.frag.spv"),
+            ),
+            Self::GlassFlat => (
+                include_bytes!("shaders/glass.vert.spv"),
+                include_bytes!("shaders/glass_flat.frag.spv"),
             ),
             Self::Blur => (
                 include_bytes!("shaders/blur.vert.spv"),
@@ -502,7 +516,7 @@ pub(super) struct GpuInner {
     /// blur push constants.
     pub(super) layout: vk::PipelineLayout,
     /// Vertex and fragment module per program, in `Program::ALL` order.
-    modules: [(vk::ShaderModule, vk::ShaderModule); 8],
+    modules: [(vk::ShaderModule, vk::ShaderModule); Program::ALL.len()],
     /// Nearest, linear.
     pub(super) samplers: [vk::Sampler; 2],
     command_pool: vk::CommandPool,
@@ -862,7 +876,7 @@ impl Gpu {
             draws_layout: vk::DescriptorSetLayout::null(),
             image_layout: vk::DescriptorSetLayout::null(),
             layout: vk::PipelineLayout::null(),
-            modules: [(vk::ShaderModule::null(), vk::ShaderModule::null()); 8],
+            modules: [(vk::ShaderModule::null(), vk::ShaderModule::null()); Program::ALL.len()],
             samplers: [vk::Sampler::null(); 2],
             command_pool: vk::CommandPool::null(),
             descriptor_pool: vk::DescriptorPool::null(),
@@ -2185,7 +2199,9 @@ pub(super) struct Repair<'a> {
 struct Pipelines {
     compose: vk::Pipeline,
     compose_single: vk::Pipeline,
+    slice_simple: vk::Pipeline,
     glass: vk::Pipeline,
+    glass_flat: vk::Pipeline,
     window_glass: vk::Pipeline,
     compose_layered: vk::Pipeline,
     window_glass_layered: vk::Pipeline,
@@ -3170,7 +3186,9 @@ impl Frame {
             Ok(Pipelines {
                 compose: gpu.pipeline(Program::Compose, format)?,
                 compose_single: gpu.pipeline(Program::ComposeSingle, format)?,
+                slice_simple: gpu.pipeline(Program::SliceSimple, format)?,
                 glass: gpu.pipeline(Program::Glass, format)?,
+                glass_flat: gpu.pipeline(Program::GlassFlat, format)?,
                 window_glass: gpu.pipeline(Program::WindowGlass, format)?,
                 // Made when a frame first draws a window from its layers.
                 compose_layered: match layered {
@@ -3644,12 +3662,15 @@ impl Frame {
                 let &Pipelines {
                     compose,
                     compose_single,
+                    slice_simple,
                     glass,
+                    glass_flat,
                     window_glass,
                     compose_layered,
                     window_glass_layered,
                 } = pipelines;
                 begin(into, area, vk::AttachmentLoadOp::CLEAR);
+                let mut pass_area = area;
                 let mut rendering = true;
                 pipeline.set(vk::Pipeline::null());
                 let mut bound: Option<(vk::ImageView, bool, vk::ImageView)> = None;
@@ -3736,6 +3757,53 @@ impl Frame {
                         None => vk::Rect2D::default(),
                     }
                 };
+                let draw_standalone_glass = |record: u32, image: &Image, pass_area: vk::Rect2D| {
+                    push_images(image, false, None, None);
+                    push_glass(record);
+                    let g = &glasses[record as usize];
+                    if g.is_plain_flat() {
+                        use_pipeline(glass_flat);
+                        d.cmd_draw(command, 4, 1, 0, record);
+                    } else if let Some(interior) = g.flat_interior_rect() {
+                        let outer =
+                            intersect_rect(rect(g.output_bounds((width, height))), pass_area);
+                        let inner = intersect_rect(rect(interior), outer);
+                        if (inner.extent.width as u64) * (inner.extent.height as u64) >= 64 * 64 {
+                            let ox0 = outer.offset.x;
+                            let oy0 = outer.offset.y;
+                            let ox1 = ox0 + outer.extent.width as i32;
+                            let oy1 = oy0 + outer.extent.height as i32;
+                            let ix0 = inner.offset.x;
+                            let iy0 = inner.offset.y;
+                            let ix1 = ix0 + inner.extent.width as i32;
+                            let iy1 = iy0 + inner.extent.height as i32;
+                            use_pipeline(glass_flat);
+                            d.cmd_set_scissor(command, 0, &[inner]);
+                            d.cmd_draw(command, 4, 1, 0, record);
+                            let strips = [
+                                rect([ox0, oy0, ox1, iy0]),
+                                rect([ox0, iy1, ox1, oy1]),
+                                rect([ox0, iy0, ix0, iy1]),
+                                rect([ix1, iy0, ox1, iy1]),
+                            ];
+                            for strip in strips {
+                                if !empty(strip) {
+                                    use_pipeline(glass);
+                                    d.cmd_set_scissor(command, 0, &[strip]);
+                                    d.cmd_draw(command, 4, 1, 0, record);
+                                }
+                            }
+                            d.cmd_set_scissor(command, 0, &[pass_area]);
+                        } else {
+                            use_pipeline(glass);
+                            d.cmd_draw(command, 4, 1, 0, record);
+                        }
+                    } else {
+                        use_pipeline(glass);
+                        d.cmd_draw(command, 4, 1, 0, record);
+                    }
+                    stamp(Some(gpu_timing::GLASS));
+                };
                 for (step_index, step) in steps.iter().enumerate() {
                     if let Step::Draws(batch) = step {
                         reached |= batch.first + batch.count >= from;
@@ -3766,6 +3834,9 @@ impl Frame {
                                             into.format,
                                             &batch.image,
                                         )?,
+                                        None if draws[first as usize].is_simple_slice() => {
+                                            slice_simple
+                                        }
                                         None => compose_single,
                                     });
                                     push_glass(first);
@@ -3807,11 +3878,7 @@ impl Frame {
                                 continue;
                             }
                             bound = None;
-                            use_pipeline(glass);
-                            push_images(image, false, None, None);
-                            push_glass(*record);
-                            d.cmd_draw(command, 4, 1, 0, *record);
-                            stamp(Some(gpu_timing::GLASS));
+                            draw_standalone_glass(*record, image, pass_area);
                         }
                         Step::Material(material) => {
                             let Some(frost) = &material.frost else {
@@ -3874,6 +3941,7 @@ impl Frame {
                                 let load_area = segment_area(step_index, &frost_done);
                                 if !empty(load_area) {
                                     begin(into, load_area, vk::AttachmentLoadOp::LOAD);
+                                    pass_area = load_area;
                                     rendering = true;
                                 }
                             }
@@ -3906,11 +3974,7 @@ impl Frame {
                                 d.cmd_draw(command, 4, 1, 0, window.draw);
                                 stamp(Some(gpu_timing::WINDOW_GLASS));
                             } else {
-                                use_pipeline(glass);
-                                push_images(&frost.tile, false, None, None);
-                                push_glass(material.record);
-                                d.cmd_draw(command, 4, 1, 0, material.record);
-                                stamp(Some(gpu_timing::GLASS));
+                                draw_standalone_glass(material.record, &frost.tile, pass_area);
                             }
                         }
                     }

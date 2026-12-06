@@ -35,6 +35,7 @@ pub(super) struct Frost {
 
 impl Frost {
     /// Images exactly `plan`'s final level size.
+    #[cfg(test)]
     pub(super) fn new(gpu: &Gpu, plan: FrostPlan) -> Result<Self> {
         Self::holding(gpu, plan.level_size(plan.levels() - 1))
     }

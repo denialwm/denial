@@ -36,6 +36,21 @@ pub(super) struct ClipRecord {
     path: [u32; 4],
 }
 
+#[cfg(test)]
+impl ClipRecord {
+    pub(super) fn rect(rect: [f32; 4]) -> Self {
+        Self {
+            m0: [1.0, 0.0, 0.0, 0.0],
+            m1: [0.0, 1.0, 0.0, 0.0],
+            m2: [0.0, 0.0, 1.0, 0.0],
+            rect,
+            radii_top: [0.0; 4],
+            radii_bottom: [0.0; 4],
+            path: [0; 4],
+        }
+    }
+}
+
 /// One draw; std430 layout of `Draw` in `shaders/draw.glsl`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -269,6 +284,16 @@ impl Draw {
     /// What the draw shows: `KIND_SLICE`, `KIND_TEXTURE` or `KIND_WINDOW`.
     pub(super) fn kind(&self) -> u32 {
         self.flags[0]
+    }
+
+    /// True when this draw is an unclipped, ungraded slice or texture without
+    /// a backing strip or merged-window bounds test, eligible for `SliceSimple`.
+    pub(super) fn is_simple_slice(&self) -> bool {
+        (self.flags[0] == KIND_SLICE || self.flags[0] == KIND_TEXTURE)
+            && self.flags[1] == 0
+            && self.flags[2] == 0
+            && self.params[3] == 0.0
+            && self.strip[2] <= self.strip[0]
     }
 
     /// Whether `hide` left it out.
@@ -1368,6 +1393,77 @@ impl Glass {
         ]
     }
 
+    /// True when this material is an unclipped, unshaped plain blur eligible
+    /// for a single `GlassFlat` draw.
+    pub(super) fn is_plain_flat(&self) -> bool {
+        self.mode != MODE_GLASS && self.clip_count == 0 && self.shaped_blur == 0
+    }
+
+    /// Integer target-pixel rectangle strictly inside an unclipped axis-aligned
+    /// glass material's flat interior (no refraction, rim light or edge AA),
+    /// eligible for `GlassFlat` while up to four disjoint border strips use
+    /// full `Glass`. Returns `None` when the interior is too small to amortize
+    /// the extra border draws or the material is clipped/rotated.
+    pub(super) fn flat_interior_rect(&self) -> Option<[i32; 4]> {
+        if self.mode != MODE_GLASS || self.clip_count != 0 || self.shaped_blur != 0 {
+            return None;
+        }
+        let ax = self.to_material0[0];
+        let ay = self.to_material1[1];
+        if self.to_material0[1].abs() > 1e-6
+            || self.to_material1[0].abs() > 1e-6
+            || ax.abs() <= 1e-6
+            || ay.abs() <= 1e-6
+        {
+            return None;
+        }
+        let [ix, iy, rx, ry] = self.interior;
+        if ix <= 0.0 || iy <= 0.0 {
+            return None;
+        }
+        // The cross-shaped flat interior satisfies |dx| <= ix, |dy| <= iy, and
+        // (|dx| <= rx || |dy| <= ry). Pick whichever axis-aligned rectangle
+        // inscribed in that cross has larger area.
+        let (hx_a, hy_a) = (ix.min(rx), iy);
+        let (hx_b, hy_b) = (ix, iy.min(ry));
+        let area_a = if hx_a > 0.0 && hy_a > 0.0 {
+            hx_a * hy_a
+        } else {
+            0.0
+        };
+        let area_b = if hx_b > 0.0 && hy_b > 0.0 {
+            hx_b * hy_b
+        } else {
+            0.0
+        };
+        let (hw, hh) = if area_b > area_a {
+            (hx_b, hy_b)
+        } else {
+            (hx_a, hy_a)
+        };
+        if hw <= 0.0 || hh <= 0.0 {
+            return None;
+        }
+        let cx = self.half_size_light[0];
+        let cy = self.half_size_light[1];
+        let bx = self.to_material0[2];
+        let by = self.to_material1[2];
+        let tx0 = (cx - hw - bx) / ax;
+        let tx1 = (cx + hw - bx) / ax;
+        let ty0 = (cy - hh - by) / ay;
+        let ty1 = (cy + hh - by) / ay;
+        let left = tx0.min(tx1).max(self.quad[0]).ceil() as i32;
+        let right = tx0.max(tx1).min(self.quad[2]).floor() as i32;
+        let top = ty0.min(ty1).max(self.quad[1]).ceil() as i32;
+        let bottom = ty0.max(ty1).min(self.quad[3]).floor() as i32;
+        let w = right - left;
+        let h = bottom - top;
+        if w <= 0 || h <= 0 || (w as i64) * (h as i64) < 64 * 64 {
+            return None;
+        }
+        Some([left, top, right, bottom])
+    }
+
     /// Feeds everything that decides the glass's pixels but its frost into
     /// `state`: the record and its clips.
     pub(super) fn hash_into(
@@ -1917,6 +2013,7 @@ fn material_over(
         normal_transform: affine.normal_transform(),
         shaped_blur: u32::from(!window && !axis_aligned),
         material_opacity: 1.0,
+        color_identity: 1,
         ..Glass::default()
     };
     // Refraction looks inward across the whole surface, so glass frosts its

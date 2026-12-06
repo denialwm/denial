@@ -2968,3 +2968,87 @@ fn grouped_materials_share_one_frost() {
     let mut frame = Frame::new(&rig.gpu).expect("frame");
     submit_and_wait(&rig, &mut frame, &staged.draws, &staged.glasses, &staged.steps);
 }
+
+/// Splitting an unclipped axis-aligned glass surface into its flat interior
+/// (`GlassFlat`) plus four disjoint border strips (`Glass`) produces the exact
+/// same pixels as drawing the whole glass with `Glass`.
+#[test]
+#[ignore = "needs a GPU"]
+fn split_glass_flat_interior_matches_unsplit_glass() {
+    let mut rig = rig(1, false);
+    fill_with(&mut rig.slices[0].0, |x, y| {
+        if ((x / 8) + (y / 8)) % 2 == 0 {
+            [210, 80, 140, 255]
+        } else {
+            [50, 160, 230, 255]
+        }
+    });
+    let material = record::tests::glass_material(
+        [16.0, 12.0, 240.0, 116.0],
+        [[14.0; 2]; 4],
+    );
+    let draw = record::material(
+        &material,
+        &record::tests::plain_local(),
+        ClipSpan::default(),
+        &Matrix3::IDENTITY,
+        rig.target.size,
+    )
+    .expect("supported material")
+    .expect("visible material");
+    assert!(
+        draw.glass.flat_interior_rect().is_some(),
+        "large axis-aligned glass must use the GlassFlat interior fast path"
+    );
+    let frost = Arc::new(Frost::new(&rig.gpu, draw.plan).expect("frost"));
+    let (draws, steps) = steps_with(&rig, &draw, &frost, true);
+    let mut frame = Frame::new(&rig.gpu).expect("frame");
+    submit_and_wait(&rig, &mut frame, &draws, &[draw.glass], &steps);
+    let read_target = |rig: &Rig| -> Vec<[u8; 4]> {
+        (0..H)
+            .flat_map(|y| (0..W).map(move |x| pixel(&rig.target_buffer, x, y)))
+            .collect()
+    };
+    let split_pixels = read_target(&rig);
+
+    // Force the unsplit `Glass` shader on the exact same geometry by attaching
+    // a full-screen rect clip (coverage 1.0 everywhere).
+    let clips = [record::ClipRecord::rect([0.0, 0.0, W as f32, H as f32])];
+    let draw_ref = record::material(
+        &material,
+        &record::tests::plain_local(),
+        ClipSpan { first: 0, count: 1 },
+        &Matrix3::IDENTITY,
+        rig.target.size,
+    )
+    .expect("supported material")
+    .expect("visible material");
+    assert!(draw_ref.glass.flat_interior_rect().is_none());
+    let (_, steps_ref) = steps_with(&rig, &draw_ref, &frost, false);
+    while !frame.idle() {
+        std::thread::yield_now();
+    }
+    let done = frame
+        .submit(
+            2,
+            &rig.target,
+            &draws,
+            &[draw_ref.glass],
+            &clips,
+            &[],
+            &[],
+            &steps_ref,
+            &[],
+            WHOLE,
+            0,
+            None,
+            None,
+            None,
+        )
+        .expect("submit unsplit");
+    if let Some(done) = done {
+        assert!(wait_fd(done.as_fd(), 5000), "unsplit submission did not complete");
+    }
+    let ref_pixels = read_target(&rig);
+    assert_eq!(split_pixels, ref_pixels, "GlassFlat split must be bit-identical to Glass");
+}
