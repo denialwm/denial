@@ -3072,20 +3072,35 @@ impl FrostPlan {
     }
 
     /// Whether `self` and `other` share the same blur kernel so their frosts
-    /// can be computed once over the union of their regions.
+    /// can be computed once over the union of their regions or reused across
+    /// subtle scale animations. Full-res blurs (`halvings == 0`) stay exact;
+    /// downscaled blurs (`halvings >= 1`, 1/2..1/16 scale) tolerate up to 0.15
+    /// downscaled texels of sigma drift (< 1 LSB in 8-bit frosts) so scaled
+    /// cards do not re-blur full-screen backdrops every frame.
     pub(super) fn same_blur(&self, other: &Self) -> bool {
-        self.halvings == other.halvings
-            && (self.sigma[0] - other.sigma[0]).abs() < 1e-4
-            && (self.sigma[1] - other.sigma[1]).abs() < 1e-4
-            && self.radius == other.radius
+        if self.halvings != other.halvings {
+            return false;
+        }
+        if self.halvings == 0 {
+            return (self.sigma[0] - other.sigma[0]).abs() < 1e-4
+                && (self.sigma[1] - other.sigma[1]).abs() < 1e-4
+                && self.radius == other.radius;
+        }
+        (self.sigma[0] - other.sigma[0]).abs() <= 0.15
+            && (self.sigma[1] - other.sigma[1]).abs() <= 0.15
+            && (self.radius[0] - other.radius[0]).abs() <= 1.0
+            && (self.radius[1] - other.radius[1]).abs() <= 1.0
     }
 
     /// Whether `self` and `other` requested the same target-pixel blur
     /// strength, independent of edge-clamped tile dimensions.
     pub(super) fn same_raw_blur(&self, other: &Self) -> bool {
-        self.halvings == other.halvings
-            && (self.raw_sigma[0] - other.raw_sigma[0]).abs() < 1e-3
-            && (self.raw_sigma[1] - other.raw_sigma[1]).abs() < 1e-3
+        if self.halvings != other.halvings {
+            return false;
+        }
+        let tol = if self.halvings == 0 { 1e-3 } else { 1.0 };
+        (self.raw_sigma[0] - other.raw_sigma[0]).abs() <= tol
+            && (self.raw_sigma[1] - other.raw_sigma[1]).abs() <= tol
     }
 
     /// Whether a non-exact frost rendered for `self` produces identical blurred

@@ -2599,26 +2599,35 @@ impl SceneComposer {
                     // region moved or grew over a static backdrop, expand the frost
                     // once to the whole output so the rest of the slide/swipe reuses
                     // it via the superset path above (subregion snapshots keep it
-                    // immune to unrelated outside animations).
+                    // immune to unrelated outside animations). Also keep an already
+                    // full-output plan instead of shrinking back to a sliver and
+                    // ping-ponging on the very next frame.
                     let mut expanded = false;
+                    let full_region = [0, 0, size.0 as i32, size.1 as i32];
                     if superset_ok
                         && material.plan.halvings >= 1
                         && let Some(cached) = cached
                         && !cached.stale
                         && cached.plan.same_blur(&material.plan)
-                        && !cached.plan.covers(&material.plan)
                     {
-                        let (old_below, old_damaged, old_below_changed, _) =
-                            below_for(cached.plan.region);
-                        if !old_below_changed
-                            && is_unchanged(cached, old_below, old_damaged)
-                            && let Some(whole_plan) = material
-                                .plan
-                                .with_region([0, 0, size.0 as i32, size.1 as i32], size)
+                        if cached.plan.region == full_region
+                            && let Some(whole_plan) = material.plan.with_region(full_region, size)
                             && whole_plan.covers(&material.plan)
                         {
                             material.plan = whole_plan;
                             expanded = true;
+                        } else if !cached.plan.covers(&material.plan) {
+                            let (old_below, old_damaged, old_below_changed, _) =
+                                below_for(cached.plan.region);
+                            if !old_below_changed
+                                && is_unchanged(cached, old_below, old_damaged)
+                                && let Some(whole_plan) =
+                                    material.plan.with_region(full_region, size)
+                                && whole_plan.covers(&material.plan)
+                            {
+                                material.plan = whole_plan;
+                                expanded = true;
+                            }
                         }
                     }
                     let (below, damaged, below_changed, cur_dim) = below_for(material.plan.region);

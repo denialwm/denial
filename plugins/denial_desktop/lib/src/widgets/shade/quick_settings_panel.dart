@@ -132,9 +132,12 @@ class QuickSettingsShade extends ConsumerWidget {
                     _FullScreenShade(
                       progress: contents,
                       slide: sheet == null ? null : progress,
-                      // Notifications scroll over the status row. It turns
-                      // into the shade's header in place, or comes down on
-                      // the sheet already open.
+                      // Notifications scroll over the status row, so it stays
+                      // beneath them on the notifications page; on quick
+                      // settings nothing overlaps the header, so painting it
+                      // above keeps its sliding glyphs out of the tiles'
+                      // BackdropGroup frost hash during shade motion.
+                      headerAboveChild: page == ShadePage.quickSettings,
                       header: ShadeHeaderStatusLayer(progress: contents),
                       child: Focus(
                         autofocus: active,
@@ -207,14 +210,17 @@ class _FullScreenShade extends StatefulWidget {
     required this.progress,
     required this.header,
     required this.child,
+    this.headerAboveChild = false,
     this.slide,
   });
 
   final Animation<double> progress;
 
-  /// Drawn over the shade's material, beneath [child].
+  /// Drawn over the shade's material, beneath [child] unless
+  /// [headerAboveChild] is set (quick settings, where nothing overlaps it).
   final Widget header;
   final Widget child;
+  final bool headerAboveChild;
 
   /// Moves the material and [child] down as one sheet, from above the
   /// screen at 0 to covering it at 1. The [header] stays in place.
@@ -442,8 +448,9 @@ class _FullScreenShadeState extends State<_FullScreenShade> {
                 borderRadius: radius,
                 child: glass(background, radius),
               ),
-              header,
+              if (!widget.headerAboveChild) header,
               child,
+              if (widget.headerAboveChild) header,
             ],
           ),
         ),
@@ -458,8 +465,9 @@ class _FullScreenShadeState extends State<_FullScreenShade> {
             fit: StackFit.expand,
             children: [
               Positioned.fill(child: background),
-              header,
+              if (!widget.headerAboveChild) header,
               child,
+              if (widget.headerAboveChild) header,
             ],
           ),
           BorderRadius.zero,

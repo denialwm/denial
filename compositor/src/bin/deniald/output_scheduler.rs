@@ -56,23 +56,11 @@ static NEXT_READY_FENCE_TOKEN: AtomicU64 = AtomicU64::new(1);
 fn kms_submit_lead(blanking: Duration, nominal_interval: Duration) -> Duration {
     // A progressive DRM timestamp can name the end of blanking, while the
     // driver's atomic latch closes earlier. Reserve 1 ms before the earliest
-    // mode-bounded blanking edge for the nonblocking atomic ioctl (direct
-    // scanout keeps this tight so late client commits can still land). Never
-    // approach the preceding opportunity, including on very high refresh
-    // outputs.
+    // mode-bounded blanking edge for the nonblocking atomic ioctl (composed
+    // frames with IN_FENCE_FD let the kernel wait on the GPU up to hardware
+    // latch). Never approach the preceding opportunity, including on very high
+    // refresh outputs.
     Duration::from_millis(1)
-        .saturating_add(blanking)
-        .min(nominal_interval / 2)
-}
-
-fn composed_kms_submit_lead(blanking: Duration, nominal_interval: Duration) -> Duration {
-    // Composed frames have already finished CPU staging and pass their render
-    // fence to KMS via IN_FENCE_FD, so holding them until target - 1 ms only
-    // risks missing drivers with earlier atomic/CMDQ latch cutoffs (such as
-    // mediatek-drm) or timer wake jitter. Submit up to 4 ms (+ blanking)
-    // before target, capped at half a refresh so we never reach the preceding
-    // vblank edge.
-    Duration::from_millis(4)
         .saturating_add(blanking)
         .min(nominal_interval / 2)
 }
@@ -2351,14 +2339,10 @@ impl OutputScheduler {
                 .get(&scanouts[pipeline.scanout_index].output.crtc)
                 .map(|timing| timing.blanking_limit)
                 .unwrap_or_default();
+            let submit_lead = kms_submit_lead(blanking, frame.request.tick.nominal_interval);
             let queued_at = frame.delivery.is_some().then(Instant::now);
             let hardware = frame.request.hardware_cursor();
             let direct = frame.direct.as_ref().map(DirectHold::commit);
-            let submit_lead = if direct.is_some() {
-                kms_submit_lead(blanking, frame.request.tick.nominal_interval)
-            } else {
-                composed_kms_submit_lead(blanking, frame.request.tick.nominal_interval)
-            };
             let base = match &direct {
                 Some(direct) => pipeline.request.with_primary(direct.source, direct.colour),
                 None => pipeline.request.clone(),
