@@ -4200,7 +4200,7 @@ impl Frame {
                                 && (if g.is_plain_flat() {
                                     g.plain_flat_cover((width, height))
                                 } else {
-                                    g.flat_interior_rect(clips)
+                                    g.flat_interior_rect_with_edges(clips, edges)
                                 })
                                 .is_some_and(|c| super::record::pixels_contain(c, area_rect))
                         }
@@ -4527,7 +4527,7 @@ impl Frame {
                     };
                     let plain_flat = g.is_plain_flat();
                     let flat_interior = (!plain_flat)
-                        .then(|| g.flat_interior_rect(clips).map(rect))
+                        .then(|| g.flat_interior_rect_with_edges(clips, edges).map(rect))
                         .flatten();
                     let flat_pass = (plain_flat || flat_interior.is_some()).then(|| {
                         let mut fp = g.flat_pass();
@@ -5125,7 +5125,7 @@ impl Frame {
                                         if g.is_plain_flat() {
                                             g.plain_flat_cover((width, height))
                                         } else {
-                                            g.flat_interior_rect(clips)
+                                            g.flat_interior_rect_with_edges(clips, edges)
                                         }
                                     })
                                     .flatten();

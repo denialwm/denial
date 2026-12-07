@@ -303,20 +303,49 @@ class _FullScreenShadeState extends State<_FullScreenShade> {
                         (1 - ShadeBackdropScene.dim.a),
               )
         : null;
-    final background = FadeTransition(
-      opacity: progress.drive(_blurFraction),
-      child: RepaintBoundary(
-        child: DecoratedBox(
-          decoration: backing != null
-              ? BoxDecoration(color: backing)
-              : BoxDecoration(
-                  gradient: theme.panelGradient(
-                    context.shellColors.panelBackground,
-                    context.shellColors.panelBackgroundBottom,
+    final baseGradient = backing != null
+        ? null
+        : theme.panelGradient(
+            context.shellColors.panelBackground,
+            context.shellColors.panelBackgroundBottom,
+          );
+    // Scale the fill's own alpha instead of wrapping a full-screen
+    // RepaintBoundary in FadeTransition: avoids pushing a 1080x2400
+    // OpacityLayer slice fallback during shade motion and lets Stagecraft fold
+    // the solid glass backing directly into glass_flat.frag.
+    final background = AnimatedBuilder(
+      animation: progress,
+      builder: (context, _) {
+        final opacity = ColorOsShadeMotion.blurFraction(progress.value);
+        if (opacity <= 0) return const SizedBox.shrink();
+        if (backing != null) {
+          return DecoratedBox(
+            decoration: BoxDecoration(
+              color: opacity >= 1
+                  ? backing
+                  : backing.withValues(alpha: backing.a * opacity),
+            ),
+          );
+        }
+        final gradient = baseGradient!;
+        return DecoratedBox(
+          decoration: BoxDecoration(
+            gradient: opacity >= 1
+                ? gradient
+                : LinearGradient(
+                    begin: gradient.begin,
+                    end: gradient.end,
+                    stops: gradient.stops,
+                    tileMode: gradient.tileMode,
+                    transform: gradient.transform,
+                    colors: [
+                      for (final c in gradient.colors)
+                        c.withValues(alpha: c.a * opacity),
+                    ],
                   ),
-                ),
-        ),
-      ),
+          ),
+        );
+      },
     );
     final cache = _frostedShadeBackdrop(context);
     if (cache != null) {

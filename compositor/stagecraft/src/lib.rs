@@ -2712,7 +2712,7 @@ impl SceneComposer {
                 let flat_rect = if glass.is_plain_flat() {
                     glass.plain_flat_cover(size)
                 } else {
-                    glass.flat_interior_rect(clips)
+                    glass.flat_interior_rect_with_edges(clips, edges)
                 };
                 flat_rect.map(|rect| {
                     let mut inner = DefaultHasher::new();
@@ -3867,7 +3867,11 @@ impl SceneComposer {
                                     let m1 = (m0 + m_span.count as usize).min(staged_clips.len());
                                     for i in m0..m1 {
                                         let cl = staged_clips[i];
-                                        match cl.fold_quad(quad, uv_rect.as_deref_mut()) {
+                                        match cl.fold_quad_with_edges(
+                                            quad,
+                                            uv_rect.as_deref_mut(),
+                                            &staged.edges,
+                                        ) {
                                             record::ClipFold::Culled => return None,
                                             record::ClipFold::Drop => {}
                                             record::ClipFold::Keep => scratch_clips.push(cl),
@@ -3877,7 +3881,11 @@ impl SceneComposer {
                                 let l0 = c_first as usize;
                                 let l1 = (l0 + c_count as usize).min(local_clips.len());
                                 for &cl in &local_clips[l0..l1] {
-                                    match cl.fold_quad(quad, uv_rect.as_deref_mut()) {
+                                    match cl.fold_quad_with_edges(
+                                        quad,
+                                        uv_rect.as_deref_mut(),
+                                        &staged.edges,
+                                    ) {
                                         record::ClipFold::Culled => return None,
                                         record::ClipFold::Drop => {}
                                         record::ClipFold::Keep => scratch_clips.push(cl),
@@ -4095,6 +4103,95 @@ impl SceneComposer {
                                         }
                                     }
                                     split_done = true;
+                                }
+                            } else if sh.flags[0] == record::SHAPE_KIND_PATH
+                                && ds.grad_count == 0
+                                && sh.flags[2] >= 5
+                            {
+                                let ef = sh.aux[1] as usize;
+                                let ec = sh.flags[2] as usize;
+                                if let Some(path_edges) = staged.edges.get(ef..ef.saturating_add(ec))
+                                    && let Some(inner) = record::path_inscribed_interior(
+                                        sh.rect,
+                                        path_edges,
+                                        sh.flags[3] != 0,
+                                        1.5,
+                                    )
+                                {
+                                    let [ql, qt, qr, qb] = sh.quad;
+                                    // Snap the safe interior strictly inside the integer
+                                    // pixel grid so the solid body and outer path strips
+                                    // partition `sh.quad` with zero overlap.
+                                    let bl = inner[0].max(ql).ceil();
+                                    let bt = inner[1].max(qt).ceil();
+                                    let br = inner[2].min(qr).floor();
+                                    let bb = inner[3].min(qb).floor();
+                                    if br > bl && bb > bt && (br - bl) * (bb - bt) >= 2048.0 {
+                                        let body = [bl, bt, br, bb];
+                                        let mut body_sh = record::Shape::rrect(
+                                            body,
+                                            [[0.0; 2]; 4],
+                                            ds.rgba,
+                                            0.0,
+                                            false,
+                                        );
+                                        if (total_op - 1.0).abs() > 1e-6 {
+                                            body_sh = body_sh.with_opacity(total_op);
+                                        }
+                                        // Re-fold clips against the smaller interior body so
+                                        // enclosing ClipRRect / ClipPath can drop cleanly.
+                                        if sh.flags[1] > 0 {
+                                            let c0 = sh.aux[0] as usize;
+                                            let c1 = (c0 + sh.flags[1] as usize)
+                                                .min(staged.clips.len());
+                                            let mut kept = Vec::new();
+                                            let mut body_quad = body_sh.quad;
+                                            let mut culled = false;
+                                            for i in c0..c1 {
+                                                let cl = staged.clips[i];
+                                                match cl.fold_quad_with_edges(
+                                                    &mut body_quad,
+                                                    None,
+                                                    &staged.edges,
+                                                ) {
+                                                    record::ClipFold::Culled => {
+                                                        culled = true;
+                                                        break;
+                                                    }
+                                                    record::ClipFold::Drop => {}
+                                                    record::ClipFold::Keep => kept.push(cl),
+                                                }
+                                            }
+                                            if !culled {
+                                                body_sh.quad = body_quad;
+                                                body_sh.rect = body_quad;
+                                                if !kept.is_empty() {
+                                                    let first = staged.clips.len() as u32;
+                                                    let count = kept.len() as u32;
+                                                    staged.clips.extend_from_slice(&kept);
+                                                    body_sh = body_sh
+                                                        .with_clips(ClipSpan { first, count });
+                                                }
+                                                staged.shapes.push(body_sh);
+                                            }
+                                        } else {
+                                            staged.shapes.push(body_sh);
+                                        }
+                                        let strips = [
+                                            [ql, qt, qr, bt.min(qb)],
+                                            [ql, bb.max(qt), qr, qb],
+                                            [ql, bt.max(qt), bl.min(qr), bb.min(qb)],
+                                            [br.max(ql), bt.max(qt), qr, bb.min(qb)],
+                                        ];
+                                        for strip in strips {
+                                            if strip[2] > strip[0] && strip[3] > strip[1] {
+                                                let mut piece = sh;
+                                                piece.quad = strip;
+                                                staged.shapes.push(piece);
+                                            }
+                                        }
+                                        split_done = true;
+                                    }
                                 }
                             }
                             if !split_done {
@@ -5379,7 +5476,7 @@ fn cull_after_frosts(staged: &mut Staged, size: (u32, u32)) {
                     let cover = if glass.is_plain_flat() {
                         glass.plain_flat_cover(size)
                     } else {
-                        glass.flat_interior_rect(&staged.clips)
+                        glass.flat_interior_rect_with_edges(&staged.clips, &staged.edges)
                     };
                     if let Some(cover) = cover {
                         push_cover(&mut above, cover);
@@ -5609,7 +5706,7 @@ fn fold_glass_flat_overlays(staged: &mut Staged, size: (u32, u32)) {
                 let flat_rect = if g.is_plain_flat() {
                     g.plain_flat_cover(size)
                 } else {
-                    g.flat_interior_rect(&staged.clips)
+                    g.flat_interior_rect_with_edges(&staged.clips, &staged.edges)
                 };
                 if let Some(fr) = flat_rect
                     && (i64::from(fr[2] - fr[0]) * i64::from(fr[3] - fr[1])) >= 64 * 64

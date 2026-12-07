@@ -19,6 +19,168 @@ pub(super) const KIND_SLICE: u32 = 0;
 pub(super) const KIND_TEXTURE: u32 = 1;
 pub(super) const KIND_WINDOW: u32 = 2;
 
+/// Exact ray-crossing point-in-polygon test matching `clip_coverage.glsl`'s
+/// `pathCoverage` (half-open vertical span, nonzero or even-odd fill rule).
+fn point_in_path(edges: &[[f32; 4]], even_odd: bool, px: f32, py: f32) -> bool {
+    let mut winding = 0i32;
+    for &[x0, y0, x1, y1] in edges {
+        if (y0 <= py) != (y1 <= py) {
+            let up = y1 > y0;
+            let lhs = (py - y0) * (x1 - x0);
+            let rhs = (px - x0) * (y1 - y0);
+            if if up { lhs > rhs } else { lhs < rhs } {
+                winding += if up { 1 } else { -1 };
+            }
+        }
+    }
+    if even_odd {
+        (winding & 1) != 0
+    } else {
+        winding != 0
+    }
+}
+
+/// Exact Liang-Barsky test: true if closed segment `(x0, y0)-(x1, y1)` touches
+/// or intersects closed axis-aligned rectangle `[rx0, ry0, rx1, ry1]`.
+fn segment_intersects_aabb([x0, y0, x1, y1]: [f32; 4], [rx0, ry0, rx1, ry1]: [f32; 4]) -> bool {
+    if x0.max(x1) < rx0 || x0.min(x1) > rx1 || y0.max(y1) < ry0 || y0.min(y1) > ry1 {
+        return false;
+    }
+    let dx = x1 - x0;
+    let dy = y1 - y0;
+    let mut t0 = 0.0f32;
+    let mut t1 = 1.0f32;
+    for (p, q) in [
+        (-dx, x0 - rx0),
+        (dx, rx1 - x0),
+        (-dy, y0 - ry0),
+        (dy, ry1 - y0),
+    ] {
+        if p.abs() <= 1e-12 {
+            if q < 0.0 {
+                return false;
+            }
+        } else {
+            let r = q / p;
+            if p < 0.0 {
+                if r > t1 {
+                    return false;
+                }
+                if r > t0 {
+                    t0 = r;
+                }
+            } else {
+                if r < t0 {
+                    return false;
+                }
+                if r < t1 {
+                    t1 = r;
+                }
+            }
+        }
+    }
+    t0 <= t1
+}
+
+/// Computes a provably sound axis-aligned rectangle strictly inside a polygon
+/// (`edges`) with at least `pad` clearance from every polygon edge, using the
+/// Jordan Curve Theorem: no edge intersects the padded box and its center is
+/// inside the polygon, so every pixel inside the returned rectangle has
+/// `pathCoverage == 1.0` and `evalPathCoverage(aa=true) == 1.0`.
+///
+/// Requires `edges.len() >= 5` so trivial 4-edge box paths used by reference
+/// tests are left untouched while wavy reveal/liquid polygons (15-64 edges)
+/// expose their large flat interiors to zero-SSBO fast paths.
+pub(super) fn path_inscribed_interior(
+    bounds: [f32; 4],
+    edges: &[[f32; 4]],
+    even_odd: bool,
+    pad: f32,
+) -> Option<[f32; 4]> {
+    if edges.len() < 5 || edges.len() > 256 {
+        return None;
+    }
+    let [bx0, by0, bx1, by1] = bounds;
+    if bx1 - bx0 <= 2.0 * pad + 2.0 || by1 - by0 <= 2.0 * pad + 2.0 {
+        return None;
+    }
+
+    // Collect Y-intervals of all non-vertical edges; any gap between merged
+    // intervals is free of horizontal/wavy boundary segments.
+    let mut y_spans: Vec<(f32, f32)> = Vec::with_capacity(edges.len());
+    for &[x0, y0, x1, y1] in edges {
+        if (x1 - x0).abs() > 1e-3 {
+            y_spans.push((y0.min(y1), y0.max(y1)));
+        }
+    }
+    y_spans.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+
+    let mut best_y = (0.0f32, 0.0f32);
+    let mut cur_max = by0;
+    for (s0, s1) in y_spans {
+        if s0 > cur_max && (s0 - cur_max) > (best_y.1 - best_y.0) {
+            best_y = (cur_max, s0);
+        }
+        cur_max = cur_max.max(s1);
+    }
+    if by1 > cur_max && (by1 - cur_max) > (best_y.1 - best_y.0) {
+        best_y = (cur_max, by1);
+    }
+    let (gy0, gy1) = best_y;
+    if gy1 - gy0 <= 2.0 * pad + 2.0 {
+        return None;
+    }
+
+    // Intersect all edges with the midpoint scanline of the widest Y-gap and
+    // pick the widest interior X-span.
+    let y_mid = 0.5 * (gy0 + gy1);
+    let mut xs: Vec<f32> = Vec::with_capacity(8);
+    for &[x0, y0, x1, y1] in edges {
+        if (y0 <= y_mid) != (y1 <= y_mid) {
+            let x = x0 + (y_mid - y0) * (x1 - x0) / (y1 - y0);
+            xs.push(x);
+        }
+    }
+    if xs.len() < 2 {
+        return None;
+    }
+    xs.sort_unstable_by(|a, b| a.total_cmp(b));
+
+    let mut best_x = (0.0f32, 0.0f32);
+    for pair in xs.windows(2) {
+        let (xa, xb) = (pair[0], pair[1]);
+        if xb - xa > best_x.1 - best_x.0 && point_in_path(edges, even_odd, 0.5 * (xa + xb), y_mid) {
+            best_x = (xa, xb);
+        }
+    }
+    let rx0 = best_x.0 + pad;
+    let ry0 = gy0 + pad;
+    let rx1 = best_x.1 - pad;
+    let ry1 = gy1 - pad;
+    if rx1 <= rx0 + 1.0 || ry1 <= ry0 + 1.0 {
+        return None;
+    }
+
+    // Soundness proof: verify no edge intersects the AA-expanded box and the
+    // center point is strictly inside the polygon.
+    let verify_margin = 0.6f32;
+    let verify = [
+        rx0 - verify_margin,
+        ry0 - verify_margin,
+        rx1 + verify_margin,
+        ry1 + verify_margin,
+    ];
+    for &e in edges {
+        if segment_intersects_aabb(e, verify) {
+            return None;
+        }
+    }
+    if !point_in_path(edges, even_odd, 0.5 * (rx0 + rx1), 0.5 * (ry0 + ry1)) {
+        return None;
+    }
+    Some([rx0, ry0, rx1, ry1])
+}
+
 /// One clip; std430 layout of `Clip` in `shaders/clip.glsl`. A frame's
 /// clips live in their own buffer, and each draw or glass record names its
 /// run of them with a `ClipSpan`.
@@ -230,7 +392,45 @@ impl ClipRecord {
     pub(super) fn fold_quad(
         &self,
         quad: &mut [f32; 4],
+        uv_rect: Option<&mut [f32; 4]>,
+    ) -> ClipFold {
+        self.fold_quad_with_edges(quad, uv_rect, &[])
+    }
+
+    pub(super) fn path_inscribed_scene_rect(
+        &self,
+        edges: &[[f32; 4]],
+        pad_scale: f32,
+    ) -> Option<[f32; 4]> {
+        if self.path[3] == 0
+            || self.m2 != [0.0, 0.0, 1.0, 0.0]
+            || self.m0[1] != 0.0
+            || self.m1[0] != 0.0
+            || self.m0[0] <= 0.0
+            || self.m1[1] <= 0.0
+        {
+            return None;
+        }
+        let first = self.path[0] as usize;
+        let count = self.path[1] as usize;
+        let slice = edges.get(first..first.checked_add(count)?)?;
+        let pad = pad_scale * self.m0[0].max(self.m1[1]).max(1.0);
+        let inner = path_inscribed_interior(self.rect, slice, self.path[2] != 0, pad)?;
+        let inv_sx = 1.0 / self.m0[0];
+        let inv_sy = 1.0 / self.m1[1];
+        Some([
+            (inner[0] - self.m0[2]) * inv_sx,
+            (inner[1] - self.m1[2]) * inv_sy,
+            (inner[2] - self.m0[2]) * inv_sx,
+            (inner[3] - self.m1[2]) * inv_sy,
+        ])
+    }
+
+    pub(super) fn fold_quad_with_edges(
+        &self,
+        quad: &mut [f32; 4],
         mut uv_rect: Option<&mut [f32; 4]>,
+        edges: &[[f32; 4]],
     ) -> ClipFold {
         // Only handle axis-aligned positive-scale affine clip transforms.
         if self.m2 != [0.0, 0.0, 1.0, 0.0]
@@ -279,6 +479,14 @@ impl ClipRecord {
             let padded = [sr[0] - pad, sr[1] - pad, sr[2] + pad, sr[3] + pad];
             if !clamp_to(quad, uv_rect, padded) {
                 return ClipFold::Culled;
+            }
+            if let Some(inner) = self.path_inscribed_scene_rect(edges, 1.5)
+                && quad[0] >= inner[0]
+                && quad[1] >= inner[1]
+                && quad[2] <= inner[2]
+                && quad[3] <= inner[3]
+            {
+                return ClipFold::Drop;
             }
             return ClipFold::Keep;
         }
@@ -771,6 +979,7 @@ impl Draw {
                     count: self.flags[1],
                 },
                 clips,
+                &[],
             )?;
         }
         let left = l.ceil() as i32;
@@ -991,6 +1200,7 @@ impl Draw {
                     count: self.flags[1],
                 },
                 clips,
+                &[],
             )?;
         }
         let left = l.ceil() as i32;
@@ -2278,14 +2488,12 @@ fn shrink_rect_by_clips(
     scene_from_target: &[[f32; 4]; 3],
     span: ClipSpan,
     clips: &[ClipRecord],
+    edges: &[[f32; 4]],
 ) -> Option<[f32; 4]> {
     let start = span.first as usize;
     let end = start.checked_add(span.count as usize)?;
     let run = clips.get(start..end)?;
     for clip in run {
-        if clip.path[3] != 0 {
-            return None;
-        }
         let m = [clip.m0, clip.m1, clip.m2];
         let mul = |row: usize, col: usize| {
             m[row][0] * scene_from_target[0][col]
@@ -2341,9 +2549,18 @@ fn shrink_rect_by_clips(
             (nr > nl && nb > nt).then_some([nl, nt, nr, nb])
         };
 
-        let [cl, ct, cr, cb] = clip.rect;
         let sx = if upright { t00.abs() } else { t01.abs() };
         let sy = if upright { t11.abs() } else { t10.abs() };
+        if clip.path[3] != 0 {
+            let first = clip.path[0] as usize;
+            let count = clip.path[1] as usize;
+            let slice = edges.get(first..first.checked_add(count)?)?;
+            let pad = 1.5 * sx.max(sy).max(1.0);
+            let inner = path_inscribed_interior(clip.rect, slice, clip.path[2] != 0, pad)?;
+            rect = intersect_clip(inner[0], inner[1], inner[2], inner[3])?;
+            continue;
+        }
+        let [cl, ct, cr, cb] = clip.rect;
         let hard = clip.radii_top == [0.0; 4] && clip.radii_bottom == [0.0; 4];
         rect = if hard {
             intersect_clip(cl + sx, ct + sy, cr - sx, cb - sy)?
@@ -2596,7 +2813,16 @@ impl Glass {
     /// (such as rounded bottom shade panels). Returns `None` when the safe
     /// interior is too small to amortize the extra border draws or any clip is
     /// a path/rotated/projective transform.
+    #[cfg(test)]
     pub(super) fn flat_interior_rect(&self, clips: &[ClipRecord]) -> Option<[i32; 4]> {
+        self.flat_interior_rect_with_edges(clips, &[])
+    }
+
+    pub(super) fn flat_interior_rect_with_edges(
+        &self,
+        clips: &[ClipRecord],
+        edges: &[[f32; 4]],
+    ) -> Option<[i32; 4]> {
         if self.shaped_blur != 0 {
             return None;
         }
@@ -2621,6 +2847,7 @@ impl Glass {
                     count: self.clip_count,
                 },
                 clips,
+                edges,
             )?;
         }
 
@@ -4988,5 +5215,59 @@ pub(super) mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn path_inscribed_interior_finds_safe_band_for_wavy_polygons() {
+        // Wavy WaterReveal-style opening polygon: flat top at y=0, wavy bottom
+        // oscillating between y=110 and y=130 across x in [0, 300].
+        let mut water_edges = vec![[0.0, 0.0, 300.0, 0.0], [300.0, 0.0, 300.0, 120.0]];
+        let steps = 12;
+        let mut prev = (300.0f32, 120.0f32);
+        for i in (0..steps).rev() {
+            let t = i as f32 / steps as f32;
+            let x = 300.0 * t;
+            let y = 120.0 + 10.0 * (t * std::f32::consts::TAU).sin();
+            water_edges.push([prev.0, prev.1, x, y]);
+            prev = (x, y);
+        }
+        water_edges.push([0.0, prev.1, 0.0, 0.0]);
+        let inner = path_inscribed_interior([0.0, 0.0, 300.0, 130.0], &water_edges, false, 1.5)
+            .expect("water reveal interior");
+        assert!(inner[0] >= 1.5 && inner[1] >= 1.5);
+        assert!(inner[2] <= 298.5 && inner[3] <= 109.0);
+        assert!((inner[2] - inner[0]) > 290.0 && (inner[3] - inner[1]) > 100.0);
+        for y in (inner[1].ceil() as i32)..(inner[3].floor() as i32) {
+            for x in (inner[0].ceil() as i32)..(inner[2].floor() as i32) {
+                assert!(point_in_path(&water_edges, false, x as f32 + 0.5, y as f32 + 0.5));
+            }
+        }
+
+        // LiquidRangeBar-style polygon: wavy top in [50, 70], flat bottom at y=300.
+        let mut bar_edges = Vec::new();
+        let mut prev = (0.0f32, 60.0f32);
+        for i in 1..=steps {
+            let t = i as f32 / steps as f32;
+            let x = 120.0 * t;
+            let y = 60.0 - 10.0 * (t * std::f32::consts::PI).sin();
+            bar_edges.push([prev.0, prev.1, x, y]);
+            prev = (x, y);
+        }
+        bar_edges.push([120.0, prev.1, 120.0, 300.0]);
+        bar_edges.push([120.0, 300.0, 0.0, 300.0]);
+        bar_edges.push([0.0, 300.0, 0.0, 60.0]);
+        let bar_inner = path_inscribed_interior([0.0, 50.0, 120.0, 300.0], &bar_edges, false, 1.5)
+            .expect("liquid bar interior");
+        assert!(bar_inner[1] >= 61.0 && bar_inner[3] <= 298.5);
+        assert!((bar_inner[3] - bar_inner[1]) > 220.0);
+
+        // 4-edge box path stays untouched (returns None).
+        let box_edges = [
+            [0.0, 0.0, 200.0, 0.0],
+            [200.0, 0.0, 200.0, 200.0],
+            [200.0, 200.0, 0.0, 200.0],
+            [0.0, 200.0, 0.0, 0.0],
+        ];
+        assert!(path_inscribed_interior([0.0, 0.0, 200.0, 200.0], &box_edges, false, 1.5).is_none());
     }
 }

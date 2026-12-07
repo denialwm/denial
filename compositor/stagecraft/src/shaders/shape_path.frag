@@ -23,17 +23,32 @@ layout(location = 0) out mediump vec4 frag_color;
 
 float evalPathCoverage(vec2 p, uint first, uint count, bool even_odd, bool aa) {
   int winding = 0;
-  float min_d2 = 1e20;
+  float min_d2 = 1.0;
   const uint end = first + count;
   for (uint i = first; i < end; ++i) {
     const vec4 e = edges[i];
     if ((e.y <= p.y) != (e.w <= p.y)) {
-      const float x = e.x + (p.y - e.y) * (e.z - e.x) / (e.w - e.y);
-      if (x > p.x) {
-        winding += (e.w > e.y) ? 1 : -1;
+      const float ex_max = max(e.x, e.z);
+      if (ex_max > p.x) {
+        const bool up = e.w > e.y;
+        const float ex_min = min(e.x, e.z);
+        if (ex_min > p.x) {
+          winding += up ? 1 : -1;
+        } else {
+          // Exact division-free ray crossing test.
+          const float lhs = (p.y - e.y) * (e.z - e.x);
+          const float rhs = (p.x - e.x) * (e.w - e.y);
+          if (up ? (lhs > rhs) : (lhs < rhs)) {
+            winding += up ? 1 : -1;
+          }
+        }
       }
     }
-    if (aa) {
+    // AA coverage clamps at +/-0.5 px (d2 >= 0.25), so edges whose AABB is
+    // more than 0.55 px from p cannot affect the output and skip segment math.
+    if (aa &&
+        p.x >= min(e.x, e.z) - 0.55 && p.x <= max(e.x, e.z) + 0.55 &&
+        p.y >= min(e.y, e.w) - 0.55 && p.y <= max(e.y, e.w) + 0.55) {
       const vec2 ab = e.zw - e.xy;
       const float len2 = dot(ab, ab);
       if (len2 > 1e-10) {
@@ -44,7 +59,7 @@ float evalPathCoverage(vec2 p, uint first, uint count, bool even_odd, bool aa) {
     }
   }
   const bool inside = even_odd ? ((winding & 1) != 0) : (winding != 0);
-  if (!aa) {
+  if (!aa || min_d2 >= 0.25) {
     return inside ? 1.0 : 0.0;
   }
   const float signed_d = inside ? -sqrt(min_d2) : sqrt(min_d2);

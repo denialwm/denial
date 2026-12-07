@@ -145,20 +145,29 @@ float pathCoverage4x(uint first, uint count, bool even_odd, vec4 bounds, vec2 p)
     const vec4 e = edges[i];
     const float ey_min = min(e.y, e.w);
     const float ey_max = max(e.y, e.w);
-    if (p.y + 0.5 < ey_min || p.y - 0.5 > ey_max) {
+    if (p.y + 0.5 < ey_min || p.y - 0.5 > ey_max || max(e.x, e.z) <= p.x - 0.5) {
       continue;
     }
     const bvec4 c0 = lessThanEqual(vec4(e.y), qy);
     const bvec4 c1 = lessThanEqual(vec4(e.w), qy);
     const bvec4 crossed = notEqual(c0, c1);
     if (any(crossed)) {
-      const float slope = (e.z - e.x) / (e.w - e.y);
-      const vec4 x_hit = e.x + (qy - e.y) * slope;
-      const int dir = e.w > e.y ? 1 : -1;
-      if (crossed.x && x_hit.x > qx.x) winding.x += dir;
-      if (crossed.y && x_hit.y > qx.y) winding.y += dir;
-      if (crossed.z && x_hit.z > qx.z) winding.z += dir;
-      if (crossed.w && x_hit.w > qx.w) winding.w += dir;
+      const bool up = e.w > e.y;
+      const int dir = up ? 1 : -1;
+      if (min(e.x, e.z) > p.x + 0.5) {
+        if (crossed.x) winding.x += dir;
+        if (crossed.y) winding.y += dir;
+        if (crossed.z) winding.z += dir;
+        if (crossed.w) winding.w += dir;
+      } else {
+        const vec4 lhs = (qy - e.y) * (e.z - e.x);
+        const vec4 rhs = (qx - e.x) * (e.w - e.y);
+        const bvec4 right = up ? greaterThan(lhs, rhs) : lessThan(lhs, rhs);
+        if (crossed.x && right.x) winding.x += dir;
+        if (crossed.y && right.y) winding.y += dir;
+        if (crossed.z && right.z) winding.z += dir;
+        if (crossed.w && right.w) winding.w += dir;
+      }
     }
   }
   bvec4 inside = even_odd ? notEqual(winding & ivec4(1), ivec4(0))

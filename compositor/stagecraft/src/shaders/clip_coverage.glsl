@@ -14,12 +14,23 @@ float pathCoverage(uvec4 path, vec4 bounds, vec2 q) {
     return 0.0;
   }
   int winding = 0;
-  for (uint i = path.x; i < path.x + path.y; ++i) {
+  const uint end = path.x + path.y;
+  for (uint i = path.x; i < end; ++i) {
     const vec4 e = edges[i];
     if ((e.y <= q.y) != (e.w <= q.y)) {
-      const float x = e.x + (q.y - e.y) * (e.z - e.x) / (e.w - e.y);
-      if (x > q.x) {
-        winding += e.w > e.y ? 1 : -1;
+      if (max(e.x, e.z) <= q.x) {
+        continue;
+      }
+      const bool up = e.w > e.y;
+      if (min(e.x, e.z) > q.x) {
+        winding += up ? 1 : -1;
+        continue;
+      }
+      // Exact division-free equivalent of e.x + (q.y - e.y) * (e.z - e.x) / (e.w - e.y) > q.x.
+      const float lhs = (q.y - e.y) * (e.z - e.x);
+      const float rhs = (q.x - e.x) * (e.w - e.y);
+      if (up ? (lhs > rhs) : (lhs < rhs)) {
+        winding += up ? 1 : -1;
       }
     }
   }

@@ -32,8 +32,13 @@ use super::kms_state::Scanout;
 
 const FRAME_SCHEDULER_AUDIT_INTERVAL: Duration = Duration::from_secs(1);
 const PHASE_LOCK_DEADBAND: Duration = Duration::from_micros(50);
-const PHASE_LOCK_MAX_ADJUSTMENT: Duration = Duration::from_micros(250);
-const PHASE_LOCK_GAIN_DIVISOR: i128 = 8;
+const PHASE_LOCK_MAX_ADJUSTMENT: Duration = Duration::from_micros(500);
+const PHASE_LOCK_GAIN_DIVISOR: i128 = 4;
+/// Reject measured hardware intervals outside +/-0.5% of the mode's nominal
+/// period (e.g., VRR frames or DPMS pauses) while tracking real crystal drift.
+const PERIOD_TRACK_MAX_DEV_PER_MILLE: u128 = 5;
+const PERIOD_TRACK_MAX_SPAN_PERIODS: u128 = 64;
+const PERIOD_TRACK_EMA_DENOM: i128 = 32;
 /// How long an output keeps clocking Dart after the shell last changed on it.
 const SHELL_MOTION_HOLD: Duration = Duration::from_millis(100);
 const SHELL_CLOCK_REPORT_INTERVAL: Duration = Duration::from_secs(60);
@@ -940,6 +945,16 @@ struct TimelineSource {
 #[derive(Debug)]
 struct OutputTimeline {
     source: TimelineSource,
+    /// Learned physical refresh period, initialized to `source.interval` and
+    /// nudged within +/-0.5% by consecutive physical KMS timestamps so idle
+    /// sleeps stay phase-locked to panels whose true crystal differs slightly
+    /// from the rounded DRM mode rate (e.g. 90.025 Hz vs 90.000 Hz).
+    effective_interval: Duration,
+    last_presented_at: Option<Instant>,
+    /// Allow a large phase step on the first physical presentation after
+    /// startup, mode change, or an idle sleep so phase locks within 1-2 frames
+    /// instead of slewing over 20+ frames.
+    snap_phase_on_next_presentation: bool,
     next_tick: Instant,
     next_sequence: u64,
     pending_phase_adjustment_nanos: i64,
@@ -949,18 +964,70 @@ impl OutputTimeline {
     fn new(source: TimelineSource, now: Instant) -> Self {
         Self {
             source,
+            effective_interval: source.interval,
+            last_presented_at: None,
+            snap_phase_on_next_presentation: true,
             next_tick: now,
             next_sequence: 1,
             pending_phase_adjustment_nanos: 0,
         }
     }
 
+    fn update_effective_interval(&mut self, presented_at: Instant) {
+        let Some(previous) = self.last_presented_at.replace(presented_at) else {
+            return;
+        };
+        let Some(dt) = presented_at.checked_duration_since(previous) else {
+            return;
+        };
+        let current_ns = self.effective_interval.as_nanos().max(1);
+        let nominal_ns = self.source.interval.as_nanos().max(1);
+        let dt_ns = dt.as_nanos();
+        let periods = (dt_ns + current_ns / 2) / current_ns;
+        if periods == 0 || periods > PERIOD_TRACK_MAX_SPAN_PERIODS {
+            return;
+        }
+        // Require the timestamp delta to sit cleanly near an integer multiple
+        // of the current period so VRR pauses or glitches cannot corrupt it.
+        if dt_ns.abs_diff(periods * current_ns) > current_ns / 4 {
+            return;
+        }
+        let measured_ns = (dt_ns + periods / 2) / periods;
+        let max_dev = (nominal_ns * PERIOD_TRACK_MAX_DEV_PER_MILLE) / 1000;
+        if measured_ns.abs_diff(nominal_ns) > max_dev {
+            return;
+        }
+        let weight = (periods as i128).min(8);
+        let delta = measured_ns as i128 - current_ns as i128;
+        let step = (delta * weight) / PERIOD_TRACK_EMA_DENOM;
+        let updated = (current_ns as i128 + step).clamp(
+            (nominal_ns - max_dev) as i128,
+            (nominal_ns + max_dev) as i128,
+        );
+        self.effective_interval = Duration::from_nanos(updated as u64);
+    }
+
     fn observe_presentation(&mut self, presentation_target: Instant, presented_at: Instant) {
+        self.update_effective_interval(presented_at);
         let phase_error = nearest_phase_error(
             signed_instant_delta(presented_at, presentation_target),
-            self.source.interval,
+            self.effective_interval,
         );
         if phase_error.unsigned_abs() <= PHASE_LOCK_DEADBAND.as_nanos() {
+            self.snap_phase_on_next_presentation = false;
+            return;
+        }
+
+        if self.snap_phase_on_next_presentation {
+            // Keep each frame's presentation target strictly monotonic (at
+            // least 2/3 of an interval after its render deadline) while
+            // collapsing even a worst-case half-period error in 2 frames.
+            let snap_limit = (self.effective_interval.as_nanos() / 3) as i128;
+            let correction = phase_error.clamp(-snap_limit, snap_limit);
+            self.pending_phase_adjustment_nanos = correction as i64;
+            if phase_error.unsigned_abs() <= snap_limit as u128 {
+                self.snap_phase_on_next_presentation = false;
+            }
             return;
         }
 
@@ -976,13 +1043,17 @@ impl OutputTimeline {
         if now <= self.next_tick {
             return;
         }
-        let interval_nanos = self.source.interval.as_nanos().max(1);
+        let interval = self.effective_interval;
+        let interval_nanos = interval.as_nanos().max(1);
         let skipped = now
             .duration_since(self.next_tick)
             .as_nanos()
             .div_ceil(interval_nanos);
-        self.next_tick = advance_deadline(self.next_tick, self.source.interval, skipped);
+        self.next_tick = advance_deadline(self.next_tick, interval, skipped);
         self.next_sequence = self.next_sequence.wrapping_add(skipped as u64);
+        if skipped >= 4 {
+            self.snap_phase_on_next_presentation = true;
+        }
     }
 
     fn take_tick(&mut self, now: Instant) -> Option<FrameTick> {
@@ -990,13 +1061,13 @@ impl OutputTimeline {
             return None;
         }
 
-        let interval_nanos = self.source.interval.as_nanos().max(1);
+        let interval = self.effective_interval;
+        let interval_nanos = interval.as_nanos().max(1);
         let missed_periods =
             now.saturating_duration_since(self.next_tick).as_nanos() / interval_nanos;
-        let render_deadline =
-            advance_deadline(self.next_tick, self.source.interval, missed_periods);
+        let render_deadline = advance_deadline(self.next_tick, interval, missed_periods);
         let sequence = self.next_sequence.wrapping_add(missed_periods as u64);
-        let nominal_next_tick = render_deadline + self.source.interval;
+        let nominal_next_tick = render_deadline + interval;
         self.next_tick = shift_instant(
             nominal_next_tick,
             std::mem::take(&mut self.pending_phase_adjustment_nanos),
@@ -1483,5 +1554,94 @@ mod tests {
         assert!(demand.wants_cursor(OutputId(2)));
         assert!(!demand.wants_none(OutputId(3)));
         assert_eq!(demand.without_cursor.len(), 1);
+    }
+
+    #[test]
+    fn tracks_physical_refresh_period_to_prevent_idle_phase_drift() {
+        let now = Instant::now();
+        // DRM reports nominal 90.000 Hz (11,111.111 us), while the physical
+        // panel runs at 90.025 Hz (11,108.000 us).
+        let nominal = Duration::from_nanos(11_111_111);
+        let physical = Duration::from_nanos(11_108_000);
+        let mut timeline = OutputTimeline::new(
+            TimelineSource {
+                output: OutputId(7),
+                interval: nominal,
+            },
+            now,
+        );
+
+        let mut phys_edge = now;
+        for _ in 0..180 {
+            let tick = timeline.take_tick(timeline.next_tick).expect("tick");
+            assert_eq!(tick.nominal_interval, nominal);
+            phys_edge += physical;
+            timeline.observe_presentation(tick.presentation_target, phys_edge);
+        }
+
+        // After 2 seconds of active frames, effective_interval has locked
+        // tightly onto the physical crystal.
+        assert!(
+            timeline
+                .effective_interval
+                .as_nanos()
+                .abs_diff(physical.as_nanos())
+                < 500,
+            "expected effective_interval near {physical:?}, got {:?}",
+            timeline.effective_interval
+        );
+
+        // Simulate a 10-second idle sleep (900 physical refreshes): phase drift
+        // must stay well under 250 us instead of drifting ~2.8 ms.
+        let idle_refreshes = 900u32;
+        let phys_after_idle = phys_edge + physical * idle_refreshes;
+        let wake = phys_after_idle - Duration::from_millis(4);
+        timeline.skip_elapsed_edges(wake);
+        let next_tick = timeline.take_tick(timeline.next_tick).expect("wake tick");
+        let error = nearest_phase_error(
+            signed_instant_delta(phys_after_idle, next_tick.presentation_target),
+            physical,
+        );
+        assert!(
+            error.unsigned_abs() < 250_000,
+            "idle phase drift was {} us (expected < 250 us)",
+            error / 1000
+        );
+    }
+
+    #[test]
+    fn post_idle_phase_error_snaps_within_two_frames_monotonically() {
+        let now = Instant::now();
+        let interval = Duration::from_nanos(11_111_111);
+        let mut timeline = OutputTimeline::new(
+            TimelineSource {
+                output: OutputId(7),
+                interval,
+            },
+            now,
+        );
+        // Simulate an initial 4.5 ms phase offset against the physical panel.
+        let offset = Duration::from_micros(4_500);
+        let t1 = timeline.take_tick(now).expect("tick 1");
+        timeline.observe_presentation(t1.presentation_target, t1.presentation_target - offset);
+
+        let t2 = timeline.take_tick(timeline.next_tick).expect("tick 2");
+        assert!(t2.presentation_target > t1.presentation_target);
+        assert!(t2.interval >= interval * 2 / 3);
+        let phys2 = t1.presentation_target - offset + interval;
+        timeline.observe_presentation(t2.presentation_target, phys2);
+
+        let t3 = timeline.take_tick(timeline.next_tick).expect("tick 3");
+        assert!(t3.presentation_target > t2.presentation_target);
+        let phys3 = phys2 + interval;
+        let remaining = nearest_phase_error(
+            signed_instant_delta(phys3, t3.presentation_target),
+            interval,
+        );
+        assert!(
+            remaining.unsigned_abs() <= PHASE_LOCK_DEADBAND.as_nanos(),
+            "expected phase locked within 2 frames, remaining error = {} us",
+            remaining / 1000
+        );
     }
 }
