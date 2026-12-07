@@ -106,6 +106,17 @@ impl ClipRecord {
         copy
     }
 
+    /// Whether this clip is an axis-aligned positive-scale rect or rrect (not
+    /// a path) that `shape_simple_clipped.vert` can pass in flat varyings.
+    pub(super) fn is_axis_aligned_rrect(&self) -> bool {
+        self.path[3] == 0
+            && self.m2 == [0.0, 0.0, 1.0, 0.0]
+            && self.m0[1] == 0.0
+            && self.m1[0] == 0.0
+            && self.m0[0] > 0.0
+            && self.m1[1] > 0.0
+    }
+
     /// Evaluates whether an axis-aligned clip can be folded into `quad` (and
     /// optional linear `uv_rect`) on the CPU, culls `quad` completely, or must
     /// stay on the GPU.
@@ -1657,6 +1668,9 @@ pub(super) fn window(
 
 pub(super) const MODE_BLUR: u32 = 0;
 pub(super) const MODE_GLASS: u32 = 1;
+/// Frost-only `BackdropGroup` anchor (`BLEND_DST`): captures and shares the
+/// group's frost at its paint position without drawing any glass quad.
+pub(super) const MODE_ANCHOR: u32 = 2;
 
 /// One material; std430 layout of `Glass` in `shaders/glass.glsl`. Lengths
 /// are target pixels; `shape` and `radii` are in the material's own frame
@@ -2115,8 +2129,16 @@ impl Glass {
 
     /// True when this material is an unclipped, unshaped plain blur eligible
     /// for a single `GlassFlat` draw.
+    pub(super) fn is_anchor(&self) -> bool {
+        self.mode == MODE_ANCHOR
+    }
+
+    pub(super) fn set_anchor(&mut self) {
+        self.mode = MODE_ANCHOR;
+    }
+
     pub(super) fn is_plain_flat(&self) -> bool {
-        self.mode != MODE_GLASS && self.clip_count == 0 && self.shaped_blur == 0
+        self.mode == MODE_BLUR && self.clip_count == 0 && self.shaped_blur == 0
     }
 
     /// Target-pixel rectangle guaranteed to be wholly covered by a plain flat
@@ -2134,7 +2156,9 @@ impl Glass {
     /// True when `GlassFlat` writes full opacity (`alpha == 1.0`) for an
     /// opaque frost, so hardware blending can be disabled on the main target.
     pub(super) fn is_opaque_flat(&self) -> bool {
-        self.opacity >= 1.0 && (self.mode != MODE_GLASS || self.material_opacity >= 1.0)
+        !self.is_anchor()
+            && self.opacity >= 1.0
+            && (self.mode != MODE_GLASS || self.material_opacity >= 1.0)
     }
 
     /// Unclipped target-pixel flat interior of a glass surface's own shape

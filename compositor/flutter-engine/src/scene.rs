@@ -86,6 +86,8 @@ const MATERIAL_GLASS: u32 = 2;
 
 /// `DlBlendMode::kSrc`.
 pub const BLEND_SRC: u32 = 1;
+/// `DlBlendMode::kDst` (frost-only `BackdropGroup` anchor).
+pub const BLEND_DST: u32 = 2;
 /// `DlBlendMode::kSrcOver`.
 pub const BLEND_SRC_OVER: u32 = 3;
 

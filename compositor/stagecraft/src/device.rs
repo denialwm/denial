@@ -105,6 +105,9 @@ pub(super) enum Program {
     Shape,
     /// Zero-SSBO, zero-clip fast path for unclipped solid rect/rrect/circle/oval shapes.
     ShapeSimple,
+    /// Zero-SSBO fast path for solid rect/rrect/circle/oval shapes with one
+    /// axis-aligned ClipRect/ClipRRect passed in flat varyings.
+    ShapeSimpleClipped,
     /// Zero-SSBO, zero-clip fast path for unclipped filled polygon paths.
     ShapePath,
     /// Zero-SSBO fast path for clipped filled polygon paths.
@@ -122,7 +125,7 @@ pub(super) enum Program {
 }
 
 impl Program {
-    pub(super) const ALL: [Self; 24] = [
+    pub(super) const ALL: [Self; 25] = [
         Self::Compose,
         Self::ComposeSingle,
         Self::SliceSimple,
@@ -140,6 +143,7 @@ impl Program {
         Self::WindowGlassLayered,
         Self::Shape,
         Self::ShapeSimple,
+        Self::ShapeSimpleClipped,
         Self::ShapePath,
         Self::ShapePathClipped,
         Self::DirectTex,
@@ -206,6 +210,10 @@ impl Program {
             Self::ShapeSimple => (
                 include_bytes!("shaders/shape_simple.vert.spv"),
                 include_bytes!("shaders/shape_simple.frag.spv"),
+            ),
+            Self::ShapeSimpleClipped => (
+                include_bytes!("shaders/shape_simple_clipped.vert.spv"),
+                include_bytes!("shaders/shape_simple_clipped.frag.spv"),
             ),
             Self::ShapePath => (
                 include_bytes!("shaders/shape_path.vert.spv"),
@@ -2380,6 +2388,7 @@ struct Pipelines {
     window_glass_layered: vk::Pipeline,
     shape: vk::Pipeline,
     shape_simple: vk::Pipeline,
+    shape_simple_clipped: vk::Pipeline,
     shape_path: vk::Pipeline,
     shape_path_clipped: vk::Pipeline,
     direct_tex: vk::Pipeline,
@@ -3577,6 +3586,10 @@ impl Frame {
                     false => gpu.pipeline(Program::ShapeSimple, format)?,
                     true => vk::Pipeline::null(),
                 },
+                shape_simple_clipped: match shapes.is_empty() {
+                    false => gpu.pipeline(Program::ShapeSimpleClipped, format)?,
+                    true => vk::Pipeline::null(),
+                },
                 shape_path: match shapes.is_empty() {
                     false => gpu.pipeline(Program::ShapePath, format)?,
                     true => vk::Pipeline::null(),
@@ -4097,6 +4110,7 @@ impl Frame {
                     window_glass_layered,
                     shape,
                     shape_simple,
+                    shape_simple_clipped,
                     shape_path,
                     shape_path_clipped,
                     direct_tex,
@@ -4205,6 +4219,9 @@ impl Frame {
                         }
                     }
                     Step::Material(m) => {
+                        if glasses[m.record as usize].is_anchor() {
+                            return;
+                        }
                         if !m.visible.is_empty() {
                             written.extend(m.visible.iter().copied());
                         } else if let Some(w) = &m.window {
@@ -4474,10 +4491,17 @@ impl Frame {
                     })
                 };
                 let shape_pipe = |s: &super::record::Shape| -> vk::Pipeline {
-                    match (s.flags[0], s.flags[1] > 0, s.flags[2] > 0) {
-                        (super::record::SHAPE_KIND_RRECT, false, false) => shape_simple,
-                        (super::record::SHAPE_KIND_PATH, false, _) => shape_path,
-                        (super::record::SHAPE_KIND_PATH, true, _) => shape_path_clipped,
+                    match (s.flags[0], s.flags[1], s.flags[2] > 0) {
+                        (super::record::SHAPE_KIND_RRECT, 0, false) => shape_simple,
+                        (super::record::SHAPE_KIND_RRECT, 1, false)
+                            if clips
+                                .get(s.aux[0] as usize)
+                                .is_some_and(super::record::ClipRecord::is_axis_aligned_rrect) =>
+                        {
+                            shape_simple_clipped
+                        }
+                        (super::record::SHAPE_KIND_PATH, 0, _) => shape_path,
+                        (super::record::SHAPE_KIND_PATH, _, _) => shape_path_clipped,
                         _ => shape,
                     }
                 };
@@ -4954,7 +4978,7 @@ impl Frame {
                                     rendering = true;
                                 }
                             }
-                            if !rendering {
+                            if !rendering || glasses[material.record as usize].is_anchor() {
                                 continue;
                             }
                             let mut vis_areas = Vec::with_capacity(material.visible.len().max(1));

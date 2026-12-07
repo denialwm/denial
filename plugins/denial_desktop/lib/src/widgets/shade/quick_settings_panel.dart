@@ -735,6 +735,21 @@ class _ShadePagerState extends State<_ShadePager>
             child: Stack(
               fit: StackFit.expand,
               children: [
+                if (context.shellTheme.effectivePanelOpacity < 1)
+                  Positioned(
+                    left: 0,
+                    top: 0,
+                    width: 1,
+                    height: 1,
+                    child: IgnorePointer(
+                      child: ShellBackdropBlur(
+                        grouped: true,
+                        blur: true,
+                        blendMode: BlendMode.dst,
+                        child: const SizedBox.expand(),
+                      ),
+                    ),
+                  ),
                 buildPage(ShadePage.quickSettings),
                 buildPage(ShadePage.notifications),
               ],

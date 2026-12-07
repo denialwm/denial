@@ -107,7 +107,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
 use denial_flutter_engine::scene::{
-    BLEND_SRC, BLEND_SRC_OVER, Matrix3, Rect, Sampling, Scene, SceneEntry, SceneSource, SliceKey,
+    BLEND_DST, BLEND_SRC, BLEND_SRC_OVER, Matrix3, Rect, Sampling, Scene, SceneEntry, SceneSource,
+    SliceKey,
     SliceWriterVk,
 };
 use denial_flutter_engine::sys;
@@ -1827,8 +1828,10 @@ impl SceneComposer {
         struct GroupCandidate {
             leader: u32,
             base_plan: FrostPlan,
-            region: [i32; 4],
+            base_is_real: bool,
+            region: Option<[i32; 4]>,
             count: usize,
+            real_count: usize,
             compatible: bool,
         }
         let mut candidates: HashMap<(bool, i64), GroupCandidate> = HashMap::new();
@@ -1848,15 +1851,27 @@ impl SceneComposer {
                     else {
                         continue;
                     };
+                    let is_real = !glasses[material.record as usize].is_anchor();
                     let key = (scan_above, gid);
                     match candidates.get_mut(&key) {
                         Some(entry) => {
                             if material.plan.same_raw_blur(&entry.base_plan) {
-                                if material.plan.levels() > entry.base_plan.levels() {
+                                if is_real
+                                    && (!entry.base_is_real
+                                        || material.plan.levels() > entry.base_plan.levels())
+                                {
                                     entry.base_plan = material.plan;
+                                    entry.base_is_real = true;
                                 }
-                                entry.region =
-                                    record::pixels_union(entry.region, material.plan.region);
+                                if is_real {
+                                    entry.region = Some(match entry.region {
+                                        Some(prev) => {
+                                            record::pixels_union(prev, material.plan.region)
+                                        }
+                                        None => material.plan.region,
+                                    });
+                                    entry.real_count += 1;
+                                }
                                 entry.count += 1;
                             } else {
                                 entry.compatible = false;
@@ -1868,8 +1883,10 @@ impl SceneComposer {
                                 GroupCandidate {
                                     leader: material.record,
                                     base_plan: material.plan,
-                                    region: material.plan.region,
+                                    base_is_real: is_real,
+                                    region: is_real.then_some(material.plan.region),
                                     count: 1,
+                                    real_count: usize::from(is_real),
                                     compatible: true,
                                 },
                             );
@@ -1882,10 +1899,11 @@ impl SceneComposer {
         let shared_groups: HashMap<(bool, i64), (u32, FrostPlan)> = candidates
             .into_iter()
             .filter_map(|(key, candidate)| {
-                if !candidate.compatible || candidate.count < 2 {
+                if !candidate.compatible || candidate.count < 2 || candidate.real_count == 0 {
                     return None;
                 }
-                let plan = candidate.base_plan.with_region(candidate.region, size)?;
+                let region = candidate.region?;
+                let plan = candidate.base_plan.with_region(region, size)?;
                 Some((key, (candidate.leader, plan)))
             })
             .collect();
@@ -2180,6 +2198,13 @@ impl SceneComposer {
                     .filter(|&&(leader, _)| leader == material.record)
                     .map(|&(_, plan)| (key, plan))
             });
+            if glasses[record].is_anchor() && is_group_leader.is_none() {
+                // Anchor with no visible real siblings in this BackdropGroup:
+                // skip frost work completely.
+                material.frost = None;
+                material.fresh = false;
+                continue;
+            }
             if let Some((_, shared_plan)) = is_group_leader {
                 material.plan = shared_plan;
             }
@@ -2382,6 +2407,10 @@ impl SceneComposer {
             material.shared_with_leader = None;
             material.below = below;
             material.made = made;
+            if glasses[record].is_anchor() {
+                // Frost-only anchor draws no pixels to the target.
+                continue;
+            }
             // What the material draws, for the materials above it.
             let mut fingerprint = DefaultHasher::new();
             fingerprint.write_u64(material.made);
@@ -4133,13 +4162,17 @@ impl SceneComposer {
                             return Err("material content clip");
                         }
                         // `src` is drawn as source-over: the layer is opaque
-                        // where the material draws.
-                        if !matches!(material.blend_mode, BLEND_SRC | BLEND_SRC_OVER) {
+                        // where the material draws. `dst` with a `BackdropGroup`
+                        // is a frost-only group anchor that draws no pixels.
+                        let is_anchor = material.blend_mode == BLEND_DST
+                            && material.backdrop_group.is_some();
+                        if !is_anchor && !matches!(material.blend_mode, BLEND_SRC | BLEND_SRC_OVER)
+                        {
                             return Err("material blend mode");
                         }
                         let clips = reduce(local.clips.clone(), &mut staged.clips);
                         open.push((clips, local.opacity));
-                        let Some(draw) = record::material(
+                        let Some(mut draw) = record::material(
                             material,
                             local,
                             clips,
@@ -4149,6 +4182,10 @@ impl SceneComposer {
                         else {
                             continue;
                         };
+                        if is_anchor {
+                            draw.glass.set_anchor();
+                            draw.output = [0; 4];
+                        }
                         // Frozen glass samples the slice its frost was copied
                         // into, kept for the frame like the shown slices.
                         let frozen = match &material.frozen {
@@ -4454,6 +4491,10 @@ fn cull(staged: &mut Staged, size: (u32, u32)) {
                 }
             }
             Step::Material(material) => {
+                if staged.glasses[material.record as usize].is_anchor() {
+                    kept.push(Step::Material(material));
+                    continue;
+                }
                 let output = staged.outputs[material.record as usize];
                 let bounds = match &material.window {
                     Some(window) => record::pixels_union(
@@ -4807,6 +4848,18 @@ fn cull_after_frosts(staged: &mut Staged, size: (u32, u32)) {
                 }
             }
             Step::Material(mut material) => {
+                if staged.glasses[material.record as usize].is_anchor() {
+                    if material.frost.is_some() && material.fresh && material.frozen.is_none() {
+                        let region = material.plan.region;
+                        let mut next = Vec::with_capacity(above.len());
+                        for cover in above.drain(..) {
+                            subtract_rect_i32(cover, region, &mut next);
+                        }
+                        above = next;
+                        kept.push(Step::Material(material));
+                    }
+                    continue;
+                }
                 if material.fresh && material.frozen.is_none() {
                     // Covers collected so far sit above this fresh frost, so
                     // subtract its read region from them so everything below
