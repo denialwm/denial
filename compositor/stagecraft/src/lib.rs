@@ -346,14 +346,9 @@ pub struct Staged {
     engine_tokens: Vec<Option<i64>>,
     /// Each material's shared `BackdropGroup` identifier, by record.
     backdrop_groups: Vec<Option<i64>>,
-    /// Per-record snapshot of drawn entries below the material, retained when
-    /// a frost is created or reused so subregion superset hits stay valid even
-    /// when unrelated elements move outside the current material's read region.
-    below_snapshots: HashMap<u32, Vec<DrawnSnap>>,
-    /// Per-record dim multiplier baked into each frost (1.0 without peeling).
-    dim_scales: HashMap<u32, f32>,
-    /// Per-record glass hash (excluding frost placement) for dirty-region isolation.
-    glass_hashes: HashMap<u32, u64>,
+    /// Per-record frost cache metadata (below snapshot, baked dim scale, glass
+    /// hash) retained when a frost is created or reused.
+    frost_meta: HashMap<u32, FrostMeta>,
     /// Per-record solid premultiplied overlay folded into `glass_flat.frag`
     /// inside a standalone glass's flat interior (`[0; 4]` when unused).
     flat_overlays: Vec<[f32; 4]>,
@@ -478,11 +473,9 @@ struct State {
     gles_read: bool,
     /// A failed submission: decline every later frame.
     broken: bool,
-    /// Frosts by view and material order, as last submitted.
-    frosts: HashMap<(i64, u32), CachedFrost>,
-    /// Shared `BackdropGroup` frosts by `(view_id, group_id)` so tiles/cards
-    /// sliding on or off screen do not shift the group leader's cache key.
-    group_frosts: HashMap<(i64, i64), CachedFrost>,
+    /// Frosts by view and either material order or shared `BackdropGroup` id
+    /// (group keys stay stable when sibling tiles slide on or off screen).
+    frosts: HashMap<(i64, FrostKey), CachedFrost>,
     /// Views whose last frame the composer did not draw (GLES did, or none
     /// was presented): the engine's damage no longer says what changed
     /// since the composer's last frame, so the next one redraws and reports
@@ -514,7 +507,6 @@ impl State {
         crate::client_visibility::forget(view_id);
         plane_candidates::overlay_lost(view_id);
         self.frosts.retain(|&(view, _), _| view != view_id);
-        self.group_frosts.retain(|&(view, _), _| view != view_id);
         self.partly_drawn(view_id);
     }
 
@@ -526,13 +518,6 @@ impl State {
     fn partly_drawn(&mut self, view_id: i64) {
         for (_, cached) in self
             .frosts
-            .iter_mut()
-            .filter(|((view, _), _)| *view == view_id)
-        {
-            cached.stale = true;
-        }
-        for (_, cached) in self
-            .group_frosts
             .iter_mut()
             .filter(|((view, _), _)| *view == view_id)
         {
@@ -667,81 +652,7 @@ impl Tally {
         self.slices_rewritten += u64::from(staged.slices_rewritten);
         self.engine_frames += u64::from(staged.scene_revision & ENGINE_COMPOSED != 0);
         self.vulkan_frames += 1;
-        static FRAME_LOG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if *FRAME_LOG.get_or_init(|| {
-            std::env::var_os("DENIAL_STAGECRAFT_FRAME_LOG")
-                .is_some_and(|v| !v.is_empty() && v != "0")
-        }) {
-            let mut mats = 0u32;
-            let mut fresh = 0u32;
-            let mut flat_g = 0u32;
-            let mut full_g = 0u32;
-            let mut fresh_desc: Vec<String> = Vec::new();
-            for step in &staged.steps {
-                if let Step::Material(m) = step {
-                    mats += 1;
-                    let g = &staged.glasses[m.record as usize];
-                    if g.is_plain_flat()
-                        || g.flat_interior_rect_with_edges(&staged.clips, &staged.edges)
-                            .is_some()
-                    {
-                        flat_g += 1;
-                    } else {
-                        full_g += 1;
-                    }
-                    if m.fresh {
-                        fresh += 1;
-                        let (w, h) = m.plan.region_size();
-                        let gid = staged
-                            .backdrop_groups
-                            .get(m.record as usize)
-                            .copied()
-                            .flatten()
-                            .unwrap_or(-1);
-                        fresh_desc.push(format!(
-                            "r{}:g{}:h{}:{}x{}:s{:.1}",
-                            m.record, gid, m.plan.halvings, w, h, m.plan.raw_sigma[0]
-                        ));
-                    }
-                }
-            }
-            if fresh > 0 || mats > 2 || staged.slices_rewritten > 0 {
-                let mut sh_rect = 0u32;
-                let mut sh_path = 0u32;
-                let mut sh_other = 0u32;
-                for sh in &staged.shapes {
-                    if sh.flags[0] == record::SHAPE_KIND_PATH {
-                        sh_path += 1;
-                    } else if sh.flags[0] == record::SHAPE_KIND_RRECT
-                        && sh.flags[1] == 0
-                        && sh.flags[2] == 0
-                        && sh.params0[0] <= 0.0
-                        && sh.radii_top == [0.0; 4]
-                        && sh.radii_bottom == [0.0; 4]
-                    {
-                        sh_rect += 1;
-                    } else {
-                        sh_other += 1;
-                    }
-                }
-                tracing::info!(
-                    frame = self.vulkan_frames,
-                    redrawn_pct = format!("{:.0}", 100.0 * pixels as f64 / whole.max(1) as f64),
-                    mats,
-                    flat_g,
-                    full_g,
-                    fresh,
-                    why = format!("{:?}", staged.remade_why),
-                    frosts = fresh_desc.join(","),
-                    sh_rect,
-                    sh_path,
-                    sh_other,
-                    tex = staged.tex_quads.len(),
-                    slices = staged.slices_rewritten,
-                    "stagecraft_frame"
-                );
-            }
-        }
+        log_frame_breakdown(self.vulkan_frames, staged, pixels, whole, size);
         self.log(gpu, pool);
     }
 
@@ -883,6 +794,96 @@ fn kinds_fill(kinds: &[(String, u64)], pooled_slices: u64) -> String {
         .join(", ")
 }
 
+/// Opt-in per-frame breakdown log (`DENIAL_STAGECRAFT_FRAME_LOG=1`).
+fn log_frame_breakdown(frame: u64, staged: &Staged, pixels: i64, whole: i64, size: (u32, u32)) {
+    static FRAME_LOG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*FRAME_LOG.get_or_init(|| {
+        std::env::var_os("DENIAL_STAGECRAFT_FRAME_LOG")
+            .is_some_and(|v| !v.is_empty() && v != "0")
+    }) {
+        return;
+    }
+    let (mut mats, mut fresh, mut flat_g, mut full_g) = (0u32, 0u32, 0u32, 0u32);
+    let mut fresh_desc = Vec::new();
+    for step in &staged.steps {
+        let Step::Material(m) = step else {
+            continue;
+        };
+        mats += 1;
+        let g = &staged.glasses[m.record as usize];
+        if g.flat_cover(&staged.clips, &staged.edges, size).is_some() {
+            flat_g += 1;
+        } else {
+            full_g += 1;
+        }
+        if m.fresh {
+            fresh += 1;
+            let (w, h) = m.plan.region_size();
+            let gid = staged
+                .backdrop_groups
+                .get(m.record as usize)
+                .copied()
+                .flatten()
+                .unwrap_or(-1);
+            fresh_desc.push(format!(
+                "r{}:g{}:h{}:{}x{}:s{:.1}",
+                m.record, gid, m.plan.halvings, w, h, m.plan.raw_sigma[0]
+            ));
+        }
+    }
+    if fresh == 0 && mats <= 2 && staged.slices_rewritten == 0 {
+        return;
+    }
+    let (mut sh_rect, mut sh_path, mut sh_other) = (0u32, 0u32, 0u32);
+    for sh in &staged.shapes {
+        if sh.flags[0] == record::SHAPE_KIND_PATH {
+            sh_path += 1;
+        } else if sh.is_flat_solid_rect() {
+            sh_rect += 1;
+        } else {
+            sh_other += 1;
+        }
+    }
+    tracing::info!(
+        frame,
+        redrawn_pct = format!("{:.0}", 100.0 * pixels as f64 / whole.max(1) as f64),
+        mats,
+        flat_g,
+        full_g,
+        fresh,
+        why = format!("{:?}", staged.remade_why),
+        frosts = fresh_desc.join(","),
+        sh_rect,
+        sh_path,
+        sh_other,
+        tex = staged.tex_quads.len(),
+        slices = staged.slices_rewritten,
+        "stagecraft_frame"
+    );
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum FrostKey {
+    Record(u32),
+    Group(i64),
+}
+
+struct FrostMeta {
+    below_snapshot: Vec<DrawnSnap>,
+    dim_scale: f32,
+    glass_hash: u64,
+}
+
+impl Default for FrostMeta {
+    fn default() -> Self {
+        Self {
+            below_snapshot: Vec::new(),
+            dim_scale: 1.0,
+            glass_hash: 0,
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct DrawnSnap {
     bounds: [i32; 4],
@@ -926,7 +927,7 @@ struct CachedFrost {
 /// How many frames a downscaled untracked frost may stay dormant when its
 /// widget closes (drawer, shade, folder) before being evicted.
 const DORMANT_FROST_TTL_FRAMES: u32 = 300;
-/// Maximum dormant frosts kept per view across `frosts` and `group_frosts`
+/// Maximum dormant frosts kept per view in `state.frosts`
 /// (each downscaled 1/8-res full-screen frost is ~160 KiB).
 const MAX_DORMANT_FROSTS_PER_VIEW: usize = 4;
 
@@ -1015,7 +1016,6 @@ impl SceneComposer {
                 gles_read: false,
                 broken: false,
                 frosts: HashMap::new(),
-                group_frosts: HashMap::new(),
                 unaccounted: Vec::new(),
                 shown: HashMap::new(),
                 redraw_catch_up: redraw_catch_up(),
@@ -1197,17 +1197,12 @@ impl SceneComposer {
         let view_id = state.ticket_view;
         ticket == state.ticket
             && !state.unaccounted.contains(&view_id)
-            && (state.frosts.iter().any(|(&(view, _), cached)| {
+            && state.frosts.iter().any(|(&(view, _), cached)| {
                 view == view_id
                     && !cached.stale
                     && cached.idle_frames == 0
                     && cached.engine_token == Some(token)
-            }) || state.group_frosts.iter().any(|(&(view, _), cached)| {
-                view == view_id
-                    && !cached.stale
-                    && cached.idle_frames == 0
-                    && cached.engine_token == Some(token)
-            }))
+            })
     }
 
     /// A begun frame the composer will not draw: the engine composes it or
@@ -1816,8 +1811,7 @@ impl SceneComposer {
         for batch in staged.merges.iter().flat_map(|merge| &merge.batches) {
             sampled(&batch.image);
         }
-        let mut active_frost_records: Vec<u32> = Vec::new();
-        let mut active_group_ids: Vec<i64> = Vec::new();
+        let mut active_frosts: Vec<FrostKey> = Vec::new();
         for step in &staged.steps {
             let layers = match step {
                 Step::Draws(batch) => batch.layers.as_ref(),
@@ -1841,41 +1835,36 @@ impl SceneComposer {
                     if material.shared_with_leader.is_none()
                         && let Some(frost) = &material.frost
                     {
+                        let meta = staged
+                            .frost_meta
+                            .remove(&material.record)
+                            .unwrap_or_default();
                         let entry = CachedFrost {
                             frost: Arc::clone(frost),
                             plan: material.plan,
                             backdrop_token: staged.backdrop_tokens[material.record as usize],
                             engine_token: staged.engine_tokens[material.record as usize],
                             below: material.below,
-                            below_snapshot: staged
-                                .below_snapshots
-                                .remove(&material.record)
-                                .unwrap_or_default(),
-                            dim_scale: staged
-                                .dim_scales
-                                .remove(&material.record)
-                                .unwrap_or(1.0),
-                            glass_hash: staged
-                                .glass_hashes
-                                .remove(&material.record)
-                                .unwrap_or(0),
+                            below_snapshot: meta.below_snapshot,
+                            dim_scale: meta.dim_scale,
+                            glass_hash: meta.glass_hash,
                             made: material.made,
                             stale: false,
                             idle_frames: 0,
                         };
-                        if material.window.is_none()
+                        let key = if material.window.is_none()
                             && let Some(gid) = staged
                                 .backdrop_groups
                                 .get(material.record as usize)
                                 .copied()
                                 .flatten()
                         {
-                            active_group_ids.push(gid);
-                            state.group_frosts.insert((staged.view_id, gid), entry);
+                            FrostKey::Group(gid)
                         } else {
-                            active_frost_records.push(material.record);
-                            state.frosts.insert((staged.view_id, material.record), entry);
-                        }
+                            FrostKey::Record(material.record)
+                        };
+                        active_frosts.push(key);
+                        state.frosts.insert((staged.view_id, key), entry);
                     }
                 }
             }
@@ -1884,7 +1873,6 @@ impl SceneComposer {
         // dormant for a bounded window so reopening a drawer/shade/folder over
         // an unchanged backdrop hits the cache on frame 1, dropping immediately
         // if any frame damage touches the cached region.
-        let frame_damage: Vec<[i32; 4]> = to_target(damage.frame).collect();
         let update_dormant = |cached: &mut CachedFrost| -> bool {
             if cached.stale
                 || cached.plan.halvings == 0
@@ -1899,15 +1887,10 @@ impl SceneComposer {
             cached.idle_frames += 1;
             true
         };
-        state.frosts.retain(|&(view, order), cached| {
+        state.frosts.retain(|&(view, key), cached| {
             view != staged.view_id
-                || active_frost_records.contains(&order)
-                || update_dormant(cached)
-        });
-        state.group_frosts.retain(|&(view, gid), cached| {
-            view != staged.view_id
-                || active_group_ids.contains(&gid)
-                || staged.backdrop_groups.iter().any(|&g| g == Some(gid))
+                || active_frosts.contains(&key)
+                || matches!(key, FrostKey::Group(gid) if staged.backdrop_groups.contains(&Some(gid)))
                 || update_dormant(cached)
         });
         let mut dormant_ages: Vec<u32> = state
@@ -1915,30 +1898,12 @@ impl SceneComposer {
             .iter()
             .filter(|((v, _), c)| *v == staged.view_id && c.idle_frames > 0)
             .map(|(_, c)| c.idle_frames)
-            .chain(
-                state
-                    .group_frosts
-                    .iter()
-                    .filter(|((v, _), c)| *v == staged.view_id && c.idle_frames > 0)
-                    .map(|(_, c)| c.idle_frames),
-            )
             .collect();
         if dormant_ages.len() > MAX_DORMANT_FROSTS_PER_VIEW {
             dormant_ages.sort_unstable();
             let cutoff = dormant_ages[MAX_DORMANT_FROSTS_PER_VIEW - 1];
             let mut kept = 0usize;
             state.frosts.retain(|&(v, _), c| {
-                if v != staged.view_id || c.idle_frames == 0 {
-                    return true;
-                }
-                if c.idle_frames <= cutoff && kept < MAX_DORMANT_FROSTS_PER_VIEW {
-                    kept += 1;
-                    true
-                } else {
-                    false
-                }
-            });
-            state.group_frosts.retain(|&(v, _), c| {
                 if v != staged.view_id || c.idle_frames == 0 {
                     return true;
                 }
@@ -2007,135 +1972,18 @@ impl SceneComposer {
             steps,
             backdrop_tokens,
             backdrop_groups,
-            below_snapshots,
-            dim_scales,
-            glass_hashes,
+            frost_meta,
             outputs,
             remade_why,
             frosts_allocated,
             ..
         } = staged;
-        // Pre-scan for `BackdropGroup` siblings with matching blur parameters
-        // on the same side of any direct-overlay cover: they share one frost
-        // over the union of their read regions, avoiding per-tile frost passes
-        // and render-pass breaks.
-        struct GroupCandidate {
-            leader: u32,
-            base_plan: FrostPlan,
-            base_is_real: bool,
-            anchor_region: Option<[i32; 4]>,
-            region: Option<[i32; 4]>,
-            count: usize,
-            real_count: usize,
-            compatible: bool,
-        }
-        let mut candidates: HashMap<(bool, i64), GroupCandidate> = HashMap::new();
-        let mut scan_above = from == 0;
-        for step in steps.iter() {
-            match step {
-                Step::Draws(batch) => {
-                    scan_above |= batch.first + batch.count >= from;
-                }
-                Step::Material(material)
-                    if material.frozen.is_none() && material.window.is_none() =>
-                {
-                    let Some(gid) = backdrop_groups
-                        .get(material.record as usize)
-                        .copied()
-                        .flatten()
-                    else {
-                        continue;
-                    };
-                    let is_real = !glasses[material.record as usize].is_anchor();
-                    let key = (scan_above, gid);
-                    match candidates.get_mut(&key) {
-                        Some(entry) => {
-                            if material.plan.same_raw_blur(&entry.base_plan) {
-                                if is_real
-                                    && (!entry.base_is_real
-                                        || material.plan.levels() > entry.base_plan.levels())
-                                {
-                                    entry.base_plan = material.plan;
-                                    entry.base_is_real = true;
-                                }
-                                if is_real {
-                                    entry.region = Some(match entry.region {
-                                        Some(prev) => {
-                                            record::pixels_union(prev, material.plan.region)
-                                        }
-                                        None => material.plan.region,
-                                    });
-                                    entry.real_count += 1;
-                                } else {
-                                    entry.anchor_region = Some(match entry.anchor_region {
-                                        Some(prev) => {
-                                            record::pixels_union(prev, material.plan.region)
-                                        }
-                                        None => material.plan.region,
-                                    });
-                                }
-                                entry.count += 1;
-                            } else {
-                                entry.compatible = false;
-                            }
-                        }
-                        None => {
-                            candidates.insert(
-                                key,
-                                GroupCandidate {
-                                    leader: material.record,
-                                    base_plan: material.plan,
-                                    base_is_real: is_real,
-                                    anchor_region: (!is_real).then_some(material.plan.region),
-                                    region: is_real.then_some(material.plan.region),
-                                    count: 1,
-                                    real_count: usize::from(is_real),
-                                    compatible: true,
-                                },
-                            );
-                        }
-                    }
-                }
-                Step::Material(_) | Step::Shapes { .. } | Step::TexQuads { .. } => {}
-            }
-        }
-        let shared_groups: HashMap<(bool, i64), (u32, FrostPlan)> = candidates
-            .into_iter()
-            .filter_map(|(key, candidate)| {
-                if !candidate.compatible || candidate.count < 2 || candidate.real_count == 0 {
-                    return None;
-                }
-                let children = candidate.region?;
-                // When a BackdropGroup has a fixed anchor (e.g. Quick Settings
-                // panel), keep its full viewport region stable instead of
-                // growing/shrinking as children slide in and out.
-                let region = candidate
-                    .anchor_region
-                    .map_or(children, |ar| record::pixels_union(ar, children));
-                let plan = candidate.base_plan.with_region(region, size)?;
-                Some((key, (candidate.leader, plan)))
-            })
-            .collect();
+        let shared_groups = plan_backdrop_groups(steps, glasses, backdrop_groups, size, from);
         let mut shared_resolved: HashMap<
             (bool, i64),
             (Arc<Frost>, FrostPlan, u64, bool, u32, f32),
         > = HashMap::new();
 
-        // What each step drew so far, in paint order: where, a fingerprint
-        // of what, whether its content changes are left to `damage`, whether
-        // it is a material whose frost was remade this frame, an optional
-        // target-space interior `(rect, fingerprint, opaque_overwrite)` where
-        // its pixels depend only on `interior_fingerprint` (not moving outer
-        // bounds/corners/clips), and an optional uniform black dim `(rect, scale)`
-        // that scales opaque target pixels linearly by `scale` inside `rect`.
-        struct DrawnEntry {
-            bounds: [i32; 4],
-            fingerprint: u64,
-            tracked: bool,
-            remade: bool,
-            interior: Option<([i32; 4], u64, bool)>,
-            dim: Option<([i32; 4], f32)>,
-        }
         let Some(last_material) = steps.iter().rposition(|step| matches!(step, Step::Material(_)))
         else {
             return Ok(());
@@ -2144,333 +1992,22 @@ impl SceneComposer {
         let mut above = from == 0;
         for step in &mut steps[..=last_material] {
             let material = match step {
-                Step::Draws(batch) => {
-                    above |= batch.first + batch.count >= from;
-                    let range = batch.first as usize..(batch.first + batch.count) as usize;
-                    for draw in &draws[range] {
-                        let mut fingerprint = DefaultHasher::new();
-                        if !batch.damage_tracked {
-                            fingerprint.write_u64(batch.content);
-                        }
-                        fingerprint.write_usize(Arc::as_ptr(&batch.look) as usize);
-                        fingerprint.write_u8(u8::from(batch.nearest));
-                        draw.hash_into(clips, edges, &mut fingerprint);
-                        let interior = (!batch.damage_tracked)
-                            .then(|| draw.constant_sample_interior(size))
-                            .flatten()
-                            .map(|rect| {
-                                let mut inner = DefaultHasher::new();
-                                inner.write_u8(1);
-                                inner.write_u64(batch.content);
-                                inner.write_usize(Arc::as_ptr(&batch.look) as usize);
-                                inner.write_u8(u8::from(batch.nearest));
-                                draw.hash_constant_sample(&mut inner);
-                                (rect, inner.finish(), false)
-                            });
-                        drawn.push(DrawnEntry {
-                            bounds: draw.bounds(size),
-                            fingerprint: fingerprint.finish(),
-                            tracked: batch.damage_tracked,
-                            remade: false,
-                            interior,
-                            dim: None,
-                        });
-                    }
-                    continue;
-                }
                 Step::Material(material) => material,
-                Step::Shapes { first, count } => {
-                    let m = output_from_scene.0;
-                    let axis_aligned =
-                        (m[1] == 0.0 && m[3] == 0.0) || (m[0] == 0.0 && m[4] == 0.0);
-                    let pt = |x: f32, y: f32| (m[0] * x + m[1] * y + m[2], m[3] * x + m[4] * y + m[5]);
-                    let scene_bounds_to_target = |quad: [f32; 4]| -> [i32; 4] {
-                        let c0 = pt(quad[0], quad[1]);
-                        let c1 = pt(quad[2], quad[1]);
-                        let c2 = pt(quad[0], quad[3]);
-                        let c3 = pt(quad[2], quad[3]);
-                        [
-                            c0.0.min(c1.0).min(c2.0).min(c3.0).floor() as i32,
-                            c0.1.min(c1.1).min(c2.1).min(c3.1).floor() as i32,
-                            c0.0.max(c1.0).max(c2.0).max(c3.0).ceil() as i32,
-                            c0.1.max(c1.1).max(c2.1).max(c3.1).ceil() as i32,
-                        ]
-                    };
-                    for sh in &shapes[*first as usize..(*first + *count) as usize] {
-                        let mut sh_norm = *sh;
-                        sh_norm.aux[0] = 0;
-                        sh_norm.aux[1] = 0;
-                        let mut h = DefaultHasher::new();
-                        h.write_u8(2);
-                        // SAFETY: Shape is #[repr(C)] plain f32/u32 with no padding.
-                        let bytes = unsafe {
-                            std::slice::from_raw_parts(
-                                (&sh_norm as *const record::Shape).cast::<u8>(),
-                                std::mem::size_of::<record::Shape>(),
-                            )
-                        };
-                        h.write(bytes);
-                        if sh.flags[1] > 0 {
-                            let c0 = sh.aux[0] as usize;
-                            let c1 = (c0 + sh.flags[1] as usize).min(clips.len());
-                            for cl in &clips[c0..c1] {
-                                let cl_norm = cl.normalized_for_hash();
-                                let cb = unsafe {
-                                    std::slice::from_raw_parts(
-                                        (&cl_norm as *const ClipRecord).cast::<u8>(),
-                                        std::mem::size_of::<ClipRecord>(),
-                                    )
-                                };
-                                h.write(cb);
-                            }
-                        }
-                        if sh.flags[0] == record::SHAPE_KIND_RRECT && sh.flags[2] > 0 {
-                            let g0 = sh.aux[1] as usize;
-                            let g1 = (g0 + sh.flags[2] as usize).min(grad_stops.len());
-                            for gs in &grad_stops[g0..g1] {
-                                let gb = unsafe {
-                                    std::slice::from_raw_parts(
-                                        (gs as *const record::GradStop).cast::<u8>(),
-                                        std::mem::size_of::<record::GradStop>(),
-                                    )
-                                };
-                                h.write(gb);
-                            }
-                        } else if sh.flags[0] == record::SHAPE_KIND_PATH && sh.flags[2] > 0 {
-                            let e0 = sh.aux[1] as usize;
-                            let e1 = (e0 + sh.flags[2] as usize).min(edges.len());
-                            for e in &edges[e0..e1] {
-                                for v in e {
-                                    h.write_u32(v.to_bits());
-                                }
-                            }
-                        }
-                        // Solid filled rect/rrect (unclipped or axis-aligned
-                        // clipped) has a flat constant interior so sliding or
-                        // resizing backing sheets do not invalidate frosts
-                        // sitting strictly inside them.
-                        let interior = if axis_aligned
-                            && sh.flags[0] == record::SHAPE_KIND_RRECT
-                            && sh.flags[2] == 0
-                            && sh.params0[0] <= 0.0
-                        {
-                            let max_rx = sh.radii_top[0]
-                                .max(sh.radii_top[2])
-                                .max(sh.radii_bottom[0])
-                                .max(sh.radii_bottom[2]);
-                            let max_ry = sh.radii_top[1]
-                                .max(sh.radii_top[3])
-                                .max(sh.radii_bottom[1])
-                                .max(sh.radii_bottom[3]);
-                            let il = (sh.rect[0] + max_rx).max(sh.quad[0]);
-                            let it = (sh.rect[1] + max_ry).max(sh.quad[1]);
-                            let ir = (sh.rect[2] - max_rx).min(sh.quad[2]);
-                            let ib = (sh.rect[3] - max_ry).min(sh.quad[3]);
-                            if ir > il && ib > it {
-                                let r0 = pt(il, it);
-                                let r1 = pt(ir, ib);
-                                let mut tl = r0.0.min(r1.0);
-                                let mut tt = r0.1.min(r1.1);
-                                let mut tr = r0.0.max(r1.0);
-                                let mut tb = r0.1.max(r1.1);
-                                let clip_ok = if sh.flags[1] > 0 {
-                                    let det = m[0] * m[4] - m[1] * m[3];
-                                    if det.abs() > 1e-6 {
-                                        let inv = 1.0 / det;
-                                        let a00 = m[4] * inv;
-                                        let a01 = -m[1] * inv;
-                                        let a02 = (m[1] * m[5] - m[2] * m[4]) * inv;
-                                        let a10 = -m[3] * inv;
-                                        let a11 = m[0] * inv;
-                                        let a12 = (m[2] * m[3] - m[0] * m[5]) * inv;
-                                        let scene_from_target = [
-                                            [a00, a01, a02, 0.0],
-                                            [a10, a11, a12, 0.0],
-                                            [0.0, 0.0, 1.0, 0.0],
-                                        ];
-                                        if let Some([cl, ct, cr, cb]) =
-                                            record::shrink_rect_by_clips(
-                                                [tl, tt, tr, tb],
-                                                &scene_from_target,
-                                                ClipSpan {
-                                                    first: sh.aux[0],
-                                                    count: sh.flags[1],
-                                                },
-                                                clips,
-                                                edges,
-                                            )
-                                        {
-                                            tl = cl;
-                                            tt = ct;
-                                            tr = cr;
-                                            tb = cb;
-                                            true
-                                        } else {
-                                            false
-                                        }
-                                    } else {
-                                        false
-                                    }
-                                } else {
-                                    true
-                                };
-                                // Preserve exact screen edges when the rect
-                                // reaches or crosses them (no interior AA edge).
-                                let w = size.0 as i32;
-                                let h_px = size.1 as i32;
-                                let left = if tl <= 0.0 {
-                                    0
-                                } else {
-                                    tl.ceil() as i32 + 1
-                                };
-                                let top = if tt <= 0.0 {
-                                    0
-                                } else {
-                                    tt.ceil() as i32 + 1
-                                };
-                                let right = if tr >= w as f32 {
-                                    w
-                                } else {
-                                    tr.floor() as i32 - 1
-                                };
-                                let bottom = if tb >= h_px as f32 {
-                                    h_px
-                                } else {
-                                    tb.floor() as i32 - 1
-                                };
-                                let rect =
-                                    record::pixels_intersect([left, top, right, bottom], [0, 0, w, h_px]);
-                                if clip_ok && !record::pixels_empty(rect) {
-                                    let mut inner = DefaultHasher::new();
-                                    inner.write_u8(3);
-                                    for c in sh.color {
-                                        inner.write_u32(c.to_bits());
-                                    }
-                                    inner.write_u32(sh.params0[3].to_bits());
-                                    let opaque =
-                                        from == 0 && sh.color[3] * sh.params0[3] >= 1.0 - 1e-4;
-                                    Some((rect, inner.finish(), opaque))
-                                } else {
-                                    None
-                                }
-                            } else {
-                                None
-                            }
-                        } else {
-                            None
-                        };
-                        // Unclipped axis-aligned pure-black translucent fill
-                        // over an opaque main target scales target RGB linearly
-                        // by `(1 - alpha)` inside its exact covered pixels.
-                        let dim = if from == 0
-                            && axis_aligned
-                            && sh.flags[0] == record::SHAPE_KIND_RRECT
-                            && sh.flags[1] == 0
-                            && sh.flags[2] == 0
-                            && sh.params0[0] <= 0.0
-                            && sh.radii_top == [0.0; 4]
-                            && sh.radii_bottom == [0.0; 4]
-                            && sh.color[0] == 0.0
-                            && sh.color[1] == 0.0
-                            && sh.color[2] == 0.0
-                        {
-                            let a = (sh.color[3] * sh.params0[3]).clamp(0.0, 1.0);
-                            if a <= 0.5 {
-                                let il = sh.rect[0].max(sh.quad[0]);
-                                let it = sh.rect[1].max(sh.quad[1]);
-                                let ir = sh.rect[2].min(sh.quad[2]);
-                                let ib = sh.rect[3].min(sh.quad[3]);
-                                if ir > il && ib > it {
-                                    let r0 = pt(il, it);
-                                    let r1 = pt(ir, ib);
-                                    let rect = record::pixels_intersect(
-                                        [
-                                            r0.0.min(r1.0).ceil() as i32,
-                                            r0.1.min(r1.1).ceil() as i32,
-                                            r0.0.max(r1.0).floor() as i32,
-                                            r0.1.max(r1.1).floor() as i32,
-                                        ],
-                                        [0, 0, size.0 as i32, size.1 as i32],
-                                    );
-                                    (!record::pixels_empty(rect)).then_some((rect, 1.0 - a))
-                                } else {
-                                    None
-                                }
-                            } else {
-                                None
-                            }
-                        } else {
-                            None
-                        };
-                        drawn.push(DrawnEntry {
-                            bounds: scene_bounds_to_target(sh.quad),
-                            fingerprint: h.finish(),
-                            tracked: false,
-                            remade: false,
-                            interior,
-                            dim,
-                        });
-                    }
-                    continue;
-                }
-                Step::TexQuads {
-                    nearest,
-                    first,
-                    count,
-                    content,
-                    ..
-                } => {
-                    let scene_bounds_to_target = |quad: [f32; 4]| -> [i32; 4] {
-                        let m = output_from_scene.0;
-                        let pt = |x: f32, y: f32| (m[0] * x + m[1] * y + m[2], m[3] * x + m[4] * y + m[5]);
-                        let c0 = pt(quad[0], quad[1]);
-                        let c1 = pt(quad[2], quad[1]);
-                        let c2 = pt(quad[0], quad[3]);
-                        let c3 = pt(quad[2], quad[3]);
-                        [
-                            c0.0.min(c1.0).min(c2.0).min(c3.0).floor() as i32,
-                            c0.1.min(c1.1).min(c2.1).min(c3.1).floor() as i32,
-                            c0.0.max(c1.0).max(c2.0).max(c3.0).ceil() as i32,
-                            c0.1.max(c1.1).max(c2.1).max(c3.1).ceil() as i32,
-                        ]
-                    };
-                    for tq in &tex_quads[*first as usize..(*first + *count) as usize] {
-                        let mut tq_norm = *tq;
-                        tq_norm.flags[2] = 0;
-                        let mut h = DefaultHasher::new();
-                        h.write_u8(3);
-                        h.write_u64(*content);
-                        h.write_u8(u8::from(*nearest));
-                        let bytes = unsafe {
-                            std::slice::from_raw_parts(
-                                (&tq_norm as *const record::TexQuad).cast::<u8>(),
-                                std::mem::size_of::<record::TexQuad>(),
-                            )
-                        };
-                        h.write(bytes);
-                        if tq.flags[1] > 0 {
-                            let c0 = tq.flags[2] as usize;
-                            let c1 = (c0 + tq.flags[1] as usize).min(clips.len());
-                            for cl in &clips[c0..c1] {
-                                let cl_norm = cl.normalized_for_hash();
-                                let cb = unsafe {
-                                    std::slice::from_raw_parts(
-                                        (&cl_norm as *const ClipRecord).cast::<u8>(),
-                                        std::mem::size_of::<ClipRecord>(),
-                                    )
-                                };
-                                h.write(cb);
-                            }
-                        }
-                        drawn.push(DrawnEntry {
-                            bounds: scene_bounds_to_target(tq.quad),
-                            fingerprint: h.finish(),
-                            tracked: false,
-                            remade: false,
-                            interior: None,
-                            dim: None,
-                        });
-                    }
+                other => {
+                    record_drawn_step(
+                        other,
+                        output_from_scene,
+                        draws,
+                        clips,
+                        edges,
+                        shapes,
+                        grad_stops,
+                        tex_quads,
+                        size,
+                        from,
+                        &mut above,
+                        &mut drawn,
+                    );
                     continue;
                 }
             };
@@ -2480,14 +2017,7 @@ impl SceneComposer {
                 let mut fingerprint = DefaultHasher::new();
                 fingerprint.write_u64(*content);
                 glasses[record].hash_into(clips, edges, &mut fingerprint);
-                drawn.push(DrawnEntry {
-                    bounds: outputs[record],
-                    fingerprint: fingerprint.finish(),
-                    tracked: false,
-                    remade: false,
-                    interior: None,
-                    dim: None,
-                });
+                drawn.push(DrawnEntry::plain(outputs[record], fingerprint.finish()));
                 continue;
             }
             let group_key = (material.window.is_none())
@@ -2517,12 +2047,14 @@ impl SceneComposer {
                 fingerprint.write_u64(material.made);
                 glasses[record].hash_into(clips, edges, &mut fingerprint);
                 drawn.push(DrawnEntry {
-                    bounds: outputs[record],
-                    fingerprint: fingerprint.finish(),
+                    snap: DrawnSnap {
+                        bounds: outputs[record],
+                        fingerprint: fingerprint.finish(),
+                        interior: None,
+                        dim: None,
+                    },
                     tracked: false,
                     remade: *leader_fresh,
-                    interior: None,
-                    dim: None,
                 });
                 continue;
             }
@@ -2544,125 +2076,34 @@ impl SceneComposer {
             }
             let peel_dim = from == 0 && material.window.is_none();
             let below_for = |region: [i32; 4]| {
-                // An opaque flat-interior glass covering all of `region`
-                // overwrites every pixel below it, so earlier entries cannot
-                // affect `region`.
-                let start = drawn
-                    .iter()
-                    .rposition(|entry| {
-                        entry.interior.is_some_and(|(rect, _, opaque)| {
-                            opaque && record::pixels_contain(rect, region)
-                        })
-                    })
-                    .unwrap_or(0);
-                let matching: Vec<usize> = (start..drawn.len())
-                    .filter(|&i| record::pixels_overlap(drawn[i].bounds, region))
-                    .collect();
-                let mut end = matching.len();
-                let mut dim_scale = 1.0f32;
-                if peel_dim {
-                    while end > 0 {
-                        let entry = &drawn[matching[end - 1]];
-                        if let Some((d_rect, d_scale)) = entry.dim
-                            && record::pixels_contain(d_rect, region)
-                            && dim_scale * d_scale >= 0.5
-                        {
-                            dim_scale *= d_scale;
-                            end -= 1;
-                        } else {
-                            break;
-                        }
-                    }
-                }
+                let (matching, dim_scale) =
+                    collect_below(&drawn, |e| &e.snap, region, peel_dim);
                 let mut below = DefaultHasher::new();
                 let mut damaged = false;
                 let mut below_changed = false;
-                for &idx in &matching[..end] {
+                for idx in matching {
                     let entry = &drawn[idx];
-                    if let Some((rect, inner_fp, _)) = entry.interior
+                    if let Some((rect, inner_fp, _)) = entry.snap.interior
                         && record::pixels_contain(rect, region)
                     {
                         below.write_u64(inner_fp);
                     } else {
-                        below.write_u64(entry.fingerprint);
+                        below.write_u64(entry.snap.fingerprint);
                         damaged = damaged
-                            || (entry.tracked && damage_reaches(damage, entry.bounds, region));
+                            || (entry.tracked && damage_reaches(damage, entry.snap.bounds, region));
                     }
                     below_changed |= entry.remade;
                 }
                 (below.finish(), damaged, below_changed, dim_scale)
             };
             let snap_below = |region: [i32; 4]| -> Vec<DrawnSnap> {
-                let start = drawn
-                    .iter()
-                    .rposition(|entry| {
-                        entry.interior.is_some_and(|(rect, _, opaque)| {
-                            opaque && record::pixels_contain(rect, region)
-                        })
-                    })
-                    .unwrap_or(0);
-                let matching: Vec<usize> = (start..drawn.len())
-                    .filter(|&i| record::pixels_overlap(drawn[i].bounds, region))
-                    .collect();
-                let mut end = matching.len();
-                let mut dim_scale = 1.0f32;
-                if peel_dim {
-                    while end > 0 {
-                        let entry = &drawn[matching[end - 1]];
-                        if let Some((d_rect, d_scale)) = entry.dim
-                            && record::pixels_contain(d_rect, region)
-                            && dim_scale * d_scale >= 0.5
-                        {
-                            dim_scale *= d_scale;
-                            end -= 1;
-                        } else {
-                            break;
-                        }
-                    }
-                }
-                matching[..end]
-                    .iter()
-                    .map(|&idx| {
-                        let entry = &drawn[idx];
-                        DrawnSnap {
-                            bounds: entry.bounds,
-                            fingerprint: entry.fingerprint,
-                            interior: entry.interior,
-                            dim: entry.dim,
-                        }
-                    })
-                    .collect()
+                let (matching, _) = collect_below(&drawn, |e| &e.snap, region, peel_dim);
+                matching.into_iter().map(|idx| drawn[idx].snap).collect()
             };
             let hash_snap_region = |snap: &[DrawnSnap], region: [i32; 4]| -> (u64, f32) {
-                let start = snap
-                    .iter()
-                    .rposition(|entry| {
-                        entry.interior.is_some_and(|(rect, _, opaque)| {
-                            opaque && record::pixels_contain(rect, region)
-                        })
-                    })
-                    .unwrap_or(0);
-                let matching: Vec<usize> = (start..snap.len())
-                    .filter(|&i| record::pixels_overlap(snap[i].bounds, region))
-                    .collect();
-                let mut end = matching.len();
-                let mut dim_scale = 1.0f32;
-                if peel_dim {
-                    while end > 0 {
-                        let entry = &snap[matching[end - 1]];
-                        if let Some((d_rect, d_scale)) = entry.dim
-                            && record::pixels_contain(d_rect, region)
-                            && dim_scale * d_scale >= 0.5
-                        {
-                            dim_scale *= d_scale;
-                            end -= 1;
-                        } else {
-                            break;
-                        }
-                    }
-                }
+                let (matching, dim_scale) = collect_below(snap, |s| s, region, peel_dim);
                 let mut h = DefaultHasher::new();
-                for &idx in &matching[..end] {
+                for idx in matching {
                     let entry = &snap[idx];
                     if let Some((rect, inner_fp, _)) = entry.interior
                         && record::pixels_contain(rect, region)
@@ -2676,8 +2117,8 @@ impl SceneComposer {
             };
             let token = backdrop_tokens[record];
             let cached = group_key
-                .and_then(|(_, gid)| state.group_frosts.get(&(*view_id, gid)))
-                .or_else(|| state.frosts.get(&(*view_id, material.record)));
+                .and_then(|(_, gid)| state.frosts.get(&(*view_id, FrostKey::Group(gid))))
+                .or_else(|| state.frosts.get(&(*view_id, FrostKey::Record(material.record))));
             let is_unchanged = |cached: &CachedFrost, below: u64, damaged: bool| {
                 !cached.stale
                     && match token {
@@ -2824,80 +2265,24 @@ impl SceneComposer {
                 && !prev.below_snapshot.is_empty()
                 && !snapshot.is_empty()
             {
-                let old_s = prev.below_snapshot.as_slice();
-                let new_s = snapshot.as_slice();
-                let mut dirty: Option<[i32; 4]> = None;
-                let mut add_dirty = |r: [i32; 4]| {
-                    dirty = Some(match dirty {
-                        Some(acc) => record::pixels_union(acc, r),
-                        None => r,
-                    });
-                };
-                if old_s.len() == new_s.len() {
-                    for (a, b) in old_s.iter().zip(new_s.iter()) {
-                        if a.bounds != b.bounds
-                            || a.fingerprint != b.fingerprint
-                            || a.interior != b.interior
-                        {
-                            add_dirty(a.bounds);
-                            add_dirty(b.bounds);
-                        }
-                    }
-                } else {
-                    let mut pre = 0usize;
-                    let min_len = old_s.len().min(new_s.len());
-                    while pre < min_len
-                        && old_s[pre].bounds == new_s[pre].bounds
-                        && old_s[pre].fingerprint == new_s[pre].fingerprint
-                        && old_s[pre].interior == new_s[pre].interior
-                    {
-                        pre += 1;
-                    }
-                    let mut suf = 0usize;
-                    while suf < min_len - pre {
-                        let a = &old_s[old_s.len() - 1 - suf];
-                        let b = &new_s[new_s.len() - 1 - suf];
-                        if a.bounds == b.bounds
-                            && a.fingerprint == b.fingerprint
-                            && a.interior == b.interior
-                        {
-                            suf += 1;
-                        } else {
-                            break;
-                        }
-                    }
-                    for a in &old_s[pre..old_s.len() - suf] {
-                        add_dirty(a.bounds);
-                    }
-                    for b in &new_s[pre..new_s.len() - suf] {
-                        add_dirty(b.bounds);
-                    }
-                }
-                dirty.and_then(|d| {
-                    let cell = (1i32 << material.plan.halvings) as f32;
-                    let max_r = material.plan.radius[0].max(material.plan.radius[1]);
-                    let pad = ((max_r + 2.0) * cell + 96.0).ceil() as i32;
-                    let expanded = record::pixels_intersect(
-                        [
-                            d[0].saturating_sub(pad),
-                            d[1].saturating_sub(pad),
-                            d[2].saturating_add(pad),
-                            d[3].saturating_add(pad),
-                        ],
-                        outputs[record],
-                    );
-                    (!record::pixels_empty(expanded)
-                        && !record::pixels_contain(expanded, outputs[record]))
-                    .then_some((prev.made, expanded))
-                })
+                isolated_dirty_box(
+                    &prev.below_snapshot,
+                    &snapshot,
+                    &material.plan,
+                    outputs[record],
+                )
+                .map(|dirty_box| (prev.made, dirty_box))
             } else {
                 None
             };
-            if !snapshot.is_empty() {
-                below_snapshots.insert(material.record, snapshot);
-            }
-            dim_scales.insert(material.record, stored_dim_scale);
-            glass_hashes.insert(material.record, cur_glass_hash);
+            frost_meta.insert(
+                material.record,
+                FrostMeta {
+                    below_snapshot: snapshot,
+                    dim_scale: stored_dim_scale,
+                    glass_hash: cur_glass_hash,
+                },
+            );
             if let Some((key, _)) = is_group_leader {
                 shared_resolved.insert(
                     key,
@@ -2936,12 +2321,7 @@ impl SceneComposer {
                 None
             } else {
                 let glass = &glasses[record];
-                let flat_rect = if glass.is_plain_flat() {
-                    glass.plain_flat_cover(size)
-                } else {
-                    glass.flat_interior_rect_with_edges(clips, edges)
-                };
-                flat_rect.map(|rect| {
+                glass.flat_cover(clips, edges, size).map(|rect| {
                     let mut inner = DefaultHasher::new();
                     inner.write_u8(2);
                     glass.hash_flat_interior(drawn_made, &mut inner);
@@ -2949,21 +2329,25 @@ impl SceneComposer {
                 })
             };
             drawn.push(DrawnEntry {
-                bounds,
-                fingerprint: fingerprint.finish(),
+                snap: DrawnSnap {
+                    bounds,
+                    fingerprint: fingerprint.finish(),
+                    interior,
+                    dim: None,
+                },
                 tracked: false,
                 remade: fresh && isolated_dirty.is_none(),
-                interior,
-                dim: None,
             });
             if let Some((_, dirty_box)) = isolated_dirty {
                 drawn.push(DrawnEntry {
-                    bounds: dirty_box,
-                    fingerprint: serial,
+                    snap: DrawnSnap {
+                        bounds: dirty_box,
+                        fingerprint: serial,
+                        interior: None,
+                        dim: None,
+                    },
                     tracked: false,
                     remade: true,
-                    interior: None,
-                    dim: None,
                 });
             }
         }
@@ -2982,7 +2366,6 @@ impl SceneComposer {
         state.clients.clear();
         state.uploads.clear();
         state.frosts.clear();
-        state.group_frosts.clear();
         state.shown.clear();
         state.targets.clear();
         state.overlays.clear();
@@ -2990,6 +2373,473 @@ impl SceneComposer {
         drop(state);
         self.shutdown_conversions(gl, display);
     }
+}
+
+fn is_axis_aligned(m: &Matrix3) -> bool {
+    let m = m.0;
+    (m[1] == 0.0 && m[3] == 0.0) || (m[0] == 0.0 && m[4] == 0.0)
+}
+
+/// Maps a scene-space quad `[l, t, r, b]` through an affine `output_from_scene`
+/// matrix to target-pixel bounds `(float_bounds, rounded_out_int_bounds)`.
+fn scene_quad_to_target(m: &Matrix3, q: [f32; 4]) -> ([f32; 4], [i32; 4]) {
+    let m = m.0;
+    let pt = |x: f32, y: f32| (m[0] * x + m[1] * y + m[2], m[3] * x + m[4] * y + m[5]);
+    let c0 = pt(q[0], q[1]);
+    let c1 = pt(q[2], q[1]);
+    let c2 = pt(q[0], q[3]);
+    let c3 = pt(q[2], q[3]);
+    let bf = [
+        c0.0.min(c1.0).min(c2.0).min(c3.0),
+        c0.1.min(c1.1).min(c2.1).min(c3.1),
+        c0.0.max(c1.0).max(c2.0).max(c3.0),
+        c0.1.max(c1.1).max(c2.1).max(c3.1),
+    ];
+    let bi = [
+        bf[0].floor() as i32,
+        bf[1].floor() as i32,
+        bf[2].ceil() as i32,
+        bf[3].ceil() as i32,
+    ];
+    (bf, bi)
+}
+
+/// Target-pixel rectangle strictly covered by an axis-aligned scene-space rect
+/// (`ceil` inside left/top, `floor` inside right/bottom), clamped to `target`.
+fn scene_rect_inner_cover(m: &Matrix3, r: [f32; 4], target: [i32; 4]) -> [i32; 4] {
+    let m = m.0;
+    let r0 = (m[0] * r[0] + m[1] * r[1] + m[2], m[3] * r[0] + m[4] * r[1] + m[5]);
+    let r1 = (m[0] * r[2] + m[1] * r[3] + m[2], m[3] * r[2] + m[4] * r[3] + m[5]);
+    record::pixels_intersect(
+        [
+            r0.0.min(r1.0).ceil() as i32,
+            r0.1.min(r1.1).ceil() as i32,
+            r0.0.max(r1.0).floor() as i32,
+            r0.1.max(r1.1).floor() as i32,
+        ],
+        target,
+    )
+}
+
+/// What each step drew so far in `resolve_frosts`, in paint order: its
+/// snapshot (`bounds`, `fingerprint`, optional flat `interior`, optional
+/// uniform black `dim`), whether content changes are left to `damage`, and
+/// whether it is a material whose frost was remade this frame.
+struct DrawnEntry {
+    snap: DrawnSnap,
+    tracked: bool,
+    remade: bool,
+}
+
+impl DrawnEntry {
+    fn plain(bounds: [i32; 4], fingerprint: u64) -> Self {
+        Self {
+            snap: DrawnSnap {
+                bounds,
+                fingerprint,
+                interior: None,
+                dim: None,
+            },
+            tracked: false,
+            remade: false,
+        }
+    }
+}
+
+/// Selects the slice indices that contribute to `region`, stopping below any
+/// opaque interior overwrite and optionally peeling trailing uniform black dim
+/// scrims (returning `(indices, dim_scale)`).
+fn collect_below<T>(
+    entries: &[T],
+    snap_of: impl Fn(&T) -> &DrawnSnap,
+    region: [i32; 4],
+    peel_dim: bool,
+) -> (Vec<usize>, f32) {
+    let start = entries
+        .iter()
+        .rposition(|entry| {
+            snap_of(entry)
+                .interior
+                .is_some_and(|(rect, _, opaque)| opaque && record::pixels_contain(rect, region))
+        })
+        .unwrap_or(0);
+    let mut matching: Vec<usize> = (start..entries.len())
+        .filter(|&i| record::pixels_overlap(snap_of(&entries[i]).bounds, region))
+        .collect();
+    let mut dim_scale = 1.0f32;
+    if peel_dim {
+        while let Some(&last) = matching.last() {
+            if let Some((d_rect, d_scale)) = snap_of(&entries[last]).dim
+                && record::pixels_contain(d_rect, region)
+                && dim_scale * d_scale >= 0.5
+            {
+                dim_scale *= d_scale;
+                matching.pop();
+            } else {
+                break;
+            }
+        }
+    }
+    (matching, dim_scale)
+}
+
+/// Pre-scans `steps` for `BackdropGroup` siblings with matching blur parameters
+/// on the same side of any direct-overlay cover (`from`), returning each
+/// eligible group's `(leader_record, shared_plan)`.
+fn plan_backdrop_groups(
+    steps: &[Step],
+    glasses: &[Glass],
+    backdrop_groups: &[Option<i64>],
+    size: (u32, u32),
+    from: u32,
+) -> HashMap<(bool, i64), (u32, FrostPlan)> {
+    struct GroupCandidate {
+        leader: u32,
+        base_plan: FrostPlan,
+        base_is_real: bool,
+        anchor_region: Option<[i32; 4]>,
+        region: Option<[i32; 4]>,
+        count: usize,
+        real_count: usize,
+        compatible: bool,
+    }
+    let mut candidates: HashMap<(bool, i64), GroupCandidate> = HashMap::new();
+    let mut scan_above = from == 0;
+    for step in steps {
+        match step {
+            Step::Draws(batch) => scan_above |= batch.first + batch.count >= from,
+            Step::Material(material)
+                if material.frozen.is_none() && material.window.is_none() =>
+            {
+                let Some(gid) = backdrop_groups
+                    .get(material.record as usize)
+                    .copied()
+                    .flatten()
+                else {
+                    continue;
+                };
+                let is_real = !glasses[material.record as usize].is_anchor();
+                let key = (scan_above, gid);
+                match candidates.get_mut(&key) {
+                    Some(entry) => {
+                        if material.plan.same_raw_blur(&entry.base_plan) {
+                            if is_real
+                                && (!entry.base_is_real
+                                    || material.plan.levels() > entry.base_plan.levels())
+                            {
+                                entry.base_plan = material.plan;
+                                entry.base_is_real = true;
+                            }
+                            if is_real {
+                                entry.region = Some(entry.region.map_or(
+                                    material.plan.region,
+                                    |prev| record::pixels_union(prev, material.plan.region),
+                                ));
+                                entry.real_count += 1;
+                            } else {
+                                entry.anchor_region = Some(entry.anchor_region.map_or(
+                                    material.plan.region,
+                                    |prev| record::pixels_union(prev, material.plan.region),
+                                ));
+                            }
+                            entry.count += 1;
+                        } else {
+                            entry.compatible = false;
+                        }
+                    }
+                    None => {
+                        candidates.insert(
+                            key,
+                            GroupCandidate {
+                                leader: material.record,
+                                base_plan: material.plan,
+                                base_is_real: is_real,
+                                anchor_region: (!is_real).then_some(material.plan.region),
+                                region: is_real.then_some(material.plan.region),
+                                count: 1,
+                                real_count: usize::from(is_real),
+                                compatible: true,
+                            },
+                        );
+                    }
+                }
+            }
+            Step::Material(_) | Step::Shapes { .. } | Step::TexQuads { .. } => {}
+        }
+    }
+    candidates
+        .into_iter()
+        .filter_map(|(key, candidate)| {
+            if !candidate.compatible || candidate.count < 2 || candidate.real_count == 0 {
+                return None;
+            }
+            let children = candidate.region?;
+            // When a BackdropGroup has a fixed anchor (e.g. Quick Settings
+            // panel), keep its full viewport region stable instead of
+            // growing/shrinking as children slide in and out.
+            let region = candidate
+                .anchor_region
+                .map_or(children, |ar| record::pixels_union(ar, children));
+            let plan = candidate.base_plan.with_region(region, size)?;
+            Some((key, (candidate.leader, plan)))
+        })
+        .collect()
+}
+
+/// Records a non-material step's painted footprints into `drawn` for higher
+/// materials' frost fingerprinting in `resolve_frosts`.
+#[allow(clippy::too_many_arguments)]
+fn record_drawn_step(
+    step: &Step,
+    output_from_scene: &Matrix3,
+    draws: &[Draw],
+    clips: &[ClipRecord],
+    edges: &[[f32; 4]],
+    shapes: &[record::Shape],
+    grad_stops: &[record::GradStop],
+    tex_quads: &[record::TexQuad],
+    size: (u32, u32),
+    from: u32,
+    above: &mut bool,
+    drawn: &mut Vec<DrawnEntry>,
+) {
+    match step {
+        Step::Draws(batch) => {
+            *above |= batch.first + batch.count >= from;
+            let range = batch.first as usize..(batch.first + batch.count) as usize;
+            for draw in &draws[range] {
+                let mut fingerprint = DefaultHasher::new();
+                if !batch.damage_tracked {
+                    fingerprint.write_u64(batch.content);
+                }
+                fingerprint.write_usize(Arc::as_ptr(&batch.look) as usize);
+                fingerprint.write_u8(u8::from(batch.nearest));
+                draw.hash_into(clips, edges, &mut fingerprint);
+                let interior = (!batch.damage_tracked)
+                    .then(|| draw.constant_sample_interior(size))
+                    .flatten()
+                    .map(|rect| {
+                        let mut inner = DefaultHasher::new();
+                        inner.write_u8(1);
+                        inner.write_u64(batch.content);
+                        inner.write_usize(Arc::as_ptr(&batch.look) as usize);
+                        inner.write_u8(u8::from(batch.nearest));
+                        draw.hash_constant_sample(&mut inner);
+                        (rect, inner.finish(), false)
+                    });
+                drawn.push(DrawnEntry {
+                    snap: DrawnSnap {
+                        bounds: draw.bounds(size),
+                        fingerprint: fingerprint.finish(),
+                        interior,
+                        dim: None,
+                    },
+                    tracked: batch.damage_tracked,
+                    remade: false,
+                });
+            }
+        }
+        Step::Shapes { first, count } => {
+            let axis_aligned = is_axis_aligned(output_from_scene);
+            let scene_from_target = output_from_scene.inverse().map(|inv| {
+                [
+                    [inv.0[0], inv.0[1], inv.0[2], 0.0],
+                    [inv.0[3], inv.0[4], inv.0[5], 0.0],
+                    [inv.0[6], inv.0[7], inv.0[8], 0.0],
+                ]
+            });
+            let target = [0, 0, size.0 as i32, size.1 as i32];
+            for sh in &shapes[*first as usize..(*first + *count) as usize] {
+                let mut h = DefaultHasher::new();
+                h.write_u8(2);
+                sh.hash_into(clips, grad_stops, edges, &mut h);
+                // Solid filled rect/rrect (unclipped or axis-aligned clipped)
+                // has a flat constant interior so sliding or resizing backing
+                // sheets do not invalidate frosts sitting strictly inside them.
+                let interior = if axis_aligned
+                    && sh.flags[0] == record::SHAPE_KIND_RRECT
+                    && sh.flags[2] == 0
+                    && sh.params0[0] <= 0.0
+                {
+                    let max_rx = sh.radii_top[0]
+                        .max(sh.radii_top[2])
+                        .max(sh.radii_bottom[0])
+                        .max(sh.radii_bottom[2]);
+                    let max_ry = sh.radii_top[1]
+                        .max(sh.radii_top[3])
+                        .max(sh.radii_bottom[1])
+                        .max(sh.radii_bottom[3]);
+                    let il = (sh.rect[0] + max_rx).max(sh.quad[0]);
+                    let it = (sh.rect[1] + max_ry).max(sh.quad[1]);
+                    let ir = (sh.rect[2] - max_rx).min(sh.quad[2]);
+                    let ib = (sh.rect[3] - max_ry).min(sh.quad[3]);
+                    if ir > il && ib > it {
+                        let ([mut tl, mut tt, mut tr, mut tb], _) =
+                            scene_quad_to_target(output_from_scene, [il, it, ir, ib]);
+                        let clip_ok = if sh.flags[1] > 0 {
+                            if let Some(sft) = scene_from_target
+                                && let Some([cl, ct, cr, cb]) = record::shrink_rect_by_clips(
+                                    [tl, tt, tr, tb],
+                                    &sft,
+                                    ClipSpan {
+                                        first: sh.aux[0],
+                                        count: sh.flags[1],
+                                    },
+                                    clips,
+                                    edges,
+                                )
+                            {
+                                (tl, tt, tr, tb) = (cl, ct, cr, cb);
+                                true
+                            } else {
+                                false
+                            }
+                        } else {
+                            true
+                        };
+                        // Preserve exact screen edges when the rect reaches or
+                        // crosses them (no interior AA edge).
+                        let (w, h_px) = (size.0 as i32, size.1 as i32);
+                        let left = if tl <= 0.0 { 0 } else { tl.ceil() as i32 + 1 };
+                        let top = if tt <= 0.0 { 0 } else { tt.ceil() as i32 + 1 };
+                        let right = if tr >= w as f32 { w } else { tr.floor() as i32 - 1 };
+                        let bottom = if tb >= h_px as f32 {
+                            h_px
+                        } else {
+                            tb.floor() as i32 - 1
+                        };
+                        let rect = record::pixels_intersect([left, top, right, bottom], target);
+                        if clip_ok && !record::pixels_empty(rect) {
+                            let mut inner = DefaultHasher::new();
+                            inner.write_u8(3);
+                            for c in sh.color {
+                                inner.write_u32(c.to_bits());
+                            }
+                            inner.write_u32(sh.params0[3].to_bits());
+                            let opaque = from == 0 && sh.color[3] * sh.params0[3] >= 1.0 - 1e-4;
+                            Some((rect, inner.finish(), opaque))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                // Unclipped axis-aligned pure-black translucent fill over an
+                // opaque main target scales target RGB linearly by `(1 - alpha)`
+                // inside its exact covered pixels.
+                let dim = if from == 0
+                    && axis_aligned
+                    && sh.is_flat_solid_rect()
+                    && sh.color[0] == 0.0
+                    && sh.color[1] == 0.0
+                    && sh.color[2] == 0.0
+                {
+                    let a = (sh.color[3] * sh.params0[3]).clamp(0.0, 1.0);
+                    let il = sh.rect[0].max(sh.quad[0]);
+                    let it = sh.rect[1].max(sh.quad[1]);
+                    let ir = sh.rect[2].min(sh.quad[2]);
+                    let ib = sh.rect[3].min(sh.quad[3]);
+                    if a <= 0.5 && ir > il && ib > it {
+                        let rect =
+                            scene_rect_inner_cover(output_from_scene, [il, it, ir, ib], target);
+                        (!record::pixels_empty(rect)).then_some((rect, 1.0 - a))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                drawn.push(DrawnEntry {
+                    snap: DrawnSnap {
+                        bounds: scene_quad_to_target(output_from_scene, sh.quad).1,
+                        fingerprint: h.finish(),
+                        interior,
+                        dim,
+                    },
+                    tracked: false,
+                    remade: false,
+                });
+            }
+        }
+        Step::TexQuads {
+            nearest,
+            first,
+            count,
+            content,
+            ..
+        } => {
+            for tq in &tex_quads[*first as usize..(*first + *count) as usize] {
+                let mut h = DefaultHasher::new();
+                h.write_u8(3);
+                h.write_u64(*content);
+                h.write_u8(u8::from(*nearest));
+                tq.hash_into(clips, edges, &mut h);
+                drawn.push(DrawnEntry::plain(
+                    scene_quad_to_target(output_from_scene, tq.quad).1,
+                    h.finish(),
+                ));
+            }
+        }
+        Step::Material(_) => {}
+    }
+}
+
+/// Computes the expanded dirty bounding box when a cached standalone frost
+/// rebuilt only because a subset of entries below it changed, so higher frosts
+/// outside that box do not cascade-rebuild.
+fn isolated_dirty_box(
+    old_s: &[DrawnSnap],
+    new_s: &[DrawnSnap],
+    plan: &FrostPlan,
+    output: [i32; 4],
+) -> Option<[i32; 4]> {
+    let same = |a: &DrawnSnap, b: &DrawnSnap| {
+        a.bounds == b.bounds && a.fingerprint == b.fingerprint && a.interior == b.interior
+    };
+    let mut dirty: Option<[i32; 4]> = None;
+    let mut add = |r: [i32; 4]| {
+        dirty = Some(dirty.map_or(r, |acc| record::pixels_union(acc, r)));
+    };
+    if old_s.len() == new_s.len() {
+        for (a, b) in old_s.iter().zip(new_s) {
+            if !same(a, b) {
+                add(a.bounds);
+                add(b.bounds);
+            }
+        }
+    } else {
+        let min_len = old_s.len().min(new_s.len());
+        let pre = (0..min_len)
+            .take_while(|&i| same(&old_s[i], &new_s[i]))
+            .count();
+        let suf = (0..min_len - pre)
+            .take_while(|&i| same(&old_s[old_s.len() - 1 - i], &new_s[new_s.len() - 1 - i]))
+            .count();
+        for a in &old_s[pre..old_s.len() - suf] {
+            add(a.bounds);
+        }
+        for b in &new_s[pre..new_s.len() - suf] {
+            add(b.bounds);
+        }
+    }
+    let d = dirty?;
+    let cell = (1i32 << plan.halvings) as f32;
+    let max_r = plan.radius[0].max(plan.radius[1]);
+    let pad = ((max_r + 2.0) * cell + 96.0).ceil() as i32;
+    let expanded = record::pixels_intersect(
+        [
+            d[0].saturating_sub(pad),
+            d[1].saturating_sub(pad),
+            d[2].saturating_add(pad),
+            d[3].saturating_add(pad),
+        ],
+        output,
+    );
+    (!record::pixels_empty(expanded) && !record::pixels_contain(expanded, output))
+        .then_some(expanded)
 }
 
 /// Storage for a slice extent the pool cannot serve: the next step of a
@@ -3915,9 +3765,7 @@ impl SceneComposer {
                 backdrop_tokens: Vec::new(),
                 engine_tokens: Vec::new(),
                 backdrop_groups: Vec::new(),
-                below_snapshots: HashMap::new(),
-                dim_scales: HashMap::new(),
-                glass_hashes: HashMap::new(),
+                frost_meta: HashMap::new(),
                 flat_overlays: Vec::new(),
                 outputs: Vec::new(),
                 remade_why: [0; 6],
@@ -4041,521 +3889,28 @@ impl SceneComposer {
                         }
                     }
                     SceneEntry::Direct {
-                        shapes: s_range,
-                        grad_stops: g_range,
-                        clips: c_range,
-                        edges: e_range,
-                        tex_quads: t_range,
-                        images: i_range,
-                        steps: st_range,
+                        shapes,
+                        grad_stops,
+                        clips,
+                        edges,
+                        tex_quads,
+                        images,
+                        steps,
                     } => {
-                        let mat_open = open.last().copied();
-                        let mat_opacity = mat_open.map_or(1.0, |(_, op)| op);
-                        let edge_base = staged.edges.len() as u32;
-                        staged
-                            .edges
-                            .extend_from_slice(&scene.direct_edges[e_range.clone()]);
-
-                        // Convert slice-local clips into ClipRecords; fold axis-aligned
-                        // rect clips and interior rrect clips on the CPU so shapes and
-                        // text quads inside drawers/shades/cards hit zero-SSBO fast
-                        // paths and off-screen draws are culled immediately.
-                        let local_clips: Vec<ClipRecord> = scene.direct_clips[c_range.clone()]
-                            .iter()
-                            .map(|c| match c.kind {
-                                0 => ClipRecord::rect(c.rect),
-                                1 => ClipRecord::rrect(
-                                    c.rect,
-                                    [c.radii[0], c.radii[1], c.radii[2], c.radii[3]],
-                                    [c.radii[4], c.radii[5], c.radii[6], c.radii[7]],
-                                ),
-                                2 => ClipRecord::oval(c.rect),
-                                _ => ClipRecord::path_clip_fill(
-                                    c.rect,
-                                    edge_base + c.edge_first,
-                                    c.edge_count,
-                                    c.even_odd != 0,
-                                ),
-                            })
-                            .collect();
-                        let mut scratch_clips: Vec<ClipRecord> = Vec::new();
-                        let mut last_kept_clips: Vec<ClipRecord> = Vec::new();
-                        let mut last_kept_span = ClipSpan::default();
-                        let mut fold_direct_clips =
-                            |c_first: u32,
-                             c_count: u32,
-                             quad: &mut [f32; 4],
-                             mut uv_rect: Option<&mut [f32; 4]>,
-                             staged_clips: &mut Vec<ClipRecord>|
-                             -> Option<ClipSpan> {
-                                scratch_clips.clear();
-                                if let Some((m_span, _)) = mat_open {
-                                    let m0 = m_span.first as usize;
-                                    let m1 = (m0 + m_span.count as usize).min(staged_clips.len());
-                                    for i in m0..m1 {
-                                        let cl = staged_clips[i];
-                                        match cl.fold_quad_with_edges(
-                                            quad,
-                                            uv_rect.as_deref_mut(),
-                                            &staged.edges,
-                                        ) {
-                                            record::ClipFold::Culled => return None,
-                                            record::ClipFold::Drop => {}
-                                            record::ClipFold::Keep => scratch_clips.push(cl),
-                                        }
-                                    }
-                                }
-                                let l0 = c_first as usize;
-                                let l1 = (l0 + c_count as usize).min(local_clips.len());
-                                for &cl in &local_clips[l0..l1] {
-                                    match cl.fold_quad_with_edges(
-                                        quad,
-                                        uv_rect.as_deref_mut(),
-                                        &staged.edges,
-                                    ) {
-                                        record::ClipFold::Culled => return None,
-                                        record::ClipFold::Drop => {}
-                                        record::ClipFold::Keep => scratch_clips.push(cl),
-                                    }
-                                }
-                                if scratch_clips.is_empty() {
-                                    return Some(ClipSpan::default());
-                                }
-                                if scratch_clips == last_kept_clips && !last_kept_span.is_empty() {
-                                    return Some(last_kept_span);
-                                }
-                                let first = staged_clips.len() as u32;
-                                staged_clips.extend_from_slice(&scratch_clips);
-                                let span = ClipSpan {
-                                    first,
-                                    count: scratch_clips.len() as u32,
-                                };
-                                last_kept_clips.clear();
-                                last_kept_clips.extend_from_slice(&scratch_clips);
-                                last_kept_span = span;
-                                Some(span)
-                            };
-                        // Wrap borrowed Impeller Vulkan images zero-copy.
-                        let raw_imgs = &scene.direct_images[i_range.clone()];
-                        let mut wrapped_imgs: Vec<(Arc<device::Image>, u64)> =
-                            Vec::with_capacity(raw_imgs.len());
-                        for di in raw_imgs {
-                            let (Some(retain), Some(release)) = (di.retain, di.release) else {
-                                return Err("direct image missing lifetime hooks");
-                            };
-                            if di.image == 0 || di.image_view == 0 || di.width == 0 || di.height == 0
-                            {
-                                return Err("direct image invalid handle");
-                            }
-                            // SAFETY: engine's retain returns an owned token for release.
-                            let token = unsafe { retain(di.user_data) };
-                            if token.is_null() {
-                                return Err("direct image retain failed");
-                            }
-                            let img = unsafe {
-                                self.gpu.wrap_borrowed_vk_image(
-                                    di.image,
-                                    di.image_view,
-                                    di.format,
-                                    di.layout,
-                                    (di.width, di.height),
-                                    release,
-                                    token,
-                                )
-                            };
-                            wrapped_imgs.push((img, di.content_id));
-                        }
-
-                        // Build Shape records (splitting large hollow stroked borders into 4
-                        // disjoint strip quads so the GPU skips their empty interior).
-                        let raw_stops = &scene.direct_grad_stops[g_range.clone()];
-                        let raw_shapes = &scene.direct_shapes[s_range.clone()];
-                        let mut shape_runs: Vec<(u32, u32)> = Vec::with_capacity(raw_shapes.len());
-                        for ds in raw_shapes {
-                            let radii = [
-                                [ds.radii[0], ds.radii[1]],
-                                [ds.radii[2], ds.radii[3]],
-                                [ds.radii[4], ds.radii[5]],
-                                [ds.radii[6], ds.radii[7]],
-                            ];
-                            let aa = ds.aa != 0;
-                            let mut sh = match ds.kind {
-                                0 => record::Shape::rect(ds.rect, ds.rgba, aa),
-                                1 => record::Shape::rrect(
-                                    ds.rect,
-                                    radii,
-                                    ds.rgba,
-                                    ds.stroke_width,
-                                    aa,
-                                ),
-                                2 => {
-                                    let cx = 0.5 * (ds.rect[0] + ds.rect[2]);
-                                    let cy = 0.5 * (ds.rect[1] + ds.rect[3]);
-                                    let rad = 0.5 * (ds.rect[2] - ds.rect[0]);
-                                    record::Shape::circle(
-                                        cx,
-                                        cy,
-                                        rad,
-                                        ds.rgba,
-                                        ds.stroke_width,
-                                        aa,
-                                    )
-                                }
-                                3 => record::Shape::oval(ds.rect, ds.rgba, ds.stroke_width, aa),
-                                4 => record::Shape::rrect_blur(
-                                    ds.rect,
-                                    ds.radii[0],
-                                    ds.blur_sigma,
-                                    ds.rgba,
-                                ),
-                                _ => record::Shape::path(
-                                    ds.rect,
-                                    edge_base + ds.edge_first,
-                                    ds.edge_count,
-                                    ds.even_odd != 0,
-                                    ds.rgba,
-                                    aa,
-                                ),
-                            };
-                            let run_start = staged.shapes.len() as u32;
-                            let Some(cspan) = fold_direct_clips(
-                                ds.clip_first,
-                                ds.clip_count,
-                                &mut sh.quad,
-                                None,
-                                &mut staged.clips,
-                            ) else {
-                                staged.culled_draws += 1;
-                                shape_runs.push((run_start, run_start));
-                                continue;
-                            };
-                            if ds.grad_count > 0 {
-                                let g0 = ds.grad_first as usize;
-                                let g1 = (g0 + ds.grad_count as usize).min(raw_stops.len());
-                                let pairs: Vec<(f32, [f32; 4])> = raw_stops[g0..g1]
-                                    .iter()
-                                    .map(|s| (s.stop, s.rgba))
-                                    .collect();
-                                let (first, count) =
-                                    record::push_grad_stops(&pairs, &mut staged.grad_stops);
-                                sh = sh.with_linear_gradient(
-                                    [ds.grad_pts[0], ds.grad_pts[1]],
-                                    [ds.grad_pts[2], ds.grad_pts[3]],
-                                    ds.tile_mode,
-                                    ds.rgba[3],
-                                    first,
-                                    count,
-                                );
-                            }
-                            if !cspan.is_empty() {
-                                sh = sh.with_clips(cspan);
-                            }
-                            let total_op = ds.opacity * mat_opacity;
-                            if (total_op - 1.0).abs() > 1e-6 {
-                                sh = sh.with_opacity(total_op);
-                            }
-                            let mut split_done = false;
-                            if sh.flags[0] == record::SHAPE_KIND_RRECT && sh.params0[0] > 0.0 {
-                                let pad = 0.5 * sh.params0[0] + 1.5;
-                                let max_rx = sh.radii_top[0]
-                                    .max(sh.radii_top[2])
-                                    .max(sh.radii_bottom[0])
-                                    .max(sh.radii_bottom[2]);
-                                let max_ry = sh.radii_top[1]
-                                    .max(sh.radii_top[3])
-                                    .max(sh.radii_bottom[1])
-                                    .max(sh.radii_bottom[3]);
-                                let hl = sh.rect[0] + pad.max(max_rx);
-                                let ht = sh.rect[1] + pad.max(max_ry);
-                                let hr = sh.rect[2] - pad.max(max_rx);
-                                let hb = sh.rect[3] - pad.max(max_ry);
-                                if hr > hl && hb > ht && (hr - hl) * (hb - ht) >= 16384.0 {
-                                    let [ql, qt, qr, qb] = sh.quad;
-                                    let strips = [
-                                        [ql, qt, qr, ht.min(qb)],
-                                        [ql, hb.max(qt), qr, qb],
-                                        [ql, ht.max(qt), hl.min(qr), hb.min(qb)],
-                                        [hr.max(ql), ht.max(qt), qr, hb.min(qb)],
-                                    ];
-                                    for strip in strips {
-                                        if strip[2] > strip[0] && strip[3] > strip[1] {
-                                            let mut piece = sh;
-                                            piece.quad = strip;
-                                            staged.shapes.push(piece);
-                                        }
-                                    }
-                                    split_done = true;
-                                }
-                            } else if sh.flags[0] == record::SHAPE_KIND_RRECT
-                                && sh.flags[1] == 1
-                                && sh.flags[2] == 0
-                                && sh.params0[0] <= 0.0
-                                && sh.radii_top == [0.0; 4]
-                                && sh.radii_bottom == [0.0; 4]
-                            {
-                                let q = sh.quad;
-                                let area = (q[2] - q[0]).max(0.0) * (q[3] - q[1]).max(0.0);
-                                if area >= 100_000.0
-                                    && let Some(cl) = staged.clips.get(sh.aux[0] as usize).copied()
-                                    && let Some((body, strips)) = cl.split_rect_rrect(sh.rect)
-                                {
-                                    let mut body_sh = sh;
-                                    body_sh.rect = body;
-                                    body_sh.quad = [
-                                        body[0].max(sh.quad[0]),
-                                        body[1].max(sh.quad[1]),
-                                        body[2].min(sh.quad[2]),
-                                        body[3].min(sh.quad[3]),
-                                    ];
-                                    body_sh.flags[1] = 0;
-                                    body_sh.aux[0] = 0;
-                                    if body_sh.quad[2] > body_sh.quad[0]
-                                        && body_sh.quad[3] > body_sh.quad[1]
-                                    {
-                                        staged.shapes.push(body_sh);
-                                    }
-                                    for strip in strips {
-                                        let mut strip_sh = sh;
-                                        strip_sh.rect = strip;
-                                        strip_sh.quad = [
-                                            strip[0].max(sh.quad[0]),
-                                            strip[1].max(sh.quad[1]),
-                                            strip[2].min(sh.quad[2]),
-                                            strip[3].min(sh.quad[3]),
-                                        ];
-                                        if strip_sh.quad[2] > strip_sh.quad[0]
-                                            && strip_sh.quad[3] > strip_sh.quad[1]
-                                        {
-                                            staged.shapes.push(strip_sh);
-                                        }
-                                    }
-                                    split_done = true;
-                                }
-                            } else if sh.flags[0] == record::SHAPE_KIND_PATH
-                                && ds.grad_count == 0
-                                && sh.flags[2] >= 5
-                            {
-                                let ef = sh.aux[1] as usize;
-                                let ec = sh.flags[2] as usize;
-                                if let Some(path_edges) = staged.edges.get(ef..ef.saturating_add(ec))
-                                    && let Some(inner) = record::path_inscribed_interior(
-                                        sh.rect,
-                                        path_edges,
-                                        sh.flags[3] != 0,
-                                        1.5,
-                                    )
-                                {
-                                    let [ql, qt, qr, qb] = sh.quad;
-                                    // Snap the safe interior strictly inside the integer
-                                    // pixel grid so the solid body and outer path strips
-                                    // partition `sh.quad` with zero overlap.
-                                    let bl = inner[0].max(ql).ceil();
-                                    let bt = inner[1].max(qt).ceil();
-                                    let br = inner[2].min(qr).floor();
-                                    let bb = inner[3].min(qb).floor();
-                                    if br > bl && bb > bt && (br - bl) * (bb - bt) >= 2048.0 {
-                                        let body = [bl, bt, br, bb];
-                                        let mut body_sh = record::Shape::rrect(
-                                            body,
-                                            [[0.0; 2]; 4],
-                                            ds.rgba,
-                                            0.0,
-                                            false,
-                                        );
-                                        if (total_op - 1.0).abs() > 1e-6 {
-                                            body_sh = body_sh.with_opacity(total_op);
-                                        }
-                                        // Re-fold clips against the smaller interior body so
-                                        // enclosing ClipRRect / ClipPath can drop cleanly.
-                                        if sh.flags[1] > 0 {
-                                            let c0 = sh.aux[0] as usize;
-                                            let c1 = (c0 + sh.flags[1] as usize)
-                                                .min(staged.clips.len());
-                                            let mut kept = Vec::new();
-                                            let mut body_quad = body_sh.quad;
-                                            let mut culled = false;
-                                            for i in c0..c1 {
-                                                let cl = staged.clips[i];
-                                                match cl.fold_quad_with_edges(
-                                                    &mut body_quad,
-                                                    None,
-                                                    &staged.edges,
-                                                ) {
-                                                    record::ClipFold::Culled => {
-                                                        culled = true;
-                                                        break;
-                                                    }
-                                                    record::ClipFold::Drop => {}
-                                                    record::ClipFold::Keep => kept.push(cl),
-                                                }
-                                            }
-                                            if !culled {
-                                                body_sh.quad = body_quad;
-                                                body_sh.rect = body_quad;
-                                                if !kept.is_empty() {
-                                                    let first = staged.clips.len() as u32;
-                                                    let count = kept.len() as u32;
-                                                    staged.clips.extend_from_slice(&kept);
-                                                    body_sh = body_sh
-                                                        .with_clips(ClipSpan { first, count });
-                                                }
-                                                staged.shapes.push(body_sh);
-                                            }
-                                        } else {
-                                            staged.shapes.push(body_sh);
-                                        }
-                                        let strips = [
-                                            [ql, qt, qr, bt.min(qb)],
-                                            [ql, bb.max(qt), qr, qb],
-                                            [ql, bt.max(qt), bl.min(qr), bb.min(qb)],
-                                            [br.max(ql), bt.max(qt), qr, bb.min(qb)],
-                                        ];
-                                        for strip in strips {
-                                            if strip[2] > strip[0] && strip[3] > strip[1] {
-                                                let mut piece = sh;
-                                                piece.quad = strip;
-                                                staged.shapes.push(piece);
-                                            }
-                                        }
-                                        split_done = true;
-                                    }
-                                }
-                            }
-                            if !split_done {
-                                staged.shapes.push(sh);
-                            }
-                            shape_runs.push((run_start, staged.shapes.len() as u32));
-                        }
-
-                        // Build TexQuad records.
-                        let raw_tex = &scene.direct_tex_quads[t_range.clone()];
-                        let mut tex_runs: Vec<(u32, u32)> = Vec::with_capacity(raw_tex.len());
-                        for dt in raw_tex {
-                            let Some((img, _)) = wrapped_imgs.get(dt.image_idx as usize) else {
-                                return Err("direct tex quad invalid image index");
-                            };
-                            let mut rgba = dt.rgba;
-                            rgba[3] *= mat_opacity;
-                            let mut tq = match dt.mode {
-                                0 => record::TexQuad::image(
-                                    dt.dst,
-                                    dt.src,
-                                    img.size,
-                                    rgba[3],
-                                    dt.strict != 0,
-                                ),
-                                1 => record::TexQuad::glyph(
-                                    dt.dst,
-                                    dt.src,
-                                    img.size,
-                                    rgba,
-                                    false,
-                                    dt.use_alpha_channel != 0,
-                                    dt.gamma_correct != 0,
-                                ),
-                                2 => record::TexQuad::glyph(
-                                    dt.dst,
-                                    dt.src,
-                                    img.size,
-                                    rgba,
-                                    true,
-                                    dt.use_alpha_channel != 0,
-                                    false,
-                                ),
-                                _ => record::TexQuad::glyph_blur(
-                                    dt.dst,
-                                    dt.src,
-                                    img.size,
-                                    rgba,
-                                    dt.blur_sigma,
-                                    dt.use_alpha_channel != 0,
-                                ),
-                            };
-                            let run_start = staged.tex_quads.len() as u32;
-                            let Some(cspan) = fold_direct_clips(
-                                dt.clip_first,
-                                dt.clip_count,
-                                &mut tq.quad,
-                                Some(&mut tq.uv_rect),
-                                &mut staged.clips,
-                            ) else {
-                                staged.culled_draws += 1;
-                                tex_runs.push((run_start, run_start));
-                                continue;
-                            };
-                            if !cspan.is_empty() {
-                                tq = tq.with_clips(cspan);
-                            }
-                            staged.tex_quads.push(tq);
-                            tex_runs.push((run_start, staged.tex_quads.len() as u32));
-                        }
-
-                        // Emit Steps in exact paint order, merging adjacent batches.
-                        for st in &scene.direct_steps[st_range.clone()] {
-                            if st.count == 0 {
-                                continue;
-                            }
-                            if st.is_tex == 0 {
-                                let i0 = st.first as usize;
-                                let i1 = (i0 + st.count as usize).min(shape_runs.len());
-                                if i0 >= i1 {
-                                    continue;
-                                }
-                                let first = shape_runs[i0].0;
-                                let count = shape_runs[i1 - 1].1 - first;
-                                if count == 0 {
-                                    continue;
-                                }
-                                if let Some(Step::Shapes {
-                                    first: prev_first,
-                                    count: prev_count,
-                                }) = staged.steps.last_mut()
-                                    && *prev_first + *prev_count == first
-                                {
-                                    *prev_count += count;
-                                } else {
-                                    staged.steps.push(Step::Shapes { first, count });
-                                }
-                            } else {
-                                let Some((img, content_id)) =
-                                    wrapped_imgs.get(st.image_idx as usize)
-                                else {
-                                    return Err("direct step invalid image index");
-                                };
-                                let i0 = st.first as usize;
-                                let i1 = (i0 + st.count as usize).min(tex_runs.len());
-                                if i0 >= i1 {
-                                    continue;
-                                }
-                                let first = tex_runs[i0].0;
-                                let count = tex_runs[i1 - 1].1 - first;
-                                if count == 0 {
-                                    continue;
-                                }
-                                let nearest = st.nearest != 0;
-                                if let Some(Step::TexQuads {
-                                    image: prev_img,
-                                    nearest: prev_nearest,
-                                    first: prev_first,
-                                    count: prev_count,
-                                    ..
-                                }) = staged.steps.last_mut()
-                                    && prev_img.view == img.view
-                                    && *prev_nearest == nearest
-                                    && *prev_first + *prev_count == first
-                                {
-                                    *prev_count += count;
-                                } else {
-                                    staged.steps.push(Step::TexQuads {
-                                        image: Arc::clone(img),
-                                        nearest,
-                                        first,
-                                        count,
-                                        content: *content_id,
-                                    });
-                                }
-                            }
-                        }
+                        self.stage_direct(
+                            &scene,
+                            &mut staged,
+                            open.last().copied(),
+                            DirectRanges {
+                                shapes: shapes.clone(),
+                                grad_stops: grad_stops.clone(),
+                                clips: clips.clone(),
+                                edges: edges.clone(),
+                                tex_quads: tex_quads.clone(),
+                                images: images.clone(),
+                                steps: steps.clone(),
+                            },
+                        )?;
                     }
                     SceneEntry::Texture {
                         texture_id,
@@ -5008,6 +4363,519 @@ impl SceneComposer {
             }
         }
     }
+
+    /// Stages one `SceneEntry::Direct` slice into `staged`: wraps borrowed
+    /// Impeller images, folds axis-aligned clips on the CPU, splits large
+    /// hollow borders / rounded-clip solid sheets / wavy paths into fast-path
+    /// interiors plus strips, and emits merged `Shapes` / `TexQuads` steps.
+    fn stage_direct(
+        &self,
+        scene: &Scene,
+        staged: &mut Staged,
+        mat_open: Option<(ClipSpan, f32)>,
+        ranges: DirectRanges,
+    ) -> Result<(), Decline> {
+        let mat_opacity = mat_open.map_or(1.0, |(_, op)| op);
+        let edge_base = staged.edges.len() as u32;
+        staged.edges.extend_from_slice(&scene.direct_edges[ranges.edges]);
+
+        // Convert slice-local clips into ClipRecords; fold axis-aligned rect
+        // clips and interior rrect clips on the CPU so shapes and text quads
+        // inside drawers/shades/cards hit zero-SSBO fast paths and off-screen
+        // draws are culled immediately.
+        let local_clips: Vec<ClipRecord> = scene.direct_clips[ranges.clips]
+            .iter()
+            .map(|c| match c.kind {
+                0 => ClipRecord::rect(c.rect),
+                1 => ClipRecord::rrect(
+                    c.rect,
+                    [c.radii[0], c.radii[1], c.radii[2], c.radii[3]],
+                    [c.radii[4], c.radii[5], c.radii[6], c.radii[7]],
+                ),
+                2 => ClipRecord::oval(c.rect),
+                _ => ClipRecord::path_clip_fill(
+                    c.rect,
+                    edge_base + c.edge_first,
+                    c.edge_count,
+                    c.even_odd != 0,
+                ),
+            })
+            .collect();
+        let mut scratch_clips: Vec<ClipRecord> = Vec::new();
+        let mut last_kept_clips: Vec<ClipRecord> = Vec::new();
+        let mut last_kept_span = ClipSpan::default();
+        let mut fold_direct_clips = |c_first: u32,
+                                     c_count: u32,
+                                     quad: &mut [f32; 4],
+                                     mut uv_rect: Option<&mut [f32; 4]>,
+                                     staged_clips: &mut Vec<ClipRecord>,
+                                     edges: &[[f32; 4]]|
+         -> Option<ClipSpan> {
+            scratch_clips.clear();
+            if let Some((m_span, _)) = mat_open {
+                let m0 = m_span.first as usize;
+                let m1 = (m0 + m_span.count as usize).min(staged_clips.len());
+                if !fold_clip_slice(
+                    &staged_clips[m0..m1],
+                    edges,
+                    quad,
+                    uv_rect.as_deref_mut(),
+                    &mut scratch_clips,
+                ) {
+                    return None;
+                }
+            }
+            let l0 = c_first as usize;
+            let l1 = (l0 + c_count as usize).min(local_clips.len());
+            if !fold_clip_slice(
+                &local_clips[l0..l1],
+                edges,
+                quad,
+                uv_rect,
+                &mut scratch_clips,
+            ) {
+                return None;
+            }
+            if scratch_clips.is_empty() {
+                return Some(ClipSpan::default());
+            }
+            if scratch_clips == last_kept_clips && !last_kept_span.is_empty() {
+                return Some(last_kept_span);
+            }
+            let first = staged_clips.len() as u32;
+            staged_clips.extend_from_slice(&scratch_clips);
+            let span = ClipSpan {
+                first,
+                count: scratch_clips.len() as u32,
+            };
+            last_kept_clips.clear();
+            last_kept_clips.extend_from_slice(&scratch_clips);
+            last_kept_span = span;
+            Some(span)
+        };
+
+        // Wrap borrowed Impeller Vulkan images zero-copy.
+        let raw_imgs = &scene.direct_images[ranges.images];
+        let mut wrapped_imgs: Vec<(Arc<device::Image>, u64)> = Vec::with_capacity(raw_imgs.len());
+        for di in raw_imgs {
+            let (Some(retain), Some(release)) = (di.retain, di.release) else {
+                return Err("direct image missing lifetime hooks");
+            };
+            if di.image == 0 || di.image_view == 0 || di.width == 0 || di.height == 0 {
+                return Err("direct image invalid handle");
+            }
+            // SAFETY: engine's retain returns an owned token for release.
+            let token = unsafe { retain(di.user_data) };
+            if token.is_null() {
+                return Err("direct image retain failed");
+            }
+            let img = unsafe {
+                self.gpu.wrap_borrowed_vk_image(
+                    di.image,
+                    di.image_view,
+                    di.format,
+                    di.layout,
+                    (di.width, di.height),
+                    release,
+                    token,
+                )
+            };
+            wrapped_imgs.push((img, di.content_id));
+        }
+
+        // Build Shape records (splitting large hollow stroked borders, rounded-clip
+        // solid rects, and wavy path fills into fast interiors plus strips).
+        let raw_stops = &scene.direct_grad_stops[ranges.grad_stops];
+        let raw_shapes = &scene.direct_shapes[ranges.shapes];
+        let mut shape_runs: Vec<(u32, u32)> = Vec::with_capacity(raw_shapes.len());
+        let mut strip_buf: Vec<[f32; 4]> = Vec::with_capacity(4);
+        let push_strips = |sh: record::Shape,
+                           hole: [f32; 4],
+                           strip_buf: &mut Vec<[f32; 4]>,
+                           out: &mut Vec<record::Shape>| {
+            strip_buf.clear();
+            record::rect_subtract(sh.quad, hole, strip_buf);
+            for &strip in strip_buf.iter() {
+                let mut piece = sh;
+                piece.quad = strip;
+                out.push(piece);
+            }
+        };
+        for ds in raw_shapes {
+            let radii = [
+                [ds.radii[0], ds.radii[1]],
+                [ds.radii[2], ds.radii[3]],
+                [ds.radii[4], ds.radii[5]],
+                [ds.radii[6], ds.radii[7]],
+            ];
+            let aa = ds.aa != 0;
+            let mut sh = match ds.kind {
+                0 => record::Shape::rect(ds.rect, ds.rgba, aa),
+                1 => record::Shape::rrect(ds.rect, radii, ds.rgba, ds.stroke_width, aa),
+                2 => {
+                    let cx = 0.5 * (ds.rect[0] + ds.rect[2]);
+                    let cy = 0.5 * (ds.rect[1] + ds.rect[3]);
+                    let rad = 0.5 * (ds.rect[2] - ds.rect[0]);
+                    record::Shape::circle(cx, cy, rad, ds.rgba, ds.stroke_width, aa)
+                }
+                3 => record::Shape::oval(ds.rect, ds.rgba, ds.stroke_width, aa),
+                4 => record::Shape::rrect_blur(ds.rect, ds.radii[0], ds.blur_sigma, ds.rgba),
+                _ => record::Shape::path(
+                    ds.rect,
+                    edge_base + ds.edge_first,
+                    ds.edge_count,
+                    ds.even_odd != 0,
+                    ds.rgba,
+                    aa,
+                ),
+            };
+            let run_start = staged.shapes.len() as u32;
+            let Some(cspan) = fold_direct_clips(
+                ds.clip_first,
+                ds.clip_count,
+                &mut sh.quad,
+                None,
+                &mut staged.clips,
+                &staged.edges,
+            ) else {
+                staged.culled_draws += 1;
+                shape_runs.push((run_start, run_start));
+                continue;
+            };
+            if ds.grad_count > 0 {
+                let g0 = ds.grad_first as usize;
+                let g1 = (g0 + ds.grad_count as usize).min(raw_stops.len());
+                let pairs: Vec<(f32, [f32; 4])> =
+                    raw_stops[g0..g1].iter().map(|s| (s.stop, s.rgba)).collect();
+                let (first, count) = record::push_grad_stops(&pairs, &mut staged.grad_stops);
+                sh = sh.with_linear_gradient(
+                    [ds.grad_pts[0], ds.grad_pts[1]],
+                    [ds.grad_pts[2], ds.grad_pts[3]],
+                    ds.tile_mode,
+                    ds.rgba[3],
+                    first,
+                    count,
+                );
+            }
+            if !cspan.is_empty() {
+                sh = sh.with_clips(cspan);
+            }
+            let total_op = ds.opacity * mat_opacity;
+            if (total_op - 1.0).abs() > 1e-6 {
+                sh = sh.with_opacity(total_op);
+            }
+            let mut split_done = false;
+            if sh.flags[0] == record::SHAPE_KIND_RRECT && sh.params0[0] > 0.0 {
+                let pad = 0.5 * sh.params0[0] + 1.5;
+                let max_rx = sh.radii_top[0]
+                    .max(sh.radii_top[2])
+                    .max(sh.radii_bottom[0])
+                    .max(sh.radii_bottom[2]);
+                let max_ry = sh.radii_top[1]
+                    .max(sh.radii_top[3])
+                    .max(sh.radii_bottom[1])
+                    .max(sh.radii_bottom[3]);
+                let hole = [
+                    sh.rect[0] + pad.max(max_rx),
+                    sh.rect[1] + pad.max(max_ry),
+                    sh.rect[2] - pad.max(max_rx),
+                    sh.rect[3] - pad.max(max_ry),
+                ];
+                if hole[2] > hole[0]
+                    && hole[3] > hole[1]
+                    && (hole[2] - hole[0]) * (hole[3] - hole[1]) >= 16384.0
+                {
+                    push_strips(sh, hole, &mut strip_buf, &mut staged.shapes);
+                    split_done = true;
+                }
+            } else if sh.flags[0] == record::SHAPE_KIND_RRECT
+                && sh.flags[1] == 1
+                && sh.flags[2] == 0
+                && sh.params0[0] <= 0.0
+                && sh.radii_top == [0.0; 4]
+                && sh.radii_bottom == [0.0; 4]
+            {
+                let q = sh.quad;
+                let area = (q[2] - q[0]).max(0.0) * (q[3] - q[1]).max(0.0);
+                if area >= 100_000.0
+                    && let Some(cl) = staged.clips.get(sh.aux[0] as usize).copied()
+                    && let Some((body, strips)) = cl.split_rect_rrect(sh.rect)
+                {
+                    let clamp_piece = |mut piece: record::Shape, r: [f32; 4]| {
+                        piece.rect = r;
+                        piece.quad = [
+                            r[0].max(sh.quad[0]),
+                            r[1].max(sh.quad[1]),
+                            r[2].min(sh.quad[2]),
+                            r[3].min(sh.quad[3]),
+                        ];
+                        (piece.quad[2] > piece.quad[0] && piece.quad[3] > piece.quad[1])
+                            .then_some(piece)
+                    };
+                    let mut body_sh = sh;
+                    body_sh.flags[1] = 0;
+                    body_sh.aux[0] = 0;
+                    if let Some(p) = clamp_piece(body_sh, body) {
+                        staged.shapes.push(p);
+                    }
+                    for strip in strips {
+                        if let Some(p) = clamp_piece(sh, strip) {
+                            staged.shapes.push(p);
+                        }
+                    }
+                    split_done = true;
+                }
+            } else if sh.flags[0] == record::SHAPE_KIND_PATH
+                && ds.grad_count == 0
+                && sh.flags[2] >= 5
+            {
+                let ef = sh.aux[1] as usize;
+                let ec = sh.flags[2] as usize;
+                if let Some(path_edges) = staged.edges.get(ef..ef.saturating_add(ec))
+                    && let Some(inner) = record::path_inscribed_interior(
+                        sh.rect,
+                        path_edges,
+                        sh.flags[3] != 0,
+                        1.5,
+                    )
+                {
+                    let [ql, qt, qr, qb] = sh.quad;
+                    // Snap the safe interior strictly inside the integer pixel
+                    // grid so the solid body and outer path strips partition
+                    // `sh.quad` with zero overlap.
+                    let body = [
+                        inner[0].max(ql).ceil(),
+                        inner[1].max(qt).ceil(),
+                        inner[2].min(qr).floor(),
+                        inner[3].min(qb).floor(),
+                    ];
+                    if body[2] > body[0]
+                        && body[3] > body[1]
+                        && (body[2] - body[0]) * (body[3] - body[1]) >= 2048.0
+                    {
+                        let mut body_sh =
+                            record::Shape::rrect(body, [[0.0; 2]; 4], ds.rgba, 0.0, false);
+                        if (total_op - 1.0).abs() > 1e-6 {
+                            body_sh = body_sh.with_opacity(total_op);
+                        }
+                        // Re-fold clips against the smaller interior body so
+                        // enclosing ClipRRect / ClipPath can drop cleanly.
+                        if sh.flags[1] > 0 {
+                            let c0 = sh.aux[0] as usize;
+                            let c1 = (c0 + sh.flags[1] as usize).min(staged.clips.len());
+                            let mut kept = Vec::new();
+                            let mut body_quad = body_sh.quad;
+                            if fold_clip_slice(
+                                &staged.clips[c0..c1],
+                                &staged.edges,
+                                &mut body_quad,
+                                None,
+                                &mut kept,
+                            ) {
+                                body_sh.quad = body_quad;
+                                body_sh.rect = body_quad;
+                                if !kept.is_empty() {
+                                    let first = staged.clips.len() as u32;
+                                    let count = kept.len() as u32;
+                                    staged.clips.extend_from_slice(&kept);
+                                    body_sh = body_sh.with_clips(ClipSpan { first, count });
+                                }
+                                staged.shapes.push(body_sh);
+                            }
+                        } else {
+                            staged.shapes.push(body_sh);
+                        }
+                        push_strips(sh, body, &mut strip_buf, &mut staged.shapes);
+                        split_done = true;
+                    }
+                }
+            }
+            if !split_done {
+                staged.shapes.push(sh);
+            }
+            shape_runs.push((run_start, staged.shapes.len() as u32));
+        }
+
+        // Build TexQuad records.
+        let raw_tex = &scene.direct_tex_quads[ranges.tex_quads];
+        let mut tex_runs: Vec<(u32, u32)> = Vec::with_capacity(raw_tex.len());
+        for dt in raw_tex {
+            let Some((img, _)) = wrapped_imgs.get(dt.image_idx as usize) else {
+                return Err("direct tex quad invalid image index");
+            };
+            let mut rgba = dt.rgba;
+            rgba[3] *= mat_opacity;
+            let mut tq = match dt.mode {
+                0 => record::TexQuad::image(dt.dst, dt.src, img.size, rgba[3], dt.strict != 0),
+                1 => record::TexQuad::glyph(
+                    dt.dst,
+                    dt.src,
+                    img.size,
+                    rgba,
+                    false,
+                    dt.use_alpha_channel != 0,
+                    dt.gamma_correct != 0,
+                ),
+                2 => record::TexQuad::glyph(
+                    dt.dst,
+                    dt.src,
+                    img.size,
+                    rgba,
+                    true,
+                    dt.use_alpha_channel != 0,
+                    false,
+                ),
+                _ => record::TexQuad::glyph_blur(
+                    dt.dst,
+                    dt.src,
+                    img.size,
+                    rgba,
+                    dt.blur_sigma,
+                    dt.use_alpha_channel != 0,
+                ),
+            };
+            let run_start = staged.tex_quads.len() as u32;
+            let Some(cspan) = fold_direct_clips(
+                dt.clip_first,
+                dt.clip_count,
+                &mut tq.quad,
+                Some(&mut tq.uv_rect),
+                &mut staged.clips,
+                &staged.edges,
+            ) else {
+                staged.culled_draws += 1;
+                tex_runs.push((run_start, run_start));
+                continue;
+            };
+            if !cspan.is_empty() {
+                tq = tq.with_clips(cspan);
+            }
+            staged.tex_quads.push(tq);
+            tex_runs.push((run_start, staged.tex_quads.len() as u32));
+        }
+
+        // Emit Steps in exact paint order, merging adjacent batches.
+        let step_range = |runs: &[(u32, u32)], first: u32, count: u32| -> Option<(u32, u32)> {
+            let i0 = first as usize;
+            let i1 = (i0 + count as usize).min(runs.len());
+            if i0 >= i1 {
+                return None;
+            }
+            let start = runs[i0].0;
+            let len = runs[i1 - 1].1 - start;
+            (len > 0).then_some((start, len))
+        };
+        for st in &scene.direct_steps[ranges.steps] {
+            if st.count == 0 {
+                continue;
+            }
+            if st.is_tex == 0 {
+                let Some((first, count)) = step_range(&shape_runs, st.first, st.count) else {
+                    continue;
+                };
+                if let Some(Step::Shapes {
+                    first: prev_first,
+                    count: prev_count,
+                }) = staged.steps.last_mut()
+                    && *prev_first + *prev_count == first
+                {
+                    *prev_count += count;
+                } else {
+                    staged.steps.push(Step::Shapes { first, count });
+                }
+            } else {
+                let Some((img, content_id)) = wrapped_imgs.get(st.image_idx as usize) else {
+                    return Err("direct step invalid image index");
+                };
+                let Some((first, count)) = step_range(&tex_runs, st.first, st.count) else {
+                    continue;
+                };
+                let nearest = st.nearest != 0;
+                if let Some(Step::TexQuads {
+                    image: prev_img,
+                    nearest: prev_nearest,
+                    first: prev_first,
+                    count: prev_count,
+                    ..
+                }) = staged.steps.last_mut()
+                    && prev_img.view == img.view
+                    && *prev_nearest == nearest
+                    && *prev_first + *prev_count == first
+                {
+                    *prev_count += count;
+                } else {
+                    staged.steps.push(Step::TexQuads {
+                        image: Arc::clone(img),
+                        nearest,
+                        first,
+                        count,
+                        content: *content_id,
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+struct DirectRanges {
+    shapes: std::ops::Range<usize>,
+    grad_stops: std::ops::Range<usize>,
+    clips: std::ops::Range<usize>,
+    edges: std::ops::Range<usize>,
+    tex_quads: std::ops::Range<usize>,
+    images: std::ops::Range<usize>,
+    steps: std::ops::Range<usize>,
+}
+
+/// Folds `clips` onto `quad` (and optional `uv_rect`), appending surviving GPU
+/// clips to `kept`. Returns `false` if any clip culls the quad completely.
+fn fold_clip_slice(
+    clips: &[ClipRecord],
+    edges: &[[f32; 4]],
+    quad: &mut [f32; 4],
+    mut uv_rect: Option<&mut [f32; 4]>,
+    kept: &mut Vec<ClipRecord>,
+) -> bool {
+    for &cl in clips {
+        match cl.fold_quad_with_edges(quad, uv_rect.as_deref_mut(), edges) {
+            record::ClipFold::Culled => return false,
+            record::ClipFold::Drop => {}
+            record::ClipFold::Keep => kept.push(cl),
+        }
+    }
+    true
+}
+
+/// Subtracts `holes` (largest first) from `rect`, skipping any hole whose
+/// subtraction would exceed `max_pieces`.
+fn subtract_sorted_holes(
+    rect: [f32; 4],
+    mut holes: Vec<[f32; 4]>,
+    max_pieces: usize,
+) -> Vec<[f32; 4]> {
+    holes.sort_by(|a, b| {
+        let aa = (a[2] - a[0]).max(0.0) * (a[3] - a[1]).max(0.0);
+        let bb = (b[2] - b[0]).max(0.0) * (b[3] - b[1]).max(0.0);
+        bb.total_cmp(&aa)
+    });
+    let mut pieces = vec![rect];
+    for hole in holes {
+        let mut next = Vec::with_capacity(pieces.len() + 4);
+        for &piece in &pieces {
+            record::rect_subtract(piece, hole, &mut next);
+        }
+        if next.is_empty() {
+            return next;
+        }
+        if next.len() > max_pieces {
+            // Skip this smaller hole rather than discarding large occluders
+            // already subtracted.
+            continue;
+        }
+        pieces = next;
+    }
+    pieces
 }
 
 /// The parts of a target-pixel rectangle `rect` that covers above leave
@@ -5054,26 +4922,7 @@ fn visible_rect_pieces(
     if holes.is_empty() {
         return None;
     }
-    // Subtract largest covers first so a fullscreen sheet absorbs smaller
-    // tiles before intermediate piece count can exceed `MAX_PIECES`.
-    holes.sort_by(|a, b| {
-        let aa = (a[2] - a[0]).max(0.0) * (a[3] - a[1]).max(0.0);
-        let bb = (b[2] - b[0]).max(0.0) * (b[3] - b[1]).max(0.0);
-        bb.total_cmp(&aa)
-    });
-    let mut pieces = vec![rect];
-    for hole in holes {
-        let mut next = Vec::new();
-        for &piece in &pieces {
-            record::rect_subtract(piece, hole, &mut next);
-        }
-        if next.len() > MAX_PIECES {
-            // Skip this smaller hole rather than discarding large occluders
-            // already subtracted.
-            continue;
-        }
-        pieces = next;
-    }
+    let mut pieces = subtract_sorted_holes(rect, holes, MAX_PIECES);
     pieces.retain(|&piece| area(piece) > 0.0);
     let spared = area(rect) - pieces.iter().map(|&piece| area(piece)).sum::<f32>();
     // Nothing left would mean a covered draw, which `hidden` leaves out.
@@ -5147,13 +4996,20 @@ enum Hidden {
     Covered,
 }
 
-/// Leaves out what opaque draws above hide: a hidden draw gets a quad
-/// without area, a hidden material (its frost, its glass and the window
-/// over it) its step. Only one cover must hold a hidden draw whole; the
-/// target keeps what is below a cover, so a culled draw changes no pixel.
-///
-/// A cached frost of a material left out keeps taking the engine's damage,
-/// so it is made again when the material shows again.
+fn hidden_in(target: [i32; 4], above: &[[i32; 4]], bounds: [i32; 4]) -> Option<Hidden> {
+    let bounds = record::pixels_intersect(bounds, target);
+    if record::pixels_empty(bounds) {
+        Some(Hidden::OffTarget)
+    } else if above
+        .iter()
+        .any(|&cover| record::pixels_contain(cover, bounds))
+    {
+        Some(Hidden::Covered)
+    } else {
+        None
+    }
+}
+
 /// Adds `cover` to `above`, dropping any smaller rectangles already contained
 /// inside it (and skipping `cover` when an existing rectangle contains it) so
 /// large sheets immediately dominate smaller tiles above them.
@@ -5165,6 +5021,269 @@ fn push_cover(above: &mut Vec<[i32; 4]>, cover: [i32; 4]) {
     above.push(cover);
 }
 
+#[allow(clippy::too_many_arguments)]
+fn cull_draws_step(
+    draws: &mut Vec<Draw>,
+    culled_draws: &mut u32,
+    split_draws: &mut u32,
+    batch: Batch,
+    size: (u32, u32),
+    above: &mut Vec<[i32; 4]>,
+    reads: &[[i32; 4]],
+    mut covers: Option<&mut Vec<(u32, [i32; 4])>>,
+    mut covered_out: Option<&mut Vec<u32>>,
+    cull_off_target: bool,
+    kept: &mut Vec<Step>,
+) {
+    if !cull_off_target && above.is_empty() {
+        kept.push(Step::Draws(batch));
+        return;
+    }
+    let target = [0, 0, size.0 as i32, size.1 as i32];
+    let mut shown = 0u32;
+    let mut runs: Vec<(u32, u32)> = Vec::new();
+    let mut end = batch.first + batch.count;
+    for index in (batch.first..batch.first + batch.count).rev() {
+        let draw = &mut draws[index as usize];
+        let why = hidden_in(target, above, draw.bounds(size));
+        if let Some(why) = why.filter(|&w| cull_off_target || w == Hidden::Covered) {
+            draw.hide();
+            *culled_draws += 1;
+            if why == Hidden::Covered
+                && let Some(out) = covered_out.as_deref_mut()
+            {
+                out.push(index);
+            }
+        } else {
+            shown += 1;
+            if let Some(pieces) = visible_pieces(draw, size, above, reads) {
+                let first = draws.len() as u32;
+                let draw = draws[index as usize];
+                draws[index as usize] = draw.piece(pieces[0], size);
+                draws.extend(pieces[1..].iter().map(|&piece| draw.piece(piece, size)));
+                *split_draws += 1;
+                runs.push((index + 1, end - index - 1));
+                runs.push((first, pieces.len() as u32 - 1));
+                end = index + 1;
+            }
+        }
+        if let Some(covers) = covers.as_deref_mut() {
+            while let Some(&(cover_index, cover)) = covers.last()
+                && cover_index >= index
+            {
+                covers.pop();
+                if cover_index == index {
+                    push_cover(above, cover);
+                }
+            }
+        }
+    }
+    runs.push((batch.first, end - batch.first));
+    if shown > 0 {
+        for (first, count) in runs.into_iter().filter(|&(_, count)| count > 0) {
+            kept.push(Step::Draws(Batch {
+                image: Arc::clone(&batch.image),
+                look: Arc::clone(&batch.look),
+                nearest: batch.nearest,
+                first,
+                count,
+                content: batch.content,
+                damage_tracked: batch.damage_tracked,
+                layers: batch.layers.clone(),
+            }));
+        }
+    }
+}
+
+/// Picks the visible target-space pieces for a splittable shape or image quad,
+/// respecting frost `reads` and below-frost covers `above_below`.
+fn splittable_pieces(
+    bf: [f32; 4],
+    size: (u32, u32),
+    above: &[[i32; 4]],
+    above_below: &[[i32; 4]],
+    reads: &[[i32; 4]],
+    needed_by_frost: bool,
+) -> Option<Vec<[f32; 4]>> {
+    if !above.is_empty() && !needed_by_frost {
+        visible_rect_pieces(bf, size, above, reads)
+    } else if !above_below.is_empty() {
+        visible_rect_pieces(bf, size, above_below, &[])
+    } else {
+        None
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cull_shapes_step(
+    shapes: &mut Vec<record::Shape>,
+    culled_draws: &mut u32,
+    split_draws: &mut u32,
+    output_from_scene: &Matrix3,
+    first: u32,
+    count: u32,
+    size: (u32, u32),
+    above: &mut Vec<[i32; 4]>,
+    mut above_below: Option<&mut Vec<[i32; 4]>>,
+    reads: &[[i32; 4]],
+    kept: &mut Vec<Step>,
+) {
+    let target = [0, 0, size.0 as i32, size.1 as i32];
+    let axis_aligned = is_axis_aligned(output_from_scene);
+    let m = output_from_scene.0;
+    let mut shown = 0u32;
+    let mut runs: Vec<(u32, u32)> = Vec::new();
+    let mut end = first + count;
+    for index in (first..first + count).rev() {
+        let sh = shapes[index as usize];
+        if sh.quad == [0.0; 4] {
+            continue;
+        }
+        let (bf, b) = scene_quad_to_target(output_from_scene, sh.quad);
+        let needed_by_frost = reads.iter().any(|&r| record::pixels_overlap(r, b));
+        let below_slice = above_below.as_deref().map_or(&[][..], Vec::as_slice);
+        if hidden_in(target, below_slice, b).is_some()
+            || (!needed_by_frost && hidden_in(target, above, b).is_some())
+        {
+            shapes[index as usize].quad = [0.0; 4];
+            *culled_draws += 1;
+            continue;
+        }
+        shown += 1;
+        let is_flat_solid_rect = axis_aligned && sh.is_flat_solid_rect();
+        if is_flat_solid_rect
+            && let Some(pieces) =
+                splittable_pieces(bf, size, above, below_slice, reads, needed_by_frost)
+        {
+            let scene_pieces: Vec<[f32; 4]> = pieces
+                .into_iter()
+                .filter_map(|p| target_piece_to_scene(m, sh.quad, p))
+                .collect();
+            if !scene_pieces.is_empty() {
+                let extra_first = shapes.len() as u32;
+                shapes[index as usize].quad = scene_pieces[0];
+                for &sp in &scene_pieces[1..] {
+                    let mut piece = sh;
+                    piece.quad = sp;
+                    shapes.push(piece);
+                }
+                *split_draws += 1;
+                if scene_pieces.len() > 1 {
+                    runs.push((index + 1, end - index - 1));
+                    runs.push((extra_first, scene_pieces.len() as u32 - 1));
+                    end = index + 1;
+                }
+            }
+        }
+        // An unclipped opaque filled solid rectangle acts as an occluder for
+        // everything below it, including behind frosts above it.
+        // Rounded/clipped shapes wait until `cull_after_frosts()` so sliding
+        // tiles never mutate geometry before `resolve_frosts()`.
+        if is_flat_solid_rect && sh.color[3] * sh.params0[3] >= 1.0 - 1e-4 {
+            let inner = scene_rect_inner_cover(output_from_scene, sh.rect, target);
+            if !record::pixels_empty(inner) {
+                push_cover(above, inner);
+                if let Some(ab) = above_below.as_deref_mut() {
+                    push_cover(ab, inner);
+                }
+            }
+        }
+    }
+    runs.push((first, end - first));
+    if shown > 0 {
+        for (r_first, r_count) in runs.into_iter().filter(|&(_, c)| c > 0) {
+            kept.push(Step::Shapes {
+                first: r_first,
+                count: r_count,
+            });
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cull_tex_quads_step(
+    tex_quads: &mut Vec<record::TexQuad>,
+    culled_draws: &mut u32,
+    split_draws: &mut u32,
+    output_from_scene: &Matrix3,
+    image: Arc<Image>,
+    nearest: bool,
+    first: u32,
+    count: u32,
+    content: u64,
+    size: (u32, u32),
+    above: &[[i32; 4]],
+    above_below: &[[i32; 4]],
+    reads: &[[i32; 4]],
+    kept: &mut Vec<Step>,
+) {
+    let target = [0, 0, size.0 as i32, size.1 as i32];
+    let axis_aligned = is_axis_aligned(output_from_scene);
+    let m = output_from_scene.0;
+    let mut shown = 0u32;
+    let mut runs: Vec<(u32, u32)> = Vec::new();
+    let mut end = first + count;
+    for index in (first..first + count).rev() {
+        let tq = tex_quads[index as usize];
+        if tq.quad == [0.0; 4] {
+            continue;
+        }
+        let (bf, b) = scene_quad_to_target(output_from_scene, tq.quad);
+        let needed_by_frost = reads.iter().any(|&r| record::pixels_overlap(r, b));
+        if hidden_in(target, above_below, b).is_some()
+            || (!needed_by_frost && hidden_in(target, above, b).is_some())
+        {
+            tex_quads[index as usize].quad = [0.0; 4];
+            *culled_draws += 1;
+            continue;
+        }
+        shown += 1;
+        if axis_aligned
+            && tq.flags[0] == record::TEX_MODE_IMAGE
+            && tq.flags[1] == 0
+            && let Some(pieces) =
+                splittable_pieces(bf, size, above, above_below, reads, needed_by_frost)
+        {
+            let scene_pieces: Vec<[f32; 4]> = pieces
+                .into_iter()
+                .filter_map(|p| target_piece_to_scene(m, tq.quad, p))
+                .collect();
+            if !scene_pieces.is_empty() {
+                let extra_first = tex_quads.len() as u32;
+                tex_quads[index as usize] = tex_quad_piece(tq, scene_pieces[0]);
+                for &sp in &scene_pieces[1..] {
+                    tex_quads.push(tex_quad_piece(tq, sp));
+                }
+                *split_draws += 1;
+                if scene_pieces.len() > 1 {
+                    runs.push((index + 1, end - index - 1));
+                    runs.push((extra_first, scene_pieces.len() as u32 - 1));
+                    end = index + 1;
+                }
+            }
+        }
+    }
+    runs.push((first, end - first));
+    if shown > 0 {
+        for (r_first, r_count) in runs.into_iter().filter(|&(_, c)| c > 0) {
+            kept.push(Step::TexQuads {
+                image: Arc::clone(&image),
+                nearest,
+                first: r_first,
+                count: r_count,
+                content,
+            });
+        }
+    }
+}
+
+/// Leaves out what opaque draws above hide: a hidden draw gets a quad
+/// without area, a hidden material (its frost, its glass and the window
+/// over it) its step. Only one cover must hold a hidden draw whole; the
+/// target keeps what is below a cover, so a culled draw changes no pixel.
+///
+/// A cached frost of a material left out keeps taking the engine's damage,
+/// so it is made again when the material shows again.
 fn cull(staged: &mut Staged, size: (u32, u32)) {
     let mut above: Vec<[i32; 4]> = Vec::new();
     // Covers strictly below every material popped so far in the top-to-bottom
@@ -5175,19 +5294,6 @@ fn cull(staged: &mut Staged, size: (u32, u32)) {
     // Pixels past the target do not exist: only what a draw changes on it
     // must be covered, and a draw that changes nothing there is hidden.
     let target = [0, 0, size.0 as i32, size.1 as i32];
-    let hidden = |above: &[[i32; 4]], bounds: [i32; 4]| {
-        let bounds = record::pixels_intersect(bounds, target);
-        if record::pixels_empty(bounds) {
-            Some(Hidden::OffTarget)
-        } else if above
-            .iter()
-            .any(|&cover| record::pixels_contain(cover, bounds))
-        {
-            Some(Hidden::Covered)
-        } else {
-            None
-        }
-    };
     // Draws hidden under covers: their clients are hidden on this target.
     let mut covered = Vec::new();
     // What the frosts of materials above read from the target: a cover
@@ -5197,61 +5303,19 @@ fn cull(staged: &mut Staged, size: (u32, u32)) {
     let mut kept = Vec::with_capacity(steps.len());
     while let Some(step) = steps.pop() {
         match step {
-            Step::Draws(batch) => {
-                let mut shown = 0;
-                // The batch's runs of draws, topmost first: a draw split
-                // into pieces is followed by its pieces, at the end of the
-                // draw records.
-                let mut runs: Vec<(u32, u32)> = Vec::new();
-                let mut end = batch.first + batch.count;
-                for index in (batch.first..batch.first + batch.count).rev() {
-                    let draw = &mut staged.draws[index as usize];
-                    if let Some(why) = hidden(&above, draw.bounds(size)) {
-                        draw.hide();
-                        staged.culled_draws += 1;
-                        if why == Hidden::Covered {
-                            covered.push(index);
-                        }
-                    } else {
-                        shown += 1;
-                        if let Some(pieces) = visible_pieces(draw, size, &above, &reads) {
-                            let first = staged.draws.len() as u32;
-                            let draw = staged.draws[index as usize];
-                            staged.draws[index as usize] = draw.piece(pieces[0], size);
-                            staged
-                                .draws
-                                .extend(pieces[1..].iter().map(|&piece| draw.piece(piece, size)));
-                            staged.split_draws += 1;
-                            runs.push((index + 1, end - index - 1));
-                            runs.push((first, pieces.len() as u32 - 1));
-                            end = index + 1;
-                        }
-                    }
-                    while let Some(&(cover_index, cover)) = covers.last()
-                        && cover_index >= index
-                    {
-                        covers.pop();
-                        if cover_index == index {
-                            push_cover(&mut above, cover);
-                        }
-                    }
-                }
-                runs.push((batch.first, end - batch.first));
-                if shown > 0 {
-                    for (first, count) in runs.into_iter().filter(|&(_, count)| count > 0) {
-                        kept.push(Step::Draws(Batch {
-                            image: Arc::clone(&batch.image),
-                            look: Arc::clone(&batch.look),
-                            nearest: batch.nearest,
-                            first,
-                            count,
-                            content: batch.content,
-                            damage_tracked: batch.damage_tracked,
-                            layers: batch.layers.clone(),
-                        }));
-                    }
-                }
-            }
+            Step::Draws(batch) => cull_draws_step(
+                &mut staged.draws,
+                &mut staged.culled_draws,
+                &mut staged.split_draws,
+                batch,
+                size,
+                &mut above,
+                &reads,
+                Some(&mut covers),
+                Some(&mut covered),
+                true,
+                &mut kept,
+            ),
             Step::Material(material) => {
                 if staged.glasses[material.record as usize].is_anchor() {
                     // A BackdropGroup anchor can expand its shared frost up to
@@ -5270,7 +5334,7 @@ fn cull(staged: &mut Staged, size: (u32, u32)) {
                     ),
                     None => output,
                 };
-                if let Some(why) = hidden(&above, bounds) {
+                if let Some(why) = hidden_in(target, &above, bounds) {
                     staged.culled_materials += 1;
                     if let Some(window) = &material.window {
                         staged.draws[window.draw as usize].hide();
@@ -5284,210 +5348,41 @@ fn cull(staged: &mut Staged, size: (u32, u32)) {
                     kept.push(Step::Material(material));
                 }
             }
-            Step::Shapes { first, count } => {
-                let m = staged.output_from_scene.0;
-                let axis_aligned =
-                    (m[1] == 0.0 && m[3] == 0.0) || (m[0] == 0.0 && m[4] == 0.0);
-                let pt = |x: f32, y: f32| (m[0] * x + m[1] * y + m[2], m[3] * x + m[4] * y + m[5]);
-                let mut shown = 0u32;
-                let mut runs: Vec<(u32, u32)> = Vec::new();
-                let mut end = first + count;
-                for index in (first..first + count).rev() {
-                    let sh = staged.shapes[index as usize];
-                    if sh.quad == [0.0; 4] {
-                        continue;
-                    }
-                    let q = sh.quad;
-                    let c0 = pt(q[0], q[1]);
-                    let c1 = pt(q[2], q[1]);
-                    let c2 = pt(q[0], q[3]);
-                    let c3 = pt(q[2], q[3]);
-                    let bf = [
-                        c0.0.min(c1.0).min(c2.0).min(c3.0),
-                        c0.1.min(c1.1).min(c2.1).min(c3.1),
-                        c0.0.max(c1.0).max(c2.0).max(c3.0),
-                        c0.1.max(c1.1).max(c2.1).max(c3.1),
-                    ];
-                    let b = [
-                        bf[0].floor() as i32,
-                        bf[1].floor() as i32,
-                        bf[2].ceil() as i32,
-                        bf[3].ceil() as i32,
-                    ];
-                    let needed_by_frost = reads.iter().any(|&r| record::pixels_overlap(r, b));
-                    if hidden(&above_below, b).is_some()
-                        || (!needed_by_frost && hidden(&above, b).is_some())
-                    {
-                        staged.shapes[index as usize].quad = [0.0; 4];
-                        staged.culled_draws += 1;
-                    } else {
-                        shown += 1;
-                        let is_flat_solid_rect = axis_aligned
-                            && sh.flags[0] == record::SHAPE_KIND_RRECT
-                            && sh.flags[1] == 0
-                            && sh.flags[2] == 0
-                            && sh.params0[0] <= 0.0
-                            && sh.radii_top == [0.0; 4]
-                            && sh.radii_bottom == [0.0; 4];
-                        let split_pieces = if is_flat_solid_rect {
-                            if !above.is_empty() && !needed_by_frost {
-                                visible_rect_pieces(bf, size, &above, &reads)
-                            } else if !above_below.is_empty() {
-                                visible_rect_pieces(bf, size, &above_below, &[])
-                            } else {
-                                None
-                            }
-                        } else {
-                            None
-                        };
-                        if let Some(pieces) = split_pieces {
-                            let scene_pieces: Vec<[f32; 4]> = pieces
-                                .into_iter()
-                                .filter_map(|p| target_piece_to_scene(m, sh.quad, p))
-                                .collect();
-                            if !scene_pieces.is_empty() {
-                                let extra_first = staged.shapes.len() as u32;
-                                staged.shapes[index as usize].quad = scene_pieces[0];
-                                for &sp in &scene_pieces[1..] {
-                                    let mut piece = sh;
-                                    piece.quad = sp;
-                                    staged.shapes.push(piece);
-                                }
-                                staged.split_draws += 1;
-                                if scene_pieces.len() > 1 {
-                                    runs.push((index + 1, end - index - 1));
-                                    runs.push((extra_first, scene_pieces.len() as u32 - 1));
-                                    end = index + 1;
-                                }
-                            }
-                        }
-                        // An unclipped opaque filled solid rectangle acts as an occluder
-                        // for everything below it, including behind frosts above it.
-                        // Rounded/clipped shapes wait until `cull_after_frosts()` so
-                        // sliding tiles never mutate geometry before `resolve_frosts()`.
-                        if is_flat_solid_rect && sh.color[3] * sh.params0[3] >= 1.0 - 1e-4 {
-                            let r = sh.rect;
-                            let r0 = pt(r[0], r[1]);
-                            let r1 = pt(r[2], r[3]);
-                            let inner = record::pixels_intersect(
-                                [
-                                    r0.0.min(r1.0).ceil() as i32,
-                                    r0.1.min(r1.1).ceil() as i32,
-                                    r0.0.max(r1.0).floor() as i32,
-                                    r0.1.max(r1.1).floor() as i32,
-                                ],
-                                target,
-                            );
-                            if !record::pixels_empty(inner) {
-                                push_cover(&mut above, inner);
-                                push_cover(&mut above_below, inner);
-                            }
-                        }
-                    }
-                }
-                runs.push((first, end - first));
-                if shown > 0 {
-                    for (r_first, r_count) in runs.into_iter().filter(|&(_, c)| c > 0) {
-                        kept.push(Step::Shapes {
-                            first: r_first,
-                            count: r_count,
-                        });
-                    }
-                }
-            }
+            Step::Shapes { first, count } => cull_shapes_step(
+                &mut staged.shapes,
+                &mut staged.culled_draws,
+                &mut staged.split_draws,
+                &staged.output_from_scene,
+                first,
+                count,
+                size,
+                &mut above,
+                Some(&mut above_below),
+                &reads,
+                &mut kept,
+            ),
             Step::TexQuads {
                 image,
                 nearest,
                 first,
                 count,
                 content,
-            } => {
-                let m = staged.output_from_scene.0;
-                let axis_aligned =
-                    (m[1] == 0.0 && m[3] == 0.0) || (m[0] == 0.0 && m[4] == 0.0);
-                let pt = |x: f32, y: f32| (m[0] * x + m[1] * y + m[2], m[3] * x + m[4] * y + m[5]);
-                let mut shown = 0u32;
-                let mut runs: Vec<(u32, u32)> = Vec::new();
-                let mut end = first + count;
-                for index in (first..first + count).rev() {
-                    let tq = staged.tex_quads[index as usize];
-                    if tq.quad == [0.0; 4] {
-                        continue;
-                    }
-                    let q = tq.quad;
-                    let c0 = pt(q[0], q[1]);
-                    let c1 = pt(q[2], q[1]);
-                    let c2 = pt(q[0], q[3]);
-                    let c3 = pt(q[2], q[3]);
-                    let bf = [
-                        c0.0.min(c1.0).min(c2.0).min(c3.0),
-                        c0.1.min(c1.1).min(c2.1).min(c3.1),
-                        c0.0.max(c1.0).max(c2.0).max(c3.0),
-                        c0.1.max(c1.1).max(c2.1).max(c3.1),
-                    ];
-                    let b = [
-                        bf[0].floor() as i32,
-                        bf[1].floor() as i32,
-                        bf[2].ceil() as i32,
-                        bf[3].ceil() as i32,
-                    ];
-                    let needed_by_frost = reads.iter().any(|&r| record::pixels_overlap(r, b));
-                    if hidden(&above_below, b).is_some()
-                        || (!needed_by_frost && hidden(&above, b).is_some())
-                    {
-                        staged.tex_quads[index as usize].quad = [0.0; 4];
-                        staged.culled_draws += 1;
-                    } else {
-                        shown += 1;
-                        let split_pieces = if axis_aligned
-                            && tq.flags[0] == record::TEX_MODE_IMAGE
-                            && tq.flags[1] == 0
-                        {
-                            if !above.is_empty() && !needed_by_frost {
-                                visible_rect_pieces(bf, size, &above, &reads)
-                            } else if !above_below.is_empty() {
-                                visible_rect_pieces(bf, size, &above_below, &[])
-                            } else {
-                                None
-                            }
-                        } else {
-                            None
-                        };
-                        if let Some(pieces) = split_pieces {
-                            let scene_pieces: Vec<[f32; 4]> = pieces
-                                .into_iter()
-                                .filter_map(|p| target_piece_to_scene(m, tq.quad, p))
-                                .collect();
-                            if !scene_pieces.is_empty() {
-                                let extra_first = staged.tex_quads.len() as u32;
-                                staged.tex_quads[index as usize] =
-                                    tex_quad_piece(tq, scene_pieces[0]);
-                                for &sp in &scene_pieces[1..] {
-                                    staged.tex_quads.push(tex_quad_piece(tq, sp));
-                                }
-                                staged.split_draws += 1;
-                                if scene_pieces.len() > 1 {
-                                    runs.push((index + 1, end - index - 1));
-                                    runs.push((extra_first, scene_pieces.len() as u32 - 1));
-                                    end = index + 1;
-                                }
-                            }
-                        }
-                    }
-                }
-                runs.push((first, end - first));
-                if shown > 0 {
-                    for (r_first, r_count) in runs.into_iter().filter(|&(_, c)| c > 0) {
-                        kept.push(Step::TexQuads {
-                            image: Arc::clone(&image),
-                            nearest,
-                            first: r_first,
-                            count: r_count,
-                            content,
-                        });
-                    }
-                }
-            }
+            } => cull_tex_quads_step(
+                &mut staged.tex_quads,
+                &mut staged.culled_draws,
+                &mut staged.split_draws,
+                &staged.output_from_scene,
+                image,
+                nearest,
+                first,
+                count,
+                content,
+                size,
+                &above,
+                &above_below,
+                &reads,
+                &mut kept,
+            ),
         }
     }
     kept.reverse();
@@ -5553,28 +5448,19 @@ fn cull_after_frosts(staged: &mut Staged, size: (u32, u32)) {
         {
             return Some(Vec::new());
         }
-        let mut sorted: Vec<[i32; 4]> = above
+        let holes: Vec<[f32; 4]> = above
             .iter()
             .copied()
             .filter(|&c| record::pixels_overlap(clamped, c))
+            .map(|c| c.map(|v| v as f32))
             .collect();
-        sorted.sort_by_key(|&c| std::cmp::Reverse(rect_area(c)));
-        let mut pieces = vec![clamped];
-        for cover in sorted {
-            if !pieces.iter().any(|&p| record::pixels_overlap(p, cover)) {
-                continue;
-            }
-            let mut next = Vec::with_capacity(pieces.len() + 4);
-            for &piece in &pieces {
-                subtract_rect_i32(piece, cover, &mut next);
-            }
-            if next.is_empty() {
-                return Some(Vec::new());
-            }
-            if next.len() > 8 {
-                continue;
-            }
-            pieces = next;
+        let pieces: Vec<[i32; 4]> = subtract_sorted_holes(clamped.map(|v| v as f32), holes, 8)
+            .into_iter()
+            .map(|p| p.map(|v| v as i32))
+            .filter(|&p| !record::pixels_empty(p))
+            .collect();
+        if pieces.is_empty() {
+            return Some(Vec::new());
         }
         if pieces.len() <= 6 {
             let kept_area: i64 = pieces.iter().map(|&p| rect_area(p)).sum();
@@ -5584,68 +5470,32 @@ fn cull_after_frosts(staged: &mut Staged, size: (u32, u32)) {
         }
         None
     };
-    let is_covered = |above: &[[i32; 4]], bounds: [i32; 4]| {
-        let bounds = record::pixels_intersect(bounds, target);
-        !record::pixels_empty(bounds)
-            && above
-                .iter()
-                .any(|&cover| record::pixels_contain(cover, bounds))
-    };
     let mut above: Vec<[i32; 4]> = Vec::new();
     let mut steps = std::mem::take(&mut staged.steps);
     let mut kept = Vec::with_capacity(steps.len());
     while let Some(step) = steps.pop() {
         match step {
-            Step::Draws(batch) => {
-                if above.is_empty() {
-                    kept.push(Step::Draws(batch));
-                    continue;
-                }
-                let mut shown = 0u32;
-                let mut runs: Vec<(u32, u32)> = Vec::new();
-                let mut end = batch.first + batch.count;
-                for index in (batch.first..batch.first + batch.count).rev() {
-                    let draw = &mut staged.draws[index as usize];
-                    if is_covered(&above, draw.bounds(size)) {
-                        draw.hide();
-                        staged.culled_draws += 1;
-                    } else {
-                        shown += 1;
-                        // `above` already excludes every higher fresh frost's
-                        // read region, so no `&reads` subtraction is needed.
-                        if let Some(pieces) = visible_pieces(draw, size, &above, &[]) {
-                            let first = staged.draws.len() as u32;
-                            let draw = staged.draws[index as usize];
-                            staged.draws[index as usize] = draw.piece(pieces[0], size);
-                            staged
-                                .draws
-                                .extend(pieces[1..].iter().map(|&piece| draw.piece(piece, size)));
-                            staged.split_draws += 1;
-                            runs.push((index + 1, end - index - 1));
-                            runs.push((first, pieces.len() as u32 - 1));
-                            end = index + 1;
-                        }
-                    }
-                }
-                runs.push((batch.first, end - batch.first));
-                if shown > 0 {
-                    for (first, count) in runs.into_iter().filter(|&(_, count)| count > 0) {
-                        kept.push(Step::Draws(Batch {
-                            image: Arc::clone(&batch.image),
-                            look: Arc::clone(&batch.look),
-                            nearest: batch.nearest,
-                            first,
-                            count,
-                            content: batch.content,
-                            damage_tracked: batch.damage_tracked,
-                            layers: batch.layers.clone(),
-                        }));
-                    }
-                }
-            }
+            Step::Draws(batch) => cull_draws_step(
+                &mut staged.draws,
+                &mut staged.culled_draws,
+                &mut staged.split_draws,
+                batch,
+                size,
+                &mut above,
+                &[],
+                None,
+                None,
+                false,
+                &mut kept,
+            ),
             Step::Material(mut material) => {
-                if staged.glasses[material.record as usize].is_anchor() {
-                    if material.frost.is_some() && material.fresh && material.frozen.is_none() {
+                let is_anchor = staged.glasses[material.record as usize].is_anchor();
+                let fresh_non_frozen = material.fresh && material.frozen.is_none();
+                if is_anchor || fresh_non_frozen {
+                    if !is_anchor || (material.frost.is_some() && fresh_non_frozen) {
+                        // Covers collected so far sit above this fresh frost, so
+                        // subtract its read region from them so everything below
+                        // still renders what this frost reads.
                         let region = material.plan.region;
                         let mut next = Vec::with_capacity(above.len());
                         for cover in above.drain(..) {
@@ -5654,19 +5504,6 @@ fn cull_after_frosts(staged: &mut Staged, size: (u32, u32)) {
                         above = next;
                         kept.push(Step::Material(material));
                     }
-                    continue;
-                }
-                if material.fresh && material.frozen.is_none() {
-                    // Covers collected so far sit above this fresh frost, so
-                    // subtract its read region from them so everything below
-                    // still renders what this frost reads.
-                    let region = material.plan.region;
-                    let mut next = Vec::with_capacity(above.len());
-                    for cover in above.drain(..) {
-                        subtract_rect_i32(cover, region, &mut next);
-                    }
-                    above = next;
-                    kept.push(Step::Material(material));
                     continue;
                 }
                 let output = staged.outputs[material.record as usize];
@@ -5699,204 +5536,48 @@ fn cull_after_frosts(staged: &mut Staged, size: (u32, u32)) {
                             push_cover(&mut above, cover);
                         }
                     }
-                } else if glass.is_opaque_flat() {
-                    let cover = if glass.is_plain_flat() {
-                        glass.plain_flat_cover(size)
-                    } else {
-                        glass.flat_interior_rect_with_edges(&staged.clips, &staged.edges)
-                    };
-                    if let Some(cover) = cover {
-                        push_cover(&mut above, cover);
-                    }
+                } else if glass.is_opaque_flat()
+                    && let Some(cover) = glass.flat_cover(&staged.clips, &staged.edges, size)
+                {
+                    push_cover(&mut above, cover);
                 }
                 kept.push(Step::Material(material));
             }
-            Step::Shapes { first, count } => {
-                let m = staged.output_from_scene.0;
-                let axis_aligned =
-                    (m[1] == 0.0 && m[3] == 0.0) || (m[0] == 0.0 && m[4] == 0.0);
-                let pt = |x: f32, y: f32| (m[0] * x + m[1] * y + m[2], m[3] * x + m[4] * y + m[5]);
-                let mut shown = 0u32;
-                let mut runs: Vec<(u32, u32)> = Vec::new();
-                let mut end = first + count;
-                for index in (first..first + count).rev() {
-                    let sh = staged.shapes[index as usize];
-                    if sh.quad == [0.0; 4] {
-                        continue;
-                    }
-                    let q = sh.quad;
-                    let c0 = pt(q[0], q[1]);
-                    let c1 = pt(q[2], q[1]);
-                    let c2 = pt(q[0], q[3]);
-                    let c3 = pt(q[2], q[3]);
-                    let bf = [
-                        c0.0.min(c1.0).min(c2.0).min(c3.0),
-                        c0.1.min(c1.1).min(c2.1).min(c3.1),
-                        c0.0.max(c1.0).max(c2.0).max(c3.0),
-                        c0.1.max(c1.1).max(c2.1).max(c3.1),
-                    ];
-                    let b = record::pixels_intersect(
-                        [
-                            bf[0].floor() as i32,
-                            bf[1].floor() as i32,
-                            bf[2].ceil() as i32,
-                            bf[3].ceil() as i32,
-                        ],
-                        target,
-                    );
-                    if record::pixels_empty(b)
-                        || above.iter().any(|&cover| record::pixels_contain(cover, b))
-                    {
-                        staged.shapes[index as usize].quad = [0.0; 4];
-                        staged.culled_draws += 1;
-                    } else {
-                        shown += 1;
-                        let is_flat_solid_rect = axis_aligned
-                            && sh.flags[0] == record::SHAPE_KIND_RRECT
-                            && sh.flags[1] == 0
-                            && sh.flags[2] == 0
-                            && sh.params0[0] <= 0.0
-                            && sh.radii_top == [0.0; 4]
-                            && sh.radii_bottom == [0.0; 4];
-                        if is_flat_solid_rect
-                            && !above.is_empty()
-                            && let Some(pieces) = visible_rect_pieces(bf, size, &above, &[])
-                        {
-                            let scene_pieces: Vec<[f32; 4]> = pieces
-                                .into_iter()
-                                .filter_map(|p| target_piece_to_scene(m, sh.quad, p))
-                                .collect();
-                            if !scene_pieces.is_empty() {
-                                let extra_first = staged.shapes.len() as u32;
-                                staged.shapes[index as usize].quad = scene_pieces[0];
-                                for &sp in &scene_pieces[1..] {
-                                    let mut piece = sh;
-                                    piece.quad = sp;
-                                    staged.shapes.push(piece);
-                                }
-                                staged.split_draws += 1;
-                                if scene_pieces.len() > 1 {
-                                    runs.push((index + 1, end - index - 1));
-                                    runs.push((extra_first, scene_pieces.len() as u32 - 1));
-                                    end = index + 1;
-                                }
-                            }
-                        }
-                        if is_flat_solid_rect && sh.color[3] * sh.params0[3] >= 1.0 - 1e-4 {
-                            let r = sh.rect;
-                            let r0 = pt(r[0], r[1]);
-                            let r1 = pt(r[2], r[3]);
-                            let inner = record::pixels_intersect(
-                                [
-                                    r0.0.min(r1.0).ceil() as i32,
-                                    r0.1.min(r1.1).ceil() as i32,
-                                    r0.0.max(r1.0).floor() as i32,
-                                    r0.1.max(r1.1).floor() as i32,
-                                ],
-                                target,
-                            );
-                            if !record::pixels_empty(inner) {
-                                push_cover(&mut above, inner);
-                            }
-                        }
-                    }
-                }
-                runs.push((first, end - first));
-                if shown > 0 {
-                    for (r_first, r_count) in runs.into_iter().filter(|&(_, c)| c > 0) {
-                        kept.push(Step::Shapes {
-                            first: r_first,
-                            count: r_count,
-                        });
-                    }
-                }
-            }
+            Step::Shapes { first, count } => cull_shapes_step(
+                &mut staged.shapes,
+                &mut staged.culled_draws,
+                &mut staged.split_draws,
+                &staged.output_from_scene,
+                first,
+                count,
+                size,
+                &mut above,
+                None,
+                &[],
+                &mut kept,
+            ),
             Step::TexQuads {
                 image,
                 nearest,
                 first,
                 count,
                 content,
-            } => {
-                let m = staged.output_from_scene.0;
-                let axis_aligned =
-                    (m[1] == 0.0 && m[3] == 0.0) || (m[0] == 0.0 && m[4] == 0.0);
-                let pt = |x: f32, y: f32| (m[0] * x + m[1] * y + m[2], m[3] * x + m[4] * y + m[5]);
-                let mut shown = 0u32;
-                let mut runs: Vec<(u32, u32)> = Vec::new();
-                let mut end = first + count;
-                for index in (first..first + count).rev() {
-                    let tq = staged.tex_quads[index as usize];
-                    if tq.quad == [0.0; 4] {
-                        continue;
-                    }
-                    let q = tq.quad;
-                    let c0 = pt(q[0], q[1]);
-                    let c1 = pt(q[2], q[1]);
-                    let c2 = pt(q[0], q[3]);
-                    let c3 = pt(q[2], q[3]);
-                    let bf = [
-                        c0.0.min(c1.0).min(c2.0).min(c3.0),
-                        c0.1.min(c1.1).min(c2.1).min(c3.1),
-                        c0.0.max(c1.0).max(c2.0).max(c3.0),
-                        c0.1.max(c1.1).max(c2.1).max(c3.1),
-                    ];
-                    let b = record::pixels_intersect(
-                        [
-                            bf[0].floor() as i32,
-                            bf[1].floor() as i32,
-                            bf[2].ceil() as i32,
-                            bf[3].ceil() as i32,
-                        ],
-                        target,
-                    );
-                    if record::pixels_empty(b)
-                        || above.iter().any(|&cover| record::pixels_contain(cover, b))
-                    {
-                        staged.tex_quads[index as usize].quad = [0.0; 4];
-                        staged.culled_draws += 1;
-                    } else {
-                        shown += 1;
-                        if axis_aligned
-                            && tq.flags[0] == record::TEX_MODE_IMAGE
-                            && tq.flags[1] == 0
-                            && !above.is_empty()
-                            && let Some(pieces) = visible_rect_pieces(bf, size, &above, &[])
-                        {
-                            let scene_pieces: Vec<[f32; 4]> = pieces
-                                .into_iter()
-                                .filter_map(|p| target_piece_to_scene(m, tq.quad, p))
-                                .collect();
-                            if !scene_pieces.is_empty() {
-                                let extra_first = staged.tex_quads.len() as u32;
-                                staged.tex_quads[index as usize] =
-                                    tex_quad_piece(tq, scene_pieces[0]);
-                                for &sp in &scene_pieces[1..] {
-                                    staged.tex_quads.push(tex_quad_piece(tq, sp));
-                                }
-                                staged.split_draws += 1;
-                                if scene_pieces.len() > 1 {
-                                    runs.push((index + 1, end - index - 1));
-                                    runs.push((extra_first, scene_pieces.len() as u32 - 1));
-                                    end = index + 1;
-                                }
-                            }
-                        }
-                    }
-                }
-                runs.push((first, end - first));
-                if shown > 0 {
-                    for (r_first, r_count) in runs.into_iter().filter(|&(_, c)| c > 0) {
-                        kept.push(Step::TexQuads {
-                            image: Arc::clone(&image),
-                            nearest,
-                            first: r_first,
-                            count: r_count,
-                            content,
-                        });
-                    }
-                }
-            }
+            } => cull_tex_quads_step(
+                &mut staged.tex_quads,
+                &mut staged.culled_draws,
+                &mut staged.split_draws,
+                &staged.output_from_scene,
+                image,
+                nearest,
+                first,
+                count,
+                content,
+                size,
+                &above,
+                &[],
+                &[],
+                &mut kept,
+            ),
         }
     }
     kept.reverse();
@@ -5908,12 +5589,10 @@ fn cull_after_frosts(staged: &mut Staged, size: (u32, u32)) {
 /// `GlassFlatPass.overlay` inside its flat interior, subtracting the flat
 /// interior from the rectangle so only the narrow bevel border strips draw.
 fn fold_glass_flat_overlays(staged: &mut Staged, size: (u32, u32)) {
-    let m = staged.output_from_scene.0;
-    let axis_aligned = (m[1] == 0.0 && m[3] == 0.0) || (m[0] == 0.0 && m[4] == 0.0);
-    if !axis_aligned || staged.glasses.is_empty() {
+    if !is_axis_aligned(&staged.output_from_scene) || staged.glasses.is_empty() {
         return;
     }
-    let pt = |x: f32, y: f32| (m[0] * x + m[1] * y + m[2], m[3] * x + m[4] * y + m[5]);
+    let m = staged.output_from_scene.0;
     let target = [0, 0, size.0 as i32, size.1 as i32];
     staged.flat_overlays.clear();
     staged.flat_overlays.resize(staged.glasses.len(), [0.0; 4]);
@@ -5929,17 +5608,12 @@ fn fold_glass_flat_overlays(staged: &mut Staged, size: (u32, u32)) {
             && mat.visible.is_empty()
         {
             let g = &staged.glasses[mat.record as usize];
-            if g.is_opaque_flat() && !g.has_overlay() {
-                let flat_rect = if g.is_plain_flat() {
-                    g.plain_flat_cover(size)
-                } else {
-                    g.flat_interior_rect_with_edges(&staged.clips, &staged.edges)
-                };
-                if let Some(fr) = flat_rect
-                    && (i64::from(fr[2] - fr[0]) * i64::from(fr[3] - fr[1])) >= 64 * 64
-                {
-                    flat_fold = Some((mat.record, fr));
-                }
+            if g.is_opaque_flat()
+                && !g.has_overlay()
+                && let Some(fr) = g.flat_cover(&staged.clips, &staged.edges, size)
+                && (i64::from(fr[2] - fr[0]) * i64::from(fr[3] - fr[1])) >= 64 * 64
+            {
+                flat_fold = Some((mat.record, fr));
             }
         }
         new_steps.push(step);
@@ -5955,38 +5629,14 @@ fn fold_glass_flat_overlays(staged: &mut Staged, size: (u32, u32)) {
             if sh.quad == [0.0; 4] {
                 continue;
             }
-            let q = sh.quad;
-            let c0 = pt(q[0], q[1]);
-            let c1 = pt(q[2], q[1]);
-            let c2 = pt(q[0], q[3]);
-            let c3 = pt(q[2], q[3]);
-            let bf = [
-                c0.0.min(c1.0).min(c2.0).min(c3.0),
-                c0.1.min(c1.1).min(c2.1).min(c3.1),
-                c0.0.max(c1.0).max(c2.0).max(c3.0),
-                c0.1.max(c1.1).max(c2.1).max(c3.1),
-            ];
-            let b = record::pixels_intersect(
-                [
-                    bf[0].floor() as i32,
-                    bf[1].floor() as i32,
-                    bf[2].ceil() as i32,
-                    bf[3].ceil() as i32,
-                ],
-                target,
-            );
+            let (bf, bi) = scene_quad_to_target(&staged.output_from_scene, sh.quad);
+            let b = record::pixels_intersect(bi, target);
             if !record::pixels_overlap(b, flat_rect) {
                 continue;
             }
             // First shape in paint order overlapping `flat_rect`: fold it if it
             // is an unclipped solid translucent rectangle covering `flat_rect`.
-            let is_flat_solid_rect = sh.flags[0] == record::SHAPE_KIND_RRECT
-                && sh.flags[1] == 0
-                && sh.flags[2] == 0
-                && sh.params0[0] <= 0.0
-                && sh.radii_top == [0.0; 4]
-                && sh.radii_bottom == [0.0; 4];
-            if is_flat_solid_rect {
+            if sh.is_flat_solid_rect() {
                 let op = sh.params0[3];
                 let a = sh.color[3] * op;
                 if a > 0.0 && a < 1.0 - 1e-4 {
@@ -5995,15 +5645,9 @@ fn fold_glass_flat_overlays(staged: &mut Staged, size: (u32, u32)) {
                     let ir = sh.rect[2].min(sh.quad[2]);
                     let ib = sh.rect[3].min(sh.quad[3]);
                     if ir > il && ib > it {
-                        let r0 = pt(il, it);
-                        let r1 = pt(ir, ib);
-                        let cover = record::pixels_intersect(
-                            [
-                                r0.0.min(r1.0).ceil() as i32,
-                                r0.1.min(r1.1).ceil() as i32,
-                                r0.0.max(r1.0).floor() as i32,
-                                r0.1.max(r1.1).floor() as i32,
-                            ],
+                        let cover = scene_rect_inner_cover(
+                            &staged.output_from_scene,
+                            [il, it, ir, ib],
                             target,
                         );
                         if record::pixels_contain(cover, flat_rect) {

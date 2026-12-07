@@ -566,8 +566,6 @@ impl Material {
             }
             _ => return None,
         };
-        let has_frozen_fields =
-            raw.struct_size >= std::mem::offset_of!(RawMaterial, has_backdrop_group);
         let has_group_fields = raw.struct_size >= std::mem::size_of::<RawMaterial>();
         Some(Self {
             glass,
@@ -581,19 +579,17 @@ impl Material {
             backdrop_group: (has_group_fields && raw.has_backdrop_group)
                 .then_some(raw.backdrop_group),
             alpha_threshold: raw.alpha_threshold as f32,
-            frozen: (has_frozen_fields && raw.has_frozen_frost && glass.is_some()).then(|| {
-                FrozenFrost {
-                    key: raw.frozen_frost,
-                    bottom_up: raw.frozen_frost_bottom_up,
-                    storage_size: (
-                        raw.frozen_frost_storage_width,
-                        raw.frozen_frost_storage_height,
-                    ),
-                    size: (raw.frozen_frost_width, raw.frozen_frost_height),
-                    rect: Rect::from_flutter(&raw.frozen_frost_rect),
-                    overlay: raw.frozen_overlay.map(|v| v as f32),
-                    opacity: raw.frozen_opacity as f32,
-                }
+            frozen: (raw.has_frozen_frost && glass.is_some()).then(|| FrozenFrost {
+                key: raw.frozen_frost,
+                bottom_up: raw.frozen_frost_bottom_up,
+                storage_size: (
+                    raw.frozen_frost_storage_width,
+                    raw.frozen_frost_storage_height,
+                ),
+                size: (raw.frozen_frost_width, raw.frozen_frost_height),
+                rect: Rect::from_flutter(&raw.frozen_frost_rect),
+                overlay: raw.frozen_overlay.map(|v| v as f32),
+                opacity: raw.frozen_opacity as f32,
             }),
         })
     }
@@ -755,6 +751,37 @@ unsafe fn borrowed<'a, T>(pointer: *const T, count: usize) -> &'a [T] {
     }
 }
 
+unsafe fn extend_borrowed<T: Copy>(
+    out: &mut Vec<T>,
+    pointer: *const T,
+    count: usize,
+) -> std::ops::Range<usize> {
+    let start = out.len();
+    out.extend_from_slice(unsafe { borrowed(pointer, count) });
+    start..out.len()
+}
+
+/// Copies a `#[repr(C)]` struct led by `struct_size: usize` when that size
+/// matches `allowed_a` or `allowed_b` (both `<= size_of::<T>()`), zero-filling
+/// trailing fields. Returns `(value, struct_size)`.
+unsafe fn read_versioned<T: Copy>(
+    src: *const u8,
+    allowed_a: usize,
+    allowed_b: usize,
+) -> Option<(T, usize)> {
+    debug_assert!(allowed_a <= std::mem::size_of::<T>() && allowed_b <= std::mem::size_of::<T>());
+    if src.is_null() {
+        return None;
+    }
+    let size = unsafe { src.cast::<usize>().read() };
+    if size != allowed_a && size != allowed_b {
+        return None;
+    }
+    let mut out = unsafe { std::mem::zeroed::<T>() };
+    unsafe { std::ptr::copy_nonoverlapping(src, std::ptr::from_mut(&mut out).cast::<u8>(), size) };
+    Some((out, size))
+}
+
 /// Appends a path's polygon edges to `edges`. None when the contours do not
 /// fit the points.
 ///
@@ -888,79 +915,57 @@ unsafe fn copy_scene(raw: &RawScene, scene: &mut Scene) -> bool {
         return false;
     }
     const V1_ENTRY_SIZE: usize = std::mem::offset_of!(RawEntry, direct);
-    let entry_stride = if raw.entry_count > 0 {
-        let first_size = unsafe { raw.entries.cast::<usize>().read() };
-        if first_size != V1_ENTRY_SIZE && first_size != std::mem::size_of::<RawEntry>() {
-            return false;
-        }
-        first_size
-    } else {
-        std::mem::size_of::<RawEntry>()
-    };
+    let mut entry_stride = 0usize;
     for idx in 0..raw.entry_count {
-        let mut entry = unsafe { std::mem::zeroed::<RawEntry>() };
-        unsafe {
-            let src = raw.entries.cast::<u8>().add(idx * entry_stride);
-            let sz = src.cast::<usize>().read();
-            if sz != entry_stride {
-                return false;
-            }
-            std::ptr::copy_nonoverlapping(src, std::ptr::from_mut(&mut entry).cast::<u8>(), sz);
-        }
+        let (allowed_a, allowed_b) = if idx == 0 {
+            (V1_ENTRY_SIZE, std::mem::size_of::<RawEntry>())
+        } else {
+            (entry_stride, entry_stride)
+        };
+        // SAFETY: `raw.entries` has `raw.entry_count` contiguous elements of
+        // `entry_stride` bytes (established by index 0).
+        let src = unsafe { raw.entries.cast::<u8>().add(idx * entry_stride) };
+        let Some((entry, size)) = (unsafe { read_versioned::<RawEntry>(src, allowed_a, allowed_b) })
+        else {
+            return false;
+        };
+        entry_stride = size;
         let entry = &entry;
         match entry.kind {
             ENTRY_DIRECT => {
                 if entry.direct.is_null() {
                     return false;
                 }
-                let raw_direct = unsafe { &*entry.direct };
-                if raw_direct.struct_size != std::mem::size_of::<RawDirectSlice>() {
+                let d = unsafe { &*entry.direct };
+                if d.struct_size != std::mem::size_of::<RawDirectSlice>() {
                     return false;
                 }
-                let shapes_start = scene.direct_shapes.len();
-                scene.direct_shapes.extend_from_slice(unsafe {
-                    borrowed(raw_direct.shapes, raw_direct.shape_count)
-                });
-                let grad_start = scene.direct_grad_stops.len();
-                scene.direct_grad_stops.extend_from_slice(unsafe {
-                    borrowed(raw_direct.grad_stops, raw_direct.grad_stop_count)
-                });
-                let clips_start = scene.direct_clips.len();
-                scene.direct_clips.extend_from_slice(unsafe {
-                    borrowed(raw_direct.clips, raw_direct.clip_count)
-                });
-                let edges_start = scene.direct_edges.len();
-                scene.direct_edges.extend_from_slice(unsafe {
-                    borrowed(raw_direct.edges, raw_direct.edge_count)
-                });
-                let tex_start = scene.direct_tex_quads.len();
-                scene.direct_tex_quads.extend_from_slice(unsafe {
-                    borrowed(raw_direct.tex_quads, raw_direct.tex_quad_count)
-                });
-                let img_start = scene.direct_images.len();
-                scene.direct_images.extend_from_slice(unsafe {
-                    borrowed(raw_direct.images, raw_direct.image_count)
-                });
-                let steps_start = scene.direct_steps.len();
-                scene.direct_steps.extend_from_slice(unsafe {
-                    borrowed(raw_direct.steps, raw_direct.step_count)
-                });
-                scene.entries.push(SceneEntry::Direct {
-                    shapes: shapes_start..scene.direct_shapes.len(),
-                    grad_stops: grad_start..scene.direct_grad_stops.len(),
-                    clips: clips_start..scene.direct_clips.len(),
-                    edges: edges_start..scene.direct_edges.len(),
-                    tex_quads: tex_start..scene.direct_tex_quads.len(),
-                    images: img_start..scene.direct_images.len(),
-                    steps: steps_start..scene.direct_steps.len(),
-                });
+                // SAFETY: upheld by the caller.
+                let direct = unsafe {
+                    SceneEntry::Direct {
+                        shapes: extend_borrowed(&mut scene.direct_shapes, d.shapes, d.shape_count),
+                        grad_stops: extend_borrowed(
+                            &mut scene.direct_grad_stops,
+                            d.grad_stops,
+                            d.grad_stop_count,
+                        ),
+                        clips: extend_borrowed(&mut scene.direct_clips, d.clips, d.clip_count),
+                        edges: extend_borrowed(&mut scene.direct_edges, d.edges, d.edge_count),
+                        tex_quads: extend_borrowed(
+                            &mut scene.direct_tex_quads,
+                            d.tex_quads,
+                            d.tex_quad_count,
+                        ),
+                        images: extend_borrowed(&mut scene.direct_images, d.images, d.image_count),
+                        steps: extend_borrowed(&mut scene.direct_steps, d.steps, d.step_count),
+                    }
+                };
+                scene.entries.push(direct);
             }
             ENTRY_SLICE => {
-                let first = scene.blits.len();
                 // SAFETY: upheld by the caller.
-                scene
-                    .blits
-                    .extend_from_slice(unsafe { borrowed(entry.blits, entry.blit_count) });
+                let blits =
+                    unsafe { extend_borrowed(&mut scene.blits, entry.blits, entry.blit_count) };
                 let linear = Sampling::from_raw(entry.sampling) != Sampling::Nearest;
                 scene.entries.push(SceneEntry::Slice {
                     key: entry.slice,
@@ -973,7 +978,7 @@ unsafe fn copy_scene(raw: &RawScene, scene: &mut Scene) -> bool {
                     } else {
                         1.0
                     },
-                    blits: first..scene.blits.len(),
+                    blits,
                 });
             }
             ENTRY_MATERIAL_END => scene.entries.push(SceneEntry::MaterialEnd),
@@ -998,25 +1003,19 @@ unsafe fn copy_scene(raw: &RawScene, scene: &mut Scene) -> bool {
                 };
                 let material = if matches!(entry.kind, ENTRY_MATERIAL_BEGIN | ENTRY_WINDOW_MATERIAL)
                 {
-                    if entry.material.is_null() {
-                        return false;
-                    }
                     // SAFETY: struct_size leads RawMaterial; accept both the
                     // previous layout (without backdrop_group) and the current
                     // one by copying only the prefix the engine initialized.
                     const V1_SIZE: usize = std::mem::offset_of!(RawMaterial, has_backdrop_group);
-                    let struct_size = unsafe { entry.material.cast::<usize>().read() };
-                    if struct_size != V1_SIZE && struct_size != std::mem::size_of::<RawMaterial>() {
-                        return false;
-                    }
-                    let mut raw = unsafe { std::mem::zeroed::<RawMaterial>() };
-                    unsafe {
-                        std::ptr::copy_nonoverlapping(
+                    let Some((raw, _)) = (unsafe {
+                        read_versioned::<RawMaterial>(
                             entry.material.cast::<u8>(),
-                            std::ptr::from_mut(&mut raw).cast::<u8>(),
-                            struct_size,
-                        );
-                    }
+                            V1_SIZE,
+                            std::mem::size_of::<RawMaterial>(),
+                        )
+                    }) else {
+                        return false;
+                    };
                     let Some(material) = Material::from_raw(&raw) else {
                         return false;
                     };

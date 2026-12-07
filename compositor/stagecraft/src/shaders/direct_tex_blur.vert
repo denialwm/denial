@@ -1,4 +1,5 @@
 #version 450
+#extension GL_GOOGLE_include_directive : require
 precision highp float;
 precision highp int;
 
@@ -6,23 +7,8 @@ precision highp int;
 // Precomputes the 37-tap circular 7x7 Gaussian step and normalized weights
 // once per vertex (4x per glyph), eliminating all exp() calls and SSBO reads
 // from the fragment stage.
-struct TexQuad {
-  vec4 quad;
-  vec4 uv_rect;
-  vec4 uv_limits;
-  vec4 color;
-  vec4 params;
-  uvec4 flags;
-};
-
-layout(std430, set = 0, binding = 6) restrict readonly buffer TexQuads {
-  TexQuad tex_quads[];
-};
-
-layout(push_constant) uniform DirectTexPass {
-  vec4 ndc0;
-  vec4 ndc1;
-} pass;
+#define TEX_QUAD_VERT
+#include "tex_quad.glsl"
 
 layout(location = 0) out vec2 v_scene;
 layout(location = 1) out vec2 v_uv;
@@ -55,9 +41,9 @@ void main() {
 
   // Exact normalization over the 37-tap circular disk:
   //   row 0:  w0 + 2*(w1 + w2 + w3)
-  //   row ±1: w1 * (w0 + 2*(w1 + w2 + w3))   (x2)
-  //   row ±2: w2 * (w0 + 2*(w1 + w2))        (x2)
-  //   row ±3: w3 * (w0 + 2*w1)               (x2)
+  //   row +-1: w1 * (w0 + 2*(w1 + w2 + w3))   (x2)
+  //   row +-2: w2 * (w0 + 2*(w1 + w2))        (x2)
+  //   row +-3: w3 * (w0 + 2*w1)               (x2)
   const float r0 = w0 + 2.0 * (w1 + w2 + w3);
   const float r2 = w0 + 2.0 * (w1 + w2);
   const float r3 = w0 + 2.0 * w1;
@@ -68,6 +54,5 @@ void main() {
   v_weights = vec4(w0, w1, w2, w3);
   v_clip_flags = uvec4(q.flags.y, q.flags.z, q.flags.w, 0u);
 
-  const vec3 p3 = vec3(p, 1.0);
-  gl_Position = vec4(dot(pass.ndc0.xyz, p3), dot(pass.ndc1.xyz, p3), 0.0, 1.0);
+  gl_Position = texQuadToNdc(p);
 }

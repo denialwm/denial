@@ -229,9 +229,7 @@ fn empty_staged(view_id: i64) -> super::Staged {
         backdrop_tokens: Vec::new(),
         engine_tokens: Vec::new(),
         backdrop_groups: Vec::new(),
-        below_snapshots: std::collections::HashMap::new(),
-        dim_scales: std::collections::HashMap::new(),
-        glass_hashes: std::collections::HashMap::new(),
+        frost_meta: std::collections::HashMap::new(),
         flat_overlays: Vec::new(),
         outputs: Vec::new(),
         remade_why: [0; 6],
@@ -695,14 +693,32 @@ fn submit_area_and_wait(
     steps: &[Step],
     area: [i32; 4],
 ) {
+    submit_with_clips(rig, frame, 1, draws, glasses, &[], &[], steps, area);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn submit_with_clips(
+    rig: &Rig,
+    frame: &mut Frame,
+    serial: u64,
+    draws: &[record::Draw],
+    glasses: &[record::Glass],
+    clips: &[record::ClipRecord],
+    edges: &[[f32; 4]],
+    steps: &[Step],
+    area: [i32; 4],
+) {
+    while !frame.idle() {
+        std::thread::yield_now();
+    }
     let done = frame
         .submit(
-            1,
+            serial,
             &rig.target,
             draws,
             glasses,
-            &[],
-            &[],
+            clips,
+            edges,
             &[],
             steps,
             &[],
@@ -717,6 +733,23 @@ fn submit_area_and_wait(
         assert!(wait_fd(done.as_fd(), 5000), "submission did not complete");
     }
     assert!(frame.idle());
+}
+
+fn read_target(rig: &Rig) -> Vec<[u8; 4]> {
+    snapshot(&rig.target_buffer)
+}
+
+/// Full-screen 4-edge path clip (coverage 1.0 everywhere) used to disable
+/// flat-interior fast paths for bit-exact reference renders.
+fn fullscreen_path_clip() -> ([record::ClipRecord; 1], [[f32; 4]; 4]) {
+    let edges = [
+        [0.0, 0.0, W as f32, 0.0],
+        [W as f32, 0.0, W as f32, H as f32],
+        [W as f32, H as f32, 0.0, H as f32],
+        [0.0, H as f32, 0.0, 0.0],
+    ];
+    let clip = record::ClipRecord::path_clip([0.0, 0.0, W as f32, H as f32], 0, 4);
+    ([clip], edges)
 }
 
 /// A material without blur shows exactly the pixels under it: the copy
@@ -1415,27 +1448,7 @@ fn a_draw_reads_any_number_of_clips_from_its_own_run() {
     assert_eq!((span.first, span.count, clips.len()), (3, 12, 15));
     record::inside_material(&mut draws[0], span, 1.0, &Matrix3::IDENTITY);
     let mut frame = Frame::new(&rig.gpu).expect("frame");
-    let done = frame
-        .submit(
-            1,
-            &rig.target,
-            &draws,
-            &[],
-            &clips,
-            &[],
-            &[],
-            &batches,
-            &[],
-            WHOLE,
-            0,
-            None,
-            None,
-            None,
-        )
-        .expect("submit");
-    if let Some(done) = done {
-        assert!(wait_fd(done.as_fd(), 5000), "submission did not complete");
-    }
+    submit_with_clips(&rig, &mut frame, 1, &draws, &[], &clips, &[], &batches, WHOLE);
     let inside = |x: u32, row: u32| (11..W - 11).contains(&x) && (11..H - 11).contains(&row);
     let mut wrong = None;
     rig.target_buffer
@@ -1979,28 +1992,7 @@ fn a_path_clip_fills_by_its_rule_at_pixel_centres() {
         let mut clips = Vec::new();
         let span = record::intern_clips(&[clip], ClipSpan::default(), &mut clips);
         record::inside_material(&mut draws[0], span, 1.0, &Matrix3::IDENTITY);
-        let done = frame
-            .submit(
-                1,
-                &rig.target,
-                &draws,
-                &[],
-                &clips,
-                &edges,
-                &[],
-                &batches,
-                &[],
-                WHOLE,
-                0,
-                None,
-                None,
-                None,
-            )
-            .expect("submit");
-        if let Some(done) = done {
-            assert!(wait_fd(done.as_fd(), 5000), "submission did not complete");
-        }
-        assert!(frame.idle());
+        submit_with_clips(&rig, &mut frame, 1, &draws, &[], &clips, &edges, &batches, WHOLE);
         let mut wrong = None;
         let mut shown_count = 0;
         rig.target_buffer
@@ -3020,22 +3012,11 @@ fn split_glass_flat_interior_matches_unsplit_glass() {
     let (draws, steps) = steps_with(&rig, &draw, &frost, true);
     let mut frame = Frame::new(&rig.gpu).expect("frame");
     submit_and_wait(&rig, &mut frame, &draws, &[draw.glass], &steps);
-    let read_target = |rig: &Rig| -> Vec<[u8; 4]> {
-        (0..H)
-            .flat_map(|y| (0..W).map(move |x| pixel(&rig.target_buffer, x, y)))
-            .collect()
-    };
     let split_pixels = read_target(&rig);
 
     // Force the unsplit `Glass` shader on the exact same geometry by attaching
     // a full-screen path clip (coverage 1.0 everywhere, never eligible for split).
-    let edges = [
-        [0.0, 0.0, W as f32, 0.0],
-        [W as f32, 0.0, W as f32, H as f32],
-        [W as f32, H as f32, 0.0, H as f32],
-        [0.0, H as f32, 0.0, 0.0],
-    ];
-    let clips = [record::ClipRecord::path_clip([0.0, 0.0, W as f32, H as f32], 0, 4)];
+    let (clips, edges) = fullscreen_path_clip();
     let draw_ref = record::material(
         &material,
         &record::tests::plain_local(),
@@ -3047,30 +3028,17 @@ fn split_glass_flat_interior_matches_unsplit_glass() {
     .expect("visible material");
     assert!(draw_ref.glass.flat_interior_rect(&clips).is_none());
     let (_, steps_ref) = steps_with(&rig, &draw_ref, &frost, false);
-    while !frame.idle() {
-        std::thread::yield_now();
-    }
-    let done = frame
-        .submit(
-            2,
-            &rig.target,
-            &draws,
-            &[draw_ref.glass],
-            &clips,
-            &edges,
-            &[],
-            &steps_ref,
-            &[],
-            WHOLE,
-            0,
-            None,
-            None,
-            None,
-        )
-        .expect("submit unsplit");
-    if let Some(done) = done {
-        assert!(wait_fd(done.as_fd(), 5000), "unsplit submission did not complete");
-    }
+    submit_with_clips(
+        &rig,
+        &mut frame,
+        2,
+        &draws,
+        &[draw_ref.glass],
+        &clips,
+        &edges,
+        &steps_ref,
+        WHOLE,
+    );
     let ref_pixels = read_target(&rig);
     assert_eq!(split_pixels, ref_pixels, "GlassFlat split must be bit-identical to Glass");
 }
@@ -3112,46 +3080,23 @@ fn split_clipped_glass_flat_interior_matches_unsplit_glass() {
     let frost = Arc::new(Frost::new(&rig.gpu, draw_split.plan).expect("frost"));
     let (draws, steps_split) = steps_with(&rig, &draw_split, &frost, true);
     let mut frame = Frame::new(&rig.gpu).expect("frame");
-    let done = frame
-        .submit(
-            1,
-            &rig.target,
-            &draws,
-            &[draw_split.glass],
-            &clips_split,
-            &[],
-            &[],
-            &steps_split,
-            &[],
-            WHOLE,
-            0,
-            None,
-            None,
-            None,
-        )
-        .expect("submit split");
-    if let Some(done) = done {
-        assert!(wait_fd(done.as_fd(), 5000), "split submission did not complete");
-    }
-    let read_target = |rig: &Rig| -> Vec<[u8; 4]> {
-        (0..H)
-            .flat_map(|y| (0..W).map(move |x| pixel(&rig.target_buffer, x, y)))
-            .collect()
-    };
+    submit_with_clips(
+        &rig,
+        &mut frame,
+        1,
+        &draws,
+        &[draw_split.glass],
+        &clips_split,
+        &[],
+        &steps_split,
+        WHOLE,
+    );
     let split_pixels = read_target(&rig);
 
     // Add a full-screen path clip alongside the rounded-rect clip so the
     // shader runs unsplit `Glass` with identical clip coverage everywhere.
-    let edges = [
-        [0.0, 0.0, W as f32, 0.0],
-        [W as f32, 0.0, W as f32, H as f32],
-        [W as f32, H as f32, 0.0, H as f32],
-        [0.0, H as f32, 0.0, 0.0],
-    ];
-    let clips_ref = [
-        rrect_clip,
-        record::ClipRecord::path_clip([0.0, 0.0, W as f32, H as f32], 0, 4),
-    ];
+    let ([path_clip], edges) = fullscreen_path_clip();
+    let clips_ref = [rrect_clip, path_clip];
     let draw_ref = record::material(
         &material,
         &record::tests::plain_local(),
@@ -3163,30 +3108,17 @@ fn split_clipped_glass_flat_interior_matches_unsplit_glass() {
     .expect("visible material");
     assert!(draw_ref.glass.flat_interior_rect(&clips_ref).is_none());
     let (_, steps_ref) = steps_with(&rig, &draw_ref, &frost, false);
-    while !frame.idle() {
-        std::thread::yield_now();
-    }
-    let done = frame
-        .submit(
-            2,
-            &rig.target,
-            &draws,
-            &[draw_ref.glass],
-            &clips_ref,
-            &edges,
-            &[],
-            &steps_ref,
-            &[],
-            WHOLE,
-            0,
-            None,
-            None,
-            None,
-        )
-        .expect("submit unsplit");
-    if let Some(done) = done {
-        assert!(wait_fd(done.as_fd(), 5000), "unsplit submission did not complete");
-    }
+    submit_with_clips(
+        &rig,
+        &mut frame,
+        2,
+        &draws,
+        &[draw_ref.glass],
+        &clips_ref,
+        &edges,
+        &steps_ref,
+        WHOLE,
+    );
     let ref_pixels = read_target(&rig);
     assert_eq!(
         split_pixels, ref_pixels,
@@ -3294,21 +3226,10 @@ fn split_window_glass_flat_interior_matches_unsplit_window_glass() {
     }));
     let mut frame = Frame::new(&rig.gpu).expect("frame");
     submit_and_wait(&rig, &mut frame, &draws_split, &[behind.glass], &steps_split);
-    let read_target = |rig: &Rig| -> Vec<[u8; 4]> {
-        (0..H)
-            .flat_map(|y| (0..W).map(move |x| pixel(&rig.target_buffer, x, y)))
-            .collect()
-    };
     let split_pixels = read_target(&rig);
 
     // Force unsplit `WindowGlass` with a full-screen path clip on the window draw.
-    let edges_ref = [
-        [0.0, 0.0, W as f32, 0.0],
-        [W as f32, 0.0, W as f32, H as f32],
-        [W as f32, H as f32, 0.0, H as f32],
-        [0.0, H as f32, 0.0, 0.0],
-    ];
-    let clips_ref = [record::ClipRecord::path_clip([0.0, 0.0, W as f32, H as f32], 0, 4)];
+    let (clips_ref, edges_ref) = fullscreen_path_clip();
     let draw_ref = record::window(
         &local,
         ClipSpan { first: 0, count: 1 },
@@ -3348,30 +3269,17 @@ fn split_window_glass_flat_interior_matches_unsplit_window_glass() {
             opaque_surface: None,
         }),
     }));
-    while !frame.idle() {
-        std::thread::yield_now();
-    }
-    let done = frame
-        .submit(
-            2,
-            &rig.target,
-            &draws_ref,
-            &[behind.glass],
-            &clips_ref,
-            &edges_ref,
-            &[],
-            &steps_ref,
-            &[],
-            WHOLE,
-            0,
-            None,
-            None,
-            None,
-        )
-        .expect("submit unsplit window glass");
-    if let Some(done) = done {
-        assert!(wait_fd(done.as_fd(), 5000), "unsplit window glass did not complete");
-    }
+    submit_with_clips(
+        &rig,
+        &mut frame,
+        2,
+        &draws_ref,
+        &[behind.glass],
+        &clips_ref,
+        &edges_ref,
+        &steps_ref,
+        WHOLE,
+    );
     let ref_pixels = read_target(&rig);
     assert_eq!(
         split_pixels, ref_pixels,
@@ -3455,12 +3363,6 @@ fn cached_window_glass_culls_covered_draws_and_matches_blended_reference() {
     )
     .expect("window material")
     .expect("in bounds");
-
-    let read_target = |rig: &Rig| -> Vec<[u8; 4]> {
-        (0..H)
-            .flat_map(|y| (0..W).map(move |x| pixel(&rig.target_buffer, x, y)))
-            .collect()
-    };
 
     // 1) Produce the cached frost with a fresh frame first.
     let (mut draws, mut steps) = scene(&rig, 1, false);
@@ -3717,26 +3619,11 @@ fn asymmetric_standalone_glass_and_tiled_dont_care_match_unsplit_reference() {
     let (draws_split, steps_split) = build_scene(&draw_split, true);
     let mut frame = Frame::new(&rig.gpu).expect("frame");
     submit_and_wait(&rig, &mut frame, &draws_split, &[draw_split.glass], &steps_split);
-    let read_target = |rig: &Rig| -> Vec<[u8; 4]> {
-        (0..H)
-            .flat_map(|y| (0..W).map(move |x| pixel(&rig.target_buffer, x, y)))
-            .collect()
-    };
     let split_pixels = read_target(&rig);
 
     // Reference: full-screen path clip disables flat_interior_rect and tiled
     // DONT_CARE split, forcing unsplit `Glass` over the exact same geometry.
-    let edges = [
-        [0.0, 0.0, W as f32, 0.0],
-        [W as f32, 0.0, W as f32, H as f32],
-        [W as f32, H as f32, 0.0, H as f32],
-        [0.0, H as f32, 0.0, 0.0],
-    ];
-    let clips_ref = [record::ClipRecord::path_clip(
-        [0.0, 0.0, W as f32, H as f32],
-        0,
-        4,
-    )];
+    let (clips_ref, edges) = fullscreen_path_clip();
     let draw_ref = record::material(
         &material,
         &record::tests::plain_local(),
@@ -3748,30 +3635,17 @@ fn asymmetric_standalone_glass_and_tiled_dont_care_match_unsplit_reference() {
     .expect("visible ref material");
     assert!(draw_ref.glass.flat_interior_rect(&clips_ref).is_none());
     let (draws_ref, steps_ref) = build_scene(&draw_ref, false);
-    while !frame.idle() {
-        std::thread::yield_now();
-    }
-    let done = frame
-        .submit(
-            2,
-            &rig.target,
-            &draws_ref,
-            &[draw_ref.glass],
-            &clips_ref,
-            &edges,
-            &[],
-            &steps_ref,
-            &[],
-            WHOLE,
-            0,
-            None,
-            None,
-            None,
-        )
-        .expect("submit unsplit ref");
-    if let Some(done) = done {
-        assert!(wait_fd(done.as_fd(), 5000), "unsplit ref timed out");
-    }
+    submit_with_clips(
+        &rig,
+        &mut frame,
+        2,
+        &draws_ref,
+        &[draw_ref.glass],
+        &clips_ref,
+        &edges,
+        &steps_ref,
+        WHOLE,
+    );
     let ref_pixels = read_target(&rig);
     let mut diffs = Vec::new();
     for y in 0..H {
@@ -3897,25 +3771,10 @@ fn asymmetric_window_glass_and_opaque_covers_match_unsplit_reference() {
     }));
     let mut frame = Frame::new(&rig.gpu).expect("frame");
     submit_and_wait(&rig, &mut frame, &draws_split, &[behind.glass], &steps_split);
-    let read_target = |rig: &Rig| -> Vec<[u8; 4]> {
-        (0..H)
-            .flat_map(|y| (0..W).map(move |x| pixel(&rig.target_buffer, x, y)))
-            .collect()
-    };
     let split_pixels = read_target(&rig);
 
     // Reference: full-screen path clip forces unsplit blended `WindowGlass`.
-    let edges = [
-        [0.0, 0.0, W as f32, 0.0],
-        [W as f32, 0.0, W as f32, H as f32],
-        [W as f32, H as f32, 0.0, H as f32],
-        [0.0, H as f32, 0.0, 0.0],
-    ];
-    let clips_ref = [record::ClipRecord::path_clip(
-        [0.0, 0.0, W as f32, H as f32],
-        0,
-        4,
-    )];
+    let (clips_ref, edges) = fullscreen_path_clip();
     let draw_ref = record::window(
         &local,
         ClipSpan { first: 0, count: 1 },
@@ -3950,30 +3809,17 @@ fn asymmetric_window_glass_and_opaque_covers_match_unsplit_reference() {
             opaque_surface: None,
         }),
     }));
-    while !frame.idle() {
-        std::thread::yield_now();
-    }
-    let done = frame
-        .submit(
-            2,
-            &rig.target,
-            &draws_ref,
-            &[behind.glass],
-            &clips_ref,
-            &edges,
-            &[],
-            &steps_ref,
-            &[],
-            WHOLE,
-            0,
-            None,
-            None,
-            None,
-        )
-        .expect("submit ref window");
-    if let Some(done) = done {
-        assert!(wait_fd(done.as_fd(), 5000), "ref window timed out");
-    }
+    submit_with_clips(
+        &rig,
+        &mut frame,
+        2,
+        &draws_ref,
+        &[behind.glass],
+        &clips_ref,
+        &edges,
+        &steps_ref,
+        WHOLE,
+    );
     let ref_pixels = read_target(&rig);
     assert_eq!(
         split_pixels, ref_pixels,
@@ -4003,30 +3849,17 @@ fn asymmetric_window_glass_and_opaque_covers_match_unsplit_reference() {
             opaque_surface: None,
         }),
     })];
-    while !frame.idle() {
-        std::thread::yield_now();
-    }
-    let done = frame
-        .submit(
-            3,
-            &rig.target,
-            &[draw_split],
-            &[behind.glass],
-            &[],
-            &[],
-            &[],
-            &steps_partial,
-            &[],
-            partial_area,
-            0,
-            None,
-            None,
-            None,
-        )
-        .expect("submit partial area");
-    if let Some(done) = done {
-        assert!(wait_fd(done.as_fd(), 5000), "partial area timed out");
-    }
+    submit_with_clips(
+        &rig,
+        &mut frame,
+        3,
+        &[draw_split],
+        &[behind.glass],
+        &[],
+        &[],
+        &steps_partial,
+        partial_area,
+    );
     let partial_pixels = read_target(&rig);
     assert_eq!(
         partial_pixels, ref_pixels,
@@ -4093,32 +3926,24 @@ fn moving_sheet_expands_and_reuses_superset_frost_bit_identically() {
     };
     let cache_from = |state: &mut super::State, staged: &super::Staged| {
         if let Some(Step::Material(m)) = staged.steps.last() {
+            let meta = staged.frost_meta.get(&m.record);
             state.frosts.insert(
-                (staged.view_id, m.record),
+                (staged.view_id, super::FrostKey::Record(m.record)),
                 super::CachedFrost {
                     frost: Arc::clone(m.frost.as_ref().unwrap()),
                     plan: m.plan,
                     backdrop_token: None,
                     engine_token: None,
                     below: m.below,
-                    below_snapshot: staged
-                        .below_snapshots
-                        .get(&m.record)
-                        .cloned()
-                        .unwrap_or_default(),
-                    dim_scale: staged.dim_scales.get(&m.record).copied().unwrap_or(1.0),
-                    glass_hash: staged.glass_hashes.get(&m.record).copied().unwrap_or(0),
+                    below_snapshot: meta.map(|f| f.below_snapshot.clone()).unwrap_or_default(),
+                    dim_scale: meta.map(|f| f.dim_scale).unwrap_or(1.0),
+                    glass_hash: meta.map(|f| f.glass_hash).unwrap_or(0),
                     made: m.made,
                     stale: false,
                     idle_frames: 0,
                 },
             );
         }
-    };
-    let read_target = |rig: &Rig| -> Vec<[u8; 4]> {
-        (0..H)
-            .flat_map(|y| (0..W).map(move |x| pixel(&rig.target_buffer, x, y)))
-            .collect()
     };
 
     let mut state = super::State::default();
@@ -4299,25 +4124,10 @@ fn strip_window_glass_flat_body_matches_unsplit_reference() {
     }));
     let mut frame = Frame::new(&rig.gpu).expect("frame");
     submit_and_wait(&rig, &mut frame, &draws_split, &[behind.glass], &steps_split);
-    let read_target = |rig: &Rig| -> Vec<[u8; 4]> {
-        (0..H)
-            .flat_map(|y| (0..W).map(move |x| pixel(&rig.target_buffer, x, y)))
-            .collect()
-    };
     let split_pixels = read_target(&rig);
 
     // Reference: full-screen path clip forces unsplit blended `WindowGlass`.
-    let edges = [
-        [0.0, 0.0, W as f32, 0.0],
-        [W as f32, 0.0, W as f32, H as f32],
-        [W as f32, H as f32, 0.0, H as f32],
-        [0.0, H as f32, 0.0, 0.0],
-    ];
-    let clips_ref = [record::ClipRecord::path_clip(
-        [0.0, 0.0, W as f32, H as f32],
-        0,
-        4,
-    )];
+    let (clips_ref, edges) = fullscreen_path_clip();
     let draw_ref = record::window(
         &local,
         ClipSpan { first: 0, count: 1 },
@@ -4352,30 +4162,17 @@ fn strip_window_glass_flat_body_matches_unsplit_reference() {
             opaque_surface: None,
         }),
     }));
-    while !frame.idle() {
-        std::thread::yield_now();
-    }
-    let done = frame
-        .submit(
-            2,
-            &rig.target,
-            &draws_ref,
-            &[behind.glass],
-            &clips_ref,
-            &edges,
-            &[],
-            &steps_ref,
-            &[],
-            WHOLE,
-            0,
-            None,
-            None,
-            None,
-        )
-        .expect("submit ref strip window");
-    if let Some(done) = done {
-        assert!(wait_fd(done.as_fd(), 5000), "ref strip window timed out");
-    }
+    submit_with_clips(
+        &rig,
+        &mut frame,
+        2,
+        &draws_ref,
+        &[behind.glass],
+        &clips_ref,
+        &edges,
+        &steps_ref,
+        WHOLE,
+    );
     let ref_pixels = read_target(&rig);
     assert_eq!(
         split_pixels, ref_pixels,
@@ -4420,11 +4217,6 @@ fn cull_after_frosts_splits_draw_behind_asymmetric_cached_glass_bit_identically(
     let (draws_init, steps_init) = steps_with(&rig, &draw, &frost, true);
     let mut frame = Frame::new(&rig.gpu).expect("frame");
     submit_and_wait(&rig, &mut frame, &draws_init, &[draw.glass], &steps_init);
-    let read_target = |rig: &Rig| -> Vec<[u8; 4]> {
-        (0..H)
-            .flat_map(|y| (0..W).map(move |x| pixel(&rig.target_buffer, x, y)))
-            .collect()
-    };
     let ref_pixels = read_target(&rig);
 
     // Second frame reuses the cached frost (fresh = false) and runs
@@ -4523,11 +4315,6 @@ fn cull_after_frosts_culls_and_clips_material_under_asymmetric_cached_glass() {
     .with_glass(0);
     let win_frost = Arc::new(Frost::new(&rig.gpu, win_behind.plan).expect("win frost"));
     let mut frame = Frame::new(&rig.gpu).expect("frame");
-    let read_target = |rig: &Rig| -> Vec<[u8; 4]> {
-        (0..H)
-            .flat_map(|y| (0..W).map(move |x| pixel(&rig.target_buffer, x, y)))
-            .collect()
-    };
 
     for (label, sheet_rect, expect_culled, expect_pieces) in [
         ("top_cover", [0.0, 0.0, W as f32, 80.0], false, 1usize),
@@ -4760,11 +4547,13 @@ fn sliding_flat_glass_and_solid_backdrop_keeps_interior_fingerprint() {
 }
 
 /// Impeller Vulkan vs Stagecraft Vulkan differential pixel & GPU timing
-/// validation for Phase 1 & 2 direct-draw ops.
+/// validation for direct-draw ops.
 ///
-/// Run:
-/// 1. `VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/radeon_icd.x86_64.json /mnt/exty/denial-flutter-fork-3.44.7/engine/src/out/denial_host_debug/denial_dl_golden_bench /tmp/denial_op_golden.bin`
-/// 2. `DENIAL_COMPOSER_TEST_NODE=/dev/dri/renderD129 DENIAL_COMPOSER_GPU_TIMING=1 cargo test --manifest-path denial/compositor/Cargo.toml -p denial-stagecraft op_golden_differential_and_timing -- --ignored --nocapture`
+/// Generate the golden bundle with `denial_dl_golden_bench` (from the Flutter
+/// engine build), then run with `DENIAL_OP_GOLDEN_BIN=<path>` (defaults to
+/// `/tmp/denial_op_golden.bin`), `DENIAL_COMPOSER_TEST_NODE=/dev/dri/renderD...`,
+/// and `DENIAL_COMPOSER_GPU_TIMING=1`:
+/// `cargo test -p denial-stagecraft op_golden_differential_and_timing -- --ignored --nocapture`
 #[test]
 #[ignore]
 fn op_golden_differential_and_timing() {
@@ -4844,8 +4633,9 @@ fn op_golden_differential_and_timing() {
         let imp_sync_us = r.f64();
 
         let n_shapes = r.u32() as usize;
-        let mut raw_shapes = Vec::with_capacity(n_shapes);
-        for _ in 0..n_shapes {
+        let mut shapes = Vec::with_capacity(n_shapes);
+        let mut pending_grads = Vec::new();
+        for shape_idx in 0..n_shapes {
             let kind = r.u32();
             let aa = r.u32() != 0;
             let even_odd = r.u32() != 0;
@@ -4868,25 +4658,39 @@ fn op_golden_differential_and_timing() {
             let blur_sigma = r.f32();
             let opacity = r.f32();
             let grad_pts = [r.f32(), r.f32(), r.f32(), r.f32()];
-            raw_shapes.push((
-                kind,
-                aa,
-                even_odd,
-                tile_mode,
-                clip_first,
-                clip_count,
-                grad_first,
-                grad_count,
-                edge_first,
-                edge_count,
-                rect,
-                radii,
-                rgba,
-                stroke_width,
-                blur_sigma,
-                opacity,
-                grad_pts,
-            ));
+            let mut sh = match kind {
+                0 => record::Shape::rect(rect, rgba, aa),
+                1 => record::Shape::rrect(rect, radii, rgba, stroke_width, aa),
+                2 => {
+                    let cx = 0.5 * (rect[0] + rect[2]);
+                    let cy = 0.5 * (rect[1] + rect[3]);
+                    let rad = 0.5 * (rect[2] - rect[0]);
+                    record::Shape::circle(cx, cy, rad, rgba, stroke_width, aa)
+                }
+                3 => record::Shape::oval(rect, rgba, stroke_width, aa),
+                4 => record::Shape::rrect_blur(rect, radii[0][0], blur_sigma, rgba),
+                _ => record::Shape::path(rect, edge_first, edge_count, even_odd, rgba, aa),
+            };
+            if clip_count > 0 {
+                sh = sh.with_clips(ClipSpan {
+                    first: clip_first,
+                    count: clip_count,
+                });
+            }
+            if (opacity - 1.0).abs() > 1e-6 {
+                sh = sh.with_opacity(opacity);
+            }
+            shapes.push(sh);
+            if grad_count > 0 {
+                pending_grads.push((
+                    shape_idx,
+                    grad_first,
+                    grad_count,
+                    grad_pts,
+                    tile_mode,
+                    rgba[3],
+                ));
+            }
         }
 
         let n_stops = r.u32() as usize;
@@ -4895,6 +4699,19 @@ fn op_golden_differential_and_timing() {
             let rgba = [r.f32(), r.f32(), r.f32(), r.f32()];
             let stop = r.f32();
             raw_stops.push((stop, rgba));
+        }
+        let mut grad_stops = Vec::new();
+        for (shape_idx, grad_first, grad_count, grad_pts, tile_mode, paint_alpha) in pending_grads {
+            let slice = &raw_stops[grad_first as usize..(grad_first + grad_count) as usize];
+            let (first, count) = record::push_grad_stops(slice, &mut grad_stops);
+            shapes[shape_idx] = shapes[shape_idx].with_linear_gradient(
+                [grad_pts[0], grad_pts[1]],
+                [grad_pts[2], grad_pts[3]],
+                tile_mode,
+                paint_alpha,
+                first,
+                count,
+            );
         }
 
         let n_clips = r.u32() as usize;
@@ -5008,66 +4825,6 @@ fn op_golden_differential_and_timing() {
         }
 
         let golden = r.bytes((width as usize) * (height as usize) * 4);
-
-        // Build Stagecraft Shape & GradStop buffers.
-        let mut shapes = Vec::with_capacity(raw_shapes.len());
-        let mut grad_stops = Vec::new();
-        for (
-            kind,
-            aa,
-            even_odd,
-            tile_mode,
-            clip_first,
-            clip_count,
-            grad_first,
-            grad_count,
-            edge_first,
-            edge_count,
-            rect,
-            radii,
-            rgba,
-            stroke_width,
-            blur_sigma,
-            opacity,
-            grad_pts,
-        ) in raw_shapes
-        {
-            let mut sh = match kind {
-                0 => record::Shape::rect(rect, rgba, aa),
-                1 => record::Shape::rrect(rect, radii, rgba, stroke_width, aa),
-                2 => {
-                    let cx = 0.5 * (rect[0] + rect[2]);
-                    let cy = 0.5 * (rect[1] + rect[3]);
-                    let rad = 0.5 * (rect[2] - rect[0]);
-                    record::Shape::circle(cx, cy, rad, rgba, stroke_width, aa)
-                }
-                3 => record::Shape::oval(rect, rgba, stroke_width, aa),
-                4 => record::Shape::rrect_blur(rect, radii[0][0], blur_sigma, rgba),
-                _ => record::Shape::path(rect, edge_first, edge_count, even_odd, rgba, aa),
-            };
-            if grad_count > 0 {
-                let slice = &raw_stops[grad_first as usize..(grad_first + grad_count) as usize];
-                let (first, count) = record::push_grad_stops(slice, &mut grad_stops);
-                sh = sh.with_linear_gradient(
-                    [grad_pts[0], grad_pts[1]],
-                    [grad_pts[2], grad_pts[3]],
-                    tile_mode,
-                    rgba[3],
-                    first,
-                    count,
-                );
-            }
-            if clip_count > 0 {
-                sh = sh.with_clips(ClipSpan {
-                    first: clip_first,
-                    count: clip_count,
-                });
-            }
-            if (opacity - 1.0).abs() > 1e-6 {
-                sh = sh.with_opacity(opacity);
-            }
-            shapes.push(sh);
-        }
 
         // Allocate GBM linear target of (width, height).
         let bo = gbm

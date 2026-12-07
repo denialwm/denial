@@ -9,22 +9,9 @@ precision highp int;
 //   mode 2: Color glyph / emoji (drawText, RGBA8 atlas)
 // Blurred text shadows run in direct_tex_blur.frag so this hot path keeps
 // minimal register pressure on Mali-G68 and Adreno 722.
-
 #include "clip.glsl"
 #include "clip_coverage.glsl"
-
-struct TexQuad {
-  vec4 quad;
-  vec4 uv_rect;
-  vec4 uv_limits;
-  vec4 color;
-  vec4 params;
-  uvec4 flags;
-};
-
-layout(std430, set = 0, binding = 6) restrict readonly buffer TexQuads {
-  TexQuad tex_quads[];
-};
+#include "tex_quad.glsl"
 
 layout(set = 1, binding = 0) uniform sampler2D tex_sampler;
 

@@ -336,19 +336,7 @@ class _FullScreenShadeState extends State<_FullScreenShade> {
         final gradient = baseGradient!;
         return DecoratedBox(
           decoration: BoxDecoration(
-            gradient: opacity >= 1
-                ? gradient
-                : LinearGradient(
-                    begin: gradient.begin,
-                    end: gradient.end,
-                    stops: gradient.stops,
-                    tileMode: gradient.tileMode,
-                    transform: gradient.transform,
-                    colors: [
-                      for (final c in gradient.colors)
-                        c.withValues(alpha: c.a * opacity),
-                    ],
-                  ),
+            gradient: opacity >= 1 ? gradient : gradient.scale(opacity),
           ),
         );
       },
@@ -772,6 +760,7 @@ class _ShadePagerState extends State<_ShadePager>
             child: Stack(
               fit: StackFit.expand,
               children: [
+                // Zero-draw anchor captures the shared BackdropGroup frost before either page paints.
                 if (context.shellTheme.effectivePanelOpacity < 1)
                   Positioned(
                     left: 0,

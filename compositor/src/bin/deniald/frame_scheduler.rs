@@ -1000,11 +1000,7 @@ impl OutputTimeline {
         let weight = (periods as i128).min(8);
         let delta = measured_ns as i128 - current_ns as i128;
         let step = (delta * weight) / PERIOD_TRACK_EMA_DENOM;
-        let updated = (current_ns as i128 + step).clamp(
-            (nominal_ns - max_dev) as i128,
-            (nominal_ns + max_dev) as i128,
-        );
-        self.effective_interval = Duration::from_nanos(updated as u64);
+        self.effective_interval = Duration::from_nanos((current_ns as i128 + step) as u64);
     }
 
     fn observe_presentation(&mut self, presentation_target: Instant, presented_at: Instant) {

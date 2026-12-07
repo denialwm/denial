@@ -94,12 +94,13 @@ typedef _TileLook = ({
 class _HomeSlidingTileState extends State<HomeSlidingTile>
     with SingleTickerProviderStateMixin {
   final _offset = ValueNotifier(Offset.zero);
-  late final _slide = AnimationController(
-    vsync: this,
-    duration: const Duration(milliseconds: 260),
-  )
-    ..addListener(_glide)
-    ..addStatusListener(_slideStatus);
+  late final _slide =
+      AnimationController(
+          vsync: this,
+          duration: const Duration(milliseconds: 260),
+        )
+        ..addListener(_glide)
+        ..addStatusListener(_slideStatus);
   Offset _from = Offset.zero;
   Offset _to = Offset.zero;
   bool _gliding = false;

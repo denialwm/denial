@@ -905,7 +905,9 @@ class _LockNotifications extends ConsumerWidget {
                     child: Dismissible(
                       key: ValueKey(group.key),
                       direction: group.clearable
-                          ? MobileUiMetrics.notificationDismissDirection(context)
+                          ? MobileUiMetrics.notificationDismissDirection(
+                              context,
+                            )
                           : DismissDirection.none,
                       confirmDismiss: (_) async {
                         // The controller drops the rows when it can.

@@ -178,7 +178,8 @@ class _HomeAppDrawerState extends State<HomeAppDrawer> {
                               gridDelegate:
                                   SliverGridDelegateWithFixedCrossAxisCount(
                                     crossAxisCount: widget.columns,
-                                    mainAxisExtent: HomeGridLayout.minTileHeight,
+                                    mainAxisExtent:
+                                        HomeGridLayout.minTileHeight,
                                     mainAxisSpacing: 18,
                                     crossAxisSpacing: HomeGridLayout.gridGap,
                                   ),

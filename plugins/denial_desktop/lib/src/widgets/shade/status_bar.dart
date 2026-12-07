@@ -146,7 +146,7 @@ Color _statusColorAt(BuildContext context, Color foreground, double progress) {
 /// notifications through [ShadeHeaderStatusLayer]; the bar keeps only its
 /// drag surface. Over a full-screen app the row slides up out of sight and
 /// comes back down when the app leaves full screen.
-class ShadeStatusBar extends ConsumerWidget {
+class ShadeStatusBar extends ConsumerStatefulWidget {
   const ShadeStatusBar({
     super.key,
     this.shadeProgress,
@@ -162,11 +162,51 @@ class ShadeStatusBar extends ConsumerWidget {
   final bool underSheet;
 
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
+  ConsumerState<ShadeStatusBar> createState() => _ShadeStatusBarState();
+}
+
+class _ShadeStatusBarState extends ConsumerState<ShadeStatusBar> {
+  SelectedListenable<bool>? _shadeHidden;
+  (Animation<double>, bool, double, double)? _shadeWatchKey;
+
+  SelectedListenable<bool> _watchShadeHidden(
+    Animation<double> progress,
+    double screenHeight,
+    double closedHitHeight,
+  ) {
+    final underSheet = widget.underSheet;
+    final key = (progress, underSheet, screenHeight, closedHitHeight);
+    final current = _shadeHidden;
+    if (current != null && _shadeWatchKey == key) return current;
+    if (current != null) {
+      WidgetsBinding.instance.addPostFrameCallback((_) => current.dispose());
+    }
+    _shadeWatchKey = key;
+    return _shadeHidden = SelectedListenable<bool>(
+      progress,
+      () => underSheet
+          ? progress.value * screenHeight >= closedHitHeight
+          : progress.value > 0,
+    );
+  }
+
+  @override
+  void dispose() {
+    _shadeHidden?.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
     final controller = ref.read(referenceShellProvider.notifier);
     final foreground = _statusForeground(context, ref);
-    final progress = shadeProgress ?? const AlwaysStoppedAnimation(0);
+    final progress = widget.shadeProgress ?? const AlwaysStoppedAnimation(0);
     final geometry = _StatusGeometry.of(context);
+    final shadeHidden = _watchShadeHidden(
+      progress,
+      MediaQuery.sizeOf(context).height,
+      geometry.closedHitHeight,
+    );
     final hidden = ref.watch(
       referenceShellProvider.select((state) => state.statusBarHidden),
     );
@@ -183,8 +223,10 @@ class ShadeStatusBar extends ConsumerWidget {
       child: GestureDetector(
         behavior: HitTestBehavior.opaque,
         onVerticalDragStart: (details) {
-          onDragStart?.call(details.localPosition);
-          controller.startQuickSettingsDrag(progress: shadeProgress?.value);
+          widget.onDragStart?.call(details.localPosition);
+          controller.startQuickSettingsDrag(
+            progress: widget.shadeProgress?.value,
+          );
         },
         onVerticalDragUpdate: (details) {
           controller.updateQuickSettingsDrag(
@@ -209,92 +251,24 @@ class ShadeStatusBar extends ConsumerWidget {
           distance: geometry.closedHitHeight,
           builder: (context, gone) => BurnInShift(
             child: RepaintBoundary(
-              child: _StatusBarShadeSwitch(
-                progress: progress,
-                underSheet: underSheet,
-                closedHitHeight: geometry.closedHitHeight,
-                gone: gone,
-                child: Stack(
-                  fit: StackFit.expand,
-                  clipBehavior: Clip.none,
-                  children: geometry.foreground(context, 0, foreground),
-                ),
-              ),
+              child: gone
+                  ? const SizedBox.expand()
+                  : ValueListenableBuilder<bool>(
+                      valueListenable: shadeHidden,
+                      child: Stack(
+                        fit: StackFit.expand,
+                        clipBehavior: Clip.none,
+                        children: geometry.foreground(context, 0, foreground),
+                      ),
+                      builder: (_, covered, child) =>
+                          covered ? const SizedBox.expand() : child!,
+                    ),
             ),
           ),
         ),
       ),
     );
   }
-}
-
-/// Hides the collapsed status row once the shade covers it, rebuilding only
-/// when that boolean flips rather than on every frame of the shade's motion.
-class _StatusBarShadeSwitch extends StatefulWidget {
-  const _StatusBarShadeSwitch({
-    required this.progress,
-    required this.underSheet,
-    required this.closedHitHeight,
-    required this.gone,
-    required this.child,
-  });
-
-  final Animation<double> progress;
-  final bool underSheet;
-  final double closedHitHeight;
-  final bool gone;
-  final Widget child;
-
-  @override
-  State<_StatusBarShadeSwitch> createState() => _StatusBarShadeSwitchState();
-}
-
-class _StatusBarShadeSwitchState extends State<_StatusBarShadeSwitch> {
-  double _screenHeight = 0;
-  bool _hidden = false;
-
-  bool _computeHidden() => widget.underSheet
-      ? widget.progress.value * _screenHeight >= widget.closedHitHeight
-      : widget.progress.value > 0;
-
-  @override
-  void initState() {
-    super.initState();
-    widget.progress.addListener(_onProgress);
-  }
-
-  @override
-  void didChangeDependencies() {
-    super.didChangeDependencies();
-    _screenHeight = MediaQuery.sizeOf(context).height;
-    _hidden = _computeHidden();
-  }
-
-  @override
-  void didUpdateWidget(covariant _StatusBarShadeSwitch oldWidget) {
-    super.didUpdateWidget(oldWidget);
-    if (oldWidget.progress != widget.progress) {
-      oldWidget.progress.removeListener(_onProgress);
-      widget.progress.addListener(_onProgress);
-    }
-    _hidden = _computeHidden();
-  }
-
-  void _onProgress() {
-    final next = _computeHidden();
-    if (next == _hidden) return;
-    setState(() => _hidden = next);
-  }
-
-  @override
-  void dispose() {
-    widget.progress.removeListener(_onProgress);
-    super.dispose();
-  }
-
-  @override
-  Widget build(BuildContext context) =>
-      _hidden || widget.gone ? const SizedBox.expand() : widget.child;
 }
 
 /// Slides the status row up by [distance] while [hidden], and back down when

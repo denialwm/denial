@@ -1,25 +1,11 @@
 #version 450
+#extension GL_GOOGLE_include_directive : require
 precision highp float;
 precision highp int;
 
 // Zero-SSBO-fragment fast path for unclipped crisp glyphs (modes 1 and 2).
-struct TexQuad {
-  vec4 quad;
-  vec4 uv_rect;
-  vec4 uv_limits;
-  vec4 color;
-  vec4 params;
-  uvec4 flags;
-};
-
-layout(std430, set = 0, binding = 6) restrict readonly buffer TexQuads {
-  TexQuad tex_quads[];
-};
-
-layout(push_constant) uniform DirectTexPass {
-  vec4 ndc0;
-  vec4 ndc1;
-} pass;
+#define TEX_QUAD_VERT
+#include "tex_quad.glsl"
 
 layout(location = 0) out vec2 v_uv;
 layout(location = 1) flat out vec4 v_limits;
@@ -37,6 +23,5 @@ void main() {
   v_color = q.color;
   v_contrast = q.params.x;
   v_mode_ch = (q.flags.x & 3u) | ((q.flags.w != 0u ? 1u : 0u) << 2u);
-  const vec3 p3 = vec3(p, 1.0);
-  gl_Position = vec4(dot(pass.ndc0.xyz, p3), dot(pass.ndc1.xyz, p3), 0.0, 1.0);
+  gl_Position = texQuadToNdc(p);
 }

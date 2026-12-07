@@ -214,31 +214,33 @@ impl std::fmt::Debug for DirectHold {
     }
 }
 
-fn ready_target_elapsed(frame: &OutputFrame, presented_at: Instant) -> bool {
-    let tolerance = ELAPSED_READY_TARGET_TOLERANCE.min(frame.request.tick.interval / 4);
-    frame
-        .request
-        .tick
-        .presentation_target
-        .saturating_duration_since(presented_at)
-        <= tolerance
-}
-
-/// Whether dropping an elapsed ready successor is safe: `render_ahead` must be
-/// off and the output timeline must not already have consumed the replacement
-/// tick (otherwise dropping `ready` leaves no frame for the next edge and
-/// creates a 2-refresh stall).
+/// Classifies a ready successor against a physical completion edge.
+///
+/// Returns `None` when `ready`'s target has not elapsed yet, `Some(true)` when
+/// it elapsed and can safely be dropped (`render_ahead` is off and the output
+/// timeline has not yet consumed the replacement tick), and `Some(false)` when
+/// it elapsed but must be kept and presented late so the next edge does not go
+/// blank.
 fn ready_successor_replaceable(
     render_ahead: bool,
     ready: &OutputFrame,
     presented_at: Instant,
-    next_tick: Option<Instant>,
-) -> bool {
-    if render_ahead || !ready_target_elapsed(ready, presented_at) {
-        return false;
-    }
+    next_tick: impl FnOnce() -> Option<Instant>,
+) -> Option<bool> {
     let tolerance = ELAPSED_READY_TARGET_TOLERANCE.min(ready.request.tick.interval / 4);
-    next_tick.is_some_and(|tick| tick <= ready.request.tick.presentation_target + tolerance)
+    if ready
+        .request
+        .tick
+        .presentation_target
+        .saturating_duration_since(presented_at)
+        > tolerance
+    {
+        return None;
+    }
+    let replaceable = !render_ahead
+        && next_tick()
+            .is_some_and(|tick| tick <= ready.request.tick.presentation_target + tolerance);
+    Some(replaceable)
 }
 
 #[derive(Debug)]
@@ -251,6 +253,22 @@ struct ScheduledFrame {
 enum InFlightFrame {
     Scheduled(ScheduledFrame),
     Submitted(OutputFrame),
+}
+
+impl InFlightFrame {
+    fn frame(&self) -> &OutputFrame {
+        match self {
+            Self::Scheduled(scheduled) => &scheduled.frame,
+            Self::Submitted(frame) => frame,
+        }
+    }
+
+    fn frame_mut(&mut self) -> &mut OutputFrame {
+        match self {
+            Self::Scheduled(scheduled) => &mut scheduled.frame,
+            Self::Submitted(frame) => frame,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -612,16 +630,6 @@ fn vrr_hold(scanout: &Scanout) -> Option<Duration> {
         "variable refresh output repeats its frame while idle"
     );
     Some(hold)
-}
-
-impl OutputPipeline {
-    /// Whether this output participates in unconditional render-ahead when
-    /// `DENIAL_RENDER_AHEAD=1` is enabled. A VRR output never renders ahead:
-    /// its panel shows a late frame as soon as it arrives, so a frame started
-    /// early would only add latency.
-    fn renders_ahead(&self) -> bool {
-        !self.vrr
-    }
 }
 
 use super::kms_state::render_ahead;
@@ -1928,29 +1936,27 @@ impl OutputScheduler {
             if let Some(audit) = self.audit.as_mut() {
                 audit.record_fence_signal(audit_index, signal.token);
             }
-            let now = Instant::now();
             if self.delivery_trace.is_some() {
+                let now = Instant::now();
                 for pipeline in &mut self.pipelines {
                     if pipeline.output_id != signal.output {
                         continue;
                     }
-                    if let Some(frame) = pipeline.frames.ready.as_mut()
-                        && let Some(delivery) = frame.delivery.as_mut()
+                    if let Some(delivery) = pipeline
+                        .frames
+                        .ready
+                        .as_mut()
+                        .and_then(|frame| frame.delivery.as_mut())
                     {
                         delivery.fence_signal(signal.token, now);
                     }
-                    match pipeline.frames.in_flight.as_mut() {
-                        Some(InFlightFrame::Scheduled(scheduled)) => {
-                            if let Some(delivery) = scheduled.frame.delivery.as_mut() {
-                                delivery.fence_signal(signal.token, now);
-                            }
-                        }
-                        Some(InFlightFrame::Submitted(frame)) => {
-                            if let Some(delivery) = frame.delivery.as_mut() {
-                                delivery.fence_signal(signal.token, now);
-                            }
-                        }
-                        None => {}
+                    if let Some(delivery) = pipeline
+                        .frames
+                        .in_flight
+                        .as_mut()
+                        .and_then(|in_flight| in_flight.frame_mut().delivery.as_mut())
+                    {
+                        delivery.fence_signal(signal.token, now);
                     }
                 }
             }
@@ -2518,12 +2524,14 @@ impl OutputScheduler {
     /// An output may raster one following frame only while it has no completed
     /// successor waiting for Volition. A scheduled or submitted generation does
     /// not block raster: the third pool entry is reserved for that lookahead.
+    /// Under `DENIAL_RENDER_AHEAD=1`, fixed-refresh outputs render ahead
+    /// unconditionally; VRR outputs never do because their panel shows a late
+    /// frame as soon as it arrives, so starting early would only add latency.
     pub(super) fn render_available(&self, output: OutputId) -> bool {
         self.pipelines.iter().any(|pipeline| {
             pipeline.output_id == output
                 && !pipeline.powering_off
-                && (pipeline.frames.render_available()
-                    || self.render_ahead && pipeline.renders_ahead())
+                && (pipeline.frames.render_available() || (self.render_ahead && !pipeline.vrr))
         })
     }
 
@@ -2641,61 +2649,53 @@ impl OutputScheduler {
             pipeline.wake_frame_pending = false;
 
             // A missed edge can leave the already-rendered successor targeting
-            // the edge which just completed.  Submitting that generation now
+            // the edge which just completed. Submitting that generation now
             // would keep a one-frame-late stream permanently serialized, so
-            // drop the unreachable off-screen successor and let the due output
-            // tick render directly for the next edge.  That only helps when a
-            // fresh frame can be rendered in time: otherwise the next edge
-            // gets no new frame at all, and motion stalls for three refresh
-            // intervals instead of one.  Then present the successor late.
+            // drop the unreachable off-screen successor when render-ahead is
+            // off and the timeline has not yet consumed the replacement tick.
+            // Otherwise keep the successor and present it late so the next
+            // edge does not go blank.
             pipeline.blanking = events
                 .presentation_timings
                 .get(&completion.crtc)
                 .map(|timing| timing.blanking_limit)
                 .unwrap_or_default();
             pipeline.last_presented_edge = Some(completion.observed_at);
-            let elapsed = pipeline
-                .frames
-                .ready
-                .as_ref()
-                .filter(|ready| ready_target_elapsed(ready, completion.observed_at));
-            let replaceable = elapsed.is_some_and(|ready| {
-                ready_successor_replaceable(
-                    self.render_ahead,
-                    ready,
-                    completion.observed_at,
-                    next_tick(output_id),
-                )
-            });
-            if elapsed.is_some()
-                && !replaceable
-                && let Some(audit) = self.audit.as_mut()
-            {
-                audit.late_successors = audit.late_successors.saturating_add(1);
-            }
-            if replaceable {
-                let stale = pipeline
-                    .frames
-                    .take_ready()
-                    .expect("checked elapsed output successor disappeared");
-                let fences = self
-                    .ready_fences
-                    .iter_mut()
-                    .find(|pool| pool.output_id == pipeline.output_id)
-                    .ok_or("elapsed output successor lost its render-fence pool")?;
-                if let Some(trace) = self.delivery_trace.as_mut() {
-                    trace.finish(
-                        stale.delivery,
-                        DeliveryOutcome::ElapsedSuccessor,
-                        None,
-                        None,
-                        None,
-                    );
+            match pipeline.frames.ready.as_ref().and_then(|ready| {
+                ready_successor_replaceable(self.render_ahead, ready, completion.observed_at, || {
+                    next_tick(output_id)
+                })
+            }) {
+                Some(true) => {
+                    let stale = pipeline
+                        .frames
+                        .take_ready()
+                        .expect("checked elapsed output successor disappeared");
+                    let fences = self
+                        .ready_fences
+                        .iter_mut()
+                        .find(|pool| pool.output_id == pipeline.output_id)
+                        .ok_or("elapsed output successor lost its render-fence pool")?;
+                    if let Some(trace) = self.delivery_trace.as_mut() {
+                        trace.finish(
+                            stale.delivery,
+                            DeliveryOutcome::ElapsedSuccessor,
+                            None,
+                            None,
+                            None,
+                        );
+                    }
+                    discard_ready_frame(runtime, pipeline.output_id, &mut fences.slots, stale)?;
+                    if let Some(audit) = self.audit.as_mut() {
+                        audit.stale_ready_drops = audit.stale_ready_drops.saturating_add(1);
+                    }
                 }
-                discard_ready_frame(runtime, pipeline.output_id, &mut fences.slots, stale)?;
-                if let Some(audit) = self.audit.as_mut() {
-                    audit.stale_ready_drops = audit.stale_ready_drops.saturating_add(1);
+                Some(false) => {
+                    if let Some(audit) = self.audit.as_mut() {
+                        audit.late_successors = audit.late_successors.saturating_add(1);
+                    }
                 }
+                None => {}
             }
 
             // This is a real DRM completion matched to a submitted frame.
@@ -3089,11 +3089,11 @@ impl OutputScheduler {
             return serde_json::json!({"enabled": false});
         };
         trace.snapshot(self.pipelines.iter().flat_map(|pipeline| {
-            let in_flight = match pipeline.frames.in_flight.as_ref() {
-                Some(InFlightFrame::Scheduled(frame)) => frame.frame.delivery.as_ref(),
-                Some(InFlightFrame::Submitted(frame)) => frame.delivery.as_ref(),
-                None => None,
-            };
+            let in_flight = pipeline
+                .frames
+                .in_flight
+                .as_ref()
+                .and_then(|in_flight| in_flight.frame().delivery.as_ref());
             pipeline
                 .frames
                 .ready
@@ -3251,27 +3251,32 @@ mod submit_lead_tests {
         // Flip completed 0.1ms after t2, after the timeline already consumed t2
         // and advanced next_tick to t3: dropping ready would leave a 2-refresh
         // blank hole at t3.
-        assert!(!ready_successor_replaceable(
-            false,
-            &ready,
-            t2 + Duration::from_micros(100),
-            Some(t3),
-        ));
+        assert_eq!(
+            ready_successor_replaceable(false, &ready, t2 + Duration::from_micros(100), || {
+                Some(t3)
+            }),
+            Some(false),
+        );
         // Flip completed before t2 was consumed: next_tick is still t2, so
         // dropping ready lets t2 render a fresh replacement for t3.
-        assert!(ready_successor_replaceable(
-            false,
-            &ready,
-            t2 - Duration::from_micros(100),
-            Some(t2),
-        ));
+        assert_eq!(
+            ready_successor_replaceable(false, &ready, t2 - Duration::from_micros(100), || {
+                Some(t2)
+            }),
+            Some(true),
+        );
         // Unconditional render_ahead never drops ready.
-        assert!(!ready_successor_replaceable(
-            true,
-            &ready,
-            t2 - Duration::from_micros(100),
-            Some(t2),
-        ));
+        assert_eq!(
+            ready_successor_replaceable(true, &ready, t2 - Duration::from_micros(100), || {
+                Some(t2)
+            }),
+            Some(false),
+        );
+        // Flip completed well ahead of t2: ready has not elapsed yet.
+        assert_eq!(
+            ready_successor_replaceable(false, &ready, t1 + Duration::from_millis(2), || Some(t2)),
+            None,
+        );
     }
 
     #[test]

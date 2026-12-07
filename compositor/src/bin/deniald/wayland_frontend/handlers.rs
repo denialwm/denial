@@ -13,6 +13,7 @@ use super::window_management::{
 };
 use super::*;
 use smithay::backend::renderer::utils::RendererSurfaceStateUserData;
+use smithay::reexports::calloop::EventSource;
 #[cfg(feature = "flutter")]
 use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
 use smithay::wayland::selection::{SelectionSource, SelectionTarget};
@@ -606,6 +607,93 @@ fn count_game_frame_when_ready(
         .is_some()
 }
 
+fn install_acquire_blocker<B, S>(
+    state: &mut RuntimeState,
+    loop_handle: &LoopHandle<'static, RuntimeState>,
+    surface: &WlSurface,
+    client: &Client,
+    blocker: B,
+    source: S,
+    #[cfg(feature = "flutter")] count_game_frame: bool,
+    #[cfg(feature = "flutter")] frame_target: Option<frame_timeline::FrameTargetReservation>,
+    kind: &'static str,
+) where
+    B: Blocker + Send + 'static,
+    S: EventSource<Ret = std::io::Result<()>> + 'static,
+{
+    #[cfg(not(feature = "flutter"))]
+    let _ = state;
+    #[cfg(feature = "flutter")]
+    let mut frame_deadline_blocker = if let Some(target) = frame_target {
+        let deadline_blocker = state.frontend().frame_target_blocker(target);
+        let Some(blocker) = install_frame_deadline_blocker(
+            loop_handle,
+            surface,
+            client,
+            target,
+            deadline_blocker,
+        ) else {
+            state
+                .frontend_mut()
+                .frame_target_missed(target, surface.id());
+            cancel_unsynchronized_surface_commit(surface);
+            return;
+        };
+        Some(blocker)
+    } else {
+        None
+    };
+    let source_client = client.clone();
+    #[cfg(feature = "flutter")]
+    let deadline_handle = loop_handle.clone();
+    #[cfg(feature = "flutter")]
+    let source_surface = surface.id();
+    #[cfg(feature = "flutter")]
+    let counted_surface = surface.clone();
+    #[cfg(feature = "flutter")]
+    let mut failed_deadline = frame_deadline_blocker.clone();
+    match loop_handle.insert_source(source, move |_, _, state| {
+        #[cfg(feature = "flutter")]
+        if count_game_frame && counted_surface.is_alive() {
+            state.frontend_mut().count_game_frame(&counted_surface);
+        }
+        #[cfg(feature = "flutter")]
+        if let (Some(deadline), Some(target)) = (frame_deadline_blocker.as_mut(), frame_target)
+            && let Some(ready) = deadline.release_if_on_time(&deadline_handle, Instant::now())
+        {
+            let frontend = state.frontend_mut();
+            if ready {
+                frontend.frame_target_ready(target, source_surface.clone());
+            } else {
+                frontend.frame_target_missed(target, source_surface.clone());
+            }
+        }
+        let display_handle = state.frontend().display_handle.clone();
+        state
+            .client_compositor_state(&source_client)
+            .blocker_cleared(state, &display_handle);
+        Ok(())
+    }) {
+        Ok(_) => add_blocker(surface, blocker),
+        Err(error) => {
+            #[cfg(feature = "flutter")]
+            if let (Some(deadline), Some(target)) = (failed_deadline.as_mut(), frame_target)
+                && deadline.miss(loop_handle).is_some()
+            {
+                state
+                    .frontend_mut()
+                    .frame_target_missed(target, surface.id());
+            }
+            error!(
+                ?error,
+                surface_id = ?surface.id(),
+                "could not monitor {kind}"
+            );
+            cancel_unsynchronized_surface_commit(surface);
+        }
+    }
+}
+
 fn install_surface_readiness_hook(surface: &WlSurface) {
     add_pre_commit_hook::<RuntimeState, _>(surface, |state, _display, surface| {
         // LoopHandle is deliberately fetched at invocation time: Smithay's
@@ -650,6 +738,8 @@ fn install_surface_readiness_hook(surface: &WlSurface) {
             let _ = (has_damage, has_frame_callbacks);
             (acquire_point, dmabuf, has_new_buffer)
         });
+        #[cfg(not(feature = "flutter"))]
+        let _ = has_new_buffer;
         #[cfg(feature = "flutter")]
         let count_game_frame = has_new_buffer && state.frontend().counts_game_frames(surface);
         #[cfg(feature = "flutter")]
@@ -659,17 +749,20 @@ fn install_surface_readiness_hook(surface: &WlSurface) {
             state
                 .frontend_mut()
                 .accept_frame_timeline_commit(surface, has_new_buffer, on_plane);
-        let Some(dmabuf) = dmabuf else {
-            #[cfg(feature = "flutter")]
-            if count_game_frame {
+        #[cfg(feature = "flutter")]
+        let complete_ready = |state: &mut RuntimeState, count_now: bool| {
+            if count_now {
                 state.frontend_mut().count_game_frame(surface);
             }
-            #[cfg(feature = "flutter")]
             if let Some(target) = frame_target {
                 state
                     .frontend_mut()
                     .frame_target_ready(target, surface.id());
             }
+        };
+        let Some(dmabuf) = dmabuf else {
+            #[cfg(feature = "flutter")]
+            complete_ready(state, count_game_frame);
             return;
         };
         let Some(client) = surface.client() else {
@@ -688,14 +781,9 @@ fn install_surface_readiness_hook(surface: &WlSurface) {
         // the flip waits for its acquire fence (`ScanoutLatch`).
         #[cfg(feature = "flutter")]
         if on_plane && let Some(point) = acquire_point.as_ref() {
-            if count_game_frame && !count_game_frame_when_ready(&loop_handle, surface, point) {
-                state.frontend_mut().count_game_frame(surface);
-            }
-            if let Some(target) = frame_target {
-                state
-                    .frontend_mut()
-                    .frame_target_ready(target, surface.id());
-            }
+            let count_now =
+                count_game_frame && !count_game_frame_when_ready(&loop_handle, surface, point);
+            complete_ready(state, count_now);
             return;
         }
         if let Some(acquire_point) = acquire_point {
@@ -717,81 +805,20 @@ fn install_surface_readiness_hook(surface: &WlSurface) {
                     return;
                 }
             };
-            #[cfg(feature = "flutter")]
-            let mut frame_deadline_blocker = if let Some(target) = frame_target {
-                let deadline_blocker = state.frontend().frame_target_blocker(target);
-                let Some(blocker) = install_frame_deadline_blocker(
-                    &loop_handle,
-                    surface,
-                    &client,
-                    target,
-                    deadline_blocker,
-                ) else {
-                    state
-                        .frontend_mut()
-                        .frame_target_missed(target, surface.id());
-                    cancel_unsynchronized_surface_commit(surface);
-                    return;
-                };
-                Some(blocker)
-            } else {
-                None
-            };
-            let source_client = client.clone();
-            #[cfg(feature = "flutter")]
-            let deadline_handle = loop_handle.clone();
-            #[cfg(feature = "flutter")]
-            let source_surface = surface.id();
-            #[cfg(feature = "flutter")]
-            let counted_surface = surface.clone();
-            #[cfg(feature = "flutter")]
-            let mut failed_deadline = frame_deadline_blocker.clone();
-            match loop_handle.insert_source(source, move |_, _, state| {
+            install_acquire_blocker(
+                state,
+                &loop_handle,
+                surface,
+                &client,
+                blocker,
+                source,
                 #[cfg(feature = "flutter")]
-                if count_game_frame && counted_surface.is_alive() {
-                    state.frontend_mut().count_game_frame(&counted_surface);
-                }
+                count_game_frame,
                 #[cfg(feature = "flutter")]
-                if let (Some(deadline), Some(target)) =
-                    (frame_deadline_blocker.as_mut(), frame_target)
-                    && let Some(ready) =
-                        deadline.release_if_on_time(&deadline_handle, Instant::now())
-                {
-                    let frontend = state.frontend_mut();
-                    if ready {
-                        frontend.frame_target_ready(target, source_surface.clone());
-                    } else {
-                        frontend.frame_target_missed(target, source_surface.clone());
-                    }
-                }
-                let display_handle = state.frontend().display_handle.clone();
-                state
-                    .client_compositor_state(&source_client)
-                    .blocker_cleared(state, &display_handle);
-                Ok(())
-            }) {
-                Ok(_) => {
-                    add_blocker(surface, blocker);
-                    return;
-                }
-                Err(error) => {
-                    #[cfg(feature = "flutter")]
-                    if let (Some(deadline), Some(target)) = (failed_deadline.as_mut(), frame_target)
-                        && deadline.miss(&loop_handle).is_some()
-                    {
-                        state
-                            .frontend_mut()
-                            .frame_target_missed(target, surface.id());
-                    }
-                    error!(
-                        ?error,
-                        surface_id = ?surface.id(),
-                        "could not monitor explicit DMA-BUF acquire point"
-                    );
-                    cancel_unsynchronized_surface_commit(surface);
-                    return;
-                }
-            }
+                frame_target,
+                "explicit DMA-BUF acquire point",
+            );
+            return;
         }
 
         // Clients without wp_linux_drm_syncobj_v1 still publish their producer
@@ -800,86 +827,22 @@ fn install_surface_readiness_hook(surface: &WlSurface) {
         // C++ compositor's implicit-sync fallback.
         let Ok((blocker, source)) = dmabuf.generate_blocker(Interest::READ) else {
             #[cfg(feature = "flutter")]
-            if count_game_frame {
-                state.frontend_mut().count_game_frame(surface);
-            }
-            #[cfg(feature = "flutter")]
-            if let Some(target) = frame_target {
-                state
-                    .frontend_mut()
-                    .frame_target_ready(target, surface.id());
-            }
+            complete_ready(state, count_game_frame);
             return;
         };
-        #[cfg(feature = "flutter")]
-        let mut frame_deadline_blocker = if let Some(target) = frame_target {
-            let deadline_blocker = state.frontend().frame_target_blocker(target);
-            let Some(blocker) = install_frame_deadline_blocker(
-                &loop_handle,
-                surface,
-                &client,
-                target,
-                deadline_blocker,
-            ) else {
-                state
-                    .frontend_mut()
-                    .frame_target_missed(target, surface.id());
-                cancel_unsynchronized_surface_commit(surface);
-                return;
-            };
-            Some(blocker)
-        } else {
-            None
-        };
-        let source_client = client.clone();
-        #[cfg(feature = "flutter")]
-        let deadline_handle = loop_handle.clone();
-        #[cfg(feature = "flutter")]
-        let source_surface = surface.id();
-        #[cfg(feature = "flutter")]
-        let counted_surface = surface.clone();
-        #[cfg(feature = "flutter")]
-        let mut failed_deadline = frame_deadline_blocker.clone();
-        match loop_handle.insert_source(source, move |_, _, state| {
+        install_acquire_blocker(
+            state,
+            &loop_handle,
+            surface,
+            &client,
+            blocker,
+            source,
             #[cfg(feature = "flutter")]
-            if count_game_frame && counted_surface.is_alive() {
-                state.frontend_mut().count_game_frame(&counted_surface);
-            }
+            count_game_frame,
             #[cfg(feature = "flutter")]
-            if let (Some(deadline), Some(target)) = (frame_deadline_blocker.as_mut(), frame_target)
-                && let Some(ready) = deadline.release_if_on_time(&deadline_handle, Instant::now())
-            {
-                let frontend = state.frontend_mut();
-                if ready {
-                    frontend.frame_target_ready(target, source_surface.clone());
-                } else {
-                    frontend.frame_target_missed(target, source_surface.clone());
-                }
-            }
-            let display_handle = state.frontend().display_handle.clone();
-            state
-                .client_compositor_state(&source_client)
-                .blocker_cleared(state, &display_handle);
-            Ok(())
-        }) {
-            Ok(_) => add_blocker(surface, blocker),
-            Err(error) => {
-                #[cfg(feature = "flutter")]
-                if let (Some(deadline), Some(target)) = (failed_deadline.as_mut(), frame_target)
-                    && deadline.miss(&loop_handle).is_some()
-                {
-                    state
-                        .frontend_mut()
-                        .frame_target_missed(target, surface.id());
-                }
-                error!(
-                    ?error,
-                    surface_id = ?surface.id(),
-                    "could not monitor implicit DMA-BUF acquire fence"
-                );
-                cancel_unsynchronized_surface_commit(surface);
-            }
-        }
+            frame_target,
+            "implicit DMA-BUF acquire fence",
+        );
     });
 }
 

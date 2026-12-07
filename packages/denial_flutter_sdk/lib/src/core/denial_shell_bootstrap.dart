@@ -41,12 +41,11 @@ class AdaptiveTouchSamplingOffset {
   AdaptiveTouchSamplingOffset({
     required this.onOffsetChanged,
     int Function()? frameIntervalUsProvider,
-    Duration? initialOffset,
-  }) : _frameIntervalUsProvider = frameIntervalUsProvider ?? displayFrameIntervalUs,
-       _appliedUs =
-           initialOffset?.inMicroseconds ??
-           -((frameIntervalUsProvider ?? displayFrameIntervalUs)() +
-               _initialTouchLagUs);
+  }) : _frameIntervalUsProvider =
+           frameIntervalUsProvider ?? displayFrameIntervalUs {
+    _lastFrameIntervalUs = _frameIntervalUsProvider();
+    _appliedUs = -(_lastFrameIntervalUs + _initialTouchLagUs);
+  }
 
   static const int _windowCapacity = 48;
   static const int _minSamples = 16;
@@ -81,16 +80,15 @@ class AdaptiveTouchSamplingOffset {
   int _sampleCount = 0;
   int _samplesSinceUpdate = 0;
   int _lastFrameIntervalUs = 0;
-  int _appliedUs;
+  int _appliedUs = 0;
 
   Duration get currentOffset => Duration(microseconds: _appliedUs);
 
   void observePacket(ui.PointerDataPacket packet) {
     final frameIntervalUs = _frameIntervalUsProvider();
-    if (_lastFrameIntervalUs != 0 && frameIntervalUs != _lastFrameIntervalUs) {
-      _recompute();
+    if (frameIntervalUs != _lastFrameIntervalUs) {
+      _recompute(frameIntervalUs);
     }
-    _lastFrameIntervalUs = frameIntervalUs;
     for (final data in packet.data) {
       if (data.kind != ui.PointerDeviceKind.touch) continue;
       observeSample(
@@ -122,7 +120,7 @@ class AdaptiveTouchSamplingOffset {
         if (_sampleCount >= _minSamples &&
             _samplesSinceUpdate >= _updateStride) {
           _samplesSinceUpdate = 0;
-          _recompute();
+          _recompute(_frameIntervalUsProvider());
         }
       case ui.PointerChange.up:
       case ui.PointerChange.cancel:
@@ -133,22 +131,22 @@ class AdaptiveTouchSamplingOffset {
     }
   }
 
-  void _recompute() {
-    final frameIntervalUs = _frameIntervalUsProvider();
+  void _recompute(int frameIntervalUs) {
     _lastFrameIntervalUs = frameIntervalUs;
-    final touchLagUs = _sampleCount >= _minSamples
-        ? (() {
-            _scratch
-              ..clear()
-              ..addAll(_intervalsUs.getRange(0, _sampleCount))
-              ..sort();
-            final p50 = _scratch[_scratch.length ~/ 2];
-            return (p50 + _deliveryHeadroomUs).clamp(
-              _minTouchLagUs,
-              _maxTouchLagUs,
-            );
-          })()
-        : _initialTouchLagUs;
+    final int touchLagUs;
+    if (_sampleCount >= _minSamples) {
+      _scratch
+        ..clear()
+        ..addAll(_intervalsUs.getRange(0, _sampleCount))
+        ..sort();
+      final p50 = _scratch[_scratch.length ~/ 2];
+      touchLagUs = (p50 + _deliveryHeadroomUs).clamp(
+        _minTouchLagUs,
+        _maxTouchLagUs,
+      );
+    } else {
+      touchLagUs = _initialTouchLagUs;
+    }
     final targetUs = -(frameIntervalUs + touchLagUs);
     if ((targetUs - _appliedUs).abs() >= _hysteresisUs) {
       _appliedUs = targetUs;
