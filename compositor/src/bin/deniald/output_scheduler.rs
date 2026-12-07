@@ -65,6 +65,34 @@ fn kms_submit_lead(blanking: Duration, nominal_interval: Duration) -> Duration {
         .min(nominal_interval / 2)
 }
 
+/// Advances an already-elapsed fixed-refresh submission target to the next
+/// physical vblank edge after `last_presented_edge`.
+///
+/// When a stream falls one frame behind (e.g. after a single missed edge under
+/// `DENIAL_RENDER_AHEAD=1`), submitting immediately after `last_presented_edge`
+/// (`+0.1..0.5 ms`) hits driver/workqueue contention on panels such as
+/// `mediatek-drm` and cascades into repeated 2-vblank misses and pool stalls.
+/// Holding the commit until `next_edge - submit_lead` keeps every flip in the
+/// driver's clean pre-vblank latch window without adding extra vblanks.
+fn next_achievable_submit_target(
+    presentation_target: Instant,
+    last_presented_edge: Option<Instant>,
+    interval: Duration,
+) -> Instant {
+    let Some(last_edge) = last_presented_edge else {
+        return presentation_target;
+    };
+    let step = interval.max(Duration::from_millis(1));
+    let earliest_next_edge = last_edge + step / 2;
+    if presentation_target >= earliest_next_edge {
+        return presentation_target;
+    }
+    let behind = earliest_next_edge.duration_since(presentation_target);
+    let periods = (behind.as_nanos() / step.as_nanos()) + 1;
+    let step_ns = step.as_nanos().saturating_mul(periods);
+    presentation_target + Duration::from_nanos(u64::try_from(step_ns).unwrap_or(u64::MAX))
+}
+
 fn wait_sync_fence(fence: &OwnedFd) {
     use std::os::fd::AsRawFd;
     let mut pfd = libc::pollfd {
@@ -546,6 +574,8 @@ struct OutputPipeline {
     request: PlaneCommit,
     /// The blanking limit KMS last reported for this output's CRTC.
     blanking: Duration,
+    /// The last physical presentation edge observed from KMS for this output.
+    last_presented_edge: Option<Instant>,
     /// Variable refresh: the panel waits for each frame, so there is no
     /// fixed edge for a late frame to miss.
     vrr: bool,
@@ -1577,6 +1607,7 @@ impl OutputScheduler {
                     wake_frame_pending: false,
                     request: plane_commit(scanout, pool.size)?,
                     blanking: Duration::ZERO,
+                    last_presented_edge: None,
                     vrr: scanout.output.vrr_enabled,
                     vrr_hold: vrr_hold(scanout),
                     last_scanout_at: Instant::now(),
@@ -2416,11 +2447,20 @@ impl OutputScheduler {
                 composed_render_fence = Some(Arc::clone(&fence));
                 request = Some(request.unwrap_or_else(|| base.clone()).with_in_fence(fence));
             }
+            let submit_target = if pipeline.vrr {
+                presentation_target
+            } else {
+                next_achievable_submit_target(
+                    presentation_target,
+                    pipeline.last_presented_edge,
+                    frame.request.tick.interval,
+                )
+            };
             let submission = presentation.submit_for_target_with_lead(
                 commit,
                 request.as_ref().unwrap_or(&base),
                 direct.as_ref().map_or(framebuffer, |direct| direct.client),
-                presentation_target,
+                submit_target,
                 submit_lead,
             )?;
             if submission == Submission::Queued {
@@ -2613,6 +2653,7 @@ impl OutputScheduler {
                 .get(&completion.crtc)
                 .map(|timing| timing.blanking_limit)
                 .unwrap_or_default();
+            pipeline.last_presented_edge = Some(completion.observed_at);
             let elapsed = pipeline
                 .frames
                 .ready
@@ -3008,6 +3049,7 @@ impl OutputScheduler {
             wake_frame_pending: true,
             request: plane_commit(output, pool.size)?,
             blanking: Duration::ZERO,
+            last_presented_edge: None,
             vrr: output.output.vrr_enabled,
             vrr_hold: vrr_hold(output),
             last_scanout_at: Instant::now(),
@@ -3257,5 +3299,21 @@ mod submit_lead_tests {
             let lead = kms_submit_lead(Duration::MAX, period);
             assert_eq!(lead, period / 2);
         }
+    }
+
+    #[test]
+    fn elapsed_submit_target_advances_to_next_achievable_edge() {
+        let period = Duration::from_nanos(11_111_111);
+        let t0 = Instant::now();
+        let t1 = t0 + period;
+        let t2 = t1 + period;
+        // On-time future target is untouched.
+        assert_eq!(next_achievable_submit_target(t2, Some(t1), period), t2);
+        // One-frame-behind target advances to the next edge after last_edge.
+        assert_eq!(next_achievable_submit_target(t1, Some(t1), period), t2);
+        // Two-frames-behind target also lands cleanly on the next future edge.
+        assert_eq!(next_achievable_submit_target(t0, Some(t1), period), t2);
+        // Without a prior edge, target is untouched.
+        assert_eq!(next_achievable_submit_target(t0, None, period), t0);
     }
 }
