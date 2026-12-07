@@ -345,6 +345,10 @@ pub struct Staged {
     engine_tokens: Vec<Option<i64>>,
     /// Each material's shared `BackdropGroup` identifier, by record.
     backdrop_groups: Vec<Option<i64>>,
+    /// Per-record snapshot of drawn entries below the material, retained when
+    /// a frost is created or reused so subregion superset hits stay valid even
+    /// when unrelated elements move outside the current material's read region.
+    below_snapshots: HashMap<u32, Vec<DrawnSnap>>,
     /// Target pixels each material's draw can change, by record.
     outputs: Vec<[i32; 4]>,
     /// Diagnostic: cached frosts by why they were judged (a frost made
@@ -796,6 +800,13 @@ fn kinds_fill(kinds: &[(String, u64)], pooled_slices: u64) -> String {
         .join(", ")
 }
 
+#[derive(Clone, Copy)]
+struct DrawnSnap {
+    bounds: [i32; 4],
+    fingerprint: u64,
+    interior: Option<([i32; 4], u64, bool)>,
+}
+
 struct CachedFrost {
     frost: Arc<Frost>,
     plan: FrostPlan,
@@ -805,6 +816,10 @@ struct CachedFrost {
     engine_token: Option<i64>,
     /// What it read below its material (`SceneComposer::resolve_frosts`).
     below: u64,
+    /// Snapshot of drawn entries that produced `frost`, enabling exact
+    /// subregion superset reuse when unrelated entries animate outside the
+    /// current material's read region.
+    below_snapshot: Vec<DrawnSnap>,
     /// The submission it was made for: what the materials above it read of
     /// it.
     made: u64,
@@ -1708,6 +1723,10 @@ impl SceneComposer {
                             backdrop_token: staged.backdrop_tokens[material.record as usize],
                             engine_token: staged.engine_tokens[material.record as usize],
                             below: material.below,
+                            below_snapshot: staged
+                                .below_snapshots
+                                .remove(&material.record)
+                                .unwrap_or_default(),
                             made: material.made,
                             stale: false,
                         };
@@ -1795,6 +1814,7 @@ impl SceneComposer {
             steps,
             backdrop_tokens,
             backdrop_groups,
+            below_snapshots,
             outputs,
             remade_why,
             frosts_allocated,
@@ -2195,6 +2215,49 @@ impl SceneComposer {
                 }
                 (below.finish(), damaged, below_changed)
             };
+            let snap_below = |region: [i32; 4]| -> Vec<DrawnSnap> {
+                let start = drawn
+                    .iter()
+                    .rposition(|entry| {
+                        entry.interior.is_some_and(|(rect, _, opaque)| {
+                            opaque && record::pixels_contain(rect, region)
+                        })
+                    })
+                    .unwrap_or(0);
+                drawn[start..]
+                    .iter()
+                    .filter(|entry| record::pixels_overlap(entry.bounds, region))
+                    .map(|entry| DrawnSnap {
+                        bounds: entry.bounds,
+                        fingerprint: entry.fingerprint,
+                        interior: entry.interior,
+                    })
+                    .collect()
+            };
+            let hash_snap_region = |snap: &[DrawnSnap], region: [i32; 4]| -> u64 {
+                let start = snap
+                    .iter()
+                    .rposition(|entry| {
+                        entry.interior.is_some_and(|(rect, _, opaque)| {
+                            opaque && record::pixels_contain(rect, region)
+                        })
+                    })
+                    .unwrap_or(0);
+                let mut h = DefaultHasher::new();
+                for entry in snap[start..]
+                    .iter()
+                    .filter(|entry| record::pixels_overlap(entry.bounds, region))
+                {
+                    if let Some((rect, inner_fp, _)) = entry.interior
+                        && record::pixels_contain(rect, region)
+                    {
+                        h.write_u64(inner_fp);
+                    } else {
+                        h.write_u64(entry.fingerprint);
+                    }
+                }
+                h.finish()
+            };
             let token = backdrop_tokens[record];
             let cached = group_key
                 .and_then(|(_, gid)| state.group_frosts.get(&(*view_id, gid)))
@@ -2208,7 +2271,8 @@ impl SceneComposer {
             };
             // A non-window cached frost covering a cell-aligned superset of the
             // needed region (with the same blur kernel and unchanged backdrop
-            // under the whole cached region) serves moving/shrinking sheets
+            // under either the whole cached region or strictly under the
+            // current material's needed region) serves moving/shrinking sheets
             // without re-blurring.
             let superset_hit = cached.and_then(|cached| {
                 let compatible = cached.plan == material.plan
@@ -2217,20 +2281,44 @@ impl SceneComposer {
                     return None;
                 }
                 let (c_below, c_damaged, c_below_changed) = below_for(cached.plan.region);
-                (!c_below_changed && is_unchanged(cached, c_below, c_damaged))
-                    .then_some((cached, c_below))
+                if !c_below_changed && is_unchanged(cached, c_below, c_damaged) {
+                    return Some((cached, cached.below));
+                }
+                // Subregion-exact superset reuse: if unrelated animations moved
+                // outside `material.plan.region` (which already includes full
+                // blur kernel margin + refraction reach), every texel this
+                // material reads is still bit-identical to `cached.frost`.
+                if material.window.is_none()
+                    && token.is_none()
+                    && !cached.stale
+                    && !c_damaged
+                    && !cached.below_snapshot.is_empty()
+                {
+                    let (sub_below, sub_damaged, sub_changed) = below_for(material.plan.region);
+                    if !sub_changed
+                        && !sub_damaged
+                        && sub_below == hash_snap_region(&cached.below_snapshot, material.plan.region)
+                    {
+                        return Some((cached, cached.below));
+                    }
+                }
+                None
             });
-            let (frost, kept, below) = if let Some((cached, c_below)) = superset_hit {
+            let (frost, kept, below, snapshot) = if let Some((cached, c_below)) = superset_hit {
                 remade_why[4] += 1;
                 material.plan = cached.plan;
-                (Arc::clone(&cached.frost), Some(cached.made), c_below)
+                (
+                    Arc::clone(&cached.frost),
+                    Some(cached.made),
+                    c_below,
+                    cached.below_snapshot.clone(),
+                )
             } else {
                 // When a non-window material with downscaled blur misses only
                 // because its region moved or grew over a static backdrop,
-                // expand the frost once (horizontally if Y stayed within the
-                // cached band, avoiding status-bar/header invalidation, else
-                // to the whole output) so the rest of the slide/swipe reuses
-                // it via the superset path above.
+                // expand the frost once to the whole output so the rest of the
+                // slide/swipe reuses it via the superset path above (subregion
+                // snapshots keep it immune to unrelated outside animations).
                 let mut expanded = false;
                 if material.window.is_none()
                     && material.plan.halvings >= 1
@@ -2241,20 +2329,15 @@ impl SceneComposer {
                 {
                     let (old_below, old_damaged, old_below_changed) =
                         below_for(cached.plan.region);
-                    if !old_below_changed && is_unchanged(cached, old_below, old_damaged) {
-                        let expand_region = if material.plan.region[1] >= cached.plan.region[1]
-                            && material.plan.region[3] <= cached.plan.region[3]
-                        {
-                            [0, cached.plan.region[1], size.0 as i32, cached.plan.region[3]]
-                        } else {
-                            [0, 0, size.0 as i32, size.1 as i32]
-                        };
-                        if let Some(wide_plan) = material.plan.with_region(expand_region, size)
-                            && wide_plan.covers(&material.plan)
-                        {
-                            material.plan = wide_plan;
-                            expanded = true;
-                        }
+                    if !old_below_changed
+                        && is_unchanged(cached, old_below, old_damaged)
+                        && let Some(whole_plan) = material
+                            .plan
+                            .with_region([0, 0, size.0 as i32, size.1 as i32], size)
+                        && whole_plan.covers(&material.plan)
+                    {
+                        material.plan = whole_plan;
+                        expanded = true;
                     }
                 }
                 let (below, damaged, below_changed) = below_for(material.plan.region);
@@ -2275,8 +2358,16 @@ impl SceneComposer {
                         Arc::new(Frost::with_room(gpu, material.plan)?)
                     }
                 };
-                (frost, None, below)
+                let snap = if material.window.is_none() {
+                    snap_below(material.plan.region)
+                } else {
+                    Vec::new()
+                };
+                (frost, None, below, snap)
             };
+            if !snapshot.is_empty() {
+                below_snapshots.insert(material.record, snapshot);
+            }
             glasses[record].place_frost(&material.plan, frost.last_storage());
             let fresh = kept.is_none();
             let made = kept.unwrap_or(serial);
@@ -3274,6 +3365,7 @@ impl SceneComposer {
                 backdrop_tokens: Vec::new(),
                 engine_tokens: Vec::new(),
                 backdrop_groups: Vec::new(),
+                below_snapshots: HashMap::new(),
                 outputs: Vec::new(),
                 remade_why: [0; 6],
                 frosts_allocated: 0,

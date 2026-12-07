@@ -100,6 +100,9 @@ Path liquidFillPath(
   required double time,
 }) {
   final y = size.height * (1 - level);
+  if (bulge.abs() < 1e-3) {
+    return Path()..addRect(Rect.fromLTRB(0, y, size.width, size.height));
+  }
   final ripple = (bulge.abs() * 0.4) * math.sin(time * 26);
   return Path()
     ..moveTo(0, y + ripple)

@@ -229,6 +229,7 @@ fn empty_staged(view_id: i64) -> super::Staged {
         backdrop_tokens: Vec::new(),
         engine_tokens: Vec::new(),
         backdrop_groups: Vec::new(),
+        below_snapshots: std::collections::HashMap::new(),
         outputs: Vec::new(),
         remade_why: [0; 6],
         frosts_allocated: 0,
@@ -4097,6 +4098,11 @@ fn moving_sheet_expands_and_reuses_superset_frost_bit_identically() {
                     backdrop_token: None,
                     engine_token: None,
                     below: m.below,
+                    below_snapshot: staged
+                        .below_snapshots
+                        .get(&m.record)
+                        .cloned()
+                        .unwrap_or_default(),
                     made: m.made,
                     stale: false,
                 },

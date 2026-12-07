@@ -735,8 +735,8 @@ class _ShadePagerState extends State<_ShadePager>
             child: Stack(
               fit: StackFit.expand,
               children: [
-                buildPage(ShadePage.notifications),
                 buildPage(ShadePage.quickSettings),
+                buildPage(ShadePage.notifications),
               ],
             ),
           ),
