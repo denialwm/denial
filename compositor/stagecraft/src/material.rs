@@ -16,7 +16,8 @@ use std::sync::Arc;
 use ash::vk;
 
 use super::device::{
-    BlurPass, DownsamplePass, FROST_FORMAT, Gpu, GpuInner, Image, Program, level_range,
+    BlurPass, DownsamplePass, FROST_FORMAT, Gpu, GpuInner, Image, Program, begin_color_pass,
+    image_barrier, image_barriers, push_constants,
 };
 use super::record::FrostPlan;
 
@@ -84,29 +85,14 @@ fn room((width, height): (u32, u32)) -> (u32, u32) {
 
 fn barrier(
     image: vk::Image,
-    range: vk::ImageSubresourceRange,
-    (old_layout, src_stage, src_access): (
-        vk::ImageLayout,
-        vk::PipelineStageFlags2,
-        vk::AccessFlags2,
-    ),
-    (new_layout, dst_stage, dst_access): (
-        vk::ImageLayout,
-        vk::PipelineStageFlags2,
-        vk::AccessFlags2,
-    ),
+    (old_layout, src_stage, src_access): Access,
+    (new_layout, dst_stage, dst_access): Access,
 ) -> vk::ImageMemoryBarrier2<'static> {
-    vk::ImageMemoryBarrier2::default()
-        .old_layout(old_layout)
-        .new_layout(new_layout)
+    image_barrier(image, old_layout, new_layout)
         .src_stage_mask(src_stage)
         .src_access_mask(src_access)
         .dst_stage_mask(dst_stage)
         .dst_access_mask(dst_access)
-        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-        .image(image)
-        .subresource_range(range)
 }
 
 type Access = (vk::ImageLayout, vk::PipelineStageFlags2, vk::AccessFlags2);
@@ -233,23 +219,24 @@ fn direct_horizontal_blur_constants(target_size: (u32, u32), plan: &FrostPlan) -
     )
 }
 
-fn is_full_res(plan: &FrostPlan) -> bool {
-    let last = plan.levels() - 1;
-    let (width, height) = plan.level_size(last);
+fn downsample_steps(plan: &FrostPlan) -> (u32, u32) {
+    let (width, height) = plan.level_size(plan.levels() - 1);
     let [left, top, right, bottom] = plan.covered();
     let covered_w = (right - left).round().max(1.0) as u32;
     let covered_h = (bottom - top).round().max(1.0) as u32;
-    (covered_w / width.max(1)).max(1) == 1 && (covered_h / height.max(1)).max(1) == 1
+    (
+        (covered_w / width.max(1)).max(1),
+        (covered_h / height.max(1)).max(1),
+    )
+}
+
+fn is_full_res(plan: &FrostPlan) -> bool {
+    downsample_steps(plan) == (1, 1)
 }
 
 fn downsample_constants(target_size: (u32, u32), plan: &FrostPlan) -> (DownsamplePass, bool) {
-    let last = plan.levels() - 1;
-    let (width, height) = plan.level_size(last);
-    let [left, top, right, bottom] = plan.covered();
-    let covered_w = (right - left).round().max(1.0) as u32;
-    let covered_h = (bottom - top).round().max(1.0) as u32;
-    let sx = (covered_w / width.max(1)).max(1);
-    let sy = (covered_h / height.max(1)).max(1);
+    let [left, top, ..] = plan.covered();
+    let (sx, sy) = downsample_steps(plan);
     let nx = (sx / 2).max(1);
     let ny = (sy / 2).max(1);
     let off_x = if sx == 1 { 0.5 } else { 1.0 };
@@ -264,6 +251,61 @@ fn downsample_constants(target_size: (u32, u32), plan: &FrostPlan) -> (Downsampl
         taps: [nx, ny],
     };
     (pass, sx == 1 && sy == 1)
+}
+
+/// Draws one fullscreen-triangle pass (`Downsample` or `Blur`) from `from`
+/// into `into` with push constants `constants`.
+///
+/// # Safety
+/// `command` is recording outside rendering, the matching pipeline is bound,
+/// and both images are live in their expected layouts.
+unsafe fn draw_pass<T: Copy>(
+    gpu: &GpuInner,
+    command: vk::CommandBuffer,
+    into: &Image,
+    from: &Image,
+    sampler: vk::Sampler,
+    size: (u32, u32),
+    constants: &T,
+) {
+    let d = &gpu.device;
+    let area = vk::Rect2D {
+        offset: vk::Offset2D { x: 0, y: 0 },
+        extent: vk::Extent2D {
+            width: size.0,
+            height: size.1,
+        },
+    };
+    let info = [vk::DescriptorImageInfo::default()
+        .sampler(sampler)
+        .image_view(from.view)
+        .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
+    let write = vk::WriteDescriptorSet::default()
+        .dst_binding(0)
+        .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+        .image_info(&info);
+    // SAFETY: upheld by caller.
+    unsafe {
+        begin_color_pass(
+            d,
+            command,
+            into.view,
+            size,
+            area,
+            vk::AttachmentLoadOp::DONT_CARE,
+            [0.0; 4],
+        );
+        gpu.push.cmd_push_descriptor_set(
+            command,
+            vk::PipelineBindPoint::GRAPHICS,
+            gpu.layout,
+            1,
+            &[write],
+        );
+        push_constants(d, command, gpu.layout, constants);
+        d.cmd_draw(command, 3, 1, 0, 0);
+        d.cmd_end_rendering(command);
+    }
 }
 
 /// Records one or more independent frosts from `target`, which is outside a
@@ -284,81 +326,6 @@ pub(super) unsafe fn record_batch(
     }
     let d = &gpu.device;
     let downsample = gpu.pipeline(Program::Downsample, FROST_FORMAT)?;
-    let whole = level_range(0, 1);
-    let dependency = |barriers: &[vk::ImageMemoryBarrier2]| {
-        if barriers.is_empty() {
-            return;
-        }
-        // SAFETY: upheld by the caller.
-        unsafe {
-            d.cmd_pipeline_barrier2(
-                command,
-                &vk::DependencyInfo::default().image_memory_barriers(barriers),
-            )
-        }
-    };
-    let draw_pass = |into: &Image,
-                     from: &Image,
-                     sampler: vk::Sampler,
-                     (width, height): (u32, u32),
-                     constants: &[u8]| {
-        let area = vk::Rect2D {
-            offset: vk::Offset2D { x: 0, y: 0 },
-            extent: vk::Extent2D { width, height },
-        };
-        let color = [vk::RenderingAttachmentInfo::default()
-            .image_view(into.view)
-            .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
-            .load_op(vk::AttachmentLoadOp::DONT_CARE)
-            .store_op(vk::AttachmentStoreOp::STORE)];
-        let info = [vk::DescriptorImageInfo::default()
-            .sampler(sampler)
-            .image_view(from.view)
-            .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
-        let write = vk::WriteDescriptorSet::default()
-            .dst_binding(0)
-            .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-            .image_info(&info);
-        // SAFETY: upheld by the caller.
-        unsafe {
-            d.cmd_begin_rendering(
-                command,
-                &vk::RenderingInfo::default()
-                    .render_area(area)
-                    .layer_count(1)
-                    .color_attachments(&color),
-            );
-            d.cmd_set_viewport(
-                command,
-                0,
-                &[vk::Viewport {
-                    x: 0.0,
-                    y: 0.0,
-                    width: width as f32,
-                    height: height as f32,
-                    min_depth: 0.0,
-                    max_depth: 1.0,
-                }],
-            );
-            d.cmd_set_scissor(command, 0, &[area]);
-            gpu.push.cmd_push_descriptor_set(
-                command,
-                vk::PipelineBindPoint::GRAPHICS,
-                gpu.layout,
-                1,
-                &[write],
-            );
-            d.cmd_push_constants(
-                command,
-                gpu.layout,
-                vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,
-                0,
-                constants,
-            );
-            d.cmd_draw(command, 3, 1, 0, 0);
-            d.cmd_end_rendering(command);
-        }
-    };
 
     let needs_blur = |plan: &FrostPlan| plan.radius[0] > 0.0 || plan.radius[1] > 0.0;
     let direct_blur = |plan: &FrostPlan| needs_blur(plan) && is_full_res(plan);
@@ -372,37 +339,31 @@ pub(super) unsafe fn record_batch(
     // Stage 1: transition target -> SAMPLED once; non-direct frost tiles ->
     // ATTACHMENT, and direct full-res blur frost scratches -> ATTACHMENT.
     let mut barriers = Vec::with_capacity(batch.len() * 2 + 1);
-    barriers.push(barrier(target.image, whole, ATTACHMENT, SAMPLED));
+    barriers.push(barrier(target.image, ATTACHMENT, SAMPLED));
     for &(frost, plan) in batch {
         if direct_blur(plan) {
-            barriers.push(barrier(frost.scratch.image, whole, DISCARDED, ATTACHMENT));
+            barriers.push(barrier(frost.scratch.image, DISCARDED, ATTACHMENT));
         } else {
-            barriers.push(barrier(frost.tile.image, whole, DISCARDED, ATTACHMENT));
+            barriers.push(barrier(frost.tile.image, DISCARDED, ATTACHMENT));
         }
     }
-    dependency(&barriers);
+    // SAFETY: upheld by caller.
+    unsafe { image_barriers(d, command, &barriers) };
 
     if any_downsample {
         // Downsample directly from target into each frost's final-level tile.
         // SAFETY: upheld by the caller.
         unsafe {
             d.cmd_bind_pipeline(command, vk::PipelineBindPoint::GRAPHICS, downsample);
-        }
-        for &(frost, plan) in batch {
-            if direct_blur(plan) {
-                continue;
+            for &(frost, plan) in batch {
+                if direct_blur(plan) {
+                    continue;
+                }
+                let size = plan.level_size(plan.levels() - 1);
+                let (constants, nearest) = downsample_constants(target.size, plan);
+                let sampler = gpu.samplers[usize::from(!nearest)];
+                draw_pass(gpu, command, &frost.tile, target, sampler, size, &constants);
             }
-            let size = plan.level_size(plan.levels() - 1);
-            let (constants, nearest) = downsample_constants(target.size, plan);
-            let sampler = gpu.samplers[usize::from(!nearest)];
-            // SAFETY: DownsamplePass is repr(C) POD.
-            let bytes = unsafe {
-                std::slice::from_raw_parts(
-                    (&raw const constants).cast::<u8>(),
-                    std::mem::size_of::<DownsamplePass>(),
-                )
-            };
-            draw_pass(&frost.tile, target, sampler, size, bytes);
         }
     }
 
@@ -418,31 +379,33 @@ pub(super) unsafe fn record_batch(
         // SAFETY: upheld by the caller.
         unsafe {
             d.cmd_bind_pipeline(command, vk::PipelineBindPoint::GRAPHICS, blur.unwrap());
-        }
-        for &(frost, plan) in batch {
-            if !direct_blur(plan) {
-                continue;
+            for &(frost, plan) in batch {
+                if !direct_blur(plan) {
+                    continue;
+                }
+                let size = plan.level_size(plan.levels() - 1);
+                let constants = direct_horizontal_blur_constants(target.size, plan);
+                draw_pass(
+                    gpu,
+                    command,
+                    &frost.scratch,
+                    target,
+                    gpu.samplers[1],
+                    size,
+                    &constants,
+                );
             }
-            let size = plan.level_size(plan.levels() - 1);
-            let constants = direct_horizontal_blur_constants(target.size, plan);
-            // SAFETY: BlurPass is repr(C) POD.
-            let bytes = unsafe {
-                std::slice::from_raw_parts(
-                    (&raw const constants).cast::<u8>(),
-                    std::mem::size_of::<BlurPass>(),
-                )
-            };
-            draw_pass(&frost.scratch, target, gpu.samplers[1], size, bytes);
         }
     }
 
     if !any_blur {
         barriers.clear();
-        barriers.push(barrier(target.image, whole, SAMPLED, ATTACHMENT));
+        barriers.push(barrier(target.image, SAMPLED, ATTACHMENT));
         for &(frost, _) in batch {
-            barriers.push(barrier(frost.tile.image, whole, ATTACHMENT, SAMPLED));
+            barriers.push(barrier(frost.tile.image, ATTACHMENT, SAMPLED));
         }
-        dependency(&barriers);
+        // SAFETY: upheld by caller.
+        unsafe { image_barriers(d, command, &barriers) };
         return Ok(());
     }
 
@@ -451,47 +414,46 @@ pub(super) unsafe fn record_batch(
         // Stage 2: return target -> ATTACHMENT, non-direct tiles -> SAMPLED,
         // and indirect blurred scratches -> ATTACHMENT.
         barriers.clear();
-        barriers.push(barrier(target.image, whole, SAMPLED, ATTACHMENT));
+        barriers.push(barrier(target.image, SAMPLED, ATTACHMENT));
         for &(frost, plan) in batch {
             if direct_blur(plan) {
                 continue;
             }
-            barriers.push(barrier(frost.tile.image, whole, ATTACHMENT, SAMPLED));
+            barriers.push(barrier(frost.tile.image, ATTACHMENT, SAMPLED));
             if needs_blur(plan) {
-                barriers.push(barrier(frost.scratch.image, whole, DISCARDED, ATTACHMENT));
+                barriers.push(barrier(frost.scratch.image, DISCARDED, ATTACHMENT));
             }
         }
-        dependency(&barriers);
-
-        if !any_direct_blur {
-            // SAFETY: upheld by the caller.
-            unsafe {
+        // SAFETY: upheld by the caller.
+        unsafe {
+            image_barriers(d, command, &barriers);
+            if !any_direct_blur {
                 d.cmd_bind_pipeline(command, vk::PipelineBindPoint::GRAPHICS, blur);
             }
-        }
-
-        // Stage 3: horizontal Gaussian blur (tile -> scratch) for indirect blurred frosts.
-        for &(frost, plan) in batch {
-            if !needs_blur(plan) || direct_blur(plan) {
-                continue;
+            // Stage 3: horizontal Gaussian blur (tile -> scratch) for indirect blurred frosts.
+            for &(frost, plan) in batch {
+                if !needs_blur(plan) || direct_blur(plan) {
+                    continue;
+                }
+                let size = plan.level_size(plan.levels() - 1);
+                let storage = frost.last_storage();
+                let constants = blur_constants(
+                    size,
+                    storage,
+                    [1.0 / storage.0 as f32, 0.0],
+                    plan.sigma[0],
+                    plan.radius[0],
+                );
+                draw_pass(
+                    gpu,
+                    command,
+                    &frost.scratch,
+                    &frost.tile,
+                    gpu.samplers[1],
+                    size,
+                    &constants,
+                );
             }
-            let size = plan.level_size(plan.levels() - 1);
-            let storage = frost.last_storage();
-            let constants = blur_constants(
-                size,
-                storage,
-                [1.0 / storage.0 as f32, 0.0],
-                plan.sigma[0],
-                plan.radius[0],
-            );
-            // SAFETY: BlurPass is repr(C) POD.
-            let bytes = unsafe {
-                std::slice::from_raw_parts(
-                    (&raw const constants).cast::<u8>(),
-                    std::mem::size_of::<BlurPass>(),
-                )
-            };
-            draw_pass(&frost.scratch, &frost.tile, gpu.samplers[1], size, bytes);
         }
 
         // Stage 4: all blurred scratches -> SAMPLED, tiles -> ATTACHMENT for vertical pass.
@@ -500,53 +462,59 @@ pub(super) unsafe fn record_batch(
             if !needs_blur(plan) {
                 continue;
             }
-            barriers.push(barrier(frost.scratch.image, whole, ATTACHMENT, SAMPLED));
+            barriers.push(barrier(frost.scratch.image, ATTACHMENT, SAMPLED));
             let tile_from = if direct_blur(plan) {
                 DISCARDED
             } else {
                 SAMPLED
             };
-            barriers.push(barrier(frost.tile.image, whole, tile_from, ATTACHMENT));
+            barriers.push(barrier(frost.tile.image, tile_from, ATTACHMENT));
         }
-        dependency(&barriers);
+        // SAFETY: upheld by caller.
+        unsafe { image_barriers(d, command, &barriers) };
     } else {
         // Every blurred frost ran horizontal blur directly from target: return
         // target -> ATTACHMENT and prepare vertical passes in one barrier.
         barriers.clear();
-        barriers.push(barrier(target.image, whole, SAMPLED, ATTACHMENT));
+        barriers.push(barrier(target.image, SAMPLED, ATTACHMENT));
         for &(frost, plan) in batch {
             if direct_blur(plan) {
-                barriers.push(barrier(frost.scratch.image, whole, ATTACHMENT, SAMPLED));
-                barriers.push(barrier(frost.tile.image, whole, DISCARDED, ATTACHMENT));
+                barriers.push(barrier(frost.scratch.image, ATTACHMENT, SAMPLED));
+                barriers.push(barrier(frost.tile.image, DISCARDED, ATTACHMENT));
             } else {
-                barriers.push(barrier(frost.tile.image, whole, ATTACHMENT, SAMPLED));
+                barriers.push(barrier(frost.tile.image, ATTACHMENT, SAMPLED));
             }
         }
-        dependency(&barriers);
+        // SAFETY: upheld by caller.
+        unsafe { image_barriers(d, command, &barriers) };
     }
 
     // Vertical Gaussian blur (scratch -> tile) for all blurred frosts.
-    for &(frost, plan) in batch {
-        if !needs_blur(plan) {
-            continue;
+    // SAFETY: upheld by caller.
+    unsafe {
+        for &(frost, plan) in batch {
+            if !needs_blur(plan) {
+                continue;
+            }
+            let size = plan.level_size(plan.levels() - 1);
+            let storage = frost.last_storage();
+            let constants = blur_constants(
+                size,
+                storage,
+                [0.0, 1.0 / storage.1 as f32],
+                plan.sigma[1],
+                plan.radius[1],
+            );
+            draw_pass(
+                gpu,
+                command,
+                &frost.tile,
+                &frost.scratch,
+                gpu.samplers[1],
+                size,
+                &constants,
+            );
         }
-        let size = plan.level_size(plan.levels() - 1);
-        let storage = frost.last_storage();
-        let constants = blur_constants(
-            size,
-            storage,
-            [0.0, 1.0 / storage.1 as f32],
-            plan.sigma[1],
-            plan.radius[1],
-        );
-        // SAFETY: BlurPass is repr(C) POD.
-        let bytes = unsafe {
-            std::slice::from_raw_parts(
-                (&raw const constants).cast::<u8>(),
-                std::mem::size_of::<BlurPass>(),
-            )
-        };
-        draw_pass(&frost.tile, &frost.scratch, gpu.samplers[1], size, bytes);
     }
 
     // Final stage: blurred tiles -> SAMPLED for glass draws.
@@ -555,8 +523,9 @@ pub(super) unsafe fn record_batch(
         if !needs_blur(plan) {
             continue;
         }
-        barriers.push(barrier(frost.tile.image, whole, ATTACHMENT, SAMPLED));
+        barriers.push(barrier(frost.tile.image, ATTACHMENT, SAMPLED));
     }
-    dependency(&barriers);
+    // SAFETY: upheld by caller.
+    unsafe { image_barriers(d, command, &barriers) };
     Ok(())
 }

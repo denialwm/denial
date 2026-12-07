@@ -30,24 +30,7 @@ layout(location = 3) in vec2 v_layer_uv[3];
 layout(location = 0) out mediump vec4 frag_color;
 
 #define DRAW draws[pass.draw]
-#define WIN_PARAMS DRAW.params
-#define WIN_FLAGS DRAW.flags
-#define WIN_LIMITS DRAW.limits
-#define WIN_COVERAGE DRAW.coverage
-#define WIN_WINDOW DRAW.window
-#define WIN_CONTENT DRAW.content
-#define WIN_FRAME DRAW.frame
-#define WIN_STRIP DRAW.strip
-#define WIN_STRIP_TEXEL vec2(DRAW.strip_u, DRAW.strip_v)
-#ifdef LAYERED
-#define WIN_LAYER_LIMITS(i) draws[DRAW.layers_first + uint(i)].limits
-#define WIN_LAYER_COVERAGE(i) draws[DRAW.layers_first + uint(i)].coverage
-#define WIN_LAYER_OPACITY                                              \
-  vec4(draws[DRAW.layers_first].params.w,                              \
-       draws[DRAW.layers_first].params.z,                              \
-       draws[DRAW.layers_first + 1u].params.z,                         \
-       draws[DRAW.layers_first + 2u].params.z)
-#endif
+#define DRAW_RECORD DRAW
 
 #include "window.glsl"
 #include "glass_shading.glsl"

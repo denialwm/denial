@@ -26,9 +26,7 @@ layout(location = 8) flat out vec4 v_clip_rbot;
 
 void main() {
   const Shape s = shapes[uint(gl_InstanceIndex)];
-  const bool rx = (gl_VertexIndex & 1) != 0;
-  const bool ry = (gl_VertexIndex & 2) != 0;
-  const vec2 p = vec2(rx ? s.quad.z : s.quad.x, ry ? s.quad.w : s.quad.y);
+  const vec2 p = shapeCorner(s.quad);
   v_scene = p;
   v_rect = s.rect;
   v_radii_top = s.radii_top;

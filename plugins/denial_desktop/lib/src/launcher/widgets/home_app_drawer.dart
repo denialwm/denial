@@ -20,7 +20,7 @@ class HomeAppDrawer extends StatefulWidget {
   const HomeAppDrawer({
     super.key,
     required this.openness,
-    required this.apps,
+    required this.slots,
     required this.columns,
     required this.onLaunch,
     required this.onDrag,
@@ -28,7 +28,7 @@ class HomeAppDrawer extends StatefulWidget {
   });
 
   final Animation<double> openness;
-  final Iterable<HomeGridItem> apps;
+  final List<HomeGridItem?> slots;
   final int columns;
 
   /// Opens an app from its icon, in global coordinates.
@@ -57,19 +57,19 @@ class _HomeAppDrawerState extends State<HomeAppDrawer> {
 
   late final _physics = _SheetPullPhysics(pulling: () => _pulling);
 
-  Iterable<HomeGridItem>? _sortedSource;
+  List<HomeGridItem?>? _sortedSlots;
   Locale? _sortedLocale;
   List<HomeGridItem> _sortedApps = const [];
 
   List<HomeGridItem> _appsFor(BuildContext context) {
     final locale = Localizations.maybeLocaleOf(context);
-    if (identical(_sortedSource, widget.apps) && _sortedLocale == locale) {
+    if (identical(_sortedSlots, widget.slots) && _sortedLocale == locale) {
       return _sortedApps;
     }
-    _sortedSource = widget.apps;
+    _sortedSlots = widget.slots;
     _sortedLocale = locale;
     final names = {
-      for (final app in widget.apps)
+      for (final app in HomeGridLayout.appsIn(widget.slots))
         app: HomeAppTile.nameOf(context, app).toLowerCase(),
     };
     _sortedApps = names.keys.toList()

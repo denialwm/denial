@@ -11,9 +11,7 @@ layout(location = 1) flat out uint v_index;
 
 void main() {
   const uint idx = uint(gl_InstanceIndex);
-  const vec4 q = shapes[idx].quad;
-  const vec2 p = vec2((gl_VertexIndex & 1) != 0 ? q.z : q.x,
-                      (gl_VertexIndex & 2) != 0 ? q.w : q.y);
+  const vec2 p = shapeCorner(shapes[idx].quad);
   v_scene = p;
   v_index = idx;
   gl_Position = shapeToNdc(p);

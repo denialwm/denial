@@ -3,9 +3,13 @@
 # editing a shader.
 set -eu
 cd "$(dirname "$0")"
-for shader in compose.vert compose.frag slice_simple.vert slice_simple.frag slice_simple_batch.vert slice_simple_batch.frag shape.vert shape.frag shape_rect.vert shape_rect.frag shape_simple.vert shape_simple.frag shape_path.vert shape_path.frag direct_tex.vert direct_tex.frag direct_tex_image.vert direct_tex_glyph.vert direct_tex_glyph.frag direct_tex_blur.vert direct_tex_blur.frag glass.vert glass.frag glass_flat.vert glass_flat.frag blur.vert blur.frag downsample.frag window_glass.vert window_glass.frag window_glass_flat.vert window_glass_flat.frag; do
+for shader in compose.vert compose.frag slice_simple.vert slice_simple.frag shape.vert shape.frag shape_rect.vert shape_rect.frag shape_simple.vert shape_simple.frag shape_path.vert shape_path.frag direct_tex.vert direct_tex.frag direct_tex_image.vert direct_tex_glyph.vert direct_tex_glyph.frag direct_tex_blur.vert direct_tex_blur.frag glass.vert glass.frag glass_flat.frag blur.vert blur.frag downsample.frag window_glass.vert window_glass.frag window_glass_flat.vert window_glass_flat.frag; do
   glslc -O --target-env=vulkan1.3 "$shader" -o "$shader.spv"
 done
+# Folded multi-instance slice and flat glass vertex variants.
+glslc -O --target-env=vulkan1.3 -DBATCH slice_simple.vert -o slice_simple_batch.vert.spv
+glslc -O --target-env=vulkan1.3 -DBATCH slice_simple.frag -o slice_simple_batch.frag.spv
+glslc -O --target-env=vulkan1.3 -DGLASS_FLAT glass.vert -o glass_flat.vert.spv
 # Clipped variants (with clip_coverage.glsl or flat axis-aligned clip varyings).
 glslc -O --target-env=vulkan1.3 -DWITH_CLIPS shape_simple.vert -o shape_simple_clipped.vert.spv
 glslc -O --target-env=vulkan1.3 -DWITH_CLIPS shape_simple.frag -o shape_simple_clipped.frag.spv

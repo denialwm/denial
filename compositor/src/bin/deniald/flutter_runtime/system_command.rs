@@ -367,37 +367,7 @@ impl SystemCommandHandler {
         launch: PendingApplicationLaunch,
         activation_token: Option<&str>,
     ) -> Result<(), DispatchError> {
-        if self.wayland_display.is_none() {
-            return Err(DispatchError::WaylandUnavailable);
-        }
-        let launcher = self.clone_launch_context();
-        let activation_token = activation_token.map(str::to_owned);
-        dispatch_application_launch(move || {
-            if let Err(error) = launcher.run_application_launch(launch, activation_token.as_deref())
-            {
-                warn!(%error, "could not launch application requested by Flutter shell");
-            }
-        })
-    }
-
-    fn run_application_launch(
-        &self,
-        launch: PendingApplicationLaunch,
-        activation_token: Option<&str>,
-    ) -> Result<(), DispatchError> {
-        let session = self.session_environment()?;
-        let executable = launch.arguments[0].clone();
-        let pid = launch_application(
-            ApplicationLaunch {
-                arguments: &launch.arguments,
-                desktop_file_id: launch.desktop_file_id.as_deref(),
-                launch_request_id: launch.launch_request_id,
-                activation_token,
-            },
-            &session,
-        )?;
-        info!(pid, executable, "launched application from Flutter shell");
-        Ok(())
+        self.dispatch_launch(launch, false, activation_token, "Flutter shell")
     }
 
     pub(super) fn start_startup_application(
@@ -408,10 +378,13 @@ impl SystemCommandHandler {
         // Only copy launch context. The worker must not borrow Flutter or its
         // event loop while Xwayland is waiting for that loop to dispatch.
         let launcher = self.clone_launch_context();
+        let launch = PendingApplicationLaunch {
+            arguments,
+            desktop_file_id: Some(desktop_file_id.to_owned()),
+            launch_request_id: None,
+        };
         dispatch_startup_launch(move || {
-            if let Err(error) =
-                launcher.run_shortcut_launch(arguments, false, Some(desktop_file_id), None)
-            {
+            if let Err(error) = launcher.run_launch(launch, true, None, "startup") {
                 warn!(%error, desktop_file_id, "could not launch startup application");
             }
         })
@@ -424,48 +397,61 @@ impl SystemCommandHandler {
         desktop_file_id: Option<&str>,
         activation_token: Option<&str>,
     ) -> Result<(), DispatchError> {
+        let launch = PendingApplicationLaunch {
+            arguments,
+            desktop_file_id: desktop_file_id.map(str::to_owned),
+            launch_request_id: None,
+        };
+        self.dispatch_launch(launch, !shell, activation_token, "shortcut")
+    }
+
+    fn dispatch_launch(
+        &self,
+        launch: PendingApplicationLaunch,
+        expand_home: bool,
+        activation_token: Option<&str>,
+        source: &'static str,
+    ) -> Result<(), DispatchError> {
         if self.wayland_display.is_none() {
             return Err(DispatchError::WaylandUnavailable);
         }
         let launcher = self.clone_launch_context();
-        let desktop_file_id = desktop_file_id.map(str::to_owned);
         let activation_token = activation_token.map(str::to_owned);
         dispatch_application_launch(move || {
-            if let Err(error) = launcher.run_shortcut_launch(
-                arguments,
-                shell,
-                desktop_file_id.as_deref(),
-                activation_token.as_deref(),
-            ) {
-                warn!(%error, "could not launch command requested by shortcut");
+            if let Err(error) =
+                launcher.run_launch(launch, expand_home, activation_token.as_deref(), source)
+            {
+                warn!(%error, source, "could not launch application");
             }
         })
     }
 
-    fn run_shortcut_launch(
+    fn run_launch(
         &self,
-        mut arguments: Vec<String>,
-        shell: bool,
-        desktop_file_id: Option<&str>,
+        mut launch: PendingApplicationLaunch,
+        expand_home: bool,
         activation_token: Option<&str>,
+        source: &'static str,
     ) -> Result<(), DispatchError> {
         let session = self.session_environment()?;
-        if !shell {
-            expand_shortcut_program_home(&mut arguments[0]);
+        if expand_home {
+            expand_shortcut_program_home(&mut launch.arguments[0]);
         }
-        let executable = arguments[0].clone();
         let pid = launch_application(
             ApplicationLaunch {
-                arguments: &arguments,
-                desktop_file_id,
-                launch_request_id: None,
+                arguments: &launch.arguments,
+                desktop_file_id: launch.desktop_file_id.as_deref(),
+                launch_request_id: launch.launch_request_id,
                 activation_token,
             },
             &session,
         )?;
         info!(
             pid,
-            executable, shell, desktop_file_id, "launched command from shortcut"
+            executable = launch.arguments[0].as_str(),
+            desktop_file_id = launch.desktop_file_id.as_deref(),
+            source,
+            "launched application"
         );
         Ok(())
     }
@@ -714,7 +700,7 @@ fn dispatch_application_launch(
     };
     match sender.try_send(Box::new(launch)) {
         Ok(()) => Ok(()),
-        Err(TrySendError::Full(_)) => Err(DispatchError::ApplicationLimitReached),
+        Err(TrySendError::Full(_)) => Err(DispatchError::ApplicationQueueFull),
         Err(TrySendError::Disconnected(_)) => Err(DispatchError::Spawn(io::Error::new(
             io::ErrorKind::BrokenPipe,
             "application launcher thread exited unexpectedly",

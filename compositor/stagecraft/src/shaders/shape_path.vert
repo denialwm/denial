@@ -16,9 +16,7 @@ layout(location = 3) flat out uvec4 v_clip_flags;
 
 void main() {
   const Shape s = shapes[uint(gl_InstanceIndex)];
-  const bool rx = (gl_VertexIndex & 1) != 0;
-  const bool ry = (gl_VertexIndex & 2) != 0;
-  const vec2 p = vec2(rx ? s.quad.z : s.quad.x, ry ? s.quad.w : s.quad.y);
+  const vec2 p = shapeCorner(s.quad);
   v_scene = p;
   v_color = s.color * s.params0.w;
   // x: edge_first, y: edge_count, z: even_odd, w: aa (Shape::path stores aa in params0.x)

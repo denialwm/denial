@@ -1,9 +1,11 @@
 #version 450
+#extension GL_GOOGLE_include_directive : require
 precision highp float;
 precision highp int;
 // Fast-path material shader for unclipped plain blurs and the flat interior of
 // axis-aligned glass surfaces: reads only push constants (zero storage buffer
 // traffic in the fragment stage) and vertex-interpolated frost UVs.
+#include "glass_color.glsl"
 
 layout(set = 1, binding = 0) uniform sampler2D frost_texture;
 
@@ -28,15 +30,7 @@ void main() {
       clamp(v_frost_uv, pass.frost_limits.xy, pass.frost_limits.zw),
       0.0);
   if (pass.apply_color != 0u) {
-    const mediump vec4 cr = pass.color_r;
-    const mediump vec4 cg = pass.color_g;
-    const mediump vec4 cb = pass.color_b;
-    const mediump vec3 rgb = vec3(
-      dot(cr.xyz, material.rgb) + cr.w * material.a,
-      dot(cg.xyz, material.rgb) + cg.w * material.a,
-      dot(cb.xyz, material.rgb) + cb.w * material.a
-    );
-    material = vec4(clamp(rgb, vec3(0.0), vec3(material.a)), material.a);
+    material = applyGlassColor(material, pass.color_r, pass.color_g, pass.color_b);
   }
   const mediump vec4 overlay = pass.overlay;
   const mediump float mat_op = pass.mat_op;

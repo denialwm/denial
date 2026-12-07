@@ -166,33 +166,40 @@ class ShadeStatusBar extends ConsumerStatefulWidget {
 }
 
 class _ShadeStatusBarState extends ConsumerState<ShadeStatusBar> {
-  SelectedListenable<bool>? _shadeHidden;
-  (Animation<double>, bool, double, double)? _shadeWatchKey;
+  double _screenHeight = 0;
+  double _closedHitHeight = 0;
+  bool _covered = false;
 
-  SelectedListenable<bool> _watchShadeHidden(
-    Animation<double> progress,
-    double screenHeight,
-    double closedHitHeight,
-  ) {
-    final underSheet = widget.underSheet;
-    final key = (progress, underSheet, screenHeight, closedHitHeight);
-    final current = _shadeHidden;
-    if (current != null && _shadeWatchKey == key) return current;
-    if (current != null) {
-      WidgetsBinding.instance.addPostFrameCallback((_) => current.dispose());
+  bool _isCovered() {
+    final progress = widget.shadeProgress?.value ?? 0;
+    return widget.underSheet
+        ? _closedHitHeight > 0 && progress * _screenHeight >= _closedHitHeight
+        : progress > 0;
+  }
+
+  void _onProgress() {
+    final covered = _isCovered();
+    if (covered != _covered && mounted) setState(() => _covered = covered);
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    widget.shadeProgress?.addListener(_onProgress);
+  }
+
+  @override
+  void didUpdateWidget(covariant ShadeStatusBar oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.shadeProgress != widget.shadeProgress) {
+      oldWidget.shadeProgress?.removeListener(_onProgress);
+      widget.shadeProgress?.addListener(_onProgress);
     }
-    _shadeWatchKey = key;
-    return _shadeHidden = SelectedListenable<bool>(
-      progress,
-      () => underSheet
-          ? progress.value * screenHeight >= closedHitHeight
-          : progress.value > 0,
-    );
   }
 
   @override
   void dispose() {
-    _shadeHidden?.dispose();
+    widget.shadeProgress?.removeListener(_onProgress);
     super.dispose();
   }
 
@@ -200,13 +207,10 @@ class _ShadeStatusBarState extends ConsumerState<ShadeStatusBar> {
   Widget build(BuildContext context) {
     final controller = ref.read(referenceShellProvider.notifier);
     final foreground = _statusForeground(context, ref);
-    final progress = widget.shadeProgress ?? const AlwaysStoppedAnimation(0);
     final geometry = _StatusGeometry.of(context);
-    final shadeHidden = _watchShadeHidden(
-      progress,
-      MediaQuery.sizeOf(context).height,
-      geometry.closedHitHeight,
-    );
+    _screenHeight = MediaQuery.sizeOf(context).height;
+    _closedHitHeight = geometry.closedHitHeight;
+    _covered = _isCovered();
     final hidden = ref.watch(
       referenceShellProvider.select((state) => state.statusBarHidden),
     );
@@ -251,17 +255,12 @@ class _ShadeStatusBarState extends ConsumerState<ShadeStatusBar> {
           distance: geometry.closedHitHeight,
           builder: (context, gone) => BurnInShift(
             child: RepaintBoundary(
-              child: gone
+              child: gone || _covered
                   ? const SizedBox.expand()
-                  : ValueListenableBuilder<bool>(
-                      valueListenable: shadeHidden,
-                      child: Stack(
-                        fit: StackFit.expand,
-                        clipBehavior: Clip.none,
-                        children: geometry.foreground(context, 0, foreground),
-                      ),
-                      builder: (_, covered, child) =>
-                          covered ? const SizedBox.expand() : child!,
+                  : Stack(
+                      fit: StackFit.expand,
+                      clipBehavior: Clip.none,
+                      children: geometry.foreground(context, 0, foreground),
                     ),
             ),
           ),

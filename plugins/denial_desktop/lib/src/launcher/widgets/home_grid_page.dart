@@ -185,8 +185,7 @@ class _HomeSlidingTileState extends State<HomeSlidingTile>
   }
 
   void _slideStatus(AnimationStatus status) {
-    if ((status == AnimationStatus.completed ||
-            status == AnimationStatus.dismissed) &&
+    if (status == AnimationStatus.completed &&
         _gliding &&
         _offset.value == Offset.zero &&
         mounted) {

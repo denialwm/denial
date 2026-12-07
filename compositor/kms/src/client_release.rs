@@ -66,7 +66,7 @@ impl ClientRelease {
 }
 
 #[cfg(feature = "flutter")]
-fn poll_fence(fence: &OwnedFd, timeout_ms: i32) -> bool {
+pub fn poll_fence(fence: &OwnedFd, timeout_ms: i32) -> bool {
     use std::os::fd::AsRawFd;
     let mut pollfd = libc::pollfd {
         fd: fence.as_raw_fd(),

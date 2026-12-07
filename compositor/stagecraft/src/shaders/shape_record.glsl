@@ -47,6 +47,11 @@ layout(push_constant) uniform ShapePass {
   vec4 ndc1;
 } pass;
 
+vec2 shapeCorner(vec4 q) {
+  return vec2((gl_VertexIndex & 1) != 0 ? q.z : q.x,
+              (gl_VertexIndex & 2) != 0 ? q.w : q.y);
+}
+
 vec4 shapeToNdc(vec2 p) {
   const vec3 p3 = vec3(p, 1.0);
   return vec4(dot(pass.ndc0.xyz, p3), dot(pass.ndc1.xyz, p3), 0.0, 1.0);

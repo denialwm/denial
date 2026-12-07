@@ -356,6 +356,12 @@ pub(crate) struct RawComposer {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Matrix3(pub [f32; 9]);
 
+impl Default for Matrix3 {
+    fn default() -> Self {
+        Self::IDENTITY
+    }
+}
+
 impl Matrix3 {
     pub const IDENTITY: Self = Self([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]);
 
@@ -532,38 +538,39 @@ pub struct Material {
     pub frozen: Option<FrozenFrost>,
 }
 
+fn flutter_radii(shape: &sys::FlutterRoundedRect) -> [[f32; 2]; 4] {
+    let radius = |size: &sys::FlutterSize| [size.width as f32, size.height as f32];
+    [
+        radius(&shape.upper_left_corner_radius),
+        radius(&shape.upper_right_corner_radius),
+        radius(&shape.lower_right_corner_radius),
+        radius(&shape.lower_left_corner_radius),
+    ]
+}
+
 impl Material {
     fn from_raw(raw: &RawMaterial) -> Option<Self> {
         let glass = match raw.filter {
             MATERIAL_BLUR => None,
-            MATERIAL_GLASS => {
-                let shape = &raw.shape;
-                let radius = |size: &sys::FlutterSize| [size.width as f32, size.height as f32];
-                Some(Glass {
-                    shape: Rect::from_flutter(&shape.rect),
-                    radii: [
-                        radius(&shape.upper_left_corner_radius),
-                        radius(&shape.upper_right_corner_radius),
-                        radius(&shape.lower_right_corner_radius),
-                        radius(&shape.lower_left_corner_radius),
-                    ],
-                    thickness: raw.thickness as f32,
-                    refraction: raw.refraction as f32,
-                    dispersion: raw.dispersion as f32,
-                    saturation: raw.saturation as f32,
-                    tint: raw.tint,
-                    tint_strength: raw.tint_strength as f32,
-                    brightness: raw.brightness as f32,
-                    light_angle: raw.light_angle as f32,
-                    light_intensity: raw.light_intensity as f32,
-                    edge_strength: raw.edge_strength as f32,
-                    bevel_width_scale: raw.bevel_width_scale as f32,
-                    refraction_depth_scale: raw.refraction_depth_scale as f32,
-                    rim_width: raw.rim_width as f32,
-                    rim_falloff: raw.rim_falloff as f32,
-                    opposite_light_strength: raw.opposite_light_strength as f32,
-                })
-            }
+            MATERIAL_GLASS => Some(Glass {
+                shape: Rect::from_flutter(&raw.shape.rect),
+                radii: flutter_radii(&raw.shape),
+                thickness: raw.thickness as f32,
+                refraction: raw.refraction as f32,
+                dispersion: raw.dispersion as f32,
+                saturation: raw.saturation as f32,
+                tint: raw.tint,
+                tint_strength: raw.tint_strength as f32,
+                brightness: raw.brightness as f32,
+                light_angle: raw.light_angle as f32,
+                light_intensity: raw.light_intensity as f32,
+                edge_strength: raw.edge_strength as f32,
+                bevel_width_scale: raw.bevel_width_scale as f32,
+                refraction_depth_scale: raw.refraction_depth_scale as f32,
+                rim_width: raw.rim_width as f32,
+                rim_falloff: raw.rim_falloff as f32,
+                opposite_light_strength: raw.opposite_light_strength as f32,
+            }),
             _ => return None,
         };
         let has_group_fields = raw.struct_size >= std::mem::size_of::<RawMaterial>();
@@ -607,6 +614,18 @@ pub struct EntryLocal {
     pub freeze: bool,
 }
 
+/// Ranges into [`Scene`]'s direct-draw arrays for one `SceneEntry::Direct`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DirectRanges {
+    pub shapes: std::ops::Range<usize>,
+    pub grad_stops: std::ops::Range<usize>,
+    pub clips: std::ops::Range<usize>,
+    pub edges: std::ops::Range<usize>,
+    pub tex_quads: std::ops::Range<usize>,
+    pub images: std::ops::Range<usize>,
+    pub steps: std::ops::Range<usize>,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum SceneEntry {
     Slice {
@@ -644,20 +663,12 @@ pub enum SceneEntry {
     /// Closes the innermost open material.
     MaterialEnd,
     /// Direct-drawn UI slice rendered straight into scanout by Stagecraft.
-    Direct {
-        shapes: std::ops::Range<usize>,
-        grad_stops: std::ops::Range<usize>,
-        clips: std::ops::Range<usize>,
-        edges: std::ops::Range<usize>,
-        tex_quads: std::ops::Range<usize>,
-        images: std::ops::Range<usize>,
-        steps: std::ops::Range<usize>,
-    },
+    Direct(DirectRanges),
 }
 
 /// One staged output frame. Kept by the embedder and refilled every frame,
 /// so staging allocates only when a scene outgrows every earlier one.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Scene {
     pub view_id: i64,
     pub ticket: u64,
@@ -679,31 +690,6 @@ pub struct Scene {
     pub direct_tex_quads: Vec<DirectTexQuad>,
     pub direct_images: Vec<DirectImage>,
     pub direct_steps: Vec<DirectStep>,
-}
-
-impl Default for Scene {
-    fn default() -> Self {
-        Self {
-            view_id: 0,
-            ticket: 0,
-            revision: 0,
-            width: 0,
-            height: 0,
-            output_from_scene: Matrix3::IDENTITY,
-            entries: Vec::new(),
-            blits: Vec::new(),
-            clips: Vec::new(),
-            path_edges: Vec::new(),
-            rewritten: Vec::new(),
-            direct_shapes: Vec::new(),
-            direct_grad_stops: Vec::new(),
-            direct_clips: Vec::new(),
-            direct_edges: Vec::new(),
-            direct_tex_quads: Vec::new(),
-            direct_images: Vec::new(),
-            direct_steps: Vec::new(),
-        }
-    }
 }
 
 /// The engine's borrowed scene, valid only during the `stage` callback.
@@ -850,16 +836,10 @@ unsafe fn resolve_mutations(
             sys::FlutterPlatformViewMutationType_kFlutterPlatformViewMutationTypeClipRoundedRect => {
                 // SAFETY: the type tag selects the union member.
                 let rounded = unsafe { &mutation.__bindgen_anon_1.clip_rounded_rect };
-                let radius = |size: &sys::FlutterSize| [size.width as f32, size.height as f32];
                 clips.push(Clip {
                     scene_to_clip: transform.inverse()?,
                     rect: Rect::from_flutter(&rounded.rect),
-                    radii: [
-                        radius(&rounded.upper_left_corner_radius),
-                        radius(&rounded.upper_right_corner_radius),
-                        radius(&rounded.lower_right_corner_radius),
-                        radius(&rounded.lower_left_corner_radius),
-                    ],
+                    radii: flutter_radii(rounded),
                     path: None,
                 });
             }
@@ -942,7 +922,7 @@ unsafe fn copy_scene(raw: &RawScene, scene: &mut Scene) -> bool {
                 }
                 // SAFETY: upheld by the caller.
                 let direct = unsafe {
-                    SceneEntry::Direct {
+                    SceneEntry::Direct(DirectRanges {
                         shapes: extend_borrowed(&mut scene.direct_shapes, d.shapes, d.shape_count),
                         grad_stops: extend_borrowed(
                             &mut scene.direct_grad_stops,
@@ -958,7 +938,7 @@ unsafe fn copy_scene(raw: &RawScene, scene: &mut Scene) -> bool {
                         ),
                         images: extend_borrowed(&mut scene.direct_images, d.images, d.image_count),
                         steps: extend_borrowed(&mut scene.direct_steps, d.steps, d.step_count),
-                    }
+                    })
                 };
                 scene.entries.push(direct);
             }

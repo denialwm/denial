@@ -1,25 +1,19 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
+#define DRAW_VERT
 #include "draw.glsl"
 
 #define DRAW_VARYING out
 #include "draw_varyings.glsl"
 
 void main() {
-  const uint index = gl_InstanceIndex;
-  const vec4 quad = draws[index].quad;
-  const vec2 corner = vec2((gl_VertexIndex & 1) != 0 ? quad.z : quad.x,
-                           (gl_VertexIndex & 2) != 0 ? quad.w : quad.y);
-  const vec3 p = vec3(corner, 1.0);
-  const vec3 ndc = vec3(dot(draws[index].ndc0.xyz, p),
-                        dot(draws[index].ndc1.xyz, p),
-                        dot(draws[index].ndc2.xyz, p));
-  gl_Position = vec4(ndc.xy, 0.0, ndc.z);
-  v_local = corner;
+  vec3 p;
+  vec3 ndc;
+  const uint index = drawVertex(p, ndc, v_uv);
+  v_local = p.xy;
   v_scene = vec3(dot(draws[index].scene0.xyz, p),
                  dot(draws[index].scene1.xyz, p),
                  dot(draws[index].scene2.xyz, p));
-  v_uv = vec2(dot(draws[index].uv_x.xyz, p), dot(draws[index].uv_y.xyz, p));
   v_flags = draws[index].flags;
   v_params = draws[index].params;
   v_limits = draws[index].limits;

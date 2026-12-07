@@ -93,25 +93,6 @@ fn next_achievable_submit_target(
     presentation_target + Duration::from_nanos(u64::try_from(step_ns).unwrap_or(u64::MAX))
 }
 
-fn wait_sync_fence(fence: &OwnedFd) {
-    use std::os::fd::AsRawFd;
-    let mut pfd = libc::pollfd {
-        fd: fence.as_raw_fd(),
-        events: libc::POLLIN,
-        revents: 0,
-    };
-    loop {
-        // SAFETY: `pfd` points to one valid `pollfd` entry for this call.
-        let rc = unsafe { libc::poll(&mut pfd, 1, 2_000) };
-        if rc >= 0 {
-            break;
-        }
-        if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
-            break;
-        }
-    }
-}
-
 fn next_ready_fence_token() -> u64 {
     loop {
         let token = NEXT_READY_FENCE_TOKEN.fetch_add(1, Ordering::Relaxed);
@@ -1942,19 +1923,17 @@ impl OutputScheduler {
                     if pipeline.output_id != signal.output {
                         continue;
                     }
-                    if let Some(delivery) = pipeline
-                        .frames
-                        .ready
-                        .as_mut()
-                        .and_then(|frame| frame.delivery.as_mut())
-                    {
-                        delivery.fence_signal(signal.token, now);
-                    }
-                    if let Some(delivery) = pipeline
-                        .frames
-                        .in_flight
-                        .as_mut()
-                        .and_then(|in_flight| in_flight.frame_mut().delivery.as_mut())
+                    for delivery in [
+                        pipeline.frames.ready.as_mut(),
+                        pipeline
+                            .frames
+                            .in_flight
+                            .as_mut()
+                            .map(InFlightFrame::frame_mut),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|frame| frame.delivery.as_mut())
                     {
                         delivery.fence_signal(signal.token, now);
                     }
@@ -2034,12 +2013,13 @@ impl OutputScheduler {
                         .iter_mut()
                         .find(|p| p.frames.scheduled_commit() == Some(id))
                         .ok_or("rejected cursor commit has no scheduled frame")?;
+                    let Some(InFlightFrame::Scheduled(scheduled)) = p.frames.in_flight.take()
+                    else {
+                        unreachable!("checked scheduled frame");
+                    };
                     // A flip that carried a direct frame: the planes, not
                     // the cursor, are what the display refused.
-                    let direct = if let Some(InFlightFrame::Scheduled(scheduled)) =
-                        &p.frames.in_flight
-                        && let Some(hold) = &scheduled.frame.direct
-                    {
+                    let direct = if let Some(hold) = &scheduled.frame.direct {
                         warn!(%failure, "planes: the display refused a direct frame");
                         denial_stagecraft::plane_candidates::refuse(
                             &hold.direct.buffer,
@@ -2047,16 +2027,15 @@ impl OutputScheduler {
                         );
                         true
                     } else {
+                        if let Some(c) = p.cursor.as_mut() {
+                            c.submission_rejected(&failure);
+                        }
                         false
                     };
-                    if !direct && let Some(c) = p.cursor.as_mut() {
-                        c.submission_rejected(&failure);
+                    if let Some(fence) = scheduled.frame.render_fence.as_deref() {
+                        denial_kms::client_release::poll_fence(fence, 2_000);
                     }
-                    if let Some(InFlightFrame::Scheduled(scheduled)) = p.frames.in_flight.take()
-                        && let Some(fence) = scheduled.frame.render_fence.as_deref()
-                    {
-                        wait_sync_fence(fence);
-                    }
+                    drop(scheduled);
                     if let Some((_, switch)) = self
                         .refresh
                         .iter_mut()
@@ -2545,17 +2524,6 @@ impl OutputScheduler {
             .is_none_or(|pipeline| pipeline.powering_off || pipeline.frames.render_available())
     }
 
-    pub(super) fn handle_completions(
-        &mut self,
-        runtime: &mut FlutterRuntime,
-        swapchains: &mut OutputSwapchains,
-        scanouts: &[Scanout],
-        events: &mut RuntimeState,
-        next_tick: impl Fn(OutputId) -> Option<Instant>,
-    ) -> Result<(), Box<dyn Error>> {
-        self.handle_completions_inner(runtime, swapchains, scanouts, events, next_tick)
-    }
-
     pub(super) fn retire_completions_for_shutdown(
         &mut self,
         runtime: &mut FlutterRuntime,
@@ -2563,11 +2531,10 @@ impl OutputScheduler {
         scanouts: &[Scanout],
         events: &mut RuntimeState,
     ) -> Result<(), Box<dyn Error>> {
-        self.handle_completions_inner(runtime, swapchains, scanouts, events, |_| None)?;
-        Ok(())
+        self.handle_completions(runtime, swapchains, scanouts, events, |_| None)
     }
 
-    fn handle_completions_inner(
+    pub(super) fn handle_completions(
         &mut self,
         runtime: &mut FlutterRuntime,
         swapchains: &mut OutputSwapchains,

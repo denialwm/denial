@@ -324,19 +324,18 @@ class _FullScreenShadeState extends State<_FullScreenShade> {
       builder: (context, _) {
         final opacity = ColorOsShadeMotion.blurFraction(progress.value);
         if (opacity <= 0) return const SizedBox.shrink();
-        if (backing != null) {
-          return DecoratedBox(
-            decoration: BoxDecoration(
-              color: opacity >= 1
-                  ? backing
-                  : backing.withValues(alpha: backing.a * opacity),
-            ),
-          );
-        }
-        final gradient = baseGradient!;
         return DecoratedBox(
           decoration: BoxDecoration(
-            gradient: opacity >= 1 ? gradient : gradient.scale(opacity),
+            color: backing == null
+                ? null
+                : opacity >= 1
+                ? backing
+                : backing.withValues(alpha: backing.a * opacity),
+            gradient: baseGradient == null
+                ? null
+                : opacity >= 1
+                ? baseGradient
+                : baseGradient.scale(opacity),
           ),
         );
       },

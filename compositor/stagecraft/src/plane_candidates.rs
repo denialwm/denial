@@ -450,9 +450,7 @@ static TRANSPARENT: Mutex<Vec<i64>> = Mutex::new(Vec::new());
 /// Whether `view_id`'s output buffers each have a transparent overlay
 /// buffer the composer can draw into.
 pub fn transparent(view_id: i64, has: bool) {
-    let mut views = TRANSPARENT
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut views = crate::lock(&TRANSPARENT);
     views.retain(|&view| view != view_id);
     if has {
         views.push(view_id);
@@ -461,10 +459,7 @@ pub fn transparent(view_id: i64, has: bool) {
 }
 
 pub fn is_transparent(view_id: i64) -> bool {
-    TRANSPARENT
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .contains(&view_id)
+    crate::lock(&TRANSPARENT).contains(&view_id)
 }
 
 /// What a buffer shape refused on a plane is known by: its format, size and
@@ -488,9 +483,7 @@ fn refused_shape(buffer: &PlaneBuffer) -> RefusedShape {
 /// the session.
 pub fn refuse(buffer: &PlaneBuffer, why: &str) {
     let shape = refused_shape(buffer);
-    let mut refused = REFUSED
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut refused = crate::lock(&REFUSED);
     if !refused.contains(&shape) {
         tracing::warn!(why, "planes: {buffer} composes for this session");
         refused.push(shape);
@@ -499,10 +492,7 @@ pub fn refuse(buffer: &PlaneBuffer, why: &str) {
 
 fn is_refused(buffer: &PlaneBuffer) -> bool {
     let shape = refused_shape(buffer);
-    REFUSED
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .contains(&shape)
+    crate::lock(&REFUSED).contains(&shape)
 }
 
 /// Composes every frame for the rest of the session.
@@ -515,9 +505,7 @@ pub fn disable(why: &str) {
 static VIEWS: Mutex<Vec<View>> = Mutex::new(Vec::new());
 
 fn views() -> std::sync::MutexGuard<'static, Vec<View>> {
-    VIEWS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+    crate::lock(&VIEWS)
 }
 
 /// What `view_id`'s composed frame showed. The serial moves on, and the
@@ -983,12 +971,7 @@ impl Observer {
     /// Publishes the frame's candidates once culling settled which draws
     /// show, and returns the direct frame they allow.
     pub(crate) fn finish(self, staged: &Staged, size: (u32, u32)) -> Option<Direct> {
-        let cursor = staged
-            .client_draws
-            .iter()
-            .find(|(texture, _)| *texture == crate::cursor::WINDOW as i64)
-            .map(|&(_, index)| index)
-            .filter(|&index| !staged.draws[index as usize].hidden());
+        let cursor = cursor_index(staged).filter(|&index| !staged.draws[index as usize].hidden());
         let above = |index: u32| {
             let mut count = staged.draws[index as usize + 1..]
                 .iter()
@@ -1029,7 +1012,7 @@ impl Observer {
             None => Cover::Absent,
             Some((_, _, Err(why))) => Cover::Refused(why),
             Some((index, glasses, Ok(buffer))) => {
-                let (above, cursor) = above(index);
+                let (above, has_cursor) = above(index);
                 // The materials above the cover: where they draw, and where
                 // their frosts read.
                 let output = [0, 0, size.0 as i32, size.1 as i32];
@@ -1052,7 +1035,7 @@ impl Observer {
                     }
                 }
                 let reads = crate::record::pixels_intersect(reads, output);
-                let overlay = overlay(staged, index, cursor_index(staged), drawn, size);
+                let overlay = overlay(staged, index, cursor, drawn, size);
                 // A transparent overlay holds the draws above the cover
                 // alone; an opaque one the cover's pixels too. Under glass
                 // it changes with the cover: drawn every frame.
@@ -1068,7 +1051,7 @@ impl Observer {
                     overlay,
                     glass,
                     reads,
-                    cursor,
+                    cursor: has_cursor,
                 }
             }
         };
@@ -1126,48 +1109,7 @@ fn overlay_key(staged: &Staged, from: u32, region: [i32; 4]) -> Option<u64> {
             Step::Shapes { first, count } if reached => {
                 key.write_u8(0x53);
                 for sh in &staged.shapes[*first as usize..(*first + *count) as usize] {
-                    // SAFETY: Shape is #[repr(C)] plain old data.
-                    let bytes = unsafe {
-                        std::slice::from_raw_parts(
-                            std::ptr::from_ref(sh).cast::<u8>(),
-                            std::mem::size_of::<crate::record::Shape>(),
-                        )
-                    };
-                    key.write(bytes);
-                    if sh.flags[1] > 0 {
-                        let c0 = sh.aux[0] as usize;
-                        let c1 = (c0 + sh.flags[1] as usize).min(staged.clips.len());
-                        for cl in &staged.clips[c0..c1] {
-                            let cb = unsafe {
-                                std::slice::from_raw_parts(
-                                    std::ptr::from_ref(cl).cast::<u8>(),
-                                    std::mem::size_of::<crate::record::ClipRecord>(),
-                                )
-                            };
-                            key.write(cb);
-                        }
-                    }
-                    if sh.flags[0] == crate::record::SHAPE_KIND_RRECT && sh.flags[2] > 0 {
-                        let g0 = sh.aux[1] as usize;
-                        let g1 = (g0 + sh.flags[2] as usize).min(staged.grad_stops.len());
-                        for st in &staged.grad_stops[g0..g1] {
-                            let sb = unsafe {
-                                std::slice::from_raw_parts(
-                                    std::ptr::from_ref(st).cast::<u8>(),
-                                    std::mem::size_of::<crate::record::GradStop>(),
-                                )
-                            };
-                            key.write(sb);
-                        }
-                    } else if sh.flags[0] == crate::record::SHAPE_KIND_PATH && sh.flags[2] > 0 {
-                        let e0 = sh.aux[1] as usize;
-                        let e1 = (e0 + sh.flags[2] as usize).min(staged.edges.len());
-                        for e in &staged.edges[e0..e1] {
-                            for v in e {
-                                key.write_u32(v.to_bits());
-                            }
-                        }
-                    }
+                    sh.hash_into(&staged.clips, &staged.grad_stops, &staged.edges, &mut key);
                 }
                 continue;
             }
@@ -1182,26 +1124,7 @@ fn overlay_key(staged: &Staged, from: u32, region: [i32; 4]) -> Option<u64> {
                 key.write_u64(*content);
                 key.write_u8(u8::from(*nearest));
                 for tq in &staged.tex_quads[*first as usize..(*first + *count) as usize] {
-                    let bytes = unsafe {
-                        std::slice::from_raw_parts(
-                            std::ptr::from_ref(tq).cast::<u8>(),
-                            std::mem::size_of::<crate::record::TexQuad>(),
-                        )
-                    };
-                    key.write(bytes);
-                    if tq.flags[1] > 0 {
-                        let c0 = tq.flags[2] as usize;
-                        let c1 = (c0 + tq.flags[1] as usize).min(staged.clips.len());
-                        for cl in &staged.clips[c0..c1] {
-                            let cb = unsafe {
-                                std::slice::from_raw_parts(
-                                    std::ptr::from_ref(cl).cast::<u8>(),
-                                    std::mem::size_of::<crate::record::ClipRecord>(),
-                                )
-                            };
-                            key.write(cb);
-                        }
-                    }
+                    tq.hash_into(&staged.clips, &staged.edges, &mut key);
                 }
                 continue;
             }
@@ -1244,33 +1167,21 @@ fn overlay(
     size: (u32, u32),
 ) -> Option<[i32; 4]> {
     let output = [0, 0, size.0 as i32, size.1 as i32];
-    let mut region = glass
-        .map(|glass| crate::record::pixels_intersect(glass, output))
-        .filter(|glass| !crate::record::pixels_empty(*glass));
-    for (at, draw) in staged.draws.iter().enumerate().skip(index as usize + 1) {
-        if draw.hidden() || Some(at as u32) == cursor {
-            continue;
+    let mut region = None;
+    let mut include = |rect: [i32; 4]| {
+        let bounds = crate::record::pixels_intersect(rect, output);
+        if !crate::record::pixels_empty(bounds) {
+            region = Some(region.map_or(bounds, |r| crate::record::pixels_union(r, bounds)));
         }
-        let bounds = crate::record::pixels_intersect(draw.bounds(size), output);
-        if crate::record::pixels_empty(bounds) {
-            continue;
-        }
-        region = Some(region.map_or(bounds, |region| crate::record::pixels_union(region, bounds)));
-    }
-    let scene_quad_to_target = |quad: [f32; 4]| -> [i32; 4] {
-        let m = staged.output_from_scene.0;
-        let pt = |x: f32, y: f32| (m[0] * x + m[1] * y + m[2], m[3] * x + m[4] * y + m[5]);
-        let c0 = pt(quad[0], quad[1]);
-        let c1 = pt(quad[2], quad[1]);
-        let c2 = pt(quad[0], quad[3]);
-        let c3 = pt(quad[2], quad[3]);
-        [
-            c0.0.min(c1.0).min(c2.0).min(c3.0).floor() as i32,
-            c0.1.min(c1.1).min(c2.1).min(c3.1).floor() as i32,
-            c0.0.max(c1.0).max(c2.0).max(c3.0).ceil() as i32,
-            c0.1.max(c1.1).max(c2.1).max(c3.1).ceil() as i32,
-        ]
     };
+    if let Some(glass) = glass {
+        include(glass);
+    }
+    for (at, draw) in staged.draws.iter().enumerate().skip(index as usize + 1) {
+        if !draw.hidden() && Some(at as u32) != cursor {
+            include(draw.bounds(size));
+        }
+    }
     let mut above_index = false;
     for step in &staged.steps {
         match step {
@@ -1281,28 +1192,12 @@ fn overlay(
             }
             Step::Shapes { first, count } if above_index => {
                 for sh in &staged.shapes[*first as usize..(*first + *count) as usize] {
-                    let bounds = crate::record::pixels_intersect(
-                        scene_quad_to_target(sh.quad),
-                        output,
-                    );
-                    if !crate::record::pixels_empty(bounds) {
-                        region = Some(region.map_or(bounds, |r| {
-                            crate::record::pixels_union(r, bounds)
-                        }));
-                    }
+                    include(crate::scene_quad_to_target(&staged.output_from_scene, sh.quad).1);
                 }
             }
             Step::TexQuads { first, count, .. } if above_index => {
                 for tq in &staged.tex_quads[*first as usize..(*first + *count) as usize] {
-                    let bounds = crate::record::pixels_intersect(
-                        scene_quad_to_target(tq.quad),
-                        output,
-                    );
-                    if !crate::record::pixels_empty(bounds) {
-                        region = Some(region.map_or(bounds, |r| {
-                            crate::record::pixels_union(r, bounds)
-                        }));
-                    }
+                    include(crate::scene_quad_to_target(&staged.output_from_scene, tq.quad).1);
                 }
             }
             _ => {}

@@ -647,8 +647,6 @@ fn install_acquire_blocker<B, S>(
     #[cfg(feature = "flutter")]
     let deadline_handle = loop_handle.clone();
     #[cfg(feature = "flutter")]
-    let source_surface = surface.id();
-    #[cfg(feature = "flutter")]
     let counted_surface = surface.clone();
     #[cfg(feature = "flutter")]
     let mut failed_deadline = frame_deadline_blocker.clone();
@@ -663,9 +661,9 @@ fn install_acquire_blocker<B, S>(
         {
             let frontend = state.frontend_mut();
             if ready {
-                frontend.frame_target_ready(target, source_surface.clone());
+                frontend.frame_target_ready(target, counted_surface.id());
             } else {
-                frontend.frame_target_missed(target, source_surface.clone());
+                frontend.frame_target_missed(target, counted_surface.id());
             }
         }
         let display_handle = state.frontend().display_handle.clone();

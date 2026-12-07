@@ -1,7 +1,27 @@
 // A window draw's coverage and client, as Impeller's window_surface.glsl.
 // Shared by compose.frag and window_glass.frag; the includer declares
-// `surface_texture` and either draw_varyings.glsl or the WIN_* macros.
-#ifndef WIN_PARAMS
+// `surface_texture` and either defines DRAW_RECORD (e.g. `draws[pass.draw]`)
+// or includes draw_varyings.glsl.
+#ifdef DRAW_RECORD
+#define WIN_PARAMS DRAW_RECORD.params
+#define WIN_FLAGS DRAW_RECORD.flags
+#define WIN_LIMITS DRAW_RECORD.limits
+#define WIN_COVERAGE DRAW_RECORD.coverage
+#define WIN_WINDOW DRAW_RECORD.window
+#define WIN_CONTENT DRAW_RECORD.content
+#define WIN_FRAME DRAW_RECORD.frame
+#define WIN_STRIP DRAW_RECORD.strip
+#define WIN_STRIP_TEXEL vec2(DRAW_RECORD.strip_u, DRAW_RECORD.strip_v)
+#ifdef LAYERED
+#define WIN_LAYER_LIMITS(i) draws[DRAW_RECORD.layers_first + uint(i)].limits
+#define WIN_LAYER_COVERAGE(i) draws[DRAW_RECORD.layers_first + uint(i)].coverage
+#define WIN_LAYER_OPACITY                                              \
+  vec4(draws[DRAW_RECORD.layers_first].params.w,                       \
+       draws[DRAW_RECORD.layers_first].params.z,                       \
+       draws[DRAW_RECORD.layers_first + 1u].params.z,                  \
+       draws[DRAW_RECORD.layers_first + 2u].params.z)
+#endif
+#elif !defined(WIN_PARAMS)
 #define WIN_PARAMS v_params
 #define WIN_FLAGS v_flags
 #define WIN_LIMITS v_limits

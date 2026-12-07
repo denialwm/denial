@@ -18,8 +18,5 @@ void main() {
     gl_Position = vec4(0.0, 0.0, 0.0, 1.0);
     return;
   }
-  const bool rx = (gl_VertexIndex & 1) != 0;
-  const bool ry = (gl_VertexIndex & 2) != 0;
-  const vec2 p = vec2(rx ? q.z : q.x, ry ? q.w : q.y);
-  gl_Position = shapeToNdc(p);
+  gl_Position = shapeToNdc(shapeCorner(q));
 }

@@ -18,21 +18,15 @@ mediump vec4 sampleFrost(vec2 target) {
   return vec4(s.rgb * GLASS.frost_scale, s.a);
 }
 
+#include "glass_color.glsl"
+
 // Flat-interior color transform (tint -> saturation -> brightness) applied
 // directly to premultiplied frost pixels without dividing by alpha.
 mediump vec4 shadeInterior(mediump vec4 green) {
   if (GLASS.color_identity != 0u) {
     return green;
   }
-  const mediump vec4 cr = GLASS.color_r;
-  const mediump vec4 cg = GLASS.color_g;
-  const mediump vec4 cb = GLASS.color_b;
-  const mediump vec3 rgb = vec3(
-    dot(cr.xyz, green.rgb) + cr.w * green.a,
-    dot(cg.xyz, green.rgb) + cg.w * green.a,
-    dot(cb.xyz, green.rgb) + cb.w * green.a
-  );
-  return vec4(clamp(rgb, vec3(0.0), vec3(green.a)), green.a);
+  return applyGlassColor(green, GLASS.color_r, GLASS.color_g, GLASS.color_b);
 }
 
 // Target pixels to the material's own frame (Impeller's material

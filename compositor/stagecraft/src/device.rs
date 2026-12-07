@@ -18,7 +18,7 @@ use smithay::backend::allocator::{Buffer, Fourcc, Modifier, dmabuf::Dmabuf, form
 use std::{
     collections::HashMap,
     ffi::CStr,
-    os::fd::{AsRawFd, BorrowedFd, FromRawFd, IntoRawFd, OwnedFd, RawFd},
+    os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, IntoRawFd, OwnedFd, RawFd},
     sync::{Arc, Mutex},
 };
 
@@ -67,200 +67,112 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// The composer's graphics shader programs.
-#[repr(usize)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(super) enum Program {
-    /// Slices, client textures and windows.
-    Compose,
-    /// Single-instance `Compose`: reads `draws[pass.draw]` in the preamble.
-    ComposeSingle,
-    /// Unclipped, ungraded single-instance slice or texture draw.
-    SliceSimple,
-    /// `SliceSimple` with blending disabled for full-opacity opaque clients.
-    SliceSimpleOpaque,
-    /// Unclipped, ungraded multi-instance slice or texture batch.
-    SliceSimpleBatch,
-    /// `SliceSimpleBatch` with blending disabled for full-opacity opaque clients.
-    SliceSimpleBatchOpaque,
-    /// A material's frost, plain or as glass.
-    Glass,
-    /// Unclipped plain blur or flat interior of an axis-aligned glass surface.
-    GlassFlat,
-    /// `GlassFlat` with blending disabled for full-opacity glass interiors.
-    GlassFlatOpaque,
-    /// One direction of the frost's Gaussian; renders frost images.
-    Blur,
-    /// Multi-level box downsample from the target into a frost's final level.
-    Downsample,
-    /// A window over its material: the client and the frost in one draw.
-    WindowGlass,
-    /// `WindowGlass` with blending disabled when output alpha is guaranteed 1.
-    WindowGlassOpaque,
-    /// Flat-interior fast path for an unclipped, ungraded translucent window.
-    WindowGlassFlat,
-    /// `WindowGlassFlat` with blending disabled when output alpha is guaranteed 1.
-    WindowGlassFlatOpaque,
-    /// `Compose` for a native window drawn from its layers (`Layers`).
-    ComposeLayered,
-    /// `WindowGlass` for a native window drawn from its layers.
-    WindowGlassLayered,
-    /// Direct-draw analytical SDF shapes, gradients, and blurred RRect shadows.
-    Shape,
-    /// Minimal 1-varying shader for unclipped, pixel-aligned solid filled rects.
-    ShapeRect,
-    /// `ShapeRect` with blending disabled for full-opacity solid filled rects.
-    ShapeRectOpaque,
-    /// Zero-SSBO, zero-clip fast path for unclipped solid rect/rrect/circle/oval shapes.
-    ShapeSimple,
-    /// Zero-SSBO fast path for solid rect/rrect/circle/oval shapes with one
-    /// axis-aligned ClipRect/ClipRRect passed in flat varyings.
-    ShapeSimpleClipped,
-    /// Zero-SSBO, zero-clip fast path for unclipped filled polygon paths.
-    ShapePath,
-    /// Zero-SSBO fast path for clipped filled polygon paths.
-    ShapePathClipped,
-    /// Direct-draw single-tap textured quads: clipped images/glyphs or fractional edges.
-    DirectTex,
-    /// Zero-SSBO, zero-clip fast path for unclipped integer-aligned RGBA images.
-    DirectTexImage,
-    /// Zero-SSBO, zero-clip fast path for unclipped crisp alpha/color glyphs.
-    DirectTexGlyph,
-    /// Dedicated 5x5 bilinearly-paired Gaussian shader for unclipped blurred text shadows.
-    DirectTexBlur,
-    /// Dedicated 5x5 bilinearly-paired Gaussian shader for clipped blurred text shadows.
-    DirectTexBlurClipped,
+struct ProgramSpec {
+    vert_name: &'static str,
+    vert_spv: &'static [u8],
+    frag_name: &'static str,
+    frag_spv: &'static [u8],
+    topology: vk::PrimitiveTopology,
+    blend: bool,
 }
 
-impl Program {
-    pub(super) const ALL: [Self; 29] = [
-        Self::Compose,
-        Self::ComposeSingle,
-        Self::SliceSimple,
-        Self::SliceSimpleOpaque,
-        Self::SliceSimpleBatch,
-        Self::SliceSimpleBatchOpaque,
-        Self::Glass,
-        Self::GlassFlat,
-        Self::GlassFlatOpaque,
-        Self::Blur,
-        Self::Downsample,
-        Self::WindowGlass,
-        Self::WindowGlassOpaque,
-        Self::WindowGlassFlat,
-        Self::WindowGlassFlatOpaque,
-        Self::ComposeLayered,
-        Self::WindowGlassLayered,
-        Self::Shape,
-        Self::ShapeRect,
-        Self::ShapeRectOpaque,
-        Self::ShapeSimple,
-        Self::ShapeSimpleClipped,
-        Self::ShapePath,
-        Self::ShapePathClipped,
-        Self::DirectTex,
-        Self::DirectTexImage,
-        Self::DirectTexGlyph,
-        Self::DirectTexBlur,
-        Self::DirectTexBlurClipped,
-    ];
-
-    fn spirv(self) -> (&'static [u8], &'static [u8]) {
-        const BLUR_VERT: &[u8] = include_bytes!("shaders/blur.vert.spv");
-        const WINDOW_GLASS_VERT: &[u8] = include_bytes!("shaders/window_glass.vert.spv");
-        const SHAPE_PATH_VERT: &[u8] = include_bytes!("shaders/shape_path.vert.spv");
-        const DIRECT_TEX_BLUR_VERT: &[u8] = include_bytes!("shaders/direct_tex_blur.vert.spv");
-        const SLICE_SIMPLE_BATCH_FRAG: &[u8] =
-            include_bytes!("shaders/slice_simple_batch.frag.spv");
-        match self {
-            Self::Compose => (
-                include_bytes!("shaders/compose.vert.spv"),
-                include_bytes!("shaders/compose.frag.spv"),
-            ),
-            Self::ComposeSingle => (
-                WINDOW_GLASS_VERT,
-                include_bytes!("shaders/compose_single.frag.spv"),
-            ),
-            Self::SliceSimple | Self::SliceSimpleOpaque => (
-                include_bytes!("shaders/slice_simple.vert.spv"),
-                include_bytes!("shaders/slice_simple.frag.spv"),
-            ),
-            Self::SliceSimpleBatch | Self::SliceSimpleBatchOpaque => (
-                include_bytes!("shaders/slice_simple_batch.vert.spv"),
-                SLICE_SIMPLE_BATCH_FRAG,
-            ),
-            Self::Glass => (
-                include_bytes!("shaders/glass.vert.spv"),
-                include_bytes!("shaders/glass.frag.spv"),
-            ),
-            Self::GlassFlat | Self::GlassFlatOpaque => (
-                include_bytes!("shaders/glass_flat.vert.spv"),
-                include_bytes!("shaders/glass_flat.frag.spv"),
-            ),
-            Self::Blur => (BLUR_VERT, include_bytes!("shaders/blur.frag.spv")),
-            Self::Downsample => (BLUR_VERT, include_bytes!("shaders/downsample.frag.spv")),
-            Self::WindowGlass | Self::WindowGlassOpaque => (
-                WINDOW_GLASS_VERT,
-                include_bytes!("shaders/window_glass.frag.spv"),
-            ),
-            Self::WindowGlassFlat | Self::WindowGlassFlatOpaque => (
-                include_bytes!("shaders/window_glass_flat.vert.spv"),
-                include_bytes!("shaders/window_glass_flat.frag.spv"),
-            ),
-            Self::ComposeLayered => (
-                include_bytes!("shaders/compose_layered.vert.spv"),
-                include_bytes!("shaders/compose_layered.frag.spv"),
-            ),
-            Self::WindowGlassLayered => (
-                include_bytes!("shaders/window_glass_layered.vert.spv"),
-                include_bytes!("shaders/window_glass_layered.frag.spv"),
-            ),
-            Self::Shape => (
-                include_bytes!("shaders/shape.vert.spv"),
-                include_bytes!("shaders/shape.frag.spv"),
-            ),
-            Self::ShapeRect | Self::ShapeRectOpaque => (
-                include_bytes!("shaders/shape_rect.vert.spv"),
-                include_bytes!("shaders/shape_rect.frag.spv"),
-            ),
-            Self::ShapeSimple => (
-                include_bytes!("shaders/shape_simple.vert.spv"),
-                include_bytes!("shaders/shape_simple.frag.spv"),
-            ),
-            Self::ShapeSimpleClipped => (
-                include_bytes!("shaders/shape_simple_clipped.vert.spv"),
-                include_bytes!("shaders/shape_simple_clipped.frag.spv"),
-            ),
-            Self::ShapePath => (
-                SHAPE_PATH_VERT,
-                include_bytes!("shaders/shape_path.frag.spv"),
-            ),
-            Self::ShapePathClipped => (
-                SHAPE_PATH_VERT,
-                include_bytes!("shaders/shape_path_clipped.frag.spv"),
-            ),
-            Self::DirectTex => (
-                include_bytes!("shaders/direct_tex.vert.spv"),
-                include_bytes!("shaders/direct_tex.frag.spv"),
-            ),
-            Self::DirectTexImage => (
-                include_bytes!("shaders/direct_tex_image.vert.spv"),
-                SLICE_SIMPLE_BATCH_FRAG,
-            ),
-            Self::DirectTexGlyph => (
-                include_bytes!("shaders/direct_tex_glyph.vert.spv"),
-                include_bytes!("shaders/direct_tex_glyph.frag.spv"),
-            ),
-            Self::DirectTexBlur => (
-                DIRECT_TEX_BLUR_VERT,
-                include_bytes!("shaders/direct_tex_blur.frag.spv"),
-            ),
-            Self::DirectTexBlurClipped => (
-                DIRECT_TEX_BLUR_VERT,
-                include_bytes!("shaders/direct_tex_blur_clipped.frag.spv"),
-            ),
+macro_rules! define_programs {
+    ($(
+        $(#[$meta:meta])*
+        $variant:ident => ($vert:literal, $frag:literal, $topo:ident, $blend:expr),
+    )*) => {
+        /// The composer's graphics shader programs.
+        #[repr(usize)]
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+        pub(super) enum Program {
+            $(
+                $(#[$meta])*
+                $variant,
+            )*
         }
-    }
+
+        impl Program {
+            const COUNT: usize = 0 $(+ { let _ = Self::$variant; 1 })*;
+            pub(super) const ALL: [Self; Self::COUNT] = [$(Self::$variant,)*];
+
+            fn spec(self) -> ProgramSpec {
+                match self {
+                    $(
+                        Self::$variant => ProgramSpec {
+                            vert_name: $vert,
+                            vert_spv: include_bytes!(concat!("shaders/", $vert, ".spv")),
+                            frag_name: $frag,
+                            frag_spv: include_bytes!(concat!("shaders/", $frag, ".spv")),
+                            topology: vk::PrimitiveTopology::$topo,
+                            blend: $blend,
+                        },
+                    )*
+                }
+            }
+        }
+    };
+}
+
+define_programs! {
+    /// Slices, client textures and windows.
+    Compose => ("compose.vert", "compose.frag", TRIANGLE_STRIP, true),
+    /// Single-instance `Compose`: reads `draws[pass.draw]` in the preamble.
+    ComposeSingle => ("window_glass.vert", "compose_single.frag", TRIANGLE_STRIP, true),
+    /// Unclipped, ungraded single-instance slice or texture draw.
+    SliceSimple => ("slice_simple.vert", "slice_simple.frag", TRIANGLE_STRIP, true),
+    /// `SliceSimple` with blending disabled for full-opacity opaque clients.
+    SliceSimpleOpaque => ("slice_simple.vert", "slice_simple.frag", TRIANGLE_STRIP, false),
+    /// Unclipped, ungraded multi-instance slice or texture batch.
+    SliceSimpleBatch => ("slice_simple_batch.vert", "slice_simple_batch.frag", TRIANGLE_STRIP, true),
+    /// `SliceSimpleBatch` with blending disabled for full-opacity opaque clients.
+    SliceSimpleBatchOpaque => ("slice_simple_batch.vert", "slice_simple_batch.frag", TRIANGLE_STRIP, false),
+    /// A material's frost, plain or as glass.
+    Glass => ("glass.vert", "glass.frag", TRIANGLE_STRIP, true),
+    /// Unclipped plain blur or flat interior of an axis-aligned glass surface.
+    GlassFlat => ("glass_flat.vert", "glass_flat.frag", TRIANGLE_STRIP, true),
+    /// `GlassFlat` with blending disabled for full-opacity glass interiors.
+    GlassFlatOpaque => ("glass_flat.vert", "glass_flat.frag", TRIANGLE_STRIP, false),
+    /// One direction of the frost's Gaussian; renders frost images.
+    Blur => ("blur.vert", "blur.frag", TRIANGLE_LIST, false),
+    /// Multi-level box downsample from the target into a frost's final level.
+    Downsample => ("blur.vert", "downsample.frag", TRIANGLE_LIST, false),
+    /// A window over its material: the client and the frost in one draw.
+    WindowGlass => ("window_glass.vert", "window_glass.frag", TRIANGLE_STRIP, true),
+    /// `WindowGlass` with blending disabled when output alpha is guaranteed 1.
+    WindowGlassOpaque => ("window_glass.vert", "window_glass.frag", TRIANGLE_STRIP, false),
+    /// Flat-interior fast path for an unclipped, ungraded translucent window.
+    WindowGlassFlat => ("window_glass_flat.vert", "window_glass_flat.frag", TRIANGLE_STRIP, true),
+    /// `WindowGlassFlat` with blending disabled when output alpha is guaranteed 1.
+    WindowGlassFlatOpaque => ("window_glass_flat.vert", "window_glass_flat.frag", TRIANGLE_STRIP, false),
+    /// `Compose` for a native window drawn from its layers (`Layers`).
+    ComposeLayered => ("compose_layered.vert", "compose_layered.frag", TRIANGLE_STRIP, true),
+    /// `WindowGlass` for a native window drawn from its layers.
+    WindowGlassLayered => ("window_glass_layered.vert", "window_glass_layered.frag", TRIANGLE_STRIP, true),
+    /// Direct-draw analytical SDF shapes, gradients, and blurred RRect shadows.
+    Shape => ("shape.vert", "shape.frag", TRIANGLE_STRIP, true),
+    /// Minimal 1-varying shader for unclipped, pixel-aligned solid filled rects.
+    ShapeRect => ("shape_rect.vert", "shape_rect.frag", TRIANGLE_STRIP, true),
+    /// `ShapeRect` with blending disabled for full-opacity solid filled rects.
+    ShapeRectOpaque => ("shape_rect.vert", "shape_rect.frag", TRIANGLE_STRIP, false),
+    /// Zero-SSBO, zero-clip fast path for unclipped solid rect/rrect/circle/oval shapes.
+    ShapeSimple => ("shape_simple.vert", "shape_simple.frag", TRIANGLE_STRIP, true),
+    /// Zero-SSBO fast path for solid rect/rrect/circle/oval shapes with one
+    /// axis-aligned ClipRect/ClipRRect passed in flat varyings.
+    ShapeSimpleClipped => ("shape_simple_clipped.vert", "shape_simple_clipped.frag", TRIANGLE_STRIP, true),
+    /// Zero-SSBO, zero-clip fast path for unclipped filled polygon paths.
+    ShapePath => ("shape_path.vert", "shape_path.frag", TRIANGLE_STRIP, true),
+    /// Zero-SSBO fast path for clipped filled polygon paths.
+    ShapePathClipped => ("shape_path.vert", "shape_path_clipped.frag", TRIANGLE_STRIP, true),
+    /// Direct-draw single-tap textured quads: clipped images/glyphs or fractional edges.
+    DirectTex => ("direct_tex.vert", "direct_tex.frag", TRIANGLE_STRIP, true),
+    /// Zero-SSBO, zero-clip fast path for unclipped integer-aligned RGBA images.
+    DirectTexImage => ("direct_tex_image.vert", "slice_simple_batch.frag", TRIANGLE_STRIP, true),
+    /// Zero-SSBO, zero-clip fast path for unclipped crisp alpha/color glyphs.
+    DirectTexGlyph => ("direct_tex_glyph.vert", "direct_tex_glyph.frag", TRIANGLE_STRIP, true),
+    /// Dedicated 5x5 bilinearly-paired Gaussian shader for unclipped blurred text shadows.
+    DirectTexBlur => ("direct_tex_blur.vert", "direct_tex_blur.frag", TRIANGLE_STRIP, true),
+    /// Dedicated 5x5 bilinearly-paired Gaussian shader for clipped blurred text shadows.
+    DirectTexBlurClipped => ("direct_tex_blur.vert", "direct_tex_blur_clipped.frag", TRIANGLE_STRIP, true),
 }
 
 const _: () = {
@@ -519,21 +431,34 @@ fn query_modifiers(
         .collect()
 }
 
+fn has_extension(extensions: &[vk::ExtensionProperties], name: &CStr) -> bool {
+    extensions.iter().any(|extension| {
+        extension
+            .extension_name_as_c_str()
+            .is_ok_and(|own| own == name)
+    })
+}
+
+fn sampler_info(filter: vk::Filter) -> vk::SamplerCreateInfo<'static> {
+    vk::SamplerCreateInfo::default()
+        .mag_filter(filter)
+        .min_filter(filter)
+        .mipmap_mode(vk::SamplerMipmapMode::NEAREST)
+        .address_mode_u(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+        .address_mode_v(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+        .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+        .max_lod(0.0)
+}
+
 /// Whether `physical` is the GPU behind the DRM node `device_number`, and
 /// its API version when it is.
 fn drm_node_version(
     instance: &ash::Instance,
     physical: vk::PhysicalDevice,
     device_number: libc::dev_t,
+    extensions: &[vk::ExtensionProperties],
 ) -> Option<u32> {
-    // SAFETY: the device belongs to this instance.
-    let extensions =
-        unsafe { instance.enumerate_device_extension_properties(physical) }.unwrap_or_default();
-    if !extensions.iter().any(|extension| {
-        extension
-            .extension_name_as_c_str()
-            .is_ok_and(|own| own == ash::ext::physical_device_drm::NAME)
-    }) {
+    if !has_extension(extensions, ash::ext::physical_device_drm::NAME) {
         return None;
     }
     let mut drm = vk::PhysicalDeviceDrmPropertiesEXT::default();
@@ -573,9 +498,12 @@ pub(super) fn sampled_client_formats(
     let instance = &owner.instance;
     // SAFETY: the instance is live.
     let physicals = unsafe { instance.enumerate_physical_devices() }.unwrap_or_default();
-    let physical = physicals
-        .into_iter()
-        .find(|&physical| drm_node_version(instance, physical, device_number).is_some());
+    let physical = physicals.into_iter().find(|&physical| {
+        // SAFETY: the device belongs to this instance.
+        let extensions =
+            unsafe { instance.enumerate_device_extension_properties(physical) }.unwrap_or_default();
+        drm_node_version(instance, physical, device_number, &extensions).is_some()
+    });
     let filtered = physical.map(|physical| {
         let mut support: HashMap<vk::Format, Vec<ModifierSupport>> = HashMap::new();
         formats
@@ -620,6 +548,10 @@ pub(super) struct GpuInner {
     memory: vk::PhysicalDeviceMemoryProperties,
     /// The largest storage buffer range a descriptor may name.
     max_storage_range: u64,
+    /// Largest 2D image dimension (`limits.max_image_dimension2_d`).
+    max_image_2d: u32,
+    /// Largest framebuffer dimensions (`limits.max_framebuffer_{width,height}`).
+    max_framebuffer: (u32, u32),
     /// The layered programs fit the GPU: it passes their varyings from
     /// the vertex to the fragment shader (`LAYERED_COMPONENTS`).
     layered: bool,
@@ -707,27 +639,24 @@ impl Drop for GpuInner {
     }
 }
 
-fn device_number(fd: RawFd) -> Result<libc::dev_t> {
+fn fstat(fd: RawFd, what: &str) -> Result<libc::stat> {
     // SAFETY: fstat writes into a valid out-pointer for a live descriptor.
     let mut stat = unsafe { std::mem::zeroed::<libc::stat>() };
     if unsafe { libc::fstat(fd, &mut stat) } != 0 {
         return Err(format!(
-            "Stagecraft render node: {}",
+            "Stagecraft {what}: {}",
             std::io::Error::last_os_error()
         ));
     }
-    Ok(stat.st_rdev)
+    Ok(stat)
+}
+
+fn device_number(fd: RawFd) -> Result<libc::dev_t> {
+    Ok(fstat(fd, "render node")?.st_rdev)
 }
 
 fn file_identity(fd: BorrowedFd<'_>) -> Result<(libc::dev_t, libc::ino_t)> {
-    // SAFETY: as above.
-    let mut stat = unsafe { std::mem::zeroed::<libc::stat>() };
-    if unsafe { libc::fstat(fd.as_raw_fd(), &mut stat) } != 0 {
-        return Err(format!(
-            "Stagecraft DMA-BUF: {}",
-            std::io::Error::last_os_error()
-        ));
-    }
+    let stat = fstat(fd.as_raw_fd(), "DMA-BUF")?;
     Ok((stat.st_dev, stat.st_ino))
 }
 
@@ -736,8 +665,6 @@ fn duplicate(fd: BorrowedFd<'_>) -> Result<OwnedFd> {
         .map_err(|error| format!("Stagecraft could not duplicate a descriptor: {error}"))
 }
 
-/// The composer's GPU. Cloning shares it.
-#[derive(Clone)]
 /// What the allocator holds (`Gpu::memory_report`).
 #[derive(Default)]
 pub(super) struct MemoryReport {
@@ -749,6 +676,8 @@ pub(super) struct MemoryReport {
     pub(super) kinds: Vec<(String, u64)>,
 }
 
+/// The composer's GPU. Cloning shares it.
+#[derive(Clone)]
 pub(super) struct Gpu(pub(super) Arc<GpuInner>);
 
 impl Gpu {
@@ -851,17 +780,14 @@ impl Gpu {
             // SAFETY: the device belongs to this instance.
             let extensions = unsafe { instance.enumerate_device_extension_properties(physical) }
                 .unwrap_or_default();
-            let has = |name: &CStr| {
-                extensions.iter().any(|extension| {
-                    extension
-                        .extension_name_as_c_str()
-                        .is_ok_and(|own| own == name)
-                })
-            };
-            let Some(api_version) = drm_node_version(instance, physical, device_number) else {
+            let Some(api_version) =
+                drm_node_version(instance, physical, device_number, &extensions)
+            else {
                 continue;
             };
-            if api_version < vk::API_VERSION_1_3 || required.iter().any(|name| !has(name)) {
+            if api_version < vk::API_VERSION_1_3
+                || required.iter().any(|name| !has_extension(&extensions, name))
+            {
                 return Err(
                     "Vulkan composer GPU lacks Vulkan 1.3 or DMA-BUF, modifier, FOREIGN, \
                      push-descriptor or semaphore-fd support"
@@ -879,10 +805,10 @@ impl Gpu {
             else {
                 return Err("Stagecraft GPU has no graphics queue".into());
             };
-            matched = Some((physical, family as u32));
+            matched = Some((physical, family as u32, extensions));
             break;
         }
-        let Some((physical, family)) = matched else {
+        let Some((physical, family, extensions)) = matched else {
             return Err("Stagecraft found no Vulkan device for the render node".into());
         };
         let mut features13 = vk::PhysicalDeviceVulkan13Features::default()
@@ -891,36 +817,30 @@ impl Gpu {
         let mut device_extensions: Vec<&'static CStr> = required.to_vec();
         // Impeller enables what the hardware has of these and assumes the
         // embedder did the same.
-        // SAFETY: a query on a device of this instance.
-        let extensions =
-            unsafe { instance.enumerate_device_extension_properties(physical) }.unwrap_or_default();
-        if !extensions.iter().any(|ext| {
-            ext.extension_name_as_c_str()
-                .is_ok_and(|own| own == ash::khr::swapchain::NAME)
-        }) {
+        if !has_extension(&extensions, ash::khr::swapchain::NAME) {
             return Err("Vulkan shell needs VK_KHR_swapchain".into());
         }
         device_extensions.push(ash::khr::swapchain::NAME);
-        let reports = extensions.iter().any(|ext| {
-            ext.extension_name_as_c_str()
-                .is_ok_and(|own| own == ash::ext::device_memory_report::NAME)
-        });
+        let reports = has_extension(&extensions, ash::ext::device_memory_report::NAME);
         let mut supported11 = vk::PhysicalDeviceVulkan11Features::default();
         let mut supported_reports = vk::PhysicalDeviceDeviceMemoryReportFeaturesEXT::default();
         let mut supported = vk::PhysicalDeviceFeatures2::default().push_next(&mut supported11);
         if reports {
             supported = supported.push_next(&mut supported_reports);
         }
-        // SAFETY: a query on a Vulkan 1.3 device of this instance.
-        unsafe { instance.get_physical_device_features2(physical, &mut supported) };
+        // SAFETY: queries on a Vulkan 1.3 device of this instance.
+        let (memory, properties) = unsafe {
+            instance.get_physical_device_features2(physical, &mut supported);
+            (
+                instance.get_physical_device_memory_properties(physical),
+                instance.get_physical_device_properties(physical),
+            )
+        };
         let base = supported.features;
         // The driver reports every memory object to the ledger, for the
         // log's memory breakdown (memory_ledger.rs).
-        let ledger = (reports && supported_reports.device_memory_report == vk::TRUE).then(|| {
-            // SAFETY: a query on a device of this instance.
-            let memory = unsafe { instance.get_physical_device_memory_properties(physical) };
-            Box::new(MemoryLedger::new(&memory))
-        });
+        let ledger = (reports && supported_reports.device_memory_report == vk::TRUE)
+            .then(|| Box::new(MemoryLedger::new(&memory)));
         if ledger.is_some() {
             device_extensions.push(ash::ext::device_memory_report::NAME);
         }
@@ -961,14 +881,9 @@ impl Gpu {
         // SAFETY: extensions and features were checked above.
         let device = unsafe { instance.create_device(physical, &create, None) }
             .map_err(|e| vk_error("create device", e))?;
-        // SAFETY: queries with a validated family.
-        let (memory, queue, limits) = unsafe {
-            (
-                instance.get_physical_device_memory_properties(physical),
-                device.get_device_queue(family, 0),
-                instance.get_physical_device_properties(physical).limits,
-            )
-        };
+        // SAFETY: query with a validated family.
+        let queue = unsafe { device.get_device_queue(family, 0) };
+        let limits = properties.limits;
         if let Err(error) = shell_queue::install(&owner.entry, instance.handle()) {
             // SAFETY: nothing was created from the device yet.
             unsafe { device.destroy_device(None) };
@@ -987,6 +902,8 @@ impl Gpu {
             family,
             memory,
             max_storage_range: u64::from(limits.max_storage_buffer_range),
+            max_image_2d: limits.max_image_dimension2_d,
+            max_framebuffer: (limits.max_framebuffer_width, limits.max_framebuffer_height),
             layered: limits
                 .max_vertex_output_components
                 .min(limits.max_fragment_input_components)
@@ -1026,13 +943,6 @@ impl Gpu {
             })
             .map_err(|e| format!("Stagecraft allocator: {e}"))?,
         ));
-        // SAFETY: the name is a NUL-terminated array of the live device.
-        let properties = unsafe {
-            inner
-                .vulkan
-                .instance
-                .get_physical_device_properties(physical)
-        };
         tracing::info!(
             device = %properties.device_name_as_c_str().map(|name| name.to_string_lossy()).unwrap_or_default(),
             drm_major = libc::major(device_number),
@@ -1041,6 +951,15 @@ impl Gpu {
             "Stagecraft initialized; the shell renders with Vulkan"
         );
         Ok(Self(Arc::new(inner)))
+    }
+
+    /// Blocks until the shared queue is idle. Failure paths only.
+    pub(super) fn wait_queue_idle(&self) {
+        let _queue = shell_queue::lock();
+        // SAFETY: the queue is used behind the shared lock.
+        if let Err(error) = unsafe { self.0.device.queue_wait_idle(self.0.queue) } {
+            tracing::error!(%error, "could not wait for Stagecraft's queue");
+        }
     }
 
     /// The device as the engine's Vulkan renderer takes it.
@@ -1075,32 +994,84 @@ pub struct ShellDevice {
 }
 
 impl GpuInner {
-    fn create_objects(&mut self) -> Result<()> {
+    /// Creates an image push-descriptor set layout (optionally with an
+    /// immutable sampler at binding 0) and the pipeline layout pairing it with
+    /// `self.draws_layout` and the shared push-constant range.
+    ///
+    /// # Safety
+    /// `self.device` and `self.draws_layout` are live.
+    unsafe fn create_image_pipeline_layout(
+        &self,
+        immutable: Option<&[vk::Sampler]>,
+    ) -> std::result::Result<(vk::DescriptorSetLayout, vk::PipelineLayout), vk::Result> {
         let d = &self.device;
+        let bindings = image_bindings(immutable);
+        // SAFETY: upheld by caller.
+        unsafe {
+            let image_layout = d.create_descriptor_set_layout(
+                &vk::DescriptorSetLayoutCreateInfo::default()
+                    .flags(vk::DescriptorSetLayoutCreateFlags::PUSH_DESCRIPTOR_KHR)
+                    .bindings(&bindings),
+                None,
+            )?;
+            let sets = [self.draws_layout, image_layout];
+            let constants = [vk::PushConstantRange::default()
+                .stage_flags(vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT)
+                .size(std::mem::size_of::<BlurPass>() as u32)];
+            match d.create_pipeline_layout(
+                &vk::PipelineLayoutCreateInfo::default()
+                    .set_layouts(&sets)
+                    .push_constant_ranges(&constants),
+                None,
+            ) {
+                Ok(layout) => Ok((image_layout, layout)),
+                Err(err) => {
+                    d.destroy_descriptor_set_layout(image_layout, None);
+                    Err(err)
+                }
+            }
+        }
+    }
+
+    /// Temporarily imports a sync_file `fd` into `semaphore` and returns the
+    /// submit info that waits on it across all commands.
+    ///
+    /// # Safety
+    /// `semaphore` belongs to `self.device` and is not currently in use.
+    unsafe fn import_wait_semaphore(
+        &self,
+        semaphore: vk::Semaphore,
+        fd: OwnedFd,
+        what: &str,
+    ) -> Result<vk::SemaphoreSubmitInfo<'static>> {
+        // SAFETY: upheld by caller; a temporary import consumes the fd on success.
+        unsafe {
+            self.semaphore_fd.import_semaphore_fd(
+                &vk::ImportSemaphoreFdInfoKHR::default()
+                    .semaphore(semaphore)
+                    .flags(vk::SemaphoreImportFlags::TEMPORARY)
+                    .handle_type(vk::ExternalSemaphoreHandleTypeFlags::SYNC_FD)
+                    .fd(fd.as_raw_fd()),
+            )
+        }
+        .map_err(|e| vk_error(what, e))?;
+        let _ = fd.into_raw_fd();
+        Ok(vk::SemaphoreSubmitInfo::default()
+            .semaphore(semaphore)
+            .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS))
+    }
+
+    fn create_objects(&mut self) -> Result<()> {
         let stages = vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT;
-        let records = |binding: u32| {
+        // Draws, glass records, clips, path clip edges, direct-draw shapes,
+        // gradient stops, direct-draw textured quads.
+        let draws: [_; 7] = std::array::from_fn(|binding| {
             vk::DescriptorSetLayoutBinding::default()
-                .binding(binding)
+                .binding(binding as u32)
                 .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
                 .descriptor_count(1)
                 .stage_flags(stages)
-        };
-        // Draws, glass records, clips, path clip edges, direct-draw shapes,
-        // gradient stops, direct-draw textured quads.
-        let draws = [
-            records(0),
-            records(1),
-            records(2),
-            records(3),
-            records(4),
-            records(5),
-            records(6),
-        ];
-        // The sampled image; a window over its material also samples its
-        // frost (binding 1, pushed only for that program); binding 2 is the
-        // client's look; binding 3 holds a layered window's further layers
-        // (pushed only for the layered programs).
-        let image = image_bindings(None);
+        });
         let code = |bytes: &[u8]| -> Vec<u32> {
             bytes
                 .chunks_exact(4)
@@ -1110,36 +1081,23 @@ impl GpuInner {
         // SAFETY: valid create infos on the live device; results are stored
         // in self, which destroys them.
         unsafe {
-            self.draws_layout = d
+            self.draws_layout = self
+                .device
                 .create_descriptor_set_layout(
                     &vk::DescriptorSetLayoutCreateInfo::default().bindings(&draws),
                     None,
                 )
                 .map_err(|e| vk_error("draw set layout", e))?;
-            self.image_layout = d
-                .create_descriptor_set_layout(
-                    &vk::DescriptorSetLayoutCreateInfo::default()
-                        .flags(vk::DescriptorSetLayoutCreateFlags::PUSH_DESCRIPTOR_KHR)
-                        .bindings(&image),
-                    None,
-                )
-                .map_err(|e| vk_error("image set layout", e))?;
-            let sets = [self.draws_layout, self.image_layout];
-            let constants = [vk::PushConstantRange::default()
-                .stage_flags(vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT)
-                .size(std::mem::size_of::<BlurPass>() as u32)];
-            self.layout = d
-                .create_pipeline_layout(
-                    &vk::PipelineLayoutCreateInfo::default()
-                        .set_layouts(&sets)
-                        .push_constant_ranges(&constants),
-                    None,
-                )
+            let (image_layout, layout) = self
+                .create_image_pipeline_layout(None)
                 .map_err(|e| vk_error("pipeline layout", e))?;
+            self.image_layout = image_layout;
+            self.layout = layout;
+            let d = &self.device;
             let unique = &mut self.unique_modules;
-            let mut by_ptr: HashMap<*const u8, vk::ShaderModule> = HashMap::new();
-            let mut module = |bytes: &'static [u8]| -> Result<vk::ShaderModule> {
-                if let Some(&existing) = by_ptr.get(&bytes.as_ptr()) {
+            let mut by_name: HashMap<&'static str, vk::ShaderModule> = HashMap::new();
+            let mut module = |name: &'static str, bytes: &'static [u8]| -> Result<vk::ShaderModule> {
+                if let Some(&existing) = by_name.get(name) {
                     return Ok(existing);
                 }
                 let created = d
@@ -1148,14 +1106,14 @@ impl GpuInner {
                         None,
                     )
                     .map_err(|e| vk_error("shader", e))?;
-                by_ptr.insert(bytes.as_ptr(), created);
+                by_name.insert(name, created);
                 unique.push(created);
                 Ok(created)
             };
             for program in Program::ALL {
-                let (vertex, fragment) = program.spirv();
-                let v = module(vertex)?;
-                let f = module(fragment)?;
+                let spec = program.spec();
+                let v = module(spec.vert_name, spec.vert_spv)?;
+                let f = module(spec.frag_name, spec.frag_spv)?;
                 self.modules[program as usize] = (v, f);
             }
             for (index, filter) in [vk::Filter::NEAREST, vk::Filter::LINEAR]
@@ -1163,17 +1121,7 @@ impl GpuInner {
                 .enumerate()
             {
                 self.samplers[index] = d
-                    .create_sampler(
-                        &vk::SamplerCreateInfo::default()
-                            .mag_filter(filter)
-                            .min_filter(filter)
-                            .mipmap_mode(vk::SamplerMipmapMode::NEAREST)
-                            .address_mode_u(vk::SamplerAddressMode::CLAMP_TO_EDGE)
-                            .address_mode_v(vk::SamplerAddressMode::CLAMP_TO_EDGE)
-                            .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE)
-                            .max_lod(0.0),
-                        None,
-                    )
+                    .create_sampler(&sampler_info(filter), None)
                     .map_err(|e| vk_error("sampler", e))?;
             }
             self.command_pool = d
@@ -1242,14 +1190,9 @@ impl GpuInner {
         ];
         let vertex_input = vk::PipelineVertexInputStateCreateInfo::default();
         // Quads are 4-vertex strips; the frost passes draw one fullscreen triangle.
-        let frost_pass = matches!(program, Program::Blur | Program::Downsample);
-        let assembly = vk::PipelineInputAssemblyStateCreateInfo::default().topology(
-            if frost_pass {
-                vk::PrimitiveTopology::TRIANGLE_LIST
-            } else {
-                vk::PrimitiveTopology::TRIANGLE_STRIP
-            },
-        );
+        let spec = program.spec();
+        let assembly =
+            vk::PipelineInputAssemblyStateCreateInfo::default().topology(spec.topology);
         let viewport = vk::PipelineViewportStateCreateInfo::default()
             .viewport_count(1)
             .scissor_count(1);
@@ -1261,18 +1204,7 @@ impl GpuInner {
             .rasterization_samples(vk::SampleCountFlags::TYPE_1);
         // Premultiplied source over; frost passes and opaque glass paths replace.
         let blend = [vk::PipelineColorBlendAttachmentState::default()
-            .blend_enable(
-                !frost_pass
-                    && !matches!(
-                        program,
-                        Program::SliceSimpleOpaque
-                            | Program::SliceSimpleBatchOpaque
-                            | Program::GlassFlatOpaque
-                            | Program::WindowGlassOpaque
-                            | Program::WindowGlassFlatOpaque
-                            | Program::ShapeRectOpaque
-                    ),
-            )
+            .blend_enable(spec.blend)
             .src_color_blend_factor(vk::BlendFactor::ONE)
             .dst_color_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
             .color_blend_op(vk::BlendOp::ADD)
@@ -1342,36 +1274,12 @@ impl GpuInner {
                 ycbcr.conversion = d.create_sampler_ycbcr_conversion(&create, None)?;
                 let mut info =
                     vk::SamplerYcbcrConversionInfo::default().conversion(ycbcr.conversion);
-                ycbcr.sampler = d.create_sampler(
-                    &vk::SamplerCreateInfo::default()
-                        .mag_filter(key.filter)
-                        .min_filter(key.filter)
-                        .mipmap_mode(vk::SamplerMipmapMode::NEAREST)
-                        .address_mode_u(vk::SamplerAddressMode::CLAMP_TO_EDGE)
-                        .address_mode_v(vk::SamplerAddressMode::CLAMP_TO_EDGE)
-                        .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE)
-                        .max_lod(0.0)
-                        .push_next(&mut info),
-                    None,
-                )?;
+                ycbcr.sampler =
+                    d.create_sampler(&sampler_info(key.filter).push_next(&mut info), None)?;
                 let samplers = [ycbcr.sampler];
-                let bindings = image_bindings(Some(&samplers));
-                ycbcr.image_layout = d.create_descriptor_set_layout(
-                    &vk::DescriptorSetLayoutCreateInfo::default()
-                        .flags(vk::DescriptorSetLayoutCreateFlags::PUSH_DESCRIPTOR_KHR)
-                        .bindings(&bindings),
-                    None,
-                )?;
-                let sets = [self.draws_layout, ycbcr.image_layout];
-                let constants = [vk::PushConstantRange::default()
-                    .stage_flags(vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT)
-                    .size(std::mem::size_of::<BlurPass>() as u32)];
-                ycbcr.layout = d.create_pipeline_layout(
-                    &vk::PipelineLayoutCreateInfo::default()
-                        .set_layouts(&sets)
-                        .push_constant_ranges(&constants),
-                    None,
-                )?;
+                let (image_layout, layout) = self.create_image_pipeline_layout(Some(&samplers))?;
+                ycbcr.image_layout = image_layout;
+                ycbcr.layout = layout;
                 Ok(())
             })()
         };
@@ -1545,6 +1453,30 @@ pub struct Image {
 }
 
 impl Image {
+    fn new_blank(
+        gpu: &Arc<GpuInner>,
+        image: vk::Image,
+        format: vk::Format,
+        size: (u32, u32),
+        sampled_layout: vk::ImageLayout,
+    ) -> Self {
+        Self {
+            gpu: Arc::clone(gpu),
+            image,
+            memory: vk::DeviceMemory::null(),
+            allocation: None,
+            view: vk::ImageView::null(),
+            format,
+            size,
+            sampled_layout,
+            external: false,
+            copyable: false,
+            opaque: false,
+            ycbcr: None,
+            borrowed_release: None,
+        }
+    }
+
     /// The bytes its allocation takes in the allocator's blocks; zero for
     /// an imported image.
     pub(super) fn allocated_bytes(&self) -> u64 {
@@ -1603,21 +1535,16 @@ impl Gpu {
         ctx: *mut std::ffi::c_void,
     ) -> Arc<Image> {
         use ash::vk::Handle;
-        Arc::new(Image {
-            gpu: Arc::clone(&self.0),
-            image: vk::Image::from_raw(image_raw),
-            memory: vk::DeviceMemory::null(),
-            allocation: None,
-            view: vk::ImageView::from_raw(view_raw),
-            format: vk::Format::from_raw(format_raw as i32),
+        let mut image = Image::new_blank(
+            &self.0,
+            vk::Image::from_raw(image_raw),
+            vk::Format::from_raw(format_raw as i32),
             size,
-            sampled_layout: vk::ImageLayout::from_raw(layout_raw as i32),
-            external: false,
-            copyable: false,
-            opaque: false,
-            ycbcr: None,
-            borrowed_release: Some(BorrowedRelease { release, ctx }),
-        })
+            vk::ImageLayout::from_raw(layout_raw as i32),
+        );
+        image.view = vk::ImageView::from_raw(view_raw);
+        image.borrowed_release = Some(BorrowedRelease { release, ctx });
+        Arc::new(image)
     }
 
     /// Whether a frame's record buffer can hold these records: each region
@@ -1755,21 +1682,16 @@ impl Gpu {
         let d = &gpu.device;
         // SAFETY: the modifier, plane count and extent were validated above.
         let image = unsafe { d.create_image(&create, None) }.map_err(|e| vk_error("image", e))?;
-        let mut imported = Image {
-            gpu: Arc::clone(gpu),
+        let mut imported = Image::new_blank(
+            gpu,
             image,
-            memory: vk::DeviceMemory::null(),
-            allocation: None,
-            view: vk::ImageView::null(),
-            format: vk_format,
-            size: (width, height),
-            sampled_layout: vk::ImageLayout::GENERAL,
-            external: true,
-            copyable,
-            opaque: opaque && usage == Usage::Sampled,
-            ycbcr: None,
-            borrowed_release: None,
-        };
+            vk_format,
+            (width, height),
+            vk::ImageLayout::GENERAL,
+        );
+        imported.external = true;
+        imported.copyable = copyable;
+        imported.opaque = opaque && usage == Usage::Sampled;
         // SAFETY: queries on live objects.
         let requirements = unsafe { d.get_image_memory_requirements(image) };
         let mut fd_properties = vk::MemoryFdPropertiesKHR::default();
@@ -1801,7 +1723,7 @@ impl Gpu {
         // SAFETY: the memory was allocated for this image.
         unsafe { d.bind_image_memory(image, imported.memory, 0) }
             .map_err(|e| vk_error("bind memory", e))?;
-        if yuv.is_ok() {
+        let mut ycbcr_info = if yuv.is_ok() {
             let swapped = format.code == Fourcc::Yvu420;
             let ycbcr = gpu.ycbcr(ycbcr_key(
                 vk_format,
@@ -1811,26 +1733,17 @@ impl Gpu {
                 swapped,
             ))?;
             imported.ycbcr = Some(ycbcr);
-            // A converted view keeps identity components: the conversion
-            // gives alpha one.
-            let mut info = vk::SamplerYcbcrConversionInfo::default().conversion(ycbcr.conversion);
-            let view = vk::ImageViewCreateInfo::default()
-                .image(image)
-                .view_type(vk::ImageViewType::TYPE_2D)
-                .format(vk_format)
-                .subresource_range(color_range())
-                .push_next(&mut info);
-            // SAFETY: a view of the bound image through its conversion.
-            imported.view = unsafe { d.create_image_view(&view, None) }
-                .map_err(|e| vk_error("image view", e))?;
-            return Ok(Arc::new(imported));
-        }
-        let alpha = if opaque && usage == Usage::Sampled {
+            Some(vk::SamplerYcbcrConversionInfo::default().conversion(ycbcr.conversion))
+        } else {
+            None
+        };
+        // A converted view keeps identity components: the conversion gives alpha one.
+        let alpha = if yuv.is_err() && opaque && usage == Usage::Sampled {
             vk::ComponentSwizzle::ONE
         } else {
             vk::ComponentSwizzle::IDENTITY
         };
-        let view = vk::ImageViewCreateInfo::default()
+        let mut view = vk::ImageViewCreateInfo::default()
             .image(image)
             .view_type(vk::ImageViewType::TYPE_2D)
             .format(vk_format)
@@ -1841,14 +1754,15 @@ impl Gpu {
                 a: alpha,
             })
             .subresource_range(color_range());
-        // SAFETY: a view of the bound image.
+        if let Some(info) = &mut ycbcr_info {
+            view = view.push_next(info);
+        }
+        // SAFETY: a view of the bound image (with conversion when YCbCr).
         imported.view =
             unsafe { d.create_image_view(&view, None) }.map_err(|e| vk_error("image view", e))?;
         Ok(Arc::new(imported))
     }
-}
 
-impl Gpu {
     /// A device-local `FROST_FORMAT` image with `levels` mip levels; its view
     /// shows the last level, which is what frost passes render and sample.
     /// It lives in one of the allocator's shared blocks.
@@ -1902,21 +1816,13 @@ impl Gpu {
         // SAFETY: valid create info; Image's Drop destroys what was made.
         let image =
             unsafe { d.create_image(&create, None) }.map_err(|e| vk_error("private image", e))?;
-        let mut private = Image {
-            gpu: Arc::clone(gpu),
+        let mut private = Image::new_blank(
+            gpu,
             image,
-            memory: vk::DeviceMemory::null(),
-            allocation: None,
-            view: vk::ImageView::null(),
-            format: FROST_FORMAT,
+            FROST_FORMAT,
             size,
-            sampled_layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-            external: false,
-            copyable: false,
-            opaque: false,
-            ycbcr: None,
-            borrowed_release: None,
-        };
+            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+        );
         // SAFETY: queries and allocation on the live device.
         unsafe {
             let requirements = d.get_image_memory_requirements(image);
@@ -1953,9 +1859,7 @@ impl Gpu {
         }
         Ok(private)
     }
-}
 
-impl Gpu {
     /// A private transparent 1x1 image in `GENERAL`, bound where a draw
     /// samples nothing.
     pub(super) fn placeholder(&self) -> Result<Arc<Image>> {
@@ -1969,18 +1873,16 @@ impl Gpu {
         let image = placeholder.image;
         // SAFETY: recording into the one-off buffer; the image is live.
         self.one_off("placeholder clear", |d, command| unsafe {
-            let to_clear = [vk::ImageMemoryBarrier2::default()
-                .old_layout(vk::ImageLayout::UNDEFINED)
-                .new_layout(vk::ImageLayout::GENERAL)
-                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                .dst_stage_mask(vk::PipelineStageFlags2::CLEAR)
-                .dst_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
-                .image(image)
-                .subresource_range(color_range())];
-            d.cmd_pipeline_barrier2(
+            image_barriers(
+                d,
                 command,
-                &vk::DependencyInfo::default().image_memory_barriers(&to_clear),
+                &[image_barrier(
+                    image,
+                    vk::ImageLayout::UNDEFINED,
+                    vk::ImageLayout::GENERAL,
+                )
+                .dst_stage_mask(vk::PipelineStageFlags2::CLEAR)
+                .dst_access_mask(vk::AccessFlags2::TRANSFER_WRITE)],
             );
             d.cmd_clear_color_image(
                 command,
@@ -1989,20 +1891,18 @@ impl Gpu {
                 &vk::ClearColorValue { float32: [0.0; 4] },
                 &[color_range()],
             );
-            let to_sample = [vk::ImageMemoryBarrier2::default()
-                .old_layout(vk::ImageLayout::GENERAL)
-                .new_layout(vk::ImageLayout::GENERAL)
-                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            image_barriers(
+                d,
+                command,
+                &[image_barrier(
+                    image,
+                    vk::ImageLayout::GENERAL,
+                    vk::ImageLayout::GENERAL,
+                )
                 .src_stage_mask(vk::PipelineStageFlags2::CLEAR)
                 .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
                 .dst_stage_mask(vk::PipelineStageFlags2::FRAGMENT_SHADER)
-                .dst_access_mask(vk::AccessFlags2::SHADER_SAMPLED_READ)
-                .image(image)
-                .subresource_range(color_range())];
-            d.cmd_pipeline_barrier2(
-                command,
-                &vk::DependencyInfo::default().image_memory_barriers(&to_sample),
+                .dst_access_mask(vk::AccessFlags2::SHADER_SAMPLED_READ)],
             );
         })?;
         Ok(Arc::new(placeholder))
@@ -2011,15 +1911,7 @@ impl Gpu {
     /// A private RGBA8 image SHM client pixels are copied into, sampled in
     /// `GENERAL`. Its contents are undefined until the first upload.
     pub(super) fn upload_image(&self, size: (u32, u32)) -> Result<Arc<Image>> {
-        // SAFETY: a query on the live instance.
-        let largest = unsafe {
-            self.0
-                .vulkan
-                .instance
-                .get_physical_device_properties(self.0.physical)
-        }
-        .limits
-        .max_image_dimension2_d;
+        let largest = self.0.max_image_2d;
         if size.0 > largest || size.1 > largest {
             return Err(format!("Stagecraft: SHM image above {largest} pixels").into());
         }
@@ -2036,21 +1928,9 @@ impl Gpu {
     /// A merged native window's image: its layers render into it, then the
     /// frame samples it like a client buffer.
     pub(super) fn merge_image(&self, size: (u32, u32)) -> Result<Arc<Image>> {
-        // SAFETY: a query on the live instance.
-        let limits = unsafe {
-            self.0
-                .vulkan
-                .instance
-                .get_physical_device_properties(self.0.physical)
-        }
-        .limits;
         // Sampled, and drawn into as a framebuffer.
-        let width = limits
-            .max_image_dimension2_d
-            .min(limits.max_framebuffer_width);
-        let height = limits
-            .max_image_dimension2_d
-            .min(limits.max_framebuffer_height);
+        let width = self.0.max_image_2d.min(self.0.max_framebuffer.0);
+        let height = self.0.max_image_2d.min(self.0.max_framebuffer.1);
         if size.0 == 0 || size.1 == 0 || size.0 > width || size.1 > height {
             return Err(format!("Stagecraft: merged window outside {width}x{height}").into());
         }
@@ -2131,21 +2011,13 @@ impl Gpu {
         // SAFETY: valid create info; Image's Drop destroys what was made.
         let image =
             unsafe { d.create_image(&create, None) }.map_err(|e| vk_error("look image", e))?;
-        let mut look = Image {
-            gpu: Arc::clone(gpu),
+        let mut look = Image::new_blank(
+            gpu,
             image,
-            memory: vk::DeviceMemory::null(),
-            allocation: None,
-            view: vk::ImageView::null(),
             format,
-            size: (size, size),
-            sampled_layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-            external: false,
-            copyable: false,
-            opaque: false,
-            ycbcr: None,
-            borrowed_release: None,
-        };
+            (size, size),
+            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+        );
         let bytes = (texels.len() * 2) as vk::DeviceSize;
         // SAFETY: allocations on the live device; the staging buffer is
         // destroyed below, after the one-off copy completed.
@@ -2177,98 +2049,62 @@ impl Gpu {
                     None,
                 )
                 .map_err(|e| vk_error("look view", e))?;
-            let staging = d
-                .create_buffer(
-                    &vk::BufferCreateInfo::default()
-                        .size(bytes)
-                        .usage(vk::BufferUsageFlags::TRANSFER_SRC)
-                        .sharing_mode(vk::SharingMode::EXCLUSIVE),
-                    None,
-                )
-                .map_err(|e| vk_error("look staging", e))?;
-            let uploaded = (|| -> Result<()> {
-                let requirements = d.get_buffer_memory_requirements(staging);
-                let type_index = gpu
-                    .memory_type(
-                        requirements.memory_type_bits,
-                        vk::MemoryPropertyFlags::HOST_VISIBLE
-                            | vk::MemoryPropertyFlags::HOST_COHERENT,
-                    )
-                    .ok_or("Stagecraft found no host-visible memory")?;
-                let memory = d
-                    .allocate_memory(
-                        &vk::MemoryAllocateInfo::default()
-                            .allocation_size(requirements.size)
-                            .memory_type_index(type_index),
-                        None,
-                    )
-                    .map_err(|e| vk_error("look staging memory", e))?;
-                let copied = (|| -> Result<()> {
-                    d.bind_buffer_memory(staging, memory, 0)
-                        .map_err(|e| vk_error("bind look staging", e))?;
-                    let mapped = d
-                        .map_memory(memory, 0, bytes, vk::MemoryMapFlags::empty())
-                        .map_err(|e| vk_error("map look staging", e))?;
-                    let halves = std::slice::from_raw_parts_mut(mapped.cast::<u16>(), texels.len());
-                    for (half, texel) in halves.iter_mut().zip(texels) {
-                        *half = f16_bits(*texel);
-                    }
-                    d.unmap_memory(memory);
-                    self.one_off("look upload", |d, command| {
-                        let to_copy = [vk::ImageMemoryBarrier2::default()
-                            .old_layout(vk::ImageLayout::UNDEFINED)
-                            .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
-                            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                            .dst_stage_mask(vk::PipelineStageFlags2::COPY)
-                            .dst_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
-                            .image(image)
-                            .subresource_range(color_range())];
-                        d.cmd_pipeline_barrier2(
-                            command,
-                            &vk::DependencyInfo::default().image_memory_barriers(&to_copy),
-                        );
-                        d.cmd_copy_buffer_to_image(
-                            command,
-                            staging,
-                            image,
-                            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                            &[vk::BufferImageCopy::default()
-                                .image_subresource(vk::ImageSubresourceLayers {
-                                    aspect_mask: vk::ImageAspectFlags::COLOR,
-                                    mip_level: 0,
-                                    base_array_layer: 0,
-                                    layer_count: 1,
-                                })
-                                .image_extent(vk::Extent3D {
-                                    width: size,
-                                    height: size,
-                                    depth: size,
-                                })],
-                        );
-                        let to_sample = [vk::ImageMemoryBarrier2::default()
-                            .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
-                            .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
-                            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                            .src_stage_mask(vk::PipelineStageFlags2::COPY)
-                            .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
-                            .dst_stage_mask(vk::PipelineStageFlags2::FRAGMENT_SHADER)
-                            .dst_access_mask(vk::AccessFlags2::SHADER_SAMPLED_READ)
-                            .image(image)
-                            .subresource_range(color_range())];
-                        d.cmd_pipeline_barrier2(
-                            command,
-                            &vk::DependencyInfo::default().image_memory_barriers(&to_sample),
-                        );
-                    })
-                })();
-                d.free_memory(memory, None);
-                copied
-            })();
-            d.destroy_buffer(staging, None);
-            uploaded?;
         }
+        let mut staging = MappedBuffer::new(
+            gpu,
+            bytes,
+            vk::BufferUsageFlags::TRANSFER_SRC,
+            "look staging",
+        )?;
+        // SAFETY: `staging.mapped` holds `texels.len() * 2` bytes, aligned for `u16`.
+        let halves = unsafe {
+            std::slice::from_raw_parts_mut(staging.mapped.cast::<u16>(), texels.len())
+        };
+        for (half, texel) in halves.iter_mut().zip(texels) {
+            *half = f16_bits(*texel);
+        }
+        let uploaded = self.one_off("look upload", |d, command| unsafe {
+            image_barriers(
+                d,
+                command,
+                &[image_barrier(
+                    image,
+                    vk::ImageLayout::UNDEFINED,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                )
+                .dst_stage_mask(vk::PipelineStageFlags2::COPY)
+                .dst_access_mask(vk::AccessFlags2::TRANSFER_WRITE)],
+            );
+            d.cmd_copy_buffer_to_image(
+                command,
+                staging.buffer,
+                image,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                &[vk::BufferImageCopy::default()
+                    .image_subresource(color_layers())
+                    .image_extent(vk::Extent3D {
+                        width: size,
+                        height: size,
+                        depth: size,
+                    })],
+            );
+            image_barriers(
+                d,
+                command,
+                &[image_barrier(
+                    image,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                )
+                .src_stage_mask(vk::PipelineStageFlags2::COPY)
+                .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+                .dst_stage_mask(vk::PipelineStageFlags2::FRAGMENT_SHADER)
+                .dst_access_mask(vk::AccessFlags2::SHADER_SAMPLED_READ)],
+            );
+        });
+        // SAFETY: `one_off` waited for the queue (or failed before submitting).
+        unsafe { staging.destroy(d) };
+        uploaded?;
         Ok(Arc::new(look))
     }
 }
@@ -2315,6 +2151,15 @@ fn color_range() -> vk::ImageSubresourceRange {
     level_range(0, 1)
 }
 
+fn color_layers() -> vk::ImageSubresourceLayers {
+    vk::ImageSubresourceLayers {
+        aspect_mask: vk::ImageAspectFlags::COLOR,
+        mip_level: 0,
+        base_array_layer: 0,
+        layer_count: 1,
+    }
+}
+
 pub(super) fn level_range(first: u32, count: u32) -> vk::ImageSubresourceRange {
     vk::ImageSubresourceRange {
         aspect_mask: vk::ImageAspectFlags::COLOR,
@@ -2322,6 +2167,91 @@ pub(super) fn level_range(first: u32, count: u32) -> vk::ImageSubresourceRange {
         level_count: count,
         base_array_layer: 0,
         layer_count: 1,
+    }
+}
+
+pub(super) fn image_barrier(
+    image: vk::Image,
+    old: vk::ImageLayout,
+    new: vk::ImageLayout,
+) -> vk::ImageMemoryBarrier2<'static> {
+    vk::ImageMemoryBarrier2::default()
+        .old_layout(old)
+        .new_layout(new)
+        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+        .image(image)
+        .subresource_range(color_range())
+}
+
+/// Submits `barriers` in one pipeline barrier if non-empty.
+///
+/// # Safety
+/// `command` is recording outside rendering and every referenced image handle is live.
+pub(super) unsafe fn image_barriers<'a>(
+    d: &ash::Device,
+    command: vk::CommandBuffer,
+    barriers: &'a [vk::ImageMemoryBarrier2<'a>],
+) {
+    if barriers.is_empty() {
+        return;
+    }
+    // SAFETY: upheld by caller.
+    unsafe {
+        d.cmd_pipeline_barrier2(
+            command,
+            &vk::DependencyInfo::default().image_memory_barriers(barriers),
+        );
+    }
+}
+
+/// Begins a single-attachment dynamic color pass on `view` and sets its
+/// viewport to `(width, height)` and scissor to `area`.
+///
+/// # Safety
+/// `command` is recording outside rendering and `view` belongs to a live image
+/// in `COLOR_ATTACHMENT_OPTIMAL`.
+pub(super) unsafe fn begin_color_pass(
+    d: &ash::Device,
+    command: vk::CommandBuffer,
+    view: vk::ImageView,
+    (width, height): (u32, u32),
+    area: vk::Rect2D,
+    load: vk::AttachmentLoadOp,
+    clear_rgba: [f32; 4],
+) {
+    let color = [vk::RenderingAttachmentInfo::default()
+        .image_view(view)
+        .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+        .load_op(load)
+        .store_op(vk::AttachmentStoreOp::STORE)
+        .clear_value(vk::ClearValue {
+            color: vk::ClearColorValue {
+                float32: clear_rgba,
+            },
+        })];
+    // SAFETY: upheld by caller.
+    unsafe {
+        d.cmd_begin_rendering(
+            command,
+            &vk::RenderingInfo::default()
+                .render_area(area)
+                .layer_count(1)
+                .color_attachments(&color),
+        );
+        d.cmd_set_viewport(
+            command,
+            0,
+            &[vk::Viewport {
+                x: 0.0,
+                y: 0.0,
+                width: width as f32,
+                height: height as f32,
+                min_depth: 0.0,
+                max_depth: 1.0,
+            }],
+        );
+        d.cmd_set_scissor(command, 0, &[area]);
     }
 }
 
@@ -2446,7 +2376,7 @@ impl<'a> FormatPipelines<'a> {
 /// # Safety
 /// `command` is in the recording state; `value` has no uninitialized padding
 /// bytes.
-unsafe fn push_constants<T: Copy>(
+pub(super) unsafe fn push_constants<T: Copy>(
     d: &ash::Device,
     command: vk::CommandBuffer,
     layout: vk::PipelineLayout,
@@ -2574,41 +2504,34 @@ unsafe fn record_merges(
         merges
             .iter()
             .map(|merge| {
-                let barrier = vk::ImageMemoryBarrier2::default()
-                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                    .image(merge.image.image)
-                    .subresource_range(color_range());
                 if to_draw {
                     // Cleared below: the old contents need not survive,
                     // unless outside the area drawn.
-                    barrier
-                        .old_layout(match merge.area {
-                            Some(_) => merge.image.sampled_layout,
-                            None => vk::ImageLayout::UNDEFINED,
-                        })
-                        .new_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                    let old = match merge.area {
+                        Some(_) => merge.image.sampled_layout,
+                        None => vk::ImageLayout::UNDEFINED,
+                    };
+                    image_barrier(merge.image.image, old, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
                         .src_stage_mask(vk::PipelineStageFlags2::FRAGMENT_SHADER)
                         .dst_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
                         .dst_access_mask(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE)
                 } else {
-                    barrier
-                        .old_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
-                        .new_layout(merge.image.sampled_layout)
-                        .src_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
-                        .src_access_mask(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE)
-                        .dst_stage_mask(vk::PipelineStageFlags2::FRAGMENT_SHADER)
-                        .dst_access_mask(vk::AccessFlags2::SHADER_SAMPLED_READ)
+                    image_barrier(
+                        merge.image.image,
+                        vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                        merge.image.sampled_layout,
+                    )
+                    .src_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
+                    .src_access_mask(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE)
+                    .dst_stage_mask(vk::PipelineStageFlags2::FRAGMENT_SHADER)
+                    .dst_access_mask(vk::AccessFlags2::SHADER_SAMPLED_READ)
                 }
             })
             .collect()
     };
     // SAFETY: as the function's contract states.
     unsafe {
-        d.cmd_pipeline_barrier2(
-            command,
-            &vk::DependencyInfo::default().image_memory_barriers(&barriers(true)),
-        );
+        image_barriers(d, command, &barriers(true));
         d.cmd_bind_pipeline(command, vk::PipelineBindPoint::GRAPHICS, pipeline);
         for merge in merges {
             let (width, height) = merge.image.size;
@@ -2624,44 +2547,22 @@ unsafe fn record_merges(
                     height: area_height,
                 },
             };
-            let color = [vk::RenderingAttachmentInfo::default()
-                .image_view(merge.image.view)
-                .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
-                .load_op(vk::AttachmentLoadOp::CLEAR)
-                .store_op(vk::AttachmentStoreOp::STORE)
-                .clear_value(vk::ClearValue {
-                    color: vk::ClearColorValue { float32: [0.0; 4] },
-                })];
-            d.cmd_begin_rendering(
+            begin_color_pass(
+                d,
                 command,
-                &vk::RenderingInfo::default()
-                    .render_area(area)
-                    .layer_count(1)
-                    .color_attachments(&color),
+                merge.image.view,
+                (width, height),
+                area,
+                vk::AttachmentLoadOp::CLEAR,
+                [0.0; 4],
             );
-            d.cmd_set_viewport(
-                command,
-                0,
-                &[vk::Viewport {
-                    x: 0.0,
-                    y: 0.0,
-                    width: width as f32,
-                    height: height as f32,
-                    min_depth: 0.0,
-                    max_depth: 1.0,
-                }],
-            );
-            d.cmd_set_scissor(command, 0, &[area]);
             for batch in &merge.batches {
                 push_images(gpu, command, &batch.image, batch.nearest, Some(&batch.look), None);
                 d.cmd_draw(command, 4, batch.count, 0, batch.first);
             }
             d.cmd_end_rendering(command);
         }
-        d.cmd_pipeline_barrier2(
-            command,
-            &vk::DependencyInfo::default().image_memory_barriers(&barriers(false)),
-        );
+        image_barriers(d, command, &barriers(false));
     }
 }
 
@@ -2709,64 +2610,78 @@ struct Records {
 /// A path clip edge: x0, y0, x1, y1 in its clip's space.
 type Edge = [f32; 4];
 
-const _: () = assert!(std::mem::size_of::<Draw>() * 64 % 256 == 0);
-const _: () = assert!(std::mem::size_of::<Glass>() * 64 % 256 == 0);
-const _: () = assert!(std::mem::size_of::<ClipRecord>() * 64 % 256 == 0);
-const _: () = assert!(std::mem::size_of::<Edge>() * 64 % 256 == 0);
-const _: () = assert!(std::mem::size_of::<Shape>() * 64 % 256 == 0);
-const _: () = assert!(std::mem::size_of::<GradStop>() * 64 % 256 == 0);
-const _: () = assert!(std::mem::size_of::<TexQuad>() * 64 % 256 == 0);
+const _: () = {
+    let mut i = 0;
+    while i < Records::SIZES.len() {
+        assert!(Records::SIZES[i] * 64 % 256 == 0);
+        i += 1;
+    }
+};
 
 impl Records {
+    const SIZES: [usize; 7] = [
+        std::mem::size_of::<Draw>(),
+        std::mem::size_of::<Glass>(),
+        std::mem::size_of::<ClipRecord>(),
+        std::mem::size_of::<Edge>(),
+        std::mem::size_of::<Shape>(),
+        std::mem::size_of::<GradStop>(),
+        std::mem::size_of::<TexQuad>(),
+    ];
+
+    fn counts(self) -> [usize; 7] {
+        [
+            self.draws,
+            self.glasses,
+            self.clips,
+            self.edges,
+            self.shapes,
+            self.grad_stops,
+            self.tex_quads,
+        ]
+    }
+
+    fn from_counts(
+        [draws, glasses, clips, edges, shapes, grad_stops, tex_quads]: [usize; 7],
+    ) -> Self {
+        Self {
+            draws,
+            glasses,
+            clips,
+            edges,
+            shapes,
+            grad_stops,
+            tex_quads,
+        }
+    }
+
     fn holds(self, wanted: Self) -> bool {
-        wanted.draws <= self.draws
-            && wanted.glasses <= self.glasses
-            && wanted.clips <= self.clips
-            && wanted.edges <= self.edges
-            && wanted.shapes <= self.shapes
-            && wanted.grad_stops <= self.grad_stops
-            && wanted.tex_quads <= self.tex_quads
+        self.counts()
+            .into_iter()
+            .zip(wanted.counts())
+            .all(|(have, want)| want <= have)
     }
 
     /// Room for at least these records, never less than now.
     fn grown(self, wanted: Self) -> Self {
-        let room = |wanted: usize, now: usize| wanted.max(now).next_power_of_two().max(64);
-        Self {
-            draws: room(wanted.draws, self.draws),
-            glasses: room(wanted.glasses, self.glasses),
-            clips: room(wanted.clips, self.clips),
-            edges: room(wanted.edges, self.edges),
-            shapes: room(wanted.shapes, self.shapes),
-            grad_stops: room(wanted.grad_stops, self.grad_stops),
-            tex_quads: room(wanted.tex_quads, self.tex_quads),
-        }
+        let have = self.counts();
+        let want = wanted.counts();
+        Self::from_counts(std::array::from_fn(|i| {
+            want[i].max(have[i]).next_power_of_two().max(64)
+        }))
     }
 
     /// Each region's byte offset and length: draws, glass records, clips,
     /// edges, direct-draw shapes, gradient stops, direct-draw textured quads.
     fn ranges(self) -> [(u64, u64); 7] {
-        let draws = (self.draws * std::mem::size_of::<Draw>()) as u64;
-        let glasses = (self.glasses * std::mem::size_of::<Glass>()) as u64;
-        let clips = (self.clips * std::mem::size_of::<ClipRecord>()) as u64;
-        let edges = (self.edges * std::mem::size_of::<Edge>()) as u64;
-        let shapes = (self.shapes * std::mem::size_of::<Shape>()) as u64;
-        let grad_stops = (self.grad_stops * std::mem::size_of::<GradStop>()) as u64;
-        let tex_quads = (self.tex_quads * std::mem::size_of::<TexQuad>()) as u64;
-        let o1 = draws;
-        let o2 = o1 + glasses;
-        let o3 = o2 + clips;
-        let o4 = o3 + edges;
-        let o5 = o4 + shapes;
-        let o6 = o5 + grad_stops;
-        [
-            (0, draws),
-            (o1, glasses),
-            (o2, clips),
-            (o3, edges),
-            (o4, shapes),
-            (o5, grad_stops),
-            (o6, tex_quads),
-        ]
+        let counts = self.counts();
+        let mut offset = 0u64;
+        std::array::from_fn(|i| {
+            let len = (counts[i] * Self::SIZES[i]) as u64;
+            let range = (offset, len);
+            offset += len;
+            range
+        })
     }
 
     fn size(self) -> u64 {
@@ -2775,14 +2690,100 @@ impl Records {
     }
 }
 
+/// A host-visible, host-coherent persistently mapped Vulkan buffer.
+struct MappedBuffer {
+    buffer: vk::Buffer,
+    memory: vk::DeviceMemory,
+    mapped: *mut u8,
+    capacity: u64,
+}
+
+// SAFETY: `mapped` points into memory owned by this buffer; owners synchronize access.
+unsafe impl Send for MappedBuffer {}
+
+impl MappedBuffer {
+    const EMPTY: Self = Self {
+        buffer: vk::Buffer::null(),
+        memory: vk::DeviceMemory::null(),
+        mapped: std::ptr::null_mut(),
+        capacity: 0,
+    };
+
+    fn new(
+        gpu: &GpuInner,
+        capacity: u64,
+        usage: vk::BufferUsageFlags,
+        what: &str,
+    ) -> Result<Self> {
+        let d = &gpu.device;
+        let mut out = Self::EMPTY;
+        // SAFETY: valid create/allocate/bind/map calls on the live device;
+        // on failure `destroy` cleans up whatever was created.
+        let init = unsafe {
+            (|| -> Result<()> {
+                out.buffer = d
+                    .create_buffer(
+                        &vk::BufferCreateInfo::default()
+                            .size(capacity)
+                            .usage(usage)
+                            .sharing_mode(vk::SharingMode::EXCLUSIVE),
+                        None,
+                    )
+                    .map_err(|e| vk_error(&format!("{what} buffer"), e))?;
+                let requirements = d.get_buffer_memory_requirements(out.buffer);
+                let type_index = gpu
+                    .memory_type(
+                        requirements.memory_type_bits,
+                        vk::MemoryPropertyFlags::HOST_VISIBLE
+                            | vk::MemoryPropertyFlags::HOST_COHERENT,
+                    )
+                    .ok_or("Stagecraft found no host-visible memory")?;
+                out.memory = d
+                    .allocate_memory(
+                        &vk::MemoryAllocateInfo::default()
+                            .allocation_size(requirements.size)
+                            .memory_type_index(type_index),
+                        None,
+                    )
+                    .map_err(|e| vk_error(&format!("{what} memory"), e))?;
+                d.bind_buffer_memory(out.buffer, out.memory, 0)
+                    .map_err(|e| vk_error(&format!("bind {what} memory"), e))?;
+                out.mapped = d
+                    .map_memory(out.memory, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty())
+                    .map_err(|e| vk_error(&format!("map {what} memory"), e))?
+                    .cast();
+                out.capacity = capacity;
+                Ok(())
+            })()
+        };
+        if let Err(err) = init {
+            // SAFETY: nothing uses these handles yet.
+            unsafe { out.destroy(d) };
+            return Err(err);
+        }
+        Ok(out)
+    }
+
+    /// Destroys the buffer and frees its memory, resetting `self` to `EMPTY`.
+    ///
+    /// # Safety
+    /// No pending GPU work references `self.buffer`.
+    unsafe fn destroy(&mut self, d: &ash::Device) {
+        // SAFETY: upheld by caller; Vulkan ignores null handles.
+        unsafe {
+            d.destroy_buffer(self.buffer, None);
+            d.free_memory(self.memory, None);
+        }
+        *self = Self::EMPTY;
+    }
+}
+
 /// Command resources for one submission in flight.
 pub(super) struct Frame {
     gpu: Arc<GpuInner>,
     command: vk::CommandBuffer,
     /// Draw records, glass records, clips, then edges (`Records`).
-    draws: vk::Buffer,
-    draws_memory: vk::DeviceMemory,
-    mapped: *mut u8,
+    draws: MappedBuffer,
     records: Records,
     draws_set: vk::DescriptorSet,
     wait: vk::Semaphore,
@@ -2800,11 +2801,8 @@ pub(super) struct Frame {
     pub(super) serial: u64,
     /// What the submission reads or writes, released when it completed.
     keep: Vec<Arc<Image>>,
-    /// Host-visible source of the frame's uploads; null until one.
-    staging: vk::Buffer,
-    staging_memory: vk::DeviceMemory,
-    staging_mapped: *mut u8,
-    staging_capacity: u64,
+    /// Host-visible source of the frame's uploads; empty until one.
+    staging: MappedBuffer,
     /// GPU timestamps of the pending submission (`gpu_timing`); null
     /// unless timing.
     queries: vk::QueryPool,
@@ -2949,29 +2947,15 @@ impl Drop for Frame {
             d.destroy_semaphore(self.wait, None);
             d.destroy_semaphore(self.signal, None);
             d.destroy_fence(self.fence, None);
-            d.destroy_buffer(self.draws, None);
-            d.free_memory(self.draws_memory, None);
-            d.destroy_buffer(self.staging, None);
-            d.free_memory(self.staging_memory, None);
+            self.draws.destroy(d);
+            self.staging.destroy(d);
             d.destroy_query_pool(self.queries, None);
             d.free_command_buffers(self.gpu.command_pool, &[self.command]);
         }
     }
 }
 
-trait AsFdRef {
-    fn as_fd_ref(&self) -> BorrowedFd<'_>;
-}
-
-impl AsFdRef for OwnedFd {
-    fn as_fd_ref(&self) -> BorrowedFd<'_> {
-        use std::os::fd::AsFd;
-        self.as_fd()
-    }
-}
-
-/// Whether a sync_file signaled within `timeout_ms` (0 polls, -1 waits).
-/// Whether `fd` became readable within `timeout_ms` (-1: until it does).
+/// Whether `fd` became readable within `timeout_ms` (0 polls, -1 waits until it does).
 pub(super) fn wait_fd(fd: BorrowedFd<'_>, timeout_ms: i32) -> bool {
     let mut poll = libc::pollfd {
         fd: fd.as_raw_fd(),
@@ -3026,9 +3010,7 @@ impl Frame {
         let mut frame = Self {
             gpu: Arc::clone(&gpu),
             command,
-            draws: vk::Buffer::null(),
-            draws_memory: vk::DeviceMemory::null(),
-            mapped: std::ptr::null_mut(),
+            draws: MappedBuffer::EMPTY,
             records: Records::default(),
             draws_set: vk::DescriptorSet::null(),
             wait: vk::Semaphore::null(),
@@ -3039,10 +3021,7 @@ impl Frame {
             pending: None,
             serial: 0,
             keep: Vec::new(),
-            staging: vk::Buffer::null(),
-            staging_memory: vk::DeviceMemory::null(),
-            staging_mapped: std::ptr::null_mut(),
-            staging_capacity: 0,
+            staging: MappedBuffer::EMPTY,
             queries: vk::QueryPool::null(),
             query_kinds: Vec::new(),
             query_instances: 0,
@@ -3067,15 +3046,7 @@ impl Frame {
                 )
                 .map_err(|e| vk_error("draw descriptor set", e))?[0];
         }
-        frame.reserve(Records {
-            draws: 1,
-            glasses: 1,
-            clips: 1,
-            edges: 1,
-            shapes: 1,
-            grad_stops: 1,
-            tex_quads: 1,
-        })?;
+        frame.reserve(Records::from_counts([1; 7]))?;
         if gpu.timing.is_some() {
             // SAFETY: a query pool on the live device; Drop destroys it.
             frame.queries = unsafe {
@@ -3121,7 +3092,7 @@ impl Frame {
         }
         self.pending
             .as_ref()
-            .and_then(|fd| duplicate(fd.as_fd_ref()).ok())
+            .and_then(|fd| duplicate(fd.as_fd()).ok())
     }
 
     /// Whether the last submission completed; true when none is pending.
@@ -3235,67 +3206,31 @@ impl Frame {
             return Ok(());
         }
         let records = self.records.grown(wanted);
-        let gpu = Arc::clone(&self.gpu);
-        let d = &gpu.device;
         // SAFETY: the frame is idle (only called while recording); the old
         // buffer is no longer referenced by pending work.
-        unsafe {
-            d.destroy_buffer(self.draws, None);
-            d.free_memory(self.draws_memory, None);
-            self.draws = vk::Buffer::null();
-            self.draws_memory = vk::DeviceMemory::null();
-            self.mapped = std::ptr::null_mut();
-            self.records = Records::default();
-            self.draws = d
-                .create_buffer(
-                    &vk::BufferCreateInfo::default()
-                        .size(records.size())
-                        .usage(vk::BufferUsageFlags::STORAGE_BUFFER)
-                        .sharing_mode(vk::SharingMode::EXCLUSIVE),
-                    None,
-                )
-                .map_err(|e| vk_error("draw buffer", e))?;
-            let requirements = d.get_buffer_memory_requirements(self.draws);
-            let type_index = gpu
-                .memory_type(
-                    requirements.memory_type_bits,
-                    vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
-                )
-                .ok_or("Stagecraft found no host-visible memory")?;
-            self.draws_memory = d
-                .allocate_memory(
-                    &vk::MemoryAllocateInfo::default()
-                        .allocation_size(requirements.size)
-                        .memory_type_index(type_index),
-                    None,
-                )
-                .map_err(|e| vk_error("draw memory", e))?;
-            d.bind_buffer_memory(self.draws, self.draws_memory, 0)
-                .map_err(|e| vk_error("bind draw memory", e))?;
-            self.mapped = d
-                .map_memory(
-                    self.draws_memory,
-                    0,
-                    vk::WHOLE_SIZE,
-                    vk::MemoryMapFlags::empty(),
-                )
-                .map_err(|e| vk_error("map draw memory", e))?
-                .cast();
-            let infos = records.ranges().map(|(offset, range)| {
-                [vk::DescriptorBufferInfo::default()
-                    .buffer(self.draws)
-                    .offset(offset)
-                    .range(range)]
-            });
-            let writes: [_; 7] = std::array::from_fn(|binding| {
-                vk::WriteDescriptorSet::default()
-                    .dst_set(self.draws_set)
-                    .dst_binding(binding as u32)
-                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-                    .buffer_info(&infos[binding])
-            });
-            d.update_descriptor_sets(&writes, &[]);
-        }
+        unsafe { self.draws.destroy(&self.gpu.device) };
+        self.records = Records::default();
+        self.draws = MappedBuffer::new(
+            &self.gpu,
+            records.size(),
+            vk::BufferUsageFlags::STORAGE_BUFFER,
+            "draw",
+        )?;
+        let infos = records.ranges().map(|(offset, range)| {
+            [vk::DescriptorBufferInfo::default()
+                .buffer(self.draws.buffer)
+                .offset(offset)
+                .range(range)]
+        });
+        let writes: [_; 7] = std::array::from_fn(|binding| {
+            vk::WriteDescriptorSet::default()
+                .dst_set(self.draws_set)
+                .dst_binding(binding as u32)
+                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                .buffer_info(&infos[binding])
+        });
+        // SAFETY: `self.draws_set` and `self.draws.buffer` are live.
+        unsafe { self.gpu.device.update_descriptor_sets(&writes, &[]) };
         self.records = records;
         Ok(())
     }
@@ -3303,60 +3238,23 @@ impl Frame {
     /// Makes the staging buffer hold `bytes` (none frees it, as does a
     /// frame without uploads holding more than `STAGING_KEPT`).
     fn reserve_staging(&mut self, bytes: u64) -> Result<()> {
-        if bytes <= self.staging_capacity && (bytes > 0 || self.staging_capacity <= STAGING_KEPT) {
+        if bytes <= self.staging.capacity
+            && (bytes > 0 || self.staging.capacity <= STAGING_KEPT)
+        {
+            return Ok(());
+        }
+        // SAFETY: the frame is idle; no pending work reads the old buffer.
+        unsafe { self.staging.destroy(&self.gpu.device) };
+        if bytes == 0 {
             return Ok(());
         }
         let capacity = bytes.next_power_of_two().max(64 << 10);
-        let gpu = Arc::clone(&self.gpu);
-        let d = &gpu.device;
-        // SAFETY: the frame is idle; no pending work reads the old buffer.
-        unsafe {
-            d.destroy_buffer(self.staging, None);
-            d.free_memory(self.staging_memory, None);
-            self.staging = vk::Buffer::null();
-            self.staging_memory = vk::DeviceMemory::null();
-            self.staging_mapped = std::ptr::null_mut();
-            self.staging_capacity = 0;
-            if bytes == 0 {
-                return Ok(());
-            }
-            self.staging = d
-                .create_buffer(
-                    &vk::BufferCreateInfo::default()
-                        .size(capacity)
-                        .usage(vk::BufferUsageFlags::TRANSFER_SRC)
-                        .sharing_mode(vk::SharingMode::EXCLUSIVE),
-                    None,
-                )
-                .map_err(|e| vk_error("staging buffer", e))?;
-            let requirements = d.get_buffer_memory_requirements(self.staging);
-            let type_index = gpu
-                .memory_type(
-                    requirements.memory_type_bits,
-                    vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
-                )
-                .ok_or("Stagecraft found no host-visible memory")?;
-            self.staging_memory = d
-                .allocate_memory(
-                    &vk::MemoryAllocateInfo::default()
-                        .allocation_size(requirements.size)
-                        .memory_type_index(type_index),
-                    None,
-                )
-                .map_err(|e| vk_error("staging memory", e))?;
-            d.bind_buffer_memory(self.staging, self.staging_memory, 0)
-                .map_err(|e| vk_error("bind staging memory", e))?;
-            self.staging_mapped = d
-                .map_memory(
-                    self.staging_memory,
-                    0,
-                    vk::WHOLE_SIZE,
-                    vk::MemoryMapFlags::empty(),
-                )
-                .map_err(|e| vk_error("map staging memory", e))?
-                .cast();
-        }
-        self.staging_capacity = capacity;
+        self.staging = MappedBuffer::new(
+            &self.gpu,
+            capacity,
+            vk::BufferUsageFlags::TRANSFER_SRC,
+            "staging",
+        )?;
         Ok(())
     }
 
@@ -3471,51 +3369,42 @@ impl Frame {
                 && repair.source.format == target.format
                 && !Arc::ptr_eq(repair.source, target)
         });
-        let layer = || vk::ImageSubresourceLayers {
-            aspect_mask: vk::ImageAspectFlags::COLOR,
-            mip_level: 0,
-            base_array_layer: 0,
-            layer_count: 1,
-        };
         let repair_regions: Vec<vk::ImageCopy> = repair
             .iter()
             .flat_map(|repair| repair.rects)
-            .filter_map(|&[l, t, r, b]| {
-                let [l, t, r, b] = [
-                    l.clamp(0, width as i32),
-                    t.clamp(0, height as i32),
-                    r.clamp(0, width as i32),
-                    b.clamp(0, height as i32),
-                ];
-                (r > l && b > t).then(|| {
-                    let offset = vk::Offset3D {
-                        x: l,
-                        y: height as i32 - b,
-                        z: 0,
-                    };
-                    vk::ImageCopy::default()
-                        .src_subresource(layer())
-                        .dst_subresource(layer())
-                        .src_offset(offset)
-                        .dst_offset(offset)
-                        .extent(vk::Extent3D {
-                            width: (r - l) as u32,
-                            height: (b - t) as u32,
-                            depth: 1,
-                        })
-                })
+            .map(|&rect| target_to_vk_rect(rect, (width, height)))
+            .filter(|&r| !is_empty_rect(r))
+            .map(|r| {
+                let offset = vk::Offset3D {
+                    x: r.offset.x,
+                    y: r.offset.y,
+                    z: 0,
+                };
+                vk::ImageCopy::default()
+                    .src_subresource(color_layers())
+                    .dst_subresource(color_layers())
+                    .src_offset(offset)
+                    .dst_offset(offset)
+                    .extent(vk::Extent3D {
+                        width: r.extent.width,
+                        height: r.extent.height,
+                        depth: 1,
+                    })
             })
             .collect();
         let repair = repair.filter(|_| !repair_regions.is_empty());
-        self.reserve(Records {
-            draws: draws.len(),
-            glasses: glasses.len(),
-            clips: clips.len(),
-            edges: edges.len(),
-            shapes: shapes.len(),
-            grad_stops: grad_stops.len(),
-            tex_quads: tex_quads.len(),
-        })?;
+        let scene = SubmitScene {
+            draws,
+            glasses,
+            flat_overlays,
+            clips,
+            edges,
+            shapes,
+            grad_stops,
+            tex_quads,
+            direct_ndc,
+        };
+        self.reserve(scene.records())?;
         // Each upload's pixels, packed into staging in order.
         let mut copies = Vec::with_capacity(uploads.len());
         let mut staged_bytes = 0u64;
@@ -3531,26 +3420,20 @@ impl Frame {
         for &(offset, pixels) in &copies {
             // SAFETY: staging holds `staged_bytes`, and no pending work
             // reads it (the frame is idle).
-            unsafe {
-                std::ptr::copy_nonoverlapping(
-                    pixels.as_ptr(),
-                    self.staging_mapped.add(offset as usize),
-                    pixels.len(),
-                );
-            }
+            unsafe { copy_records(self.staging.mapped, offset, pixels) };
         }
         // SAFETY: each region of the mapping starts on a 256-byte boundary,
         // holds at least these records (reserve), and no pending work reads it.
         unsafe {
             let [draw_at, glass_at, clip_at, edge_at, shape_at, grad_at, tex_at] =
                 self.records.ranges().map(|(offset, _)| offset);
-            copy_records(self.mapped, draw_at, draws);
-            copy_records(self.mapped, glass_at, glasses);
-            copy_records(self.mapped, clip_at, clips);
-            copy_records(self.mapped, edge_at, edges);
-            copy_records(self.mapped, shape_at, shapes);
-            copy_records(self.mapped, grad_at, grad_stops);
-            copy_records(self.mapped, tex_at, tex_quads);
+            copy_records(self.draws.mapped, draw_at, scene.draws);
+            copy_records(self.draws.mapped, glass_at, scene.glasses);
+            copy_records(self.draws.mapped, clip_at, scene.clips);
+            copy_records(self.draws.mapped, edge_at, scene.edges);
+            copy_records(self.draws.mapped, shape_at, scene.shapes);
+            copy_records(self.draws.mapped, grad_at, scene.grad_stops);
+            copy_records(self.draws.mapped, tex_at, scene.tex_quads);
         }
         let gpu = Arc::clone(&self.gpu);
         let d = &gpu.device;
@@ -3559,13 +3442,7 @@ impl Frame {
         self.keep.clear();
         self.keep.push(Arc::clone(target));
         for upload in uploads {
-            if !self
-                .keep
-                .iter()
-                .any(|kept| Arc::ptr_eq(kept, &upload.image))
-            {
-                self.keep.push(Arc::clone(&upload.image));
-            }
+            retain_image(&mut self.keep, &upload.image);
         }
         for merge in merges {
             let images = merge
@@ -3574,9 +3451,7 @@ impl Frame {
                 .flat_map(|batch| [&batch.image, &batch.look])
                 .chain(std::iter::once(&merge.image));
             for image in images {
-                if !self.keep.iter().any(|kept| Arc::ptr_eq(kept, image)) {
-                    self.keep.push(Arc::clone(image));
-                }
+                retain_image(&mut self.keep, image);
             }
         }
         let merge_pipeline = match merges.first() {
@@ -3593,9 +3468,7 @@ impl Frame {
                 Step::Shapes { .. } | Step::TexQuads { .. } => None,
             };
             for image in layers.into_iter().flat_map(|layers| layers.iter()) {
-                if !self.keep.iter().any(|kept| Arc::ptr_eq(kept, image)) {
-                    self.keep.push(Arc::clone(image));
-                }
+                retain_image(&mut self.keep, image);
             }
             let images: [Option<&Arc<Image>>; 2] = match step {
                 Step::Draws(batch) => [Some(&batch.image), Some(&batch.look)],
@@ -3621,9 +3494,7 @@ impl Frame {
                 _ => [None, None],
             };
             for image in images.into_iter().chain(window).flatten() {
-                if !self.keep.iter().any(|kept| Arc::ptr_eq(kept, image)) {
-                    self.keep.push(Arc::clone(image));
-                }
+                retain_image(&mut self.keep, image);
             }
         }
         let fresh_frost = steps
@@ -3632,37 +3503,26 @@ impl Frame {
         if fresh_frost && !backdrop.map_or(target, |(image, _)| image).copyable {
             return Err("Stagecraft: materials on a target it cannot copy".into());
         }
+        let foreign = vk::QUEUE_FAMILY_FOREIGN_EXT;
         // The backdrop's old contents are never shown again: discarded.
         let backdrop_barrier = |release: bool| {
-            let barrier = vk::ImageMemoryBarrier2::default()
-                .image(backdrop.map_or(vk::Image::null(), |(image, _)| image.image))
-                .subresource_range(color_range());
-            match release {
-                false => barrier
-                    .old_layout(vk::ImageLayout::UNDEFINED)
-                    .new_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
-                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                    .dst_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
-                    .dst_access_mask(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE),
-                true => barrier
-                    .old_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
-                    .new_layout(vk::ImageLayout::GENERAL)
+            let img = backdrop.map_or(vk::Image::null(), |(image, _)| image.image);
+            if release {
+                image_barrier(img, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL, vk::ImageLayout::GENERAL)
                     .src_queue_family_index(gpu.family)
-                    .dst_queue_family_index(vk::QUEUE_FAMILY_FOREIGN_EXT)
+                    .dst_queue_family_index(foreign)
                     .src_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
-                    .src_access_mask(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE),
+                    .src_access_mask(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE)
+            } else {
+                image_barrier(img, vk::ImageLayout::UNDEFINED, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                    .dst_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
+                    .dst_access_mask(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE)
             }
         };
-        let foreign = vk::QUEUE_FAMILY_FOREIGN_EXT;
         // Sampled images stay GENERAL: ownership moves, the layout does not,
         // so the barriers carry no decompression.
         let sampled_barrier = |image: vk::Image, acquire: bool| {
-            let barrier = vk::ImageMemoryBarrier2::default()
-                .old_layout(vk::ImageLayout::GENERAL)
-                .new_layout(vk::ImageLayout::GENERAL)
-                .image(image)
-                .subresource_range(color_range());
+            let barrier = image_barrier(image, vk::ImageLayout::GENERAL, vk::ImageLayout::GENERAL);
             if acquire {
                 barrier
                     .src_queue_family_index(foreign)
@@ -3678,40 +3538,42 @@ impl Frame {
         };
         let target_acquire = if repair.is_some() {
             // The repair copy took it already.
-            vk::ImageMemoryBarrier2::default()
-                .old_layout(vk::ImageLayout::GENERAL)
-                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                .src_stage_mask(vk::PipelineStageFlags2::COPY)
-                .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
-                .dst_access_mask(
-                    vk::AccessFlags2::COLOR_ATTACHMENT_READ
-                        | vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
-                )
+            image_barrier(
+                target.image,
+                vk::ImageLayout::GENERAL,
+                vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+            )
+            .src_stage_mask(vk::PipelineStageFlags2::COPY)
+            .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+            .dst_access_mask(
+                vk::AccessFlags2::COLOR_ATTACHMENT_READ
+                    | vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+            )
         } else if whole {
             // The target's old contents are replaced: no ownership to take,
             // nothing to keep.
-            vk::ImageMemoryBarrier2::default()
-                .old_layout(vk::ImageLayout::UNDEFINED)
-                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                .dst_access_mask(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE)
+            image_barrier(
+                target.image,
+                vk::ImageLayout::UNDEFINED,
+                vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+            )
+            .dst_access_mask(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE)
         } else {
             // Outside the area the target keeps what GLES or an earlier
             // submission left in it.
-            vk::ImageMemoryBarrier2::default()
-                .old_layout(vk::ImageLayout::GENERAL)
-                .src_queue_family_index(foreign)
-                .dst_queue_family_index(gpu.family)
-                .dst_access_mask(
-                    vk::AccessFlags2::COLOR_ATTACHMENT_READ
-                        | vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
-                )
+            image_barrier(
+                target.image,
+                vk::ImageLayout::GENERAL,
+                vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+            )
+            .src_queue_family_index(foreign)
+            .dst_queue_family_index(gpu.family)
+            .dst_access_mask(
+                vk::AccessFlags2::COLOR_ATTACHMENT_READ
+                    | vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+            )
         }
-        .new_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
-        .dst_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
-        .image(target.image)
-        .subresource_range(color_range());
+        .dst_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT);
         let acquire: Vec<_> = self.keep[1..]
             .iter()
             .filter(|image| image.external)
@@ -3719,40 +3581,39 @@ impl Frame {
             .chain(draws_target.then_some(target_acquire))
             .chain(backdrop.map(|_| backdrop_barrier(false)))
             .collect();
-        let release: Vec<_> = self.keep[1..]
+        let mut release: Vec<_> = self.keep[1..]
             .iter()
             .filter(|image| image.external)
             .map(|image| sampled_barrier(image.image, false))
             .chain(draws_target.then(|| {
-                vk::ImageMemoryBarrier2::default()
-                    .old_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
-                    .new_layout(vk::ImageLayout::GENERAL)
-                    .src_queue_family_index(gpu.family)
-                    .dst_queue_family_index(foreign)
-                    .src_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
-                    .src_access_mask(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE)
-                    .image(target.image)
-                    .subresource_range(color_range())
+                image_barrier(
+                    target.image,
+                    vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                    vk::ImageLayout::GENERAL,
+                )
+                .src_queue_family_index(gpu.family)
+                .dst_queue_family_index(foreign)
+                .src_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
+                .src_access_mask(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE)
             }))
             .chain(backdrop.map(|_| backdrop_barrier(true)))
             .collect();
-        let mut release = release;
         if let Some(repair) = &repair {
             release.push(
-                vk::ImageMemoryBarrier2::default()
-                    .old_layout(vk::ImageLayout::GENERAL)
-                    .new_layout(vk::ImageLayout::GENERAL)
-                    .src_queue_family_index(gpu.family)
-                    .dst_queue_family_index(foreign)
-                    .src_stage_mask(vk::PipelineStageFlags2::COPY)
-                    .image(repair.source.image)
-                    .subresource_range(color_range()),
+                image_barrier(
+                    repair.source.image,
+                    vk::ImageLayout::GENERAL,
+                    vk::ImageLayout::GENERAL,
+                )
+                .src_queue_family_index(gpu.family)
+                .dst_queue_family_index(foreign)
+                .src_stage_mask(vk::PipelineStageFlags2::COPY),
             );
-            self.keep.push(Arc::clone(repair.source));
+            retain_image(&mut self.keep, repair.source);
         }
         // Kept after the barriers above: it is drawn, not sampled.
         if let Some((image, _)) = backdrop {
-            self.keep.push(Arc::clone(image));
+            retain_image(&mut self.keep, image);
         }
         // SAFETY: the frame is idle, every handle is live and retained by
         // `keep` until the submission completes.
@@ -3770,113 +3631,11 @@ impl Frame {
             }
             stamps.stamp(None);
             if let Some(repair) = &repair {
-                // Earlier submissions on this queue wrote the source and may
-                // still read the target: the copy waits for both. Both stay
-                // GENERAL, so nothing decompresses.
-                let acquire = |image: vk::Image, access: vk::AccessFlags2| {
-                    vk::ImageMemoryBarrier2::default()
-                        .old_layout(vk::ImageLayout::GENERAL)
-                        .new_layout(vk::ImageLayout::GENERAL)
-                        .src_queue_family_index(foreign)
-                        .dst_queue_family_index(gpu.family)
-                        .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
-                        .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
-                        .dst_stage_mask(vk::PipelineStageFlags2::COPY)
-                        .dst_access_mask(access)
-                        .image(image)
-                        .subresource_range(color_range())
-                };
-                let to_copy = [
-                    acquire(repair.source.image, vk::AccessFlags2::TRANSFER_READ),
-                    acquire(target.image, vk::AccessFlags2::TRANSFER_WRITE),
-                ];
-                d.cmd_pipeline_barrier2(
-                    command,
-                    &vk::DependencyInfo::default().image_memory_barriers(&to_copy),
-                );
-                d.cmd_copy_image(
-                    command,
-                    repair.source.image,
-                    vk::ImageLayout::GENERAL,
-                    target.image,
-                    vk::ImageLayout::GENERAL,
-                    &repair_regions,
-                );
+                record_repair(&gpu, command, repair.source, target, &repair_regions);
                 stamps.stamp(Some(gpu_timing::REPAIR));
             }
             if !uploads.is_empty() {
-                // Earlier submissions on this queue may still sample or
-                // write the image: the copy waits for both.
-                let to_copy: Vec<_> = uploads
-                    .iter()
-                    .map(|upload| {
-                        let barrier = vk::ImageMemoryBarrier2::default()
-                            .new_layout(vk::ImageLayout::GENERAL)
-                            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                            .dst_stage_mask(vk::PipelineStageFlags2::COPY)
-                            .dst_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
-                            .image(upload.image.image)
-                            .subresource_range(color_range());
-                        if upload.fresh {
-                            barrier.old_layout(vk::ImageLayout::UNDEFINED)
-                        } else {
-                            barrier
-                                .old_layout(vk::ImageLayout::GENERAL)
-                                .src_stage_mask(
-                                    vk::PipelineStageFlags2::FRAGMENT_SHADER
-                                        | vk::PipelineStageFlags2::COPY,
-                                )
-                                .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
-                        }
-                    })
-                    .collect();
-                d.cmd_pipeline_barrier2(
-                    command,
-                    &vk::DependencyInfo::default().image_memory_barriers(&to_copy),
-                );
-                for (upload, &(offset, _)) in uploads.iter().zip(&copies) {
-                    let (width, height) = upload.image.size;
-                    d.cmd_copy_buffer_to_image(
-                        command,
-                        self.staging,
-                        upload.image.image,
-                        vk::ImageLayout::GENERAL,
-                        &[vk::BufferImageCopy::default()
-                            .buffer_offset(offset)
-                            .image_subresource(vk::ImageSubresourceLayers {
-                                aspect_mask: vk::ImageAspectFlags::COLOR,
-                                mip_level: 0,
-                                base_array_layer: 0,
-                                layer_count: 1,
-                            })
-                            .image_extent(vk::Extent3D {
-                                width,
-                                height,
-                                depth: 1,
-                            })],
-                    );
-                }
-                let to_sample: Vec<_> = uploads
-                    .iter()
-                    .map(|upload| {
-                        vk::ImageMemoryBarrier2::default()
-                            .old_layout(vk::ImageLayout::GENERAL)
-                            .new_layout(vk::ImageLayout::GENERAL)
-                            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                            .src_stage_mask(vk::PipelineStageFlags2::COPY)
-                            .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
-                            .dst_stage_mask(vk::PipelineStageFlags2::FRAGMENT_SHADER)
-                            .dst_access_mask(vk::AccessFlags2::SHADER_SAMPLED_READ)
-                            .image(upload.image.image)
-                            .subresource_range(color_range())
-                    })
-                    .collect();
-                d.cmd_pipeline_barrier2(
-                    command,
-                    &vk::DependencyInfo::default().image_memory_barriers(&to_sample),
-                );
+                record_uploads(d, command, self.staging.buffer, uploads, &copies);
             }
             // With the engine on this queue, its slice passes precede this
             // submission and leave each slice SHADER_READ_ONLY_OPTIMAL, the
@@ -3888,11 +3647,10 @@ impl Frame {
                 .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
                 .dst_stage_mask(vk::PipelineStageFlags2::FRAGMENT_SHADER)
                 .dst_access_mask(vk::AccessFlags2::SHADER_SAMPLED_READ)];
-            let memory: &[vk::MemoryBarrier2] = &slices_written;
             d.cmd_pipeline_barrier2(
                 command,
                 &vk::DependencyInfo::default()
-                    .memory_barriers(memory)
+                    .memory_barriers(&slices_written)
                     .image_memory_barriers(&acquire),
             );
             // Every pipeline layout shares set 0 and the push constants, so
@@ -3911,23 +3669,9 @@ impl Frame {
             }
             stamps.stamp(Some(gpu_timing::MERGES));
             stamps.stamp(Some(gpu_timing::CLEAR));
-            let mut instances = 0u32;
-            let mut bound_pipeline = vk::Pipeline::null();
             // Nothing changed: the target already shows the frame.
-            if draws_target {
-                let inputs = PassInputs::new(
-                    &gpu,
-                    command,
-                    (width, height),
-                    draws,
-                    glasses,
-                    flat_overlays,
-                    clips,
-                    edges,
-                    shapes,
-                    tex_quads,
-                    direct_ndc,
-                );
+            let (query_kinds, query_instances) = if draws_target {
+                let mut recorder = PassRecorder::new(&gpu, command, target, scene, stamps);
                 if let Some((image, reads)) = backdrop {
                     let last = steps
                         .iter()
@@ -3936,66 +3680,36 @@ impl Frame {
                         )
                         .map_or(0, |last| last + 1);
                     if last > 0 {
-                        PassRecorder::new(
-                            &inputs,
-                            image,
-                            0,
-                            true,
-                            &mut stamps,
-                            &mut instances,
-                            &mut bound_pipeline,
-                        )
-                        .run(reads, &steps[..last], false)?;
+                        recorder.record_into(image, 0, true, reads, &steps[..last], false)?;
                     }
                 }
-                PassRecorder::new(
-                    &inputs,
-                    target,
-                    from,
-                    backdrop.is_none(),
-                    &mut stamps,
-                    &mut instances,
-                    &mut bound_pipeline,
-                )
-                .run(area, steps, true)?;
-            }
-            self.query_kinds = stamps.kinds;
-            self.query_instances = instances;
-            d.cmd_pipeline_barrier2(
-                command,
-                &vk::DependencyInfo::default().image_memory_barriers(&release),
-            );
+                recorder.record_into(target, from, backdrop.is_none(), area, steps, true)?;
+                (recorder.stamps.kinds, recorder.instances)
+            } else {
+                (stamps.kinds, 0)
+            };
+            self.query_kinds = query_kinds;
+            self.query_instances = query_instances;
+            image_barriers(d, command, &release);
             d.end_command_buffer(command)
                 .map_err(|e| vk_error("end commands", e))?;
         }
-        let waits = if let Some(fd) = wait {
-            // SAFETY: a temporary import consumes the descriptor on success.
-            unsafe {
-                gpu.semaphore_fd.import_semaphore_fd(
-                    &vk::ImportSemaphoreFdInfoKHR::default()
-                        .semaphore(self.wait)
-                        .flags(vk::SemaphoreImportFlags::TEMPORARY)
-                        .handle_type(vk::ExternalSemaphoreHandleTypeFlags::SYNC_FD)
-                        .fd(fd.as_raw_fd()),
-                )
-            }
-            .map_err(|e| vk_error("import producer fence", e))?;
-            let _ = fd.into_raw_fd();
+        let mut wait_storage = [vk::SemaphoreSubmitInfo::default(); 1];
+        let waits: &[vk::SemaphoreSubmitInfo] = if let Some(fd) = wait {
             // Ownership acquires run first, so the wait covers all commands.
-            vec![
-                vk::SemaphoreSubmitInfo::default()
-                    .semaphore(self.wait)
-                    .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS),
-            ]
+            // SAFETY: `self.wait` is idle.
+            wait_storage[0] =
+                unsafe { gpu.import_wait_semaphore(self.wait, fd, "import producer fence")? };
+            &wait_storage
         } else {
-            Vec::new()
+            &[]
         };
         let commands = [vk::CommandBufferSubmitInfo::default().command_buffer(command)];
         let signals = [vk::SemaphoreSubmitInfo::default()
             .semaphore(self.signal)
             .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)];
         let submit = vk::SubmitInfo2::default()
-            .wait_semaphore_infos(&waits)
+            .wait_semaphore_infos(waits)
             .command_buffer_infos(&commands)
             .signal_semaphore_infos(&signals);
         // SAFETY: recorded above; the queue is used only behind the
@@ -4036,15 +3750,161 @@ impl Frame {
         }
         // SAFETY: the export returned a new descriptor this call owns.
         let completion = unsafe { OwnedFd::from_raw_fd(fd) };
-        match duplicate({
-            use std::os::fd::AsFd;
-            completion.as_fd()
-        }) {
-            Ok(pending) => self.pending = Some(pending),
-            // Without a copy the fence tells completion.
-            Err(_) => {}
+        if let Ok(pending) = duplicate(completion.as_fd()) {
+            self.pending = Some(pending);
         }
         Ok(Some(completion))
+    }
+}
+
+fn retain_image(keep: &mut Vec<Arc<Image>>, image: &Arc<Image>) {
+    if !keep.iter().any(|kept| Arc::ptr_eq(kept, image)) {
+        keep.push(Arc::clone(image));
+    }
+}
+
+/// Copies `regions` from `source` to `target` in `GENERAL`, acquiring both
+/// from `FOREIGN` first so earlier submissions on the queue finish first.
+///
+/// # Safety
+/// Recording into `command` outside rendering; both images are retained.
+unsafe fn record_repair(
+    gpu: &GpuInner,
+    command: vk::CommandBuffer,
+    source: &Image,
+    target: &Image,
+    regions: &[vk::ImageCopy],
+) {
+    let acquire = |image: vk::Image, access: vk::AccessFlags2| {
+        image_barrier(image, vk::ImageLayout::GENERAL, vk::ImageLayout::GENERAL)
+            .src_queue_family_index(vk::QUEUE_FAMILY_FOREIGN_EXT)
+            .dst_queue_family_index(gpu.family)
+            .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+            .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
+            .dst_stage_mask(vk::PipelineStageFlags2::COPY)
+            .dst_access_mask(access)
+    };
+    let to_copy = [
+        acquire(source.image, vk::AccessFlags2::TRANSFER_READ),
+        acquire(target.image, vk::AccessFlags2::TRANSFER_WRITE),
+    ];
+    // SAFETY: upheld by caller.
+    unsafe {
+        image_barriers(&gpu.device, command, &to_copy);
+        gpu.device.cmd_copy_image(
+            command,
+            source.image,
+            vk::ImageLayout::GENERAL,
+            target.image,
+            vk::ImageLayout::GENERAL,
+            regions,
+        );
+    }
+}
+
+/// Copies staged SHM pixel buffers into their destination images and makes
+/// them readable by fragment shaders.
+///
+/// # Safety
+/// Recording into `command` outside rendering; `staging` holds the bytes at
+/// each `copies` offset and every destination image is retained.
+unsafe fn record_uploads(
+    d: &ash::Device,
+    command: vk::CommandBuffer,
+    staging: vk::Buffer,
+    uploads: &[Upload],
+    copies: &[(u64, &[u8])],
+) {
+    // Earlier submissions on this queue may still sample or write the image:
+    // the copy waits for both.
+    let to_copy: Vec<_> = uploads
+        .iter()
+        .map(|upload| {
+            let barrier = image_barrier(
+                upload.image.image,
+                if upload.fresh {
+                    vk::ImageLayout::UNDEFINED
+                } else {
+                    vk::ImageLayout::GENERAL
+                },
+                vk::ImageLayout::GENERAL,
+            )
+            .dst_stage_mask(vk::PipelineStageFlags2::COPY)
+            .dst_access_mask(vk::AccessFlags2::TRANSFER_WRITE);
+            if upload.fresh {
+                barrier
+            } else {
+                barrier
+                    .src_stage_mask(
+                        vk::PipelineStageFlags2::FRAGMENT_SHADER | vk::PipelineStageFlags2::COPY,
+                    )
+                    .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+            }
+        })
+        .collect();
+    let to_sample: Vec<_> = uploads
+        .iter()
+        .map(|upload| {
+            image_barrier(
+                upload.image.image,
+                vk::ImageLayout::GENERAL,
+                vk::ImageLayout::GENERAL,
+            )
+            .src_stage_mask(vk::PipelineStageFlags2::COPY)
+            .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+            .dst_stage_mask(vk::PipelineStageFlags2::FRAGMENT_SHADER)
+            .dst_access_mask(vk::AccessFlags2::SHADER_SAMPLED_READ)
+        })
+        .collect();
+    // SAFETY: upheld by caller.
+    unsafe {
+        image_barriers(d, command, &to_copy);
+        for (upload, &(offset, _)) in uploads.iter().zip(copies) {
+            let (width, height) = upload.image.size;
+            d.cmd_copy_buffer_to_image(
+                command,
+                staging,
+                upload.image.image,
+                vk::ImageLayout::GENERAL,
+                &[vk::BufferImageCopy::default()
+                    .buffer_offset(offset)
+                    .image_subresource(color_layers())
+                    .image_extent(vk::Extent3D {
+                        width,
+                        height,
+                        depth: 1,
+                    })],
+            );
+        }
+        image_barriers(d, command, &to_sample);
+    }
+}
+
+/// Read-only scene record slices passed into one `Frame::submit_with_shapes` call.
+#[derive(Clone, Copy)]
+struct SubmitScene<'a> {
+    draws: &'a [Draw],
+    glasses: &'a [Glass],
+    flat_overlays: &'a [[f32; 4]],
+    clips: &'a [ClipRecord],
+    edges: &'a [Edge],
+    shapes: &'a [Shape],
+    grad_stops: &'a [GradStop],
+    tex_quads: &'a [TexQuad],
+    direct_ndc: [[f32; 4]; 2],
+}
+
+impl SubmitScene<'_> {
+    fn records(&self) -> Records {
+        Records {
+            draws: self.draws.len(),
+            glasses: self.glasses.len(),
+            clips: self.clips.len(),
+            edges: self.edges.len(),
+            shapes: self.shapes.len(),
+            grad_stops: self.grad_stops.len(),
+            tex_quads: self.tex_quads.len(),
+        }
     }
 }
 
@@ -4092,46 +3952,64 @@ impl<'a> GpuStamps<'a> {
     }
 }
 
-/// Shared read-only frame inputs for recording passes into the target (and
-/// optional backdrop) within one `Frame::submit_with_shapes` call.
-struct PassInputs<'a> {
+fn is_full_opacity(opacity: f32) -> bool {
+    opacity >= 1.0 - 1e-4
+}
+
+fn slice_simple_program(opaque: bool, opacity: f32) -> Program {
+    if opaque && is_full_opacity(opacity) {
+        Program::SliceSimpleOpaque
+    } else {
+        Program::SliceSimple
+    }
+}
+
+fn draw_timing_kind(draw: &Draw, nearest: bool) -> u8 {
+    match draw.kind() {
+        super::record::KIND_SLICE if nearest => gpu_timing::DRAWS,
+        super::record::KIND_SLICE => gpu_timing::DRAWS_PLACED,
+        super::record::KIND_TEXTURE => gpu_timing::DRAWS_TEXTURE,
+        _ => gpu_timing::DRAWS_WINDOW,
+    }
+}
+
+/// Records `steps` into one target image at a time (optional backdrop, then
+/// final target), lazily resolving and caching pipelines for each format.
+struct PassRecorder<'a> {
     gpu: &'a GpuInner,
     command: vk::CommandBuffer,
     size: (u32, u32),
-    draws: &'a [Draw],
-    glasses: &'a [Glass],
-    flat_overlays: &'a [[f32; 4]],
-    clips: &'a [ClipRecord],
-    edges: &'a [Edge],
-    shapes: &'a [Shape],
-    tex_quads: &'a [TexQuad],
+    scene: SubmitScene<'a>,
     direct_ndc_rows: [[f32; 4]; 2],
     scene_from_target: Option<[[f32; 4]; 3]>,
+    into: &'a Image,
+    pipelines: FormatPipelines<'a>,
+    from: u32,
+    frosts: bool,
+    stamps: GpuStamps<'a>,
+    instances: u32,
+    bound_pipeline: vk::Pipeline,
+    bound_image: Option<(vk::ImageView, bool, vk::ImageView)>,
+    skip_shapes_before: Option<u32>,
 }
 
-impl<'a> PassInputs<'a> {
-    #[allow(clippy::too_many_arguments)]
+impl<'a> PassRecorder<'a> {
     fn new(
         gpu: &'a GpuInner,
         command: vk::CommandBuffer,
-        size: (u32, u32),
-        draws: &'a [Draw],
-        glasses: &'a [Glass],
-        flat_overlays: &'a [[f32; 4]],
-        clips: &'a [ClipRecord],
-        edges: &'a [Edge],
-        shapes: &'a [Shape],
-        tex_quads: &'a [TexQuad],
-        direct_ndc: [[f32; 4]; 2],
+        target: &'a Image,
+        scene: SubmitScene<'a>,
+        stamps: GpuStamps<'a>,
     ) -> Self {
+        let size = target.size;
         let (width, height) = size;
-        let direct_ndc_rows: [[f32; 4]; 2] = if direct_ndc[0] == [0.0; 4] {
+        let direct_ndc_rows: [[f32; 4]; 2] = if scene.direct_ndc[0] == [0.0; 4] {
             [
                 [2.0 / width as f32, 0.0, -1.0, 0.0],
                 [0.0, -2.0 / height as f32, 1.0, 0.0],
             ]
         } else {
-            direct_ndc
+            scene.direct_ndc
         };
         let scene_from_target: Option<[[f32; 4]; 3]> = {
             let [d00, d01, d02, _] = direct_ndc_rows[0];
@@ -4164,83 +4042,49 @@ impl<'a> PassInputs<'a> {
             gpu,
             command,
             size,
-            draws,
-            glasses,
-            flat_overlays,
-            clips,
-            edges,
-            shapes,
-            tex_quads,
+            scene,
             direct_ndc_rows,
             scene_from_target,
-        }
-    }
-}
-
-fn draw_timing_kind(draw: &Draw, nearest: bool) -> u8 {
-    match draw.kind() {
-        super::record::KIND_SLICE if nearest => gpu_timing::DRAWS,
-        super::record::KIND_SLICE => gpu_timing::DRAWS_PLACED,
-        super::record::KIND_TEXTURE => gpu_timing::DRAWS_TEXTURE,
-        _ => gpu_timing::DRAWS_WINDOW,
-    }
-}
-
-/// Records `steps` into one target image (`into`, either the backdrop or the
-/// final target), lazily resolving pipelines for `into.format`.
-struct PassRecorder<'a, 'b> {
-    inputs: &'b PassInputs<'a>,
-    into: &'b Image,
-    pipelines: FormatPipelines<'a>,
-    from: u32,
-    frosts: bool,
-    stamps: &'b mut GpuStamps<'a>,
-    instances: &'b mut u32,
-    bound_pipeline: &'b mut vk::Pipeline,
-    bound_image: Option<(vk::ImageView, bool, vk::ImageView)>,
-    skip_shapes_before: Option<u32>,
-}
-
-impl<'a, 'b> PassRecorder<'a, 'b> {
-    fn new(
-        inputs: &'b PassInputs<'a>,
-        into: &'b Image,
-        from: u32,
-        frosts: bool,
-        stamps: &'b mut GpuStamps<'a>,
-        instances: &'b mut u32,
-        bound_pipeline: &'b mut vk::Pipeline,
-    ) -> Self {
-        Self {
-            inputs,
-            into,
-            pipelines: FormatPipelines::new(inputs.gpu, into.format),
-            from,
-            frosts,
+            into: target,
+            pipelines: FormatPipelines::new(gpu, target.format),
+            from: 0,
+            frosts: false,
             stamps,
-            instances,
-            bound_pipeline,
+            instances: 0,
+            bound_pipeline: vk::Pipeline::null(),
             bound_image: None,
             skip_shapes_before: None,
         }
     }
 
     fn vk_rect(&self, area: [i32; 4]) -> vk::Rect2D {
-        target_to_vk_rect(area, self.inputs.size)
+        target_to_vk_rect(area, self.size)
     }
 
     fn target_rect(&self, r: vk::Rect2D) -> [i32; 4] {
-        vk_to_target_rect(r, self.inputs.size.1)
+        vk_to_target_rect(r, self.size.1)
     }
 
     fn scene_to_target(&self, x: f32, y: f32) -> (f32, f32) {
-        let [r0, r1] = self.inputs.direct_ndc_rows;
+        let [r0, r1] = self.direct_ndc_rows;
         let nx = r0[0] * x + r0[1] * y + r0[2];
         let ny = r1[0] * x + r1[1] * y + r1[2];
         (
-            (nx + 1.0) * self.inputs.size.0 as f32 * 0.5,
-            (1.0 - ny) * self.inputs.size.1 as f32 * 0.5,
+            (nx + 1.0) * self.size.0 as f32 * 0.5,
+            (1.0 - ny) * self.size.1 as f32 * 0.5,
         )
+    }
+
+    fn is_pixel_aligned_rect(&self, [l, t, r, b]: [f32; 4]) -> bool {
+        let [r0, r1] = self.direct_ndc_rows;
+        if r0[1] != 0.0 || r1[0] != 0.0 {
+            return false;
+        }
+        let (pl, pt) = self.scene_to_target(l, t);
+        let (pr, pb) = self.scene_to_target(r, b);
+        [pl, pt, pr, pb]
+            .into_iter()
+            .all(|v| (v - v.round()).abs() <= 1e-3)
     }
 
     fn direct_target_bounds(&self, quad: [f32; 4]) -> [i32; 4] {
@@ -4263,20 +4107,20 @@ impl<'a, 'b> PassRecorder<'a, 'b> {
     /// Target-space opaque flat interior of glass `record`, if it can be drawn
     /// blend-free with `Program::GlassFlatOpaque`.
     fn opaque_flat_interior(&self, record: u32) -> Option<[i32; 4]> {
-        let g = &self.inputs.glasses[record as usize];
+        let g = &self.scene.glasses[record as usize];
         if !g.is_opaque_flat() {
             return None;
         }
         if g.is_plain_flat() {
-            g.plain_flat_cover(self.inputs.size)
+            g.plain_flat_cover(self.size)
         } else {
-            g.flat_interior_rect_with_edges(self.inputs.clips, self.inputs.edges)
+            g.flat_interior_rect_with_edges(self.scene.clips, self.scene.edges)
         }
     }
 
     fn glass_flat_pass(&self, record: u32) -> super::record::GlassFlatPass {
-        let mut fp = self.inputs.glasses[record as usize].flat_pass();
-        if let Some(&ov) = self.inputs.flat_overlays.get(record as usize)
+        let mut fp = self.scene.glasses[record as usize].flat_pass();
+        if let Some(&ov) = self.scene.flat_overlays.get(record as usize)
             && ov[3] > 0.0
         {
             fp.overlay = ov;
@@ -4306,7 +4150,7 @@ impl<'a, 'b> PassRecorder<'a, 'b> {
         if self.from != 0 {
             return false;
         }
-        let inputs = self.inputs;
+        let scene = self.scene;
         match steps.first() {
             Some(Step::Material(m))
                 if (!m.fresh || m.frozen.is_some())
@@ -4316,11 +4160,11 @@ impl<'a, 'b> PassRecorder<'a, 'b> {
                 let window = m.window.as_ref().unwrap();
                 window.layers.is_none()
                     && window.image.ycbcr.is_none()
-                    && inputs.draws[window.draw as usize]
+                    && scene.draws[window.draw as usize]
                         .window_glass_opaque_covers(
-                            &inputs.glasses[m.record as usize],
+                            &scene.glasses[m.record as usize],
                             window.opaque_surface,
-                            inputs.size,
+                            self.size,
                         )
                         .into_iter()
                         .flatten()
@@ -4339,12 +4183,12 @@ impl<'a, 'b> PassRecorder<'a, 'b> {
                     && batch.image.ycbcr.is_none()
                     && batch.count == 1 =>
             {
-                let d0 = &inputs.draws[batch.first as usize];
+                let d0 = &scene.draws[batch.first as usize];
                 d0.is_simple_slice()
                     && d0.is_opaque_client()
-                    && d0.opacity() >= 1.0 - 1e-4
+                    && is_full_opacity(d0.opacity())
                     && d0
-                        .opaque(None, inputs.size)
+                        .opaque(None, self.size)
                         .into_iter()
                         .flatten()
                         .any(|c| super::record::pixels_contain(c, area_rect))
@@ -4360,7 +4204,7 @@ impl<'a, 'b> PassRecorder<'a, 'b> {
         let Some(Step::Shapes { first, count }) = steps.first() else {
             return None;
         };
-        let [r0, r1] = self.inputs.direct_ndc_rows;
+        let [r0, r1] = self.direct_ndc_rows;
         let axis_aligned = (r0[1] == 0.0 && r1[0] == 0.0) || (r0[0] == 0.0 && r1[1] == 0.0);
         if !axis_aligned {
             return None;
@@ -4369,7 +4213,7 @@ impl<'a, 'b> PassRecorder<'a, 'b> {
         let mut folded_end = *first;
         let mut folded_any = false;
         for idx in *first..*first + *count {
-            let s = &self.inputs.shapes[idx as usize];
+            let s = &self.scene.shapes[idx as usize];
             if s.quad == [0.0; 4] {
                 folded_end = idx + 1;
                 continue;
@@ -4420,34 +4264,34 @@ impl<'a, 'b> PassRecorder<'a, 'b> {
     }
 
     fn push_step_bounds(&self, step: &Step, written: &mut Vec<[i32; 4]>) {
-        let inputs = self.inputs;
+        let scene = self.scene;
         match step {
             Step::Draws(batch) => {
                 let first = batch.first.max(self.from);
                 for index in first..batch.first + batch.count {
-                    written.push(inputs.draws[index as usize].bounds(inputs.size));
+                    written.push(scene.draws[index as usize].bounds(self.size));
                 }
             }
             Step::Shapes { first, count } => {
                 for index in *first..*first + *count {
-                    written.push(self.direct_target_bounds(inputs.shapes[index as usize].quad));
+                    written.push(self.direct_target_bounds(scene.shapes[index as usize].quad));
                 }
             }
             Step::TexQuads { first, count, .. } => {
                 for index in *first..*first + *count {
-                    written.push(self.direct_target_bounds(inputs.tex_quads[index as usize].quad));
+                    written.push(self.direct_target_bounds(scene.tex_quads[index as usize].quad));
                 }
             }
             Step::Material(m) => {
-                if inputs.glasses[m.record as usize].is_anchor() {
+                if scene.glasses[m.record as usize].is_anchor() {
                     return;
                 }
                 if !m.visible.is_empty() {
                     written.extend(m.visible.iter().copied());
                 } else if let Some(w) = &m.window {
-                    written.push(inputs.draws[w.draw as usize].bounds(inputs.size));
+                    written.push(scene.draws[w.draw as usize].bounds(self.size));
                 } else {
-                    written.push(inputs.glasses[m.record as usize].output_bounds(inputs.size));
+                    written.push(scene.glasses[m.record as usize].output_bounds(self.size));
                 }
             }
         }
@@ -4464,7 +4308,7 @@ impl<'a, 'b> PassRecorder<'a, 'b> {
         frost_done: &[bool],
         area: vk::Rect2D,
     ) -> vk::Rect2D {
-        let inputs = self.inputs;
+        let scene = self.scene;
         let mut union: Option<[i32; 4]> = None;
         let mut include = |b: [i32; 4]| {
             union = Some(match union {
@@ -4495,20 +4339,20 @@ impl<'a, 'b> PassRecorder<'a, 'b> {
                     }
                     let first = batch.first.max(self.from);
                     for index in first..batch.first + batch.count {
-                        include(pad_bounds(inputs.draws[index as usize].bounds(inputs.size)));
+                        include(pad_bounds(scene.draws[index as usize].bounds(self.size)));
                     }
                 }
                 Step::Shapes { first, count } if seg_reached => {
                     for index in *first..*first + *count {
                         include(pad_bounds(
-                            self.direct_target_bounds(inputs.shapes[index as usize].quad),
+                            self.direct_target_bounds(scene.shapes[index as usize].quad),
                         ));
                     }
                 }
                 Step::TexQuads { first, count, .. } if seg_reached => {
                     for index in *first..*first + *count {
                         include(pad_bounds(
-                            self.direct_target_bounds(inputs.tex_quads[index as usize].quad),
+                            self.direct_target_bounds(scene.tex_quads[index as usize].quad),
                         ));
                     }
                 }
@@ -4518,11 +4362,9 @@ impl<'a, 'b> PassRecorder<'a, 'b> {
                             include(vis);
                         }
                     } else {
-                        include(inputs.glasses[m.record as usize].output_bounds(inputs.size));
+                        include(scene.glasses[m.record as usize].output_bounds(self.size));
                         if let Some(w) = &m.window {
-                            include(pad_bounds(
-                                inputs.draws[w.draw as usize].bounds(inputs.size),
-                            ));
+                            include(pad_bounds(scene.draws[w.draw as usize].bounds(self.size)));
                         }
                     }
                 }
@@ -4540,62 +4382,56 @@ impl<'a, 'b> PassRecorder<'a, 'b> {
             && super::record::pixels_overlap(pad_bounds(self.direct_target_bounds(quad)), region)
     }
 
-    fn batch_overlaps(&self, batch: &Batch, region: [i32; 4]) -> bool {
-        if batch.first + batch.count <= self.from {
-            return false;
+    fn step_overlaps(&self, step: &Step, region: [i32; 4]) -> bool {
+        match step {
+            Step::Draws(batch) => {
+                batch.first + batch.count > self.from
+                    && (batch.first.max(self.from)..batch.first + batch.count).any(|index| {
+                        let b = self.scene.draws[index as usize].bounds(self.size);
+                        super::record::pixels_overlap(pad_bounds(b), region)
+                    })
+            }
+            Step::Shapes { first, count } => (*first..*first + *count).any(|index| {
+                self.quad_overlaps_padded(self.scene.shapes[index as usize].quad, region)
+            }),
+            Step::TexQuads { first, count, .. } => (*first..*first + *count).any(|index| {
+                self.quad_overlaps_padded(self.scene.tex_quads[index as usize].quad, region)
+            }),
+            Step::Material(_) => false,
         }
-        let first = batch.first.max(self.from);
-        (first..batch.first + batch.count).any(|index| {
-            let b = self.inputs.draws[index as usize].bounds(self.inputs.size);
-            super::record::pixels_overlap(pad_bounds(b), region)
-        })
-    }
-
-    fn shapes_overlap(&self, first: u32, count: u32, region: [i32; 4]) -> bool {
-        (first..first + count)
-            .any(|index| self.quad_overlaps_padded(self.inputs.shapes[index as usize].quad, region))
-    }
-
-    fn tex_quads_overlap(&self, first: u32, count: u32, region: [i32; 4]) -> bool {
-        (first..first + count).any(|index| {
-            self.quad_overlaps_padded(self.inputs.tex_quads[index as usize].quad, region)
-        })
     }
 
     fn shape_program(&self, s: &Shape) -> Program {
-        let [r0, r1] = self.inputs.direct_ndc_rows;
-        let scene_is_axis_aligned = r0[1] == 0.0 && r1[0] == 0.0;
-        let int_edge = |v: f32| (v - v.round()).abs() <= 1e-3;
         match (s.flags[0], s.flags[1], s.flags[2] > 0) {
             (super::record::SHAPE_KIND_RRECT, 0, false) => {
-                if scene_is_axis_aligned
-                    && s.params0[0] <= 0.0
+                if s.params0[0] <= 0.0
                     && s.radii_top == [0.0; 4]
                     && s.radii_bottom == [0.0; 4]
                     && s.quad[2] > s.quad[0]
                     && s.quad[3] > s.quad[1]
                 {
-                    let cl = s.quad[0].max(s.rect[0]);
-                    let ct = s.quad[1].max(s.rect[1]);
-                    let cr = s.quad[2].min(s.rect[2]);
-                    let cb = s.quad[3].min(s.rect[3]);
-                    if cr > cl && cb > ct {
-                        let (pl, pt) = self.scene_to_target(cl, ct);
-                        let (pr, pb) = self.scene_to_target(cr, cb);
-                        if int_edge(pl) && int_edge(pt) && int_edge(pr) && int_edge(pb) {
-                            return if s.color[3] * s.params0[3] >= 1.0 - 1e-4 {
-                                Program::ShapeRectOpaque
-                            } else {
-                                Program::ShapeRect
-                            };
-                        }
+                    let clamped = [
+                        s.quad[0].max(s.rect[0]),
+                        s.quad[1].max(s.rect[1]),
+                        s.quad[2].min(s.rect[2]),
+                        s.quad[3].min(s.rect[3]),
+                    ];
+                    if clamped[2] > clamped[0]
+                        && clamped[3] > clamped[1]
+                        && self.is_pixel_aligned_rect(clamped)
+                    {
+                        return if is_full_opacity(s.color[3] * s.params0[3]) {
+                            Program::ShapeRectOpaque
+                        } else {
+                            Program::ShapeRect
+                        };
                     }
                 }
                 Program::ShapeSimple
             }
             (super::record::SHAPE_KIND_RRECT, 1, false)
                 if self
-                    .inputs
+                    .scene
                     .clips
                     .get(s.aux[0] as usize)
                     .is_some_and(super::record::ClipRecord::is_axis_aligned_rrect) =>
@@ -4609,24 +4445,10 @@ impl<'a, 'b> PassRecorder<'a, 'b> {
     }
 
     fn tex_program(&self, tq: &TexQuad) -> Program {
-        let [r0, r1] = self.inputs.direct_ndc_rows;
-        let scene_is_axis_aligned = r0[1] == 0.0 && r1[0] == 0.0;
-        let int_edge = |v: f32| (v - v.round()).abs() <= 1e-3;
-        let mode = tq.flags[0];
-        let clipped = tq.flags[1] > 0;
-        match (mode, clipped) {
+        match (tq.flags[0], tq.flags[1] > 0) {
             (3, false) => Program::DirectTexBlur,
             (3, true) => Program::DirectTexBlurClipped,
-            (0, false) => {
-                if scene_is_axis_aligned {
-                    let (pl, pt) = self.scene_to_target(tq.quad[0], tq.quad[1]);
-                    let (pr, pb) = self.scene_to_target(tq.quad[2], tq.quad[3]);
-                    if int_edge(pl) && int_edge(pt) && int_edge(pr) && int_edge(pb) {
-                        return Program::DirectTexImage;
-                    }
-                }
-                Program::DirectTex
-            }
+            (0, false) if self.is_pixel_aligned_rect(tq.quad) => Program::DirectTexImage,
             (1 | 2, false) => Program::DirectTexGlyph,
             _ => Program::DirectTex,
         }
@@ -4689,12 +4511,7 @@ impl<'a, 'b> PassRecorder<'a, 'b> {
     unsafe fn push<T: Copy>(&self, value: &T) {
         // SAFETY: upheld by caller.
         unsafe {
-            push_constants(
-                &self.inputs.gpu.device,
-                self.inputs.command,
-                self.inputs.gpu.layout,
-                value,
-            );
+            push_constants(&self.gpu.device, self.command, self.gpu.layout, value);
         }
     }
 
@@ -4704,8 +4521,8 @@ impl<'a, 'b> PassRecorder<'a, 'b> {
             // SAFETY: upheld by caller.
             unsafe {
                 push_images(
-                    self.inputs.gpu,
-                    self.inputs.command,
+                    self.gpu,
+                    self.command,
                     &batch.image,
                     batch.nearest,
                     Some(&batch.look),
@@ -4717,16 +4534,16 @@ impl<'a, 'b> PassRecorder<'a, 'b> {
     }
 
     unsafe fn use_pipeline(&mut self, wanted: vk::Pipeline) {
-        if *self.bound_pipeline != wanted {
+        if self.bound_pipeline != wanted {
             // SAFETY: recording into a command buffer with a live pipeline.
             unsafe {
-                self.inputs.gpu.device.cmd_bind_pipeline(
-                    self.inputs.command,
+                self.gpu.device.cmd_bind_pipeline(
+                    self.command,
                     vk::PipelineBindPoint::GRAPHICS,
                     wanted,
                 );
             }
-            *self.bound_pipeline = wanted;
+            self.bound_pipeline = wanted;
         }
     }
 
@@ -4739,9 +4556,7 @@ impl<'a, 'b> PassRecorder<'a, 'b> {
 
     unsafe fn use_program_for(&mut self, program: Program, image: &Image) -> Result<()> {
         let wanted = if image.ycbcr.is_some() {
-            self.inputs
-                .gpu
-                .pipeline_for(program, self.into.format, image)?
+            self.gpu.pipeline_for(program, self.into.format, image)?
         } else {
             self.pipelines.get(program)?
         };
@@ -4756,43 +4571,19 @@ impl<'a, 'b> PassRecorder<'a, 'b> {
         load: vk::AttachmentLoadOp,
         clear_rgba: [f32; 4],
     ) {
-        let d = &self.inputs.gpu.device;
-        let command = self.inputs.command;
-        let (width, height) = self.inputs.size;
-        let color = [vk::RenderingAttachmentInfo::default()
-            .image_view(self.into.view)
-            .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
-            .load_op(load)
-            .store_op(vk::AttachmentStoreOp::STORE)
-            .clear_value(vk::ClearValue {
-                color: vk::ClearColorValue {
-                    float32: clear_rgba,
-                },
-            })];
         // SAFETY: recording; `self.into` is COLOR_ATTACHMENT_OPTIMAL.
         unsafe {
-            d.cmd_begin_rendering(
-                command,
-                &vk::RenderingInfo::default()
-                    .render_area(area)
-                    .layer_count(1)
-                    .color_attachments(&color),
+            begin_color_pass(
+                &self.gpu.device,
+                self.command,
+                self.into.view,
+                self.size,
+                area,
+                load,
+                clear_rgba,
             );
-            d.cmd_set_viewport(
-                command,
-                0,
-                &[vk::Viewport {
-                    x: 0.0,
-                    y: 0.0,
-                    width: width as f32,
-                    height: height as f32,
-                    min_depth: 0.0,
-                    max_depth: 1.0,
-                }],
-            );
-            d.cmd_set_scissor(command, 0, &[area]);
         }
-        *self.bound_pipeline = vk::Pipeline::null();
+        self.bound_pipeline = vk::Pipeline::null();
     }
 
     unsafe fn draw_standalone_glass(
@@ -4803,9 +4594,9 @@ impl<'a, 'b> PassRecorder<'a, 'b> {
         restore_area: vk::Rect2D,
         opaque_frost: bool,
     ) -> Result<()> {
-        let inputs = self.inputs;
-        let g = &inputs.glasses[record as usize];
-        let glass_bounds = self.vk_rect(g.clipped_output_bounds(inputs.clips, inputs.size));
+        let scene = self.scene;
+        let g = &scene.glasses[record as usize];
+        let glass_bounds = self.vk_rect(g.clipped_output_bounds(scene.clips, self.size));
         if is_empty_rect(glass_bounds) || vis_areas.is_empty() {
             return Ok(());
         }
@@ -4817,11 +4608,12 @@ impl<'a, 'b> PassRecorder<'a, 'b> {
         let plain_flat = g.is_plain_flat();
         let flat_interior = (!plain_flat)
             .then(|| {
-                g.flat_interior_rect_with_edges(inputs.clips, inputs.edges)
+                g.flat_interior_rect_with_edges(scene.clips, scene.edges)
                     .map(|r| self.vk_rect(r))
             })
             .flatten();
-        let flat_pass = (plain_flat || flat_interior.is_some()).then(|| self.glass_flat_pass(record));
+        let flat_pass =
+            (plain_flat || flat_interior.is_some()).then(|| self.glass_flat_pass(record));
         let mut flat_rects: Vec<vk::Rect2D> = Vec::new();
         let mut glass_rects: Vec<vk::Rect2D> = Vec::new();
         for &area_i in vis_areas {
@@ -4838,11 +4630,7 @@ impl<'a, 'b> PassRecorder<'a, 'b> {
                     flat_rects.push(inner);
                 } else if (inner.extent.width as u64) * (inner.extent.height as u64) >= 32 * 32 {
                     flat_rects.push(inner);
-                    for strip in subtract_rect_strips(outer, inner) {
-                        if !is_empty_rect(strip) {
-                            glass_rects.push(strip);
-                        }
-                    }
+                    glass_rects.extend(subtract_rect_strips(outer, inner));
                 } else {
                     glass_rects.push(clipped);
                 }
@@ -4853,12 +4641,13 @@ impl<'a, 'b> PassRecorder<'a, 'b> {
         if flat_rects.is_empty() && glass_rects.is_empty() {
             return Ok(());
         }
-        let d = &inputs.gpu.device;
-        let command = inputs.command;
+        let gpu = self.gpu;
+        let d = &gpu.device;
+        let command = self.command;
         self.bound_image = None;
         // SAFETY: recording inside an active render pass; handles are retained.
         unsafe {
-            push_images(inputs.gpu, command, image, false, None, None);
+            push_images(gpu, command, image, false, None, None);
             if !flat_rects.is_empty() {
                 self.use_program(flat_program)?;
                 self.push(flat_pass.as_ref().unwrap());
@@ -4882,35 +4671,29 @@ impl<'a, 'b> PassRecorder<'a, 'b> {
     }
 
     unsafe fn draw_batch(&mut self, batch: &Batch, cur_area: vk::Rect2D) -> Result<()> {
-        let inputs = self.inputs;
-        let d = &inputs.gpu.device;
-        let command = inputs.command;
+        let gpu = self.gpu;
+        let d = &gpu.device;
+        let command = self.command;
+        let scene = self.scene;
         let first = batch.first.max(self.from);
         let count = batch.first + batch.count - first;
-        let slice_program = |opaque: bool, opacity: f32| {
-            if opaque && opacity >= 1.0 - 1e-4 {
-                Program::SliceSimpleOpaque
-            } else {
-                Program::SliceSimple
-            }
-        };
         // SAFETY: recording inside an active render pass; handles are retained.
         unsafe {
             if let Some(layers) = &batch.layers {
                 self.use_program(Program::ComposeLayered)?;
                 push_images(
-                    inputs.gpu,
+                    gpu,
                     command,
                     &batch.image,
                     batch.nearest,
                     Some(&batch.look),
                     None,
                 );
-                push_layers(inputs.gpu, command, layers, batch.nearest);
+                push_layers(gpu, command, layers, batch.nearest);
                 self.bound_image = Some((batch.image.view, batch.nearest, batch.look.view));
             } else {
                 if count == 1 {
-                    let d0 = &inputs.draws[first as usize];
+                    let d0 = &scene.draws[first as usize];
                     match batch.image.ycbcr {
                         Some(_) => {
                             self.use_program_for(Program::ComposeSingle, &batch.image)?;
@@ -4918,17 +4701,20 @@ impl<'a, 'b> PassRecorder<'a, 'b> {
                         }
                         None if d0.is_simple_slice() => {
                             let pass = d0.slice_simple_pass();
-                            self.use_program(slice_program(d0.is_opaque_client(), pass.opacity))?;
+                            self.use_program(slice_simple_program(
+                                d0.is_opaque_client(),
+                                pass.opacity,
+                            ))?;
                             self.push(&pass);
                         }
                         None => {
                             if let Some((interior, pass)) = d0.simple_interior_rect(
-                                inputs.clips,
-                                inputs.scene_from_target.as_ref(),
-                                inputs.size,
+                                scene.clips,
+                                self.scene_from_target.as_ref(),
+                                self.size,
                             ) {
                                 let outer =
-                                    intersect_rect(self.vk_rect(d0.bounds(inputs.size)), cur_area);
+                                    intersect_rect(self.vk_rect(d0.bounds(self.size)), cur_area);
                                 let inner = intersect_rect(self.vk_rect(interior), outer);
                                 if !is_empty_rect(inner)
                                     && (inner == outer
@@ -4937,7 +4723,7 @@ impl<'a, 'b> PassRecorder<'a, 'b> {
                                             >= 32 * 32)
                                 {
                                     self.ensure_bound_image(batch);
-                                    self.use_program(slice_program(
+                                    self.use_program(slice_simple_program(
                                         d0.is_opaque_client(),
                                         pass.opacity,
                                     ))?;
@@ -4947,19 +4733,17 @@ impl<'a, 'b> PassRecorder<'a, 'b> {
                                     if inner != outer {
                                         let mut pushed = false;
                                         for strip in subtract_rect_strips(outer, inner) {
-                                            if !is_empty_rect(strip) {
-                                                if !pushed {
-                                                    self.push(&first);
-                                                    self.use_program(Program::ComposeSingle)?;
-                                                    pushed = true;
-                                                }
-                                                d.cmd_set_scissor(command, 0, &[strip]);
-                                                d.cmd_draw(command, 4, 1, 0, first);
+                                            if !pushed {
+                                                self.push(&first);
+                                                self.use_program(Program::ComposeSingle)?;
+                                                pushed = true;
                                             }
+                                            d.cmd_set_scissor(command, 0, &[strip]);
+                                            d.cmd_draw(command, 4, 1, 0, first);
                                         }
                                     }
                                     d.cmd_set_scissor(command, 0, &[cur_area]);
-                                    *self.instances += 1;
+                                    self.instances += 1;
                                     self.stamps
                                         .stamp(Some(draw_timing_kind(d0, batch.nearest)));
                                     return Ok(());
@@ -4972,11 +4756,11 @@ impl<'a, 'b> PassRecorder<'a, 'b> {
                 } else if batch.image.ycbcr.is_some() {
                     self.use_program_for(Program::Compose, &batch.image)?;
                 } else if (first..first + count)
-                    .all(|i| inputs.draws[i as usize].is_simple_slice())
+                    .all(|i| scene.draws[i as usize].is_simple_slice())
                 {
                     let all_opaque = (first..first + count).all(|i| {
-                        let di = &inputs.draws[i as usize];
-                        di.is_opaque_client() && di.opacity() >= 1.0 - 1e-4
+                        let di = &scene.draws[i as usize];
+                        di.is_opaque_client() && is_full_opacity(di.opacity())
                     });
                     self.use_program(if all_opaque {
                         Program::SliceSimpleBatchOpaque
@@ -4989,54 +4773,79 @@ impl<'a, 'b> PassRecorder<'a, 'b> {
                 self.ensure_bound_image(batch);
             }
             d.cmd_draw(command, 4, count, 0, first);
-            *self.instances += count;
+            self.instances += count;
             self.stamps.stamp(Some(draw_timing_kind(
-                &inputs.draws[first as usize],
+                &scene.draws[first as usize],
                 batch.nearest,
             )));
         }
         Ok(())
     }
 
-    unsafe fn draw_shapes_step(&mut self, first: u32, count: u32) -> Result<()> {
+    unsafe fn draw_direct_runs(
+        &mut self,
+        first: u32,
+        count: u32,
+        classify: impl Fn(&Self, u32) -> Option<Program>,
+        mut before_draw: impl FnMut(&mut Self, Program),
+    ) -> Result<()> {
         if count == 0 {
             return Ok(());
         }
-        let inputs = self.inputs;
-        let d = &inputs.gpu.device;
-        let command = inputs.command;
-        let skip_before = self.skip_shapes_before;
+        let end = first + count;
         // SAFETY: recording inside an active render pass.
         unsafe {
-            self.push(&inputs.direct_ndc_rows);
-            let end = first + count;
+            self.push(&self.direct_ndc_rows);
             let mut cur = first;
-            let is_skipped = |idx: u32| {
-                skip_before.is_some_and(|cut| idx < cut)
-                    || inputs.shapes[idx as usize].quad == [0.0; 4]
-            };
+            let mut next_prog = classify(self, cur);
             while cur < end {
-                if is_skipped(cur) {
+                let Some(prog) = next_prog else {
                     cur += 1;
+                    next_prog = (cur < end).then(|| classify(self, cur)).flatten();
                     continue;
-                }
-                let prog = self.shape_program(&inputs.shapes[cur as usize]);
+                };
                 let mut run_end = cur + 1;
-                while run_end < end
-                    && !is_skipped(run_end)
-                    && self.shape_program(&inputs.shapes[run_end as usize]) == prog
-                {
-                    run_end += 1;
+                next_prog = None;
+                while run_end < end {
+                    let p = classify(self, run_end);
+                    if p == Some(prog) {
+                        run_end += 1;
+                    } else {
+                        next_prog = p;
+                        break;
+                    }
                 }
+                before_draw(self, prog);
                 self.use_program(prog)?;
                 let run_count = run_end - cur;
-                d.cmd_draw(command, 4, run_count, 0, cur);
-                *self.instances += run_count;
+                self.gpu.device.cmd_draw(self.command, 4, run_count, 0, cur);
+                self.instances += run_count;
                 cur = run_end;
             }
             self.stamps.stamp(Some(gpu_timing::DRAWS));
         }
         Ok(())
+    }
+
+    unsafe fn draw_shapes_step(&mut self, first: u32, count: u32) -> Result<()> {
+        // SAFETY: upheld by caller.
+        unsafe {
+            self.draw_direct_runs(
+                first,
+                count,
+                |this, idx| {
+                    let s = &this.scene.shapes[idx as usize];
+                    if this.skip_shapes_before.is_some_and(|cut| idx < cut)
+                        || s.quad == [0.0; 4]
+                    {
+                        None
+                    } else {
+                        Some(this.shape_program(s))
+                    }
+                },
+                |_, _| {},
+            )
+        }
     }
 
     unsafe fn draw_tex_quads_step(
@@ -5049,41 +4858,26 @@ impl<'a, 'b> PassRecorder<'a, 'b> {
         if count == 0 {
             return Ok(());
         }
-        let inputs = self.inputs;
-        let d = &inputs.gpu.device;
-        let command = inputs.command;
         self.bound_image = None;
-        // SAFETY: recording inside an active render pass; `image` is retained.
+        let mut pushed_nearest: Option<bool> = None;
+        // SAFETY: upheld by caller.
         unsafe {
-            self.push(&inputs.direct_ndc_rows);
-            let end = first + count;
-            let mut cur = first;
-            let mut pushed_nearest: Option<bool> = None;
-            while cur < end {
-                let prog = self.tex_program(&inputs.tex_quads[cur as usize]);
-                let mut run_end = cur + 1;
-                while run_end < end
-                    && self.tex_program(&inputs.tex_quads[run_end as usize]) == prog
-                {
-                    run_end += 1;
-                }
-                // Blurred text shadows use bilinear tap-pairing, so always
-                // sample the glyph atlas with linear filtering there.
-                let run_nearest = nearest
-                    && !matches!(prog, Program::DirectTexBlur | Program::DirectTexBlurClipped);
-                if pushed_nearest != Some(run_nearest) {
-                    push_images(inputs.gpu, command, image, run_nearest, None, None);
-                    pushed_nearest = Some(run_nearest);
-                }
-                self.use_program(prog)?;
-                let run_count = run_end - cur;
-                d.cmd_draw(command, 4, run_count, 0, cur);
-                *self.instances += run_count;
-                cur = run_end;
-            }
-            self.stamps.stamp(Some(gpu_timing::DRAWS));
+            self.draw_direct_runs(
+                first,
+                count,
+                |this, idx| Some(this.tex_program(&this.scene.tex_quads[idx as usize])),
+                |this, prog| {
+                    // Blurred text shadows use bilinear tap-pairing, so always
+                    // sample the glyph atlas with linear filtering there.
+                    let run_nearest = nearest
+                        && !matches!(prog, Program::DirectTexBlur | Program::DirectTexBlurClipped);
+                    if pushed_nearest != Some(run_nearest) {
+                        push_images(this.gpu, this.command, image, run_nearest, None, None);
+                        pushed_nearest = Some(run_nearest);
+                    }
+                },
+            )
         }
-        Ok(())
     }
 
     /// Replays draws, shapes, and textured quads in `steps` that overlap `region`
@@ -5096,26 +4890,23 @@ impl<'a, 'b> PassRecorder<'a, 'b> {
     ) -> Result<()> {
         self.bound_image = None;
         for later in steps {
-            match later {
-                Step::Draws(later_batch) if self.batch_overlaps(later_batch, region) => {
-                    // SAFETY: upheld by caller.
-                    unsafe { self.draw_batch(later_batch, cur_area)? };
+            if !self.step_overlaps(later, region) {
+                continue;
+            }
+            // SAFETY: upheld by caller.
+            unsafe {
+                match later {
+                    Step::Draws(batch) => self.draw_batch(batch, cur_area)?,
+                    Step::Shapes { first, count } => self.draw_shapes_step(*first, *count)?,
+                    Step::TexQuads {
+                        image,
+                        nearest,
+                        first,
+                        count,
+                        ..
+                    } => self.draw_tex_quads_step(image, *nearest, *first, *count)?,
+                    Step::Material(_) => {}
                 }
-                Step::Shapes { first, count } if self.shapes_overlap(*first, *count, region) => {
-                    // SAFETY: upheld by caller.
-                    unsafe { self.draw_shapes_step(*first, *count)? };
-                }
-                Step::TexQuads {
-                    image,
-                    nearest,
-                    first,
-                    count,
-                    ..
-                } if self.tex_quads_overlap(*first, *count, region) => {
-                    // SAFETY: upheld by caller.
-                    unsafe { self.draw_tex_quads_step(image, *nearest, *first, *count)? };
-                }
-                _ => {}
             }
         }
         Ok(())
@@ -5129,14 +4920,14 @@ impl<'a, 'b> PassRecorder<'a, 'b> {
         inner_vk: vk::Rect2D,
         later_steps: &[Step],
     ) -> Result<()> {
-        let inputs = self.inputs;
-        let d = &inputs.gpu.device;
-        let command = inputs.command;
+        let gpu = self.gpu;
+        let d = &gpu.device;
+        let command = self.command;
         let inner_target = self.target_rect(inner_vk);
         // SAFETY: recording outside any active render pass; handles are retained.
         unsafe {
             self.begin_rendering(inner_vk, vk::AttachmentLoadOp::DONT_CARE, [0.0; 4]);
-            push_images(inputs.gpu, command, &frost.tile, false, None, None);
+            push_images(gpu, command, &frost.tile, false, None, None);
             let flat_pass = self.glass_flat_pass(material.record);
             self.push(&flat_pass);
             self.use_program(Program::GlassFlatOpaque)?;
@@ -5145,9 +4936,6 @@ impl<'a, 'b> PassRecorder<'a, 'b> {
             self.replay_overlapping_steps(later_steps, inner_vk, inner_target)?;
             d.cmd_end_rendering(command);
             for border_vk in subtract_rect_strips(load_area, inner_vk) {
-                if is_empty_rect(border_vk) {
-                    continue;
-                }
                 let border_target = self.target_rect(border_vk);
                 self.begin_rendering(border_vk, vk::AttachmentLoadOp::LOAD, [0.0; 4]);
                 self.draw_standalone_glass(
@@ -5172,21 +4960,21 @@ impl<'a, 'b> PassRecorder<'a, 'b> {
         vis_areas: &[vk::Rect2D],
         pass_area: vk::Rect2D,
     ) -> Result<()> {
-        let inputs = self.inputs;
-        let d = &inputs.gpu.device;
-        let command = inputs.command;
-        let d_win = &inputs.draws[window.draw as usize];
-        let glass = &inputs.glasses[material.record as usize];
-        let opaque_covers = if self.from == 0
-            && window.layers.is_none()
-            && window.image.ycbcr.is_none()
-        {
-            d_win.window_glass_opaque_covers(glass, window.opaque_surface, inputs.size)
-        } else {
-            [None, None]
-        };
+        let gpu = self.gpu;
+        let d = &gpu.device;
+        let command = self.command;
+        let scene = self.scene;
+        let size = self.size;
+        let d_win = &scene.draws[window.draw as usize];
+        let glass = &scene.glasses[material.record as usize];
+        let opaque_covers =
+            if self.from == 0 && window.layers.is_none() && window.image.ycbcr.is_none() {
+                d_win.window_glass_opaque_covers(glass, window.opaque_surface, size)
+            } else {
+                [None, None]
+            };
         let covers_vk = |r: vk::Rect2D| {
-            let rr = vk_to_target_rect(r, inputs.size.1);
+            let rr = vk_to_target_rect(r, size.1);
             opaque_covers
                 .into_iter()
                 .flatten()
@@ -5200,73 +4988,67 @@ impl<'a, 'b> PassRecorder<'a, 'b> {
             }
         };
         let flat_interior = if window.layers.is_none() && window.image.ycbcr.is_none() {
-            d_win.window_glass_flat_interior(glass, inputs.clips, inputs.size)
+            d_win.window_glass_flat_interior(glass, scene.clips, size)
         } else {
             None
         };
-        let win_bounds = self.vk_rect(d_win.bounds(inputs.size));
+        let win_bounds = self.vk_rect(d_win.bounds(size));
         let win_push = [material.record, window.draw];
         // SAFETY: recording inside an active render pass; handles are retained.
         unsafe {
             push_images(
-                inputs.gpu,
+                gpu,
                 command,
                 &window.image,
                 window.nearest,
                 Some(&window.look),
                 Some(&frost.tile),
             );
-            for &mat_area in vis_areas {
+            if window.layers.is_some() || window.image.ycbcr.is_some() {
+                self.push(&win_push);
                 if let Some(layers) = &window.layers {
-                    self.push(&win_push);
                     self.use_program(Program::WindowGlassLayered)?;
-                    push_layers(inputs.gpu, command, layers, window.nearest);
-                    if mat_area != pass_area {
-                        d.cmd_set_scissor(command, 0, &[mat_area]);
-                    }
-                    d.cmd_draw(command, 4, 1, 0, window.draw);
-                } else if window.image.ycbcr.is_some() {
-                    self.push(&win_push);
+                    push_layers(gpu, command, layers, window.nearest);
+                } else {
                     self.use_program_for(Program::WindowGlass, &window.image)?;
-                    if mat_area != pass_area {
+                }
+                for &mat_area in vis_areas {
+                    if vis_areas.len() > 1 || mat_area != pass_area {
                         d.cmd_set_scissor(command, 0, &[mat_area]);
                     }
                     d.cmd_draw(command, 4, 1, 0, window.draw);
-                } else if let Some(interior) = flat_interior {
+                }
+            } else {
+                for &mat_area in vis_areas {
                     let outer = intersect_rect(win_bounds, mat_area);
                     if is_empty_rect(outer) {
                         continue;
                     }
-                    let inner = intersect_rect(self.vk_rect(interior), outer);
-                    if (inner.extent.width as u64) * (inner.extent.height as u64) >= 64 * 64 {
-                        if let Some(surf) = window.opaque_surface
-                            && d_win.opaque_surface_covers(
-                                surf,
-                                self.target_rect(inner),
-                                inputs.size,
-                            )
-                        {
-                            let simple_pass = d_win.slice_simple_pass();
-                            self.push(&simple_pass);
-                            self.use_program(if simple_pass.opacity >= 1.0 - 1e-4 {
-                                Program::SliceSimpleOpaque
+                    if let Some(interior) = flat_interior {
+                        let inner = intersect_rect(self.vk_rect(interior), outer);
+                        if (inner.extent.width as u64) * (inner.extent.height as u64) >= 64 * 64 {
+                            if let Some(surf) = window.opaque_surface
+                                && d_win.opaque_surface_covers(surf, self.target_rect(inner), size)
+                            {
+                                let simple_pass = d_win.slice_simple_pass();
+                                self.push(&simple_pass);
+                                self.use_program(slice_simple_program(
+                                    true,
+                                    simple_pass.opacity,
+                                ))?;
                             } else {
-                                Program::SliceSimple
-                            })?;
-                        } else {
-                            let flat_pass = d_win.window_glass_flat_pass(glass, inputs.size);
-                            self.push(&flat_pass);
-                            self.use_program(if covers_vk(inner) {
-                                Program::WindowGlassFlatOpaque
-                            } else {
-                                Program::WindowGlassFlat
-                            })?;
-                        }
-                        d.cmd_set_scissor(command, 0, &[inner]);
-                        d.cmd_draw(command, 4, 1, 0, window.draw);
-                        let mut pushed_strip = false;
-                        for strip in subtract_rect_strips(outer, inner) {
-                            if !is_empty_rect(strip) {
+                                let flat_pass = d_win.window_glass_flat_pass(glass, size);
+                                self.push(&flat_pass);
+                                self.use_program(if covers_vk(inner) {
+                                    Program::WindowGlassFlatOpaque
+                                } else {
+                                    Program::WindowGlassFlat
+                                })?;
+                            }
+                            d.cmd_set_scissor(command, 0, &[inner]);
+                            d.cmd_draw(command, 4, 1, 0, window.draw);
+                            let mut pushed_strip = false;
+                            for strip in subtract_rect_strips(outer, inner) {
                                 if !pushed_strip {
                                     self.push(&win_push);
                                     pushed_strip = true;
@@ -5275,22 +5057,13 @@ impl<'a, 'b> PassRecorder<'a, 'b> {
                                 d.cmd_set_scissor(command, 0, &[strip]);
                                 d.cmd_draw(command, 4, 1, 0, window.draw);
                             }
+                            continue;
                         }
-                    } else {
-                        self.push(&win_push);
-                        self.use_program(wg_program(outer))?;
-                        d.cmd_set_scissor(command, 0, &[outer]);
-                        d.cmd_draw(command, 4, 1, 0, window.draw);
-                    }
-                } else {
-                    let outer = intersect_rect(win_bounds, mat_area);
-                    if is_empty_rect(outer) {
-                        continue;
                     }
                     self.push(&win_push);
                     self.use_program(wg_program(outer))?;
-                    if mat_area != pass_area {
-                        d.cmd_set_scissor(command, 0, &[mat_area]);
+                    if vis_areas.len() > 1 || outer != pass_area {
+                        d.cmd_set_scissor(command, 0, &[outer]);
                     }
                     d.cmd_draw(command, 4, 1, 0, window.draw);
                 }
@@ -5301,21 +5074,33 @@ impl<'a, 'b> PassRecorder<'a, 'b> {
         Ok(())
     }
 
-    /// Records `steps` into `self.into`'s `area` from draw `self.from` up.
-    /// A material made again makes its frost from `self.into` when `self.frosts`,
-    /// else from the backdrop before. When `draw_after_last_frost` is false (the
-    /// backdrop pass), stops as soon as every fresh frost is made instead of
-    /// reopening a LOAD pass to draw the final material into an image nothing
-    /// reads again.
-    unsafe fn run(
+    /// Records `steps` into `into`'s `area` from draw `from` up. A material
+    /// made again makes its frost from `into` when `frosts`, else from the
+    /// backdrop before. When `draw_after_last_frost` is false (the backdrop
+    /// pass), stops as soon as every fresh frost is made instead of reopening
+    /// a LOAD pass to draw the final material into an image nothing reads again.
+    unsafe fn record_into(
         &mut self,
+        into: &'a Image,
+        from: u32,
+        frosts: bool,
         area: vk::Rect2D,
         steps: &[Step],
         draw_after_last_frost: bool,
     ) -> Result<()> {
-        let inputs = self.inputs;
-        let d = &inputs.gpu.device;
-        let command = inputs.command;
+        if self.pipelines.format != into.format {
+            self.pipelines = FormatPipelines::new(self.gpu, into.format);
+        }
+        self.into = into;
+        self.from = from;
+        self.frosts = frosts;
+        self.bound_image = None;
+        self.skip_shapes_before = None;
+
+        let gpu = self.gpu;
+        let d = &gpu.device;
+        let command = self.command;
+        let scene = self.scene;
         let area_rect = self.target_rect(area);
         let first_overwrites = self.first_overwrites(steps, area_rect);
         let clear_fold = if self.from == 0 && !first_overwrites {
@@ -5323,25 +5108,17 @@ impl<'a, 'b> PassRecorder<'a, 'b> {
         } else {
             None
         };
+        let (load, clear_rgba) = match clear_fold {
+            Some((_, rgba)) => (vk::AttachmentLoadOp::CLEAR, rgba),
+            None if first_overwrites => (vk::AttachmentLoadOp::DONT_CARE, [0.0; 4]),
+            None => (vk::AttachmentLoadOp::CLEAR, [0.0; 4]),
+        };
         // SAFETY: recording into a command buffer with live resources retained by Frame::keep.
         unsafe {
-            if let Some((_, rgba)) = clear_fold {
-                self.begin_rendering(area, vk::AttachmentLoadOp::CLEAR, rgba);
-            } else {
-                self.begin_rendering(
-                    area,
-                    if first_overwrites {
-                        vk::AttachmentLoadOp::DONT_CARE
-                    } else {
-                        vk::AttachmentLoadOp::CLEAR
-                    },
-                    [0.0; 4],
-                );
-            }
+            self.begin_rendering(area, load, clear_rgba);
             self.skip_shapes_before = clear_fold.map(|(end, _)| end);
             let mut pass_area = area;
             let mut rendering = true;
-            self.bound_image = None;
             // A transparent overlay draws from draw `from` up: whatever lies
             // below, materials included, shows on another plane. Materials
             // count from the cover's batch on.
@@ -5364,40 +5141,31 @@ impl<'a, 'b> PassRecorder<'a, 'b> {
                     }
                     _ => {}
                 }
+                if !rendering
+                    && !matches!(
+                        step,
+                        Step::Material(m)
+                            if m.frozen.is_none() && m.fresh && self.frosts && !frost_done[step_index]
+                    )
+                {
+                    continue;
+                }
                 match step {
-                    Step::Draws(batch) => {
-                        if !rendering {
-                            continue;
-                        }
-                        self.draw_batch(batch, pass_area)?;
-                    }
-                    Step::Shapes { first, count } => {
-                        if !rendering {
-                            continue;
-                        }
-                        self.draw_shapes_step(*first, *count)?;
-                    }
+                    Step::Draws(batch) => self.draw_batch(batch, pass_area)?,
+                    Step::Shapes { first, count } => self.draw_shapes_step(*first, *count)?,
                     Step::TexQuads {
                         image,
                         nearest,
                         first,
                         count,
                         ..
-                    } => {
-                        if !rendering {
-                            continue;
-                        }
-                        self.draw_tex_quads_step(image, *nearest, *first, *count)?;
-                    }
+                    } => self.draw_tex_quads_step(image, *nearest, *first, *count)?,
                     Step::Material(MaterialStep {
                         frozen: Some((image, _)),
                         record,
                         visible,
                         ..
                     }) => {
-                        if !rendering {
-                            continue;
-                        }
                         self.bound_image = None;
                         let vis_areas = self.visible_areas(visible, pass_area);
                         self.draw_standalone_glass(*record, image, &vis_areas, pass_area, false)?;
@@ -5418,6 +5186,7 @@ impl<'a, 'b> PassRecorder<'a, 'b> {
                             // untouched by intervening draws or materials,
                             // sharing one target transition and merged barriers.
                             let mut written = Vec::new();
+                            let mut next_frost = None;
                             self.push_step_bounds(step, &mut written);
                             for (later_index, later) in
                                 steps.iter().enumerate().skip(step_index + 1)
@@ -5426,43 +5195,33 @@ impl<'a, 'b> PassRecorder<'a, 'b> {
                                     && other.fresh
                                     && other.frozen.is_none()
                                     && !frost_done[later_index]
-                                    && !written.iter().any(|&w| {
-                                        super::record::pixels_overlap(w, other.plan.region)
-                                    })
                                 {
-                                    let Some(other_frost) = &other.frost else {
-                                        unreachable!("checked above");
-                                    };
-                                    batch.push((other_frost, &other.plan));
-                                    frost_done[later_index] = true;
+                                    if !written.iter().any(|&w| {
+                                        super::record::pixels_overlap(w, other.plan.region)
+                                    }) {
+                                        let Some(other_frost) = &other.frost else {
+                                            unreachable!("checked above");
+                                        };
+                                        batch.push((other_frost, &other.plan));
+                                        frost_done[later_index] = true;
+                                    } else if next_frost.is_none() {
+                                        next_frost = Some(later_index);
+                                    }
                                 }
                                 self.push_step_bounds(later, &mut written);
                             }
-                            material::record_batch(inputs.gpu, command, self.into, &batch)?;
+                            material::record_batch(gpu, command, self.into, &batch)?;
                             self.stamps.stamp(Some(gpu_timing::FROST));
                             // The frost passes bound the downsample/blur pipelines.
-                            *self.bound_pipeline = vk::Pipeline::null();
-                            let next_frost = steps
-                                .iter()
-                                .enumerate()
-                                .skip(step_index + 1)
-                                .find_map(|(idx, later)| {
-                                    matches!(
-                                        later,
-                                        Step::Material(other)
-                                            if other.fresh
-                                                && other.frozen.is_none()
-                                                && !frost_done[idx]
-                                    )
-                                    .then_some(idx)
-                                });
+                            self.bound_pipeline = vk::Pipeline::null();
                             if !draw_after_last_frost && next_frost.is_none() {
                                 break;
                             }
                             // Scope the resumed pass to the union of steps drawn
                             // before the next frost break, avoiding tile
                             // loads/stores on untouched areas.
-                            let load_area = self.segment_area(steps, step_index, &frost_done, area);
+                            let load_area =
+                                self.segment_area(steps, step_index, &frost_done, area);
                             if !is_empty_rect(load_area) {
                                 let load_rect = self.target_rect(load_area);
                                 let seg_end = next_frost.unwrap_or(steps.len());
@@ -5500,7 +5259,7 @@ impl<'a, 'b> PassRecorder<'a, 'b> {
                                 rendering = true;
                             }
                         }
-                        if !rendering || inputs.glasses[material.record as usize].is_anchor() {
+                        if !rendering || scene.glasses[material.record as usize].is_anchor() {
                             continue;
                         }
                         let vis_areas = self.visible_areas(&material.visible, pass_area);
@@ -5509,7 +5268,13 @@ impl<'a, 'b> PassRecorder<'a, 'b> {
                         }
                         self.bound_image = None;
                         if let Some(window) = &material.window {
-                            self.draw_window_material(material, window, frost, &vis_areas, pass_area)?;
+                            self.draw_window_material(
+                                material,
+                                window,
+                                frost,
+                                &vis_areas,
+                                pass_area,
+                            )?;
                         } else {
                             self.draw_standalone_glass(
                                 material.record,
@@ -5599,23 +5364,27 @@ impl Gpu {
                 } else {
                     (vk::QUEUE_FAMILY_IGNORED, vk::QUEUE_FAMILY_IGNORED)
                 };
-                let barrier = vk::ImageMemoryBarrier2::default()
+                let (old_layout, new_layout) = if lend {
+                    (
+                        image.sampled_layout,
+                        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                    )
+                } else {
+                    (
+                        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                        image.sampled_layout,
+                    )
+                };
+                let barrier = image_barrier(image.image, old_layout, new_layout)
                     .src_queue_family_index(from)
                     .dst_queue_family_index(to)
-                    .image(image.image)
-                    .subresource_range(color_range());
+                    .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS);
                 if lend {
                     barrier
-                        .old_layout(image.sampled_layout)
-                        .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
-                        .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
                         .dst_stage_mask(vk::PipelineStageFlags2::FRAGMENT_SHADER)
                         .dst_access_mask(vk::AccessFlags2::SHADER_SAMPLED_READ)
                 } else {
                     barrier
-                        .old_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
-                        .new_layout(image.sampled_layout)
-                        .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
                 }
             })
             .collect();
@@ -5644,36 +5413,22 @@ impl Gpu {
             d.end_command_buffer(command)
                 .map_err(|e| vk_error("end transfer", e))?;
         }
-        let waits = match wait {
-            Some(fd) => {
-                // SAFETY: a semaphore on the live device, destroyed by Drop;
-                // a temporary import consumes the descriptor on success.
-                unsafe {
-                    transfer.wait = d
-                        .create_semaphore(&vk::SemaphoreCreateInfo::default(), None)
-                        .map_err(|e| vk_error("transfer semaphore", e))?;
-                    gpu.semaphore_fd
-                        .import_semaphore_fd(
-                            &vk::ImportSemaphoreFdInfoKHR::default()
-                                .semaphore(transfer.wait)
-                                .flags(vk::SemaphoreImportFlags::TEMPORARY)
-                                .handle_type(vk::ExternalSemaphoreHandleTypeFlags::SYNC_FD)
-                                .fd(fd.as_raw_fd()),
-                        )
-                        .map_err(|e| vk_error("import transfer wait", e))?;
-                }
-                let _ = fd.into_raw_fd();
-                vec![
-                    vk::SemaphoreSubmitInfo::default()
-                        .semaphore(transfer.wait)
-                        .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS),
-                ]
+        let mut wait_storage = [vk::SemaphoreSubmitInfo::default(); 1];
+        let waits: &[vk::SemaphoreSubmitInfo] = if let Some(fd) = wait {
+            // SAFETY: a semaphore on the live device, destroyed by Drop.
+            transfer.wait = unsafe {
+                d.create_semaphore(&vk::SemaphoreCreateInfo::default(), None)
             }
-            None => Vec::new(),
+            .map_err(|e| vk_error("transfer semaphore", e))?;
+            wait_storage[0] =
+                unsafe { gpu.import_wait_semaphore(transfer.wait, fd, "import transfer wait")? };
+            &wait_storage
+        } else {
+            &[]
         };
         let commands = [vk::CommandBufferSubmitInfo::default().command_buffer(command)];
         let submit = vk::SubmitInfo2::default()
-            .wait_semaphore_infos(&waits)
+            .wait_semaphore_infos(waits)
             .command_buffer_infos(&commands);
         // SAFETY: recorded above; the queue is used behind the shared lock.
         unsafe {
@@ -5683,17 +5438,6 @@ impl Gpu {
         .map_err(|e| vk_error("submit transfer", e))?;
         transfer.submitted = true;
         Ok(transfer)
-    }
-}
-
-impl Gpu {
-    /// Blocks until the shared queue is idle. Failure paths only.
-    pub(super) fn wait_queue_idle(&self) {
-        let _queue = shell_queue::lock();
-        // SAFETY: the queue is used behind the shared lock.
-        if let Err(error) = unsafe { self.0.device.queue_wait_idle(self.0.queue) } {
-            tracing::error!(%error, "could not wait for Stagecraft's queue");
-        }
     }
 }
 
@@ -5718,17 +5462,11 @@ impl Drop for Transfer {
             std::mem::forget(std::mem::take(&mut self.images));
             return;
         }
-        // SAFETY: nothing pending uses these objects any more.
+        // SAFETY: nothing pending uses these objects any more; Vulkan ignores null handles.
         unsafe {
-            if self.wait != vk::Semaphore::null() {
-                d.destroy_semaphore(self.wait, None);
-            }
-            if self.fence != vk::Fence::null() {
-                d.destroy_fence(self.fence, None);
-            }
-            if self.pool != vk::CommandPool::null() {
-                d.destroy_command_pool(self.pool, None);
-            }
+            d.destroy_semaphore(self.wait, None);
+            d.destroy_fence(self.fence, None);
+            d.destroy_command_pool(self.pool, None);
         }
     }
 }
@@ -5765,9 +5503,12 @@ fn intersect_rect(a: vk::Rect2D, b: vk::Rect2D) -> vk::Rect2D {
     rect_from_edges([ax0.max(bx0), ay0.max(by0), ax1.min(bx1), ay1.min(by1)])
 }
 
-/// Splits `outer \ inner` into up to 4 disjoint strips (top, bottom, left,
-/// right) in memory coordinates. Empty strips have zero width or height.
-fn subtract_rect_strips(outer: vk::Rect2D, inner: vk::Rect2D) -> [vk::Rect2D; 4] {
+/// Splits `outer \ inner` into up to 4 disjoint non-empty strips (top, bottom,
+/// left, right) in memory coordinates.
+fn subtract_rect_strips(
+    outer: vk::Rect2D,
+    inner: vk::Rect2D,
+) -> impl Iterator<Item = vk::Rect2D> {
     let [ox0, oy0, ox1, oy1] = rect_edges(outer);
     let [ix0, iy0, ix1, iy1] = rect_edges(inner);
     [
@@ -5776,6 +5517,8 @@ fn subtract_rect_strips(outer: vk::Rect2D, inner: vk::Rect2D) -> [vk::Rect2D; 4]
         rect_from_edges([ox0, iy0, ix0, iy1]),
         rect_from_edges([ix1, iy0, ox1, iy1]),
     ]
+    .into_iter()
+    .filter(|&r| !is_empty_rect(r))
 }
 
 /// Target-space `[left, top, right, bottom]` (bottom-up y, as `FrostPlan::region`)

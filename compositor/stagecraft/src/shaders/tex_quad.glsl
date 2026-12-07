@@ -37,6 +37,13 @@ layout(push_constant) uniform DirectTexPass {
   vec4 ndc1;
 } pass;
 
+vec2 texQuadCorner(TexQuad q, out vec2 uv) {
+  const bool rx = (gl_VertexIndex & 1) != 0;
+  const bool ry = (gl_VertexIndex & 2) != 0;
+  uv = vec2(rx ? q.uv_rect.z : q.uv_rect.x, ry ? q.uv_rect.w : q.uv_rect.y);
+  return vec2(rx ? q.quad.z : q.quad.x, ry ? q.quad.w : q.quad.y);
+}
+
 vec4 texQuadToNdc(vec2 p) {
   const vec3 p3 = vec3(p, 1.0);
   return vec4(dot(pass.ndc0.xyz, p3), dot(pass.ndc1.xyz, p3), 0.0, 1.0);

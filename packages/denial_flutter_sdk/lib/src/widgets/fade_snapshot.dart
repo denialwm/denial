@@ -71,18 +71,14 @@ class _RenderFadeSnapshot extends RenderProxyBox {
 
   Animation<double> _opacity;
   double _devicePixelRatio;
-  RenderRepaintBoundary? _boundary;
   Timer? _timer;
   ui.Image? _snapshot;
   Size? _snapshotSize;
-  double? _snapshotDpr;
   double? _paintedOpacity;
   int _repaintsSinceCapture = 0;
   int _generation = 0;
   bool _capturing = false;
-  bool _pendingCapture = false;
   bool _urgentScheduled = false;
-  bool _disposed = false;
   final LayerHandle<OpacityLayer> _opacityLayer = LayerHandle<OpacityLayer>();
   final Paint _paint = Paint()..filterQuality = FilterQuality.low;
 
@@ -117,21 +113,22 @@ class _RenderFadeSnapshot extends RenderProxyBox {
   @override
   void detach() {
     _opacity.removeListener(_onOpacityChanged);
-    _timer?.cancel();
-    _timer = null;
+    _cancelTimer();
     super.detach();
   }
 
   @override
   void dispose() {
-    _disposed = true;
-    _timer?.cancel();
-    _timer = null;
+    _cancelTimer();
     _snapshot?.dispose();
     _snapshot = null;
-    _boundary = null;
     _opacityLayer.layer = null;
     super.dispose();
+  }
+
+  void _cancelTimer() {
+    _timer?.cancel();
+    _timer = null;
   }
 
   void _onOpacityChanged() {
@@ -141,8 +138,7 @@ class _RenderFadeSnapshot extends RenderProxyBox {
     }
     if (!attached) return;
     if (value > 0.0 && value < 1.0) {
-      _timer?.cancel();
-      _timer = null;
+      _cancelTimer();
       // If a fade starts without a pre-captured snapshot (e.g. a newly mounted
       // folder or a just-swiped home page), capture once after the first
       // painted frame so the rest of the fade avoids repeated live opacity
@@ -154,15 +150,14 @@ class _RenderFadeSnapshot extends RenderProxyBox {
     }
   }
 
-  void onBoundaryPainted(RenderRepaintBoundary boundary) {
-    _boundary = boundary;
+  void onBoundaryPainted() {
     _generation++;
     // A single repaint (such as hiding a launching icon on Frame 1 or a clock
     // minute tick) keeps the cached image usable for an immediate fade;
     // sustained repaints (such as swiping home pages) or a resize invalidate
     // it at once so stale content can never flash.
     if (_snapshot != null &&
-        (_snapshotSize != boundary.size || ++_repaintsSinceCapture >= 2)) {
+        (_snapshotSize != size || ++_repaintsSinceCapture >= 2)) {
       _setSnapshot(null);
     }
     final value = _opacity.value;
@@ -174,23 +169,19 @@ class _RenderFadeSnapshot extends RenderProxyBox {
   }
 
   void _scheduleCapture() {
-    if (_disposed || !attached) return;
-    _timer?.cancel();
+    if (!attached) return;
+    _cancelTimer();
     _timer = Timer(_settleDelay, _capture);
   }
 
   void _maybeScheduleUrgentCapture() {
-    if (_disposed ||
-        !attached ||
-        _snapshot != null ||
-        _capturing ||
-        _urgentScheduled) {
+    if (!attached || _snapshot != null || _capturing || _urgentScheduled) {
       return;
     }
     _urgentScheduled = true;
     SchedulerBinding.instance.addPostFrameCallback((_) {
       _urgentScheduled = false;
-      if (_disposed || !attached) return;
+      if (!attached) return;
       final value = _opacity.value;
       if (value > 0.0 && value < 1.0 && _snapshot == null) {
         _capture(urgent: true);
@@ -199,40 +190,31 @@ class _RenderFadeSnapshot extends RenderProxyBox {
   }
 
   RenderRepaintBoundary? _readyBoundary(bool urgent) {
-    if (_disposed || !attached) return null;
+    if (!attached) return null;
     if (!urgent) {
       if (_opacity.value < 1.0) return null;
       // Wait until all shell animations have settled so idle pre-capture never
       // competes with animated frames on the GPU.
       if (SchedulerBinding.instance.transientCallbackCount > 0) {
-        if (_capturing) {
-          _pendingCapture = true;
-        } else {
-          _scheduleCapture();
-        }
+        _scheduleCapture();
         return null;
       }
     } else if (_opacity.value <= 0.0) {
       return null;
     }
-    final boundary = _boundary;
-    if (boundary == null ||
-        !boundary.attached ||
-        !boundary.hasSize ||
-        boundary.size.isEmpty ||
-        boundary.debugNeedsPaint) {
-      return null;
-    }
-    return boundary;
+    final boundary = child;
+    return boundary is _RenderObservedRepaintBoundary && boundary.ready
+        ? boundary
+        : null;
   }
 
   Future<void> _capture({bool urgent = false}) async {
     if (!urgent) _timer = null;
-    if (_readyBoundary(urgent) == null) return;
     if (_capturing) {
-      if (!urgent) _pendingCapture = true;
+      if (!urgent && _opacity.value >= 1.0) _scheduleCapture();
       return;
     }
+    if (_readyBoundary(urgent) == null) return;
     _capturing = true;
     final previous = _captureChain;
     final done = Completer<void>();
@@ -243,31 +225,25 @@ class _RenderFadeSnapshot extends RenderProxyBox {
       if (boundary == null) return;
       final generation = _generation;
       final size = boundary.size;
-      final dpr = _devicePixelRatio;
-      final image = await boundary.toImage(pixelRatio: dpr);
-      if (_disposed || !attached || generation != _generation) {
+      final image = await boundary.toImage(pixelRatio: _devicePixelRatio);
+      if (!attached || generation != _generation) {
         image.dispose();
         return;
       }
-      _setSnapshot(image, size, dpr);
+      _setSnapshot(image, size);
     } catch (_) {
       // Leave the live opacity fallback active if capture fails.
     } finally {
       done.complete();
       _capturing = false;
-      if (_pendingCapture && !_disposed && attached) {
-        _pendingCapture = false;
-        if (_opacity.value >= 1.0) _scheduleCapture();
-      }
     }
   }
 
-  void _setSnapshot(ui.Image? next, [Size? size, double? dpr]) {
+  void _setSnapshot(ui.Image? next, [Size? size]) {
     final previous = _snapshot;
     if (identical(previous, next)) return;
     _snapshot = next;
     _snapshotSize = size;
-    _snapshotDpr = dpr;
     _repaintsSinceCapture = 0;
     if (previous != null) {
       SchedulerBinding.instance.addPostFrameCallback((_) => previous.dispose());
@@ -281,21 +257,13 @@ class _RenderFadeSnapshot extends RenderProxyBox {
   @override
   void paint(PaintingContext context, Offset offset) {
     final value = _paintedOpacity = _opacity.value.clamp(0.0, 1.0).toDouble();
-    if (value <= 0.0) {
+    if (value <= 0.0 || value >= 1.0) {
       _opacityLayer.layer = null;
-      return;
-    }
-    if (value >= 1.0) {
-      _opacityLayer.layer = null;
-      if (child != null) {
-        context.paintChild(child!, offset);
-      }
+      if (value >= 1.0 && child != null) context.paintChild(child!, offset);
       return;
     }
     final image = _snapshot;
-    if (image != null &&
-        _snapshotSize == size &&
-        _snapshotDpr == _devicePixelRatio) {
+    if (image != null && _snapshotSize == size) {
       _opacityLayer.layer = null;
       context.canvas.drawImageRect(
         image,
@@ -325,12 +293,15 @@ class _ObservedRepaintBoundary extends SingleChildRenderObjectWidget {
 }
 
 class _RenderObservedRepaintBoundary extends RenderRepaintBoundary {
+  bool get ready =>
+      attached && hasSize && !size.isEmpty && layer != null && !debugNeedsPaint;
+
   @override
   void paint(PaintingContext context, Offset offset) {
     super.paint(context, offset);
     final host = parent;
     if (host is _RenderFadeSnapshot) {
-      host.onBoundaryPainted(this);
+      host.onBoundaryPainted();
     }
   }
 }

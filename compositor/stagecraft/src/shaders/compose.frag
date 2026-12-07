@@ -21,15 +21,7 @@ layout(location = 0) in vec2 v_local;
 layout(location = 1) in vec3 v_scene;
 layout(location = 2) in vec2 v_uv;
 #define DRAW draws[pass.draw]
-#define WIN_PARAMS DRAW.params
-#define WIN_FLAGS DRAW.flags
-#define WIN_LIMITS DRAW.limits
-#define WIN_COVERAGE DRAW.coverage
-#define WIN_WINDOW DRAW.window
-#define WIN_CONTENT DRAW.content
-#define WIN_FRAME DRAW.frame
-#define WIN_STRIP DRAW.strip
-#define WIN_STRIP_TEXEL vec2(DRAW.strip_u, DRAW.strip_v)
+#define DRAW_RECORD DRAW
 #else
 #define DRAW_VARYING in
 #include "draw_varyings.glsl"

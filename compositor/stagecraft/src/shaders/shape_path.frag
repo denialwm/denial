@@ -10,6 +10,7 @@ precision highp int;
 #include "clip.glsl"
 #include "clip_coverage.glsl"
 #else
+#include "clip_rrect.glsl"
 layout(std430, set = 0, binding = 3) restrict readonly buffer Edges {
   vec4 edges[];
 };
@@ -27,23 +28,7 @@ float evalPathCoverage(vec2 p, uint first, uint count, bool even_odd, bool aa) {
   const uint end = first + count;
   for (uint i = first; i < end; ++i) {
     const vec4 e = edges[i];
-    if ((e.y <= p.y) != (e.w <= p.y)) {
-      const float ex_max = max(e.x, e.z);
-      if (ex_max > p.x) {
-        const bool up = e.w > e.y;
-        const float ex_min = min(e.x, e.z);
-        if (ex_min > p.x) {
-          winding += up ? 1 : -1;
-        } else {
-          // Exact division-free ray crossing test.
-          const float lhs = (p.y - e.y) * (e.z - e.x);
-          const float rhs = (p.x - e.x) * (e.w - e.y);
-          if (up ? (lhs > rhs) : (lhs < rhs)) {
-            winding += up ? 1 : -1;
-          }
-        }
-      }
-    }
+    winding += edgeWindingDelta(e, p);
     // AA coverage clamps at +/-0.5 px (d2 >= 0.25), so edges whose AABB is
     // more than 0.55 px from p cannot affect the output and skip segment math.
     if (aa &&

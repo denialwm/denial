@@ -13,10 +13,7 @@ layout(location = 2) flat out mediump float v_alpha;
 
 void main() {
   const TexQuad q = tex_quads[uint(gl_InstanceIndex)];
-  const bool rx = (gl_VertexIndex & 1) != 0;
-  const bool ry = (gl_VertexIndex & 2) != 0;
-  const vec2 p = vec2(rx ? q.quad.z : q.quad.x, ry ? q.quad.w : q.quad.y);
-  v_uv = vec2(rx ? q.uv_rect.z : q.uv_rect.x, ry ? q.uv_rect.w : q.uv_rect.y);
+  const vec2 p = texQuadCorner(q, v_uv);
   v_limits = q.uv_limits;
   v_alpha = q.color.a;
   gl_Position = texQuadToNdc(p);

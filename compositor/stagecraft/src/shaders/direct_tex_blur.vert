@@ -20,11 +20,8 @@ layout(location = 6) flat out uvec4 v_clip_flags;
 
 void main() {
   const TexQuad q = tex_quads[uint(gl_InstanceIndex)];
-  const bool rx = (gl_VertexIndex & 1) != 0;
-  const bool ry = (gl_VertexIndex & 2) != 0;
-  const vec2 p = vec2(rx ? q.quad.z : q.quad.x, ry ? q.quad.w : q.quad.y);
+  const vec2 p = texQuadCorner(q, v_uv);
   v_scene = p;
-  v_uv = vec2(rx ? q.uv_rect.z : q.uv_rect.x, ry ? q.uv_rect.w : q.uv_rect.y);
   v_limits = q.uv_limits;
 
   const float sigma = max(q.params.y, 0.25);

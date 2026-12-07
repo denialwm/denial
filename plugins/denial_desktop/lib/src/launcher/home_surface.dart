@@ -650,17 +650,6 @@ class _HomeSurfaceState extends ConsumerState<HomeSurface>
   List<HomeGridItem?>? _contentSlots;
   bool? _contentError;
   ({int pages, bool shared})? _contentPages;
-  List<HomeGridItem?>? _drawerAppsSlots;
-  List<HomeGridItem>? _drawerApps;
-
-  List<HomeGridItem>? _appsForDrawer(List<HomeGridItem?>? slots) {
-    if (slots == null) return null;
-    if (!identical(slots, _drawerAppsSlots) || _drawerApps == null) {
-      _drawerAppsSlots = slots;
-      _drawerApps = HomeGridLayout.appsIn(slots).toList(growable: false);
-    }
-    return _drawerApps;
-  }
 
   /// The same grid widget while its slots hold: visibility, interactivity and
   /// opacity changes then rebuild only the wrappers above it, not each tile.
@@ -745,7 +734,6 @@ class _HomeSurfaceState extends ConsumerState<HomeSurface>
       onVerticalDragCancel: _verticalDragCancel,
       child: shown,
     );
-    final apps = contents.drawer ? _appsForDrawer(contents.slots) : null;
     return Offstage(
       offstage: !widget.active,
       child: TickerMode(
@@ -767,10 +755,12 @@ class _HomeSurfaceState extends ConsumerState<HomeSurface>
                   content
                 else
                   FadeSnapshot(opacity: opacity, child: content),
-                if (apps != null && _geometry != null)
+                if (contents.drawer &&
+                    contents.slots != null &&
+                    _geometry != null)
                   HomeAppDrawer(
                     openness: _drawer,
-                    apps: apps,
+                    slots: contents.slots!,
                     columns: _geometry!.columns,
                     onLaunch: _launchFromDrawer,
                     onDrag: _moveDrawer,
