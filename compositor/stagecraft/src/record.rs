@@ -448,6 +448,31 @@ impl Draw {
                 .is_some_and(|cov| pixels_contain(cov, target_rect))
     }
 
+    /// True when this window's opaque client surface covers its entire content
+    /// rectangle (`window ∩ content`) at full `surface_opacity`, so
+    /// `window_glass.frag` can never enter its backdrop-frost branch at any
+    /// pixel (`surface.a >= 1 - 1/1024` wherever `inner > 0`).
+    pub(super) fn opaque_covers_window_content(&self, surface: [f32; 4]) -> bool {
+        if self.flags[0] != KIND_WINDOW
+            || self.flags[2] == 0
+            || self.params[2] < 1.0 - 1.0 / 1024.0
+        {
+            return false;
+        }
+        let cw_l = self.window[0].max(self.content[0]);
+        let cw_t = self.window[1].max(self.content[1]);
+        let cw_r = self.window[2].min(self.content[2]);
+        let cw_b = self.window[3].min(self.content[3]);
+        if cw_r <= cw_l || cw_b <= cw_t {
+            return true;
+        }
+        const EPS: f32 = 1e-3;
+        surface[0] <= cw_l + EPS
+            && surface[1] <= cw_t + EPS
+            && surface[2] >= cw_r - EPS
+            && surface[3] >= cw_b - EPS
+    }
+
     /// Target pixels of `rect` (the draw's local frame), as the corners
     /// the vertex shader places; None when the draw projects them.
     fn target_rect(&self, rect: [f32; 4], size: (u32, u32)) -> Option<[f32; 4]> {
@@ -2045,7 +2070,10 @@ pub(super) struct Glass {
     material_opacity: f32,
     /// Non-zero when tint, saturation and brightness leave interior pixels unchanged.
     color_identity: u32,
-    _pad_end: [u32; 2],
+    /// Linear brightness multiplier applied to sampled frost RGB when reusing a
+    /// cached frost across an animating uniform black dim scrim (1.0 otherwise).
+    frost_scale: f32,
+    _pad_end: u32,
     /// Flat-interior half-extents: xy = half_size - max(bevel, 2),
     /// zw = half_size - max_clamped_radius.
     interior: [f32; 4],
@@ -2078,7 +2106,7 @@ pub(super) struct GlassFlatPass {
     color_r: [f32; 4],
     color_g: [f32; 4],
     color_b: [f32; 4],
-    overlay: [f32; 4],
+    pub(super) overlay: [f32; 4],
     mat_op: f32,
     op: f32,
     apply_color: u32,
@@ -2110,17 +2138,49 @@ impl Glass {
     /// Push constants for `glass_flat.frag` (zero SSBO traffic in fragment).
     pub(super) fn flat_pass(&self) -> GlassFlatPass {
         let is_glass = self.mode == MODE_GLASS;
+        let s = self.frost_scale;
+        let scaled = (s - 1.0).abs() > 1e-6;
+        let mut color_r = if is_glass {
+            self.color_r
+        } else {
+            [1.0, 0.0, 0.0, 0.0]
+        };
+        let mut color_g = if is_glass {
+            self.color_g
+        } else {
+            [0.0, 1.0, 0.0, 0.0]
+        };
+        let mut color_b = if is_glass {
+            self.color_b
+        } else {
+            [0.0, 0.0, 1.0, 0.0]
+        };
+        if scaled {
+            for i in 0..3 {
+                color_r[i] *= s;
+                color_g[i] *= s;
+                color_b[i] *= s;
+            }
+        }
         GlassFlatPass {
             frost_limits: self.frost_limits,
-            color_r: self.color_r,
-            color_g: self.color_g,
-            color_b: self.color_b,
+            color_r,
+            color_g,
+            color_b,
             overlay: if is_glass { self.overlay } else { [0.0; 4] },
             mat_op: self.material_opacity,
             op: self.opacity,
-            apply_color: u32::from(is_glass && self.color_identity == 0),
+            apply_color: u32::from((is_glass && self.color_identity == 0) || scaled),
             _pad: 0,
         }
+    }
+
+    pub(super) fn set_frost_scale(&mut self, scale: f32) {
+        self.frost_scale = scale;
+    }
+
+    pub(super) fn has_overlay(&self) -> bool {
+        self.overlay[3] > 0.0
     }
     /// Feeds everything that decides a flat glass interior's pixels at any
     /// target coordinate (independent of outer shape, radii, bevels, or clips).
@@ -2673,12 +2733,13 @@ impl FrostPlan {
         source: [f32; 4],
         sigma: [f32; 2],
         reach: [f32; 2],
-        exact: bool,
+        exact_grid: bool,
+        add_margin: bool,
         target: (u32, u32),
     ) -> Option<Self> {
         let halvings = frost_halvings(sigma[0].max(sigma[1]));
         let kernel = sigma.map(blur_radius);
-        let cell = if exact { 1 } else { 1i32 << halvings };
+        let cell = if exact_grid { 1 } else { 1i32 << halvings };
         // What the blurred texel nearest the edge reads: the kernel's taps
         // on the last level, one more texel the glass's linear read reaches,
         // and half a texel to its centre, in target pixels; then two pixels
@@ -2686,7 +2747,7 @@ impl FrostPlan {
         // region starts on the halvings' grid, so a moving material samples
         // the same texels and does not shimmer.
         let margin = |axis: usize| {
-            if exact {
+            if !add_margin {
                 return 0.0;
             }
             let taps = (kernel[axis] / cell as f32).round();
@@ -3164,6 +3225,7 @@ fn material_over(
         shaped_blur: u32::from(!window && !axis_aligned),
         material_opacity: 1.0,
         color_identity: 1,
+        frost_scale: 1.0,
         ..Glass::default()
     };
     // Refraction looks inward across the whole surface, so glass frosts its
@@ -3262,7 +3324,7 @@ fn material_over(
         && (bounds[2] - whole[2]).abs() <= 0.05
         && (bounds[3] - whole[3]).abs() <= 0.05;
     let sigma = affine.target_sigma(material.sigma.map(scale_sigma));
-    let Some(plan) = FrostPlan::new(source, sigma, reach, window, target) else {
+    let Some(plan) = FrostPlan::new(source, sigma, reach, tracked, !window, target) else {
         return Ok(None);
     };
     record.place_frost(&plan, plan.level_size(plan.levels() - 1));
@@ -4639,6 +4701,7 @@ pub(super) mod tests {
                 [sigma; 2],
                 [0.0; 2],
                 false,
+                true,
                 (1920, 1200),
             )
             .unwrap()

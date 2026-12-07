@@ -3272,6 +3272,7 @@ impl Frame {
             target,
             draws,
             glasses,
+            &[],
             clips,
             edges,
             &[],
@@ -3296,6 +3297,7 @@ impl Frame {
         target: &Arc<Image>,
         draws: &[Draw],
         glasses: &[Glass],
+        flat_overlays: &[[f32; 4]],
         clips: &[ClipRecord],
         edges: &[Edge],
         shapes: &[Shape],
@@ -4227,65 +4229,78 @@ impl Frame {
                 } else {
                     direct_ndc
                 };
-                // Fold a fullscreen opaque solid rect at the start of the frame
-                // directly into hardware AttachmentLoadOp::CLEAR, eliminating
-                // 2.6M fragment invocations on Home, App Drawer, and Recents.
+                // Fold leading fullscreen unclipped solid rects directly into
+                // hardware AttachmentLoadOp::CLEAR on the CPU, eliminating
+                // redundant 2.6M-pixel fills on Home, App Drawer, Shade, and Recents.
                 let clear_fold: Option<(u32, [f32; 4])> = if from == 0 && !first_overwrites {
                     if let Some(Step::Shapes { first, count }) = steps.first() {
-                        (*first..*first + *count)
-                            .find(|&idx| shapes[idx as usize].quad != [0.0; 4])
-                            .and_then(|idx| {
+                        let w = width as f32;
+                        let h = height as f32;
+                        let r0 = direct_ndc_rows[0];
+                        let r1 = direct_ndc_rows[1];
+                        let axis_aligned =
+                            (r0[1] == 0.0 && r1[0] == 0.0) || (r0[0] == 0.0 && r1[1] == 0.0);
+                        if axis_aligned {
+                            let to_t = |x: f32, y: f32| {
+                                let nx = r0[0] * x + r0[1] * y + r0[2];
+                                let ny = r1[0] * x + r1[1] * y + r1[2];
+                                ((nx + 1.0) * 0.5 * w, (1.0 - ny) * 0.5 * h)
+                            };
+                            let mut rgba = [0.0f32; 4];
+                            let mut folded_end = *first;
+                            let mut folded_any = false;
+                            for idx in *first..*first + *count {
                                 let s = &shapes[idx as usize];
+                                if s.quad == [0.0; 4] {
+                                    folded_end = idx + 1;
+                                    continue;
+                                }
                                 if s.flags != [super::record::SHAPE_KIND_RRECT, 0, 0, 0]
                                     || s.params0[0] > 0.0
                                     || s.radii_top != [0.0; 4]
                                     || s.radii_bottom != [0.0; 4]
-                                    || s.color[3] * s.params0[3] < 1.0 - 1e-4
                                 {
-                                    return None;
+                                    break;
                                 }
-                                let pad = if s.params0[1] > 0.5 { 0.5 } else { 0.0 };
-                                let ql = s.quad[0].max(s.rect[0]) + pad;
-                                let qt = s.quad[1].max(s.rect[1]) + pad;
-                                let qr = s.quad[2].min(s.rect[2]) - pad;
-                                let qb = s.quad[3].min(s.rect[3]) - pad;
+                                let ql = s.quad[0].max(s.rect[0]);
+                                let qt = s.quad[1].max(s.rect[1]);
+                                let qr = s.quad[2].min(s.rect[2]);
+                                let qb = s.quad[3].min(s.rect[3]);
                                 if qr <= ql || qb <= qt {
-                                    return None;
+                                    break;
                                 }
-                                let w = width as f32;
-                                let h = height as f32;
-                                let r0 = direct_ndc_rows[0];
-                                let r1 = direct_ndc_rows[1];
-                                let to_t = |x: f32, y: f32| {
-                                    let nx = r0[0] * x + r0[1] * y + r0[2];
-                                    let ny = r1[0] * x + r1[1] * y + r1[2];
-                                    ((nx + 1.0) * 0.5 * w, (1.0 - ny) * 0.5 * h)
-                                };
-                                if (r0[1] == 0.0 && r1[0] == 0.0) || (r0[0] == 0.0 && r1[1] == 0.0)
-                                {
-                                    let c0 = to_t(ql, qt);
-                                    let c1 = to_t(qr, qb);
-                                    let inner = [
-                                        c0.0.min(c1.0).ceil() as i32,
-                                        c0.1.min(c1.1).ceil() as i32,
-                                        c0.0.max(c1.0).floor() as i32,
-                                        c0.1.max(c1.1).floor() as i32,
-                                    ];
-                                    if super::record::pixels_contain(inner, area_rect) {
-                                        let op = s.params0[3];
-                                        return Some((
-                                            idx,
-                                            [
-                                                (s.color[0] * op).clamp(0.0, 1.0),
-                                                (s.color[1] * op).clamp(0.0, 1.0),
-                                                (s.color[2] * op).clamp(0.0, 1.0),
-                                                1.0,
-                                            ],
-                                        ));
-                                    }
+                                let c0 = to_t(ql, qt);
+                                let c1 = to_t(qr, qb);
+                                // Pixel `ix` covers `[ix, ix+1]` around center `ix+0.5`, so
+                                // `ceil(min)..floor(max)` has exact 1.0 coverage without padding.
+                                let inner = [
+                                    c0.0.min(c1.0).ceil() as i32,
+                                    c0.1.min(c1.1).ceil() as i32,
+                                    c0.0.max(c1.0).floor() as i32,
+                                    c0.1.max(c1.1).floor() as i32,
+                                ];
+                                if !super::record::pixels_contain(inner, area_rect) {
+                                    break;
                                 }
-                                None
-                            })
+                                let op = s.params0[3];
+                                let sr = s.color[0] * op;
+                                let sg = s.color[1] * op;
+                                let sb = s.color[2] * op;
+                                let sa = (s.color[3] * op).clamp(0.0, 1.0);
+                                let inv = 1.0 - sa;
+                                rgba = [
+                                    (sr + rgba[0] * inv).clamp(0.0, 1.0),
+                                    (sg + rgba[1] * inv).clamp(0.0, 1.0),
+                                    (sb + rgba[2] * inv).clamp(0.0, 1.0),
+                                    (sa + rgba[3] * inv).clamp(0.0, 1.0),
+                                ];
+                                folded_end = idx + 1;
+                                folded_any = true;
+                            }
+                            folded_any.then_some((folded_end, rgba))
+                        } else {
+                            None
+                        }
                     } else {
                         None
                     }
@@ -4305,7 +4320,7 @@ impl Frame {
                         },
                     );
                 }
-                let skip_shape_idx = clear_fold.map(|(idx, _)| idx);
+                let skip_shapes_before = clear_fold.map(|(end, _)| end);
                 let mut pass_area = area;
                 let mut rendering = true;
                 pipeline.set(vk::Pipeline::null());
@@ -4514,7 +4529,15 @@ impl Frame {
                     let flat_interior = (!plain_flat)
                         .then(|| g.flat_interior_rect(clips).map(rect))
                         .flatten();
-                    let flat_pass = (plain_flat || flat_interior.is_some()).then(|| g.flat_pass());
+                    let flat_pass = (plain_flat || flat_interior.is_some()).then(|| {
+                        let mut fp = g.flat_pass();
+                        if let Some(&ov) = flat_overlays.get(record as usize)
+                            && ov[3] > 0.0
+                        {
+                            fp.overlay = ov;
+                        }
+                        fp
+                    });
                     let mut flat_rects: Vec<vk::Rect2D> = Vec::new();
                     let mut glass_rects: Vec<vk::Rect2D> = Vec::new();
                     for &area_i in vis_areas {
@@ -4760,16 +4783,20 @@ impl Frame {
                     })
                 };
                 let int_edge = |v: f32| (v - v.round()).abs() <= 1e-3;
-                let scene_is_pixel_aligned = direct_ndc_rows[0][1] == 0.0
-                    && direct_ndc_rows[1][0] == 0.0
-                    && (direct_ndc_rows[0][0] * width as f32 - 2.0).abs() <= 1e-3
-                    && (direct_ndc_rows[1][1] * height as f32 + 2.0).abs() <= 1e-3
-                    && int_edge((direct_ndc_rows[0][2] + 1.0) * width as f32 * 0.5)
-                    && int_edge((1.0 - direct_ndc_rows[1][2]) * height as f32 * 0.5);
+                let scene_is_axis_aligned =
+                    direct_ndc_rows[0][1] == 0.0 && direct_ndc_rows[1][0] == 0.0;
+                let to_px_x = |sx: f32| {
+                    (direct_ndc_rows[0][0] * sx + direct_ndc_rows[0][2] + 1.0) * width as f32 * 0.5
+                };
+                let to_px_y = |sy: f32| {
+                    (1.0 - (direct_ndc_rows[1][1] * sy + direct_ndc_rows[1][2]))
+                        * height as f32
+                        * 0.5
+                };
                 let shape_pipe = |s: &super::record::Shape| -> vk::Pipeline {
                     match (s.flags[0], s.flags[1], s.flags[2] > 0) {
                         (super::record::SHAPE_KIND_RRECT, 0, false) => {
-                            if scene_is_pixel_aligned
+                            if scene_is_axis_aligned
                                 && s.params0[0] <= 0.0
                                 && s.radii_top == [0.0; 4]
                                 && s.radii_bottom == [0.0; 4]
@@ -4780,17 +4807,18 @@ impl Frame {
                                 let ct = s.quad[1].max(s.rect[1]);
                                 let cr = s.quad[2].min(s.rect[2]);
                                 let cb = s.quad[3].min(s.rect[3]);
-                                if cr > cl
-                                    && cb > ct
-                                    && int_edge(cl)
-                                    && int_edge(ct)
-                                    && int_edge(cr)
-                                    && int_edge(cb)
-                                {
-                                    if s.color[3] * s.params0[3] >= 1.0 - 1e-4 {
-                                        return shape_rect_opaque;
+                                if cr > cl && cb > ct {
+                                    let pl = to_px_x(cl);
+                                    let pr = to_px_x(cr);
+                                    let pt = to_px_y(ct);
+                                    let pb = to_px_y(cb);
+                                    if int_edge(pl) && int_edge(pt) && int_edge(pr) && int_edge(pb)
+                                    {
+                                        if s.color[3] * s.params0[3] >= 1.0 - 1e-4 {
+                                            return shape_rect_opaque;
+                                        }
+                                        return shape_rect;
                                     }
-                                    return shape_rect;
                                 }
                             }
                             shape_simple
@@ -4814,11 +4842,11 @@ impl Frame {
                         (3, false) => direct_tex_blur,
                         (3, true) => direct_tex_blur_clipped,
                         (0, false) => {
-                            let int_edge = |v: f32| (v - v.round()).abs() <= 1e-3;
-                            if int_edge(tq.quad[0])
-                                && int_edge(tq.quad[1])
-                                && int_edge(tq.quad[2])
-                                && int_edge(tq.quad[3])
+                            if scene_is_axis_aligned
+                                && int_edge(to_px_x(tq.quad[0]))
+                                && int_edge(to_px_y(tq.quad[1]))
+                                && int_edge(to_px_x(tq.quad[2]))
+                                && int_edge(to_px_y(tq.quad[3]))
                             {
                                 direct_tex_image
                             } else {
@@ -4841,7 +4869,8 @@ impl Frame {
                     let end = first + count;
                     let mut cur = first;
                     let is_skipped = |idx: u32| {
-                        skip_shape_idx == Some(idx) || shapes[idx as usize].quad == [0.0; 4]
+                        skip_shapes_before.is_some_and(|cut| idx < cut)
+                            || shapes[idx as usize].quad == [0.0; 4]
                     };
                     while cur < end {
                         if is_skipped(cur) {
@@ -5167,7 +5196,12 @@ impl Frame {
                                         begin(into, inner_vk, vk::AttachmentLoadOp::DONT_CARE);
                                         pipeline.set(vk::Pipeline::null());
                                         push_images(&frost.tile, false, None, None);
-                                        let flat_pass = glasses[material.record as usize].flat_pass();
+                                        let mut flat_pass = glasses[material.record as usize].flat_pass();
+                                        if let Some(&ov) = flat_overlays.get(material.record as usize)
+                                            && ov[3] > 0.0
+                                        {
+                                            flat_pass.overlay = ov;
+                                        }
                                         push_glass_flat(&flat_pass);
                                         use_pipeline(glass_flat_opaque);
                                         d.cmd_draw(command, 4, 1, 0, material.record);

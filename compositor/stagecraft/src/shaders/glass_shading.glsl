@@ -13,7 +13,9 @@ mediump float glass_coverage = 0.0;
 mediump vec4 sampleFrost(vec2 target) {
   const vec2 uv = (target - GLASS.frost.xy) * GLASS.frost.zw;
   // One level: no derivatives, so it may run in non-uniform control flow.
-  return textureLod(frost_texture, clamp(uv, GLASS.frost_limits.xy, GLASS.frost_limits.zw), 0.0);
+  const mediump vec4 s =
+      textureLod(frost_texture, clamp(uv, GLASS.frost_limits.xy, GLASS.frost_limits.zw), 0.0);
+  return vec4(s.rgb * GLASS.frost_scale, s.a);
 }
 
 // Flat-interior color transform (tint -> saturation -> brightness) applied
@@ -94,11 +96,11 @@ void roundedBoxField(vec2 position, vec2 half_size, out float signed_distance,
   normal_confidence = smoothstep(0.0, 1.0, length(q));
 }
 
-float glassHeight(float signed_distance, float thickness) {
+mediump float glassHeight(mediump float signed_distance, mediump float thickness) {
   if (signed_distance < -thickness) {
     return thickness;
   }
-  const float x = thickness + signed_distance;
+  const mediump float x = thickness + signed_distance;
   return sqrt(max(0.0, thickness * thickness - x * x));
 }
 
@@ -190,11 +192,16 @@ mediump vec4 glass(vec2 target) {
                               normal_confidence;
   const mediump vec3 normal = normalize(vec3(outward_normal * (slope / GLASS.bevel_width_scale),
                                              sqrt(max(0.0, 1.0 - slope * slope))));
-  const float height = glassHeight(signed_distance / GLASS.bevel_width_scale, thickness);
-  const mediump vec3 ray = refract(vec3(0.0, 0.0, -1.0), normal,
-                                   1.0 / max(GLASS.refractive_index, 1.0));
-  const vec2 displacement = vec2(ray.xy) * ((height + thickness * 8.0) /
-                                            max(0.001, abs(float(ray.z)))) *
+  const mediump float height =
+      glassHeight(signed_distance / GLASS.bevel_width_scale, thickness);
+  // Closed-form refract(vec3(0, 0, -1), normal, eta) avoids general dot/vec3 overhead.
+  const mediump float eta = 1.0 / max(GLASS.refractive_index, 1.0);
+  const mediump float k = 1.0 - eta * eta * max(0.0, 1.0 - normal.z * normal.z);
+  const mediump float ray_k = k >= 0.0 ? (eta * normal.z - sqrt(k)) : 0.0;
+  const mediump vec2 ray_xy = k >= 0.0 ? (ray_k * normal.xy) : vec2(0.0);
+  const mediump float ray_z = k >= 0.0 ? (ray_k * normal.z - eta) : 0.0;
+  const vec2 displacement = vec2(ray_xy) * ((float(height) + thickness * 8.0) /
+                                            max(0.001, abs(float(ray_z)))) *
                             GLASS.refraction_depth_scale;
   const mediump vec4 green = sampleFrost(target + displacement);
   mediump vec3 rgb = straightRgb(green);
