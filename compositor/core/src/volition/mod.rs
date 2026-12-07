@@ -605,6 +605,12 @@ fn run_scheduler(
     pending: &AtomicUsize,
     report_event: &EventReporter,
 ) {
+    // Tighten Linux timer slack to 1 ns so pre-vblank commit pacing wakes on
+    // time instead of absorbing up to 1 ms of timer-coalescing jitter while
+    // the UI and GPU threads are busy.
+    #[cfg(target_os = "linux")]
+    let _ = rustix::thread::set_current_timer_slack(std::num::NonZeroU64::new(1));
+
     let mut queue = BinaryHeap::new();
     let mut order = 0_u64;
     let mut connected = true;

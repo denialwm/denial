@@ -2483,7 +2483,7 @@ impl Draw {
 /// axis-aligned rectangle or rounded-rectangle clip in `span` (where
 /// `clipCoverage` is guaranteed 1.0 across all 2x2 pixel quads). Returns
 /// `None` if any clip is a path, rotated/projective, or leaves an empty box.
-fn shrink_rect_by_clips(
+pub(super) fn shrink_rect_by_clips(
     mut rect: [f32; 4],
     scene_from_target: &[[f32; 4]; 3],
     span: ClipSpan,

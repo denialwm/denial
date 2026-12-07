@@ -4110,6 +4110,7 @@ fn moving_sheet_expands_and_reuses_superset_frost_bit_identically() {
                     glass_hash: staged.glass_hashes.get(&m.record).copied().unwrap_or(0),
                     made: m.made,
                     stale: false,
+                    idle_frames: 0,
                 },
             );
         }

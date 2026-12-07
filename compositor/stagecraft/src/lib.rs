@@ -916,7 +916,19 @@ struct CachedFrost {
     /// Made from a frame the next one does not build on (`partly_drawn`):
     /// only its images are reused.
     stale: bool,
+    /// Consecutive frames of this view where this frost was not referenced
+    /// (`0` while active). Bounded dormant retention lets reopening a drawer,
+    /// folder, or shade over an unchanged backdrop hit the cached frost on
+    /// frame 1 instead of rebuilding it twice.
+    idle_frames: u32,
 }
+
+/// How many frames a downscaled untracked frost may stay dormant when its
+/// widget closes (drawer, shade, folder) before being evicted.
+const DORMANT_FROST_TTL_FRAMES: u32 = 300;
+/// Maximum dormant frosts kept per view across `frosts` and `group_frosts`
+/// (each downscaled 1/8-res full-screen frost is ~160 KiB).
+const MAX_DORMANT_FROSTS_PER_VIEW: usize = 4;
 
 pub struct SceneComposer {
     gpu: Gpu,
@@ -1186,9 +1198,15 @@ impl SceneComposer {
         ticket == state.ticket
             && !state.unaccounted.contains(&view_id)
             && (state.frosts.iter().any(|(&(view, _), cached)| {
-                view == view_id && !cached.stale && cached.engine_token == Some(token)
+                view == view_id
+                    && !cached.stale
+                    && cached.idle_frames == 0
+                    && cached.engine_token == Some(token)
             }) || state.group_frosts.iter().any(|(&(view, _), cached)| {
-                view == view_id && !cached.stale && cached.engine_token == Some(token)
+                view == view_id
+                    && !cached.stale
+                    && cached.idle_frames == 0
+                    && cached.engine_token == Some(token)
             }))
     }
 
@@ -1798,6 +1816,8 @@ impl SceneComposer {
         for batch in staged.merges.iter().flat_map(|merge| &merge.batches) {
             sampled(&batch.image);
         }
+        let mut active_frost_records: Vec<u32> = Vec::new();
+        let mut active_group_ids: Vec<i64> = Vec::new();
         for step in &staged.steps {
             let layers = match step {
                 Step::Draws(batch) => batch.layers.as_ref(),
@@ -1841,6 +1861,7 @@ impl SceneComposer {
                                 .unwrap_or(0),
                             made: material.made,
                             stale: false,
+                            idle_frames: 0,
                         };
                         if material.window.is_none()
                             && let Some(gid) = staged
@@ -1849,26 +1870,86 @@ impl SceneComposer {
                                 .copied()
                                 .flatten()
                         {
+                            active_group_ids.push(gid);
                             state.group_frosts.insert((staged.view_id, gid), entry);
                         } else {
+                            active_frost_records.push(material.record);
                             state.frosts.insert((staged.view_id, material.record), entry);
                         }
                     }
                 }
             }
         }
-        // Materials this view no longer shows.
-        let count = staged.glasses.len() as u32;
-        state
-            .frosts
-            .retain(|&(view, order), _| view != staged.view_id || order < count);
-        state.group_frosts.retain(|&(view, gid), _| {
-            view != staged.view_id
-                || staged
-                    .backdrop_groups
+        // Materials this view no longer shows: keep downscaled untracked frosts
+        // dormant for a bounded window so reopening a drawer/shade/folder over
+        // an unchanged backdrop hits the cache on frame 1, dropping immediately
+        // if any frame damage touches the cached region.
+        let frame_damage: Vec<[i32; 4]> = to_target(damage.frame).collect();
+        let update_dormant = |cached: &mut CachedFrost| -> bool {
+            if cached.stale
+                || cached.plan.halvings == 0
+                || cached.backdrop_token.is_some()
+                || cached.idle_frames >= DORMANT_FROST_TTL_FRAMES
+                || frame_damage
                     .iter()
-                    .any(|&g| g == Some(gid))
+                    .any(|&d| record::pixels_overlap(d, cached.plan.region))
+            {
+                return false;
+            }
+            cached.idle_frames += 1;
+            true
+        };
+        state.frosts.retain(|&(view, order), cached| {
+            view != staged.view_id
+                || active_frost_records.contains(&order)
+                || update_dormant(cached)
         });
+        state.group_frosts.retain(|&(view, gid), cached| {
+            view != staged.view_id
+                || active_group_ids.contains(&gid)
+                || staged.backdrop_groups.iter().any(|&g| g == Some(gid))
+                || update_dormant(cached)
+        });
+        let mut dormant_ages: Vec<u32> = state
+            .frosts
+            .iter()
+            .filter(|((v, _), c)| *v == staged.view_id && c.idle_frames > 0)
+            .map(|(_, c)| c.idle_frames)
+            .chain(
+                state
+                    .group_frosts
+                    .iter()
+                    .filter(|((v, _), c)| *v == staged.view_id && c.idle_frames > 0)
+                    .map(|(_, c)| c.idle_frames),
+            )
+            .collect();
+        if dormant_ages.len() > MAX_DORMANT_FROSTS_PER_VIEW {
+            dormant_ages.sort_unstable();
+            let cutoff = dormant_ages[MAX_DORMANT_FROSTS_PER_VIEW - 1];
+            let mut kept = 0usize;
+            state.frosts.retain(|&(v, _), c| {
+                if v != staged.view_id || c.idle_frames == 0 {
+                    return true;
+                }
+                if c.idle_frames <= cutoff && kept < MAX_DORMANT_FROSTS_PER_VIEW {
+                    kept += 1;
+                    true
+                } else {
+                    false
+                }
+            });
+            state.group_frosts.retain(|&(v, _), c| {
+                if v != staged.view_id || c.idle_frames == 0 {
+                    return true;
+                }
+                if c.idle_frames <= cutoff && kept < MAX_DORMANT_FROSTS_PER_VIEW {
+                    kept += 1;
+                    true
+                } else {
+                    false
+                }
+            });
+        }
         state.last_completion = completion.as_ref().and_then(share);
         if region.is_some() {
             state.partly_drawn(view_id);
@@ -2164,12 +2245,12 @@ impl SceneComposer {
                                 }
                             }
                         }
-                        // Unclipped solid filled rect/rrect has a flat constant
-                        // interior so sliding/resizing backing sheets do not
-                        // invalidate frosts sitting strictly inside them.
+                        // Solid filled rect/rrect (unclipped or axis-aligned
+                        // clipped) has a flat constant interior so sliding or
+                        // resizing backing sheets do not invalidate frosts
+                        // sitting strictly inside them.
                         let interior = if axis_aligned
                             && sh.flags[0] == record::SHAPE_KIND_RRECT
-                            && sh.flags[1] == 0
                             && sh.flags[2] == 0
                             && sh.params0[0] <= 0.0
                         {
@@ -2188,16 +2269,78 @@ impl SceneComposer {
                             if ir > il && ib > it {
                                 let r0 = pt(il, it);
                                 let r1 = pt(ir, ib);
-                                let rect = record::pixels_intersect(
-                                    [
-                                        r0.0.min(r1.0).ceil() as i32 + 1,
-                                        r0.1.min(r1.1).ceil() as i32 + 1,
-                                        r0.0.max(r1.0).floor() as i32 - 1,
-                                        r0.1.max(r1.1).floor() as i32 - 1,
-                                    ],
-                                    [0, 0, size.0 as i32, size.1 as i32],
-                                );
-                                if !record::pixels_empty(rect) {
+                                let mut tl = r0.0.min(r1.0);
+                                let mut tt = r0.1.min(r1.1);
+                                let mut tr = r0.0.max(r1.0);
+                                let mut tb = r0.1.max(r1.1);
+                                let clip_ok = if sh.flags[1] > 0 {
+                                    let det = m[0] * m[4] - m[1] * m[3];
+                                    if det.abs() > 1e-6 {
+                                        let inv = 1.0 / det;
+                                        let a00 = m[4] * inv;
+                                        let a01 = -m[1] * inv;
+                                        let a02 = (m[1] * m[5] - m[2] * m[4]) * inv;
+                                        let a10 = -m[3] * inv;
+                                        let a11 = m[0] * inv;
+                                        let a12 = (m[2] * m[3] - m[0] * m[5]) * inv;
+                                        let scene_from_target = [
+                                            [a00, a01, a02, 0.0],
+                                            [a10, a11, a12, 0.0],
+                                            [0.0, 0.0, 1.0, 0.0],
+                                        ];
+                                        if let Some([cl, ct, cr, cb]) =
+                                            record::shrink_rect_by_clips(
+                                                [tl, tt, tr, tb],
+                                                &scene_from_target,
+                                                ClipSpan {
+                                                    first: sh.aux[0],
+                                                    count: sh.flags[1],
+                                                },
+                                                clips,
+                                                edges,
+                                            )
+                                        {
+                                            tl = cl;
+                                            tt = ct;
+                                            tr = cr;
+                                            tb = cb;
+                                            true
+                                        } else {
+                                            false
+                                        }
+                                    } else {
+                                        false
+                                    }
+                                } else {
+                                    true
+                                };
+                                // Preserve exact screen edges when the rect
+                                // reaches or crosses them (no interior AA edge).
+                                let w = size.0 as i32;
+                                let h_px = size.1 as i32;
+                                let left = if tl <= 0.0 {
+                                    0
+                                } else {
+                                    tl.ceil() as i32 + 1
+                                };
+                                let top = if tt <= 0.0 {
+                                    0
+                                } else {
+                                    tt.ceil() as i32 + 1
+                                };
+                                let right = if tr >= w as f32 {
+                                    w
+                                } else {
+                                    tr.floor() as i32 - 1
+                                };
+                                let bottom = if tb >= h_px as f32 {
+                                    h_px
+                                } else {
+                                    tb.floor() as i32 - 1
+                                };
+                                let rect =
+                                    record::pixels_intersect([left, top, right, bottom], [0, 0, w, h_px]);
+                                if clip_ok && !record::pixels_empty(rect) {
                                     let mut inner = DefaultHasher::new();
                                     inner.write_u8(3);
                                     for c in sh.color {
