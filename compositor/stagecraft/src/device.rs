@@ -105,6 +105,10 @@ pub(super) enum Program {
     Shape,
     /// Zero-SSBO, zero-clip fast path for unclipped solid rect/rrect/circle/oval shapes.
     ShapeSimple,
+    /// Zero-SSBO, zero-clip fast path for unclipped filled polygon paths.
+    ShapePath,
+    /// Zero-SSBO fast path for clipped filled polygon paths.
+    ShapePathClipped,
     /// Direct-draw single-tap textured quads: clipped images/glyphs or fractional edges.
     DirectTex,
     /// Zero-SSBO, zero-clip fast path for unclipped integer-aligned RGBA images.
@@ -118,7 +122,7 @@ pub(super) enum Program {
 }
 
 impl Program {
-    pub(super) const ALL: [Self; 22] = [
+    pub(super) const ALL: [Self; 24] = [
         Self::Compose,
         Self::ComposeSingle,
         Self::SliceSimple,
@@ -136,6 +140,8 @@ impl Program {
         Self::WindowGlassLayered,
         Self::Shape,
         Self::ShapeSimple,
+        Self::ShapePath,
+        Self::ShapePathClipped,
         Self::DirectTex,
         Self::DirectTexImage,
         Self::DirectTexGlyph,
@@ -200,6 +206,14 @@ impl Program {
             Self::ShapeSimple => (
                 include_bytes!("shaders/shape_simple.vert.spv"),
                 include_bytes!("shaders/shape_simple.frag.spv"),
+            ),
+            Self::ShapePath => (
+                include_bytes!("shaders/shape_path.vert.spv"),
+                include_bytes!("shaders/shape_path.frag.spv"),
+            ),
+            Self::ShapePathClipped => (
+                include_bytes!("shaders/shape_path.vert.spv"),
+                include_bytes!("shaders/shape_path_clipped.frag.spv"),
             ),
             Self::DirectTex => (
                 include_bytes!("shaders/direct_tex.vert.spv"),
@@ -2366,6 +2380,8 @@ struct Pipelines {
     window_glass_layered: vk::Pipeline,
     shape: vk::Pipeline,
     shape_simple: vk::Pipeline,
+    shape_path: vk::Pipeline,
+    shape_path_clipped: vk::Pipeline,
     direct_tex: vk::Pipeline,
     direct_tex_image: vk::Pipeline,
     direct_tex_glyph: vk::Pipeline,
@@ -3561,6 +3577,14 @@ impl Frame {
                     false => gpu.pipeline(Program::ShapeSimple, format)?,
                     true => vk::Pipeline::null(),
                 },
+                shape_path: match shapes.is_empty() {
+                    false => gpu.pipeline(Program::ShapePath, format)?,
+                    true => vk::Pipeline::null(),
+                },
+                shape_path_clipped: match shapes.is_empty() {
+                    false => gpu.pipeline(Program::ShapePathClipped, format)?,
+                    true => vk::Pipeline::null(),
+                },
                 direct_tex: match tex_quads.is_empty() {
                     false => gpu.pipeline(Program::DirectTex, format)?,
                     true => vk::Pipeline::null(),
@@ -4073,6 +4097,8 @@ impl Frame {
                     window_glass_layered,
                     shape,
                     shape_simple,
+                    shape_path,
+                    shape_path_clipped,
                     direct_tex,
                     direct_tex_image,
                     direct_tex_glyph,
@@ -4447,6 +4473,128 @@ impl Frame {
                         )
                     })
                 };
+                let shape_pipe = |s: &super::record::Shape| -> vk::Pipeline {
+                    match (s.flags[0], s.flags[1] > 0, s.flags[2] > 0) {
+                        (super::record::SHAPE_KIND_RRECT, false, false) => shape_simple,
+                        (super::record::SHAPE_KIND_PATH, false, _) => shape_path,
+                        (super::record::SHAPE_KIND_PATH, true, _) => shape_path_clipped,
+                        _ => shape,
+                    }
+                };
+                let tex_pipe = |tq: &super::record::TexQuad| -> vk::Pipeline {
+                    let mode = tq.flags[0];
+                    let clipped = tq.flags[1] > 0;
+                    match (mode, clipped) {
+                        (3, false) => direct_tex_blur,
+                        (3, true) => direct_tex_blur_clipped,
+                        (0, false) => {
+                            let int_edge = |v: f32| (v - v.round()).abs() <= 1e-3;
+                            if int_edge(tq.quad[0])
+                                && int_edge(tq.quad[1])
+                                && int_edge(tq.quad[2])
+                                && int_edge(tq.quad[3])
+                            {
+                                direct_tex_image
+                            } else {
+                                direct_tex
+                            }
+                        }
+                        (1 | 2, false) => direct_tex_glyph,
+                        _ => direct_tex,
+                    }
+                };
+                let draw_shapes_step = |first: u32, count: u32| {
+                    if count == 0 {
+                        return;
+                    }
+                    let bytes = std::slice::from_raw_parts(
+                        direct_ndc_rows.as_ptr().cast::<u8>(),
+                        std::mem::size_of::<[[f32; 4]; 2]>(),
+                    );
+                    d.cmd_push_constants(command, gpu.layout, push_stages, 0, bytes);
+                    let end = first + count;
+                    let mut cur = first;
+                    while cur < end {
+                        let pipe = shape_pipe(&shapes[cur as usize]);
+                        let mut run_end = cur + 1;
+                        while run_end < end && shape_pipe(&shapes[run_end as usize]) == pipe {
+                            run_end += 1;
+                        }
+                        use_pipeline(pipe);
+                        let run_count = run_end - cur;
+                        d.cmd_draw(command, 4, run_count, 0, cur);
+                        instances.set(instances.get() + run_count);
+                        cur = run_end;
+                    }
+                    stamp(Some(gpu_timing::DRAWS));
+                };
+                let draw_tex_quads_step = |image: &Image,
+                                           nearest: bool,
+                                           first: u32,
+                                           count: u32,
+                                           bound: &mut Option<(vk::ImageView, bool, vk::ImageView)>| {
+                    if count == 0 {
+                        return;
+                    }
+                    *bound = None;
+                    push_images(image, nearest, None, None);
+                    let bytes = std::slice::from_raw_parts(
+                        direct_ndc_rows.as_ptr().cast::<u8>(),
+                        std::mem::size_of::<[[f32; 4]; 2]>(),
+                    );
+                    d.cmd_push_constants(command, gpu.layout, push_stages, 0, bytes);
+                    let end = first + count;
+                    let mut cur = first;
+                    while cur < end {
+                        let pipe = tex_pipe(&tex_quads[cur as usize]);
+                        let mut run_end = cur + 1;
+                        while run_end < end && tex_pipe(&tex_quads[run_end as usize]) == pipe {
+                            run_end += 1;
+                        }
+                        use_pipeline(pipe);
+                        let run_count = run_end - cur;
+                        d.cmd_draw(command, 4, run_count, 0, cur);
+                        instances.set(instances.get() + run_count);
+                        cur = run_end;
+                    }
+                    stamp(Some(gpu_timing::DRAWS));
+                };
+                let shapes_overlap = |first: u32, count: u32, region: [i32; 4]| -> bool {
+                    (first..first + count).any(|index| {
+                        let q = shapes[index as usize].quad;
+                        if q == [0.0; 4] {
+                            return false;
+                        }
+                        let [l, t, r, b] = direct_target_bounds(q);
+                        super::record::pixels_overlap(
+                            [
+                                l.saturating_sub(1),
+                                t.saturating_sub(1),
+                                r.saturating_add(1),
+                                b.saturating_add(1),
+                            ],
+                            region,
+                        )
+                    })
+                };
+                let tex_quads_overlap = |first: u32, count: u32, region: [i32; 4]| -> bool {
+                    (first..first + count).any(|index| {
+                        let q = tex_quads[index as usize].quad;
+                        if q == [0.0; 4] {
+                            return false;
+                        }
+                        let [l, t, r, b] = direct_target_bounds(q);
+                        super::record::pixels_overlap(
+                            [
+                                l.saturating_sub(1),
+                                t.saturating_sub(1),
+                                r.saturating_add(1),
+                                b.saturating_add(1),
+                            ],
+                            region,
+                        )
+                    })
+                };
                 let mut skip_until = 0usize;
                 for (step_index, step) in steps.iter().enumerate() {
                     if let Step::Draws(batch) = step {
@@ -4472,41 +4620,10 @@ impl Frame {
                             draw_batch(batch, &mut bound)?;
                         }
                         Step::Shapes { first, count } => {
-                            if !rendering || *count == 0 {
+                            if !rendering {
                                 continue;
                             }
-                            let bytes = std::slice::from_raw_parts(
-                                direct_ndc_rows.as_ptr().cast::<u8>(),
-                                std::mem::size_of::<[[f32; 4]; 2]>(),
-                            );
-                            d.cmd_push_constants(command, gpu.layout, push_stages, 0, bytes);
-                            let end = *first + *count;
-                            let mut cur = *first;
-                            while cur < end {
-                                let s = &shapes[cur as usize];
-                                // Zero-SSBO, zero-clip fast path for unclipped solid shapes.
-                                let is_simple = s.flags[0] == super::record::SHAPE_KIND_RRECT
-                                    && s.flags[1] == 0
-                                    && s.flags[2] == 0;
-                                let mut run_end = cur + 1;
-                                while run_end < end {
-                                    let next = &shapes[run_end as usize];
-                                    let next_simple =
-                                        next.flags[0] == super::record::SHAPE_KIND_RRECT
-                                            && next.flags[1] == 0
-                                            && next.flags[2] == 0;
-                                    if next_simple != is_simple {
-                                        break;
-                                    }
-                                    run_end += 1;
-                                }
-                                use_pipeline(if is_simple { shape_simple } else { shape });
-                                let run_count = run_end - cur;
-                                d.cmd_draw(command, 4, run_count, 0, cur);
-                                instances.set(instances.get() + run_count);
-                                cur = run_end;
-                            }
-                            stamp(Some(gpu_timing::DRAWS));
+                            draw_shapes_step(*first, *count);
                         }
                         Step::TexQuads {
                             image,
@@ -4515,54 +4632,10 @@ impl Frame {
                             count,
                             ..
                         } => {
-                            if !rendering || *count == 0 {
+                            if !rendering {
                                 continue;
                             }
-                            bound = None;
-                            push_images(image, *nearest, None, None);
-                            let bytes = std::slice::from_raw_parts(
-                                direct_ndc_rows.as_ptr().cast::<u8>(),
-                                std::mem::size_of::<[[f32; 4]; 2]>(),
-                            );
-                            d.cmd_push_constants(command, gpu.layout, push_stages, 0, bytes);
-                            let tex_pipe = |tq: &super::record::TexQuad| -> vk::Pipeline {
-                                let mode = tq.flags[0];
-                                let clipped = tq.flags[1] > 0;
-                                match (mode, clipped) {
-                                    (3, false) => direct_tex_blur,
-                                    (3, true) => direct_tex_blur_clipped,
-                                    (0, false) => {
-                                        let int_edge = |v: f32| (v - v.round()).abs() <= 1e-3;
-                                        if int_edge(tq.quad[0])
-                                            && int_edge(tq.quad[1])
-                                            && int_edge(tq.quad[2])
-                                            && int_edge(tq.quad[3])
-                                        {
-                                            direct_tex_image
-                                        } else {
-                                            direct_tex
-                                        }
-                                    }
-                                    (1 | 2, false) => direct_tex_glyph,
-                                    _ => direct_tex,
-                                }
-                            };
-                            let end = *first + *count;
-                            let mut cur = *first;
-                            while cur < end {
-                                let pipe = tex_pipe(&tex_quads[cur as usize]);
-                                let mut run_end = cur + 1;
-                                while run_end < end && tex_pipe(&tex_quads[run_end as usize]) == pipe
-                                {
-                                    run_end += 1;
-                                }
-                                use_pipeline(pipe);
-                                let run_count = run_end - cur;
-                                d.cmd_draw(command, 4, run_count, 0, cur);
-                                instances.set(instances.get() + run_count);
-                                cur = run_end;
-                            }
-                            stamp(Some(gpu_timing::DRAWS));
+                            draw_tex_quads_step(image, *nearest, *first, *count, &mut bound);
                         }
                         Step::Material(MaterialStep {
                             frozen: Some((image, _)),
@@ -4686,9 +4759,14 @@ impl Frame {
                                         super::record::pixels_contain(i, load_rect)
                                     });
                                     let tiled_inner = if !opaque_cover
-                                        && steps[step_index + 1..seg_end]
-                                            .iter()
-                                            .all(|s| matches!(s, Step::Draws(_)))
+                                        && steps[step_index + 1..seg_end].iter().all(|s| {
+                                            matches!(
+                                                s,
+                                                Step::Draws(_)
+                                                    | Step::Shapes { .. }
+                                                    | Step::TexQuads { .. }
+                                            )
+                                        })
                                     {
                                         flat_interior.and_then(|interior| {
                                             // Intersect and snap to 32x16 Vulkan tile
@@ -4751,10 +4829,42 @@ impl Frame {
                                         stamp(Some(gpu_timing::GLASS));
                                         bound = None;
                                         for later in &steps[step_index + 1..seg_end] {
-                                            if let Step::Draws(later_batch) = later
-                                                && batch_overlaps(later_batch, inner_target)
-                                            {
-                                                draw_batch(later_batch, &mut bound)?;
+                                            match later {
+                                                Step::Draws(later_batch)
+                                                    if batch_overlaps(later_batch, inner_target) =>
+                                                {
+                                                    draw_batch(later_batch, &mut bound)?;
+                                                }
+                                                Step::Shapes { first, count }
+                                                    if shapes_overlap(
+                                                        *first,
+                                                        *count,
+                                                        inner_target,
+                                                    ) =>
+                                                {
+                                                    draw_shapes_step(*first, *count);
+                                                }
+                                                Step::TexQuads {
+                                                    image,
+                                                    nearest,
+                                                    first,
+                                                    count,
+                                                    ..
+                                                } if tex_quads_overlap(
+                                                    *first,
+                                                    *count,
+                                                    inner_target,
+                                                ) =>
+                                                {
+                                                    draw_tex_quads_step(
+                                                        image,
+                                                        *nearest,
+                                                        *first,
+                                                        *count,
+                                                        &mut bound,
+                                                    );
+                                                }
+                                                _ => {}
                                             }
                                         }
                                         d.cmd_end_rendering(command);
@@ -4787,10 +4897,45 @@ impl Frame {
                                             );
                                             bound = None;
                                             for later in &steps[step_index + 1..seg_end] {
-                                                if let Step::Draws(later_batch) = later
-                                                    && batch_overlaps(later_batch, border_target)
-                                                {
-                                                    draw_batch(later_batch, &mut bound)?;
+                                                match later {
+                                                    Step::Draws(later_batch)
+                                                        if batch_overlaps(
+                                                            later_batch,
+                                                            border_target,
+                                                        ) =>
+                                                    {
+                                                        draw_batch(later_batch, &mut bound)?;
+                                                    }
+                                                    Step::Shapes { first, count }
+                                                        if shapes_overlap(
+                                                            *first,
+                                                            *count,
+                                                            border_target,
+                                                        ) =>
+                                                    {
+                                                        draw_shapes_step(*first, *count);
+                                                    }
+                                                    Step::TexQuads {
+                                                        image,
+                                                        nearest,
+                                                        first,
+                                                        count,
+                                                        ..
+                                                    } if tex_quads_overlap(
+                                                        *first,
+                                                        *count,
+                                                        border_target,
+                                                    ) =>
+                                                    {
+                                                        draw_tex_quads_step(
+                                                            image,
+                                                            *nearest,
+                                                            *first,
+                                                            *count,
+                                                            &mut bound,
+                                                        );
+                                                    }
+                                                    _ => {}
                                                 }
                                             }
                                             d.cmd_end_rendering(command);

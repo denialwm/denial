@@ -468,6 +468,9 @@ struct State {
     broken: bool,
     /// Frosts by view and material order, as last submitted.
     frosts: HashMap<(i64, u32), CachedFrost>,
+    /// Shared `BackdropGroup` frosts by `(view_id, group_id)` so tiles/cards
+    /// sliding on or off screen do not shift the group leader's cache key.
+    group_frosts: HashMap<(i64, i64), CachedFrost>,
     /// Views whose last frame the composer did not draw (GLES did, or none
     /// was presented): the engine's damage no longer says what changed
     /// since the composer's last frame, so the next one redraws and reports
@@ -499,6 +502,7 @@ impl State {
         crate::client_visibility::forget(view_id);
         plane_candidates::overlay_lost(view_id);
         self.frosts.retain(|&(view, _), _| view != view_id);
+        self.group_frosts.retain(|&(view, _), _| view != view_id);
         self.partly_drawn(view_id);
     }
 
@@ -510,6 +514,13 @@ impl State {
     fn partly_drawn(&mut self, view_id: i64) {
         for (_, cached) in self
             .frosts
+            .iter_mut()
+            .filter(|((view, _), _)| *view == view_id)
+        {
+            cached.stale = true;
+        }
+        for (_, cached) in self
+            .group_frosts
             .iter_mut()
             .filter(|((view, _), _)| *view == view_id)
         {
@@ -887,6 +898,7 @@ impl SceneComposer {
                 gles_read: false,
                 broken: false,
                 frosts: HashMap::new(),
+                group_frosts: HashMap::new(),
                 unaccounted: Vec::new(),
                 shown: HashMap::new(),
                 redraw_catch_up: redraw_catch_up(),
@@ -1068,9 +1080,11 @@ impl SceneComposer {
         let view_id = state.ticket_view;
         ticket == state.ticket
             && !state.unaccounted.contains(&view_id)
-            && state.frosts.iter().any(|(&(view, _), cached)| {
+            && (state.frosts.iter().any(|(&(view, _), cached)| {
                 view == view_id && !cached.stale && cached.engine_token == Some(token)
-            })
+            }) || state.group_frosts.iter().any(|(&(view, _), cached)| {
+                view == view_id && !cached.stale && cached.engine_token == Some(token)
+            }))
     }
 
     /// A begun frame the composer will not draw: the engine composes it or
@@ -1688,18 +1702,26 @@ impl SceneComposer {
                     if material.shared_with_leader.is_none()
                         && let Some(frost) = &material.frost
                     {
-                        state.frosts.insert(
-                            (staged.view_id, material.record),
-                            CachedFrost {
-                                frost: Arc::clone(frost),
-                                plan: material.plan,
-                                backdrop_token: staged.backdrop_tokens[material.record as usize],
-                                engine_token: staged.engine_tokens[material.record as usize],
-                                below: material.below,
-                                made: material.made,
-                                stale: false,
-                            },
-                        );
+                        let entry = CachedFrost {
+                            frost: Arc::clone(frost),
+                            plan: material.plan,
+                            backdrop_token: staged.backdrop_tokens[material.record as usize],
+                            engine_token: staged.engine_tokens[material.record as usize],
+                            below: material.below,
+                            made: material.made,
+                            stale: false,
+                        };
+                        if material.window.is_none()
+                            && let Some(gid) = staged
+                                .backdrop_groups
+                                .get(material.record as usize)
+                                .copied()
+                                .flatten()
+                        {
+                            state.group_frosts.insert((staged.view_id, gid), entry);
+                        } else {
+                            state.frosts.insert((staged.view_id, material.record), entry);
+                        }
                     }
                 }
             }
@@ -1709,6 +1731,13 @@ impl SceneComposer {
         state
             .frosts
             .retain(|&(view, order), _| view != staged.view_id || order < count);
+        state.group_frosts.retain(|&(view, gid), _| {
+            view != staged.view_id
+                || staged
+                    .backdrop_groups
+                    .iter()
+                    .any(|&g| g == Some(gid))
+        });
         state.last_completion = completion.as_ref().and_then(share);
         if region.is_some() {
             state.partly_drawn(view_id);
@@ -1802,7 +1831,10 @@ impl SceneComposer {
                     let key = (scan_above, gid);
                     match candidates.get_mut(&key) {
                         Some(entry) => {
-                            if material.plan.same_blur(&entry.base_plan) {
+                            if material.plan.same_raw_blur(&entry.base_plan) {
+                                if material.plan.levels() > entry.base_plan.levels() {
+                                    entry.base_plan = material.plan;
+                                }
                                 entry.region =
                                     record::pixels_union(entry.region, material.plan.region);
                                 entry.count += 1;
@@ -1892,9 +1924,11 @@ impl SceneComposer {
                 }
                 Step::Material(material) => material,
                 Step::Shapes { first, count } => {
+                    let m = output_from_scene.0;
+                    let axis_aligned =
+                        (m[1] == 0.0 && m[3] == 0.0) || (m[0] == 0.0 && m[4] == 0.0);
+                    let pt = |x: f32, y: f32| (m[0] * x + m[1] * y + m[2], m[3] * x + m[4] * y + m[5]);
                     let scene_bounds_to_target = |quad: [f32; 4]| -> [i32; 4] {
-                        let m = output_from_scene.0;
-                        let pt = |x: f32, y: f32| (m[0] * x + m[1] * y + m[2], m[3] * x + m[4] * y + m[5]);
                         let c0 = pt(quad[0], quad[1]);
                         let c1 = pt(quad[2], quad[1]);
                         let c2 = pt(quad[0], quad[3]);
@@ -1907,12 +1941,15 @@ impl SceneComposer {
                         ]
                     };
                     for sh in &shapes[*first as usize..(*first + *count) as usize] {
+                        let mut sh_norm = *sh;
+                        sh_norm.aux[0] = 0;
+                        sh_norm.aux[1] = 0;
                         let mut h = DefaultHasher::new();
                         h.write_u8(2);
                         // SAFETY: Shape is #[repr(C)] plain f32/u32 with no padding.
                         let bytes = unsafe {
                             std::slice::from_raw_parts(
-                                (sh as *const record::Shape).cast::<u8>(),
+                                (&sh_norm as *const record::Shape).cast::<u8>(),
                                 std::mem::size_of::<record::Shape>(),
                             )
                         };
@@ -1921,9 +1958,10 @@ impl SceneComposer {
                             let c0 = sh.aux[0] as usize;
                             let c1 = (c0 + sh.flags[1] as usize).min(clips.len());
                             for cl in &clips[c0..c1] {
+                                let cl_norm = cl.normalized_for_hash();
                                 let cb = unsafe {
                                     std::slice::from_raw_parts(
-                                        (cl as *const ClipRecord).cast::<u8>(),
+                                        (&cl_norm as *const ClipRecord).cast::<u8>(),
                                         std::mem::size_of::<ClipRecord>(),
                                     )
                                 };
@@ -1951,12 +1989,64 @@ impl SceneComposer {
                                 }
                             }
                         }
+                        // Unclipped solid filled rect/rrect has a flat constant
+                        // interior so sliding/resizing backing sheets do not
+                        // invalidate frosts sitting strictly inside them.
+                        let interior = if axis_aligned
+                            && sh.flags[0] == record::SHAPE_KIND_RRECT
+                            && sh.flags[1] == 0
+                            && sh.flags[2] == 0
+                            && sh.params0[0] <= 0.0
+                        {
+                            let max_rx = sh.radii_top[0]
+                                .max(sh.radii_top[2])
+                                .max(sh.radii_bottom[0])
+                                .max(sh.radii_bottom[2]);
+                            let max_ry = sh.radii_top[1]
+                                .max(sh.radii_top[3])
+                                .max(sh.radii_bottom[1])
+                                .max(sh.radii_bottom[3]);
+                            let il = (sh.rect[0] + max_rx).max(sh.quad[0]);
+                            let it = (sh.rect[1] + max_ry).max(sh.quad[1]);
+                            let ir = (sh.rect[2] - max_rx).min(sh.quad[2]);
+                            let ib = (sh.rect[3] - max_ry).min(sh.quad[3]);
+                            if ir > il && ib > it {
+                                let r0 = pt(il, it);
+                                let r1 = pt(ir, ib);
+                                let rect = record::pixels_intersect(
+                                    [
+                                        r0.0.min(r1.0).ceil() as i32 + 1,
+                                        r0.1.min(r1.1).ceil() as i32 + 1,
+                                        r0.0.max(r1.0).floor() as i32 - 1,
+                                        r0.1.max(r1.1).floor() as i32 - 1,
+                                    ],
+                                    [0, 0, size.0 as i32, size.1 as i32],
+                                );
+                                if !record::pixels_empty(rect) {
+                                    let mut inner = DefaultHasher::new();
+                                    inner.write_u8(3);
+                                    for c in sh.color {
+                                        inner.write_u32(c.to_bits());
+                                    }
+                                    inner.write_u32(sh.params0[3].to_bits());
+                                    let opaque =
+                                        from == 0 && sh.color[3] * sh.params0[3] >= 1.0 - 1e-4;
+                                    Some((rect, inner.finish(), opaque))
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        };
                         drawn.push(DrawnEntry {
                             bounds: scene_bounds_to_target(sh.quad),
                             fingerprint: h.finish(),
                             tracked: false,
                             remade: false,
-                            interior: None,
+                            interior,
                         });
                     }
                     continue;
@@ -1983,13 +2073,15 @@ impl SceneComposer {
                         ]
                     };
                     for tq in &tex_quads[*first as usize..(*first + *count) as usize] {
+                        let mut tq_norm = *tq;
+                        tq_norm.flags[2] = 0;
                         let mut h = DefaultHasher::new();
                         h.write_u8(3);
                         h.write_u64(*content);
                         h.write_u8(u8::from(*nearest));
                         let bytes = unsafe {
                             std::slice::from_raw_parts(
-                                (tq as *const record::TexQuad).cast::<u8>(),
+                                (&tq_norm as *const record::TexQuad).cast::<u8>(),
                                 std::mem::size_of::<record::TexQuad>(),
                             )
                         };
@@ -1998,9 +2090,10 @@ impl SceneComposer {
                             let c0 = tq.flags[2] as usize;
                             let c1 = (c0 + tq.flags[1] as usize).min(clips.len());
                             for cl in &clips[c0..c1] {
+                                let cl_norm = cl.normalized_for_hash();
                                 let cb = unsafe {
                                     std::slice::from_raw_parts(
-                                        (cl as *const ClipRecord).cast::<u8>(),
+                                        (&cl_norm as *const ClipRecord).cast::<u8>(),
                                         std::mem::size_of::<ClipRecord>(),
                                     )
                                 };
@@ -2103,7 +2196,9 @@ impl SceneComposer {
                 (below.finish(), damaged, below_changed)
             };
             let token = backdrop_tokens[record];
-            let cached = state.frosts.get(&(*view_id, material.record));
+            let cached = group_key
+                .and_then(|(_, gid)| state.group_frosts.get(&(*view_id, gid)))
+                .or_else(|| state.frosts.get(&(*view_id, material.record)));
             let is_unchanged = |cached: &CachedFrost, below: u64, damaged: bool| {
                 !cached.stale
                     && match token {
@@ -2130,14 +2225,15 @@ impl SceneComposer {
                 material.plan = cached.plan;
                 (Arc::clone(&cached.frost), Some(cached.made), c_below)
             } else {
-                // When a non-window material with at least 1/4-scale blur
-                // misses only because its region moved or grew over a static
-                // backdrop, expand the frost once to the whole output so the
-                // rest of the slide/pull/push animation reuses it via the
-                // superset path above.
+                // When a non-window material with downscaled blur misses only
+                // because its region moved or grew over a static backdrop,
+                // expand the frost once (horizontally if Y stayed within the
+                // cached band, avoiding status-bar/header invalidation, else
+                // to the whole output) so the rest of the slide/swipe reuses
+                // it via the superset path above.
                 let mut expanded = false;
                 if material.window.is_none()
-                    && material.plan.halvings >= 2
+                    && material.plan.halvings >= 1
                     && let Some(cached) = cached
                     && !cached.stale
                     && cached.plan.same_blur(&material.plan)
@@ -2145,15 +2241,20 @@ impl SceneComposer {
                 {
                     let (old_below, old_damaged, old_below_changed) =
                         below_for(cached.plan.region);
-                    if !old_below_changed
-                        && is_unchanged(cached, old_below, old_damaged)
-                        && let Some(whole_plan) = material
-                            .plan
-                            .with_region([0, 0, size.0 as i32, size.1 as i32], size)
-                        && whole_plan.covers(&material.plan)
-                    {
-                        material.plan = whole_plan;
-                        expanded = true;
+                    if !old_below_changed && is_unchanged(cached, old_below, old_damaged) {
+                        let expand_region = if material.plan.region[1] >= cached.plan.region[1]
+                            && material.plan.region[3] <= cached.plan.region[3]
+                        {
+                            [0, cached.plan.region[1], size.0 as i32, cached.plan.region[3]]
+                        } else {
+                            [0, 0, size.0 as i32, size.1 as i32]
+                        };
+                        if let Some(wide_plan) = material.plan.with_region(expand_region, size)
+                            && wide_plan.covers(&material.plan)
+                        {
+                            material.plan = wide_plan;
+                            expanded = true;
+                        }
                     }
                 }
                 let (below, damaged, below_changed) = below_for(material.plan.region);
@@ -2240,6 +2341,7 @@ impl SceneComposer {
         state.clients.clear();
         state.uploads.clear();
         state.frosts.clear();
+        state.group_frosts.clear();
         state.shown.clear();
         state.targets.clear();
         state.overlays.clear();
@@ -3309,8 +3411,10 @@ impl SceneComposer {
                             .edges
                             .extend_from_slice(&scene.direct_edges[e_range.clone()]);
 
-                        // Convert slice-local clips into ClipRecords; if inside an
-                        // open material, prepend its clips to every clip run.
+                        // Convert slice-local clips into ClipRecords; fold axis-aligned
+                        // rect clips and interior rrect clips on the CPU so shapes and
+                        // text quads inside drawers/shades/cards hit zero-SSBO fast
+                        // paths and off-screen draws are culled immediately.
                         let local_clips: Vec<ClipRecord> = scene.direct_clips[c_range.clone()]
                             .iter()
                             .map(|c| match c.kind {
@@ -3329,47 +3433,54 @@ impl SceneComposer {
                                 ),
                             })
                             .collect();
-                        let direct_clip_base = staged.clips.len() as u32;
-                        if mat_open.is_none() {
-                            staged.clips.extend_from_slice(&local_clips);
-                        }
-                        let resolve_direct_clips =
+                        let mut scratch_clips: Vec<ClipRecord> = Vec::new();
+                        let mut last_kept_clips: Vec<ClipRecord> = Vec::new();
+                        let mut last_kept_span = ClipSpan::default();
+                        let mut fold_direct_clips =
                             |c_first: u32,
                              c_count: u32,
+                             quad: &mut [f32; 4],
+                             mut uv_rect: Option<&mut [f32; 4]>,
                              staged_clips: &mut Vec<ClipRecord>|
-                             -> ClipSpan {
-                                match mat_open {
-                                    None => {
-                                        if c_count == 0 {
-                                            ClipSpan::default()
-                                        } else {
-                                            ClipSpan {
-                                                first: direct_clip_base + c_first,
-                                                count: c_count,
-                                            }
-                                        }
-                                    }
-                                    Some((m_span, _)) => {
-                                        if c_count == 0 {
-                                            m_span
-                                        } else {
-                                            let first = staged_clips.len() as u32;
-                                            let m0 = m_span.first as usize;
-                                            let m1 = m0 + m_span.count as usize;
-                                            for i in m0..m1 {
-                                                let cl = staged_clips[i];
-                                                staged_clips.push(cl);
-                                            }
-                                            let l0 = c_first as usize;
-                                            let l1 = (l0 + c_count as usize).min(local_clips.len());
-                                            staged_clips.extend_from_slice(&local_clips[l0..l1]);
-                                            ClipSpan {
-                                                first,
-                                                count: staged_clips.len() as u32 - first,
-                                            }
+                             -> Option<ClipSpan> {
+                                scratch_clips.clear();
+                                if let Some((m_span, _)) = mat_open {
+                                    let m0 = m_span.first as usize;
+                                    let m1 = (m0 + m_span.count as usize).min(staged_clips.len());
+                                    for i in m0..m1 {
+                                        let cl = staged_clips[i];
+                                        match cl.fold_quad(quad, uv_rect.as_deref_mut()) {
+                                            record::ClipFold::Culled => return None,
+                                            record::ClipFold::Drop => {}
+                                            record::ClipFold::Keep => scratch_clips.push(cl),
                                         }
                                     }
                                 }
+                                let l0 = c_first as usize;
+                                let l1 = (l0 + c_count as usize).min(local_clips.len());
+                                for &cl in &local_clips[l0..l1] {
+                                    match cl.fold_quad(quad, uv_rect.as_deref_mut()) {
+                                        record::ClipFold::Culled => return None,
+                                        record::ClipFold::Drop => {}
+                                        record::ClipFold::Keep => scratch_clips.push(cl),
+                                    }
+                                }
+                                if scratch_clips.is_empty() {
+                                    return Some(ClipSpan::default());
+                                }
+                                if scratch_clips == last_kept_clips && !last_kept_span.is_empty() {
+                                    return Some(last_kept_span);
+                                }
+                                let first = staged_clips.len() as u32;
+                                staged_clips.extend_from_slice(&scratch_clips);
+                                let span = ClipSpan {
+                                    first,
+                                    count: scratch_clips.len() as u32,
+                                };
+                                last_kept_clips.clear();
+                                last_kept_clips.extend_from_slice(&scratch_clips);
+                                last_kept_span = span;
+                                Some(span)
                             };
                         // Wrap borrowed Impeller Vulkan images zero-copy.
                         let raw_imgs = &scene.direct_images[i_range.clone()];
@@ -3453,6 +3564,18 @@ impl SceneComposer {
                                     aa,
                                 ),
                             };
+                            let run_start = staged.shapes.len() as u32;
+                            let Some(cspan) = fold_direct_clips(
+                                ds.clip_first,
+                                ds.clip_count,
+                                &mut sh.quad,
+                                None,
+                                &mut staged.clips,
+                            ) else {
+                                staged.culled_draws += 1;
+                                shape_runs.push((run_start, run_start));
+                                continue;
+                            };
                             if ds.grad_count > 0 {
                                 let g0 = ds.grad_first as usize;
                                 let g1 = (g0 + ds.grad_count as usize).min(raw_stops.len());
@@ -3471,11 +3594,6 @@ impl SceneComposer {
                                     count,
                                 );
                             }
-                            let cspan = resolve_direct_clips(
-                                ds.clip_first,
-                                ds.clip_count,
-                                &mut staged.clips,
-                            );
                             if !cspan.is_empty() {
                                 sh = sh.with_clips(cspan);
                             }
@@ -3483,7 +3601,6 @@ impl SceneComposer {
                             if (total_op - 1.0).abs() > 1e-6 {
                                 sh = sh.with_opacity(total_op);
                             }
-                            let run_start = staged.shapes.len() as u32;
                             let mut split_done = false;
                             if sh.flags[0] == record::SHAPE_KIND_RRECT && sh.params0[0] > 0.0 {
                                 let pad = 0.5 * sh.params0[0] + 1.5;
@@ -3502,10 +3619,10 @@ impl SceneComposer {
                                 if hr > hl && hb > ht && (hr - hl) * (hb - ht) >= 16384.0 {
                                     let [ql, qt, qr, qb] = sh.quad;
                                     let strips = [
-                                        [ql, qt, qr, ht],
-                                        [ql, hb, qr, qb],
-                                        [ql, ht, hl, hb],
-                                        [hr, ht, qr, hb],
+                                        [ql, qt, qr, ht.min(qb)],
+                                        [ql, hb.max(qt), qr, qb],
+                                        [ql, ht.max(qt), hl.min(qr), hb.min(qb)],
+                                        [hr.max(ql), ht.max(qt), qr, hb.min(qb)],
                                     ];
                                     for strip in strips {
                                         if strip[2] > strip[0] && strip[3] > strip[1] {
@@ -3524,8 +3641,9 @@ impl SceneComposer {
                         }
 
                         // Build TexQuad records.
-                        let tex_base = staged.tex_quads.len() as u32;
-                        for dt in &scene.direct_tex_quads[t_range.clone()] {
+                        let raw_tex = &scene.direct_tex_quads[t_range.clone()];
+                        let mut tex_runs: Vec<(u32, u32)> = Vec::with_capacity(raw_tex.len());
+                        for dt in raw_tex {
                             let Some((img, _)) = wrapped_imgs.get(dt.image_idx as usize) else {
                                 return Err("direct tex quad invalid image index");
                             };
@@ -3566,18 +3684,26 @@ impl SceneComposer {
                                     dt.use_alpha_channel != 0,
                                 ),
                             };
-                            let cspan = resolve_direct_clips(
+                            let run_start = staged.tex_quads.len() as u32;
+                            let Some(cspan) = fold_direct_clips(
                                 dt.clip_first,
                                 dt.clip_count,
+                                &mut tq.quad,
+                                Some(&mut tq.uv_rect),
                                 &mut staged.clips,
-                            );
+                            ) else {
+                                staged.culled_draws += 1;
+                                tex_runs.push((run_start, run_start));
+                                continue;
+                            };
                             if !cspan.is_empty() {
                                 tq = tq.with_clips(cspan);
                             }
                             staged.tex_quads.push(tq);
+                            tex_runs.push((run_start, staged.tex_quads.len() as u32));
                         }
 
-                        // Emit Steps in exact paint order, merging adjacent shape batches.
+                        // Emit Steps in exact paint order, merging adjacent batches.
                         for st in &scene.direct_steps[st_range.clone()] {
                             if st.count == 0 {
                                 continue;
@@ -3609,7 +3735,16 @@ impl SceneComposer {
                                 else {
                                     return Err("direct step invalid image index");
                                 };
-                                let first = tex_base + st.first;
+                                let i0 = st.first as usize;
+                                let i1 = (i0 + st.count as usize).min(tex_runs.len());
+                                if i0 >= i1 {
+                                    continue;
+                                }
+                                let first = tex_runs[i0].0;
+                                let count = tex_runs[i1 - 1].1 - first;
+                                if count == 0 {
+                                    continue;
+                                }
                                 let nearest = st.nearest != 0;
                                 if let Some(Step::TexQuads {
                                     image: prev_img,
@@ -3622,13 +3757,13 @@ impl SceneComposer {
                                     && *prev_nearest == nearest
                                     && *prev_first + *prev_count == first
                                 {
-                                    *prev_count += st.count;
+                                    *prev_count += count;
                                 } else {
                                     staged.steps.push(Step::TexQuads {
                                         image: Arc::clone(img),
                                         nearest,
                                         first,
-                                        count: st.count,
+                                        count,
                                         content: *content_id,
                                     });
                                 }
@@ -4008,11 +4143,12 @@ impl SceneComposer {
     }
 }
 
-/// The parts of a flat draw that covers above leave visible, when they
-/// spare enough pixels to be worth more draws; None otherwise. Pixels a
-/// frost above reads (`reads`) stay drawn, even under a cover.
-fn visible_pieces(
-    draw: &record::Draw,
+/// The parts of a target-pixel rectangle `rect` that covers above leave
+/// visible, when they spare enough pixels to be worth more draws; None
+/// otherwise. Pixels a frost above reads (`reads`) stay drawn, even under a
+/// cover.
+fn visible_rect_pieces(
+    rect: [f32; 4],
     size: (u32, u32),
     above: &[[i32; 4]],
     reads: &[[i32; 4]],
@@ -4021,7 +4157,6 @@ fn visible_pieces(
     const MIN_SPARED: f32 = 16384.0;
     /// More pieces than this keep the draw whole.
     const MAX_PIECES: usize = 8;
-    let rect = draw.flat_rect(size)?;
     let target = [0.0, 0.0, size.0 as f32, size.1 as f32];
     let float = |r: [i32; 4]| r.map(|v| v as f32);
     // What of a rectangle lies on the target.
@@ -4067,6 +4202,64 @@ fn visible_pieces(
     let spared = area(rect) - pieces.iter().map(|&piece| area(piece)).sum::<f32>();
     // Nothing left would mean a covered draw, which `hidden` leaves out.
     (spared >= MIN_SPARED && !pieces.is_empty()).then_some(pieces)
+}
+
+/// The parts of a flat draw that covers above leave visible, when they
+/// spare enough pixels to be worth more draws; None otherwise. Pixels a
+/// frost above reads (`reads`) stay drawn, even under a cover.
+fn visible_pieces(
+    draw: &record::Draw,
+    size: (u32, u32),
+    above: &[[i32; 4]],
+    reads: &[[i32; 4]],
+) -> Option<Vec<[f32; 4]>> {
+    let rect = draw.flat_rect(size)?;
+    visible_rect_pieces(rect, size, above, reads)
+}
+
+/// Converts a target-pixel rectangle piece back into scene coordinates
+/// (clamped to `quad`) for an axis-aligned `output_from_scene` matrix.
+fn target_piece_to_scene(m: [f32; 9], quad: [f32; 4], piece: [f32; 4]) -> Option<[f32; 4]> {
+    let (sl, st, sr, sb) = if m[1] == 0.0 && m[3] == 0.0 && m[0] != 0.0 && m[4] != 0.0 {
+        let x0 = (piece[0] - m[2]) / m[0];
+        let x1 = (piece[2] - m[2]) / m[0];
+        let y0 = (piece[1] - m[5]) / m[4];
+        let y1 = (piece[3] - m[5]) / m[4];
+        (x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1))
+    } else if m[0] == 0.0 && m[4] == 0.0 && m[1] != 0.0 && m[3] != 0.0 {
+        let y0 = (piece[0] - m[2]) / m[1];
+        let y1 = (piece[2] - m[2]) / m[1];
+        let x0 = (piece[1] - m[5]) / m[3];
+        let x1 = (piece[3] - m[5]) / m[3];
+        (x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1))
+    } else {
+        return None;
+    };
+    let nl = quad[0].max(sl);
+    let nt = quad[1].max(st);
+    let nr = quad[2].min(sr);
+    let nb = quad[3].min(sb);
+    (nl < nr && nt < nb).then_some([nl, nt, nr, nb])
+}
+
+/// Returns a copy of `tq` cropped to `sub_quad` with linearly remapped UV coordinates.
+fn tex_quad_piece(tq: record::TexQuad, sub_quad: [f32; 4]) -> record::TexQuad {
+    let mut out = tq;
+    let [ql, qt, qr, qb] = tq.quad;
+    let qw = qr - ql;
+    let qh = qb - qt;
+    if qw > 0.0 && qh > 0.0 {
+        let du = (tq.uv_rect[2] - tq.uv_rect[0]) / qw;
+        let dv = (tq.uv_rect[3] - tq.uv_rect[1]) / qh;
+        out.uv_rect = [
+            tq.uv_rect[0] + (sub_quad[0] - ql) * du,
+            tq.uv_rect[1] + (sub_quad[1] - qt) * dv,
+            tq.uv_rect[0] + (sub_quad[2] - ql) * du,
+            tq.uv_rect[1] + (sub_quad[3] - qt) * dv,
+        ];
+    }
+    out.quad = sub_quad;
+    out
 }
 
 /// Why `cull` leaves a draw out.
@@ -4194,43 +4387,72 @@ fn cull(staged: &mut Staged, size: (u32, u32)) {
                 let m = staged.output_from_scene.0;
                 let axis_aligned =
                     (m[1] == 0.0 && m[3] == 0.0) || (m[0] == 0.0 && m[4] == 0.0);
+                let pt = |x: f32, y: f32| (m[0] * x + m[1] * y + m[2], m[3] * x + m[4] * y + m[5]);
                 let mut shown = 0u32;
-                for sh in staged.shapes[first as usize..(first + count) as usize]
-                    .iter_mut()
-                    .rev()
-                {
+                let mut runs: Vec<(u32, u32)> = Vec::new();
+                let mut end = first + count;
+                for index in (first..first + count).rev() {
+                    let sh = staged.shapes[index as usize];
                     if sh.quad == [0.0; 4] {
                         continue;
                     }
                     let q = sh.quad;
-                    let pt = |x: f32, y: f32| (m[0] * x + m[1] * y + m[2], m[3] * x + m[4] * y + m[5]);
                     let c0 = pt(q[0], q[1]);
                     let c1 = pt(q[2], q[1]);
                     let c2 = pt(q[0], q[3]);
                     let c3 = pt(q[2], q[3]);
+                    let bf = [
+                        c0.0.min(c1.0).min(c2.0).min(c3.0),
+                        c0.1.min(c1.1).min(c2.1).min(c3.1),
+                        c0.0.max(c1.0).max(c2.0).max(c3.0),
+                        c0.1.max(c1.1).max(c2.1).max(c3.1),
+                    ];
                     let b = [
-                        c0.0.min(c1.0).min(c2.0).min(c3.0).floor() as i32,
-                        c0.1.min(c1.1).min(c2.1).min(c3.1).floor() as i32,
-                        c0.0.max(c1.0).max(c2.0).max(c3.0).ceil() as i32,
-                        c0.1.max(c1.1).max(c2.1).max(c3.1).ceil() as i32,
+                        bf[0].floor() as i32,
+                        bf[1].floor() as i32,
+                        bf[2].ceil() as i32,
+                        bf[3].ceil() as i32,
                     ];
                     let needed_by_frost = reads.iter().any(|&r| record::pixels_overlap(r, b));
                     if !needed_by_frost && hidden(&above, b).is_some() {
-                        sh.quad = [0.0; 4];
+                        staged.shapes[index as usize].quad = [0.0; 4];
                         staged.culled_draws += 1;
                     } else {
                         shown += 1;
-                        // An unclipped opaque filled solid rectangle acts as an occluder
-                        // for everything below it (modulo frost read regions).
-                        if axis_aligned
+                        let is_flat_solid_rect = axis_aligned
                             && sh.flags[0] == record::SHAPE_KIND_RRECT
                             && sh.flags[1] == 0
                             && sh.flags[2] == 0
                             && sh.params0[0] <= 0.0
                             && sh.radii_top == [0.0; 4]
-                            && sh.radii_bottom == [0.0; 4]
-                            && sh.color[3] * sh.params0[3] >= 1.0 - 1e-4
+                            && sh.radii_bottom == [0.0; 4];
+                        if is_flat_solid_rect
+                            && !above.is_empty()
+                            && let Some(pieces) = visible_rect_pieces(bf, size, &above, &reads)
                         {
+                            let scene_pieces: Vec<[f32; 4]> = pieces
+                                .into_iter()
+                                .filter_map(|p| target_piece_to_scene(m, sh.quad, p))
+                                .collect();
+                            if !scene_pieces.is_empty() {
+                                let extra_first = staged.shapes.len() as u32;
+                                staged.shapes[index as usize].quad = scene_pieces[0];
+                                for &sp in &scene_pieces[1..] {
+                                    let mut piece = sh;
+                                    piece.quad = sp;
+                                    staged.shapes.push(piece);
+                                }
+                                staged.split_draws += 1;
+                                if scene_pieces.len() > 1 {
+                                    runs.push((index + 1, end - index - 1));
+                                    runs.push((extra_first, scene_pieces.len() as u32 - 1));
+                                    end = index + 1;
+                                }
+                            }
+                        }
+                        // An unclipped opaque filled solid rectangle acts as an occluder
+                        // for everything below it (modulo frost read regions).
+                        if is_flat_solid_rect && sh.color[3] * sh.params0[3] >= 1.0 - 1e-4 {
                             let r = sh.rect;
                             let r0 = pt(r[0], r[1]);
                             let r1 = pt(r[2], r[3]);
@@ -4251,8 +4473,14 @@ fn cull(staged: &mut Staged, size: (u32, u32)) {
                         }
                     }
                 }
+                runs.push((first, end - first));
                 if shown > 0 {
-                    kept.push(Step::Shapes { first, count });
+                    for (r_first, r_count) in runs.into_iter().filter(|&(_, c)| c > 0) {
+                        kept.push(Step::Shapes {
+                            first: r_first,
+                            count: r_count,
+                        });
+                    }
                 }
             }
             Step::TexQuads {
@@ -4263,39 +4491,78 @@ fn cull(staged: &mut Staged, size: (u32, u32)) {
                 content,
             } => {
                 let m = staged.output_from_scene.0;
+                let axis_aligned =
+                    (m[1] == 0.0 && m[3] == 0.0) || (m[0] == 0.0 && m[4] == 0.0);
+                let pt = |x: f32, y: f32| (m[0] * x + m[1] * y + m[2], m[3] * x + m[4] * y + m[5]);
                 let mut shown = 0u32;
-                for tq in &mut staged.tex_quads[first as usize..(first + count) as usize] {
+                let mut runs: Vec<(u32, u32)> = Vec::new();
+                let mut end = first + count;
+                for index in (first..first + count).rev() {
+                    let tq = staged.tex_quads[index as usize];
                     if tq.quad == [0.0; 4] {
                         continue;
                     }
                     let q = tq.quad;
-                    let pt = |x: f32, y: f32| (m[0] * x + m[1] * y + m[2], m[3] * x + m[4] * y + m[5]);
                     let c0 = pt(q[0], q[1]);
                     let c1 = pt(q[2], q[1]);
                     let c2 = pt(q[0], q[3]);
                     let c3 = pt(q[2], q[3]);
+                    let bf = [
+                        c0.0.min(c1.0).min(c2.0).min(c3.0),
+                        c0.1.min(c1.1).min(c2.1).min(c3.1),
+                        c0.0.max(c1.0).max(c2.0).max(c3.0),
+                        c0.1.max(c1.1).max(c2.1).max(c3.1),
+                    ];
                     let b = [
-                        c0.0.min(c1.0).min(c2.0).min(c3.0).floor() as i32,
-                        c0.1.min(c1.1).min(c2.1).min(c3.1).floor() as i32,
-                        c0.0.max(c1.0).max(c2.0).max(c3.0).ceil() as i32,
-                        c0.1.max(c1.1).max(c2.1).max(c3.1).ceil() as i32,
+                        bf[0].floor() as i32,
+                        bf[1].floor() as i32,
+                        bf[2].ceil() as i32,
+                        bf[3].ceil() as i32,
                     ];
                     let needed_by_frost = reads.iter().any(|&r| record::pixels_overlap(r, b));
                     if !needed_by_frost && hidden(&above, b).is_some() {
-                        tq.quad = [0.0; 4];
+                        staged.tex_quads[index as usize].quad = [0.0; 4];
                         staged.culled_draws += 1;
                     } else {
                         shown += 1;
+                        if axis_aligned
+                            && tq.flags[0] == record::TEX_MODE_IMAGE
+                            && tq.flags[1] == 0
+                            && !above.is_empty()
+                            && let Some(pieces) = visible_rect_pieces(bf, size, &above, &reads)
+                        {
+                            let scene_pieces: Vec<[f32; 4]> = pieces
+                                .into_iter()
+                                .filter_map(|p| target_piece_to_scene(m, tq.quad, p))
+                                .collect();
+                            if !scene_pieces.is_empty() {
+                                let extra_first = staged.tex_quads.len() as u32;
+                                staged.tex_quads[index as usize] =
+                                    tex_quad_piece(tq, scene_pieces[0]);
+                                for &sp in &scene_pieces[1..] {
+                                    staged.tex_quads.push(tex_quad_piece(tq, sp));
+                                }
+                                staged.split_draws += 1;
+                                if scene_pieces.len() > 1 {
+                                    runs.push((index + 1, end - index - 1));
+                                    runs.push((extra_first, scene_pieces.len() as u32 - 1));
+                                    end = index + 1;
+                                }
+                            }
+                        }
                     }
                 }
+                runs.push((first, end - first));
                 if shown > 0 {
-                    kept.push(Step::TexQuads {
-                        image,
-                        nearest,
-                        first,
-                        count,
-                        content,
-                    });
+                    for (r_first, r_count) in runs.into_iter().filter(|&(_, c)| c > 0) {
+                        kept.push(Step::TexQuads {
+                            image: Arc::clone(&image),
+                            nearest,
+                            first: r_first,
+                            count: r_count,
+                            content,
+                        });
+                    }
                 }
             }
         }
@@ -4505,38 +4772,102 @@ fn cull_after_frosts(staged: &mut Staged, size: (u32, u32)) {
             }
             Step::Shapes { first, count } => {
                 let m = staged.output_from_scene.0;
-                let target = [0, 0, size.0 as i32, size.1 as i32];
+                let axis_aligned =
+                    (m[1] == 0.0 && m[3] == 0.0) || (m[0] == 0.0 && m[4] == 0.0);
+                let pt = |x: f32, y: f32| (m[0] * x + m[1] * y + m[2], m[3] * x + m[4] * y + m[5]);
                 let mut shown = 0u32;
-                for sh in &mut staged.shapes[first as usize..(first + count) as usize] {
+                let mut runs: Vec<(u32, u32)> = Vec::new();
+                let mut end = first + count;
+                for index in (first..first + count).rev() {
+                    let sh = staged.shapes[index as usize];
                     if sh.quad == [0.0; 4] {
                         continue;
                     }
                     let q = sh.quad;
-                    let pt = |x: f32, y: f32| (m[0] * x + m[1] * y + m[2], m[3] * x + m[4] * y + m[5]);
                     let c0 = pt(q[0], q[1]);
                     let c1 = pt(q[2], q[1]);
                     let c2 = pt(q[0], q[3]);
                     let c3 = pt(q[2], q[3]);
+                    let bf = [
+                        c0.0.min(c1.0).min(c2.0).min(c3.0),
+                        c0.1.min(c1.1).min(c2.1).min(c3.1),
+                        c0.0.max(c1.0).max(c2.0).max(c3.0),
+                        c0.1.max(c1.1).max(c2.1).max(c3.1),
+                    ];
                     let b = record::pixels_intersect(
                         [
-                            c0.0.min(c1.0).min(c2.0).min(c3.0).floor() as i32,
-                            c0.1.min(c1.1).min(c2.1).min(c3.1).floor() as i32,
-                            c0.0.max(c1.0).max(c2.0).max(c3.0).ceil() as i32,
-                            c0.1.max(c1.1).max(c2.1).max(c3.1).ceil() as i32,
+                            bf[0].floor() as i32,
+                            bf[1].floor() as i32,
+                            bf[2].ceil() as i32,
+                            bf[3].ceil() as i32,
                         ],
                         target,
                     );
                     if record::pixels_empty(b)
                         || above.iter().any(|&cover| record::pixels_contain(cover, b))
                     {
-                        sh.quad = [0.0; 4];
+                        staged.shapes[index as usize].quad = [0.0; 4];
                         staged.culled_draws += 1;
                     } else {
                         shown += 1;
+                        let is_flat_solid_rect = axis_aligned
+                            && sh.flags[0] == record::SHAPE_KIND_RRECT
+                            && sh.flags[1] == 0
+                            && sh.flags[2] == 0
+                            && sh.params0[0] <= 0.0
+                            && sh.radii_top == [0.0; 4]
+                            && sh.radii_bottom == [0.0; 4];
+                        if is_flat_solid_rect
+                            && !above.is_empty()
+                            && let Some(pieces) = visible_rect_pieces(bf, size, &above, &[])
+                        {
+                            let scene_pieces: Vec<[f32; 4]> = pieces
+                                .into_iter()
+                                .filter_map(|p| target_piece_to_scene(m, sh.quad, p))
+                                .collect();
+                            if !scene_pieces.is_empty() {
+                                let extra_first = staged.shapes.len() as u32;
+                                staged.shapes[index as usize].quad = scene_pieces[0];
+                                for &sp in &scene_pieces[1..] {
+                                    let mut piece = sh;
+                                    piece.quad = sp;
+                                    staged.shapes.push(piece);
+                                }
+                                staged.split_draws += 1;
+                                if scene_pieces.len() > 1 {
+                                    runs.push((index + 1, end - index - 1));
+                                    runs.push((extra_first, scene_pieces.len() as u32 - 1));
+                                    end = index + 1;
+                                }
+                            }
+                        }
+                        if is_flat_solid_rect && sh.color[3] * sh.params0[3] >= 1.0 - 1e-4 {
+                            let r = sh.rect;
+                            let r0 = pt(r[0], r[1]);
+                            let r1 = pt(r[2], r[3]);
+                            let inner = record::pixels_intersect(
+                                [
+                                    r0.0.min(r1.0).ceil() as i32,
+                                    r0.1.min(r1.1).ceil() as i32,
+                                    r0.0.max(r1.0).floor() as i32,
+                                    r0.1.max(r1.1).floor() as i32,
+                                ],
+                                target,
+                            );
+                            if !record::pixels_empty(inner) {
+                                above.push(inner);
+                            }
+                        }
                     }
                 }
+                runs.push((first, end - first));
                 if shown > 0 {
-                    kept.push(Step::Shapes { first, count });
+                    for (r_first, r_count) in runs.into_iter().filter(|&(_, c)| c > 0) {
+                        kept.push(Step::Shapes {
+                            first: r_first,
+                            count: r_count,
+                        });
+                    }
                 }
             }
             Step::TexQuads {
@@ -4547,44 +4878,82 @@ fn cull_after_frosts(staged: &mut Staged, size: (u32, u32)) {
                 content,
             } => {
                 let m = staged.output_from_scene.0;
-                let target = [0, 0, size.0 as i32, size.1 as i32];
+                let axis_aligned =
+                    (m[1] == 0.0 && m[3] == 0.0) || (m[0] == 0.0 && m[4] == 0.0);
+                let pt = |x: f32, y: f32| (m[0] * x + m[1] * y + m[2], m[3] * x + m[4] * y + m[5]);
                 let mut shown = 0u32;
-                for tq in &mut staged.tex_quads[first as usize..(first + count) as usize] {
+                let mut runs: Vec<(u32, u32)> = Vec::new();
+                let mut end = first + count;
+                for index in (first..first + count).rev() {
+                    let tq = staged.tex_quads[index as usize];
                     if tq.quad == [0.0; 4] {
                         continue;
                     }
                     let q = tq.quad;
-                    let pt = |x: f32, y: f32| (m[0] * x + m[1] * y + m[2], m[3] * x + m[4] * y + m[5]);
                     let c0 = pt(q[0], q[1]);
                     let c1 = pt(q[2], q[1]);
                     let c2 = pt(q[0], q[3]);
                     let c3 = pt(q[2], q[3]);
+                    let bf = [
+                        c0.0.min(c1.0).min(c2.0).min(c3.0),
+                        c0.1.min(c1.1).min(c2.1).min(c3.1),
+                        c0.0.max(c1.0).max(c2.0).max(c3.0),
+                        c0.1.max(c1.1).max(c2.1).max(c3.1),
+                    ];
                     let b = record::pixels_intersect(
                         [
-                            c0.0.min(c1.0).min(c2.0).min(c3.0).floor() as i32,
-                            c0.1.min(c1.1).min(c2.1).min(c3.1).floor() as i32,
-                            c0.0.max(c1.0).max(c2.0).max(c3.0).ceil() as i32,
-                            c0.1.max(c1.1).max(c2.1).max(c3.1).ceil() as i32,
+                            bf[0].floor() as i32,
+                            bf[1].floor() as i32,
+                            bf[2].ceil() as i32,
+                            bf[3].ceil() as i32,
                         ],
                         target,
                     );
                     if record::pixels_empty(b)
                         || above.iter().any(|&cover| record::pixels_contain(cover, b))
                     {
-                        tq.quad = [0.0; 4];
+                        staged.tex_quads[index as usize].quad = [0.0; 4];
                         staged.culled_draws += 1;
                     } else {
                         shown += 1;
+                        if axis_aligned
+                            && tq.flags[0] == record::TEX_MODE_IMAGE
+                            && tq.flags[1] == 0
+                            && !above.is_empty()
+                            && let Some(pieces) = visible_rect_pieces(bf, size, &above, &[])
+                        {
+                            let scene_pieces: Vec<[f32; 4]> = pieces
+                                .into_iter()
+                                .filter_map(|p| target_piece_to_scene(m, tq.quad, p))
+                                .collect();
+                            if !scene_pieces.is_empty() {
+                                let extra_first = staged.tex_quads.len() as u32;
+                                staged.tex_quads[index as usize] =
+                                    tex_quad_piece(tq, scene_pieces[0]);
+                                for &sp in &scene_pieces[1..] {
+                                    staged.tex_quads.push(tex_quad_piece(tq, sp));
+                                }
+                                staged.split_draws += 1;
+                                if scene_pieces.len() > 1 {
+                                    runs.push((index + 1, end - index - 1));
+                                    runs.push((extra_first, scene_pieces.len() as u32 - 1));
+                                    end = index + 1;
+                                }
+                            }
+                        }
                     }
                 }
+                runs.push((first, end - first));
                 if shown > 0 {
-                    kept.push(Step::TexQuads {
-                        image,
-                        nearest,
-                        first,
-                        count,
-                        content,
-                    });
+                    for (r_first, r_count) in runs.into_iter().filter(|&(_, c)| c > 0) {
+                        kept.push(Step::TexQuads {
+                            image: Arc::clone(&image),
+                            nearest,
+                            first: r_first,
+                            count: r_count,
+                            content,
+                        });
+                    }
                 }
             }
         }

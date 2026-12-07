@@ -97,6 +97,125 @@ impl ClipRecord {
             ..Self::rect(bounds)
         }
     }
+
+    /// Returns a copy with buffer-offset indices zeroed for stable frost
+    /// fingerprinting.
+    pub(super) fn normalized_for_hash(&self) -> Self {
+        let mut copy = *self;
+        copy.path[0] = 0;
+        copy
+    }
+
+    /// Evaluates whether an axis-aligned clip can be folded into `quad` (and
+    /// optional linear `uv_rect`) on the CPU, culls `quad` completely, or must
+    /// stay on the GPU.
+    pub(super) fn fold_quad(
+        &self,
+        quad: &mut [f32; 4],
+        mut uv_rect: Option<&mut [f32; 4]>,
+    ) -> ClipFold {
+        // Only handle axis-aligned positive-scale affine clip transforms.
+        if self.m2 != [0.0, 0.0, 1.0, 0.0]
+            || self.m0[1] != 0.0
+            || self.m1[0] != 0.0
+            || self.m0[0] <= 0.0
+            || self.m1[1] <= 0.0
+        {
+            return ClipFold::Keep;
+        }
+        let inv_sx = 1.0 / self.m0[0];
+        let inv_sy = 1.0 / self.m1[1];
+        let sr = [
+            (self.rect[0] - self.m0[2]) * inv_sx,
+            (self.rect[1] - self.m1[2]) * inv_sy,
+            (self.rect[2] - self.m0[2]) * inv_sx,
+            (self.rect[3] - self.m1[2]) * inv_sy,
+        ];
+        let clamp_to = |quad: &mut [f32; 4], uv: Option<&mut [f32; 4]>, box_r: [f32; 4]| -> bool {
+            let [ql, qt, qr, qb] = *quad;
+            let nl = ql.max(box_r[0]);
+            let nt = qt.max(box_r[1]);
+            let nr = qr.min(box_r[2]);
+            let nb = qb.min(box_r[3]);
+            if nl >= nr || nt >= nb {
+                return false;
+            }
+            if let Some(uv) = uv {
+                let qw = qr - ql;
+                let qh = qb - qt;
+                if qw > 0.0 && qh > 0.0 {
+                    let du = (uv[2] - uv[0]) / qw;
+                    let dv = (uv[3] - uv[1]) / qh;
+                    let u0 = uv[0] + (nl - ql) * du;
+                    let v0 = uv[1] + (nt - qt) * dv;
+                    let u1 = uv[0] + (nr - ql) * du;
+                    let v1 = uv[1] + (nb - qt) * dv;
+                    *uv = [u0, v0, u1, v1];
+                }
+            }
+            *quad = [nl, nt, nr, nb];
+            true
+        };
+        if self.path[3] != 0 {
+            let pad = inv_sx.max(inv_sy);
+            let padded = [sr[0] - pad, sr[1] - pad, sr[2] + pad, sr[3] + pad];
+            if !clamp_to(quad, uv_rect, padded) {
+                return ClipFold::Culled;
+            }
+            return ClipFold::Keep;
+        }
+        let is_rect =
+            self.radii_top == [0.0; 4] && self.radii_bottom == [0.0; 4];
+        if is_rect {
+            if !clamp_to(quad, uv_rect, sr) {
+                return ClipFold::Culled;
+            }
+            return ClipFold::Drop;
+        }
+        // Rounded rectangle clip: cull if disjoint, drop if strictly inside
+        // either corner-free cross bar, else tighten quad bounds and keep.
+        let eps = 2.0 * inv_sx.max(inv_sy);
+        let padded = [sr[0] - eps, sr[1] - eps, sr[2] + eps, sr[3] + eps];
+        if quad[2] <= padded[0]
+            || quad[0] >= padded[2]
+            || quad[3] <= padded[1]
+            || quad[1] >= padded[3]
+        {
+            return ClipFold::Culled;
+        }
+        let rx = self.radii_top[0]
+            .max(self.radii_top[2])
+            .max(self.radii_bottom[0])
+            .max(self.radii_bottom[2])
+            * inv_sx;
+        let ry = self.radii_top[1]
+            .max(self.radii_top[3])
+            .max(self.radii_bottom[1])
+            .max(self.radii_bottom[3])
+            * inv_sy;
+        let in_horiz_bar = quad[0] >= sr[0] + eps
+            && quad[2] <= sr[2] - eps
+            && quad[1] >= sr[1] + ry + eps
+            && quad[3] <= sr[3] - ry - eps;
+        let in_vert_bar = quad[0] >= sr[0] + rx + eps
+            && quad[2] <= sr[2] - rx - eps
+            && quad[1] >= sr[1] + eps
+            && quad[3] <= sr[3] - eps;
+        if in_horiz_bar || in_vert_bar {
+            return ClipFold::Drop;
+        }
+        if !clamp_to(quad, uv_rect.as_deref_mut(), padded) {
+            return ClipFold::Culled;
+        }
+        ClipFold::Keep
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ClipFold {
+    Culled,
+    Drop,
+    Keep,
 }
 
 /// One draw; std430 layout of `Draw` in `shaders/draw.glsl`.
@@ -2153,6 +2272,9 @@ pub(super) struct FrostPlan {
     pub(super) halvings: u32,
     pub(super) sigma: [f32; 2],
     pub(super) radius: [f32; 2],
+    /// Pre-downscale target-pixel blur sigma, used for `BackdropGroup`
+    /// compatibility even when a sliver near a screen edge clamps `levels()`.
+    pub(super) raw_sigma: [f32; 2],
 }
 
 impl FrostPlan {
@@ -2162,6 +2284,7 @@ impl FrostPlan {
         halvings: 0,
         sigma: [0.0; 2],
         radius: [0.0; 2],
+        raw_sigma: [0.0; 2],
     };
 }
 
@@ -2244,6 +2367,7 @@ impl FrostPlan {
             halvings,
             sigma: [0.0; 2],
             radius: [0.0; 2],
+            raw_sigma: sigma,
         };
         let [left, top, right, bottom] = plan.covered();
         let (last_width, last_height) = plan.level_size(plan.levels() - 1);
@@ -2327,6 +2451,14 @@ impl FrostPlan {
             && self.radius == other.radius
     }
 
+    /// Whether `self` and `other` requested the same target-pixel blur
+    /// strength, independent of edge-clamped tile dimensions.
+    pub(super) fn same_raw_blur(&self, other: &Self) -> bool {
+        self.halvings == other.halvings
+            && (self.raw_sigma[0] - other.raw_sigma[0]).abs() < 1e-3
+            && (self.raw_sigma[1] - other.raw_sigma[1]).abs() < 1e-3
+    }
+
     /// Whether a non-exact frost rendered for `self` produces identical blurred
     /// texels across every pixel `needed` samples, so `self` can serve `needed`
     /// without re-rendering when nothing under `self.region` changed.
@@ -2369,6 +2501,7 @@ impl FrostPlan {
             halvings: self.halvings,
             sigma: self.sigma,
             radius: self.radius,
+            raw_sigma: self.raw_sigma,
         };
         if plan.levels() != self.levels() {
             return None;
@@ -4186,6 +4319,7 @@ pub(super) mod tests {
             halvings: 3,
             sigma: [0.0; 2],
             radius: [0.0; 2],
+            raw_sigma: [0.0; 2],
         };
         assert_eq!(plan.levels(), 3);
         assert_eq!(plan.level_size(0), (683, 4));
@@ -4199,6 +4333,7 @@ pub(super) mod tests {
             halvings: 3,
             sigma: [0.0; 2],
             radius: [0.0; 2],
+            raw_sigma: [0.0; 2],
         };
         assert_eq!(tiny.levels(), 2);
         assert_eq!(tiny.level_size(1), (1, 1));
@@ -4207,6 +4342,7 @@ pub(super) mod tests {
             halvings: 0,
             sigma: [0.0; 2],
             radius: [0.0; 2],
+            raw_sigma: [0.0; 2],
         };
         assert_eq!((plain.levels(), plain.level_size(0)), (1, (7, 3)));
     }
