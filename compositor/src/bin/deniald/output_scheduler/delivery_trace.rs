@@ -309,13 +309,14 @@ mod tests {
                 submitted_at: now,
                 feedback: Vec::new(),
                 direct: None,
+                render_fence: None,
             })
             .unwrap();
         let commit = CommitId {
             stream: 0,
             frame: 1,
         };
-        frames.schedule_ready(commit, Some(now)).unwrap();
+        frames.schedule_ready(commit, Some(now), None).unwrap();
         assert!(matches!(
             frames.retire_completion(),
             CompletionRetirement::Deferred

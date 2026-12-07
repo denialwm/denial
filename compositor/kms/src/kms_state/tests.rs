@@ -122,10 +122,10 @@ fn scanout_identity_validation_rejects_every_alias_class() {
 }
 
 #[test]
-fn render_ahead_is_on_unless_turned_off() {
+fn render_ahead_is_off_unless_turned_on() {
     use std::env::VarError;
     use super::render_ahead_enabled;
-    assert!(render_ahead_enabled(Err(&VarError::NotPresent)));
+    assert!(!render_ahead_enabled(Err(&VarError::NotPresent)));
     assert!(!render_ahead_enabled(Ok("0")));
     assert!(render_ahead_enabled(Ok("1")));
     assert!(!render_ahead_enabled(Ok("yes")));

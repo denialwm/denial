@@ -43,10 +43,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use smithay::reexports::rustix::{io, ioctl};
 
-/// An output renders its next frame while the previous one is still on the
-/// GPU, once frames take longer than a refresh allows. Frames that fit a
-/// refresh and VRR outputs are unaffected. DENIAL_RENDER_AHEAD=0 turns it
-/// off: a frame then starts only after the previous one has left for KMS.
+/// An output renders its next frame while the previous one still waits in its
+/// ready slot. Off by default (3 scanout buffers, lowest latency; composed
+/// frames already overlap CPU/GPU via `IN_FENCE_FD`); `DENIAL_RENDER_AHEAD=1`
+/// enables it unconditionally on non-VRR outputs (4 scanout buffers).
 pub fn render_ahead() -> bool {
     static RENDER_AHEAD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *RENDER_AHEAD
@@ -55,8 +55,7 @@ pub fn render_ahead() -> bool {
 
 fn render_ahead_enabled(value: Result<&str, &std::env::VarError>) -> bool {
     match value {
-        Err(std::env::VarError::NotPresent) => true,
-        Ok("0") => false,
+        Err(std::env::VarError::NotPresent) | Ok("0") => false,
         Ok("1") => true,
         _ => {
             warn!("DENIAL_RENDER_AHEAD must be 0 or 1; rendering ahead disabled");

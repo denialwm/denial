@@ -740,6 +740,14 @@ impl FrameScheduler {
             .any(|timeline| now >= timeline.next_tick)
     }
 
+    pub(super) fn next_tick(&self, output: OutputId) -> Option<Instant> {
+        self.outputs
+            .timelines
+            .iter()
+            .find(|timeline| timeline.source.output == output)
+            .map(|timeline| timeline.next_tick)
+    }
+
     pub(super) fn output_dirty(&self, output: OutputId) -> bool {
         self.dirty_outputs.contains_key(&output)
     }

@@ -174,7 +174,9 @@ impl Session<'_, '_> {
             .ok_or("page-flip completion has no physical output pools")?;
         scheduler.discover_refresh(drm, scanouts, pools);
         request_refresh_rates(scheduler, scanouts, frame_scheduler, events);
-        scheduler.handle_completions(runtime, pools, scanouts, events)?;
+        scheduler.handle_completions(runtime, pools, scanouts, events, |output| {
+            frame_scheduler.next_tick(output)
+        })?;
         follow_refresh_switches(scheduler, scanouts, frame_scheduler, events);
         // After completions, so a color commit waits for as few flips as
         // possible.

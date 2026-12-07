@@ -41,9 +41,9 @@ const MAX_PLANES: usize = 3;
 const MAX_OBJECTS: usize = MAX_PLANES + 1;
 const MAX_REQUEST_PROPERTIES: usize = MAX_ATOMIC_PLANE_PROPERTIES + 10 * (MAX_PLANES - 1) + 1;
 /// Submit far enough ahead of the target for the driver to latch the atomic
-/// state for that edge.  The ioctl itself is cheap, but several DRM drivers
-/// close their scanout latch materially earlier than the physical vblank.
-const LOOKAHEAD_SUBMIT_LEAD: Duration = Duration::from_millis(2);
+/// state for that edge.  The ioctl itself is cheap, and planes with
+/// `IN_FENCE_FD` let the kernel wait on the GPU fence up to hardware latch.
+const LOOKAHEAD_SUBMIT_LEAD: Duration = Duration::from_millis(1);
 const LOOKAHEAD_RETRY_INTERVAL: Duration = Duration::from_micros(100);
 const LOOKAHEAD_MAX_WAIT: Duration = Duration::from_millis(100);
 static NEXT_INSTANCE: AtomicU64 = AtomicU64::new(1);
