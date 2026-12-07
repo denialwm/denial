@@ -74,6 +74,7 @@ class _RenderFadeSnapshot extends RenderProxyBox {
   Timer? _timer;
   ui.Image? _snapshot;
   Size? _snapshotSize;
+  bool _snapshotUrgent = false;
   double? _paintedOpacity;
   int _repaintsSinceCapture = 0;
   int _generation = 0;
@@ -144,18 +145,22 @@ class _RenderFadeSnapshot extends RenderProxyBox {
       // painted frame so the rest of the fade avoids repeated live opacity
       // slice fallbacks.
       _maybeScheduleUrgentCapture();
-    } else if (value >= 1.0 &&
-        (_snapshot == null || _repaintsSinceCapture > 0)) {
-      _scheduleCapture();
+    } else if (value >= 1.0) {
+      if (_snapshotUrgent) {
+        _setSnapshot(null);
+      }
+      if (_snapshot == null || _repaintsSinceCapture > 0) {
+        _scheduleCapture();
+      }
     }
   }
 
-  void onBoundaryPainted() {
+  void onSubtreeChanged() {
     _generation++;
-    // A single repaint (such as hiding a launching icon on Frame 1 or a clock
-    // minute tick) keeps the cached image usable for an immediate fade;
-    // sustained repaints (such as swiping home pages) or a resize invalidate
-    // it at once so stale content can never flash.
+    // A single subtree update (such as hiding a launching icon on Frame 1 or a
+    // clock minute tick) keeps the cached image usable for an immediate fade;
+    // sustained updates (such as swiping home pages) or a resize invalidate it
+    // at once so stale content can never flash.
     if (_snapshot != null &&
         (_snapshotSize != size || ++_repaintsSinceCapture >= 2)) {
       _setSnapshot(null);
@@ -189,7 +194,7 @@ class _RenderFadeSnapshot extends RenderProxyBox {
     });
   }
 
-  RenderRepaintBoundary? _readyBoundary(bool urgent) {
+  _RenderObservedRepaintBoundary? _readyBoundary(bool urgent) {
     if (!attached) return null;
     if (!urgent) {
       if (_opacity.value < 1.0) return null;
@@ -225,12 +230,15 @@ class _RenderFadeSnapshot extends RenderProxyBox {
       if (boundary == null) return;
       final generation = _generation;
       final size = boundary.size;
-      final image = await boundary.toImage(pixelRatio: _devicePixelRatio);
-      if (!attached || generation != _generation) {
+      final image = await boundary.captureImage(pixelRatio: _devicePixelRatio);
+      if (!attached ||
+          generation != _generation ||
+          (urgent && (_opacity.value <= 0.0 || _opacity.value >= 1.0))) {
         image.dispose();
+        if (attached && _opacity.value >= 1.0) _scheduleCapture();
         return;
       }
-      _setSnapshot(image, size);
+      _setSnapshot(image, size: size, urgent: urgent);
     } catch (_) {
       // Leave the live opacity fallback active if capture fails.
     } finally {
@@ -239,11 +247,12 @@ class _RenderFadeSnapshot extends RenderProxyBox {
     }
   }
 
-  void _setSnapshot(ui.Image? next, [Size? size]) {
+  void _setSnapshot(ui.Image? next, {Size? size, bool urgent = false}) {
     final previous = _snapshot;
     if (identical(previous, next)) return;
     _snapshot = next;
     _snapshotSize = size;
+    _snapshotUrgent = next != null && urgent;
     _repaintsSinceCapture = 0;
     if (previous != null) {
       SchedulerBinding.instance.addPostFrameCallback((_) => previous.dispose());
@@ -297,11 +306,63 @@ class _RenderObservedRepaintBoundary extends RenderRepaintBoundary {
       attached && hasSize && !size.isEmpty && layer != null && !debugNeedsPaint;
 
   @override
-  void paint(PaintingContext context, Offset offset) {
-    super.paint(context, offset);
+  void attach(PipelineOwner owner) {
+    super.attach(owner);
+    if (layer case final _ObservedOffsetLayer observed) {
+      observed.onSubtreeChanged = _onSubtreeChanged;
+    }
+  }
+
+  @override
+  void detach() {
+    if (layer case final _ObservedOffsetLayer observed) {
+      observed.onSubtreeChanged = null;
+    }
+    super.detach();
+  }
+
+  @override
+  OffsetLayer updateCompositedLayer({
+    required covariant _ObservedOffsetLayer? oldLayer,
+  }) {
+    final observed = oldLayer ?? _ObservedOffsetLayer();
+    observed.onSubtreeChanged = _onSubtreeChanged;
+    return observed;
+  }
+
+  Future<ui.Image> captureImage({required double pixelRatio}) {
+    final observed = layer;
+    if (observed is _ObservedOffsetLayer) {
+      observed.capturing = true;
+      try {
+        return toImage(pixelRatio: pixelRatio);
+      } finally {
+        observed.capturing = false;
+      }
+    }
+    return toImage(pixelRatio: pixelRatio);
+  }
+
+  void _onSubtreeChanged() {
     final host = parent;
     if (host is _RenderFadeSnapshot) {
-      host.onBoundaryPainted();
+      host.onSubtreeChanged();
+    }
+  }
+}
+
+/// Observes layer-tree scene rebuilds across nested repaint boundaries (such
+/// as [AnimatedOpacity] and [PageView]'s viewport) so [FadeSnapshot] never
+/// keeps a stale snapshot when only a descendant boundary repaints.
+class _ObservedOffsetLayer extends OffsetLayer {
+  VoidCallback? onSubtreeChanged;
+  bool capturing = false;
+
+  @override
+  void addToScene(ui.SceneBuilder builder) {
+    super.addToScene(builder);
+    if (!capturing) {
+      onSubtreeChanged?.call();
     }
   }
 }
