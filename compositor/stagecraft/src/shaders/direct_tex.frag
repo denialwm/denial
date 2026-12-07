@@ -3,6 +3,13 @@
 precision highp float;
 precision highp int;
 
+// Ultra-lean single-tap fragment shader for crisp direct-draw textured quads:
+//   mode 0: RGBA image (drawImageRect, premultiplied)
+//   mode 1: Alpha-mask glyph (drawText, R8/A8 atlas + FreeType gamma contrast)
+//   mode 2: Color glyph / emoji (drawText, RGBA8 atlas)
+// Blurred text shadows run in direct_tex_blur.frag so this hot path keeps
+// minimal register pressure on Mali-G68 and Adreno 722.
+
 #include "clip.glsl"
 #include "clip_coverage.glsl"
 
@@ -28,78 +35,39 @@ layout(location = 0) out mediump vec4 frag_color;
 
 const uint kModeImage = 0u;
 const uint kModeGlyphMask = 1u;
-const uint kModeGlyphColor = 2u;
-const uint kModeGlyphBlur = 3u;
-
-float sampleMask(vec2 uv, vec4 limits, bool use_alpha) {
-  if (uv.x < limits.x || uv.x > limits.z || uv.y < limits.y || uv.y > limits.w) {
-    return 0.0;
-  }
-  const vec4 s = textureLod(tex_sampler, uv, 0.0);
-  return use_alpha ? s.a : s.r;
-}
 
 void main() {
   const TexQuad q = tex_quads[v_index];
   const float clip =
       q.flags.y > 0u ? clipsCoverage(q.flags.z, q.flags.y, v_scene) : 1.0;
   if (clip <= 0.0) {
-    frag_color = vec4(0.0);
-    return;
+    discard;
   }
 
+  const vec2 uv = clamp(v_uv, q.uv_limits.xy, q.uv_limits.zw);
+  const mediump vec4 texel = textureLod(tex_sampler, uv, 0.0);
   const uint mode = q.flags.x;
   if (mode == kModeImage) {
-    const vec2 uv = clamp(v_uv, q.uv_limits.xy, q.uv_limits.zw);
-    const vec4 texel = textureLod(tex_sampler, uv, 0.0);
-    // Exact 1D AA edge coverage for subpixel image destinations.
     const float ox = max(0.0, min(v_scene.x + 0.5, q.quad.z) - max(v_scene.x - 0.5, q.quad.x));
     const float oy = max(0.0, min(v_scene.y + 0.5, q.quad.w) - max(v_scene.y - 0.5, q.quad.y));
-    frag_color = texel * (q.color.a * ox * oy * clip);
+    const mediump float alpha = q.color.a * ox * oy * clip;
+    frag_color = texel * alpha;
     return;
   }
 
-  if (mode == kModeGlyphColor) {
-    const vec2 uv = clamp(v_uv, q.uv_limits.xy, q.uv_limits.zw);
-    const vec4 texel = textureLod(tex_sampler, uv, 0.0);
-    frag_color = texel * (q.color.a * clip);
-    return;
-  }
-
-  const bool use_alpha = q.flags.w != 0u;
   if (mode == kModeGlyphMask) {
-    const vec2 uv = clamp(v_uv, q.uv_limits.xy, q.uv_limits.zw);
-    const vec4 s = textureLod(tex_sampler, uv, 0.0);
-    float cov = use_alpha ? s.a : s.r;
-    const float contrast = q.params.x;
+    mediump float cov = (q.flags.w != 0u) ? texel.a : texel.r;
+    const mediump float contrast = q.params.x;
     if (contrast != 1.0) {
       cov = 1.0 - pow(1.0 - cov, contrast);
     }
-    frag_color = q.color * (cov * clip);
+    const mediump vec4 col = q.color;
+    const mediump float alpha = cov * clip;
+    frag_color = col * alpha;
     return;
   }
 
-  // kModeGlyphBlur: bounded 2D Gaussian blur of a single glyph inside its
-  // atlas cell (`uv_limits` zero-padding prevents neighbor bleed).
-  const float sigma = max(q.params.y, 0.25);
-  const float inv_2s2 = 0.5 / (sigma * sigma);
-  // 9x9 kernel covering [-2.6*sigma, +2.6*sigma] with dense bilinear taps
-  // so thin glyph strokes never fall between taps.
-  const float step_px = clamp((2.6 * sigma) / 4.0, 0.75, 2.0);
-  const vec2 step_uv = vec2(step_px * q.params.z, step_px * q.params.w);
-  float sum_w = 0.0;
-  float sum_v = 0.0;
-  for (int dy = -4; dy <= 4; ++dy) {
-    const float fy = float(dy) * step_px;
-    const float wy = exp(-fy * fy * inv_2s2);
-    for (int dx = -4; dx <= 4; ++dx) {
-      const float fx = float(dx) * step_px;
-      const float w = wy * exp(-fx * fx * inv_2s2);
-      const vec2 su = v_uv + vec2(float(dx), float(dy)) * step_uv;
-      sum_v += w * sampleMask(su, q.uv_limits, use_alpha);
-      sum_w += w;
-    }
-  }
-  const float cov = sum_w > 0.0 ? (sum_v / sum_w) : 0.0;
-  frag_color = q.color * (cov * clip);
+  // kModeGlyphColor
+  const mediump float alpha = q.color.a * clip;
+  frag_color = texel * alpha;
 }

@@ -990,10 +990,35 @@ impl Observer {
             .map(|&(_, index)| index)
             .filter(|&index| !staged.draws[index as usize].hidden());
         let above = |index: u32| {
-            let count = staged.draws[index as usize + 1..]
+            let mut count = staged.draws[index as usize + 1..]
                 .iter()
                 .filter(|draw| !draw.hidden())
                 .count() as u32;
+            let mut past = false;
+            for step in &staged.steps {
+                match step {
+                    Step::Draws(batch) => {
+                        if batch.first + batch.count > index {
+                            past = true;
+                        }
+                    }
+                    Step::Shapes { first, count: n } if past => {
+                        count += staged.shapes[*first as usize..(*first + *n) as usize]
+                            .iter()
+                            .filter(|s| s.quad != [0.0; 4])
+                            .count() as u32;
+                    }
+                    Step::TexQuads {
+                        first, count: n, ..
+                    } if past => {
+                        count += staged.tex_quads[*first as usize..(*first + *n) as usize]
+                            .iter()
+                            .filter(|q| q.quad != [0.0; 4])
+                            .count() as u32;
+                    }
+                    _ => {}
+                }
+            }
             let cursor = cursor.is_some_and(|cursor| cursor > index);
             (count - u32::from(cursor), cursor)
         };

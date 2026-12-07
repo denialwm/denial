@@ -3402,10 +3402,12 @@ impl SceneComposer {
                             wrapped_imgs.push((img, di.content_id));
                         }
 
-                        // Build Shape records.
+                        // Build Shape records (splitting large hollow stroked borders into 4
+                        // disjoint strip quads so the GPU skips their empty interior).
                         let raw_stops = &scene.direct_grad_stops[g_range.clone()];
-                        let shape_base = staged.shapes.len() as u32;
-                        for ds in &scene.direct_shapes[s_range.clone()] {
+                        let raw_shapes = &scene.direct_shapes[s_range.clone()];
+                        let mut shape_runs: Vec<(u32, u32)> = Vec::with_capacity(raw_shapes.len());
+                        for ds in raw_shapes {
                             let radii = [
                                 [ds.radii[0], ds.radii[1]],
                                 [ds.radii[2], ds.radii[3]],
@@ -3481,7 +3483,44 @@ impl SceneComposer {
                             if (total_op - 1.0).abs() > 1e-6 {
                                 sh = sh.with_opacity(total_op);
                             }
-                            staged.shapes.push(sh);
+                            let run_start = staged.shapes.len() as u32;
+                            let mut split_done = false;
+                            if sh.flags[0] == record::SHAPE_KIND_RRECT && sh.params0[0] > 0.0 {
+                                let pad = 0.5 * sh.params0[0] + 1.5;
+                                let max_rx = sh.radii_top[0]
+                                    .max(sh.radii_top[2])
+                                    .max(sh.radii_bottom[0])
+                                    .max(sh.radii_bottom[2]);
+                                let max_ry = sh.radii_top[1]
+                                    .max(sh.radii_top[3])
+                                    .max(sh.radii_bottom[1])
+                                    .max(sh.radii_bottom[3]);
+                                let hl = sh.rect[0] + pad.max(max_rx);
+                                let ht = sh.rect[1] + pad.max(max_ry);
+                                let hr = sh.rect[2] - pad.max(max_rx);
+                                let hb = sh.rect[3] - pad.max(max_ry);
+                                if hr > hl && hb > ht && (hr - hl) * (hb - ht) >= 16384.0 {
+                                    let [ql, qt, qr, qb] = sh.quad;
+                                    let strips = [
+                                        [ql, qt, qr, ht],
+                                        [ql, hb, qr, qb],
+                                        [ql, ht, hl, hb],
+                                        [hr, ht, qr, hb],
+                                    ];
+                                    for strip in strips {
+                                        if strip[2] > strip[0] && strip[3] > strip[1] {
+                                            let mut piece = sh;
+                                            piece.quad = strip;
+                                            staged.shapes.push(piece);
+                                        }
+                                    }
+                                    split_done = true;
+                                }
+                            }
+                            if !split_done {
+                                staged.shapes.push(sh);
+                            }
+                            shape_runs.push((run_start, staged.shapes.len() as u32));
                         }
 
                         // Build TexQuad records.
@@ -3544,19 +3583,25 @@ impl SceneComposer {
                                 continue;
                             }
                             if st.is_tex == 0 {
-                                let first = shape_base + st.first;
+                                let i0 = st.first as usize;
+                                let i1 = (i0 + st.count as usize).min(shape_runs.len());
+                                if i0 >= i1 {
+                                    continue;
+                                }
+                                let first = shape_runs[i0].0;
+                                let count = shape_runs[i1 - 1].1 - first;
+                                if count == 0 {
+                                    continue;
+                                }
                                 if let Some(Step::Shapes {
                                     first: prev_first,
                                     count: prev_count,
                                 }) = staged.steps.last_mut()
                                     && *prev_first + *prev_count == first
                                 {
-                                    *prev_count += st.count;
+                                    *prev_count += count;
                                 } else {
-                                    staged.steps.push(Step::Shapes {
-                                        first,
-                                        count: st.count,
-                                    });
+                                    staged.steps.push(Step::Shapes { first, count });
                                 }
                             } else {
                                 let Some((img, content_id)) =
@@ -4146,7 +4191,69 @@ fn cull(staged: &mut Staged, size: (u32, u32)) {
                 }
             }
             Step::Shapes { first, count } => {
-                kept.push(Step::Shapes { first, count });
+                let m = staged.output_from_scene.0;
+                let axis_aligned =
+                    (m[1] == 0.0 && m[3] == 0.0) || (m[0] == 0.0 && m[4] == 0.0);
+                let mut shown = 0u32;
+                for sh in staged.shapes[first as usize..(first + count) as usize]
+                    .iter_mut()
+                    .rev()
+                {
+                    if sh.quad == [0.0; 4] {
+                        continue;
+                    }
+                    let q = sh.quad;
+                    let pt = |x: f32, y: f32| (m[0] * x + m[1] * y + m[2], m[3] * x + m[4] * y + m[5]);
+                    let c0 = pt(q[0], q[1]);
+                    let c1 = pt(q[2], q[1]);
+                    let c2 = pt(q[0], q[3]);
+                    let c3 = pt(q[2], q[3]);
+                    let b = [
+                        c0.0.min(c1.0).min(c2.0).min(c3.0).floor() as i32,
+                        c0.1.min(c1.1).min(c2.1).min(c3.1).floor() as i32,
+                        c0.0.max(c1.0).max(c2.0).max(c3.0).ceil() as i32,
+                        c0.1.max(c1.1).max(c2.1).max(c3.1).ceil() as i32,
+                    ];
+                    let needed_by_frost = reads.iter().any(|&r| record::pixels_overlap(r, b));
+                    if !needed_by_frost && hidden(&above, b).is_some() {
+                        sh.quad = [0.0; 4];
+                        staged.culled_draws += 1;
+                    } else {
+                        shown += 1;
+                        // An unclipped opaque filled solid rectangle acts as an occluder
+                        // for everything below it (modulo frost read regions).
+                        if axis_aligned
+                            && sh.flags[0] == record::SHAPE_KIND_RRECT
+                            && sh.flags[1] == 0
+                            && sh.flags[2] == 0
+                            && sh.params0[0] <= 0.0
+                            && sh.radii_top == [0.0; 4]
+                            && sh.radii_bottom == [0.0; 4]
+                            && sh.color[3] * sh.params0[3] >= 1.0 - 1e-4
+                        {
+                            let r = sh.rect;
+                            let r0 = pt(r[0], r[1]);
+                            let r1 = pt(r[2], r[3]);
+                            let inner = record::pixels_intersect(
+                                [
+                                    r0.0.min(r1.0).ceil() as i32,
+                                    r0.1.min(r1.1).ceil() as i32,
+                                    r0.0.max(r1.0).floor() as i32,
+                                    r0.1.max(r1.1).floor() as i32,
+                                ],
+                                target,
+                            );
+                            if !record::pixels_empty(inner)
+                                && !reads.iter().any(|&rd| record::pixels_overlap(rd, inner))
+                            {
+                                above.push(inner);
+                            }
+                        }
+                    }
+                }
+                if shown > 0 {
+                    kept.push(Step::Shapes { first, count });
+                }
             }
             Step::TexQuads {
                 image,
@@ -4155,13 +4262,41 @@ fn cull(staged: &mut Staged, size: (u32, u32)) {
                 count,
                 content,
             } => {
-                kept.push(Step::TexQuads {
-                    image,
-                    nearest,
-                    first,
-                    count,
-                    content,
-                });
+                let m = staged.output_from_scene.0;
+                let mut shown = 0u32;
+                for tq in &mut staged.tex_quads[first as usize..(first + count) as usize] {
+                    if tq.quad == [0.0; 4] {
+                        continue;
+                    }
+                    let q = tq.quad;
+                    let pt = |x: f32, y: f32| (m[0] * x + m[1] * y + m[2], m[3] * x + m[4] * y + m[5]);
+                    let c0 = pt(q[0], q[1]);
+                    let c1 = pt(q[2], q[1]);
+                    let c2 = pt(q[0], q[3]);
+                    let c3 = pt(q[2], q[3]);
+                    let b = [
+                        c0.0.min(c1.0).min(c2.0).min(c3.0).floor() as i32,
+                        c0.1.min(c1.1).min(c2.1).min(c3.1).floor() as i32,
+                        c0.0.max(c1.0).max(c2.0).max(c3.0).ceil() as i32,
+                        c0.1.max(c1.1).max(c2.1).max(c3.1).ceil() as i32,
+                    ];
+                    let needed_by_frost = reads.iter().any(|&r| record::pixels_overlap(r, b));
+                    if !needed_by_frost && hidden(&above, b).is_some() {
+                        tq.quad = [0.0; 4];
+                        staged.culled_draws += 1;
+                    } else {
+                        shown += 1;
+                    }
+                }
+                if shown > 0 {
+                    kept.push(Step::TexQuads {
+                        image,
+                        nearest,
+                        first,
+                        count,
+                        content,
+                    });
+                }
             }
         }
     }
@@ -4369,7 +4504,40 @@ fn cull_after_frosts(staged: &mut Staged, size: (u32, u32)) {
                 kept.push(Step::Material(material));
             }
             Step::Shapes { first, count } => {
-                kept.push(Step::Shapes { first, count });
+                let m = staged.output_from_scene.0;
+                let target = [0, 0, size.0 as i32, size.1 as i32];
+                let mut shown = 0u32;
+                for sh in &mut staged.shapes[first as usize..(first + count) as usize] {
+                    if sh.quad == [0.0; 4] {
+                        continue;
+                    }
+                    let q = sh.quad;
+                    let pt = |x: f32, y: f32| (m[0] * x + m[1] * y + m[2], m[3] * x + m[4] * y + m[5]);
+                    let c0 = pt(q[0], q[1]);
+                    let c1 = pt(q[2], q[1]);
+                    let c2 = pt(q[0], q[3]);
+                    let c3 = pt(q[2], q[3]);
+                    let b = record::pixels_intersect(
+                        [
+                            c0.0.min(c1.0).min(c2.0).min(c3.0).floor() as i32,
+                            c0.1.min(c1.1).min(c2.1).min(c3.1).floor() as i32,
+                            c0.0.max(c1.0).max(c2.0).max(c3.0).ceil() as i32,
+                            c0.1.max(c1.1).max(c2.1).max(c3.1).ceil() as i32,
+                        ],
+                        target,
+                    );
+                    if record::pixels_empty(b)
+                        || above.iter().any(|&cover| record::pixels_contain(cover, b))
+                    {
+                        sh.quad = [0.0; 4];
+                        staged.culled_draws += 1;
+                    } else {
+                        shown += 1;
+                    }
+                }
+                if shown > 0 {
+                    kept.push(Step::Shapes { first, count });
+                }
             }
             Step::TexQuads {
                 image,
@@ -4378,13 +4546,46 @@ fn cull_after_frosts(staged: &mut Staged, size: (u32, u32)) {
                 count,
                 content,
             } => {
-                kept.push(Step::TexQuads {
-                    image,
-                    nearest,
-                    first,
-                    count,
-                    content,
-                });
+                let m = staged.output_from_scene.0;
+                let target = [0, 0, size.0 as i32, size.1 as i32];
+                let mut shown = 0u32;
+                for tq in &mut staged.tex_quads[first as usize..(first + count) as usize] {
+                    if tq.quad == [0.0; 4] {
+                        continue;
+                    }
+                    let q = tq.quad;
+                    let pt = |x: f32, y: f32| (m[0] * x + m[1] * y + m[2], m[3] * x + m[4] * y + m[5]);
+                    let c0 = pt(q[0], q[1]);
+                    let c1 = pt(q[2], q[1]);
+                    let c2 = pt(q[0], q[3]);
+                    let c3 = pt(q[2], q[3]);
+                    let b = record::pixels_intersect(
+                        [
+                            c0.0.min(c1.0).min(c2.0).min(c3.0).floor() as i32,
+                            c0.1.min(c1.1).min(c2.1).min(c3.1).floor() as i32,
+                            c0.0.max(c1.0).max(c2.0).max(c3.0).ceil() as i32,
+                            c0.1.max(c1.1).max(c2.1).max(c3.1).ceil() as i32,
+                        ],
+                        target,
+                    );
+                    if record::pixels_empty(b)
+                        || above.iter().any(|&cover| record::pixels_contain(cover, b))
+                    {
+                        tq.quad = [0.0; 4];
+                        staged.culled_draws += 1;
+                    } else {
+                        shown += 1;
+                    }
+                }
+                if shown > 0 {
+                    kept.push(Step::TexQuads {
+                        image,
+                        nearest,
+                        first,
+                        count,
+                        content,
+                    });
+                }
             }
         }
     }

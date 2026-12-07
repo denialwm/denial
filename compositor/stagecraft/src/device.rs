@@ -103,13 +103,22 @@ pub(super) enum Program {
     /// Direct-draw analytical SDF shapes, gradients, blurred RRect shadows and
     /// filled polygon paths.
     Shape,
-    /// Direct-draw textured quads: images, alpha/color glyphs, and blurred
-    /// glyph shadows.
+    /// Zero-SSBO, zero-clip fast path for unclipped solid rect/rrect/circle/oval shapes.
+    ShapeSimple,
+    /// Direct-draw single-tap textured quads: clipped images/glyphs or fractional edges.
     DirectTex,
+    /// Zero-SSBO, zero-clip fast path for unclipped integer-aligned RGBA images.
+    DirectTexImage,
+    /// Zero-SSBO, zero-clip fast path for unclipped crisp alpha/color glyphs.
+    DirectTexGlyph,
+    /// Dedicated 5x5 bilinearly-paired Gaussian shader for unclipped blurred text shadows.
+    DirectTexBlur,
+    /// Dedicated 5x5 bilinearly-paired Gaussian shader for clipped blurred text shadows.
+    DirectTexBlurClipped,
 }
 
 impl Program {
-    pub(super) const ALL: [Self; 17] = [
+    pub(super) const ALL: [Self; 22] = [
         Self::Compose,
         Self::ComposeSingle,
         Self::SliceSimple,
@@ -126,7 +135,12 @@ impl Program {
         Self::ComposeLayered,
         Self::WindowGlassLayered,
         Self::Shape,
+        Self::ShapeSimple,
         Self::DirectTex,
+        Self::DirectTexImage,
+        Self::DirectTexGlyph,
+        Self::DirectTexBlur,
+        Self::DirectTexBlurClipped,
     ];
 
     fn spirv(self) -> (&'static [u8], &'static [u8]) {
@@ -183,9 +197,29 @@ impl Program {
                 include_bytes!("shaders/shape.vert.spv"),
                 include_bytes!("shaders/shape.frag.spv"),
             ),
+            Self::ShapeSimple => (
+                include_bytes!("shaders/shape_simple.vert.spv"),
+                include_bytes!("shaders/shape_simple.frag.spv"),
+            ),
             Self::DirectTex => (
                 include_bytes!("shaders/direct_tex.vert.spv"),
                 include_bytes!("shaders/direct_tex.frag.spv"),
+            ),
+            Self::DirectTexImage => (
+                include_bytes!("shaders/direct_tex_image.vert.spv"),
+                include_bytes!("shaders/direct_tex_image.frag.spv"),
+            ),
+            Self::DirectTexGlyph => (
+                include_bytes!("shaders/direct_tex_glyph.vert.spv"),
+                include_bytes!("shaders/direct_tex_glyph.frag.spv"),
+            ),
+            Self::DirectTexBlur => (
+                include_bytes!("shaders/direct_tex_blur.vert.spv"),
+                include_bytes!("shaders/direct_tex_blur.frag.spv"),
+            ),
+            Self::DirectTexBlurClipped => (
+                include_bytes!("shaders/direct_tex_blur.vert.spv"),
+                include_bytes!("shaders/direct_tex_blur_clipped.frag.spv"),
             ),
         }
     }
@@ -2331,7 +2365,12 @@ struct Pipelines {
     compose_layered: vk::Pipeline,
     window_glass_layered: vk::Pipeline,
     shape: vk::Pipeline,
+    shape_simple: vk::Pipeline,
     direct_tex: vk::Pipeline,
+    direct_tex_image: vk::Pipeline,
+    direct_tex_glyph: vk::Pipeline,
+    direct_tex_blur: vk::Pipeline,
+    direct_tex_blur_clipped: vk::Pipeline,
 }
 
 /// A native window's layers merged into its image before the frame draws:
@@ -3518,8 +3557,28 @@ impl Frame {
                     false => gpu.pipeline(Program::Shape, format)?,
                     true => vk::Pipeline::null(),
                 },
+                shape_simple: match shapes.is_empty() {
+                    false => gpu.pipeline(Program::ShapeSimple, format)?,
+                    true => vk::Pipeline::null(),
+                },
                 direct_tex: match tex_quads.is_empty() {
                     false => gpu.pipeline(Program::DirectTex, format)?,
+                    true => vk::Pipeline::null(),
+                },
+                direct_tex_image: match tex_quads.is_empty() {
+                    false => gpu.pipeline(Program::DirectTexImage, format)?,
+                    true => vk::Pipeline::null(),
+                },
+                direct_tex_glyph: match tex_quads.is_empty() {
+                    false => gpu.pipeline(Program::DirectTexGlyph, format)?,
+                    true => vk::Pipeline::null(),
+                },
+                direct_tex_blur: match tex_quads.is_empty() {
+                    false => gpu.pipeline(Program::DirectTexBlur, format)?,
+                    true => vk::Pipeline::null(),
+                },
+                direct_tex_blur_clipped: match tex_quads.is_empty() {
+                    false => gpu.pipeline(Program::DirectTexBlurClipped, format)?,
                     true => vk::Pipeline::null(),
                 },
             })
@@ -4013,7 +4072,12 @@ impl Frame {
                     compose_layered,
                     window_glass_layered,
                     shape,
+                    shape_simple,
                     direct_tex,
+                    direct_tex_image,
+                    direct_tex_glyph,
+                    direct_tex_blur,
+                    direct_tex_blur_clipped,
                 } = pipelines;
                 let area_rect = target_rect(area);
                 // Skip the initial target clear when the very first step is a
@@ -4411,22 +4475,37 @@ impl Frame {
                             if !rendering || *count == 0 {
                                 continue;
                             }
-                            use_pipeline(shape);
-                            let ndc: [[f32; 4]; 2] = if direct_ndc[0] == [0.0; 4] {
-                                [
-                                    [2.0 / width as f32, 0.0, -1.0, 0.0],
-                                    [0.0, -2.0 / height as f32, 1.0, 0.0],
-                                ]
-                            } else {
-                                direct_ndc
-                            };
                             let bytes = std::slice::from_raw_parts(
-                                ndc.as_ptr().cast::<u8>(),
+                                direct_ndc_rows.as_ptr().cast::<u8>(),
                                 std::mem::size_of::<[[f32; 4]; 2]>(),
                             );
                             d.cmd_push_constants(command, gpu.layout, push_stages, 0, bytes);
-                            d.cmd_draw(command, 4, *count, 0, *first);
-                            instances.set(instances.get() + *count);
+                            let end = *first + *count;
+                            let mut cur = *first;
+                            while cur < end {
+                                let s = &shapes[cur as usize];
+                                // Zero-SSBO, zero-clip fast path for unclipped solid shapes.
+                                let is_simple = s.flags[0] == super::record::SHAPE_KIND_RRECT
+                                    && s.flags[1] == 0
+                                    && s.flags[2] == 0;
+                                let mut run_end = cur + 1;
+                                while run_end < end {
+                                    let next = &shapes[run_end as usize];
+                                    let next_simple =
+                                        next.flags[0] == super::record::SHAPE_KIND_RRECT
+                                            && next.flags[1] == 0
+                                            && next.flags[2] == 0;
+                                    if next_simple != is_simple {
+                                        break;
+                                    }
+                                    run_end += 1;
+                                }
+                                use_pipeline(if is_simple { shape_simple } else { shape });
+                                let run_count = run_end - cur;
+                                d.cmd_draw(command, 4, run_count, 0, cur);
+                                instances.set(instances.get() + run_count);
+                                cur = run_end;
+                            }
                             stamp(Some(gpu_timing::DRAWS));
                         }
                         Step::TexQuads {
@@ -4439,24 +4518,50 @@ impl Frame {
                             if !rendering || *count == 0 {
                                 continue;
                             }
-                            use_pipeline(direct_tex);
                             bound = None;
                             push_images(image, *nearest, None, None);
-                            let ndc: [[f32; 4]; 2] = if direct_ndc[0] == [0.0; 4] {
-                                [
-                                    [2.0 / width as f32, 0.0, -1.0, 0.0],
-                                    [0.0, -2.0 / height as f32, 1.0, 0.0],
-                                ]
-                            } else {
-                                direct_ndc
-                            };
                             let bytes = std::slice::from_raw_parts(
-                                ndc.as_ptr().cast::<u8>(),
+                                direct_ndc_rows.as_ptr().cast::<u8>(),
                                 std::mem::size_of::<[[f32; 4]; 2]>(),
                             );
                             d.cmd_push_constants(command, gpu.layout, push_stages, 0, bytes);
-                            d.cmd_draw(command, 4, *count, 0, *first);
-                            instances.set(instances.get() + *count);
+                            let tex_pipe = |tq: &super::record::TexQuad| -> vk::Pipeline {
+                                let mode = tq.flags[0];
+                                let clipped = tq.flags[1] > 0;
+                                match (mode, clipped) {
+                                    (3, false) => direct_tex_blur,
+                                    (3, true) => direct_tex_blur_clipped,
+                                    (0, false) => {
+                                        let int_edge = |v: f32| (v - v.round()).abs() <= 1e-3;
+                                        if int_edge(tq.quad[0])
+                                            && int_edge(tq.quad[1])
+                                            && int_edge(tq.quad[2])
+                                            && int_edge(tq.quad[3])
+                                        {
+                                            direct_tex_image
+                                        } else {
+                                            direct_tex
+                                        }
+                                    }
+                                    (1 | 2, false) => direct_tex_glyph,
+                                    _ => direct_tex,
+                                }
+                            };
+                            let end = *first + *count;
+                            let mut cur = *first;
+                            while cur < end {
+                                let pipe = tex_pipe(&tex_quads[cur as usize]);
+                                let mut run_end = cur + 1;
+                                while run_end < end && tex_pipe(&tex_quads[run_end as usize]) == pipe
+                                {
+                                    run_end += 1;
+                                }
+                                use_pipeline(pipe);
+                                let run_count = run_end - cur;
+                                d.cmd_draw(command, 4, run_count, 0, cur);
+                                instances.set(instances.get() + run_count);
+                                cur = run_end;
+                            }
                             stamp(Some(gpu_timing::DRAWS));
                         }
                         Step::Material(MaterialStep {
