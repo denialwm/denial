@@ -4,9 +4,12 @@ import 'package:denial_flutter_sdk/src/core/denial_shell_bootstrap.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
-  test('adapts sampling offset down for 131 Hz panel', () {
+  test('adapts sampling offset down for 131 Hz panel on 90 Hz display', () {
     final updates = <Duration>[];
-    final tracker = AdaptiveTouchSamplingOffset(onOffsetChanged: updates.add);
+    final tracker = AdaptiveTouchSamplingOffset(
+      onOffsetChanged: updates.add,
+      frameIntervalUsProvider: () => 11111,
+    );
 
     var ts = 1_000_000;
     tracker.observeSample(
@@ -24,12 +27,15 @@ void main() {
     }
 
     expect(updates, isNotEmpty);
-    expect(tracker.currentOffset.inMicroseconds, -8200);
+    expect(tracker.currentOffset.inMicroseconds, -(11111 + 8200));
   });
 
-  test('tightens sampling offset for 240 Hz and 360 Hz panels', () {
+  test('tightens sampling offset for 240 Hz and 360 Hz panels on 120 Hz display', () {
     final updates = <Duration>[];
-    final tracker = AdaptiveTouchSamplingOffset(onOffsetChanged: updates.add);
+    final tracker = AdaptiveTouchSamplingOffset(
+      onOffsetChanged: updates.add,
+      frameIntervalUsProvider: () => 8333,
+    );
 
     var ts = 1_000_000;
     tracker.observeSample(
@@ -45,9 +51,9 @@ void main() {
         timestampUs: ts,
       );
     }
-    expect(tracker.currentOffset.inMicroseconds, -4767);
+    expect(tracker.currentOffset.inMicroseconds, -(8333 + 4767));
 
-    // Switching to 360 Hz clamps at -4000 us.
+    // Switching to 360 Hz clamps touch lag at 4000 us plus one frame interval.
     for (var i = 0; i < 64; i++) {
       ts += 2778;
       tracker.observeSample(
@@ -56,12 +62,15 @@ void main() {
         timestampUs: ts,
       );
     }
-    expect(tracker.currentOffset.inMicroseconds, -4000);
+    expect(tracker.currentOffset.inMicroseconds, -(8333 + 4000));
   });
 
-  test('ignores pauses and double-intervals on 180 Hz panel', () {
+  test('ignores pauses and double-intervals on 180 Hz panel on 90 Hz display', () {
     final updates = <Duration>[];
-    final tracker = AdaptiveTouchSamplingOffset(onOffsetChanged: updates.add);
+    final tracker = AdaptiveTouchSamplingOffset(
+      onOffsetChanged: updates.add,
+      frameIntervalUsProvider: () => 11111,
+    );
 
     var ts = 1_000_000;
     tracker.observeSample(
@@ -79,7 +88,22 @@ void main() {
       );
     }
 
-    // Median stays at 5556 us (within 500 us hysteresis of initial -6000 us).
-    expect(tracker.currentOffset.inMicroseconds, -6000);
+    // Median stays at 5556 us (within 500 us hysteresis of initial 6000 us lag).
+    expect(tracker.currentOffset.inMicroseconds, -(11111 + 6000));
+  });
+
+  test('recomputes sampling offset when display refresh rate changes', () {
+    var frameIntervalUs = 11111;
+    final updates = <Duration>[];
+    final tracker = AdaptiveTouchSamplingOffset(
+      onOffsetChanged: updates.add,
+      frameIntervalUsProvider: () => frameIntervalUs,
+    );
+    expect(tracker.currentOffset.inMicroseconds, -(11111 + 6000));
+
+    tracker.observePacket(const ui.PointerDataPacket());
+    frameIntervalUs = 16667;
+    tracker.observePacket(const ui.PointerDataPacket());
+    expect(tracker.currentOffset.inMicroseconds, -(16667 + 6000));
   });
 }

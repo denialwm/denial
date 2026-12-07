@@ -17,25 +17,36 @@ import 'package:denial_flutter_sdk/motion.dart';
 import '../wallpaper/state/wallpaper_controller.dart';
 import '../wallpaper/wallpaper.dart';
 
-/// Initial resampling offset before enough touch move intervals are observed.
-/// deniald stamps touch with the panel's own sample time, so the newest sample
-/// is one panel interval plus its delivery old when a frame starts.
-const Duration _initialTouchSamplingOffset = Duration(microseconds: -6000);
+/// Initial touch-panel lag margin before enough touch move intervals are
+/// observed. deniald stamps touch with the panel's own sample time, so at
+/// frame start the newest sample is one panel interval plus its delivery old.
+const int _initialTouchLagUs = 6000;
 
-/// Adapts [GestureBinding.samplingOffset] to the active touch panel's real
-/// report interval.
+/// Fallback frame period when [ui.PlatformDispatcher.displays] has no valid
+/// refresh rate (matches 120 Hz).
+const int _fallbackFrameIntervalUs = 8333;
+
+/// Adapts [GestureBinding.samplingOffset] to the active display's refresh
+/// period and touch panel's real report interval.
 ///
-/// A fixed -6 ms offset drops below one interval on 120-131 Hz panels (causing
-/// uneven stale-sample steps) while adding unneeded lag on 240-360 Hz panels.
-/// Observing raw [ui.PointerData] timestamps before resampling lets the offset
-/// track the panel's median (p50) interval plus delivery headroom without
-/// inflating on occasional double-intervals or finger-stationary pauses.
+/// Flutter's [SchedulerBinding.currentSystemFrameTimeStamp] is the frame's
+/// presentation target (`frame_start + frame_interval`), not `frame_start`.
+/// [GestureBinding.samplingOffset] is added to that presentation timestamp, so
+/// it must subtract one display frame interval plus the touch panel's median
+/// (p50) interval and delivery headroom; otherwise `sampleTime` lands in the
+/// future past all arrived touch samples and resampling breaks down into raw
+/// 1/2/3-sample aliasing steps.
 @visibleForTesting
 class AdaptiveTouchSamplingOffset {
   AdaptiveTouchSamplingOffset({
     required this.onOffsetChanged,
-    Duration initialOffset = _initialTouchSamplingOffset,
-  }) : _appliedUs = initialOffset.inMicroseconds;
+    int Function()? frameIntervalUsProvider,
+    Duration? initialOffset,
+  }) : _frameIntervalUsProvider = frameIntervalUsProvider ?? displayFrameIntervalUs,
+       _appliedUs =
+           initialOffset?.inMicroseconds ??
+           -((frameIntervalUsProvider ?? displayFrameIntervalUs)() +
+               _initialTouchLagUs);
 
   static const int _windowCapacity = 48;
   static const int _minSamples = 16;
@@ -43,22 +54,43 @@ class AdaptiveTouchSamplingOffset {
   static const int _minIntervalUs = 1000;
   static const int _maxIntervalUs = 15000;
   static const int _deliveryHeadroomUs = 600;
-  static const int _minOffsetUs = -9000;
-  static const int _maxOffsetUs = -4000;
+  static const int _minTouchLagUs = 4000;
+  static const int _maxTouchLagUs = 9000;
   static const int _hysteresisUs = 500;
 
+  static int displayFrameIntervalUs() {
+    var bestHz = 0.0;
+    for (final display in ui.PlatformDispatcher.instance.displays) {
+      final hz = display.refreshRate;
+      if (hz.isFinite && hz >= 30.0 && hz <= 480.0 && hz > bestHz) {
+        bestHz = hz;
+      }
+    }
+    if (bestHz > 0.0) {
+      return (1000000.0 / bestHz).round();
+    }
+    return _fallbackFrameIntervalUs;
+  }
+
   final void Function(Duration offset) onOffsetChanged;
+  final int Function() _frameIntervalUsProvider;
   final Map<int, int> _lastTimestampUs = <int, int>{};
   final List<int> _intervalsUs = List<int>.filled(_windowCapacity, 0);
   final List<int> _scratch = <int>[];
   int _writeIndex = 0;
   int _sampleCount = 0;
   int _samplesSinceUpdate = 0;
+  int _lastFrameIntervalUs = 0;
   int _appliedUs;
 
   Duration get currentOffset => Duration(microseconds: _appliedUs);
 
   void observePacket(ui.PointerDataPacket packet) {
+    final frameIntervalUs = _frameIntervalUsProvider();
+    if (_lastFrameIntervalUs != 0 && frameIntervalUs != _lastFrameIntervalUs) {
+      _recompute();
+    }
+    _lastFrameIntervalUs = frameIntervalUs;
     for (final data in packet.data) {
       if (data.kind != ui.PointerDeviceKind.touch) continue;
       observeSample(
@@ -102,15 +134,22 @@ class AdaptiveTouchSamplingOffset {
   }
 
   void _recompute() {
-    _scratch
-      ..clear()
-      ..addAll(_intervalsUs.getRange(0, _sampleCount))
-      ..sort();
-    final p50 = _scratch[_scratch.length ~/ 2];
-    final targetUs = (-(p50 + _deliveryHeadroomUs)).clamp(
-      _minOffsetUs,
-      _maxOffsetUs,
-    );
+    final frameIntervalUs = _frameIntervalUsProvider();
+    _lastFrameIntervalUs = frameIntervalUs;
+    final touchLagUs = _sampleCount >= _minSamples
+        ? (() {
+            _scratch
+              ..clear()
+              ..addAll(_intervalsUs.getRange(0, _sampleCount))
+              ..sort();
+            final p50 = _scratch[_scratch.length ~/ 2];
+            return (p50 + _deliveryHeadroomUs).clamp(
+              _minTouchLagUs,
+              _maxTouchLagUs,
+            );
+          })()
+        : _initialTouchLagUs;
+    final targetUs = -(frameIntervalUs + touchLagUs);
     if ((targetUs - _appliedUs).abs() >= _hysteresisUs) {
       _appliedUs = targetUs;
       onOffsetChanged(Duration(microseconds: targetUs));
@@ -118,11 +157,11 @@ class AdaptiveTouchSamplingOffset {
   }
 
   static void install() {
-    GestureBinding.instance.samplingOffset = _initialTouchSamplingOffset;
     final tracker = AdaptiveTouchSamplingOffset(
       onOffsetChanged: (offset) =>
           GestureBinding.instance.samplingOffset = offset,
     );
+    GestureBinding.instance.samplingOffset = tracker.currentOffset;
     final dispatcher = ui.PlatformDispatcher.instance;
     final next = dispatcher.onPointerDataPacket;
     dispatcher.onPointerDataPacket = (ui.PointerDataPacket packet) {
