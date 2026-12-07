@@ -578,49 +578,32 @@ fn install_frame_deadline_blocker(
     })
 }
 
-/// Counts a frame toward its window's CPU floor once the frame is ready: when
-/// its acquire fence signals. A game commits each frame while its GPU work
-/// still runs, and a surface on a plane is shown only once that fence
-/// signals, so the commit's own time would hide every late frame. False when
-/// there is no fence to watch; the frame is ready at commit then.
+/// Counts a frame toward its window's CPU floor once its explicit acquire
+/// fence signals, for a direct-plane commit that latches unsignaled and does
+/// not install a commit blocker of its own. Non-latched commits share their
+/// existing acquire watcher so the same DMA-BUF fd is never registered twice
+/// on calloop's epoll instance.
 #[cfg(feature = "flutter")]
 fn count_game_frame_when_ready(
     loop_handle: &LoopHandle<'static, RuntimeState>,
     surface: &WlSurface,
-    acquire_point: Option<&smithay::wayland::drm_syncobj::DrmSyncPoint>,
-    dmabuf: Option<&Dmabuf>,
+    acquire_point: &smithay::wayland::drm_syncobj::DrmSyncPoint,
 ) -> bool {
     let counted = surface.clone();
-    let count = move |state: &mut RuntimeState| {
-        if counted.is_alive() {
-            state.frontend_mut().count_game_frame(&counted);
-        }
-    };
-    let watched = if let Some(point) = acquire_point {
-        point.generate_blocker().ok().and_then(|(_, source)| {
+    acquire_point
+        .generate_blocker()
+        .ok()
+        .and_then(|(_, source)| {
             loop_handle
                 .insert_source(source, move |_, _, state| {
-                    count(state);
+                    if counted.is_alive() {
+                        state.frontend_mut().count_game_frame(&counted);
+                    }
                     Ok(())
                 })
                 .ok()
         })
-    } else if let Some(dmabuf) = dmabuf {
-        dmabuf
-            .generate_blocker(Interest::READ)
-            .ok()
-            .and_then(|(_, source)| {
-                loop_handle
-                    .insert_source(source, move |_, _, state| {
-                        count(state);
-                        Ok(())
-                    })
-                    .ok()
-            })
-    } else {
-        None
-    };
-    watched.is_some()
+        .is_some()
 }
 
 fn install_surface_readiness_hook(surface: &WlSurface) {
@@ -668,17 +651,7 @@ fn install_surface_readiness_hook(surface: &WlSurface) {
             (acquire_point, dmabuf, has_new_buffer)
         });
         #[cfg(feature = "flutter")]
-        if has_new_buffer
-            && state.frontend().counts_game_frames(surface)
-            && !count_game_frame_when_ready(
-                &loop_handle,
-                surface,
-                acquire_point.as_ref(),
-                dmabuf.as_ref(),
-            )
-        {
-            state.frontend_mut().count_game_frame(surface);
-        }
+        let count_game_frame = has_new_buffer && state.frontend().counts_game_frames(surface);
         #[cfg(feature = "flutter")]
         let on_plane = dmabuf.is_some() && crate::client_release::latches_unsignaled(surface);
         #[cfg(feature = "flutter")]
@@ -687,6 +660,10 @@ fn install_surface_readiness_hook(surface: &WlSurface) {
                 .frontend_mut()
                 .accept_frame_timeline_commit(surface, has_new_buffer, on_plane);
         let Some(dmabuf) = dmabuf else {
+            #[cfg(feature = "flutter")]
+            if count_game_frame {
+                state.frontend_mut().count_game_frame(surface);
+            }
             #[cfg(feature = "flutter")]
             if let Some(target) = frame_target {
                 state
@@ -710,7 +687,10 @@ fn install_surface_readiness_hook(surface: &WlSurface) {
         // A surface on a plane latches unsignaled: the commit applies now and
         // the flip waits for its acquire fence (`ScanoutLatch`).
         #[cfg(feature = "flutter")]
-        if on_plane && acquire_point.is_some() {
+        if on_plane && let Some(point) = acquire_point.as_ref() {
+            if count_game_frame && !count_game_frame_when_ready(&loop_handle, surface, point) {
+                state.frontend_mut().count_game_frame(surface);
+            }
             if let Some(target) = frame_target {
                 state
                     .frontend_mut()
@@ -763,8 +743,14 @@ fn install_surface_readiness_hook(surface: &WlSurface) {
             #[cfg(feature = "flutter")]
             let source_surface = surface.id();
             #[cfg(feature = "flutter")]
+            let counted_surface = surface.clone();
+            #[cfg(feature = "flutter")]
             let mut failed_deadline = frame_deadline_blocker.clone();
             match loop_handle.insert_source(source, move |_, _, state| {
+                #[cfg(feature = "flutter")]
+                if count_game_frame && counted_surface.is_alive() {
+                    state.frontend_mut().count_game_frame(&counted_surface);
+                }
                 #[cfg(feature = "flutter")]
                 if let (Some(deadline), Some(target)) =
                     (frame_deadline_blocker.as_mut(), frame_target)
@@ -814,6 +800,10 @@ fn install_surface_readiness_hook(surface: &WlSurface) {
         // C++ compositor's implicit-sync fallback.
         let Ok((blocker, source)) = dmabuf.generate_blocker(Interest::READ) else {
             #[cfg(feature = "flutter")]
+            if count_game_frame {
+                state.frontend_mut().count_game_frame(surface);
+            }
+            #[cfg(feature = "flutter")]
             if let Some(target) = frame_target {
                 state
                     .frontend_mut()
@@ -846,7 +836,15 @@ fn install_surface_readiness_hook(surface: &WlSurface) {
         let deadline_handle = loop_handle.clone();
         #[cfg(feature = "flutter")]
         let source_surface = surface.id();
+        #[cfg(feature = "flutter")]
+        let counted_surface = surface.clone();
+        #[cfg(feature = "flutter")]
+        let mut failed_deadline = frame_deadline_blocker.clone();
         match loop_handle.insert_source(source, move |_, _, state| {
+            #[cfg(feature = "flutter")]
+            if count_game_frame && counted_surface.is_alive() {
+                state.frontend_mut().count_game_frame(&counted_surface);
+            }
             #[cfg(feature = "flutter")]
             if let (Some(deadline), Some(target)) = (frame_deadline_blocker.as_mut(), frame_target)
                 && let Some(ready) = deadline.release_if_on_time(&deadline_handle, Instant::now())
@@ -866,6 +864,14 @@ fn install_surface_readiness_hook(surface: &WlSurface) {
         }) {
             Ok(_) => add_blocker(surface, blocker),
             Err(error) => {
+                #[cfg(feature = "flutter")]
+                if let (Some(deadline), Some(target)) = (failed_deadline.as_mut(), frame_target)
+                    && deadline.miss(&loop_handle).is_some()
+                {
+                    state
+                        .frontend_mut()
+                        .frame_target_missed(target, surface.id());
+                }
                 error!(
                     ?error,
                     surface_id = ?surface.id(),
