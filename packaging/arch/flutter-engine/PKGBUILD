@@ -9,14 +9,14 @@ arch=('x86_64' 'aarch64')
 url='https://github.com/denialwm/denial'
 license=('BSD-3-Clause')
 depends=('fontconfig' 'glibc')
-_flutter_generation='3.47.5.denial3'
+_flutter_generation='3.47.5.denial4'
 provides=("denial-flutter-engine-abi=${_flutter_generation}")
 conflicts=('denial-flutter-engine-git')
 options=('!strip' '!debug')
 source_x86_64=('manifest.json')
 source_aarch64=('manifest.aarch64.json')
-sha256sums_x86_64=('01fa4a12b6e143c0730e35e56c7710aa898e87d9075a663e8aee36b36aece556')
-sha256sums_aarch64=('746ca9d74dae61e733f3925b570211d2671bfa444836c6a1f672d5f559d51dfe')
+sha256sums_x86_64=('4d5a3ee5b7f6d1a20f9bb2c8ca96034bf3b672b304b74b31c83b20fddbca2bbd')
+sha256sums_aarch64=('f8128c96eec01ff49d44c8cc864c571b28bb8d8745bd28294a757f034ef728a7')
 
 _engine_sha256_x86_64='ee3c93845747b08e5bfc97fdf012b14b49c23a200b37aa54e29f6aeb7948ea46'
 _engine_sha256_aarch64='5424ee798ce612b2ea23c3c2da046bb687b374e7ee8f06da7b32b4748a760d21'

@@ -11,17 +11,17 @@ _denial_version_before="${DENIAL_PACKAGE_DENIAL_VERSION_BEFORE:-0.3.0}"
 depends=(
   "denial>=$pkgver"
   "denial<$_denial_version_before"
-  'denial-flutter-engine-abi=3.47.5.denial3'
+  'denial-flutter-engine-abi=3.47.5.denial4'
   'fontconfig'
   'git'
   'glibc'
   'libgcc'
 )
-provides=('denial-ui-development-engine=3.47.5.denial3')
+provides=('denial-ui-development-engine=3.47.5.denial4')
 conflicts=('denial-ui-development-git')
 options=('!strip' '!debug')
 source=('manifest.json')
-sha256sums=('efede03469d6cd6ab8766542f0d827b0d231feeb5adadfee95ad87fd0bc4da0c')
+sha256sums=('1b5de8b4cccb9464a4a97aa439ce0932d3f1d7d08882ba7c4f7f61b7588bc8e5')
 
 _flutter_revision='d3cf23a2ddcfa411d86dc05bbe19f8afa5555266'
 _dart_revision='b530c21f7de367b94fb04787bfed9d8e989d75e8'
