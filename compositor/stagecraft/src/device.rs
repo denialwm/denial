@@ -86,8 +86,12 @@ pub(super) enum Program {
     ComposeSingle,
     /// Unclipped, ungraded single-instance slice or texture draw.
     SliceSimple,
+    /// `SliceSimple` with blending disabled for full-opacity opaque clients.
+    SliceSimpleOpaque,
     /// Unclipped, ungraded multi-instance slice or texture batch.
     SliceSimpleBatch,
+    /// `SliceSimpleBatch` with blending disabled for full-opacity opaque clients.
+    SliceSimpleBatchOpaque,
     /// A window over its material: the client and the frost in one draw.
     WindowGlass,
     /// `WindowGlass` with blending disabled when output alpha is guaranteed 1.
@@ -103,6 +107,10 @@ pub(super) enum Program {
     /// Direct-draw analytical SDF shapes, gradients, blurred RRect shadows and
     /// filled polygon paths.
     Shape,
+    /// Minimal 1-varying shader for unclipped, pixel-aligned solid filled rects.
+    ShapeRect,
+    /// `ShapeRect` with blending disabled for full-opacity solid filled rects.
+    ShapeRectOpaque,
     /// Zero-SSBO, zero-clip fast path for unclipped solid rect/rrect/circle/oval shapes.
     ShapeSimple,
     /// Zero-SSBO fast path for solid rect/rrect/circle/oval shapes with one
@@ -125,11 +133,13 @@ pub(super) enum Program {
 }
 
 impl Program {
-    pub(super) const ALL: [Self; 25] = [
+    pub(super) const ALL: [Self; 29] = [
         Self::Compose,
         Self::ComposeSingle,
         Self::SliceSimple,
+        Self::SliceSimpleOpaque,
         Self::SliceSimpleBatch,
+        Self::SliceSimpleBatchOpaque,
         Self::Glass,
         Self::GlassFlat,
         Self::GlassFlatOpaque,
@@ -142,6 +152,8 @@ impl Program {
         Self::ComposeLayered,
         Self::WindowGlassLayered,
         Self::Shape,
+        Self::ShapeRect,
+        Self::ShapeRectOpaque,
         Self::ShapeSimple,
         Self::ShapeSimpleClipped,
         Self::ShapePath,
@@ -163,11 +175,11 @@ impl Program {
                 include_bytes!("shaders/window_glass.vert.spv"),
                 include_bytes!("shaders/compose_single.frag.spv"),
             ),
-            Self::SliceSimple => (
+            Self::SliceSimple | Self::SliceSimpleOpaque => (
                 include_bytes!("shaders/slice_simple.vert.spv"),
                 include_bytes!("shaders/slice_simple.frag.spv"),
             ),
-            Self::SliceSimpleBatch => (
+            Self::SliceSimpleBatch | Self::SliceSimpleBatchOpaque => (
                 include_bytes!("shaders/slice_simple_batch.vert.spv"),
                 include_bytes!("shaders/slice_simple_batch.frag.spv"),
             ),
@@ -206,6 +218,10 @@ impl Program {
             Self::Shape => (
                 include_bytes!("shaders/shape.vert.spv"),
                 include_bytes!("shaders/shape.frag.spv"),
+            ),
+            Self::ShapeRect | Self::ShapeRectOpaque => (
+                include_bytes!("shaders/shape_rect.vert.spv"),
+                include_bytes!("shaders/shape_rect.frag.spv"),
             ),
             Self::ShapeSimple => (
                 include_bytes!("shaders/shape_simple.vert.spv"),
@@ -1232,9 +1248,12 @@ impl GpuInner {
                 !frost_pass
                     && !matches!(
                         program,
-                        Program::GlassFlatOpaque
+                        Program::SliceSimpleOpaque
+                            | Program::SliceSimpleBatchOpaque
+                            | Program::GlassFlatOpaque
                             | Program::WindowGlassOpaque
                             | Program::WindowGlassFlatOpaque
+                            | Program::ShapeRectOpaque
                     ),
             )
             .src_color_blend_factor(vk::BlendFactor::ONE)
@@ -2376,7 +2395,9 @@ struct Pipelines {
     compose: vk::Pipeline,
     compose_single: vk::Pipeline,
     slice_simple: vk::Pipeline,
+    slice_simple_opaque: vk::Pipeline,
     slice_simple_batch: vk::Pipeline,
+    slice_simple_batch_opaque: vk::Pipeline,
     glass: vk::Pipeline,
     glass_flat: vk::Pipeline,
     glass_flat_opaque: vk::Pipeline,
@@ -2387,6 +2408,8 @@ struct Pipelines {
     compose_layered: vk::Pipeline,
     window_glass_layered: vk::Pipeline,
     shape: vk::Pipeline,
+    shape_rect: vk::Pipeline,
+    shape_rect_opaque: vk::Pipeline,
     shape_simple: vk::Pipeline,
     shape_simple_clipped: vk::Pipeline,
     shape_path: vk::Pipeline,
@@ -3561,7 +3584,9 @@ impl Frame {
                 compose: gpu.pipeline(Program::Compose, format)?,
                 compose_single: gpu.pipeline(Program::ComposeSingle, format)?,
                 slice_simple: gpu.pipeline(Program::SliceSimple, format)?,
+                slice_simple_opaque: gpu.pipeline(Program::SliceSimpleOpaque, format)?,
                 slice_simple_batch: gpu.pipeline(Program::SliceSimpleBatch, format)?,
+                slice_simple_batch_opaque: gpu.pipeline(Program::SliceSimpleBatchOpaque, format)?,
                 glass: gpu.pipeline(Program::Glass, format)?,
                 glass_flat: gpu.pipeline(Program::GlassFlat, format)?,
                 glass_flat_opaque: gpu.pipeline(Program::GlassFlatOpaque, format)?,
@@ -3580,6 +3605,14 @@ impl Frame {
                 },
                 shape: match shapes.is_empty() {
                     false => gpu.pipeline(Program::Shape, format)?,
+                    true => vk::Pipeline::null(),
+                },
+                shape_rect: match shapes.is_empty() {
+                    false => gpu.pipeline(Program::ShapeRect, format)?,
+                    true => vk::Pipeline::null(),
+                },
+                shape_rect_opaque: match shapes.is_empty() {
+                    false => gpu.pipeline(Program::ShapeRectOpaque, format)?,
                     true => vk::Pipeline::null(),
                 },
                 shape_simple: match shapes.is_empty() {
@@ -3753,20 +3786,25 @@ impl Frame {
         if let Some((image, _)) = backdrop {
             self.keep.push(Arc::clone(image));
         }
-        let attachment = |into: &Image, load: vk::AttachmentLoadOp| {
+        let attachment = |into: &Image, load: vk::AttachmentLoadOp, clear_rgba: [f32; 4]| {
             [vk::RenderingAttachmentInfo::default()
                 .image_view(into.view)
                 .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
                 .load_op(load)
                 .store_op(vk::AttachmentStoreOp::STORE)
                 .clear_value(vk::ClearValue {
-                    color: vk::ClearColorValue { float32: [0.0; 4] },
+                    color: vk::ClearColorValue {
+                        float32: clear_rgba,
+                    },
                 })]
         };
         // Renders into `into`'s `area` (the target's, or the backdrop's):
         // cleared at the start, loaded after a material's frost passes.
-        let begin = |into: &Image, area: vk::Rect2D, load: vk::AttachmentLoadOp| {
-            let color = attachment(into, load);
+        let begin_with = |into: &Image,
+                          area: vk::Rect2D,
+                          load: vk::AttachmentLoadOp,
+                          clear_rgba: [f32; 4]| {
+            let color = attachment(into, load, clear_rgba);
             // SAFETY: recording; `into` is COLOR_ATTACHMENT_OPTIMAL.
             unsafe {
                 d.cmd_begin_rendering(
@@ -3790,6 +3828,9 @@ impl Frame {
                 );
                 d.cmd_set_scissor(command, 0, &[area]);
             }
+        };
+        let begin = |into: &Image, area: vk::Rect2D, load: vk::AttachmentLoadOp| {
+            begin_with(into, area, load, [0.0; 4]);
         };
         // Binding 0, the client's look (binding 2) and, for a window over
         // its material, its frost (binding 1). The glass program reads
@@ -4098,7 +4139,9 @@ impl Frame {
                     compose,
                     compose_single,
                     slice_simple,
+                    slice_simple_opaque,
                     slice_simple_batch,
+                    slice_simple_batch_opaque,
                     glass,
                     glass_flat,
                     glass_flat_opaque,
@@ -4109,6 +4152,8 @@ impl Frame {
                     compose_layered,
                     window_glass_layered,
                     shape,
+                    shape_rect,
+                    shape_rect_opaque,
                     shape_simple,
                     shape_simple_clipped,
                     shape_path,
@@ -4157,17 +4202,110 @@ impl Frame {
                                 })
                                 .is_some_and(|c| super::record::pixels_contain(c, area_rect))
                         }
+                        Some(Step::Draws(batch))
+                            if batch.layers.is_none()
+                                && batch.image.ycbcr.is_none()
+                                && batch.count == 1 =>
+                        {
+                            let d0 = &draws[batch.first as usize];
+                            d0.is_simple_slice()
+                                && d0.is_opaque_client()
+                                && d0.opacity() >= 1.0 - 1e-4
+                                && d0
+                                    .opaque(None, (width, height))
+                                    .into_iter()
+                                    .flatten()
+                                    .any(|c| super::record::pixels_contain(c, area_rect))
+                        }
                         _ => false,
                     };
-                begin(
-                    into,
-                    area,
-                    if first_overwrites {
-                        vk::AttachmentLoadOp::DONT_CARE
+                let direct_ndc_rows: [[f32; 4]; 2] = if direct_ndc[0] == [0.0; 4] {
+                    [
+                        [2.0 / width as f32, 0.0, -1.0, 0.0],
+                        [0.0, -2.0 / height as f32, 1.0, 0.0],
+                    ]
+                } else {
+                    direct_ndc
+                };
+                // Fold a fullscreen opaque solid rect at the start of the frame
+                // directly into hardware AttachmentLoadOp::CLEAR, eliminating
+                // 2.6M fragment invocations on Home, App Drawer, and Recents.
+                let clear_fold: Option<(u32, [f32; 4])> = if from == 0 && !first_overwrites {
+                    if let Some(Step::Shapes { first, count }) = steps.first() {
+                        (*first..*first + *count)
+                            .find(|&idx| shapes[idx as usize].quad != [0.0; 4])
+                            .and_then(|idx| {
+                                let s = &shapes[idx as usize];
+                                if s.flags != [super::record::SHAPE_KIND_RRECT, 0, 0, 0]
+                                    || s.params0[0] > 0.0
+                                    || s.radii_top != [0.0; 4]
+                                    || s.radii_bottom != [0.0; 4]
+                                    || s.color[3] * s.params0[3] < 1.0 - 1e-4
+                                {
+                                    return None;
+                                }
+                                let pad = if s.params0[1] > 0.5 { 0.5 } else { 0.0 };
+                                let ql = s.quad[0].max(s.rect[0]) + pad;
+                                let qt = s.quad[1].max(s.rect[1]) + pad;
+                                let qr = s.quad[2].min(s.rect[2]) - pad;
+                                let qb = s.quad[3].min(s.rect[3]) - pad;
+                                if qr <= ql || qb <= qt {
+                                    return None;
+                                }
+                                let w = width as f32;
+                                let h = height as f32;
+                                let r0 = direct_ndc_rows[0];
+                                let r1 = direct_ndc_rows[1];
+                                let to_t = |x: f32, y: f32| {
+                                    let nx = r0[0] * x + r0[1] * y + r0[2];
+                                    let ny = r1[0] * x + r1[1] * y + r1[2];
+                                    ((nx + 1.0) * 0.5 * w, (1.0 - ny) * 0.5 * h)
+                                };
+                                if (r0[1] == 0.0 && r1[0] == 0.0) || (r0[0] == 0.0 && r1[1] == 0.0)
+                                {
+                                    let c0 = to_t(ql, qt);
+                                    let c1 = to_t(qr, qb);
+                                    let inner = [
+                                        c0.0.min(c1.0).ceil() as i32,
+                                        c0.1.min(c1.1).ceil() as i32,
+                                        c0.0.max(c1.0).floor() as i32,
+                                        c0.1.max(c1.1).floor() as i32,
+                                    ];
+                                    if super::record::pixels_contain(inner, area_rect) {
+                                        let op = s.params0[3];
+                                        return Some((
+                                            idx,
+                                            [
+                                                (s.color[0] * op).clamp(0.0, 1.0),
+                                                (s.color[1] * op).clamp(0.0, 1.0),
+                                                (s.color[2] * op).clamp(0.0, 1.0),
+                                                1.0,
+                                            ],
+                                        ));
+                                    }
+                                }
+                                None
+                            })
                     } else {
-                        vk::AttachmentLoadOp::CLEAR
-                    },
-                );
+                        None
+                    }
+                } else {
+                    None
+                };
+                if let Some((_, rgba)) = clear_fold {
+                    begin_with(into, area, vk::AttachmentLoadOp::CLEAR, rgba);
+                } else {
+                    begin(
+                        into,
+                        area,
+                        if first_overwrites {
+                            vk::AttachmentLoadOp::DONT_CARE
+                        } else {
+                            vk::AttachmentLoadOp::CLEAR
+                        },
+                    );
+                }
+                let skip_shape_idx = clear_fold.map(|(idx, _)| idx);
                 let mut pass_area = area;
                 let mut rendering = true;
                 pipeline.set(vk::Pipeline::null());
@@ -4177,13 +4315,36 @@ impl Frame {
                 // count from the cover's batch on.
                 let mut reached = from == 0;
                 let mut frost_done = vec![false; steps.len()];
-                let direct_ndc_rows: [[f32; 4]; 2] = if direct_ndc[0] == [0.0; 4] {
-                    [
-                        [2.0 / width as f32, 0.0, -1.0, 0.0],
-                        [0.0, -2.0 / height as f32, 1.0, 0.0],
-                    ]
-                } else {
-                    direct_ndc
+                let scene_from_target: Option<[[f32; 4]; 3]> = {
+                    let d00 = direct_ndc_rows[0][0];
+                    let d01 = direct_ndc_rows[0][1];
+                    let d02 = direct_ndc_rows[0][2];
+                    let d10 = direct_ndc_rows[1][0];
+                    let d11 = direct_ndc_rows[1][1];
+                    let d12 = direct_ndc_rows[1][2];
+                    let det = d00 * d11 - d01 * d10;
+                    if det.abs() > 1e-12 && width > 0 && height > 0 {
+                        let inv = 1.0 / det;
+                        let sx = 2.0 / width as f32;
+                        let sy = -2.0 / height as f32;
+                        Some([
+                            [
+                                d11 * sx * inv,
+                                -d01 * sy * inv,
+                                (d11 * (-1.0 - d02) - d01 * (1.0 - d12)) * inv,
+                                0.0,
+                            ],
+                            [
+                                -d10 * sx * inv,
+                                d00 * sy * inv,
+                                (-d10 * (-1.0 - d02) + d00 * (1.0 - d12)) * inv,
+                                0.0,
+                            ],
+                            [0.0, 0.0, 1.0, 0.0],
+                        ])
+                    } else {
+                        None
+                    }
                 };
                 let direct_target_bounds = |quad: [f32; 4]| -> [i32; 4] {
                     let pt = |x: f32, y: f32| -> (f32, f32) {
@@ -4334,34 +4495,44 @@ impl Frame {
                         None => vk::Rect2D::default(),
                     }
                 };
-                let draw_standalone_glass =
-                    |record: u32, image: &Image, pass_area: vk::Rect2D, opaque_frost: bool| {
-                        let g = &glasses[record as usize];
-                        let clipped = intersect_rect(
-                            rect(g.clipped_output_bounds(clips, (width, height))),
-                            pass_area,
-                        );
+                let draw_standalone_glass = |record: u32,
+                                             image: &Image,
+                                             vis_areas: &[vk::Rect2D],
+                                             restore_area: vk::Rect2D,
+                                             opaque_frost: bool| {
+                    let g = &glasses[record as usize];
+                    let glass_bounds = rect(g.clipped_output_bounds(clips, (width, height)));
+                    if empty(glass_bounds) || vis_areas.is_empty() {
+                        return;
+                    }
+                    let flat_pipeline = if opaque_frost && g.is_opaque_flat() {
+                        glass_flat_opaque
+                    } else {
+                        glass_flat
+                    };
+                    let plain_flat = g.is_plain_flat();
+                    let flat_interior = (!plain_flat)
+                        .then(|| g.flat_interior_rect(clips).map(rect))
+                        .flatten();
+                    let flat_pass = (plain_flat || flat_interior.is_some()).then(|| g.flat_pass());
+                    let mut flat_rects: Vec<vk::Rect2D> = Vec::new();
+                    let mut glass_rects: Vec<vk::Rect2D> = Vec::new();
+                    for &area_i in vis_areas {
+                        let clipped = intersect_rect(glass_bounds, area_i);
                         if empty(clipped) {
-                            return;
+                            continue;
                         }
-                        push_images(image, false, None, None);
-                        let flat_pipeline = if opaque_frost && g.is_opaque_flat() {
-                            glass_flat_opaque
-                        } else {
-                            glass_flat
-                        };
-                        if g.is_plain_flat() {
-                            use_pipeline(flat_pipeline);
-                            let flat_pass = g.flat_pass();
-                            push_glass_flat(&flat_pass);
-                            d.cmd_set_scissor(command, 0, &[clipped]);
-                            d.cmd_draw(command, 4, 1, 0, record);
-                            d.cmd_set_scissor(command, 0, &[pass_area]);
-                        } else if let Some(interior) = g.flat_interior_rect(clips) {
+                        if plain_flat {
+                            flat_rects.push(clipped);
+                        } else if let Some(interior_vk) = flat_interior {
                             let outer = clipped;
-                            let inner = intersect_rect(rect(interior), outer);
-                            if (inner.extent.width as u64) * (inner.extent.height as u64) >= 64 * 64
+                            let inner = intersect_rect(interior_vk, outer);
+                            if inner == outer {
+                                flat_rects.push(inner);
+                            } else if (inner.extent.width as u64) * (inner.extent.height as u64)
+                                >= 32 * 32
                             {
+                                flat_rects.push(inner);
                                 let ox0 = outer.offset.x;
                                 let oy0 = outer.offset.y;
                                 let ox1 = ox0 + outer.extent.width as i32;
@@ -4370,47 +4541,48 @@ impl Frame {
                                 let iy0 = inner.offset.y;
                                 let ix1 = ix0 + inner.extent.width as i32;
                                 let iy1 = iy0 + inner.extent.height as i32;
-                                use_pipeline(flat_pipeline);
-                                let flat_pass = g.flat_pass();
-                                push_glass_flat(&flat_pass);
-                                d.cmd_set_scissor(command, 0, &[inner]);
-                                d.cmd_draw(command, 4, 1, 0, record);
-                                let strips = [
+                                for strip in [
                                     memory_rect([ox0, oy0, ox1, iy0]),
                                     memory_rect([ox0, iy1, ox1, oy1]),
                                     memory_rect([ox0, iy0, ix0, iy1]),
                                     memory_rect([ix1, iy0, ox1, iy1]),
-                                ];
-                                let mut pushed_strip = false;
-                                for strip in strips {
+                                ] {
                                     if !empty(strip) {
-                                        if !pushed_strip {
-                                            push_glass(record);
-                                            pushed_strip = true;
-                                        }
-                                        use_pipeline(glass);
-                                        d.cmd_set_scissor(command, 0, &[strip]);
-                                        d.cmd_draw(command, 4, 1, 0, record);
+                                        glass_rects.push(strip);
                                     }
                                 }
-                                d.cmd_set_scissor(command, 0, &[pass_area]);
                             } else {
-                                push_glass(record);
-                                use_pipeline(glass);
-                                d.cmd_set_scissor(command, 0, &[clipped]);
-                                d.cmd_draw(command, 4, 1, 0, record);
-                                d.cmd_set_scissor(command, 0, &[pass_area]);
+                                glass_rects.push(clipped);
                             }
                         } else {
-                            push_glass(record);
-                            use_pipeline(glass);
-                            d.cmd_set_scissor(command, 0, &[clipped]);
-                            d.cmd_draw(command, 4, 1, 0, record);
-                            d.cmd_set_scissor(command, 0, &[pass_area]);
+                            glass_rects.push(clipped);
                         }
-                        stamp(Some(gpu_timing::GLASS));
-                    };
+                    }
+                    if flat_rects.is_empty() && glass_rects.is_empty() {
+                        return;
+                    }
+                    push_images(image, false, None, None);
+                    if !flat_rects.is_empty() {
+                        use_pipeline(flat_pipeline);
+                        push_glass_flat(flat_pass.as_ref().unwrap());
+                        for r in flat_rects {
+                            d.cmd_set_scissor(command, 0, &[r]);
+                            d.cmd_draw(command, 4, 1, 0, record);
+                        }
+                    }
+                    if !glass_rects.is_empty() {
+                        push_glass(record);
+                        use_pipeline(glass);
+                        for r in glass_rects {
+                            d.cmd_set_scissor(command, 0, &[r]);
+                            d.cmd_draw(command, 4, 1, 0, record);
+                        }
+                    }
+                    d.cmd_set_scissor(command, 0, &[restore_area]);
+                    stamp(Some(gpu_timing::GLASS));
+                };
                 let draw_batch = |batch: &Batch,
+                                  cur_area: vk::Rect2D,
                                   bound: &mut Option<(vk::ImageView, bool, vk::ImageView)>|
                  -> Result<()> {
                     let first = batch.first.max(from);
@@ -4433,11 +4605,101 @@ impl Frame {
                                     push_glass(first);
                                 }
                                 None if draws[first as usize].is_simple_slice() => {
-                                    use_pipeline(slice_simple);
-                                    let pass = draws[first as usize].slice_simple_pass();
+                                    let d0 = &draws[first as usize];
+                                    let pass = d0.slice_simple_pass();
+                                    use_pipeline(
+                                        if d0.is_opaque_client() && pass.opacity >= 1.0 - 1e-4 {
+                                            slice_simple_opaque
+                                        } else {
+                                            slice_simple
+                                        },
+                                    );
                                     push_slice_simple(&pass);
                                 }
                                 None => {
+                                    let d0 = &draws[first as usize];
+                                    if let Some((interior, pass)) = d0.simple_interior_rect(
+                                        clips,
+                                        scene_from_target.as_ref(),
+                                        (width, height),
+                                    ) {
+                                        let outer = intersect_rect(
+                                            rect(d0.bounds((width, height))),
+                                            cur_area,
+                                        );
+                                        let inner = intersect_rect(rect(interior), outer);
+                                        if !empty(inner)
+                                            && (inner == outer
+                                                || (inner.extent.width as u64)
+                                                    * (inner.extent.height as u64)
+                                                    >= 32 * 32)
+                                        {
+                                            if *bound != Some(key) {
+                                                push_images(
+                                                    &batch.image,
+                                                    batch.nearest,
+                                                    Some(&batch.look),
+                                                    None,
+                                                );
+                                                *bound = Some(key);
+                                            }
+                                            use_pipeline(
+                                                if d0.is_opaque_client()
+                                                    && pass.opacity >= 1.0 - 1e-4
+                                                {
+                                                    slice_simple_opaque
+                                                } else {
+                                                    slice_simple
+                                                },
+                                            );
+                                            push_slice_simple(&pass);
+                                            d.cmd_set_scissor(command, 0, &[inner]);
+                                            d.cmd_draw(command, 4, 1, 0, first);
+                                            if inner != outer {
+                                                let ox0 = outer.offset.x;
+                                                let oy0 = outer.offset.y;
+                                                let ox1 = ox0 + outer.extent.width as i32;
+                                                let oy1 = oy0 + outer.extent.height as i32;
+                                                let ix0 = inner.offset.x;
+                                                let iy0 = inner.offset.y;
+                                                let ix1 = ix0 + inner.extent.width as i32;
+                                                let iy1 = iy0 + inner.extent.height as i32;
+                                                let strips = [
+                                                    memory_rect([ox0, oy0, ox1, iy0]),
+                                                    memory_rect([ox0, iy1, ox1, oy1]),
+                                                    memory_rect([ox0, iy0, ix0, iy1]),
+                                                    memory_rect([ix1, iy0, ox1, iy1]),
+                                                ];
+                                                let mut pushed = false;
+                                                for strip in strips {
+                                                    if !empty(strip) {
+                                                        if !pushed {
+                                                            push_glass(first);
+                                                            use_pipeline(compose_single);
+                                                            pushed = true;
+                                                        }
+                                                        d.cmd_set_scissor(command, 0, &[strip]);
+                                                        d.cmd_draw(command, 4, 1, 0, first);
+                                                    }
+                                                }
+                                            }
+                                            d.cmd_set_scissor(command, 0, &[cur_area]);
+                                            instances.set(instances.get() + 1);
+                                            stamp(Some(match d0.kind() {
+                                                super::record::KIND_SLICE if batch.nearest => {
+                                                    gpu_timing::DRAWS
+                                                }
+                                                super::record::KIND_SLICE => {
+                                                    gpu_timing::DRAWS_PLACED
+                                                }
+                                                super::record::KIND_TEXTURE => {
+                                                    gpu_timing::DRAWS_TEXTURE
+                                                }
+                                                _ => gpu_timing::DRAWS_WINDOW,
+                                            }));
+                                            return Ok(());
+                                        }
+                                    }
                                     use_pipeline(compose_single);
                                     push_glass(first);
                                 }
@@ -4452,7 +4714,14 @@ impl Frame {
                                 None if (first..first + count)
                                     .all(|i| draws[i as usize].is_simple_slice()) =>
                                 {
-                                    slice_simple_batch
+                                    if (first..first + count).all(|i| {
+                                        let di = &draws[i as usize];
+                                        di.is_opaque_client() && di.opacity() >= 1.0 - 1e-4
+                                    }) {
+                                        slice_simple_batch_opaque
+                                    } else {
+                                        slice_simple_batch
+                                    }
                                 }
                                 None => compose,
                             });
@@ -4490,9 +4759,42 @@ impl Frame {
                         )
                     })
                 };
+                let int_edge = |v: f32| (v - v.round()).abs() <= 1e-3;
+                let scene_is_pixel_aligned = direct_ndc_rows[0][1] == 0.0
+                    && direct_ndc_rows[1][0] == 0.0
+                    && (direct_ndc_rows[0][0] * width as f32 - 2.0).abs() <= 1e-3
+                    && (direct_ndc_rows[1][1] * height as f32 + 2.0).abs() <= 1e-3
+                    && int_edge((direct_ndc_rows[0][2] + 1.0) * width as f32 * 0.5)
+                    && int_edge((1.0 - direct_ndc_rows[1][2]) * height as f32 * 0.5);
                 let shape_pipe = |s: &super::record::Shape| -> vk::Pipeline {
                     match (s.flags[0], s.flags[1], s.flags[2] > 0) {
-                        (super::record::SHAPE_KIND_RRECT, 0, false) => shape_simple,
+                        (super::record::SHAPE_KIND_RRECT, 0, false) => {
+                            if scene_is_pixel_aligned
+                                && s.params0[0] <= 0.0
+                                && s.radii_top == [0.0; 4]
+                                && s.radii_bottom == [0.0; 4]
+                                && s.quad[2] > s.quad[0]
+                                && s.quad[3] > s.quad[1]
+                            {
+                                let cl = s.quad[0].max(s.rect[0]);
+                                let ct = s.quad[1].max(s.rect[1]);
+                                let cr = s.quad[2].min(s.rect[2]);
+                                let cb = s.quad[3].min(s.rect[3]);
+                                if cr > cl
+                                    && cb > ct
+                                    && int_edge(cl)
+                                    && int_edge(ct)
+                                    && int_edge(cr)
+                                    && int_edge(cb)
+                                {
+                                    if s.color[3] * s.params0[3] >= 1.0 - 1e-4 {
+                                        return shape_rect_opaque;
+                                    }
+                                    return shape_rect;
+                                }
+                            }
+                            shape_simple
+                        }
                         (super::record::SHAPE_KIND_RRECT, 1, false)
                             if clips
                                 .get(s.aux[0] as usize)
@@ -4538,10 +4840,20 @@ impl Frame {
                     d.cmd_push_constants(command, gpu.layout, push_stages, 0, bytes);
                     let end = first + count;
                     let mut cur = first;
+                    let is_skipped = |idx: u32| {
+                        skip_shape_idx == Some(idx) || shapes[idx as usize].quad == [0.0; 4]
+                    };
                     while cur < end {
+                        if is_skipped(cur) {
+                            cur += 1;
+                            continue;
+                        }
                         let pipe = shape_pipe(&shapes[cur as usize]);
                         let mut run_end = cur + 1;
-                        while run_end < end && shape_pipe(&shapes[run_end as usize]) == pipe {
+                        while run_end < end
+                            && !is_skipped(run_end)
+                            && shape_pipe(&shapes[run_end as usize]) == pipe
+                        {
                             run_end += 1;
                         }
                         use_pipeline(pipe);
@@ -4561,7 +4873,6 @@ impl Frame {
                         return;
                     }
                     *bound = None;
-                    push_images(image, nearest, None, None);
                     let bytes = std::slice::from_raw_parts(
                         direct_ndc_rows.as_ptr().cast::<u8>(),
                         std::mem::size_of::<[[f32; 4]; 2]>(),
@@ -4569,11 +4880,20 @@ impl Frame {
                     d.cmd_push_constants(command, gpu.layout, push_stages, 0, bytes);
                     let end = first + count;
                     let mut cur = first;
+                    let mut pushed_nearest: Option<bool> = None;
                     while cur < end {
                         let pipe = tex_pipe(&tex_quads[cur as usize]);
                         let mut run_end = cur + 1;
                         while run_end < end && tex_pipe(&tex_quads[run_end as usize]) == pipe {
                             run_end += 1;
+                        }
+                        // Blurred text shadows use bilinear tap-pairing, so always
+                        // sample the glyph atlas with linear filtering there.
+                        let run_nearest =
+                            nearest && pipe != direct_tex_blur && pipe != direct_tex_blur_clipped;
+                        if pushed_nearest != Some(run_nearest) {
+                            push_images(image, run_nearest, None, None);
+                            pushed_nearest = Some(run_nearest);
                         }
                         use_pipeline(pipe);
                         let run_count = run_end - cur;
@@ -4641,7 +4961,7 @@ impl Frame {
                             if !rendering {
                                 continue;
                             }
-                            draw_batch(batch, &mut bound)?;
+                            draw_batch(batch, pass_area, &mut bound)?;
                         }
                         Step::Shapes { first, count } => {
                             if !rendering {
@@ -4672,15 +4992,16 @@ impl Frame {
                             }
                             bound = None;
                             if visible.is_empty() {
-                                draw_standalone_glass(*record, image, pass_area, false);
+                                draw_standalone_glass(*record, image, &[pass_area], pass_area, false);
                             } else {
+                                let mut frozen_vis = Vec::with_capacity(visible.len());
                                 for &vis in visible {
                                     let mat_area = intersect_rect(rect(vis), pass_area);
                                     if !empty(mat_area) {
-                                        draw_standalone_glass(*record, image, mat_area, false);
+                                        frozen_vis.push(mat_area);
                                     }
                                 }
-                                d.cmd_set_scissor(command, 0, &[pass_area]);
+                                draw_standalone_glass(*record, image, &frozen_vis, pass_area, false);
                             }
                         }
                         Step::Material(material) => {
@@ -4857,7 +5178,7 @@ impl Frame {
                                                 Step::Draws(later_batch)
                                                     if batch_overlaps(later_batch, inner_target) =>
                                                 {
-                                                    draw_batch(later_batch, &mut bound)?;
+                                                    draw_batch(later_batch, inner_vk, &mut bound)?;
                                                 }
                                                 Step::Shapes { first, count }
                                                     if shapes_overlap(
@@ -4916,6 +5237,7 @@ impl Frame {
                                             draw_standalone_glass(
                                                 material.record,
                                                 &frost.tile,
+                                                &[border_vk],
                                                 border_vk,
                                                 true,
                                             );
@@ -4928,7 +5250,11 @@ impl Frame {
                                                             border_target,
                                                         ) =>
                                                     {
-                                                        draw_batch(later_batch, &mut bound)?;
+                                                        draw_batch(
+                                                            later_batch,
+                                                            border_vk,
+                                                            &mut bound,
+                                                        )?;
                                                     }
                                                     Step::Shapes { first, count }
                                                         if shapes_overlap(
@@ -5075,17 +5401,35 @@ impl Frame {
                                             let iy0 = inner.offset.y;
                                             let ix1 = ix0 + inner.extent.width as i32;
                                             let iy1 = iy0 + inner.extent.height as i32;
-                                            let flat_pass = draws[window.draw as usize]
-                                                .window_glass_flat_pass(
+                                            let d_win = &draws[window.draw as usize];
+                                            if let Some(surf) = window.opaque_surface
+                                                && d_win.opaque_surface_covers(
+                                                    surf,
+                                                    target_rect(inner),
+                                                    (width, height),
+                                                )
+                                            {
+                                                let simple_pass = d_win.slice_simple_pass();
+                                                push_slice_simple(&simple_pass);
+                                                use_pipeline(
+                                                    if simple_pass.opacity >= 1.0 - 1e-4 {
+                                                        slice_simple_opaque
+                                                    } else {
+                                                        slice_simple
+                                                    },
+                                                );
+                                            } else {
+                                                let flat_pass = d_win.window_glass_flat_pass(
                                                     &glasses[material.record as usize],
                                                     (width, height),
                                                 );
-                                            push_window_glass_flat(&flat_pass);
-                                            use_pipeline(if covers_vk(inner) {
-                                                window_glass_flat_opaque
-                                            } else {
-                                                window_glass_flat
-                                            });
+                                                push_window_glass_flat(&flat_pass);
+                                                use_pipeline(if covers_vk(inner) {
+                                                    window_glass_flat_opaque
+                                                } else {
+                                                    window_glass_flat
+                                                });
+                                            }
                                             d.cmd_set_scissor(command, 0, &[inner]);
                                             d.cmd_draw(command, 4, 1, 0, window.draw);
                                             let strips = [
@@ -5143,17 +5487,13 @@ impl Frame {
                                 d.cmd_set_scissor(command, 0, &[pass_area]);
                                 stamp(Some(gpu_timing::WINDOW_GLASS));
                             } else {
-                                for &mat_area in &vis_areas {
-                                    draw_standalone_glass(
-                                        material.record,
-                                        &frost.tile,
-                                        mat_area,
-                                        from == 0,
-                                    );
-                                }
-                                if !material.visible.is_empty() {
-                                    d.cmd_set_scissor(command, 0, &[pass_area]);
-                                }
+                                draw_standalone_glass(
+                                    material.record,
+                                    &frost.tile,
+                                    &vis_areas,
+                                    pass_area,
+                                    from == 0,
+                                );
                             }
                         }
                     }

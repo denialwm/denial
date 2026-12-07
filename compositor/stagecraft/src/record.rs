@@ -120,6 +120,113 @@ impl ClipRecord {
     /// Evaluates whether an axis-aligned clip can be folded into `quad` (and
     /// optional linear `uv_rect`) on the CPU, culls `quad` completely, or must
     /// stay on the GPU.
+    /// True when this axis-aligned rect or rounded-rect clip strictly contains
+    /// `scene_quad` (with a 2-unit AA/derivative margin), making the clip a
+    /// guaranteed no-op (`clipCoverage == 1.0`) across the entire quad.
+    pub(super) fn contains_scene_quad(&self, scene_quad: [f32; 4]) -> bool {
+        if self.path[3] != 0
+            || self.m2 != [0.0, 0.0, 1.0, 0.0]
+            || self.m0[1] != 0.0
+            || self.m1[0] != 0.0
+            || self.m0[0] <= 0.0
+            || self.m1[1] <= 0.0
+        {
+            return false;
+        }
+        let inv_sx = 1.0 / self.m0[0];
+        let inv_sy = 1.0 / self.m1[1];
+        let sr = [
+            (self.rect[0] - self.m0[2]) * inv_sx,
+            (self.rect[1] - self.m1[2]) * inv_sy,
+            (self.rect[2] - self.m0[2]) * inv_sx,
+            (self.rect[3] - self.m1[2]) * inv_sy,
+        ];
+        let [ql, qt, qr, qb] = scene_quad;
+        let pad = 2.0 * inv_sx.max(inv_sy).max(1.0);
+        if self.radii_top == [0.0; 4] && self.radii_bottom == [0.0; 4] {
+            return ql >= sr[0] + pad && qt >= sr[1] + pad && qr <= sr[2] - pad && qb <= sr[3] - pad;
+        }
+        let left_r = self.radii_top[0].max(self.radii_bottom[2]) * inv_sx;
+        let right_r = self.radii_top[2].max(self.radii_bottom[0]) * inv_sx;
+        let top_r = self.radii_top[1].max(self.radii_top[3]) * inv_sy;
+        let bot_r = self.radii_bottom[1].max(self.radii_bottom[3]) * inv_sy;
+        let in_horiz = ql >= sr[0] + pad
+            && qr <= sr[2] - pad
+            && qt >= sr[1] + top_r + pad
+            && qb <= sr[3] - bot_r - pad;
+        let in_vert = ql >= sr[0] + left_r + pad
+            && qr <= sr[2] - right_r - pad
+            && qt >= sr[1] + pad
+            && qb <= sr[3] - pad;
+        in_horiz || in_vert
+    }
+
+    /// Splits a large unrotated zero-radii solid `rect` clipped by this single
+    /// axis-aligned `ClipRRect` into an unclipped corner-free interior rect
+    /// (eligible for `ShapeRect` and `cull_after_frosts` splitting) plus up to
+    /// two thin rounded corner strips that keep the clip.
+    pub(super) fn split_rect_rrect(&self, rect: [f32; 4]) -> Option<([f32; 4], Vec<[f32; 4]>)> {
+        if !self.is_axis_aligned_rrect()
+            || (self.radii_top == [0.0; 4] && self.radii_bottom == [0.0; 4])
+        {
+            return None;
+        }
+        let inv_sx = 1.0 / self.m0[0];
+        let inv_sy = 1.0 / self.m1[1];
+        let sr = [
+            (self.rect[0] - self.m0[2]) * inv_sx,
+            (self.rect[1] - self.m1[2]) * inv_sy,
+            (self.rect[2] - self.m0[2]) * inv_sx,
+            (self.rect[3] - self.m1[2]) * inv_sy,
+        ];
+        let cl = rect[0].max(sr[0]);
+        let ct = rect[1].max(sr[1]);
+        let cr = rect[2].min(sr[2]);
+        let cb = rect[3].min(sr[3]);
+        if cr <= cl || cb <= ct {
+            return None;
+        }
+        let int_edge = |v: f32| (v - v.round()).abs() <= 1e-3;
+        let pad = 2.0 * inv_sx.max(inv_sy).max(1.0);
+        // Safe horizontal band: left/right must either be strictly inside the
+        // clip (with AA margin) or land on integer-aligned clip edges where
+        // the straight edge coverage is 1.0 across all interior pixels.
+        let lr_safe = (cl >= sr[0] + pad || int_edge(sr[0]))
+            && (cr <= sr[2] - pad || int_edge(sr[2]));
+        if !lr_safe {
+            return None;
+        }
+        let top_r = self.radii_top[1].max(self.radii_top[3]) * inv_sy;
+        let bot_r = self.radii_bottom[1].max(self.radii_bottom[3]) * inv_sy;
+        let inner_t = if top_r > 0.0 {
+            (sr[1] + top_r + pad).ceil().max(ct)
+        } else {
+            ct
+        };
+        let inner_b = if bot_r > 0.0 {
+            (sr[3] - bot_r - pad).floor().min(cb)
+        } else {
+            cb
+        };
+        if inner_b <= inner_t {
+            return None;
+        }
+        let body = [cl, inner_t, cr, inner_b];
+        let body_area = (cr - cl) * (inner_b - inner_t);
+        let full_area = (cr - cl) * (cb - ct);
+        if body_area < 65536.0 || body_area < full_area * 0.5 {
+            return None;
+        }
+        let mut strips = Vec::with_capacity(2);
+        if inner_t > ct {
+            strips.push([cl, ct, cr, inner_t]);
+        }
+        if inner_b < cb {
+            strips.push([cl, inner_b, cr, cb]);
+        }
+        Some((body, strips))
+    }
+
     pub(super) fn fold_quad(
         &self,
         quad: &mut [f32; 4],
@@ -310,6 +417,37 @@ impl Draw {
         self
     }
 
+    /// Marks a standalone (`Step::Draws`) draw whose client buffer is opaque
+    /// (`alpha == 1.0` inside its sampled source rect), allowing hardware
+    /// blending to be disabled when drawn at full opacity.
+    pub(super) fn with_opaque_client(mut self, opaque: bool) -> Self {
+        self.flags[3] = u32::from(opaque);
+        self
+    }
+
+    pub(super) fn is_opaque_client(&self) -> bool {
+        self.flags[3] != 0
+    }
+
+    pub(super) fn opacity(&self) -> f32 {
+        self.params[1]
+    }
+
+    /// True when this window's opaque client surface covers every pixel of
+    /// `target_rect` at full `surface_opacity`, so `window_glass_flat` never
+    /// samples `frost_texture` and reduces to `SliceSimple` / `SliceSimpleOpaque`.
+    pub(super) fn opaque_surface_covers(
+        &self,
+        surface: [f32; 4],
+        target_rect: [i32; 4],
+        target: (u32, u32),
+    ) -> bool {
+        self.params[2] >= 1.0 - 1e-4
+            && self
+                .covered(surface, target)
+                .is_some_and(|cov| pixels_contain(cov, target_rect))
+    }
+
     /// Target pixels of `rect` (the draw's local frame), as the corners
     /// the vertex shader places; None when the draw projects them.
     fn target_rect(&self, rect: [f32; 4], size: (u32, u32)) -> Option<[f32; 4]> {
@@ -480,6 +618,185 @@ impl Draw {
             limits: self.limits,
             opacity: self.params[1],
         }
+    }
+
+    /// Integer target-pixel rectangle strictly inside an ungraded, axis-aligned
+    /// standalone `KIND_WINDOW` (e.g. Recents app cards, rounded windows) or
+    /// clipped `KIND_TEXTURE` / `KIND_SLICE` draw, where `compose_single.frag`
+    /// reduces identically to `slice_simple.frag` (one textureLod, zero SSBO,
+    /// zero SDF, zero clip loops, and blending disabled when opaque). Returns
+    /// `(interior_target_rect, pass)` so up to four thin border strips can run
+    /// `compose_single`.
+    pub(super) fn simple_interior_rect(
+        &self,
+        clips: &[ClipRecord],
+        scene_from_target: Option<&[[f32; 4]; 3]>,
+        target: (u32, u32),
+    ) -> Option<([i32; 4], SliceSimplePass)> {
+        if self.params[3] != 0.0
+            || self.ndc[2][0] != 0.0
+            || self.ndc[2][1] != 0.0
+            || self.ndc[2][2] <= 0.0
+        {
+            return None;
+        }
+        let (mut l, mut t, mut r, mut b, pass, check_coverage) = match self.flags[0] {
+            KIND_WINDOW => {
+                if self.flags[2] != 1 {
+                    return None;
+                }
+                let mut wl = self.window[0].max(self.content[0]);
+                let mut wt = self.window[1].max(self.content[1]);
+                let mut wr = self.window[2].min(self.content[2]);
+                let mut wb = self.window[3].min(self.content[3]);
+                if self.uv_x[1] == 0.0 && self.uv_y[0] == 0.0 {
+                    if self.uv_x[0] == 0.0 || self.uv_y[1] == 0.0 {
+                        return None;
+                    }
+                    let lx0 = (self.coverage[0] - self.uv_x[2]) / self.uv_x[0];
+                    let lx1 = (self.coverage[2] - self.uv_x[2]) / self.uv_x[0];
+                    let ly0 = (self.coverage[1] - self.uv_y[2]) / self.uv_y[1];
+                    let ly1 = (self.coverage[3] - self.uv_y[2]) / self.uv_y[1];
+                    wl = wl.max(lx0.min(lx1));
+                    wr = wr.min(lx0.max(lx1));
+                    wt = wt.max(ly0.min(ly1));
+                    wb = wb.min(ly0.max(ly1));
+                } else if self.uv_x[0] == 0.0 && self.uv_y[1] == 0.0 {
+                    if self.uv_x[1] == 0.0 || self.uv_y[0] == 0.0 {
+                        return None;
+                    }
+                    let ly0 = (self.coverage[0] - self.uv_x[2]) / self.uv_x[1];
+                    let ly1 = (self.coverage[2] - self.uv_x[2]) / self.uv_x[1];
+                    let lx0 = (self.coverage[1] - self.uv_y[2]) / self.uv_y[0];
+                    let lx1 = (self.coverage[3] - self.uv_y[2]) / self.uv_y[0];
+                    wl = wl.max(lx0.min(lx1));
+                    wr = wr.min(lx0.max(lx1));
+                    wt = wt.max(ly0.min(ly1));
+                    wb = wb.min(ly0.max(ly1));
+                } else {
+                    return None;
+                }
+                wl = wl.max(self.quad[0]);
+                wt = wt.max(self.quad[1]);
+                wr = wr.min(self.quad[2]);
+                wb = wb.min(self.quad[3]);
+                if wr <= wl || wb <= wt {
+                    return None;
+                }
+                let radius = self.params[0].max(0.0);
+                let win_rect = if radius == 0.0 {
+                    self.covered([wl, wt, wr, wb], target)?
+                } else {
+                    let a = self.covered([wl + radius, wt, wr - radius, wb], target);
+                    let b_r = self.covered([wl, wt + radius, wr, wb - radius], target);
+                    let area = |r: Option<[i32; 4]>| {
+                        r.map_or(0i64, |[x0, y0, x1, y1]| (x1 - x0) as i64 * (y1 - y0) as i64)
+                    };
+                    match (a, b_r) {
+                        (Some(ra), Some(rb)) if area(Some(rb)) > area(Some(ra)) => rb,
+                        (Some(ra), _) => ra,
+                        (None, Some(rb)) => rb,
+                        (None, None) => return None,
+                    }
+                };
+                // Inset by 2 target pixels so windowCoverage's 1-pixel AA band
+                // never touches the interior scissor rectangle.
+                let l = (win_rect[0] + 2).max(0) as f32;
+                let t = (win_rect[1] + 2).max(0) as f32;
+                let r = (win_rect[2] - 2).min(target.0 as i32) as f32;
+                let b = (win_rect[3] - 2).min(target.1 as i32) as f32;
+                if r <= l || b <= t {
+                    return None;
+                }
+                (
+                    l,
+                    t,
+                    r,
+                    b,
+                    SliceSimplePass {
+                        limits: self.limits,
+                        opacity: self.params[2] * self.params[1],
+                    },
+                    true,
+                )
+            }
+            KIND_TEXTURE | KIND_SLICE => {
+                if self.flags[1] == 0 || self.flags[2] != 0 || self.strip[2] > self.strip[0] {
+                    return None;
+                }
+                let cov = self.covered(self.quad, target)?;
+                let l = cov[0].max(0) as f32;
+                let t = cov[1].max(0) as f32;
+                let r = cov[2].min(target.0 as i32) as f32;
+                let b = cov[3].min(target.1 as i32) as f32;
+                if r <= l || b <= t {
+                    return None;
+                }
+                (l, t, r, b, self.slice_simple_pass(), false)
+            }
+            _ => return None,
+        };
+        if self.flags[1] > 0 {
+            let sft = scene_from_target?;
+            [l, t, r, b] = shrink_rect_by_clips(
+                [l, t, r, b],
+                sft,
+                ClipSpan {
+                    first: self.clip_first,
+                    count: self.flags[1],
+                },
+                clips,
+            )?;
+        }
+        let left = l.ceil() as i32;
+        let top = t.ceil() as i32;
+        let right = r.floor() as i32;
+        let bottom = b.floor() as i32;
+        let w = right - left;
+        let h = bottom - top;
+        if w <= 0 || h <= 0 || (w as i64) * (h as i64) < 32 * 32 {
+            return None;
+        }
+        if check_coverage {
+            let (tw, th) = (target.0 as f32, target.1 as f32);
+            let [nx, ny, nw] = self.ndc;
+            let to_local = |tx: f32, ty: f32| -> Option<(f32, f32)> {
+                let ndc_x = (2.0 * tx / tw - 1.0) * nw[2];
+                let ndc_y = (1.0 - 2.0 * ty / th) * nw[2];
+                if nx[1] == 0.0 && ny[0] == 0.0 {
+                    if nx[0] == 0.0 || ny[1] == 0.0 {
+                        return None;
+                    }
+                    Some(((ndc_x - nx[2]) / nx[0], (ndc_y - ny[2]) / ny[1]))
+                } else if nx[0] == 0.0 && ny[1] == 0.0 {
+                    if nx[1] == 0.0 || ny[0] == 0.0 {
+                        return None;
+                    }
+                    Some(((ndc_y - ny[2]) / ny[0], (ndc_x - nx[2]) / nx[1]))
+                } else {
+                    None
+                }
+            };
+            let corners = [
+                (left as f32 + 0.5, top as f32 + 0.5),
+                (right as f32 - 0.5, top as f32 + 0.5),
+                (left as f32 + 0.5, bottom as f32 - 0.5),
+                (right as f32 - 0.5, bottom as f32 - 0.5),
+            ];
+            for (tx, ty) in corners {
+                let (lx, ly) = to_local(tx, ty)?;
+                let u = self.uv_x[0] * lx + self.uv_x[1] * ly + self.uv_x[2];
+                let v = self.uv_y[0] * lx + self.uv_y[1] * ly + self.uv_y[2];
+                if u < self.coverage[0]
+                    || u > self.coverage[2]
+                    || v < self.coverage[1]
+                    || v > self.coverage[3]
+                {
+                    return None;
+                }
+            }
+        }
+        Some(([left, top, right, bottom], pass))
     }
 
     /// Target-pixel rectangle strictly inside an axis-aligned simple slice that
@@ -1748,7 +2065,7 @@ const _: () = assert!(std::mem::size_of::<Glass>() == 448);
 #[derive(Clone, Copy)]
 pub(super) struct SliceSimplePass {
     limits: [f32; 4],
-    opacity: f32,
+    pub(super) opacity: f32,
 }
 
 const _: () = assert!(std::mem::size_of::<SliceSimplePass>() == 20);
@@ -2253,7 +2570,7 @@ impl Glass {
         let bottom = b.floor() as i32;
         let w = right - left;
         let h = bottom - top;
-        if w <= 0 || h <= 0 || (w as i64) * (h as i64) < 64 * 64 {
+        if w <= 0 || h <= 0 || (w as i64) * (h as i64) < 32 * 32 {
             return None;
         }
         Some([left, top, right, bottom])
@@ -3385,9 +3702,10 @@ impl TexQuad {
         }
     }
 
-    /// `drawText[blur_mask]`: expands destination quad and UV mapping by
-    /// `ceil(3 * sigma)` while clamping atlas sampling to `atlas_bounds` so
-    /// neighboring glyphs never bleed into the shadow.
+    /// `drawText[blur_mask]`: expands destination quad and UV mapping to the
+    /// exact kernel reach of `direct_tex_blur.vert` (`3 * clamp(sigma * 0.62,
+    /// 0.75, 3.0) + 0.5` atlas texels, capped at `3 * sigma`), while clamping
+    /// atlas sampling to `atlas_bounds` so neighboring glyphs never bleed.
     pub(super) fn glyph_blur(
         dst: [f32; 4],
         atlas_bounds: [f32; 4],
@@ -3398,13 +3716,16 @@ impl TexQuad {
     ) -> Self {
         let tw = (atlas_size.0.max(1)) as f32;
         let th = (atlas_size.1.max(1)) as f32;
-        let pad = (blur_sigma * 3.0).ceil().max(1.0);
+        let step_px = (blur_sigma.max(0.25) * 0.62).clamp(0.75, 3.0);
+        let reach_texels = (3.0 * step_px + 0.5).min((blur_sigma * 3.0).max(1.0));
         let dw = (dst[2] - dst[0]).max(1e-4);
         let dh = (dst[3] - dst[1]).max(1e-4);
-        let sw = atlas_bounds[2] - atlas_bounds[0];
-        let sh = atlas_bounds[3] - atlas_bounds[1];
-        let pad_u = pad * (sw / dw) / tw;
-        let pad_v = pad * (sh / dh) / th;
+        let sw = (atlas_bounds[2] - atlas_bounds[0]).max(1e-4);
+        let sh = (atlas_bounds[3] - atlas_bounds[1]).max(1e-4);
+        let pad_x = (reach_texels * (dw / sw)).ceil().max(1.0);
+        let pad_y = (reach_texels * (dh / sh)).ceil().max(1.0);
+        let pad_u = pad_x * (sw / dw) / tw;
+        let pad_v = pad_y * (sh / dh) / th;
         let uv_rect = [
             atlas_bounds[0] / tw - pad_u,
             atlas_bounds[1] / th - pad_v,
@@ -3420,7 +3741,7 @@ impl TexQuad {
             atlas_bounds[3] / th,
         ];
         Self {
-            quad: [dst[0] - pad, dst[1] - pad, dst[2] + pad, dst[3] + pad],
+            quad: [dst[0] - pad_x, dst[1] - pad_y, dst[2] + pad_x, dst[3] + pad_y],
             uv_rect,
             uv_limits,
             color: premultiply_rgba(rgba),

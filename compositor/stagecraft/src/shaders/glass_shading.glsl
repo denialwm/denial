@@ -123,17 +123,17 @@ mediump vec3 highlightColor(mediump vec3 background) {
   return mix(vec3(1.0), colored, influence);
 }
 
-mediump vec3 rimLight(vec3 normal, float signed_distance, float thickness,
+mediump vec3 rimLight(mediump vec3 normal, float signed_distance, float thickness,
                       float height, mediump vec3 background) {
-  const float shape = clamp((1.0 - height / thickness) * 1.111, 0.0, 1.0);
-  const float thick = clamp((thickness - 5.0) * 0.5, 0.0, 1.0);
-  const float rim_position = signed_distance / GLASS.rim_width;
-  const float rim = 1.0 / (1.0 + GLASS.rim_falloff * rim_position * rim_position);
+  const mediump float shape = clamp((1.0 - float(height / thickness)) * 1.111, 0.0, 1.0);
+  const mediump float thick = clamp((thickness - 5.0) * 0.5, 0.0, 1.0);
+  const mediump float rim_position = signed_distance / GLASS.rim_width;
+  const mediump float rim = 1.0 / (1.0 + GLASS.rim_falloff * rim_position * rim_position);
   if (shape < 0.01 || thick < 0.01 || rim < 0.01 ||
       GLASS.light_intensity < 0.01 || GLASS.edge_strength < 0.01) {
     return vec3(0.0);
   }
-  const vec2 light = GLASS.half_size_light.zw;
+  const mediump vec2 light = GLASS.half_size_light.zw;
   const mediump float influence = max(0.0, dot(normal.xy, light)) +
                                   max(0.0, dot(normal.xy, -light)) *
                                       GLASS.opposite_light_strength;
@@ -186,15 +186,15 @@ mediump vec4 glass(vec2 target) {
   if (signed_distance <= -bevel) {
     return shadeInterior(sampleFrost(target)) * coverage;
   }
-  const float slope = clamp((bevel + signed_distance) / bevel, 0.0, 1.0) *
-                      normal_confidence;
-  const vec3 normal = normalize(vec3(outward_normal * slope / GLASS.bevel_width_scale,
-                                     sqrt(max(0.0, 1.0 - slope * slope))));
+  const mediump float slope = clamp((bevel + signed_distance) / bevel, 0.0, 1.0) *
+                              normal_confidence;
+  const mediump vec3 normal = normalize(vec3(outward_normal * (slope / GLASS.bevel_width_scale),
+                                             sqrt(max(0.0, 1.0 - slope * slope))));
   const float height = glassHeight(signed_distance / GLASS.bevel_width_scale, thickness);
-  const vec3 ray = refract(vec3(0.0, 0.0, -1.0), normal,
-                           1.0 / max(GLASS.refractive_index, 1.0));
-  const vec2 displacement = ray.xy * ((height + thickness * 8.0) /
-                                      max(0.001, abs(ray.z))) *
+  const mediump vec3 ray = refract(vec3(0.0, 0.0, -1.0), normal,
+                                   1.0 / max(GLASS.refractive_index, 1.0));
+  const vec2 displacement = vec2(ray.xy) * ((height + thickness * 8.0) /
+                                            max(0.001, abs(float(ray.z)))) *
                             GLASS.refraction_depth_scale;
   const mediump vec4 green = sampleFrost(target + displacement);
   mediump vec3 rgb = straightRgb(green);

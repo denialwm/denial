@@ -24,11 +24,11 @@ layout(location = 5) flat in mediump vec4 v_weights;
 layout(location = 6) flat in uvec4 v_clip_flags;
 layout(location = 0) out mediump vec4 frag_color;
 
-mediump float sampleMask(vec2 uv, vec4 lim, bool use_alpha) {
-  if (uv.x < lim.x || uv.x > lim.z || uv.y < lim.y || uv.y > lim.w) {
+mediump float sampleMaskX(float x, float y, vec2 lim_x, bool use_alpha) {
+  if (x < lim_x.x || x > lim_x.y) {
     return 0.0;
   }
-  const mediump vec4 s = textureLod(tex_sampler, uv, 0.0);
+  const mediump vec4 s = textureLod(tex_sampler, vec2(x, y), 0.0);
   return use_alpha ? s.a : s.r;
 }
 
@@ -36,33 +36,36 @@ mediump float row7(float y, float sx, mediump vec4 w, vec4 lim, bool use_alpha) 
   if (y < lim.y || y > lim.w) {
     return 0.0;
   }
-  return w.w * (sampleMask(vec2(v_uv.x - 3.0 * sx, y), lim, use_alpha) +
-                sampleMask(vec2(v_uv.x + 3.0 * sx, y), lim, use_alpha)) +
-         w.z * (sampleMask(vec2(v_uv.x - 2.0 * sx, y), lim, use_alpha) +
-                sampleMask(vec2(v_uv.x + 2.0 * sx, y), lim, use_alpha)) +
-         w.y * (sampleMask(vec2(v_uv.x - sx, y), lim, use_alpha) +
-                sampleMask(vec2(v_uv.x + sx, y), lim, use_alpha)) +
-         w.x * sampleMask(vec2(v_uv.x, y), lim, use_alpha);
+  const vec2 lx = lim.xz;
+  return w.w * (sampleMaskX(v_uv.x - 3.0 * sx, y, lx, use_alpha) +
+                sampleMaskX(v_uv.x + 3.0 * sx, y, lx, use_alpha)) +
+         w.z * (sampleMaskX(v_uv.x - 2.0 * sx, y, lx, use_alpha) +
+                sampleMaskX(v_uv.x + 2.0 * sx, y, lx, use_alpha)) +
+         w.y * (sampleMaskX(v_uv.x - sx, y, lx, use_alpha) +
+                sampleMaskX(v_uv.x + sx, y, lx, use_alpha)) +
+         w.x * sampleMaskX(v_uv.x, y, lx, use_alpha);
 }
 
 mediump float row5(float y, float sx, mediump vec4 w, vec4 lim, bool use_alpha) {
   if (y < lim.y || y > lim.w) {
     return 0.0;
   }
-  return w.z * (sampleMask(vec2(v_uv.x - 2.0 * sx, y), lim, use_alpha) +
-                sampleMask(vec2(v_uv.x + 2.0 * sx, y), lim, use_alpha)) +
-         w.y * (sampleMask(vec2(v_uv.x - sx, y), lim, use_alpha) +
-                sampleMask(vec2(v_uv.x + sx, y), lim, use_alpha)) +
-         w.x * sampleMask(vec2(v_uv.x, y), lim, use_alpha);
+  const vec2 lx = lim.xz;
+  return w.z * (sampleMaskX(v_uv.x - 2.0 * sx, y, lx, use_alpha) +
+                sampleMaskX(v_uv.x + 2.0 * sx, y, lx, use_alpha)) +
+         w.y * (sampleMaskX(v_uv.x - sx, y, lx, use_alpha) +
+                sampleMaskX(v_uv.x + sx, y, lx, use_alpha)) +
+         w.x * sampleMaskX(v_uv.x, y, lx, use_alpha);
 }
 
 mediump float row3(float y, float sx, mediump vec4 w, vec4 lim, bool use_alpha) {
   if (y < lim.y || y > lim.w) {
     return 0.0;
   }
-  return w.y * (sampleMask(vec2(v_uv.x - sx, y), lim, use_alpha) +
-                sampleMask(vec2(v_uv.x + sx, y), lim, use_alpha)) +
-         w.x * sampleMask(vec2(v_uv.x, y), lim, use_alpha);
+  const vec2 lx = lim.xz;
+  return w.y * (sampleMaskX(v_uv.x - sx, y, lx, use_alpha) +
+                sampleMaskX(v_uv.x + sx, y, lx, use_alpha)) +
+         w.x * sampleMaskX(v_uv.x, y, lx, use_alpha);
 }
 
 void main() {
@@ -74,10 +77,14 @@ void main() {
   }
 #endif
 
-  const bool use_alpha = v_clip_flags.z != 0u;
   const vec4 lim = v_limits;
   const float sx = v_step_uv.x;
   const float sy = v_step_uv.y;
+  if (v_uv.x + 3.0 * sx < lim.x || v_uv.x - 3.0 * sx > lim.z ||
+      v_uv.y + 3.0 * sy < lim.y || v_uv.y - 3.0 * sy > lim.w) {
+    discard;
+  }
+  const bool use_alpha = v_clip_flags.z != 0u;
   const mediump vec4 w = v_weights;
 
   const mediump float acc =
