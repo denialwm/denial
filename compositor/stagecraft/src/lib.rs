@@ -667,6 +667,81 @@ impl Tally {
         self.slices_rewritten += u64::from(staged.slices_rewritten);
         self.engine_frames += u64::from(staged.scene_revision & ENGINE_COMPOSED != 0);
         self.vulkan_frames += 1;
+        static FRAME_LOG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *FRAME_LOG.get_or_init(|| {
+            std::env::var_os("DENIAL_STAGECRAFT_FRAME_LOG")
+                .is_some_and(|v| !v.is_empty() && v != "0")
+        }) {
+            let mut mats = 0u32;
+            let mut fresh = 0u32;
+            let mut flat_g = 0u32;
+            let mut full_g = 0u32;
+            let mut fresh_desc: Vec<String> = Vec::new();
+            for step in &staged.steps {
+                if let Step::Material(m) = step {
+                    mats += 1;
+                    let g = &staged.glasses[m.record as usize];
+                    if g.is_plain_flat()
+                        || g.flat_interior_rect_with_edges(&staged.clips, &staged.edges)
+                            .is_some()
+                    {
+                        flat_g += 1;
+                    } else {
+                        full_g += 1;
+                    }
+                    if m.fresh {
+                        fresh += 1;
+                        let (w, h) = m.plan.region_size();
+                        let gid = staged
+                            .backdrop_groups
+                            .get(m.record as usize)
+                            .copied()
+                            .flatten()
+                            .unwrap_or(-1);
+                        fresh_desc.push(format!(
+                            "r{}:g{}:h{}:{}x{}:s{:.1}",
+                            m.record, gid, m.plan.halvings, w, h, m.plan.raw_sigma[0]
+                        ));
+                    }
+                }
+            }
+            if fresh > 0 || mats > 2 || staged.slices_rewritten > 0 {
+                let mut sh_rect = 0u32;
+                let mut sh_path = 0u32;
+                let mut sh_other = 0u32;
+                for sh in &staged.shapes {
+                    if sh.flags[0] == record::SHAPE_KIND_PATH {
+                        sh_path += 1;
+                    } else if sh.flags[0] == record::SHAPE_KIND_RRECT
+                        && sh.flags[1] == 0
+                        && sh.flags[2] == 0
+                        && sh.params0[0] <= 0.0
+                        && sh.radii_top == [0.0; 4]
+                        && sh.radii_bottom == [0.0; 4]
+                    {
+                        sh_rect += 1;
+                    } else {
+                        sh_other += 1;
+                    }
+                }
+                tracing::info!(
+                    frame = self.vulkan_frames,
+                    redrawn_pct = format!("{:.0}", 100.0 * pixels as f64 / whole.max(1) as f64),
+                    mats,
+                    flat_g,
+                    full_g,
+                    fresh,
+                    why = format!("{:?}", staged.remade_why),
+                    frosts = fresh_desc.join(","),
+                    sh_rect,
+                    sh_path,
+                    sh_other,
+                    tex = staged.tex_quads.len(),
+                    slices = staged.slices_rewritten,
+                    "stagecraft_frame"
+                );
+            }
+        }
         self.log(gpu, pool);
     }
 
