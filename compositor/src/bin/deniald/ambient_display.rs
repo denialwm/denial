@@ -414,6 +414,11 @@ fn power_off_to_hold(
     scanouts: &[Scanout],
     events: &mut RuntimeState,
 ) -> Option<(OutputId, bool)> {
+    // Load the profile once at startup so a panel switch left set by a
+    // previous session (such as a restart during AOD) is cleared immediately.
+    if events.ambient_display.profile.is_none() {
+        let _ = events.ambient_display.profile();
+    }
     if !events
         .output_power_requests
         .values()
