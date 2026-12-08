@@ -1070,7 +1070,8 @@ bool _desktopPlacementHasSameSceneStructure(
   if (identical(left, right)) {
     return true;
   }
-  final livePlacementOnly = left.dragging && right.dragging;
+  final livePlacementOnly =
+      (left.dragging && right.dragging) || (left.resizing && right.resizing);
   return left.objectId == right.objectId &&
       (left.frame == right.frame || livePlacementOnly) &&
       left.z == right.z &&

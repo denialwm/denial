@@ -1,4 +1,5 @@
 use std::error::Error;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::os::fd::{AsFd, OwnedFd};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -581,12 +582,38 @@ struct OutputPipeline {
     /// On a variable refresh output, how long the panel may go without a new
     /// frame before Denial shows the current one again (`refresh_idle_vrr`).
     vrr_hold: Option<Duration>,
+    /// Backoff deadline after a transient EBUSY/EAGAIN/EINTR on an idle VRR repeat.
+    vrr_retry_at: Option<Instant>,
     /// When KMS last showed a frame here: a presented frame or an idle refresh.
     last_scanout_at: Instant,
 }
 
+impl OutputPipeline {
+    fn idle_vrr_eligible(&self) -> bool {
+        !self.powering_off
+            && self.wake_modeset.is_none()
+            && self.frames.in_flight.is_none()
+            && self.frames.ready.is_none()
+            // The refresh would show the output buffer, not the client's.
+            && self.scanning_direct.is_none()
+    }
+
+    fn next_vrr_refresh_at(&self) -> Option<Instant> {
+        if !self.idle_vrr_eligible() {
+            return None;
+        }
+        let due = self.last_scanout_at + self.vrr_hold?;
+        Some(match self.vrr_retry_at {
+            Some(retry_at) => due.max(retry_at),
+            None => due,
+        })
+    }
+}
+
 /// Room before the panel's longest wait, for the refresh to reach KMS.
 const VRR_HOLD_MARGIN: Duration = Duration::from_millis(2);
+/// Short backoff after a transient KMS busy error on an idle VRR repeat.
+const VRR_REFRESH_RETRY_BACKOFF: Duration = Duration::from_millis(2);
 /// The minimum assumed for a panel whose EDID states none.
 const VRR_FALLBACK_MINIMUM_HZ: u32 = 60;
 
@@ -1318,6 +1345,17 @@ impl OutputSchedulerAudit {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct CursorSyncSignature {
+    runtime_revision: (u64, bool, bool),
+    look_generation: u64,
+    look_present: bool,
+    correction_enabled: bool,
+    pipeline_count: usize,
+    pipelines_hash: u64,
+    touched_demand_hash: u64,
+}
+
 pub(super) struct OutputScheduler {
     volition: Volition,
     pipelines: Vec<OutputPipeline>,
@@ -1350,9 +1388,60 @@ pub(super) struct OutputScheduler {
     refresh_changes: Vec<(OutputId, Mode)>,
     /// Whether clients heard of the rates since this scheduler began.
     refresh_announced: bool,
+    /// Last settled cursor-sync inputs, to skip `plane_cursors()` when idle.
+    last_cursor_sync: Option<CursorSyncSignature>,
 }
 
 impl OutputScheduler {
+    fn cursor_sync_signature(
+        &self,
+        runtime: &FlutterRuntime,
+        pools: &OutputSwapchains,
+        events: &RuntimeState,
+        demand: &CaptureCursorDemand,
+    ) -> CursorSyncSignature {
+        let mut pipelines_hasher = DefaultHasher::new();
+        for pipe in &self.pipelines {
+            let id = pipe.output_id;
+            id.0.hash(&mut pipelines_hasher);
+            pipe.cursor.is_some().hash(&mut pipelines_hasher);
+            pipe.cursor
+                .as_ref()
+                .is_some_and(HardwareCursor::wanted)
+                .hash(&mut pipelines_hasher);
+            pipe.powering_off.hash(&mut pipelines_hasher);
+            pipe.wake_modeset.is_some().hash(&mut pipelines_hasher);
+            demand.wants_cursor(id).hash(&mut pipelines_hasher);
+            demand.wants_none(id).hash(&mut pipelines_hasher);
+            events
+                .fingerprint
+                .exclusive_for(id)
+                .hash(&mut pipelines_hasher);
+            crate::output_color::hdr_output(id)
+                .is_some()
+                .hash(&mut pipelines_hasher);
+            pools
+                .for_output(id)
+                .and_then(|pool| pool.plane_color.as_ref().map(|p| p.shows()))
+                .hash(&mut pipelines_hasher);
+        }
+        let mut touched_hasher = DefaultHasher::new();
+        for id in runtime.cursor_touched_outputs() {
+            id.0.hash(&mut touched_hasher);
+            demand.wants_cursor(id).hash(&mut touched_hasher);
+            demand.wants_none(id).hash(&mut touched_hasher);
+        }
+        CursorSyncSignature {
+            runtime_revision: runtime.cursor_sync_revision(),
+            look_generation: crate::output_color::desktop_lut_generation(),
+            look_present: crate::output_color::desktop_look_present(),
+            correction_enabled: crate::output_color::correction_enabled(),
+            pipeline_count: self.pipelines.len(),
+            pipelines_hash: pipelines_hasher.finish(),
+            touched_demand_hash: touched_hasher.finish(),
+        }
+    }
+
     /// Shows the cursor on the cursor plane of every output it touches, or on
     /// none: the scene draws it everywhere or nowhere. Across a seam each
     /// output places the same image partly beyond its edge.
@@ -1367,6 +1456,10 @@ impl OutputScheduler {
         events: &RuntimeState,
         demand: &CaptureCursorDemand,
     ) {
+        let signature = self.cursor_sync_signature(runtime, pools, events, demand);
+        if self.last_cursor_sync == Some(signature) && !self.cursor_pending() {
+            return;
+        }
         let sprites = runtime.plane_cursors();
         let eligible = |pipe: &OutputPipeline| {
             let id = pipe.output_id;
@@ -1426,12 +1519,18 @@ impl OutputScheduler {
             selected.clear();
         }
         let withhold = selected.is_empty() && {
-            let touched = runtime.cursor_outputs();
-            touched.iter().any(|id| demand.wants_none(*id))
-                && !touched.iter().any(|id| demand.wants_cursor(*id))
+            let mut wants_none = false;
+            let mut wants_cursor = false;
+            for id in runtime.cursor_touched_outputs() {
+                wants_none |= demand.wants_none(id);
+                wants_cursor |= demand.wants_cursor(id);
+            }
+            wants_none && !wants_cursor
         };
         runtime.select_cursor_planes(selected);
         runtime.withhold_cursor(withhold);
+        self.last_cursor_sync = (complete == all_eligible)
+            .then(|| self.cursor_sync_signature(runtime, pools, events, demand));
     }
 
     /// An idle variable refresh output shows its current frame again before
@@ -1444,17 +1543,10 @@ impl OutputScheduler {
         now: Instant,
     ) {
         for pipeline in &mut self.pipelines {
-            let Some(hold) = pipeline.vrr_hold else {
+            let Some(due) = pipeline.next_vrr_refresh_at() else {
                 continue;
             };
-            if pipeline.powering_off
-                || pipeline.wake_modeset.is_some()
-                || pipeline.frames.in_flight.is_some()
-                || pipeline.frames.ready.is_some()
-                // The refresh would show the output buffer, not the client's.
-                || pipeline.scanning_direct.is_some()
-                || now.saturating_duration_since(pipeline.last_scanout_at) < hold
-            {
+            if now < due {
                 continue;
             }
             let (Some(scanout), Some(framebuffer)) = (
@@ -1467,13 +1559,19 @@ impl OutputScheduler {
                 .request
                 .refresh(scanout.surface.device_fd().as_fd(), framebuffer, None)
             {
-                Ok(()) => pipeline.last_scanout_at = now,
+                Ok(()) => {
+                    pipeline.last_scanout_at = now;
+                    pipeline.vrr_retry_at = None;
+                }
                 // The previous refresh or a cursor update is still latching.
                 Err(error)
                     if matches!(
                         error.raw_os_error(),
                         Some(libc::EBUSY | libc::EAGAIN | libc::EINTR)
-                    ) => {}
+                    ) =>
+                {
+                    pipeline.vrr_retry_at = Some(now + VRR_REFRESH_RETRY_BACKOFF);
+                }
                 Err(error) => {
                     warn!(
                         output = scanout.output.name,
@@ -1481,6 +1579,7 @@ impl OutputScheduler {
                         "idle variable refresh repeat refused; the panel may fall below its range"
                     );
                     pipeline.vrr_hold = None;
+                    pipeline.vrr_retry_at = None;
                 }
             }
         }
@@ -1490,9 +1589,8 @@ impl OutputScheduler {
     pub(super) fn limit_vrr_refresh_timeout(&self, now: Instant, timeout: Duration) -> Duration {
         self.pipelines
             .iter()
-            .filter(|pipeline| !pipeline.powering_off && pipeline.wake_modeset.is_none())
             .filter_map(|pipeline| {
-                let due = pipeline.last_scanout_at + pipeline.vrr_hold?;
+                let due = pipeline.next_vrr_refresh_at()?;
                 Some(due.saturating_duration_since(now))
             })
             .fold(timeout, Duration::min)
@@ -1547,6 +1645,7 @@ impl OutputScheduler {
         });
         if flipped {
             p.last_scanout_at = now;
+            p.vrr_retry_at = None;
         }
     }
     pub(super) fn cursor_pending(&self) -> bool {
@@ -1599,6 +1698,7 @@ impl OutputScheduler {
                     last_presented_edge: None,
                     vrr: scanout.output.vrr_enabled,
                     vrr_hold: vrr_hold(scanout),
+                    vrr_retry_at: None,
                     last_scanout_at: Instant::now(),
                 })
             })
@@ -1688,6 +1788,7 @@ impl OutputScheduler {
             refresh_probed,
             refresh_changes: Vec::new(),
             refresh_announced: false,
+            last_cursor_sync: None,
         })
     }
 
@@ -2046,6 +2147,7 @@ impl OutputScheduler {
                     runtime.release_output(p.output_id, id.frame)?;
                     if !direct {
                         runtime.select_cursor_planes(Vec::new());
+                        self.last_cursor_sync = None;
                     }
                 }
                 volition::Event::Stalled(failure) => {
@@ -2514,6 +2616,30 @@ impl OutputScheduler {
         })
     }
 
+    /// Whether `output` must submit a KMS flip even if its composed scene
+    /// reports empty frame damage (e.g. wake/modeset, cursor-mode transition,
+    /// leaving direct scanout, or pending seamless refresh switch).
+    pub(super) fn output_must_present(&self, output: OutputId, cursor: FrameCursor) -> bool {
+        let Some(pipeline) = self
+            .pipelines
+            .iter()
+            .find(|pipeline| pipeline.output_id == output)
+        else {
+            return true;
+        };
+        if pipeline.powering_off
+            || pipeline.wake_modeset.is_some()
+            || pipeline.wake_frame_pending
+            || pipeline.scanning_direct.is_some()
+            || pipeline.scanning_cursor != cursor
+        {
+            return true;
+        }
+        self.refresh
+            .iter()
+            .any(|(id, switch)| *id == output && switch.pending())
+    }
+
     /// A frame already completed by Flutter must always be drained when an
     /// output disappeared or entered power-off, so its buffer can be released.
     /// Active outputs accept it only when their unique Ready slot is empty.
@@ -2600,6 +2726,7 @@ impl OutputScheduler {
             pipeline.scanning_direct = presented.direct;
             pipeline.scanning_cursor = presented.request.cursor;
             pipeline.last_scanout_at = Instant::now();
+            pipeline.vrr_retry_at = None;
             if let Err(error) = runtime.release_output(pipeline.output_id, released) {
                 processing_error = Some(error);
                 break;
@@ -2853,6 +2980,7 @@ impl OutputScheduler {
             return Ok(false);
         };
         pipeline.powering_off = true;
+        self.last_cursor_sync = None;
         if let Some(ready) = pipeline.frames.take_ready() {
             let fences = self
                 .ready_fences
@@ -2875,6 +3003,7 @@ impl OutputScheduler {
             .find(|pipeline| scanouts[pipeline.scanout_index].output.id == output)
         {
             pipeline.powering_off = false;
+            self.last_cursor_sync = None;
         }
     }
 
@@ -2921,6 +3050,7 @@ impl OutputScheduler {
             discard_ready_frame(runtime, output, &mut fences.slots, ready)?;
         }
         self.parked.push((output, pipeline.scanning));
+        self.last_cursor_sync = None;
         Ok(())
     }
 
@@ -3019,8 +3149,10 @@ impl OutputScheduler {
             last_presented_edge: None,
             vrr: output.output.vrr_enabled,
             vrr_hold: vrr_hold(output),
+            vrr_retry_at: None,
             last_scanout_at: Instant::now(),
         });
+        self.last_cursor_sync = None;
         let _ = runtime;
         Ok(())
     }
@@ -3200,6 +3332,7 @@ mod submit_lead_tests {
                 lock_frame_token: 0,
                 fingerprint_epoch: 0,
                 cursor: FrameCursor::Absent,
+                must_present: true,
             },
             submitted_at: deadline,
             feedback: Vec::new(),

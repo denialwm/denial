@@ -368,7 +368,7 @@ mod wallpaper_status_tests {
 
 /// A mapped desktop background supplied by a Wayland client. This can be a
 /// still-image client too; the protocol deliberately does not claim animation.
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 struct WallpaperSurface {
     monitor_id: i64,
     app_id: String,
@@ -439,7 +439,7 @@ impl OutputControlPublisher {
             .snapshot
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let surfaces = windows
+        let surfaces: Vec<WallpaperSurface> = windows
             .iter()
             .filter(|window| {
                 let output_size = outputs
@@ -459,6 +459,16 @@ impl OutputControlPublisher {
                 app_id: window.app_id.clone(),
             })
             .collect();
+        drop(outputs);
+        {
+            let current = self
+                .wallpaper
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if current.as_deref() == Some(surfaces.as_slice()) {
+                return;
+            }
+        }
         *self
             .wallpaper
             .write()

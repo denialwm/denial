@@ -16,6 +16,20 @@ pub(crate) struct RuntimeRenderOutput {
 }
 
 impl RuntimeRenderOutput {
+    pub(crate) fn contains(self, x: f64, y: f64) -> bool {
+        x >= self.logical_x
+            && y >= self.logical_y
+            && x < self.logical_x + self.logical_width
+            && y < self.logical_y + self.logical_height
+    }
+
+    pub(crate) fn contains_inclusive(self, x: f64, y: f64) -> bool {
+        x >= self.logical_x
+            && y >= self.logical_y
+            && x <= self.logical_x + self.logical_width
+            && y <= self.logical_y + self.logical_height
+    }
+
     pub(crate) fn intersects(self, x: f64, y: f64, width: f64, height: f64) -> bool {
         width > 0.0
             && height > 0.0

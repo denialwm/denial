@@ -40,6 +40,11 @@ impl WaylandFrontend {
             self.pending_frame_callback_windows.remove(&icon.id());
             self.pending_drag_frame_callback_roots.insert(icon.id());
         }
+        if self.cursor_output.is_some()
+            && let CursorImageStatus::Surface(surface) = &self.cursor_status
+        {
+            self.leave_cursor_surface(surface);
+        }
         self.cursor_output = None;
         self.cursor_output_scale = None;
         self.pending_cursor_state = Some(self.resolved_client_cursor_publication());
@@ -60,6 +65,8 @@ impl WaylandFrontend {
         if let Some(icon) = self.drag_icon.take() {
             self.leave_cursor_surface(&icon);
         }
+        self.cursor_output = None;
+        self.cursor_output_scale = None;
         self.client_drag_active = false;
         self.pending_drag_icon = true;
         self.set_clipboard_drag_active(false);
@@ -405,6 +412,12 @@ impl WaylandFrontend {
             self.pending_cursor_buffer_surface_ids.clear();
             self.published_cursor_state = None;
             self.pending_cursor_state = Some(publication);
+            if !self.pending_cursor_metadata
+                && self.cursor_output.is_some()
+                && let CursorImageStatus::Surface(surface) = &self.cursor_status
+            {
+                self.leave_cursor_surface(surface);
+            }
             self.cursor_output = None;
             self.cursor_output_scale = None;
             self.update_cursor_output_membership();
@@ -563,14 +576,15 @@ impl WaylandFrontend {
 
     #[cfg(feature = "flutter")]
     pub(super) fn update_cursor_output_membership(&mut self) {
-        let cursor_surface = match self.resolved_client_cursor_publication() {
-            CursorPublication::Surface(surface)
-                if self.pointer_cursor_visible
-                    && matches!(self.routed_pointer_target, RoutedPointerTarget::Client(_)) =>
-            {
-                Some(surface)
+        let cursor_surface = if self.pointer_cursor_visible
+            && matches!(self.routed_pointer_target, RoutedPointerTarget::Client(_))
+        {
+            match self.resolved_client_cursor_publication() {
+                CursorPublication::Surface(surface) => Some(surface),
+                _ => None,
             }
-            _ => None,
+        } else {
+            None
         };
         let pointer = Point::from((
             self.pointer_location.x.floor() as i32,
@@ -586,10 +600,7 @@ impl WaylandFrontend {
         let next_output = next_output_entry.map(|entry| entry.id);
         let next_output_scale =
             next_output_entry.map(|entry| entry.output.current_scale().fractional_scale());
-        if self.cursor_output == next_output
-            && self.cursor_output_scale == next_output_scale
-            && (cursor_surface.is_some() || self.drag_icon.is_some())
-        {
+        if self.cursor_output == next_output && self.cursor_output_scale == next_output_scale {
             return;
         }
         self.cursor_output = next_output;

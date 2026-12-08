@@ -100,31 +100,64 @@ impl WireBridge {
     }
 
     /// Leaves out each window that is invalid on its own, so one client's
-    /// bad surface cannot stop the session. Whole-list errors (counts,
-    /// surfaces shared between windows) still fail the update.
-    fn drop_invalid_windows(&mut self, windows: &mut Vec<WindowDescription>) {
-        let mut window_surface_ids = HashSet::new();
+    /// bad surface cannot stop the session, and checks whole-list invariants
+    /// (counts, surfaces shared between windows) in the same pass.
+    fn drop_invalid_and_validate_windows(
+        &mut self,
+        windows: &mut Vec<WindowDescription>,
+    ) -> Result<(), WireError> {
+        self.snapshot_surface_ids_scratch.clear();
+        let mut surface_count = 0usize;
+        let mut whole_list_error = None;
         let mut rejected = Vec::new();
-        windows.retain(
-            |window| match validate_window(window, &mut window_surface_ids) {
-                Ok(()) => true,
-                Err(error) => {
-                    if !self.rejected_window_ids.contains(&window.window_id) {
-                        tracing::warn!(
-                            %error,
-                            window_id = window.window_id,
-                            app_id = window.app_id.as_str(),
-                            width = window.width,
-                            height = window.height,
-                            "left an invalid window out of the shell snapshot"
-                        );
+        let window_surface_ids = &mut self.window_surface_ids_scratch;
+        let snapshot_surface_ids = &mut self.snapshot_surface_ids_scratch;
+        let previously_rejected = &self.rejected_window_ids;
+        windows.retain(|window| match validate_window(window, window_surface_ids) {
+            Ok(()) => {
+                if whole_list_error.is_none() {
+                    match surface_count.checked_add(window.surfaces.len()) {
+                        Some(next) if next <= MAX_SURFACES => {
+                            surface_count = next;
+                            snapshot_surface_ids.reserve(window.surfaces.len());
+                            if window
+                                .surfaces
+                                .iter()
+                                .any(|surface| !snapshot_surface_ids.insert(surface.surface_id))
+                            {
+                                whole_list_error = Some(WireError::Identity);
+                            }
+                        }
+                        _ => {
+                            whole_list_error = Some(WireError::Count);
+                        }
                     }
-                    rejected.push(window.window_id);
-                    false
                 }
-            },
-        );
+                true
+            }
+            Err(error) => {
+                if !previously_rejected.contains(&window.window_id) {
+                    tracing::warn!(
+                        %error,
+                        window_id = window.window_id,
+                        app_id = window.app_id.as_str(),
+                        width = window.width,
+                        height = window.height,
+                        "left an invalid window out of the shell snapshot"
+                    );
+                }
+                rejected.push(window.window_id);
+                false
+            }
+        });
         self.rejected_window_ids = rejected;
+        if windows.len() > MAX_WINDOWS {
+            return Err(WireError::Count);
+        }
+        if let Some(error) = whole_list_error {
+            return Err(error);
+        }
+        Ok(())
     }
 
     /// Updates the authoritative snapshot and returns the displaced storage.
@@ -143,17 +176,20 @@ impl WireBridge {
         if self.windows_revision == Some(revision) {
             return Ok((None, windows));
         }
-        self.drop_invalid_windows(&mut windows);
-        let next_restored_window_ids = windows
-            .iter()
-            .filter(|window| !window.content_kind.is_layer_shell())
-            .filter_map(|window| {
-                restored_window_ids
-                    .contains(&window.window_id)
-                    .then_some(window.window_id)
-            })
-            .collect::<Vec<_>>();
-        validate_windows(&windows)?;
+        self.drop_invalid_and_validate_windows(&mut windows)?;
+        let next_restored_window_ids = if restored_window_ids.is_empty() {
+            Vec::new()
+        } else {
+            windows
+                .iter()
+                .filter(|window| !window.content_kind.is_layer_shell())
+                .filter_map(|window| {
+                    restored_window_ids
+                        .contains(&window.window_id)
+                        .then_some(window.window_id)
+                })
+                .collect::<Vec<_>>()
+        };
         // Metadata invalidation is conservative (e.g. surface-tree commits).
         // Do not wake Dart for a snapshot that is byte-for-byte equivalent in
         // meaning. Texture generations travel independently of this stream.
@@ -171,22 +207,36 @@ impl WireBridge {
             std::mem::replace(&mut self.restored_window_ids, next_restored_window_ids);
         let sequence = self.take_sequence();
         self.outbound_builder.reset();
-        let previous = windows
-            .iter()
-            .map(|window| (window.window_id, window))
-            .collect::<BTreeMap<_, _>>();
-        let changed = self
-            .windows
-            .iter()
-            .filter(|window| {
-                !delta
-                    || previous
+        let changed = if !delta {
+            self.windows.iter().collect::<Vec<_>>()
+        } else {
+            let previous = windows
+                .iter()
+                .map(|window| (window.window_id, window))
+                .collect::<HashMap<_, _>>();
+            let restored_differs = previous_restored != self.restored_window_ids;
+            if restored_differs {
+                self.window_surface_ids_scratch.clear();
+                self.window_surface_ids_scratch
+                    .extend(previous_restored.iter().copied());
+                self.snapshot_surface_ids_scratch.clear();
+                self.snapshot_surface_ids_scratch
+                    .extend(self.restored_window_ids.iter().copied());
+            }
+            let prev_restored = &self.window_surface_ids_scratch;
+            let next_restored = &self.snapshot_surface_ids_scratch;
+            self.windows
+                .iter()
+                .filter(|window| {
+                    previous
                         .get(&window.window_id)
                         .is_none_or(|old| *old != *window)
-                    || previous_restored.contains(&window.window_id)
-                        != self.restored_window_ids.contains(&window.window_id)
-            })
-            .collect::<Vec<_>>();
+                        || (restored_differs
+                            && prev_restored.contains(&window.window_id)
+                                != next_restored.contains(&window.window_id))
+                })
+                .collect::<Vec<_>>()
+        };
         let order = delta.then(|| {
             self.windows
                 .iter()

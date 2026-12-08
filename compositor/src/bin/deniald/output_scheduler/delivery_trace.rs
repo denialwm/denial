@@ -211,6 +211,7 @@ mod tests {
                 lock_frame_token: 0,
                 fingerprint_epoch: 0,
                 cursor: Default::default(),
+                must_present: true,
             },
             rendered_at: Some(now),
             published_at: now,

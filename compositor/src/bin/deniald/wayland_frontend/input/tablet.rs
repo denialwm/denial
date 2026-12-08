@@ -147,11 +147,13 @@ fn tablet_focus(
     Option<ClientInputRoute>,
 ) {
     if state.flutter_active {
-        let route = state.frontend_mut().input_route(position).cloned();
-        let focus = route
-            .as_ref()
-            .map(|route| route.focus_at(position))
-            .map(|(surface, location)| (surface.0, location));
+        let (focus, route) = match state.frontend_mut().input_route_with_focus(position) {
+            Some((route, focus)) => {
+                let (surface, location) = focus.unwrap_or_else(|| route.focus_at(position));
+                (Some((surface.0, location)), Some(route.clone()))
+            }
+            None => (None, None),
+        };
         return (focus, route);
     }
     let focus = state
@@ -247,6 +249,11 @@ where
             frontend.queue_cursor_position();
         }
     }
+    #[cfg(feature = "flutter")]
+    if !state.flutter_active {
+        state.scene_sync.mark_dirty();
+    }
+    #[cfg(not(feature = "flutter"))]
     state.scene_sync.mark_dirty();
     Some(RoutedToolMotion {
         tool,

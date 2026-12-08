@@ -8,12 +8,22 @@
 //! waits and status queries need no lock.
 
 use std::ffi::{CStr, c_char};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use ash::vk;
 
 /// Held around every use of the shared queue.
 static QUEUE: Mutex<()> = Mutex::new(());
+
+/// Incremented on every engine `vkQueueSubmit` / `vkQueueSubmit2` through this
+/// wrapper so Stagecraft only emits the global slice-write barrier when the
+/// engine actually submitted work since Stagecraft's previous submission.
+static GENERATION: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn generation() -> u64 {
+    GENERATION.load(Ordering::Acquire)
+}
 
 /// The loader's entry points behind the locked ones. Device-level commands
 /// resolved through the instance are loader trampolines: they dispatch on
@@ -140,7 +150,9 @@ unsafe extern "system" fn submit(
     };
     let _queue = lock();
     // SAFETY: forwarded as received, with the queue externally synchronized.
-    unsafe { (procs.queue_submit)(queue, count, submits, fence) }
+    let result = unsafe { (procs.queue_submit)(queue, count, submits, fence) };
+    GENERATION.fetch_add(1, Ordering::Release);
+    result
 }
 
 unsafe extern "system" fn submit2(
@@ -154,7 +166,9 @@ unsafe extern "system" fn submit2(
     };
     let _queue = lock();
     // SAFETY: as `submit`. vkQueueSubmit2KHR is the same command.
-    unsafe { (procs.queue_submit2)(queue, count, submits, fence) }
+    let result = unsafe { (procs.queue_submit2)(queue, count, submits, fence) };
+    GENERATION.fetch_add(1, Ordering::Release);
+    result
 }
 
 unsafe extern "system" fn queue_wait_idle(queue: vk::Queue) -> vk::Result {

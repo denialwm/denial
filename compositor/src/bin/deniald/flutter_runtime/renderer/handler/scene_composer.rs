@@ -3,7 +3,7 @@
 
 use super::stagecraft::{
     Client, ConvertKey, Decline, FrameDamage, Image, Placement, ProducerWait, Resolve,
-    SampledClient, SceneComposer, Staged, Submitted,
+    SampledClient, SceneComposer, Staged, SubmitOutcome, Submitted,
 };
 use super::*;
 use denial_flutter_engine::scene::{Rect, SceneSource, SliceKey};
@@ -58,6 +58,11 @@ pub(super) fn create_scene_composer(
             None
         }
     }
+}
+
+pub(super) enum ComposerSubmit {
+    Submitted(Submitted, Option<Direct>),
+    Unchanged,
 }
 
 impl FlutterGlHandler {
@@ -141,21 +146,7 @@ impl FlutterGlHandler {
             composer.declined("forced engine composition");
             return false;
         }
-        let (size, copyable) = {
-            let targets = lock(&self.targets);
-            let mut size = None;
-            let framebuffers = targets
-                .iter()
-                .filter(|target| target.render_view_id.get() == view_id)
-                .inspect(|target| size = Some((target.size.width, target.size.height)))
-                .map(|target| target.render_framebuffer)
-                .collect::<Vec<_>>();
-            let Some(copyable) = composer.targets_copyable(framebuffers) else {
-                return false;
-            };
-            (size, copyable)
-        };
-        let Some(size) = size else {
+        let Some(&(size, copyable)) = self.composer_view_info.get(&view_id) else {
             return false;
         };
         let mut resolver = StageResolver {
@@ -290,6 +281,19 @@ impl FlutterGlHandler {
         grade: Option<Grade>,
     ) -> Result<Option<Arc<Image>>, Decline> {
         let composer = self.scene_composer.as_ref().ok_or("no Stagecraft")?;
+        // As the GLES pass: a grade keeps half floats for converted HDR; a
+        // copy keeps the source's depth.
+        let float = grade
+            .as_ref()
+            .map_or_else(|| deep_source(&sampled.source), Grade::float);
+        let source_size = sampled.source.pixel_size();
+        let cached_key = (source_size.0 > 0 && source_size.1 > 0)
+            .then(|| ConvertKey::new(sampled, source_size, float, grade.clone()));
+        if let Some(key) = cached_key.as_ref()
+            && let Some(image) = composer.converted_cached(sampled.texture_id, key)
+        {
+            return Ok(Some(image));
+        }
         let display = {
             let context = lock(&self.render_context);
             if !context.context.is_current() {
@@ -309,11 +313,6 @@ impl FlutterGlHandler {
             u32::try_from(prepared.width).map_err(|_| "client size")?,
             u32::try_from(prepared.height).map_err(|_| "client size")?,
         );
-        // As the GLES pass: a grade keeps half floats for converted HDR; a
-        // copy keeps the source's depth.
-        let float = grade
-            .as_ref()
-            .map_or_else(|| deep_source(&sampled.source), Grade::float);
         let look = match grade.as_ref().and_then(|grade| grade.look.as_ref()) {
             Some(look) => lock(&self.window_grades)
                 .look_texture(self.gl, look)
@@ -324,7 +323,9 @@ impl FlutterGlHandler {
         let color = grade
             .as_ref()
             .map_or_else(CopyColor::default, |grade| grade.copy_color(look));
-        let key = ConvertKey::new(sampled, size, float, grade);
+        let key = cached_key
+            .filter(|key| key.size == size)
+            .unwrap_or_else(|| ConvertKey::new(sampled, size, float, grade));
         let image = composer.converted(sampled, key, &self.gl, &display, |target| {
             self.draw_graded(
                 prepared.name,
@@ -419,17 +420,33 @@ impl FlutterGlHandler {
         self.scene_composer.as_ref()?.take_staged(view_id)
     }
 
+    fn composer_has_unsampled_client(&self, staged: &Staged) -> bool {
+        let sources = lock(&self.external_texture_sources);
+        staged.clients.iter().chain(&staged.credits).any(|client| {
+            sources.get(&client.texture_id).is_some_and(|slot| {
+                !slot.current_sampled
+                    && slot
+                        .current
+                        .as_ref()
+                        .is_some_and(|source| source.generation() == client.generation)
+            })
+        })
+    }
+
     /// Draws a staged frame into `framebuffer`: its completion fence (None
     /// when it already completed), or Err when the frame is lost. A direct
     /// frame (block 3) draws only its overlay region, nothing without one or
     /// when it keeps the overlay on screen (block 8), and comes back with
-    /// how it goes direct.
+    /// how it goes direct. When `must_present` is false and the composed scene
+    /// changed nothing, returns `ComposerSubmit::Unchanged` without touching
+    /// Vulkan or KMS.
     pub(super) fn composer_submit(
         &self,
         mut staged: Staged,
         framebuffer: u32,
         damage: FrameDamage<'_>,
-    ) -> Result<(Submitted, Option<Direct>), ()> {
+        must_present: bool,
+    ) -> Result<ComposerSubmit, ()> {
         let composer: &SceneComposer = self.scene_composer.as_ref().ok_or(())?;
         let direct = staged.direct().cloned();
         if let Some(undrawn) = &direct
@@ -439,7 +456,7 @@ impl FlutterGlHandler {
             // it already: nothing to draw.
             composer.direct_undrawn(staged.view_id(), undrawn.kept);
             self.composer_sampled_by_frame(&staged);
-            return Ok((
+            return Ok(ComposerSubmit::Submitted(
                 Submitted {
                     completion: None,
                     added: None,
@@ -447,29 +464,48 @@ impl FlutterGlHandler {
                 direct,
             ));
         }
-        let wait = match composer.producer_wait() {
-            ProducerWait::None => None,
-            ProducerWait::Existing(fence) => Some(fence),
-            ProducerWait::Fresh => {
-                let context = lock(&self.render_context);
-                self.gles_catch_up_on(context.context.display());
-                let exported = EGLFence::create(context.context.display()).and_then(|fence| {
-                    // SAFETY: present runs with the raster context current.
-                    unsafe { (self.gl.flush)() };
-                    fence.export()
-                });
-                match exported {
-                    Ok(fence) => Some(fence),
-                    Err(error) => {
-                        error!(%error, "could not fence GLES work for Stagecraft");
-                        return Err(());
+        let must_present = must_present
+            || !staged.omitted.is_empty()
+            || staged
+                .clients
+                .iter()
+                .chain(&staged.credits)
+                .any(|client| client.source.feedback().is_some_and(|token| token.pending()))
+            || self.composer_has_unsampled_client(&staged);
+        let outcome = composer.submit_or_skip(
+            &mut staged,
+            framebuffer,
+            damage,
+            must_present,
+            |staged| {
+                let wait = match composer.producer_wait() {
+                    ProducerWait::None => None,
+                    ProducerWait::Existing(fence) => Some(fence),
+                    ProducerWait::Fresh => {
+                        let context = lock(&self.render_context);
+                        self.gles_catch_up_on(context.context.display());
+                        let exported =
+                            EGLFence::create(context.context.display()).and_then(|fence| {
+                                // SAFETY: present runs with the raster context current.
+                                unsafe { (self.gl.flush)() };
+                                fence.export()
+                            });
+                        match exported {
+                            Ok(fence) => Some(fence),
+                            Err(error) => {
+                                return Err(format!(
+                                    "could not fence GLES work for Stagecraft: {error}"
+                                ));
+                            }
+                        }
                     }
-                }
-            }
-        };
-        let wait = with_pending_acquires(wait, &staged, direct.as_ref());
-        match composer.submit(&mut staged, framebuffer, damage, wait) {
-            Ok(submitted) => {
+                };
+                Ok(with_pending_acquires(wait, staged, direct.as_ref()))
+            },
+        );
+        match outcome {
+            Ok(SubmitOutcome::Unchanged) => Ok(ComposerSubmit::Unchanged),
+            Ok(SubmitOutcome::Submitted(submitted)) => {
                 // Every later GLES command, whatever it samples (cached
                 // client images included) and whichever output it renders,
                 // runs after this submission: one GPU-side wait.
@@ -477,7 +513,7 @@ impl FlutterGlHandler {
                     self.composer_gles_owe(completion);
                 }
                 self.composer_sampled_by_frame(&staged);
-                Ok((submitted, direct))
+                Ok(ComposerSubmit::Submitted(submitted, direct))
             }
             Err(error) => {
                 if composer.broken() {
@@ -496,25 +532,62 @@ impl FlutterGlHandler {
         if staged.shows_cursor() {
             self.record_cursor_submit();
         }
-        for client in &staged.clients {
-            if let ExternalTextureSource::Dmabuf {
-                buffer_guard: Some(guard),
-                ..
-            } = &client.source
-            {
-                self.record_sampled_buffer(client.texture_id, client.generation, guard.clone());
+        if !staged.clients.is_empty() {
+            let mut sampled = None;
+            for client in &staged.clients {
+                if let ExternalTextureSource::Dmabuf {
+                    buffer_guard: Some(guard),
+                    ..
+                } = &client.source
+                {
+                    let sampled =
+                        sampled.get_or_insert_with(|| lock(&self.raster_sampled_buffers));
+                    if !sampled.iter().any(|hold| {
+                        hold.texture_id == client.texture_id
+                            && hold.generation == client.generation
+                    }) {
+                        sampled.push(SampledBufferHold {
+                            texture_id: client.texture_id,
+                            generation: client.generation,
+                            _buffer_guard: guard.clone(),
+                        });
+                    }
+                }
             }
-            self.record_sampled_feedback(client.source.feedback());
-            self.mark_external_texture_sampled(client.texture_id, client.generation);
         }
         // Merged windows shown again from their image: their inputs reach
         // the screen, but the GPU read them earlier.
-        for client in &staged.credits {
-            self.record_sampled_feedback(client.source.feedback());
-            self.mark_external_texture_sampled(client.texture_id, client.generation);
+        if !staged.clients.is_empty() || !staged.credits.is_empty() {
+            let mut sampled = None;
+            for client in staged.clients.iter().chain(&staged.credits) {
+                if let Some(feedback) = client.source.feedback().filter(|token| token.pending()) {
+                    let sampled =
+                        sampled.get_or_insert_with(|| lock(&self.raster_sampled_feedback));
+                    if !sampled.iter().any(|token| token.same(&feedback)) {
+                        sampled.push(feedback);
+                    }
+                }
+            }
         }
-        for client in &staged.omitted {
-            self.mark_external_texture_sampled(client.texture_id, client.generation);
+        if !staged.clients.is_empty() || !staged.credits.is_empty() || !staged.omitted.is_empty() {
+            let mut sources = lock(&self.external_texture_sources);
+            for client in staged
+                .clients
+                .iter()
+                .chain(&staged.credits)
+                .chain(&staged.omitted)
+            {
+                let Some(slot) = sources.get_mut(&client.texture_id) else {
+                    continue;
+                };
+                if slot
+                    .current
+                    .as_ref()
+                    .is_some_and(|source| source.generation() == client.generation)
+                {
+                    slot.current_sampled = true;
+                }
+            }
         }
     }
 

@@ -294,6 +294,15 @@ pub struct Submitted {
     pub added: Option<sys::FlutterRect>,
 }
 
+/// Outcome of [`SceneComposer::submit_or_skip`].
+pub enum SubmitOutcome {
+    Submitted(Submitted),
+    /// The view already shows this exact frame: empty frame damage, no new
+    /// frosts, uploads, merges, or direct scanout, and the caller did not
+    /// require a present. Nothing was submitted to Vulkan.
+    Unchanged,
+}
+
 /// The scene rectangle holding target pixels `rect`.
 fn scene_rect(output_from_scene: &Matrix3, rect: [i32; 4]) -> Option<sys::FlutterRect> {
     let [left, top, right, bottom] =
@@ -521,8 +530,6 @@ struct State {
     ticket_view: i64,
     staged: Option<(u64, Staged)>,
     scratch: Scene,
-    /// The last submission's completion while it may still run.
-    last_completion: Option<OwnedFd>,
     /// GLES sampled composer storage since the last submission.
     gles_read: bool,
     /// A failed submission: decline every later frame.
@@ -978,7 +985,7 @@ enum FrostKey {
 }
 
 struct FrostMeta {
-    below_snapshot: Vec<DrawnSnap>,
+    below_snapshot: Arc<[DrawnSnap]>,
     dim_scale: f32,
     glass_hash: u64,
 }
@@ -986,7 +993,7 @@ struct FrostMeta {
 impl Default for FrostMeta {
     fn default() -> Self {
         Self {
-            below_snapshot: Vec::new(),
+            below_snapshot: Arc::default(),
             dim_scale: 1.0,
             glass_hash: 0,
         }
@@ -1013,7 +1020,7 @@ struct CachedFrost {
     /// Snapshot of drawn entries that produced `frost`, enabling exact
     /// subregion superset reuse when unrelated entries animate outside the
     /// current material's read region.
-    below_snapshot: Vec<DrawnSnap>,
+    below_snapshot: Arc<[DrawnSnap]>,
     /// Uniform black dim multiplier baked into `frost` when it was rendered
     /// (in `[0.5, 1.0]`, 1.0 when no trailing dim scrim was peeled).
     dim_scale: f32,
@@ -1154,30 +1161,23 @@ impl SceneComposer {
             }
         }
         state.completed = completed;
-        if state
-            .last_completion
-            .as_ref()
-            .is_some_and(|fd| device::wait_fd(fd.as_fd(), 0))
-        {
-            state.last_completion = None;
-        }
         for key in dropped {
             if let Some(slice) = state.slices.get_mut(&key.allocation) {
                 slice.engine_ref = false;
             }
         }
-        let staged: Vec<SliceKey> = state
+        let s = &*state;
+        let staged_slices = s
             .staged
             .as_ref()
-            .map(|(_, staged)| staged.slices.clone())
-            .unwrap_or_default();
-        let retired: Vec<u64> = state
+            .map_or(&[][..], |(_, staged)| staged.slices.as_slice());
+        let retired: Vec<u64> = s
             .slices
             .iter()
             .filter(|(allocation, slice)| {
                 !slice.engine_ref
                     && slice.last_serial <= completed
-                    && !staged.iter().any(|key| key.allocation == **allocation)
+                    && !staged_slices.iter().any(|key| key.allocation == **allocation)
             })
             .map(|(allocation, _)| *allocation)
             .collect();
@@ -1513,12 +1513,13 @@ impl SceneComposer {
 
     /// Blocks until every submission completed. Failure paths only.
     pub fn wait_idle(&self) {
-        let state = lock(&self.state);
-        if let Some(fence) = &state.last_completion
-            && !device::wait_fd(fence.as_fd(), -1)
-        {
-            tracing::error!("could not wait for Stagecraft's last submission");
+        let mut state = lock(&self.state);
+        let mut completed = state.completed;
+        for frame in &mut state.frames {
+            frame.wait_idle();
+            completed = completed.max(frame.serial);
         }
+        state.completed = completed;
     }
 
     pub fn take_staged(&self, view_id: i64) -> Option<Staged> {
@@ -1565,6 +1566,73 @@ impl SceneComposer {
         damage: FrameDamage<'_>,
         wait: Option<OwnedFd>,
     ) -> Result<Submitted, String> {
+        match self.submit_or_skip(staged, framebuffer, damage, true, |_| Ok(wait))? {
+            SubmitOutcome::Submitted(submitted) => Ok(submitted),
+            SubmitOutcome::Unchanged => unreachable!("must_present submit never skips"),
+        }
+    }
+
+    /// Like [`Self::submit`], but when `must_present` is false and the staged
+    /// frame changes nothing on a view Stagecraft already shows (empty frame
+    /// damage, no fresh frosts, no uploads, merges, or direct scanout), skips
+    /// GPU work and returns [`SubmitOutcome::Unchanged`] without invoking
+    /// `make_wait` or waiting on other outputs' in-flight submissions.
+    pub fn submit_or_skip(
+        &self,
+        staged: &mut Staged,
+        framebuffer: u32,
+        damage: FrameDamage<'_>,
+        must_present: bool,
+        make_wait: impl FnOnce(&Staged) -> Result<Option<OwnedFd>, String>,
+    ) -> Result<SubmitOutcome, String> {
+        let mut frosts_resolved = false;
+        if !must_present
+            && staged.direct.is_none()
+            && staged.uploads.is_empty()
+            && staged.merges.is_empty()
+        {
+            let mut state = lock(&self.state);
+            let view_id = staged.view_id;
+            if !state.unaccounted.contains(&view_id)
+                && state.shown.contains_key(&view_id)
+                && let Some(target) = state.targets.get(&framebuffer)
+            {
+                let size = target.size;
+                let frame_damage: Vec<[i32; 4]> =
+                    target_damage(damage.frame, staged.output_from_scene, size).collect();
+                if frame_damage.is_empty() {
+                    if let Err(error) =
+                        Self::resolve_frosts(&state, &self.gpu, staged, size, 0, &frame_damage)
+                    {
+                        if device::device_lost() {
+                            state.broken = true;
+                        }
+                        state.unaccount(view_id);
+                        return Err(error);
+                    }
+                    frosts_resolved = true;
+                    let any_fresh_frost = staged
+                        .steps
+                        .iter()
+                        .any(|step| matches!(step, Step::Material(material) if material.fresh));
+                    if !any_fresh_frost {
+                        crate::client_visibility::composed(
+                            view_id,
+                            &staged.shown_textures,
+                            &staged.hidden_textures,
+                        );
+                        return Ok(SubmitOutcome::Unchanged);
+                    }
+                }
+            }
+        }
+        let wait = match make_wait(staged) {
+            Ok(wait) => wait,
+            Err(error) => {
+                lock(&self.state).unaccount(staged.view_id);
+                return Err(error);
+            }
+        };
         let (mut state, result) = match self.lock_free_frame() {
             Ok(mut state) => {
                 let result = Self::submit_locked(
@@ -1575,6 +1643,7 @@ impl SceneComposer {
                     framebuffer,
                     damage,
                     wait,
+                    frosts_resolved,
                 );
                 (state, result)
             }
@@ -1590,7 +1659,7 @@ impl SceneComposer {
             // unwaited: this submission followed them.
             self.conversions_waited();
         }
-        result
+        result.map(SubmitOutcome::Submitted)
     }
 
     /// The state, once a frame is free to record or one more may be made.
@@ -1647,6 +1716,7 @@ impl SceneComposer {
         framebuffer: u32,
         damage: FrameDamage<'_>,
         wait: Option<OwnedFd>,
+        frosts_resolved: bool,
     ) -> Result<Submitted, String> {
         // A transparent direct frame draws into the overlay buffer beside
         // the output buffer, from the draw above its cover.
@@ -1677,7 +1747,9 @@ impl SceneComposer {
         let view_id = staged.view_id;
         let unaccounted = state.unaccounted.contains(&view_id);
         let frame_damage: Vec<[i32; 4]> = to_target(damage.frame).collect();
-        Self::resolve_frosts(state, gpu, staged, size, from, &frame_damage)?;
+        if !frosts_resolved {
+            Self::resolve_frosts(state, gpu, staged, size, from, &frame_damage)?;
+        }
         if from == 0 {
             cull_after_frosts(staged, size);
             fold_glass_flat_overlays(staged, size);
@@ -1800,10 +1872,6 @@ impl SceneComposer {
             source,
             rects: &repair_rects,
         });
-        // Client buffers pass to the composer and back to their owner in
-        // each submission; one still running may not have handed back what
-        // this one takes: start after it. (A GLES wait already follows it.)
-        let wait = wait.or_else(|| state.last_completion.as_ref().and_then(share));
         let serial = state.serial + 1;
         let completion = state.frames[index].submit_with_shapes(
             serial,
@@ -1863,15 +1931,6 @@ impl SceneComposer {
                 slice.last_serial = serial;
             }
         }
-        for upload in &staged.uploads {
-            if let Some(import) = state
-                .uploads
-                .values_mut()
-                .find(|import| Arc::ptr_eq(&import.image, &upload.image))
-            {
-                import.pixels = Some(upload.frame.pixels_id());
-            }
-        }
         // The merged images now hold these layers.
         for window in staged
             .merged_windows
@@ -1882,67 +1941,55 @@ impl SceneComposer {
                 .merged
                 .insert(window.texture_id, (window.image, Some(window.keys)));
         }
-        let mut sampled = |image: &Arc<Image>| {
-            for import in state.clients.values_mut() {
-                if Arc::ptr_eq(&import.image, image) {
-                    import.last_serial = serial;
+        for client in &staged.clients {
+            match &client.source {
+                crate::ExternalTextureSource::Dmabuf { dmabuf, .. } => {
+                    if let Some(import) = state.clients.get_mut(&dmabuf.weak()) {
+                        import.last_serial = serial;
+                    }
+                }
+                crate::ExternalTextureSource::Shm(_) => {
+                    if let Some(import) = state.uploads.get_mut(&client.texture_id) {
+                        import.last_serial = serial;
+                        if let Some(upload) = staged
+                            .uploads
+                            .iter()
+                            .find(|upload| Arc::ptr_eq(&upload.image, &import.image))
+                        {
+                            import.pixels = Some(upload.frame.pixels_id());
+                        }
+                    }
                 }
             }
-            for import in state.uploads.values_mut() {
-                if Arc::ptr_eq(&import.image, image) {
-                    import.last_serial = serial;
-                }
-            }
-        };
-        for batch in staged.merges.iter().flat_map(|merge| &merge.batches) {
-            sampled(&batch.image);
         }
         let mut active_frosts: Vec<FrostKey> = Vec::new();
         for step in &staged.steps {
-            let layers = match step {
-                Step::Draws(batch) => batch.layers.as_ref(),
-                Step::Material(material) => material
-                    .window
-                    .as_ref()
-                    .and_then(|window| window.layers.as_ref()),
-                Step::Shapes { .. } | Step::TexQuads { .. } => None,
+            let Step::Material(material) = step else {
+                continue;
             };
-            for image in layers.into_iter().flat_map(|layers| layers.iter()) {
-                sampled(image);
-            }
-            match step {
-                Step::Draws(batch) => sampled(&batch.image),
-                Step::Shapes { .. } => {}
-                Step::TexQuads { image, .. } => sampled(image),
-                Step::Material(material) => {
-                    if let Some(window) = &material.window {
-                        sampled(&window.image);
-                    }
-                    if material.shared_with_leader.is_none()
-                        && let Some(frost) = &material.frost
-                    {
-                        let meta = staged
-                            .frost_meta
-                            .remove(&material.record)
-                            .unwrap_or_default();
-                        let entry = CachedFrost {
-                            frost: Arc::clone(frost),
-                            plan: material.plan,
-                            backdrop_token: staged.backdrop_tokens[material.record as usize],
-                            engine_token: staged.engine_tokens[material.record as usize],
-                            below: material.below,
-                            below_snapshot: meta.below_snapshot,
-                            dim_scale: meta.dim_scale,
-                            glass_hash: meta.glass_hash,
-                            made: material.made,
-                            stale: false,
-                            idle_frames: 0,
-                        };
-                        let key = staged.frost_key(material);
-                        active_frosts.push(key);
-                        state.frosts.insert((staged.view_id, key), entry);
-                    }
-                }
+            if material.shared_with_leader.is_none()
+                && let Some(frost) = &material.frost
+            {
+                let meta = staged
+                    .frost_meta
+                    .remove(&material.record)
+                    .unwrap_or_default();
+                let entry = CachedFrost {
+                    frost: Arc::clone(frost),
+                    plan: material.plan,
+                    backdrop_token: staged.backdrop_tokens[material.record as usize],
+                    engine_token: staged.engine_tokens[material.record as usize],
+                    below: material.below,
+                    below_snapshot: meta.below_snapshot,
+                    dim_scale: meta.dim_scale,
+                    glass_hash: meta.glass_hash,
+                    made: material.made,
+                    stale: false,
+                    idle_frames: 0,
+                };
+                let key = staged.frost_key(material);
+                active_frosts.push(key);
+                state.frosts.insert((staged.view_id, key), entry);
             }
         }
         state.prune_dormant_frosts(
@@ -1951,7 +1998,6 @@ impl SceneComposer {
             &staged.backdrop_groups,
             &frame_damage,
         );
-        state.last_completion = completion.as_ref().and_then(share);
         if region.is_some() {
             state.partly_drawn(view_id);
             plane_candidates::overlay_drawn(view_id, staged.direct.as_ref().and_then(|d| d.key));
@@ -2029,7 +2075,10 @@ impl SceneComposer {
         else {
             return Ok(());
         };
+        let axis_aligned = is_axis_aligned(output_from_scene);
+        let scene_from_target = output_from_scene.inverse().map(|inv| record::rows(&inv));
         let mut drawn: Vec<DrawnEntry> = Vec::new();
+        let mut below_scratch: Vec<usize> = Vec::new();
         let mut above = from == 0;
         for step in &mut steps[..=last_material] {
             let material = match step {
@@ -2038,6 +2087,8 @@ impl SceneComposer {
                     record_drawn_step(
                         other,
                         output_from_scene,
+                        axis_aligned,
+                        scene_from_target,
                         draws,
                         clips,
                         edges,
@@ -2109,13 +2160,14 @@ impl SceneComposer {
                 material.plan = shared_plan;
             }
             let peel_dim = from == 0 && material.window.is_none();
-            let below_for = |region: [i32; 4]| {
+            let below_for = |region: [i32; 4], scratch: &mut Vec<usize>| {
                 let (mut damaged, mut below_changed) = (false, false);
                 let (below, dim_scale) = hash_below_region(
                     &drawn,
                     |e| &e.snap,
                     region,
                     peel_dim,
+                    scratch,
                     |entry, used_interior| {
                         if !damaged && !used_interior && entry.tracked {
                             damaged = damage_reaches(damage, entry.snap.bounds, region);
@@ -2125,9 +2177,9 @@ impl SceneComposer {
                 );
                 (below, damaged, below_changed, dim_scale)
             };
-            let snap_below = |region: [i32; 4]| -> Vec<DrawnSnap> {
-                let (matching, _) = collect_below(&drawn, |e| &e.snap, region, peel_dim);
-                matching.into_iter().map(|idx| drawn[idx].snap).collect()
+            let snap_below = |region: [i32; 4], scratch: &mut Vec<usize>| -> Arc<[DrawnSnap]> {
+                collect_below(&drawn, |e| &e.snap, region, peel_dim, scratch);
+                scratch.iter().map(|&idx| drawn[idx].snap).collect()
             };
             let token = backdrop_tokens[record];
             let cached = group_key
@@ -2152,7 +2204,8 @@ impl SceneComposer {
                 if !compatible {
                     return None;
                 }
-                let (c_below, c_damaged, c_below_changed, c_dim) = below_for(cached.plan.region);
+                let (c_below, c_damaged, c_below_changed, c_dim) =
+                    below_for(cached.plan.region, &mut below_scratch);
                 if !c_below_changed && is_unchanged(cached, c_below, c_damaged) {
                     return Some((cached, cached.below, c_dim / cached.dim_scale));
                 }
@@ -2167,12 +2220,13 @@ impl SceneComposer {
                     && !cached.below_snapshot.is_empty()
                 {
                     let (sub_below, sub_damaged, sub_changed, sub_dim) =
-                        below_for(material.plan.region);
+                        below_for(material.plan.region, &mut below_scratch);
                     let (snap_hash, snap_dim) = hash_below_region(
                         &cached.below_snapshot,
                         |s| s,
                         material.plan.region,
                         peel_dim,
+                        &mut below_scratch,
                         |_, _| {},
                     );
                     if !sub_changed && !sub_damaged && sub_below == snap_hash {
@@ -2192,7 +2246,7 @@ impl SceneComposer {
                         Arc::clone(&cached.frost),
                         Some(cached.made),
                         c_below,
-                        cached.below_snapshot.clone(),
+                        Arc::clone(&cached.below_snapshot),
                         cached.dim_scale,
                         f_scale,
                         4usize,
@@ -2218,7 +2272,7 @@ impl SceneComposer {
                         let keep_full = cached.plan.region == full_region
                             || (!cached.plan.covers(&material.plan) && {
                                 let (old_below, old_damaged, old_below_changed, _) =
-                                    below_for(cached.plan.region);
+                                    below_for(cached.plan.region, &mut below_scratch);
                                 !old_below_changed && is_unchanged(cached, old_below, old_damaged)
                             });
                         if keep_full {
@@ -2226,7 +2280,8 @@ impl SceneComposer {
                             expanded = true;
                         }
                     }
-                    let (below, damaged, below_changed, cur_dim) = below_for(material.plan.region);
+                    let (below, damaged, below_changed, cur_dim) =
+                        below_for(material.plan.region, &mut below_scratch);
                     // Diagnostic: why a cached frost is made again.
                     let why_idx = match cached {
                         Some(_) if below_changed => 0,
@@ -2248,18 +2303,22 @@ impl SceneComposer {
                         }
                     };
                     let snap = if superset_ok && token.is_none() {
-                        snap_below(material.plan.region)
+                        snap_below(material.plan.region, &mut below_scratch)
                     } else {
-                        Vec::new()
+                        Arc::default()
                     };
                     (frost, None, below, snap, cur_dim, 1.0f32, why_idx)
                 };
             glasses[record].place_frost(&material.plan, frost.last_storage());
-            let mut gh = DefaultHasher::new();
-            glasses[record].hash_into(clips, edges, &mut gh);
-            let cur_glass_hash = gh.finish();
-            glasses[record].set_frost_scale(frost_scale);
             let fresh = kept.is_none();
+            let cur_glass_hash = if fresh {
+                let mut gh = DefaultHasher::new();
+                glasses[record].hash_into(clips, edges, &mut gh);
+                gh.finish()
+            } else {
+                cached.map_or(0, |c| c.glass_hash)
+            };
+            glasses[record].set_frost_scale(frost_scale);
             let made = kept.unwrap_or(serial);
             // Dirty-region isolation: if a cached standalone frost rebuilt only
             // because a small subset of entries below it changed (and its own
@@ -2460,13 +2519,15 @@ impl DrawnEntry {
 
 /// Selects the slice indices that contribute to `region`, stopping below any
 /// opaque interior overwrite and optionally peeling trailing uniform black dim
-/// scrims (returning `(indices, dim_scale)`).
+/// scrims (writing indices into `matching` and returning `dim_scale`).
 fn collect_below<T>(
     entries: &[T],
     snap_of: impl Fn(&T) -> &DrawnSnap,
     region: [i32; 4],
     peel_dim: bool,
-) -> (Vec<usize>, f32) {
+    matching: &mut Vec<usize>,
+) -> f32 {
+    matching.clear();
     let start = entries
         .iter()
         .rposition(|entry| {
@@ -2475,9 +2536,10 @@ fn collect_below<T>(
                 .is_some_and(|(rect, _, opaque)| opaque && record::pixels_contain(rect, region))
         })
         .unwrap_or(0);
-    let mut matching: Vec<usize> = (start..entries.len())
-        .filter(|&i| record::pixels_overlap(snap_of(&entries[i]).bounds, region))
-        .collect();
+    matching.extend(
+        (start..entries.len())
+            .filter(|&i| record::pixels_overlap(snap_of(&entries[i]).bounds, region)),
+    );
     let mut dim_scale = 1.0f32;
     if peel_dim {
         while let Some(&last) = matching.last() {
@@ -2492,7 +2554,7 @@ fn collect_below<T>(
             }
         }
     }
-    (matching, dim_scale)
+    dim_scale
 }
 
 /// Hashes the entries contributing to `region`, invoking `on_entry(entry,
@@ -2502,11 +2564,12 @@ fn hash_below_region<T>(
     snap_of: impl Fn(&T) -> &DrawnSnap,
     region: [i32; 4],
     peel_dim: bool,
+    scratch: &mut Vec<usize>,
     mut on_entry: impl FnMut(&T, bool),
 ) -> (u64, f32) {
-    let (matching, dim_scale) = collect_below(entries, &snap_of, region, peel_dim);
+    let dim_scale = collect_below(entries, &snap_of, region, peel_dim, scratch);
     let mut h = DefaultHasher::new();
-    for idx in matching {
+    for &idx in scratch.iter() {
         let entry = &entries[idx];
         let snap = snap_of(entry);
         let used_interior = if let Some((rect, inner_fp, _)) = snap.interior
@@ -2632,6 +2695,8 @@ fn plan_backdrop_groups(
 fn record_drawn_step(
     step: &Step,
     output_from_scene: &Matrix3,
+    axis_aligned: bool,
+    scene_from_target: Option<[[f32; 4]; 3]>,
     draws: &[Draw],
     clips: &[ClipRecord],
     edges: &[[f32; 4]],
@@ -2680,8 +2745,6 @@ fn record_drawn_step(
             }
         }
         Step::Shapes { first, count } => {
-            let axis_aligned = is_axis_aligned(output_from_scene);
-            let scene_from_target = output_from_scene.inverse().map(|inv| record::rows(&inv));
             let target = [0, 0, size.0 as i32, size.1 as i32];
             for sh in &shapes[*first as usize..(*first + *count) as usize] {
                 let mut h = DefaultHasher::new();
@@ -4939,19 +5002,23 @@ fn cull_draws_step(
             }
         }
     }
-    runs.push((batch.first, end - batch.first));
     if shown > 0 {
-        for (first, count) in runs.into_iter().filter(|&(_, count)| count > 0) {
-            kept.push(Step::Draws(Batch {
-                image: Arc::clone(&batch.image),
-                look: Arc::clone(&batch.look),
-                nearest: batch.nearest,
-                first,
-                count,
-                content: batch.content,
-                damage_tracked: batch.damage_tracked,
-                layers: batch.layers.clone(),
-            }));
+        if runs.is_empty() {
+            kept.push(Step::Draws(batch));
+        } else {
+            runs.push((batch.first, end - batch.first));
+            for (first, count) in runs.into_iter().filter(|&(_, count)| count > 0) {
+                kept.push(Step::Draws(Batch {
+                    image: Arc::clone(&batch.image),
+                    look: Arc::clone(&batch.look),
+                    nearest: batch.nearest,
+                    first,
+                    count,
+                    content: batch.content,
+                    damage_tracked: batch.damage_tracked,
+                    layers: batch.layers.clone(),
+                }));
+            }
         }
     }
 }
@@ -5031,8 +5098,16 @@ fn cull_direct_step<T: DirectQuad>(
     above: &mut Vec<[i32; 4]>,
     mut above_below: Option<&mut Vec<[i32; 4]>>,
     reads: &[[i32; 4]],
+    cull_off_target: bool,
     mut emit: impl FnMut(u32, u32),
 ) {
+    if !cull_off_target
+        && above.is_empty()
+        && above_below.as_deref().is_none_or(Vec::is_empty)
+    {
+        emit(first, count);
+        return;
+    }
     let target = [0, 0, size.0 as i32, size.1 as i32];
     let axis_aligned = is_axis_aligned(output_from_scene);
     let m = output_from_scene.0;
@@ -5048,9 +5123,11 @@ fn cull_direct_step<T: DirectQuad>(
         let (bf, b) = scene_quad_to_target(output_from_scene, quad);
         let needed_by_frost = reads.iter().any(|&r| record::pixels_overlap(r, b));
         let below_slice = above_below.as_deref().map_or(&[][..], Vec::as_slice);
-        if hidden_in(target, below_slice, b).is_some()
-            || (!needed_by_frost && hidden_in(target, above, b).is_some())
-        {
+        let is_hidden = |covers: &[[i32; 4]]| {
+            hidden_in(target, covers, b)
+                .is_some_and(|w| cull_off_target || w == Hidden::Covered)
+        };
+        if is_hidden(below_slice) || (!needed_by_frost && is_hidden(above)) {
             items[index as usize].set_quad([0.0; 4]);
             *culled_draws += 1;
             continue;
@@ -5095,10 +5172,14 @@ fn cull_direct_step<T: DirectQuad>(
             }
         }
     }
-    runs.push((first, end - first));
     if shown > 0 {
-        for (r_first, r_count) in runs.into_iter().filter(|&(_, c)| c > 0) {
-            emit(r_first, r_count);
+        if runs.is_empty() {
+            emit(first, count);
+        } else {
+            runs.push((first, end - first));
+            for (r_first, r_count) in runs.into_iter().filter(|&(_, c)| c > 0) {
+                emit(r_first, r_count);
+            }
         }
     }
 }
@@ -5178,6 +5259,7 @@ fn cull(staged: &mut Staged, size: (u32, u32)) {
                 &mut above,
                 Some(&mut above_below),
                 &reads,
+                true,
                 |r_first, r_count| {
                     kept.push(Step::Shapes {
                         first: r_first,
@@ -5202,6 +5284,7 @@ fn cull(staged: &mut Staged, size: (u32, u32)) {
                 &mut above,
                 Some(&mut above_below),
                 &reads,
+                true,
                 |r_first, r_count| {
                     kept.push(Step::TexQuads {
                         image: Arc::clone(&image),
@@ -5242,6 +5325,14 @@ fn cull(staged: &mut Staged, size: (u32, u32)) {
 /// completely overwritten by an opaque cached-frost material after the current
 /// step in paint order and before any fresh frost above reads it.
 fn cull_after_frosts(staged: &mut Staged, size: (u32, u32)) {
+    if staged.glasses.is_empty()
+        || !staged
+            .steps
+            .iter()
+            .any(|step| matches!(step, Step::Material(m) if !m.fresh || m.frozen.is_some()))
+    {
+        return;
+    }
     const MIN_MATERIAL_SPARED: i64 = 16384;
     let target = [0, 0, size.0 as i32, size.1 as i32];
     let rect_area = |r: [i32; 4]| -> i64 {
@@ -5321,6 +5412,28 @@ fn cull_after_frosts(staged: &mut Staged, size: (u32, u32)) {
                 let is_anchor = staged.glasses[material.record as usize].is_anchor();
                 let fresh_non_frozen = material.fresh && material.frozen.is_none();
                 if is_anchor || fresh_non_frozen {
+                    if !is_anchor {
+                        let bounds = staged.material_bounds(&material, size);
+                        let shared_above = kept.iter().any(|s| {
+                            matches!(
+                                s,
+                                Step::Material(other)
+                                    if other.shared_with_leader == Some(material.record)
+                            )
+                        });
+                        if !shared_above
+                            && matches!(
+                                clip_against(&above, bounds),
+                                Some(ref pieces) if pieces.is_empty()
+                            )
+                        {
+                            staged.culled_materials += 1;
+                            if let Some(window) = &material.window {
+                                staged.draws[window.draw as usize].hide();
+                            }
+                            continue;
+                        }
+                    }
                     if !is_anchor || (material.frost.is_some() && fresh_non_frozen) {
                         // Covers collected so far sit above this fresh frost, so
                         // subtract its read region from them so everything below
@@ -5376,6 +5489,7 @@ fn cull_after_frosts(staged: &mut Staged, size: (u32, u32)) {
                 &mut above,
                 None,
                 &[],
+                false,
                 |r_first, r_count| {
                     kept.push(Step::Shapes {
                         first: r_first,
@@ -5400,6 +5514,7 @@ fn cull_after_frosts(staged: &mut Staged, size: (u32, u32)) {
                 &mut above,
                 None,
                 &[],
+                false,
                 |r_first, r_count| {
                     kept.push(Step::TexQuads {
                         image: Arc::clone(&image),

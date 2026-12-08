@@ -69,7 +69,8 @@ class ClipboardTrayController extends Notifier<ClipboardTrayState> {
   void setMotionProgress(double value, {bool? gestureActive}) {
     final progress = value.clamp(0.0, 1.0).toDouble();
     final nextGestureActive = gestureActive ?? state.gestureActive;
-    if ((state.progress - progress).abs() < 0.0001 &&
+    final nextPainted = progress > 0.001;
+    if (state.painted == nextPainted &&
         state.gestureActive == nextGestureActive) {
       return;
     }
@@ -113,11 +114,16 @@ Offset clipboardTrayWindowOffset(
 DisplayOutput? clipboardTrayTargetOutput(
   ClipboardTrayState tray,
   DisplayLayout? layout,
+) => clipboardTrayTargetOutputForMonitor(tray.monitorId, layout);
+
+DisplayOutput? clipboardTrayTargetOutputForMonitor(
+  int? monitorId,
+  DisplayLayout? layout,
 ) {
   if (layout == null || layout.outputs.isEmpty) {
     return null;
   }
-  if (tray.monitorId case final monitorId?) {
+  if (monitorId != null) {
     for (final output in layout.outputs) {
       if (output.monitorId == monitorId) {
         return output;

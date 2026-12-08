@@ -344,6 +344,7 @@ impl FlutterRuntime {
             render_view_scratch: Vec::with_capacity(render_output_count),
             render_texture_scratch: Vec::new(),
             scene_change_scratch: Vec::new(),
+            pending_shell_hint: None,
             screenshot_texture_id: None,
             scene_texture_id_scratch: Vec::new(),
             window_close_texture_leases: WindowCloseTextureLeases::default(),
@@ -387,12 +388,14 @@ impl FlutterRuntime {
                 .min(MAX_INPUT_EVENTS_PER_COMPOSITOR_ITERATION),
         );
         let mut key_message = mem::take(&mut self.key_event_scratch);
+        let mut last_pointer_point = None;
         for _ in 0..MAX_INPUT_EVENTS_PER_COMPOSITOR_ITERATION {
             let Some(event) = input.events.pop_front() else {
                 break;
             };
             match event {
                 InputRecord::Pointer(event) => {
+                    last_pointer_point = Some((event.x, event.y));
                     // Prefer the device's sample time, which Flutter's touch
                     // resampling and velocity tracking interpolate against.
                     // Never stamp the future, and keep the stamps strictly
@@ -441,6 +444,9 @@ impl FlutterRuntime {
             }
         }
         self.flush_pointer_events(&mut pointer_events)?;
+        if let Some((x, y)) = last_pointer_point {
+            self.note_shell_hint_physical_point(x, y);
+        }
         self.pointer_event_scratch = pointer_events;
         self.key_event_scratch = key_message;
         Ok(!input.events.is_empty())
@@ -670,6 +676,11 @@ impl FlutterRuntime {
         let ready = self.handler.take_ready_frame(output_available);
         self.frame_ready_observed = self.handler.has_ready_frames();
         ready
+    }
+
+    pub fn take_noop_renders(&mut self, complete: impl FnMut(OutputId, u64)) {
+        self.handler.take_noop_renders(complete);
+        self.frame_ready_observed = self.handler.has_ready_frames();
     }
 
     pub fn enable_kms_frame_clock(&mut self) {

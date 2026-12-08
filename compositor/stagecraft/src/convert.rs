@@ -155,6 +155,20 @@ fn warn_client_copied(texture_id: i64, size: (u32, u32)) {
 }
 
 impl SceneComposer {
+    /// Returns the already-converted image for `texture_id` if it matches
+    /// `key` (refreshing its idle timestamp), without touching GLES.
+    pub fn converted_cached(&self, texture_id: i64, key: &ConvertKey) -> Option<Arc<Image>> {
+        let mut pool = lock(&self.converts);
+        let entry = pool.entries.get_mut(&texture_id)?;
+        if let Some((held, target)) = &entry.current
+            && held.same(key)
+        {
+            entry.used = Instant::now();
+            return Some(Arc::clone(&target.image));
+        }
+        None
+    }
+
     /// The image showing `key` for `texture_id`: the one drawn before when
     /// it shows it already, else `draw` writes the GL texture it is given
     /// (the raster context is current) into a free or new image. The read

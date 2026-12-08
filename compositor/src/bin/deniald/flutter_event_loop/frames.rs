@@ -134,6 +134,7 @@ impl Session<'_, '_> {
     pub(super) fn service_page_flip_completions(
         &mut self,
         iteration_now: Instant,
+        background_services_due: bool,
     ) -> Result<bool, Box<dyn Error>> {
         let Self {
             renderer,
@@ -173,7 +174,13 @@ impl Session<'_, '_> {
             .outputs_mut()
             .ok_or("page-flip completion has no physical output pools")?;
         scheduler.discover_refresh(drm, scanouts, pools);
-        request_refresh_rates(scheduler, scanouts, frame_scheduler, events);
+        request_refresh_rates(
+            scheduler,
+            scanouts,
+            frame_scheduler,
+            events,
+            background_services_due,
+        );
         scheduler.handle_completions(runtime, pools, scanouts, events, |output| {
             frame_scheduler.next_tick(output)
         })?;
@@ -233,6 +240,9 @@ impl Session<'_, '_> {
         // Raster completion is published before its callback wakeup. Retire that
         // wakeup and transfer the finished batch before the timeline decision.
         runtime.observe_frame_ready_events(&mut events.flutter_events);
+        runtime.take_noop_renders(|output, dirty_serial| {
+            frame_scheduler.complete_render(output, dirty_serial);
+        });
         submit_ready_frames(runtime, scheduler, swapchain, scanouts, events)?;
         let mut published = false;
         loop {
@@ -263,6 +273,7 @@ impl Session<'_, '_> {
             flutter: runtime,
             scheduler,
             topology,
+            screenshot_manager,
             ready_output_apply,
             frame_limit,
             raster_frames,
@@ -291,7 +302,13 @@ impl Session<'_, '_> {
             }
         }
         collect_flutter_output_damage(runtime, frame_scheduler);
-        runtime.take_scene_changes(|output, at| frame_scheduler.record_shell_motion(output, at));
+        frame_scheduler.set_pointer_output(events.frontend().pointer_output_id());
+        runtime.take_scene_changes(|output, changed, at| {
+            frame_scheduler.record_shell_scene_draw(output, changed, at);
+        });
+        if let Some((output, at)) = runtime.take_shell_hint() {
+            frame_scheduler.hint_shell_output(output, at);
+        }
 
         let transaction_waiting = output_transaction_waiting(
             ready_output_apply,
@@ -306,17 +323,31 @@ impl Session<'_, '_> {
                 (scheduler.render_available(output), target_available(output))
             })
         });
-        if let frame_scheduler::FrameAction::Render { flutter_output } = frame_action
-            && let frame_scheduler::FrameAction::Render {
+        if let frame_scheduler::FrameAction::Render { flutter_output } = frame_action {
+            let mut requests = frame_scheduler.render_requests().to_vec();
+            let rotation_active = runtime.output_rotation_animation_active();
+            let screenshot_waiting = screenshot_manager
+                .as_ref()
+                .is_some_and(|manager| manager.waiting_since().is_some());
+            for request in &mut requests {
+                let output = request.tick.output;
+                let cursor = runtime.frame_cursor(output);
+                request.cursor = cursor;
+                request.must_present |= rotation_active
+                    || screenshot_waiting
+                    || scheduler.output_must_present(output, cursor)
+                    || events.frontend().has_pending_screencopy_for_output(output);
+            }
+            if let frame_scheduler::FrameAction::Render {
                 flutter_output: Some(_),
             } = runtime.render_authorized_outputs(
-                frame_scheduler.render_requests(),
+                &mut requests,
                 frame_scheduler.render_texture_ids(),
                 flutter_output,
-            )?
-        {
-            frame_scheduler.flutter_frame_dispatched();
-            *delivered_vsyncs = delivered_vsyncs.saturating_add(1);
+            )? {
+                frame_scheduler.flutter_frame_dispatched();
+                *delivered_vsyncs = delivered_vsyncs.saturating_add(1);
+            }
         }
         Ok(())
     }
@@ -357,15 +388,16 @@ impl Session<'_, '_> {
         }
         try_synchronize_flutter_buffers(self.flutter, &mut self.events)?;
         collect_flutter_output_damage(self.flutter, &mut self.frame_scheduler);
-        let Some(request) = self
+        let Some(mut request) = self
             .frame_scheduler
             .direct_slot_request(tick, texture, Instant::now())
         else {
             return Ok(false);
         };
+        request.cursor = self.flutter.frame_cursor(request.tick.output);
         Ok(matches!(
             self.flutter
-                .render_authorized_outputs(&[request], [texture], None)?,
+                .render_authorized_outputs(&mut [request], [texture], None)?,
             frame_scheduler::FrameAction::Render { .. }
         ))
     }
@@ -530,6 +562,7 @@ fn request_refresh_rates(
     scanouts: &[Scanout],
     frame_scheduler: &mut frame_scheduler::FrameScheduler,
     events: &mut RuntimeState,
+    background_services_due: bool,
 ) {
     let Some(frontend) = events.wayland.as_mut() else {
         return;
@@ -547,13 +580,15 @@ fn request_refresh_rates(
     frontend.update_cpu_floors();
     let votes = frontend.refresh_votes();
     // A holder that exited without letting go loses its hold.
-    events.control.refresh_holds.retain(|hold| {
-        let alive = hold.alive();
-        if !alive {
-            info!(holder = %hold.holder, "refresh: hold ended with its process");
-        }
-        alive
-    });
+    if background_services_due && !events.control.refresh_holds.is_empty() {
+        events.control.refresh_holds.retain(|hold| {
+            let alive = hold.alive();
+            if !alive {
+                info!(holder = %hold.holder, "refresh: hold ended with its process");
+            }
+            alive
+        });
+    }
     let held = events
         .control
         .refresh_holds

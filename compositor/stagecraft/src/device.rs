@@ -19,7 +19,10 @@ use std::{
     collections::HashMap,
     ffi::CStr,
     os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, IntoRawFd, OwnedFd, RawFd},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 use super::material::{self, Frost};
@@ -594,6 +597,9 @@ pub(super) struct GpuInner {
     /// The driver's memory reports, when it gives them; the device holds a
     /// pointer to it until destroyed.
     ledger: Option<Box<MemoryLedger>>,
+    /// Last `shell_queue::generation()` covered by a Stagecraft submission's
+    /// `slices_written` barrier.
+    last_shell_queue_gen: AtomicU64,
 }
 
 impl Drop for GpuInner {
@@ -925,6 +931,7 @@ impl Gpu {
             modifiers: Mutex::new(HashMap::new()),
             extents: Mutex::new(HashMap::new()),
             allocator: Mutex::new(None),
+            last_shell_queue_gen: AtomicU64::new(shell_queue::generation()),
         };
         // From here on, Drop destroys whatever was created (null handles are
         // ignored by vkDestroy*).
@@ -2731,13 +2738,18 @@ impl MappedBuffer {
                     )
                     .map_err(|e| vk_error(&format!("{what} buffer"), e))?;
                 let requirements = d.get_buffer_memory_requirements(out.buffer);
-                let type_index = gpu
-                    .memory_type(
+                let host_coherent = vk::MemoryPropertyFlags::HOST_VISIBLE
+                    | vk::MemoryPropertyFlags::HOST_COHERENT;
+                let type_index = if usage.contains(vk::BufferUsageFlags::STORAGE_BUFFER) {
+                    gpu.memory_type(
                         requirements.memory_type_bits,
-                        vk::MemoryPropertyFlags::HOST_VISIBLE
-                            | vk::MemoryPropertyFlags::HOST_COHERENT,
+                        vk::MemoryPropertyFlags::DEVICE_LOCAL | host_coherent,
                     )
-                    .ok_or("Stagecraft found no host-visible memory")?;
+                    .or_else(|| gpu.memory_type(requirements.memory_type_bits, host_coherent))
+                } else {
+                    gpu.memory_type(requirements.memory_type_bits, host_coherent)
+                }
+                .ok_or("Stagecraft found no host-visible memory")?;
                 out.memory = d
                     .allocate_memory(
                         &vk::MemoryAllocateInfo::default()
@@ -3113,6 +3125,13 @@ impl Frame {
         }
         self.keep.clear();
         true
+    }
+
+    /// Blocks until any in-flight submission on this frame completes.
+    pub(super) fn wait_idle(&mut self) {
+        if self.in_flight {
+            self.wait_fence();
+        }
     }
 
     /// Waits until the submission is over: it completed, or the device is
@@ -3515,6 +3534,11 @@ impl Frame {
                     .src_access_mask(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE)
             } else {
                 image_barrier(img, vk::ImageLayout::UNDEFINED, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                    .src_stage_mask(
+                        vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT
+                            | vk::PipelineStageFlags2::COPY,
+                    )
+                    .src_access_mask(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE)
                     .dst_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
                     .dst_access_mask(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE)
             }
@@ -3551,12 +3575,17 @@ impl Frame {
             )
         } else if whole {
             // The target's old contents are replaced: no ownership to take,
-            // nothing to keep.
+            // nothing to keep. Order after any earlier submission on this
+            // queue that wrote or repair-copied from this target.
             image_barrier(
                 target.image,
                 vk::ImageLayout::UNDEFINED,
                 vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
             )
+            .src_stage_mask(
+                vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT | vk::PipelineStageFlags2::COPY,
+            )
+            .src_access_mask(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE)
             .dst_access_mask(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE)
         } else {
             // Outside the area the target keeps what GLES or an earlier
@@ -3568,6 +3597,10 @@ impl Frame {
             )
             .src_queue_family_index(foreign)
             .dst_queue_family_index(gpu.family)
+            .src_stage_mask(
+                vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT | vk::PipelineStageFlags2::COPY,
+            )
+            .src_access_mask(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE)
             .dst_access_mask(
                 vk::AccessFlags2::COLOR_ATTACHMENT_READ
                     | vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
@@ -3615,6 +3648,8 @@ impl Frame {
         if let Some((image, _)) = backdrop {
             retain_image(&mut self.keep, image);
         }
+        let shell_gen = shell_queue::generation();
+        let shell_wrote_slices = shell_gen != gpu.last_shell_queue_gen.load(Ordering::Acquire);
         // SAFETY: the frame is idle, every handle is live and retained by
         // `keep` until the submission completes.
         unsafe {
@@ -3641,18 +3676,26 @@ impl Frame {
             // submission and leave each slice SHADER_READ_ONLY_OPTIMAL, the
             // layout the composer samples it in: one barrier makes their
             // writes, and the layout transitions whatever stage Impeller
-            // ended them in, visible to sampling.
+            // ended them in, visible to sampling. Only emitted when the engine
+            // actually submitted on the shared queue since the previous frame.
             let slices_written = [vk::MemoryBarrier2::default()
                 .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
                 .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
                 .dst_stage_mask(vk::PipelineStageFlags2::FRAGMENT_SHADER)
                 .dst_access_mask(vk::AccessFlags2::SHADER_SAMPLED_READ)];
-            d.cmd_pipeline_barrier2(
-                command,
-                &vk::DependencyInfo::default()
-                    .memory_barriers(&slices_written)
-                    .image_memory_barriers(&acquire),
-            );
+            let memory_barriers: &[vk::MemoryBarrier2<'_>] = if shell_wrote_slices {
+                &slices_written
+            } else {
+                &[]
+            };
+            if !memory_barriers.is_empty() || !acquire.is_empty() {
+                d.cmd_pipeline_barrier2(
+                    command,
+                    &vk::DependencyInfo::default()
+                        .memory_barriers(memory_barriers)
+                        .image_memory_barriers(&acquire),
+                );
+            }
             // Every pipeline layout shares set 0 and the push constants, so
             // set 0 stays bound throughout.
             d.cmd_bind_descriptor_sets(
@@ -3719,6 +3762,10 @@ impl Frame {
             d.queue_submit2(gpu.queue, &[submit], self.fence)
         }
         .map_err(|e| vk_error("submit", e))?;
+        if shell_wrote_slices {
+            gpu.last_shell_queue_gen
+                .fetch_max(shell_gen, Ordering::Release);
+        }
         self.serial = serial;
         self.in_flight = true;
         // SAFETY: the signal operation was just submitted.
@@ -4184,14 +4231,24 @@ impl<'a> PassRecorder<'a> {
                     && batch.count == 1 =>
             {
                 let d0 = &scene.draws[batch.first as usize];
-                d0.is_simple_slice()
-                    && d0.is_opaque_client()
-                    && is_full_opacity(d0.opacity())
-                    && d0
-                        .opaque(None, self.size)
-                        .into_iter()
-                        .flatten()
-                        .any(|c| super::record::pixels_contain(c, area_rect))
+                d0.is_opaque_client()
+                    && ((d0.is_simple_slice()
+                        && is_full_opacity(d0.opacity())
+                        && d0
+                            .opaque(None, self.size)
+                            .into_iter()
+                            .flatten()
+                            .any(|c| super::record::pixels_contain(c, area_rect)))
+                        || d0
+                            .simple_interior_rect(
+                                scene.clips,
+                                self.scene_from_target.as_ref(),
+                                self.size,
+                            )
+                            .is_some_and(|(interior, pass)| {
+                                is_full_opacity(pass.opacity)
+                                    && super::record::pixels_contain(interior, area_rect)
+                            }))
             }
             _ => false,
         }
@@ -4269,17 +4326,29 @@ impl<'a> PassRecorder<'a> {
             Step::Draws(batch) => {
                 let first = batch.first.max(self.from);
                 for index in first..batch.first + batch.count {
-                    written.push(scene.draws[index as usize].bounds(self.size));
+                    let draw = &scene.draws[index as usize];
+                    if !draw.hidden() {
+                        written.push(draw.bounds(self.size));
+                    }
                 }
             }
             Step::Shapes { first, count } => {
                 for index in *first..*first + *count {
-                    written.push(self.direct_target_bounds(scene.shapes[index as usize].quad));
+                    if self.skip_shapes_before.is_some_and(|cut| index < cut) {
+                        continue;
+                    }
+                    let quad = scene.shapes[index as usize].quad;
+                    if quad != [0.0; 4] {
+                        written.push(self.direct_target_bounds(quad));
+                    }
                 }
             }
             Step::TexQuads { first, count, .. } => {
                 for index in *first..*first + *count {
-                    written.push(self.direct_target_bounds(scene.tex_quads[index as usize].quad));
+                    let quad = scene.tex_quads[index as usize].quad;
+                    if quad != [0.0; 4] {
+                        written.push(self.direct_target_bounds(quad));
+                    }
                 }
             }
             Step::Material(m) => {
@@ -4339,21 +4408,29 @@ impl<'a> PassRecorder<'a> {
                     }
                     let first = batch.first.max(self.from);
                     for index in first..batch.first + batch.count {
-                        include(pad_bounds(scene.draws[index as usize].bounds(self.size)));
+                        let draw = &scene.draws[index as usize];
+                        if !draw.hidden() {
+                            include(pad_bounds(draw.bounds(self.size)));
+                        }
                     }
                 }
                 Step::Shapes { first, count } if seg_reached => {
                     for index in *first..*first + *count {
-                        include(pad_bounds(
-                            self.direct_target_bounds(scene.shapes[index as usize].quad),
-                        ));
+                        if self.skip_shapes_before.is_some_and(|cut| index < cut) {
+                            continue;
+                        }
+                        let quad = scene.shapes[index as usize].quad;
+                        if quad != [0.0; 4] {
+                            include(pad_bounds(self.direct_target_bounds(quad)));
+                        }
                     }
                 }
                 Step::TexQuads { first, count, .. } if seg_reached => {
                     for index in *first..*first + *count {
-                        include(pad_bounds(
-                            self.direct_target_bounds(scene.tex_quads[index as usize].quad),
-                        ));
+                        let quad = scene.tex_quads[index as usize].quad;
+                        if quad != [0.0; 4] {
+                            include(pad_bounds(self.direct_target_bounds(quad)));
+                        }
                     }
                 }
                 Step::Material(m) if seg_reached => {
@@ -4387,12 +4464,17 @@ impl<'a> PassRecorder<'a> {
             Step::Draws(batch) => {
                 batch.first + batch.count > self.from
                     && (batch.first.max(self.from)..batch.first + batch.count).any(|index| {
-                        let b = self.scene.draws[index as usize].bounds(self.size);
-                        super::record::pixels_overlap(pad_bounds(b), region)
+                        let draw = &self.scene.draws[index as usize];
+                        !draw.hidden()
+                            && super::record::pixels_overlap(
+                                pad_bounds(draw.bounds(self.size)),
+                                region,
+                            )
                     })
             }
             Step::Shapes { first, count } => (*first..*first + *count).any(|index| {
-                self.quad_overlaps_padded(self.scene.shapes[index as usize].quad, region)
+                !self.skip_shapes_before.is_some_and(|cut| index < cut)
+                    && self.quad_overlaps_padded(self.scene.shapes[index as usize].quad, region)
             }),
             Step::TexQuads { first, count, .. } => (*first..*first + *count).any(|index| {
                 self.quad_overlaps_padded(self.scene.tex_quads[index as usize].quad, region)
@@ -4865,7 +4947,14 @@ impl<'a> PassRecorder<'a> {
             self.draw_direct_runs(
                 first,
                 count,
-                |this, idx| Some(this.tex_program(&this.scene.tex_quads[idx as usize])),
+                |this, idx| {
+                    let tq = &this.scene.tex_quads[idx as usize];
+                    if tq.quad == [0.0; 4] {
+                        None
+                    } else {
+                        Some(this.tex_program(tq))
+                    }
+                },
                 |this, prog| {
                     // Blurred text shadows use bilinear tap-pairing, so always
                     // sample the glyph atlas with linear filtering there.

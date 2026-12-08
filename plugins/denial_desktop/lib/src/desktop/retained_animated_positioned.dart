@@ -36,8 +36,8 @@ class RetainedAnimatedPositioned extends ImplicitlyAnimatedWidget {
 
   /// Keeps the retained child inside a stationary scene-space viewport.
   ///
-  /// The clip is resolved against [layoutRect] on every animation tick, so it
-  /// stays fixed while the child translates or scales underneath it.
+  /// The clip sits on an outer render object in scene coordinates so it stays
+  /// fixed while the inner repaint boundary translates or scales underneath it.
   final Rect? globalClipRect;
   final bool layoutDuringAnimation;
 
@@ -83,14 +83,95 @@ class _RetainedAnimatedPositionedState
     final retainedRect = widget.layoutRect ?? destinationRect;
     final layoutRect = widget.layoutDuringAnimation ? visualRect : retainedRect;
     return Positioned.fill(
-      child: _RetainedTransformBox(
-        retainedSize: layoutRect.size,
-        visualRect: visualRect,
-        globalClipRect: widget.globalClipRect,
-        child: widget.child,
+      child: _GlobalClipBox(
+        clipRect: widget.globalClipRect,
+        child: _RetainedTransformBox(
+          retainedSize: layoutRect.size,
+          visualRect: visualRect,
+          child: widget.child,
+        ),
       ),
     );
   }
+}
+
+/// Applies a stationary scene-space clip above [_RetainedTransformBox] while
+/// retaining its [ClipRectLayer] across frames.
+///
+/// Kept unconditionally in the widget tree so toggling [clipRect] between null
+/// and non-null never unmounts the retained child subtree.
+class _GlobalClipBox extends SingleChildRenderObjectWidget {
+  const _GlobalClipBox({required this.clipRect, required super.child});
+
+  final Rect? clipRect;
+
+  @override
+  _RenderGlobalClipBox createRenderObject(BuildContext context) =>
+      _RenderGlobalClipBox(clipRect);
+
+  @override
+  void updateRenderObject(
+    BuildContext context,
+    _RenderGlobalClipBox renderObject,
+  ) {
+    renderObject.clipRect = clipRect;
+  }
+}
+
+class _RenderGlobalClipBox extends RenderProxyBox {
+  _RenderGlobalClipBox(this._clipRect);
+
+  Rect? _clipRect;
+  final LayerHandle<ClipRectLayer> _clipLayer = LayerHandle<ClipRectLayer>();
+
+  set clipRect(Rect? value) {
+    if (_clipRect == value) {
+      return;
+    }
+    _clipRect = value;
+    markNeedsPaint();
+    markNeedsSemanticsUpdate();
+  }
+
+  @override
+  void dispose() {
+    _clipLayer.layer = null;
+    super.dispose();
+  }
+
+  @override
+  bool hitTest(BoxHitTestResult result, {required Offset position}) {
+    final clip = _clipRect;
+    if (clip != null && !clip.contains(position)) {
+      return false;
+    }
+    return super.hitTest(result, position: position);
+  }
+
+  @override
+  void paint(PaintingContext context, Offset offset) {
+    if (child == null) {
+      _clipLayer.layer = null;
+      return;
+    }
+    final clip = _clipRect;
+    if (clip == null) {
+      _clipLayer.layer = null;
+      super.paint(context, offset);
+      return;
+    }
+    _clipLayer.layer = context.pushClipRect(
+      needsCompositing,
+      offset,
+      clip,
+      super.paint,
+      clipBehavior: Clip.hardEdge,
+      oldLayer: _clipLayer.layer,
+    );
+  }
+
+  @override
+  Rect? describeApproximatePaintClip(RenderObject child) => _clipRect;
 }
 
 /// Gives a retained child stable layout without constraining its painted or
@@ -105,20 +186,17 @@ class _RetainedTransformBox extends SingleChildRenderObjectWidget {
   const _RetainedTransformBox({
     required this.retainedSize,
     required this.visualRect,
-    required this.globalClipRect,
     required super.child,
   });
 
   final Size retainedSize;
   final Rect visualRect;
-  final Rect? globalClipRect;
 
   @override
   _RenderRetainedTransformBox createRenderObject(BuildContext context) =>
       _RenderRetainedTransformBox(
         retainedSize: retainedSize,
         visualRect: visualRect,
-        globalClipRect: globalClipRect,
       );
 
   @override
@@ -128,8 +206,7 @@ class _RetainedTransformBox extends SingleChildRenderObjectWidget {
   ) {
     renderObject
       ..retainedSize = retainedSize
-      ..visualRect = visualRect
-      ..globalClipRect = globalClipRect;
+      ..visualRect = visualRect;
   }
 }
 
@@ -137,7 +214,6 @@ class _RenderRetainedTransformBox extends RenderProxyBox {
   _RenderRetainedTransformBox({
     required this._retainedSize,
     required this._visualRect,
-    required this._globalClipRect,
   });
 
   Size _retainedSize;
@@ -157,34 +233,15 @@ class _RenderRetainedTransformBox extends RenderProxyBox {
       return;
     }
     _visualRect = value;
-    if (isRepaintBoundary) {
-      markNeedsCompositedLayerUpdate();
-    } else {
-      markNeedsPaint();
-    }
+    markNeedsCompositedLayerUpdate();
     markNeedsSemanticsUpdate();
   }
 
-  Rect? _globalClipRect;
-
-  set globalClipRect(Rect? value) {
-    if (_globalClipRect == value) {
-      return;
-    }
-    if ((_globalClipRect == null) != (value == null)) {
-      markNeedsCompositingBitsUpdate();
-    }
-    _globalClipRect = value;
-    markNeedsPaint();
-    markNeedsSemanticsUpdate();
-  }
-
-  /// Without a scene clip the visual transform is a property of this box's
-  /// own layer, so moving or scaling the retained child repaints nothing:
-  /// neither the child nor the scene behind it. A scene clip applies before
-  /// the transform and is painted instead.
+  /// The visual transform is always a property of this box's own composited
+  /// layer, so moving or scaling the retained child updates its [TransformLayer]
+  /// in place without repainting the child, the outer clip, or the scene.
   @override
-  bool get isRepaintBoundary => _globalClipRect == null;
+  bool get isRepaintBoundary => true;
 
   @override
   OffsetLayer updateCompositedLayer({
@@ -210,15 +267,6 @@ class _RenderRetainedTransformBox extends RenderProxyBox {
   }
 
   @override
-  bool hitTest(BoxHitTestResult result, {required Offset position}) {
-    final clip = _globalClipRect;
-    if (clip != null && !clip.contains(position)) {
-      return false;
-    }
-    return super.hitTest(result, position: position);
-  }
-
-  @override
   bool hitTestChildren(BoxHitTestResult result, {required Offset position}) {
     final child = this.child;
     if (child == null) {
@@ -237,29 +285,8 @@ class _RenderRetainedTransformBox extends RenderProxyBox {
     if (child == null) {
       return;
     }
-    final clip = _globalClipRect;
-    if (clip == null) {
-      // The composited layer applies the visual transform.
-      super.paint(context, offset);
-      return;
-    }
-
-    void paintTransformed(PaintingContext context, Offset offset) {
-      context.pushTransform(
-        needsCompositing,
-        offset,
-        _visualTransform,
-        (context, offset) => super.paint(context, offset),
-      );
-    }
-
-    context.pushClipRect(
-      needsCompositing,
-      offset,
-      clip,
-      paintTransformed,
-      clipBehavior: Clip.hardEdge,
-    );
+    // The composited TransformLayer applies _visualTransform.
+    super.paint(context, offset);
   }
 
   @override

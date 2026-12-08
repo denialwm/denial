@@ -183,7 +183,7 @@ pub(super) struct ChargeHold {
     /// above it: a wanted hold charges.
     recharging: bool,
     /// Whether a power supply changed since the shell was last told.
-    changed: bool,
+    pub(super) changed: bool,
 }
 
 impl Default for ChargeHold {

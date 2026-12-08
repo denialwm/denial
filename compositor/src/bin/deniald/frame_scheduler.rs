@@ -41,6 +41,12 @@ const PERIOD_TRACK_MAX_SPAN_PERIODS: u128 = 64;
 const PERIOD_TRACK_EMA_DENOM: i128 = 32;
 /// How long an output keeps clocking Dart after the shell last changed on it.
 const SHELL_MOTION_HOLD: Duration = Duration::from_millis(100);
+/// How long an input or shell-action hint keeps clocking Dart on its target
+/// output while waiting for that output's first changed draw.
+const SHELL_HINT_HOLD: Duration = Duration::from_millis(250);
+/// Consecutive unchanged Dart draws after which an output yields the shell
+/// clock early while another output is moving or hinted.
+const SHELL_STILL_DRAWS_TO_RETIRE: u8 = 2;
 const SHELL_CLOCK_REPORT_INTERVAL: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -130,6 +136,9 @@ pub(super) struct OutputFrameRequest {
     pub(super) lock_frame_token: u64,
     pub(super) fingerprint_epoch: u64,
     pub(super) cursor: FrameCursor,
+    /// When true, this output must submit to the GPU and KMS even if its
+    /// composed scene reports empty frame damage.
+    pub(super) must_present: bool,
 }
 
 impl OutputFrameRequest {
@@ -141,10 +150,22 @@ impl OutputFrameRequest {
 #[derive(Debug, Default)]
 struct DirtyOutput {
     serial: u64,
+    /// Highest dirty serial that requires a real GPU/KMS present even if the
+    /// shell scene reports empty damage (0 when only a Dart frame dirtied this
+    /// output).
+    force_present_serial: u64,
     // A newer buffer can arrive while an older render is in flight. Track
     // which update last dirtied each texture so completing that older render
     // retires only the texture generations it actually covered.
     texture_ids: BTreeMap<i64, u64>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ShellHint {
+    output: OutputId,
+    at: Instant,
+    /// Earliest draw timestamp after the hinted output clocked a Dart frame.
+    dispatched_at: Option<Instant>,
 }
 
 #[derive(Debug)]
@@ -162,11 +183,20 @@ pub(super) struct FrameScheduler {
     last_flutter_target: Option<Instant>,
     /// Dart frame times are render deadlines; they must only advance.
     last_flutter_deadline: Option<Instant>,
+    /// Render deadline of the most recently dispatched Dart frame.
+    last_flutter_dispatch_at: Option<Instant>,
     /// The engine reports where the shell scene changed, so the outputs it
     /// moves on can clock Dart.
     clock_by_motion: bool,
     /// When the shell scene last changed on each output.
     shell_motion: BTreeMap<OutputId, Instant>,
+    /// Consecutive unchanged Dart draws per output while still in `shell_motion`.
+    still_dart_draws: BTreeMap<OutputId, (Instant, u8)>,
+    /// Output targeted by recent shell input or a monitor-scoped shell action.
+    shell_hint: Option<ShellHint>,
+    /// Output currently under the compositor pointer; used as the cold clock
+    /// before motion or hints arrive.
+    pointer_output: Option<OutputId>,
     clock_report: ShellClockReport,
     onset: Option<ShellOnset>,
     onsets_traced: u32,
@@ -382,8 +412,12 @@ impl FrameScheduler {
             flutter_tick: None,
             last_flutter_target: None,
             last_flutter_deadline: None,
+            last_flutter_dispatch_at: None,
             clock_by_motion: false,
             shell_motion: BTreeMap::new(),
+            still_dart_draws: BTreeMap::new(),
+            shell_hint: None,
+            pointer_output: None,
             clock_report: ShellClockReport {
                 names: output_names(scanouts),
                 ..ShellClockReport::new(now)
@@ -401,6 +435,24 @@ impl FrameScheduler {
         self.clock_by_motion = enabled;
     }
 
+    /// Records which output currently contains the compositor pointer.
+    pub(super) fn set_pointer_output(&mut self, output: Option<OutputId>) {
+        self.pointer_output = output.filter(|id| self.configured_outputs.contains(id));
+    }
+
+    /// Hints that shell interaction targeted `output` at `at`, so cold starts
+    /// clock Dart directly on `output` before its first changed draw completes.
+    pub(super) fn hint_shell_output(&mut self, output: OutputId, at: Instant) {
+        if !self.configured_outputs.contains(&output) {
+            return;
+        }
+        self.shell_hint = Some(ShellHint {
+            output,
+            at,
+            dispatched_at: None,
+        });
+    }
+
     /// The shell scene changed on `output` in a draw at `at`.
     pub(super) fn record_shell_motion(&mut self, output: OutputId, at: Instant) {
         if !self.configured_outputs.contains(&output) {
@@ -414,14 +466,74 @@ impl FrameScheduler {
         *self.clock_report.motion_draws.entry(output).or_default() += 1;
     }
 
+    /// Records one output view draw from the rasterizer: `changed` is true
+    /// when the shell scene itself changed on `output` (not only client
+    /// textures).
+    pub(super) fn record_shell_scene_draw(&mut self, output: OutputId, changed: bool, at: Instant) {
+        if !self.configured_outputs.contains(&output) {
+            return;
+        }
+        if changed {
+            self.record_shell_motion(output, at);
+            self.still_dart_draws.remove(&output);
+            if self.shell_hint.is_some_and(|hint| hint.output == output) {
+                self.shell_hint = None;
+            }
+            return;
+        }
+        if self.shell_hint.is_some_and(|hint| {
+            hint.output == output
+                && hint
+                    .dispatched_at
+                    .is_some_and(|dispatched| at >= dispatched)
+        }) {
+            self.shell_hint = None;
+        }
+        let Some(dispatched) = self.last_flutter_dispatch_at else {
+            return;
+        };
+        if at < dispatched || !self.shell_motion.contains_key(&output) {
+            return;
+        }
+        let entry = self
+            .still_dart_draws
+            .entry(output)
+            .or_insert((dispatched, 0));
+        if entry.0 != dispatched || entry.1 == 0 {
+            entry.0 = dispatched;
+            entry.1 = entry.1.saturating_add(1);
+        }
+        if entry.1 >= SHELL_STILL_DRAWS_TO_RETIRE && self.other_shell_output_active(output, at) {
+            self.shell_motion.remove(&output);
+            self.still_dart_draws.remove(&output);
+        }
+    }
+
     fn shell_moving(&self, output: OutputId, now: Instant) -> bool {
         self.shell_motion
             .get(&output)
             .is_some_and(|at| now.saturating_duration_since(*at) <= SHELL_MOTION_HOLD)
     }
 
+    fn shell_hint_active(&self, output: OutputId, now: Instant) -> bool {
+        self.shell_hint.is_some_and(|hint| {
+            hint.output == output && now.saturating_duration_since(hint.at) <= SHELL_HINT_HOLD
+        })
+    }
+
+    fn other_shell_output_active(&self, excluding: OutputId, now: Instant) -> bool {
+        self.outputs.timelines.iter().any(|timeline| {
+            let candidate = timeline.source.output;
+            candidate != excluding
+                && (self.shell_moving(candidate, now) || self.shell_hint_active(candidate, now))
+        })
+    }
+
     /// The due tick that starts the next Dart frame: the most urgent one of an
-    /// output the shell moves on, else the fastest output's.
+    /// output the shell moves on or was just interacted on; when cold, the
+    /// pointer's output (falling back to the fastest output) so secondary
+    /// monitors clock frame 1 on their own cadence instead of stalling on the
+    /// fastest monitor.
     fn choose_flutter_tick(&self, now: Instant) -> Option<FrameTick> {
         let advances = |tick: &FrameTick| {
             self.available_outputs.contains(&tick.output)
@@ -432,21 +544,51 @@ impl FrameScheduler {
                     .last_flutter_target
                     .is_none_or(|target| tick.presentation_target > target)
         };
-        let any_moving = self.clock_by_motion
-            && self
-                .outputs
-                .timelines
-                .iter()
-                .any(|timeline| self.shell_moving(timeline.source.output, now));
-        if !any_moving {
+        if !self.clock_by_motion {
             return self.outputs.flutter_tick().filter(advances);
         }
-        self.outputs
+        let any_active = self.outputs.timelines.iter().any(|timeline| {
+            let output = timeline.source.output;
+            self.shell_moving(output, now) || self.shell_hint_active(output, now)
+        });
+        if any_active {
+            return self
+                .outputs
+                .ticks()
+                .iter()
+                .copied()
+                .filter(|tick| {
+                    (self.shell_moving(tick.output, now)
+                        || self.shell_hint_active(tick.output, now))
+                        && advances(tick)
+                })
+                .min_by_key(|tick| tick.presentation_target);
+        }
+        let preferred = self
+            .pointer_output
+            .filter(|output| self.outputs.contains(*output))
+            .or(self.outputs.flutter_output)?;
+        let preferred_tick = self
+            .outputs
             .ticks()
             .iter()
             .copied()
-            .filter(|tick| self.shell_moving(tick.output, now) && advances(tick))
-            .min_by_key(|tick| tick.presentation_target)
+            .find(|tick| tick.output == preferred);
+        if let Some(tick) = preferred_tick {
+            if advances(&tick) {
+                return Some(tick);
+            }
+            if !self.available_outputs.contains(&preferred) {
+                return self
+                    .outputs
+                    .ticks()
+                    .iter()
+                    .copied()
+                    .filter(advances)
+                    .min_by_key(|tick| tick.presentation_target);
+            }
+        }
+        None
     }
 
     pub(super) fn reconfigure(&mut self, scanouts: &[Scanout], now: Instant) {
@@ -477,6 +619,20 @@ impl FrameScheduler {
             .retain(|output, _| self.configured_outputs.contains(output));
         self.shell_motion
             .retain(|output, _| self.configured_outputs.contains(output));
+        self.still_dart_draws
+            .retain(|output, _| self.configured_outputs.contains(output));
+        if self
+            .shell_hint
+            .is_some_and(|hint| !self.configured_outputs.contains(&hint.output))
+        {
+            self.shell_hint = None;
+        }
+        if self
+            .pointer_output
+            .is_some_and(|output| !self.configured_outputs.contains(&output))
+        {
+            self.pointer_output = None;
+        }
         for output in activated_outputs {
             // The stable framebuffer restored by DPMS may predate a source
             // already queued while this output was parked. Force one fresh
@@ -502,6 +658,7 @@ impl FrameScheduler {
         let serial = self.allocate_dirty_serial();
         let dirty = self.dirty_outputs.entry(output).or_default();
         dirty.serial = serial;
+        dirty.force_present_serial = serial;
         for texture_id in texture_ids {
             dirty.texture_ids.insert(texture_id, serial);
         }
@@ -518,6 +675,18 @@ impl FrameScheduler {
         for index in 0..self.outputs.timelines.len() {
             let output = self.outputs.timelines[index].source.output;
             let serial = self.allocate_dirty_serial();
+            let dirty = self.dirty_outputs.entry(output).or_default();
+            dirty.serial = serial;
+            dirty.force_present_serial = serial;
+        }
+    }
+
+    /// Marks every powered output dirty for a new Dart frame without forcing a
+    /// GPU/KMS present on outputs whose composed scene ends up unchanged.
+    fn mark_all_dirty_for_flutter(&mut self) {
+        for index in 0..self.outputs.timelines.len() {
+            let output = self.outputs.timelines[index].source.output;
+            let serial = self.allocate_dirty_serial();
             self.dirty_outputs.entry(output).or_default().serial = serial;
         }
     }
@@ -526,6 +695,11 @@ impl FrameScheduler {
         let remove_output = self.dirty_outputs.get_mut(&output).is_some_and(|dirty| {
             if dirty_serial == 0 || !serial_at_or_before(dirty_serial, dirty.serial) {
                 return false;
+            }
+            if dirty.force_present_serial != 0
+                && serial_at_or_before(dirty.force_present_serial, dirty_serial)
+            {
+                dirty.force_present_serial = 0;
             }
             dirty
                 .texture_ids
@@ -601,6 +775,12 @@ impl FrameScheduler {
         // target, which would run animation time backwards.
         self.last_flutter_target = Some(tick.presentation_target);
         self.last_flutter_deadline = Some(tick.render_deadline);
+        self.last_flutter_dispatch_at = Some(tick.render_deadline);
+        if let Some(hint) = self.shell_hint.as_mut()
+            && hint.output == tick.output
+        {
+            hint.dispatched_at = Some(tick.render_deadline.max(hint.at));
+        }
         self.flutter_request_latched = false;
         if let Some(onset) = self.onset.as_mut() {
             onset
@@ -676,7 +856,7 @@ impl FrameScheduler {
             onset.waits += 1;
         }
         if flutter_tick.is_some() && !self.flutter_outputs_dirty {
-            self.mark_all_dirty();
+            self.mark_all_dirty_for_flutter();
             self.flutter_outputs_dirty = true;
         }
         let dirty_ticks = self
@@ -708,6 +888,7 @@ impl FrameScheduler {
                 lock_frame_token: 0,
                 fingerprint_epoch: 0,
                 cursor: Default::default(),
+                must_present: dirty.force_present_serial != 0,
             });
             self.render_texture_ids
                 .extend(dirty.texture_ids.keys().copied());
@@ -780,6 +961,7 @@ impl FrameScheduler {
             lock_frame_token: 0,
             fingerprint_epoch: 0,
             cursor: Default::default(),
+            must_present: true,
         })
     }
 
@@ -1638,6 +1820,216 @@ mod tests {
             remaining.unsigned_abs() <= PHASE_LOCK_DEADBAND.as_nanos(),
             "expected phase locked within 2 frames, remaining error = {} us",
             remaining / 1000
+        );
+    }
+
+    #[test]
+    fn cold_start_on_hinted_secondary_output_clocks_secondary_on_frame_one() {
+        let t0 = Instant::now();
+        let mut scheduler = mixed_refresh_scheduler(t0, true);
+        // Drain the initial aligned edge at t0 so FAST (4.17ms) ticks before SLOW (6.06ms).
+        assert_eq!(
+            scheduler.step_with_output_readiness(t0, PendingFrame::default(), |_| (true, true)),
+            FrameAction::Skip
+        );
+
+        // Cold start: hint SLOW just after t0.
+        let hint_at = t0 + Duration::from_millis(1);
+        scheduler.hint_shell_output(SLOW, hint_at);
+
+        // FAST ticks first at ~4.17ms: must NOT hijack Dart's frame 1.
+        let fast_edge = scheduler.next_tick(FAST).unwrap();
+        let slow_edge = scheduler.next_tick(SLOW).unwrap();
+        assert!(fast_edge < slow_edge);
+        assert_eq!(
+            scheduler.step_with_output_readiness(
+                fast_edge,
+                PendingFrame {
+                    flutter_requested: true,
+                },
+                |_| (true, true),
+            ),
+            FrameAction::Skip
+        );
+
+        // SLOW ticks at ~6.06ms: clocks Dart immediately on frame 1 at SLOW's target.
+        let action = scheduler.step_with_output_readiness(
+            slow_edge,
+            PendingFrame {
+                flutter_requested: false,
+            },
+            |_| (true, true),
+        );
+        assert_eq!(
+            action,
+            FrameAction::Render {
+                flutter_output: Some(SLOW)
+            }
+        );
+        let dart_tick = scheduler.flutter_tick.unwrap();
+        assert_eq!(dart_tick.output, SLOW);
+        scheduler.flutter_frame_dispatched();
+        for request in scheduler.render_requests().to_vec() {
+            assert!(!request.must_present, "flutter-only dirty does not force present");
+            scheduler.complete_render(request.tick.output, request.dirty_serial);
+        }
+
+        // An unchanged draw after dispatch clears a stale hint immediately.
+        scheduler.record_shell_scene_draw(SLOW, false, slow_edge + Duration::from_millis(1));
+        assert!(scheduler.shell_hint.is_none());
+
+        // A changed draw promotes a fresh hint into sustained shell_motion.
+        let second_hint = slow_edge + Duration::from_millis(2);
+        scheduler.hint_shell_output(SLOW, second_hint);
+        scheduler.record_shell_scene_draw(SLOW, true, second_hint + Duration::from_millis(1));
+        assert!(scheduler.shell_hint.is_none());
+        assert!(scheduler.shell_moving(SLOW, second_hint + Duration::from_millis(5)));
+    }
+
+    #[test]
+    fn cold_start_prefers_pointer_output_and_falls_back_when_unavailable() {
+        let t0 = Instant::now();
+        let mut scheduler = mixed_refresh_scheduler(t0, true);
+        scheduler.set_pointer_output(Some(SLOW));
+        assert_eq!(
+            scheduler.step_with_output_readiness(t0, PendingFrame::default(), |_| (true, true)),
+            FrameAction::Skip
+        );
+
+        // Pointer is on SLOW: FAST ticking earlier does not take the cold frame.
+        let fast_edge = scheduler.next_tick(FAST).unwrap();
+        let slow_edge = scheduler.next_tick(SLOW).unwrap();
+        assert_eq!(
+            scheduler.step_with_output_readiness(
+                fast_edge,
+                PendingFrame {
+                    flutter_requested: true,
+                },
+                |_| (true, true),
+            ),
+            FrameAction::Skip
+        );
+        assert_eq!(
+            scheduler.step_with_output_readiness(
+                slow_edge,
+                PendingFrame {
+                    flutter_requested: false,
+                },
+                |_| (true, true),
+            ),
+            FrameAction::Render {
+                flutter_output: Some(SLOW)
+            }
+        );
+        scheduler.flutter_frame_dispatched();
+        for request in scheduler.render_requests().to_vec() {
+            scheduler.complete_render(request.tick.output, request.dirty_serial);
+        }
+
+        // If the preferred pointer output ticks while unavailable and another
+        // output is due and available, fall back instead of stalling Dart.
+        let later = slow_edge + Duration::from_millis(200);
+        let action = scheduler.step_with_output_readiness(
+            later,
+            PendingFrame {
+                flutter_requested: true,
+            },
+            |output| (output != SLOW, true),
+        );
+        assert_eq!(
+            action,
+            FrameAction::Render {
+                flutter_output: Some(FAST)
+            }
+        );
+    }
+
+    #[test]
+    fn quiet_output_yields_shell_clock_early_when_another_output_is_active() {
+        let t0 = Instant::now();
+        let mut scheduler = mixed_refresh_scheduler(t0, true);
+        scheduler.record_shell_scene_draw(FAST, true, t0);
+        scheduler.record_shell_scene_draw(SLOW, true, t0);
+        assert!(scheduler.shell_moving(FAST, t0));
+        assert!(scheduler.shell_moving(SLOW, t0));
+
+        // Dispatch Dart frame 1 -> FAST draws unchanged (count = 1).
+        let t1 = t0 + Duration::from_millis(5);
+        let action = scheduler.step_with_output_readiness(
+            t1,
+            PendingFrame {
+                flutter_requested: true,
+            },
+            |_| (true, true),
+        );
+        assert!(matches!(
+            action,
+            FrameAction::Render {
+                flutter_output: Some(_)
+            }
+        ));
+        scheduler.flutter_frame_dispatched();
+        for request in scheduler.render_requests().to_vec() {
+            scheduler.complete_render(request.tick.output, request.dirty_serial);
+        }
+        // Duplicate unchanged draws from the same Dart frame count only once.
+        scheduler.record_shell_scene_draw(FAST, false, t1 + Duration::from_millis(1));
+        scheduler.record_shell_scene_draw(FAST, false, t1 + Duration::from_millis(2));
+        assert!(scheduler.shell_moving(FAST, t1 + Duration::from_millis(2)));
+
+        // Dispatch Dart frame 2 -> FAST draws unchanged again (count = 2) while
+        // SLOW is still moving: FAST retires well before SHELL_MOTION_HOLD.
+        let t2 = t1 + Duration::from_millis(10);
+        let action = scheduler.step_with_output_readiness(
+            t2,
+            PendingFrame {
+                flutter_requested: true,
+            },
+            |_| (true, true),
+        );
+        assert!(matches!(
+            action,
+            FrameAction::Render {
+                flutter_output: Some(_)
+            }
+        ));
+        scheduler.flutter_frame_dispatched();
+        scheduler.record_shell_scene_draw(SLOW, true, t2 + Duration::from_millis(1));
+        scheduler.record_shell_scene_draw(FAST, false, t2 + Duration::from_millis(1));
+        assert!(
+            !scheduler.shell_moving(FAST, t2 + Duration::from_millis(1)),
+            "quiet output must yield early while another output is active"
+        );
+        assert!(scheduler.shell_moving(SLOW, t2 + Duration::from_millis(1)));
+    }
+
+    #[test]
+    fn flutter_only_dirty_does_not_force_present_while_app_dirty_does() {
+        let t0 = Instant::now();
+        let mut scheduler = mixed_refresh_scheduler(t0, true);
+
+        // App update sets must_present = true; newer Flutter-only dirty clears
+        // force_present once the older app-dirty serial completes.
+        scheduler.mark_app_dirty(FAST, [10]);
+        let app_serial = scheduler.dirty_outputs[&FAST].serial;
+        assert_eq!(scheduler.dirty_outputs[&FAST].force_present_serial, app_serial);
+        scheduler.mark_all_dirty_for_flutter();
+        let flutter_serial = scheduler.dirty_outputs[&FAST].serial;
+        assert_ne!(flutter_serial, app_serial);
+        assert_eq!(scheduler.dirty_outputs[&FAST].force_present_serial, app_serial);
+
+        scheduler.complete_render(FAST, app_serial);
+        assert_eq!(scheduler.dirty_outputs[&FAST].serial, flutter_serial);
+        assert_eq!(scheduler.dirty_outputs[&FAST].force_present_serial, 0);
+
+        // Reverse order: completing an older flutter-only serial preserves a
+        // newer app-dirty force_present_serial.
+        scheduler.mark_app_dirty(FAST, [11]);
+        let newer_app_serial = scheduler.dirty_outputs[&FAST].serial;
+        scheduler.complete_render(FAST, flutter_serial);
+        assert_eq!(
+            scheduler.dirty_outputs[&FAST].force_present_serial,
+            newer_app_serial
         );
     }
 }

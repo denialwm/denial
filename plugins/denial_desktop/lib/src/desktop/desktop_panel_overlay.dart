@@ -53,6 +53,17 @@ class DesktopPanelOverlay extends ConsumerStatefulWidget {
 class _DesktopPanelOverlayState extends ConsumerState<DesktopPanelOverlay> {
   DesktopApplicationLauncher? _applicationLauncher;
   DesktopDashboard? _dashboard;
+  bool _dashboardActive = false;
+
+  void _handleDashboardClosed() {
+    if (!mounted || !_dashboardActive) {
+      return;
+    }
+    if (ref.read(desktopWorkspaceProvider).panel == DesktopPanel.dashboard) {
+      return;
+    }
+    setState(() => _dashboardActive = false);
+  }
 
   DesktopApplicationLauncher _cachedApplicationLauncher() {
     final cached = _applicationLauncher;
@@ -75,15 +86,17 @@ class _DesktopPanelOverlayState extends ConsumerState<DesktopPanelOverlay> {
     );
   }
 
-  DesktopDashboard _cachedDashboard() {
+  DesktopDashboard _cachedDashboard({required bool active}) {
     final cached = _dashboard;
     if (cached != null &&
+        cached.active == active &&
         cached.onEnter == widget.onCancelPanelClose &&
         cached.onExit == widget.onSchedulePanelClose &&
         cached.onOpenSettings == widget.onOpenSettings) {
       return cached;
     }
     return _dashboard = DesktopDashboard(
+      active: active,
       onEnter: widget.onCancelPanelClose,
       onExit: widget.onSchedulePanelClose,
       onOpenSettings: widget.onOpenSettings,
@@ -130,6 +143,10 @@ class _DesktopPanelOverlayState extends ConsumerState<DesktopPanelOverlay> {
     final launcherOpen =
         hasLauncher && panelState.panel == DesktopPanel.launcher;
     final dashboardOpen = panelState.panel == DesktopPanel.dashboard;
+    if (dashboardOpen) {
+      _dashboardActive = true;
+    }
+    final dashboardActive = dashboardOpen || _dashboardActive;
     final panelOpen = launcherOpen || dashboardOpen;
 
     return Stack(
@@ -188,7 +205,8 @@ class _DesktopPanelOverlayState extends ConsumerState<DesktopPanelOverlay> {
               entryDistance: widget.panelTravel,
               durationScale: widget.panelDurationScale,
               onOpened: widget.onPanelOpened,
-              child: _cachedDashboard(),
+              onClosed: _handleDashboardClosed,
+              child: _cachedDashboard(active: dashboardActive),
             ),
           ),
         if (hasLauncher &&

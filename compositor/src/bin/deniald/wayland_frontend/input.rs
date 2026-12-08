@@ -1035,9 +1035,16 @@ impl PointerMotionTarget {
     };
 
     pub(super) fn client(route: &ClientInputRoute, position: Point<f64, Logical>) -> Self {
+        Self::client_with_focus(route, route.focus_at(position))
+    }
+
+    pub(super) fn client_with_focus(
+        route: &ClientInputRoute,
+        focus: (ClientSurface, Point<f64, Logical>),
+    ) -> Self {
         Self {
             routed: RoutedPointerTarget::Client(route.region.surface_id),
-            focus: Some(route.focus_at(position)),
+            focus: Some(focus),
         }
     }
 }
@@ -1159,6 +1166,13 @@ impl WaylandFrontend {
         &mut self,
         position: Point<f64, Logical>,
     ) -> Option<&ClientInputRoute> {
+        self.input_route_with_focus(position).map(|(route, _)| route)
+    }
+
+    pub(super) fn input_route_with_focus(
+        &mut self,
+        position: Point<f64, Logical>,
+    ) -> Option<(&ClientInputRoute, Option<(ClientSurface, Point<f64, Logical>)>)> {
         let layout = self.input_layout.as_ref()?;
         let scene_position = position - self.atlas_origin;
         if layout.exclusive_shell()
@@ -1174,11 +1188,12 @@ impl WaylandFrontend {
         // region list as client surfaces. They intentionally have no Smithay
         // input target: once the topmost hit is local, stop traversal so a
         // covered Wayland client cannot receive the event through it.
-        if layout
-            .windows
-            .iter()
-            .find(|region| region_accepts_input(region, scene_position))
-            .is_some_and(|region| self.local_windows.contains(region.window_id))
+        if self.local_windows.iter().next().is_some()
+            && layout
+                .windows
+                .iter()
+                .find(|region| region_accepts_input(region, scene_position))
+                .is_some_and(|region| self.local_windows.contains(region.window_id))
         {
             self.client_input_route_cache = None;
             return None;
@@ -1189,24 +1204,31 @@ impl WaylandFrontend {
         // topmost candidate instead of walking Space and the surface tree at
         // input frequency. Regions preceding it still need a cheap geometry
         // check because windows are ordered front-to-back and may overlap.
-        let cached_is_valid = self.client_input_route_cache.as_ref().is_some_and(|route| {
-            region_accepts_input(&route.region, scene_position)
-                && route.focus_at_if_hit(position).is_some()
-                && layout
-                    .windows
-                    .get(..route.layout_index)
-                    .is_some_and(|higher_regions| {
-                        !higher_regions
-                            .iter()
-                            .any(|region| region_accepts_input(region, scene_position))
-                    })
-                && self.client_input_route_is_live(route)
+        let cached_focus = self.client_input_route_cache.as_ref().and_then(|route| {
+            if !region_accepts_input(&route.region, scene_position) {
+                return None;
+            }
+            let higher_hit = layout
+                .windows
+                .get(..route.layout_index)
+                .is_none_or(|higher_regions| {
+                    higher_regions
+                        .iter()
+                        .any(|region| region_accepts_input(region, scene_position))
+                });
+            if higher_hit || !self.client_input_route_is_live(route) {
+                return None;
+            }
+            route.focus_at_if_hit(position)
         });
-        if cached_is_valid {
-            return self.client_input_route_cache.as_ref();
+        if let Some(focus) = cached_focus {
+            return self
+                .client_input_route_cache
+                .as_ref()
+                .map(|route| (route, Some(focus)));
         }
 
-        let route = layout
+        let resolved = layout
             .windows
             .iter()
             .enumerate()
@@ -1216,14 +1238,17 @@ impl WaylandFrontend {
                 }
                 let surface = self.surfaces_by_id.get(&region.surface_id).cloned()?;
                 if self.input_method.owns_popup_surface(&surface) {
-                    return Some(ClientInputRoute {
-                        window: None,
-                        layer_root: None,
-                        surface,
-                        region: *region,
-                        layout_index,
-                        scene_origin: self.atlas_origin,
-                    });
+                    return Some((
+                        ClientInputRoute {
+                            window: None,
+                            layer_root: None,
+                            surface,
+                            region: *region,
+                            layout_index,
+                            scene_origin: self.atlas_origin,
+                        },
+                        None,
+                    ));
                 }
                 if let Some((layer_root, _)) = self.layer_root_surface(&surface) {
                     if self.surface_id(&layer_root) != Some(region.window_id) {
@@ -1237,7 +1262,8 @@ impl WaylandFrontend {
                         layout_index,
                         scene_origin: self.atlas_origin,
                     };
-                    return route.focus_at_if_hit(position).is_some().then_some(route);
+                    let focus = route.focus_at_if_hit(position)?;
+                    return Some((route, Some(focus)));
                 }
                 let window = self.window_for_id(region.window_id)?;
                 let root_surface = self.window_root_surface(&window)?;
@@ -1252,12 +1278,16 @@ impl WaylandFrontend {
                     layout_index,
                     scene_origin: self.atlas_origin,
                 };
-                route.focus_at_if_hit(position).is_some().then_some(route)
+                let focus = route.focus_at_if_hit(position)?;
+                Some((route, Some(focus)))
             });
 
-        if let Some(route) = route {
+        if let Some((route, focus)) = resolved {
             self.client_input_route_cache = Some(route);
-            return self.client_input_route_cache.as_ref();
+            return self
+                .client_input_route_cache
+                .as_ref()
+                .map(|route| (route, focus));
         }
 
         None
@@ -1358,9 +1388,10 @@ impl WaylandFrontend {
         &mut self,
         position: Point<f64, Logical>,
     ) -> PointerMotionTarget {
-        self.input_route(position)
-            .map_or(PointerMotionTarget::FLUTTER, |route| {
-                PointerMotionTarget::client(route, position)
+        self.input_route_with_focus(position)
+            .map_or(PointerMotionTarget::FLUTTER, |(route, focus)| {
+                let focus = focus.unwrap_or_else(|| route.focus_at(position));
+                PointerMotionTarget::client_with_focus(route, focus)
             })
     }
 }

@@ -1840,6 +1840,9 @@ impl WaylandFrontend {
     /// Adds what the waiting output captures need from the cursor.
     #[cfg(feature = "flutter")]
     pub(crate) fn screencopy_cursor_demand(&self, demand: &mut CaptureCursorDemand) {
+        if self.screencopy.pending.is_empty() {
+            return;
+        }
         let now = Instant::now();
         for request in &self.screencopy.pending {
             let Some(output) = request.target.output() else {

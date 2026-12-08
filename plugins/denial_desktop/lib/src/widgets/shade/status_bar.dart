@@ -374,51 +374,119 @@ class ShadeHeaderStatusLayer extends ConsumerWidget {
   }
 }
 
-class _StatusClock extends ConsumerWidget {
+typedef _ClockFormatKey = ({
+  int year,
+  int month,
+  int day,
+  int hour,
+  int minute,
+  Locale? locale,
+});
+
+_ClockFormatKey _clockFormatKey(BuildContext context, DateTime now) => (
+  year: now.year,
+  month: now.month,
+  day: now.day,
+  hour: now.hour,
+  minute: now.minute,
+  locale: Localizations.maybeLocaleOf(context),
+);
+
+class _StatusClock extends ConsumerStatefulWidget {
   const _StatusClock({required this.color});
 
   final Color color;
 
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
+  ConsumerState<_StatusClock> createState() => _StatusClockState();
+}
+
+class _StatusClockState extends ConsumerState<_StatusClock> {
+  static final TextStyle _baseStyle = ShellText.statusClock.copyWith(
+    fontSize: ShadeHeaderClock.fontSize,
+    fontWeight: FontWeight.w700,
+    letterSpacing: 0.2,
+  );
+
+  _ClockFormatKey? _cachedKey;
+  String? _cachedTime;
+  String? _cachedPrefix;
+  String? _cachedSuffix;
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _cachedKey = null;
+  }
+
+  @override
+  Widget build(BuildContext context) {
     final now = ref.watch(clockProvider).value ?? DateTime.now();
-    final time = localizedTime(context, now);
-    final base = ShellText.statusClock.copyWith(
-      fontSize: ShadeHeaderClock.fontSize,
-      fontWeight: FontWeight.w700,
-      letterSpacing: 0.2,
-    );
-    final separator = time.indexOf(':');
+    final key = _clockFormatKey(context, now);
+    if (_cachedKey != key || _cachedTime == null) {
+      final time = localizedTime(context, now);
+      final separator = time.indexOf(':');
+      _cachedKey = key;
+      _cachedTime = time;
+      if (separator <= 0 || separator == time.length - 1) {
+        _cachedPrefix = null;
+        _cachedSuffix = null;
+      } else {
+        _cachedPrefix = time.substring(0, separator + 1);
+        _cachedSuffix = time.substring(separator + 1);
+      }
+    }
+    final prefix = _cachedPrefix;
+    final suffix = _cachedSuffix;
     return Text.rich(
       TextSpan(
-        children: separator <= 0 || separator == time.length - 1
-            ? <InlineSpan>[TextSpan(text: time)]
+        children: prefix == null || suffix == null
+            ? <InlineSpan>[TextSpan(text: _cachedTime!)]
             : <InlineSpan>[
-                TextSpan(text: time.substring(0, separator + 1)),
+                TextSpan(text: prefix),
                 TextSpan(
-                  text: time.substring(separator + 1),
-                  style: TextStyle(color: color.withValues(alpha: 0.62)),
+                  text: suffix,
+                  style: TextStyle(color: widget.color.withValues(alpha: 0.62)),
                 ),
               ],
       ),
-      style: base.copyWith(color: color),
+      style: _baseStyle.copyWith(color: widget.color),
     );
   }
 }
 
-class _StatusDate extends ConsumerWidget {
+class _StatusDate extends ConsumerStatefulWidget {
   const _StatusDate({required this.color});
 
   final Color color;
 
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
+  ConsumerState<_StatusDate> createState() => _StatusDateState();
+}
+
+class _StatusDateState extends ConsumerState<_StatusDate> {
+  _ClockFormatKey? _cachedKey;
+  String? _cachedDate;
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _cachedKey = null;
+  }
+
+  @override
+  Widget build(BuildContext context) {
     final now = ref.watch(clockProvider).value ?? DateTime.now();
+    final key = _clockFormatKey(context, now);
+    if (_cachedKey != key || _cachedDate == null) {
+      _cachedKey = key;
+      _cachedDate = localizedLongDate(context, now);
+    }
     return Text(
-      localizedLongDate(context, now),
+      _cachedDate!,
       maxLines: 1,
       style: ShellText.base.copyWith(
-        color: color,
+        color: widget.color,
         fontSize: ShadeHeaderClock.dateFontSize,
         height: 1,
         fontWeight: FontWeight.w500,

@@ -144,7 +144,7 @@ impl ShmTextureFrame {
         revision: u64,
         rgba: Vec<u8>,
     ) -> Result<Self, &'static str> {
-        Self::from_pixels(width, height, revision, rgba, Weak::new())
+        Self::from_pixels_inner(width, height, revision, rgba, Weak::new(), None)
     }
 
     pub fn new_pooled(
@@ -153,8 +153,16 @@ impl ShmTextureFrame {
         revision: u64,
         rgba: Vec<u8>,
         pool: &Arc<ShmSnapshotPool>,
+        fully_transparent: bool,
     ) -> Result<Self, &'static str> {
-        Self::from_pixels(width, height, revision, rgba, Arc::downgrade(pool))
+        Self::from_pixels_inner(
+            width,
+            height,
+            revision,
+            rgba,
+            Arc::downgrade(pool),
+            Some(fully_transparent),
+        )
     }
 
     pub fn from_pixels(
@@ -164,6 +172,17 @@ impl ShmTextureFrame {
         rgba: Vec<u8>,
         pool: Weak<ShmSnapshotPool>,
     ) -> Result<Self, &'static str> {
+        Self::from_pixels_inner(width, height, revision, rgba, pool, None)
+    }
+
+    fn from_pixels_inner(
+        width: u32,
+        height: u32,
+        revision: u64,
+        rgba: Vec<u8>,
+        pool: Weak<ShmSnapshotPool>,
+        fully_transparent: Option<bool>,
+    ) -> Result<Self, &'static str> {
         let expected = usize::try_from(width)
             .ok()
             .and_then(|width| width.checked_mul(usize::try_from(height).ok()?))
@@ -172,6 +191,12 @@ impl ShmTextureFrame {
         if width == 0 || height == 0 || rgba.len() != expected {
             return Err("SHM texture has invalid dimensions or payload length");
         }
+        let fully_transparent = fully_transparent.unwrap_or_else(|| {
+            rgba.as_chunks::<4>()
+                .0
+                .iter()
+                .all(|pixel| pixel[3] == 0)
+        });
         Ok(Self {
             width,
             height,
@@ -185,7 +210,7 @@ impl ShmTextureFrame {
                 pixels: Some(rgba),
                 pool,
                 mapped: None,
-                fully_transparent: false,
+                fully_transparent,
             }),
         })
     }
@@ -247,14 +272,7 @@ impl ShmTextureFrame {
     }
 
     pub fn is_fully_transparent(&self) -> bool {
-        if self.rgba.mapped.is_some() {
-            return self.rgba.fully_transparent;
-        }
-        self.pixels()
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .all(|pixel| pixel[3] == 0)
+        self.rgba.fully_transparent
     }
 }
 

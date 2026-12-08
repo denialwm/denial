@@ -189,11 +189,14 @@ pub fn set_hdr_displays(displays: Vec<HdrDisplay>) {
                 .map(|mode| HdrOutput::new(display.display, mode).headroom())
         })
         .reduce(f64::max);
-    SCENE_HEADROOM.store(headroom.map_or(0, f64::to_bits), Ordering::Release);
     *HDR_DISPLAYS.lock().unwrap_or_else(PoisonError::into_inner) = displays;
+    SCENE_HEADROOM.store(headroom.map_or(0, f64::to_bits), Ordering::Release);
 }
 
 pub fn hdr_output(id: OutputId) -> Option<HdrOutput> {
+    if SCENE_HEADROOM.load(Ordering::Acquire) == 0 {
+        return None;
+    }
     HDR_DISPLAYS
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
@@ -252,6 +255,9 @@ pub fn desktop_lut_generation() -> u64 {
 }
 
 pub fn desktop_lut() -> Option<Arc<Lut>> {
+    if !desktop_look_present() {
+        return None;
+    }
     DESKTOP_LUT
         .lock()
         .unwrap_or_else(PoisonError::into_inner)

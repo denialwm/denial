@@ -47,6 +47,22 @@ class DesktopPopupSurfaceLayers extends StatelessWidget {
   Widget build(BuildContext context) {
     return Consumer(
       builder: (context, ref, _) {
+        final hasPopups = ref.watch(
+          referenceShellProvider.select((state) {
+            final current =
+                state.desk.windowByObjectId(this.window.objectId) ??
+                this.window;
+            for (final layer in current.surfaceLayers) {
+              if (layer.belongsToPopup && layer.textureId > 0) {
+                return true;
+              }
+            }
+            return false;
+          }),
+        );
+        if (!hasPopups) {
+          return const SizedBox.shrink();
+        }
         final window =
             ref.watch(
               referenceShellProvider.select(
@@ -60,8 +76,9 @@ class DesktopPopupSurfaceLayers extends StatelessWidget {
             return placement == null
                 ? null
                 : (
-                    frameSize: placement.frame.size,
+                    frame: placement.frame,
                     dragging: placement.dragging,
+                    resizing: placement.resizing,
                   );
           }),
         );
@@ -71,9 +88,9 @@ class DesktopPopupSurfaceLayers extends StatelessWidget {
           ),
         );
         final followsLivePlacement =
-            this.placement.dragging &&
-            liveGeometry?.dragging == true &&
-            selectedPlacement != null;
+            selectedPlacement != null &&
+            ((this.placement.dragging && liveGeometry?.dragging == true) ||
+                (this.placement.resizing && liveGeometry?.resizing == true));
         final placement = followsLivePlacement
             ? selectedPlacement
             : this.placement;
@@ -125,16 +142,15 @@ class DesktopPopupSurfaceLayers extends StatelessWidget {
           enabled: !transformed,
           alignSize: true,
         );
-        if (window.surfaceLayers.isEmpty) {
-          return const SizedBox.shrink();
-        }
 
         final drawnMargins = placement.drawnFrameMargins(
           transformed: transformed,
         );
         final contentRect = drawnMargins.deflateRect(frame);
         final retainedContentRect = drawnMargins.deflateRect(placement.frame);
-        final duration = placement.dragging ? Duration.zero : motionDuration;
+        final duration = placement.dragging || placement.resizing
+            ? Duration.zero
+            : motionDuration;
         final resizing = desktopTextureNeedsResizeSmoothing(
           targetSize: contentRect.size,
           sourceSize: window.contentCoordinateRect.size,

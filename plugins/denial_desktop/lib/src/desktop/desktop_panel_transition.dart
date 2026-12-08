@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 
 import 'package:denial_flutter_sdk/input.dart';
 import 'package:denial_flutter_sdk/motion.dart';
+import 'package:denial_flutter_sdk/rendering.dart';
 import 'package:denial_flutter_sdk/shell_theme.dart';
 import 'package:denial_flutter_sdk/effects.dart';
 
@@ -18,6 +19,7 @@ class DesktopPanelTransition extends StatefulWidget {
     this.keyboardPolicy = ShellKeyboardPolicy.none,
     this.maintainState = false,
     this.onOpened,
+    this.onClosed,
   });
 
   final String inputDebugLabel;
@@ -28,6 +30,7 @@ class DesktopPanelTransition extends StatefulWidget {
   final double durationScale;
   final ShellKeyboardPolicy keyboardPolicy;
   final VoidCallback? onOpened;
+  final VoidCallback? onClosed;
 
   /// Keeps the child mounted and offstage after its first completed close.
   ///
@@ -43,9 +46,15 @@ class DesktopPanelTransition extends StatefulWidget {
 class _DesktopPanelTransitionState extends State<DesktopPanelTransition>
     with SingleTickerProviderStateMixin {
   late final AnimationController _controller;
-  late final Animation<double> _progress;
+  late final CurvedAnimation _progress;
+  final ValueNotifier<Offset> _translation = ValueNotifier<Offset>(Offset.zero);
+  Offset _travel = Offset.zero;
   late bool _showChild;
   var _offstage = false;
+
+  void _syncTranslation() {
+    _translation.value = _travel * (1.0 - _progress.value);
+  }
 
   @override
   void initState() {
@@ -61,7 +70,7 @@ class _DesktopPanelTransitionState extends State<DesktopPanelTransition>
       parent: _controller,
       curve: Curves.linear,
       reverseCurve: Motion.md3EmphasizedAccelerate,
-    );
+    )..addListener(_syncTranslation);
   }
 
   @override
@@ -110,6 +119,7 @@ class _DesktopPanelTransitionState extends State<DesktopPanelTransition>
           _showChild = false;
         }
       });
+      widget.onClosed?.call();
     });
   }
 
@@ -134,7 +144,10 @@ class _DesktopPanelTransitionState extends State<DesktopPanelTransition>
 
   @override
   void dispose() {
+    _progress.removeListener(_syncTranslation);
+    _progress.dispose();
     _controller.dispose();
+    _translation.dispose();
     super.dispose();
   }
 
@@ -163,6 +176,10 @@ class _DesktopPanelTransitionState extends State<DesktopPanelTransition>
                 direction.dx * (constraints.maxWidth + widget.entryDistance),
                 direction.dy * (constraints.maxHeight + widget.entryDistance),
               );
+              if (_travel != travel) {
+                _travel = travel;
+                _syncTranslation();
+              }
               final panelRadius = BorderRadius.circular(theme.panelRadius);
               if (fadesInPlace) {
                 return RepaintBoundary(
@@ -180,21 +197,15 @@ class _DesktopPanelTransitionState extends State<DesktopPanelTransition>
                   ),
                 );
               }
-              return AnimatedBuilder(
-                animation: _progress,
-                child: RepaintBoundary(
-                  child: ShellBackdropBlur(
-                    blur: theme.effectivePanelOpacity < 1.0,
-                    borderRadius: panelRadius,
-                    child: widget.child,
-                  ),
+              // Update only the panel's own composited layer while sliding so
+              // DesktopPanelOverlay and DesktopScene do not repaint per frame.
+              return CompositedTranslation(
+                translation: _translation,
+                child: ShellBackdropBlur(
+                  blur: theme.effectivePanelOpacity < 1.0,
+                  borderRadius: panelRadius,
+                  child: widget.child,
                 ),
-                builder: (context, child) {
-                  return Transform.translate(
-                    offset: travel * (1.0 - _progress.value),
-                    child: child,
-                  );
-                },
               );
             },
           ),

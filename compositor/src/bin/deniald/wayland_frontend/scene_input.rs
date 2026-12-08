@@ -213,6 +213,12 @@ impl WaylandFrontend {
         )
     }
 
+    /// Output currently under the compositor pointer, if any.
+    #[cfg(feature = "flutter")]
+    pub(crate) fn pointer_output_id(&self) -> Option<OutputId> {
+        self.output_id_at(self.pointer_location)
+    }
+
     pub(super) fn control_output_under_pointer(&self) -> Option<(&str, i64)> {
         let pointer = Point::from((
             self.pointer_location.x.floor() as i32,
@@ -341,77 +347,23 @@ impl WaylandFrontend {
             || self.has_pending_screencopies()
     }
 
-    /// Whether no output's last composed frame showed a surface `surfaces`
-    /// visits. False while the composer accounts for no output.
-    #[cfg(feature = "flutter")]
-    fn surfaces_unseen(&self, surfaces: impl FnOnce(&mut dyn FnMut(&WlSurface))) -> bool {
-        let mut texture_ids = Vec::new();
-        surfaces(&mut |surface| {
-            if let Some(id) = self.surface_id(surface) {
-                texture_ids.push(id as i64);
-            }
-        });
-        crate::client_visibility::unseen(&texture_ids)
-    }
-
-    /// Whether some output's last composed frame showed a surface
-    /// `surfaces` visits. False while the composer accounts for no output.
-    #[cfg(feature = "flutter")]
-    fn surfaces_seen(&self, surfaces: impl FnOnce(&mut dyn FnMut(&WlSurface))) -> bool {
-        let mut texture_ids = Vec::new();
-        surfaces(&mut |surface| {
-            if let Some(id) = self.surface_id(surface) {
-                texture_ids.push(id as i64);
-            }
-        });
-        crate::client_visibility::seen(&texture_ids)
-    }
-
-    /// With `appearance.pauseLiveWallpaperUnderApps`, whether an app shows
-    /// on `output`: its wallpaper client pauses there, its last frame kept,
-    /// even under a translucent app.
-    #[cfg(feature = "flutter")]
-    fn wallpaper_paused_on(&self, output: OutputId) -> bool {
-        self.settings.pause_wallpaper_under_apps()
-            && self.output_window_membership.windows(output).any(|window| {
-                self.surfaces_seen(|each| window.with_surfaces(|surface, _| each(surface)))
-            })
-    }
-
     /// The surface tree of a parked wallpaper is shown again, and no app
     /// pauses it.
     #[cfg(feature = "flutter")]
     fn parked_wallpaper_shown(&self) -> bool {
-        self.outputs.iter().any(|entry| {
-            let map = layer_map_for_output(&entry.output);
-            map.layers().any(|layer| {
-                let root = layer.wl_surface();
-                self.parked_wallpaper_frame_roots.contains(&root.id())
-                    && !self.surfaces_unseen(|each| {
-                        with_surface_tree_downward(
-                            root,
-                            (),
-                            |_, _, _| TraversalAction::DoChildren(()),
-                            |surface, _, _| each(surface),
-                            |_, _, _| true,
-                        )
-                    })
-                    && !self.wallpaper_paused_on(entry.id)
-            })
+        if self.parked_wallpaper_frame_roots.is_empty() {
+            return false;
+        }
+        crate::client_visibility::with_views(|views| {
+            parked_wallpaper_shown_in(
+                &views,
+                &self.outputs,
+                &self.parked_wallpaper_frame_roots,
+                &self.surface_ids,
+                self.settings.pause_wallpaper_under_apps(),
+                &self.output_window_membership,
+            )
         })
-    }
-
-    /// Whether the composer's last frames hide every surface `surfaces`
-    /// visits that they hold.
-    #[cfg(feature = "flutter")]
-    fn surfaces_hidden(&self, surfaces: impl FnOnce(&mut dyn FnMut(&WlSurface))) -> bool {
-        let mut texture_ids = Vec::new();
-        surfaces(&mut |surface| {
-            if let Some(id) = self.surface_id(surface) {
-                texture_ids.push(id as i64);
-            }
-        });
-        crate::client_visibility::all_hidden(&texture_ids)
     }
 
     #[cfg(feature = "flutter")]
@@ -423,83 +375,106 @@ impl WaylandFrontend {
     ) -> Result<(), Box<dyn Error>> {
         let callback_time = self.presentation.timeline_time(tick.render_deadline);
         let mut sent = self.publish_frame_grant(tick, direct_lead, unused);
-        if !self.pending_frame_callback_windows.is_empty() {
-            for window in self.output_window_membership.windows(tick.output) {
-                let Some(root) = window.wl_surface() else {
-                    continue;
-                };
-                if !self.pending_frame_callback_windows.contains(&root.id()) {
-                    continue;
-                }
-                // A window the composer hides whole draws frames nobody sees:
-                // it gets one a second, as long as it stays hidden.
-                if self.surfaces_hidden(|each| window.with_surfaces(|surface, _| each(surface)))
-                    && hidden_frame_waits(
-                        &mut self.hidden_surface_frames,
-                        root.id(),
-                        tick.render_deadline,
-                    )
-                {
-                    continue;
-                }
-                self.pending_frame_callback_windows.remove(&root.id());
-                sent = sent.saturating_add(presentation::send_window_frame_callbacks(
-                    window,
-                    callback_time,
-                ));
-            }
-        }
         let callback_millis = callback_time.as_millis() as u32;
-        if self.parked_wallpaper_shown() {
-            // Checked again below, layer by layer.
-            let parked = std::mem::take(&mut self.parked_wallpaper_frame_roots);
-            self.pending_layer_frame_callback_roots.extend(parked);
-        }
-        if !self.pending_layer_frame_callback_roots.is_empty()
-            && let Some(output) = self.outputs.iter().find(|output| output.id == tick.output)
+        if !self.pending_frame_callback_windows.is_empty()
+            || !self.parked_wallpaper_frame_roots.is_empty()
+            || !self.pending_layer_frame_callback_roots.is_empty()
         {
-            let paused = self.wallpaper_paused_on(tick.output);
-            let map = layer_map_for_output(&output.output);
-            for layer in map.layers() {
-                let root = layer.wl_surface();
-                if !self.pending_layer_frame_callback_roots.contains(&root.id()) {
-                    continue;
+            let pause_wallpaper_under_apps = self.settings.pause_wallpaper_under_apps();
+            crate::client_visibility::with_views(|views| {
+                if !self.pending_frame_callback_windows.is_empty() {
+                    for window in self.output_window_membership.windows(tick.output) {
+                        let Some(root) = window.wl_surface() else {
+                            continue;
+                        };
+                        if !self.pending_frame_callback_windows.contains(&root.id()) {
+                            continue;
+                        }
+                        // A window the composer hides whole draws frames nobody sees:
+                        // it gets one a second, as long as it stays hidden.
+                        if surfaces_hidden_in(&views, &self.surface_ids, |each| {
+                            window.with_surfaces(|surface, _| each(surface))
+                        }) && hidden_frame_waits(
+                            &mut self.hidden_surface_frames,
+                            root.id(),
+                            tick.render_deadline,
+                        ) {
+                            continue;
+                        }
+                        self.pending_frame_callback_windows.remove(&root.id());
+                        sent = sent.saturating_add(presentation::send_window_frame_callbacks(
+                            window,
+                            callback_time,
+                        ));
+                    }
                 }
-                // A wallpaper no output shows waits, without ticks, until
-                // one does: not even a frame a second. So does one an app
-                // pauses.
-                if layer.layer() == WlrLayer::Background
-                    && (paused
-                        || self.surfaces_unseen(|each| {
-                            layer.with_surfaces(|surface, _| each(surface))
-                        }))
-                {
-                    self.pending_layer_frame_callback_roots.remove(&root.id());
-                    self.parked_wallpaper_frame_roots.insert(root.id());
-                    continue;
-                }
-                // A wallpaper under a fullscreen window, say.
-                if self.surfaces_hidden(|each| layer.with_surfaces(|surface, _| each(surface)))
-                    && hidden_frame_waits(
-                        &mut self.hidden_surface_frames,
-                        root.id(),
-                        tick.render_deadline,
+                if !self.parked_wallpaper_frame_roots.is_empty()
+                    && parked_wallpaper_shown_in(
+                        &views,
+                        &self.outputs,
+                        &self.parked_wallpaper_frame_roots,
+                        &self.surface_ids,
+                        pause_wallpaper_under_apps,
+                        &self.output_window_membership,
                     )
                 {
-                    continue;
+                    // Checked again below, layer by layer.
+                    let parked = std::mem::take(&mut self.parked_wallpaper_frame_roots);
+                    self.pending_layer_frame_callback_roots.extend(parked);
                 }
-                self.pending_layer_frame_callback_roots.remove(&root.id());
-                sent = sent.saturating_add(presentation::send_surface_frame_callbacks(
-                    root,
-                    callback_millis,
-                ));
-                for (popup, _) in PopupManager::popups_for_surface(root) {
-                    sent = sent.saturating_add(presentation::send_surface_frame_callbacks(
-                        popup.wl_surface(),
-                        callback_millis,
-                    ));
+                if !self.pending_layer_frame_callback_roots.is_empty()
+                    && let Some(output) = self.outputs.iter().find(|output| output.id == tick.output)
+                {
+                    let paused = wallpaper_paused_on_in(
+                        &views,
+                        pause_wallpaper_under_apps,
+                        &self.output_window_membership,
+                        &self.surface_ids,
+                        tick.output,
+                    );
+                    let map = layer_map_for_output(&output.output);
+                    for layer in map.layers() {
+                        let root = layer.wl_surface();
+                        if !self.pending_layer_frame_callback_roots.contains(&root.id()) {
+                            continue;
+                        }
+                        // A wallpaper no output shows waits, without ticks, until
+                        // one does: not even a frame a second. So does one an app
+                        // pauses.
+                        if layer.layer() == WlrLayer::Background
+                            && (paused
+                                || surfaces_unseen_in(&views, &self.surface_ids, |each| {
+                                    layer.with_surfaces(|surface, _| each(surface))
+                                }))
+                        {
+                            self.pending_layer_frame_callback_roots.remove(&root.id());
+                            self.parked_wallpaper_frame_roots.insert(root.id());
+                            continue;
+                        }
+                        // A wallpaper under a fullscreen window, say.
+                        if surfaces_hidden_in(&views, &self.surface_ids, |each| {
+                            layer.with_surfaces(|surface, _| each(surface))
+                        }) && hidden_frame_waits(
+                            &mut self.hidden_surface_frames,
+                            root.id(),
+                            tick.render_deadline,
+                        ) {
+                            continue;
+                        }
+                        self.pending_layer_frame_callback_roots.remove(&root.id());
+                        sent = sent.saturating_add(presentation::send_surface_frame_callbacks(
+                            root,
+                            callback_millis,
+                        ));
+                        for (popup, _) in PopupManager::popups_for_surface(root) {
+                            sent = sent.saturating_add(presentation::send_surface_frame_callbacks(
+                                popup.wl_surface(),
+                                callback_millis,
+                            ));
+                        }
+                    }
                 }
-            }
+            });
         }
         if !self.pending_cursor_frame_callback_roots.is_empty()
             && cursor_frame_callback_matches(self.cursor_output, tick.output)
@@ -668,6 +643,109 @@ fn window_surface_under(
         point,
         WindowSurfaceType::ALL.difference(WindowSurfaceType::POPUP),
     )
+}
+
+#[cfg(feature = "flutter")]
+fn surfaces_unseen_in(
+    views: &crate::client_visibility::Views<'_>,
+    surface_ids: &HashMap<ObjectId, u64>,
+    surfaces: impl FnOnce(&mut dyn FnMut(&WlSurface)),
+) -> bool {
+    views.unseen_by(|each| {
+        surfaces(&mut |surface| {
+            if let Some(id) = surface_ids.get(&surface.id()).copied() {
+                each(id as i64);
+            }
+        });
+    })
+}
+
+#[cfg(feature = "flutter")]
+fn surfaces_seen_in(
+    views: &crate::client_visibility::Views<'_>,
+    surface_ids: &HashMap<ObjectId, u64>,
+    surfaces: impl FnOnce(&mut dyn FnMut(&WlSurface)),
+) -> bool {
+    views.seen_by(|each| {
+        surfaces(&mut |surface| {
+            if let Some(id) = surface_ids.get(&surface.id()).copied() {
+                each(id as i64);
+            }
+        });
+    })
+}
+
+#[cfg(feature = "flutter")]
+fn surfaces_hidden_in(
+    views: &crate::client_visibility::Views<'_>,
+    surface_ids: &HashMap<ObjectId, u64>,
+    surfaces: impl FnOnce(&mut dyn FnMut(&WlSurface)),
+) -> bool {
+    views.all_hidden_by(|each| {
+        surfaces(&mut |surface| {
+            if let Some(id) = surface_ids.get(&surface.id()).copied() {
+                each(id as i64);
+            }
+        });
+    })
+}
+
+/// With `appearance.pauseLiveWallpaperUnderApps`, whether an app shows on
+/// `output`: its wallpaper client pauses there, its last frame kept, even
+/// under a translucent app.
+#[cfg(feature = "flutter")]
+fn wallpaper_paused_on_in(
+    views: &crate::client_visibility::Views<'_>,
+    pause_wallpaper_under_apps: bool,
+    output_window_membership: &OutputWindowMembership<ObjectId, Window>,
+    surface_ids: &HashMap<ObjectId, u64>,
+    output: OutputId,
+) -> bool {
+    pause_wallpaper_under_apps
+        && views.has_shown()
+        && output_window_membership.windows(output).any(|window| {
+            surfaces_seen_in(views, surface_ids, |each| {
+                window.with_surfaces(|surface, _| each(surface))
+            })
+        })
+}
+
+/// The surface tree of a parked wallpaper is shown again, and no app pauses it.
+#[cfg(feature = "flutter")]
+fn parked_wallpaper_shown_in(
+    views: &crate::client_visibility::Views<'_>,
+    outputs: &[WaylandOutput],
+    parked_wallpaper_frame_roots: &HashSet<ObjectId>,
+    surface_ids: &HashMap<ObjectId, u64>,
+    pause_wallpaper_under_apps: bool,
+    output_window_membership: &OutputWindowMembership<ObjectId, Window>,
+) -> bool {
+    outputs.iter().any(|entry| {
+        let map = layer_map_for_output(&entry.output);
+        let mut paused: Option<bool> = None;
+        map.layers().any(|layer| {
+            let root = layer.wl_surface();
+            parked_wallpaper_frame_roots.contains(&root.id())
+                && !surfaces_unseen_in(views, surface_ids, |each| {
+                    with_surface_tree_downward(
+                        root,
+                        (),
+                        |_, _, _| TraversalAction::DoChildren(()),
+                        |surface, _, _| each(surface),
+                        |_, _, _| true,
+                    )
+                })
+                && !*paused.get_or_insert_with(|| {
+                    wallpaper_paused_on_in(
+                        views,
+                        pause_wallpaper_under_apps,
+                        output_window_membership,
+                        surface_ids,
+                        entry.id,
+                    )
+                })
+        })
+    })
 }
 
 /// Whether a hidden surface tree rooted at `root` waits for its frame

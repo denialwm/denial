@@ -246,6 +246,7 @@ impl FlutterGlHandler {
     ) {
         let scene = crate::output_color::scene_encoding();
         let mut state = lock(&self.native_clients);
+        let mut frame_indices: Option<HashMap<i64, usize>> = None;
         for window in windows {
             window.client_texture = None;
             if state.pass.is_none()
@@ -270,12 +271,19 @@ impl FlutterGlHandler {
             if state.disabled.contains(&plan.texture_id) {
                 continue;
             }
+            let frame_indices = frame_indices.get_or_insert_with(|| {
+                let mut map = HashMap::with_capacity(frames.len());
+                for (index, frame) in frames.iter().enumerate() {
+                    map.entry(frame.texture_id).or_insert(index);
+                }
+                map
+            });
             // The pass maps crops only and copies pixels as they are: other
             // canvases and converted pixels need the engine.
             if plan.layers.iter().any(|layer| {
-                frames
-                    .iter()
-                    .find(|frame| frame.texture_id == layer.texture_id)
+                frame_indices
+                    .get(&layer.texture_id)
+                    .map(|&index| &frames[index])
                     .is_some_and(|frame| {
                         frame
                             .presentation
@@ -294,11 +302,8 @@ impl FlutterGlHandler {
             // Each buffer keeps the placement of its own commit until the
             // next one is drawn.
             for layer in &plan.layers {
-                if let Some(frame) = frames
-                    .iter_mut()
-                    .find(|frame| frame.texture_id == layer.texture_id)
-                {
-                    frame.layer = Some(layer.placement());
+                if let Some(&index) = frame_indices.get(&layer.texture_id) {
+                    frames[index].layer = Some(layer.placement());
                 }
             }
             window.client_texture = Some(wire::ClientTextureDescription {
@@ -463,6 +468,9 @@ impl FlutterGlHandler {
         &self,
         texture_ids: &[i64],
     ) -> Vec<(i64, Option<Arc<VersionedWindowPlan>>)> {
+        if !texture_ids.iter().any(|&id| id >= (1_i64 << 62)) {
+            return Vec::new();
+        }
         let mut state = lock(&self.native_clients);
         let state = &mut *state;
         texture_ids

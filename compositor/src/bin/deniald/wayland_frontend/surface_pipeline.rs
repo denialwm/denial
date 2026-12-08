@@ -29,19 +29,91 @@ struct SurfaceTreeEntry {
 #[derive(Default)]
 struct PublishedSurfaceTree {
     entries: Vec<SurfaceTreeEntry>,
-    scratch: Vec<SurfaceTreeEntry>,
 }
 
 #[cfg(feature = "flutter")]
 impl PublishedSurfaceTree {
-    fn update(&mut self, mut entries: Vec<SurfaceTreeEntry>) -> bool {
-        let changed = self.entries != entries;
-        if changed {
-            std::mem::swap(&mut self.entries, &mut entries);
+    #[allow(clippy::too_many_arguments)]
+    fn visit(
+        &mut self,
+        index: usize,
+        changed: &mut bool,
+        surface: ObjectId,
+        parent: &Option<ObjectId>,
+        view: Option<smithay::backend::renderer::utils::SurfaceView>,
+        buffer_size: Option<Size<i32, smithay::utils::Buffer>>,
+        scale: i32,
+        transform: Transform,
+        alpha: Option<u32>,
+        opaque: &[Rectangle<i32, Logical>],
+    ) {
+        if !*changed
+            && let Some(existing) = self.entries.get(index)
+            && existing.surface == surface
+            && &existing.parent == parent
+            && existing.view == view
+            && existing.buffer_size == buffer_size
+            && existing.scale == scale
+            && existing.transform == transform
+            && existing.alpha == alpha
+            && existing.opaque.as_slice() == opaque
+        {
+            return;
         }
-        entries.clear();
-        self.scratch = entries;
-        changed
+        *changed = true;
+        if let Some(existing) = self.entries.get_mut(index) {
+            existing.surface = surface;
+            existing.parent = parent.clone();
+            existing.view = view;
+            existing.buffer_size = buffer_size;
+            existing.scale = scale;
+            existing.transform = transform;
+            existing.alpha = alpha;
+            existing.opaque.clear();
+            existing.opaque.extend_from_slice(opaque);
+        } else {
+            self.entries.push(SurfaceTreeEntry {
+                surface,
+                parent: parent.clone(),
+                view,
+                buffer_size,
+                scale,
+                transform,
+                alpha,
+                opaque: opaque.to_vec(),
+            });
+        }
+    }
+
+    fn finish(&mut self, count: usize, changed: bool) -> bool {
+        if count < self.entries.len() {
+            self.entries.truncate(count);
+            true
+        } else {
+            changed
+        }
+    }
+
+    #[cfg(test)]
+    fn update(&mut self, entries: Vec<SurfaceTreeEntry>) -> bool {
+        let mut changed = false;
+        let mut index = 0;
+        for entry in entries {
+            self.visit(
+                index,
+                &mut changed,
+                entry.surface,
+                &entry.parent,
+                entry.view,
+                entry.buffer_size,
+                entry.scale,
+                entry.transform,
+                entry.alpha,
+                &entry.opaque,
+            );
+            index += 1;
+        }
+        self.finish(index, changed)
     }
 }
 
@@ -53,18 +125,22 @@ pub(super) fn surface_tree_metadata_changed(surface: &WlSurface) -> bool {
     while let Some(parent) = get_parent(&root) {
         root = parent;
     }
-    let mut entries = with_states(&root, |states| {
+    let tree = with_states(&root, |states| {
         states
             .data_map
-            .insert_if_missing_threadsafe(|| Mutex::new(PublishedSurfaceTree::default()));
-        let mut previous = states
-            .data_map
-            .get::<Mutex<PublishedSurfaceTree>>()
-            .expect("inserted above")
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        std::mem::take(&mut previous.scratch)
+            .insert_if_missing_threadsafe(|| {
+                Arc::new(Mutex::new(PublishedSurfaceTree::default()))
+            });
+        Arc::clone(
+            states
+                .data_map
+                .get::<Arc<Mutex<PublishedSurfaceTree>>>()
+                .expect("inserted above"),
+        )
     });
+    let mut previous = tree.lock().unwrap_or_else(|p| p.into_inner());
+    let mut index = 0;
+    let mut changed = false;
     with_surface_tree_upward(
         &root,
         None::<ObjectId>,
@@ -73,49 +149,47 @@ pub(super) fn surface_tree_metadata_changed(surface: &WlSurface) -> bool {
             // Smithay holds the surface-tree lock during this callback.
             // Read the provided state and traversal parent directly; calling
             // with_states/get_parent here would recursively acquire that lock.
-            let sampling = states
-                .data_map
-                .get::<RendererSurfaceStateUserData>()
-                .map(|state| {
-                    let state = state.lock().unwrap_or_else(|p| p.into_inner());
-                    (
-                        state.view(),
-                        state.buffer().and_then(|buffer| {
-                            smithay::backend::renderer::buffer_dimensions(buffer)
-                        }),
-                        state.buffer_scale(),
-                        state.buffer_transform(),
-                        state.opaque_regions().unwrap_or_default().to_vec(),
-                    )
-                });
-            let (view, buffer_size, scale, transform, opaque) =
-                sampling.unwrap_or((None, None, 1, Transform::Normal, Vec::new()));
-            entries.push(SurfaceTreeEntry {
-                surface: surface.id(),
-                parent: parent.clone(),
-                view,
-                buffer_size,
-                scale,
-                transform,
-                opaque,
-                alpha: states
-                    .cached_state
-                    .get::<AlphaModifierSurfaceCachedState>()
-                    .current()
-                    .multiplier(),
-            });
+            let alpha = states
+                .cached_state
+                .get::<AlphaModifierSurfaceCachedState>()
+                .current()
+                .multiplier();
+            let surface_id = surface.id();
+            if let Some(state) = states.data_map.get::<RendererSurfaceStateUserData>() {
+                let state = state.lock().unwrap_or_else(|p| p.into_inner());
+                previous.visit(
+                    index,
+                    &mut changed,
+                    surface_id,
+                    parent,
+                    state.view(),
+                    state
+                        .buffer()
+                        .and_then(|buffer| smithay::backend::renderer::buffer_dimensions(buffer)),
+                    state.buffer_scale(),
+                    state.buffer_transform(),
+                    alpha,
+                    state.opaque_regions().unwrap_or_default(),
+                );
+            } else {
+                previous.visit(
+                    index,
+                    &mut changed,
+                    surface_id,
+                    parent,
+                    None,
+                    None,
+                    1,
+                    Transform::Normal,
+                    alpha,
+                    &[],
+                );
+            }
+            index += 1;
         },
         |_, _, _| true,
     );
-    with_states(&root, |states| {
-        let mut previous = states
-            .data_map
-            .get::<Mutex<PublishedSurfaceTree>>()
-            .expect("inserted above")
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        previous.update(entries)
-    })
+    previous.finish(index, changed)
 }
 
 #[cfg(feature = "flutter")]
@@ -688,27 +762,31 @@ impl WaylandFrontend {
 
         let mut metadata_changed = !cursor_fast_path && surface_tree_metadata_changed(root);
         for surface in committed_surfaces.drain(..) {
-            // Alpha is synchronized surface state. Inspect it when the root
-            // transaction publishes, including children without a new buffer.
-            metadata_changed |= with_states(&surface, |states| {
-                states
-                    .data_map
-                    .insert_if_missing_threadsafe(|| Mutex::new(PublishedSurfaceAlpha::default()));
-                let alpha = states
-                    .cached_state
-                    .get::<AlphaModifierSurfaceCachedState>()
-                    .current()
-                    .multiplier();
-                let mut published = states
-                    .data_map
-                    .get::<Mutex<PublishedSurfaceAlpha>>()
-                    .expect("inserted above")
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner());
-                let changed = published.0 != alpha;
-                published.0 = alpha;
-                changed
-            });
+            if cursor_fast_path {
+                // Alpha is synchronized surface state. Inspect it when the root
+                // transaction publishes, including children without a new buffer.
+                // Non-cursor trees already check every surface's alpha inside
+                // `surface_tree_metadata_changed`.
+                metadata_changed |= with_states(&surface, |states| {
+                    states
+                        .data_map
+                        .insert_if_missing_threadsafe(|| Mutex::new(PublishedSurfaceAlpha::default()));
+                    let alpha = states
+                        .cached_state
+                        .get::<AlphaModifierSurfaceCachedState>()
+                        .current()
+                        .multiplier();
+                    let mut published = states
+                        .data_map
+                        .get::<Mutex<PublishedSurfaceAlpha>>()
+                        .expect("inserted above")
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner());
+                    let changed = published.0 != alpha;
+                    published.0 = alpha;
+                    changed
+                });
+            }
             let Some(kind) = self.pending_surface_commits.remove(&surface.id()) else {
                 continue;
             };

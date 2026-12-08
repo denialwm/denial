@@ -10,6 +10,7 @@
 //! showing what its last composed frame showed.
 
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 struct View {
     view_id: i64,
@@ -18,6 +19,7 @@ struct View {
 }
 
 static VIEWS: Mutex<Vec<View>> = Mutex::new(Vec::new());
+static GENERATION: AtomicU64 = AtomicU64::new(0);
 
 fn views() -> std::sync::MutexGuard<'static, Vec<View>> {
     VIEWS
@@ -25,34 +27,130 @@ fn views() -> std::sync::MutexGuard<'static, Vec<View>> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+/// Monotonic counter bumped whenever composed visibility changes.
+pub fn generation() -> u64 {
+    GENERATION.load(Ordering::Acquire)
+}
+
+/// Read-only view of the composer's latest visibility records, held under one
+/// lock acquisition so callers can run batched queries without allocating.
+pub struct Views<'a>(&'a [View]);
+
+impl Views<'_> {
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn has_hidden(&self) -> bool {
+        self.0.iter().any(|view| !view.hidden.is_empty())
+    }
+
+    pub fn has_shown(&self) -> bool {
+        self.0.iter().any(|view| !view.shown.is_empty())
+    }
+
+    pub fn is_shown(&self, texture_id: i64) -> bool {
+        self.0.iter().any(|view| view.shown.contains(&texture_id))
+    }
+
+    pub fn is_hidden(&self, texture_id: i64) -> bool {
+        self.0.iter().any(|view| view.hidden.contains(&texture_id))
+    }
+
+    /// Whether every texture visited by `visit` is hidden: at least one is
+    /// hidden somewhere and none is shown anywhere.
+    pub fn all_hidden_by(&self, visit: impl FnOnce(&mut dyn FnMut(i64))) -> bool {
+        if !self.has_hidden() {
+            return false;
+        }
+        let mut any_hidden = false;
+        let mut any_shown = false;
+        visit(&mut |texture_id| {
+            if any_shown {
+                return;
+            }
+            if self.is_shown(texture_id) {
+                any_shown = true;
+            } else if !any_hidden && self.is_hidden(texture_id) {
+                any_hidden = true;
+            }
+        });
+        any_hidden && !any_shown
+    }
+
+    /// Whether no output's last composed frame showed any texture visited by
+    /// `visit`. False when no output is accounted for or no texture is visited.
+    pub fn unseen_by(&self, visit: impl FnOnce(&mut dyn FnMut(i64))) -> bool {
+        if self.0.is_empty() {
+            return false;
+        }
+        let mut any_texture = false;
+        let mut any_shown = false;
+        visit(&mut |texture_id| {
+            any_texture = true;
+            if !any_shown && self.is_shown(texture_id) {
+                any_shown = true;
+            }
+        });
+        any_texture && !any_shown
+    }
+
+    /// Whether some output's last composed frame showed a texture visited by
+    /// `visit`.
+    pub fn seen_by(&self, visit: impl FnOnce(&mut dyn FnMut(i64))) -> bool {
+        if !self.has_shown() {
+            return false;
+        }
+        let mut any_shown = false;
+        visit(&mut |texture_id| {
+            if !any_shown && self.is_shown(texture_id) {
+                any_shown = true;
+            }
+        });
+        any_shown
+    }
+}
+
+/// Run visibility queries under a single lock acquisition.
+pub fn with_views<R>(f: impl FnOnce(Views<'_>) -> R) -> R {
+    let guard = views();
+    f(Views(&guard))
+}
+
 /// The composer drew a frame of `view_id`: `shown` textures have a draw that
 /// changes pixels, `hidden` ones were in the scene and changed none.
 pub fn composed(view_id: i64, shown: &[i64], hidden: &[i64]) {
     let mut views = views();
-    let index = match views.iter().position(|view| view.view_id == view_id) {
-        Some(index) => index,
+    let (index, is_new) = match views.iter().position(|view| view.view_id == view_id) {
+        Some(index) => (index, false),
         None => {
             views.push(View {
                 view_id,
                 shown: Vec::new(),
                 hidden: Vec::new(),
             });
-            views.len() - 1
+            (views.len() - 1, true)
         }
     };
     let view = &mut views[index];
-    view.shown.clear();
-    view.shown.extend_from_slice(shown);
-    view.hidden.clear();
-    view.hidden.extend_from_slice(hidden);
+    if is_new || view.shown.as_slice() != shown || view.hidden.as_slice() != hidden {
+        view.shown.clear();
+        view.shown.extend_from_slice(shown);
+        view.hidden.clear();
+        view.hidden.extend_from_slice(hidden);
+        GENERATION.fetch_add(1, Ordering::Release);
+    }
 }
 
 /// `view_id` showed a frame the composer did not draw: what it hides is
 /// unknown. What it showed last stays shown, so a client on that output
 /// keeps its frames until the composer draws the output again.
 pub fn forget(view_id: i64) {
-    if let Some(view) = views().iter_mut().find(|view| view.view_id == view_id) {
+    if let Some(view) = views().iter_mut().find(|view| view.view_id == view_id)
+        && !view.hidden.is_empty()
+    {
         view.hidden.clear();
+        GENERATION.fetch_add(1, Ordering::Release);
     }
 }
 
@@ -61,15 +159,12 @@ pub fn forget(view_id: i64) {
 /// scene does not hold, such as a root that only carries its subsurfaces,
 /// count for neither.
 pub fn all_hidden(texture_ids: &[i64]) -> bool {
-    let views = views();
-    views.iter().any(|view| {
-        texture_ids
-            .iter()
-            .any(|texture_id| view.hidden.contains(texture_id))
-    }) && !views.iter().any(|view| {
-        texture_ids
-            .iter()
-            .any(|texture_id| view.shown.contains(texture_id))
+    with_views(|views| {
+        views.all_hidden_by(|each| {
+            for &id in texture_ids {
+                each(id);
+            }
+        })
     })
 }
 
@@ -78,24 +173,25 @@ pub fn all_hidden(texture_ids: &[i64]) -> bool {
 /// composer accounts for no output, as when GLES draws every frame: then
 /// nothing is known.
 pub fn unseen(texture_ids: &[i64]) -> bool {
-    let views = views();
-    !views.is_empty()
-        && !texture_ids.is_empty()
-        && !views.iter().any(|view| {
-            texture_ids
-                .iter()
-                .any(|texture_id| view.shown.contains(texture_id))
+    with_views(|views| {
+        views.unseen_by(|each| {
+            for &id in texture_ids {
+                each(id);
+            }
         })
+    })
 }
 
 /// Whether some output's last composed frame showed a texture of
 /// `texture_ids`. False while the composer accounts for no output: then
 /// nothing is known.
 pub fn seen(texture_ids: &[i64]) -> bool {
-    views().iter().any(|view| {
-        texture_ids
-            .iter()
-            .any(|texture_id| view.shown.contains(texture_id))
+    with_views(|views| {
+        views.seen_by(|each| {
+            for &id in texture_ids {
+                each(id);
+            }
+        })
     })
 }
 

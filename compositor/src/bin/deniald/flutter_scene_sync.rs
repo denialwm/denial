@@ -107,8 +107,8 @@ pub(super) fn synchronize_flutter_scene(
             .map_or(&[], |frontend| frontend.kept_texture_ids()),
         &events.window_events.restored_ids,
     )?;
-    output_control.publish_wallpaper(runtime.published_window_descriptions());
     if window_snapshot_changed {
+        output_control.publish_wallpaper(runtime.published_window_descriptions());
         // Buffer-only commits take the texture-source fast path above. Rehash
         // IDs only after accepting a new authoritative metadata revision.
         let mut published_window_ids = std::mem::take(&mut events.window_events.published_ids);

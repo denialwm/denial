@@ -144,6 +144,7 @@ impl FlutterRuntime {
 
         self.render_output_configuration = ffi_outputs;
         self.render_outputs = runtime_outputs;
+        self.cursor_scene.bump_sync_revision();
         self.texture_output_membership.clear();
         self.reinstall_cursor_texture_membership();
         for output in &self.render_outputs {
@@ -241,19 +242,62 @@ impl FlutterRuntime {
             .is_some_and(|host| host.engine().reports_scene_changes())
     }
 
-    /// Hands over each output whose draw changed the shell scene, with when.
-    pub fn take_scene_changes(&mut self, mut changed: impl FnMut(OutputId, Instant)) {
+    /// Hands over each output drawn by the rasterizer, whether its shell scene
+    /// changed (not only client buffers), and when.
+    pub fn take_scene_changes(&mut self, mut draw: impl FnMut(OutputId, bool, Instant)) {
         self.handler
             .take_scene_changes(&mut self.scene_change_scratch);
-        for (view_id, at) in self.scene_change_scratch.drain(..) {
+        for (view_id, changed, at) in self.scene_change_scratch.drain(..) {
             if let Some(output) = self
                 .render_outputs
                 .iter()
                 .find(|output| output.render_view_id.get() == view_id)
             {
-                changed(output.output_id, at);
+                draw(output.output_id, changed, at);
             }
         }
+    }
+
+    pub(super) fn note_shell_hint_output(&mut self, output: OutputId) {
+        if self
+            .render_outputs
+            .iter()
+            .any(|candidate| candidate.output_id == output)
+        {
+            self.pending_shell_hint = Some((output, Instant::now()));
+        }
+    }
+
+    pub(super) fn note_shell_hint_monitor(&mut self, monitor_id: Option<i64>) {
+        if let Some(output) = monitor_id
+            .and_then(|id| u64::try_from(id).ok())
+            .map(OutputId)
+        {
+            self.note_shell_hint_output(output);
+        }
+    }
+
+    pub(super) fn note_shell_hint_physical_point(&mut self, x: f64, y: f64) {
+        let scale = self.device_pixel_ratio.max(1e-6);
+        let logical_x = x / scale;
+        let logical_y = y / scale;
+        let output = self
+            .render_outputs
+            .iter()
+            .find(|output| output.contains(logical_x, logical_y))
+            .or_else(|| {
+                self.render_outputs
+                    .iter()
+                    .find(|output| output.contains_inclusive(logical_x, logical_y))
+            })
+            .map(|output| output.output_id);
+        if let Some(output) = output {
+            self.pending_shell_hint = Some((output, Instant::now()));
+        }
+    }
+
+    pub fn take_shell_hint(&mut self) -> Option<(OutputId, Instant)> {
+        self.pending_shell_hint.take()
     }
 
     pub fn has_output_updates(&self) -> bool {
@@ -386,9 +430,10 @@ impl FlutterRuntime {
     }
 
     /// Execute exactly the output work authorized by the display clocks.
+    /// Callers must populate `request.cursor` for each request.
     pub fn render_authorized_outputs(
         &mut self,
-        requests: &[OutputFrameRequest],
+        requests: &mut [OutputFrameRequest],
         texture_ids: impl IntoIterator<Item = i64>,
         flutter_output: Option<OutputId>,
     ) -> Result<FrameAction, Box<dyn Error>> {
@@ -399,10 +444,12 @@ impl FlutterRuntime {
             return Ok(FrameAction::Skip);
         }
 
-        let mut tagged_requests = requests.to_vec();
-        for request in &mut tagged_requests {
-            request.cursor = self.frame_cursor(request.tick.output);
+        let lock_frame_token = self
+            .lock_frame_gate
+            .render_token(self.authentication.locked_epoch());
+        for request in requests.iter_mut() {
             request.fingerprint_epoch = self.fingerprint_scene.render_epoch(request.tick.output);
+            request.must_present |= request.fingerprint_epoch != 0 || lock_frame_token != 0;
         }
         let completion_id = self
             .host
@@ -412,10 +459,9 @@ impl FlutterRuntime {
             .supports_render_completion()
             .then(output_pipeline::next_render_request_id);
         self.handler.authorize_outputs(
-            &tagged_requests,
+            requests,
             &mut self.render_view_scratch,
-            self.lock_frame_gate
-                .render_token(self.authentication.locked_epoch()),
+            lock_frame_token,
             completion_id,
         );
         if self.render_view_scratch.is_empty() {

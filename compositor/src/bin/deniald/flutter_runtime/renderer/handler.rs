@@ -138,6 +138,9 @@ pub(in crate::flutter_runtime) struct FlutterGlHandler {
     shader_blit: Mutex<Option<ShaderBlit>>,
     /// The copy for external textures, made the first time one is copied.
     external_shader_blit: Mutex<Option<ShaderBlit>>,
+    /// Persistent scratch FBO reused by `draw_graded` instead of allocating
+    /// and deleting one per conversion or graded window copy.
+    convert_fbo: Mutex<u32>,
     /// App ids by external texture, for app looks.
     texture_apps: Mutex<HashMap<i64, Arc<str>>>,
     window_grades: Mutex<WindowGrades>,
@@ -170,6 +173,8 @@ pub(in crate::flutter_runtime) struct FlutterGlHandler {
     platform_task_budget: Arc<PlatformTaskBudget>,
     platform_tasks: CoalescedInbox<PendingPlatformTask>,
     ready_frames: Mutex<VecDeque<ReadyOutputFrame>>,
+    /// Unchanged Stagecraft renders retired without a GPU submit or KMS flip.
+    completed_noop_renders: Mutex<Vec<(OutputId, u64)>>,
     frame_ready_wakeup: CoalescedWakeup,
     queue_overflow_wakeup: CoalescedWakeup,
     pub(in crate::flutter_runtime) render_audit: Option<Mutex<RenderDamageAudit>>,
@@ -181,14 +186,17 @@ pub(in crate::flutter_runtime) struct FlutterGlHandler {
     shutdown_started: AtomicBool,
     /// `None` where Vulkan cannot open the GPU: frames stay on GLES.
     scene_composer: Option<stagecraft::SceneComposer>,
+    /// Precomputed `(size, copyable)` per render view for Stagecraft staging.
+    composer_view_info: HashMap<i64, ((u32, u32), bool)>,
     /// Composer submissions the raster context has not waited for yet. With
     /// the Vulkan shell GLES draws nothing in most frames: the wait is
     /// queued before its next command (`gles_catch_up`), not per frame.
     gles_owed: Mutex<Vec<OwnedFd>>,
-    /// Output views whose last draws changed the scene itself, not only client
-    /// buffers, with when. The frame scheduler reads them to clock the shell
-    /// from the outputs it moves on.
-    scene_changes: Mutex<Vec<(i64, Instant)>>,
+    /// Output views drawn by the rasterizer, whether the shell scene itself
+    /// changed (not only client buffers), and when. The frame scheduler reads
+    /// them to clock the shell from the outputs it moves on and retire hints
+    /// or quiet outputs promptly.
+    scene_changes: Mutex<Vec<(i64, bool, Instant)>>,
 }
 
 impl FlutterGlHandler {
@@ -221,6 +229,7 @@ impl FlutterGlHandler {
         let mut broker_descriptors = Vec::new();
         let mut transfers = HashMap::new();
         let scene_composer = scene_composer::create_scene_composer(&render_context);
+        let mut composer_view_info = HashMap::new();
         let needs_gles_stencil = scene_composer.is_none();
 
         for pool in output_pools {
@@ -566,6 +575,14 @@ impl FlutterGlHandler {
                 .iter()
                 .map(|target| target.render_framebuffer)
                 .collect::<Vec<_>>();
+            if let Some(composer) = &scene_composer
+                && let Some(copyable) = composer.targets_copyable(framebuffers.iter().copied())
+            {
+                composer_view_info.insert(
+                    pool.render_view_id.get(),
+                    ((pool.size.width, pool.size.height), copyable),
+                );
+            }
             broker_descriptors.push((
                 pool.output_id,
                 pool.render_view_id,
@@ -664,6 +681,7 @@ impl FlutterGlHandler {
             completion_owner: Mutex::new(Weak::new()),
             shader_blit: Mutex::new(shader_blit),
             external_shader_blit: Mutex::new(None),
+            convert_fbo: Mutex::new(0),
             texture_apps: Mutex::new(HashMap::new()),
             window_grades: Mutex::new(WindowGrades::default()),
             depth_stencils: Mutex::new(depth_stencils),
@@ -697,6 +715,7 @@ impl FlutterGlHandler {
             platform_task_budget: Arc::new(PlatformTaskBudget::default()),
             platform_tasks: CoalescedInbox::with_capacity(INITIAL_PLATFORM_TASK_BATCH_CAPACITY),
             ready_frames: Mutex::new(VecDeque::with_capacity(8)),
+            completed_noop_renders: Mutex::new(Vec::new()),
             frame_ready_wakeup: CoalescedWakeup::default(),
             queue_overflow_wakeup: CoalescedWakeup::default(),
             render_audit,
@@ -707,18 +726,20 @@ impl FlutterGlHandler {
             producer: ProducerArbiter::new(),
             shutdown_started: AtomicBool::new(false),
             scene_composer,
+            composer_view_info,
             scene_changes: Mutex::new(Vec::new()),
         }))
     }
 
     /// Raster thread, after an output view's draw.
     pub(in crate::flutter_runtime) fn record_scene_change(&self, view_id: i64, changed: bool) {
-        if changed {
-            lock(&self.scene_changes).push((view_id, Instant::now()));
-        }
+        lock(&self.scene_changes).push((view_id, changed, Instant::now()));
     }
 
-    pub(in crate::flutter_runtime) fn take_scene_changes(&self, into: &mut Vec<(i64, Instant)>) {
+    pub(in crate::flutter_runtime) fn take_scene_changes(
+        &self,
+        into: &mut Vec<(i64, bool, Instant)>,
+    ) {
         into.append(&mut lock(&self.scene_changes));
     }
 
@@ -733,8 +754,24 @@ impl FlutterGlHandler {
         frames.remove(index)
     }
 
+    pub(in crate::flutter_runtime) fn take_noop_renders(
+        &self,
+        mut complete: impl FnMut(OutputId, u64),
+    ) {
+        let completed = {
+            let mut queue = lock(&self.completed_noop_renders);
+            if queue.is_empty() {
+                return;
+            }
+            std::mem::take(&mut *queue)
+        };
+        for (output, dirty_serial) in completed {
+            complete(output, dirty_serial);
+        }
+    }
+
     pub(in crate::flutter_runtime) fn has_ready_frames(&self) -> bool {
-        !lock(&self.ready_frames).is_empty()
+        !lock(&self.ready_frames).is_empty() || !lock(&self.completed_noop_renders).is_empty()
     }
 
     pub(in crate::flutter_runtime) fn publish_output(
@@ -891,30 +928,50 @@ impl FlutterGlHandler {
         &self,
         texture_ids: &[i64],
     ) -> Vec<(i64, Vec<[f64; 4]>)> {
+        if texture_ids.is_empty() {
+            return Vec::new();
+        }
         let windows = self.native_window_plans(texture_ids);
         let mut sources = lock(&self.external_texture_sources);
+        if !windows.iter().any(|(_, plan)| plan.is_some()) {
+            let mut damage = Vec::new();
+            for &texture_id in texture_ids {
+                if let Some(slot) = sources.get_mut(&texture_id) {
+                    let has_canvas = slot.canvas_size().is_some();
+                    let _ = slot.take_layer_change();
+                    if let Some(rects) = slot.take_unit_damage()
+                        && has_canvas
+                    {
+                        damage.push((texture_id, rects));
+                    }
+                }
+            }
+            return damage;
+        }
         // Per input texture: its unit rects and canvas size, None if whole.
-        let mut taken = HashMap::new();
+        let mut taken = HashMap::with_capacity(texture_ids.len());
         let mut moved = Vec::new();
-        for texture_id in texture_ids {
-            if let Some(slot) = sources.get_mut(texture_id) {
+        for &texture_id in texture_ids {
+            if let Some(slot) = sources.get_mut(&texture_id) {
                 let canvas = slot.canvas_size();
                 // A layer placed anew changed more than its new rect.
                 if slot.take_layer_change() {
-                    moved.push(*texture_id);
+                    moved.push(texture_id);
                 }
-                taken.insert(*texture_id, slot.take_unit_damage().zip(canvas));
+                taken.insert(texture_id, slot.take_unit_damage().zip(canvas));
             }
         }
-        let mut damage = taken
-            .iter()
-            .filter_map(|(texture_id, taken)| Some((*texture_id, taken.as_ref()?.0.clone())))
-            .collect::<Vec<_>>();
+        let mut damage = Vec::with_capacity(taken.len() + windows.len());
         for (texture_id, plan) in windows {
             let Some(plan) = plan else {
                 continue;
             };
             if let Some(rects) = Self::native_window_damage(&plan, &taken, &moved, &sources) {
+                damage.push((texture_id, rects));
+            }
+        }
+        for (texture_id, entry) in taken {
+            if let Some((rects, _)) = entry {
                 damage.push((texture_id, rects));
             }
         }
@@ -1370,11 +1427,12 @@ impl FlutterGlHandler {
         render_framebuffer: u32,
         repainted: &[sys::FlutterRect],
     ) -> Option<ScanoutArea> {
-        let target = lock(&self.targets)
-            .iter()
+        let mut targets = lock(&self.targets);
+        let Some(target) = targets
+            .iter_mut()
             .find(|target| target.render_framebuffer == render_framebuffer)
-            .copied();
-        let Some(target) = target else {
+        else {
+            drop(targets);
             error!(
                 framebuffer = render_framebuffer,
                 "Flutter presented an unknown physical-output target"
@@ -1386,6 +1444,7 @@ impl FlutterGlHandler {
         let mut rects = [[0; 4]; MAX_DAMAGE_RECTS];
         let count = region.write_pixel_rects(&mut rects);
         if !target.needs_blit() {
+            drop(targets);
             // KMS shows the scene target itself: what the frame repainted.
             return Some((!region.is_full()).then(|| rects[..count].to_vec()));
         }
@@ -1394,6 +1453,8 @@ impl FlutterGlHandler {
 
         let mut shader_blit_slot = lock(&self.shader_blit);
         let Some(shader_blit) = shader_blit_slot.as_mut() else {
+            drop(shader_blit_slot);
+            drop(targets);
             error!("offscreen Flutter target has no shader-copy pipeline");
             return None;
         };
@@ -1424,10 +1485,9 @@ impl FlutterGlHandler {
         };
         // The rest of the scanout buffer still shows its scene target unless
         // the buffer is new or the color state moved since its last copy.
-        let same_state = lock(&self.targets)
-            .iter_mut()
-            .find(|target| target.render_framebuffer == render_framebuffer)
-            .is_some_and(|target| target.copied.replace(state) == Some(state));
+        let same_state = target.copied.replace(state) == Some(state);
+        let target = *target;
+        drop(targets);
         let area = (same_state && !region.is_full()).then(|| &rects[..count]);
         if area.is_some_and(<[_]>::is_empty) {
             return Some(Some(Vec::new()));
@@ -1624,13 +1684,19 @@ impl FlutterGlHandler {
         } else {
             shader_blit
         };
+        let mut fbo = lock(&self.convert_fbo);
         let mut previous_framebuffer = 0;
-        let mut framebuffer = 0;
         // SAFETY: the caller keeps the render context current; the target
         // texture belongs to it.
-        let status = unsafe {
+        let framebuffer = unsafe {
             (self.gl.get_integer_v)(gl::DRAW_FRAMEBUFFER_BINDING, &mut previous_framebuffer);
-            (self.gl.gen_framebuffers)(1, &mut framebuffer);
+            if *fbo == 0 {
+                (self.gl.gen_framebuffers)(1, &mut *fbo);
+                if *fbo == 0 {
+                    return Err(gl::OUT_OF_MEMORY);
+                }
+            }
+            let framebuffer = *fbo;
             (self.gl.bind_framebuffer)(gl::DRAW_FRAMEBUFFER, framebuffer);
             (self.gl.framebuffer_texture_2d)(
                 gl::DRAW_FRAMEBUFFER,
@@ -1639,17 +1705,23 @@ impl FlutterGlHandler {
                 target,
                 0,
             );
-            let status = (self.gl.check_framebuffer_status)(gl::DRAW_FRAMEBUFFER);
+            framebuffer
+        };
+        let copied = copy_to_scanout(self.gl, source, framebuffer, size, shader_blit, color, None);
+        // `copy_to_scanout` restored `framebuffer` as the draw binding.
+        // Detach `target` so the scratch FBO never pins recycled or deleted
+        // textures, then restore the caller's framebuffer.
+        // SAFETY: the render context remains current and `framebuffer` is live.
+        unsafe {
+            (self.gl.framebuffer_texture_2d)(
+                gl::DRAW_FRAMEBUFFER,
+                gl::COLOR_ATTACHMENT0,
+                gl::TEXTURE_2D,
+                0,
+                0,
+            );
             (self.gl.bind_framebuffer)(gl::DRAW_FRAMEBUFFER, previous_framebuffer as u32);
-            status
-        };
-        let copied = if status == gl::FRAMEBUFFER_COMPLETE {
-            copy_to_scanout(self.gl, source, framebuffer, size, shader_blit, color, None)
-        } else {
-            Err(status)
-        };
-        // SAFETY: the framebuffer was created above in the current context.
-        unsafe { (self.gl.delete_framebuffers)(1, &framebuffer) };
+        }
         copied
     }
 
@@ -1740,10 +1812,12 @@ impl FlutterGlHandler {
         let mut shader_blit = lock(&self.shader_blit);
         let mut external_shader_blit = lock(&self.external_shader_blit);
         let mut depth_stencils = lock(&self.depth_stencils);
+        let mut convert_fbo = lock(&self.convert_fbo);
         if targets.is_empty()
             && shader_blit.is_none()
             && external_shader_blit.is_none()
             && depth_stencils.is_empty()
+            && *convert_fbo == 0
         {
             return true;
         }
@@ -1769,6 +1843,12 @@ impl FlutterGlHandler {
         }
         lock(&self.window_grades).clear(self.gl);
         self.destroy_retired_external_bindings();
+        if *convert_fbo != 0 {
+            let fbo = *convert_fbo;
+            // SAFETY: the render context is current and `fbo` was created in it.
+            unsafe { (self.gl.delete_framebuffers)(1, &fbo) };
+            *convert_fbo = 0;
+        }
         destroy_shader_blit(self.gl, &mut shader_blit);
         destroy_shader_blit(self.gl, &mut external_shader_blit);
         destroy_targets(self.gl, &self.display, &mut targets);

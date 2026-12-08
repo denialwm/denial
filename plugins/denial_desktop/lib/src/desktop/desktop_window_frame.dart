@@ -195,7 +195,7 @@ class DesktopClosingWindowFrame extends ConsumerWidget {
       ),
     );
     if (closing.outputClip case final outputClip?) {
-      result = ClipPath(
+      result = ClipRect(
         clipper: _WorkspaceOutputClipper(
           outputClip.shift(-closing.frame.topLeft),
         ),
@@ -288,7 +288,11 @@ class DesktopWindowFrame extends ConsumerWidget {
         final placement = state.placements[this.placement.objectId];
         return placement == null
             ? null
-            : (frameSize: placement.frame.size, dragging: placement.dragging);
+            : (
+                frame: placement.frame,
+                dragging: placement.dragging,
+                resizing: placement.resizing,
+              );
       }),
     );
     final selectedPlacement = ref.read(
@@ -307,9 +311,9 @@ class DesktopWindowFrame extends ConsumerWidget {
       ),
     );
     final followsLivePlacement =
-        this.placement.dragging &&
-        liveGeometry?.dragging == true &&
-        selectedPlacement != null;
+        selectedPlacement != null &&
+        ((this.placement.dragging && liveGeometry?.dragging == true) ||
+            (this.placement.resizing && liveGeometry?.resizing == true));
     final placement = followsLivePlacement ? selectedPlacement : this.placement;
     final outputPixelGrid = ref.watch(
       deskDisplayLayoutProvider.select(
@@ -401,7 +405,8 @@ class DesktopWindowFrame extends ConsumerWidget {
         : Motion.md3EmphasizedDecelerate;
     return DesktopAnimatedWindowPosition(
       separateSurfaceOpacity: true,
-      duration: placement.dragging || suppressPositionAnimation
+      duration:
+          placement.dragging || placement.resizing || suppressPositionAnimation
           ? Duration.zero
           : duration,
       rect: frame,
@@ -430,6 +435,8 @@ class DesktopWindowFrame extends ConsumerWidget {
         transition: workspaceTransition,
         orientation: workspaceSwitchingOrientation,
         outputRect: outputRect,
+        devicePixelRatio: devicePixelRatio,
+        clipToOutput: false,
         duration: MediaQuery.disableAnimationsOf(context)
             ? Duration.zero
             : Motion.workspaceSwitch,
@@ -611,6 +618,8 @@ class DesktopWorkspaceWindowTransition extends StatefulWidget {
     required this.orientation,
     required this.outputRect,
     required this.duration,
+    this.devicePixelRatio,
+    this.clipToOutput = true,
     required this.child,
   });
 
@@ -619,6 +628,12 @@ class DesktopWorkspaceWindowTransition extends StatefulWidget {
   final WorkspaceSwitchingOrientation orientation;
   final Rect? outputRect;
   final Duration duration;
+  final double? devicePixelRatio;
+
+  /// Clips the sliding window to [outputRect]. Callers whose ancestor already
+  /// clips to the output viewport (such as [DesktopAnimatedWindowPosition]) can
+  /// set this to false to avoid a redundant clip layer.
+  final bool clipToOutput;
   final Widget child;
 
   @override
@@ -630,6 +645,7 @@ class _DesktopWorkspaceWindowTransitionState
     extends State<DesktopWorkspaceWindowTransition>
     with SingleTickerProviderStateMixin {
   late final AnimationController _controller;
+  final ValueNotifier<Offset> _translation = ValueNotifier<Offset>(Offset.zero);
   Offset _begin = Offset.zero;
   Offset _end = Offset.zero;
   Offset _distance = Offset.zero;
@@ -646,10 +662,15 @@ class _DesktopWorkspaceWindowTransitionState
     )!;
   }
 
+  void _syncTranslation() {
+    _translation.value = _offset;
+  }
+
   @override
   void initState() {
     super.initState();
-    _controller = AnimationController(vsync: this, value: 1);
+    _controller = AnimationController(vsync: this, value: 1)
+      ..addListener(_syncTranslation);
     _updateTransition();
   }
 
@@ -690,6 +711,7 @@ class _DesktopWorkspaceWindowTransitionState
       _controller.stop();
       _begin = _end = _distance = Offset.zero;
       _controller.value = 1;
+      _syncTranslation();
       return;
     }
     final entering = placement.workspaceId == transition!.toWorkspace;
@@ -721,41 +743,49 @@ class _DesktopWorkspaceWindowTransitionState
           : Offset.zero;
       _controller.forward(from: 0);
     }
+    _syncTranslation();
   }
 
   @override
   void dispose() {
+    _controller.removeListener(_syncTranslation);
     _controller.dispose();
+    _translation.dispose();
     super.dispose();
   }
 
   @override
   Widget build(BuildContext context) {
+    final translated = CompositedTranslation(
+      translation: _translation,
+      devicePixelRatio: widget.devicePixelRatio,
+      child: widget.child,
+    );
+    if (!widget.clipToOutput) {
+      return translated;
+    }
     final resolvedOutput = widget.outputRect;
-    return ClipPath(
+    return ClipRect(
       clipper: _participates && resolvedOutput != null
           ? _WorkspaceOutputClipper(
               resolvedOutput.shift(-widget.placement.frame.topLeft),
             )
           : null,
-      clipBehavior: _participates ? Clip.hardEdge : Clip.none,
-      child: AnimatedBuilder(
-        animation: _controller,
-        child: widget.child,
-        builder: (context, child) =>
-            Transform.translate(offset: _offset, child: child),
-      ),
+      clipBehavior: _participates && resolvedOutput != null
+          ? Clip.hardEdge
+          : Clip.none,
+      child: translated,
     );
   }
 }
 
-class _WorkspaceOutputClipper extends CustomClipper<Path> {
+class _WorkspaceOutputClipper extends CustomClipper<Rect> {
   const _WorkspaceOutputClipper(this.outputRect);
 
   final Rect outputRect;
 
   @override
-  Path getClip(Size size) => Path()..addRect(outputRect);
+  Rect getClip(Size size) => outputRect;
 
   @override
   bool shouldReclip(covariant _WorkspaceOutputClipper oldClipper) =>

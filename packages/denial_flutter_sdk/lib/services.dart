@@ -1,6 +1,7 @@
 import 'dart:typed_data';
 
 import 'package:denial_sdk/system.dart';
+import 'package:flutter/foundation.dart' show setEquals;
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_riverpod/misc.dart' show ProviderListenable;
@@ -18,6 +19,18 @@ class WorkspaceStatus {
   final int count;
   final int active;
   final Set<int> occupied;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is WorkspaceStatus &&
+          other.count == count &&
+          other.active == active &&
+          setEquals(other.occupied, occupied);
+
+  @override
+  int get hashCode =>
+      Object.hash(count, active, Object.hashAllUnordered(occupied));
 }
 
 /// A user application window, without native surfaces or controller access.
@@ -47,6 +60,31 @@ class ApplicationWindow {
   /// Logical bounds of the content rendered by [ShellWindowServices.buildWindowPreview].
   /// Zero means the window has not supplied usable dimensions yet.
   final Size previewSize;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is ApplicationWindow &&
+          other.id == id &&
+          other.appId == appId &&
+          other.title == title &&
+          other.active == active &&
+          other.minimized == minimized &&
+          other.wantsAttention == wantsAttention &&
+          other.tiled == tiled &&
+          other.previewSize == previewSize;
+
+  @override
+  int get hashCode => Object.hash(
+    id,
+    appId,
+    title,
+    active,
+    minimized,
+    wantsAttention,
+    tiled,
+    previewSize,
+  );
 }
 
 /// A catalog entry that can be retained by panels even when no window exists.

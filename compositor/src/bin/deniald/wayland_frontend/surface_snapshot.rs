@@ -170,6 +170,7 @@ pub(super) fn snapshot_shm_buffer(
             let mut rgba = snapshot_pool.acquire(layout.payload_len);
             rgba.try_reserve_exact(layout.payload_len)
                 .map_err(|error| format!("could not reserve SHM snapshot memory: {error}"))?;
+            let mut transparent = true;
             for row in 0..layout.height {
                 let source_offset = layout.offset + row * layout.stride;
                 let destination_offset = row * layout.row_bytes;
@@ -179,14 +180,14 @@ pub(super) fn snapshot_shm_buffer(
                 // its destination range, which may still be uninitialized.
                 // Copying raw bytes avoids creating a Rust reference to SHM
                 // that is writable from another process.
-                unsafe {
+                transparent &= unsafe {
                     shm_pixel_copy::copy_shm_8888(
                         source.add(source_offset),
                         rgba.as_mut_ptr().add(destination_offset),
                         layout.width,
                         force_opaque,
-                    );
-                }
+                    )
+                };
             }
             // SAFETY: capacity was reserved above and every byte in every
             // packed row was initialized by copy_shm_8888. Set length only
@@ -198,6 +199,7 @@ pub(super) fn snapshot_shm_buffer(
                 revision,
                 rgba,
                 snapshot_pool,
+                transparent,
             )
             .map_err(Into::into)
         },

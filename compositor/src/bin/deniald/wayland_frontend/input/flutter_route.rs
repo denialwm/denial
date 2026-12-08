@@ -593,6 +593,41 @@ pub(super) fn deliver_routed_flutter_pointer_motion(
     }
 }
 
+#[cfg(feature = "flutter")]
+fn resolve_pointer_motion_target(
+    frontend: &mut WaylandFrontend,
+    position: Point<f64, Logical>,
+    secure_locked: bool,
+    flutter_captured: bool,
+) -> (PointerMotionTarget, Option<Option<ClientInputRoute>>) {
+    if secure_locked || (flutter_captured && !frontend.clipboard_drag_active) {
+        return (PointerMotionTarget::FLUTTER, None);
+    }
+    if let Some(route) = frontend.client_pointer_capture.as_ref() {
+        return (PointerMotionTarget::client(route, position), None);
+    }
+    let focus_follows = frontend.settings.focus_follows_cursor();
+    let current_entered = frontend.cursor_entered_window;
+    match frontend.input_route_with_focus(position) {
+        Some((route, focus)) => {
+            let focus = focus.unwrap_or_else(|| route.focus_at(position));
+            let target = PointerMotionTarget::client_with_focus(route, focus);
+            let focus_route = if focus_follows {
+                let window_route = route.window.is_some().then_some(route);
+                let entered = window_route.map(|route| route.region.window_id);
+                (entered != current_entered).then(|| window_route.cloned())
+            } else {
+                None
+            };
+            (target, focus_route)
+        }
+        None => {
+            let focus_route = (focus_follows && current_entered.is_some()).then_some(None);
+            (PointerMotionTarget::FLUTTER, focus_route)
+        }
+    }
+}
+
 /// Pointer motion by a device delta, in device units before the scene scale.
 #[cfg(feature = "flutter")]
 pub(super) fn route_relative_pointer_motion(
@@ -603,28 +638,23 @@ pub(super) fn route_relative_pointer_motion(
 ) -> bool {
     let secure_locked = state.secure_session_locked();
     let flutter_captured = state.flutter_input.pointer_captured();
-    let (position, target, relative) = {
+    let (position, target, focus_route, relative) = {
         let frontend = state.frontend_mut();
         frontend.set_pointer_cursor_visible(true);
         let scale = frontend.atlas_scale.max(f64::EPSILON);
         let delta = Point::from((delta.x / scale, delta.y / scale));
         let position = frontend.clamp_pointer(frontend.pointer_location + delta);
-        let target = if secure_locked || (flutter_captured && !frontend.clipboard_drag_active) {
-            PointerMotionTarget::FLUTTER
-        } else if let Some(route) = frontend.client_pointer_capture.as_ref() {
-            PointerMotionTarget::client(route, position)
-        } else {
-            frontend.pointer_motion_target(position)
-        };
+        let (target, focus_route) =
+            resolve_pointer_motion_target(frontend, position, secure_locked, flutter_captured);
         let relative = RelativeMotionEvent {
             delta,
             delta_unaccel: Point::from((delta_unaccel.x / scale, delta_unaccel.y / scale)),
             time,
         };
-        (position, target, relative)
+        (position, target, focus_route, relative)
     };
     let routed = route_pointer_motion(state, position, target, time, Some(relative));
-    focus_window_under_cursor(state, position);
+    focus_window_under_cursor(state, focus_route);
     routed
 }
 
@@ -637,21 +667,16 @@ pub(super) fn route_absolute_pointer_motion(
 ) -> bool {
     let secure_locked = state.secure_session_locked();
     let flutter_captured = state.flutter_input.pointer_captured();
-    let (position, target) = {
+    let (position, target, focus_route) = {
         let frontend = state.frontend_mut();
         frontend.set_pointer_cursor_visible(true);
         let position = frontend.clamp_pointer(position);
-        let target = if secure_locked || (flutter_captured && !frontend.clipboard_drag_active) {
-            PointerMotionTarget::FLUTTER
-        } else if let Some(route) = frontend.client_pointer_capture.as_ref() {
-            PointerMotionTarget::client(route, position)
-        } else {
-            frontend.pointer_motion_target(position)
-        };
-        (position, target)
+        let (target, focus_route) =
+            resolve_pointer_motion_target(frontend, position, secure_locked, flutter_captured);
+        (position, target, focus_route)
     };
     let routed = route_pointer_motion(state, position, target, time, None);
-    focus_window_under_cursor(state, position);
+    focus_window_under_cursor(state, focus_route);
     routed
 }
 
@@ -1038,10 +1063,13 @@ fn dismiss_foreign_popup_grab(
 /// holding the keyboard, the session not locked. Leaving windows for the
 /// shell or the desktop keeps the focus where it is.
 #[cfg(feature = "flutter")]
-fn focus_window_under_cursor(state: &mut RuntimeState, position: Point<f64, Logical>) {
-    if !state.frontend().settings.focus_follows_cursor() {
+fn focus_window_under_cursor(
+    state: &mut RuntimeState,
+    route_update: Option<Option<ClientInputRoute>>,
+) {
+    let Some(route) = route_update else {
         return;
-    }
+    };
     let idle = !state.secure_session_locked() && !state.flutter_input.pointer_captured() && {
         let frontend = state.frontend();
         frontend.client_pointer_capture.is_none()
@@ -1056,19 +1084,17 @@ fn focus_window_under_cursor(state: &mut RuntimeState, position: Point<f64, Logi
                 .get_keyboard()
                 .is_some_and(|keyboard| keyboard.is_grabbed())
     };
-    let route = {
+    if !idle {
+        return;
+    }
+    let entered = route.as_ref().map(|route| route.region.window_id);
+    {
         let frontend = state.frontend_mut();
-        let route = frontend
-            .input_route(position)
-            .filter(|route| route.window.is_some())
-            .cloned();
-        let entered = route.as_ref().map(|route| route.region.window_id);
-        if !idle || entered == frontend.cursor_entered_window {
+        if entered == frontend.cursor_entered_window {
             return;
         }
         frontend.cursor_entered_window = entered;
-        route
-    };
+    }
     let Some(route) = route else {
         return;
     };

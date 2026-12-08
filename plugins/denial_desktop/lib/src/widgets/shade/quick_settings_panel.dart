@@ -951,9 +951,45 @@ class _QuickSettingsTilesSection extends ConsumerWidget {
       quickSettingsProvider.select((state) => state.profile),
     );
     final quickSettingsController = ref.read(quickSettingsProvider.notifier);
-    final network = ref.watch(networkConnectivityProvider);
+    final wifi = ref.watch(
+      networkConnectivityProvider.select((state) {
+        final snapshot = state.snapshot;
+        return (
+          initializing: state.initializing,
+          radioChanging: state.radioChanging,
+          serviceAvailable: snapshot.serviceAvailable,
+          wifiDeviceAvailable: snapshot.wifiDeviceAvailable,
+          wirelessHardwareEnabled: snapshot.wirelessHardwareEnabled,
+          wirelessEnabled: snapshot.wirelessEnabled,
+          radioPermission: snapshot.radioPermission,
+          status: snapshot.status,
+          connectedSsid: snapshot.connectedNetwork?.ssid,
+        );
+      }),
+    );
     final networkController = ref.read(networkConnectivityProvider.notifier);
-    final bluetooth = ref.watch(bluetoothProvider);
+    final bluetooth = ref.watch(
+      bluetoothProvider.select((state) {
+        var connectedCount = 0;
+        String? connectedName;
+        for (final device in state.devices) {
+          if (device.connected) {
+            connectedCount += 1;
+            connectedName ??= device.name;
+          }
+        }
+        return (
+          initializing: state.initializing,
+          serviceAvailable: state.serviceAvailable,
+          available: state.available,
+          powered: state.powered,
+          powerChanging: state.powerChanging,
+          discovering: state.discovering,
+          connectedCount: connectedCount,
+          connectedName: connectedName,
+        );
+      }),
+    );
     final bluetoothController = ref.read(bluetoothProvider.notifier);
     final notificationPolicy = (
       doNotDisturb: ref.watch(
@@ -967,14 +1003,13 @@ class _QuickSettingsTilesSection extends ConsumerWidget {
       desktopNotificationsProvider.notifier,
     );
     final l10n = context.l10n;
-    final networkSnapshot = network.snapshot;
     final wifiToggleEnabled =
-        !network.initializing &&
-        networkSnapshot.serviceAvailable &&
-        networkSnapshot.wifiDeviceAvailable &&
-        networkSnapshot.wirelessHardwareEnabled &&
-        networkSnapshot.radioPermission != NetworkPermission.denied &&
-        !network.radioChanging;
+        !wifi.initializing &&
+        wifi.serviceAvailable &&
+        wifi.wifiDeviceAvailable &&
+        wifi.wirelessHardwareEnabled &&
+        wifi.radioPermission != NetworkPermission.denied &&
+        !wifi.radioChanging;
     final bluetoothToggleEnabled =
         !bluetooth.initializing &&
         bluetooth.serviceAvailable &&
@@ -1076,14 +1111,12 @@ class _QuickSettingsTilesSection extends ConsumerWidget {
       mobileDataTile: const MobileDataTile(),
       brightnessControl: const _BrightnessRangeBar(),
       volumeControl: const _VolumeRangeBar(),
-      wifi:
-          networkSnapshot.wirelessEnabled &&
-          networkSnapshot.wifiDeviceAvailable,
-      wifiSubtitle: wifiStatusLabel(network, l10n),
+      wifi: wifi.wirelessEnabled && wifi.wifiDeviceAvailable,
+      wifiSubtitle: _wifiStatusLabel(wifi, l10n),
       wifiEnabled: wifiToggleEnabled,
-      wifiBusy: network.radioChanging,
+      wifiBusy: wifi.radioChanging,
       bluetooth: bluetooth.powered && bluetooth.available,
-      bluetoothSubtitle: bluetoothStatusLabel(bluetooth, l10n),
+      bluetoothSubtitle: _bluetoothStatusLabel(bluetooth, l10n),
       bluetoothEnabled: bluetoothToggleEnabled,
       bluetoothBusy: bluetooth.powerChanging,
       dnd: notificationPolicy.doNotDisturb,
@@ -1114,6 +1147,94 @@ class _QuickSettingsTilesSection extends ConsumerWidget {
       onCycleProfile: quickSettingsController.cycleProfile,
     );
   }
+}
+
+typedef _QuickSettingsWifiView = ({
+  bool initializing,
+  bool radioChanging,
+  bool serviceAvailable,
+  bool wifiDeviceAvailable,
+  bool wirelessHardwareEnabled,
+  bool wirelessEnabled,
+  NetworkPermission radioPermission,
+  NetworkConnectivityStatus status,
+  String? connectedSsid,
+});
+
+typedef _QuickSettingsBluetoothView = ({
+  bool initializing,
+  bool serviceAvailable,
+  bool available,
+  bool powered,
+  bool powerChanging,
+  bool discovering,
+  int connectedCount,
+  String? connectedName,
+});
+
+String _wifiStatusLabel(_QuickSettingsWifiView wifi, AppLocalizations l10n) {
+  if (wifi.initializing) {
+    return l10n.wifiLoadingService;
+  }
+  if (!wifi.serviceAvailable) {
+    return l10n.wifiServiceUnavailableShort;
+  }
+  if (!wifi.wifiDeviceAvailable) {
+    return l10n.wifiNoAdapter;
+  }
+  if (!wifi.wirelessHardwareEnabled) {
+    return l10n.wifiHardwareDisabled;
+  }
+  if (!wifi.wirelessEnabled) {
+    return l10n.commonOff;
+  }
+  final connected = wifi.connectedSsid;
+  return switch (wifi.status) {
+    NetworkConnectivityStatus.connecting => l10n.commonConnecting,
+    NetworkConnectivityStatus.online => connected ?? l10n.commonOnline,
+    NetworkConnectivityStatus.captivePortal =>
+      connected == null
+          ? l10n.wifiSignInRequired
+          : l10n.wifiNamedStatus(connected, l10n.wifiSignInRequired),
+    NetworkConnectivityStatus.limited =>
+      connected == null
+          ? l10n.wifiLimitedConnection
+          : l10n.wifiNamedStatus(connected, l10n.commonLimited),
+    NetworkConnectivityStatus.local =>
+      connected == null
+          ? l10n.wifiLocalConnection
+          : l10n.wifiNamedStatus(connected, l10n.wifiLocalOnly),
+    NetworkConnectivityStatus.disconnected => l10n.commonNotConnected,
+    NetworkConnectivityStatus.disabled => l10n.commonOff,
+    NetworkConnectivityStatus.unavailable => l10n.commonUnavailable,
+  };
+}
+
+String _bluetoothStatusLabel(
+  _QuickSettingsBluetoothView bluetooth,
+  AppLocalizations l10n,
+) {
+  if (bluetooth.initializing) {
+    return l10n.bluetoothLoadingService;
+  }
+  if (!bluetooth.serviceAvailable) {
+    return l10n.bluetoothServiceUnavailableShort;
+  }
+  if (!bluetooth.available) {
+    return l10n.bluetoothNoAdapterShort;
+  }
+  if (!bluetooth.powered) {
+    return l10n.commonOff;
+  }
+  if (bluetooth.connectedCount > 0) {
+    return bluetooth.connectedCount == 1
+        ? bluetooth.connectedName!
+        : l10n.bluetoothDevicesConnected(bluetooth.connectedCount);
+  }
+  if (bluetooth.discovering) {
+    return l10n.commonScanning;
+  }
+  return l10n.commonOn;
 }
 
 class _BrightnessRangeBar extends ConsumerWidget {

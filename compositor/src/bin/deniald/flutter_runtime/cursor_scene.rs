@@ -57,6 +57,8 @@ pub(super) struct CursorScene {
     /// A capture that wants no cursor waits while neither plane nor scene
     /// shows it.
     withheld: bool,
+    /// Bumped on any state change that can affect hardware-cursor sync.
+    sync_revision: u64,
     moves: u64,
     renders: u64,
 }
@@ -84,9 +86,14 @@ impl CursorScene {
             plain_client_texture: None,
             plane_outputs: Vec::new(),
             withheld: false,
+            sync_revision: 1,
             moves: 0,
             renders: 0,
         }
+    }
+
+    pub(super) fn bump_sync_revision(&mut self) {
+        self.sync_revision = self.sync_revision.wrapping_add(1);
     }
 
     pub(super) fn configure(&mut self, data: &[u8]) -> Result<(), Box<dyn Error>> {
@@ -142,6 +149,7 @@ impl CursorScene {
         self.frame = 0;
         self.deadline = None;
         self.dirty = true;
+        self.bump_sync_revision();
     }
 
     pub(super) fn capture_client_image(&mut self, frames: &[ExternalTextureFrame], reset: bool) {
@@ -164,7 +172,12 @@ impl CursorScene {
                 .plane_cursor_image()
                 .map(|image| (frame.texture_id, image));
         }
-        self.dirty |= !frames.is_empty();
+        if !frames.is_empty() {
+            self.dirty = true;
+            self.bump_sync_revision();
+        } else if reset {
+            self.bump_sync_revision();
+        }
     }
 
     pub(super) fn set_state(&mut self, state: &wire::CursorStateDescription) {
@@ -176,6 +189,7 @@ impl CursorScene {
         }
         self.state = state.clone();
         self.dirty = true;
+        self.bump_sync_revision();
     }
 
     fn layers(
@@ -374,11 +388,21 @@ impl FlutterRuntime {
             .collect()
     }
 
+    /// Fingerprint of runtime state that affects `OutputScheduler::sync_cursor`.
+    pub(crate) fn cursor_sync_revision(&self) -> (u64, bool, bool) {
+        (
+            self.cursor_scene.sync_revision,
+            self.output_rotation_animation_active(),
+            self.authentication.locked_epoch().is_some(),
+        )
+    }
+
     pub(crate) fn select_cursor_planes(&mut self, outputs: Vec<OutputId>) {
         if self.cursor_scene.plane_outputs == outputs {
             return;
         }
         let previous = std::mem::replace(&mut self.cursor_scene.plane_outputs, outputs);
+        self.cursor_scene.bump_sync_revision();
         let changed = previous
             .iter()
             .chain(&self.cursor_scene.plane_outputs)
@@ -394,6 +418,7 @@ impl FlutterRuntime {
             return;
         }
         self.cursor_scene.withheld = withheld;
+        self.cursor_scene.bump_sync_revision();
         if withheld {
             info!("cursor held out of the scene for a capture");
         }
@@ -403,20 +428,35 @@ impl FlutterRuntime {
 
     /// Outputs the cursor's placement touches, whoever shows it.
     pub(crate) fn cursor_outputs(&self) -> Vec<OutputId> {
+        self.cursor_touched_outputs().collect()
+    }
+
+    /// Outputs the cursor's placement touches, whoever shows it, without
+    /// allocating.
+    pub(crate) fn cursor_touched_outputs(&self) -> impl Iterator<Item = OutputId> + '_ {
+        let destination = self.cursor_scene.placement.map(|p| p.destination);
+        self.render_outputs
+            .iter()
+            .filter(move |output| {
+                destination.is_some_and(|[x, y, w, h]| output.intersects(x, y, w, h))
+            })
+            .map(|output| output.output_id)
+    }
+
+    /// Whether the cursor's placement touches `output`, whoever shows it.
+    pub(crate) fn cursor_touches_output(&self, output: OutputId) -> bool {
         let Some(placement) = self.cursor_scene.placement else {
-            return Vec::new();
+            return false;
         };
         let [x, y, w, h] = placement.destination;
         self.render_outputs
             .iter()
-            .filter(|output| output.intersects(x, y, w, h))
-            .map(|output| output.output_id)
-            .collect()
+            .any(|candidate| candidate.output_id == output && candidate.intersects(x, y, w, h))
     }
 
     /// Where the frame about to render on `output` shows the cursor.
-    pub(super) fn frame_cursor(&self, output: OutputId) -> FrameCursor {
-        if !self.cursor_outputs().contains(&output) {
+    pub(crate) fn frame_cursor(&self, output: OutputId) -> FrameCursor {
+        if !self.cursor_touches_output(output) {
             FrameCursor::Absent
         } else if self.cursor_scene.plane_outputs.contains(&output) {
             FrameCursor::Plane
@@ -514,6 +554,7 @@ impl FlutterRuntime {
         if !changed && position.is_none() {
             return Ok(());
         }
+        cursor.bump_sync_revision();
         if changed {
             let (layers, image) = cursor.layers(now).unwrap_or_else(|error| {
                 warn!(%error, "Stagecraft cursor artwork unavailable");

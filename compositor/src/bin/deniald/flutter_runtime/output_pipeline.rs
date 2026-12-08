@@ -96,6 +96,9 @@ pub(super) struct AuthorizedOutputRequest {
 pub(super) struct OutputBufferBroker {
     pub(super) pools: Vec<OutputBufferPool>,
     pub(super) transaction: u64,
+    /// Whether any view presented, started a transfer, or retired an unchanged
+    /// no-op frame in the current raster transaction.
+    completed_in_transaction: bool,
     /// Requests the raster thread has begun and not completed. A scene rebuild
     /// begins the requests that joined it as well as its own.
     active_completion_ids: Vec<u64>,
@@ -190,13 +193,19 @@ impl OutputBufferBroker {
         Ok(Self {
             pools,
             transaction: 0,
+            completed_in_transaction: false,
             active_completion_ids: Vec::new(),
         })
     }
 
     pub(super) fn begin_transaction(&mut self) {
         self.transaction = self.transaction.wrapping_add(1).max(1);
+        self.completed_in_transaction = false;
         self.retire_abandoned_renders();
+    }
+
+    pub(super) fn completed_in_transaction(&self) -> bool {
+        self.completed_in_transaction
     }
 
     /// Frees targets whose raster task ended without marking them ready. Call
@@ -373,6 +382,44 @@ impl OutputBufferBroker {
         })
     }
 
+    pub(super) fn request_must_present(&self, render_view_id: i64, framebuffer: u32) -> bool {
+        self.pools
+            .iter()
+            .find(|pool| pool.render_view_id.get() == render_view_id)
+            .and_then(|pool| pool.slots.iter().find(|slot| slot.framebuffer == framebuffer))
+            .and_then(|slot| slot.request)
+            .is_none_or(|request| request.must_present)
+    }
+
+    /// Retires a Rendering slot whose composed frame changed nothing and did
+    /// not require a KMS flip. The slot returns to Free with its repair damage
+    /// intact so later frames stay pixel-exact, and the caller notifies the
+    /// frame scheduler to retire the output's dirty serial.
+    pub(super) fn complete_noop(
+        &mut self,
+        render_view_id: i64,
+        framebuffer: u32,
+    ) -> Option<(OutputId, u64)> {
+        let pool = self
+            .pools
+            .iter_mut()
+            .find(|pool| pool.render_view_id.get() == render_view_id)?;
+        let slot = pool
+            .slots
+            .iter_mut()
+            .find(|slot| slot.framebuffer == framebuffer && slot.state == BufferState::Rendering)?;
+        let request = slot.request.take()?;
+        slot.state = BufferState::Free;
+        slot.fence = None;
+        slot.ready_damage = None;
+        slot.rendered_at = None;
+        slot.ready_transaction = 0;
+        slot.feedback.clear();
+        slot.direct = None;
+        self.completed_in_transaction = true;
+        Some((pool.output_id, request.dirty_serial))
+    }
+
     pub(super) fn begin_transfer(&mut self, framebuffer: u32) -> bool {
         let Some(slot) = self
             .pools
@@ -383,12 +430,23 @@ impl OutputBufferBroker {
             return false;
         };
         slot.state = BufferState::Transferring;
+        self.completed_in_transaction = true;
         true
     }
 
     /// A transfer completes independently of Flutter's raster transaction.
     pub(super) fn finish_transfer(&mut self, framebuffer: u32) -> Vec<ReadyOutputFrame> {
         self.take_ready_frames(Some(framebuffer))
+    }
+
+    /// Publishes one framebuffer's ready frame immediately without waiting for
+    /// other output views in the same raster transaction.
+    pub(super) fn finish_framebuffer(&mut self, framebuffer: u32) -> Vec<ReadyOutputFrame> {
+        let ready = self.take_ready_frames(Some(framebuffer));
+        if !ready.is_empty() {
+            self.completed_in_transaction = true;
+        }
+        ready
     }
 
     pub(super) fn mark_ready_with_feedback(
@@ -449,7 +507,11 @@ impl OutputBufferBroker {
     }
 
     pub(super) fn finish_transaction(&mut self) -> Vec<ReadyOutputFrame> {
-        self.take_ready_frames(None)
+        let ready = self.take_ready_frames(None);
+        if !ready.is_empty() {
+            self.completed_in_transaction = true;
+        }
+        ready
     }
 
     fn take_ready_frames(&mut self, framebuffer: Option<u32>) -> Vec<ReadyOutputFrame> {
@@ -601,6 +663,7 @@ mod capture_tests {
             lock_frame_token: 0,
             fingerprint_epoch: 0,
             cursor: Default::default(),
+            must_present: true,
         };
         broker.begin_transaction();
         assert_eq!(broker.authorize(request, now, None), Some(view.get()));
@@ -695,6 +758,7 @@ mod capture_tests {
             lock_frame_token: 0,
             fingerprint_epoch: 0,
             cursor: Default::default(),
+            must_present: true,
         };
         assert_eq!(broker.authorize(request, now, Some(41)), Some(view.get()));
         assert_eq!(
@@ -745,6 +809,7 @@ mod capture_tests {
             lock_frame_token: 0,
             fingerprint_epoch: 0,
             cursor: Default::default(),
+            must_present: true,
         };
         // Request 41 joined rebuild 42, which begins it before itself.
         assert_eq!(broker.authorize(request, now, Some(41)), Some(view.get()));
@@ -784,6 +849,7 @@ mod capture_tests {
             lock_frame_token: 0,
             fingerprint_epoch: 0,
             cursor: Default::default(),
+            must_present: true,
         };
         assert_eq!(broker.authorize(request, now, Some(41)), Some(view.get()));
         broker.begin_authorization(41);
@@ -832,6 +898,7 @@ mod capture_tests {
                 lock_frame_token: 0,
                 fingerprint_epoch: 0,
                 cursor: Default::default(),
+                must_present: true,
             };
             assert_eq!(broker.authorize(request, now, None), Some(view.get()));
             let framebuffer = broker.acquire(view.get(), size).unwrap();
@@ -861,6 +928,157 @@ mod capture_tests {
         assert_eq!(repair.capture_revision, changed.capture_revision);
         let successor = render(3, &full);
         assert_ne!(successor.capture_revision, repair.capture_revision);
+    }
+
+    #[test]
+    fn complete_noop_returns_slot_to_free_with_repair_damage_intact() {
+        let output = OutputId(7);
+        let view = RenderViewId::for_output(output).unwrap();
+        let size = PixelSize::new(64, 64);
+        let mut broker = OutputBufferBroker::new([OutputPoolDescriptor {
+            output_id: output,
+            render_view_id: view,
+            configuration_generation: 1,
+            size,
+            initial_scanout: 0,
+            framebuffers: &[11, 12, 13],
+        }])
+        .unwrap();
+        let now = Instant::now();
+        let request = OutputFrameRequest {
+            tick: FrameTick {
+                output,
+                sequence: 1,
+                nominal_interval: Duration::from_millis(16),
+                interval: Duration::from_millis(16),
+                render_deadline: now,
+                presentation_target: now + Duration::from_millis(16),
+            },
+            dirty_serial: 9,
+            lock_frame_token: 0,
+            fingerprint_epoch: 0,
+            cursor: Default::default(),
+            must_present: false,
+        };
+        broker.begin_transaction();
+        assert_eq!(broker.authorize(request, now, None), Some(view.get()));
+        let framebuffer = broker.acquire(view.get(), size).unwrap();
+        assert!(!broker.request_must_present(view.get(), framebuffer));
+        let damage_before = broker
+            .pools[0]
+            .slots
+            .iter()
+            .find(|slot| slot.framebuffer == framebuffer)
+            .unwrap()
+            .damage
+            .rect_count();
+        assert!(damage_before > 0);
+
+        assert_eq!(
+            broker.complete_noop(view.get(), framebuffer),
+            Some((output, 9))
+        );
+        assert!(broker.completed_in_transaction());
+        assert!(broker.target_available(output));
+        let slot = broker.pools[0]
+            .slots
+            .iter()
+            .find(|slot| slot.framebuffer == framebuffer)
+            .unwrap();
+        assert_eq!(slot.state, BufferState::Free);
+        assert_eq!(slot.damage.rect_count(), damage_before);
+        assert!(broker.finish_transaction().is_empty());
+    }
+
+    #[test]
+    fn finish_framebuffer_publishes_one_view_without_waiting_for_other_views() {
+        let out_a = OutputId(1);
+        let out_b = OutputId(2);
+        let view_a = RenderViewId::for_output(out_a).unwrap();
+        let view_b = RenderViewId::for_output(out_b).unwrap();
+        let size = PixelSize::new(64, 64);
+        let mut broker = OutputBufferBroker::new([
+            OutputPoolDescriptor {
+                output_id: out_a,
+                render_view_id: view_a,
+                configuration_generation: 1,
+                size,
+                initial_scanout: 0,
+                framebuffers: &[11, 12, 13],
+            },
+            OutputPoolDescriptor {
+                output_id: out_b,
+                render_view_id: view_b,
+                configuration_generation: 1,
+                size,
+                initial_scanout: 0,
+                framebuffers: &[21, 22, 23],
+            },
+        ])
+        .unwrap();
+        let now = Instant::now();
+        let make_request = |output, dirty_serial| OutputFrameRequest {
+            tick: FrameTick {
+                output,
+                sequence: 1,
+                nominal_interval: Duration::from_millis(16),
+                interval: Duration::from_millis(16),
+                render_deadline: now,
+                presentation_target: now + Duration::from_millis(16),
+            },
+            dirty_serial,
+            lock_frame_token: 0,
+            fingerprint_epoch: 0,
+            cursor: Default::default(),
+            must_present: true,
+        };
+        broker.begin_transaction();
+        assert_eq!(
+            broker.authorize(make_request(out_a, 1), now, None),
+            Some(view_a.get())
+        );
+        assert_eq!(
+            broker.authorize(make_request(out_b, 2), now, None),
+            Some(view_b.get())
+        );
+        let fb_a = broker.acquire(view_a.get(), size).unwrap();
+        let fb_b = broker.acquire(view_b.get(), size).unwrap();
+
+        let full = [sys::FlutterRect {
+            left: 0.0,
+            top: 0.0,
+            right: 64.0,
+            bottom: 64.0,
+        }];
+        assert!(broker.mark_ready_with_feedback(
+            view_b.get(),
+            fb_b,
+            &full,
+            &full,
+            FrameCompletion {
+                fence: None,
+                rendered_at: None,
+                feedback: Vec::new(),
+                direct: None,
+            },
+        ));
+        let ready_b = broker.finish_framebuffer(fb_b);
+        assert_eq!(ready_b.len(), 1);
+        assert_eq!(ready_b[0].output_id, out_b);
+        assert!(broker.completed_in_transaction());
+        // View A is still rendering in the same transaction.
+        assert!(
+            broker
+                .pools
+                .iter()
+                .find(|pool| pool.output_id == out_a)
+                .unwrap()
+                .slots
+                .iter()
+                .any(|slot| slot.framebuffer == fb_a && slot.state == BufferState::Rendering)
+        );
+        // Finishing the transaction does not duplicate view B.
+        assert!(broker.finish_transaction().is_empty());
     }
 }
 

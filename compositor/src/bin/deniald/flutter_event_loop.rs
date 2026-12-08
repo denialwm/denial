@@ -29,9 +29,9 @@ const BACKGROUND_MAINTENANCE_INTERVAL: Duration = Duration::from_millis(100);
 /// Runs a background check after the loop wakes, at most once per interval.
 ///
 /// The loop has no periodic tick: it wakes for its sources, for deadlines it
-/// knows of, and for workers through `loop_wake`. Every wake may have queued
-/// work for the check, so a wake that comes too soon after the last run owes
-/// one more run when the interval ends.
+/// knows of, and for workers through `loop_wake`. Only urgent service work
+/// bypasses the cooldown or owes a follow-up wake; non-urgent event bursts
+/// never arm a trailing idle timer.
 struct Cadence {
     interval: Duration,
     next: Option<Instant>,
@@ -48,12 +48,14 @@ impl Cadence {
     }
 
     /// Notes a loop iteration and says whether the check runs in it.
-    fn turn(&mut self, now: Instant, forced: bool) -> bool {
-        let due = forced || self.next.is_none_or(|next| now >= next);
+    fn turn(&mut self, now: Instant, urgent: bool) -> bool {
+        let due = urgent || self.next.is_none_or(|next| now >= next);
         if due {
             self.next = now.checked_add(self.interval);
+            self.owed = false;
+        } else if urgent {
+            self.owed = true;
         }
-        self.owed = !due;
         due
     }
 
@@ -85,11 +87,22 @@ impl BackgroundCadences {
     }
 }
 
-fn interactive_service_work_pending(events: &RuntimeState) -> bool {
+fn interactive_service_work_pending(events: &RuntimeState, now: Instant) -> bool {
     !events.plugin_actions.pending.is_empty()
         || !events.pending_shell_actions.is_empty()
         || !events.pending_shortcut_launches.is_empty()
         || !events.window_events.pending.is_empty()
+        || !events.pending_notification_events.is_empty()
+        || !events.control.system.is_empty()
+        || !events.control.settings.is_empty()
+        || events
+            .control
+            .system_waits
+            .iter()
+            .any(|wait| now >= wait.expires_at())
+        || events.settings_external_change_pending
+        || events.charge_hold.changed
+        || events.pending_text_prediction.is_some()
         || events
             .wayland
             .as_ref()
@@ -265,6 +278,7 @@ struct Session<'a, 'event_loop> {
     scheduler: output_scheduler::OutputScheduler,
     frame_scheduler: frame_scheduler::FrameScheduler,
     volition_events: output_scheduler::VolitionEvents,
+    worker_wake: Arc<std::sync::atomic::AtomicBool>,
     screenshot_manager: Option<screenshot::ScreenshotManager>,
     background: BackgroundCadences,
     ui_floor: cpu_scheduling::UiFloor,
@@ -476,9 +490,19 @@ impl Session<'_, '_> {
                 .flutter_events
                 .iter()
                 .any(flutter_runtime::RuntimeEvent::queues_background_service_work);
+            let worker_woke = self
+                .worker_wake
+                .swap(false, std::sync::atomic::Ordering::AcqRel);
+            let ui_development_due = self
+                .flutter_launcher
+                .ui_development_deadline(iteration_now)
+                .is_some_and(|deadline| iteration_now >= deadline);
             let background_services_due = self.background.services.turn(
                 iteration_now,
-                flutter_background_event || interactive_service_work_pending(&self.events),
+                flutter_background_event
+                    || worker_woke
+                    || ui_development_due
+                    || interactive_service_work_pending(&self.events, iteration_now),
             );
             let background_maintenance_due = self.background.maintenance.turn(
                 iteration_now,
@@ -542,7 +566,7 @@ impl Session<'_, '_> {
                     "scanout state changed",
                 )?;
             } else {
-                if self.service_page_flip_completions(iteration_now)? {
+                if self.service_page_flip_completions(iteration_now, background_services_due)? {
                     continue;
                 }
                 self.publish_completed_flutter_frames()?;
@@ -1022,10 +1046,14 @@ pub(super) fn run_flutter_event_loop(
         .insert_source(volition_wake_source, |(), _, _: &mut RuntimeState| {})?;
     let volition_events = output_scheduler::VolitionEvents::new(volition_wake);
     let (loop_wake, loop_wake_source) = make_ping()?;
+    let worker_wake = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let worker_wake_signal = Arc::clone(&worker_wake);
     // Workers publish shared state and then ping; the next iteration reads it.
     event_loop
         .handle()
-        .insert_source(loop_wake_source, |(), _, _: &mut RuntimeState| {})?;
+        .insert_source(loop_wake_source, move |(), _, _: &mut RuntimeState| {
+            worker_wake_signal.store(true, std::sync::atomic::Ordering::Release);
+        })?;
     crate::loop_wake::install(loop_wake);
     let (lid_readings, lid_reading_source) = channel();
     event_loop.handle().insert_source(
@@ -1081,6 +1109,7 @@ pub(super) fn run_flutter_event_loop(
         scheduler,
         frame_scheduler,
         volition_events,
+        worker_wake,
         screenshot_manager,
         background,
         ui_floor,
