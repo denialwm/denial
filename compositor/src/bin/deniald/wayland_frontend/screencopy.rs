@@ -2566,3 +2566,7 @@ impl Dispatch<ZwlrScreencopyFrameV1, ScreencopyFrameData> for RuntimeState {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "foreign_toplevel_tests.rs"]
+mod foreign_toplevel_tests;

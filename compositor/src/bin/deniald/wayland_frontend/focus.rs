@@ -28,6 +28,8 @@ use smithay::xwayland::X11Surface;
 use smithay::xwayland::xwm::XwmOfferData;
 use std::sync::Arc;
 
+use super::managed_window::protocol_text;
+
 use super::super::RuntimeState;
 use super::input_timestamps::{self, InputDevice};
 
@@ -80,12 +82,15 @@ impl KeyboardFocusTarget {
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
                 Some((
-                    attributes.title.clone().unwrap_or_default(),
-                    attributes.app_id.clone().unwrap_or_default(),
+                    protocol_text(attributes.title.as_deref().unwrap_or_default()).to_owned(),
+                    protocol_text(attributes.app_id.as_deref().unwrap_or_default()).to_owned(),
                 ))
             }),
             #[cfg(feature = "xwayland")]
-            Self::X11(surface) => Some((surface.title(), surface.class())),
+            Self::X11(surface) => Some((
+                protocol_text(&surface.title()).to_owned(),
+                protocol_text(&surface.class()).to_owned(),
+            )),
             Self::Flutter => None,
         }
     }
