@@ -169,8 +169,14 @@ pub struct HdrDisplay {
 }
 
 static HDR_DISPLAYS: Mutex<Vec<HdrDisplay>> = Mutex::new(Vec::new());
+/// Bumped on every `set_hdr_displays` call; zero until HDR displays are set.
+static HDR_GENERATION: AtomicU64 = AtomicU64::new(0);
 /// The scene's headroom as `f64` bits; zero while every output is SDR.
 static SCENE_HEADROOM: AtomicU64 = AtomicU64::new(0);
+
+pub fn hdr_generation() -> u64 {
+    HDR_GENERATION.load(Ordering::Acquire)
+}
 
 pub fn hdr_displays() -> Vec<HdrDisplay> {
     HDR_DISPLAYS
@@ -190,6 +196,7 @@ pub fn set_hdr_displays(displays: Vec<HdrDisplay>) {
         .reduce(f64::max);
     *HDR_DISPLAYS.lock().unwrap_or_else(PoisonError::into_inner) = displays;
     SCENE_HEADROOM.store(headroom.map_or(0, f64::to_bits), Ordering::Release);
+    HDR_GENERATION.fetch_add(1, Ordering::AcqRel);
 }
 
 pub fn hdr_output(id: OutputId) -> Option<HdrOutput> {
@@ -975,9 +982,14 @@ mod tests {
                 primaries: SignalPrimaries::Bt2020,
             }),
         };
+        let g0 = hdr_generation();
         set_hdr_displays(vec![entry(None)]);
+        let g1 = hdr_generation();
+        assert!(g1 > g0);
         assert_eq!(scene_encoding(), SceneEncoding::SDR);
         set_hdr_displays(vec![entry(Some(203.0))]);
+        let g2 = hdr_generation();
+        assert!(g2 > g1);
         let scene = scene_encoding();
         assert!(scene.extended && (scene.headroom - 455.5 / 203.0).abs() < 1e-3);
         assert_eq!(
@@ -985,6 +997,7 @@ mod tests {
             Some(203.0)
         );
         set_hdr_displays(Vec::new());
+        assert!(hdr_generation() > g2);
         assert_eq!(scene_encoding(), SceneEncoding::SDR);
     }
 }

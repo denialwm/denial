@@ -8,7 +8,12 @@ import 'package:denial_flutter_sdk/system_services.dart';
 import '../shade/quick_settings_tiles.dart';
 
 class MobileDataTile extends ConsumerStatefulWidget {
-  const MobileDataTile({super.key});
+  const MobileDataTile({super.key, this.active = true});
+
+  /// True while the tile is shown in an active shade page. When false, the
+  /// tile avoids subscribing to live modem state.
+  final bool active;
+
   @override
   ConsumerState<MobileDataTile> createState() => _MobileDataTileState();
 }
@@ -19,6 +24,9 @@ class _MobileDataTileState extends ConsumerState<MobileDataTile> {
 
   @override
   Widget build(BuildContext context) {
+    if (!widget.active) {
+      return const SizedBox.shrink();
+    }
     final state =
         ref.watch(mobileNetworkProvider).value ?? const MobileNetworkSnapshot();
     final l10n = context.l10n;

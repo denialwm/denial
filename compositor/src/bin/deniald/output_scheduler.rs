@@ -1351,6 +1351,7 @@ struct CursorSyncSignature {
     look_generation: u64,
     look_present: bool,
     correction_enabled: bool,
+    hdr_generation: u64,
     pipeline_count: usize,
     pipelines_hash: u64,
     touched_demand_hash: u64,
@@ -1417,9 +1418,6 @@ impl OutputScheduler {
                 .fingerprint
                 .exclusive_for(id)
                 .hash(&mut pipelines_hasher);
-            crate::output_color::hdr_output(id)
-                .is_some()
-                .hash(&mut pipelines_hasher);
             pools
                 .for_output(id)
                 .and_then(|pool| pool.plane_color.as_ref().map(|p| p.shows()))
@@ -1436,6 +1434,7 @@ impl OutputScheduler {
             look_generation: crate::output_color::desktop_lut_generation(),
             look_present: crate::output_color::desktop_look_present(),
             correction_enabled: crate::output_color::correction_enabled(),
+            hdr_generation: crate::output_color::hdr_generation(),
             pipeline_count: self.pipelines.len(),
             pipelines_hash: pipelines_hasher.finish(),
             touched_demand_hash: touched_hasher.finish(),
@@ -2673,6 +2672,7 @@ impl OutputScheduler {
             return Ok(());
         }
         let mut processing_error = None;
+        let mut feedback_delivered = false;
         // Process only the completions present when this pass began. A
         // completion deferred behind Volition's independent Submitted queue
         // must remain queued for the next calloop dispatch instead of being
@@ -2822,9 +2822,9 @@ impl OutputScheduler {
                     completion.presented_at.is_some(),
                 );
             }
-            events
+            feedback_delivered |= events
                 .frontend_mut()
-                .sampled_frame_presented(presentation, &presented.feedback)?;
+                .sampled_frame_presented(presentation, &presented.feedback);
             if let Some(trace) = self.delivery_trace.as_mut() {
                 trace.finish(
                     presented.delivery,
@@ -2836,6 +2836,9 @@ impl OutputScheduler {
             }
             self.presented_outputs.push(presentation);
             self.presented_frames = self.presented_frames.saturating_add(1);
+        }
+        if feedback_delivered {
+            events.frontend_mut().display_handle.flush_clients()?;
         }
         events
             .frontend_mut()

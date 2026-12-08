@@ -174,6 +174,7 @@ pub(super) struct RuntimeState {
     pub(super) ambient_display: ambient_display::AmbientDisplay,
     pub(super) sleep_transition: sleep_transition::SleepTransitionState,
     pub(super) idle_policy: idle_policy::IdlePolicy,
+    pub(super) last_user_activity: Option<Instant>,
     pub(super) power_button: idle_policy::PowerButton,
     /// KEY_WAKEUP was pressed since the last frame.
     pub(super) wake_key_pressed: bool,
@@ -465,10 +466,38 @@ impl RuntimeState {
         }
     }
 
+    const USER_ACTIVITY_THROTTLE: Duration = Duration::from_millis(50);
+
+    fn output_wake_needed(&self) -> bool {
+        let phone = self.idle_policy.phone_output();
+        if self
+            .output_power_requests
+            .iter()
+            .any(|(output, powered)| !powered && Some(*output) != phone)
+        {
+            return true;
+        }
+        self.wayland.as_ref().is_none_or(|frontend| {
+            frontend.any_output_needs_activity_wake(phone, &self.ambient_display)
+        })
+    }
+
     pub(super) fn note_user_activity(&mut self) {
-        crate::cpu_scheduling::note_interaction();
-        let requests = self.idle_policy.note_activity(Instant::now());
+        let now = Instant::now();
+        let throttled = self
+            .last_user_activity
+            .is_some_and(|last| now.saturating_duration_since(last) < Self::USER_ACTIVITY_THROTTLE);
+        if throttled && !self.output_wake_needed() {
+            return;
+        }
+        let requests = self.idle_policy.note_activity(now);
+        let woke_outputs = !requests.is_empty();
         self.queue_idle_power_requests(requests);
+        if throttled && !woke_outputs {
+            return;
+        }
+        self.last_user_activity = Some(now);
+        crate::cpu_scheduling::note_interaction();
         if let Some(frontend) = self.wayland.as_mut() {
             frontend.note_idle_activity();
         }

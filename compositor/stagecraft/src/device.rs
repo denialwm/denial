@@ -578,6 +578,7 @@ pub(super) struct GpuInner {
     pub(super) samplers: [vk::Sampler; 2],
     command_pool: vk::CommandPool,
     descriptor_pool: vk::DescriptorPool,
+    pipeline_cache: vk::PipelineCache,
     /// By program, target format and pipeline layout (the shared one, or a
     /// YCbCr conversion's).
     pipelines: Mutex<HashMap<(Program, vk::Format, vk::PipelineLayout), vk::Pipeline>>,
@@ -618,6 +619,7 @@ impl Drop for GpuInner {
             for (_, pipeline) in lock(&self.pipelines).drain() {
                 self.device.destroy_pipeline(pipeline, None);
             }
+            self.device.destroy_pipeline_cache(self.pipeline_cache, None);
             for (_, ycbcr) in lock(&self.ycbcr).drain(..) {
                 self.device.destroy_pipeline_layout(ycbcr.layout, None);
                 self.device
@@ -925,6 +927,7 @@ impl Gpu {
             samplers: [vk::Sampler::null(); 2],
             command_pool: vk::CommandPool::null(),
             descriptor_pool: vk::DescriptorPool::null(),
+            pipeline_cache: vk::PipelineCache::null(),
             pipelines: Mutex::new(HashMap::new()),
             ycbcr_conversion,
             ycbcr: Mutex::new(Vec::new()),
@@ -966,6 +969,20 @@ impl Gpu {
         // SAFETY: the queue is used behind the shared lock.
         if let Err(error) = unsafe { self.0.device.queue_wait_idle(self.0.queue) } {
             tracing::error!(%error, "could not wait for Stagecraft's queue");
+        }
+    }
+
+    /// Waits up to `timeout` for `fence` (owned by a `Frame` on this device)
+    /// to signal. Returns `Ok(true)` when signalled, `Ok(false)` on timeout.
+    #[allow(dead_code)]
+    pub(super) fn wait_fence(&self, fence: vk::Fence, timeout: std::time::Duration) -> Result<bool> {
+        let timeout_ns = timeout.as_nanos().min(u64::MAX as u128) as u64;
+        // SAFETY: `fence` belongs to this device and remains live while the
+        // frame pool owns it.
+        match unsafe { self.0.device.wait_for_fences(&[fence], true, timeout_ns) } {
+            Ok(()) => Ok(true),
+            Err(vk::Result::TIMEOUT) => Ok(false),
+            Err(error) => Err(vk_error("wait frame fence", error)),
         }
     }
 
@@ -1150,6 +1167,9 @@ impl GpuInner {
                     None,
                 )
                 .map_err(|e| vk_error("descriptor pool", e))?;
+            self.pipeline_cache = d
+                .create_pipeline_cache(&vk::PipelineCacheCreateInfo::default(), None)
+                .map_err(|e| vk_error("pipeline cache", e))?;
         }
         Ok(())
     }
@@ -1239,7 +1259,7 @@ impl GpuInner {
         // SAFETY: valid create info; the pipeline is stored and destroyed in Drop.
         let pipeline = unsafe {
             self.device
-                .create_graphics_pipelines(vk::PipelineCache::null(), &[create], None)
+                .create_graphics_pipelines(self.pipeline_cache, &[create], None)
         }
         .map_err(|(_, e)| vk_error("pipeline", e))?[0];
         pipelines.insert((program, format, layout), pipeline);
@@ -1916,7 +1936,8 @@ impl Gpu {
     }
 
     /// A private RGBA8 image SHM client pixels are copied into, sampled in
-    /// `GENERAL`. Its contents are undefined until the first upload.
+    /// `SHADER_READ_ONLY_OPTIMAL`. Its contents are undefined until the first
+    /// upload.
     pub(super) fn upload_image(&self, size: (u32, u32)) -> Result<Arc<Image>> {
         let largest = self.0.max_image_2d;
         if size.0 > largest || size.1 > largest {
@@ -1928,7 +1949,7 @@ impl Gpu {
             1,
             vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST,
         )?;
-        image.sampled_layout = vk::ImageLayout::GENERAL;
+        image.sampled_layout = vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL;
         Ok(Arc::new(image))
     }
 
@@ -2505,40 +2526,44 @@ unsafe fn record_merges(
     command: vk::CommandBuffer,
     merges: &[Merge],
     pipeline: vk::Pipeline,
+    barriers: &mut Vec<vk::ImageMemoryBarrier2<'static>>,
 ) {
     let d = &gpu.device;
-    let barriers = |to_draw: bool| -> Vec<_> {
-        merges
-            .iter()
-            .map(|merge| {
-                if to_draw {
-                    // Cleared below: the old contents need not survive,
-                    // unless outside the area drawn.
-                    let old = match merge.area {
-                        Some(_) => merge.image.sampled_layout,
-                        None => vk::ImageLayout::UNDEFINED,
-                    };
-                    image_barrier(merge.image.image, old, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
-                        .src_stage_mask(vk::PipelineStageFlags2::FRAGMENT_SHADER)
-                        .dst_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
-                        .dst_access_mask(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE)
-                } else {
-                    image_barrier(
-                        merge.image.image,
-                        vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
-                        merge.image.sampled_layout,
-                    )
-                    .src_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
-                    .src_access_mask(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE)
-                    .dst_stage_mask(vk::PipelineStageFlags2::FRAGMENT_SHADER)
-                    .dst_access_mask(vk::AccessFlags2::SHADER_SAMPLED_READ)
-                }
-            })
-            .collect()
+    let fill_barriers = |barriers: &mut Vec<vk::ImageMemoryBarrier2<'static>>, to_draw: bool| {
+        barriers.clear();
+        barriers.extend(merges.iter().map(|merge| {
+            if to_draw {
+                // Cleared below: the old contents need not survive,
+                // unless outside the area drawn.
+                let old = match merge.area {
+                    Some(_) => merge.image.sampled_layout,
+                    None => vk::ImageLayout::UNDEFINED,
+                };
+                image_barrier(
+                    merge.image.image,
+                    old,
+                    vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                )
+                .src_stage_mask(vk::PipelineStageFlags2::FRAGMENT_SHADER)
+                .dst_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
+                .dst_access_mask(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE)
+            } else {
+                image_barrier(
+                    merge.image.image,
+                    vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                    merge.image.sampled_layout,
+                )
+                .src_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
+                .src_access_mask(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE)
+                .dst_stage_mask(vk::PipelineStageFlags2::FRAGMENT_SHADER)
+                .dst_access_mask(vk::AccessFlags2::SHADER_SAMPLED_READ)
+            }
+        }));
     };
     // SAFETY: as the function's contract states.
     unsafe {
-        image_barriers(d, command, &barriers(true));
+        fill_barriers(barriers, true);
+        image_barriers(d, command, barriers.as_slice());
         d.cmd_bind_pipeline(command, vk::PipelineBindPoint::GRAPHICS, pipeline);
         for merge in merges {
             let (width, height) = merge.image.size;
@@ -2569,7 +2594,8 @@ unsafe fn record_merges(
             }
             d.cmd_end_rendering(command);
         }
-        image_barriers(d, command, &barriers(false));
+        fill_barriers(barriers, false);
+        image_barriers(d, command, barriers.as_slice());
     }
 }
 
@@ -2790,6 +2816,22 @@ impl MappedBuffer {
     }
 }
 
+/// Reusable per-frame scratch buffers for command recording, avoiding
+/// per-submission heap allocations.
+#[derive(Default)]
+struct RecordScratch {
+    acquire: Vec<vk::ImageMemoryBarrier2<'static>>,
+    release: Vec<vk::ImageMemoryBarrier2<'static>>,
+    repair_regions: Vec<vk::ImageCopy>,
+    copies: Vec<u64>,
+    frost_done: Vec<bool>,
+    written: Vec<[i32; 4]>,
+    batch_materials: Vec<usize>,
+    material_barriers: Vec<vk::ImageMemoryBarrier2<'static>>,
+    merge_barriers: Vec<vk::ImageMemoryBarrier2<'static>>,
+    upload_barriers: Vec<vk::ImageMemoryBarrier2<'static>>,
+}
+
 /// Command resources for one submission in flight.
 pub(super) struct Frame {
     gpu: Arc<GpuInner>,
@@ -2813,6 +2855,8 @@ pub(super) struct Frame {
     pub(super) serial: u64,
     /// What the submission reads or writes, released when it completed.
     keep: Vec<Arc<Image>>,
+    /// Reusable command-recording scratch vectors.
+    scratch: RecordScratch,
     /// Host-visible source of the frame's uploads; empty until one.
     staging: MappedBuffer,
     /// GPU timestamps of the pending submission (`gpu_timing`); null
@@ -3033,6 +3077,7 @@ impl Frame {
             pending: None,
             serial: 0,
             keep: Vec::new(),
+            scratch: RecordScratch::default(),
             staging: MappedBuffer::EMPTY,
             queries: vk::QueryPool::null(),
             query_kinds: Vec::new(),
@@ -3094,6 +3139,12 @@ impl Frame {
     #[cfg(test)]
     pub(super) fn forget_completion(&mut self) {
         self.pending = None;
+    }
+
+    /// This frame's Vulkan fence handle, for waiting outside the state lock
+    /// (`Gpu::wait_fence`).
+    pub(super) fn fence_handle(&self) -> vk::Fence {
+        self.fence
     }
 
     /// A copy of the pending submission's completion, None when the frame
@@ -3310,6 +3361,7 @@ impl Frame {
             draws,
             glasses,
             &[],
+            None,
             clips,
             edges,
             &[],
@@ -3335,6 +3387,7 @@ impl Frame {
         draws: &[Draw],
         glasses: &[Glass],
         flat_overlays: &[[f32; 4]],
+        flat_covers: Option<&[Option<[i32; 4]>]>,
         clips: &[ClipRecord],
         edges: &[Edge],
         shapes: &[Shape],
@@ -3388,34 +3441,38 @@ impl Frame {
                 && repair.source.format == target.format
                 && !Arc::ptr_eq(repair.source, target)
         });
-        let repair_regions: Vec<vk::ImageCopy> = repair
-            .iter()
-            .flat_map(|repair| repair.rects)
-            .map(|&rect| target_to_vk_rect(rect, (width, height)))
-            .filter(|&r| !is_empty_rect(r))
-            .map(|r| {
+        self.scratch.repair_regions.clear();
+        if let Some(repair) = &repair {
+            for &rect in repair.rects {
+                let r = target_to_vk_rect(rect, (width, height));
+                if is_empty_rect(r) {
+                    continue;
+                }
                 let offset = vk::Offset3D {
                     x: r.offset.x,
                     y: r.offset.y,
                     z: 0,
                 };
-                vk::ImageCopy::default()
-                    .src_subresource(color_layers())
-                    .dst_subresource(color_layers())
-                    .src_offset(offset)
-                    .dst_offset(offset)
-                    .extent(vk::Extent3D {
-                        width: r.extent.width,
-                        height: r.extent.height,
-                        depth: 1,
-                    })
-            })
-            .collect();
-        let repair = repair.filter(|_| !repair_regions.is_empty());
+                self.scratch.repair_regions.push(
+                    vk::ImageCopy::default()
+                        .src_subresource(color_layers())
+                        .dst_subresource(color_layers())
+                        .src_offset(offset)
+                        .dst_offset(offset)
+                        .extent(vk::Extent3D {
+                            width: r.extent.width,
+                            height: r.extent.height,
+                            depth: 1,
+                        }),
+                );
+            }
+        }
+        let repair = repair.filter(|_| !self.scratch.repair_regions.is_empty());
         let scene = SubmitScene {
             draws,
             glasses,
             flat_overlays,
+            flat_covers,
             clips,
             edges,
             shapes,
@@ -3425,21 +3482,21 @@ impl Frame {
         };
         self.reserve(scene.records())?;
         // Each upload's pixels, packed into staging in order.
-        let mut copies = Vec::with_capacity(uploads.len());
+        self.scratch.copies.clear();
         let mut staged_bytes = 0u64;
         for upload in uploads {
             let pixels = upload.frame.pixels();
             if upload.image.size != (upload.frame.width(), upload.frame.height()) {
                 return Err("Stagecraft: upload into an image of another size".into());
             }
-            copies.push((staged_bytes, pixels));
+            self.scratch.copies.push(staged_bytes);
             staged_bytes += pixels.len() as u64;
         }
         self.reserve_staging(staged_bytes)?;
-        for &(offset, pixels) in &copies {
+        for (upload, &offset) in uploads.iter().zip(&self.scratch.copies) {
             // SAFETY: staging holds `staged_bytes`, and no pending work
             // reads it (the frame is idle).
-            unsafe { copy_records(self.staging.mapped, offset, pixels) };
+            unsafe { copy_records(self.staging.mapped, offset, upload.frame.pixels()) };
         }
         // SAFETY: each region of the mapping starts on a 256-byte boundary,
         // holds at least these records (reserve), and no pending work reads it.
@@ -3607,32 +3664,36 @@ impl Frame {
             )
         }
         .dst_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT);
-        let acquire: Vec<_> = self.keep[1..]
-            .iter()
-            .filter(|image| image.external)
-            .map(|image| sampled_barrier(image.image, true))
-            .chain(draws_target.then_some(target_acquire))
-            .chain(backdrop.map(|_| backdrop_barrier(false)))
-            .collect();
-        let mut release: Vec<_> = self.keep[1..]
-            .iter()
-            .filter(|image| image.external)
-            .map(|image| sampled_barrier(image.image, false))
-            .chain(draws_target.then(|| {
-                image_barrier(
-                    target.image,
-                    vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
-                    vk::ImageLayout::GENERAL,
-                )
-                .src_queue_family_index(gpu.family)
-                .dst_queue_family_index(foreign)
-                .src_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
-                .src_access_mask(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE)
-            }))
-            .chain(backdrop.map(|_| backdrop_barrier(true)))
-            .collect();
+        self.scratch.acquire.clear();
+        self.scratch.acquire.extend(
+            self.keep[1..]
+                .iter()
+                .filter(|image| image.external)
+                .map(|image| sampled_barrier(image.image, true))
+                .chain(draws_target.then_some(target_acquire))
+                .chain(backdrop.map(|_| backdrop_barrier(false))),
+        );
+        self.scratch.release.clear();
+        self.scratch.release.extend(
+            self.keep[1..]
+                .iter()
+                .filter(|image| image.external)
+                .map(|image| sampled_barrier(image.image, false))
+                .chain(draws_target.then(|| {
+                    image_barrier(
+                        target.image,
+                        vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                        vk::ImageLayout::GENERAL,
+                    )
+                    .src_queue_family_index(gpu.family)
+                    .dst_queue_family_index(foreign)
+                    .src_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
+                    .src_access_mask(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE)
+                }))
+                .chain(backdrop.map(|_| backdrop_barrier(true))),
+        );
         if let Some(repair) = &repair {
-            release.push(
+            self.scratch.release.push(
                 image_barrier(
                     repair.source.image,
                     vk::ImageLayout::GENERAL,
@@ -3666,11 +3727,25 @@ impl Frame {
             }
             stamps.stamp(None);
             if let Some(repair) = &repair {
-                record_repair(&gpu, command, repair.source, target, &repair_regions);
+                record_repair(
+                    &gpu,
+                    command,
+                    repair.source,
+                    target,
+                    &self.scratch.repair_regions,
+                );
                 stamps.stamp(Some(gpu_timing::REPAIR));
             }
             if !uploads.is_empty() {
-                record_uploads(d, command, self.staging.buffer, uploads, &copies);
+                record_uploads(
+                    d,
+                    command,
+                    self.staging.buffer,
+                    uploads,
+                    &self.scratch.copies,
+                    &mut self.scratch.upload_barriers,
+                    &mut self.scratch.acquire,
+                );
             }
             // With the engine on this queue, its slice passes precede this
             // submission and leave each slice SHADER_READ_ONLY_OPTIMAL, the
@@ -3678,6 +3753,7 @@ impl Frame {
             // writes, and the layout transitions whatever stage Impeller
             // ended them in, visible to sampling. Only emitted when the engine
             // actually submitted on the shared queue since the previous frame.
+            // Post-copy upload barriers are merged into `acquire` above.
             let slices_written = [vk::MemoryBarrier2::default()
                 .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
                 .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
@@ -3688,12 +3764,12 @@ impl Frame {
             } else {
                 &[]
             };
-            if !memory_barriers.is_empty() || !acquire.is_empty() {
+            if !memory_barriers.is_empty() || !self.scratch.acquire.is_empty() {
                 d.cmd_pipeline_barrier2(
                     command,
                     &vk::DependencyInfo::default()
                         .memory_barriers(memory_barriers)
-                        .image_memory_barriers(&acquire),
+                        .image_memory_barriers(&self.scratch.acquire),
                 );
             }
             // Every pipeline layout shares set 0 and the push constants, so
@@ -3708,7 +3784,13 @@ impl Frame {
             );
             stamps.stamp(Some(gpu_timing::UPLOADS));
             if !merges.is_empty() {
-                record_merges(&gpu, command, merges, merge_pipeline);
+                record_merges(
+                    &gpu,
+                    command,
+                    merges,
+                    merge_pipeline,
+                    &mut self.scratch.merge_barriers,
+                );
             }
             stamps.stamp(Some(gpu_timing::MERGES));
             stamps.stamp(Some(gpu_timing::CLEAR));
@@ -3723,17 +3805,33 @@ impl Frame {
                         )
                         .map_or(0, |last| last + 1);
                     if last > 0 {
-                        recorder.record_into(image, 0, true, reads, &steps[..last], false)?;
+                        recorder.record_into(
+                            image,
+                            0,
+                            true,
+                            reads,
+                            &steps[..last],
+                            false,
+                            &mut self.scratch,
+                        )?;
                     }
                 }
-                recorder.record_into(target, from, backdrop.is_none(), area, steps, true)?;
+                recorder.record_into(
+                    target,
+                    from,
+                    backdrop.is_none(),
+                    area,
+                    steps,
+                    true,
+                    &mut self.scratch,
+                )?;
                 (recorder.stamps.kinds, recorder.instances)
             } else {
                 (stamps.kinds, 0)
             };
             self.query_kinds = query_kinds;
             self.query_instances = query_instances;
-            image_barriers(d, command, &release);
+            image_barriers(d, command, &self.scratch.release);
             d.end_command_buffer(command)
                 .map_err(|e| vk_error("end commands", e))?;
         }
@@ -3797,9 +3895,6 @@ impl Frame {
         }
         // SAFETY: the export returned a new descriptor this call owns.
         let completion = unsafe { OwnedFd::from_raw_fd(fd) };
-        if let Ok(pending) = duplicate(completion.as_fd()) {
-            self.pending = Some(pending);
-        }
         Ok(Some(completion))
     }
 }
@@ -3826,8 +3921,10 @@ unsafe fn record_repair(
         image_barrier(image, vk::ImageLayout::GENERAL, vk::ImageLayout::GENERAL)
             .src_queue_family_index(vk::QUEUE_FAMILY_FOREIGN_EXT)
             .dst_queue_family_index(gpu.family)
-            .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
-            .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
+            .src_stage_mask(
+                vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT | vk::PipelineStageFlags2::COPY,
+            )
+            .src_access_mask(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE)
             .dst_stage_mask(vk::PipelineStageFlags2::COPY)
             .dst_access_mask(access)
     };
@@ -3849,8 +3946,9 @@ unsafe fn record_repair(
     }
 }
 
-/// Copies staged SHM pixel buffers into their destination images and makes
-/// them readable by fragment shaders.
+/// Copies staged SHM pixel buffers into their destination images and appends
+/// the `TRANSFER_DST_OPTIMAL -> SHADER_READ_ONLY_OPTIMAL` barriers to
+/// `post_copy` so the caller can merge them with the frame's acquire barrier.
 ///
 /// # Safety
 /// Recording into `command` outside rendering; `staging` holds the bytes at
@@ -3860,59 +3958,44 @@ unsafe fn record_uploads(
     command: vk::CommandBuffer,
     staging: vk::Buffer,
     uploads: &[Upload],
-    copies: &[(u64, &[u8])],
+    copies: &[u64],
+    to_copy: &mut Vec<vk::ImageMemoryBarrier2<'static>>,
+    post_copy: &mut Vec<vk::ImageMemoryBarrier2<'static>>,
 ) {
     // Earlier submissions on this queue may still sample or write the image:
-    // the copy waits for both.
-    let to_copy: Vec<_> = uploads
-        .iter()
-        .map(|upload| {
-            let barrier = image_barrier(
-                upload.image.image,
-                if upload.fresh {
-                    vk::ImageLayout::UNDEFINED
-                } else {
-                    vk::ImageLayout::GENERAL
-                },
-                vk::ImageLayout::GENERAL,
-            )
-            .dst_stage_mask(vk::PipelineStageFlags2::COPY)
-            .dst_access_mask(vk::AccessFlags2::TRANSFER_WRITE);
-            if upload.fresh {
-                barrier
-            } else {
-                barrier
-                    .src_stage_mask(
-                        vk::PipelineStageFlags2::FRAGMENT_SHADER | vk::PipelineStageFlags2::COPY,
-                    )
-                    .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
-            }
-        })
-        .collect();
-    let to_sample: Vec<_> = uploads
-        .iter()
-        .map(|upload| {
-            image_barrier(
-                upload.image.image,
-                vk::ImageLayout::GENERAL,
-                vk::ImageLayout::GENERAL,
-            )
-            .src_stage_mask(vk::PipelineStageFlags2::COPY)
-            .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
-            .dst_stage_mask(vk::PipelineStageFlags2::FRAGMENT_SHADER)
-            .dst_access_mask(vk::AccessFlags2::SHADER_SAMPLED_READ)
-        })
-        .collect();
+    // the copy waits for both. Every upload overwrites the whole image, so
+    // UNDEFINED discards old contents and transitions directly to
+    // TRANSFER_DST_OPTIMAL.
+    to_copy.clear();
+    for upload in uploads {
+        let barrier = image_barrier(
+            upload.image.image,
+            vk::ImageLayout::UNDEFINED,
+            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+        )
+        .dst_stage_mask(vk::PipelineStageFlags2::COPY)
+        .dst_access_mask(vk::AccessFlags2::TRANSFER_WRITE);
+        let barrier = if upload.fresh {
+            barrier
+        } else {
+            barrier
+                .src_stage_mask(
+                    vk::PipelineStageFlags2::FRAGMENT_SHADER | vk::PipelineStageFlags2::COPY,
+                )
+                .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+        };
+        to_copy.push(barrier);
+    }
     // SAFETY: upheld by caller.
     unsafe {
-        image_barriers(d, command, &to_copy);
-        for (upload, &(offset, _)) in uploads.iter().zip(copies) {
+        image_barriers(d, command, to_copy.as_slice());
+        for (upload, &offset) in uploads.iter().zip(copies) {
             let (width, height) = upload.image.size;
             d.cmd_copy_buffer_to_image(
                 command,
                 staging,
                 upload.image.image,
-                vk::ImageLayout::GENERAL,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
                 &[vk::BufferImageCopy::default()
                     .buffer_offset(offset)
                     .image_subresource(color_layers())
@@ -3923,7 +4006,19 @@ unsafe fn record_uploads(
                     })],
             );
         }
-        image_barriers(d, command, &to_sample);
+    }
+    for upload in uploads {
+        post_copy.push(
+            image_barrier(
+                upload.image.image,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+            )
+            .src_stage_mask(vk::PipelineStageFlags2::COPY)
+            .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+            .dst_stage_mask(vk::PipelineStageFlags2::FRAGMENT_SHADER)
+            .dst_access_mask(vk::AccessFlags2::SHADER_SAMPLED_READ),
+        );
     }
 }
 
@@ -3933,6 +4028,7 @@ struct SubmitScene<'a> {
     draws: &'a [Draw],
     glasses: &'a [Glass],
     flat_overlays: &'a [[f32; 4]],
+    flat_covers: Option<&'a [Option<[i32; 4]>]>,
     clips: &'a [ClipRecord],
     edges: &'a [Edge],
     shapes: &'a [Shape],
@@ -4020,6 +4116,55 @@ fn draw_timing_kind(draw: &Draw, nearest: bool) -> u8 {
     }
 }
 
+/// Small inline stack buffer of `vk::Rect2D`s that spills to a heap `Vec` only
+/// if more than `N` rects are pushed.
+struct InlineRects<const N: usize> {
+    buf: [vk::Rect2D; N],
+    len: usize,
+    overflow: Option<Vec<vk::Rect2D>>,
+}
+
+impl<const N: usize> InlineRects<N> {
+    fn new() -> Self {
+        Self {
+            buf: [vk::Rect2D::default(); N],
+            len: 0,
+            overflow: None,
+        }
+    }
+
+    fn push(&mut self, rect: vk::Rect2D) {
+        if let Some(vec) = &mut self.overflow {
+            vec.push(rect);
+        } else if self.len < N {
+            self.buf[self.len] = rect;
+            self.len += 1;
+        } else {
+            let mut vec = Vec::with_capacity(N * 2);
+            vec.extend_from_slice(&self.buf);
+            vec.push(rect);
+            self.overflow = Some(vec);
+        }
+    }
+
+    fn extend(&mut self, iter: impl IntoIterator<Item = vk::Rect2D>) {
+        for rect in iter {
+            self.push(rect);
+        }
+    }
+
+    fn as_slice(&self) -> &[vk::Rect2D] {
+        match &self.overflow {
+            Some(vec) => vec.as_slice(),
+            None => &self.buf[..self.len],
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.as_slice().is_empty()
+    }
+}
+
 /// Records `steps` into one target image at a time (optional backdrop, then
 /// final target), lazily resolving and caching pipelines for each format.
 struct PassRecorder<'a> {
@@ -4029,6 +4174,7 @@ struct PassRecorder<'a> {
     scene: SubmitScene<'a>,
     direct_ndc_rows: [[f32; 4]; 2],
     scene_from_target: Option<[[f32; 4]; 3]>,
+    flat_covers: Option<&'a [Option<[i32; 4]>]>,
     into: &'a Image,
     pipelines: FormatPipelines<'a>,
     from: u32,
@@ -4036,7 +4182,12 @@ struct PassRecorder<'a> {
     stamps: GpuStamps<'a>,
     instances: u32,
     bound_pipeline: vk::Pipeline,
-    bound_image: Option<(vk::ImageView, bool, vk::ImageView)>,
+    bound_layout: vk::PipelineLayout,
+    bound_binding0: Option<(vk::ImageView, bool, vk::PipelineLayout)>,
+    bound_look: Option<vk::ImageView>,
+    bound_frost: Option<vk::ImageView>,
+    direct_ndc_pushed: bool,
+    current_scissor: vk::Rect2D,
     skip_shapes_before: Option<u32>,
 }
 
@@ -4092,6 +4243,7 @@ impl<'a> PassRecorder<'a> {
             scene,
             direct_ndc_rows,
             scene_from_target,
+            flat_covers: scene.flat_covers,
             into: target,
             pipelines: FormatPipelines::new(gpu, target.format),
             from: 0,
@@ -4099,7 +4251,12 @@ impl<'a> PassRecorder<'a> {
             stamps,
             instances: 0,
             bound_pipeline: vk::Pipeline::null(),
-            bound_image: None,
+            bound_layout: vk::PipelineLayout::null(),
+            bound_binding0: None,
+            bound_look: None,
+            bound_frost: None,
+            direct_ndc_pushed: false,
+            current_scissor: vk::Rect2D::default(),
             skip_shapes_before: None,
         }
     }
@@ -4151,18 +4308,26 @@ impl<'a> PassRecorder<'a> {
         ]
     }
 
+    fn flat_cover_of(&self, record: u32) -> Option<[i32; 4]> {
+        if let Some(covers) = self.flat_covers
+            && let Some(&cover) = covers.get(record as usize)
+        {
+            return cover;
+        }
+        self.scene.glasses[record as usize].flat_cover(
+            self.scene.clips,
+            self.scene.edges,
+            self.size,
+        )
+    }
+
     /// Target-space opaque flat interior of glass `record`, if it can be drawn
     /// blend-free with `Program::GlassFlatOpaque`.
     fn opaque_flat_interior(&self, record: u32) -> Option<[i32; 4]> {
-        let g = &self.scene.glasses[record as usize];
-        if !g.is_opaque_flat() {
+        if !self.scene.glasses[record as usize].is_opaque_flat() {
             return None;
         }
-        if g.is_plain_flat() {
-            g.plain_flat_cover(self.size)
-        } else {
-            g.flat_interior_rect_with_edges(self.scene.clips, self.scene.edges)
-        }
+        self.flat_cover_of(record)
     }
 
     fn glass_flat_pass(&self, record: u32) -> super::record::GlassFlatPass {
@@ -4177,18 +4342,21 @@ impl<'a> PassRecorder<'a> {
 
     /// Intersects `visible` (target-space scissor rects; empty means unclipped)
     /// with `pass_area` in memory space, discarding empty results.
-    fn visible_areas(&self, visible: &[[i32; 4]], pass_area: vk::Rect2D) -> Vec<vk::Rect2D> {
+    fn visible_areas(&self, visible: &[[i32; 4]], pass_area: vk::Rect2D) -> InlineRects<16> {
+        let mut out = InlineRects::new();
         if visible.is_empty() {
-            return (!is_empty_rect(pass_area))
-                .then_some(pass_area)
-                .into_iter()
-                .collect();
+            if !is_empty_rect(pass_area) {
+                out.push(pass_area);
+            }
+            return out;
         }
-        visible
-            .iter()
-            .map(|&vis| intersect_rect(self.vk_rect(vis), pass_area))
-            .filter(|&r| !is_empty_rect(r))
-            .collect()
+        for &vis in visible {
+            let r = intersect_rect(self.vk_rect(vis), pass_area);
+            if !is_empty_rect(r) {
+                out.push(r);
+            }
+        }
+        out
     }
 
     /// Whether the very first step overwrites every pixel of `area_rect` with
@@ -4590,32 +4758,115 @@ impl<'a> PassRecorder<'a> {
         (inner_px >= 128 * 128 && inner_px * 2 >= load_px).then_some(inner_vk)
     }
 
-    unsafe fn push<T: Copy>(&self, value: &T) {
+    fn invalidate_descriptors(&mut self) {
+        self.bound_binding0 = None;
+        self.bound_look = None;
+        self.bound_frost = None;
+        self.direct_ndc_pushed = false;
+    }
+
+    unsafe fn push<T: Copy>(&mut self, value: &T) {
+        self.direct_ndc_pushed = false;
         // SAFETY: upheld by caller.
         unsafe {
             push_constants(&self.gpu.device, self.command, self.gpu.layout, value);
         }
     }
 
-    unsafe fn ensure_bound_image(&mut self, batch: &Batch) {
-        let key = (batch.image.view, batch.nearest, batch.look.view);
-        if self.bound_image != Some(key) {
+    unsafe fn ensure_direct_ndc(&mut self) {
+        if !self.direct_ndc_pushed {
+            let rows = self.direct_ndc_rows;
             // SAFETY: upheld by caller.
             unsafe {
-                push_images(
-                    self.gpu,
-                    self.command,
-                    &batch.image,
-                    batch.nearest,
-                    Some(&batch.look),
-                    None,
-                );
+                push_constants(&self.gpu.device, self.command, self.gpu.layout, &rows);
             }
-            self.bound_image = Some(key);
+            self.direct_ndc_pushed = true;
         }
     }
 
-    unsafe fn use_pipeline(&mut self, wanted: vk::Pipeline) {
+    unsafe fn set_scissor(&mut self, rect: vk::Rect2D) {
+        if self.current_scissor != rect {
+            // SAFETY: upheld by caller.
+            unsafe { self.gpu.device.cmd_set_scissor(self.command, 0, &[rect]) };
+            self.current_scissor = rect;
+        }
+    }
+
+    unsafe fn ensure_images(
+        &mut self,
+        image: &Image,
+        nearest: bool,
+        look: Option<&Image>,
+        frost: Option<&Image>,
+    ) {
+        let layout = self.gpu.layout_for(image);
+        if self.bound_layout != layout {
+            self.invalidate_descriptors();
+            self.bound_layout = layout;
+        }
+        let b0_key = (image.view, nearest, layout);
+        let need_b0 = self.bound_binding0 != Some(b0_key);
+        let need_frost = frost.is_some_and(|f| self.bound_frost != Some(f.view));
+        let need_look = look.is_some_and(|l| self.bound_look != Some(l.view));
+        if !need_b0 && !need_frost && !need_look {
+            return;
+        }
+        let gpu = self.gpu;
+        let info = |img: &Image, nearest: bool| {
+            [vk::DescriptorImageInfo::default()
+                .sampler(gpu.samplers[usize::from(!nearest)])
+                .image_view(img.view)
+                .image_layout(img.sampled_layout)]
+        };
+        let infos = [
+            need_b0.then(|| info(image, nearest)),
+            need_frost.then(|| info(frost.unwrap(), false)),
+            need_look.then(|| info(look.unwrap(), false)),
+        ];
+        let mut writes = [vk::WriteDescriptorSet::default(); 3];
+        let mut count = 0;
+        for (binding, info) in infos.iter().enumerate() {
+            if let Some(info) = info {
+                writes[count] = vk::WriteDescriptorSet::default()
+                    .dst_binding(binding as u32)
+                    .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                    .image_info(info);
+                count += 1;
+            }
+        }
+        // SAFETY: upheld by caller.
+        unsafe {
+            gpu.push.cmd_push_descriptor_set(
+                self.command,
+                vk::PipelineBindPoint::GRAPHICS,
+                layout,
+                1,
+                &writes[..count],
+            );
+        }
+        if need_b0 {
+            self.bound_binding0 = Some(b0_key);
+        }
+        if need_frost {
+            self.bound_frost = frost.map(|f| f.view);
+        }
+        if need_look {
+            self.bound_look = look.map(|l| l.view);
+        }
+    }
+
+    unsafe fn ensure_bound_image(&mut self, batch: &Batch) {
+        // SAFETY: upheld by caller.
+        unsafe {
+            self.ensure_images(&batch.image, batch.nearest, Some(&batch.look), None);
+        }
+    }
+
+    unsafe fn use_pipeline(&mut self, wanted: vk::Pipeline, layout: vk::PipelineLayout) {
+        if self.bound_layout != layout {
+            self.invalidate_descriptors();
+            self.bound_layout = layout;
+        }
         if self.bound_pipeline != wanted {
             // SAFETY: recording into a command buffer with a live pipeline.
             unsafe {
@@ -4632,18 +4883,19 @@ impl<'a> PassRecorder<'a> {
     unsafe fn use_program(&mut self, program: Program) -> Result<()> {
         let wanted = self.pipelines.get(program)?;
         // SAFETY: upheld by caller.
-        unsafe { self.use_pipeline(wanted) };
+        unsafe { self.use_pipeline(wanted, self.gpu.layout) };
         Ok(())
     }
 
     unsafe fn use_program_for(&mut self, program: Program, image: &Image) -> Result<()> {
+        let layout = self.gpu.layout_for(image);
         let wanted = if image.ycbcr.is_some() {
             self.gpu.pipeline_for(program, self.into.format, image)?
         } else {
             self.pipelines.get(program)?
         };
         // SAFETY: upheld by caller.
-        unsafe { self.use_pipeline(wanted) };
+        unsafe { self.use_pipeline(wanted, layout) };
         Ok(())
     }
 
@@ -4666,6 +4918,8 @@ impl<'a> PassRecorder<'a> {
             );
         }
         self.bound_pipeline = vk::Pipeline::null();
+        self.direct_ndc_pushed = false;
+        self.current_scissor = area;
     }
 
     unsafe fn draw_standalone_glass(
@@ -4689,15 +4943,12 @@ impl<'a> PassRecorder<'a> {
         };
         let plain_flat = g.is_plain_flat();
         let flat_interior = (!plain_flat)
-            .then(|| {
-                g.flat_interior_rect_with_edges(scene.clips, scene.edges)
-                    .map(|r| self.vk_rect(r))
-            })
+            .then(|| self.flat_cover_of(record).map(|r| self.vk_rect(r)))
             .flatten();
         let flat_pass =
             (plain_flat || flat_interior.is_some()).then(|| self.glass_flat_pass(record));
-        let mut flat_rects: Vec<vk::Rect2D> = Vec::new();
-        let mut glass_rects: Vec<vk::Rect2D> = Vec::new();
+        let mut flat_rects = InlineRects::<16>::new();
+        let mut glass_rects = InlineRects::<16>::new();
         for &area_i in vis_areas {
             let clipped = intersect_rect(glass_bounds, area_i);
             if is_empty_rect(clipped) {
@@ -4726,27 +4977,26 @@ impl<'a> PassRecorder<'a> {
         let gpu = self.gpu;
         let d = &gpu.device;
         let command = self.command;
-        self.bound_image = None;
         // SAFETY: recording inside an active render pass; handles are retained.
         unsafe {
-            push_images(gpu, command, image, false, None, None);
+            self.ensure_images(image, false, None, None);
             if !flat_rects.is_empty() {
                 self.use_program(flat_program)?;
                 self.push(flat_pass.as_ref().unwrap());
-                for r in flat_rects {
-                    d.cmd_set_scissor(command, 0, &[r]);
+                for &r in flat_rects.as_slice() {
+                    self.set_scissor(r);
                     d.cmd_draw(command, 4, 1, 0, record);
                 }
             }
             if !glass_rects.is_empty() {
                 self.push(&record);
                 self.use_program(Program::Glass)?;
-                for r in glass_rects {
-                    d.cmd_set_scissor(command, 0, &[r]);
+                for &r in glass_rects.as_slice() {
+                    self.set_scissor(r);
                     d.cmd_draw(command, 4, 1, 0, record);
                 }
             }
-            d.cmd_set_scissor(command, 0, &[restore_area]);
+            self.set_scissor(restore_area);
             self.stamps.stamp(Some(gpu_timing::GLASS));
         }
         Ok(())
@@ -4763,16 +5013,8 @@ impl<'a> PassRecorder<'a> {
         unsafe {
             if let Some(layers) = &batch.layers {
                 self.use_program(Program::ComposeLayered)?;
-                push_images(
-                    gpu,
-                    command,
-                    &batch.image,
-                    batch.nearest,
-                    Some(&batch.look),
-                    None,
-                );
+                self.ensure_bound_image(batch);
                 push_layers(gpu, command, layers, batch.nearest);
-                self.bound_image = Some((batch.image.view, batch.nearest, batch.look.view));
             } else {
                 if count == 1 {
                     let d0 = &scene.draws[first as usize];
@@ -4810,7 +5052,7 @@ impl<'a> PassRecorder<'a> {
                                         pass.opacity,
                                     ))?;
                                     self.push(&pass);
-                                    d.cmd_set_scissor(command, 0, &[inner]);
+                                    self.set_scissor(inner);
                                     d.cmd_draw(command, 4, 1, 0, first);
                                     if inner != outer {
                                         let mut pushed = false;
@@ -4820,11 +5062,11 @@ impl<'a> PassRecorder<'a> {
                                                 self.use_program(Program::ComposeSingle)?;
                                                 pushed = true;
                                             }
-                                            d.cmd_set_scissor(command, 0, &[strip]);
+                                            self.set_scissor(strip);
                                             d.cmd_draw(command, 4, 1, 0, first);
                                         }
                                     }
-                                    d.cmd_set_scissor(command, 0, &[cur_area]);
+                                    self.set_scissor(cur_area);
                                     self.instances += 1;
                                     self.stamps
                                         .stamp(Some(draw_timing_kind(d0, batch.nearest)));
@@ -4877,7 +5119,6 @@ impl<'a> PassRecorder<'a> {
         let end = first + count;
         // SAFETY: recording inside an active render pass.
         unsafe {
-            self.push(&self.direct_ndc_rows);
             let mut cur = first;
             let mut next_prog = classify(self, cur);
             while cur < end {
@@ -4899,6 +5140,7 @@ impl<'a> PassRecorder<'a> {
                 }
                 before_draw(self, prog);
                 self.use_program(prog)?;
+                self.ensure_direct_ndc();
                 let run_count = run_end - cur;
                 self.gpu.device.cmd_draw(self.command, 4, run_count, 0, cur);
                 self.instances += run_count;
@@ -4940,8 +5182,6 @@ impl<'a> PassRecorder<'a> {
         if count == 0 {
             return Ok(());
         }
-        self.bound_image = None;
-        let mut pushed_nearest: Option<bool> = None;
         // SAFETY: upheld by caller.
         unsafe {
             self.draw_direct_runs(
@@ -4960,10 +5200,7 @@ impl<'a> PassRecorder<'a> {
                     // sample the glyph atlas with linear filtering there.
                     let run_nearest = nearest
                         && !matches!(prog, Program::DirectTexBlur | Program::DirectTexBlurClipped);
-                    if pushed_nearest != Some(run_nearest) {
-                        push_images(this.gpu, this.command, image, run_nearest, None, None);
-                        pushed_nearest = Some(run_nearest);
-                    }
+                    this.ensure_images(image, run_nearest, None, None);
                 },
             )
         }
@@ -4977,7 +5214,6 @@ impl<'a> PassRecorder<'a> {
         cur_area: vk::Rect2D,
         region: [i32; 4],
     ) -> Result<()> {
-        self.bound_image = None;
         for later in steps {
             if !self.step_overlaps(later, region) {
                 continue;
@@ -5016,7 +5252,7 @@ impl<'a> PassRecorder<'a> {
         // SAFETY: recording outside any active render pass; handles are retained.
         unsafe {
             self.begin_rendering(inner_vk, vk::AttachmentLoadOp::DONT_CARE, [0.0; 4]);
-            push_images(gpu, command, &frost.tile, false, None, None);
+            self.ensure_images(&frost.tile, false, None, None);
             let flat_pass = self.glass_flat_pass(material.record);
             self.push(&flat_pass);
             self.use_program(Program::GlassFlatOpaque)?;
@@ -5085,9 +5321,7 @@ impl<'a> PassRecorder<'a> {
         let win_push = [material.record, window.draw];
         // SAFETY: recording inside an active render pass; handles are retained.
         unsafe {
-            push_images(
-                gpu,
-                command,
+            self.ensure_images(
                 &window.image,
                 window.nearest,
                 Some(&window.look),
@@ -5102,9 +5336,7 @@ impl<'a> PassRecorder<'a> {
                     self.use_program_for(Program::WindowGlass, &window.image)?;
                 }
                 for &mat_area in vis_areas {
-                    if vis_areas.len() > 1 || mat_area != pass_area {
-                        d.cmd_set_scissor(command, 0, &[mat_area]);
-                    }
+                    self.set_scissor(mat_area);
                     d.cmd_draw(command, 4, 1, 0, window.draw);
                 }
             } else {
@@ -5134,7 +5366,7 @@ impl<'a> PassRecorder<'a> {
                                     Program::WindowGlassFlat
                                 })?;
                             }
-                            d.cmd_set_scissor(command, 0, &[inner]);
+                            self.set_scissor(inner);
                             d.cmd_draw(command, 4, 1, 0, window.draw);
                             let mut pushed_strip = false;
                             for strip in subtract_rect_strips(outer, inner) {
@@ -5143,7 +5375,7 @@ impl<'a> PassRecorder<'a> {
                                     pushed_strip = true;
                                 }
                                 self.use_program(wg_program(strip))?;
-                                d.cmd_set_scissor(command, 0, &[strip]);
+                                self.set_scissor(strip);
                                 d.cmd_draw(command, 4, 1, 0, window.draw);
                             }
                             continue;
@@ -5151,13 +5383,11 @@ impl<'a> PassRecorder<'a> {
                     }
                     self.push(&win_push);
                     self.use_program(wg_program(outer))?;
-                    if vis_areas.len() > 1 || outer != pass_area {
-                        d.cmd_set_scissor(command, 0, &[outer]);
-                    }
+                    self.set_scissor(outer);
                     d.cmd_draw(command, 4, 1, 0, window.draw);
                 }
             }
-            d.cmd_set_scissor(command, 0, &[pass_area]);
+            self.set_scissor(pass_area);
             self.stamps.stamp(Some(gpu_timing::WINDOW_GLASS));
         }
         Ok(())
@@ -5176,6 +5406,7 @@ impl<'a> PassRecorder<'a> {
         area: vk::Rect2D,
         steps: &[Step],
         draw_after_last_frost: bool,
+        scratch: &mut RecordScratch,
     ) -> Result<()> {
         if self.pipelines.format != into.format {
             self.pipelines = FormatPipelines::new(self.gpu, into.format);
@@ -5183,7 +5414,8 @@ impl<'a> PassRecorder<'a> {
         self.into = into;
         self.from = from;
         self.frosts = frosts;
-        self.bound_image = None;
+        self.bound_layout = vk::PipelineLayout::null();
+        self.invalidate_descriptors();
         self.skip_shapes_before = None;
 
         let gpu = self.gpu;
@@ -5202,6 +5434,13 @@ impl<'a> PassRecorder<'a> {
             None if first_overwrites => (vk::AttachmentLoadOp::DONT_CARE, [0.0; 4]),
             None => (vk::AttachmentLoadOp::CLEAR, [0.0; 4]),
         };
+        let last_fresh_frost = frosts
+            .then(|| {
+                steps
+                    .iter()
+                    .rposition(|step| matches!(step, Step::Material(m) if m.fresh && m.frozen.is_none()))
+            })
+            .flatten();
         // SAFETY: recording into a command buffer with live resources retained by Frame::keep.
         unsafe {
             self.begin_rendering(area, load, clear_rgba);
@@ -5212,7 +5451,8 @@ impl<'a> PassRecorder<'a> {
             // below, materials included, shows on another plane. Materials
             // count from the cover's batch on.
             let mut reached = self.from == 0;
-            let mut frost_done = vec![false; steps.len()];
+            scratch.frost_done.clear();
+            scratch.frost_done.resize(steps.len(), false);
             let mut skip_until = 0usize;
             for (step_index, step) in steps.iter().enumerate() {
                 if let Step::Draws(batch) = step {
@@ -5234,7 +5474,10 @@ impl<'a> PassRecorder<'a> {
                     && !matches!(
                         step,
                         Step::Material(m)
-                            if m.frozen.is_none() && m.fresh && self.frosts && !frost_done[step_index]
+                            if m.frozen.is_none()
+                                && m.fresh
+                                && self.frosts
+                                && !scratch.frost_done[step_index]
                     )
                 {
                     continue;
@@ -5255,54 +5498,71 @@ impl<'a> PassRecorder<'a> {
                         visible,
                         ..
                     }) => {
-                        self.bound_image = None;
                         let vis_areas = self.visible_areas(visible, pass_area);
-                        self.draw_standalone_glass(*record, image, &vis_areas, pass_area, false)?;
+                        self.draw_standalone_glass(
+                            *record,
+                            image,
+                            vis_areas.as_slice(),
+                            pass_area,
+                            false,
+                        )?;
                     }
                     Step::Material(material) => {
                         let Some(frost) = &material.frost else {
                             unreachable!("checked above");
                         };
-                        if material.fresh && self.frosts && !frost_done[step_index] {
+                        if material.fresh && self.frosts && !scratch.frost_done[step_index] {
                             if rendering {
                                 d.cmd_end_rendering(command);
                                 rendering = false;
                             }
-                            let mut batch: Vec<(&Frost, &FrostPlan)> =
-                                vec![(frost, &material.plan)];
-                            frost_done[step_index] = true;
+                            scratch.batch_materials.clear();
+                            scratch.batch_materials.push(step_index);
+                            scratch.frost_done[step_index] = true;
                             // Batch any later fresh frosts whose read region is
                             // untouched by intervening draws or materials,
                             // sharing one target transition and merged barriers.
-                            let mut written = Vec::new();
                             let mut next_frost = None;
-                            self.push_step_bounds(step, &mut written);
-                            for (later_index, later) in
-                                steps.iter().enumerate().skip(step_index + 1)
-                            {
-                                if let Step::Material(other) = later
-                                    && other.fresh
-                                    && other.frozen.is_none()
-                                    && !frost_done[later_index]
+                            if last_fresh_frost != Some(step_index) {
+                                scratch.written.clear();
+                                self.push_step_bounds(step, &mut scratch.written);
+                                for (later_index, later) in
+                                    steps.iter().enumerate().skip(step_index + 1)
                                 {
-                                    if !written.iter().any(|&w| {
-                                        super::record::pixels_overlap(w, other.plan.region)
-                                    }) {
-                                        let Some(other_frost) = &other.frost else {
-                                            unreachable!("checked above");
-                                        };
-                                        batch.push((other_frost, &other.plan));
-                                        frost_done[later_index] = true;
-                                    } else if next_frost.is_none() {
-                                        next_frost = Some(later_index);
+                                    if let Step::Material(other) = later
+                                        && other.fresh
+                                        && other.frozen.is_none()
+                                        && !scratch.frost_done[later_index]
+                                    {
+                                        if !scratch.written.iter().any(|&w| {
+                                            super::record::pixels_overlap(w, other.plan.region)
+                                        }) {
+                                            scratch.batch_materials.push(later_index);
+                                            scratch.frost_done[later_index] = true;
+                                        } else if next_frost.is_none() {
+                                            next_frost = Some(later_index);
+                                        }
                                     }
+                                    if last_fresh_frost == Some(later_index) {
+                                        break;
+                                    }
+                                    self.push_step_bounds(later, &mut scratch.written);
                                 }
-                                self.push_step_bounds(later, &mut written);
                             }
-                            material::record_batch(gpu, command, self.into, &batch)?;
+                            material::record_batch(
+                                gpu,
+                                command,
+                                self.into,
+                                steps,
+                                &scratch.batch_materials,
+                                &mut scratch.material_barriers,
+                            )?;
                             self.stamps.stamp(Some(gpu_timing::FROST));
-                            // The frost passes bound the downsample/blur pipelines.
+                            // The frost passes bound the downsample/blur pipelines,
+                            // pushed binding 0, and pushed BlurPass/DownsamplePass.
                             self.bound_pipeline = vk::Pipeline::null();
+                            self.bound_layout = vk::PipelineLayout::null();
+                            self.invalidate_descriptors();
                             if !draw_after_last_frost && next_frost.is_none() {
                                 break;
                             }
@@ -5310,7 +5570,7 @@ impl<'a> PassRecorder<'a> {
                             // before the next frost break, avoiding tile
                             // loads/stores on untouched areas.
                             let load_area =
-                                self.segment_area(steps, step_index, &frost_done, area);
+                                self.segment_area(steps, step_index, &scratch.frost_done, area);
                             if !is_empty_rect(load_area) {
                                 let load_rect = self.target_rect(load_area);
                                 let seg_end = next_frost.unwrap_or(steps.len());
@@ -5355,20 +5615,19 @@ impl<'a> PassRecorder<'a> {
                         if vis_areas.is_empty() {
                             continue;
                         }
-                        self.bound_image = None;
                         if let Some(window) = &material.window {
                             self.draw_window_material(
                                 material,
                                 window,
                                 frost,
-                                &vis_areas,
+                                vis_areas.as_slice(),
                                 pass_area,
                             )?;
                         } else {
                             self.draw_standalone_glass(
                                 material.record,
                                 &frost.tile,
-                                &vis_areas,
+                                vis_areas.as_slice(),
                                 pass_area,
                                 self.from == 0,
                             )?;

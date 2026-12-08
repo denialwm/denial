@@ -284,6 +284,8 @@ class _ExplosionParticlePainter extends CustomPainter {
       220.0,
       math.max(96.0, size.shortestSide * 0.54),
     );
+    final palette = _palette;
+    final paint = Paint();
 
     for (var index = 0; index < particles.length; index += 1) {
       final particle = particles[index];
@@ -306,7 +308,7 @@ class _ExplosionParticlePainter extends CustomPainter {
           velocity * (travelScale * particle.speed * travel) +
           Offset(0.0, gravity);
       final opacity = math.sin(local * math.pi).clamp(0.0, 1.0);
-      final color = _palette[index % _palette.length].withValues(
+      paint.color = palette[index % palette.length].withValues(
         alpha: opacity * particle.opacity,
       );
       final width = particle.size * (1.0 - local * 0.28);
@@ -315,7 +317,6 @@ class _ExplosionParticlePainter extends CustomPainter {
       canvas.save();
       canvas.translate(position.dx, position.dy);
       canvas.rotate(particle.rotation + particle.spin * travel);
-      final paint = Paint()..color = color;
       if (particle.round) {
         canvas.drawCircle(Offset.zero, width * 0.45, paint);
       } else {

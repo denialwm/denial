@@ -26,16 +26,15 @@ mod services;
 const BACKGROUND_SERVICE_INTERVAL: Duration = Duration::from_nanos(1_000_000_000 / 30);
 const BACKGROUND_MAINTENANCE_INTERVAL: Duration = Duration::from_millis(100);
 
-/// Runs a background check after the loop wakes, at most once per interval.
+/// Runs a background check after the loop wakes, at most once per interval
+/// unless urgent work bypasses the cooldown.
 ///
 /// The loop has no periodic tick: it wakes for its sources, for deadlines it
-/// knows of, and for workers through `loop_wake`. Only urgent service work
-/// bypasses the cooldown or owes a follow-up wake; non-urgent event bursts
+/// knows of, and for workers through `loop_wake`; non-urgent event bursts
 /// never arm a trailing idle timer.
 struct Cadence {
     interval: Duration,
     next: Option<Instant>,
-    owed: bool,
 }
 
 impl Cadence {
@@ -43,7 +42,6 @@ impl Cadence {
         Self {
             interval,
             next: None,
-            owed: false,
         }
     }
 
@@ -52,18 +50,8 @@ impl Cadence {
         let due = urgent || self.next.is_none_or(|next| now >= next);
         if due {
             self.next = now.checked_add(self.interval);
-            self.owed = false;
-        } else if urgent {
-            self.owed = true;
         }
         due
-    }
-
-    fn limit_dispatch_timeout(&self, now: Instant, timeout: Duration) -> Duration {
-        match self.next {
-            Some(next) if self.owed => timeout.min(next.saturating_duration_since(now)),
-            _ => timeout,
-        }
     }
 }
 
@@ -79,11 +67,6 @@ impl BackgroundCadences {
             services: Cadence::new(BACKGROUND_SERVICE_INTERVAL),
             maintenance: Cadence::new(BACKGROUND_MAINTENANCE_INTERVAL),
         }
-    }
-
-    fn limit_dispatch_timeout(&self, now: Instant, timeout: Duration) -> Duration {
-        let timeout = self.services.limit_dispatch_timeout(now, timeout);
-        self.maintenance.limit_dispatch_timeout(now, timeout)
     }
 }
 
@@ -343,7 +326,7 @@ impl Session<'_, '_> {
         Ok(())
     }
 
-    fn handle_ui_development_requests(&mut self) {
+    fn handle_ui_development_requests(&mut self, now: Instant) {
         let Self {
             scheduler,
             events,
@@ -363,10 +346,8 @@ impl Session<'_, '_> {
             // user is not in the middle of something.
             let state = state.with_session_activity(ui_development::SessionActivity {
                 locked: events.secure_session_locked(),
-                input_idle_ms: u64::try_from(
-                    events.idle_policy.idle_for(Instant::now()).as_millis(),
-                )
-                .unwrap_or(u64::MAX),
+                input_idle_ms: u64::try_from(events.idle_policy.idle_for(now).as_millis())
+                    .unwrap_or(u64::MAX),
                 shell_captures_keyboard: events.frontend().shell_captures_keyboard(),
                 idle_inhibited: events.frontend_mut().idle_inhibited(),
             });
@@ -413,7 +394,6 @@ impl Session<'_, '_> {
         let Self {
             flutter: runtime,
             frame_scheduler,
-            background,
             events,
             drm,
             scheduler,
@@ -426,7 +406,6 @@ impl Session<'_, '_> {
         if let Some(until) = events.frontend().direct_slot_deadline() {
             timeout = timeout.min(until.saturating_duration_since(now));
         }
-        timeout = background.limit_dispatch_timeout(now, timeout);
         timeout = events.idle_policy.limit_dispatch_timeout(now, timeout);
         timeout = events.power_button.limit_dispatch_timeout(now, timeout);
         timeout = events.dpms_topology.limit_dispatch_timeout(now, timeout);
@@ -552,7 +531,7 @@ impl Session<'_, '_> {
             // unrelated publication boundary skip topology repair for one
             // iteration; the stale scheduler then immediately redetects the same
             // submitted frame and can spin in KMS recovery with every CRTC off.
-            if scanout_rebased {
+            let background_started = if scanout_rebased {
                 self.events.frontend_mut().close_direct_slot(false)?;
                 cancel_active_screenshot(
                     &mut self.screenshot_manager,
@@ -560,6 +539,7 @@ impl Session<'_, '_> {
                     true,
                     "scanout state changed",
                 )?;
+                iteration_now
             } else {
                 if self.service_page_flip_completions(iteration_now, background_services_due)? {
                     continue;
@@ -570,17 +550,27 @@ impl Session<'_, '_> {
                 // The output timeline is driven by its own dispatch deadline.
                 // An unrelated Wayland, input, or acquire-fence wake cannot
                 // produce a tick, and frame readiness remains latched until one.
-                if self.frame_scheduler.output_tick_due(Instant::now()) {
+                let tick_now = Instant::now();
+                let ticked = self.frame_scheduler.output_tick_due(tick_now);
+                if ticked {
                     self.schedule_next_flutter_frame()?;
                     self.dispatch_output_ticks()?;
                 }
+                let screenshot_waiting = self
+                    .screenshot_manager
+                    .as_ref()
+                    .is_some_and(|manager| manager.waiting_since().is_some());
                 self.capture_waiting_screenshots()?;
-            }
+                if ticked || screenshot_waiting {
+                    Instant::now()
+                } else {
+                    tick_now
+                }
+            };
             if let Some(error) = self.events.error.take() {
                 return Err(format!("DRM event error in Flutter event loop: {error}").into());
             }
 
-            let background_started = Instant::now();
             if self.synchronize_power_policy(
                 background_services_due,
                 background_maintenance_due,
@@ -592,7 +582,7 @@ impl Session<'_, '_> {
                 continue;
             }
 
-            self.handle_ui_development_requests();
+            self.handle_ui_development_requests(background_started);
 
             if self.handle_output_confirmation_requests() {
                 continue;
@@ -743,7 +733,12 @@ impl Session<'_, '_> {
             let frontend = self.events.frontend_mut();
             frontend.process_pending_dmabufs(self.renderer)?;
             frontend.process_toplevel_screencopies(self.renderer)?;
-            frontend.release_idle_capture_snapshots(self.renderer, Instant::now())?;
+            if frontend
+                .capture_snapshots_release_at()
+                .is_some_and(|release| background_started >= release)
+            {
+                frontend.release_idle_capture_snapshots(self.renderer, background_started)?;
+            }
 
             if self.begin_pending_screenshot_selection()? {
                 continue;
@@ -782,7 +777,9 @@ impl Session<'_, '_> {
             self.events.frontend_mut().display_handle.flush_clients()?;
             self.event_loop
                 .dispatch(dispatch_timeout, &mut self.events)?;
-            self.frame_scheduler.resume_ticks(Instant::now());
+            if !frames_wanted {
+                self.frame_scheduler.resume_ticks(Instant::now());
+            }
         }
     }
 

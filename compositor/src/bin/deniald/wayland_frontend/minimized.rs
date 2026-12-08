@@ -307,6 +307,13 @@ impl WaylandFrontend {
         self.mobile_shell
     }
 
+    /// Whether any window is currently minimized or thawing and could therefore
+    /// be frozen on mobile.
+    pub(super) fn has_potentially_frozen_windows(&self) -> bool {
+        !self.minimized_windows.thawing.is_empty()
+            || self.window_registry.iter().any(|(_, record)| record.minimized)
+    }
+
     /// Whether the window rooted at `root` shows its kept frame instead of
     /// its committed buffers.
     pub(super) fn window_frozen(&self, root: &ObjectId) -> bool {

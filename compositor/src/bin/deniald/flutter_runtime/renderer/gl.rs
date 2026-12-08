@@ -108,11 +108,9 @@ pub(super) struct ShaderBlit {
     /// GL_TEXTURE_EXTERNAL_OES for a buffer the driver samples only as an
     /// external texture.
     pub(super) source_target: u32,
-    pub(super) source_uniform: i32,
     pub(super) correct_uniform: i32,
     pub(super) gamut_uniform: i32,
     pub(super) grade_uniform: i32,
-    pub(super) look_uniform: i32,
     pub(super) alpha_mode_uniform: i32,
     pub(super) convert_uniform: i32,
     pub(super) decode_uniform: i32,
@@ -354,14 +352,24 @@ fn create_blit(
         unsafe { (gl.delete_program)(program) };
         return Err("Flutter scanout-copy shader omitted its color uniforms".into());
     }
+    // Sampler texture units never change: bind once at link time and restore
+    // the caller's program.
+    // SAFETY: a compatible GLES context is current, `program` is linked, and
+    // both sampler uniform locations were validated above.
+    unsafe {
+        let mut previous_program = 0;
+        (gl.get_integer_v)(gl::CURRENT_PROGRAM, &mut previous_program);
+        (gl.use_program)(program);
+        (gl.uniform_1i)(source_uniform, 0);
+        (gl.uniform_1i)(look_uniform, 1);
+        (gl.use_program)(previous_program as u32);
+    }
     Ok(ShaderBlit {
         program,
         source_target,
-        source_uniform,
         correct_uniform,
         gamut_uniform,
         grade_uniform,
-        look_uniform,
         alpha_mode_uniform,
         convert_uniform,
         decode_uniform,
@@ -486,6 +494,78 @@ pub(super) fn copy_to_scanout(
     color: CopyColor,
     area: Option<&[[i32; 4]]>,
 ) -> Result<(), u32> {
+    copy_to_scanout_with_state(
+        gl,
+        render_texture,
+        scanout_framebuffer,
+        size,
+        shader_blit,
+        color,
+        area,
+        true,
+    )
+}
+
+/// Like `copy_to_scanout`, with `preserve_gl_state` selecting whether to save
+/// and restore GLES state around the draw (required when Skia GLES shares this
+/// context; skipped when the shell renders with Vulkan).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn copy_to_scanout_with_state(
+    gl: GlApi,
+    render_texture: u32,
+    scanout_framebuffer: u32,
+    size: PixelSize,
+    shader_blit: ShaderBlit,
+    color: CopyColor,
+    area: Option<&[[i32; 4]]>,
+    preserve_gl_state: bool,
+) -> Result<(), u32> {
+    copy_to_scanout_inner(
+        gl,
+        render_texture,
+        Some(scanout_framebuffer),
+        size,
+        shader_blit,
+        color,
+        area,
+        preserve_gl_state,
+    )
+}
+
+/// Like `copy_to_scanout_with_state`, drawing into the currently bound
+/// `DRAW_FRAMEBUFFER` without re-querying or re-binding it.
+pub(super) fn copy_to_bound_framebuffer(
+    gl: GlApi,
+    render_texture: u32,
+    size: PixelSize,
+    shader_blit: ShaderBlit,
+    color: CopyColor,
+    area: Option<&[[i32; 4]]>,
+    preserve_gl_state: bool,
+) -> Result<(), u32> {
+    copy_to_scanout_inner(
+        gl,
+        render_texture,
+        None,
+        size,
+        shader_blit,
+        color,
+        area,
+        preserve_gl_state,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn copy_to_scanout_inner(
+    gl: GlApi,
+    render_texture: u32,
+    bind_draw_framebuffer: Option<u32>,
+    size: PixelSize,
+    shader_blit: ShaderBlit,
+    color: CopyColor,
+    area: Option<&[[i32; 4]]>,
+    preserve_gl_state: bool,
+) -> Result<(), u32> {
     // The raster commands and this draw share one GLES context, so command
     // ordering makes the completed scene texture available without
     // a CPU wait. Use ordinary texture sampling into the compressed KMS
@@ -503,49 +583,56 @@ pub(super) fn copy_to_scanout(
     let mut previous_capabilities = [false; 5];
     // SAFETY: the caller keeps this context current and all target objects live.
     unsafe {
-        for _ in 0..8 {
-            if (gl.get_error)() == gl::NO_ERROR {
-                break;
+        if preserve_gl_state {
+            for _ in 0..8 {
+                if (gl.get_error)() == gl::NO_ERROR {
+                    break;
+                }
             }
+            if bind_draw_framebuffer.is_some() {
+                (gl.get_integer_v)(
+                    gl::DRAW_FRAMEBUFFER_BINDING,
+                    &mut previous_draw_framebuffer,
+                );
+            }
+            (gl.get_integer_v)(gl::CURRENT_PROGRAM, &mut previous_program);
+            (gl.get_integer_v)(gl::ACTIVE_TEXTURE, &mut previous_active_texture);
+            (gl.get_integer_v)(gl::VIEWPORT, previous_viewport.as_mut_ptr());
+            (gl.get_boolean_v)(gl::COLOR_WRITEMASK, previous_color_mask.as_mut_ptr());
+            for (saved, capability) in previous_capabilities.iter_mut().zip([
+                gl::BLEND,
+                gl::CULL_FACE,
+                gl::DEPTH_TEST,
+                gl::SCISSOR_TEST,
+                gl::STENCIL_TEST,
+            ]) {
+                *saved = (gl.is_enabled)(capability) == gl::TRUE;
+            }
+            (gl.active_texture)(gl::TEXTURE1);
+            (gl.get_integer_v)(gl::TEXTURE_BINDING_3D, &mut previous_texture_3d);
+            (gl.active_texture)(gl::TEXTURE0);
+            (gl.get_integer_v)(
+                if shader_blit.source_target == gl::TEXTURE_EXTERNAL_OES {
+                    TEXTURE_BINDING_EXTERNAL_OES
+                } else {
+                    gl::TEXTURE_BINDING_2D
+                },
+                &mut previous_source_texture,
+            );
         }
-        (gl.get_integer_v)(gl::DRAW_FRAMEBUFFER_BINDING, &mut previous_draw_framebuffer);
-        (gl.get_integer_v)(gl::CURRENT_PROGRAM, &mut previous_program);
-        (gl.get_integer_v)(gl::ACTIVE_TEXTURE, &mut previous_active_texture);
-        (gl.get_integer_v)(gl::VIEWPORT, previous_viewport.as_mut_ptr());
-        (gl.get_boolean_v)(gl::COLOR_WRITEMASK, previous_color_mask.as_mut_ptr());
-        for (saved, capability) in previous_capabilities.iter_mut().zip([
-            gl::BLEND,
-            gl::CULL_FACE,
-            gl::DEPTH_TEST,
-            gl::SCISSOR_TEST,
-            gl::STENCIL_TEST,
-        ]) {
-            *saved = (gl.is_enabled)(capability) == gl::TRUE;
-        }
-        (gl.active_texture)(gl::TEXTURE1);
-        (gl.get_integer_v)(gl::TEXTURE_BINDING_3D, &mut previous_texture_3d);
-        (gl.active_texture)(gl::TEXTURE0);
-        (gl.get_integer_v)(
-            if shader_blit.source_target == gl::TEXTURE_EXTERNAL_OES {
-                TEXTURE_BINDING_EXTERNAL_OES
-            } else {
-                gl::TEXTURE_BINDING_2D
-            },
-            &mut previous_source_texture,
-        );
 
-        (gl.bind_framebuffer)(gl::DRAW_FRAMEBUFFER, scanout_framebuffer);
+        if let Some(scanout_framebuffer) = bind_draw_framebuffer {
+            (gl.bind_framebuffer)(gl::DRAW_FRAMEBUFFER, scanout_framebuffer);
+        }
         (gl.viewport)(0, 0, width, height);
         (gl.disable)(gl::BLEND);
         (gl.disable)(gl::CULL_FACE);
         (gl.disable)(gl::DEPTH_TEST);
-        (gl.disable)(gl::SCISSOR_TEST);
         (gl.disable)(gl::STENCIL_TEST);
         (gl.color_mask)(gl::TRUE, gl::TRUE, gl::TRUE, gl::TRUE);
         (gl.use_program)(shader_blit.program);
         (gl.active_texture)(gl::TEXTURE1);
         (gl.bind_texture)(gl::TEXTURE_3D, color.look);
-        (gl.uniform_1i)(shader_blit.look_uniform, 1);
         (gl.uniform_1i)(shader_blit.grade_uniform, i32::from(color.look != 0));
         (gl.uniform_1i)(shader_blit.alpha_mode_uniform, color.alpha);
         (gl.uniform_1i)(
@@ -570,7 +657,6 @@ pub(super) fn copy_to_scanout(
         }
         (gl.active_texture)(gl::TEXTURE0);
         (gl.bind_texture)(shader_blit.source_target, render_texture);
-        (gl.uniform_1i)(shader_blit.source_uniform, 0);
         (gl.uniform_1i)(
             shader_blit.correct_uniform,
             i32::from(color.gamut.is_some()),
@@ -580,26 +666,46 @@ pub(super) fn copy_to_scanout(
         }
         (gl.uniform_1f)(shader_blit.pq_white_uniform, color.pq_white);
         match area {
-            None => (gl.draw_arrays)(gl::TRIANGLES, 0, 3),
+            None => {
+                (gl.disable)(gl::SCISSOR_TEST);
+                (gl.draw_arrays)(gl::TRIANGLES, 0, 3);
+            }
             Some(rects) => {
                 let mut previous_scissor = [0; 4];
-                (gl.get_integer_v)(gl::SCISSOR_BOX, previous_scissor.as_mut_ptr());
+                if preserve_gl_state {
+                    (gl.get_integer_v)(gl::SCISSOR_BOX, previous_scissor.as_mut_ptr());
+                }
                 (gl.enable)(gl::SCISSOR_TEST);
                 for &[x, y, width, height] in rects {
                     (gl.scissor)(x, y, width, height);
                     (gl.draw_arrays)(gl::TRIANGLES, 0, 3);
                 }
-                (gl.scissor)(
-                    previous_scissor[0],
-                    previous_scissor[1],
-                    previous_scissor[2],
-                    previous_scissor[3],
-                );
+                if preserve_gl_state {
+                    (gl.scissor)(
+                        previous_scissor[0],
+                        previous_scissor[1],
+                        previous_scissor[2],
+                        previous_scissor[3],
+                    );
+                }
             }
         }
     }
     // SAFETY: the same render context remains current after the copy.
     let draw_error = unsafe { (gl.get_error)() };
+    if !preserve_gl_state {
+        if bind_draw_framebuffer.is_some() {
+            // Leave the default framebuffer bound; `ACTIVE_TEXTURE` is already
+            // `TEXTURE0` for subsequent texture imports.
+            // SAFETY: the same render context remains current.
+            unsafe { (gl.bind_framebuffer)(gl::DRAW_FRAMEBUFFER, 0) };
+        }
+        return if draw_error == gl::NO_ERROR {
+            Ok(())
+        } else {
+            Err(draw_error)
+        };
+    }
     // Skia caches GLES state across frames. Restore every binding and
     // fixed-function value touched by the copy so the following Flutter
     // frame cannot inherit a stale program, texture, mask, or capability.
@@ -610,7 +716,9 @@ pub(super) fn copy_to_scanout(
         (gl.active_texture)(gl::TEXTURE1);
         (gl.bind_texture)(gl::TEXTURE_3D, previous_texture_3d as u32);
         (gl.active_texture)(previous_active_texture as u32);
-        (gl.bind_framebuffer)(gl::DRAW_FRAMEBUFFER, previous_draw_framebuffer as u32);
+        if bind_draw_framebuffer.is_some() {
+            (gl.bind_framebuffer)(gl::DRAW_FRAMEBUFFER, previous_draw_framebuffer as u32);
+        }
         (gl.viewport)(
             previous_viewport[0],
             previous_viewport[1],

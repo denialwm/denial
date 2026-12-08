@@ -101,9 +101,9 @@ mod shell_queue;
 mod slice_pool;
 
 use std::collections::HashMap;
-use std::hash::{DefaultHasher, Hash, Hasher};
+use std::hash::{Hash, Hasher};
 use std::os::fd::{AsFd, OwnedFd};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
 use denial_flutter_engine::scene::{
@@ -267,7 +267,7 @@ pub struct SampledClient {
 impl SampledClient {
     /// Feeds the buffer into `state`: its storage and the revision of its
     /// pixels.
-    fn hash_content(&self, state: &mut DefaultHasher) {
+    fn hash_content(&self, state: &mut record::FastHasher) {
         state.write_i64(self.texture_id);
         state.write_u64(self.generation);
         match &self.source {
@@ -279,7 +279,7 @@ impl SampledClient {
 
 /// What a slice version holds: a rewrite renders a new generation.
 fn slice_content(key: &SliceKey) -> u64 {
-    let mut content = DefaultHasher::new();
+    let mut content = record::FastHasher::new();
     content.write_u64(key.allocation);
     content.write_u64(key.generation);
     content.finish()
@@ -361,6 +361,10 @@ pub struct Staged {
     /// Per-record solid premultiplied overlay folded into `glass_flat.frag`
     /// inside a standalone glass's flat interior (`[0; 4]` when unused).
     flat_overlays: Vec<[f32; 4]>,
+    /// Per-record cached `Glass::flat_cover` result, populated once per frame
+    /// by `ensure_flat_covers` and shared across frost resolution, post-frost
+    /// culling, and flat overlay folding.
+    flat_covers: Vec<Option<[i32; 4]>>,
     /// Target pixels each material's draw can change, by record.
     outputs: Vec<[i32; 4]>,
     /// Diagnostic: cached frosts by why they were judged (a frost made
@@ -436,6 +440,7 @@ impl Staged {
             backdrop_groups,
             frost_meta,
             flat_overlays,
+            flat_covers,
             outputs,
             remade_why,
             frosts_allocated,
@@ -477,6 +482,7 @@ impl Staged {
         backdrop_groups.clear();
         frost_meta.clear();
         flat_overlays.clear();
+        flat_covers.clear();
         outputs.clear();
         *remade_why = [0; 6];
         *frosts_allocated = 0;
@@ -500,6 +506,19 @@ impl Staged {
         hidden_textures.clear();
         *full_cover = None;
         *direct = None;
+    }
+
+    /// Populates `flat_covers` once per glass record if not already computed.
+    fn ensure_flat_covers(&mut self, size: (u32, u32)) {
+        if self.flat_covers.len() == self.glasses.len() {
+            return;
+        }
+        self.flat_covers.clear();
+        self.flat_covers.extend(
+            self.glasses
+                .iter()
+                .map(|g| g.flat_cover(&self.clips, &self.edges, size)),
+        );
     }
 
     /// Whether the frame goes direct, and how.
@@ -618,11 +637,25 @@ struct GroupCandidate {
 #[derive(Default)]
 struct DirectScratch {
     local_clips: Vec<ClipRecord>,
+    local_clip_inscribed: Vec<Option<[f32; 4]>>,
+    mat_clip_inscribed: Vec<Option<[f32; 4]>>,
     scratch_clips: Vec<ClipRecord>,
     wrapped_imgs: Vec<(Arc<device::Image>, u64)>,
     shape_runs: Vec<(u32, u32)>,
     strip_buf: Vec<[f32; 4]>,
     tex_runs: Vec<(u32, u32)>,
+}
+
+/// Reusable scratch vectors for `visible_rect_pieces_with_scratch`,
+/// `subtract_sorted_holes_into`, and `cull_after_frosts`'s `clip_against`.
+#[derive(Default)]
+struct RectSplitScratch {
+    holes: Vec<[f32; 4]>,
+    parts: Vec<[f32; 4]>,
+    parts_next: Vec<[f32; 4]>,
+    pieces: Vec<[f32; 4]>,
+    pieces_next: Vec<[f32; 4]>,
+    scene_pieces: Vec<[f32; 4]>,
 }
 
 /// Reusable scratch buffers for `SceneComposer::stage` and `cull`.
@@ -637,6 +670,7 @@ struct StageScratch {
     reads: Vec<[i32; 4]>,
     kept_steps: Vec<Step>,
     runs: Vec<(u32, u32)>,
+    split: RectSplitScratch,
 }
 
 impl StageScratch {
@@ -663,10 +697,12 @@ struct SubmitScratch {
     shared_resolved: HashMap<(bool, i64), SharedFrost>,
     drawn: Vec<DrawnEntry>,
     below_scratch: Vec<usize>,
+    snap_scratch: Vec<usize>,
     above: Vec<[i32; 4]>,
     above_next: Vec<[i32; 4]>,
     kept_steps: Vec<Step>,
     runs: Vec<(u32, u32)>,
+    split: RectSplitScratch,
 }
 
 impl SubmitScratch {
@@ -1101,8 +1137,15 @@ fn log_frame_breakdown(frame: u64, staged: &Staged, pixels: i64, whole: i64, siz
             continue;
         };
         mats += 1;
-        let g = &staged.glasses[m.record as usize];
-        if g.flat_cover(&staged.clips, &staged.edges, size).is_some() {
+        let has_flat = staged
+            .flat_covers
+            .get(m.record as usize)
+            .copied()
+            .unwrap_or_else(|| {
+                staged.glasses[m.record as usize].flat_cover(&staged.clips, &staged.edges, size)
+            })
+            .is_some();
+        if has_flat {
             flat_g += 1;
         } else {
             full_g += 1;
@@ -1235,6 +1278,12 @@ pub struct SceneComposer {
     /// Clients GLES converted for the composer (convert.rs). Taken after
     /// `state` when both are held.
     converts: Mutex<convert::Pool>,
+    /// Lock-free mirror of `converts.unwaited` for `producer_wait` and
+    /// `conversions_waited`.
+    has_unwaited_conversions: AtomicBool,
+    /// Lock-free mirror of `!converts.reads.is_empty()` for
+    /// `has_converted_reads` and `take_converted_reads`.
+    has_conversion_reads: AtomicBool,
     next_allocation: AtomicU64,
     dropped: Mutex<Vec<SliceKey>>,
     /// Retired slice images for later versions; taken before `state`'s
@@ -1285,6 +1334,8 @@ impl SceneComposer {
             slice_modifiers,
             float_modifiers,
             converts: convert::pool(),
+            has_unwaited_conversions: AtomicBool::new(false),
+            has_conversion_reads: AtomicBool::new(false),
             next_allocation: AtomicU64::new(1),
             dropped: Mutex::new(Vec::new()),
             slice_pool: SlicePool::new(),
@@ -1727,7 +1778,7 @@ impl SceneComposer {
     pub fn producer_wait(&self) -> ProducerWait {
         let mut state = lock(&self.state);
         // Slices precede the submission on the same queue.
-        if state.gles_read || lock(&self.converts).unwaited {
+        if state.gles_read || self.has_unwaited_conversions.load(Ordering::Acquire) {
             return ProducerWait::Fresh;
         }
         match state.last_gles_fence.as_ref().and_then(share) {
@@ -1878,24 +1929,24 @@ impl SceneComposer {
                 .frames
                 .iter()
                 .min_by_key(|frame| frame.serial)
-                .and_then(Frame::pending_completion);
+                .map(|frame| (frame.pending_completion(), frame.fence_handle()));
             drop(state);
             let left = deadline.saturating_duration_since(std::time::Instant::now());
             let waited = match oldest {
-                Some(completion) => device::wait_fd(
+                Some((Some(completion), _)) => device::wait_fd(
                     completion.as_fd(),
                     left.as_millis().min(i32::MAX as u128) as i32,
                 ),
-                // Tracked by its fence alone (its completion could not be
-                // exported or copied): look again shortly.
+                Some((None, fence)) => match self.gpu.wait_fence(fence, left) {
+                    Ok(signaled) => signaled,
+                    Err(error) => return Err(error),
+                },
                 None => {
                     std::thread::sleep(left.min(std::time::Duration::from_millis(1)));
                     false
                 }
             };
             if waited {
-                // The sync file signals just before the fence: let the
-                // fence catch up rather than spin on the lock.
                 std::thread::yield_now();
             }
         }
@@ -2106,6 +2157,7 @@ impl SceneComposer {
             source,
             rects: &scratch.repair_rects,
         });
+        staged.ensure_flat_covers(size);
         let serial = state.serial + 1;
         let completion = state.frames[index].submit_with_shapes(
             serial,
@@ -2113,6 +2165,7 @@ impl SceneComposer {
             &staged.draws,
             &staged.glasses,
             &staged.flat_overlays,
+            Some(&staged.flat_covers),
             &staged.clips,
             &staged.edges,
             &staged.shapes,
@@ -2295,6 +2348,14 @@ impl SceneComposer {
         damage: &[[i32; 4]],
         scratch: &mut SubmitScratch,
     ) -> Result<(), String> {
+        let Some(last_material) = staged
+            .steps
+            .iter()
+            .rposition(|step| matches!(step, Step::Material(_)))
+        else {
+            return Ok(());
+        };
+        staged.ensure_flat_covers(size);
         // The submission this frame becomes.
         let serial = state.serial + 1;
         let Staged {
@@ -2311,21 +2372,19 @@ impl SceneComposer {
             backdrop_tokens,
             backdrop_groups,
             frost_meta,
+            flat_covers,
             outputs,
             remade_why,
             frosts_allocated,
             ..
         } = staged;
-        let Some(last_material) = steps.iter().rposition(|step| matches!(step, Step::Material(_)))
-        else {
-            return Ok(());
-        };
         let SubmitScratch {
             group_candidates,
             shared_groups,
             shared_resolved,
             drawn,
             below_scratch,
+            snap_scratch,
             ..
         } = scratch;
         plan_backdrop_groups(
@@ -2342,6 +2401,7 @@ impl SceneComposer {
         let scene_from_target = output_from_scene.inverse().map(|inv| record::rows(&inv));
         drawn.clear();
         below_scratch.clear();
+        let mut clip_cache = record::ClipHashCache::default();
         let mut above = from == 0;
         for step in &mut steps[..=last_material] {
             let material = match step {
@@ -2361,6 +2421,7 @@ impl SceneComposer {
                         size,
                         from,
                         &mut above,
+                        &mut clip_cache,
                         drawn,
                     );
                     continue;
@@ -2369,7 +2430,7 @@ impl SceneComposer {
             let record = material.record as usize;
             if let Some((_, content)) = &material.frozen {
                 // No frost to make: what it draws is its record and frost.
-                let mut fingerprint = DefaultHasher::new();
+                let mut fingerprint = record::FastHasher::new();
                 fingerprint.write_u64(*content);
                 glasses[record].hash_into(clips, edges, &mut fingerprint);
                 drawn.push(DrawnEntry::plain(outputs[record], fingerprint.finish()));
@@ -2391,7 +2452,7 @@ impl SceneComposer {
                 material.below = 0;
                 material.made = shared.made;
                 remade_why[4] += 1;
-                let mut fingerprint = DefaultHasher::new();
+                let mut fingerprint = record::FastHasher::new();
                 fingerprint.write_u64(material.made);
                 glasses[record].hash_into(clips, edges, &mut fingerprint);
                 drawn.push(DrawnEntry {
@@ -2440,10 +2501,6 @@ impl SceneComposer {
                 );
                 (below, damaged, below_changed, dim_scale)
             };
-            let snap_below = |region: [i32; 4], scratch: &mut Vec<usize>| -> Arc<[DrawnSnap]> {
-                collect_below(&drawn, |e| &e.snap, region, peel_dim, scratch);
-                scratch.iter().map(|&idx| drawn[idx].snap).collect()
-            };
             let token = backdrop_tokens[record];
             let cached = group_key
                 .and_then(|(_, gid)| state.frosts.get(&(*view_id, FrostKey::Group(gid))))
@@ -2460,7 +2517,10 @@ impl SceneComposer {
             // either the whole cached region or strictly under the current
             // material's needed region) serves moving/shrinking sheets and
             // sliding untracked window cards (e.g. Recents) without re-blurring.
+            // Invariant: whenever `saved_below` is `Some((r, ..))`, `below_scratch`
+            // holds the exact `drawn` indices from `collect_below` for `r`.
             let superset_ok = material.window.is_none() || token.is_none();
+            let mut saved_below: Option<([i32; 4], u64, bool, bool, f32)> = None;
             let superset_hit = cached.and_then(|cached| {
                 let compatible = cached.plan == material.plan
                     || (superset_ok && cached.plan.covers(&material.plan));
@@ -2469,6 +2529,13 @@ impl SceneComposer {
                 }
                 let (c_below, c_damaged, c_below_changed, c_dim) =
                     below_for(cached.plan.region, below_scratch);
+                saved_below = Some((
+                    cached.plan.region,
+                    c_below,
+                    c_damaged,
+                    c_below_changed,
+                    c_dim,
+                ));
                 if !c_below_changed && is_unchanged(cached, c_below, c_damaged) {
                     return Some((cached, cached.below, c_dim / cached.dim_scale));
                 }
@@ -2483,13 +2550,20 @@ impl SceneComposer {
                     && !cached.below_snapshot.is_empty()
                 {
                     let (sub_below, sub_damaged, sub_changed, sub_dim) =
-                        below_for(material.plan.region, below_scratch);
+                        if material.plan.region == cached.plan.region {
+                            (c_below, c_damaged, c_below_changed, c_dim)
+                        } else {
+                            let res = below_for(material.plan.region, below_scratch);
+                            saved_below =
+                                Some((material.plan.region, res.0, res.1, res.2, res.3));
+                            res
+                        };
                     let (snap_hash, snap_dim) = hash_below_region(
                         &cached.below_snapshot,
                         |s| s,
                         material.plan.region,
                         peel_dim,
-                        below_scratch,
+                        snap_scratch,
                         |_, _| {},
                     );
                     if !sub_changed && !sub_damaged && sub_below == snap_hash {
@@ -2535,7 +2609,21 @@ impl SceneComposer {
                         let keep_full = cached.plan.region == full_region
                             || (!cached.plan.covers(&material.plan) && {
                                 let (old_below, old_damaged, old_below_changed, _) =
-                                    below_for(cached.plan.region, below_scratch);
+                                    if let Some((r, b, d, bc, dim)) = saved_below
+                                        && r == cached.plan.region
+                                    {
+                                        (b, d, bc, dim)
+                                    } else {
+                                        let res = below_for(cached.plan.region, below_scratch);
+                                        saved_below = Some((
+                                            cached.plan.region,
+                                            res.0,
+                                            res.1,
+                                            res.2,
+                                            res.3,
+                                        ));
+                                        res
+                                    };
                                 !old_below_changed && is_unchanged(cached, old_below, old_damaged)
                             });
                         if keep_full {
@@ -2544,7 +2632,13 @@ impl SceneComposer {
                         }
                     }
                     let (below, damaged, below_changed, cur_dim) =
-                        below_for(material.plan.region, below_scratch);
+                        if let Some((r, b, d, bc, dim)) = saved_below
+                            && r == material.plan.region
+                        {
+                            (b, d, bc, dim)
+                        } else {
+                            below_for(material.plan.region, below_scratch)
+                        };
                     // Diagnostic: why a cached frost is made again.
                     let why_idx = match cached {
                         Some(_) if below_changed => 0,
@@ -2565,8 +2659,8 @@ impl SceneComposer {
                             Arc::new(Frost::with_room(gpu, material.plan)?)
                         }
                     };
-                    let snap = if superset_ok && token.is_none() {
-                        snap_below(material.plan.region, below_scratch)
+                    let snap: Arc<[DrawnSnap]> = if superset_ok && token.is_none() {
+                        below_scratch.iter().map(|&idx| drawn[idx].snap).collect()
                     } else {
                         Arc::default()
                     };
@@ -2575,7 +2669,7 @@ impl SceneComposer {
             glasses[record].place_frost(&material.plan, frost.last_storage());
             let fresh = kept.is_none();
             let cur_glass_hash = if fresh {
-                let mut gh = DefaultHasher::new();
+                let mut gh = record::FastHasher::new();
                 glasses[record].hash_into(clips, edges, &mut gh);
                 gh.finish()
             } else {
@@ -2641,7 +2735,7 @@ impl SceneComposer {
                 continue;
             }
             // What the material draws, for the materials above it.
-            let mut fingerprint = DefaultHasher::new();
+            let mut fingerprint = record::FastHasher::new();
             fingerprint.write_u64(drawn_made);
             glasses[record].hash_into(clips, edges, &mut fingerprint);
             let mut bounds = outputs[record];
@@ -2655,8 +2749,8 @@ impl SceneComposer {
                 None
             } else {
                 let glass = &glasses[record];
-                glass.flat_cover(clips, edges, size).map(|rect| {
-                    let mut inner = DefaultHasher::new();
+                flat_covers[record].map(|rect| {
+                    let mut inner = record::FastHasher::new();
                     inner.write_u8(2);
                     glass.hash_flat_interior(drawn_made, &mut inner);
                     (rect, inner.finish(), from == 0 && glass.is_opaque_flat())
@@ -2835,7 +2929,7 @@ fn hash_below_region<T>(
     mut on_entry: impl FnMut(&T, bool),
 ) -> (u64, f32) {
     let dim_scale = collect_below(entries, &snap_of, region, peel_dim, scratch);
-    let mut h = DefaultHasher::new();
+    let mut h = record::FastHasher::new();
     for &idx in scratch.iter() {
         let entry = &entries[idx];
         let snap = snap_of(entry);
@@ -2969,6 +3063,7 @@ fn record_drawn_step(
     size: (u32, u32),
     from: u32,
     above: &mut bool,
+    clip_cache: &mut record::ClipHashCache,
     drawn: &mut Vec<DrawnEntry>,
 ) {
     match step {
@@ -2976,18 +3071,21 @@ fn record_drawn_step(
             *above |= batch.first + batch.count >= from;
             let range = batch.first as usize..(batch.first + batch.count) as usize;
             for draw in &draws[range] {
-                let mut fingerprint = DefaultHasher::new();
+                if draw.hidden() {
+                    continue;
+                }
+                let mut fingerprint = record::FastHasher::new();
                 if !batch.damage_tracked {
                     fingerprint.write_u64(batch.content);
                 }
                 fingerprint.write_usize(Arc::as_ptr(&batch.look) as usize);
                 fingerprint.write_u8(u8::from(batch.nearest));
-                draw.hash_into(clips, edges, &mut fingerprint);
+                draw.hash_into_cached(clips, edges, &mut fingerprint, clip_cache);
                 let interior = (!batch.damage_tracked)
                     .then(|| draw.constant_sample_interior(size))
                     .flatten()
                     .map(|rect| {
-                        let mut inner = DefaultHasher::new();
+                        let mut inner = record::FastHasher::new();
                         inner.write_u8(1);
                         inner.write_u64(batch.content);
                         inner.write_usize(Arc::as_ptr(&batch.look) as usize);
@@ -3010,9 +3108,12 @@ fn record_drawn_step(
         Step::Shapes { first, count } => {
             let target = [0, 0, size.0 as i32, size.1 as i32];
             for sh in &shapes[*first as usize..(*first + *count) as usize] {
-                let mut h = DefaultHasher::new();
+                if sh.quad == [0.0; 4] {
+                    continue;
+                }
+                let mut h = record::FastHasher::new();
                 h.write_u8(2);
-                sh.hash_into(clips, grad_stops, edges, &mut h);
+                sh.hash_into_cached(clips, grad_stops, edges, &mut h, clip_cache);
                 // Solid filled rect/rrect (unclipped or axis-aligned clipped)
                 // has a flat constant interior so sliding or resizing backing
                 // sheets do not invalidate frosts sitting strictly inside them.
@@ -3067,7 +3168,7 @@ fn record_drawn_step(
                     };
                     let rect = record::pixels_intersect([left, top, right, bottom], target);
                     if clip_ok && !record::pixels_empty(rect) {
-                        let mut inner = DefaultHasher::new();
+                        let mut inner = record::FastHasher::new();
                         inner.write_u8(3);
                         for c in sh.color {
                             inner.write_u32(c.to_bits());
@@ -3119,11 +3220,14 @@ fn record_drawn_step(
             ..
         } => {
             for tq in &tex_quads[*first as usize..(*first + *count) as usize] {
-                let mut h = DefaultHasher::new();
+                if tq.quad == [0.0; 4] {
+                    continue;
+                }
+                let mut h = record::FastHasher::new();
                 h.write_u8(3);
                 h.write_u64(*content);
                 h.write_u8(u8::from(*nearest));
-                tq.hash_into(clips, edges, &mut h);
+                tq.hash_into_cached(clips, edges, &mut h, clip_cache);
                 drawn.push(DrawnEntry::plain(
                     scene_quad_to_target(output_from_scene, tq.quad).1,
                     h.finish(),
@@ -3266,7 +3370,7 @@ impl Client {
 
     /// What the client's image holds: equal values, equal pixels.
     fn content(&self) -> u64 {
-        let mut content = DefaultHasher::new();
+        let mut content = record::FastHasher::new();
         match self {
             Self::Missing | Self::Omitted(_) => {}
             Self::Image { sampled, .. } | Self::Converted { sampled, .. } => {
@@ -4578,6 +4682,8 @@ impl SceneComposer {
         // draws are culled immediately.
         let DirectScratch {
             local_clips,
+            local_clip_inscribed,
+            mat_clip_inscribed,
             scratch_clips,
             wrapped_imgs,
             shape_runs,
@@ -4602,6 +4708,22 @@ impl SceneComposer {
                 ),
             }
         }));
+        local_clip_inscribed.clear();
+        local_clip_inscribed.extend(
+            local_clips
+                .iter()
+                .map(|c| c.path_inscribed_scene_rect(&staged.edges, 1.5)),
+        );
+        mat_clip_inscribed.clear();
+        if let Some((m_span, _)) = mat_open {
+            let m0 = m_span.first as usize;
+            let m1 = (m0 + m_span.count as usize).min(staged.clips.len());
+            mat_clip_inscribed.extend(
+                staged.clips[m0..m1]
+                    .iter()
+                    .map(|c| c.path_inscribed_scene_rect(&staged.edges, 1.5)),
+            );
+        }
         let mut last_kept_span = ClipSpan::default();
         let mut fold_direct_clips = |c_first: u32,
                                      c_count: u32,
@@ -4617,6 +4739,7 @@ impl SceneComposer {
                 if !fold_clip_slice(
                     &staged_clips[m0..m1],
                     edges,
+                    Some(mat_clip_inscribed.as_slice()),
                     quad,
                     uv_rect.as_deref_mut(),
                     scratch_clips,
@@ -4629,6 +4752,7 @@ impl SceneComposer {
             if !fold_clip_slice(
                 &local_clips[l0..l1],
                 edges,
+                Some(&local_clip_inscribed[l0..l1]),
                 quad,
                 uv_rect,
                 scratch_clips,
@@ -5055,7 +5179,14 @@ fn split_direct_shape(
                     let c1 = (c0 + sh.flags[1] as usize).min(clips.len());
                     let mut kept = Vec::new();
                     let mut body_quad = body_sh.quad;
-                    if fold_clip_slice(&clips[c0..c1], edges, &mut body_quad, None, &mut kept) {
+                    if fold_clip_slice(
+                        &clips[c0..c1],
+                        edges,
+                        None,
+                        &mut body_quad,
+                        None,
+                        &mut kept,
+                    ) {
                         body_sh.quad = body_quad;
                         body_sh.rect = body_quad;
                         let span = record::intern_clip_records(&kept, ClipSpan::default(), clips);
@@ -5076,16 +5207,27 @@ fn split_direct_shape(
 }
 
 /// Folds `clips` onto `quad` (and optional `uv_rect`), appending surviving GPU
-/// clips to `kept`. Returns `false` if any clip culls the quad completely.
+/// clips to `kept`. Reuses precomputed `inscribed` path interiors when
+/// provided. Returns `false` if any clip culls the quad completely.
 fn fold_clip_slice(
     clips: &[ClipRecord],
     edges: &[[f32; 4]],
+    inscribed: Option<&[Option<[f32; 4]>]>,
     quad: &mut [f32; 4],
     mut uv_rect: Option<&mut [f32; 4]>,
     kept: &mut Vec<ClipRecord>,
 ) -> bool {
-    for &cl in clips {
-        match cl.fold_quad_with_edges(quad, uv_rect.as_deref_mut(), edges) {
+    for (i, &cl) in clips.iter().enumerate() {
+        let fold = match inscribed {
+            Some(pre) => cl.fold_quad_with_inscribed(
+                quad,
+                uv_rect.as_deref_mut(),
+                edges,
+                pre.get(i).copied(),
+            ),
+            None => cl.fold_quad_with_edges(quad, uv_rect.as_deref_mut(), edges),
+        };
+        match fold {
             record::ClipFold::Culled => return false,
             record::ClipFold::Drop => {}
             record::ClipFold::Keep => kept.push(cl),
@@ -5094,53 +5236,66 @@ fn fold_clip_slice(
     true
 }
 
-/// Subtracts `holes` (largest first) from `rect`, skipping any hole whose
-/// subtraction would exceed `max_pieces`.
-fn subtract_sorted_holes(
+/// Subtracts `holes` (sorted largest first in place) from `rect`, writing
+/// surviving pieces into `pieces` and skipping any hole whose subtraction
+/// would exceed `max_pieces`.
+fn subtract_sorted_holes_into(
     rect: [f32; 4],
-    mut holes: Vec<[f32; 4]>,
+    holes: &mut [[f32; 4]],
     max_pieces: usize,
-) -> Vec<[f32; 4]> {
-    holes.sort_by(|a, b| {
+    pieces: &mut Vec<[f32; 4]>,
+    next: &mut Vec<[f32; 4]>,
+) {
+    holes.sort_unstable_by(|a, b| {
         let aa = (a[2] - a[0]).max(0.0) * (a[3] - a[1]).max(0.0);
         let bb = (b[2] - b[0]).max(0.0) * (b[3] - b[1]).max(0.0);
         bb.total_cmp(&aa)
     });
-    let mut pieces = vec![rect];
-    for hole in holes {
-        let mut next = Vec::with_capacity(pieces.len() + 4);
-        for &piece in &pieces {
-            record::rect_subtract(piece, hole, &mut next);
+    pieces.clear();
+    pieces.push(rect);
+    for &hole in holes.iter() {
+        next.clear();
+        for &piece in pieces.iter() {
+            record::rect_subtract(piece, hole, next);
         }
         if next.is_empty() {
-            return next;
+            pieces.clear();
+            return;
         }
         if next.len() > max_pieces {
             // Skip this smaller hole rather than discarding large occluders
             // already subtracted.
             continue;
         }
-        pieces = next;
+        std::mem::swap(pieces, next);
     }
-    pieces
 }
 
 /// The parts of a target-pixel rectangle `rect` that covers above leave
-/// visible, when they spare enough pixels to be worth more draws; None
-/// otherwise. Pixels a frost above reads (`reads`) stay drawn, even under a
-/// cover.
-fn visible_rect_pieces(
+/// visible, when they spare enough pixels to be worth more draws: writes them
+/// into `scratch.pieces` and returns `true`, else `false`. Pixels a frost
+/// above reads (`reads`) stay drawn, even under a cover.
+fn visible_rect_pieces_with_scratch(
     rect: [f32; 4],
     size: (u32, u32),
     above: &[[i32; 4]],
     reads: &[[i32; 4]],
-) -> Option<Vec<[f32; 4]>> {
+    scratch: &mut RectSplitScratch,
+) -> bool {
     /// Fewer spared pixels than this keep the draw whole.
     const MIN_SPARED: f32 = 16384.0;
     /// More pieces than this keep the draw whole.
     const MAX_PIECES: usize = 8;
-    let target = [0.0, 0.0, size.0 as f32, size.1 as f32];
+    let overlaps_rect = |r: [f32; 4]| {
+        r[0] < rect[2] && r[2] > rect[0] && r[1] < rect[3] && r[3] > rect[1]
+    };
     let float = |r: [i32; 4]| r.map(|v| v as f32);
+    // Zero-allocation early overlap check before subtracting `reads` or
+    // touching scratch buffers.
+    if above.is_empty() || !above.iter().any(|&c| overlaps_rect(float(c))) {
+        return false;
+    }
+    let target = [0.0, 0.0, size.0 as f32, size.1 as f32];
     // What of a rectangle lies on the target.
     let area = |rect: [f32; 4]| {
         let [l, t, r, b] = [
@@ -5152,41 +5307,72 @@ fn visible_rect_pieces(
         (r - l).max(0.0) * (b - t).max(0.0)
     };
     // Covers over the draw, less what frosts read.
-    let mut holes = Vec::new();
+    scratch.holes.clear();
     for &cover in above {
-        let mut parts = vec![float(cover)];
-        for &read in reads {
-            let mut next = Vec::new();
-            for part in parts {
-                record::rect_subtract(part, float(read), &mut next);
-            }
-            parts = next;
+        let cover_f = float(cover);
+        if !overlaps_rect(cover_f) {
+            continue;
         }
-        holes.extend(parts.into_iter().filter(|hole| {
-            hole[0] < rect[2] && hole[2] > rect[0] && hole[1] < rect[3] && hole[3] > rect[1]
-        }));
+        if reads.is_empty() {
+            scratch.holes.push(cover_f);
+            continue;
+        }
+        scratch.parts.clear();
+        scratch.parts.push(cover_f);
+        for &read in reads {
+            let read_f = float(read);
+            if read_f[0] >= cover_f[2]
+                || read_f[2] <= cover_f[0]
+                || read_f[1] >= cover_f[3]
+                || read_f[3] <= cover_f[1]
+            {
+                continue;
+            }
+            scratch.parts_next.clear();
+            for &part in &scratch.parts {
+                record::rect_subtract(part, read_f, &mut scratch.parts_next);
+            }
+            std::mem::swap(&mut scratch.parts, &mut scratch.parts_next);
+            if scratch.parts.is_empty() {
+                break;
+            }
+        }
+        for &part in &scratch.parts {
+            if overlaps_rect(part) {
+                scratch.holes.push(part);
+            }
+        }
     }
-    if holes.is_empty() {
-        return None;
+    if scratch.holes.is_empty() {
+        return false;
     }
-    let mut pieces = subtract_sorted_holes(rect, holes, MAX_PIECES);
-    pieces.retain(|&piece| area(piece) > 0.0);
-    let spared = area(rect) - pieces.iter().map(|&piece| area(piece)).sum::<f32>();
+    subtract_sorted_holes_into(
+        rect,
+        &mut scratch.holes,
+        MAX_PIECES,
+        &mut scratch.pieces,
+        &mut scratch.pieces_next,
+    );
+    scratch.pieces.retain(|&piece| area(piece) > 0.0);
+    let spared = area(rect) - scratch.pieces.iter().map(|&piece| area(piece)).sum::<f32>();
     // Nothing left would mean a covered draw, which `hidden` leaves out.
-    (spared >= MIN_SPARED && !pieces.is_empty()).then_some(pieces)
+    spared >= MIN_SPARED && !scratch.pieces.is_empty()
 }
 
 /// The parts of a flat draw that covers above leave visible, when they
-/// spare enough pixels to be worth more draws; None otherwise. Pixels a
-/// frost above reads (`reads`) stay drawn, even under a cover.
-fn visible_pieces(
+/// spare enough pixels to be worth more draws: writes them into
+/// `scratch.pieces` and returns `true`, else `false`.
+fn visible_pieces_with_scratch(
     draw: &record::Draw,
     size: (u32, u32),
     above: &[[i32; 4]],
     reads: &[[i32; 4]],
-) -> Option<Vec<[f32; 4]>> {
-    let rect = draw.flat_rect(size)?;
-    visible_rect_pieces(rect, size, above, reads)
+    scratch: &mut RectSplitScratch,
+) -> bool {
+    let Some(rect) = draw.flat_rect(size) else {
+        return false;
+    };
+    visible_rect_pieces_with_scratch(rect, size, above, reads, scratch)
 }
 
 /// Converts a target-pixel rectangle piece back into scene coordinates
@@ -5251,6 +5437,7 @@ fn cull_draws_step(
     mut covered_out: Option<&mut Vec<u32>>,
     cull_off_target: bool,
     runs: &mut Vec<(u32, u32)>,
+    split: &mut RectSplitScratch,
     kept: &mut Vec<Step>,
 ) {
     if !cull_off_target && above.is_empty() {
@@ -5274,14 +5461,14 @@ fn cull_draws_step(
             }
         } else {
             shown += 1;
-            if let Some(pieces) = visible_pieces(draw, size, above, reads) {
+            if visible_pieces_with_scratch(draw, size, above, reads, split) {
                 let first = draws.len() as u32;
                 let draw = draws[index as usize];
-                draws[index as usize] = draw.piece(pieces[0], size);
-                draws.extend(pieces[1..].iter().map(|&piece| draw.piece(piece, size)));
+                draws[index as usize] = draw.piece(split.pieces[0], size);
+                draws.extend(split.pieces[1..].iter().map(|&piece| draw.piece(piece, size)));
                 *split_draws += 1;
                 runs.push((index + 1, end - index - 1));
-                runs.push((first, pieces.len() as u32 - 1));
+                runs.push((first, split.pieces.len() as u32 - 1));
                 end = index + 1;
             }
         }
@@ -5318,21 +5505,23 @@ fn cull_draws_step(
 }
 
 /// Picks the visible target-space pieces for a splittable shape or image quad,
-/// respecting frost `reads` and below-frost covers `above_below`.
-fn splittable_pieces(
+/// respecting frost `reads` and below-frost covers `above_below`. Writes
+/// surviving pieces into `split.pieces` and returns `true` when splitting.
+fn splittable_pieces_with_scratch(
     bf: [f32; 4],
     size: (u32, u32),
     above: &[[i32; 4]],
     above_below: &[[i32; 4]],
     reads: &[[i32; 4]],
     needed_by_frost: bool,
-) -> Option<Vec<[f32; 4]>> {
+    split: &mut RectSplitScratch,
+) -> bool {
     if !above.is_empty() && !needed_by_frost {
-        visible_rect_pieces(bf, size, above, reads)
+        visible_rect_pieces_with_scratch(bf, size, above, reads, split)
     } else if !above_below.is_empty() {
-        visible_rect_pieces(bf, size, above_below, &[])
+        visible_rect_pieces_with_scratch(bf, size, above_below, &[], split)
     } else {
-        None
+        false
     }
 }
 
@@ -5394,6 +5583,7 @@ fn cull_direct_step<T: DirectQuad>(
     reads: &[[i32; 4]],
     cull_off_target: bool,
     runs: &mut Vec<(u32, u32)>,
+    split: &mut RectSplitScratch,
     mut emit: impl FnMut(u32, u32),
 ) {
     if !cull_off_target
@@ -5430,23 +5620,33 @@ fn cull_direct_step<T: DirectQuad>(
         shown += 1;
         if axis_aligned
             && item.can_split()
-            && let Some(pieces) =
-                splittable_pieces(bf, size, above, below_slice, reads, needed_by_frost)
+            && splittable_pieces_with_scratch(
+                bf,
+                size,
+                above,
+                below_slice,
+                reads,
+                needed_by_frost,
+                split,
+            )
         {
-            let scene_pieces: Vec<[f32; 4]> = pieces
-                .into_iter()
-                .filter_map(|p| target_piece_to_scene(m, quad, p))
-                .collect();
-            if !scene_pieces.is_empty() {
+            split.scene_pieces.clear();
+            split.scene_pieces.extend(
+                split
+                    .pieces
+                    .iter()
+                    .filter_map(|&p| target_piece_to_scene(m, quad, p)),
+            );
+            if !split.scene_pieces.is_empty() {
                 let extra_first = items.len() as u32;
-                items[index as usize] = item.into_piece(scene_pieces[0]);
-                for &sp in &scene_pieces[1..] {
+                items[index as usize] = item.into_piece(split.scene_pieces[0]);
+                for &sp in &split.scene_pieces[1..] {
                     items.push(item.into_piece(sp));
                 }
                 *split_draws += 1;
-                if scene_pieces.len() > 1 {
+                if split.scene_pieces.len() > 1 {
                     runs.push((index + 1, end - index - 1));
-                    runs.push((extra_first, scene_pieces.len() as u32 - 1));
+                    runs.push((extra_first, split.scene_pieces.len() as u32 - 1));
                     end = index + 1;
                 }
             }
@@ -5499,6 +5699,7 @@ fn cull_with_scratch(staged: &mut Staged, size: (u32, u32), scratch: &mut StageS
         reads,
         kept_steps: kept,
         runs,
+        split,
         ..
     } = scratch;
     above.clear();
@@ -5532,6 +5733,7 @@ fn cull_with_scratch(staged: &mut Staged, size: (u32, u32), scratch: &mut StageS
                 Some(covered),
                 true,
                 runs,
+                split,
                 kept,
             ),
             Step::Material(material) => {
@@ -5572,6 +5774,7 @@ fn cull_with_scratch(staged: &mut Staged, size: (u32, u32), scratch: &mut StageS
                 reads,
                 true,
                 runs,
+                split,
                 |r_first, r_count| {
                     kept.push(Step::Shapes {
                         first: r_first,
@@ -5598,6 +5801,7 @@ fn cull_with_scratch(staged: &mut Staged, size: (u32, u32), scratch: &mut StageS
                 reads,
                 true,
                 runs,
+                split,
                 |r_first, r_count| {
                     kept.push(Step::TexQuads {
                         image: Arc::clone(&image),
@@ -5655,6 +5859,7 @@ fn cull_after_frosts_with_scratch(
     {
         return;
     }
+    staged.ensure_flat_covers(size);
     const MIN_MATERIAL_SPARED: i64 = 16384;
     let target = [0, 0, size.0 as i32, size.1 as i32];
     let rect_area = |r: [i32; 4]| -> i64 {
@@ -5676,7 +5881,10 @@ fn cull_after_frosts_with_scratch(
     // the exposed pieces save at least `MIN_MATERIAL_SPARED` pixels (for
     // example the 4 thin bevel border strips around a full-screen rounded glass
     // shade), or `None` if nothing meaningful can be clipped.
-    let clip_against = |above: &[[i32; 4]], bounds: [i32; 4]| -> Option<Vec<[i32; 4]>> {
+    let clip_against = |above: &[[i32; 4]],
+                        bounds: [i32; 4],
+                        split: &mut RectSplitScratch|
+     -> Option<Vec<[i32; 4]>> {
         let clamped = record::pixels_intersect(bounds, target);
         if record::pixels_empty(clamped) || above.is_empty() {
             return None;
@@ -5687,25 +5895,45 @@ fn cull_after_frosts_with_scratch(
         {
             return Some(Vec::new());
         }
-        let holes: Vec<[f32; 4]> = above
-            .iter()
-            .copied()
-            .filter(|&c| record::pixels_overlap(clamped, c))
-            .map(|c| c.map(|v| v as f32))
-            .collect();
-        let pieces: Vec<[i32; 4]> = subtract_sorted_holes(clamped.map(|v| v as f32), holes, 8)
-            .into_iter()
-            .map(|p| p.map(|v| v as i32))
-            .filter(|&p| !record::pixels_empty(p))
-            .collect();
-        if pieces.is_empty() {
+        if !above.iter().any(|&c| record::pixels_overlap(clamped, c)) {
+            return None;
+        }
+        split.holes.clear();
+        split.holes.extend(
+            above
+                .iter()
+                .copied()
+                .filter(|&c| record::pixels_overlap(clamped, c))
+                .map(|c| c.map(|v| v as f32)),
+        );
+        subtract_sorted_holes_into(
+            clamped.map(|v| v as f32),
+            &mut split.holes,
+            8,
+            &mut split.pieces,
+            &mut split.pieces_next,
+        );
+        let mut kept_count = 0usize;
+        let mut kept_area = 0i64;
+        for &p in &split.pieces {
+            let pi = p.map(|v| v as i32);
+            if !record::pixels_empty(pi) {
+                kept_count += 1;
+                kept_area += rect_area(pi);
+            }
+        }
+        if kept_count == 0 {
             return Some(Vec::new());
         }
-        if pieces.len() <= 6 {
-            let kept_area: i64 = pieces.iter().map(|&p| rect_area(p)).sum();
-            if rect_area(clamped) - kept_area >= MIN_MATERIAL_SPARED {
-                return Some(pieces);
+        if kept_count <= 6 && rect_area(clamped) - kept_area >= MIN_MATERIAL_SPARED {
+            let mut out = Vec::with_capacity(kept_count);
+            for &p in &split.pieces {
+                let pi = p.map(|v| v as i32);
+                if !record::pixels_empty(pi) {
+                    out.push(pi);
+                }
             }
+            return Some(out);
         }
         None
     };
@@ -5715,6 +5943,7 @@ fn cull_after_frosts_with_scratch(
         pieces,
         kept_steps: kept,
         runs,
+        split,
         ..
     } = scratch;
     above.clear();
@@ -5735,6 +5964,7 @@ fn cull_after_frosts_with_scratch(
                 None,
                 false,
                 runs,
+                split,
                 kept,
             ),
             Step::Material(mut material) => {
@@ -5752,7 +5982,7 @@ fn cull_after_frosts_with_scratch(
                         });
                         if !shared_above
                             && matches!(
-                                clip_against(above, bounds),
+                                clip_against(above, bounds, split),
                                 Some(ref pieces) if pieces.is_empty()
                             )
                         {
@@ -5779,7 +6009,7 @@ fn cull_after_frosts_with_scratch(
                     continue;
                 }
                 let bounds = staged.material_bounds(&material, size);
-                match clip_against(above, bounds) {
+                match clip_against(above, bounds, split) {
                     Some(pieces) if pieces.is_empty() => {
                         staged.culled_materials += 1;
                         if let Some(window) = &material.window {
@@ -5802,7 +6032,7 @@ fn cull_after_frosts_with_scratch(
                         }
                     }
                 } else if glass.is_opaque_flat()
-                    && let Some(cover) = glass.flat_cover(&staged.clips, &staged.edges, size)
+                    && let Some(cover) = staged.flat_covers[material.record as usize]
                 {
                     push_cover(above, cover);
                 }
@@ -5821,6 +6051,7 @@ fn cull_after_frosts_with_scratch(
                 &[],
                 false,
                 runs,
+                split,
                 |r_first, r_count| {
                     kept.push(Step::Shapes {
                         first: r_first,
@@ -5847,6 +6078,7 @@ fn cull_after_frosts_with_scratch(
                 &[],
                 false,
                 runs,
+                split,
                 |r_first, r_count| {
                     kept.push(Step::TexQuads {
                         image: Arc::clone(&image),
@@ -5875,13 +6107,18 @@ fn fold_glass_flat_overlays_with_scratch(
     if !is_axis_aligned(&staged.output_from_scene) || staged.glasses.is_empty() {
         return;
     }
+    staged.ensure_flat_covers(size);
     let m = staged.output_from_scene.0;
     let target = [0, 0, size.0 as i32, size.1 as i32];
     staged.flat_overlays.clear();
     staged.flat_overlays.resize(staged.glasses.len(), [0.0; 4]);
 
     let mut old_steps = std::mem::take(&mut staged.steps);
-    let new_steps = &mut scratch.kept_steps;
+    let SubmitScratch {
+        kept_steps: new_steps,
+        split,
+        ..
+    } = scratch;
     new_steps.clear();
     new_steps.reserve(old_steps.len() + 4);
     let mut iter = old_steps.drain(..).peekable();
@@ -5895,7 +6132,7 @@ fn fold_glass_flat_overlays_with_scratch(
             let g = &staged.glasses[mat.record as usize];
             if g.is_opaque_flat()
                 && !g.has_overlay()
-                && let Some(fr) = g.flat_cover(&staged.clips, &staged.edges, size)
+                && let Some(fr) = staged.flat_covers[mat.record as usize]
                 && (i64::from(fr[2] - fr[0]) * i64::from(fr[3] - fr[1])) >= 64 * 64
             {
                 flat_fold = Some((mat.record, fr));
@@ -5908,7 +6145,7 @@ fn fold_glass_flat_overlays_with_scratch(
         let Some(&Step::Shapes { first, count }) = iter.peek() else {
             continue;
         };
-        let mut folded_at: Option<(u32, Vec<[f32; 4]>, [f32; 4])> = None;
+        let mut folded_at: Option<(u32, bool, [f32; 4])> = None;
         for si in first..first + count {
             let sh = staged.shapes[si as usize];
             if sh.quad == [0.0; 4] {
@@ -5938,16 +6175,23 @@ fn fold_glass_flat_overlays_with_scratch(
                             a,
                         ];
                         if record::pixels_contain(flat_rect, b) {
-                            folded_at = Some((si, Vec::new(), premul));
-                        } else if let Some(pieces) =
-                            visible_rect_pieces(bf, size, &[flat_rect], &[])
-                        {
-                            let scene_pieces: Vec<[f32; 4]> = pieces
-                                .into_iter()
-                                .filter_map(|p| target_piece_to_scene(m, sh.quad, p))
-                                .collect();
-                            if !scene_pieces.is_empty() {
-                                folded_at = Some((si, scene_pieces, premul));
+                            folded_at = Some((si, true, premul));
+                        } else if visible_rect_pieces_with_scratch(
+                            bf,
+                            size,
+                            &[flat_rect],
+                            &[],
+                            split,
+                        ) {
+                            split.scene_pieces.clear();
+                            split.scene_pieces.extend(
+                                split
+                                    .pieces
+                                    .iter()
+                                    .filter_map(|&p| target_piece_to_scene(m, sh.quad, p)),
+                            );
+                            if !split.scene_pieces.is_empty() {
+                                folded_at = Some((si, false, premul));
                             }
                         }
                     }
@@ -5955,20 +6199,20 @@ fn fold_glass_flat_overlays_with_scratch(
             }
             break;
         }
-        if let Some((si, scene_pieces, premul)) = folded_at {
+        if let Some((si, fully_covered, premul)) = folded_at {
             let _ = iter.next();
             staged.flat_overlays[record as usize] = premul;
-            if scene_pieces.is_empty() {
+            if fully_covered {
                 staged.shapes[si as usize].quad = [0.0; 4];
                 new_steps.push(Step::Shapes { first, count });
-            } else if scene_pieces.len() == 1 {
-                staged.shapes[si as usize].quad = scene_pieces[0];
+            } else if split.scene_pieces.len() == 1 {
+                staged.shapes[si as usize].quad = split.scene_pieces[0];
                 new_steps.push(Step::Shapes { first, count });
             } else {
                 let sh = staged.shapes[si as usize];
                 let extra_first = staged.shapes.len() as u32;
-                staged.shapes[si as usize].quad = scene_pieces[0];
-                for &sp in &scene_pieces[1..] {
+                staged.shapes[si as usize].quad = split.scene_pieces[0];
+                for &sp in &split.scene_pieces[1..] {
                     let mut piece = sh;
                     piece.quad = sp;
                     staged.shapes.push(piece);
@@ -5980,7 +6224,7 @@ fn fold_glass_flat_overlays_with_scratch(
                 });
                 new_steps.push(Step::Shapes {
                     first: extra_first,
-                    count: scene_pieces.len() as u32 - 1,
+                    count: split.scene_pieces.len() as u32 - 1,
                 });
                 if si + 1 < end {
                     new_steps.push(Step::Shapes {

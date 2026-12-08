@@ -58,15 +58,19 @@ impl Session<'_, '_> {
         if events.volition_events.is_empty() {
             return Ok(false);
         }
-        let volition_events = std::mem::take(&mut events.volition_events);
-        let Some(stall) = scheduler.acknowledge_volition_events(
+        let mut pending_volition = std::mem::take(&mut events.volition_events);
+        let result = scheduler.acknowledge_volition_events(
             drm,
             flutter,
-            volition_events,
+            pending_volition.drain(..),
             scanouts,
             events,
-        )?
-        else {
+        );
+        pending_volition.clear();
+        if events.volition_events.is_empty() {
+            events.volition_events = pending_volition;
+        }
+        let Some(stall) = result? else {
             return Ok(false);
         };
         let commit = stall.commit();
@@ -322,27 +326,27 @@ impl Session<'_, '_> {
             })
         });
         if let frame_scheduler::FrameAction::Render { flutter_output } = frame_action {
-            let mut requests = frame_scheduler.render_requests().to_vec();
             let rotation_active = runtime.output_rotation_animation_active();
             let screenshot_waiting = screenshot_manager
                 .as_ref()
                 .is_some_and(|manager| manager.waiting_since().is_some());
-            for request in &mut requests {
-                let output = request.tick.output;
-                let cursor = runtime.frame_cursor(output);
-                request.cursor = cursor;
-                request.must_present |= rotation_active
-                    || screenshot_waiting
-                    || scheduler.output_must_present(output, cursor)
-                    || events.frontend().has_pending_screencopy_for_output(output);
-            }
+            let action = {
+                let (requests, texture_ids) = frame_scheduler.render_requests_and_textures_mut();
+                for request in requests.iter_mut() {
+                    let output = request.tick.output;
+                    let cursor = runtime.frame_cursor(output);
+                    request.cursor = cursor;
+                    request.must_present |= rotation_active
+                        || screenshot_waiting
+                        || scheduler.output_must_present(output, cursor)
+                        || events.frontend().has_pending_screencopy_for_output(output);
+                }
+                runtime.render_authorized_outputs(requests, texture_ids, flutter_output)?
+            };
             if let frame_scheduler::FrameAction::Render {
                 flutter_output: Some(_),
-            } = runtime.render_authorized_outputs(
-                &mut requests,
-                frame_scheduler.render_texture_ids(),
-                flutter_output,
-            )? {
+            } = action
+            {
                 frame_scheduler.flutter_frame_dispatched();
                 *delivered_vsyncs = delivered_vsyncs.saturating_add(1);
             }
@@ -466,7 +470,7 @@ impl Session<'_, '_> {
         }
         dpms::synchronize_wake_key(scanouts, events);
         synchronize_power_button(scanouts, events);
-        synchronize_fingerprint_display_wake(scanouts, scheduler, events);
+        synchronize_fingerprint_display_wake(scanouts, scheduler, events, now);
         synchronize_sleep_transition(scanouts, events);
         if !scanout_rebased {
             ambient_display::hold_power_off(flutter, scheduler, scanouts, events, now);
@@ -478,7 +482,7 @@ impl Session<'_, '_> {
                 frame_scheduler.reconfigure(scanouts, Instant::now());
             }
         }
-        ambient_display::synchronize_wake(flutter, scanouts, events);
+        ambient_display::synchronize_wake(flutter, scanouts, events, now);
         release_sleep_delay_if_ready(scanouts, events);
         let lit = scanouts.iter().any(|scanout| {
             scanout.powered && !events.ambient_display.refreshing(scanout.output.id)

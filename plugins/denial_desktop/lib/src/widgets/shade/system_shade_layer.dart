@@ -172,6 +172,7 @@ class _SystemShadeLayerState extends ConsumerState<SystemShadeLayer>
                     child: QuickSettingsShade(
                       progress: _controller,
                       active: !_offstage,
+                      live: !_offstage,
                       closed: closed,
                       page: _page,
                       sheet: sheet ? _shown : null,

@@ -959,6 +959,16 @@ impl FrameScheduler {
         &self.render_requests
     }
 
+    pub(super) fn render_requests_and_textures_mut(
+        &mut self,
+    ) -> (&mut [OutputFrameRequest], impl Iterator<Item = i64> + '_) {
+        (
+            &mut self.render_requests,
+            self.render_texture_ids.iter().copied(),
+        )
+    }
+
+    #[cfg(test)]
     pub(super) fn render_texture_ids(&self) -> impl Iterator<Item = i64> + '_ {
         self.render_texture_ids.iter().copied()
     }

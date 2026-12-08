@@ -44,6 +44,28 @@ class DesktopSceneWindows {
   int get hashCode => runtimeType.hashCode;
 }
 
+/// A single window snapshot compared without its title, matching
+/// [DesktopSceneWindows]. Title-only changes update only leaf titlebar and
+/// accessibility consumers instead of rebuilding the full window frame tree.
+class DesktopSceneWindow {
+  const DesktopSceneWindow(this.window);
+
+  final DenialWindow? window;
+
+  @override
+  bool operator ==(Object other) {
+    if (other is! DesktopSceneWindow) return false;
+    final current = window;
+    final next = other.window;
+    if (identical(current, next)) return true;
+    if (current == null || next == null) return false;
+    return current.hasSameSceneDescriptionAs(next);
+  }
+
+  @override
+  int get hashCode => window?.objectId ?? 0;
+}
+
 class DesktopSceneLayerSurfaces {
   // A layer held by a window (denial-pet-v1) is drawn by that window's keyed
   // held-layer slot, which selects the layer's current geometry and textures

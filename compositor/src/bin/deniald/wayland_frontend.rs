@@ -294,6 +294,7 @@ fn dmabuf_import_queue_has_capacity(pending: usize) -> bool {
 struct OutputWindowMembership<K, V> {
     output_by_window: HashMap<K, OutputId>,
     windows_by_output: HashMap<OutputId, Vec<(K, V)>>,
+    generation: u64,
 }
 
 impl<K, V> Default for OutputWindowMembership<K, V> {
@@ -301,11 +302,16 @@ impl<K, V> Default for OutputWindowMembership<K, V> {
         Self {
             output_by_window: HashMap::new(),
             windows_by_output: HashMap::new(),
+            generation: 0,
         }
     }
 }
 
 impl<K: Clone + Eq + Hash, V> OutputWindowMembership<K, V> {
+    fn generation(&self) -> u64 {
+        self.generation
+    }
+
     fn update(&mut self, key: K, value: V, output: Option<OutputId>) -> bool {
         if self.output_by_window.get(&key).copied() == output {
             return false;
@@ -319,6 +325,7 @@ impl<K: Clone + Eq + Hash, V> OutputWindowMembership<K, V> {
             .entry(output)
             .or_default()
             .push((key, value));
+        self.generation = self.generation.wrapping_add(1);
         true
     }
 
@@ -336,12 +343,14 @@ impl<K: Clone + Eq + Hash, V> OutputWindowMembership<K, V> {
         if windows.is_empty() {
             self.windows_by_output.remove(&output);
         }
+        self.generation = self.generation.wrapping_add(1);
         Some(value)
     }
 
     fn clear(&mut self) {
         self.output_by_window.clear();
         self.windows_by_output.clear();
+        self.generation = self.generation.wrapping_add(1);
     }
 
     fn windows(&self, output: OutputId) -> impl Iterator<Item = &V> {
@@ -350,6 +359,49 @@ impl<K: Clone + Eq + Hash, V> OutputWindowMembership<K, V> {
             .into_iter()
             .flatten()
             .map(|(_, window)| window)
+    }
+}
+
+#[derive(Debug, Default)]
+struct ParkedWallpaperRoots {
+    roots: HashSet<ObjectId>,
+    generation: u64,
+}
+
+impl ParkedWallpaperRoots {
+    fn is_empty(&self) -> bool {
+        self.roots.is_empty()
+    }
+
+    fn contains(&self, id: &ObjectId) -> bool {
+        self.roots.contains(id)
+    }
+
+    fn insert(&mut self, id: ObjectId) -> bool {
+        let inserted = self.roots.insert(id);
+        if inserted {
+            self.generation = self.generation.wrapping_add(1);
+        }
+        inserted
+    }
+
+    fn remove(&mut self, id: &ObjectId) -> bool {
+        let removed = self.roots.remove(id);
+        if removed {
+            self.generation = self.generation.wrapping_add(1);
+        }
+        removed
+    }
+
+    fn take(&mut self) -> HashSet<ObjectId> {
+        if !self.roots.is_empty() {
+            self.generation = self.generation.wrapping_add(1);
+        }
+        std::mem::take(&mut self.roots)
+    }
+
+    fn generation(&self) -> u64 {
+        self.generation
     }
 }
 
@@ -439,6 +491,9 @@ pub(super) struct WaylandFrontend {
     /// A client destroyed a buffer since the renderer's dma-buf cache was
     /// last pruned: its test import holds the buffer's memory until then.
     destroyed_buffers_unpruned: bool,
+    /// A client destroyed a dma-buf since the Flutter renderer last dropped
+    /// bindings of gone dma-bufs.
+    dmabuf_bindings_dirty: bool,
     /// Surfaces with an attached buffer. Destroying a released buffer
     /// keeps its contents (wl_surface.attach), so only a null attach or
     /// the surface's destruction removes an entry.
@@ -458,6 +513,8 @@ pub(super) struct WaylandFrontend {
     scene_surface_windows_scratch: HashMap<u64, u64>,
     scene_layer_surface_roots: HashSet<u64>,
     scene_layer_surface_roots_scratch: HashSet<u64>,
+    scene_elements_scratch: Vec<Window>,
+    scene_previous_index_scratch: HashMap<u64, usize>,
     window_membership_scratch: Vec<Window>,
     output_window_membership: OutputWindowMembership<ObjectId, Window>,
     pending_frame_callback_windows: HashSet<ObjectId>,
@@ -470,7 +527,8 @@ pub(super) struct WaylandFrontend {
     /// Wallpapers (background layer surfaces) that asked for a frame while
     /// no output showed them, by root surface. They get it once one does:
     /// a wallpaper under an app or behind a dark screen draws nothing.
-    parked_wallpaper_frame_roots: HashSet<ObjectId>,
+    parked_wallpaper_frame_roots: ParkedWallpaperRoots,
+    parked_wallpaper_shown_cache: std::cell::Cell<Option<((u64, u64, u64, u64), bool)>>,
     pending_input_method_frame_callbacks: HashSet<ObjectId>,
     local_windows: LocalFlutterWindows,
     pending_shm_snapshots: HashSet<ObjectId>,

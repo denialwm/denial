@@ -1360,10 +1360,6 @@ impl WaylandFrontend {
     }
 
     pub(super) fn update_foreign_toplevel(&mut self, window: &Window) {
-        // An app opened, closed or renamed: bypass charging looks again.
-        {
-            self.charge_hold_dirty = true;
-        }
         let Some(surface) = self.window_root_surface(window) else {
             return;
         };
@@ -1371,13 +1367,18 @@ impl WaylandFrontend {
             return;
         };
         let (title, app_id) = foreign_toplevel_metadata(window);
-        let changed = handle.title() != title || handle.app_id() != app_id;
-        if !changed {
+        let title_changed = handle.title() != title;
+        let app_id_changed = handle.app_id() != app_id;
+        if !title_changed && !app_id_changed {
             return;
         }
         handle.send_title(&title);
         handle.send_app_id(&app_id);
         handle.send_done();
+        if app_id_changed {
+            // An app changed its id: bypass charging looks again.
+            self.charge_hold_dirty = true;
+        }
     }
 
     pub(super) fn remove_foreign_toplevel(&mut self, surface: &WlSurface) {
@@ -1696,7 +1697,14 @@ impl WaylandFrontend {
         self.screencopy.image_copy_capture.cleanup();
     }
 
+    pub(super) fn has_image_copy_sessions(&self) -> bool {
+        !self.screencopy.image_copy_sessions.is_empty()
+    }
+
     pub(super) fn refresh_image_copy_constraints_if_changed(&mut self) {
+        if self.screencopy.image_copy_sessions.is_empty() {
+            return;
+        }
         let sessions = std::mem::take(&mut self.screencopy.image_copy_sessions);
         let mut retained = Vec::with_capacity(sessions.len());
         for session in sessions {
@@ -1977,6 +1985,9 @@ impl WaylandFrontend {
         &mut self,
         renderer: &mut GlesRenderer,
     ) -> Result<(), Box<dyn Error>> {
+        if self.screencopy.pending.is_empty() {
+            return Ok(());
+        }
         self.reap_capture_source_reads();
         let presented = self.screencopy_clock_now();
         let mut retained = Vec::with_capacity(self.screencopy.pending.len());

@@ -42,7 +42,94 @@ fn texture_apps(windows: &[wire::WindowDescription]) -> HashMap<i64, Arc<str>> {
     apps
 }
 
+fn same_window_textures(a: &wire::WindowDescription, b: &wire::WindowDescription) -> bool {
+    a.window_id == b.window_id
+        && a.content_kind.is_layer_shell() == b.content_kind.is_layer_shell()
+        && a.texture_id == b.texture_id
+        && a.client_texture.map(|client| client.texture_id)
+            == b.client_texture.map(|client| client.texture_id)
+        && a.surfaces.len() == b.surfaces.len()
+        && a.surfaces
+            .iter()
+            .zip(b.surfaces.iter())
+            .all(|(sa, sb)| sa.texture_id == sb.texture_id)
+}
+
+#[derive(Clone, Copy)]
+struct WindowMembershipDiff {
+    textures_unchanged: bool,
+    apps_unchanged: bool,
+}
+
+fn diff_window_membership(
+    previous: &[wire::WindowDescription],
+    current: &[wire::WindowDescription],
+) -> WindowMembershipDiff {
+    if previous.len() != current.len() {
+        return WindowMembershipDiff {
+            textures_unchanged: false,
+            apps_unchanged: false,
+        };
+    }
+    let mut apps_unchanged = true;
+    let mut order_matched = true;
+    for (a, b) in previous.iter().zip(current.iter()) {
+        if a.window_id != b.window_id {
+            order_matched = false;
+            break;
+        }
+        if !same_window_textures(a, b) {
+            return WindowMembershipDiff {
+                textures_unchanged: false,
+                apps_unchanged: false,
+            };
+        }
+        if a.app_id != b.app_id {
+            apps_unchanged = false;
+        }
+    }
+    if order_matched {
+        return WindowMembershipDiff {
+            textures_unchanged: true,
+            apps_unchanged,
+        };
+    }
+    if previous.len() > 64 {
+        return WindowMembershipDiff {
+            textures_unchanged: false,
+            apps_unchanged: false,
+        };
+    }
+    apps_unchanged = true;
+    for b in current {
+        let Some(a) = previous.iter().find(|a| a.window_id == b.window_id) else {
+            return WindowMembershipDiff {
+                textures_unchanged: false,
+                apps_unchanged: false,
+            };
+        };
+        if !same_window_textures(a, b) {
+            return WindowMembershipDiff {
+                textures_unchanged: false,
+                apps_unchanged: false,
+            };
+        }
+        if a.app_id != b.app_id {
+            apps_unchanged = false;
+        }
+    }
+    WindowMembershipDiff {
+        textures_unchanged: true,
+        apps_unchanged,
+    }
+}
+
 impl FlutterRuntime {
+    /// Drops cached GL/Vulkan bindings for client dma-bufs that no longer exist.
+    pub(crate) fn drop_gone_dmabuf_bindings(&self) {
+        self.handler.drop_gone_dmabuf_bindings();
+    }
+
     /// The textures of an app's windows, to sample again after its look changes.
     pub(crate) fn app_texture_ids(&self, app_id: &str) -> Vec<i64> {
         self.handler.app_texture_ids(app_id)
@@ -148,18 +235,23 @@ impl FlutterRuntime {
             (changed, recycled_windows)
         };
         if window_snapshot_changed {
-            self.handler
-                .set_texture_apps(texture_apps(self.wire.window_descriptions()));
-            let next_windows = window_texture_map(self.wire.window_descriptions());
-            let retired = self
-                .window_close_texture_leases
-                .publish(next_windows, Instant::now());
-            if retired.lease_count > 0 {
-                warn!(
-                    count = retired.lease_count,
-                    limit = MAX_RETAINED_WINDOW_CLOSE_LEASES,
-                    "retired old window close-frame leases at the safety limit"
-                );
+            let current = self.wire.window_descriptions();
+            let diff = diff_window_membership(&windows, current);
+            if !diff.apps_unchanged {
+                self.handler.set_texture_apps(texture_apps(current));
+            }
+            if !diff.textures_unchanged {
+                let next_windows = window_texture_map(current);
+                let retired = self
+                    .window_close_texture_leases
+                    .publish(next_windows, Instant::now());
+                if retired.lease_count > 0 {
+                    warn!(
+                        count = retired.lease_count,
+                        limit = MAX_RETAINED_WINDOW_CLOSE_LEASES,
+                        "retired old window close-frame leases at the safety limit"
+                    );
+                }
             }
         }
         removed.extend(

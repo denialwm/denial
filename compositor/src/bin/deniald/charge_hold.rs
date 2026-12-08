@@ -211,18 +211,17 @@ impl ChargeHold {
     /// lets it go; writes only when that changes.
     pub(super) fn sync(&mut self, revision: u64, wanted: bool, settings: &ChargingSettings) {
         self.revision = Some(revision);
-        let level = level(&self.supplies);
-        let recharging = wanted
-            && match level {
+        let held = if wanted {
+            let level = level(&self.supplies);
+            let recharging = match level {
                 Some(level) if level < u32::from(settings.floor) => true,
                 Some(level) if level >= u32::from(settings.floor) + u32::from(settings.margin) => {
                     false
                 }
                 _ => self.recharging,
             };
-        if recharging != self.recharging {
-            self.recharging = recharging;
-            if wanted {
+            if recharging != self.recharging {
+                self.recharging = recharging;
                 tracing::info!(
                     level = ?level,
                     floor = settings.floor,
@@ -230,8 +229,11 @@ impl ChargeHold {
                     "bypass charging follows the floor"
                 );
             }
-        }
-        let held = wanted && !recharging;
+            !recharging
+        } else {
+            self.recharging = false;
+            false
+        };
         // At start too: a Denial that stopped without letting go left the
         // hold on.
         if self.held == Some(held) {

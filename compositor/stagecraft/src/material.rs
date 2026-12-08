@@ -16,7 +16,7 @@ use std::sync::Arc;
 use ash::vk;
 
 use super::device::{
-    BlurPass, DownsamplePass, FROST_FORMAT, Gpu, GpuInner, Image, Program, begin_color_pass,
+    BlurPass, DownsamplePass, FROST_FORMAT, Gpu, GpuInner, Image, Program, Step, begin_color_pass,
     image_barrier, image_barriers, push_constants,
 };
 use super::record::FrostPlan;
@@ -319,28 +319,41 @@ pub(super) unsafe fn record_batch(
     gpu: &GpuInner,
     command: vk::CommandBuffer,
     target: &Image,
-    batch: &[(&Frost, &FrostPlan)],
+    steps: &[Step],
+    batch: &[usize],
+    barriers: &mut Vec<vk::ImageMemoryBarrier2<'static>>,
 ) -> Result<()> {
     if batch.is_empty() {
         return Ok(());
     }
     let d = &gpu.device;
-    let downsample = gpu.pipeline(Program::Downsample, FROST_FORMAT)?;
+    let item = |index: usize| -> (&Frost, &FrostPlan) {
+        match &steps[index] {
+            Step::Material(material) => (
+                material.frost.as_deref().expect("checked by caller"),
+                &material.plan,
+            ),
+            _ => unreachable!("non-material step in frost batch"),
+        }
+    };
 
     let needs_blur = |plan: &FrostPlan| plan.radius[0] > 0.0 || plan.radius[1] > 0.0;
     let direct_blur = |plan: &FrostPlan| needs_blur(plan) && is_full_res(plan);
-    let any_downsample = batch.iter().any(|&(_, plan)| !direct_blur(plan));
-    let any_direct_blur = batch.iter().any(|&(_, plan)| direct_blur(plan));
-    let any_indirect_blur = batch
-        .iter()
-        .any(|&(_, plan)| needs_blur(plan) && !direct_blur(plan));
+    let any_downsample = batch.iter().any(|&index| !direct_blur(item(index).1));
+    let any_direct_blur = batch.iter().any(|&index| direct_blur(item(index).1));
+    let any_indirect_blur = batch.iter().any(|&index| {
+        let plan = item(index).1;
+        needs_blur(plan) && !direct_blur(plan)
+    });
     let any_blur = any_direct_blur || any_indirect_blur;
 
     // Stage 1: transition target -> SAMPLED once; non-direct frost tiles ->
     // ATTACHMENT, and direct full-res blur frost scratches -> ATTACHMENT.
-    let mut barriers = Vec::with_capacity(batch.len() * 2 + 1);
+    barriers.clear();
+    barriers.reserve(batch.len() * 2 + 1);
     barriers.push(barrier(target.image, ATTACHMENT, SAMPLED));
-    for &(frost, plan) in batch {
+    for &index in batch {
+        let (frost, plan) = item(index);
         if direct_blur(plan) {
             barriers.push(barrier(frost.scratch.image, DISCARDED, ATTACHMENT));
         } else {
@@ -348,14 +361,16 @@ pub(super) unsafe fn record_batch(
         }
     }
     // SAFETY: upheld by caller.
-    unsafe { image_barriers(d, command, &barriers) };
+    unsafe { image_barriers(d, command, barriers.as_slice()) };
 
     if any_downsample {
+        let downsample = gpu.pipeline(Program::Downsample, FROST_FORMAT)?;
         // Downsample directly from target into each frost's final-level tile.
         // SAFETY: upheld by the caller.
         unsafe {
             d.cmd_bind_pipeline(command, vk::PipelineBindPoint::GRAPHICS, downsample);
-            for &(frost, plan) in batch {
+            for &index in batch {
+                let (frost, plan) = item(index);
                 if direct_blur(plan) {
                     continue;
                 }
@@ -379,7 +394,8 @@ pub(super) unsafe fn record_batch(
         // SAFETY: upheld by the caller.
         unsafe {
             d.cmd_bind_pipeline(command, vk::PipelineBindPoint::GRAPHICS, blur.unwrap());
-            for &(frost, plan) in batch {
+            for &index in batch {
+                let (frost, plan) = item(index);
                 if !direct_blur(plan) {
                     continue;
                 }
@@ -401,11 +417,12 @@ pub(super) unsafe fn record_batch(
     if !any_blur {
         barriers.clear();
         barriers.push(barrier(target.image, SAMPLED, ATTACHMENT));
-        for &(frost, _) in batch {
+        for &index in batch {
+            let (frost, _) = item(index);
             barriers.push(barrier(frost.tile.image, ATTACHMENT, SAMPLED));
         }
         // SAFETY: upheld by caller.
-        unsafe { image_barriers(d, command, &barriers) };
+        unsafe { image_barriers(d, command, barriers.as_slice()) };
         return Ok(());
     }
 
@@ -415,7 +432,8 @@ pub(super) unsafe fn record_batch(
         // and indirect blurred scratches -> ATTACHMENT.
         barriers.clear();
         barriers.push(barrier(target.image, SAMPLED, ATTACHMENT));
-        for &(frost, plan) in batch {
+        for &index in batch {
+            let (frost, plan) = item(index);
             if direct_blur(plan) {
                 continue;
             }
@@ -426,12 +444,13 @@ pub(super) unsafe fn record_batch(
         }
         // SAFETY: upheld by the caller.
         unsafe {
-            image_barriers(d, command, &barriers);
+            image_barriers(d, command, barriers.as_slice());
             if !any_direct_blur {
                 d.cmd_bind_pipeline(command, vk::PipelineBindPoint::GRAPHICS, blur);
             }
             // Stage 3: horizontal Gaussian blur (tile -> scratch) for indirect blurred frosts.
-            for &(frost, plan) in batch {
+            for &index in batch {
+                let (frost, plan) = item(index);
                 if !needs_blur(plan) || direct_blur(plan) {
                     continue;
                 }
@@ -458,7 +477,8 @@ pub(super) unsafe fn record_batch(
 
         // Stage 4: all blurred scratches -> SAMPLED, tiles -> ATTACHMENT for vertical pass.
         barriers.clear();
-        for &(frost, plan) in batch {
+        for &index in batch {
+            let (frost, plan) = item(index);
             if !needs_blur(plan) {
                 continue;
             }
@@ -471,13 +491,14 @@ pub(super) unsafe fn record_batch(
             barriers.push(barrier(frost.tile.image, tile_from, ATTACHMENT));
         }
         // SAFETY: upheld by caller.
-        unsafe { image_barriers(d, command, &barriers) };
+        unsafe { image_barriers(d, command, barriers.as_slice()) };
     } else {
         // Every blurred frost ran horizontal blur directly from target: return
         // target -> ATTACHMENT and prepare vertical passes in one barrier.
         barriers.clear();
         barriers.push(barrier(target.image, SAMPLED, ATTACHMENT));
-        for &(frost, plan) in batch {
+        for &index in batch {
+            let (frost, plan) = item(index);
             if direct_blur(plan) {
                 barriers.push(barrier(frost.scratch.image, ATTACHMENT, SAMPLED));
                 barriers.push(barrier(frost.tile.image, DISCARDED, ATTACHMENT));
@@ -486,13 +507,14 @@ pub(super) unsafe fn record_batch(
             }
         }
         // SAFETY: upheld by caller.
-        unsafe { image_barriers(d, command, &barriers) };
+        unsafe { image_barriers(d, command, barriers.as_slice()) };
     }
 
     // Vertical Gaussian blur (scratch -> tile) for all blurred frosts.
     // SAFETY: upheld by caller.
     unsafe {
-        for &(frost, plan) in batch {
+        for &index in batch {
+            let (frost, plan) = item(index);
             if !needs_blur(plan) {
                 continue;
             }
@@ -519,13 +541,14 @@ pub(super) unsafe fn record_batch(
 
     // Final stage: blurred tiles -> SAMPLED for glass draws.
     barriers.clear();
-    for &(frost, plan) in batch {
+    for &index in batch {
+        let (frost, plan) = item(index);
         if !needs_blur(plan) {
             continue;
         }
         barriers.push(barrier(frost.tile.image, ATTACHMENT, SAMPLED));
     }
     // SAFETY: upheld by caller.
-    unsafe { image_barriers(d, command, &barriers) };
+    unsafe { image_barriers(d, command, barriers.as_slice()) };
     Ok(())
 }

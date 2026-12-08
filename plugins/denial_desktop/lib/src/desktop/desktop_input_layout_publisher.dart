@@ -63,7 +63,8 @@ class _DesktopInputLayoutPublisherState
           state.desk.layerSurfaces,
           state.windowSnapshotSequence,
           state.edgePanelVisible,
-          state.edgePanelDragProgress,
+          state.edgePanelEngaged,
+          state.edgePanelDragActive,
           state.oskShortcuts,
           state.launchTransitionActive,
         ),
@@ -192,7 +193,9 @@ class _DesktopInputLayoutPublisherState
               !shell.launchTransitionActive &&
               !deckActive,
           visible: !deckActive && shell.edgePanelVisible,
-          progress: deckActive ? 0 : shell.edgePanelDragProgress,
+          progress: deckActive
+              ? 0.0
+              : ref.read(referenceShellProvider.notifier).edgePanelProgress,
           shortcuts: shell.oskShortcuts,
         ),
         panelSwipes: panelSwipes,

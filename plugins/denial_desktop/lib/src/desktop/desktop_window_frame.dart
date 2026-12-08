@@ -24,6 +24,7 @@ import '../widgets/desktop_window_reveal.dart';
 import 'desktop_held_pets.dart';
 import 'desktop_overview_preview_interaction.dart';
 import 'desktop_pixel_alignment.dart';
+import 'desktop_scene_selection.dart';
 import 'desktop_texture_resize.dart';
 import 'desktop_widget_transition.dart';
 import 'desktop_window_coordinator.dart';
@@ -187,6 +188,7 @@ class DesktopClosingWindowFrame extends ConsumerWidget {
               active: false,
               maximized: closing.maximized,
               interactive: false,
+              watchLiveTitle: false,
               margins: closing.frameMargins,
               scale: DesktopMetrics.shellScaleOf(closing.window.monitorId),
               child: content,
@@ -277,11 +279,15 @@ class DesktopWindowFrame extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final window =
-        ref.watch(
-          referenceShellProvider.select(
-            (state) => state.desk.windowByObjectId(this.window.objectId),
-          ),
-        ) ??
+        ref
+            .watch(
+              referenceShellProvider.select(
+                (state) => DesktopSceneWindow(
+                  state.desk.windowByObjectId(this.window.objectId),
+                ),
+              ),
+            )
+            .window ??
         this.window;
     final liveGeometry = ref.watch(
       desktopWorkspaceProvider.select((state) {
@@ -503,7 +509,8 @@ class DesktopWindowFrame extends ConsumerWidget {
                         outset: drawsServerFrame
                             ? DesktopWindowShadowPainter.shadowOutset
                             : 0,
-                        child: DesktopOverviewPreviewInteraction(
+                        child: _DesktopOverviewPreviewFrame(
+                          window: window,
                           compositorRoutesInput: !window.isLocalFlutter,
                           shellFrameMargins: pluginFrame == null || transformed
                               ? null
@@ -516,13 +523,6 @@ class DesktopWindowFrame extends ConsumerWidget {
                           previewScale: transformed
                               ? desktopPreviewScale(frame, placement.frame)
                               : 1.0,
-                          label: desktopWidget
-                              ? context.l10n.desktopRestoreWindow(
-                                  localizedWindowTitle(context, window),
-                                )
-                              : context.l10n.desktopActivateWindow(
-                                  localizedWindowTitle(context, window),
-                                ),
                           onTap: onOverviewTap,
                           onClose: onOverviewClose,
                           onDragStart: onOverviewDragStart,
@@ -606,6 +606,87 @@ class DesktopWindowFrame extends ConsumerWidget {
           ),
         ),
       ),
+    );
+  }
+}
+
+/// Supplies the live localized semantics label to
+/// [DesktopOverviewPreviewInteraction] so title-only updates do not rebuild
+/// [DesktopWindowFrame] or its window content subtree.
+class _DesktopOverviewPreviewFrame extends ConsumerWidget {
+  const _DesktopOverviewPreviewFrame({
+    required this.window,
+    required this.compositorRoutesInput,
+    required this.shellFrameMargins,
+    required this.overviewActive,
+    required this.overview,
+    required this.desktopWidget,
+    required this.dragging,
+    required this.selected,
+    required this.previewScale,
+    required this.onTap,
+    required this.onClose,
+    required this.onDragStart,
+    required this.onDragUpdate,
+    required this.onDragEnd,
+    required this.onDragCancel,
+    required this.child,
+  });
+
+  final DenialWindow window;
+  final bool compositorRoutesInput;
+  final EdgeInsets? shellFrameMargins;
+  final bool overviewActive;
+  final bool overview;
+  final bool desktopWidget;
+  final bool dragging;
+  final bool selected;
+  final double previewScale;
+  final VoidCallback onTap;
+  final VoidCallback onClose;
+  final VoidCallback onDragStart;
+  final ValueChanged<Offset> onDragUpdate;
+  final VoidCallback onDragEnd;
+  final VoidCallback onDragCancel;
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final interactive =
+        (overviewActive && overview) || (!overviewActive && desktopWidget);
+    final liveTitle = interactive
+        ? ref.watch(
+            referenceShellProvider.select(
+              (state) => state.desk.windowByObjectId(window.objectId)?.title,
+            ),
+          )
+        : null;
+    final trimmed = (liveTitle ?? window.title).trim();
+    final title = trimmed.isNotEmpty
+        ? trimmed
+        : window.appId.trim().isNotEmpty
+        ? window.appId.trim()
+        : context.l10n.windowUntitled(window.windowId);
+    final label = desktopWidget
+        ? context.l10n.desktopRestoreWindow(title)
+        : context.l10n.desktopActivateWindow(title);
+    return DesktopOverviewPreviewInteraction(
+      compositorRoutesInput: compositorRoutesInput,
+      shellFrameMargins: shellFrameMargins,
+      overviewActive: overviewActive,
+      overview: overview,
+      desktopWidget: desktopWidget,
+      dragging: dragging,
+      selected: selected,
+      previewScale: previewScale,
+      label: label,
+      onTap: onTap,
+      onClose: onClose,
+      onDragStart: onDragStart,
+      onDragUpdate: onDragUpdate,
+      onDragEnd: onDragEnd,
+      onDragCancel: onDragCancel,
+      child: child,
     );
   }
 }

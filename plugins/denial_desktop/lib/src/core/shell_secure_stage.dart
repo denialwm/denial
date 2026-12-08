@@ -340,6 +340,7 @@ class _UnlockVerticalStack extends StatelessWidget {
       builder: (context, constraints) {
         final slide = Motion.sessionTransitionCurve.transform(unit(progress));
         final currentLockLayer = lockLayer;
+        final offstage = currentLockLayer != null && slide <= 0 && !lockingDark;
         return ClipRect(
           child: Stack(
             fit: StackFit.expand,
@@ -352,18 +353,20 @@ class _UnlockVerticalStack extends StatelessWidget {
                 child: IgnorePointer(
                   ignoring: currentLockLayer != null,
                   // At rest behind the lock the stage is a full output below
-                  // the screen. Keep its state and layout, but do not paint
-                  // the wallpaper, scene and chrome nobody can see.
+                  // the screen. Keep its state and layout, but do not paint or
+                  // tick the wallpaper, scene and chrome nobody can see.
                   child: Offstage(
-                    offstage:
-                        currentLockLayer != null && slide <= 0 && !lockingDark,
-                    child: Stack(
-                      fit: StackFit.expand,
-                      children: [
-                        if (currentLockLayer != null) backdrop,
-                        scene,
-                        chrome,
-                      ],
+                    offstage: offstage,
+                    child: TickerMode(
+                      enabled: !offstage,
+                      child: Stack(
+                        fit: StackFit.expand,
+                        children: [
+                          if (currentLockLayer != null) backdrop,
+                          scene,
+                          chrome,
+                        ],
+                      ),
                     ),
                   ),
                 ),

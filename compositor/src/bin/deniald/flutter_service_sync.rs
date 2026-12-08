@@ -7,6 +7,7 @@ pub(super) fn synchronize_fingerprint_display_wake(
     scanouts: &[Scanout],
     scheduler: &output_scheduler::OutputScheduler,
     events: &mut RuntimeState,
+    now: Instant,
 ) {
     // Do not scan outputs or acquire the authentication mutex on unrelated
     // client/KMS wakes. Keep servicing every active unlock until it settles.
@@ -26,9 +27,7 @@ pub(super) fn synchronize_fingerprint_display_wake(
     let wake = events
         .authentication
         .as_ref()
-        .is_some_and(|authentication| {
-            authentication.advance_fingerprint_unlock(Instant::now(), outputs_ready)
-        });
+        .is_some_and(|authentication| authentication.advance_fingerprint_unlock(now, outputs_ready));
     if wake {
         events.fingerprint.authenticated_wake();
         events.note_user_activity();
@@ -222,8 +221,11 @@ pub(super) fn synchronize_system_control_events(
 }
 
 fn expire_system_control_waits(events: &mut RuntimeState) {
-    let now = Instant::now();
     let pending = events.control.system_waits.len();
+    if pending == 0 {
+        return;
+    }
+    let now = Instant::now();
     for _ in 0..pending {
         let Some(wait) = events.control.system_waits.pop_front() else {
             break;

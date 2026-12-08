@@ -2274,7 +2274,9 @@ fn conversions_are_waited_for_until_a_submission_succeeds() {
         super::ProducerWait::None
     ));
     // GLES converted a client.
-    super::lock(&composer.converts).unwaited = true;
+    composer
+        .has_unwaited_conversions
+        .store(true, std::sync::atomic::Ordering::Release);
     assert!(matches!(
         composer.producer_wait(),
         super::ProducerWait::Fresh
@@ -2285,14 +2287,22 @@ fn conversions_are_waited_for_until_a_submission_succeeds() {
             .submit(&mut empty_staged(-1), 2, NO_DAMAGE, None)
             .is_err()
     );
-    assert!(super::lock(&composer.converts).unwaited);
+    assert!(
+        composer
+            .has_unwaited_conversions
+            .load(std::sync::atomic::Ordering::Acquire)
+    );
     let submitted = composer
         .submit(&mut empty_staged(-1), 1, NO_DAMAGE, None)
         .expect("frame");
     if let Some(completion) = submitted.completion {
         assert!(wait_fd(completion.as_fd(), 5000));
     }
-    assert!(!super::lock(&composer.converts).unwaited);
+    assert!(
+        !composer
+            .has_unwaited_conversions
+            .load(std::sync::atomic::Ordering::Acquire)
+    );
     assert!(matches!(
         composer.producer_wait(),
         super::ProducerWait::None
@@ -4378,6 +4388,7 @@ fn op_golden_differential_and_timing() {
                     &[],
                     &[],
                     &[],
+                    None,
                     &clips,
                     &edges,
                     &shapes,

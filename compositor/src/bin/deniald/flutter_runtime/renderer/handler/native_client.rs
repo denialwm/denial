@@ -7,6 +7,55 @@ use super::super::super::native_window_gl::{NativeWindowGl, NativeWindowInput};
 use super::*;
 use denial_stagecraft::native_window_pool::{NativeWindowPool, NativeWindowStorage};
 
+/// Matches `MAX_NATIVE_WINDOW_LAYERS` in `native_window.rs` so ordinary
+/// snapshots avoid heap allocations for temporary layer arrays.
+const MAX_STACK_LAYERS: usize = 32;
+/// Matches `stagecraft`'s `record::DRAW_LAYERS`: native windows with at most
+/// this many drawn layers draw directly in Vulkan without `merged_image`.
+const LAYERED_DRAW_LIMIT: usize = 4;
+
+fn rect_contains(outer: ClientRect, inner: ClientRect) -> bool {
+    outer.x <= inner.x
+        && outer.y <= inner.y
+        && outer.x + outer.width >= inner.x + inner.width
+        && outer.y + outer.height >= inner.y + inner.height
+}
+
+/// Computes per-layer visibility into `drawn[..layers.len()]` on the stack,
+/// returning `(drawn_count, last_drawn_index)`.
+fn compute_drawn_stack(
+    layers: &[NativeWindowLayer],
+    current: &[bool],
+    drawn: &mut [bool],
+) -> (usize, usize) {
+    let mut covers = [ClientRect {
+        x: 0.0,
+        y: 0.0,
+        width: 0.0,
+        height: 0.0,
+    }; MAX_STACK_LAYERS];
+    let mut cover_count = 0usize;
+    let mut drawn_count = 0usize;
+    let mut drawn_index = 0usize;
+    for (index, layer) in layers.iter().enumerate().rev() {
+        if !current[index]
+            || covers[..cover_count]
+                .iter()
+                .any(|&cover| rect_contains(cover, layer.visible))
+        {
+            continue;
+        }
+        drawn[index] = true;
+        drawn_count += 1;
+        drawn_index = index;
+        if layer.opaque && layer.opacity == 1.0 && cover_count < MAX_STACK_LAYERS {
+            covers[cover_count] = layer.visible;
+            cover_count += 1;
+        }
+    }
+    (drawn_count, drawn_index)
+}
+
 #[derive(Clone)]
 enum PixelIdentity {
     Dmabuf(Dmabuf, u64),
@@ -340,9 +389,24 @@ impl FlutterGlHandler {
         if !refresh && let Some(snapshot) = &state.pending_cursor_inputs {
             return Some(snapshot.clone());
         }
+        let include_histories = state
+            .registry
+            .get(crate::flutter_runtime::cursor_scene::TEXTURE)
+            .is_some_and(|plan| {
+                !matches!(
+                    plan.plan.layers.as_slice(),
+                    [layer]
+                        if layer.transform == 0
+                            && layer.opacity == 1.0
+                            && layer.destination == plan.plan.canvas
+                )
+            });
         drop(state);
         let snapshot = self
-            .snapshot_inputs(crate::flutter_runtime::cursor_scene::TEXTURE)
+            .snapshot_inputs(
+                crate::flutter_runtime::cursor_scene::TEXTURE,
+                include_histories,
+            )
             .map(Arc::new);
         state = lock(&self.native_clients);
         state.pending_cursor_inputs = snapshot.clone();
@@ -541,19 +605,141 @@ impl FlutterGlHandler {
     /// then and is not drawn, as in the surface tree. A buffer older than
     /// the plan is drawn as its own commit placed it. Either way the layers
     /// it does not cover are drawn.
-    fn native_snapshot(&self, texture_id: i64) -> Option<NativeSnapshot> {
+    fn native_snapshot(&self, texture_id: i64, include_histories: bool) -> Option<NativeSnapshot> {
         if texture_id == crate::flutter_runtime::cursor_scene::TEXTURE {
             return lock(&self.native_clients)
                 .cursor_snapshot
                 .as_deref()
                 .cloned();
         }
-        self.snapshot_inputs(texture_id)
+        self.snapshot_inputs(texture_id, include_histories)
     }
 
-    fn snapshot_inputs(&self, texture_id: i64) -> Option<NativeSnapshot> {
+    fn snapshot_inputs(&self, texture_id: i64, include_histories: bool) -> Option<NativeSnapshot> {
         let plan = lock(&self.native_clients).registry.get(texture_id)?;
         let sources = lock(&self.external_texture_sources);
+        if let [layer] = plan.plan.layers.as_slice() {
+            let slot = sources
+                .get(&layer.texture_id)
+                .filter(|slot| slot.current.is_some());
+            let mut placed = None;
+            let drawn = match slot {
+                None => false,
+                // A hidden surface's transparent pixel: nothing to draw.
+                Some(slot)
+                    if slot
+                        .current
+                        .as_ref()
+                        .is_some_and(ExternalTextureSource::shows_nothing) =>
+                {
+                    false
+                }
+                Some(slot) => match slot
+                    .layer
+                    .filter(|placement| *placement != layer.placement())
+                {
+                    None => true,
+                    Some(placement) => placed
+                        .get_or_insert_with(|| plan.plan.clone())
+                        .place(0, placement),
+                },
+            };
+            let source = slot.and_then(|slot| slot.current.clone());
+            let drawn_slot = slot.filter(|_| drawn);
+            let presentations = vec![drawn_slot.map(|slot| slot.presentation)];
+            let mut inputs = Vec::new();
+            let mut covered = Vec::new();
+            let mut histories = Vec::new();
+            match (drawn_slot, source) {
+                (Some(slot), Some(source)) => {
+                    inputs.push((layer.texture_id, source));
+                    if include_histories {
+                        histories.push(slot.history.clone());
+                    }
+                }
+                (None, Some(source)) => covered.push((layer.texture_id, source)),
+                _ => {}
+            }
+            return Some(NativeSnapshot {
+                plan,
+                placed,
+                inputs,
+                covered,
+                presentations,
+                histories,
+            });
+        }
+        let count = plan.plan.layers.len();
+        if count <= MAX_STACK_LAYERS {
+            let mut slots: [Option<&ExternalTextureSlot>; MAX_STACK_LAYERS] =
+                [None; MAX_STACK_LAYERS];
+            let mut placed = None;
+            let mut current = [false; MAX_STACK_LAYERS];
+            for (index, layer) in plan.plan.layers.iter().enumerate() {
+                let slot = sources
+                    .get(&layer.texture_id)
+                    .filter(|slot| slot.current.is_some());
+                slots[index] = slot;
+                current[index] = match slot {
+                    None => false,
+                    // A hidden surface's transparent pixel: nothing to draw.
+                    Some(slot)
+                        if slot
+                            .current
+                            .as_ref()
+                            .is_some_and(ExternalTextureSource::shows_nothing) =>
+                    {
+                        false
+                    }
+                    Some(slot) => match slot
+                        .layer
+                        .filter(|placement| *placement != layer.placement())
+                    {
+                        None => true,
+                        Some(placement) => placed
+                            .get_or_insert_with(|| plan.plan.clone())
+                            .place(index, placement),
+                    },
+                };
+            }
+            let mut drawn = [false; MAX_STACK_LAYERS];
+            let shown_layers = &placed.as_ref().unwrap_or(&plan.plan).layers;
+            let (drawn_count, _) =
+                compute_drawn_stack(shown_layers, &current[..count], &mut drawn[..count]);
+            let mut inputs = Vec::with_capacity(drawn_count);
+            let mut covered = Vec::new();
+            let mut presentations = Vec::with_capacity(count);
+            let mut histories = if include_histories {
+                Vec::with_capacity(drawn_count)
+            } else {
+                Vec::new()
+            };
+            for index in 0..count {
+                let layer = &plan.plan.layers[index];
+                let slot = slots[index];
+                let source = slot.and_then(|slot| slot.current.clone());
+                let drawn_slot = slot.filter(|_| drawn[index]);
+                presentations.push(drawn_slot.map(|slot| slot.presentation));
+                match (drawn_slot, source) {
+                    (Some(slot), Some(source)) => {
+                        inputs.push((layer.texture_id, source));
+                        if include_histories {
+                            histories.push(slot.history.clone());
+                        }
+                    }
+                    (None, Some(source)) => covered.push((layer.texture_id, source)),
+                    _ => {}
+                }
+            }
+            return Some(NativeSnapshot {
+                plan,
+                placed,
+                inputs,
+                covered,
+                presentations,
+                histories,
+            });
+        }
         let slots = plan
             .plan
             .layers
@@ -593,7 +779,11 @@ impl FlutterGlHandler {
         let mut inputs = Vec::with_capacity(plan.plan.layers.len());
         let mut covered = Vec::new();
         let mut presentations = Vec::with_capacity(plan.plan.layers.len());
-        let mut histories = Vec::with_capacity(plan.plan.layers.len());
+        let mut histories = if include_histories {
+            Vec::with_capacity(plan.plan.layers.len())
+        } else {
+            Vec::new()
+        };
         for ((layer, slot), drawn) in plan.plan.layers.iter().zip(slots).zip(drawn) {
             let source = slot.and_then(|slot| slot.current.clone());
             let slot = slot.filter(|_| drawn);
@@ -601,7 +791,9 @@ impl FlutterGlHandler {
             match (slot, source) {
                 (Some(slot), Some(source)) => {
                     inputs.push((layer.texture_id, source));
-                    histories.push(slot.history.clone());
+                    if include_histories {
+                        histories.push(slot.history.clone());
+                    }
                 }
                 (None, Some(source)) => covered.push((layer.texture_id, source)),
                 _ => {}
@@ -623,7 +815,7 @@ impl FlutterGlHandler {
         texture_id: i64,
         bounds: denial_flutter_engine::scene::Rect,
     ) -> Result<super::stagecraft::Client, super::stagecraft::Decline> {
-        use super::stagecraft::{Client, MergedClient, MergedLayer, Placement, SampledClient};
+        use super::stagecraft::{Client, Placement, SampledClient};
         let cursor = texture_id == crate::flutter_runtime::cursor_scene::TEXTURE;
         if cursor && let Some((id, source, presentation)) = self.direct_cursor() {
             let size = match &source {
@@ -677,14 +869,198 @@ impl FlutterGlHandler {
                 None => Client::Omitted(sampled),
             });
         }
-        let placement = cursor.then(|| self.cursor_placement()).flatten();
-        if cursor && placement.is_none() {
+        if !cursor {
+            return self.composer_merged_window(texture_id, bounds);
+        }
+        let placement = self.cursor_placement();
+        if placement.is_none() {
             return Ok(Client::Missing);
         }
         let snapshot = self
-            .native_snapshot(texture_id)
+            .native_snapshot(texture_id, true)
             .ok_or("native window plan")?;
-        if !cursor && let Some((input, source)) = snapshot.direct() {
+        self.composer_merged_from_snapshot(texture_id, bounds, placement, snapshot)
+    }
+
+    fn composer_merged_window(
+        &self,
+        texture_id: i64,
+        bounds: denial_flutter_engine::scene::Rect,
+    ) -> Result<super::stagecraft::Client, super::stagecraft::Decline> {
+        use super::stagecraft::{Client, MergedClient, MergedLayer, Placement, SampledClient};
+        let plan = lock(&self.native_clients)
+            .registry
+            .get(texture_id)
+            .ok_or("native window plan")?;
+        let count = plan.plan.layers.len();
+        if count <= MAX_STACK_LAYERS {
+            let sources = lock(&self.external_texture_sources);
+            let mut slots: [Option<&ExternalTextureSlot>; MAX_STACK_LAYERS] =
+                [None; MAX_STACK_LAYERS];
+            let mut placed = None;
+            let mut current = [false; MAX_STACK_LAYERS];
+            for (index, layer) in plan.plan.layers.iter().enumerate() {
+                let slot = sources
+                    .get(&layer.texture_id)
+                    .filter(|slot| slot.current.is_some());
+                slots[index] = slot;
+                current[index] = match slot {
+                    None => false,
+                    // A hidden surface's transparent pixel: nothing to draw.
+                    Some(slot)
+                        if slot
+                            .current
+                            .as_ref()
+                            .is_some_and(ExternalTextureSource::shows_nothing) =>
+                    {
+                        false
+                    }
+                    Some(slot) => match slot
+                        .layer
+                        .filter(|placement| *placement != layer.placement())
+                    {
+                        None => true,
+                        Some(placement) => placed
+                            .get_or_insert_with(|| plan.plan.clone())
+                            .place(index, placement),
+                    },
+                };
+            }
+            let shown = placed.as_ref().unwrap_or(&plan.plan);
+            let mut drawn = [false; MAX_STACK_LAYERS];
+            let (drawn_count, drawn_index) =
+                compute_drawn_stack(&shown.layers, &current[..count], &mut drawn[..count]);
+            if drawn_count == 1
+                && let Some(slot) = slots[drawn_index]
+                && let Some(source) = slot.current.as_ref()
+                && {
+                    let (width, height) = source.pixel_size();
+                    shown.fills_window(drawn_index, &slot.presentation, [width, height])
+                }
+            {
+                let input = shown.layers[drawn_index].texture_id;
+                let source = source.clone();
+                let mut covered = Vec::new();
+                for index in 0..count {
+                    if !drawn[index]
+                        && let Some(slot) = slots[index]
+                        && let Some(covered_source) = slot.current.as_ref()
+                    {
+                        covered.push(NativeInputSample {
+                            texture_id: shown.layers[index].texture_id,
+                            generation: covered_source.generation(),
+                            feedback: covered_source.feedback(),
+                        });
+                    }
+                }
+                drop(sources);
+                // Nothing reads the buffers it covers: they are shown as far as
+                // they can be.
+                self.finish_native_samples(covered);
+                let grade = self.composer_grade(texture_id, &source);
+                return self.composer_sampled(input, source, None, grade, bounds);
+            }
+            let scene = crate::output_color::scene_encoding();
+            let size = (shown.width, shown.height);
+            let needs_history = !self.composer_layered || drawn_count > LAYERED_DRAW_LIMIT;
+            let mut layers = Vec::with_capacity(drawn_count);
+            let mut unseen = Vec::new();
+            for index in 0..count {
+                let Some(slot) = slots[index] else {
+                    continue;
+                };
+                let Some(source) = slot.current.clone() else {
+                    continue;
+                };
+                let layer = &shown.layers[index];
+                if !drawn[index] {
+                    // A covered layer waits for no sample: its buffer counts as shown.
+                    unseen.push(SampledClient {
+                        texture_id: layer.texture_id,
+                        generation: source.generation(),
+                        source,
+                    });
+                    continue;
+                }
+                if !reproduces_presentation(&slot.presentation) {
+                    return Err("native window presentation");
+                }
+                let source_rect = layer.source;
+                let [x, y, width, height] = crate::wayland_frontend::canvas_rect_to_buffer(
+                    Some(&slot.presentation),
+                    [
+                        source_rect.x,
+                        source_rect.y,
+                        source_rect.width,
+                        source_rect.height,
+                    ],
+                );
+                let presented_layer = NativeWindowLayer {
+                    source: ClientRect::new(x, y, width, height)
+                        .ok_or("native window presentation")?,
+                    ..layer.clone()
+                };
+                if source.color().is_some_and(|color| {
+                    color.transform(scene).is_some() || color.alpha != Default::default()
+                }) {
+                    return Err("color conversion");
+                }
+                let buffer = match &source {
+                    ExternalTextureSource::Dmabuf { dmabuf, .. } => {
+                        [dmabuf.width() as u32, dmabuf.height() as u32]
+                    }
+                    ExternalTextureSource::Shm(frame) => [frame.width(), frame.height()],
+                };
+                let sampled = SampledClient {
+                    texture_id: layer.texture_id,
+                    generation: source.generation(),
+                    source,
+                };
+                // As the GLES pass: a layer it cannot place is not drawn, and
+                // its buffer still counts as shown.
+                let (Some(vertices), Some(limits)) = (
+                    shown.vertices(&presented_layer, buffer),
+                    presented_layer.sample_limits(buffer),
+                ) else {
+                    unseen.push(sampled);
+                    continue;
+                };
+                let [upper_left, upper_right, lower_left, lower_right] = vertices;
+                layers.push(MergedLayer {
+                    sampled,
+                    quad: [
+                        upper_left.position[0],
+                        upper_left.position[1],
+                        lower_right.position[0],
+                        lower_right.position[1],
+                    ],
+                    uv: [upper_left.uv, upper_right.uv, lower_left.uv],
+                    limits,
+                    opacity: presented_layer.opacity,
+                    history: if needs_history {
+                        slot.history.clone()
+                    } else {
+                        DamageHistory::default()
+                    },
+                });
+            }
+            drop(sources);
+            return Ok(Client::Merged {
+                placement: Placement::new(bounds, size, None).ok_or("native window placement")?,
+                merged: MergedClient {
+                    texture_id,
+                    app: self.texture_app(texture_id),
+                    size,
+                    layers,
+                    unseen,
+                },
+                look: self.app_look(texture_id),
+            });
+        }
+        let snapshot = self
+            .snapshot_inputs(texture_id, true)
+            .ok_or("native window plan")?;
+        if let Some((input, source)) = snapshot.direct() {
             let source = source.clone();
             // Nothing reads the buffers it covers: they are shown as far as
             // they can be.
@@ -692,6 +1068,17 @@ impl FlutterGlHandler {
             let grade = self.composer_grade(texture_id, &source);
             return self.composer_sampled(input, source, None, grade, bounds);
         }
+        self.composer_merged_from_snapshot(texture_id, bounds, None, snapshot)
+    }
+
+    fn composer_merged_from_snapshot(
+        &self,
+        texture_id: i64,
+        bounds: denial_flutter_engine::scene::Rect,
+        placement: Option<denial_flutter_engine::ExternalTexturePresentation>,
+        snapshot: NativeSnapshot,
+    ) -> Result<super::stagecraft::Client, super::stagecraft::Decline> {
+        use super::stagecraft::{Client, MergedClient, MergedLayer, Placement, SampledClient};
         // Layers that are not drawn are left out of both.
         let presented = snapshot
             .shown()
@@ -718,9 +1105,9 @@ impl FlutterGlHandler {
                 source,
             })
             .collect::<Vec<_>>();
-        for ((layer, (input_id, source)), history) in
-            presented.layers.iter().zip(inputs).zip(histories)
-        {
+        let mut histories = histories.into_iter();
+        for (layer, (input_id, source)) in presented.layers.iter().zip(inputs) {
+            let history = histories.next().unwrap_or_default();
             if source.color().is_some_and(|color| {
                 color.transform(scene).is_some() || color.alpha != Default::default()
             }) {
@@ -796,7 +1183,7 @@ impl FlutterGlHandler {
         {
             return None;
         }
-        let snapshot = self.native_snapshot(texture_id)?;
+        let snapshot = self.native_snapshot(texture_id, false)?;
         // A buffer sampled as it is takes the GL path, as the cursor's.
         if snapshot.direct().is_some() {
             return None;
@@ -870,7 +1257,7 @@ impl FlutterGlHandler {
         }
         // None: the window left native composition after this frame was
         // scheduled.
-        let snapshot = self.native_snapshot(texture_id)?;
+        let snapshot = self.native_snapshot(texture_id, false)?;
         if let Some((input, source)) = snapshot.direct()
             && let Some(mut prepared) = self.prepare_source_with_gl(input, source.clone())
         {
@@ -1040,10 +1427,32 @@ impl FlutterGlHandler {
             }
         }
     }
-    pub(super) fn finish_native_samples(&self, samples: Vec<NativeInputSample>) {
+    pub(super) fn finish_native_samples(&self, mut samples: Vec<NativeInputSample>) {
+        if samples.is_empty() {
+            return;
+        }
+        {
+            let mut sampled_feedback = None;
+            for sample in &mut samples {
+                if let Some(feedback) = sample.feedback.take().filter(|token| token.pending()) {
+                    let sampled =
+                        sampled_feedback.get_or_insert_with(|| lock(&self.raster_sampled_feedback));
+                    if !sampled.iter().any(|token| token.same(&feedback)) {
+                        sampled.push(feedback);
+                    }
+                }
+            }
+        }
+        let mut sources = lock(&self.external_texture_sources);
         for sample in samples {
-            self.record_sampled_feedback(sample.feedback);
-            self.mark_external_texture_sampled(sample.texture_id, sample.generation);
+            if let Some(slot) = sources.get_mut(&sample.texture_id)
+                && slot
+                    .current
+                    .as_ref()
+                    .is_some_and(|source| source.generation() == sample.generation)
+            {
+                slot.current_sampled = true;
+            }
         }
     }
 }

@@ -1222,10 +1222,24 @@ impl CompositorHandler for RuntimeState {
     fn commit(&mut self, surface: &WlSurface) {
         super::app_scale::convert_committed(surface);
         let synchronized = is_sync_subsurface(surface);
-        super::color_management::note_committed_color(
-            surface,
-            &self.frontend().toplevel_candidate_surface(surface),
-        );
+        let mut tree_root = surface.clone();
+        while let Some(parent) = get_parent(&tree_root) {
+            tree_root = parent;
+        }
+        let root_committed = tree_root == *surface;
+        let (window, owning_toplevel, toplevel_candidate) = {
+            let frontend = self.frontend();
+            if let Some(window) = frontend.window_for_root_surface(&tree_root) {
+                (Some(window), Some(tree_root.clone()), tree_root.clone())
+            } else {
+                let candidate = frontend.toplevel_candidate_for_tree_root(&tree_root);
+                let owning_toplevel = (candidate != tree_root
+                    && frontend.window_for_root_surface(&candidate).is_some())
+                .then(|| candidate.clone());
+                (None, owning_toplevel, candidate)
+            }
+        };
+        super::color_management::note_committed_color(surface, &toplevel_candidate);
         let buffer_update = with_states(surface, |states| {
             let mut attributes = states.cached_state.get::<SurfaceAttributes>();
             let current = attributes.current();
@@ -1398,72 +1412,74 @@ impl CompositorHandler for RuntimeState {
                     let commits = frontend.publish_cursor_surface_commits(cursor_root);
                     frontend.record_cursor_surface_commits(cursor_root, commits);
                 } else {
-                    published_surface_commits = Some(frontend.publish_surface_commits(surface));
+                    published_surface_commits = Some(
+                        frontend.publish_surface_commits_for_toplevel(
+                            surface,
+                            owning_toplevel.as_ref(),
+                        ),
+                    );
                 }
             }
-            let mut root = surface.clone();
-            while let Some(parent) = get_parent(&root) {
-                root = parent;
-            }
-            let root_committed = root == *surface;
-            let window = frontend.window_for_root_surface(&root);
-            if let Some(window) = window {
+            if let Some(ref window) = window {
                 let previous_content_geometry = window.geometry();
-                let previous_target_geometry = frontend.window_geometry_target(&window);
+                let previous_target_geometry = frontend.window_geometry_target(window);
                 // app_id, parent, constraints and explicit state requests are
                 // final for the XDG initial commit. Resolve placement here,
                 // immediately before the first configure. Normal toplevels
                 // retain only Denial's location intent and receive a zero-size
                 // configure so the client can reveal its own dimensions.
                 if root_committed {
-                    opened_away = frontend.open_by_rule(&window);
+                    opened_away = frontend.open_by_rule(window);
                 }
-                frontend.reconcile_window_layout(&window);
+                frontend.reconcile_window_layout(window);
                 if root_committed {
                     // After reconciliation: hints sent with the first buffer
                     // still decide whether the window tiles.
-                    let shown = !buffer_removed && frontend.buffered_surfaces.contains(&root.id());
-                    if let Some(record) = frontend.ensure_window_record_for_surface(&root.id()) {
+                    let shown =
+                        !buffer_removed && frontend.buffered_surfaces.contains(&tree_root.id());
+                    if let Some(record) =
+                        frontend.ensure_window_record_for_surface(&tree_root.id())
+                    {
                         record.shown = shown;
                     }
                 }
-                let restored = frontend.restore_xdg_window_placement(&window);
+                let restored = frontend.restore_xdg_window_placement(window);
                 if let Some((restored, target)) = restored {
                     restored_window_state = Some((window.clone(), restored, target));
                 }
                 window.on_commit();
                 if root_committed
                     && !buffer_removed
-                    && let Some(managed) = ManagedWindow::new(&window)
+                    && let Some(managed) = ManagedWindow::new(window)
                 {
                     // The latest coalesced size remains in Smithay's pending
                     // state until the preceding request reaches this commit.
                     managed.flush_pending_resize();
                 }
                 if frontend.mobile_shell
-                    && frontend.recorded_exact_window_geometry(&window).is_none()
+                    && frontend.recorded_exact_window_geometry(window).is_none()
                 {
-                    frontend.configure_mobile_window(&window);
+                    frontend.configure_mobile_window(window);
                 }
-                frontend.reconcile_committed_window_geometry(&window);
+                frontend.reconcile_committed_window_geometry(window);
                 if root_committed {
                     if buffer_removed {
-                        frontend.forget_xdg_transient_window_placement(&window);
+                        frontend.forget_xdg_transient_window_placement(window);
                     } else {
-                        frontend.reconcile_xdg_transient_window_placement(&window);
+                        frontend.reconcile_xdg_transient_window_placement(window);
                     }
                 }
-                let client_sized_target = frontend.reconcile_client_sized_window_placement(&window);
+                let client_sized_target = frontend.reconcile_client_sized_window_placement(window);
                 let auxiliary_toplevel_target =
-                    frontend.reconcile_initial_auxiliary_toplevel_placement(&window);
+                    frontend.reconcile_initial_auxiliary_toplevel_placement(window);
                 {
-                    let current_target_geometry = frontend.window_geometry_target(&window);
+                    let current_target_geometry = frontend.window_geometry_target(window);
                     if previous_target_geometry != current_target_geometry
                         || previous_content_geometry != window.geometry()
                         || first_buffer
                         || buffer_removed
                     {
-                        frontend.update_window_output_membership(&window);
+                        frontend.update_window_output_membership(window);
                     }
                     committed_window_metadata_changed |= previous_content_geometry
                         != window.geometry()
@@ -1472,27 +1488,34 @@ impl CompositorHandler for RuntimeState {
                 }
                 if root_committed {
                     if buffer_removed {
-                        frontend.remove_foreign_toplevel(&root);
+                        frontend.remove_foreign_toplevel(&tree_root);
                     } else {
                         if first_buffer {
-                            frontend.announce_foreign_toplevel(&window);
-                        } else {
-                            frontend.update_foreign_toplevel(&window);
+                            frontend.announce_foreign_toplevel(window);
                         }
-                        frontend.refresh_image_copy_constraints_if_changed();
+                        if frontend.has_image_copy_sessions() {
+                            frontend.refresh_image_copy_constraints_if_changed();
+                        }
                     }
                 }
                 if let Some(target) = client_sized_target {
                     client_sized_window_state = Some((window.clone(), target));
                 }
                 if let Some(target) = auxiliary_toplevel_target {
-                    auxiliary_toplevel_state = Some((window, target));
+                    auxiliary_toplevel_state = Some((window.clone(), target));
                 }
             }
         }
-        let owning_toplevel = frontend.owning_toplevel_surface(surface);
-        let owning_layer = frontend.layer_root_surface(surface).map(|(root, _)| root);
-        let input_method_popup = frontend.input_method.popup_root_surface(surface);
+        let (owning_layer, input_method_popup) = if owning_toplevel.is_some() {
+            (None, None)
+        } else {
+            let owning_layer = frontend.layer_root_for_candidate(&toplevel_candidate);
+            let input_method_popup = owning_layer
+                .is_none()
+                .then(|| frontend.input_method.popup_root_surface(surface))
+                .flatten();
+            (owning_layer, input_method_popup)
+        };
         if has_frame_callbacks {
             // A client cursor's scheduling contract is independent of
             // whether policy currently lets Flutter display its artwork.
@@ -1506,7 +1529,7 @@ impl CompositorHandler for RuntimeState {
                 frontend
                     .pending_cursor_frame_callback_roots
                     .insert(cursor_root.id());
-            } else if let Some(layer_root) = owning_layer.as_ref() {
+            } else if let Some((layer_root, _)) = owning_layer.as_ref() {
                 frontend
                     .pending_layer_frame_callback_roots
                     .insert(layer_root.id());
@@ -1515,10 +1538,7 @@ impl CompositorHandler for RuntimeState {
                     .pending_input_method_frame_callbacks
                     .insert(popup_root.id());
             } else {
-                let owner = owning_toplevel
-                    .as_ref()
-                    .cloned()
-                    .unwrap_or_else(|| frontend.toplevel_candidate_surface(surface));
+                let owner = owning_toplevel.as_ref().unwrap_or(&toplevel_candidate);
                 frontend.queue_window_frame_callbacks(owner.id());
             }
         }
@@ -1532,8 +1552,16 @@ impl CompositorHandler for RuntimeState {
             has_published_owner,
             published_visual_update,
         );
-        handle_xdg_commit(&mut frontend.popups, &frontend.space, surface);
-        let layer_geometry_changed = frontend.commit_layer_surface(surface);
+        handle_xdg_commit(
+            &mut frontend.popups,
+            root_committed.then_some(window.as_ref()).flatten(),
+            surface,
+        );
+        let layer_geometry_changed = if let Some((layer_root, output_id)) = owning_layer.as_ref() {
+            frontend.commit_layer_surface(surface, layer_root, *output_id)
+        } else {
+            false
+        };
         if let Some(opened) = opened_away {
             super::window_rules::settle(self, opened);
         }
@@ -1620,13 +1648,12 @@ impl CompositorHandler for RuntimeState {
 }
 
 impl BufferHandler for RuntimeState {
-    fn buffer_destroyed(&mut self, _buffer: &wl_buffer::WlBuffer) {
+    fn buffer_destroyed(&mut self, buffer: &wl_buffer::WlBuffer) {
         // Clients may destroy a buffer once it is released, including SHM
         // buffers that deniald releases right after snapshotting them. The
-        // surface keeps those contents, so it stays buffered. Republishing
-        // the scene also drops the renderer's binding of a destroyed dma-buf.
-        self.scene_sync.mark_dirty();
-        self.frontend_mut().buffer_destroyed();
+        // surface keeps those contents, so it stays buffered.
+        let is_dmabuf = get_dmabuf(buffer).is_ok();
+        self.frontend_mut().buffer_destroyed(is_dmabuf);
     }
 }
 
@@ -2496,16 +2523,12 @@ impl XdgDecorationHandler for RuntimeState {
     }
 }
 
-fn handle_xdg_commit(popups: &mut PopupManager, space: &Space<Window>, surface: &WlSurface) {
-    if let Some(window) = space
-        .elements()
-        .find(|window| {
-            window
-                .toplevel()
-                .is_some_and(|top| top.wl_surface() == surface)
-        })
-        .cloned()
-    {
+fn handle_xdg_commit(
+    popups: &mut PopupManager,
+    root_window: Option<&Window>,
+    surface: &WlSurface,
+) {
+    if let Some(toplevel) = root_window.and_then(Window::toplevel) {
         let initial_configure_sent = with_states(surface, |states| {
             states
                 .data_map
@@ -2516,10 +2539,7 @@ fn handle_xdg_commit(popups: &mut PopupManager, space: &Space<Window>, surface: 
                 .initial_configure_sent
         });
         if !initial_configure_sent {
-            window
-                .toplevel()
-                .expect("XDG window without toplevel")
-                .send_configure();
+            toplevel.send_configure();
         }
     }
 

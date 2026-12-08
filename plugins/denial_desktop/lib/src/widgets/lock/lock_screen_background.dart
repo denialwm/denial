@@ -33,6 +33,7 @@ class _LockBackdrop extends ConsumerWidget {
                     ? 'lock-wallpaper-blur'
                     : 'lock-wallpaper-blur-${output.monitorId}',
               ),
+              enabled: settings.blurRadius > 0,
               imageFilter: ImageFilter.blur(
                 sigmaX: settings.blurRadius,
                 sigmaY: settings.blurRadius,
@@ -663,18 +664,54 @@ class _LockDepthForegroundState extends ConsumerState<_LockDepthForeground> {
   ui.Image? _source;
   ui.Image? _mask;
   (double, Size)? _maskKey;
+  ui.Image? _shaderMask;
+  (double, double, double)? _shaderKey;
+  ShaderCallback? _shaderCallback;
   int _generation = 0;
 
   @override
   void dispose() {
     _generation++;
+    _clearShader();
     _source?.dispose();
     _mask?.dispose();
     super.dispose();
   }
 
+  void _clearShader() {
+    _shaderMask = null;
+    _shaderKey = null;
+    _shaderCallback = null;
+  }
+
+  ShaderCallback _shaderCallbackFor(
+    ui.Image mask,
+    double cover,
+    double tx,
+    double ty,
+  ) {
+    final key = (cover, tx, ty);
+    final cached = _shaderCallback;
+    if (cached != null && identical(_shaderMask, mask) && _shaderKey == key) {
+      return cached;
+    }
+    final matrix = Matrix4.diagonal3Values(cover, cover, 1.0)
+      ..setTranslationRaw(tx, ty, 0.0);
+    final shader = ImageShader(
+      mask,
+      TileMode.clamp,
+      TileMode.clamp,
+      matrix.storage,
+      filterQuality: FilterQuality.medium,
+    );
+    _shaderMask = mask;
+    _shaderKey = key;
+    return _shaderCallback = (_) => shader;
+  }
+
   void _forget() {
     _generation++;
+    _clearShader();
     _source?.dispose();
     _mask?.dispose();
     _source = null;
@@ -731,8 +768,12 @@ class _LockDepthForegroundState extends ConsumerState<_LockDepthForeground> {
       return;
     }
     setState(() {
-      _mask?.dispose();
+      final previous = _mask;
       _mask = result;
+      if (identical(_shaderMask, previous)) {
+        _clearShader();
+      }
+      previous?.dispose();
     });
   }
 
@@ -801,23 +842,16 @@ class _LockDepthForegroundState extends ConsumerState<_LockDepthForeground> {
         if (mask == null) {
           return const SizedBox.shrink();
         }
-        final matrix = Matrix4.diagonal3Values(cover, cover, 1.0)
-          ..setTranslationRaw(
-            (size.width - source.width * cover) * (alignment.x + 1) / 2,
-            (size.height - source.height * cover) * (alignment.y + 1) / 2,
-            0.0,
-          );
+        final tx = (size.width - source.width * cover) * (alignment.x + 1) / 2;
+        final ty =
+            (size.height - source.height * cover) * (alignment.y + 1) / 2;
         return IgnorePointer(
-          child: ShaderMask(
-            blendMode: BlendMode.dstIn,
-            shaderCallback: (_) => ImageShader(
-              mask,
-              TileMode.clamp,
-              TileMode.clamp,
-              matrix.storage,
-              filterQuality: FilterQuality.medium,
+          child: RepaintBoundary(
+            child: ShaderMask(
+              blendMode: BlendMode.dstIn,
+              shaderCallback: _shaderCallbackFor(mask, cover, tx, ty),
+              child: const _LockBackdrop(),
             ),
-            child: const _LockBackdrop(),
           ),
         );
       },

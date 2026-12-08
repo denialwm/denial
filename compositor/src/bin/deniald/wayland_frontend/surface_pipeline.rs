@@ -549,16 +549,20 @@ impl WaylandFrontend {
             .collect()
     }
 
+    pub(super) fn toplevel_candidate_for_tree_root(&self, tree_root: &WlSurface) -> WlSurface {
+        self.popups
+            .find_popup(tree_root)
+            .and_then(|popup| find_popup_root_surface(&popup).ok())
+            .unwrap_or_else(|| tree_root.clone())
+    }
+
     pub(super) fn toplevel_candidate_surface(&self, surface: &WlSurface) -> WlSurface {
         let mut tree_root = surface.clone();
         while let Some(parent) = get_parent(&tree_root) {
             tree_root = parent;
         }
 
-        self.popups
-            .find_popup(&tree_root)
-            .and_then(|popup| find_popup_root_surface(&popup).ok())
-            .unwrap_or(tree_root)
+        self.toplevel_candidate_for_tree_root(&tree_root)
     }
 
     /// The output a surface is shown on: its window's or its layer's.
@@ -696,33 +700,51 @@ impl WaylandFrontend {
     }
 
     pub(super) fn publish_surface_commits(&mut self, root: &WlSurface) -> PublishedSurfaceCommits {
-        self.publish_surface_commits_inner(root, false)
+        self.publish_surface_commits_inner(root, false, None)
+    }
+
+    pub(super) fn publish_surface_commits_for_toplevel(
+        &mut self,
+        root: &WlSurface,
+        owning_toplevel: Option<&WlSurface>,
+    ) -> PublishedSurfaceCommits {
+        self.publish_surface_commits_inner(root, false, Some(owning_toplevel))
     }
 
     pub(super) fn publish_cursor_surface_commits(
         &mut self,
         root: &WlSurface,
     ) -> PublishedSurfaceCommits {
-        self.publish_surface_commits_inner(root, true)
+        self.publish_surface_commits_inner(root, true, Some(None))
     }
 
     fn publish_surface_commits_inner(
         &mut self,
         root: &WlSurface,
         cursor_fast_path: bool,
+        known_toplevel: Option<Option<&WlSurface>>,
     ) -> PublishedSurfaceCommits {
         // A frozen window's commits wait, unpublished, for it to thaw: its
         // buffers are neither snapshotted nor released early meanwhile.
-        if !cursor_fast_path
-            && self.mobile_shell
-            && let Some(toplevel) = self.owning_toplevel_surface(root)
-            && self.window_frozen(&toplevel.id())
-        {
-            self.note_held_publish(&toplevel.id());
-            return PublishedSurfaceCommits {
-                metadata_changed: false,
-                buffer_surface_ids: std::mem::take(&mut self.published_surface_ids_scratch),
+        if !cursor_fast_path && self.mobile_shell && self.has_potentially_frozen_windows() {
+            let resolved;
+            let toplevel = match known_toplevel {
+                Some(toplevel) => toplevel,
+                None => {
+                    resolved = self.owning_toplevel_surface(root);
+                    resolved.as_ref()
+                }
             };
+            if let Some(toplevel) = toplevel
+                && self.window_frozen(&toplevel.id())
+            {
+                let toplevel_id = toplevel.id();
+                self.note_held_publish(&toplevel_id);
+                return PublishedSurfaceCommits {
+                    metadata_changed: false,
+                    buffer_surface_ids: std::mem::take(&mut self.published_surface_ids_scratch),
+                };
+            }
         }
         let mut committed_surfaces = std::mem::take(&mut self.committed_surfaces_scratch);
         committed_surfaces.clear();
@@ -931,9 +953,17 @@ impl WaylandFrontend {
     }
 
     /// A client destroyed a buffer: the next loop pass prunes the test
-    /// imports of destroyed buffers.
-    pub fn buffer_destroyed(&mut self) {
+    /// imports of destroyed buffers, and for dma-bufs marks the Flutter
+    /// renderer's cached dma-buf bindings for pruning.
+    pub fn buffer_destroyed(&mut self, is_dmabuf: bool) {
         self.destroyed_buffers_unpruned = true;
+        if is_dmabuf {
+            self.dmabuf_bindings_dirty = true;
+        }
+    }
+
+    pub(crate) fn take_dmabuf_bindings_dirty(&mut self) -> bool {
+        std::mem::take(&mut self.dmabuf_bindings_dirty)
     }
 
     /// Queues a client buffer for a test import on the next loop pass.
@@ -1221,85 +1251,78 @@ impl WaylandFrontend {
         surface_id: u64,
         expects_sample: bool,
     ) -> Option<ExternalTextureFrame> {
+        let texture_id = i64::try_from(surface_id).ok().filter(|id| *id > 0)?;
         let surface = self.surfaces_by_id.get(&surface_id)?;
-        let expects_sample = expects_sample
-            && self.surface_expects_sample(surface_id)
-            && with_states(surface, |states| {
-                states
-                    .cached_state
-                    .get::<AlphaModifierSurfaceCachedState>()
-                    .current()
-                    .multiplier()
-                    .unwrap_or(u32::MAX)
-                    > 0
-            });
-        let (renderable, dmabuf_source) = with_renderer_surface_state(surface, |state| {
-            let renderable = state
+        let surface_object_id = surface.id();
+        let expects_sample_base = expects_sample && self.surface_expects_sample(surface_id);
+        with_states(surface, |states| {
+            let renderer_state = states.data_map.get::<RendererSurfaceStateUserData>()?;
+            let renderer_state = renderer_state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let renderable = renderer_state
                 .view()
                 .is_some_and(|view| view.dst.w > 0 && view.dst.h > 0);
-            let renderer_buffer = state.buffer();
+            if !renderable {
+                return None;
+            }
+            let renderer_buffer = renderer_state.buffer();
             let dmabuf = renderer_buffer
                 .and_then(|buffer| get_dmabuf(buffer).ok())
                 .cloned();
             let buffer_guard = dmabuf.as_ref().and_then(|_| renderer_buffer.cloned());
             let damage = dmabuf
                 .is_some()
-                .then(|| self.buffer_damage(surface, state))
+                .then(|| self.buffer_damage(surface, &renderer_state))
                 .flatten();
-            (
-                renderable,
-                dmabuf.zip(buffer_guard).map(|source| (source, damage)),
-            )
-        })?;
-        let release = with_states(surface, crate::client_release::current);
-        let latched = with_states(surface, crate::client_release::latched);
-        if !renderable {
-            return None;
-        }
-        let opaque = with_states(surface, |states| {
-            states
-                .data_map
-                .get::<RendererSurfaceStateUserData>()
-                .is_some_and(|renderer_state| {
-                    let renderer_state = renderer_state
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    surface_opaque(states, &renderer_state)
-                })
-        });
-        let texture_id = i64::try_from(surface_id).ok().filter(|id| *id > 0)?;
-        if let Some(((dmabuf, buffer_guard), damage)) = dmabuf_source {
-            let revision = self
-                .surface_buffer_revisions
-                .get(&surface.id())
-                .copied()
-                .unwrap_or_default();
-            let mut frame = ExternalTextureFrame::from_dmabuf(
-                texture_id,
-                dmabuf,
-                buffer_guard,
-                release,
-                latched,
-                revision,
-                expects_sample,
-            )
-            .with_feedback(with_states(surface, super::presentation::surface_feedback))
-            .with_color(with_states(surface, super::color_management::surface_color))
-            .with_opaque(opaque);
-            if let Some(damage) = damage {
-                frame.set_damage(damage);
+            let opaque = surface_opaque(states, &renderer_state);
+            drop(renderer_state);
+
+            let expects_sample = expects_sample_base
+                && states
+                    .cached_state
+                    .get::<AlphaModifierSurfaceCachedState>()
+                    .current()
+                    .multiplier()
+                    .unwrap_or(u32::MAX)
+                    > 0;
+            if let (Some(dmabuf), Some(buffer_guard)) = (dmabuf, buffer_guard) {
+                let release = crate::client_release::current(states);
+                let latched = crate::client_release::latched(states);
+                let feedback = super::presentation::surface_feedback(states);
+                let color = super::color_management::surface_color(states);
+                let revision = self
+                    .surface_buffer_revisions
+                    .get(&surface_object_id)
+                    .copied()
+                    .unwrap_or_default();
+                let mut frame = ExternalTextureFrame::from_dmabuf(
+                    texture_id,
+                    dmabuf,
+                    buffer_guard,
+                    release,
+                    latched,
+                    revision,
+                    expects_sample,
+                )
+                .with_feedback(feedback)
+                .with_color(color)
+                .with_opaque(opaque);
+                if let Some(damage) = damage {
+                    frame.set_damage(damage);
+                }
+                return Some(frame);
             }
-            return Some(frame);
-        }
-        self.surface_shm_frames
-            .get(&surface.id())
-            .cloned()
-            .map(|frame| {
-                ExternalTextureFrame::from_shm(texture_id, frame, expects_sample)
-                    .with_feedback(with_states(surface, super::presentation::surface_feedback))
-                    .with_color(with_states(surface, super::color_management::surface_color))
-                    .with_opaque(opaque)
-            })
+            let shm_frame = self.surface_shm_frames.get(&surface_object_id).cloned()?;
+            let feedback = super::presentation::surface_feedback(states);
+            let color = super::color_management::surface_color(states);
+            Some(
+                ExternalTextureFrame::from_shm(texture_id, shm_frame, expects_sample)
+                    .with_feedback(feedback)
+                    .with_color(color)
+                    .with_opaque(opaque),
+            )
+        })
     }
 
     /// Build source updates only for surfaces whose already-published layout
@@ -1434,12 +1457,16 @@ impl WaylandFrontend {
         dirty_windows: Option<&HashSet<u64>>,
         previous_windows: &[WindowDescription],
     ) -> Result<(Vec<WindowDescription>, Vec<ExternalTextureFrame>), Box<dyn Error>> {
-        let previous_by_id = (dirty_windows.is_some() || self.mobile_shell).then(|| {
-            previous_windows
-                .iter()
-                .map(|window| (window.window_id, window))
-                .collect::<HashMap<_, _>>()
-        });
+        let has_potentially_frozen = self.mobile_shell && self.has_potentially_frozen_windows();
+        let use_previous_index = dirty_windows.is_some() || has_potentially_frozen;
+        let mut previous_index = std::mem::take(&mut self.scene_previous_index_scratch);
+        previous_index.clear();
+        if use_previous_index {
+            previous_index.reserve(previous_windows.len());
+            for (index, window) in previous_windows.iter().enumerate() {
+                previous_index.insert(window.window_id, index);
+            }
+        }
         self.clear_kept_textures();
         // Pets whose windows went go back to their own place first.
         self.settle_pets();
@@ -1455,7 +1482,9 @@ impl WaylandFrontend {
         let input_method_editor_rectangle = self.input_method_editor_rectangle_global();
         let input_method_popups = self.input_method.visible_popups();
         let mut window_count = 0;
-        let scene_windows = self.space.elements().cloned().collect::<Vec<_>>();
+        let mut scene_windows = std::mem::take(&mut self.scene_elements_scratch);
+        scene_windows.clear();
+        scene_windows.extend(self.space.elements().cloned());
         for window in &scene_windows {
             let Some(surface) = self.window_root_surface(window) else {
                 continue;
@@ -1480,10 +1509,11 @@ impl WaylandFrontend {
                 // Xwayland override-redirect remaps.
                 continue;
             };
-            if self.window_frozen(&surface.id())
-                && let Some(previous) = previous_by_id
-                    .as_ref()
-                    .and_then(|windows| windows.get(&stable_id))
+            if has_potentially_frozen
+                && self.window_frozen(&surface.id())
+                && let Some(previous) = previous_index
+                    .get(&stable_id)
+                    .map(|&index| &previous_windows[index])
             {
                 // A frozen window keeps its last frame: the same layers and
                 // textures, with no new texture frames. Only its minimized
@@ -1497,7 +1527,7 @@ impl WaylandFrontend {
                 if let Some(description) = windows.get_mut(window_count) {
                     description.clone_from(previous);
                 } else {
-                    windows.push((*previous).clone());
+                    windows.push(previous.clone());
                 }
                 windows[window_count].minimized = self.surface_is_minimized(&surface.id());
                 window_count += 1;
@@ -1505,9 +1535,9 @@ impl WaylandFrontend {
             }
             if !self.mobile_shell
                 && dirty_windows.is_some_and(|dirty| !dirty.contains(&stable_id))
-                && let Some(previous) = previous_by_id
-                    .as_ref()
-                    .and_then(|windows| windows.get(&stable_id))
+                && let Some(previous) = previous_index
+                    .get(&stable_id)
+                    .map(|&index| &previous_windows[index])
             {
                 // Geometry, metadata and popup trees of unrelated windows
                 // retain their accepted descriptions. Refresh only buffer
@@ -1527,7 +1557,7 @@ impl WaylandFrontend {
                 if let Some(description) = windows.get_mut(window_count) {
                     description.clone_from(previous);
                 } else {
-                    windows.push((*previous).clone());
+                    windows.push(previous.clone());
                 }
                 window_count += 1;
                 continue;
@@ -1807,6 +1837,10 @@ impl WaylandFrontend {
             }
             window_count += 1;
         }
+        scene_windows.clear();
+        self.scene_elements_scratch = scene_windows;
+        previous_index.clear();
+        self.scene_previous_index_scratch = previous_index;
         let local_scene_windows = self.local_windows.iter().cloned().collect::<Vec<_>>();
         for local_window in &local_scene_windows {
             let width = local_window

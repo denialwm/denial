@@ -171,6 +171,7 @@ fn claim_edge_swipe(
 pub(super) fn process_flutter_input_event(
     state: &mut RuntimeState,
     event: InputEvent<LibinputInputBackend>,
+    touch_mapping: Option<(Rectangle<i32, Logical>, OutputTransform)>,
 ) -> bool {
     debug_assert!(!matches!(&event, InputEvent::Keyboard { .. }));
     let secure_locked = state.secure_session_locked();
@@ -202,7 +203,8 @@ pub(super) fn process_flutter_input_event(
             let (position, scene_position, software_keyboard_touch, deck_touch) = {
                 let frontend = state.frontend_mut();
                 let position = {
-                    let (bounds, transform) = touch_device_mapping(frontend, &touch_event.device());
+                    let (bounds, transform) = touch_mapping
+                        .unwrap_or_else(|| touch_device_mapping(frontend, &touch_event.device()));
                     output_bound_absolute_position(touch_event, bounds, transform)
                 };
                 let scene_position = position - frontend.atlas_origin;
@@ -350,7 +352,8 @@ pub(super) fn process_flutter_input_event(
             let (position, scene_position) = {
                 let frontend = state.frontend();
                 let position = {
-                    let (bounds, transform) = touch_device_mapping(frontend, &touch_event.device());
+                    let (bounds, transform) = touch_mapping
+                        .unwrap_or_else(|| touch_device_mapping(frontend, &touch_event.device()));
                     output_bound_absolute_position(touch_event, bounds, transform)
                 };
                 (position, position - frontend.atlas_origin)
@@ -398,22 +401,22 @@ pub(super) fn process_flutter_input_event(
             if claim_edge_swipe(state, slot, position, touch_event.time().micros()) {
                 return true;
             }
-            let focus = {
+            let motion_target = {
                 let frontend = state.frontend();
-                frontend
-                    .client_touch_routes
-                    .get(&slot)
-                    .map(|route| route.touch_at(position))
+                frontend.client_touch_routes.get(&slot).map(|route| {
+                    let touch = frontend.seat.get_touch().expect("seat has no touch");
+                    if touch.is_grabbed() {
+                        (touch, None, route.touch_location(position))
+                    } else {
+                        let (focus, location) = route.touch_at(position);
+                        (touch, Some(focus), location)
+                    }
+                })
             };
-            if let Some((focus, location)) = focus {
-                let touch = state
-                    .frontend()
-                    .seat
-                    .get_touch()
-                    .expect("seat has no touch");
+            if let Some((touch, focus, location)) = motion_target {
                 touch.motion(
                     state,
-                    Some(focus),
+                    focus,
                     &TouchMotionEvent {
                         slot: touch_event.slot(),
                         location,
@@ -741,12 +744,9 @@ pub(in super::super) fn route_pointer_motion(
         deliver_routed_flutter_pointer_motion(state, routed_target);
         return false;
     }
-    let blocked = pointer_constraint_blocks_motion(
-        &pointer,
-        &under,
-        position,
-        pointer_constraint_reactivation_suppressed(state, &pointer),
-    );
+    let blocked = pointer_constraint_blocks_motion(&pointer, &under, position, |surface| {
+        pointer_constraint_reactivation_suppressed(state, surface)
+    });
     if let Some(relative) = relative {
         let relative_focus = if blocked {
             pointer
@@ -847,7 +847,7 @@ pub(super) fn pointer_constraint_blocks_motion(
     pointer: &PointerHandle<RuntimeState>,
     proposed_focus: &Option<(ClientSurface, Point<f64, Logical>)>,
     proposed_location: Point<f64, Logical>,
-    reactivation_suppressed: bool,
+    reactivation_suppressed: impl FnOnce(&WlSurface) -> bool,
 ) -> bool {
     let Some(current_focus) = pointer.current_focus() else {
         return false;
@@ -856,7 +856,7 @@ pub(super) fn pointer_constraint_blocks_motion(
         let Some(constraint) = constraint else {
             return false;
         };
-        if reactivation_suppressed {
+        if reactivation_suppressed(&current_focus) {
             // SUPER+Escape is an explicit user override. Even if Xwayland
             // replaces its constraint before the pointer leaves the game,
             // keep it inactive until a plain click acknowledges re-entry.
@@ -894,17 +894,12 @@ pub(super) fn pointer_constraint_blocks_motion(
 
 pub(super) fn pointer_constraint_reactivation_suppressed(
     state: &RuntimeState,
-    pointer: &PointerHandle<RuntimeState>,
+    surface: &WlSurface,
 ) -> bool {
-    {
-        let Some(surface) = pointer.current_focus() else {
-            return false;
-        };
-        state
-            .wayland
-            .as_ref()
-            .is_some_and(|frontend| frontend.pointer_constraint_released_for_surface(&surface))
-    }
+    state
+        .wayland
+        .as_ref()
+        .is_some_and(|frontend| frontend.pointer_constraint_released_for_surface(surface))
 }
 
 fn route_super_scrolling_layout_wheel<B: InputBackend, E: PointerAxisEvent<B>>(

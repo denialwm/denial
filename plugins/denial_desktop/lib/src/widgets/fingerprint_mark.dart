@@ -49,6 +49,12 @@ class _FingerprintMarkState extends ConsumerState<FingerprintMark>
     reverseDuration: const Duration(milliseconds: 220),
   );
 
+  late final Listenable _repaint = Listenable.merge([
+    _present,
+    _ready,
+    _scanning,
+  ]);
+
   @override
   void initState() {
     super.initState();
@@ -96,12 +102,15 @@ class _FingerprintMarkState extends ConsumerState<FingerprintMark>
       authenticationProvider.select((state) => state.fingerprintSensor),
     );
     return IgnorePointer(
-      child: CustomPaint(
-        painter: _FingerprintMarkPainter(
-          present: _present,
-          ready: _ready,
-          scanning: _scanning,
-          sensor: sensor,
+      child: RepaintBoundary(
+        child: CustomPaint(
+          painter: _FingerprintMarkPainter(
+            repaint: _repaint,
+            present: _present,
+            ready: _ready,
+            scanning: _scanning,
+            sensor: sensor,
+          ),
         ),
       ),
     );
@@ -109,12 +118,13 @@ class _FingerprintMarkState extends ConsumerState<FingerprintMark>
 }
 
 class _FingerprintMarkPainter extends CustomPainter {
-  _FingerprintMarkPainter({
+  const _FingerprintMarkPainter({
+    required super.repaint,
     required this.present,
     required this.ready,
     required this.scanning,
     required this.sensor,
-  }) : super(repaint: Listenable.merge([present, ready, scanning]));
+  });
 
   final Animation<double> present;
   final Animation<double> ready;

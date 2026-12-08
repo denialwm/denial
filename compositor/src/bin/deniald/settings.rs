@@ -770,6 +770,10 @@ struct TypedSettings {
     allow_client_cursor_surfaces: bool,
     /// `layout.focusFollowsCursor`, read on every pointer motion.
     focus_follows_cursor: bool,
+    window_layout_kind: WindowLayoutKind,
+    scrolling_layout_default_column_width: f64,
+    workspace_settings: WorkspaceSettings,
+    locked_sensor_rotation: Option<OutputTransform>,
 }
 
 pub(super) struct SettingsManager {
@@ -897,15 +901,11 @@ impl SettingsManager {
     /// The width of a new scrolling-layout column, as a fraction of the work
     /// area.
     pub(super) fn scrolling_layout_default_column_width(&self) -> f64 {
-        parse_scrolling_layout_default_column_width(&self.document)
-            .unwrap_or(DEFAULT_SCROLLING_COLUMN_FRACTION)
+        self.typed.scrolling_layout_default_column_width
     }
 
     pub(super) fn window_layout_kind(&self) -> WindowLayoutKind {
-        // Authoritative documents are validated before load/commit. Keep the
-        // fallback defensive for the safe in-memory defaults used after an
-        // invalid file is deliberately left untouched.
-        parse_window_layout_kind(&self.document).unwrap_or_default()
+        self.typed.window_layout_kind
     }
 
     pub(super) fn scrolling_layout_preserve_swap_sizes(&self) -> bool {
@@ -1081,7 +1081,7 @@ impl SettingsManager {
     }
 
     pub(super) fn workspace_settings(&self) -> WorkspaceSettings {
-        parse_workspace_settings(&self.document).unwrap_or_default()
+        self.typed.workspace_settings
     }
 
     pub(super) fn document_json(&self) -> Result<String, SettingsError> {
@@ -1097,7 +1097,7 @@ impl SettingsManager {
 
     /// The saved device rotation is independent of each panel's manual baseline.
     pub(super) fn locked_sensor_rotation(&self) -> Option<OutputTransform> {
-        parse_rotation_lock(&self.document).ok().flatten()
+        self.typed.locked_sensor_rotation
     }
 
     pub(super) fn replace_invalid_keyboard_with_default(&mut self) {
@@ -1145,7 +1145,7 @@ impl SettingsManager {
         {
             incoming.insert("rotationLock".to_owned(), policy.clone());
         }
-        self.capture_rotation_lock(&mut incoming)?;
+        let locked_sensor_rotation = self.capture_rotation_lock(&mut incoming)?;
 
         // Native-owned fields can be echoed by Flutter but can never be
         // replaced through the shell-document request.
@@ -1178,12 +1178,13 @@ impl SettingsManager {
         let allow_client_cursor_surfaces = parse_allow_client_cursor_surfaces(&incoming)?;
         parse_cursor_size(&incoming)?;
         parse_apps_scale(&incoming)?;
-        parse_window_layout_kind(&incoming)?;
+        let window_layout_kind = parse_window_layout_kind(&incoming)?;
         parse_keyboard_resize_step(&incoming)?;
-        parse_scrolling_layout_default_column_width(&incoming)?;
+        let scrolling_layout_default_column_width =
+            parse_scrolling_layout_default_column_width(&incoming)?;
         parse_scrolling_layout_wheel_settings(&incoming)?;
         parse_scrolling_layout_preserve_swap_sizes(&incoming)?;
-        parse_workspace_settings(&incoming)?;
+        let workspace_settings = parse_workspace_settings(&incoming)?;
         let focus_follows_cursor = parse_focus_follows_cursor(&incoming)?;
         self.prepare(
             incoming,
@@ -1191,6 +1192,10 @@ impl SettingsManager {
                 color_scheme_preference,
                 allow_client_cursor_surfaces,
                 focus_follows_cursor,
+                window_layout_kind,
+                scrolling_layout_default_column_width,
+                workspace_settings,
+                locked_sensor_rotation,
                 ..self.typed.clone()
             },
         )
@@ -1199,11 +1204,18 @@ impl SettingsManager {
     fn capture_rotation_lock(
         &self,
         document: &mut Map<String, Value>,
-    ) -> Result<(), SettingsError> {
+    ) -> Result<Option<OutputTransform>, SettingsError> {
         let enabled = rotation_lock_enabled(document)?;
         let rotation = if enabled {
-            self.locked_sensor_rotation()
+            match self
+                .locked_sensor_rotation()
                 .unwrap_or(self.current_sensor_rotation)
+            {
+                OutputTransform::Rotate90 => OutputTransform::Rotate90,
+                OutputTransform::Rotate180 => OutputTransform::Rotate180,
+                OutputTransform::Rotate270 => OutputTransform::Rotate270,
+                _ => OutputTransform::Normal,
+            }
         } else {
             OutputTransform::Normal
         };
@@ -1215,7 +1227,7 @@ impl SettingsManager {
             }),
         );
 
-        Ok(())
+        Ok(enabled.then_some(rotation))
     }
 
     pub(super) fn prepare_keyboard_update(
@@ -1321,7 +1333,7 @@ impl SettingsManager {
             return Ok(None);
         }
 
-        let (mut document, typed) = match observed.as_deref() {
+        let (mut document, mut typed) = match observed.as_deref() {
             Some(bytes) => {
                 let parsed = parse_document(bytes)?;
                 (parsed.document, parsed.typed)
@@ -1335,7 +1347,7 @@ impl SettingsManager {
         // Live editor changes have the same freeze-current semantics as a
         // shell toggle. Only startup restores the persisted native orientation.
         document.remove("rotationLockSupported");
-        self.capture_rotation_lock(&mut document)?;
+        typed.locked_sensor_rotation = self.capture_rotation_lock(&mut document)?;
         // Grammar validation is not enough for an external keymap edit. Do
         // the installed-XKB preflight before any live input state is changed.
         typed.keyboard.compiled_layout_names()?;
@@ -1701,7 +1713,8 @@ fn parse_document(bytes: &[u8]) -> Result<ParsedSettingsDocument, SettingsError>
     };
     set_window_layout_kind(&mut document, window_layout)?;
     parse_keyboard_resize_step(&document)?;
-    parse_scrolling_layout_default_column_width(&document)?;
+    let scrolling_layout_default_column_width =
+        parse_scrolling_layout_default_column_width(&document)?;
     let had_scrolling_layout_preserve_swap_sizes = document
         .get("layout")
         .and_then(Value::as_object)
@@ -1772,7 +1785,7 @@ fn parse_document(bytes: &[u8]) -> Result<ParsedSettingsDocument, SettingsError>
         "color".to_owned(),
         serde_json::to_value(&color).expect("validated color settings serialize"),
     );
-    parse_rotation_lock(&document)?;
+    let locked_sensor_rotation = parse_rotation_lock(&document)?;
     Ok(ParsedSettingsDocument {
         document,
         revision,
@@ -1784,6 +1797,10 @@ fn parse_document(bytes: &[u8]) -> Result<ParsedSettingsDocument, SettingsError>
             color_scheme_preference,
             allow_client_cursor_surfaces,
             focus_follows_cursor,
+            window_layout_kind: window_layout,
+            scrolling_layout_default_column_width,
+            workspace_settings,
+            locked_sensor_rotation,
         },
         application_environment,
         migrated,
@@ -1850,6 +1867,10 @@ fn default_document(mobile: bool) -> (Map<String, Value>, u64, TypedSettings) {
         color_scheme_preference,
         allow_client_cursor_surfaces,
         focus_follows_cursor: false,
+        window_layout_kind: WindowLayoutKind::Stacking,
+        scrolling_layout_default_column_width: DEFAULT_SCROLLING_COLUMN_FRACTION,
+        workspace_settings: WorkspaceSettings::default(),
+        locked_sensor_rotation: Some(OutputTransform::Normal),
     };
     (document, revision, typed)
 }

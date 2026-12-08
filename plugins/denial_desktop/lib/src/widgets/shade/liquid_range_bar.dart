@@ -506,7 +506,8 @@ class _LiquidBarPainter extends CustomPainter {
   final double iconSize;
   final TextDirection textDirection;
 
-  /// Laid-out glyphs by text, size and colour.
+  /// Laid-out glyphs by text, size and base ink; fades modulate opacity at
+  /// paint time so they do not thrash this cache.
   static final Map<(String, double, int), TextPainter> _glyphs = {};
 
   @override
@@ -565,11 +566,19 @@ class _LiquidBarPainter extends CustomPainter {
         iconCentre - Offset(iconPainter.width, iconPainter.height) / 2,
       );
       if (grabbed > 0.02) {
-        final label = _text(number, 14, ink.withValues(alpha: ink.a * grabbed));
-        label.paint(
-          canvas,
-          numberCentre - Offset(label.width, label.height) / 2,
-        );
+        final label = _text(number, 14, ink);
+        final labelOffset =
+            numberCentre - Offset(label.width, label.height) / 2;
+        if (grabbed >= 1) {
+          label.paint(canvas, labelOffset);
+        } else {
+          canvas.saveLayer(
+            (labelOffset & label.size).inflate(2),
+            Paint()..color = Color.fromRGBO(0, 0, 0, grabbed),
+          );
+          label.paint(canvas, labelOffset);
+          canvas.restore();
+        }
       }
       canvas.restore();
     }

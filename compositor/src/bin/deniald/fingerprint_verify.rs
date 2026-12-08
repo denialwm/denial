@@ -149,6 +149,9 @@ fn end(state: &mut RuntimeState, request: u64, client: &ClientId) {
 
 /// Delivers what the reader reported since the last loop iteration.
 pub(super) fn service(state: &mut RuntimeState) {
+    if state.fingerprint_verifications.pending.is_empty() {
+        return;
+    }
     let Some(authentication) = &state.authentication else {
         return;
     };

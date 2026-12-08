@@ -27,7 +27,7 @@
 //! key follows the cover too, and only an overlay under half the output
 //! goes direct.
 
-use std::hash::{DefaultHasher, Hasher};
+use std::hash::Hasher;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -515,8 +515,8 @@ fn views() -> std::sync::MutexGuard<'static, Vec<View>> {
 fn publish(
     view_id: i64,
     observed: Observed,
-    key: Option<u64>,
-    held: Option<(u64, [i32; 4])>,
+    glass_drawn: Option<[i32; 4]>,
+    compute_key: impl FnOnce() -> Option<u64>,
     cover: u32,
     transparent: bool,
     output: (u32, u32),
@@ -547,19 +547,34 @@ fn publish(
             views.last_mut().expect("pushed")
         }
     };
-    (direct_mode()
+    let candidate = (direct_mode()
         && view.accepted == view.serial
         && now.saturating_duration_since(view.since) >= SETTLE
         && BLOCKED.load(Ordering::Relaxed) == 0
         && !DISABLED.load(Ordering::Relaxed))
     .then(|| view.observed.cover.direct(output, transparent))
-    .flatten()
-    .filter(|direct| !is_refused(&direct.buffer))
-    .map(|direct| Direct {
+    .flatten();
+    let last_overlay = view.overlay;
+    drop(views);
+    let direct = candidate.filter(|direct| !is_refused(&direct.buffer))?;
+    let (key, held) = if direct.overlay.is_some() {
+        match glass_drawn {
+            None => (compute_key(), None),
+            Some(drawn) => (
+                None,
+                transparent
+                    .then(|| on_grid(drawn, output).and_then(|grid| compute_key().map(|k| (k, grid))))
+                    .flatten(),
+            ),
+        }
+    } else {
+        (None, None)
+    };
+    Some(Direct {
         cover,
         key,
-        kept: direct.overlay.is_some() && key.is_some() && view.overlay == key,
-        held: held.filter(|_| transparent),
+        kept: direct.overlay.is_some() && key.is_some() && last_overlay == key,
+        held,
         ..direct
     })
 }
@@ -1005,7 +1020,8 @@ impl Observer {
             let cursor = cursor.is_some_and(|cursor| cursor > index);
             (count - u32::from(cursor), cursor)
         };
-        let (mut key, mut held) = (None, None);
+        let mut glass_drawn = None;
+        let mut key_args = None;
         let transparent = is_transparent(staged.view_id);
         let cover_index = self.cover.as_ref().map_or(0, |&(index, _, _)| index);
         let cover = match self.cover {
@@ -1040,11 +1056,8 @@ impl Observer {
                 // alone; an opaque one the cover's pixels too. Under glass
                 // it changes with the cover: drawn every frame.
                 let from = index + u32::from(transparent);
-                let whole = overlay.and_then(|overlay| overlay_key(staged, from, overlay));
-                match drawn.filter(|_| glass > 0) {
-                    None => key = whole,
-                    Some(drawn) => held = whole.zip(on_grid(drawn, size)),
-                }
+                glass_drawn = drawn.filter(|_| glass > 0);
+                key_args = overlay.map(|ov| (from, ov));
                 Cover::Buffer {
                     buffer,
                     above,
@@ -1067,8 +1080,8 @@ impl Observer {
         publish(
             staged.view_id,
             Observed { cover, videos },
-            key,
-            held,
+            glass_drawn,
+            || key_args.and_then(|(from, ov)| overlay_key(staged, from, ov)),
             cover_index,
             transparent,
             size,
@@ -1085,7 +1098,8 @@ impl Observer {
 /// keys, equal pixels but where live glass draws. None when a draw samples
 /// a layered window or glass draws one, which the key does not follow.
 fn overlay_key(staged: &Staged, from: u32, region: [i32; 4]) -> Option<u64> {
-    let mut key = DefaultHasher::new();
+    let mut key = crate::record::FastHasher::new();
+    let mut clip_cache = crate::record::ClipHashCache::default();
     region.iter().for_each(|&value| key.write_i32(value));
     let mut reached = from == 0;
     for step in &staged.steps {
@@ -1109,7 +1123,16 @@ fn overlay_key(staged: &Staged, from: u32, region: [i32; 4]) -> Option<u64> {
             Step::Shapes { first, count } if reached => {
                 key.write_u8(0x53);
                 for sh in &staged.shapes[*first as usize..(*first + *count) as usize] {
-                    sh.hash_into(&staged.clips, &staged.grad_stops, &staged.edges, &mut key);
+                    if sh.quad == [0.0; 4] {
+                        continue;
+                    }
+                    sh.hash_into_cached(
+                        &staged.clips,
+                        &staged.grad_stops,
+                        &staged.edges,
+                        &mut key,
+                        &mut clip_cache,
+                    );
                 }
                 continue;
             }
@@ -1124,7 +1147,10 @@ fn overlay_key(staged: &Staged, from: u32, region: [i32; 4]) -> Option<u64> {
                 key.write_u64(*content);
                 key.write_u8(u8::from(*nearest));
                 for tq in &staged.tex_quads[*first as usize..(*first + *count) as usize] {
-                    tq.hash_into(&staged.clips, &staged.edges, &mut key);
+                    if tq.quad == [0.0; 4] {
+                        continue;
+                    }
+                    tq.hash_into_cached(&staged.clips, &staged.edges, &mut key, &mut clip_cache);
                 }
                 continue;
             }
@@ -1142,7 +1168,10 @@ fn overlay_key(staged: &Staged, from: u32, region: [i32; 4]) -> Option<u64> {
         key.write_usize(Arc::as_ptr(&batch.look) as usize);
         key.write_u8(u8::from(batch.nearest));
         for draw in &staged.draws[batch.first.max(from) as usize..end as usize] {
-            draw.hash_into(&staged.clips, &staged.edges, &mut key);
+            if draw.hidden() {
+                continue;
+            }
+            draw.hash_into_cached(&staged.clips, &staged.edges, &mut key, &mut clip_cache);
         }
     }
     Some(key.finish())

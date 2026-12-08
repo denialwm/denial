@@ -713,8 +713,8 @@ class _VolumeCapsulePainter extends CustomPainter {
   final _VolumeColors colors;
   final TextDirection textDirection;
 
-  /// Laid-out numbers by value and colour; the fade and the two inks
-  /// would otherwise lay text out on every frame.
+  /// Laid-out numbers by value and base ink; fades modulate opacity at paint
+  /// time so they do not thrash this cache.
   static final Map<(int, int), TextPainter> _labels = {};
 
   @override
@@ -785,12 +785,23 @@ class _VolumeCapsulePainter extends CustomPainter {
             ..addPath(fill, Offset.zero),
         );
       }
-      final ink = (onFill ? colors.inkOnFill : colors.ink).withValues(
-        alpha: contents,
-      );
+      final baseInk = onFill ? colors.inkOnFill : colors.ink;
+      final ink = contents >= 1
+          ? baseInk
+          : baseInk.withValues(alpha: baseInk.a * contents);
       _paintSpeaker(canvas, iconCentre, size.width * 0.42, ink, level, mute);
-      final label = _label(percent, ink);
-      label.paint(canvas, labelCentre - Offset(label.width, label.height) / 2);
+      final label = _label(percent, baseInk);
+      final labelOffset = labelCentre - Offset(label.width, label.height) / 2;
+      if (contents >= 1) {
+        label.paint(canvas, labelOffset);
+      } else {
+        canvas.saveLayer(
+          (labelOffset & label.size).inflate(2),
+          Paint()..color = Color.fromRGBO(0, 0, 0, contents),
+        );
+        label.paint(canvas, labelOffset);
+        canvas.restore();
+      }
       canvas.restore();
     }
   }

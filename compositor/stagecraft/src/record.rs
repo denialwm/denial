@@ -107,17 +107,22 @@ pub(super) fn path_inscribed_interior(
 
     // Collect Y-intervals of all non-vertical edges; any gap between merged
     // intervals is free of horizontal/wavy boundary segments.
-    let mut y_spans: Vec<(f32, f32)> = Vec::with_capacity(edges.len());
+    // `edges.len() <= 256` is enforced above, so stack buffers avoid all heap
+    // allocation on every path clip.
+    let mut y_spans = [(0.0f32, 0.0f32); 256];
+    let mut y_len = 0usize;
     for &[x0, y0, x1, y1] in edges {
         if (x1 - x0).abs() > 1e-3 {
-            y_spans.push((y0.min(y1), y0.max(y1)));
+            y_spans[y_len] = (y0.min(y1), y0.max(y1));
+            y_len += 1;
         }
     }
+    let y_spans = &mut y_spans[..y_len];
     y_spans.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
 
     let mut best_y = (0.0f32, 0.0f32);
     let mut cur_max = by0;
-    for (s0, s1) in y_spans {
+    for &(s0, s1) in y_spans.iter() {
         if s0 > cur_max && (s0 - cur_max) > (best_y.1 - best_y.0) {
             best_y = (cur_max, s0);
         }
@@ -134,16 +139,19 @@ pub(super) fn path_inscribed_interior(
     // Intersect all edges with the midpoint scanline of the widest Y-gap and
     // pick the widest interior X-span.
     let y_mid = 0.5 * (gy0 + gy1);
-    let mut xs: Vec<f32> = Vec::with_capacity(8);
+    let mut xs = [0.0f32; 256];
+    let mut x_len = 0usize;
     for &[x0, y0, x1, y1] in edges {
         if (y0 <= y_mid) != (y1 <= y_mid) {
             let x = x0 + (y_mid - y0) * (x1 - x0) / (y1 - y0);
-            xs.push(x);
+            xs[x_len] = x;
+            x_len += 1;
         }
     }
-    if xs.len() < 2 {
+    if x_len < 2 {
         return None;
     }
+    let xs = &mut xs[..x_len];
     xs.sort_unstable_by(|a, b| a.total_cmp(b));
 
     let mut best_x = (0.0f32, 0.0f32);
@@ -532,8 +540,20 @@ impl ClipRecord {
     pub(super) fn fold_quad_with_edges(
         &self,
         quad: &mut [f32; 4],
+        uv_rect: Option<&mut [f32; 4]>,
+        edges: &[[f32; 4]],
+    ) -> ClipFold {
+        self.fold_quad_with_inscribed(quad, uv_rect, edges, None)
+    }
+
+    /// Like `fold_quad_with_edges`, reusing a precomputed
+    /// `path_inscribed_scene_rect(edges, 1.5)` result when provided.
+    pub(super) fn fold_quad_with_inscribed(
+        &self,
+        quad: &mut [f32; 4],
         mut uv_rect: Option<&mut [f32; 4]>,
         edges: &[[f32; 4]],
+        precomputed_inscribed: Option<Option<[f32; 4]>>,
     ) -> ClipFold {
         // Only handle axis-aligned positive-scale affine clip transforms.
         let Some((sr, inv_sx, inv_sy)) = self.axis_aligned_scene_space() else {
@@ -555,7 +575,11 @@ impl ClipRecord {
             if !clamp_to(quad, uv_rect, padded) {
                 return ClipFold::Culled;
             }
-            if let Some(inner) = self.path_inscribed_scene_rect(edges, 1.5)
+            let inner = match precomputed_inscribed {
+                Some(cached) => cached,
+                None => self.path_inscribed_scene_rect(edges, 1.5),
+            };
+            if let Some(inner) = inner
                 && quad[0] >= inner[0]
                 && quad[1] >= inner[1]
                 && quad[2] <= inner[2]
@@ -2329,6 +2353,138 @@ impl Glass {
     }
 }
 
+/// Fast, zero-dependency 64-bit non-cryptographic hasher (wyhash-style 128-bit
+/// multiply-fold mixing) for internal frost and overlay fingerprinting.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct FastHasher {
+    seed: u64,
+    len: u64,
+}
+
+const WY0: u64 = 0xa076_1d64_78bd_642f;
+const WY1: u64 = 0xe703_7ed1_a0b4_28db;
+const WY2: u64 = 0x8ebc_6af0_9c88_c6e3;
+const WY3: u64 = 0x5899_65cc_7537_4cc3;
+
+#[inline(always)]
+fn wymix(a: u64, b: u64) -> u64 {
+    let r = u128::from(a).wrapping_mul(u128::from(b));
+    (r as u64) ^ ((r >> 64) as u64)
+}
+
+impl FastHasher {
+    #[inline(always)]
+    pub(super) fn new() -> Self {
+        Self { seed: WY0, len: 0 }
+    }
+}
+
+impl Default for FastHasher {
+    #[inline(always)]
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl std::hash::Hasher for FastHasher {
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        self.len = self.len.wrapping_add(bytes.len() as u64);
+        let mut seed = self.seed;
+        let mut chunks = bytes.chunks_exact(16);
+        for chunk in &mut chunks {
+            let a = u64::from_ne_bytes(chunk[0..8].try_into().unwrap());
+            let b = u64::from_ne_bytes(chunk[8..16].try_into().unwrap());
+            seed = wymix(a ^ WY1, b ^ seed);
+        }
+        let rem = chunks.remainder();
+        if rem.len() >= 8 {
+            let a = u64::from_ne_bytes(rem[0..8].try_into().unwrap());
+            let mut tail = [0u8; 8];
+            tail[..rem.len() - 8].copy_from_slice(&rem[8..]);
+            let b = u64::from_ne_bytes(tail);
+            seed = wymix(a ^ WY1, b ^ seed ^ (rem.len() as u64));
+        } else if !rem.is_empty() {
+            let mut tail = [0u8; 8];
+            tail[..rem.len()].copy_from_slice(rem);
+            let a = u64::from_ne_bytes(tail);
+            seed = wymix(a ^ WY2, seed ^ (rem.len() as u64));
+        }
+        self.seed = seed;
+    }
+
+    #[inline(always)]
+    fn write_u8(&mut self, i: u8) {
+        self.len = self.len.wrapping_add(1);
+        self.seed = wymix(u64::from(i) ^ WY2, self.seed ^ WY1);
+    }
+
+    #[inline(always)]
+    fn write_u32(&mut self, i: u32) {
+        self.len = self.len.wrapping_add(4);
+        self.seed = wymix(u64::from(i) ^ WY2, self.seed ^ WY1);
+    }
+
+    #[inline(always)]
+    fn write_i32(&mut self, i: i32) {
+        self.write_u32(i as u32);
+    }
+
+    #[inline(always)]
+    fn write_u64(&mut self, i: u64) {
+        self.len = self.len.wrapping_add(8);
+        self.seed = wymix(i ^ WY1, self.seed ^ WY2);
+    }
+
+    #[inline(always)]
+    fn write_i64(&mut self, i: i64) {
+        self.write_u64(i as u64);
+    }
+
+    #[inline(always)]
+    fn write_usize(&mut self, i: usize) {
+        self.write_u64(i as u64);
+    }
+
+    #[inline(always)]
+    fn finish(&self) -> u64 {
+        wymix(self.seed ^ WY3, self.len ^ WY1)
+    }
+}
+
+/// 1-entry cache mapping an interned `ClipSpan` to its content hash across
+/// consecutive draws, shapes, or text quads within a single frame.
+#[derive(Clone, Copy, Default)]
+pub(super) struct ClipHashCache {
+    last: Option<(ClipSpan, u64)>,
+}
+
+impl ClipHashCache {
+    #[inline]
+    pub(super) fn hash_span(
+        &mut self,
+        span: ClipSpan,
+        clips: &[ClipRecord],
+        edges: &[[f32; 4]],
+        state: &mut impl std::hash::Hasher,
+    ) {
+        if span.is_empty() {
+            return;
+        }
+        let digest = match self.last {
+            Some((prev, cached)) if prev == span => cached,
+            _ => {
+                let mut ch = FastHasher::new();
+                hash_clips(span, clips, edges, &mut ch);
+                let h = std::hash::Hasher::finish(&ch);
+                self.last = Some((span, h));
+                h
+            }
+        };
+        state.write_u64(digest);
+    }
+}
+
 /// A record the composer fingerprints whole: `repr(C)` and only 4-byte
 /// fields, so every byte is a field and none is padding.
 trait Words: Copy {}
@@ -2342,31 +2498,44 @@ impl Words for TexQuad {}
 
 const _: () = assert!(std::mem::size_of::<ClipRecord>() == 112);
 
-fn words<T: Words>(record: &T) -> &[u32] {
+fn as_bytes<T: Words>(record: &T) -> &[u8] {
     // SAFETY: `Words` records are `repr(C)` structs of `f32` and `u32`
-    // fields: 4-byte aligned, sized in whole words and without padding.
+    // fields: sized in whole 4-byte words with no uninitialized padding.
     unsafe {
         std::slice::from_raw_parts(
-            (record as *const T).cast::<u32>(),
-            std::mem::size_of::<T>() / 4,
+            (record as *const T).cast::<u8>(),
+            std::mem::size_of::<T>(),
         )
     }
 }
 
 fn hash_words<T: Words>(record: &T, state: &mut impl std::hash::Hasher) {
-    for &word in words(record) {
-        state.write_u32(word);
+    state.write(as_bytes(record));
+}
+
+fn hash_words_slice<T: Words>(slice: &[T], state: &mut impl std::hash::Hasher) {
+    if slice.is_empty() {
+        return;
     }
+    // SAFETY: `Words` records are `repr(C)` structs of `f32` and `u32`
+    // fields with no uninitialized padding, and `u8` has alignment 1.
+    let bytes = unsafe {
+        std::slice::from_raw_parts(slice.as_ptr().cast::<u8>(), std::mem::size_of_val(slice))
+    };
+    state.write(bytes);
 }
 
 fn hash_edges(edges: &[[f32; 4]], first: u32, count: u32, state: &mut impl std::hash::Hasher) {
     let start = first as usize;
-    if let Some(slice) = edges.get(start..start.saturating_add(count as usize)) {
-        for edge in slice {
-            for value in edge {
-                state.write_u32(value.to_bits());
-            }
-        }
+    if let Some(slice) = edges.get(start..start.saturating_add(count as usize))
+        && !slice.is_empty()
+    {
+        // SAFETY: `[f32; 4]` has no uninitialized padding bytes and `u8`
+        // has alignment 1.
+        let bytes = unsafe {
+            std::slice::from_raw_parts(slice.as_ptr().cast::<u8>(), std::mem::size_of_val(slice))
+        };
+        state.write(bytes);
     }
 }
 
@@ -2397,6 +2566,18 @@ impl Draw {
         edges: &[[f32; 4]],
         state: &mut impl std::hash::Hasher,
     ) {
+        self.hash_into_cached(clips, edges, state, &mut ClipHashCache::default());
+    }
+
+    /// Like `hash_into`, reusing `clip_cache` across consecutive records
+    /// sharing the same interned `ClipSpan`.
+    pub(super) fn hash_into_cached(
+        &self,
+        clips: &[ClipRecord],
+        edges: &[[f32; 4]],
+        state: &mut impl std::hash::Hasher,
+        clip_cache: &mut ClipHashCache,
+    ) {
         // Where its clips sit in the frame's buffer is not what they are,
         // nor where the records of its further layers do: what those hold
         // follows from the draw and its client's content.
@@ -2408,7 +2589,7 @@ impl Draw {
             first: self.clip_first,
             count: self.flags[1],
         };
-        hash_clips(span, clips, edges, state);
+        clip_cache.hash_span(span, clips, edges, state);
     }
 }
 
@@ -3691,20 +3872,22 @@ impl Shape {
 
     /// Feeds everything that decides the shape's pixels into `state`: the
     /// record (with buffer-offset indices zeroed), its clips (including path
-    /// clip edges), and its gradient stops or polygon edges.
-    pub(super) fn hash_into(
+    /// clip edges, reused via `clip_cache`), and its gradient stops or polygon
+    /// edges.
+    pub(super) fn hash_into_cached(
         &self,
         clips: &[ClipRecord],
         grad_stops: &[GradStop],
         edges: &[[f32; 4]],
         state: &mut impl std::hash::Hasher,
+        clip_cache: &mut ClipHashCache,
     ) {
         let mut record = *self;
         record.aux[0] = 0;
         record.aux[1] = 0;
         hash_words(&record, state);
         if self.flags[1] > 0 {
-            hash_clips(
+            clip_cache.hash_span(
                 ClipSpan {
                     first: self.aux[0],
                     count: self.flags[1],
@@ -3717,8 +3900,8 @@ impl Shape {
         if self.flags[0] == SHAPE_KIND_RRECT && self.flags[2] > 0 {
             let g0 = self.aux[1] as usize;
             let g1 = (g0 + self.flags[2] as usize).min(grad_stops.len());
-            for gs in &grad_stops[g0..g1] {
-                hash_words(gs, state);
+            if let Some(slice) = grad_stops.get(g0..g1) {
+                hash_words_slice(slice, state);
             }
         } else if self.flags[0] == SHAPE_KIND_PATH && self.flags[2] > 0 {
             hash_edges(edges, self.aux[1], self.flags[2], state);
@@ -3901,18 +4084,19 @@ impl TexQuad {
 
     /// Feeds everything that decides the quad's pixels (aside from its texture
     /// content and sampler) into `state`: the record (with clip offset zeroed)
-    /// and its clips (including path clip edges).
-    pub(super) fn hash_into(
+    /// and its clips (including path clip edges, reused via `clip_cache`).
+    pub(super) fn hash_into_cached(
         &self,
         clips: &[ClipRecord],
         edges: &[[f32; 4]],
         state: &mut impl std::hash::Hasher,
+        clip_cache: &mut ClipHashCache,
     ) {
         let mut record = *self;
         record.flags[2] = 0;
         hash_words(&record, state);
         if self.flags[1] > 0 {
-            hash_clips(
+            clip_cache.hash_span(
                 ClipSpan {
                     first: self.flags[2],
                     count: self.flags[1],

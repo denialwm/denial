@@ -56,9 +56,12 @@ class _InputLayoutPublisherState extends ConsumerState<InputLayoutPublisher> {
           launchingObjectId: state.launchingObjectId,
           // The shade's input region does not follow its drag.
           quickSettingsActive: state.quickSettingsEngaged,
+          // The keyboard's input regions publish on discrete phase and settle
+          // transitions instead of every touch-move frame.
           edgePanelVisible: state.edgePanelVisible,
-          edgePanelProgress: state.edgePanelDragProgress,
-          edgePanelViewportScroll: state.edgePanelViewportScroll,
+          edgePanelEngaged: state.edgePanelEngaged,
+          edgePanelDragActive: state.edgePanelDragActive,
+          edgePanelScrollActive: state.edgePanelScrollActive,
           oskShortcuts: state.oskShortcuts,
           lockLayerVisible: state.lockLayerVisible,
           systemOverlay: state.systemOverlay,

@@ -127,11 +127,27 @@ struct PendingOutputPresentation {
     presentation_time_nanos: u64,
 }
 
+/// Immutable per-target metadata queried on the raster hot path without
+/// locking `targets`.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct GlTargetInfo {
+    pub(super) output_id: OutputId,
+    pub(super) render_view_id: RenderViewId,
+    pub(super) configuration_generation: u64,
+    pub(super) size: PixelSize,
+    pub(super) buffer_index: usize,
+    pub(super) render_framebuffer: u32,
+    pub(super) gl_format: u32,
+    pub(super) needs_blit: bool,
+    pub(super) has_transfer: bool,
+}
+
 pub(in crate::flutter_runtime) struct FlutterGlHandler {
     render_context: Mutex<ContextBinding>,
     resource_context: Mutex<ContextBinding>,
     display: Arc<EGLDisplayHandle>,
     gl: GlApi,
+    target_info: Box<[GlTargetInfo]>,
     targets: Mutex<Vec<GlTarget>>,
     transfers: HashMap<u32, Arc<crate::gpu_transfer::TransferTarget>>,
     pub(in crate::flutter_runtime) completion_owner: Mutex<Weak<FlutterGlHandler>>,
@@ -186,8 +202,13 @@ pub(in crate::flutter_runtime) struct FlutterGlHandler {
     shutdown_started: AtomicBool,
     /// `None` where Vulkan cannot open the GPU: frames stay on GLES.
     scene_composer: Option<stagecraft::SceneComposer>,
+    /// Whether Stagecraft's GPU supports multi-layer native window draws
+    /// without merging into an intermediate image.
+    composer_layered: bool,
     /// Precomputed `(size, copyable)` per render view for Stagecraft staging.
     composer_view_info: HashMap<i64, ((u32, u32), bool)>,
+    /// Recycled per-frame slot lookup scratch for `StageResolver`.
+    composer_stage_slots: Mutex<HashMap<i64, Option<scene_composer::SlotView>>>,
     /// Composer submissions the raster context has not waited for yet. With
     /// the Vulkan shell GLES draws nothing in most frames: the wait is
     /// queued before its next command (`gles_catch_up`), not per frame.
@@ -671,11 +692,30 @@ impl FlutterGlHandler {
             native_clients.destroy();
             return Err(error.into());
         }
+        let target_info = targets
+            .iter()
+            .map(|target| GlTargetInfo {
+                output_id: target.output_id,
+                render_view_id: target.render_view_id,
+                configuration_generation: target.configuration_generation,
+                size: target.size,
+                buffer_index: target.buffer_index,
+                render_framebuffer: target.render_framebuffer,
+                gl_format: target.gl_format,
+                needs_blit: target.needs_blit(),
+                has_transfer: transfers.contains_key(&target.render_framebuffer),
+            })
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+        let composer_layered = scene_composer
+            .as_ref()
+            .is_some_and(composer_supports_layered);
         Ok(Arc::new(Self {
             render_context: Mutex::new(ContextBinding::new(render_context)),
             resource_context: Mutex::new(ContextBinding::new(resource_context)),
             display,
             gl,
+            target_info,
             targets: Mutex::new(targets),
             transfers,
             completion_owner: Mutex::new(Weak::new()),
@@ -726,9 +766,17 @@ impl FlutterGlHandler {
             producer: ProducerArbiter::new(),
             shutdown_started: AtomicBool::new(false),
             scene_composer,
+            composer_layered,
             composer_view_info,
+            composer_stage_slots: Mutex::new(HashMap::new()),
             scene_changes: Mutex::new(Vec::new()),
         }))
+    }
+
+    pub(super) fn target_info(&self, render_framebuffer: u32) -> Option<&GlTargetInfo> {
+        self.target_info
+            .iter()
+            .find(|target| target.render_framebuffer == render_framebuffer)
     }
 
     /// Raster thread, after an output view's draw.
@@ -1427,24 +1475,18 @@ impl FlutterGlHandler {
         render_framebuffer: u32,
         repainted: &[sys::FlutterRect],
     ) -> Option<ScanoutArea> {
-        let mut targets = lock(&self.targets);
-        let Some(target) = targets
-            .iter_mut()
-            .find(|target| target.render_framebuffer == render_framebuffer)
-        else {
-            drop(targets);
+        let Some(info) = self.target_info(render_framebuffer) else {
             error!(
                 framebuffer = render_framebuffer,
                 "Flutter presented an unknown physical-output target"
             );
             return None;
         };
-        let mut region = DamageRegion::empty(target.size.width, target.size.height);
+        let mut region = DamageRegion::empty(info.size.width, info.size.height);
         region.replace_from_flutter(repainted);
         let mut rects = [[0; 4]; MAX_DAMAGE_RECTS];
         let count = region.write_pixel_rects(&mut rects);
-        if !target.needs_blit() {
-            drop(targets);
+        if !info.needs_blit {
             // KMS shows the scene target itself: what the frame repainted.
             return Some((!region.is_full()).then(|| rects[..count].to_vec()));
         }
@@ -1454,7 +1496,6 @@ impl FlutterGlHandler {
         let mut shader_blit_slot = lock(&self.shader_blit);
         let Some(shader_blit) = shader_blit_slot.as_mut() else {
             drop(shader_blit_slot);
-            drop(targets);
             error!("offscreen Flutter target has no shader-copy pipeline");
             return None;
         };
@@ -1473,6 +1514,18 @@ impl FlutterGlHandler {
         let shader_blit = *shader_blit;
         drop(shader_blit_slot);
 
+        let mut targets = lock(&self.targets);
+        let Some(target) = targets
+            .iter_mut()
+            .find(|target| target.render_framebuffer == render_framebuffer)
+        else {
+            drop(targets);
+            error!(
+                framebuffer = render_framebuffer,
+                "Flutter presented an unknown physical-output target"
+            );
+            return None;
+        };
         // The switch compares a display with and without correction; a PQ
         // display always needs its BT.2020 matrix.
         let gamut = target
@@ -1493,21 +1546,36 @@ impl FlutterGlHandler {
             return Some(Some(Vec::new()));
         }
 
-        if let Err(error) = copy_to_scanout(
-            self.gl,
-            target.render_texture,
-            target.scanout_framebuffer,
-            target.size,
-            shader_blit,
-            CopyColor {
-                look: shader_blit.look_texture,
-                alpha: 0,
-                convert: None,
-                gamut,
-                pq_white: target.pq_white,
-            },
-            area,
-        ) {
+        let color = CopyColor {
+            look: shader_blit.look_texture,
+            alpha: 0,
+            convert: None,
+            gamut,
+            pq_white: target.pq_white,
+        };
+        let copied = if self.scene_composer.is_none() {
+            copy_to_scanout(
+                self.gl,
+                target.render_texture,
+                target.scanout_framebuffer,
+                target.size,
+                shader_blit,
+                color,
+                area,
+            )
+        } else {
+            super::super::gl_resources::copy_to_scanout_with_state(
+                self.gl,
+                target.render_texture,
+                target.scanout_framebuffer,
+                target.size,
+                shader_blit,
+                color,
+                area,
+                false,
+            )
+        };
+        if let Err(error) = copied {
             // The buffer may hold part of this copy.
             if let Some(target) = lock(&self.targets)
                 .iter_mut()
@@ -1684,12 +1752,15 @@ impl FlutterGlHandler {
         } else {
             shader_blit
         };
+        let preserve_gl_state = self.scene_composer.is_none();
         let mut fbo = lock(&self.convert_fbo);
         let mut previous_framebuffer = 0;
         // SAFETY: the caller keeps the render context current; the target
         // texture belongs to it.
-        let framebuffer = unsafe {
-            (self.gl.get_integer_v)(gl::DRAW_FRAMEBUFFER_BINDING, &mut previous_framebuffer);
+        unsafe {
+            if preserve_gl_state {
+                (self.gl.get_integer_v)(gl::DRAW_FRAMEBUFFER_BINDING, &mut previous_framebuffer);
+            }
             if *fbo == 0 {
                 (self.gl.gen_framebuffers)(1, &mut *fbo);
                 if *fbo == 0 {
@@ -1705,13 +1776,20 @@ impl FlutterGlHandler {
                 target,
                 0,
             );
-            framebuffer
-        };
-        let copied = copy_to_scanout(self.gl, source, framebuffer, size, shader_blit, color, None);
-        // `copy_to_scanout` restored `framebuffer` as the draw binding.
-        // Detach `target` so the scratch FBO never pins recycled or deleted
-        // textures, then restore the caller's framebuffer.
-        // SAFETY: the render context remains current and `framebuffer` is live.
+        }
+        let copied = super::super::gl_resources::copy_to_bound_framebuffer(
+            self.gl,
+            source,
+            size,
+            shader_blit,
+            color,
+            None,
+            preserve_gl_state,
+        );
+        // `convert_fbo` remains the draw binding. Detach `target` so the
+        // scratch FBO never pins recycled or deleted textures, then restore
+        // the caller's framebuffer (or 0 when no GLES shell state is saved).
+        // SAFETY: the render context remains current and `*fbo` is live.
         unsafe {
             (self.gl.framebuffer_texture_2d)(
                 gl::DRAW_FRAMEBUFFER,
@@ -2070,6 +2148,41 @@ impl Drop for FlutterGlHandler {
         // runtime shutdown already drains the targets; cleanup is idempotent.
         let _ = self.destroy_targets();
     }
+}
+
+/// Mirrors `stagecraft`'s `GpuInner::layered` limit check so native window
+/// staging skips cloning `DamageHistory` when Stagecraft will draw layers
+/// directly instead of merging into an intermediate image.
+fn composer_supports_layered(composer: &stagecraft::SceneComposer) -> bool {
+    const LAYERED_COMPONENTS: u32 = 120;
+    let device = composer.shell_device();
+    // SAFETY: `device.instance` is live for the composer's lifetime and the
+    // procedure name is NUL-terminated.
+    let proc_fn = unsafe {
+        stagecraft::shell_instance_proc(
+            device.instance,
+            c"vkGetPhysicalDeviceProperties".as_ptr(),
+        )
+    };
+    let Some(proc_fn) = proc_fn else {
+        return false;
+    };
+    // SAFETY: `vkGetPhysicalDeviceProperties` matches
+    // `ash::vk::PFN_vkGetPhysicalDeviceProperties`.
+    let get_properties = unsafe {
+        mem::transmute::<unsafe extern "system" fn(), ash::vk::PFN_vkGetPhysicalDeviceProperties>(
+            proc_fn,
+        )
+    };
+    let mut properties = ash::vk::PhysicalDeviceProperties::default();
+    // SAFETY: `device.physical` belongs to `device.instance` and `properties`
+    // is a valid writable output struct.
+    unsafe { get_properties(device.physical, &mut properties) };
+    properties
+        .limits
+        .max_vertex_output_components
+        .min(properties.limits.max_fragment_input_components)
+        >= LAYERED_COMPONENTS
 }
 
 pub(in crate::flutter_runtime) fn vm_service_uri_from_log(message: &str) -> Option<&str> {

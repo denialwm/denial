@@ -378,6 +378,7 @@ pub(super) struct OutputControlPublisher {
     snapshot: Arc<RwLock<OutputControlSnapshot>>,
     settings_documents: SettingsDocumentPublisher,
     wallpaper: Arc<RwLock<Option<Vec<WallpaperSurface>>>>,
+    wallpaper_published: Arc<AtomicBool>,
 }
 
 impl OutputControlPublisher {
@@ -389,6 +390,7 @@ impl OutputControlPublisher {
         Self {
             snapshot: Arc::new(RwLock::new(OutputControlSnapshot::new(initial))),
             wallpaper: Arc::new(RwLock::new(None)),
+            wallpaper_published: Arc::new(AtomicBool::new(false)),
             settings_documents: SettingsDocumentPublisher::new(
                 settings_revision,
                 settings_document,
@@ -414,8 +416,13 @@ impl OutputControlPublisher {
             snapshot.primary_output = state.primary_output;
             snapshot.outputs = state.outputs;
             snapshot.pending_confirmation = state.pending_confirmation;
+            self.wallpaper_published.store(false, Ordering::Release);
         }
         snapshot.clone()
+    }
+
+    pub(super) fn has_published_wallpaper(&self) -> bool {
+        self.wallpaper_published.load(Ordering::Acquire)
     }
 
     pub(super) fn publish_if_dirty<E>(
@@ -433,44 +440,78 @@ impl OutputControlPublisher {
 
     /// Metadata only: never copy or capture wallpaper pixels for Settings.
     pub(super) fn publish_wallpaper(&self, windows: &[super::wire::WindowDescription]) {
+        let has_wallpaper_candidate = windows.iter().any(|window| {
+            matches!(
+                window.content_kind,
+                super::wire::WindowContentKind::LayerShellBackground
+                    | super::wire::WindowContentKind::LayerShellBottom
+            )
+        });
+        if !has_wallpaper_candidate {
+            let already_empty = self
+                .wallpaper
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .as_deref()
+                .is_some_and(|surfaces| surfaces.is_empty());
+            if !already_empty {
+                *self
+                    .wallpaper
+                    .write()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Vec::new());
+            }
+            self.wallpaper_published.store(true, Ordering::Release);
+            return;
+        }
         let outputs = self
             .snapshot
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let matching = |window: &&super::wire::WindowDescription| {
+            let output_size = outputs
+                .outputs
+                .iter()
+                .find(|output| output.monitor_id == window.monitor_id)
+                .map(|output| (output.logical_width, output.logical_height));
+            is_wallpaper_layer(
+                window.content_kind,
+                (window.surface_width, window.surface_height),
+                output_size,
+            ) && !window.minimized
+                && window.opacity > 0.0
+        };
+        {
+            let current = self
+                .wallpaper
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(existing) = current.as_deref() {
+                let mut next = windows.iter().filter(&matching);
+                let unchanged = existing.iter().all(|surface| {
+                    next.next().is_some_and(|window| {
+                        window.monitor_id == surface.monitor_id && window.app_id == surface.app_id
+                    })
+                }) && next.next().is_none();
+                if unchanged {
+                    self.wallpaper_published.store(true, Ordering::Release);
+                    return;
+                }
+            }
+        }
         let surfaces: Vec<WallpaperSurface> = windows
             .iter()
-            .filter(|window| {
-                let output_size = outputs
-                    .outputs
-                    .iter()
-                    .find(|output| output.monitor_id == window.monitor_id)
-                    .map(|output| (output.logical_width, output.logical_height));
-                is_wallpaper_layer(
-                    window.content_kind,
-                    (window.surface_width, window.surface_height),
-                    output_size,
-                ) && !window.minimized
-                    && window.opacity > 0.0
-            })
+            .filter(&matching)
             .map(|window| WallpaperSurface {
                 monitor_id: window.monitor_id,
                 app_id: window.app_id.clone(),
             })
             .collect();
         drop(outputs);
-        {
-            let current = self
-                .wallpaper
-                .read()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if current.as_deref() == Some(surfaces.as_slice()) {
-                return;
-            }
-        }
         *self
             .wallpaper
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(surfaces);
+        self.wallpaper_published.store(true, Ordering::Release);
     }
 
     fn wallpaper_status(&self) -> Value {

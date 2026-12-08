@@ -151,7 +151,7 @@ impl FlutterGlHandler {
         };
         let mut resolver = StageResolver {
             handler: self,
-            slots: HashMap::new(),
+            slots: std::mem::take(&mut *lock(&self.composer_stage_slots)),
         };
         match composer.stage(source, size, copyable, &mut resolver) {
             Ok(()) => true,
@@ -791,7 +791,7 @@ impl FlutterGlHandler {
 }
 
 /// A texture's buffer, presentation and grade as a stage first saw them.
-type SlotView = (
+pub(super) type SlotView = (
     ExternalTextureSource,
     Option<denial_flutter_engine::ExternalTexturePresentation>,
     Option<Grade>,
@@ -801,6 +801,18 @@ type SlotView = (
 struct StageResolver<'a> {
     handler: &'a FlutterGlHandler,
     slots: HashMap<i64, Option<SlotView>>,
+}
+
+impl Drop for StageResolver<'_> {
+    fn drop(&mut self) {
+        self.slots.clear();
+        if self.slots.capacity() > 0 {
+            let mut scratch = lock(&self.handler.composer_stage_slots);
+            if self.slots.capacity() > scratch.capacity() {
+                *scratch = std::mem::take(&mut self.slots);
+            }
+        }
+    }
 }
 
 impl Resolve for StageResolver<'_> {

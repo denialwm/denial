@@ -44,22 +44,55 @@ class BurnInShift extends StatefulWidget {
   State<BurnInShift> createState() => _BurnInShiftState();
 }
 
-class _BurnInShiftState extends State<BurnInShift> {
+class _BurnInShiftState extends State<BurnInShift> with WidgetsBindingObserver {
   final ValueNotifier<Offset> _translation = ValueNotifier(Offset.zero);
   Timer? _timer;
   double _devicePixelRatio = 1;
+  bool _tickerEnabled = true;
+  bool _lifecycleVisible = true;
+
+  static bool _isVisible(AppLifecycleState? state) =>
+      state == null ||
+      state == AppLifecycleState.resumed ||
+      state == AppLifecycleState.inactive;
+
+  bool get _active => _tickerEnabled && _lifecycleVisible;
 
   @override
   void initState() {
     super.initState();
-    _schedule();
+    WidgetsBinding.instance.addObserver(this);
+    _lifecycleVisible = _isVisible(WidgetsBinding.instance.lifecycleState);
   }
 
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
     _devicePixelRatio = MediaQuery.devicePixelRatioOf(context);
-    _move();
+    _tickerEnabled = TickerMode.valuesOf(context).enabled;
+    _syncTimer(snap: true);
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    final visible = _isVisible(state);
+    if (visible == _lifecycleVisible) return;
+    _lifecycleVisible = visible;
+    _syncTimer();
+  }
+
+  void _syncTimer({bool snap = false}) {
+    if (!_active) {
+      _timer?.cancel();
+      _timer = null;
+      return;
+    }
+    if (snap || _timer == null) {
+      _move();
+    }
+    if (_timer == null) {
+      _schedule();
+    }
   }
 
   void _move() {
@@ -67,9 +100,12 @@ class _BurnInShiftState extends State<BurnInShift> {
   }
 
   void _schedule() {
+    _timer?.cancel();
     final period = BurnInShift.step.inMilliseconds;
     final left = period - DateTime.now().millisecondsSinceEpoch % period;
     _timer = Timer(Duration(milliseconds: left), () {
+      _timer = null;
+      if (!mounted || !_active) return;
       _move();
       _schedule();
     });
@@ -77,7 +113,9 @@ class _BurnInShiftState extends State<BurnInShift> {
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _timer?.cancel();
+    _timer = null;
     _translation.dispose();
     super.dispose();
   }

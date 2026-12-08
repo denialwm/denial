@@ -1,6 +1,8 @@
 import 'package:denial_flutter_sdk/window_frames.dart';
 import 'package:flutter/widgets.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../state/reference_shell_controller.dart';
 import 'frame_reach.dart';
 import 'window_frame.dart';
 
@@ -44,7 +46,7 @@ final class BuiltInWindowFrame implements ShellWindowFrame {
 
   @override
   Widget build(BuildContext context, {required ShellWindowFrameContext frame}) {
-    return WindowsWindowFrame(frame: frame);
+    return _LiveTitleWindowFrame(frame: frame);
   }
 
   @override
@@ -53,5 +55,41 @@ final class BuiltInWindowFrame implements ShellWindowFrame {
     required ShellWindowFrameContext frame,
   }) {
     return WindowsFrameReach(frame: frame);
+  }
+}
+
+/// Rebuilds only [WindowsWindowFrame] when a window's title changes, so
+/// title-only updates do not rebuild `DesktopWindowFrame` or its content.
+class _LiveTitleWindowFrame extends ConsumerWidget {
+  const _LiveTitleWindowFrame({required this.frame});
+
+  final ShellWindowFrameContext frame;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final liveTitle = ref.watch(
+      referenceShellProvider.select(
+        (state) => state.desk.windowByObjectId(frame.window.objectId)?.title,
+      ),
+    );
+    final window = liveTitle == null || liveTitle == frame.window.title
+        ? frame.window
+        : ref
+                  .read(referenceShellProvider)
+                  .desk
+                  .windowByObjectId(frame.window.objectId) ??
+              frame.window;
+    final resolved = identical(window, frame.window)
+        ? frame
+        : ShellWindowFrameContext(
+            window: window,
+            active: frame.active,
+            maximized: frame.maximized,
+            interactive: frame.interactive,
+            margins: frame.margins,
+            reach: frame.reach,
+            services: frame.services,
+          );
+    return WindowsWindowFrame(frame: resolved);
   }
 }

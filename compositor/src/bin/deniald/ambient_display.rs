@@ -414,16 +414,26 @@ fn power_off_to_hold(
     scanouts: &[Scanout],
     events: &mut RuntimeState,
 ) -> Option<(OutputId, bool)> {
+    if !events
+        .output_power_requests
+        .values()
+        .any(|&powered| !powered)
+    {
+        return None;
+    }
     let frontend = events.wayland.as_ref()?;
     if !frontend.mobile_shell() {
         return None;
     }
     let beside_desk = frontend.phone_with_desk();
-    let name = events.ambient_display.profile()?.output.clone();
-    let scanout = scanouts
-        .iter()
-        .find(|scanout| scanout.output.name == name && scanout.powered)?;
-    let output = scanout.output.id;
+    let output = {
+        let name = events.ambient_display.profile()?.output.as_str();
+        scanouts
+            .iter()
+            .find(|scanout| scanout.output.name == name && scanout.powered)?
+            .output
+            .id
+    };
     if events.call_proximity.keeps_dark(output) {
         return None;
     }
@@ -437,6 +447,7 @@ pub(super) fn synchronize_wake(
     runtime: &mut FlutterRuntime,
     scanouts: &[Scanout],
     events: &mut RuntimeState,
+    now: Instant,
 ) {
     let state = &mut events.ambient_display;
     let mut woke = false;
@@ -448,7 +459,7 @@ pub(super) fn synchronize_wake(
         if !scanout.powered {
             // Only the clock changes: the fingerprint's mark stays as it is.
             if state.dark.insert(output) && state.look == Look::Clock {
-                state.refresh_due = Some(next_minute(Instant::now()));
+                state.refresh_due = Some(next_minute(now));
             }
             if state.released == Some(output) {
                 state.released = None;

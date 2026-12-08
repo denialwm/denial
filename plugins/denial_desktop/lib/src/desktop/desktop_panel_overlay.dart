@@ -53,7 +53,18 @@ class DesktopPanelOverlay extends ConsumerStatefulWidget {
 class _DesktopPanelOverlayState extends ConsumerState<DesktopPanelOverlay> {
   DesktopApplicationLauncher? _applicationLauncher;
   DesktopDashboard? _dashboard;
+  bool _launcherActive = false;
   bool _dashboardActive = false;
+
+  void _handleLauncherClosed() {
+    if (!mounted || !_launcherActive) {
+      return;
+    }
+    if (ref.read(desktopWorkspaceProvider).panel == DesktopPanel.launcher) {
+      return;
+    }
+    setState(() => _launcherActive = false);
+  }
 
   void _handleDashboardClosed() {
     if (!mounted || !_dashboardActive) {
@@ -65,9 +76,12 @@ class _DesktopPanelOverlayState extends ConsumerState<DesktopPanelOverlay> {
     setState(() => _dashboardActive = false);
   }
 
-  DesktopApplicationLauncher _cachedApplicationLauncher() {
+  DesktopApplicationLauncher _cachedApplicationLauncher({
+    required bool active,
+  }) {
     final cached = _applicationLauncher;
     if (cached != null &&
+        cached.active == active &&
         identical(cached.searchFocusNode, widget.applicationSearchFocusNode) &&
         cached.onEnter == widget.onCancelPanelClose &&
         cached.onExit == widget.onSchedulePanelClose &&
@@ -77,6 +91,7 @@ class _DesktopPanelOverlayState extends ConsumerState<DesktopPanelOverlay> {
       return cached;
     }
     return _applicationLauncher = DesktopApplicationLauncher(
+      active: active,
       searchFocusNode: widget.applicationSearchFocusNode,
       onEnter: widget.onCancelPanelClose,
       onExit: widget.onSchedulePanelClose,
@@ -142,6 +157,12 @@ class _DesktopPanelOverlayState extends ConsumerState<DesktopPanelOverlay> {
     );
     final launcherOpen =
         hasLauncher && panelState.panel == DesktopPanel.launcher;
+    if (launcherOpen) {
+      _launcherActive = true;
+    } else if (!hasLauncher) {
+      _launcherActive = false;
+    }
+    final launcherActive = launcherOpen || _launcherActive;
     final dashboardOpen = panelState.panel == DesktopPanel.dashboard;
     if (dashboardOpen) {
       _dashboardActive = true;
@@ -185,7 +206,8 @@ class _DesktopPanelOverlayState extends ConsumerState<DesktopPanelOverlay> {
               entryDistance: widget.panelTravel,
               durationScale: widget.panelDurationScale,
               onOpened: widget.onPanelOpened,
-              child: _cachedApplicationLauncher(),
+              onClosed: _handleLauncherClosed,
+              child: _cachedApplicationLauncher(active: launcherActive),
             ),
           ),
         if (!dashboardRect.isEmpty)

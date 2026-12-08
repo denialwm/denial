@@ -724,6 +724,16 @@ impl ClientInputRoute {
         // the texture does not scale input deltas or add the mobile strip.
         ((surface.into(), origin + local_origin.to_f64()), location)
     }
+
+    fn touch_location(&self, position: Point<f64, Logical>) -> Point<f64, Logical> {
+        projected_touch_point(
+            self.region.rect,
+            self.region.source_rect,
+            self.scene_origin,
+            position,
+        )
+        .0
+    }
 }
 
 fn projected_touch_point(
@@ -869,6 +879,9 @@ impl WaylandFrontend {
     }
 
     pub(super) fn pointer_constraint_released_for_surface(&self, surface: &WlSurface) -> bool {
+        if self.pointer_constraint_escape.released_window_id.is_none() {
+            return false;
+        }
         self.window_id_for_input_surface(surface)
             .is_some_and(|window_id| self.pointer_constraint_escape.suppresses_window(window_id))
     }
@@ -1116,26 +1129,12 @@ impl WaylandFrontend {
             return None;
         }
 
-        // Local Flutter windows participate in the same front-to-back window
-        // region list as client surfaces. They intentionally have no Smithay
-        // input target: once the topmost hit is local, stop traversal so a
-        // covered Wayland client cannot receive the event through it.
-        if self.local_windows.iter().next().is_some()
-            && layout
-                .windows
-                .iter()
-                .find(|region| region_accepts_input(region, scene_position))
-                .is_some_and(|region| self.local_windows.contains(region.window_id))
-        {
-            self.client_input_route_cache = None;
-            return None;
-        }
-
         // Pointer samples commonly arrive much faster than Flutter layout
         // snapshots. Reuse the fully validated route while it remains the
         // topmost candidate instead of walking Space and the surface tree at
         // input frequency. Regions preceding it still need a cheap geometry
-        // check because windows are ordered front-to-back and may overlap.
+        // check because windows are ordered front-to-back and may overlap,
+        // including local Flutter windows sitting above it.
         let cached_focus = self.client_input_route_cache.as_ref().and_then(|route| {
             if !region_accepts_input(&route.region, scene_position) {
                 return None;
@@ -1160,59 +1159,84 @@ impl WaylandFrontend {
                 .map(|route| (route, Some(focus)));
         }
 
-        let resolved = layout
-            .windows
-            .iter()
-            .enumerate()
-            .find_map(|(layout_index, region)| {
-                if !region_accepts_input(region, scene_position) {
-                    return None;
-                }
-                let surface = self.surfaces_by_id.get(&region.surface_id).cloned()?;
-                if self.input_method.owns_popup_surface(&surface) {
-                    return Some((
-                        ClientInputRoute {
-                            window: None,
-                            layer_root: None,
-                            surface,
-                            region: *region,
-                            layout_index,
-                            scene_origin: self.atlas_origin,
-                        },
-                        None,
-                    ));
-                }
-                if let Some((layer_root, _)) = self.layer_root_surface(&surface) {
-                    if self.surface_id(&layer_root) != Some(region.window_id) {
-                        return None;
-                    }
-                    let route = ClientInputRoute {
+        let mut hit_local_window = false;
+        let mut resolved = None;
+        for (layout_index, region) in layout.windows.iter().enumerate() {
+            if !region_accepts_input(region, scene_position) {
+                continue;
+            }
+            // Local Flutter windows participate in the same front-to-back
+            // window region list as client surfaces. They intentionally have
+            // no Smithay input target: once the topmost hit is local, stop
+            // traversal so a covered Wayland client cannot receive the event
+            // through it.
+            if self.local_windows.contains(region.window_id) {
+                hit_local_window = true;
+                break;
+            }
+            let Some(surface) = self.surfaces_by_id.get(&region.surface_id).cloned() else {
+                continue;
+            };
+            if self.input_method.owns_popup_surface(&surface) {
+                resolved = Some((
+                    ClientInputRoute {
                         window: None,
-                        layer_root: Some(layer_root),
+                        layer_root: None,
                         surface,
                         region: *region,
                         layout_index,
                         scene_origin: self.atlas_origin,
-                    };
-                    let focus = route.focus_at_if_hit(position)?;
-                    return Some((route, Some(focus)));
-                }
-                let window = self.window_for_id(region.window_id)?;
-                let root_surface = self.window_root_surface(&window)?;
-                if self.owning_toplevel_surface(&surface).as_ref() != Some(&root_surface) {
-                    return None;
+                    },
+                    None,
+                ));
+                break;
+            }
+            if let Some((layer_root, _)) = self.layer_root_surface(&surface) {
+                if self.surface_id(&layer_root) != Some(region.window_id) {
+                    continue;
                 }
                 let route = ClientInputRoute {
-                    window: Some(window.clone()),
-                    layer_root: None,
+                    window: None,
+                    layer_root: Some(layer_root),
                     surface,
                     region: *region,
                     layout_index,
                     scene_origin: self.atlas_origin,
                 };
-                let focus = route.focus_at_if_hit(position)?;
-                Some((route, Some(focus)))
-            });
+                let Some(focus) = route.focus_at_if_hit(position) else {
+                    continue;
+                };
+                resolved = Some((route, Some(focus)));
+                break;
+            }
+            let Some(window) = self.window_for_id(region.window_id) else {
+                continue;
+            };
+            let Some(root_surface) = self.window_root_surface(&window) else {
+                continue;
+            };
+            if self.owning_toplevel_surface(&surface).as_ref() != Some(&root_surface) {
+                continue;
+            }
+            let route = ClientInputRoute {
+                window: Some(window),
+                layer_root: None,
+                surface,
+                region: *region,
+                layout_index,
+                scene_origin: self.atlas_origin,
+            };
+            let Some(focus) = route.focus_at_if_hit(position) else {
+                continue;
+            };
+            resolved = Some((route, Some(focus)));
+            break;
+        }
+
+        if hit_local_window {
+            self.client_input_route_cache = None;
+            return None;
+        }
 
         if let Some((route, focus)) = resolved {
             self.client_input_route_cache = Some(route);
@@ -1342,12 +1366,14 @@ pub(in super::super) fn init_libinput(
     // lifecycle can suspend the old descriptors and reopen them on activation.
     let lifecycle_context = context.clone();
     let backend = LibinputBatchSource::new(context);
+    let mut had_user_activity = false;
     event_loop
         .handle()
-        .insert_source(backend, |event, batch, state| {
+        .insert_source(backend, move |event, batch, state| {
             match event {
                 InputBatchEvent::Input(event) => {
-                    batch.flush_clients |= process_input_event(state, event);
+                    batch.flush_clients |=
+                        process_input_event(state, event, &mut had_user_activity);
                 }
                 // libinput is independent from the Wayland client socket
                 // source. Flush after Smithay has drained the complete batch:
@@ -1355,6 +1381,9 @@ pub(in super::super) fn init_libinput(
                 // samples costs one non-blocking socket flush instead of one
                 // syscall per event.
                 InputBatchEvent::Complete => {
+                    if std::mem::take(&mut had_user_activity) {
+                        state.note_user_activity();
+                    }
                     if batch.flush_clients
                         && let Some(frontend) = state.wayland.as_mut()
                         && let Err(error) = frontend.display_handle.flush_clients()
@@ -1813,6 +1842,7 @@ fn finish_horizontal_layout_scroll(
 fn process_input_event(
     state: &mut RuntimeState,
     mut event: InputEvent<LibinputInputBackend>,
+    had_user_activity: &mut bool,
 ) -> bool {
     let mut tablet_clients_changed = false;
     let pointer_kinds = state.input_devices.pointer_kinds();
@@ -1966,6 +1996,8 @@ fn process_input_event(
         );
     }
 
+    let mut touch_output_id = None;
+    let mut touch_mapping = None;
     {
         use crate::screen_off_touch::Event as TouchPowerEvent;
         let touch = match &event {
@@ -1987,17 +2019,26 @@ fn process_input_event(
             _ => None,
         };
         if let Some((device, touch)) = touch {
-            let powered = state
+            let (output_id, mapping, powered) = state
                 .wayland
                 .as_ref()
-                .and_then(|frontend| touch_output_for_device(frontend, &device))
-                .is_none_or(|output| {
-                    state
-                        .output_power_requests
-                        .get(&output.id)
-                        .copied()
-                        .unwrap_or(output.powered)
-                });
+                .map(|frontend| {
+                    let output = touch_output_for_device(frontend, &device);
+                    let powered = output.is_none_or(|output| {
+                        state
+                            .output_power_requests
+                            .get(&output.id)
+                            .copied()
+                            .unwrap_or(output.powered)
+                    });
+                    let mapping = output
+                        .map(|output| (output.logical_geometry, output.transform))
+                        .unwrap_or((frontend.touch_bounds, frontend.touch_transform));
+                    (output.map(|output| output.id), Some(mapping), powered)
+                })
+                .unwrap_or((None, None, true));
+            touch_output_id = output_id;
+            touch_mapping = mapping;
             // The root fingerprint listener has its own read-only evdev stream.
             // Only its bounded presentation or an explicit wake gesture/button
             // may wake this panel; raw DOWN/MOTION must not expose the lock UI.
@@ -2037,15 +2078,13 @@ fn process_input_event(
     }
 
     if !matches!(&event, InputEvent::DeviceAdded { .. }) {
-        state.note_user_activity();
+        *had_user_activity = true;
     }
 
     // New windows open where the user last pressed: the phone or a desk.
     if let Some(frontend) = state.wayland.as_mut() {
         let output = match &event {
-            InputEvent::TouchDown { event, .. } => {
-                touch_output_for_device(frontend, &event.device()).map(|output| output.id)
-            }
+            InputEvent::TouchDown { .. } => touch_output_id,
             InputEvent::PointerButton { event, .. }
                 if event.state() == smithay::backend::input::ButtonState::Pressed =>
             {
@@ -2075,7 +2114,7 @@ fn process_input_event(
         return true;
     }
 
-    process_flutter_input_event(state, event)
+    process_flutter_input_event(state, event, touch_mapping)
 }
 
 pub(in super::super) fn reset_all_input_devices(state: &mut RuntimeState) {

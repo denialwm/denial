@@ -45,6 +45,39 @@ pub(super) fn try_synchronize_flutter_buffers(
     Ok(true)
 }
 
+fn same_wallpaper_candidates(
+    previous: &[wire::WindowDescription],
+    current: &[wire::WindowDescription],
+) -> bool {
+    let is_candidate = |window: &&wire::WindowDescription| {
+        matches!(
+            window.content_kind,
+            wire::WindowContentKind::LayerShellBackground
+                | wire::WindowContentKind::LayerShellBottom
+        )
+    };
+    let mut prev = previous.iter().filter(is_candidate);
+    let mut next = current.iter().filter(is_candidate);
+    loop {
+        match (prev.next(), next.next()) {
+            (None, None) => return true,
+            (Some(a), Some(b)) => {
+                if a.content_kind != b.content_kind
+                    || a.monitor_id != b.monitor_id
+                    || a.app_id != b.app_id
+                    || a.surface_width != b.surface_width
+                    || a.surface_height != b.surface_height
+                    || a.minimized != b.minimized
+                    || (a.opacity > 0.0) != (b.opacity > 0.0)
+                {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+}
+
 pub(super) fn synchronize_flutter_scene(
     output_control: &output_control::OutputControlPublisher,
     runtime: &mut flutter_runtime::FlutterRuntime,
@@ -53,10 +86,24 @@ pub(super) fn synchronize_flutter_scene(
     let mut metadata_revision = events.scene_sync.pending_metadata_revision();
     let pending_buffer_revision = events.scene_sync.pending_buffer_revision();
     if metadata_revision.is_none() && pending_buffer_revision.is_none() {
+        if events
+            .wayland
+            .as_mut()
+            .is_some_and(wayland_frontend::WaylandFrontend::take_dmabuf_bindings_dirty)
+        {
+            runtime.drop_gone_dmabuf_bindings();
+        }
         return Ok(());
     }
 
     if metadata_revision.is_none() && try_synchronize_flutter_buffers(runtime, events)? {
+        if events
+            .wayland
+            .as_mut()
+            .is_some_and(wayland_frontend::WaylandFrontend::take_dmabuf_bindings_dirty)
+        {
+            runtime.drop_gone_dmabuf_bindings();
+        }
         return Ok(());
     }
 
@@ -84,6 +131,7 @@ pub(super) fn synchronize_flutter_scene(
         .wayland
         .as_mut()
         .map(|frontend| {
+            let _ = frontend.take_dmabuf_bindings_dirty();
             frontend.flutter_scene(
                 events.scene_sync.metadata_windows(),
                 runtime.published_window_descriptions(),
@@ -106,18 +154,36 @@ pub(super) fn synchronize_flutter_scene(
         &events.window_events.restored_ids,
     )?;
     if window_snapshot_changed {
-        output_control.publish_wallpaper(runtime.published_window_descriptions());
+        let current_windows = runtime.published_window_descriptions();
+        if !output_control.has_published_wallpaper()
+            || !same_wallpaper_candidates(&windows, current_windows)
+        {
+            output_control.publish_wallpaper(current_windows);
+        }
         // Buffer-only commits take the texture-source fast path above. Rehash
-        // IDs only after accepting a new authoritative metadata revision.
-        let mut published_window_ids = std::mem::take(&mut events.window_events.published_ids);
-        published_window_ids.clear();
-        published_window_ids.extend(runtime.synced_window_ids());
-        events.window_events.published_ids = published_window_ids;
-        let published_window_ids = &events.window_events.published_ids;
-        events
-            .window_events
-            .restored_ids
-            .retain(|window_id| published_window_ids.contains(window_id));
+        // IDs only when the published window-ID set actually changed.
+        let non_layer_count = current_windows
+            .iter()
+            .filter(|window| !window.content_kind.is_layer_shell())
+            .count();
+        let ids_unchanged = events.window_events.published_ids.len() == non_layer_count
+            && current_windows
+                .iter()
+                .filter(|window| !window.content_kind.is_layer_shell())
+                .all(|window| events.window_events.published_ids.contains(&window.window_id));
+        if !ids_unchanged {
+            let mut published_window_ids = std::mem::take(&mut events.window_events.published_ids);
+            published_window_ids.clear();
+            published_window_ids.extend(runtime.synced_window_ids());
+            events.window_events.published_ids = published_window_ids;
+        }
+        if !events.window_events.restored_ids.is_empty() {
+            let published_window_ids = &events.window_events.published_ids;
+            events
+                .window_events
+                .restored_ids
+                .retain(|window_id| published_window_ids.contains(window_id));
+        }
     }
     events
         .frontend_mut()

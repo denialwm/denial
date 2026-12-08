@@ -244,7 +244,13 @@ pub(super) fn release_deferred_clipboard_capture(
 }
 
 pub(crate) fn cancel_clipboard_captures(state: &mut RuntimeState) {
+    if state.clipboard_deferred_capture.is_none() && state.clipboard_capture_tokens.is_empty() {
+        return;
+    }
     state.clipboard_deferred_capture = None;
+    if state.clipboard_capture_tokens.is_empty() {
+        return;
+    }
     let Some(handle) = state
         .wayland
         .as_ref()

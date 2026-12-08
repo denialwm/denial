@@ -162,19 +162,17 @@ impl WaylandFrontend {
         &mut self,
         presented: crate::PresentedOutput,
         sampled: &[crate::surface_feedback::SurfaceFeedback],
-    ) -> Result<(), Box<dyn Error>> {
-        if let Some(entry) = self.outputs.iter().find(|entry| entry.id == presented.id) {
-            if self.presentation.presented_sampled(
-                &entry.output,
-                sampled,
-                presented.edge,
-                Instant::now().saturating_duration_since(presented.observed_at),
-                presented.sequence,
-            ) {
-                self.display_handle.flush_clients()?;
-            }
-        }
-        Ok(())
+    ) -> bool {
+        let Some(entry) = self.outputs.iter().find(|entry| entry.id == presented.id) else {
+            return false;
+        };
+        self.presentation.presented_sampled(
+            &entry.output,
+            sampled,
+            presented.edge,
+            Instant::now().saturating_duration_since(presented.observed_at),
+            presented.sequence,
+        )
     }
 
     pub fn outputs_presented(
@@ -210,7 +208,18 @@ impl WaylandFrontend {
         if self.parked_wallpaper_frame_roots.is_empty() {
             return false;
         }
-        crate::client_visibility::with_views(|views| {
+        let key = (
+            crate::client_visibility::generation(),
+            self.settings.revision(),
+            self.output_window_membership.generation(),
+            self.parked_wallpaper_frame_roots.generation(),
+        );
+        if let Some((cached_key, shown)) = self.parked_wallpaper_shown_cache.get()
+            && cached_key == key
+        {
+            return shown;
+        }
+        let shown = crate::client_visibility::with_views(|views| {
             parked_wallpaper_shown_in(
                 &views,
                 &self.outputs,
@@ -219,7 +228,9 @@ impl WaylandFrontend {
                 self.settings.pause_wallpaper_under_apps(),
                 &self.output_window_membership,
             )
-        })
+        });
+        self.parked_wallpaper_shown_cache.set(Some((key, shown)));
+        shown
     }
 
     pub fn frame_tick(
@@ -274,7 +285,7 @@ impl WaylandFrontend {
                     )
                 {
                     // Checked again below, layer by layer.
-                    let parked = std::mem::take(&mut self.parked_wallpaper_frame_roots);
+                    let parked = self.parked_wallpaper_frame_roots.take();
                     self.pending_layer_frame_callback_roots.extend(parked);
                 }
                 if !self.pending_layer_frame_callback_roots.is_empty()
@@ -520,7 +531,7 @@ fn wallpaper_paused_on_in(
 fn parked_wallpaper_shown_in(
     views: &crate::client_visibility::Views<'_>,
     outputs: &[WaylandOutput],
-    parked_wallpaper_frame_roots: &HashSet<ObjectId>,
+    parked_wallpaper_frame_roots: &ParkedWallpaperRoots,
     surface_ids: &HashMap<ObjectId, u64>,
     pause_wallpaper_under_apps: bool,
     output_window_membership: &OutputWindowMembership<ObjectId, Window>,

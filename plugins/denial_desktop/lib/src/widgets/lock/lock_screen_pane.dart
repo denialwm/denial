@@ -837,9 +837,7 @@ class _LiveLockStatusIcons extends ConsumerWidget {
         child: const RepaintBoundary(child: _LiveDesktopLockStatusBar()),
       );
     }
-    final battery = ref.watch(
-      effectivePowerStatusProvider.select((power) => power.batteryStatus),
-    );
+    final battery = ref.watch(batteryProvider);
     return _LockStatusIcons(
       power: ShellPowerStatus(
         state: battery.charging
