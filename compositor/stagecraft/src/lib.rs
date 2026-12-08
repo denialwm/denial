@@ -107,8 +107,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
 use denial_flutter_engine::scene::{
-    BLEND_DST, BLEND_SRC, BLEND_SRC_OVER, DirectRanges, Matrix3, Rect, Sampling, Scene, SceneEntry,
-    SceneSource, SliceKey, SliceWriterVk,
+    BLEND_DST, BLEND_SRC, BLEND_SRC_OVER, Clip, DirectRanges, Matrix3, Rect, Sampling, Scene,
+    SceneEntry, SceneSource, SliceKey, SliceWriterVk,
 };
 use denial_flutter_engine::sys;
 use smithay::backend::allocator::dmabuf::{AsDmabuf, Dmabuf, WeakDmabuf};
@@ -594,6 +594,26 @@ struct MergedWindow {
     drawn: bool,
 }
 
+struct SharedFrost {
+    frost: Arc<Frost>,
+    plan: FrostPlan,
+    made: u64,
+    fresh: bool,
+    leader: u32,
+    frost_scale: f32,
+}
+
+struct GroupCandidate {
+    leader: u32,
+    base_plan: FrostPlan,
+    base_is_real: bool,
+    anchor_region: Option<[i32; 4]>,
+    region: Option<[i32; 4]>,
+    count: usize,
+    real_count: usize,
+    compatible: bool,
+}
+
 /// Reusable scratch vectors for `SceneComposer::stage_direct`.
 #[derive(Default)]
 struct DirectScratch {
@@ -603,6 +623,58 @@ struct DirectScratch {
     shape_runs: Vec<(u32, u32)>,
     strip_buf: Vec<[f32; 4]>,
     tex_runs: Vec<(u32, u32)>,
+}
+
+/// Reusable scratch buffers for `SceneComposer::stage` and `cull`.
+#[derive(Default)]
+struct StageScratch {
+    reduced: Vec<Clip>,
+    open: Vec<(ClipSpan, f32)>,
+    direct: DirectScratch,
+    above: Vec<[i32; 4]>,
+    above_below: Vec<[i32; 4]>,
+    covered: Vec<u32>,
+    reads: Vec<[i32; 4]>,
+    kept_steps: Vec<Step>,
+    runs: Vec<(u32, u32)>,
+}
+
+impl StageScratch {
+    /// Drops any GPU resource references so scratch retains only capacities.
+    fn clear_handles(&mut self) {
+        self.direct.wrapped_imgs.clear();
+        self.kept_steps.clear();
+    }
+}
+
+/// Reusable scratch buffers for `submit_or_skip`, `submit_locked`,
+/// `resolve_frosts`, `cull_after_frosts`, `fold_glass_flat_overlays`, and
+/// `prune_dormant_frosts`.
+#[derive(Default)]
+struct SubmitScratch {
+    frame_damage: Vec<[i32; 4]>,
+    fresh_leaders: Vec<u32>,
+    repair_rects: Vec<[i32; 4]>,
+    pieces: Vec<[f32; 4]>,
+    active_frosts: Vec<FrostKey>,
+    dormant_ages: Vec<u32>,
+    group_candidates: HashMap<(bool, i64), GroupCandidate>,
+    shared_groups: HashMap<(bool, i64), (u32, FrostPlan)>,
+    shared_resolved: HashMap<(bool, i64), SharedFrost>,
+    drawn: Vec<DrawnEntry>,
+    below_scratch: Vec<usize>,
+    above: Vec<[i32; 4]>,
+    above_next: Vec<[i32; 4]>,
+    kept_steps: Vec<Step>,
+    runs: Vec<(u32, u32)>,
+}
+
+impl SubmitScratch {
+    /// Drops any GPU resource references so scratch retains only capacities.
+    fn clear_handles(&mut self) {
+        self.shared_resolved.clear();
+        self.kept_steps.clear();
+    }
 }
 
 #[derive(Default)]
@@ -628,7 +700,8 @@ struct State {
     ticket_view: i64,
     staged: Option<(u64, Staged)>,
     staged_scratch: Option<Staged>,
-    direct_scratch: DirectScratch,
+    stage_scratch: StageScratch,
+    submit_scratch: SubmitScratch,
     scratch: Scene,
     /// GLES sampled composer storage since the last submission.
     gles_read: bool,
@@ -700,6 +773,7 @@ impl State {
         active_frosts: &[FrostKey],
         backdrop_groups: &[Option<i64>],
         frame_damage: &[[i32; 4]],
+        dormant_ages: &mut Vec<u32>,
     ) {
         let update_dormant = |cached: &mut CachedFrost| -> bool {
             if cached.stale
@@ -721,12 +795,13 @@ impl State {
                 || matches!(key, FrostKey::Group(gid) if backdrop_groups.contains(&Some(gid)))
                 || update_dormant(cached)
         });
-        let mut dormant_ages: Vec<u32> = self
-            .frosts
-            .iter()
-            .filter(|((v, _), c)| *v == view_id && c.idle_frames > 0)
-            .map(|(_, c)| c.idle_frames)
-            .collect();
+        dormant_ages.clear();
+        dormant_ages.extend(
+            self.frosts
+                .iter()
+                .filter(|((v, _), c)| *v == view_id && c.idle_frames > 0)
+                .map(|(_, c)| c.idle_frames),
+        );
         if dormant_ages.len() > MAX_DORMANT_FROSTS_PER_VIEW {
             dormant_ages.sort_unstable();
             let cutoff = dormant_ages[MAX_DORMANT_FROSTS_PER_VIEW - 1];
@@ -1706,34 +1781,41 @@ impl SceneComposer {
             let view_id = staged.view_id;
             if !state.unaccounted.contains(&view_id)
                 && state.shown.contains_key(&view_id)
+                && damage.frame.is_empty()
                 && let Some(target) = state.targets.get(&framebuffer)
             {
                 let size = target.size;
-                let frame_damage: Vec<[i32; 4]> =
-                    target_damage(damage.frame, staged.output_from_scene, size).collect();
-                if frame_damage.is_empty() {
-                    if let Err(error) =
-                        Self::resolve_frosts(&state, &self.gpu, staged, size, 0, &frame_damage)
-                    {
-                        if device::device_lost() {
-                            state.broken = true;
-                        }
-                        state.unaccount(view_id);
-                        return Err(error);
+                let mut scratch = std::mem::take(&mut state.submit_scratch);
+                let resolved = Self::resolve_frosts_with_scratch(
+                    &state,
+                    &self.gpu,
+                    staged,
+                    size,
+                    0,
+                    &[],
+                    &mut scratch,
+                );
+                scratch.clear_handles();
+                state.submit_scratch = scratch;
+                if let Err(error) = resolved {
+                    if device::device_lost() {
+                        state.broken = true;
                     }
-                    frosts_resolved = true;
-                    let any_fresh_frost = staged
-                        .steps
-                        .iter()
-                        .any(|step| matches!(step, Step::Material(material) if material.fresh));
-                    if !any_fresh_frost {
-                        crate::client_visibility::composed(
-                            view_id,
-                            &staged.shown_textures,
-                            &staged.hidden_textures,
-                        );
-                        return Ok(SubmitOutcome::Unchanged);
-                    }
+                    state.unaccount(view_id);
+                    return Err(error);
+                }
+                frosts_resolved = true;
+                let any_fresh_frost = staged
+                    .steps
+                    .iter()
+                    .any(|step| matches!(step, Step::Material(material) if material.fresh));
+                if !any_fresh_frost {
+                    crate::client_visibility::composed(
+                        view_id,
+                        &staged.shown_textures,
+                        &staged.hidden_textures,
+                    );
+                    return Ok(SubmitOutcome::Unchanged);
                 }
             }
         }
@@ -1829,6 +1911,35 @@ impl SceneComposer {
         wait: Option<OwnedFd>,
         frosts_resolved: bool,
     ) -> Result<Submitted, String> {
+        let mut scratch = std::mem::take(&mut state.submit_scratch);
+        let result = Self::submit_locked_with_scratch(
+            state,
+            gpu,
+            pool,
+            staged,
+            framebuffer,
+            damage,
+            wait,
+            frosts_resolved,
+            &mut scratch,
+        );
+        scratch.clear_handles();
+        state.submit_scratch = scratch;
+        result
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn submit_locked_with_scratch(
+        state: &mut State,
+        gpu: &Gpu,
+        pool: &SlicePool,
+        staged: &mut Staged,
+        framebuffer: u32,
+        damage: FrameDamage<'_>,
+        wait: Option<OwnedFd>,
+        frosts_resolved: bool,
+        scratch: &mut SubmitScratch,
+    ) -> Result<Submitted, String> {
         // A transparent direct frame draws into the overlay buffer beside
         // the output buffer, from the draw above its cover.
         let from = staged
@@ -1857,13 +1968,25 @@ impl SceneComposer {
         let to_target = |rects| target_damage(rects, output_from_scene, size);
         let view_id = staged.view_id;
         let unaccounted = state.unaccounted.contains(&view_id);
-        let frame_damage: Vec<[i32; 4]> = to_target(damage.frame).collect();
+        scratch.frame_damage.clear();
+        scratch.frame_damage.extend(to_target(damage.frame));
         if !frosts_resolved {
-            Self::resolve_frosts(state, gpu, staged, size, from, &frame_damage)?;
+            let frame_damage = std::mem::take(&mut scratch.frame_damage);
+            let res = Self::resolve_frosts_with_scratch(
+                state,
+                gpu,
+                staged,
+                size,
+                from,
+                &frame_damage,
+                scratch,
+            );
+            scratch.frame_damage = frame_damage;
+            res?;
         }
         if from == 0 {
-            cull_after_frosts(staged, size);
-            fold_glass_flat_overlays(staged, size);
+            cull_after_frosts_with_scratch(staged, size, scratch);
+            fold_glass_flat_overlays_with_scratch(staged, size, scratch);
         }
         // What the frame redraws: the buffer's damage, and every frost made
         // again with all it reads, so its copy sees this frame below it
@@ -1886,14 +2009,13 @@ impl SceneComposer {
         let mut inputs = [0; 4];
         // What the materials above a transparent frame's cover read.
         let mut reads = [0; 4];
-        let fresh_leaders: Vec<u32> = staged
-            .steps
-            .iter()
-            .filter_map(|step| match step {
+        scratch.fresh_leaders.clear();
+        scratch
+            .fresh_leaders
+            .extend(staged.steps.iter().filter_map(|step| match step {
                 Step::Material(m) if m.fresh => Some(m.record),
                 _ => None,
-            })
-            .collect();
+            }));
         let mut above = from == 0;
         for step in &staged.steps {
             match step {
@@ -1902,7 +2024,7 @@ impl SceneComposer {
                     if material.fresh
                         || material
                             .shared_with_leader
-                            .is_some_and(|leader| fresh_leaders.contains(&leader)) =>
+                            .is_some_and(|leader| scratch.fresh_leaders.contains(&leader)) =>
                 {
                     added = record::pixels_union(added, staged.outputs[material.record as usize]);
                     if material.fresh {
@@ -1951,14 +2073,15 @@ impl SceneComposer {
         let previous = state.shown.get(&view_id).filter(|_| {
             region.is_none() && !state.redraw_catch_up && !prefer_whole && !record::pixels_empty(own)
         });
-        let mut repair_rects = Vec::new();
+        scratch.repair_rects.clear();
         if previous.is_some() {
             let own_f = own.map(|v| v as f32);
-            let mut pieces = Vec::new();
             for rect in to_target(damage.buffer) {
-                pieces.clear();
-                record::rect_subtract(rect.map(|v| v as f32), own_f, &mut pieces);
-                repair_rects.extend(pieces.iter().map(|piece| piece.map(|v| v as i32)));
+                scratch.pieces.clear();
+                record::rect_subtract(rect.map(|v| v as f32), own_f, &mut scratch.pieces);
+                scratch
+                    .repair_rects
+                    .extend(scratch.pieces.iter().map(|piece| piece.map(|v| v as i32)));
             }
         }
         // An overlay buffer holding what lies above already but the glass
@@ -1981,7 +2104,7 @@ impl SceneComposer {
         };
         let repair = previous.map(|source| device::Repair {
             source,
-            rects: &repair_rects,
+            rects: &scratch.repair_rects,
         });
         let serial = state.serial + 1;
         let completion = state.frames[index].submit_with_shapes(
@@ -2011,7 +2134,7 @@ impl SceneComposer {
         } else if let Some((key, _)) = held {
             state.overlay_held.insert(framebuffer, key);
         }
-        state.tally.repaired += u64::from(!repair_rects.is_empty());
+        state.tally.repaired += u64::from(!scratch.repair_rects.is_empty());
         let coverage = |rect: [i32; 4]| {
             if record::pixels_empty(rect) {
                 0.0
@@ -2073,7 +2196,7 @@ impl SceneComposer {
                 }
             }
         }
-        let mut active_frosts: Vec<FrostKey> = Vec::new();
+        scratch.active_frosts.clear();
         for step in &staged.steps {
             let Step::Material(material) = step else {
                 continue;
@@ -2099,15 +2222,16 @@ impl SceneComposer {
                     idle_frames: 0,
                 };
                 let key = staged.frost_key(material);
-                active_frosts.push(key);
+                scratch.active_frosts.push(key);
                 state.frosts.insert((staged.view_id, key), entry);
             }
         }
         state.prune_dormant_frosts(
             staged.view_id,
-            &active_frosts,
+            &scratch.active_frosts,
             &staged.backdrop_groups,
-            &frame_damage,
+            &scratch.frame_damage,
+            &mut scratch.dormant_ages,
         );
         if region.is_some() {
             state.partly_drawn(view_id);
@@ -2142,6 +2266,7 @@ impl SceneComposer {
     /// damage reaches into the region, so a window repainting far from a
     /// material leaves its frost. Changes above a material, which the
     /// engine's damage also reports, leave its frost as it is.
+    #[cfg(test)]
     fn resolve_frosts(
         state: &State,
         gpu: &Gpu,
@@ -2149,6 +2274,26 @@ impl SceneComposer {
         size: (u32, u32),
         from: u32,
         damage: &[[i32; 4]],
+    ) -> Result<(), String> {
+        Self::resolve_frosts_with_scratch(
+            state,
+            gpu,
+            staged,
+            size,
+            from,
+            damage,
+            &mut SubmitScratch::default(),
+        )
+    }
+
+    fn resolve_frosts_with_scratch(
+        state: &State,
+        gpu: &Gpu,
+        staged: &mut Staged,
+        size: (u32, u32),
+        from: u32,
+        damage: &[[i32; 4]],
+        scratch: &mut SubmitScratch,
     ) -> Result<(), String> {
         // The submission this frame becomes.
         let serial = state.serial + 1;
@@ -2171,25 +2316,32 @@ impl SceneComposer {
             frosts_allocated,
             ..
         } = staged;
-        struct SharedFrost {
-            frost: Arc<Frost>,
-            plan: FrostPlan,
-            made: u64,
-            fresh: bool,
-            leader: u32,
-            frost_scale: f32,
-        }
-        let shared_groups = plan_backdrop_groups(steps, glasses, backdrop_groups, size, from);
-        let mut shared_resolved: HashMap<(bool, i64), SharedFrost> = HashMap::new();
-
         let Some(last_material) = steps.iter().rposition(|step| matches!(step, Step::Material(_)))
         else {
             return Ok(());
         };
+        let SubmitScratch {
+            group_candidates,
+            shared_groups,
+            shared_resolved,
+            drawn,
+            below_scratch,
+            ..
+        } = scratch;
+        plan_backdrop_groups(
+            steps,
+            glasses,
+            backdrop_groups,
+            size,
+            from,
+            group_candidates,
+            shared_groups,
+        );
+        shared_resolved.clear();
         let axis_aligned = is_axis_aligned(output_from_scene);
         let scene_from_target = output_from_scene.inverse().map(|inv| record::rows(&inv));
-        let mut drawn: Vec<DrawnEntry> = Vec::new();
-        let mut below_scratch: Vec<usize> = Vec::new();
+        drawn.clear();
+        below_scratch.clear();
         let mut above = from == 0;
         for step in &mut steps[..=last_material] {
             let material = match step {
@@ -2209,7 +2361,7 @@ impl SceneComposer {
                         size,
                         from,
                         &mut above,
-                        &mut drawn,
+                        drawn,
                     );
                     continue;
                 }
@@ -2316,7 +2468,7 @@ impl SceneComposer {
                     return None;
                 }
                 let (c_below, c_damaged, c_below_changed, c_dim) =
-                    below_for(cached.plan.region, &mut below_scratch);
+                    below_for(cached.plan.region, below_scratch);
                 if !c_below_changed && is_unchanged(cached, c_below, c_damaged) {
                     return Some((cached, cached.below, c_dim / cached.dim_scale));
                 }
@@ -2331,13 +2483,13 @@ impl SceneComposer {
                     && !cached.below_snapshot.is_empty()
                 {
                     let (sub_below, sub_damaged, sub_changed, sub_dim) =
-                        below_for(material.plan.region, &mut below_scratch);
+                        below_for(material.plan.region, below_scratch);
                     let (snap_hash, snap_dim) = hash_below_region(
                         &cached.below_snapshot,
                         |s| s,
                         material.plan.region,
                         peel_dim,
-                        &mut below_scratch,
+                        below_scratch,
                         |_, _| {},
                     );
                     if !sub_changed && !sub_damaged && sub_below == snap_hash {
@@ -2383,7 +2535,7 @@ impl SceneComposer {
                         let keep_full = cached.plan.region == full_region
                             || (!cached.plan.covers(&material.plan) && {
                                 let (old_below, old_damaged, old_below_changed, _) =
-                                    below_for(cached.plan.region, &mut below_scratch);
+                                    below_for(cached.plan.region, below_scratch);
                                 !old_below_changed && is_unchanged(cached, old_below, old_damaged)
                             });
                         if keep_full {
@@ -2392,7 +2544,7 @@ impl SceneComposer {
                         }
                     }
                     let (below, damaged, below_changed, cur_dim) =
-                        below_for(material.plan.region, &mut below_scratch);
+                        below_for(material.plan.region, below_scratch);
                     // Diagnostic: why a cached frost is made again.
                     let why_idx = match cached {
                         Some(_) if below_changed => 0,
@@ -2414,7 +2566,7 @@ impl SceneComposer {
                         }
                     };
                     let snap = if superset_ok && token.is_none() {
-                        snap_below(material.plan.region, &mut below_scratch)
+                        snap_below(material.plan.region, below_scratch)
                     } else {
                         Arc::default()
                     };
@@ -2533,6 +2685,7 @@ impl SceneComposer {
                 });
             }
         }
+        shared_resolved.clear();
         Ok(())
     }
 
@@ -2540,6 +2693,9 @@ impl SceneComposer {
     pub fn shutdown(&self, gl: &crate::GlApi, display: &crate::EGLDisplayHandle) {
         let mut state = lock(&self.state);
         state.staged = None;
+        state.staged_scratch = None;
+        state.stage_scratch.clear_handles();
+        state.submit_scratch.clear_handles();
         // Frames wait for their submissions as they drop.
         state.frames.clear();
         for (_, slice) in state.slices.drain() {
@@ -2698,26 +2854,22 @@ fn hash_below_region<T>(
 }
 
 /// Pre-scans `steps` for `BackdropGroup` siblings with matching blur parameters
-/// on the same side of any direct-overlay cover (`from`), returning each
-/// eligible group's `(leader_record, shared_plan)`.
+/// on the same side of any direct-overlay cover (`from`), writing each
+/// eligible group's `(leader_record, shared_plan)` into `out`.
 fn plan_backdrop_groups(
     steps: &[Step],
     glasses: &[Glass],
     backdrop_groups: &[Option<i64>],
     size: (u32, u32),
     from: u32,
-) -> HashMap<(bool, i64), (u32, FrostPlan)> {
-    struct GroupCandidate {
-        leader: u32,
-        base_plan: FrostPlan,
-        base_is_real: bool,
-        anchor_region: Option<[i32; 4]>,
-        region: Option<[i32; 4]>,
-        count: usize,
-        real_count: usize,
-        compatible: bool,
+    candidates: &mut HashMap<(bool, i64), GroupCandidate>,
+    out: &mut HashMap<(bool, i64), (u32, FrostPlan)>,
+) {
+    out.clear();
+    if !backdrop_groups.iter().any(Option::is_some) {
+        return;
     }
-    let mut candidates: HashMap<(bool, i64), GroupCandidate> = HashMap::new();
+    candidates.clear();
     let mut scan_above = from == 0;
     for step in steps {
         match step {
@@ -2781,23 +2933,23 @@ fn plan_backdrop_groups(
             Step::Material(_) | Step::Shapes { .. } | Step::TexQuads { .. } => {}
         }
     }
-    candidates
-        .into_iter()
-        .filter_map(|(key, candidate)| {
-            if !candidate.compatible || candidate.count < 2 || candidate.real_count == 0 {
-                return None;
-            }
-            let children = candidate.region?;
-            // When a BackdropGroup has a fixed anchor (e.g. Quick Settings
-            // panel), keep its full viewport region stable instead of
-            // growing/shrinking as children slide in and out.
-            let region = candidate
-                .anchor_region
-                .map_or(children, |ar| record::pixels_union(ar, children));
-            let plan = candidate.base_plan.with_region(region, size)?;
-            Some((key, (candidate.leader, plan)))
-        })
-        .collect()
+    for (key, candidate) in candidates.drain() {
+        if !candidate.compatible || candidate.count < 2 || candidate.real_count == 0 {
+            continue;
+        }
+        let Some(children) = candidate.region else {
+            continue;
+        };
+        // When a BackdropGroup has a fixed anchor (e.g. Quick Settings
+        // panel), keep its full viewport region stable instead of
+        // growing/shrinking as children slide in and out.
+        let region = candidate
+            .anchor_region
+            .map_or(children, |ar| record::pixels_union(ar, children));
+        if let Some(plan) = candidate.base_plan.with_region(region, size) {
+            out.insert(key, (candidate.leader, plan));
+        }
+    }
 }
 
 /// Records a non-material step's painted footprints into `drawn` for higher
@@ -3893,7 +4045,7 @@ impl SceneComposer {
         }
         let mut scene = std::mem::take(&mut state.scratch);
         let mut staged = state.staged_scratch.take().unwrap_or_default();
-        let mut direct_scratch = std::mem::take(&mut state.direct_scratch);
+        let mut stage_scratch = std::mem::take(&mut state.stage_scratch);
         // Looks that are gone; frames in flight keep their images.
         state.looks.retain(|(look, _)| look.strong_count() > 0);
         let result = (|| {
@@ -3961,18 +4113,22 @@ impl SceneComposer {
             let slack = screen.map_or(0.0, |screen| {
                 (screen[2] - screen[0]) / width.max(1) as f32 / 64.0
             });
-            let mut reduced = Vec::new();
-            let mut last_clips = ClipSpan::default();
-            let mut reduce = |range: std::ops::Range<usize>, records: &mut Vec<ClipRecord>| {
-                record::reduce_clips(&scene.clips[range], screen, slack, &mut reduced);
-                last_clips = record::intern_clips(&reduced, last_clips, records);
-                last_clips
-            };
-            // Open materials, innermost last: the clips and opacity of the
-            // slices they contain. Cuts inside carry the material's mutators
-            // in their own.
-            let mut open: Vec<(ClipSpan, f32)> = Vec::new();
-            for entry in &scene.entries {
+            {
+                let StageScratch {
+                    reduced,
+                    open,
+                    direct: direct_scratch,
+                    ..
+                } = &mut stage_scratch;
+                reduced.clear();
+                open.clear();
+                let mut last_clips = ClipSpan::default();
+                let mut reduce = |range: std::ops::Range<usize>, records: &mut Vec<ClipRecord>| {
+                    record::reduce_clips(&scene.clips[range], screen, slack, reduced);
+                    last_clips = record::intern_clips(reduced, last_clips, records);
+                    last_clips
+                };
+                for entry in &scene.entries {
                 match entry {
                     SceneEntry::Slice {
                         key,
@@ -4018,7 +4174,7 @@ impl SceneComposer {
                         self.stage_direct(
                             &scene,
                             &mut staged,
-                            &mut direct_scratch,
+                            direct_scratch,
                             open.last().copied(),
                             ranges,
                         )?;
@@ -4348,8 +4504,9 @@ impl SceneComposer {
                         open.pop();
                     }
                 }
+                }
             }
-            cull(&mut staged, (width, height));
+            cull_with_scratch(&mut staged, (width, height), &mut stage_scratch);
             if observing {
                 staged.direct = observer.finish(&staged, (width, height));
             }
@@ -4363,8 +4520,8 @@ impl SceneComposer {
             }
             Ok(())
         })();
-        direct_scratch.wrapped_imgs.clear();
-        state.direct_scratch = direct_scratch;
+        stage_scratch.clear_handles();
+        state.stage_scratch = stage_scratch;
         state.scratch = scene;
         match result {
             Ok(()) => {
@@ -5093,6 +5250,7 @@ fn cull_draws_step(
     mut covers: Option<&mut Vec<(u32, [i32; 4])>>,
     mut covered_out: Option<&mut Vec<u32>>,
     cull_off_target: bool,
+    runs: &mut Vec<(u32, u32)>,
     kept: &mut Vec<Step>,
 ) {
     if !cull_off_target && above.is_empty() {
@@ -5101,7 +5259,7 @@ fn cull_draws_step(
     }
     let target = [0, 0, size.0 as i32, size.1 as i32];
     let mut shown = 0u32;
-    let mut runs: Vec<(u32, u32)> = Vec::new();
+    runs.clear();
     let mut end = batch.first + batch.count;
     for index in (batch.first..batch.first + batch.count).rev() {
         let draw = &mut draws[index as usize];
@@ -5143,7 +5301,7 @@ fn cull_draws_step(
             kept.push(Step::Draws(batch));
         } else {
             runs.push((batch.first, end - batch.first));
-            for (first, count) in runs.into_iter().filter(|&(_, count)| count > 0) {
+            for (first, count) in runs.drain(..).filter(|&(_, count)| count > 0) {
                 kept.push(Step::Draws(Batch {
                     image: Arc::clone(&batch.image),
                     look: Arc::clone(&batch.look),
@@ -5235,6 +5393,7 @@ fn cull_direct_step<T: DirectQuad>(
     mut above_below: Option<&mut Vec<[i32; 4]>>,
     reads: &[[i32; 4]],
     cull_off_target: bool,
+    runs: &mut Vec<(u32, u32)>,
     mut emit: impl FnMut(u32, u32),
 ) {
     if !cull_off_target
@@ -5248,7 +5407,7 @@ fn cull_direct_step<T: DirectQuad>(
     let axis_aligned = is_axis_aligned(output_from_scene);
     let m = output_from_scene.0;
     let mut shown = 0u32;
-    let mut runs: Vec<(u32, u32)> = Vec::new();
+    runs.clear();
     let mut end = first + count;
     for index in (first..first + count).rev() {
         let item = items[index as usize];
@@ -5313,11 +5472,16 @@ fn cull_direct_step<T: DirectQuad>(
             emit(first, count);
         } else {
             runs.push((first, end - first));
-            for (r_first, r_count) in runs.into_iter().filter(|&(_, c)| c > 0) {
+            for (r_first, r_count) in runs.drain(..).filter(|&(_, c)| c > 0) {
                 emit(r_first, r_count);
             }
         }
     }
+}
+
+#[cfg(test)]
+fn cull(staged: &mut Staged, size: (u32, u32)) {
+    cull_with_scratch(staged, size, &mut StageScratch::default());
 }
 
 /// Leaves out what opaque draws above hide: a hidden draw gets a quad
@@ -5327,23 +5491,33 @@ fn cull_direct_step<T: DirectQuad>(
 ///
 /// A cached frost of a material left out keeps taking the engine's damage,
 /// so it is made again when the material shows again.
-fn cull(staged: &mut Staged, size: (u32, u32)) {
-    let mut above: Vec<[i32; 4]> = Vec::new();
+fn cull_with_scratch(staged: &mut Staged, size: (u32, u32), scratch: &mut StageScratch) {
+    let StageScratch {
+        above,
+        above_below,
+        covered,
+        reads,
+        kept_steps: kept,
+        runs,
+        ..
+    } = scratch;
+    above.clear();
     // Covers strictly below every material popped so far in the top-to-bottom
     // scan: these overwrite the target before any frost above reads it, so they
     // safely cull hidden shapes/quads even inside `reads`.
-    let mut above_below: Vec<[i32; 4]> = Vec::new();
+    above_below.clear();
     let mut covers = std::mem::take(&mut staged.covers);
     // Pixels past the target do not exist: only what a draw changes on it
     // must be covered, and a draw that changes nothing there is hidden.
     let target = [0, 0, size.0 as i32, size.1 as i32];
     // Draws hidden under covers: their clients are hidden on this target.
-    let mut covered = Vec::new();
+    covered.clear();
     // What the frosts of materials above read from the target: a cover
     // above them hides nothing there from the draws below.
-    let mut reads: Vec<[i32; 4]> = Vec::new();
+    reads.clear();
     let mut steps = std::mem::take(&mut staged.steps);
-    let mut kept = Vec::with_capacity(steps.len());
+    kept.clear();
+    kept.reserve(steps.len());
     while let Some(step) = steps.pop() {
         match step {
             Step::Draws(batch) => cull_draws_step(
@@ -5352,12 +5526,13 @@ fn cull(staged: &mut Staged, size: (u32, u32)) {
                 &mut staged.split_draws,
                 batch,
                 size,
-                &mut above,
-                &reads,
+                above,
+                reads,
                 Some(&mut covers),
-                Some(&mut covered),
+                Some(covered),
                 true,
-                &mut kept,
+                runs,
+                kept,
             ),
             Step::Material(material) => {
                 if staged.glasses[material.record as usize].is_anchor() {
@@ -5370,7 +5545,7 @@ fn cull(staged: &mut Staged, size: (u32, u32)) {
                     continue;
                 }
                 let bounds = staged.material_bounds(&material, size);
-                if let Some(why) = hidden_in(target, &above, bounds) {
+                if let Some(why) = hidden_in(target, above, bounds) {
                     staged.culled_materials += 1;
                     if let Some(window) = &material.window {
                         staged.draws[window.draw as usize].hide();
@@ -5392,10 +5567,11 @@ fn cull(staged: &mut Staged, size: (u32, u32)) {
                 first,
                 count,
                 size,
-                &mut above,
-                Some(&mut above_below),
-                &reads,
+                above,
+                Some(above_below),
+                reads,
                 true,
+                runs,
                 |r_first, r_count| {
                     kept.push(Step::Shapes {
                         first: r_first,
@@ -5417,10 +5593,11 @@ fn cull(staged: &mut Staged, size: (u32, u32)) {
                 first,
                 count,
                 size,
-                &mut above,
-                Some(&mut above_below),
-                &reads,
+                above,
+                Some(above_below),
+                reads,
                 true,
+                runs,
                 |r_first, r_count| {
                     kept.push(Step::TexQuads {
                         image: Arc::clone(&image),
@@ -5434,7 +5611,7 @@ fn cull(staged: &mut Staged, size: (u32, u32)) {
         }
     }
     kept.reverse();
-    staged.steps = kept;
+    staged.steps = std::mem::replace(kept, steps);
     staged.covers = covers;
     for &(texture_id, index) in &staged.client_draws {
         if !staged.draws[index as usize].hidden() {
@@ -5453,6 +5630,11 @@ fn cull(staged: &mut Staged, size: (u32, u32)) {
     }
 }
 
+#[cfg(test)]
+fn cull_after_frosts(staged: &mut Staged, size: (u32, u32)) {
+    cull_after_frosts_with_scratch(staged, size, &mut SubmitScratch::default());
+}
+
 /// After `resolve_frosts`, leaves out or clips draws and cached materials
 /// covered by cached-frost (or frozen) opaque glass / window-glass steps above
 /// them on the main target.
@@ -5460,7 +5642,11 @@ fn cull(staged: &mut Staged, size: (u32, u32)) {
 /// Invariant during the top-to-bottom scan: every rectangle in `above` will be
 /// completely overwritten by an opaque cached-frost material after the current
 /// step in paint order and before any fresh frost above reads it.
-fn cull_after_frosts(staged: &mut Staged, size: (u32, u32)) {
+fn cull_after_frosts_with_scratch(
+    staged: &mut Staged,
+    size: (u32, u32),
+    scratch: &mut SubmitScratch,
+) {
     if staged.glasses.is_empty()
         || !staged
             .steps
@@ -5474,20 +5660,17 @@ fn cull_after_frosts(staged: &mut Staged, size: (u32, u32)) {
     let rect_area = |r: [i32; 4]| -> i64 {
         i64::from((r[2] - r[0]).max(0)) * i64::from((r[3] - r[1]).max(0))
     };
-    let subtract_rect_i32 = |r: [i32; 4], hole: [i32; 4], out: &mut Vec<[i32; 4]>| {
-        let mut pieces = Vec::new();
-        record::rect_subtract(
-            r.map(|v| v as f32),
-            hole.map(|v| v as f32),
-            &mut pieces,
-        );
-        for piece in pieces {
-            let p = piece.map(|v| v as i32);
-            if !record::pixels_empty(p) {
-                out.push(p);
+    let subtract_rect_i32 =
+        |r: [i32; 4], hole: [i32; 4], pieces: &mut Vec<[f32; 4]>, out: &mut Vec<[i32; 4]>| {
+            pieces.clear();
+            record::rect_subtract(r.map(|v| v as f32), hole.map(|v| v as f32), pieces);
+            for piece in pieces.iter() {
+                let p = piece.map(|v| v as i32);
+                if !record::pixels_empty(p) {
+                    out.push(p);
+                }
             }
-        }
-    };
+        };
     // Subtracts all covers in `above` from `bounds` (clamped to `target`).
     // Returns `Some(empty)` if fully covered, `Some(pieces)` (1..=6 rects) if
     // the exposed pieces save at least `MIN_MATERIAL_SPARED` pixels (for
@@ -5526,9 +5709,18 @@ fn cull_after_frosts(staged: &mut Staged, size: (u32, u32)) {
         }
         None
     };
-    let mut above: Vec<[i32; 4]> = Vec::new();
+    let SubmitScratch {
+        above,
+        above_next,
+        pieces,
+        kept_steps: kept,
+        runs,
+        ..
+    } = scratch;
+    above.clear();
     let mut steps = std::mem::take(&mut staged.steps);
-    let mut kept = Vec::with_capacity(steps.len());
+    kept.clear();
+    kept.reserve(steps.len());
     while let Some(step) = steps.pop() {
         match step {
             Step::Draws(batch) => cull_draws_step(
@@ -5537,12 +5729,13 @@ fn cull_after_frosts(staged: &mut Staged, size: (u32, u32)) {
                 &mut staged.split_draws,
                 batch,
                 size,
-                &mut above,
+                above,
                 &[],
                 None,
                 None,
                 false,
-                &mut kept,
+                runs,
+                kept,
             ),
             Step::Material(mut material) => {
                 let is_anchor = staged.glasses[material.record as usize].is_anchor();
@@ -5559,7 +5752,7 @@ fn cull_after_frosts(staged: &mut Staged, size: (u32, u32)) {
                         });
                         if !shared_above
                             && matches!(
-                                clip_against(&above, bounds),
+                                clip_against(above, bounds),
                                 Some(ref pieces) if pieces.is_empty()
                             )
                         {
@@ -5575,17 +5768,18 @@ fn cull_after_frosts(staged: &mut Staged, size: (u32, u32)) {
                         // subtract its read region from them so everything below
                         // still renders what this frost reads.
                         let region = material.plan.region;
-                        let mut next = Vec::with_capacity(above.len());
+                        above_next.clear();
+                        above_next.reserve(above.len());
                         for cover in above.drain(..) {
-                            subtract_rect_i32(cover, region, &mut next);
+                            subtract_rect_i32(cover, region, pieces, above_next);
                         }
-                        above = next;
+                        std::mem::swap(above, above_next);
                         kept.push(Step::Material(material));
                     }
                     continue;
                 }
                 let bounds = staged.material_bounds(&material, size);
-                match clip_against(&above, bounds) {
+                match clip_against(above, bounds) {
                     Some(pieces) if pieces.is_empty() => {
                         staged.culled_materials += 1;
                         if let Some(window) = &material.window {
@@ -5604,13 +5798,13 @@ fn cull_after_frosts(staged: &mut Staged, size: (u32, u32)) {
                         let covers = staged.draws[window.draw as usize]
                             .window_glass_opaque_covers(glass, window.opaque_surface, size);
                         for cover in covers.into_iter().flatten() {
-                            push_cover(&mut above, cover);
+                            push_cover(above, cover);
                         }
                     }
                 } else if glass.is_opaque_flat()
                     && let Some(cover) = glass.flat_cover(&staged.clips, &staged.edges, size)
                 {
-                    push_cover(&mut above, cover);
+                    push_cover(above, cover);
                 }
                 kept.push(Step::Material(material));
             }
@@ -5622,10 +5816,11 @@ fn cull_after_frosts(staged: &mut Staged, size: (u32, u32)) {
                 first,
                 count,
                 size,
-                &mut above,
+                above,
                 None,
                 &[],
                 false,
+                runs,
                 |r_first, r_count| {
                     kept.push(Step::Shapes {
                         first: r_first,
@@ -5647,10 +5842,11 @@ fn cull_after_frosts(staged: &mut Staged, size: (u32, u32)) {
                 first,
                 count,
                 size,
-                &mut above,
+                above,
                 None,
                 &[],
                 false,
+                runs,
                 |r_first, r_count| {
                     kept.push(Step::TexQuads {
                         image: Arc::clone(&image),
@@ -5664,14 +5860,18 @@ fn cull_after_frosts(staged: &mut Staged, size: (u32, u32)) {
         }
     }
     kept.reverse();
-    staged.steps = kept;
+    staged.steps = std::mem::replace(kept, steps);
 }
 
 /// Folds an immediately-following unclipped solid translucent rectangle (such
 /// as a shade or drawer backing tint) into a standalone opaque glass's
 /// `GlassFlatPass.overlay` inside its flat interior, subtracting the flat
 /// interior from the rectangle so only the narrow bevel border strips draw.
-fn fold_glass_flat_overlays(staged: &mut Staged, size: (u32, u32)) {
+fn fold_glass_flat_overlays_with_scratch(
+    staged: &mut Staged,
+    size: (u32, u32),
+    scratch: &mut SubmitScratch,
+) {
     if !is_axis_aligned(&staged.output_from_scene) || staged.glasses.is_empty() {
         return;
     }
@@ -5680,9 +5880,11 @@ fn fold_glass_flat_overlays(staged: &mut Staged, size: (u32, u32)) {
     staged.flat_overlays.clear();
     staged.flat_overlays.resize(staged.glasses.len(), [0.0; 4]);
 
-    let old_steps = std::mem::take(&mut staged.steps);
-    let mut new_steps = Vec::with_capacity(old_steps.len() + 4);
-    let mut iter = old_steps.into_iter().peekable();
+    let mut old_steps = std::mem::take(&mut staged.steps);
+    let new_steps = &mut scratch.kept_steps;
+    new_steps.clear();
+    new_steps.reserve(old_steps.len() + 4);
+    let mut iter = old_steps.drain(..).peekable();
     while let Some(step) = iter.next() {
         let mut flat_fold: Option<(u32, [i32; 4])> = None;
         if let Step::Material(mat) = &step
@@ -5789,7 +5991,8 @@ fn fold_glass_flat_overlays(staged: &mut Staged, size: (u32, u32)) {
             }
         }
     }
-    staged.steps = new_steps;
+    drop(iter);
+    staged.steps = std::mem::replace(new_steps, old_steps);
 }
 
 #[cfg(test)]
