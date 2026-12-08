@@ -128,7 +128,7 @@ fn handle(state: &mut RuntimeState, request: u32, event: EiInputEvent, ei: &mut 
             }
         }
         EiInputEvent::Event(event) => {
-            if !state.flutter_active || state.secure_session_locked() {
+            if state.secure_session_locked() {
                 return;
             }
             if route(state, request, event)
@@ -229,9 +229,6 @@ fn route(state: &mut RuntimeState, request: u32, event: InputEvent<EiInput>) -> 
 }
 
 fn release(state: &mut RuntimeState, connection: EisConnection) {
-    if !state.flutter_active {
-        return;
-    }
     let time = InputTime::now();
     let mut flush = false;
     for code in connection.buttons {

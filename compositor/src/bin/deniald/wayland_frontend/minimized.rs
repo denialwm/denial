@@ -33,7 +33,6 @@ use smithay::desktop::Window;
 use smithay::reexports::wayland_server::Resource;
 use smithay::reexports::wayland_server::backend::ObjectId;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
-#[cfg(feature = "flutter")]
 use smithay::wayland::compositor::{TraversalAction, with_surface_tree_upward};
 
 use tracing::{info, warn};
@@ -187,7 +186,6 @@ impl WaylandFrontend {
     /// while it was minimized, which the kept frame held back. Returns
     /// whether there were any: the window then shows them at once, and the
     /// buffers under its kept frame go back to the client.
-    #[cfg(feature = "flutter")]
     fn publish_held_frames(&mut self, root: &ObjectId) -> bool {
         let Some(surface) = self
             .space
@@ -219,10 +217,6 @@ impl WaylandFrontend {
         true
     }
 
-    #[cfg(not(feature = "flutter"))]
-    fn publish_held_frames(&mut self, _root: &ObjectId) -> bool {
-        false
-    }
 
     /// Whether the lock screen covers every window: they stay suspended.
     pub(super) fn windows_covered(&self) -> bool {
@@ -247,7 +241,6 @@ impl WaylandFrontend {
 
     /// Shows the window of `app_id` over the lock screen and lets it run, or
     /// none with `None`. Returns the window when it newly shows there.
-    #[cfg(feature = "flutter")]
     pub(crate) fn set_over_lock_app(&mut self, app_id: Option<&str>) -> Option<Window> {
         let window = app_id
             .filter(|_| self.mobile_shell && self.minimized_windows.covered)
@@ -310,7 +303,6 @@ impl WaylandFrontend {
         }
     }
 
-    #[cfg(feature = "flutter")]
     pub(crate) fn mobile_shell(&self) -> bool {
         self.mobile_shell
     }

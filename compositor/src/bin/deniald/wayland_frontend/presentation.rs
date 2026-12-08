@@ -1,16 +1,13 @@
 use std::time::Duration;
-#[cfg(feature = "flutter")]
 use std::time::Instant;
 
 use smithay::desktop::{PopupManager, Window, utils::SurfacePresentationFeedback};
-use smithay::output::{Output, WeakOutput};
+use smithay::output::Output;
 use smithay::reexports::wayland_protocols::wp::presentation_time::server::wp_presentation_feedback;
 use smithay::reexports::wayland_server::DisplayHandle;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
-#[cfg(feature = "flutter")]
 use smithay::utils::Time;
 use smithay::utils::{Clock, Monotonic};
-#[cfg(feature = "flutter")]
 use smithay::wayland::compositor::SurfaceData;
 use smithay::wayland::compositor::{
     SurfaceAttributes, TraversalAction, with_surface_tree_downward,
@@ -20,37 +17,13 @@ use smithay::wayland::seat::WaylandFocus;
 
 use super::RuntimeState;
 
-#[cfg(all(test, feature = "flutter"))]
+#[cfg(test)]
 #[path = "presentation_tests.rs"]
 mod tests;
 
-struct PendingPresentation {
-    output: WeakOutput,
-    feedbacks: Vec<SurfacePresentationFeedback>,
-    refresh: Refresh,
-}
-
-impl PendingPresentation {
-    fn new(output: &Output, refresh: Refresh) -> Self {
-        Self {
-            output: output.downgrade(),
-            feedbacks: Vec::new(),
-            refresh,
-        }
-    }
-
-    fn discard(&mut self) {
-        for mut feedback in self.feedbacks.drain(..) {
-            feedback.discarded();
-        }
-    }
-}
-
-#[cfg(feature = "flutter")]
 #[derive(Default)]
 struct SurfaceFeedbackState(std::sync::Mutex<Option<crate::surface_feedback::SurfaceFeedback>>);
 
-#[cfg(feature = "flutter")]
 pub(super) fn capture_surface_feedback(surface: &WlSurface) {
     smithay::wayland::compositor::with_states(surface, |states| {
         states
@@ -72,7 +45,6 @@ pub(super) fn capture_surface_feedback(surface: &WlSurface) {
 
 // Tree traversal already holds the surface lock. Accept its supplied state
 // instead of a WlSurface so feedback lookup cannot recursively acquire it.
-#[cfg(feature = "flutter")]
 pub(super) fn surface_feedback(
     states: &SurfaceData,
 ) -> Option<crate::surface_feedback::SurfaceFeedback> {
@@ -97,10 +69,7 @@ pub(super) struct PresentationTracker {
     clock: Clock<Monotonic>,
     clock_id: u32,
     sequence: u64,
-    shared_pending: Vec<PendingPresentation>,
-    #[cfg(feature = "flutter")]
     timeline_instant_anchor: Instant,
-    #[cfg(feature = "flutter")]
     timeline_clock_anchor: Duration,
 }
 
@@ -108,9 +77,7 @@ impl PresentationTracker {
     pub(super) fn new(display: &DisplayHandle) -> Self {
         let clock = Clock::<Monotonic>::new();
         let clock_id = clock.id() as u32;
-        #[cfg(feature = "flutter")]
         let timeline_instant_anchor = Instant::now();
-        #[cfg(feature = "flutter")]
         let timeline_clock_anchor = clock.now().into();
         let state = PresentationState::new::<RuntimeState>(display, clock_id);
         Self {
@@ -118,48 +85,15 @@ impl PresentationTracker {
             clock,
             clock_id,
             sequence: 0,
-            shared_pending: Vec::new(),
-            #[cfg(feature = "flutter")]
             timeline_instant_anchor,
-            #[cfg(feature = "flutter")]
             timeline_clock_anchor,
         }
-    }
-
-    pub(super) fn submitted(
-        &mut self,
-        windows: impl IntoIterator<Item = (Window, Output)>,
-        callback_time: Duration,
-    ) {
-        // Denial permits only one outstanding atomic atlas commit. Reaching a
-        // second submit with live feedback would mean the KMS completion was
-        // not paired with the previous submission; discard rather than ever
-        // attributing those callbacks to the wrong frame.
-        self.shared_pending.clear();
-
-        for (window, output) in windows {
-            let mut pending = PendingPresentation::new(&output, output_refresh(&output));
-            send_window_frame_callbacks(&window, callback_time);
-            collect_window_presentation_feedback(&window, &mut pending.feedbacks);
-            self.shared_pending.push(pending);
-        }
-    }
-
-    pub(super) fn presented(&mut self) {
-        self.sequence = next_presentation_sequence(self.sequence);
-        let sequence = self.sequence;
-        let now = self.clock.now();
-        for pending in &mut self.shared_pending {
-            present_feedback(pending, now, self.clock_id, sequence);
-        }
-        self.shared_pending.clear();
     }
 
     pub(super) fn monotonic_now(&self) -> Duration {
         self.clock.now().into()
     }
 
-    #[cfg(feature = "flutter")]
     pub(super) fn timeline_time(&self, deadline: Instant) -> Duration {
         timeline_time_from_anchor(
             self.timeline_instant_anchor,
@@ -168,7 +102,6 @@ impl PresentationTracker {
         )
     }
 
-    #[cfg(feature = "flutter")]
     pub(super) fn presented_sampled(
         &mut self,
         output: &Output,
@@ -205,7 +138,6 @@ impl PresentationTracker {
     }
 }
 
-#[cfg(feature = "flutter")]
 fn timeline_time_from_anchor(
     instant_anchor: Instant,
     clock_anchor: Duration,
@@ -216,64 +148,6 @@ fn timeline_time_from_anchor(
     } else {
         clock_anchor.saturating_sub(instant_anchor.duration_since(deadline))
     }
-}
-
-fn present_feedback(
-    pending: &mut PendingPresentation,
-    now: smithay::utils::Time<Monotonic>,
-    clock_id: u32,
-    sequence: u64,
-) {
-    let Some(output) = pending.output.upgrade() else {
-        pending.discard();
-        return;
-    };
-    for mut feedback in pending.feedbacks.drain(..) {
-        feedback.presented(
-            &output,
-            clock_id,
-            now,
-            pending.refresh,
-            sequence,
-            wp_presentation_feedback::Kind::Vsync,
-        );
-    }
-}
-
-/// Capture feedback for the buffer which is entering KMS without advancing
-/// the client's frame clock. Keeping these operations separate is important:
-/// a submission can precede the physical edge by almost a complete refresh.
-fn collect_window_presentation_feedback(
-    window: &Window,
-    feedbacks: &mut Vec<SurfacePresentationFeedback>,
-) {
-    let Some(root) = window.wl_surface() else {
-        return;
-    };
-    collect_surface_presentation_feedback(&root, feedbacks);
-    for (popup, _) in PopupManager::popups_for_surface(&root) {
-        collect_surface_presentation_feedback(popup.wl_surface(), feedbacks);
-    }
-}
-
-fn collect_surface_presentation_feedback(
-    root: &WlSurface,
-    feedbacks: &mut Vec<SurfacePresentationFeedback>,
-) {
-    with_surface_tree_downward(
-        root,
-        (),
-        |_, _, &()| TraversalAction::DoChildren(()),
-        |_, states, &()| {
-            if let Some(feedback) = SurfacePresentationFeedback::from_states(
-                states,
-                wp_presentation_feedback::Kind::empty(),
-            ) {
-                feedbacks.push(feedback);
-            }
-        },
-        |_, _, &()| true,
-    );
 }
 
 /// Advance every outstanding client frame callback on one output-timeline tick.

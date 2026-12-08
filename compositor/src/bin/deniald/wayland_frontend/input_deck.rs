@@ -160,8 +160,7 @@ pub(in super::super) fn synchronize_input_deck(
             || !current
                 .active_output
                 .as_ref()
-                .is_some_and(|name| current.touch_outputs.contains(name))
-            || !state.flutter_active)
+                .is_some_and(|name| current.touch_outputs.contains(name)))
     {
         cancel_screen_gestures(state);
         if let Some(frontend) = state.wayland.as_mut() {

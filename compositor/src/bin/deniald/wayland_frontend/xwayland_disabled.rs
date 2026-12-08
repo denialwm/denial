@@ -57,17 +57,14 @@ impl XWaylandState {
         Err("Xwayland support is not compiled in".to_owned())
     }
 
-    #[cfg(feature = "flutter")]
     pub(crate) fn take_xembed_event_signal(&self) -> bool {
         false
     }
 
-    #[cfg(feature = "flutter")]
     pub(crate) fn try_xembed_event(&self) -> Option<crate::xembed_tray_protocol::XEmbedTrayEvent> {
         None
     }
 
-    #[cfg(feature = "flutter")]
     pub(crate) fn invoke_xembed(
         &self,
         _command: crate::xembed_tray_protocol::XEmbedTrayCommand,
@@ -75,7 +72,6 @@ impl XWaylandState {
         false
     }
 
-    #[cfg(feature = "flutter")]
     pub(crate) fn request_xembed_replay(&self) {}
 }
 
@@ -101,7 +97,6 @@ impl super::WaylandFrontend {
         Ok(false)
     }
 
-    #[cfg(feature = "flutter")]
     pub(crate) fn publish_xwayland_settings(&mut self) -> Result<(), Box<dyn std::error::Error>> {
         Ok(())
     }

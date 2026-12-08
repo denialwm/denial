@@ -27,7 +27,6 @@ pub(super) enum ShutdownReason {
     Interrupt,
     Terminate,
     NativeEscapeShortcut,
-    #[cfg_attr(not(feature = "flutter"), allow(dead_code))]
     Logout,
 }
 

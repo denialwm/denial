@@ -12,7 +12,6 @@ use calloop::ping::Ping;
 static LOOP: Mutex<Option<Ping>> = Mutex::new(None);
 
 /// Points [`wake`] at the running loop's ping source.
-#[cfg_attr(not(feature = "flutter"), allow(dead_code))]
 pub fn install(ping: Ping) {
     *LOOP.lock().unwrap_or_else(PoisonError::into_inner) = Some(ping);
 }

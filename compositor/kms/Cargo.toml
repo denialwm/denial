@@ -7,18 +7,13 @@ publish = false
 description = "Denial's display hardware: KMS state and scanout, EGL contexts, DRM Vulkan, GPU transfers and client buffer release"
 
 [features]
-flutter = [
-    "dep:ash",
-    "dep:denial-flutter-engine",
-    "denial-color/flutter",
-    "denial-platform/flutter",
-]
+flutter = []
 
 [dependencies]
-ash = { version = "=0.38.0", default-features = false, features = ["loaded", "std", "debug"], optional = true }
+ash = { version = "=0.38.0", default-features = false, features = ["loaded", "std", "debug"] }
 denial-color = { path = "../color" }
 denial-core = { path = "../core", features = ["kms"] }
-denial-flutter-engine = { path = "../flutter-engine", optional = true }
+denial-flutter-engine = { path = "../flutter-engine" }
 denial-platform = { path = "../platform" }
 libc = "0.2"
 libloading = "0.9"

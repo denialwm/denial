@@ -180,7 +180,6 @@ fn decorated_layout_minimum_includes_the_server_frame() {
     );
 }
 
-#[cfg(feature = "flutter")]
 #[test]
 fn touchpad_scrolling_delta_applies_the_configured_travel_scale() {
     assert_eq!(
@@ -197,7 +196,6 @@ fn touchpad_scrolling_delta_applies_the_configured_travel_scale() {
     );
 }
 
-#[cfg(feature = "flutter")]
 #[test]
 fn mouse_wheel_scrolling_delta_applies_speed_and_direction() {
     assert_eq!(

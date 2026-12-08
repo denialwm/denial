@@ -415,6 +415,93 @@ pub struct Staged {
 }
 
 impl Staged {
+    /// Clears every per-frame buffer and resets scalar state while preserving
+    /// allocated vector and map capacities for reuse on the next frame.
+    fn clear(&mut self) {
+        let Self {
+            view_id,
+            output_from_scene,
+            scene_revision,
+            draws,
+            glasses,
+            clips,
+            edges,
+            shapes,
+            grad_stops,
+            tex_quads,
+            direct_ndc,
+            steps,
+            backdrop_tokens,
+            engine_tokens,
+            backdrop_groups,
+            frost_meta,
+            flat_overlays,
+            outputs,
+            remade_why,
+            frosts_allocated,
+            slices,
+            slices_rewritten,
+            clients,
+            credits,
+            omitted,
+            uploads,
+            merges,
+            merged_windows,
+            merges_reused,
+            layered,
+            converted,
+            covers,
+            culled_draws,
+            culled_materials,
+            split_draws,
+            client_draws,
+            shown_textures,
+            hidden_textures,
+            full_cover,
+            direct,
+        } = self;
+        *view_id = 0;
+        *output_from_scene = Matrix3::default();
+        *scene_revision = 0;
+        draws.clear();
+        glasses.clear();
+        clips.clear();
+        edges.clear();
+        shapes.clear();
+        grad_stops.clear();
+        tex_quads.clear();
+        *direct_ndc = Default::default();
+        steps.clear();
+        backdrop_tokens.clear();
+        engine_tokens.clear();
+        backdrop_groups.clear();
+        frost_meta.clear();
+        flat_overlays.clear();
+        outputs.clear();
+        *remade_why = [0; 6];
+        *frosts_allocated = 0;
+        slices.clear();
+        *slices_rewritten = 0;
+        clients.clear();
+        credits.clear();
+        omitted.clear();
+        uploads.clear();
+        merges.clear();
+        merged_windows.clear();
+        *merges_reused = 0;
+        *layered = 0;
+        *converted = 0;
+        covers.clear();
+        *culled_draws = 0;
+        *culled_materials = 0;
+        *split_draws = 0;
+        client_draws.clear();
+        shown_textures.clear();
+        hidden_textures.clear();
+        *full_cover = None;
+        *direct = None;
+    }
+
     /// Whether the frame goes direct, and how.
     pub fn direct(&self) -> Option<&plane_candidates::Direct> {
         self.direct.as_ref()
@@ -507,6 +594,17 @@ struct MergedWindow {
     drawn: bool,
 }
 
+/// Reusable scratch vectors for `SceneComposer::stage_direct`.
+#[derive(Default)]
+struct DirectScratch {
+    local_clips: Vec<ClipRecord>,
+    scratch_clips: Vec<ClipRecord>,
+    wrapped_imgs: Vec<(Arc<device::Image>, u64)>,
+    shape_runs: Vec<(u32, u32)>,
+    strip_buf: Vec<[f32; 4]>,
+    tex_runs: Vec<(u32, u32)>,
+}
+
 #[derive(Default)]
 struct State {
     targets: HashMap<u32, Arc<Image>>,
@@ -529,6 +627,8 @@ struct State {
     /// The view `ticket` was begun for.
     ticket_view: i64,
     staged: Option<(u64, Staged)>,
+    staged_scratch: Option<Staged>,
+    direct_scratch: DirectScratch,
     scratch: Scene,
     /// GLES sampled composer storage since the last submission.
     gles_read: bool,
@@ -1291,6 +1391,13 @@ impl SceneComposer {
             })
     }
 
+    /// Returns a finished `Staged` frame's backing allocations to the composer
+    /// so the next frame reuses them instead of reallocating.
+    pub fn recycle_staged(&self, mut staged: Staged) {
+        staged.clear();
+        lock(&self.state).staged_scratch = Some(staged);
+    }
+
     /// A begun frame the composer will not draw: the engine composes it or
     /// drops it, after planning its damage (maybe with pins).
     /// The raster task ended: a staged frame its view's root present did
@@ -1298,8 +1405,10 @@ impl SceneComposer {
     /// redraws whole.
     pub fn abandon_staged(&self) {
         let mut state = lock(&self.state);
-        if let Some((_, staged)) = state.staged.take() {
+        if let Some((_, mut staged)) = state.staged.take() {
             state.unaccount(staged.view_id);
+            staged.clear();
+            state.staged_scratch = Some(staged);
         }
     }
 
@@ -1309,8 +1418,10 @@ impl SceneComposer {
             .staged
             .as_ref()
             .is_some_and(|(staged, _)| *staged == ticket)
+            && let Some((_, mut staged)) = state.staged.take()
         {
-            state.staged = None;
+            staged.clear();
+            state.staged_scratch = Some(staged);
         }
         if ticket == state.ticket {
             let view_id = state.ticket_view;
@@ -3781,6 +3892,8 @@ impl SceneComposer {
             return Err("stale ticket");
         }
         let mut scene = std::mem::take(&mut state.scratch);
+        let mut staged = state.staged_scratch.take().unwrap_or_default();
+        let mut direct_scratch = std::mem::take(&mut state.direct_scratch);
         // Looks that are gone; frames in flight keep their images.
         state.looks.retain(|(look, _)| look.strong_count() > 0);
         let result = (|| {
@@ -3794,16 +3907,16 @@ impl SceneComposer {
                 .inverse()
                 .ok_or("output transform")?;
             let [direct_ndc0, direct_ndc1, _] = record::rows(&ndc_from_scene);
-            let mut staged = Staged {
-                view_id: scene.view_id,
-                output_from_scene: scene.output_from_scene,
-                scene_revision: scene.revision,
-                draws: Vec::with_capacity(scene.entries.len() + scene.blits.len()),
-                edges: scene.path_edges.clone(),
-                direct_ndc: [direct_ndc0, direct_ndc1],
-                slices_rewritten: scene.rewritten.len() as u32,
-                ..Staged::default()
-            };
+            staged.clear();
+            staged.view_id = scene.view_id;
+            staged.output_from_scene = scene.output_from_scene;
+            staged.scene_revision = scene.revision;
+            staged
+                .draws
+                .reserve(scene.entries.len() + scene.blits.len());
+            staged.edges.extend_from_slice(&scene.path_edges);
+            staged.direct_ndc = [direct_ndc0, direct_ndc1];
+            staged.slices_rewritten = scene.rewritten.len() as u32;
             let observing =
                 denial_core::environment::planes() != denial_core::environment::Planes::Off;
             let mut observer = plane_candidates::Observer::default();
@@ -3902,7 +4015,13 @@ impl SceneComposer {
                         }
                     }
                     SceneEntry::Direct(ranges) => {
-                        self.stage_direct(&scene, &mut staged, open.last().copied(), ranges)?;
+                        self.stage_direct(
+                            &scene,
+                            &mut staged,
+                            &mut direct_scratch,
+                            open.last().copied(),
+                            ranges,
+                        )?;
                     }
                     SceneEntry::Texture {
                         texture_id,
@@ -4242,10 +4361,13 @@ impl SceneComposer {
             ) {
                 return Err("records exceed a storage buffer");
             }
-            Ok(staged)
+            Ok(())
         })();
+        direct_scratch.wrapped_imgs.clear();
+        state.direct_scratch = direct_scratch;
+        state.scratch = scene;
         match result {
-            Ok(staged) => {
+            Ok(()) => {
                 if state.full_covers.get(&staged.view_id) != Some(&staged.full_cover) {
                     state.full_covers.insert(staged.view_id, staged.full_cover);
                     match staged.full_cover {
@@ -4260,13 +4382,16 @@ impl SceneComposer {
                         None => info!(view = staged.view_id, "no client over the whole output"),
                     }
                 }
-                let ticket = scene.ticket;
-                state.scratch = scene;
-                state.staged = Some((ticket, staged));
+                let ticket = state.scratch.ticket;
+                if let Some((_, mut displaced)) = state.staged.replace((ticket, staged)) {
+                    displaced.clear();
+                    state.staged_scratch = Some(displaced);
+                }
                 Ok(())
             }
             Err(reason) => {
-                state.scratch = scene;
+                staged.clear();
+                state.staged_scratch = Some(staged);
                 Err(reason)
             }
         }
@@ -4280,6 +4405,7 @@ impl SceneComposer {
         &self,
         scene: &Scene,
         staged: &mut Staged,
+        scratch: &mut DirectScratch,
         mat_open: Option<(ClipSpan, f32)>,
         ranges: &DirectRanges,
     ) -> Result<(), Decline> {
@@ -4293,9 +4419,17 @@ impl SceneComposer {
         // clips and interior rrect clips on the CPU so shapes and text quads
         // inside drawers/shades/cards hit zero-SSBO fast paths and off-screen
         // draws are culled immediately.
-        let local_clips: Vec<ClipRecord> = scene.direct_clips[ranges.clips.clone()]
-            .iter()
-            .map(|c| match c.kind {
+        let DirectScratch {
+            local_clips,
+            scratch_clips,
+            wrapped_imgs,
+            shape_runs,
+            strip_buf,
+            tex_runs,
+        } = scratch;
+        local_clips.clear();
+        local_clips.extend(scene.direct_clips[ranges.clips.clone()].iter().map(|c| {
+            match c.kind {
                 0 => ClipRecord::rect(c.rect),
                 1 => ClipRecord::rrect(
                     c.rect,
@@ -4309,9 +4443,8 @@ impl SceneComposer {
                     c.edge_count,
                     c.even_odd != 0,
                 ),
-            })
-            .collect();
-        let mut scratch_clips: Vec<ClipRecord> = Vec::new();
+            }
+        }));
         let mut last_kept_span = ClipSpan::default();
         let mut fold_direct_clips = |c_first: u32,
                                      c_count: u32,
@@ -4329,7 +4462,7 @@ impl SceneComposer {
                     edges,
                     quad,
                     uv_rect.as_deref_mut(),
-                    &mut scratch_clips,
+                    scratch_clips,
                 ) {
                     return None;
                 }
@@ -4341,11 +4474,11 @@ impl SceneComposer {
                 edges,
                 quad,
                 uv_rect,
-                &mut scratch_clips,
+                scratch_clips,
             ) {
                 return None;
             }
-            let span = record::intern_clip_records(&scratch_clips, last_kept_span, staged_clips);
+            let span = record::intern_clip_records(scratch_clips, last_kept_span, staged_clips);
             if !span.is_empty() {
                 last_kept_span = span;
             }
@@ -4354,7 +4487,8 @@ impl SceneComposer {
 
         // Wrap borrowed Impeller Vulkan images zero-copy.
         let raw_imgs = &scene.direct_images[ranges.images.clone()];
-        let mut wrapped_imgs: Vec<(Arc<device::Image>, u64)> = Vec::with_capacity(raw_imgs.len());
+        wrapped_imgs.clear();
+        wrapped_imgs.reserve(raw_imgs.len());
         for di in raw_imgs {
             let (Some(retain), Some(release)) = (di.retain, di.release) else {
                 return Err("direct image missing lifetime hooks");
@@ -4385,8 +4519,9 @@ impl SceneComposer {
         // solid rects, and wavy path fills into fast interiors plus strips).
         let raw_stops = &scene.direct_grad_stops[ranges.grad_stops.clone()];
         let raw_shapes = &scene.direct_shapes[ranges.shapes.clone()];
-        let mut shape_runs: Vec<(u32, u32)> = Vec::with_capacity(raw_shapes.len());
-        let mut strip_buf: Vec<[f32; 4]> = Vec::with_capacity(4);
+        shape_runs.clear();
+        shape_runs.reserve(raw_shapes.len());
+        strip_buf.clear();
         for ds in raw_shapes {
             let radii = [
                 [ds.radii[0], ds.radii[1]],
@@ -4458,7 +4593,7 @@ impl SceneComposer {
                 ds.grad_count > 0,
                 &mut staged.clips,
                 &staged.edges,
-                &mut strip_buf,
+                strip_buf,
                 &mut staged.shapes,
             );
             shape_runs.push((run_start, staged.shapes.len() as u32));
@@ -4466,7 +4601,8 @@ impl SceneComposer {
 
         // Build TexQuad records.
         let raw_tex = &scene.direct_tex_quads[ranges.tex_quads.clone()];
-        let mut tex_runs: Vec<(u32, u32)> = Vec::with_capacity(raw_tex.len());
+        tex_runs.clear();
+        tex_runs.reserve(raw_tex.len());
         for dt in raw_tex {
             let Some((img, _)) = wrapped_imgs.get(dt.image_idx as usize) else {
                 return Err("direct tex quad invalid image index");
@@ -4538,7 +4674,7 @@ impl SceneComposer {
                 continue;
             }
             if st.is_tex == 0 {
-                let Some((first, count)) = step_range(&shape_runs, st.first, st.count) else {
+                let Some((first, count)) = step_range(shape_runs, st.first, st.count) else {
                     continue;
                 };
                 if let Some(Step::Shapes {
@@ -4555,7 +4691,7 @@ impl SceneComposer {
                 let Some((img, content_id)) = wrapped_imgs.get(st.image_idx as usize) else {
                     return Err("direct step invalid image index");
                 };
-                let Some((first, count)) = step_range(&tex_runs, st.first, st.count) else {
+                let Some((first, count)) = step_range(tex_runs, st.first, st.count) else {
                     continue;
                 };
                 let nearest = st.nearest != 0;

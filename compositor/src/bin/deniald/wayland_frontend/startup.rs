@@ -57,23 +57,14 @@ impl WaylandFrontend {
         let cursor_shape_state = CursorShapeManagerState::new::<RuntimeState>(&display_handle);
         let tablet_manager_state = TabletManagerState::new::<RuntimeState>(&display_handle);
         let presentation = presentation::PresentationTracker::new(&display_handle);
-        #[cfg(feature = "flutter")]
         let frame_timeline = frame_timeline::FrameTimelineManager::new(&display_handle);
-        #[cfg(feature = "flutter")]
         insets::init(&display_handle);
-        #[cfg(feature = "flutter")]
         exact_placement::init(&display_handle);
-        #[cfg(feature = "flutter")]
         pet::init(&display_handle);
-        #[cfg(feature = "flutter")]
         crate::fingerprint_presentation::init(&display_handle);
-        #[cfg(feature = "flutter")]
         crate::fingerprint_verify::init(&display_handle);
-        #[cfg(feature = "flutter")]
         crate::user_verify::init(&display_handle);
-        #[cfg(feature = "flutter")]
         let idle_inhibitors = IdleInhibitors::new(&display_handle);
-        #[cfg(feature = "flutter")]
         let idle_notifier = idle_notify::new(&display_handle, loop_handle.clone());
         let output_power = OutputPowerManager::new(&display_handle);
         let shortcuts_inhibit =
@@ -115,12 +106,10 @@ impl WaylandFrontend {
         let mut seat = seat_state.new_wl_seat(&display_handle, "seat0");
         let window_layout_kind = settings.window_layout_kind();
         let default_column_width = settings.scrolling_layout_default_column_width();
-        #[cfg(feature = "flutter")]
         let workspace_settings = settings.workspace_settings();
         let keyboard = settings.keyboard();
         let keyboard_layout_names = keyboard.compiled_layout_names()?;
         let xkb_names = keyboard.xkb_names();
-        #[cfg(feature = "flutter")]
         let flutter_compose = flutter_compose_state();
         // Supplying every field explicitly makes the compositor configuration
         // independent of XKB_DEFAULT_* inherited from a display manager.
@@ -225,63 +214,10 @@ impl WaylandFrontend {
         )
         .ok_or("Wayland topology has no pointer-accessible output")?;
 
-        #[cfg(feature = "flutter")]
         let shm_snapshot_budget_bytes =
             shm_cache_budget_for_atlas(atlas.pixel_size.width, atlas.pixel_size.height);
-        let atlas_mode = Mode {
-            size: (
-                i32::try_from(atlas.pixel_size.width)?,
-                i32::try_from(atlas.pixel_size.height)?,
-            )
-                .into(),
-            refresh: snapshot
-                .outputs
-                .iter()
-                .map(|output| output.refresh_millihz)
-                .max()
-                .map(i32::try_from)
-                .transpose()?
-                .unwrap_or(60_000),
-        };
-        let atlas_output = Output::new(
-            "denial-atlas".into(),
-            PhysicalProperties {
-                size: (0, 0).into(),
-                subpixel: Subpixel::Unknown,
-                make: "Denial".into(),
-                model: "Shared scene atlas".into(),
-                serial_number: "internal".into(),
-            },
-        );
-        atlas_output.change_current_state(
-            Some(atlas_mode),
-            Some(Transform::Normal),
-            Some(Scale::Fractional(
-                atlas.engine_scale_120 as f64 / denial_core::topology::SCALE_BASE as f64,
-            )),
-            Some(
-                (
-                    atlas.logical_origin.0.round() as i32,
-                    atlas.logical_origin.1.round() as i32,
-                )
-                    .into(),
-            ),
-        );
-        atlas_output.set_preferred(atlas_mode);
-        space.map_output(
-            &atlas_output,
-            (
-                atlas.logical_origin.0.round() as i32,
-                atlas.logical_origin.1.round() as i32,
-            ),
-        );
-        let damage_tracker = OutputDamageTracker::from_output(&atlas_output);
         let atlas_origin = Point::from(atlas.logical_origin);
         let atlas_scale = atlas.engine_scale_120 as f64 / denial_core::topology::SCALE_BASE as f64;
-        let atlas_size = Size::from((
-            i32::try_from(atlas.pixel_size.width)?,
-            i32::try_from(atlas.pixel_size.height)?,
-        ));
 
         let client_budget = Arc::new(WaylandClientBudget::default());
         let socket_name = init_listener(display, event_loop, client_budget)?;
@@ -311,11 +247,9 @@ impl WaylandFrontend {
             );
         }
         let libinput = init_libinput(event_loop, session.clone(), seat_name)?;
-        #[cfg(feature = "flutter")]
         let input_rescan = super::input_hotplug::init(event_loop, &session)?;
         let mut frontend = Self {
             output_metadata_device: display_device,
-            start_time: Instant::now(),
             socket_name,
             loop_handle,
             display_handle,
@@ -344,60 +278,33 @@ impl WaylandFrontend {
             dmabuf_import_queue_saturated: false,
             destroyed_buffers_unpruned: false,
             buffered_surfaces: HashSet::new(),
-            #[cfg(feature = "flutter")]
             surface_shm_frames: HashMap::new(),
-            #[cfg(feature = "flutter")]
             shm_snapshot_pool: Arc::new(ShmSnapshotPool::new_for_device(render_device.clone())),
-            #[cfg(feature = "flutter")]
             shm_snapshot_bytes: 0,
-            #[cfg(feature = "flutter")]
             shm_snapshot_budget_bytes,
-            #[cfg(feature = "flutter")]
             next_shm_revision: 1,
-            #[cfg(feature = "flutter")]
             pending_surface_commits: HashMap::new(),
-            #[cfg(feature = "flutter")]
             committed_surfaces_scratch: Vec::new(),
-            #[cfg(feature = "flutter")]
             published_surface_ids_scratch: Vec::new(),
-            #[cfg(feature = "flutter")]
             scene_windows_scratch: Vec::new(),
-            #[cfg(feature = "flutter")]
             scene_textures_scratch: Vec::new(),
-            #[cfg(feature = "flutter")]
             scene_popups_scratch: Vec::new(),
-            #[cfg(feature = "flutter")]
             scene_surface_windows: HashMap::new(),
-            #[cfg(feature = "flutter")]
             scene_surface_windows_scratch: HashMap::new(),
-            #[cfg(feature = "flutter")]
             scene_layer_surface_roots: HashSet::new(),
-            #[cfg(feature = "flutter")]
             scene_layer_surface_roots_scratch: HashSet::new(),
             window_membership_scratch: Vec::new(),
-            #[cfg(feature = "flutter")]
             output_window_membership: OutputWindowMembership::default(),
-            #[cfg(feature = "flutter")]
             pending_frame_callback_windows: HashSet::new(),
-            #[cfg(feature = "flutter")]
             hidden_surface_frames: HashMap::new(),
-            #[cfg(feature = "flutter")]
             minimized_windows: Default::default(),
-            #[cfg(feature = "flutter")]
             pending_layer_frame_callback_roots: HashSet::new(),
-            #[cfg(feature = "flutter")]
             parked_wallpaper_frame_roots: HashSet::new(),
-            #[cfg(feature = "flutter")]
             pending_input_method_frame_callbacks: HashSet::new(),
-            #[cfg(feature = "flutter")]
             local_windows: LocalFlutterWindows::default(),
-            #[cfg(feature = "flutter")]
             pending_shm_snapshots: HashSet::new(),
-            #[cfg(feature = "flutter")]
             surface_buffer_revisions: HashMap::new(),
-            #[cfg(feature = "flutter")]
             surface_damage_commits: std::sync::Mutex::default(),
-            #[cfg(feature = "flutter")]
             next_buffer_revision: 1,
             surface_ids: HashMap::new(),
             surfaces_by_id: HashMap::new(),
@@ -408,126 +315,70 @@ impl WaylandFrontend {
                 layout.set_default_column_fraction(default_column_width);
                 layout
             },
-            #[cfg(feature = "flutter")]
             workspace_drop_preview: None,
-            #[cfg(feature = "flutter")]
             input_layout: None,
-            #[cfg(feature = "flutter")]
             shell_keyboard_focus: None,
-            #[cfg(feature = "flutter")]
             input_root_ids: HashMap::new(),
-            #[cfg(feature = "flutter")]
             input_visibility_known: false,
-            #[cfg(feature = "flutter")]
             sampled_surface_ids: HashSet::new(),
-            #[cfg(feature = "flutter")]
             client_input_route_cache: None,
-            #[cfg(feature = "flutter")]
             client_pointer_capture: None,
-            #[cfg(feature = "flutter")]
             pointer_constraint_escape: input::PointerConstraintEscape::default(),
-            #[cfg(feature = "flutter")]
             client_pointer_buttons: HashSet::new(),
-            #[cfg(feature = "flutter")]
             retired_pointer_buttons: HashSet::new(),
-            #[cfg(feature = "flutter")]
             client_pointer_presses: Vec::new(),
-            #[cfg(feature = "flutter")]
             client_popup_grab: None,
-            #[cfg(feature = "flutter")]
             flutter_pointer_press: None,
-            #[cfg(feature = "flutter")]
             shell_window_grab_active: false,
-            #[cfg(feature = "flutter")]
             flutter_touch_press: None,
-            #[cfg(feature = "flutter")]
             shell_touch_grab_slot: None,
             shell_frames: ShellFrames::default(),
             output_shell_frames: std::collections::HashMap::new(),
-            #[cfg(feature = "flutter")]
             shell_frames_declared: false,
-            #[cfg(feature = "flutter")]
             clipboard_drag_active: false,
-            #[cfg(feature = "flutter")]
             client_drag_active: false,
-            #[cfg(feature = "flutter")]
             shell_drops: Default::default(),
-            #[cfg(feature = "flutter")]
             drag_icon: None,
-            #[cfg(feature = "flutter")]
             drag_icon_offset: Point::from((0, 0)),
-            #[cfg(feature = "flutter")]
             pending_drag_icon: false,
-            #[cfg(feature = "flutter")]
             pending_drag_frame_callback_roots: HashSet::new(),
-            #[cfg(feature = "flutter")]
             compositor_pointer_grab_active: false,
             wayland_pointer_buttons: HashSet::new(),
-            #[cfg(feature = "flutter")]
             routed_pointer_target: RoutedPointerTarget::Flutter,
-            #[cfg(feature = "flutter")]
             pointer_cursor_visible: false,
-            #[cfg(feature = "flutter")]
             pending_cursor_state: Some(CursorPublication::Hidden),
-            #[cfg(feature = "flutter")]
             published_cursor_state: None,
-            #[cfg(feature = "flutter")]
             pending_cursor_metadata: false,
-            #[cfg(feature = "flutter")]
             pending_cursor_buffer_surface_ids: HashSet::new(),
-            #[cfg(feature = "flutter")]
             cursor_state_layers_scratch: Vec::new(),
-            #[cfg(feature = "flutter")]
             cursor_state_textures_scratch: Vec::new(),
-            #[cfg(feature = "flutter")]
             pending_cursor_frame_callback_roots: HashSet::new(),
-            #[cfg(feature = "flutter")]
             cursor_output: None,
-            #[cfg(feature = "flutter")]
             cursor_output_scale: None,
-            #[cfg(feature = "flutter")]
             pending_cursor_position: None,
-            #[cfg(feature = "flutter")]
             flutter_touch_slots: HashSet::new(),
-            #[cfg(feature = "flutter")]
             client_touch_routes: HashMap::new(),
-            #[cfg(feature = "flutter")]
             edge_swipe_candidates: HashMap::new(),
-            #[cfg(feature = "flutter")]
             client_touch_frame_pending: false,
-            #[cfg(feature = "flutter")]
             touch_gestures: touch_gestures::TouchGestureState::default(),
-            #[cfg(feature = "flutter")]
             flutter_keyboard_keys: HashSet::new(),
-            #[cfg(feature = "flutter")]
             shell_keyboard_keys: HashSet::new(),
-            #[cfg(feature = "flutter")]
             flutter_compose,
-            #[cfg(feature = "flutter")]
             flutter_repeat_key: None,
-            #[cfg(feature = "flutter")]
             cursor_entered_window: None,
-            #[cfg(feature = "flutter")]
             eis_connections: Vec::new(),
-            #[cfg(feature = "flutter")]
             flutter_repeat_generation: 0,
-            #[cfg(feature = "flutter")]
             flutter_repeat_token: None,
             retired_keyboard_keys: HashSet::new(),
-            #[cfg(feature = "flutter")]
             workspaces_enabled: workspace_settings.enabled,
-            #[cfg(feature = "flutter")]
             workspace_count: workspace_settings.count,
-            #[cfg(feature = "flutter")]
             active_workspaces: snapshot
                 .outputs
                 .iter()
                 .map(|output| (output.id, 1))
                 .collect(),
-            #[cfg(feature = "flutter")]
             workspace_focus_history: HashMap::new(),
             window_placements,
-            #[cfg(feature = "flutter")]
             window_rules: Vec::new(),
             _output_manager_state: output_manager_state,
             seat_state,
@@ -539,7 +390,6 @@ impl WaylandFrontend {
             session,
             layer_shell_state,
             libinput,
-            #[cfg(feature = "flutter")]
             input_rescan,
             settings,
             shortcuts,
@@ -547,24 +397,15 @@ impl WaylandFrontend {
             active_keyboard_layout: 0,
             keyboard_configuration_changed: false,
             presentation,
-            #[cfg(feature = "flutter")]
             frame_timeline,
-            #[cfg(feature = "flutter")]
             pets: Default::default(),
-            #[cfg(feature = "flutter")]
             mobile_shell: denial_core::environment::var("DENIAL_SHELL_PROFILE").as_deref()
                 == Ok("mobile"),
-            #[cfg(feature = "flutter")]
             last_press_output: None,
-            #[cfg(feature = "flutter")]
             idle_inhibitors,
-            #[cfg(feature = "flutter")]
             idle_inhibition_dirty: true,
-            #[cfg(feature = "flutter")]
             charge_hold_dirty: true,
-            #[cfg(feature = "flutter")]
             idle_inhibition_cached: false,
-            #[cfg(feature = "flutter")]
             idle_notifier,
             output_power,
             shortcuts_inhibit,
@@ -573,18 +414,14 @@ impl WaylandFrontend {
             color_management,
             screencopy,
             text_input,
-            #[cfg(feature = "flutter")]
             keyboard_insets: Default::default(),
             input_method,
             outputs,
             scrolling_layout_axes,
             work_area,
             ticker_output: snapshot.ticker,
-            atlas_output,
-            damage_tracker,
             next_window_offset: 48,
             desktop_bounds,
-            #[cfg(feature = "flutter")]
             input_deck_output: None,
             touch_bounds,
             touch_transform,
@@ -594,7 +431,6 @@ impl WaylandFrontend {
             cursor_status: CursorImageStatus::default_named(),
             atlas_origin,
             atlas_scale,
-            atlas_size,
         };
         frontend.refresh_color_outputs();
         Ok(frontend)

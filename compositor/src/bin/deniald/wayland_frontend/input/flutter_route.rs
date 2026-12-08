@@ -1,14 +1,11 @@
 //! Flutter-owned touch, pointer, gesture, and axis dispatch.
 
-#[cfg(feature = "flutter")]
 use smithay::desktop::PopupUngrabStrategy;
-#[cfg(feature = "flutter")]
 use smithay::wayland::seat::WaylandFocus;
 
 use super::super::focus::request_keyboard_focus;
 use super::*;
 
-#[cfg(feature = "flutter")]
 pub(super) fn apply_touch_gesture_update(
     state: &mut RuntimeState,
     update: TouchGestureUpdate,
@@ -19,7 +16,6 @@ pub(super) fn apply_touch_gesture_update(
     canceled_client_route || actions_pending
 }
 
-#[cfg(feature = "flutter")]
 pub(in super::super) fn cancel_captured_touch_routes(
     state: &mut RuntimeState,
     slots: &[i32],
@@ -62,7 +58,6 @@ pub(in super::super) fn cancel_captured_touch_routes(
 }
 
 /// Moves the window grab a contact drives to where the contact is now.
-#[cfg(feature = "flutter")]
 fn move_shell_touch_grab(
     state: &mut RuntimeState,
     position: Point<f64, Logical>,
@@ -94,7 +89,6 @@ fn move_shell_touch_grab(
 
 /// Ends the window grab a contact drives: the contact lifted or was taken
 /// away. Returns whether a contact drove one.
-#[cfg(feature = "flutter")]
 pub(in super::super) fn end_shell_touch_grab(state: &mut RuntimeState, time: InputTime) -> bool {
     let Some(frontend) = state.wayland.as_mut() else {
         return false;
@@ -124,7 +118,6 @@ pub(in super::super) fn end_shell_touch_grab(state: &mut RuntimeState, time: Inp
 /// Follows a client contact that started in a shell edge-swipe region. Once
 /// it travels inward, the client's touch is cancelled and the contact is
 /// handed to Flutter. Returns whether the contact now belongs to Flutter.
-#[cfg(feature = "flutter")]
 fn claim_edge_swipe(
     state: &mut RuntimeState,
     slot: i32,
@@ -175,7 +168,6 @@ fn claim_edge_swipe(
     true
 }
 
-#[cfg(feature = "flutter")]
 pub(super) fn process_flutter_input_event(
     state: &mut RuntimeState,
     event: InputEvent<LibinputInputBackend>,
@@ -570,7 +562,6 @@ pub(super) fn process_flutter_input_event(
     }
 }
 
-#[cfg(feature = "flutter")]
 pub(super) fn deliver_routed_flutter_pointer_motion(
     state: &mut RuntimeState,
     target: RoutedPointerTarget,
@@ -593,7 +584,6 @@ pub(super) fn deliver_routed_flutter_pointer_motion(
     }
 }
 
-#[cfg(feature = "flutter")]
 fn resolve_pointer_motion_target(
     frontend: &mut WaylandFrontend,
     position: Point<f64, Logical>,
@@ -629,7 +619,6 @@ fn resolve_pointer_motion_target(
 }
 
 /// Pointer motion by a device delta, in device units before the scene scale.
-#[cfg(feature = "flutter")]
 pub(super) fn route_relative_pointer_motion(
     state: &mut RuntimeState,
     delta: Point<f64, Logical>,
@@ -659,7 +648,6 @@ pub(super) fn route_relative_pointer_motion(
 }
 
 /// Pointer motion to a desktop position, in global logical coordinates.
-#[cfg(feature = "flutter")]
 pub(super) fn route_absolute_pointer_motion(
     state: &mut RuntimeState,
     position: Point<f64, Logical>,
@@ -682,7 +670,6 @@ pub(super) fn route_absolute_pointer_motion(
 
 /// A scroll from any input backend, to the shell or the client under the
 /// pointer. Returns whether clients need a flush.
-#[cfg(feature = "flutter")]
 pub(super) fn route_scroll<B: InputBackend, E: PointerAxisEvent<B>>(
     state: &mut RuntimeState,
     axis: &E,
@@ -721,7 +708,6 @@ pub(super) fn route_scroll<B: InputBackend, E: PointerAxisEvent<B>>(
     }
 }
 
-#[cfg(feature = "flutter")]
 pub(in super::super) fn route_pointer_motion(
     state: &mut RuntimeState,
     position: Point<f64, Logical>,
@@ -794,7 +780,6 @@ pub(in super::super) fn route_pointer_motion(
     true
 }
 
-#[cfg(feature = "flutter")]
 pub(super) fn flutter_pointer_endpoint_is_synchronized(
     current: RoutedPointerTarget,
     desired: RoutedPointerTarget,
@@ -810,11 +795,7 @@ pub(super) fn flutter_pointer_endpoint_is_synchronized(
     }
 }
 
-#[cfg(feature = "flutter")]
 pub(crate) fn reconcile_flutter_pointer_route(state: &mut RuntimeState) {
-    if !state.flutter_active {
-        return;
-    }
     let pointer = state
         .frontend()
         .seat
@@ -915,7 +896,6 @@ pub(super) fn pointer_constraint_reactivation_suppressed(
     state: &RuntimeState,
     pointer: &PointerHandle<RuntimeState>,
 ) -> bool {
-    #[cfg(feature = "flutter")]
     {
         let Some(surface) = pointer.current_focus() else {
             return false;
@@ -925,20 +905,13 @@ pub(super) fn pointer_constraint_reactivation_suppressed(
             .as_ref()
             .is_some_and(|frontend| frontend.pointer_constraint_released_for_surface(&surface))
     }
-    #[cfg(not(feature = "flutter"))]
-    {
-        let _ = (state, pointer);
-        false
-    }
 }
 
-#[cfg(feature = "flutter")]
 fn route_super_scrolling_layout_wheel<B: InputBackend, E: PointerAxisEvent<B>>(
     state: &mut RuntimeState,
     event: &E,
 ) -> bool {
     if event.source() != AxisSource::Wheel
-        || !state.flutter_active
         || state.secure_session_locked()
         || !state.native_escape_shortcut.super_pressed()
     {
@@ -977,7 +950,6 @@ pub(super) fn route_pointer_axis<B: InputBackend, E: PointerAxisEvent<B>>(
     state: &mut RuntimeState,
     event: &E,
 ) {
-    #[cfg(feature = "flutter")]
     if route_super_scrolling_layout_wheel(state, event) {
         return;
     }
@@ -1030,7 +1002,6 @@ pub(super) fn route_pointer_axis<B: InputBackend, E: PointerAxisEvent<B>>(
 /// Smithay's popup pointer grab would dismiss the popup chain itself, but only
 /// while it still owns the press, so the press would reach its client without
 /// the activation an ordinary press receives. Returns whether the grab ended.
-#[cfg(feature = "flutter")]
 fn dismiss_foreign_popup_grab(
     state: &mut RuntimeState,
     pointer: &PointerHandle<RuntimeState>,
@@ -1062,7 +1033,6 @@ fn dismiss_foreign_popup_grab(
 /// pointer moves the focus: no button held, no grab or capture, the shell not
 /// holding the keyboard, the session not locked. Leaving windows for the
 /// shell or the desktop keeps the focus where it is.
-#[cfg(feature = "flutter")]
 fn focus_window_under_cursor(
     state: &mut RuntimeState,
     route_update: Option<Option<ClientInputRoute>>,
@@ -1103,7 +1073,6 @@ fn focus_window_under_cursor(
     }
 }
 
-#[cfg(feature = "flutter")]
 pub(super) fn activate_client_route(
     state: &mut RuntimeState,
     route: &ClientInputRoute,
@@ -1165,7 +1134,6 @@ pub(super) fn activate_client_route(
     scene_changed
 }
 
-#[cfg(feature = "flutter")]
 pub(in super::super) fn release_client_geometry_for_shell_grab(
     state: &mut RuntimeState,
     window: &smithay::desktop::Window,
@@ -1233,7 +1201,6 @@ pub(in super::super) fn release_client_geometry_for_shell_grab(
     state.scene_sync.mark_dirty();
 }
 
-#[cfg(feature = "flutter")]
 pub(super) fn begin_local_super_pointer_grab(
     state: &mut RuntimeState,
     region: InputWindowRegion,
@@ -1295,7 +1262,6 @@ pub(super) fn begin_local_super_pointer_grab(
     true
 }
 
-#[cfg(feature = "flutter")]
 pub(super) fn begin_super_pointer_grab(
     state: &mut RuntimeState,
     route: &ClientInputRoute,
@@ -1453,7 +1419,6 @@ pub(super) fn begin_super_pointer_grab(
 /// `edges` (`WINDOW_RESIZE_*`) makes it a resize. Flutter keeps the press it
 /// began with and is told when the button comes up, so its own gesture ends
 /// normally; the window itself has one writer for the whole drag, this grab.
-#[cfg(feature = "flutter")]
 pub(in super::super) fn begin_shell_window_grab(
     state: &mut RuntimeState,
     window_id: u64,
@@ -1700,44 +1665,6 @@ pub(in super::super) fn begin_shell_window_grab(
     true
 }
 
-pub(super) fn process_wayland_keyboard_transition(
-    state: &mut RuntimeState,
-    keycode: Keycode,
-    key_state: KeyState,
-    time: InputTime,
-) {
-    #[cfg(not(feature = "flutter"))]
-    focus_exclusive_layer_for_keyboard_event(state);
-    let keyboard = state
-        .frontend()
-        .seat
-        .get_keyboard()
-        .expect("seat has no keyboard");
-    let consume_retired = retired_key_consumes_transition(
-        &mut state.frontend_mut().retired_keyboard_keys,
-        keycode.raw(),
-        key_state,
-    );
-    super::super::input_method::input_key(
-        state,
-        &keyboard,
-        keycode,
-        key_state,
-        SERIAL_COUNTER.next_serial(),
-        time,
-        move |_, _, _| {
-            if consume_retired {
-                FilterResult::Intercept(())
-            } else {
-                FilterResult::Forward
-            }
-        },
-    );
-    #[cfg(feature = "flutter")]
-    synchronize_active_keyboard_layout(state, &keyboard);
-}
-
-#[cfg(feature = "flutter")]
 pub(in super::super) fn route_pointer_button(
     state: &mut RuntimeState,
     button_code: u32,

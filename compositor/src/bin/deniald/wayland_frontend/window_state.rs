@@ -1,11 +1,9 @@
 //! Window identity, placement, membership, and local-shell state.
 
 use super::managed_window::{ClientWindowState, ManagedWindow};
-#[cfg(feature = "flutter")]
 use super::window_presentation::{ShellFullscreenUnderlay, ShellWindowPresentation};
 use super::*;
 
-#[cfg(feature = "flutter")]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct ManagedWindowPresentation {
     pub(super) fullscreen: bool,
@@ -70,7 +68,6 @@ impl WaylandFrontend {
             // selects the parent's tile or scrolling column.
             self.activate_layout_window(&family_root);
         }
-        #[cfg(feature = "flutter")]
         let pinned_windows = {
             let raised_family_is_pinned = raise_order
                 .iter()
@@ -100,12 +97,10 @@ impl WaylandFrontend {
                 pinned
             }
         };
-        #[cfg(feature = "flutter")]
         for pinned in &pinned_windows {
             self.space.raise_element(pinned, false);
         }
         self.xwayland.raise_windows(&raise_order);
-        #[cfg(feature = "flutter")]
         self.xwayland.raise_windows(&pinned_windows);
     }
 
@@ -193,7 +188,6 @@ impl WaylandFrontend {
         ordered
     }
 
-    #[cfg(feature = "flutter")]
     pub(super) fn window_for_id(&self, window_id: u64) -> Option<Window> {
         self.space
             .elements()
@@ -206,7 +200,6 @@ impl WaylandFrontend {
             .cloned()
     }
 
-    #[cfg(feature = "flutter")]
     pub(super) fn window_shell_fullscreen_locked(&self, window: &Window) -> bool {
         self.window_root_surface(window)
             .and_then(|root_surface| {
@@ -221,7 +214,6 @@ impl WaylandFrontend {
     /// XDG and Xwayland only differ in how their protocol state is read. From
     /// this boundary onward the Flutter scene, frame policy, input locking and
     /// native actions consume one backend-neutral state record.
-    #[cfg(feature = "flutter")]
     pub(super) fn managed_window_presentation(&self, window: &Window) -> ManagedWindowPresentation {
         let facts = ManagedWindow::new(window).map(|window| window.facts());
         let client = facts
@@ -248,7 +240,6 @@ impl WaylandFrontend {
         }
     }
 
-    #[cfg(feature = "flutter")]
     pub(super) fn window_is_pinned(&self, window: &Window) -> bool {
         let own_id = self
             .window_root_surface(window)
@@ -264,7 +255,6 @@ impl WaylandFrontend {
     /// once; a newly pinned one is raised, and activated only when `activate`
     /// says so (the user's shortcut, not a client's own request). X11 windows
     /// see the pin as `_NET_WM_STATE_ABOVE`.
-    #[cfg(feature = "flutter")]
     pub(super) fn set_window_pinned(
         &mut self,
         window_id: u64,
@@ -298,7 +288,6 @@ impl WaylandFrontend {
         true
     }
 
-    #[cfg(feature = "flutter")]
     pub(super) fn window_geometry_locked(&self, window: &Window) -> bool {
         let Some(root_surface) = self.window_root_surface(window) else {
             return false;
@@ -324,7 +313,6 @@ impl WaylandFrontend {
         })
     }
 
-    #[cfg(feature = "flutter")]
     pub(super) fn exact_window_geometry(&self, window: &Window) -> Option<Rectangle<i32, Logical>> {
         self.mobile_window_geometry(window)
             .or_else(|| self.recorded_exact_window_geometry(window))
@@ -333,7 +321,6 @@ impl WaylandFrontend {
     /// The exact target last recorded for the window, ignoring the mobile
     /// policy. Mobile reconciliation compares against this: the policy
     /// rectangle itself would always match and suppress the configure.
-    #[cfg(feature = "flutter")]
     pub(super) fn recorded_exact_window_geometry(
         &self,
         window: &Window,
@@ -412,7 +399,6 @@ impl WaylandFrontend {
         }
     }
 
-    #[cfg(feature = "flutter")]
     pub(super) fn transient_parent_stable_id(&self, window: &Window) -> Option<u64> {
         self.transient_parent_window(window)
             .and_then(|parent| self.window_root_surface(&parent))
@@ -430,7 +416,6 @@ impl WaylandFrontend {
         &mut self,
         window: &Window,
     ) -> Option<Rectangle<i32, Logical>> {
-        #[cfg(feature = "flutter")]
         if self.window_on_phone(window) {
             return None;
         }
@@ -478,7 +463,6 @@ impl WaylandFrontend {
         record.placed_transient_parent = Some(parent_id.clone());
         record.placed_transient_parent_geometry = Some(parent_geometry);
 
-        #[cfg(feature = "flutter")]
         if let (Some(window_id), Some(parent_id)) =
             (self.surface_id(root), self.surface_id(&parent_surface))
             && let Some(parent_location) = self.workspace_location(parent_id)
@@ -581,7 +565,6 @@ impl WaylandFrontend {
                 }
             })
             .unwrap_or_default();
-        #[cfg(feature = "flutter")]
         let state = self
             .window_root_surface(window)
             .map_or(state, |root| WindowPlacementState {
@@ -600,7 +583,6 @@ impl WaylandFrontend {
         state
     }
 
-    #[cfg(feature = "flutter")]
     pub(super) fn apply_restored_window_state(
         &mut self,
         window: &Window,
@@ -653,7 +635,6 @@ impl WaylandFrontend {
         &mut self,
         window: &Window,
     ) -> Option<(RestoredWindowPlacement, Rectangle<i32, Logical>)> {
-        #[cfg(feature = "flutter")]
         if self.window_on_phone(window) {
             return None;
         }
@@ -762,10 +743,7 @@ impl WaylandFrontend {
             constrain_dimension(restored.geometry.size.h, minimum.h, maximum.h),
         ));
         restored.geometry = clamp_window_geometry(restored.geometry, output_geometry);
-        #[cfg(feature = "flutter")]
         let target = self.apply_restored_window_state(window, restored.geometry, restored.state);
-        #[cfg(not(feature = "flutter"))]
-        let target = restored.geometry;
         let size = super::app_scale::client_size(toplevel.wl_surface(), target.size);
         toplevel.with_pending_state(|pending| pending.size = Some(size));
         let authority = if restored.state.maximized || restored.state.fullscreen {
@@ -839,7 +817,6 @@ impl WaylandFrontend {
             Rectangle::new(pending.requested_location, committed.size),
             output_geometry,
         );
-        #[cfg(feature = "flutter")]
         let target = pending.position.map_or(target, |position| {
             let area =
                 self.maximize_work_area(output.map(|output| &output.output), output_geometry);
@@ -887,7 +864,6 @@ impl WaylandFrontend {
                 self.window_has_transient_parent(window),
             )
         });
-        #[cfg(feature = "flutter")]
         let center_welcome = center_welcome && !self.window_on_phone(window);
         // Denial's own dialogs float pinned in every layout.
         let center_welcome = center_welcome || super::own_dialogs::from_dialog(&root);
@@ -971,7 +947,6 @@ impl WaylandFrontend {
                 if let Some(geometry) = record.layout_restore_geometry {
                     return Some(geometry);
                 }
-                #[cfg(feature = "flutter")]
                 if let Some(geometry) = record
                     .shell_presentation
                     .map(ShellWindowPresentation::normal_geometry)
@@ -996,7 +971,6 @@ impl WaylandFrontend {
     }
 
     pub(super) fn update_window_output_membership(&mut self, window: &Window) {
-        #[cfg(feature = "flutter")]
         {
             let location = self
                 .space
@@ -1014,7 +988,6 @@ impl WaylandFrontend {
         let output = output_index.map(|index| self.outputs[index].id);
         let toplevel_bounds = output_index.map(|index| {
             let output = &self.outputs[index];
-            #[cfg(feature = "flutter")]
             {
                 if let Some(mobile) = self.mobile_window_geometry(window) {
                     return mobile.size;
@@ -1023,10 +996,6 @@ impl WaylandFrontend {
                     self.maximize_work_area(Some(&output.output), output.logical_geometry);
                 super::window_management::shell_content_geometry(work_area, self.frame_for(window))
                     .size
-            }
-            #[cfg(not(feature = "flutter"))]
-            {
-                output.logical_geometry.size
             }
         });
         let output_scale = output_index
@@ -1066,7 +1035,6 @@ impl WaylandFrontend {
                 .map(|bounds| super::app_scale::client_bounds(toplevel.wl_surface(), bounds));
             toplevel.with_pending_state(|pending| pending.bounds = bounds);
         }
-        #[cfg(feature = "flutter")]
         if let Some(root_surface) = self.window_root_surface(window) {
             if let Some(window_id) = self.surface_id(&root_surface) {
                 self.input_root_ids.insert(root_surface.id(), window_id);
@@ -1078,7 +1046,6 @@ impl WaylandFrontend {
         }
     }
 
-    #[cfg(feature = "flutter")]
     pub(super) fn remove_window_output_membership(&mut self, surface: &WlSurface) {
         use smithay::desktop::space::SpaceElement;
         if let Some(window) = self
@@ -1095,7 +1062,6 @@ impl WaylandFrontend {
     }
 
     pub(super) fn rebuild_window_output_membership(&mut self) {
-        #[cfg(feature = "flutter")]
         {
             self.input_root_ids.clear();
             self.output_window_membership.clear();
@@ -1106,7 +1072,6 @@ impl WaylandFrontend {
         for window in &windows {
             self.update_window_output_membership(window);
         }
-        #[cfg(feature = "flutter")]
         self.update_cursor_output_membership();
         self.window_membership_scratch = windows;
     }
@@ -1132,7 +1097,6 @@ impl WaylandFrontend {
         let Some(root_surface) = self.window_root_surface(window) else {
             return;
         };
-        #[cfg(feature = "flutter")]
         if let Some(record) = self.ensure_window_record_for_surface(&root_surface.id()) {
             record.vertical_restore_geometry = None;
         }
@@ -1239,7 +1203,6 @@ impl WaylandFrontend {
         }
     }
 
-    #[cfg(feature = "flutter")]
     pub(crate) fn update_window_layout_preview(
         &mut self,
         window: &Window,
@@ -1262,7 +1225,6 @@ impl WaylandFrontend {
         }
     }
 
-    #[cfg(feature = "flutter")]
     pub(crate) fn finish_window_layout_preview(&mut self, window: &Window) {
         let Some(root_surface) = self.window_root_surface(window) else {
             return;
@@ -1295,7 +1257,6 @@ impl WaylandFrontend {
         })
     }
 
-    #[cfg(feature = "flutter")]
     pub(super) fn set_window_geometry_target_policy(
         &mut self,
         window: &Window,
@@ -1383,7 +1344,6 @@ impl WaylandFrontend {
     /// published (a restored location, a window placed beside its app's
     /// other window) has none yet; it will join the visible workspace of its
     /// output, so the placement says that, not workspace 1.
-    #[cfg(feature = "flutter")]
     fn placement_workspace(&self, window_id: u64, output: OutputId) -> i64 {
         i64::from(self.workspace_location(window_id).map_or_else(
             || self.active_workspace(output),
@@ -1391,7 +1351,6 @@ impl WaylandFrontend {
         ))
     }
 
-    #[cfg(feature = "flutter")]
     pub(super) fn window_placement(
         &self,
         window: &Window,
@@ -1426,7 +1385,6 @@ impl WaylandFrontend {
         })
     }
 
-    #[cfg(feature = "flutter")]
     pub(crate) fn replay_window_focus_event(&self) -> Option<PendingWindowEvent> {
         // Geometry, workspace ownership, minimize, maximize, and fullscreen
         // are already authoritative fields in the replacement generation's
@@ -1456,13 +1414,8 @@ impl WaylandFrontend {
         let mut surface_id = self.next_surface_id.clamp(1, maximum);
         let first_candidate = surface_id;
         while self.surfaces_by_id.contains_key(&surface_id) || {
-            #[cfg(feature = "flutter")]
             {
                 self.local_windows.contains(surface_id)
-            }
-            #[cfg(not(feature = "flutter"))]
-            {
-                false
             }
         } {
             surface_id = if surface_id == maximum {
@@ -1485,7 +1438,6 @@ impl WaylandFrontend {
         surface_id
     }
 
-    #[cfg(feature = "flutter")]
     pub(super) fn create_local_flutter_window(
         &mut self,
         app_id: String,
@@ -1504,27 +1456,22 @@ impl WaylandFrontend {
         Ok(window_id)
     }
 
-    #[cfg(feature = "flutter")]
     pub(super) fn focused_local_flutter_window(&self) -> Option<u64> {
         self.local_windows.focused()
     }
 
-    #[cfg(feature = "flutter")]
     pub(crate) fn is_local_flutter_window(&self, window_id: u64) -> bool {
         self.local_windows.contains(window_id)
     }
 
-    #[cfg(feature = "flutter")]
     pub(super) fn focus_local_flutter_window(&mut self, window_id: u64) -> bool {
         self.local_windows.focus(window_id)
     }
 
-    #[cfg(feature = "flutter")]
     pub(super) fn clear_local_flutter_focus(&mut self) {
         self.local_windows.clear_focus();
     }
 
-    #[cfg(feature = "flutter")]
     pub(super) fn configure_local_flutter_window(
         &mut self,
         window_id: u64,
@@ -1538,14 +1485,12 @@ impl WaylandFrontend {
         self.local_windows.configure(window_id, geometry)
     }
 
-    #[cfg(feature = "flutter")]
     pub(super) fn local_flutter_window_geometry(&self, window_id: u64) -> Option<WindowGeometry> {
         self.local_windows
             .get(window_id)
             .map(|window| window.geometry)
     }
 
-    #[cfg(feature = "flutter")]
     pub(crate) fn set_local_flutter_window_global_geometry(
         &mut self,
         window_id: u64,
@@ -1557,7 +1502,6 @@ impl WaylandFrontend {
         self.local_windows.configure(window_id, geometry)
     }
 
-    #[cfg(feature = "flutter")]
     pub(super) fn local_flutter_window_placement(
         &self,
         window_id: u64,
@@ -1598,7 +1542,6 @@ impl WaylandFrontend {
         })
     }
 
-    #[cfg(feature = "flutter")]
     pub(super) fn remove_local_flutter_window(&mut self, window_id: u64) -> bool {
         self.window_registry.remove(WindowId::new(window_id));
         self.workspace_focus_history
@@ -1606,7 +1549,6 @@ impl WaylandFrontend {
         self.local_windows.remove(window_id)
     }
 
-    #[cfg(feature = "flutter")]
     pub(super) fn set_local_flutter_window_minimized(
         &mut self,
         window_id: u64,
@@ -1643,7 +1585,6 @@ impl WaylandFrontend {
         true
     }
 
-    #[cfg(feature = "flutter")]
     pub(super) fn set_surface_minimized(&mut self, surface: ObjectId, minimized: bool) -> bool {
         let Some(window_id) = self.surface_ids.get(&surface).copied() else {
             return false;
@@ -1680,14 +1621,10 @@ impl WaylandFrontend {
 
     pub(super) fn remove_surface_state(&mut self, surface: &WlSurface, remove_identity: bool) {
         let object_id = surface.id();
-        #[cfg(feature = "flutter")]
         self.remove_window_output_membership(surface);
-        #[cfg(feature = "flutter")]
         self.idle_inhibitors.remove_surface(surface);
-        #[cfg(feature = "flutter")]
         self.invalidate_idle_inhibition();
         let stable_id = self.surface_ids.get(&object_id).copied();
-        #[cfg(feature = "flutter")]
         let removes_toplevel = self
             .space
             .elements()
@@ -1705,15 +1642,9 @@ impl WaylandFrontend {
             &self.cursor_status,
             CursorImageStatus::Surface(cursor_surface) if cursor_surface == surface
         ) {
-            #[cfg(feature = "flutter")]
             self.update_cursor_image(CursorImageStatus::default_named());
-            #[cfg(not(feature = "flutter"))]
-            {
-                self.cursor_status = CursorImageStatus::default_named();
-            }
         }
 
-        #[cfg(feature = "flutter")]
         {
             let cached_route_is_stale =
                 self.client_input_route_cache.as_ref().is_some_and(|route| {
@@ -1784,7 +1715,6 @@ impl WaylandFrontend {
 
         if let Some(stable_id) = stable_id {
             self.window_registry.remove(WindowId::new(stable_id));
-            #[cfg(feature = "flutter")]
             self.workspace_focus_history
                 .retain(|_, focused| *focused != stable_id);
         }

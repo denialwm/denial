@@ -803,16 +803,6 @@ impl FrameScheduler {
         self.next_dirty_serial
     }
 
-    #[cfg(test)]
-    pub(super) fn step_with_output_availability(
-        &mut self,
-        now: Instant,
-        pending: PendingFrame,
-        mut output_available: impl FnMut(OutputId) -> bool,
-    ) -> FrameAction {
-        self.step_with_output_readiness(now, pending, |output| (output_available(output), true))
-    }
-
     pub(super) fn step_with_output_readiness(
         &mut self,
         now: Instant,

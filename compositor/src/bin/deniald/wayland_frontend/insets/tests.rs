@@ -156,7 +156,6 @@ const EDGES: [xdg_toplevel::State; 4] = [
     xdg_toplevel::State::TiledBottom,
 ];
 
-#[cfg(feature = "flutter")]
 #[test]
 fn desktop_transition_releases_mobile_edges_and_allows_live_resize() {
     let mut fixture = Fixture::new(2);
@@ -185,7 +184,6 @@ fn desktop_transition_releases_mobile_edges_and_allows_live_resize() {
     }
 }
 
-#[cfg(feature = "flutter")]
 #[test]
 fn mobile_only_window_centers_inside_the_desktop_work_area() {
     let bounds = Rectangle::new((102, 52).into(), (1196, 696).into());

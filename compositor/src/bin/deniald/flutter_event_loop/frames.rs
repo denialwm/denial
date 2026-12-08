@@ -170,9 +170,7 @@ impl Session<'_, '_> {
             }
         }
         let runtime = &mut **flutter;
-        let pools = swapchain
-            .outputs_mut()
-            .ok_or("page-flip completion has no physical output pools")?;
+        let pools = swapchain.outputs_mut();
         scheduler.discover_refresh(drm, scanouts, pools);
         request_refresh_rates(
             scheduler,
@@ -421,9 +419,7 @@ impl Session<'_, '_> {
             if unused {
                 scheduler.cursor_tick(
                     tick.output,
-                    swapchain
-                        .outputs()
-                        .ok_or("cursor tick has no physical output pools")?,
+                    swapchain.outputs(),
                     scanouts,
                     Instant::now(),
                 );
@@ -437,9 +433,7 @@ impl Session<'_, '_> {
                 tick,
                 renderer,
                 runtime,
-                swapchain
-                    .outputs()
-                    .ok_or("screencopy has no physical output pools")?,
+                swapchain.outputs(),
                 scanouts,
                 events,
             )?;

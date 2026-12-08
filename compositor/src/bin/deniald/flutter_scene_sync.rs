@@ -16,7 +16,6 @@ pub(super) fn collect_flutter_output_damage(
     runtime.recycle_output_updates(updates);
 }
 
-#[cfg(feature = "flutter")]
 pub(super) fn try_synchronize_flutter_buffers(
     runtime: &mut flutter_runtime::FlutterRuntime,
     events: &mut RuntimeState,
@@ -46,7 +45,6 @@ pub(super) fn try_synchronize_flutter_buffers(
     Ok(true)
 }
 
-#[cfg(feature = "flutter")]
 pub(super) fn synchronize_flutter_scene(
     output_control: &output_control::OutputControlPublisher,
     runtime: &mut flutter_runtime::FlutterRuntime,
@@ -164,7 +162,6 @@ pub(super) fn synchronize_flutter_scene(
     Ok(())
 }
 
-#[cfg(feature = "flutter")]
 pub(super) fn synchronize_flutter_input_layout(
     runtime: &mut flutter_runtime::FlutterRuntime,
     events: &mut RuntimeState,
@@ -203,7 +200,6 @@ pub(super) fn synchronize_flutter_input_layout(
     publish_software_keyboard_state(runtime, events)
 }
 
-#[cfg(feature = "flutter")]
 pub(super) fn synchronize_wayland_cursor(
     runtime: &mut flutter_runtime::FlutterRuntime,
     events: &mut RuntimeState,

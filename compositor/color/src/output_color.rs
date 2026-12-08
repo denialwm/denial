@@ -2,7 +2,6 @@
 //! to BT.2100 PQ for a display in HDR, applied after composition so captures
 //! keep the scene.
 // Only the Flutter compositor reads displays and applies looks.
-#![cfg_attr(not(feature = "flutter"), allow(dead_code))]
 
 use super::color_space::{
     BT2020, Matrix, SRGB, SceneEncoding, Xy, bradford, invert, multiply, rgb_to_xyz, xyz,

@@ -7,7 +7,7 @@ publish = false
 description = "Denial's audio, brightness, session power and idle policy"
 
 [features]
-flutter = ["denial-platform/flutter"]
+flutter = []
 
 [dependencies]
 async-io = "=2.6.0"

@@ -1,18 +1,14 @@
 //! Surface commit ingestion, snapshot publication, and Flutter scene projection.
 
-#[cfg(feature = "flutter")]
 use super::managed_window::ManagedWindow;
 use super::*;
-#[cfg(feature = "flutter")]
 use std::sync::Mutex;
 
-#[cfg(feature = "flutter")]
 #[derive(Default)]
 struct PublishedSurfaceAlpha(Option<u32>);
 
 /// Buffer identities/revisions deliberately do not participate: only changes
 /// to the ordered sampling description require rebuilding Flutter's layers.
-#[cfg(feature = "flutter")]
 #[derive(Clone, Debug, PartialEq)]
 struct SurfaceTreeEntry {
     surface: ObjectId,
@@ -25,13 +21,11 @@ struct SurfaceTreeEntry {
     opaque: Vec<Rectangle<i32, Logical>>,
 }
 
-#[cfg(feature = "flutter")]
 #[derive(Default)]
 struct PublishedSurfaceTree {
     entries: Vec<SurfaceTreeEntry>,
 }
 
-#[cfg(feature = "flutter")]
 impl PublishedSurfaceTree {
     #[allow(clippy::too_many_arguments)]
     fn visit(
@@ -117,7 +111,6 @@ impl PublishedSurfaceTree {
     }
 }
 
-#[cfg(feature = "flutter")]
 pub(super) fn surface_tree_metadata_changed(surface: &WlSurface) -> bool {
     // A desynchronized child can commit independently. Inspect its entire
     // root so sibling reorders (which have no Smithay callback) are observed.
@@ -192,7 +185,6 @@ pub(super) fn surface_tree_metadata_changed(surface: &WlSurface) -> bool {
     previous.finish(index, changed)
 }
 
-#[cfg(feature = "flutter")]
 const fn layer_shell_content_kind(layer: WlrLayer) -> WindowContentKind {
     match layer {
         WlrLayer::Background => WindowContentKind::LayerShellBackground,
@@ -202,7 +194,6 @@ const fn layer_shell_content_kind(layer: WlrLayer) -> WindowContentKind {
     }
 }
 
-#[cfg(feature = "flutter")]
 const fn client_surface_content_kind(x11_override_redirect: bool) -> WindowContentKind {
     if x11_override_redirect {
         WindowContentKind::PopupSurface
@@ -211,7 +202,7 @@ const fn client_surface_content_kind(x11_override_redirect: bool) -> WindowConte
     }
 }
 
-#[cfg(all(test, feature = "flutter"))]
+#[cfg(test)]
 mod client_surface_content_kind_tests {
     use super::*;
 
@@ -228,7 +219,6 @@ mod client_surface_content_kind_tests {
     }
 }
 
-#[cfg(feature = "flutter")]
 fn surface_crop_to_buffer(
     source: Rectangle<f64, Logical>,
     scale: f64,
@@ -246,7 +236,6 @@ fn surface_crop_to_buffer(
 /// A surface's rectangle in its tree, unrounded: a subsurface with an exact
 /// placement takes its rectangle on the parent's grid, any other surface its
 /// whole-pixel offset from the parent's unrounded origin.
-#[cfg(feature = "flutter")]
 fn exact_rect(
     surface: &WlSurface,
     root: &WlSurface,
@@ -271,7 +260,6 @@ fn exact_rect(
 /// Publish such a texture as a virtual canvas of its crop instead: the engine
 /// reads the crop together with the buffer it samples, and the published
 /// layout no longer depends on the allocation size.
-#[cfg(feature = "flutter")]
 fn cropped_buffer_canvas(
     source: Rectangle<f64, smithay::utils::Buffer>,
     transform: Transform,
@@ -310,7 +298,6 @@ fn cropped_buffer_canvas(
 /// declare the menu itself as window geometry; Flutter confines translucent
 /// materials to it. xdg-shell clamps the geometry to the surface, and a
 /// geometry covering the complete surface carries no information.
-#[cfg(feature = "flutter")]
 fn popup_visible_geometry(
     declared: Option<Rectangle<i32, Logical>>,
     surface_size: Size<i32, Logical>,
@@ -325,7 +312,7 @@ fn popup_visible_geometry(
     })
 }
 
-#[cfg(all(test, feature = "flutter"))]
+#[cfg(test)]
 mod popup_visible_geometry_tests {
     use super::*;
 
@@ -381,7 +368,6 @@ mod popup_visible_geometry_tests {
 /// opaque region (`wl_surface.set_opaque_region`) that covers all it shows.
 /// The Vulkan composer then leaves out what it covers even when the buffer's
 /// format carries alpha.
-#[cfg(feature = "flutter")]
 fn surface_opaque(
     states: &smithay::wayland::compositor::SurfaceData,
     renderer_state: &smithay::backend::renderer::utils::RendererSurfaceState,
@@ -403,7 +389,6 @@ fn surface_opaque(
 }
 
 /// Maps a rectangle in a [`cropped_buffer_canvas`] back to buffer pixels.
-#[cfg(feature = "flutter")]
 pub(crate) fn canvas_rect_to_buffer(
     canvas: Option<&denial_flutter_engine::ExternalTexturePresentation>,
     rect: [f64; 4],
@@ -421,7 +406,7 @@ pub(crate) fn canvas_rect_to_buffer(
     ]
 }
 
-#[cfg(all(test, feature = "flutter"))]
+#[cfg(test)]
 mod cropped_canvas_tests {
     use super::*;
 
@@ -513,7 +498,7 @@ mod cropped_canvas_tests {
     }
 }
 
-#[cfg(all(test, feature = "flutter"))]
+#[cfg(test)]
 mod surface_crop_tests {
     use super::*;
 
@@ -542,7 +527,6 @@ mod surface_crop_tests {
 }
 
 /// The top of a surface tree: a window's own surface, or a popup above it.
-#[cfg(feature = "flutter")]
 #[derive(Clone, Copy)]
 pub(super) enum SurfaceTreeRoot {
     Window,
@@ -553,12 +537,10 @@ pub(super) enum SurfaceTreeRoot {
 }
 
 impl WaylandFrontend {
-    #[cfg(feature = "flutter")]
     pub(super) fn surface_id(&self, surface: &WlSurface) -> Option<u64> {
         self.surface_ids.get(&surface.id()).copied()
     }
 
-    #[cfg(feature = "flutter")]
     pub(crate) fn live_toplevel_ids(&self) -> HashSet<u64> {
         self.space
             .elements()
@@ -634,7 +616,6 @@ impl WaylandFrontend {
             .then_some(candidate)
     }
 
-    #[cfg(feature = "flutter")]
     pub(super) fn remove_surface_shm_frame(&mut self, surface_id: &ObjectId) {
         let Some(frame) = self.surface_shm_frames.remove(surface_id) else {
             return;
@@ -647,7 +628,6 @@ impl WaylandFrontend {
 
     /// Snapshots an SHM buffer for Flutter. Returns whether the surface now
     /// presents that snapshot, so the buffer itself is no longer read.
-    #[cfg(feature = "flutter")]
     pub(super) fn update_surface_shm_frame(
         &mut self,
         surface: &WlSurface,
@@ -708,7 +688,6 @@ impl WaylandFrontend {
         }
     }
 
-    #[cfg(feature = "flutter")]
     pub(super) fn queue_surface_commit(&mut self, surface: &WlSurface, kind: SurfaceCommitKind) {
         self.pending_surface_commits
             .entry(surface.id())
@@ -716,12 +695,10 @@ impl WaylandFrontend {
             .or_insert(kind);
     }
 
-    #[cfg(feature = "flutter")]
     pub(super) fn publish_surface_commits(&mut self, root: &WlSurface) -> PublishedSurfaceCommits {
         self.publish_surface_commits_inner(root, false)
     }
 
-    #[cfg(feature = "flutter")]
     pub(super) fn publish_cursor_surface_commits(
         &mut self,
         root: &WlSurface,
@@ -729,7 +706,6 @@ impl WaylandFrontend {
         self.publish_surface_commits_inner(root, true)
     }
 
-    #[cfg(feature = "flutter")]
     fn publish_surface_commits_inner(
         &mut self,
         root: &WlSurface,
@@ -866,7 +842,6 @@ impl WaylandFrontend {
         }
     }
 
-    #[cfg(feature = "flutter")]
     pub(super) fn recycle_published_surface_ids(&mut self, mut surface_ids: Vec<u64>) {
         surface_ids.clear();
         debug_assert!(self.published_surface_ids_scratch.is_empty());
@@ -878,9 +853,7 @@ impl WaylandFrontend {
             return Ok(());
         }
 
-        #[cfg(feature = "flutter")]
         self.init_screencopy_worker(renderer)?;
-        #[cfg(feature = "flutter")]
         self.shm_snapshot_pool.enable_mapped(renderer);
 
         let render_node = match EGLDevice::device_for_display(renderer.egl_context().display())
@@ -898,7 +871,6 @@ impl WaylandFrontend {
         let formats = renderer.dmabuf_formats();
         // Buffers the Vulkan composer cannot sample would keep frames on
         // GLES; clients choose among layouts both can read.
-        #[cfg(feature = "flutter")]
         let formats = match render_node {
             Some(node) => crate::flutter_runtime::client_formats(node.dev_id(), formats),
             None => formats,
@@ -993,7 +965,6 @@ impl WaylandFrontend {
 
     /// Appends `root` and its subsurfaces. A layer's composition order is its
     /// index in `layers`, which starts empty for each window or cursor.
-    #[cfg(feature = "flutter")]
     pub(super) fn append_surface_tree(
         &self,
         root: &WlSurface,
@@ -1203,7 +1174,6 @@ impl WaylandFrontend {
     /// is, or through the integral crop of its presentation; anything else
     /// changes whole. Shm snapshots change whole too: a snapshot need not
     /// hold the commit the surface is at.
-    #[cfg(feature = "flutter")]
     fn buffer_damage(
         &self,
         surface: &WlSurface,
@@ -1246,7 +1216,6 @@ impl WaylandFrontend {
         })
     }
 
-    #[cfg(feature = "flutter")]
     pub(super) fn external_texture_frame(
         &self,
         surface_id: u64,
@@ -1335,7 +1304,6 @@ impl WaylandFrontend {
 
     /// Build source updates only for surfaces whose already-published layout
     /// is unchanged. `None` requests a conservative full scene rebuild.
-    #[cfg(feature = "flutter")]
     pub fn flutter_dirty_textures(
         &mut self,
         surface_ids: impl IntoIterator<Item = u64>,
@@ -1359,14 +1327,12 @@ impl WaylandFrontend {
         Some(textures)
     }
 
-    #[cfg(feature = "flutter")]
     pub fn recycle_flutter_dirty_textures(&mut self, mut textures: Vec<ExternalTextureFrame>) {
         textures.clear();
         debug_assert!(self.scene_textures_scratch.is_empty());
         self.scene_textures_scratch = textures;
     }
 
-    #[cfg(feature = "flutter")]
     pub(super) fn surface_tree_offset(
         &self,
         root: &WlSurface,
@@ -1399,7 +1365,6 @@ impl WaylandFrontend {
         target_offset
     }
 
-    #[cfg(feature = "flutter")]
     pub(super) fn input_method_editor_rectangle_global(&self) -> Option<Rectangle<i32, Logical>> {
         let editor = self.input_method.active_editor()?;
         let rectangle = editor.cursor_rectangle.unwrap_or_default();
@@ -1431,7 +1396,6 @@ impl WaylandFrontend {
         ))
     }
 
-    #[cfg(feature = "flutter")]
     pub(super) fn place_input_method_popup(
         &self,
         cursor: Rectangle<i32, Logical>,
@@ -1465,7 +1429,6 @@ impl WaylandFrontend {
         Rectangle::new((x, y).into(), (width, height).into())
     }
 
-    #[cfg(feature = "flutter")]
     pub fn flutter_scene(
         &mut self,
         dirty_windows: Option<&HashSet<u64>>,
@@ -2310,7 +2273,6 @@ impl WaylandFrontend {
         Ok((windows, textures))
     }
 
-    #[cfg(feature = "flutter")]
     pub fn recycle_flutter_scene(
         &mut self,
         windows: Vec<WindowDescription>,
@@ -2322,7 +2284,6 @@ impl WaylandFrontend {
         self.scene_textures_scratch = textures;
     }
 
-    #[cfg(feature = "flutter")]
     pub fn install_input_layout(
         &mut self,
         layout: InputLayoutSnapshot,
@@ -2372,7 +2333,7 @@ impl WaylandFrontend {
     }
 }
 
-#[cfg(all(test, feature = "flutter"))]
+#[cfg(test)]
 mod surface_tree_metadata_tests {
     use super::*;
     use smithay::backend::renderer::utils::SurfaceView;

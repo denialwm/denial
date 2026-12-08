@@ -1827,7 +1827,6 @@ pub(super) fn run_audio_worker(
                 AudioCommand::SetCallVolume(step) => {
                     calls.handle(call_volume::Change::Set(step), &events);
                 }
-                #[cfg(feature = "flutter")]
                 AudioCommand::AdjustCallOnly(up) => {
                     calls.handle(call_volume::Change::Step(up), &events);
                 }

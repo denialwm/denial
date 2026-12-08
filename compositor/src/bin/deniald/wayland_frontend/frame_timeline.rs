@@ -899,7 +899,6 @@ impl WaylandFrontend {
 
     /// The output `surface`'s window fills as a fullscreen window, when it
     /// is one and is shown.
-    #[cfg(feature = "flutter")]
     fn fullscreen_output_of(&self, surface: &WlSurface) -> Option<OutputId> {
         let root = root_surface(surface);
         let window = self
@@ -919,10 +918,6 @@ impl WaylandFrontend {
             .map(|entry| entry.id)
     }
 
-    #[cfg(not(feature = "flutter"))]
-    fn fullscreen_output_of(&self, _surface: &WlSurface) -> Option<OutputId> {
-        None
-    }
 
     /// Keyboard focus moved to `surface`, whose window process `pid` owns,
     /// or to no client surface.

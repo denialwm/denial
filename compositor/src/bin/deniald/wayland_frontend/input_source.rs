@@ -15,7 +15,6 @@
 //! as Smithay would. Every other event stays Smithay's.
 
 use std::io;
-#[cfg(feature = "flutter")]
 use std::{
     cell::RefCell,
     collections::HashSet,
@@ -26,24 +25,18 @@ use std::{
 
 use smithay::backend::input::InputEvent;
 use smithay::backend::libinput::LibinputInputBackend;
-#[cfg(feature = "flutter")]
 use smithay::backend::session::Session;
-#[cfg(feature = "flutter")]
 use smithay::backend::session::libseat::LibSeatSession;
 use smithay::reexports::calloop::{
     self, EventSource, Poll, PostAction, Readiness, Token, TokenFactory,
 };
-#[cfg(feature = "flutter")]
 use smithay::reexports::calloop::{Interest, LoopHandle, Mode, generic::Generic};
 use smithay::reexports::input::{
     self as libinput, AsRaw as _, Libinput, event::DeviceEvent, event::EventTrait as _,
 };
-#[cfg(feature = "flutter")]
 use smithay::reexports::rustix::{fs::OFlags, io as rustix_io};
-#[cfg(feature = "flutter")]
 use tracing::{debug, warn};
 
-#[cfg(feature = "flutter")]
 use super::super::RuntimeState;
 
 pub(super) enum InputBatchEvent {
@@ -167,22 +160,16 @@ impl EventSource for LibinputBatchSource {
     }
 }
 
-#[cfg(feature = "flutter")]
 const JOYSTICK_EVENT_BYTES: usize = 8;
-#[cfg(feature = "flutter")]
 const JOYSTICK_AXIS_ACTIVITY_THRESHOLD: i32 = 512;
-#[cfg(feature = "flutter")]
 const JS_EVENT_BUTTON: u8 = 0x01;
-#[cfg(feature = "flutter")]
 const JS_EVENT_AXIS: u8 = 0x02;
-#[cfg(feature = "flutter")]
 const JS_EVENT_INIT: u8 = 0x80;
 
 /// libinput deliberately excludes gamepads. Keep a read-only watch on Linux's
 /// joystick character devices so gamepad buttons and meaningful axis motion
 /// participate in the same compositor-owned idle clock. `input_hotplug` runs
 /// the returned scan.
-#[cfg(feature = "flutter")]
 pub(super) fn joystick_scan(
     handle: &LoopHandle<'static, RuntimeState>,
     session: LibSeatSession,
@@ -192,7 +179,6 @@ pub(super) fn joystick_scan(
     Box::new(move || scan_joysticks(&handle, &session, &watched))
 }
 
-#[cfg(feature = "flutter")]
 fn scan_joysticks(
     handle: &LoopHandle<'static, RuntimeState>,
     session: &LibSeatSession,
@@ -219,7 +205,6 @@ fn scan_joysticks(
     }
 }
 
-#[cfg(feature = "flutter")]
 fn watch_joystick(
     handle: &LoopHandle<'static, RuntimeState>,
     mut session: LibSeatSession,
@@ -268,7 +253,6 @@ fn watch_joystick(
     Ok(())
 }
 
-#[cfg(feature = "flutter")]
 struct SeatJoystickFd {
     fd: Option<OwnedFd>,
     session: LibSeatSession,
@@ -277,7 +261,6 @@ struct SeatJoystickFd {
     axes: RefCell<JoystickAxes>,
 }
 
-#[cfg(feature = "flutter")]
 impl AsFd for SeatJoystickFd {
     fn as_fd(&self) -> BorrowedFd<'_> {
         self.fd
@@ -287,7 +270,6 @@ impl AsFd for SeatJoystickFd {
     }
 }
 
-#[cfg(feature = "flutter")]
 impl Drop for SeatJoystickFd {
     fn drop(&mut self) {
         self.watched.borrow_mut().remove(&self.path);
@@ -299,13 +281,11 @@ impl Drop for SeatJoystickFd {
     }
 }
 
-#[cfg(feature = "flutter")]
 struct JoystickAxes {
     values: [i16; 256],
     known: [bool; 256],
 }
 
-#[cfg(feature = "flutter")]
 impl Default for JoystickAxes {
     fn default() -> Self {
         Self {
@@ -315,7 +295,6 @@ impl Default for JoystickAxes {
     }
 }
 
-#[cfg(feature = "flutter")]
 fn joystick_events_have_activity(bytes: &[u8], axes: &mut JoystickAxes) -> bool {
     let mut activity = false;
     for event in bytes.as_chunks::<JOYSTICK_EVENT_BYTES>().0 {

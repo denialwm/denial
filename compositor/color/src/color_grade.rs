@@ -2,7 +2,6 @@
 //! 3D LUT the renderer already applies. Both work on the scene's encoded
 //! values: sRGB primaries, gamma 2.2, SDR white at 1.
 // Only the Flutter compositor reads displays and applies looks.
-#![cfg_attr(not(feature = "flutter"), allow(dead_code))]
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};

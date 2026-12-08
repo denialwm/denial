@@ -120,10 +120,6 @@ pub(super) fn physical_drm_identity(path: &Path) -> Result<std::path::PathBuf, B
 }
 
 pub(super) fn run(options: Options) -> Result<(), Box<dyn Error>> {
-    #[cfg(not(feature = "flutter"))]
-    if options.flutter_bundle.is_some() {
-        return Err("this deniald binary was built without the `flutter` Cargo feature".into());
-    }
 
     let runtime_limit = options.runtime_limit();
     // calloop's signal source masks only the thread that creates it. Create it
@@ -135,9 +131,7 @@ pub(super) fn run(options: Options) -> Result<(), Box<dyn Error>> {
         Some(Signals::new(&[
             Signal::SIGINT,
             Signal::SIGTERM,
-            #[cfg(feature = "flutter")]
             Signal::SIGUSR1,
-            #[cfg(feature = "flutter")]
             Signal::SIGUSR2,
         ])?)
     } else {
@@ -168,7 +162,7 @@ pub(super) fn run(options: Options) -> Result<(), Box<dyn Error>> {
         .transpose()?;
     if let Some(settings) = settings.as_mut() {
         settings.rotation_lock_supported =
-            cfg!(feature = "flutter") && options.flutter_bundle.is_some();
+            options.flutter_bundle.is_some();
         if let Some(rotation) = settings.locked_sensor_rotation() {
             output_configuration.sensor_rotation = rotation;
         }
@@ -185,17 +179,14 @@ pub(super) fn run(options: Options) -> Result<(), Box<dyn Error>> {
         );
         settings.replace_invalid_keyboard_with_default();
     }
-    #[cfg(feature = "flutter")]
     if let Some(settings) = settings.as_ref() {
         output_control::restore_color(settings.color());
     }
 
     // The portal worker's emulated-input requests reach the frame loop,
     // which serves the connections, through this channel.
-    #[cfg(feature = "flutter")]
     let (eis_commands, eis_command_source) =
         smithay::reexports::calloop::channel::channel::<crate::portal_ipc::EisCommand>();
-    #[cfg(feature = "flutter")]
     let portal_ipc_server = if options.flutter_bundle.is_some() && options.wayland {
         let initial = settings
             .as_ref()
@@ -248,7 +239,6 @@ pub(super) fn run(options: Options) -> Result<(), Box<dyn Error>> {
     if !drm.is_atomic() {
         return Err("the selected DRM device does not expose atomic modesetting".into());
     }
-    #[cfg(feature = "flutter")]
     plane_color::enable(&drm, preserve_predecessor);
     if !preserve_predecessor {
         // A display manager can leave cursor or overlay planes latched when it
@@ -307,7 +297,6 @@ pub(super) fn run(options: Options) -> Result<(), Box<dyn Error>> {
                         }
                         *invalid_run = 0;
                     }
-                    #[cfg(feature = "flutter")]
                     if render_audit_enabled() && (state.vblank_events <= 8
                         || last_report.is_none_or(|last| delivered_at.duration_since(last) >= Duration::from_secs(1))) {
                         info!(target: "deniald::render_audit", source = "drm_feedback", ?crtc,
@@ -349,7 +338,6 @@ pub(super) fn run(options: Options) -> Result<(), Box<dyn Error>> {
                     state.lifecycle.pause_session();
                     // Another session has the seat: bypass charging may hold
                     // for it.
-                    #[cfg(feature = "flutter")]
                     crate::charge_hold::follow(state);
                 }
                 SessionEvent::ActivateSession => {
@@ -363,10 +351,8 @@ pub(super) fn run(options: Options) -> Result<(), Box<dyn Error>> {
                     }
                     // libinput sees no lid toggles while the session is away
                     // from its VT.
-                    #[cfg(feature = "flutter")]
                     state.lid.request_reading();
                     state.lifecycle.activate_session();
-                    #[cfg(feature = "flutter")]
                     crate::charge_hold::follow(state);
                 }
             })?;
@@ -376,12 +362,10 @@ pub(super) fn run(options: Options) -> Result<(), Box<dyn Error>> {
                 let reason = match event.signal() {
                     Signal::SIGINT => ShutdownReason::Interrupt,
                     Signal::SIGTERM => ShutdownReason::Terminate,
-                    #[cfg(feature = "flutter")]
                     Signal::SIGUSR1 => {
                         state.flutter_reload_requested = true;
                         return;
                     }
-                    #[cfg(feature = "flutter")]
                     Signal::SIGUSR2 => {
                         state.kms_reconfigure_requested = true;
                         state.topology_dirty = true;
@@ -495,24 +479,6 @@ pub(super) fn run(options: Options) -> Result<(), Box<dyn Error>> {
     } else {
         None
     };
-    let layout_transition = if let Some(at_frame) = options.reconfigure_at_frame {
-        let mut configuration = output_configuration.clone();
-        configuration.positions.extend(
-            options
-                .next_positions
-                .iter()
-                .map(|(name, position)| (name.clone(), *position)),
-        );
-        let staged_topology = topology_for_outputs(&outputs, &configuration)?;
-        AtlasPlan::for_snapshot(&staged_topology.snapshot())
-            .ok_or("reconfigured topology produced no atlas")?;
-        Some(LayoutTransition {
-            at_frame,
-            positions: configuration.positions,
-        })
-    } else {
-        None
-    };
     kms.scanouts.reserve(outputs.len());
 
     // Keep each CRTC on the primary plane it already shows: the kernel refuses
@@ -567,12 +533,6 @@ pub(super) fn run(options: Options) -> Result<(), Box<dyn Error>> {
     }
     drop(inherited_planes);
 
-    let cross_device_rendering =
-        physical_drm_identity(render_device)? != physical_drm_identity(&options.device)?;
-    #[cfg(feature = "flutter")]
-    let scene_transfer = options.flutter_bundle.is_some();
-    #[cfg(not(feature = "flutter"))]
-    let scene_transfer = false;
     let gbm = GbmDevice::new(render_fd.clone()).map_err(|error| {
         // This fd is already open. GBM can return ENOENT when loading its
         // backend fails, so its errno must not imply a missing DRM node.
@@ -589,18 +549,11 @@ pub(super) fn run(options: Options) -> Result<(), Box<dyn Error>> {
     })?;
     let gbm_flags = GbmBufferFlags::RENDERING | GbmBufferFlags::SCANOUT;
     let mut allocator = GbmAllocator::new(gbm.clone(), gbm_flags);
-    let scanout_gbm = if scene_transfer {
-        GbmDevice::new(drm_fd.clone())?
-    } else {
-        gbm.clone()
-    };
+    let scanout_gbm = GbmDevice::new(drm_fd.clone())?;
     let mut scanout_allocator = ScanoutAllocator::gbm(
-        GbmAllocator::new(
-            scanout_gbm,
-            scanout_gbm_flags(cross_device_rendering && !scene_transfer),
-        ),
+        GbmAllocator::new(scanout_gbm, scanout_gbm_flags(false)),
         drm_fd.clone(),
-        !scene_transfer && render_fd.as_raw_fd() != drm_fd.as_raw_fd(),
+        false,
     );
     // SAFETY: the GBM device outlives the EGL display, context, renderer and
     // every imported dmabuf created below. All of them are dropped in this
@@ -611,10 +564,7 @@ pub(super) fn run(options: Options) -> Result<(), Box<dyn Error>> {
             render_device.display()
         )
     })?;
-    #[cfg(feature = "flutter")]
-    if scene_transfer {
-        scanout_allocator.enable_scene_transfer(gbm.clone(), render_fd.clone(), &egl_display)?;
-    }
+    scanout_allocator.enable_scene_transfer(gbm.clone(), render_fd.clone(), &egl_display)?;
     if let Ok(Some(node)) = smithay::backend::egl::EGLDevice::device_for_display(&egl_display)
         .and_then(|device| device.try_get_render_node())
         && let Some(path) = node.dev_path()
@@ -630,40 +580,18 @@ pub(super) fn run(options: Options) -> Result<(), Box<dyn Error>> {
         }
         info!(node=%path.display(), device=%actual.display(), "verified scene EGL device identity");
     }
-    let mut swapchains = if options.flutter_bundle.is_some() {
-        #[cfg(feature = "flutter")]
-        {
-            let render_outputs = atlas
-                .render_outputs(&snapshot)
-                .ok_or("initial Flutter output plans do not match topology")?;
-            RenderSwapchains::Outputs {
-                desktop_size: atlas.pixel_size,
-                swapchains: OutputSwapchains::allocate(
-                    &mut scanout_allocator,
-                    &render_outputs,
-                    &kms.scanouts,
-                    egl_display.dmabuf_render_formats(),
-                    options.flutter_offscreen_blit,
-                )?,
-            }
-        }
-        #[cfg(not(feature = "flutter"))]
-        return Err("Flutter feature was checked before allocating scanout buffers".into());
-    } else {
-        let atlas_format = shared_atlas_format(&kms.scanouts, egl_display.dmabuf_render_formats())?;
-        let atlas_swapchain = AtlasSwapchain::allocate(
+    let render_outputs = atlas
+        .render_outputs(&snapshot)
+        .ok_or("initial Flutter output plans do not match topology")?;
+    let mut swapchains = RenderSwapchains {
+        desktop_size: atlas.pixel_size,
+        swapchains: OutputSwapchains::allocate(
             &mut scanout_allocator,
-            atlas.pixel_size,
-            &atlas_format,
-        )
-        .map_err(|error| {
-            format!(
-                "could not allocate diagnostic atlas on render device {} for KMS device {}: {error}",
-                render_device.display(),
-                options.device.display()
-            )
-        })?;
-        RenderSwapchains::Atlas(atlas_swapchain)
+            &render_outputs,
+            &kms.scanouts,
+            egl_display.dmabuf_render_formats(),
+            options.flutter_offscreen_blit,
+        )?,
     };
     let egl_context = egl_context::create_render_context(&egl_display)?;
     // SAFETY: `egl_context` is current only through this renderer and remains
@@ -672,33 +600,7 @@ pub(super) fn run(options: Options) -> Result<(), Box<dyn Error>> {
     if let Some(frontend) = wayland.as_mut() {
         frontend.init_renderer(&mut renderer)?;
     }
-    if options.flutter_bundle.is_some() {
-        #[cfg(feature = "flutter")]
-        for pool in &mut swapchains
-            .outputs_mut()
-            .ok_or("Flutter output pools were not allocated")?
-            .outputs
-        {
-            kms_render::render_blank_output_buffer(
-                &mut renderer,
-                &mut pool.buffers[pool.current],
-                pool.size,
-            )?;
-        }
-    } else {
-        let atlas_swapchain = swapchains
-            .atlas_mut()
-            .ok_or("diagnostic rendering has no atlas swapchain")?;
-        render_diagnostic_atlas(
-            &mut renderer,
-            &mut atlas_swapchain.buffers[atlas_swapchain.current].dmabuf,
-            atlas_swapchain.size,
-            &kms.scanouts,
-            0,
-        )?;
-    }
-
-    let fb = swapchains.representative_framebuffer();
+    kms_render::render_blank_output_swapchains(&mut renderer, swapchains.outputs_mut())?;
 
     info!(
         device = %options.device.display(),
@@ -706,11 +608,6 @@ pub(super) fn run(options: Options) -> Result<(), Box<dyn Error>> {
         outputs = kms.scanouts.len(),
         atlas_width = atlas.pixel_size.width,
         atlas_height = atlas.pixel_size.height,
-        presentation = if options.flutter_bundle.is_some() {
-            "native-output-pools"
-        } else {
-            "diagnostic-atlas"
-        },
         "testing initial atomic scanout state"
     );
 
@@ -760,7 +657,6 @@ pub(super) fn run(options: Options) -> Result<(), Box<dyn Error>> {
         );
     }
 
-    #[cfg(feature = "flutter")]
     let output_control = if options.flutter_bundle.is_some() {
         use smithay::reexports::calloop::channel::Event as ChannelEvent;
 
@@ -795,7 +691,6 @@ pub(super) fn run(options: Options) -> Result<(), Box<dyn Error>> {
         None
     };
 
-    #[cfg(feature = "flutter")]
     if portal_ipc_server.is_some() {
         use smithay::reexports::calloop::channel::Event as ChannelEvent;
 
@@ -812,7 +707,6 @@ pub(super) fn run(options: Options) -> Result<(), Box<dyn Error>> {
             })?;
     }
 
-    #[cfg(feature = "flutter")]
     let mut flutter_launcher = if let Some(bundle) = options.flutter_bundle.as_deref() {
         use smithay::reexports::calloop::channel::{Event as ChannelEvent, channel};
 
@@ -854,19 +748,14 @@ pub(super) fn run(options: Options) -> Result<(), Box<dyn Error>> {
     } else {
         None
     };
-    #[cfg(feature = "flutter")]
     let mut flutter = if let Some(launcher) = flutter_launcher.as_mut() {
-        Some(
-            launcher.start(
-                &renderer,
-                swapchains
-                    .outputs()
-                    .ok_or("Flutter launcher has no physical output pools")?,
-                &kms.scanouts,
-                &snapshot,
-                &atlas,
-            )?,
-        )
+        Some(launcher.start(
+            &renderer,
+            swapchains.outputs(),
+            &kms.scanouts,
+            &snapshot,
+            &atlas,
+        )?)
     } else {
         None
     };
@@ -896,12 +785,9 @@ pub(super) fn run(options: Options) -> Result<(), Box<dyn Error>> {
             match publish_session_activation_environment(
                 frontend.socket_name(),
                 frontend.xdisplay_name().as_deref(),
-                #[cfg(feature = "flutter")]
                 output_control
                     .as_ref()
                     .map(|server| server.socket_path().as_os_str()),
-                #[cfg(not(feature = "flutter"))]
-                None,
                 options.polkit_agent,
             ) {
                 Ok(activation) => systemd_environment_restore = activation.into_systemd_restore(),
@@ -912,7 +798,6 @@ pub(super) fn run(options: Options) -> Result<(), Box<dyn Error>> {
         }
         // Non-systemd sessions also get the dedicated authentication agent.
         // This starts its backend only; the agent opens UI on a Polkit challenge.
-        #[cfg(feature = "flutter")]
         if runtime_limit == RuntimeLimit::UntilLogout
             && systemd_environment_restore.is_none()
             && wayland.is_some()
@@ -932,7 +817,6 @@ pub(super) fn run(options: Options) -> Result<(), Box<dyn Error>> {
         // autostart generator (which may be absent or already active).
         // The native application checks its completion marker before opening a window.
         // Bounded diagnostics and tests must never launch user applications.
-        #[cfg(feature = "flutter")]
         if runtime_limit == RuntimeLimit::UntilLogout
             && wayland.is_some()
             && let Some(runtime) = flutter.as_mut()
@@ -945,7 +829,6 @@ pub(super) fn run(options: Options) -> Result<(), Box<dyn Error>> {
         // Denial was updated under a confirmed plugin composition. The plugin
         // manager rebuilds it in the background, keeps the user informed and
         // applies it at a quiet moment; the packaged shell runs meanwhile.
-        #[cfg(feature = "flutter")]
         if runtime_limit == RuntimeLimit::UntilLogout
             && wayland.is_some()
             && flutter_launcher
@@ -965,99 +848,46 @@ pub(super) fn run(options: Options) -> Result<(), Box<dyn Error>> {
                 );
             }
         }
-        if options.flutter_bundle.is_some() {
-            #[cfg(feature = "flutter")]
-            {
-                let (duration, frame_limit) = match runtime_limit {
-                    RuntimeLimit::Frames(frame_count) => (None, Some(frame_count)),
-                    RuntimeLimit::Duration(duration) => (Some(duration), None),
-                    RuntimeLimit::UntilLogout => (None, None),
-                    _ => {
-                        return Err(
-                            "Flutter loop selected with an incompatible runtime limit".into()
-                        );
-                    }
-                };
-                run_flutter_event_loop(FlutterEventLoopContext {
-                    renderer: &mut renderer,
-                    drm: &mut kms.drm,
-                    swapchain: &mut swapchains,
-                    scanouts: &mut kms.scanouts,
-                    restore_state: &mut restore_state,
-                    drm_scanner: &mut drm_scanner,
-                    allocator: &mut allocator,
-                    scanout_allocator: &mut scanout_allocator,
-                    topology: &mut topology,
-                    max_outputs: options.max_outputs,
-                    output_configuration,
-                    output_policy_journal: policy_journal,
-                    output_config: options.output_config.clone(),
-                    output_control: output_control
-                        .as_ref()
-                        .ok_or("Flutter output control was not initialized")?
-                        .publisher(),
-                    portal_ipc: portal_ipc_server.as_ref().map(PortalIpcServer::publisher),
-                    wayland: wayland.ok_or("--flutter-bundle requires --wayland")?,
-                    gamma_control: Arc::clone(&gamma_control),
-                    flutter: &mut flutter,
-                    flutter_launcher: flutter_launcher
-                        .as_mut()
-                        .ok_or("Flutter launcher was not initialized")?,
-                    duration,
-                    frame_limit,
-                    event_loop: frame_event_loop
-                        .as_mut()
-                        .ok_or("Flutter event loop has no event source")?,
-                })
-                .map_err(|error| format!("Flutter event loop failed: {error}").into())
+        let (duration, frame_limit) = match runtime_limit {
+            RuntimeLimit::Frames(frame_count) => (None, Some(frame_count)),
+            RuntimeLimit::Duration(duration) => (Some(duration), None),
+            RuntimeLimit::UntilLogout => (None, None),
+            RuntimeLimit::TestOnly => {
+                return Err("Flutter loop selected with an incompatible runtime limit".into());
             }
-            #[cfg(not(feature = "flutter"))]
-            return Err("Flutter feature was checked before acquiring DRM".into());
-        } else if let RuntimeLimit::Frames(frame_count) = runtime_limit {
-            run_frame_loop(FrameLoopContext {
-                renderer: &mut renderer,
-                scanout_allocator: &mut scanout_allocator,
-                drm: &mut kms.drm,
-                drm_scanner: &mut drm_scanner,
-                swapchain: &mut swapchains,
-                scanouts: &mut kms.scanouts,
-                restore_state: &mut restore_state,
-                wayland,
-                gamma_control: Arc::clone(&gamma_control),
-                #[cfg(feature = "flutter")]
-                flutter: flutter.take(),
-                #[cfg(feature = "flutter")]
-                flutter_launcher: flutter_launcher.as_mut(),
-                frame_count,
-                max_outputs: options.max_outputs,
-                initial_configuration: &output_configuration,
-                rescan_at_frame: options.rescan_at_frame,
-                simulate_hotplug_at_frame: options.simulate_hotplug_at_frame,
-                topology: &mut topology,
-                layout_transition: layout_transition.as_ref(),
-                event_loop: frame_event_loop
-                    .as_mut()
-                    .ok_or("frame loop has no event source")?,
-            })
-            .map_err(|error| format!("frame loop failed: {error}").into())
-        } else {
-            let RuntimeLimit::Duration(duration) = runtime_limit else {
-                return Err("finite KMS hold selected with an incompatible runtime limit".into());
-            };
-            info!(
-                seconds = duration.as_secs(),
-                "shared atlas committed to hardware; holding scanout"
-            );
-            hold_static_scanout(
-                &mut kms.drm,
-                &kms.scanouts,
-                fb,
-                duration,
-                frame_event_loop
-                    .as_mut()
-                    .ok_or("KMS hold has no event source")?,
-            )
-        }
+        };
+        run_flutter_event_loop(FlutterEventLoopContext {
+            renderer: &mut renderer,
+            drm: &mut kms.drm,
+            swapchain: &mut swapchains,
+            scanouts: &mut kms.scanouts,
+            restore_state: &mut restore_state,
+            drm_scanner: &mut drm_scanner,
+            allocator: &mut allocator,
+            scanout_allocator: &mut scanout_allocator,
+            topology: &mut topology,
+            max_outputs: options.max_outputs,
+            output_configuration,
+            output_policy_journal: policy_journal,
+            output_config: options.output_config.clone(),
+            output_control: output_control
+                .as_ref()
+                .ok_or("Flutter output control was not initialized")?
+                .publisher(),
+            portal_ipc: portal_ipc_server.as_ref().map(PortalIpcServer::publisher),
+            wayland: wayland.ok_or("--flutter-bundle requires --wayland")?,
+            gamma_control: Arc::clone(&gamma_control),
+            flutter: &mut flutter,
+            flutter_launcher: flutter_launcher
+                .as_mut()
+                .ok_or("Flutter launcher was not initialized")?,
+            duration,
+            frame_limit,
+            event_loop: frame_event_loop
+                .as_mut()
+                .ok_or("Flutter event loop has no event source")?,
+        })
+        .map_err(|error| format!("Flutter event loop failed: {error}").into())
     }));
 
     let current_fb = runtime_outcome

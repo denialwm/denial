@@ -40,7 +40,6 @@ pub(super) enum SessionEndGoal {
     /// Denial ends.
     Exit(ShutdownReason),
     /// The system powers off or reboots; Denial ends when systemd stops it.
-    #[cfg_attr(not(feature = "flutter"), allow(dead_code))]
     ReleaseShutdownDelay,
 }
 
@@ -55,7 +54,6 @@ pub(super) struct SessionEnd {
 impl SessionEnd {
     /// True once, when the shell should cover the outputs: the session is
     /// ending or the system is about to power off.
-    #[cfg_attr(not(feature = "flutter"), allow(dead_code))]
     pub(super) fn take_announcement(&mut self) -> bool {
         std::mem::take(&mut self.announcement_pending)
     }
@@ -193,7 +191,6 @@ fn finish(state: &mut RuntimeState) {
     }
 }
 
-#[cfg(feature = "flutter")]
 fn release_shutdown_delay(state: &mut RuntimeState) {
     if state
         .system_controls
@@ -204,8 +201,6 @@ fn release_shutdown_delay(state: &mut RuntimeState) {
     }
 }
 
-#[cfg(not(feature = "flutter"))]
-fn release_shutdown_delay(_state: &mut RuntimeState) {}
 
 /// An app is a process of this user in a scope (launchers and Chromium put
 /// apps there) or in Denial's own cgroup (apps Denial started that stayed

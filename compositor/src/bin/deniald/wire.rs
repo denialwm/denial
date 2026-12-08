@@ -438,6 +438,7 @@ pub enum WindowAction {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ShellAction {
+    #[allow(dead_code)]
     Applications,
     Dashboard,
     #[allow(dead_code)]

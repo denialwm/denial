@@ -36,7 +36,6 @@ use super::RuntimeState;
 
 const SUPPLIES: &str = "/sys/class/power_supply";
 /// An empty message on it: a power supply changed.
-#[cfg(feature = "flutter")]
 pub(super) const CHANGED_CHANNEL: &std::ffi::CStr = c"denial/power_supply";
 
 /// Follows the power supplies' events, which come with each plug and each
@@ -80,7 +79,6 @@ fn charger_event(state: &mut RuntimeState) {
 
 /// Tells the shell a power supply changed, once for the events since the
 /// last time.
-#[cfg(feature = "flutter")]
 pub(super) fn publish(
     runtime: &mut super::flutter_runtime::FlutterRuntime,
     state: &mut RuntimeState,

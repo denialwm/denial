@@ -998,7 +998,6 @@ impl SettingsManager {
 
     /// The user's lights: which are on, in which colour, and whether they go
     /// dark with the screen (by default they do).
-    #[cfg(feature = "flutter")]
     pub(super) fn lights(&self) -> super::lights::LightSettings {
         let Some(section) = self.document.get("lights").and_then(Value::as_object) else {
             return super::lights::LightSettings::default();
@@ -1033,7 +1032,6 @@ impl SettingsManager {
     /// (`charging.bypassForApps`) with its apps (`charging.bypassApps`) and
     /// other sessions (`charging.bypassOtherSessions`), and the floor
     /// (`charging.bypassFloor`, `charging.bypassMargin`). Off by default.
-    #[cfg(feature = "flutter")]
     pub(super) fn charging(&self) -> super::charge_hold::ChargingSettings {
         use super::charge_hold::{DEFAULT_FLOOR, DEFAULT_MARGIN};
         let section = self.document.get("charging").and_then(Value::as_object);
@@ -1062,7 +1060,6 @@ impl SettingsManager {
     }
 
     /// Turns bypass charging on or off, keeping its apps.
-    #[cfg(feature = "flutter")]
     pub(super) fn prepare_charging_bypass(
         &self,
         expected_revision: u64,

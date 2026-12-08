@@ -196,7 +196,6 @@ impl WlrLayerShellHandler for RuntimeState {
         // A layer surface that held the keyboard, such as a dialog the user
         // tapped, gives it back to the window under it, as a closed window
         // does; otherwise nothing has the keyboard until the next tap.
-        #[cfg(feature = "flutter")]
         let held_keyboard = {
             let target = KeyboardFocusTarget::Wayland(surface.wl_surface().clone());
             let frontend = self.frontend_mut();
@@ -221,7 +220,6 @@ impl WlrLayerShellHandler for RuntimeState {
             map.unmap_layer(&layer);
             break;
         }
-        #[cfg(feature = "flutter")]
         {
             frontend
                 .pending_layer_frame_callback_roots
@@ -234,7 +232,6 @@ impl WlrLayerShellHandler for RuntimeState {
                 .remove(&surface.wl_surface().id());
         }
         frontend.remove_surface_state(surface.wl_surface(), false);
-        #[cfg(feature = "flutter")]
         if held_keyboard && !super::window_management::activate_topmost_window(self) {
             let keyboard = self.frontend().seat.get_keyboard();
             if let Some(keyboard) = keyboard {

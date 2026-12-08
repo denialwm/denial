@@ -632,7 +632,6 @@ impl<'a> ManagedWindow<'a> {
     /// The frontend deliberately keeps its authoritative geometry contract
     /// unchanged. XDG clients receive normal interactive-resize state while
     /// X11 clients need the complete temporary ConfigureWindow rectangle.
-    #[cfg(feature = "flutter")]
     pub(super) fn prepare_layout_preview(&self, target: Rectangle<i32, Logical>, finished: bool) {
         match self.protocol {
             ManagedWindowProtocol::Xdg(toplevel) if toplevel.wl_surface().is_alive() => {

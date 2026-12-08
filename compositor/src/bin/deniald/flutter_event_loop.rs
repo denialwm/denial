@@ -140,7 +140,6 @@ fn create_frame_schedulers(
     swapchain: &RenderSwapchains,
     flutter: &mut flutter_runtime::FlutterRuntime,
     events: &mut RuntimeState,
-    missing_swapchains: &'static str,
 ) -> Result<
     (
         output_scheduler::OutputScheduler,
@@ -152,7 +151,7 @@ fn create_frame_schedulers(
         drm,
         volition_events.clone(),
         scanouts,
-        swapchain.outputs().ok_or(missing_swapchains)?,
+        swapchain.outputs(),
         flutter,
         events,
     )?;
@@ -306,10 +305,7 @@ struct Session<'a, 'event_loop> {
 impl Session<'_, '_> {
     /// Installs fresh schedulers for the current scanouts, keeping the count of
     /// page flips the old one presented.
-    fn replace_frame_schedulers(
-        &mut self,
-        missing_swapchains: &'static str,
-    ) -> Result<(), Box<dyn Error>> {
+    fn replace_frame_schedulers(&mut self) -> Result<(), Box<dyn Error>> {
         self.retired_output_flips = self
             .retired_output_flips
             .saturating_add(self.scheduler.presented_frames());
@@ -320,7 +316,6 @@ impl Session<'_, '_> {
             self.swapchain,
             self.flutter,
             &mut self.events,
-            missing_swapchains,
         )?;
         Ok(())
     }
@@ -695,7 +690,7 @@ impl Session<'_, '_> {
             }
             self.scheduler.sync_cursor(
                 self.flutter,
-                self.swapchain.outputs().ok_or("missing output pools")?,
+                self.swapchain.outputs(),
                 &self.events,
                 &cursor_demand,
             );
@@ -896,14 +891,9 @@ impl Session<'_, '_> {
                 drm.pause();
                 break;
             }
-            let Some(output_swapchains) = swapchain.outputs_mut() else {
-                warn!("shutdown retirement lost its physical output pools");
-                drm.pause();
-                return;
-            };
             if let Err(error) = scheduler.retire_completions_for_shutdown(
                 runtime,
-                output_swapchains,
+                swapchain.outputs_mut(),
                 scanouts,
                 events,
             ) {
@@ -1025,7 +1015,6 @@ pub(super) fn run_flutter_event_loop(
                 snapshot.accent_color
             }),
         authentication,
-        flutter_active: true,
         flutter_input: flutter_runtime::InputQueue::new(swapchain.desktop_size()),
         output_control: Some(output_control.clone()),
         ..RuntimeState::default()
@@ -1073,7 +1062,6 @@ pub(super) fn run_flutter_event_loop(
         swapchain,
         flutter,
         &mut events,
-        "output scheduler has no physical output pools",
     )?;
     flutter.set_outputs_visible(scanouts.iter().any(|scanout| scanout.powered))?;
     let screenshot_manager = match screenshot::ScreenshotManager::new(events.clipboard.clone()) {

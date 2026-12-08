@@ -1,7 +1,6 @@
 //! GLES atlas rendering and DRM plane-state construction primitives.
 
 use std::error::Error;
-#[cfg(feature = "flutter")]
 use std::time::Duration;
 
 use denial_core::topology::{OutputTransform, PixelRect, PixelSize};
@@ -12,71 +11,7 @@ use smithay::backend::renderer::{Bind, Color32F, Frame, Renderer};
 use smithay::reexports::drm::control::{Mode, framebuffer};
 use smithay::utils::{Buffer, Physical, Rectangle, Transform};
 
-#[cfg(feature = "flutter")]
-use super::kms_state::ScanoutBuffer;
-use super::kms_state::{RenderSwapchains, Scanout};
-#[cfg(feature = "flutter")]
-use super::kms_state::OutputSwapchains;
-
-/// Diagnostic atlas colours, one per output.
-const COLORS: [Color32F; 4] = [
-    Color32F::new(0.16, 0.48, 0.98, 1.0),
-    Color32F::new(0.95, 0.24, 0.31, 1.0),
-    Color32F::new(0.20, 0.80, 0.48, 1.0),
-    Color32F::new(0.72, 0.35, 0.96, 1.0),
-];
-
-
-pub fn render_diagnostic_atlas(
-    renderer: &mut GlesRenderer,
-    dmabuf: &mut Dmabuf,
-    atlas_size: PixelSize,
-    scanouts: &[Scanout],
-    frame_number: u64,
-) -> Result<(), Box<dyn Error>> {
-    let render_size = (
-        i32::try_from(atlas_size.width)?,
-        i32::try_from(atlas_size.height)?,
-    )
-        .into();
-    let mut framebuffer = renderer.bind(dmabuf)?;
-    let mut frame = renderer.render(&mut framebuffer, render_size, Transform::Normal)?;
-    frame.clear(
-        Color32F::new(0.015, 0.02, 0.035, 1.0),
-        &[Rectangle::from_size(render_size)],
-    )?;
-
-    for (index, scanout) in scanouts.iter().enumerate() {
-        let rect = physical_rect(scanout.source_rect)?;
-        frame.clear(COLORS[index % COLORS.len()], &[rect])?;
-
-        let marker_size = (
-            (rect.size.w / 7).clamp(24, 240),
-            (rect.size.h / 9).clamp(24, 180),
-        );
-        let travel = rect
-            .size
-            .w
-            .saturating_sub(marker_size.0)
-            .saturating_sub(64)
-            .max(1);
-        let phase = ((frame_number.saturating_mul(12) + index as u64 * 97)
-            % u64::try_from(travel.saturating_mul(2))?) as i32;
-        let offset = if phase <= travel {
-            phase
-        } else {
-            travel.saturating_mul(2) - phase
-        };
-        let marker = Rectangle::new(
-            (rect.loc.x + 32 + offset, rect.loc.y + 32).into(),
-            marker_size.into(),
-        );
-        frame.clear(Color32F::new(0.96, 0.98, 1.0, 1.0), &[marker])?;
-    }
-
-    frame.finish()?.wait()?;
-    Ok(())
-}
+use super::kms_state::{OutputSwapchains, RenderSwapchains, Scanout, ScanoutBuffer};
 
 pub fn render_blank_target(
     renderer: &mut GlesRenderer,
@@ -98,7 +33,6 @@ pub fn render_blank_target(
     Ok(())
 }
 
-#[cfg(feature = "flutter")]
 pub fn render_blank_output_swapchains(
     renderer: &mut GlesRenderer,
     swapchains: &mut OutputSwapchains,
@@ -113,7 +47,6 @@ pub fn render_blank_output_swapchains(
     Ok(())
 }
 
-#[cfg(feature = "flutter")]
 pub fn render_blank_output_buffer(
     renderer: &mut GlesRenderer,
     buffer: &mut ScanoutBuffer,
@@ -150,46 +83,25 @@ pub fn render_blank_output_buffer(
     Ok(())
 }
 
-pub fn plane_state(
-    scanout: &Scanout,
-    framebuffer: smithay::reexports::drm::control::framebuffer::Handle,
-) -> PlaneState<'static> {
-    plane_state_for_mode_and_source(
-        scanout,
-        framebuffer,
-        scanout.output.mode,
-        scanout.source_rect,
-        smithay_output_transform(scanout.output.transform),
-    )
-}
-
 pub fn current_scanout_state(
     scanout: &Scanout,
     swapchain: &RenderSwapchains,
 ) -> Result<(framebuffer::Handle, PlaneState<'static>), Box<dyn Error>> {
-    #[cfg(feature = "flutter")]
-    if let Some(outputs) = swapchain.outputs() {
-        let pool = outputs
-            .for_output(scanout.output.id)
-            .ok_or("scanout has no physical Flutter buffer pool")?;
-        let framebuffer = pool
-            .buffers
-            .get(pool.current)
-            .ok_or("physical Flutter scanout index exceeds its pool")?
-            .framebuffer();
-        return Ok((
-            framebuffer,
-            output_plane_state(scanout, framebuffer, pool.size),
-        ));
-    }
-    let framebuffer = swapchain
-        .atlas()
-        .ok_or("diagnostic scanout has no atlas swapchain")?
-        .current_framebuffer();
-    Ok((framebuffer, plane_state(scanout, framebuffer)))
+    let pool = swapchain
+        .outputs()
+        .for_output(scanout.output.id)
+        .ok_or("scanout has no physical Flutter buffer pool")?;
+    let framebuffer = pool
+        .buffers
+        .get(pool.current)
+        .ok_or("physical Flutter scanout index exceeds its pool")?
+        .framebuffer();
+    Ok((
+        framebuffer,
+        output_plane_state(scanout, framebuffer, pool.size),
+    ))
 }
 
-#[cfg(feature = "flutter")]
 pub fn output_plane_state(
     scanout: &Scanout,
     framebuffer: framebuffer::Handle,

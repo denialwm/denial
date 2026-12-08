@@ -456,6 +456,7 @@ impl FlutterGlHandler {
             // it already: nothing to draw.
             composer.direct_undrawn(staged.view_id(), undrawn.kept);
             self.composer_sampled_by_frame(&staged);
+            composer.recycle_staged(staged);
             return Ok(ComposerSubmit::Submitted(
                 Submitted {
                     completion: None,
@@ -503,7 +504,7 @@ impl FlutterGlHandler {
                 Ok(with_pending_acquires(wait, staged, direct.as_ref()))
             },
         );
-        match outcome {
+        let result = match outcome {
             Ok(SubmitOutcome::Unchanged) => Ok(ComposerSubmit::Unchanged),
             Ok(SubmitOutcome::Submitted(submitted)) => {
                 // Every later GLES command, whatever it samples (cached
@@ -523,7 +524,9 @@ impl FlutterGlHandler {
                 }
                 Err(())
             }
-        }
+        };
+        composer.recycle_staged(staged);
+        result
     }
 
     /// What a frame's clients learn once it is submitted: their buffers are

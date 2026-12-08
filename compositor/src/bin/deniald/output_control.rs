@@ -311,7 +311,6 @@ pub(super) fn next_serial(serial: u64) -> u64 {
     }
 }
 
-#[cfg(feature = "flutter")]
 fn is_wallpaper_layer(
     kind: super::wire::WindowContentKind,
     size: (f64, f64),
@@ -329,7 +328,7 @@ fn is_wallpaper_layer(
     }
 }
 
-#[cfg(all(test, feature = "flutter"))]
+#[cfg(test)]
 mod wallpaper_status_tests {
     use super::is_wallpaper_layer;
     use crate::wire::WindowContentKind::*;
@@ -433,7 +432,6 @@ impl OutputControlPublisher {
     }
 
     /// Metadata only: never copy or capture wallpaper pixels for Settings.
-    #[cfg(feature = "flutter")]
     pub(super) fn publish_wallpaper(&self, windows: &[super::wire::WindowDescription]) {
         let outputs = self
             .snapshot

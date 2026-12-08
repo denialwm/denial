@@ -1,18 +1,14 @@
 use std::error::Error;
-#[cfg(feature = "flutter")]
 use std::ops::Deref;
 
 use smithay::backend::egl::context::{ContextPriority, GlAttributes, PixelFormatRequirements};
-#[cfg(feature = "flutter")]
 use smithay::backend::egl::ffi as egl_ffi;
 use smithay::backend::egl::{EGLContext, EGLDisplay, Error as EglError};
 use tracing::{info, warn};
 
 const PREFERRED_GLES_VERSION: (u8, u8) = (3, 2);
 const FALLBACK_GLES_VERSION: (u8, u8) = (3, 0);
-#[cfg(feature = "flutter")]
 const EGL_CONTEXT_RELEASE_BEHAVIOR_KHR: egl_ffi::EGLint = 0x2097;
-#[cfg(feature = "flutter")]
 const EGL_CONTEXT_RELEASE_BEHAVIOR_NONE_KHR: egl_ffi::EGLint = 0;
 
 fn attributes(version: (u8, u8)) -> GlAttributes {
@@ -80,7 +76,6 @@ pub fn create_render_context(display: &EGLDisplay) -> Result<EGLContext, Box<dyn
     })
 }
 
-#[cfg(feature = "flutter")]
 pub fn create_screencopy_context(shared: &EGLContext) -> Result<EGLContext, Box<dyn Error>> {
     create_preferred_context("screencopy", |attributes, requirements| {
         EGLContext::new_shared_with_config_and_priority(
@@ -97,7 +92,6 @@ pub fn create_screencopy_context(shared: &EGLContext) -> Result<EGLContext, Box<
     })
 }
 
-#[cfg(feature = "flutter")]
 pub struct SharedEglContext {
     context: EGLContext,
     display: EGLDisplay,
@@ -106,10 +100,8 @@ pub struct SharedEglContext {
 
 // SAFETY: this wrapper has the same threading contract as Smithay's
 // EGLContext: it may move between threads only while it is not current.
-#[cfg(feature = "flutter")]
 unsafe impl Send for SharedEglContext {}
 
-#[cfg(feature = "flutter")]
 impl Deref for SharedEglContext {
     type Target = EGLContext;
 
@@ -118,7 +110,6 @@ impl Deref for SharedEglContext {
     }
 }
 
-#[cfg(feature = "flutter")]
 impl Drop for SharedEglContext {
     fn drop(&mut self) {
         // The Smithay wrapper is externally managed, so this owner must both
@@ -132,7 +123,6 @@ impl Drop for SharedEglContext {
     }
 }
 
-#[cfg(feature = "flutter")]
 fn supports(display: &EGLDisplay, extension: &str) -> bool {
     display
         .extensions()
@@ -140,7 +130,6 @@ fn supports(display: &EGLDisplay, extension: &str) -> bool {
         .any(|candidate| candidate == extension)
 }
 
-#[cfg(feature = "flutter")]
 fn create_shared_version(
     shared: &EGLContext,
     version: (u8, u8),
@@ -222,7 +211,6 @@ fn create_shared_version(
     })
 }
 
-#[cfg(feature = "flutter")]
 pub fn create_shared_context(
     role: &'static str,
     shared: &EGLContext,

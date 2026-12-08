@@ -28,13 +28,11 @@ use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::fs;
 use std::io;
-#[cfg(feature = "flutter")]
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, Ordering};
 use std::sync::{Condvar, Mutex, Once, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
-#[cfg(feature = "flutter")]
 use denial_flutter_engine::sys;
 use tracing::{debug, info, warn};
 use zbus::blocking::{Connection, Proxy};
@@ -659,7 +657,6 @@ fn promote_and_log(role: PriorityRole) {
 /// Display and raster work participates in presentation latency; background
 /// and normal engine workers explicitly discard any policy inherited from
 /// their creator.
-#[cfg(feature = "flutter")]
 pub unsafe extern "C" fn set_flutter_thread_priority(priority: sys::FlutterThreadPriority) {
     let result = catch_unwind(AssertUnwindSafe(|| {
         let Some(role) = flutter_realtime_role(priority) else {
@@ -840,7 +837,6 @@ fn normal_policy_preserving_reset(policy: libc::c_int) -> libc::c_int {
     libc::SCHED_OTHER | (policy & libc::SCHED_RESET_ON_FORK)
 }
 
-#[cfg(feature = "flutter")]
 fn flutter_realtime_role(priority: sys::FlutterThreadPriority) -> Option<PriorityRole> {
     match priority {
         sys::FlutterThreadPriority_kDisplay => Some(PriorityRole::FlutterDisplay),

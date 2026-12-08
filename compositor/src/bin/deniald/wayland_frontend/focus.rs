@@ -47,7 +47,6 @@ pub(crate) enum KeyboardFocusTarget {
     Wayland(WlSurface),
     #[cfg(feature = "xwayland")]
     X11(X11Surface),
-    #[cfg(feature = "flutter")]
     Flutter,
 }
 
@@ -69,7 +68,6 @@ impl KeyboardFocusTarget {
             Self::Wayland(_) => super::SeatFocusKind::Wayland,
             #[cfg(feature = "xwayland")]
             Self::X11(_) => super::SeatFocusKind::Xwayland,
-            #[cfg(feature = "flutter")]
             Self::Flutter => super::SeatFocusKind::None,
         }
     }
@@ -88,7 +86,6 @@ impl KeyboardFocusTarget {
             }),
             #[cfg(feature = "xwayland")]
             Self::X11(surface) => Some((surface.title(), surface.class())),
-            #[cfg(feature = "flutter")]
             Self::Flutter => None,
         }
     }
@@ -106,7 +103,6 @@ impl From<KeyboardFocusTarget> for WlSurface {
             KeyboardFocusTarget::X11(surface) => surface
                 .wl_surface()
                 .expect("focused X11 window has no associated wl_surface"),
-            #[cfg(feature = "flutter")]
             KeyboardFocusTarget::Flutter => {
                 unreachable!("Flutter keyboard focus cannot become a client popup focus")
             }
@@ -120,7 +116,6 @@ impl IsAlive for KeyboardFocusTarget {
             Self::Wayland(surface) => surface.alive(),
             #[cfg(feature = "xwayland")]
             Self::X11(surface) => surface.alive(),
-            #[cfg(feature = "flutter")]
             Self::Flutter => true,
         }
     }
@@ -138,7 +133,6 @@ impl KeyboardTarget<RuntimeState> for KeyboardFocusTarget {
             Self::Wayland(surface) => KeyboardTarget::enter(surface, seat, data, keys, serial),
             #[cfg(feature = "xwayland")]
             Self::X11(surface) => KeyboardTarget::enter(surface, seat, data, keys, serial),
-            #[cfg(feature = "flutter")]
             Self::Flutter => {}
         }
     }
@@ -148,7 +142,6 @@ impl KeyboardTarget<RuntimeState> for KeyboardFocusTarget {
             Self::Wayland(surface) => KeyboardTarget::leave(surface, seat, data, serial),
             #[cfg(feature = "xwayland")]
             Self::X11(surface) => KeyboardTarget::leave(surface, seat, data, serial),
-            #[cfg(feature = "flutter")]
             Self::Flutter => super::input::leave_focused_flutter_keyboard(data),
         }
     }
@@ -169,7 +162,6 @@ impl KeyboardTarget<RuntimeState> for KeyboardFocusTarget {
             }
             #[cfg(feature = "xwayland")]
             Self::X11(surface) => surface.key(seat, data, key, state, serial, time),
-            #[cfg(feature = "flutter")]
             Self::Flutter => super::input::dispatch_focused_flutter_key(data, key, state),
         }
     }
@@ -185,7 +177,6 @@ impl KeyboardTarget<RuntimeState> for KeyboardFocusTarget {
             Self::Wayland(surface) => surface.modifiers(seat, data, modifiers, serial),
             #[cfg(feature = "xwayland")]
             Self::X11(surface) => surface.modifiers(seat, data, modifiers, serial),
-            #[cfg(feature = "flutter")]
             Self::Flutter => {}
         }
     }
@@ -197,7 +188,6 @@ impl WaylandFocus for KeyboardFocusTarget {
             Self::Wayland(surface) => Some(Cow::Borrowed(surface)),
             #[cfg(feature = "xwayland")]
             Self::X11(surface) => surface.wl_surface().map(Cow::Owned),
-            #[cfg(feature = "flutter")]
             Self::Flutter => None,
         }
     }
@@ -514,7 +504,6 @@ impl DndFocus<RuntimeState> for ClientSurface {
         // A drag that an X11 app starts begins inside the X11 window manager,
         // with no request Denial sees: the first window it enters, the one it
         // began in, is where Denial learns of it.
-        #[cfg(feature = "flutter")]
         if let Some(frontend) = data.wayland.as_mut() {
             frontend.release_pointer_capture_for_drag();
         }
@@ -625,7 +614,6 @@ pub(super) fn request_keyboard_focus(
     focus: Option<KeyboardFocusTarget>,
     serial: Serial,
 ) {
-    #[cfg(feature = "flutter")]
     if state
         .wayland
         .as_ref()
@@ -637,7 +625,6 @@ pub(super) fn request_keyboard_focus(
     keyboard.set_focus(state, focus, serial);
 }
 
-#[cfg(feature = "flutter")]
 pub(in super::super) fn suspend_keyboard_focus_for_shell(state: &mut RuntimeState) {
     let keyboard = state
         .frontend()
@@ -667,7 +654,6 @@ pub(in super::super) fn suspend_keyboard_focus_for_shell(state: &mut RuntimeStat
     }
 }
 
-#[cfg(feature = "flutter")]
 pub(in super::super) fn restore_shell_keyboard_focus(state: &mut RuntimeState) {
     let keyboard = state
         .frontend()

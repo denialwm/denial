@@ -3,12 +3,10 @@
 use std::cell::{Cell, OnceCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
-#[cfg(feature = "flutter")]
 use std::os::fd::AsRawFd;
-#[cfg(feature = "flutter")]
 use std::sync::Arc;
 
-use denial_core::topology::{LogicalPoint, OutputId, OutputTransform, PixelRect, PixelSize};
+use denial_core::topology::{OutputId, OutputTransform, PixelRect, PixelSize};
 use denial_core::volition::CursorPlane;
 use smithay::backend::allocator::dmabuf::{AsDmabuf, Dmabuf};
 use smithay::backend::allocator::format::FormatSet;
@@ -17,9 +15,7 @@ use smithay::backend::allocator::{Allocator, Buffer as AllocatorBuffer, Format, 
 use smithay::backend::drm::{
     DrmDevice, DrmDeviceFd, DrmError, DrmSurface, PlaneClaim, PlaneConfig, PlaneState,
 };
-#[cfg(feature = "flutter")]
 use smithay::backend::renderer::Bind;
-#[cfg(feature = "flutter")]
 use smithay::backend::renderer::gles::GlesRenderer;
 use smithay::output::Mode as OutputMode;
 use smithay::reexports::drm::buffer::{DrmFourcc, DrmModifier, Handle as BufferHandle, PlanarBuffer};
@@ -33,10 +29,7 @@ use tracing::{error, info, warn};
 
 use crate::hotplug_transaction::{append_quarantined, install_candidate};
 
-#[cfg(feature = "flutter")]
-use super::kms_render::output_plane_state;
-use super::kms_render::{plane_state, plane_state_for_mode};
-#[cfg(feature = "flutter")]
+use super::kms_render::{output_plane_state, plane_state_for_mode};
 use denial_core::topology::{RenderOutputPlan, RenderViewId};
 use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -75,7 +68,6 @@ const MAX_SCANOUT_BUFFERS: usize = 49;
 /// Scanout, a commit in KMS, a frame awaiting its GPU work, and the frame
 /// Flutter renders: an output that renders ahead needs a fourth buffer, or
 /// the frame it starts early leaves no free buffer for the next tick.
-#[cfg(feature = "flutter")]
 fn output_pool_length() -> usize {
     if render_ahead() {
         4
@@ -177,24 +169,15 @@ pub struct PreviousScanoutState {
     pub pending_vrr: bool,
 }
 
-pub enum ScanoutRollbackFramebuffers {
-    Atlas(framebuffer::Handle),
-    #[cfg(feature = "flutter")]
-    Outputs(BTreeMap<OutputId, (framebuffer::Handle, PixelSize)>),
-}
+pub struct ScanoutRollbackFramebuffers(pub BTreeMap<OutputId, (framebuffer::Handle, PixelSize)>);
 
 impl ScanoutRollbackFramebuffers {
     fn plane_state(&self, scanout: &Scanout) -> Result<PlaneState<'static>, Box<dyn Error>> {
-        match self {
-            Self::Atlas(framebuffer) => Ok(plane_state(scanout, *framebuffer)),
-            #[cfg(feature = "flutter")]
-            Self::Outputs(outputs) => {
-                let (framebuffer, size) = outputs
-                    .get(&scanout.output.id)
-                    .ok_or("rollback scanout has no retained physical framebuffer")?;
-                Ok(output_plane_state(scanout, *framebuffer, *size))
-            }
-        }
+        let (framebuffer, size) = self
+            .0
+            .get(&scanout.output.id)
+            .ok_or("rollback scanout has no retained physical framebuffer")?;
+        Ok(output_plane_state(scanout, *framebuffer, *size))
     }
 }
 
@@ -593,11 +576,9 @@ pub struct ScanoutAllocator {
     allocator: GbmAllocator<DrmDeviceFd>,
     drm_fd: DrmDeviceFd,
     cross_device: bool,
-    #[cfg(feature = "flutter")]
     transfer: Option<SceneTransferAllocator>,
 }
 
-#[cfg(feature = "flutter")]
 struct SceneTransferAllocator {
     source_gbm: GbmDevice<DrmDeviceFd>,
     scene_formats: FormatSet,
@@ -615,12 +596,10 @@ impl ScanoutAllocator {
             allocator,
             drm_fd,
             cross_device,
-            #[cfg(feature = "flutter")]
             transfer: None,
         }
     }
 
-    #[cfg(feature = "flutter")]
     pub fn enable_scene_transfer(
         &mut self,
         source_gbm: GbmDevice<DrmDeviceFd>,
@@ -657,7 +636,6 @@ impl ScanoutAllocator {
             code,
             modifiers,
         )?;
-        #[cfg(feature = "flutter")]
         if let Some(transfer) = &mut self.transfer {
             // Probe actual output-local storage, not physical-device identity.
             // A successful scene FBO import retains the existing direct pool.
@@ -706,7 +684,6 @@ impl ScanoutAllocator {
     }
 }
 
-#[cfg(feature = "flutter")]
 impl SceneTransferAllocator {
     fn allocate(
         &mut self,
@@ -946,11 +923,9 @@ pub struct ScanoutBuffer {
     render_target: Option<SceneRenderBuffer>,
     overlay: Option<OverlayBuffer>,
     _buffer: GbmBuffer,
-    #[cfg(feature = "flutter")]
     scene_transfer: Option<SceneTransferBuffers>,
 }
 
-#[cfg(feature = "flutter")]
 struct SceneTransferBuffers {
     source: Dmabuf,
     bridge: Option<Dmabuf>,
@@ -983,7 +958,6 @@ impl ScanoutBuffer {
             render_target: None,
             overlay: None,
             _buffer: buffer,
-            #[cfg(feature = "flutter")]
             scene_transfer: None,
         })
     }
@@ -1003,20 +977,17 @@ impl ScanoutBuffer {
             .map(|overlay| overlay.framebuffer.handle)
     }
 
-    #[cfg(feature = "flutter")]
     pub fn overlay_dmabuf(&self) -> Option<&Dmabuf> {
         self.overlay.as_ref().map(|overlay| &overlay.dmabuf)
     }
 
     /// The composed scene before any output correction: what captures read.
-    #[cfg(feature = "flutter")]
     pub fn scene_dmabuf(&self) -> &Dmabuf {
         self.render_target
             .as_ref()
             .map_or(&self.dmabuf, |target| &target.dmabuf)
     }
 
-    #[cfg(feature = "flutter")]
     pub fn flutter_target_dmabufs(&self) -> (&Dmabuf, Option<&Dmabuf>) {
         (
             self.scene_transfer
@@ -1025,7 +996,6 @@ impl ScanoutBuffer {
             self.render_target.as_ref().map(|target| &target.dmabuf),
         )
     }
-    #[cfg(feature = "flutter")]
     fn allocation_bytes(&self) -> Result<u64, Box<dyn Error>> {
         let mut buffers = vec![&self.dmabuf];
         if let Some(render) = &self.render_target {
@@ -1058,7 +1028,6 @@ impl ScanoutBuffer {
         Ok(bytes)
     }
 
-    #[cfg(feature = "flutter")]
     pub fn transfer_target(&self) -> Option<Arc<crate::gpu_transfer::TransferTarget>> {
         self.scene_transfer
             .as_ref()
@@ -1254,15 +1223,8 @@ fn close_prime_handles(drm: &DrmDeviceFd, handles: &mut Vec<BufferHandle>) {
     }
 }
 
-pub struct AtlasSwapchain {
-    pub size: PixelSize,
-    pub buffers: Vec<ScanoutBuffer>,
-    pub current: usize,
-}
-
 /// Native scanout storage for one physical Flutter raster target. Buffer
 /// indices are local to the output; Volition's stream ID disambiguates them.
-#[cfg(feature = "flutter")]
 pub struct OutputSwapchain {
     pub output_id: OutputId,
     pub render_view_id: RenderViewId,
@@ -1280,12 +1242,10 @@ pub struct OutputSwapchain {
     pub copies_for_look: Option<bool>,
 }
 
-#[cfg(feature = "flutter")]
 pub struct OutputSwapchains {
     pub outputs: Vec<OutputSwapchain>,
 }
 
-#[cfg(feature = "flutter")]
 impl OutputSwapchains {
     pub fn allocate(
         allocator: &mut ScanoutAllocator,
@@ -1308,7 +1268,6 @@ impl OutputSwapchains {
                 .iter()
                 .find(|scanout| scanout.output.id == plan.output_id)
                 .ok_or("physical output pool has no matching scanout")?;
-            #[cfg(feature = "flutter")]
             let render_formats = allocator
                 .transfer
                 .as_ref()
@@ -1596,82 +1555,36 @@ impl OutputSwapchains {
     }
 }
 
-/// The active presentation storage has exactly one representation. Diagnostic
-/// rendering uses a virtual desktop atlas; Flutter renders directly into one
-/// native pool per physical output. Keeping the alternatives disjoint makes
-/// it impossible for the Flutter path to silently fall back to atlas scanout.
-pub enum RenderSwapchains {
-    Atlas(AtlasSwapchain),
-    #[cfg(feature = "flutter")]
-    Outputs {
-        desktop_size: PixelSize,
-        swapchains: OutputSwapchains,
-    },
+/// Native per-output presentation storage and the aggregate desktop size.
+pub struct RenderSwapchains {
+    pub desktop_size: PixelSize,
+    pub swapchains: OutputSwapchains,
 }
 
 impl RenderSwapchains {
     pub fn desktop_size(&self) -> PixelSize {
-        match self {
-            Self::Atlas(atlas) => atlas.size,
-            #[cfg(feature = "flutter")]
-            Self::Outputs { desktop_size, .. } => *desktop_size,
-        }
+        self.desktop_size
     }
 
-    #[cfg(feature = "flutter")]
-    pub fn set_desktop_size(&mut self, size: PixelSize) -> Result<(), &'static str> {
-        match self {
-            Self::Outputs { desktop_size, .. } => {
-                *desktop_size = size;
-                Ok(())
-            }
-            Self::Atlas(_) => Err("diagnostic atlas has no Flutter desktop size"),
-        }
+    pub fn set_desktop_size(&mut self, size: PixelSize) {
+        self.desktop_size = size;
     }
 
-    pub fn atlas(&self) -> Option<&AtlasSwapchain> {
-        match self {
-            Self::Atlas(atlas) => Some(atlas),
-            #[cfg(feature = "flutter")]
-            Self::Outputs { .. } => None,
-        }
+    pub fn outputs(&self) -> &OutputSwapchains {
+        &self.swapchains
     }
 
-    pub fn atlas_mut(&mut self) -> Option<&mut AtlasSwapchain> {
-        match self {
-            Self::Atlas(atlas) => Some(atlas),
-            #[cfg(feature = "flutter")]
-            Self::Outputs { .. } => None,
-        }
-    }
-
-    #[cfg(feature = "flutter")]
-    pub fn outputs(&self) -> Option<&OutputSwapchains> {
-        match self {
-            Self::Atlas(_) => None,
-            Self::Outputs { swapchains, .. } => Some(swapchains),
-        }
-    }
-
-    #[cfg(feature = "flutter")]
-    pub fn outputs_mut(&mut self) -> Option<&mut OutputSwapchains> {
-        match self {
-            Self::Atlas(_) => None,
-            Self::Outputs { swapchains, .. } => Some(swapchains),
-        }
+    pub fn outputs_mut(&mut self) -> &mut OutputSwapchains {
+        &mut self.swapchains
     }
 
     pub fn representative_framebuffer(&self) -> framebuffer::Handle {
-        match self {
-            Self::Atlas(atlas) => atlas.current_framebuffer(),
-            #[cfg(feature = "flutter")]
-            Self::Outputs { swapchains, .. } => swapchains
-                .outputs
-                .first()
-                .and_then(|pool| pool.buffers.get(pool.current))
-                .expect("validated physical output storage is non-empty")
-                .framebuffer(),
-        }
+        self.swapchains
+            .outputs
+            .first()
+            .and_then(|pool| pool.buffers.get(pool.current))
+            .expect("validated physical output storage is non-empty")
+            .framebuffer()
     }
 }
 
@@ -1694,11 +1607,6 @@ impl ScreenshotBuffer {
             _buffer: buffer,
         })
     }
-}
-
-pub struct LayoutTransition {
-    pub at_frame: u64,
-    pub positions: BTreeMap<String, LogicalPoint>,
 }
 
 /// An atlas pixel format and the modifiers every consumer can use with it.
@@ -1776,92 +1684,6 @@ fn compatible_modifiers(
     modifiers
 }
 
-/// Return the atlas format every primary plane can scan out and EGL can
-/// render into: XR30 when all of them support it, otherwise XR24. Plane order
-/// is retained: DRM exposes the driver's preferred tiled/compressed layouts
-/// first and LINEAR last on hardware that supports both. If there is no
-/// explicit intersection but every consumer advertises the legacy implicit
-/// format, fall back to a LINEAR allocation request rather than guessing that
-/// a vendor modifier is renderable.
-pub fn shared_atlas_format(
-    scanouts: &[Scanout],
-    render_formats: &FormatSet,
-) -> Result<AtlasFormat, Box<dyn Error>> {
-    if scanouts.is_empty() {
-        return Err("shared atlas format selection needs at least one primary plane".into());
-    }
-
-    let plane_formats = scanouts
-        .iter()
-        .map(|scanout| &scanout.surface.plane_info().formats)
-        .collect::<Vec<_>>();
-    compatible_scanout_formats(&SCANOUT_FOURCCS, &plane_formats, render_formats)
-        .into_iter()
-        .next()
-        .ok_or_else(|| {
-        let outputs = scanouts
-            .iter()
-            .map(|scanout| scanout.output.name.as_str())
-            .collect::<Vec<_>>()
-            .join(", ");
-        format!(
-            "no XR30 or XR24 modifier is common to EGL rendering and the primary planes for {outputs}"
-        )
-        .into()
-    })
-}
-
-impl AtlasSwapchain {
-    pub fn allocate(
-        allocator: &mut ScanoutAllocator,
-        size: PixelSize,
-        format: &AtlasFormat,
-    ) -> Result<Self, Box<dyn Error>> {
-        Self::allocate_pool(allocator, size, 2, format, false)
-    }
-
-    pub fn allocate_pool(
-        allocator: &mut ScanoutAllocator,
-        size: PixelSize,
-        length: usize,
-        format: &AtlasFormat,
-        linear_render_targets: bool,
-    ) -> Result<Self, Box<dyn Error>> {
-        let scene_target = if linear_render_targets {
-            SceneTarget::Required
-        } else {
-            SceneTarget::None
-        };
-        let buffers = allocate_scanout_pool(
-            allocator,
-            size,
-            length,
-            format,
-            scene_target,
-            None,
-            MAX_SCANOUT_POOL_BYTES,
-        )?;
-        Ok(Self {
-            size,
-            buffers,
-            current: 0,
-        })
-    }
-
-    pub fn current_framebuffer(&self) -> framebuffer::Handle {
-        self.buffers[self.current].framebuffer()
-    }
-
-    pub fn next_index(&self) -> usize {
-        (self.current + 1) % self.buffers.len()
-    }
-
-    pub fn present(&mut self, index: usize) {
-        debug_assert!(index < self.buffers.len());
-        self.current = index;
-    }
-}
-
 fn allocate_scanout_pool(
     allocator: &mut ScanoutAllocator,
     size: PixelSize,
@@ -1885,12 +1707,10 @@ fn allocate_scanout_pool(
 
     let allocate = |allocator: &mut ScanoutAllocator, modifiers: &[Modifier]| {
         let mut buffers = Vec::with_capacity(length);
-        #[cfg(feature = "flutter")]
         let mut bytes = 0u64;
         for _ in 0..length {
             let buffer =
                 allocator.allocate(size, format.code, modifiers, scene_target, scene_code)?;
-            #[cfg(feature = "flutter")]
             {
                 bytes = bytes
                     .checked_add(buffer.allocation_bytes()?)

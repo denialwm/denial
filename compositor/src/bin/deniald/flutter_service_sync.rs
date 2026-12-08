@@ -84,7 +84,6 @@ pub(super) fn synchronize_authentication_boundary(events: &mut RuntimeState) {
     info!(locked, "Denial native session security state changed");
 }
 
-#[cfg(feature = "flutter")]
 pub(super) fn synchronize_clipboard(
     runtime: &mut flutter_runtime::FlutterRuntime,
     events: &mut RuntimeState,
@@ -103,7 +102,6 @@ pub(super) fn synchronize_clipboard(
     runtime.publish_clipboard_state()
 }
 
-#[cfg(feature = "flutter")]
 pub(super) fn synchronize_system_control_events(
     runtime: &mut flutter_runtime::FlutterRuntime,
     events: &mut RuntimeState,
@@ -223,7 +221,6 @@ pub(super) fn synchronize_system_control_events(
     Ok(())
 }
 
-#[cfg(feature = "flutter")]
 fn expire_system_control_waits(events: &mut RuntimeState) {
     let now = Instant::now();
     let pending = events.control.system_waits.len();
@@ -242,7 +239,6 @@ fn expire_system_control_waits(events: &mut RuntimeState) {
     }
 }
 
-#[cfg(feature = "flutter")]
 fn resolve_system_control_waits(
     pending_waits: &mut VecDeque<PendingSystemControlWait>,
     update: &system_controls::SystemControlEvent,
@@ -310,7 +306,6 @@ fn resolve_system_control_waits(
     }
 }
 
-#[cfg(feature = "flutter")]
 pub(super) fn synchronize_notification_events(
     runtime: &mut flutter_runtime::FlutterRuntime,
     events: &mut RuntimeState,
@@ -365,7 +360,6 @@ pub(super) fn synchronize_notification_events(
     Ok(())
 }
 
-#[cfg(feature = "flutter")]
 pub(super) fn synchronize_xembed_tray(
     runtime: &mut flutter_runtime::FlutterRuntime,
     events: &mut RuntimeState,
@@ -403,7 +397,6 @@ pub(super) fn synchronize_xembed_tray(
     Ok(())
 }
 
-#[cfg(feature = "flutter")]
 pub(super) fn synchronize_shell_keyboard(
     runtime: &mut flutter_runtime::FlutterRuntime,
     events: &mut RuntimeState,
@@ -460,7 +453,6 @@ pub(super) fn synchronize_shell_keyboard(
     Ok(())
 }
 
-#[cfg(feature = "flutter")]
 fn deliver_flutter_input_method_transactions(
     runtime: &mut flutter_runtime::FlutterRuntime,
     events: &mut RuntimeState,
@@ -487,7 +479,6 @@ fn deliver_flutter_input_method_transactions(
     Ok(())
 }
 
-#[cfg(feature = "flutter")]
 pub(super) fn publish_software_keyboard_state(
     runtime: &mut flutter_runtime::FlutterRuntime,
     events: &RuntimeState,

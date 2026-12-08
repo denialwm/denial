@@ -6,9 +6,7 @@
 //! position at startup, and again whenever libinput may have missed a change:
 //! after the session returns to its VT and after system sleep.
 
-#[cfg(feature = "flutter")]
 use smithay::reexports::calloop::channel::Sender;
-#[cfg(feature = "flutter")]
 use tracing::warn;
 use tracing::{debug, info};
 
@@ -49,14 +47,12 @@ pub(super) fn startup_closed() -> bool {
 }
 
 /// A logind reading, tagged with the libinput toggle it follows.
-#[cfg(feature = "flutter")]
 pub(super) struct LidReading {
     generation: u64,
     closed: bool,
 }
 
 /// Lid observations waiting for the compositor loop to apply them.
-#[cfg(feature = "flutter")]
 #[derive(Default)]
 pub(super) struct LidSwitch {
     pending: Option<bool>,
@@ -66,7 +62,6 @@ pub(super) struct LidSwitch {
     readings: Option<Sender<LidReading>>,
 }
 
-#[cfg(feature = "flutter")]
 impl LidSwitch {
     pub(super) fn new(readings: Sender<LidReading>) -> Self {
         Self {
@@ -115,7 +110,7 @@ impl LidSwitch {
     }
 }
 
-#[cfg(all(test, feature = "flutter"))]
+#[cfg(test)]
 mod tests {
     use super::*;
 
