@@ -185,11 +185,18 @@ runs:
         trap cleanup_on_failure ERR
 
         printf 'Starting builder VM %s...\n' "$GCP_INSTANCE"
-        gcloud compute instances start "$GCP_INSTANCE" \
+        start_log="$(mktemp)"
+        if ! gcloud compute instances start "$GCP_INSTANCE" \
           --project="$GCP_PROJECT" \
           --zone="$GCP_ZONE" \
           --format='none' \
-          --quiet
+          --quiet >"$start_log" 2>&1; then
+          grep -Ev 'Instance (internal|external) IP is ' "$start_log" >&2 || true
+          rm -f -- "$start_log"
+          exit 1
+        fi
+        rm -f -- "$start_log"
+        printf 'Builder VM %s started.\n' "$GCP_INSTANCE"
 
         printf 'Waiting for ephemeral runner to boot, refresh sysroot, and come online...\n'
         runner_online=0
