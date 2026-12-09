@@ -336,9 +336,16 @@ impl WaylandFrontend {
     }
 
     pub(super) fn window_for_root_surface(&self, surface: &WlSurface) -> Option<Window> {
-        self.output_window_membership
-            .window_by_key(&surface.id())
-            .filter(|window| smithay::utils::IsAlive::alive(*window))
+        // Fast O(1) lookup via output membership; fall back to `Space` so
+        // windows mapped before membership assignment or during teardown
+        // (when `window.alive()` is already false or membership was removed)
+        // are never missed.
+        if let Some(window) = self.output_window_membership.window_by_key(&surface.id()) {
+            return Some(window.clone());
+        }
+        self.space
+            .elements()
+            .find(|window| self.window_root_surface(window).as_ref() == Some(surface))
             .cloned()
     }
 
@@ -1703,6 +1710,18 @@ impl WaylandFrontend {
         }
 
         let detached_shm = if remove_identity {
+            // If `wl_surface.destroy` arrived before role teardown, evict any
+            // desktop `Window` still referencing this root surface from `Space`
+            // atomically with removing its stable identity so it can never be
+            // orphaned in `Space`.
+            let orphaned_window = self
+                .space
+                .elements()
+                .find(|window| self.window_root_surface(window).as_ref() == Some(surface))
+                .cloned();
+            if let Some(window) = orphaned_window {
+                self.space.unmap_elem(&window);
+            }
             let removed = self.surfaces.remove(&object_id);
             if let Some(stable_id) = removed.as_ref().and_then(|record| record.stable_id) {
                 let removed_surface = self.surfaces_by_id.remove(&stable_id);

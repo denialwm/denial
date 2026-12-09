@@ -1664,20 +1664,30 @@ impl CompositorHandler for RuntimeState {
         {
             client_state.unregister_surface(&surface.id());
         }
-        let frontend = self.frontend_mut();
-        frontend.remove_foreign_toplevel(surface);
-        if frontend.drag_icon.as_ref() == Some(surface) {
-            frontend.drag_icon = None;
-            frontend.pending_drag_icon = true;
+        let orphaned_window = self.frontend().window_for_root_surface(surface);
+        let was_focused = orphaned_window
+            .as_ref()
+            .is_some_and(|window| release_window_focus(self, window));
+        let (tracked_in_scene, layout_changed) = {
+            let frontend = self.frontend_mut();
+            frontend.remove_foreign_toplevel(surface);
+            if frontend.drag_icon.as_ref() == Some(surface) {
+                frontend.drag_icon = None;
+                frontend.pending_drag_icon = true;
+            }
+            let tracked_in_scene = frontend.surface_id(surface).is_some_and(|id| {
+                frontend.scene_surface_windows.contains_key(&id)
+                    || frontend.scene_layer_surface_roots.contains(&id)
+            }) || orphaned_window.is_some()
+                || frontend.popups.find_popup(surface).is_some()
+                || frontend.layer_root_surface(surface).is_some()
+                || frontend.input_method.owns_popup_surface(surface);
+            let layout_changed = frontend.remove_surface_state(surface, true);
+            (tracked_in_scene, layout_changed)
+        };
+        if was_focused {
+            activate_topmost_window(self);
         }
-        let tracked_in_scene = frontend.surface_id(surface).is_some_and(|id| {
-            frontend.scene_surface_windows.contains_key(&id)
-                || frontend.scene_layer_surface_roots.contains(&id)
-        }) || frontend.window_for_root_surface(surface).is_some()
-            || frontend.popups.find_popup(surface).is_some()
-            || frontend.layer_root_surface(surface).is_some()
-            || frontend.input_method.owns_popup_surface(surface);
-        let layout_changed = frontend.remove_surface_state(surface, true);
         if tracked_in_scene || layout_changed {
             self.scene_sync.mark_dirty();
         }
@@ -2403,9 +2413,19 @@ impl XdgShellHandler for RuntimeState {
 
     fn toplevel_destroyed(&mut self, surface: ToplevelSurface) {
         super::input::cancel_touch_for_surface(self, surface.wl_surface());
+        // Look up directly in `Space` because `ToplevelSurface::alive()` is
+        // already false here and `wl_surface.destroy` may have already cleared
+        // output membership.
         let window = self
             .frontend()
-            .window_for_root_surface(surface.wl_surface());
+            .space
+            .elements()
+            .find(|window| {
+                window
+                    .toplevel()
+                    .is_some_and(|toplevel| toplevel.wl_surface() == surface.wl_surface())
+            })
+            .cloned();
         let was_focused = window
             .as_ref()
             .is_some_and(|window| release_window_focus(self, window));
