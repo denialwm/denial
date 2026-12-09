@@ -1,9 +1,10 @@
+use std::collections::VecDeque;
 use std::error::Error;
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{self, SyncSender, TrySendError};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -22,12 +23,199 @@ use super::kms_state::ScreenshotBuffer;
 use super::wayland_frontend::OutputCompositeSource;
 
 const MAX_PENDING_SCREENSHOT_WRITES: usize = 2;
+const WRITER_IDLE_TIMEOUT: Duration = Duration::from_secs(10);
 const BYTES_PER_PIXEL: usize = 4;
 
 struct ScreenshotJob {
     pixels: Vec<u8>,
     width: u32,
     height: u32,
+}
+
+#[derive(Default)]
+struct WriterState {
+    jobs: VecDeque<ScreenshotJob>,
+    active: bool,
+    shutting_down: bool,
+}
+
+struct PanicActiveReset<'a>(&'a Mutex<WriterState>);
+
+impl Drop for PanicActiveReset<'_> {
+    fn drop(&mut self) {
+        if thread::panicking() {
+            self.0
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .active = false;
+        }
+    }
+}
+
+struct ScreenshotWriter {
+    state: Arc<(Mutex<WriterState>, Condvar)>,
+    worker: Option<JoinHandle<()>>,
+    idle_timeout: Duration,
+    handler: Arc<dyn Fn(ScreenshotJob) + Send + Sync>,
+}
+
+impl ScreenshotWriter {
+    fn new(clipboard: ClipboardManager) -> Self {
+        let handler = Arc::new(move |job: ScreenshotJob| {
+            handle_screenshot_job(job, &clipboard);
+        });
+        Self::with_handler(WRITER_IDLE_TIMEOUT, handler)
+    }
+
+    fn with_handler(
+        idle_timeout: Duration,
+        handler: Arc<dyn Fn(ScreenshotJob) + Send + Sync>,
+    ) -> Self {
+        Self {
+            state: Arc::new((Mutex::new(WriterState::default()), Condvar::new())),
+            worker: None,
+            idle_timeout,
+            handler,
+        }
+    }
+
+    fn queue(&mut self, job: ScreenshotJob) -> Result<(), Box<dyn Error>> {
+        let (lock, wake) = &*self.state;
+        let need_spawn = {
+            let mut guard = lock.lock().unwrap_or_else(|error| error.into_inner());
+            if guard.jobs.len() >= MAX_PENDING_SCREENSHOT_WRITES {
+                warn!(
+                    limit = MAX_PENDING_SCREENSHOT_WRITES,
+                    "dropped screenshot because the writer queue is full"
+                );
+                return Ok(());
+            }
+            guard.jobs.push_back(job);
+            if guard.active {
+                wake.notify_one();
+                false
+            } else {
+                guard.active = true;
+                true
+            }
+        };
+        if need_spawn {
+            // Reap any prior worker that exited after idling so thread resources
+            // are never left unjoined.
+            if let Some(previous) = self.worker.take()
+                && previous.join().is_err()
+            {
+                warn!("previous screenshot writer panicked");
+            }
+            let state = Arc::clone(&self.state);
+            let handler = Arc::clone(&self.handler);
+            let idle_timeout = self.idle_timeout;
+            match thread::Builder::new()
+                .name("denial-screenshot-writer".into())
+                .spawn(move || run_writer_worker(state, handler, idle_timeout))
+            {
+                Ok(handle) => {
+                    self.worker = Some(handle);
+                }
+                Err(error) => {
+                    let mut guard = lock.lock().unwrap_or_else(|error| error.into_inner());
+                    guard.active = false;
+                    guard.jobs.pop_back();
+                    return Err(error.into());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    fn is_active(&self) -> bool {
+        self.state
+            .0
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .active
+    }
+}
+
+impl Drop for ScreenshotWriter {
+    fn drop(&mut self) {
+        let (lock, wake) = &*self.state;
+        lock.lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .shutting_down = true;
+        wake.notify_one();
+        if let Some(worker) = self.worker.take()
+            && worker.join().is_err()
+        {
+            warn!("screenshot writer panicked during shutdown");
+        }
+    }
+}
+
+fn run_writer_worker(
+    state: Arc<(Mutex<WriterState>, Condvar)>,
+    handler: Arc<dyn Fn(ScreenshotJob) + Send + Sync>,
+    idle_timeout: Duration,
+) {
+    crate::cpu_scheduling::normalize_current_worker("screenshot-writer");
+    let (lock, wake) = &*state;
+    let _panic_reset = PanicActiveReset(lock);
+    loop {
+        let job = {
+            let mut guard = lock.lock().unwrap_or_else(|error| error.into_inner());
+            let mut deadline: Option<Instant> = None;
+            loop {
+                if let Some(job) = guard.jobs.pop_front() {
+                    break Some(job);
+                }
+                if guard.shutting_down {
+                    guard.active = false;
+                    break None;
+                }
+                let now = Instant::now();
+                let until = *deadline.get_or_insert_with(|| {
+                    now.checked_add(idle_timeout).unwrap_or(now)
+                });
+                let remaining = until.saturating_duration_since(now);
+                if remaining.is_zero() {
+                    guard.active = false;
+                    break None;
+                }
+                let (next_guard, result) = wake
+                    .wait_timeout(guard, remaining)
+                    .unwrap_or_else(|error| error.into_inner());
+                guard = next_guard;
+                if result.timed_out() && guard.jobs.is_empty() {
+                    guard.active = false;
+                    break None;
+                }
+            }
+        };
+        let Some(job) = job else {
+            return;
+        };
+        handler(job);
+    }
+}
+
+fn handle_screenshot_job(job: ScreenshotJob, clipboard: &ClipboardManager) {
+    match write_png(job) {
+        Ok(output) => {
+            info!(path = %output.path.display(), "saved screenshot");
+            match clipboard.set_image_png(output.png) {
+                Ok(item_id) => {
+                    info!(item_id, "published screenshot to the clipboard");
+                    // The loop hands the new selection to Wayland and the shell.
+                    crate::loop_wake::wake();
+                }
+                Err(error) => {
+                    warn!(?error, "could not publish screenshot to the clipboard")
+                }
+            }
+        }
+        Err(error) => warn!(%error, "could not save screenshot"),
+    }
 }
 
 struct ScreenshotSelection {
@@ -51,8 +239,7 @@ struct LiveScreenshot {
 const CURSOR_FREE_FRAME_WAIT: Duration = Duration::from_secs(1);
 
 pub(super) struct ScreenshotManager {
-    sender: Option<SyncSender<ScreenshotJob>>,
-    worker: Option<JoinHandle<()>>,
+    writer: ScreenshotWriter,
     selection: Option<ScreenshotSelection>,
     live: Option<LiveScreenshot>,
     next_request_id: u64,
@@ -60,34 +247,8 @@ pub(super) struct ScreenshotManager {
 
 impl ScreenshotManager {
     pub(super) fn new(clipboard: ClipboardManager) -> io::Result<Self> {
-        let (sender, receiver) = mpsc::sync_channel(MAX_PENDING_SCREENSHOT_WRITES);
-        let worker = thread::Builder::new()
-            .name("denial-screenshot-writer".into())
-            .spawn(move || {
-                crate::cpu_scheduling::normalize_current_worker("screenshot-writer");
-                while let Ok(job) = receiver.recv() {
-                    match write_png(job) {
-                        Ok(output) => {
-                            info!(path = %output.path.display(), "saved screenshot");
-                            match clipboard.set_image_png(output.png) {
-                                Ok(item_id) => {
-                                    info!(item_id, "published screenshot to the clipboard");
-                                    // The loop hands the new selection to
-                                    // Wayland and the shell.
-                                    crate::loop_wake::wake();
-                                }
-                                Err(error) => {
-                                    warn!(?error, "could not publish screenshot to the clipboard")
-                                }
-                            }
-                        }
-                        Err(error) => warn!(%error, "could not save screenshot"),
-                    }
-                }
-            })?;
         Ok(Self {
-            sender: Some(sender),
-            worker: Some(worker),
+            writer: ScreenshotWriter::new(clipboard),
             selection: None,
             live: None,
             next_request_id: 1,
@@ -191,7 +352,7 @@ impl ScreenshotManager {
     }
 
     pub(super) fn capture_live(
-        &self,
+        &mut self,
         renderer: &mut GlesRenderer,
         allocator: &mut GbmAllocator<DrmDeviceFd>,
         atlas: &AtlasPlan,
@@ -304,23 +465,8 @@ impl ScreenshotManager {
             .map(|selection| selection.atlas.topology_epoch)
     }
 
-    fn queue_job(&self, job: ScreenshotJob) -> Result<(), Box<dyn Error>> {
-        let Some(sender) = self.sender.as_ref() else {
-            return Err(io::Error::other("screenshot writer has stopped").into());
-        };
-        match sender.try_send(job) {
-            Ok(()) => Ok(()),
-            Err(TrySendError::Full(_)) => {
-                warn!(
-                    limit = MAX_PENDING_SCREENSHOT_WRITES,
-                    "dropped screenshot because the writer queue is full"
-                );
-                Ok(())
-            }
-            Err(TrySendError::Disconnected(_)) => {
-                Err(io::Error::other("screenshot writer disconnected").into())
-            }
-        }
+    fn queue_job(&mut self, job: ScreenshotJob) -> Result<(), Box<dyn Error>> {
+        self.writer.queue(job)
     }
 }
 
@@ -340,17 +486,6 @@ fn atlas_physical_size(atlas: &AtlasPlan) -> Result<Size<i32, Physical>, Box<dyn
         i32::try_from(atlas.pixel_size.height)?,
     )
         .into())
-}
-
-impl Drop for ScreenshotManager {
-    fn drop(&mut self) {
-        self.sender.take();
-        if let Some(worker) = self.worker.take()
-            && worker.join().is_err()
-        {
-            warn!("screenshot writer panicked during shutdown");
-        }
-    }
 }
 
 fn project_request(
@@ -488,4 +623,92 @@ fn create_screenshot_file(directory: &Path) -> io::Result<(File, PathBuf)> {
         io::ErrorKind::AlreadyExists,
         "could not allocate a unique screenshot filename",
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::thread::ThreadId;
+
+    use super::*;
+
+    fn dummy_job(width: u32) -> ScreenshotJob {
+        ScreenshotJob {
+            pixels: Vec::new(),
+            width,
+            height: 1,
+        }
+    }
+
+    #[test]
+    fn writer_starts_lazily_and_drops_without_spawning() {
+        let called = Arc::new(AtomicUsize::new(0));
+        let called_clone = Arc::clone(&called);
+        let writer = ScreenshotWriter::with_handler(
+            Duration::from_millis(50),
+            Arc::new(move |_| {
+                called_clone.fetch_add(1, Ordering::SeqCst);
+            }),
+        );
+        assert!(writer.worker.is_none());
+        assert!(!writer.is_active());
+        drop(writer);
+        assert_eq!(called.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn writer_exits_after_idle_timeout_and_respawns_on_next_job() {
+        let recorded = Arc::new(Mutex::new(Vec::<(u32, ThreadId)>::new()));
+        let recorded_clone = Arc::clone(&recorded);
+        let mut writer = ScreenshotWriter::with_handler(
+            Duration::from_millis(40),
+            Arc::new(move |job| {
+                recorded_clone
+                    .lock()
+                    .unwrap()
+                    .push((job.width, thread::current().id()));
+            }),
+        );
+
+        writer.queue(dummy_job(1)).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while writer.is_active() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            !writer.is_active(),
+            "screenshot writer should exit after staying idle"
+        );
+
+        writer.queue(dummy_job(2)).unwrap();
+        drop(writer);
+
+        let jobs = recorded.lock().unwrap();
+        assert_eq!(jobs.len(), 2);
+        assert_eq!(jobs[0].0, 1);
+        assert_eq!(jobs[1].0, 2);
+        assert_ne!(
+            jobs[0].1, jobs[1].1,
+            "second screenshot after idle exit should spawn a fresh worker thread"
+        );
+    }
+
+    #[test]
+    fn drop_drains_in_flight_jobs_before_returning() {
+        let completed = Arc::new(AtomicUsize::new(0));
+        let completed_clone = Arc::clone(&completed);
+        let mut writer = ScreenshotWriter::with_handler(
+            Duration::from_secs(10),
+            Arc::new(move |_| {
+                thread::sleep(Duration::from_millis(20));
+                completed_clone.fetch_add(1, Ordering::SeqCst);
+            }),
+        );
+
+        writer.queue(dummy_job(1)).unwrap();
+        writer.queue(dummy_job(2)).unwrap();
+        drop(writer);
+
+        assert_eq!(completed.load(Ordering::SeqCst), 2);
+    }
 }

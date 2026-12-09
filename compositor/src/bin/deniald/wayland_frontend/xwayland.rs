@@ -409,13 +409,19 @@ pub(super) fn publish_settings(
     xwm.set_xsettings(settings.into_iter())
 }
 
+/// Idle timeout before the `denial-x11-resources` worker exits so steady-state
+/// sessions do not keep a thread parked for rare DPI changes.
+const RESOURCE_DPI_IDLE_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// Qt's and Xlib's X11 clients take their DPI from `Xft.dpi` in the root
 /// window's RESOURCE_MANAGER, not from XSETTINGS, so it carries the same DPI.
-/// A single reusable coalescing worker serializes updates so rapid scale
-/// changes never race on RESOURCE_MANAGER or spawn unbounded OS threads.
+/// A single coalescing worker serializes updates so rapid scale changes never
+/// race on RESOURCE_MANAGER or spawn unbounded OS threads, and exits after
+/// inactivity so it uses zero threads at rest.
 #[derive(Default)]
 struct ResourceDpiSlot {
     pending: Option<(u32, u32)>,
+    running: bool,
     closed: bool,
 }
 
@@ -432,19 +438,30 @@ impl ResourceDpiSlot {
 #[derive(Default)]
 struct ResourceDpiPublisher {
     shared: Arc<(Mutex<ResourceDpiSlot>, Condvar)>,
-    worker_started: bool,
+    worker: Option<std::thread::JoinHandle<()>>,
 }
 
 impl ResourceDpiPublisher {
     fn publish(&mut self, display_number: u32, dpi: u32) {
-        {
+        let should_spawn = {
             let (lock, cvar) = &*self.shared;
             let mut slot = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             slot.queue(display_number, dpi);
-            cvar.notify_one();
-        }
-        if self.worker_started {
+            if slot.running {
+                cvar.notify_one();
+                false
+            } else {
+                slot.running = true;
+                true
+            }
+        };
+        if !should_spawn {
             return;
+        }
+        // Reap any previous idle worker that already exited before spawning its
+        // replacement so two workers never overlap on RESOURCE_MANAGER.
+        if let Some(previous) = self.worker.take() {
+            let _ = previous.join();
         }
         let shared = Arc::clone(&self.shared);
         match std::thread::Builder::new()
@@ -456,15 +473,34 @@ impl ResourceDpiPublisher {
                         let mut slot = lock
                             .lock()
                             .unwrap_or_else(|poisoned| poisoned.into_inner());
-                        while slot.pending.is_none() && !slot.closed {
-                            slot = cvar
-                                .wait(slot)
+                        let mut deadline = None;
+                        loop {
+                            if let Some(task) = slot.take() {
+                                break Some(task);
+                            }
+                            if slot.closed {
+                                slot.running = false;
+                                break None;
+                            }
+                            let until = *deadline
+                                .get_or_insert_with(|| Instant::now() + RESOURCE_DPI_IDLE_TIMEOUT);
+                            let Some(remaining) = until.checked_duration_since(Instant::now())
+                            else {
+                                slot.running = false;
+                                break None;
+                            };
+                            let (guard, timeout) = cvar
+                                .wait_timeout(slot, remaining)
                                 .unwrap_or_else(|poisoned| poisoned.into_inner());
+                            slot = guard;
+                            if timeout.timed_out() && slot.pending.is_none() {
+                                slot.running = false;
+                                break None;
+                            }
                         }
-                        match slot.take() {
-                            Some(task) => task,
-                            None => break,
-                        }
+                    };
+                    let Some(task) = task else {
+                        break;
                     };
                     if let Err(error) = set_resource_dpi(task.0, task.1) {
                         warn!(
@@ -475,19 +511,29 @@ impl ResourceDpiPublisher {
                     }
                 }
             }) {
-            Ok(_) => self.worker_started = true,
-            Err(error) => warn!(%error, "could not start the X11 resources thread"),
+            Ok(handle) => self.worker = Some(handle),
+            Err(error) => {
+                let (lock, _) = &*self.shared;
+                let mut slot = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                slot.running = false;
+                warn!(%error, "could not start the X11 resources thread");
+            }
         }
     }
 }
 
 impl Drop for ResourceDpiPublisher {
     fn drop(&mut self) {
-        let (lock, cvar) = &*self.shared;
-        let mut slot = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        slot.closed = true;
-        slot.pending = None;
-        cvar.notify_all();
+        {
+            let (lock, cvar) = &*self.shared;
+            let mut slot = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            slot.closed = true;
+            slot.pending = None;
+            cvar.notify_all();
+        }
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
     }
 }
 

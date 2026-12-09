@@ -6,13 +6,12 @@ use std::{
     time::{Duration, Instant},
 };
 use tracing::{debug, info};
-use zbus::blocking::{Connection, Proxy, connection::Builder, proxy::Builder as ProxyBuilder};
+use zbus::blocking::{Connection, Proxy, proxy::Builder as ProxyBuilder};
 use zbus::proxy::CacheProperties;
 
 const SERVICE: &str = "org.hapticd";
 const PATH: &str = "/org/hapticd/Haptics";
 const INTERFACE: &str = "org.hapticd.Haptics1";
-const CALL_TIMEOUT: Duration = Duration::from_millis(250);
 const MAX_AGE: Duration = Duration::from_millis(200);
 const TAP_GAP: Duration = Duration::from_millis(18);
 
@@ -129,7 +128,7 @@ fn run(receiver: Receiver<Request>) {
         let result = (|| -> zbus::Result<()> {
             if connection.as_ref().is_none_or(Connection::is_closed) {
                 proxy = None;
-                connection = Some(Builder::system()?.method_timeout(CALL_TIMEOUT).build()?);
+                connection = Some(denial_platform::bus::blocking_system()?);
             }
             let active_proxy = match proxy.as_ref() {
                 Some(active) => active,
@@ -165,7 +164,7 @@ fn run(receiver: Receiver<Request>) {
             retry_after = Instant::now() + Duration::from_secs(1);
         }
     }
-    // Dropping the persistent connection cancels effects owned by this client.
+    // Dropping this handle keeps the shared system bus open for other clients.
 }
 
 #[cfg(test)]

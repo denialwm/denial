@@ -139,6 +139,18 @@ impl NativeSnapshot {
     }
 }
 #[derive(Default)]
+enum GlesPassInit {
+    #[default]
+    Unavailable,
+    /// Stagecraft Vulkan owns native window composition; the GLES merge pass
+    /// and its render-node pool initialize lazily only on a GLES fallback.
+    Deferred,
+    Ready,
+    /// Lazy GLES fallback initialization failed while Stagecraft remains active.
+    Failed,
+}
+
+#[derive(Default)]
 pub(super) struct NativeClientState {
     registry: NativeWindowRegistry,
     cursor_placement: Option<denial_flutter_engine::ExternalTexturePresentation>,
@@ -149,6 +161,7 @@ pub(super) struct NativeClientState {
     images: HashMap<i64, ClientImage>,
     pool: Option<Arc<NativeWindowPool>>,
     pass: Option<NativeWindowGl>,
+    gles_init: GlesPassInit,
     disabled: HashSet<i64>,
     hits: u64,
     misses: u64,
@@ -163,86 +176,128 @@ pub(in crate::flutter_runtime) struct NativeInputSample {
     feedback: Option<crate::surface_feedback::SurfaceFeedback>,
 }
 
+fn init_native_gles_pass(
+    egl_display: &smithay::backend::egl::EGLDisplay,
+    gl: GlApi,
+    display: &Arc<EGLDisplayHandle>,
+) -> Result<(Arc<NativeWindowPool>, NativeWindowGl, Modifier), Box<dyn Error>> {
+    let mut pass = None;
+    let setup = (|| -> Result<(Arc<NativeWindowPool>, Modifier), Box<dyn Error>> {
+        let device = smithay::backend::egl::EGLDevice::device_for_display(egl_display)?;
+        let node = device
+            .try_get_render_node()?
+            .ok_or("native client EGL device has no render node")?;
+        let path = node
+            .dev_path()
+            .ok_or("native client render node has no path")?;
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)?;
+        let device = smithay::backend::drm::DrmDeviceFd::new(smithay::utils::DeviceFd::from(
+            OwnedFd::from(file),
+        ));
+        let mut modifiers = egl_display
+            .dmabuf_render_formats()
+            .iter()
+            .filter(|format| format.code == Fourcc::Abgr8888)
+            .map(|format| format.modifier)
+            .collect::<Vec<_>>();
+        modifiers.sort_unstable_by_key(|modifier| u64::from(*modifier));
+        let pool = NativeWindowPool::new(device, modifiers)?;
+        // SAFETY: the caller holds the raster GLES context current; drain any
+        // stale error so `NativeWindowGl::new` checks only its own objects.
+        unsafe {
+            for _ in 0..16 {
+                if (gl.get_error)() == gl::NO_ERROR {
+                    break;
+                }
+            }
+        }
+        pass = Some(NativeWindowGl::new(|name| unsafe {
+            get_proc_address(name.to_str().expect("static GLES symbol"))
+        })?);
+        let storage = pool
+            .acquire([64, 64])?
+            .ok_or("native target probe budget")?;
+        let image = egl_display.create_image_from_dmabuf(storage.dmabuf())?;
+        let mut previous_texture = 0;
+        let mut name = 0;
+        // SAFETY: the raster GLES context is current; `previous_texture` and
+        // `name` are writable locals and `image` was just created on `display`.
+        unsafe {
+            (gl.get_integer_v)(gl::TEXTURE_BINDING_2D, &mut previous_texture);
+            (gl.gen_textures)(1, &mut name);
+            (gl.bind_texture)(gl::TEXTURE_2D, name);
+            (gl.image_target_texture)(gl::TEXTURE_2D, image.cast());
+        }
+        let result = pass.as_mut().unwrap().validate_target(name);
+        // SAFETY: the raster GLES context remains current and owns `name`.
+        unsafe {
+            (gl.bind_texture)(gl::TEXTURE_2D, previous_texture as u32);
+            (gl.delete_textures)(1, &name);
+            egl_ffi::egl::DestroyImageKHR(display.handle, image);
+        }
+        result?;
+        let probe_modifier = storage.dmabuf().format().modifier;
+        info!(
+            node = %path.display(),
+            modifier = ?probe_modifier,
+            max_live_bytes = 512 * 1024 * 1024,
+            "native client composition available: explicit GBM layout, EGL import and FBO probe"
+        );
+        Ok((pool, probe_modifier))
+    })();
+    match setup {
+        Ok((pool, probe_modifier)) => Ok((pool, pass.unwrap(), probe_modifier)),
+        Err(error) => {
+            if let Some(pass) = &mut pass {
+                pass.destroy();
+            }
+            Err(error)
+        }
+    }
+}
+
 impl NativeClientState {
+    pub(super) fn deferred() -> Self {
+        Self {
+            gles_init: GlesPassInit::Deferred,
+            ..Self::default()
+        }
+    }
+
     pub(super) fn new(
         context: &egl_context::SharedEglContext,
         gl: GlApi,
         display: &Arc<EGLDisplayHandle>,
     ) -> Self {
-        let mut pass = None;
-        let mut probe_modifier = None;
-        let setup = (|| -> Result<Arc<NativeWindowPool>, Box<dyn Error>> {
-            let device = smithay::backend::egl::EGLDevice::device_for_display(context.display())?;
-            let node = device
-                .try_get_render_node()?
-                .ok_or("native client EGL device has no render node")?;
-            let path = node
-                .dev_path()
-                .ok_or("native client render node has no path")?;
-            let file = std::fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open(&path)?;
-            let device = smithay::backend::drm::DrmDeviceFd::new(smithay::utils::DeviceFd::from(
-                OwnedFd::from(file),
-            ));
-            let mut modifiers = context
-                .display()
-                .dmabuf_render_formats()
-                .iter()
-                .filter(|format| format.code == Fourcc::Abgr8888)
-                .map(|format| format.modifier)
-                .collect::<Vec<_>>();
-            modifiers.sort_unstable_by_key(|modifier| u64::from(*modifier));
-            let pool = NativeWindowPool::new(device, modifiers)?;
-            pass = Some(NativeWindowGl::new(|name| unsafe {
-                get_proc_address(name.to_str().expect("static GLES symbol"))
-            })?);
-            let storage = pool
-                .acquire([64, 64])?
-                .ok_or("native target probe budget")?;
-            let image = context
-                .display()
-                .create_image_from_dmabuf(storage.dmabuf())?;
-            let mut name = 0;
-            unsafe {
-                (gl.gen_textures)(1, &mut name);
-                (gl.bind_texture)(gl::TEXTURE_2D, name);
-                (gl.image_target_texture)(gl::TEXTURE_2D, image.cast());
-            }
-            let result = pass.as_mut().unwrap().validate_target(name);
-            unsafe {
-                (gl.bind_texture)(gl::TEXTURE_2D, 0);
-                (gl.delete_textures)(1, &name);
-                egl_ffi::egl::DestroyImageKHR(display.handle, image);
-            }
-            result?;
-            probe_modifier = Some(storage.dmabuf().format().modifier);
-            info!(node=%path.display(),modifier=?probe_modifier,max_live_bytes=512*1024*1024,"native client composition available: explicit GBM layout, EGL import and FBO probe");
-            Ok(pool)
-        })();
-        match setup {
-            Ok(pool) => Self {
+        match init_native_gles_pass(context.display(), gl, display) {
+            Ok((pool, pass, probe_modifier)) => Self {
                 pool: Some(pool),
-                pass,
-                probe_modifier,
+                pass: Some(pass),
+                gles_init: GlesPassInit::Ready,
+                probe_modifier: Some(probe_modifier),
                 ..Self::default()
             },
             Err(error) => {
-                if let Some(pass) = &mut pass {
-                    pass.destroy();
-                }
-                warn!(%error,"native client composition unavailable; keeping surface trees");
+                warn!(%error, "native client composition unavailable; keeping surface trees");
                 Self::default()
             }
         }
     }
+
+    fn is_enabled(&self) -> bool {
+        !matches!(self.gles_init, GlesPassInit::Unavailable)
+    }
+
     pub(super) fn destroy(&mut self) {
         self.images.clear();
         if let Some(pass) = &mut self.pass {
             pass.destroy();
         }
         self.pass = None;
+        self.gles_init = GlesPassInit::Unavailable;
         if let Some(pool) = &self.pool {
             pool.clear_free();
         }
@@ -276,7 +331,7 @@ impl FlutterGlHandler {
         let (dmabuf_bindings, gone_bindings) =
             lock(&self.dmabuf_texture_cache).count(WeakDmabuf::is_gone);
         serde_json::json!({"dmabuf_bindings":dmabuf_bindings,"gone_dmabuf_bindings":gone_bindings,
-            "live_external_resources":self.external_texture_resource_budget.live(),"enabled":state.pass.is_some(), "cache_hits":state.hits,
+            "live_external_resources":self.external_texture_resource_budget.live(),"enabled":state.is_enabled(), "cache_hits":state.hits,
             "compositions":state.misses,"layer_draws":state.draws,"cached_windows":state.images.len(),
             "cached_images":images,"probe_modifier":state.probe_modifier.map(|m|format!("{m:?}")),
             "disabled_texture_ids":disabled,"live_allocation_bytes":state.pool.as_ref().map_or(0,|pool|pool.live_bytes())})
@@ -298,7 +353,7 @@ impl FlutterGlHandler {
         let mut frame_indices: Option<HashMap<i64, usize>> = None;
         for window in windows {
             window.client_texture = None;
-            if state.pass.is_none()
+            if !state.is_enabled()
                 || state.disabled.len() >= 32
                 || window.content_kind != wire::WindowContentKind::SurfaceTree
             {
@@ -1244,6 +1299,60 @@ impl FlutterGlHandler {
         }
         Some(prepared)
     }
+    /// Lazily initializes `NativeWindowPool` and `NativeWindowGl` on the raster
+    /// thread with the raster GLES context current when a GLES fallback merge is
+    /// first needed under Stagecraft Vulkan.
+    fn ensure_native_gles_pass(&self) -> Result<Arc<NativeWindowPool>, String> {
+        {
+            let state = lock(&self.native_clients);
+            match state.gles_init {
+                GlesPassInit::Ready => {
+                    return state
+                        .pool
+                        .clone()
+                        .ok_or_else(|| "native pool unavailable".to_owned());
+                }
+                GlesPassInit::Unavailable | GlesPassInit::Failed => {
+                    return Err("native pool unavailable".into());
+                }
+                GlesPassInit::Deferred => {}
+            }
+        }
+        let egl_display = {
+            let context = lock(&self.render_context);
+            if !context.context.is_current() {
+                return Err("native GLES pass requires the raster context".into());
+            }
+            context.context.display().clone()
+        };
+        let initialized = init_native_gles_pass(&egl_display, self.gl, &self.display);
+        let mut state = lock(&self.native_clients);
+        match initialized {
+            Ok((pool, mut pass, probe_modifier)) => {
+                if matches!(state.gles_init, GlesPassInit::Deferred) {
+                    state.pool = Some(Arc::clone(&pool));
+                    state.pass = Some(pass);
+                    state.probe_modifier = Some(probe_modifier);
+                    state.gles_init = GlesPassInit::Ready;
+                    Ok(pool)
+                } else {
+                    pass.destroy();
+                    state
+                        .pool
+                        .clone()
+                        .ok_or_else(|| "native pool unavailable".to_owned())
+                }
+            }
+            Err(error) => {
+                warn!(%error, "native client GLES composition unavailable; keeping surface trees");
+                if matches!(state.gles_init, GlesPassInit::Deferred) {
+                    state.gles_init = GlesPassInit::Failed;
+                }
+                Err(error.to_string())
+            }
+        }
+    }
+
     pub(super) fn prepare_native_with_gl(
         &self,
         texture_id: i64,
@@ -1293,16 +1402,10 @@ impl FlutterGlHandler {
         } = snapshot;
         let result = (|| -> Result<PreparedExternalTexture, String> {
             let presented = presented.ok_or("native client input presentation is not a crop")?;
-            let (pool, disabled) = {
-                let state = lock(&self.native_clients);
-                (
-                    state.pool.clone().ok_or("native pool unavailable")?,
-                    state.disabled.contains(&texture_id),
-                )
-            };
-            if disabled {
+            if lock(&self.native_clients).disabled.contains(&texture_id) {
                 return Err("native window already disabled".into());
             }
+            let pool = self.ensure_native_gles_pass()?;
             // Reclaim retired output BOs only after their final EGL/image
             // owner, then retain their storage through the next reader fence.
             self.destroy_retired_external_bindings();

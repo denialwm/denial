@@ -581,9 +581,20 @@ pub struct ScanoutAllocator {
 
 struct SceneTransferAllocator {
     source_gbm: GbmDevice<DrmDeviceFd>,
+    scene_display: smithay::backend::egl::EGLDisplay,
     scene_formats: FormatSet,
-    source_probe: GlesRenderer,
+    /// Created lazily during output pool allocation and dropped immediately
+    /// when allocation finishes so no extra EGL/GLES context stays resident.
+    source_probe: Option<GlesRenderer>,
     device: Arc<crate::gpu_transfer::TransferDevice>,
+}
+
+struct SourceProbeGuard<'a>(&'a mut ScanoutAllocator);
+
+impl Drop for SourceProbeGuard<'_> {
+    fn drop(&mut self) {
+        self.0.release_source_probe();
+    }
 }
 
 impl ScanoutAllocator {
@@ -606,18 +617,25 @@ impl ScanoutAllocator {
         source_fd: DrmDeviceFd,
         scene_display: &smithay::backend::egl::EGLDisplay,
     ) -> Result<(), Box<dyn Error>> {
-        let context = crate::egl_context::create_render_context(scene_display)?;
-        // SAFETY: this context belongs exclusively to this allocation probe.
-        let source_probe = unsafe { GlesRenderer::new(context)? };
         let scene_formats = scene_display.dmabuf_render_formats().clone();
         let device = crate::gpu_transfer::TransferDevice::new(source_fd, self.drm_fd.clone())?;
         self.transfer = Some(SceneTransferAllocator {
             source_gbm,
+            scene_display: scene_display.clone(),
             scene_formats,
-            source_probe,
+            source_probe: None,
             device,
         });
         Ok(())
+    }
+
+    fn release_source_probe(&mut self) {
+        if let Some(transfer) = &mut self.transfer
+            && let Some(probe) = transfer.source_probe.take()
+        {
+            let _ = probe.egl_context().unbind();
+            drop(probe);
+        }
     }
 
     fn allocate(
@@ -640,7 +658,8 @@ impl ScanoutAllocator {
             // Probe actual output-local storage, not physical-device identity.
             // A successful scene FBO import retains the existing direct pool.
             let mut direct = buffer.dmabuf.clone();
-            if let Err(error) = transfer.source_probe.bind(&mut direct) {
+            let bind_result = transfer.source_probe()?.bind(&mut direct).map(drop);
+            if let Err(error) = bind_result {
                 match scene_target {
                     SceneTarget::Required => {
                         return Err(format!(
@@ -685,6 +704,19 @@ impl ScanoutAllocator {
 }
 
 impl SceneTransferAllocator {
+    fn source_probe(&mut self) -> Result<&mut GlesRenderer, Box<dyn Error>> {
+        if self.source_probe.is_none() {
+            let context = crate::egl_context::create_render_context(&self.scene_display)?;
+            // SAFETY: this context belongs exclusively to this allocation probe
+            // and is unbound and dropped when output pool allocation completes.
+            self.source_probe = Some(unsafe { GlesRenderer::new(context)? });
+        }
+        Ok(self
+            .source_probe
+            .as_mut()
+            .expect("source probe initialized above"))
+    }
+
     fn allocate(
         &mut self,
         destination_gbm: &GbmDevice<DrmDeviceFd>,
@@ -797,7 +829,7 @@ impl SceneTransferAllocator {
                             continue;
                         }
                         let mut source = source_buffer.export()?;
-                        if let Err(error) = self.source_probe.bind(&mut source) {
+                        if let Err(error) = self.source_probe()?.bind(&mut source).map(drop) {
                             failures.push(format!("{actual:?} source EGL FBO import: {error}"));
                             continue;
                         }
@@ -1258,6 +1290,7 @@ impl OutputSwapchains {
             return Err("physical output pools do not match the active scanouts".into());
         }
 
+        let allocator_guard = SourceProbeGuard(allocator);
         let mut outputs = Vec::with_capacity(plans.len());
         let mut allocated_bytes = 0u64;
         let egl_render_formats = render_formats;
@@ -1268,13 +1301,36 @@ impl OutputSwapchains {
                 .iter()
                 .find(|scanout| scanout.output.id == plan.output_id)
                 .ok_or("physical output pool has no matching scanout")?;
-            let render_formats = allocator
+            // Prefer the scene EGL render formats unless a cross-GPU transfer
+            // worker is already active; only query destination transfer formats
+            // if direct format negotiation yields nothing usable.
+            let (mut formats, mut used_destination_formats) = match allocator_guard
+                .0
                 .transfer
                 .as_ref()
-                .map_or(render_formats, |transfer| transfer.device.render_formats());
+                .and_then(|transfer| transfer.device.started_render_formats())
+            {
+                Some(started) => (
+                    compatible_scanout_formats(
+                        &SCANOUT_FOURCCS,
+                        &[&scanout.surface.plane_info().formats],
+                        started,
+                    ),
+                    true,
+                ),
+                None => (
+                    compatible_scanout_formats(
+                        &SCANOUT_FOURCCS,
+                        &[&scanout.surface.plane_info().formats],
+                        egl_render_formats,
+                    ),
+                    false,
+                ),
+            };
             // A corrected, graded or HDR output renders off-screen; the copy
             // to scanout converts it, and captures read the untouched scene.
-            let display_color = denial_color::output_color::read(&allocator.drm_fd, scanout.output.id);
+            let display_color =
+                denial_color::output_color::read(&allocator_guard.0.drm_fd, scanout.output.id);
             displays.push(denial_color::output_color::ProfiledDisplay {
                 id: scanout.output.id,
                 name: scanout.output.name.clone(),
@@ -1286,11 +1342,17 @@ impl OutputSwapchains {
                 .hdr
                 .zip(denial_color::output_color::hdr_request(&scanout.output.name))
                 .map(|(display, mode)| denial_color::output_color::HdrOutput::new(display, mode));
-            let formats = compatible_scanout_formats(
-                &SCANOUT_FOURCCS,
-                &[&scanout.surface.plane_info().formats],
-                render_formats,
-            );
+            if formats.is_empty()
+                && !used_destination_formats
+                && let Some(transfer) = allocator_guard.0.transfer.as_ref()
+            {
+                formats = compatible_scanout_formats(
+                    &SCANOUT_FOURCCS,
+                    &[&scanout.surface.plane_info().formats],
+                    transfer.device.render_formats(),
+                );
+                used_destination_formats = true;
+            }
             if formats.is_empty() {
                 return Err(format!(
                     "no XR30 or XR24 modifier is common to EGL rendering and {}'s primary plane",
@@ -1319,7 +1381,7 @@ impl OutputSwapchains {
             // Any other output keeps the pipeline off: the copy does the
             // work. The frame loop commits it once these pools are installed.
             let mut plane_color = denial_color::plane_color::PlaneColor::probe(
-                &allocator.drm_fd,
+                &allocator_guard.0.drm_fd,
                 scanout.surface.plane(),
                 display_color.correction.map(|correction| correction.matrix),
             )
@@ -1337,7 +1399,9 @@ impl OutputSwapchains {
             // Take the first format whose whole pool allocates, imports and
             // registers: a driver may advertise XR30 and still refuse it. HDR
             // scenes are half float; a display that cannot have one shows SDR.
-            let mut allocate_pool = |hdr: Option<denial_color::output_color::HdrOutput>| {
+            let allocate_pool = |allocator: &mut ScanoutAllocator,
+                                 hdr: Option<denial_color::output_color::HdrOutput>,
+                                 formats: &[AtlasFormat]| {
                 let color = hdr
                     .map(|hdr| hdr.output_color())
                     .or(display_color.correction.filter(|_| !plane_colored));
@@ -1382,13 +1446,41 @@ impl OutputSwapchains {
                 }
                 Err::<_, Box<dyn Error>>("no output pool format allocated".into())
             };
-            let (mut buffers, mut color, scene_target) = match allocate_pool(hdr) {
+            let allocated = match allocate_pool(&mut *allocator_guard.0, hdr, &formats) {
                 Err(error) if hdr.is_some() => {
                     warn!(output = %scanout.output.name, %error, "could not allocate a half-float scene; showing SDR");
                     hdr = None;
-                    allocate_pool(None)?
+                    allocate_pool(&mut *allocator_guard.0, None, &formats)
                 }
-                result => result?,
+                result => result,
+            };
+            let (mut buffers, mut color, scene_target) = match allocated {
+                Ok(result) => result,
+                Err(error) if !used_destination_formats && allocator_guard.0.transfer.is_some() => {
+                    let dest_formats = compatible_scanout_formats(
+                        &SCANOUT_FOURCCS,
+                        &[&scanout.surface.plane_info().formats],
+                        allocator_guard
+                            .0
+                            .transfer
+                            .as_ref()
+                            .expect("transfer checked above")
+                            .device
+                            .render_formats(),
+                    );
+                    if !dest_formats.is_empty() && dest_formats != formats {
+                        warn!(
+                            output = %scanout.output.name,
+                            %error,
+                            "direct scanout pool allocation failed; retrying with destination transfer formats"
+                        );
+                        hdr = None;
+                        allocate_pool(&mut *allocator_guard.0, None, &dest_formats)?
+                    } else {
+                        return Err(error);
+                    }
+                }
+                Err(error) => return Err(error),
             };
             // Only the look decided this pool's scene target: gaining or
             // losing one rebuilds it (`synchronize_plane_color`).
@@ -1405,7 +1497,7 @@ impl OutputSwapchains {
                 hdr = None;
             }
             if let Err(error) =
-                apply_connector_hdr(&allocator.drm_fd, scanout.output.connector, hdr)
+                apply_connector_hdr(&allocator_guard.0.drm_fd, scanout.output.connector, hdr)
             {
                 warn!(output = %scanout.output.name, %error, "the display did not take the HDR signal; showing SDR");
                 if hdr.take().is_some() {
@@ -1428,21 +1520,20 @@ impl OutputSwapchains {
             if denial_core::environment::planes() == denial_core::environment::Planes::On
                 && buffers.iter().all(|buffer| buffer.scene_transfer.is_none())
             {
-                let render_formats = allocator
-                    .transfer
-                    .as_ref()
-                    .map_or(egl_render_formats, |transfer| {
-                        transfer.device.render_formats()
-                    });
                 // An overlay plane shows them: an output without one that
-                // takes AR24 gets none.
+                // takes AR24 gets none. Direct outputs render overlays on the
+                // scene GPU directly, so use `egl_render_formats`.
                 let modifiers = scanout
                     .surface
                     .planes()
                     .overlay
                     .iter()
                     .map(|info| {
-                        compatible_modifiers(Fourcc::Argb8888, &[&info.formats], render_formats)
+                        compatible_modifiers(
+                            Fourcc::Argb8888,
+                            &[&info.formats],
+                            egl_render_formats,
+                        )
                     })
                     .find(|modifiers| !modifiers.is_empty())
                     .unwrap_or_default();
@@ -1452,9 +1543,9 @@ impl OutputSwapchains {
                             .iter()
                             .map(|_| {
                                 OverlayBuffer::allocate(
-                                    &mut allocator.allocator,
-                                    &allocator.drm_fd,
-                                    allocator.cross_device,
+                                    &mut allocator_guard.0.allocator,
+                                    &allocator_guard.0.drm_fd,
+                                    allocator_guard.0.cross_device,
                                     plan.target_size,
                                     &modifiers,
                                 )

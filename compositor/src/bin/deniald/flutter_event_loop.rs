@@ -25,6 +25,45 @@ mod services;
 
 const BACKGROUND_SERVICE_INTERVAL: Duration = Duration::from_nanos(1_000_000_000 / 30);
 const BACKGROUND_MAINTENANCE_INTERVAL: Duration = Duration::from_millis(100);
+const STARTUP_HEAP_TRIM_DELAY: Duration = Duration::from_secs(5);
+
+/// Decides when to return freed glibc arena pages to the kernel: once after
+/// startup settles on a quiescent turn, and on every transition to DPMS-off.
+struct HeapTrimPolicy {
+    startup_trim_at: Option<Instant>,
+    any_output_powered: bool,
+}
+
+impl HeapTrimPolicy {
+    fn new(started: Instant, any_output_powered: bool) -> Self {
+        Self {
+            startup_trim_at: started.checked_add(STARTUP_HEAP_TRIM_DELAY),
+            any_output_powered,
+        }
+    }
+
+    fn limit_dispatch_timeout(&self, now: Instant, timeout: Duration) -> Duration {
+        match self.startup_trim_at {
+            Some(trim_at) if trim_at > now => timeout.min(trim_at.saturating_duration_since(now)),
+            _ => timeout,
+        }
+    }
+
+    fn should_trim(&mut self, now: Instant, frames_wanted: bool, any_powered: bool) -> bool {
+        let transitioned_to_dpms_off = self.any_output_powered && !any_powered;
+        self.any_output_powered = any_powered;
+        let startup_due = !frames_wanted
+            && self
+                .startup_trim_at
+                .is_some_and(|trim_at| now >= trim_at);
+        if transitioned_to_dpms_off || startup_due {
+            self.startup_trim_at = None;
+            true
+        } else {
+            false
+        }
+    }
+}
 
 /// Runs a background check after the loop wakes, at most once per interval
 /// unless urgent work bypasses the cooldown.
@@ -264,6 +303,7 @@ struct Session<'a, 'event_loop> {
     worker_wake: Arc<std::sync::atomic::AtomicBool>,
     screenshot_manager: Option<screenshot::ScreenshotManager>,
     background: BackgroundCadences,
+    heap_trim: HeapTrimPolicy,
     ui_floor: cpu_scheduling::UiFloor,
     gamma_topology: Option<Vec<(OutputId, crtc::Handle)>>,
     max_outputs: usize,
@@ -421,6 +461,7 @@ impl Session<'_, '_> {
         timeout = events.power_button.limit_dispatch_timeout(now, timeout);
         timeout = events.dpms_topology.limit_dispatch_timeout(now, timeout);
         timeout = events.ambient_display.limit_dispatch_timeout(now, timeout);
+        timeout = self.heap_trim.limit_dispatch_timeout(now, timeout);
         if let Some(release) = events.frontend().capture_snapshots_release_at() {
             timeout = timeout.min(release.saturating_duration_since(now));
         }
@@ -766,12 +807,13 @@ impl Session<'_, '_> {
             let frames_wanted = self.output_ticks_wanted();
             self.frame_scheduler.idle_ticks(!frames_wanted);
             let now = Instant::now();
+            let any_powered = self.scanouts.iter().any(|scanout| scanout.powered);
+            if self.heap_trim.should_trim(now, frames_wanted, any_powered) {
+                crate::trim_allocator_heap();
+            }
             // Frame requests stay pending while every display is powered off, but
             // nothing can present then, so they do not hold the UI floor raised.
-            self.ui_floor.update(
-                frames_wanted && self.scanouts.iter().any(|scanout| scanout.powered),
-                now,
-            );
+            self.ui_floor.update(frames_wanted && any_powered, now);
             let Some(dispatch_timeout) = self.next_dispatch_timeout(now) else {
                 return Ok(());
             };
@@ -1091,7 +1133,8 @@ pub(super) fn run_flutter_event_loop(
         flutter,
         &mut events,
     )?;
-    flutter.set_outputs_visible(scanouts.iter().any(|scanout| scanout.powered))?;
+    let any_output_powered = scanouts.iter().any(|scanout| scanout.powered);
+    flutter.set_outputs_visible(any_output_powered)?;
     let screenshot_manager = match screenshot::ScreenshotManager::new(events.clipboard.clone()) {
         Ok(manager) => Some(manager),
         Err(error) => {
@@ -1101,6 +1144,7 @@ pub(super) fn run_flutter_event_loop(
     };
     let pending_sensor_rotation = output_configuration.sensor_rotation;
     let background = BackgroundCadences::new();
+    let heap_trim = HeapTrimPolicy::new(started, any_output_powered);
     let ui_floor = cpu_scheduling::UiFloor::new(Instant::now());
 
     // Any native helper inadvertently created by an elevated Flutter thread
@@ -1132,6 +1176,7 @@ pub(super) fn run_flutter_event_loop(
         worker_wake,
         screenshot_manager,
         background,
+        heap_trim,
         ui_floor,
         gamma_topology: None,
         max_outputs,
@@ -1178,10 +1223,12 @@ pub(super) fn run_flutter_event_loop(
 
 #[cfg(test)]
 mod tests {
+    use std::time::{Duration, Instant};
+
     use super::{
-        RuntimeState, gamma_topology_changed, gamma_work_pending,
-        output_control_publication_became_dirty, output_control_publication_deferred,
-        output_transaction_waiting,
+        HeapTrimPolicy, RuntimeState, STARTUP_HEAP_TRIM_DELAY, gamma_topology_changed,
+        gamma_work_pending, output_control_publication_became_dirty,
+        output_control_publication_deferred, output_transaction_waiting,
     };
 
     #[test]
@@ -1222,5 +1269,40 @@ mod tests {
     fn deferred_dirty_publication_does_not_starve_rollback_reconfiguration() {
         assert!(output_control_publication_became_dirty(false, true));
         assert!(!output_control_publication_became_dirty(true, true));
+    }
+
+    #[test]
+    fn heap_trim_runs_once_after_startup_quiescence_and_on_dpms_off() {
+        let start = Instant::now();
+        let mut policy = HeapTrimPolicy::new(start, true);
+
+        // Before the startup delay, no trim fires and dispatch wakes at the deadline.
+        let early = start + Duration::from_secs(2);
+        assert!(!policy.should_trim(early, false, true));
+        assert_eq!(
+            policy.limit_dispatch_timeout(early, Duration::from_secs(30)),
+            STARTUP_HEAP_TRIM_DELAY - Duration::from_secs(2)
+        );
+
+        // At the startup deadline during active frames, trim is deferred without
+        // forcing a zero-timeout spin.
+        let due = start + STARTUP_HEAP_TRIM_DELAY;
+        assert!(!policy.should_trim(due, true, true));
+        assert_eq!(
+            policy.limit_dispatch_timeout(due, Duration::from_secs(30)),
+            Duration::from_secs(30)
+        );
+
+        // On the first quiescent turn, the startup trim fires once and disarms.
+        assert!(policy.should_trim(due, false, true));
+        assert!(!policy.should_trim(due + Duration::from_secs(1), false, true));
+
+        // Transitioning all outputs to DPMS-off trims once, not on every tick while off.
+        assert!(policy.should_trim(due + Duration::from_secs(2), true, false));
+        assert!(!policy.should_trim(due + Duration::from_secs(3), false, false));
+
+        // Waking up does not trim; the next DPMS-off transition trims again.
+        assert!(!policy.should_trim(due + Duration::from_secs(4), false, true));
+        assert!(policy.should_trim(due + Duration::from_secs(5), false, false));
     }
 }

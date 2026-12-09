@@ -303,7 +303,9 @@ impl FlutterGlHandler {
         };
         // GLES draws into images the composer may still read.
         self.gles_catch_up();
-        let shader_blit = (*lock(&self.shader_blit)).ok_or("client conversion program")?;
+        let shader_blit = self
+            .ensure_shader_blit()
+            .map_err(|_| "client conversion program")?;
         let Some(prepared) =
             self.prepare_source_with_gl(sampled.texture_id, sampled.source.clone())
         else {
@@ -661,7 +663,7 @@ impl FlutterGlHandler {
         };
         // GLES copies into images the composer may still read.
         self.gles_catch_up();
-        let shader_blit = (*lock(&self.shader_blit))?;
+        let shader_blit = self.ensure_shader_blit().ok()?;
         // Native windows are ABGR8888: an 8-bit copy keeps them exactly.
         let (prepared, deep) = if self.uses_native_window_texture(texture_id) {
             (self.prepare_native_with_gl(texture_id)?, false)

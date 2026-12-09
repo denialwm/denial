@@ -341,8 +341,47 @@ fn perform_power_action(
     let method = action
         .logind_method()
         .ok_or_else(|| "DPMS is not a logind power action".to_owned())?;
-    let connection = zbus::blocking::Connection::system()
+    let connection = denial_platform::bus::blocking_system()
         .map_err(|error| format!("could not connect to the system bus: {error}"))?;
+    if interactive {
+        // An interactive logind action may wait for a polkit prompt longer than
+        // the shared bus method timeout. Send the call and match its reply
+        // serial directly so it still reuses the shared system connection.
+        let mut builder = zbus::Message::method_call("/org/freedesktop/login1", method)
+            .and_then(|builder| builder.destination("org.freedesktop.login1"))
+            .and_then(|builder| builder.interface("org.freedesktop.login1.Manager"))
+            .map_err(|error| format!("could not build logind {method} call: {error}"))?;
+        if let Some(sender) = connection.unique_name() {
+            builder = builder
+                .sender(sender)
+                .map_err(|error| format!("could not build logind {method} call: {error}"))?;
+        }
+        let request = builder
+            .build(&interactive)
+            .map_err(|error| format!("could not build logind {method} call: {error}"))?;
+        let serial = request.primary_header().serial_num();
+        let mut replies = zbus::blocking::MessageIterator::from(&connection);
+        connection
+            .send(&request)
+            .map_err(|error| format!("logind {method} failed: {error}"))?;
+        loop {
+            let message = replies
+                .next()
+                .ok_or_else(|| format!("logind {method} failed: system bus closed"))?
+                .map_err(|error| format!("logind {method} failed: {error}"))?;
+            if message.header().reply_serial() != Some(serial) {
+                continue;
+            }
+            match message.message_type() {
+                zbus::message::Type::MethodReturn => return Ok(()),
+                zbus::message::Type::Error => {
+                    let error: zbus::Error = message.into();
+                    return Err(format!("logind {method} failed: {error}"));
+                }
+                _ => continue,
+            }
+        }
+    }
     let manager = zbus::blocking::proxy::Builder::<zbus::blocking::Proxy<'_>>::new(&connection)
         .destination("org.freedesktop.login1")
         .and_then(|builder| builder.path("/org/freedesktop/login1"))

@@ -623,14 +623,20 @@ impl FlutterGlHandler {
                 framebuffers,
             ));
         }
-        let mut shader_blit = match create_shader_blit(gl) {
-            Ok(pipeline) => Some(pipeline),
-            Err(error) => {
-                destroy_targets(gl, &display, &mut targets);
-                destroy_depth_stencils(gl, &mut depth_stencils);
-                render_context.unbind()?;
-                return Err(error);
+        let eager_shader_blit =
+            scene_composer.is_none() || targets.iter().any(|target| target.needs_blit());
+        let mut shader_blit = if eager_shader_blit {
+            match create_shader_blit(gl) {
+                Ok(pipeline) => Some(pipeline),
+                Err(error) => {
+                    destroy_targets(gl, &display, &mut targets);
+                    destroy_depth_stencils(gl, &mut depth_stencils);
+                    render_context.unbind()?;
+                    return Err(error);
+                }
             }
+        } else {
+            None
         };
         // SAFETY: zero is the default GLES object and the context is current.
         unsafe {
@@ -694,14 +700,21 @@ impl FlutterGlHandler {
             Mutex::new(RenderDamageAudit::new())
         });
 
-        // Capability probing happens before Flutter owns this context. Later
-        // composition uses this same raster context and its reader fences.
-        unsafe { render_context.make_current()? };
-        let mut native_clients = NativeClientState::new(&render_context, gl, &display);
-        if let Err(error) = render_context.unbind() {
-            native_clients.destroy();
-            return Err(error.into());
-        }
+        // Capability probing happens before Flutter owns this context in pure
+        // GLES mode. Under Stagecraft Vulkan, NativeWindowGl and its render-node
+        // pool initialize lazily only if a GLES fallback merge is requested.
+        let native_clients = if scene_composer.is_some() {
+            NativeClientState::deferred()
+        } else {
+            // SAFETY: Flutter does not own this context yet.
+            unsafe { render_context.make_current()? };
+            let mut native_clients = NativeClientState::new(&render_context, gl, &display);
+            if let Err(error) = render_context.unbind() {
+                native_clients.destroy();
+                return Err(error.into());
+            }
+            native_clients
+        };
         let target_info = targets
             .iter()
             .map(|target| GlTargetInfo {
@@ -1549,11 +1562,19 @@ impl FlutterGlHandler {
         self.gles_catch_up();
 
         let mut shader_blit_slot = lock(&self.shader_blit);
-        let Some(shader_blit) = shader_blit_slot.as_mut() else {
-            drop(shader_blit_slot);
-            error!("offscreen Flutter target has no shader-copy pipeline");
-            return None;
-        };
+        if shader_blit_slot.is_none() {
+            match create_shader_blit(self.gl) {
+                Ok(pipeline) => *shader_blit_slot = Some(pipeline),
+                Err(error) => {
+                    drop(shader_blit_slot);
+                    error!(%error, "could not create offscreen Flutter shader-copy pipeline");
+                    return None;
+                }
+            }
+        }
+        let shader_blit = shader_blit_slot
+            .as_mut()
+            .expect("shader_blit initialized above");
         let look_generation = crate::output_color::desktop_lut_generation();
         if shader_blit.look_generation != look_generation {
             let lut = crate::output_color::desktop_lut();
@@ -1736,7 +1757,7 @@ impl FlutterGlHandler {
         prepared: &PreparedExternalTexture,
         grade: Grade,
     ) -> Result<Arc<CachedTextureBinding>, u32> {
-        let shader_blit = (*lock(&self.shader_blit)).ok_or(gl::INVALID_OPERATION)?;
+        let shader_blit = self.ensure_shader_blit()?;
         let look_texture = match &grade.look {
             Some(look) => grades.look_texture(self.gl, look)?,
             None => 0,
@@ -1856,6 +1877,21 @@ impl FlutterGlHandler {
             (self.gl.bind_framebuffer)(gl::DRAW_FRAMEBUFFER, previous_framebuffer as u32);
         }
         copied
+    }
+
+    /// The copy program for 2D textures. The render context is current.
+    pub(super) fn ensure_shader_blit(&self) -> Result<ShaderBlit, u32> {
+        let mut slot = lock(&self.shader_blit);
+        if let Some(shader_blit) = *slot {
+            return Ok(shader_blit);
+        }
+        match create_shader_blit(self.gl) {
+            Ok(shader_blit) => Ok(*slot.insert(shader_blit)),
+            Err(error) => {
+                warn!(%error, "could not make the copy program for 2D textures");
+                Err(gl::INVALID_OPERATION)
+            }
+        }
     }
 
     /// The copy program for external textures. The render context is

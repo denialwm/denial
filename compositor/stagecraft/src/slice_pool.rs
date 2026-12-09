@@ -2,7 +2,8 @@
 //! engine renders gets fresh storage; most take a pooled image instead of
 //! new memory. A pooled image unused for `IDLE` is destroyed by the pool's
 //! own thread, so a still screen, which reaps nothing, gives the memory back
-//! too. The thread sleeps without a timeout while the pool is empty.
+//! too. The thread is spawned lazily when an image is pooled and exits cleanly
+//! after `IDLE_EXIT` with an empty pool.
 
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
@@ -13,12 +14,19 @@ use super::device::Image;
 /// A pooled image unused this long is destroyed.
 const IDLE: Duration = Duration::from_secs(1);
 
+/// How long the janitor thread stays alive after the pool becomes empty
+/// before exiting cleanly.
+const IDLE_EXIT: Duration = Duration::from_secs(5);
+
 /// At most this many bytes stay pooled; the oldest go first.
 const BYTES: u64 = 96 << 20;
 
 pub(super) struct SlicePool {
     shared: Arc<Shared>,
-    janitor: Option<JoinHandle<()>>,
+    /// Lazily spawned janitor handle. Lock order when taking both:
+    /// `janitor` before `shared.entries`. The janitor thread never locks
+    /// `janitor`.
+    janitor: Mutex<Option<JoinHandle<()>>>,
 }
 
 struct Shared {
@@ -47,6 +55,8 @@ struct Entries<T = Image> {
     /// Running sum of `pool_bytes()` across `images`.
     total_bytes: u64,
     closing: bool,
+    /// Whether a `stagecraft-pool` janitor thread is currently active.
+    janitor_running: bool,
 }
 
 impl<T> Default for Entries<T> {
@@ -55,6 +65,7 @@ impl<T> Default for Entries<T> {
             images: Vec::new(),
             total_bytes: 0,
             closing: false,
+            janitor_running: false,
         }
     }
 }
@@ -119,27 +130,69 @@ impl SlicePool {
             entries: Mutex::new(Entries::default()),
             wake: Condvar::new(),
         });
-        let janitor = std::thread::Builder::new()
+        Self {
+            shared,
+            janitor: Mutex::new(None),
+        }
+    }
+
+    /// Spawns `stagecraft-pool` if no janitor thread is running and the pool
+    /// still holds images. Reaps any previously exited thread handle outside
+    /// both locks.
+    fn ensure_janitor(&self) {
+        let mut slot = self
+            .janitor
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut entries = lock(&self.shared);
+        if entries.janitor_running || entries.closing || entries.images.is_empty() {
+            if entries.janitor_running && !entries.images.is_empty() {
+                self.shared.wake.notify_one();
+            }
+            return;
+        }
+        let old = slot.take();
+        match std::thread::Builder::new()
             .name("stagecraft-pool".into())
             .spawn({
-                let shared = Arc::clone(&shared);
+                let shared = Arc::clone(&self.shared);
                 move || janitor(&shared)
-            })
-            .map_err(|error| tracing::warn!(%error, "Stagecraft slice pool expires only on reap"))
-            .ok();
-        Self { shared, janitor }
+            }) {
+            Ok(handle) => {
+                entries.janitor_running = true;
+                *slot = Some(handle);
+            }
+            Err(error) => {
+                tracing::warn!(%error, "Stagecraft slice pool expires only on reap");
+            }
+        }
+        drop(entries);
+        drop(slot);
+        if let Some(old) = old {
+            let _ = old.join();
+        }
     }
 
     /// Keeps a retired image the GPU no longer uses.
     pub(super) fn put(&self, image: Image) {
+        let mut need_spawn = false;
         let evicted = {
             let mut entries = lock(&self.shared);
             let (was_empty, evicted) = entries.put_item(Instant::now(), image, BYTES);
-            if was_empty {
-                self.shared.wake.notify_one();
+            if !entries.images.is_empty() {
+                if entries.janitor_running {
+                    if was_empty {
+                        self.shared.wake.notify_one();
+                    }
+                } else if !entries.closing {
+                    need_spawn = true;
+                }
             }
             evicted
         };
+        if need_spawn {
+            self.ensure_janitor();
+        }
         // Destroyed outside the pool's lock.
         drop(evicted);
     }
@@ -160,7 +213,12 @@ impl Drop for SlicePool {
     fn drop(&mut self) {
         lock(&self.shared).closing = true;
         self.shared.wake.notify_one();
-        if let Some(janitor) = self.janitor.take() {
+        let janitor = self
+            .janitor
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(janitor) = janitor {
             let _ = janitor.join();
         }
     }
@@ -172,12 +230,19 @@ fn expired(entries: &mut Entries, now: Instant) -> Vec<(Instant, Image)> {
 }
 
 fn janitor(shared: &Shared) {
+    janitor_loop(shared, IDLE_EXIT);
+}
+
+fn janitor_loop(shared: &Shared, idle_exit: Duration) {
     let mut entries = lock(shared);
+    let mut empty_since: Option<Instant> = None;
     loop {
         if entries.closing {
+            entries.janitor_running = false;
             return;
         }
-        let gone = expired(&mut entries, Instant::now());
+        let now = Instant::now();
+        let gone = expired(&mut entries, now);
         if !gone.is_empty() {
             // Destroyed outside the pool's lock.
             drop(entries);
@@ -186,12 +251,22 @@ fn janitor(shared: &Shared) {
             continue;
         }
         entries = match entries.images.first() {
-            None => shared
-                .wake
-                .wait(entries)
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            None => {
+                let since = *empty_since.get_or_insert(now);
+                let remaining = idle_exit.saturating_sub(now.saturating_duration_since(since));
+                if remaining.is_zero() {
+                    entries.janitor_running = false;
+                    return;
+                }
+                shared
+                    .wake
+                    .wait_timeout(entries, remaining)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .0
+            }
             Some((retired, _)) => {
-                let wait = IDLE.saturating_sub(retired.elapsed());
+                empty_since = None;
+                let wait = IDLE.saturating_sub(now.saturating_duration_since(*retired));
                 shared
                     .wake
                     .wait_timeout(entries, wait)
@@ -285,5 +360,31 @@ mod tests {
         assert_eq!(gone.len(), 1);
         assert_eq!(entries.total_bytes, 0);
         assert!(entries.images.is_empty());
+    }
+
+    #[test]
+    fn janitor_is_lazy_and_exits_after_idle_timeout() {
+        let pool = SlicePool::new();
+        assert!(!lock(&pool.shared).janitor_running);
+        assert!(
+            pool.janitor
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_none()
+        );
+
+        let shared = Arc::new(Shared {
+            entries: Mutex::new(Entries {
+                janitor_running: true,
+                ..Entries::default()
+            }),
+            wake: Condvar::new(),
+        });
+        let handle = std::thread::spawn({
+            let shared = Arc::clone(&shared);
+            move || janitor_loop(&shared, Duration::from_millis(20))
+        });
+        handle.join().expect("janitor exits cleanly when idle");
+        assert!(!lock(&shared).janitor_running);
     }
 }

@@ -124,7 +124,70 @@ fn accent_color_value(accent: denial_core::portal_protocol::DesktopAccentColor) 
         .expect("an owned f64 accent structure is always representable")
 }
 
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn configure_allocator() {
+    use std::ffi::c_int;
+
+    const M_TRIM_THRESHOLD: c_int = -1;
+    const M_MMAP_THRESHOLD: c_int = -3;
+    const M_ARENA_MAX: c_int = -8;
+    const ALLOCATOR_ARENA_MAX: c_int = 2;
+    const ALLOCATOR_MMAP_THRESHOLD: c_int = 128 * 1024;
+    const ALLOCATOR_TRIM_THRESHOLD: c_int = 256 * 1024;
+
+    // SAFETY: glibc on Linux exports `mallopt(int, int) -> int` from libc.
+    unsafe extern "C" {
+        fn mallopt(param: c_int, value: c_int) -> c_int;
+    }
+
+    if std::env::var_os("MALLOC_ARENA_MAX").is_none() {
+        // SAFETY: Called on the sole startup thread before spawning workers;
+        // limiting glibc per-thread arenas prevents 64 MiB arena growth.
+        unsafe {
+            let _ = mallopt(M_ARENA_MAX, ALLOCATOR_ARENA_MAX);
+        }
+    }
+    if std::env::var_os("MALLOC_MMAP_THRESHOLD_").is_none() {
+        // SAFETY: Called on the sole startup thread before spawning workers;
+        // routing >128 KiB transient buffers through mmap/munmap returns pages
+        // immediately on drop.
+        unsafe {
+            let _ = mallopt(M_MMAP_THRESHOLD, ALLOCATOR_MMAP_THRESHOLD);
+        }
+    }
+    if std::env::var_os("MALLOC_TRIM_THRESHOLD_").is_none() {
+        // SAFETY: Called on the sole startup thread before spawning workers;
+        // lowering M_TRIM_THRESHOLD returns freed heap pages promptly.
+        unsafe {
+            let _ = mallopt(M_TRIM_THRESHOLD, ALLOCATOR_TRIM_THRESHOLD);
+        }
+    }
+}
+
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+fn configure_allocator() {}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn trim_allocator_heap() {
+    use std::ffi::c_int;
+
+    // SAFETY: glibc on Linux exports `malloc_trim(size_t) -> int` from libc.
+    unsafe extern "C" {
+        fn malloc_trim(pad: usize) -> c_int;
+    }
+
+    // SAFETY: `malloc_trim(0)` is thread-safe in glibc and releases unused
+    // arena pages back to the kernel without invalidating live allocations.
+    unsafe {
+        let _ = malloc_trim(0);
+    }
+}
+
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+fn trim_allocator_heap() {}
+
 fn main() -> Result<(), Box<dyn Error>> {
+    configure_allocator();
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -166,6 +229,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     );
 
     location::spawn();
+    trim_allocator_heap();
     receive_updates(&socket, &connection, &cache, &broker)
 }
 

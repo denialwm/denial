@@ -1091,8 +1091,9 @@ impl Gpu {
         // From here on, Drop destroys whatever was created (null handles are
         // ignored by vkDestroy*).
         inner.create_objects()?;
-        // 32 MiB blocks hold a full-screen phone slice; a desktop that needs
-        // more blocks gets them doubled, up to 128 MiB.
+        // Slices use dedicated allocations, so shared blocks hold only small
+        // private images (frost tiles, placeholders, SHM uploads): start at
+        // 4 MiB and double up to 32 MiB when needed.
         inner.allocator = Mutex::new(Some(
             Allocator::new(&AllocatorCreateDesc {
                 instance: inner.vulkan.instance.clone(),
@@ -1100,8 +1101,8 @@ impl Gpu {
                 physical_device: physical,
                 debug_settings: Default::default(),
                 buffer_device_address: false,
-                allocation_sizes: AllocationSizes::new(32 << 20, 4 << 20)
-                    .with_max_device_memblock_size(128 << 20),
+                allocation_sizes: AllocationSizes::new(4 << 20, 4 << 20)
+                    .with_max_device_memblock_size(32 << 20),
             })
             .map_err(|e| format!("Stagecraft allocator: {e}"))?,
         ));
