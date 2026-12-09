@@ -37,6 +37,14 @@ final clockProvider = StreamProvider<DateTime>((ref) {
   Timer? timer;
   var visible = ref.read(_outputsVisibleProvider);
   var listened = true;
+  DateTime? lastEmitted;
+
+  bool sameMinute(DateTime a, DateTime b) =>
+      a.year == b.year &&
+      a.month == b.month &&
+      a.day == b.day &&
+      a.hour == b.hour &&
+      a.minute == b.minute;
 
   void tick() {
     timer = null;
@@ -44,7 +52,13 @@ final clockProvider = StreamProvider<DateTime>((ref) {
       return;
     }
     final now = DateTime.now();
-    controller.add(now);
+    // Emit only when the minute changed (or on the first tick). Re-emitting
+    // on a synchronous Riverpod pause/resume within the same minute would
+    // invalidate sole dependents (such as homeClockProvider) in a tight loop.
+    if (lastEmitted == null || !sameMinute(lastEmitted!, now)) {
+      lastEmitted = now;
+      controller.add(now);
+    }
     final nextMinute = DateTime(
       now.year,
       now.month,
@@ -86,13 +100,20 @@ final clockProvider = StreamProvider<DateTime>((ref) {
   });
   ref.onCancel(() {
     listened = false;
-    update();
+    // Riverpod briefly pauses a provider's subscriptions while rebuilding a
+    // sole dependent and resumes them synchronously in the same call stack.
+    scheduleMicrotask(() {
+      if (!listened) {
+        update();
+      }
+    });
   });
   ref.onResume(() {
     listened = true;
     update();
   });
   ref.onDispose(() {
+    listened = false;
     timer?.cancel();
     timer = null;
     unawaited(controller.close());
@@ -122,6 +143,8 @@ final class _TelemetryInterest {
 final _powerInterestProvider = Provider<void>((ref) {
   final interest = ref.read(_telemetryInterestProvider);
   interest.anyBound = true;
+  var subscribed = true;
+  var disposed = false;
   void setActive(bool active) {
     if (interest.power == active) {
       return;
@@ -133,14 +156,32 @@ final _powerInterestProvider = Provider<void>((ref) {
   }
 
   setActive(true);
-  ref.onCancel(() => setActive(false));
-  ref.onResume(() => setActive(true));
-  ref.onDispose(() => setActive(false));
+  ref.onCancel(() {
+    subscribed = false;
+    scheduleMicrotask(() {
+      if (!subscribed && !disposed) {
+        setActive(false);
+      }
+    });
+  });
+  ref.onResume(() {
+    subscribed = true;
+    if (!disposed) {
+      setActive(true);
+    }
+  });
+  ref.onDispose(() {
+    subscribed = false;
+    disposed = true;
+    setActive(false);
+  });
 }, isAutoDispose: true);
 
 final _cpuInterestProvider = Provider<void>((ref) {
   final interest = ref.read(_telemetryInterestProvider);
   interest.anyBound = true;
+  var subscribed = true;
+  var disposed = false;
   void setActive(bool active) {
     if (interest.cpu == active) {
       return;
@@ -154,14 +195,32 @@ final _cpuInterestProvider = Provider<void>((ref) {
   }
 
   setActive(true);
-  ref.onCancel(() => setActive(false));
-  ref.onResume(() => setActive(true));
-  ref.onDispose(() => setActive(false));
+  ref.onCancel(() {
+    subscribed = false;
+    scheduleMicrotask(() {
+      if (!subscribed && !disposed) {
+        setActive(false);
+      }
+    });
+  });
+  ref.onResume(() {
+    subscribed = true;
+    if (!disposed) {
+      setActive(true);
+    }
+  });
+  ref.onDispose(() {
+    subscribed = false;
+    disposed = true;
+    setActive(false);
+  });
 }, isAutoDispose: true);
 
 final _gpuInterestProvider = Provider<void>((ref) {
   final interest = ref.read(_telemetryInterestProvider);
   interest.anyBound = true;
+  var subscribed = true;
+  var disposed = false;
   void setActive(bool active) {
     if (interest.gpu == active) {
       return;
@@ -173,9 +232,25 @@ final _gpuInterestProvider = Provider<void>((ref) {
   }
 
   setActive(true);
-  ref.onCancel(() => setActive(false));
-  ref.onResume(() => setActive(true));
-  ref.onDispose(() => setActive(false));
+  ref.onCancel(() {
+    subscribed = false;
+    scheduleMicrotask(() {
+      if (!subscribed && !disposed) {
+        setActive(false);
+      }
+    });
+  });
+  ref.onResume(() {
+    subscribed = true;
+    if (!disposed) {
+      setActive(true);
+    }
+  });
+  ref.onDispose(() {
+    subscribed = false;
+    disposed = true;
+    setActive(false);
+  });
 }, isAutoDispose: true);
 
 final _systemTelemetryProvider =
@@ -261,6 +336,7 @@ mixin _PeriodicRefresh<StateT> on Notifier<StateT> {
     var listened = true;
     var visible = ref.read(_outputsVisibleProvider);
     var again = false;
+    final sinceLastSample = Stopwatch();
 
     Future<void> run() async {
       if (!isRefreshActive(generation) || !listened || !visible) {
@@ -274,6 +350,9 @@ mixin _PeriodicRefresh<StateT> on Notifier<StateT> {
       try {
         do {
           again = false;
+          sinceLastSample
+            ..start()
+            ..reset();
           await refresh(generation);
         } while (again && isRefreshActive(generation));
       } finally {
@@ -286,14 +365,27 @@ mixin _PeriodicRefresh<StateT> on Notifier<StateT> {
     Timer? timer;
     // Sample only while someone can see the result: a provider whose every
     // listener is hidden (TickerMode off) is paused, and powered-off outputs
-    // hide everything. Catch up at once when either ends.
+    // hide everything. Catch up at once when either ends, without hammering
+    // the sample source across brief pause/resume cycles.
     void update() {
       if (!isRefreshActive(generation) || !listened || !visible) {
         timer?.cancel();
         timer = null;
       } else if (timer == null) {
-        timer = Timer.periodic(interval, (_) => unawaited(run()));
-        unawaited(run());
+        if (!sinceLastSample.isRunning || sinceLastSample.elapsed >= interval) {
+          timer = Timer.periodic(interval, (_) => unawaited(run()));
+          unawaited(run());
+        } else {
+          final remaining = interval - sinceLastSample.elapsed;
+          timer = Timer(remaining, () {
+            timer = null;
+            if (!isRefreshActive(generation) || !listened || !visible) {
+              return;
+            }
+            timer = Timer.periodic(interval, (_) => unawaited(run()));
+            unawaited(run());
+          });
+        }
       }
     }
 
@@ -304,14 +396,20 @@ mixin _PeriodicRefresh<StateT> on Notifier<StateT> {
     });
     ref.onCancel(() {
       listened = false;
-      update();
+      scheduleMicrotask(() {
+        if (!listened) {
+          update();
+        }
+      });
     });
     ref.onResume(() {
       listened = true;
       update();
     });
     ref.onDispose(() {
+      listened = false;
       timer?.cancel();
+      timer = null;
       if (generation == _refreshGeneration) {
         _refreshGeneration++;
         _refreshing = false;
