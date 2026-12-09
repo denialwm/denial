@@ -1924,19 +1924,26 @@ class _SwipeTrailPainter extends CustomPainter {
     if (points.length < 2) return;
     final now = trail.now;
     final fade = _SwipeTrail.fade.inMicroseconds;
+    // Opaque segments in one layer, made translucent together: the joints
+    // where round ends overlap would show as darker dots otherwise.
+    canvas.saveLayer(
+      Offset.zero & size,
+      Paint()
+        ..color = Color.from(alpha: color.a * 0.9, red: 0, green: 0, blue: 0),
+    );
     final paint = Paint()
       ..style = PaintingStyle.stroke
-      ..strokeCap = StrokeCap.round;
+      ..strokeCap = StrokeCap.round
+      ..color = color.withValues(alpha: 1);
     for (var index = 1; index < points.length; index++) {
       final point = points[index];
-      // 1 where the finger is, 0 where the trail has faded.
+      // 1 where the finger is, 0 where the trail has faded: the tail thins.
       final life = (1 - (now - point.at).inMicroseconds / fade).clamp(0.0, 1.0);
       if (life == 0) continue;
-      paint
-        ..color = color.withValues(alpha: color.a * (0.25 + 0.75 * life))
-        ..strokeWidth = _width * (0.3 + 0.7 * life);
+      paint.strokeWidth = _width * (0.15 + 0.85 * life);
       canvas.drawLine(points[index - 1].position, point.position, paint);
     }
+    canvas.restore();
   }
 
   @override
