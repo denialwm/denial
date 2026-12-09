@@ -440,7 +440,13 @@ class _UserVerificationFingerprintLink extends ConsumerWidget {
                   left: 0,
                   right: 0,
                   top: center.dy + fingerprintMarkReach + 20,
-                  child: Center(
+                  // Under the ring, which sits off center once the screen
+                  // turns, kept on screen.
+                  child: Align(
+                    alignment: Alignment(
+                      center.dx / constraints.maxWidth * 2 - 1,
+                      0,
+                    ),
                     child: FadeSnapshot(
                       opacity: reveal,
                       child: _PinLink(

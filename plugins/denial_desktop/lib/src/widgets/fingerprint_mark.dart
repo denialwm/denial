@@ -10,10 +10,9 @@ const double _markRadius = 13.0;
 const double fingerprintMarkReach = _markRadius * 1.35;
 
 /// Where [FingerprintMark] draws its ring in a layout of [size]. Sensor
-/// fractions follow the panel's native portrait orientation; in landscape
-/// the mark falls back to the bottom edge.
-Offset fingerprintMarkCenter(Rect? sensor, Size size) =>
-    sensor != null && size.height >= size.width
+/// fractions follow the output's current rotation, so the ring stays on the
+/// sensor when the screen turns; without one it sits near the bottom edge.
+Offset fingerprintMarkCenter(Rect? sensor, Size size) => sensor != null
     ? Offset(sensor.center.dx * size.width, sensor.center.dy * size.height)
     : Offset(size.width / 2, size.height * 0.88);
 
@@ -130,7 +129,7 @@ class _FingerprintMarkPainter extends CustomPainter {
   final Animation<double> ready;
   final Animation<double> scanning;
 
-  /// Panel fractions in the panel's native orientation.
+  /// Fractions of the output in its current orientation.
   final Rect? sensor;
 
   static const double _stroke = 2.0;

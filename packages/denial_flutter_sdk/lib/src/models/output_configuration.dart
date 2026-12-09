@@ -29,6 +29,29 @@ enum DenialOutputTransform {
     _ => false,
   };
 
+  /// Maps a point given as fractions of the panel in its native axes to
+  /// fractions of the output as the shell lays it out; deniald's
+  /// `OutputTransform::native_to_logical`.
+  Offset nativeToLogical(Offset native) {
+    final Offset(dx: x, dy: y) = native;
+    return switch (this) {
+      normal => Offset(x, y),
+      rotate90 => Offset(1.0 - y, x),
+      rotate180 => Offset(1.0 - x, 1.0 - y),
+      rotate270 => Offset(y, 1.0 - x),
+      flipped => Offset(1.0 - x, y),
+      flipped90 => Offset(y, x),
+      flipped180 => Offset(x, 1.0 - y),
+      flipped270 => Offset(1.0 - y, 1.0 - x),
+    };
+  }
+
+  /// A rectangle in native panel fractions, in the output's layout.
+  Rect nativeRectToLogical(Rect native) => Rect.fromPoints(
+    nativeToLogical(native.topLeft),
+    nativeToLogical(native.bottomRight),
+  );
+
   static DenialOutputTransform fromWire(Object? value) {
     return values.firstWhere(
       (transform) => transform.wireName == value,

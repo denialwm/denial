@@ -103,9 +103,13 @@ class _FingerprintStageState extends State<FingerprintStage> {
                 if (scene.texture case final texture?)
                   Positioned.fromRect(
                     rect: scene.target,
-                    child: Texture(
-                      textureId: texture,
-                      filterQuality: FilterQuality.none,
+                    child: _NativeImage(
+                      transform: scene.imageTransform,
+                      size: scene.target.size,
+                      child: Texture(
+                        textureId: texture,
+                        filterQuality: FilterQuality.none,
+                      ),
                     ),
                   ),
               ],
@@ -113,6 +117,37 @@ class _FingerprintStageState extends State<FingerprintStage> {
           ),
         ),
       ],
+    );
+  }
+}
+
+/// The image in its native panel orientation, turned onto the target: a
+/// quarter turn lays it out with its sides swapped.
+class _NativeImage extends StatelessWidget {
+  const _NativeImage({
+    required this.transform,
+    required this.size,
+    required this.child,
+  });
+  final List<double> transform;
+  final Size size;
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) {
+    final [a, b, c, d] = transform;
+    if (a == 1.0 && b == 0.0 && c == 0.0 && d == 1.0) return child;
+    final native = a == 0.0 ? size.flipped : size;
+    return OverflowBox(
+      minWidth: native.width,
+      maxWidth: native.width,
+      minHeight: native.height,
+      maxHeight: native.height,
+      child: Transform(
+        alignment: Alignment.center,
+        transform: Matrix4(a, b, 0, 0, c, d, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1),
+        child: child,
+      ),
     );
   }
 }

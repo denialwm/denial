@@ -5,6 +5,7 @@ import 'dart:ui' show Rect;
 import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../models/output_configuration.dart';
 import '../platform/authentication_protocol.dart';
 import '../services/authentication_service.dart';
 import 'notifier_lifecycle.dart';
@@ -114,8 +115,9 @@ class AuthenticationState {
   /// fingerprint, so the shell marks the sensor.
   final bool fingerprintWanted;
 
-  /// Under-display sensor, as fractions of the panel in its native
-  /// orientation. Null for readers that sit outside the screen.
+  /// Under-display sensor, as fractions of its output as the shell lays it
+  /// out now: it follows the screen's rotation, so a mark drawn there stays
+  /// on the sensor. Null for readers that sit outside the screen.
   final Rect? fingerprintSensor;
 
   bool get rateLimited => cooldown > Duration.zero;
@@ -366,8 +368,14 @@ class AuthenticationController extends Notifier<AuthenticationState>
           rect.top >= 0 &&
           rect.right <= 1 &&
           rect.bottom <= 1;
+      // deniald sends the panel's native fractions and the output's
+      // current transform; older ones send no transform.
+      final transform = switch (sensor['transform']) {
+        final String wire => DenialOutputTransform.fromWire(wire),
+        _ => DenialOutputTransform.normal,
+      };
       return (
-        sensor: valid ? rect : null,
+        sensor: valid ? transform.nativeRectToLogical(rect) : null,
         ready: ready,
         scanning: scanning,
         wanted: wanted,

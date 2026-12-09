@@ -62,8 +62,15 @@ Status: the user accepted the Flutter-owned presentation after reboot, with
 physical capture and trusted unlock working. Overlapping sensor preparation and
 display wake subsequently reduced six observed screen-off unlocks to 0.76–0.82 s.
 The user accepted the shared target/home fade; the final build measured about
-0.51 s awake and 0.61–0.67 s for fresh screen-off contacts. The current geometry adapter supports unrotated outputs;
-rotation needs a validated texture transform before enabling it.
+0.51 s awake and 0.61–0.67 s for fresh screen-off contacts.
+
+Rotation: native maps the sensor rectangle through the output's current
+transform into logical coordinates and sends the image's axis matrix with it;
+Flutter turns the native-orientation image with the output, so scanout puts it
+back on the sensor unchanged. The lock screen's sensor mark follows the same
+transform: the credential payload carries the panel's native fractions and the
+sensor output's transform, and the shell maps them. A layout native cannot
+deliver ends the contact as unavailable; it never ends the session.
 
 The presentation image and black guard share one Flutter opacity animation on
 trusted unlock (220 ms, immediate with reduced motion). Local HBM is disabled

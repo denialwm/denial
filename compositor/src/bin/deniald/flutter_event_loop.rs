@@ -574,6 +574,10 @@ impl Session<'_, '_> {
                 continue;
             }
             self.apply_pending_sensor_orientation(iteration_now)?;
+            self.events.fingerprint.synchronize_sensor_transform(
+                self.events.authentication.as_deref(),
+                &self.scanouts,
+            );
             self.synchronize_sensors();
             self.apply_pending_lid_position();
             self.expire_output_confirmation(iteration_now);

@@ -111,6 +111,22 @@ void main() {
     expect(state.pinLength, 4);
     expect(state.fingerprintScanning, isFalse);
 
+    // Turned a quarter clockwise, the sensor near the panel's bottom sits
+    // near the left edge of the landscape layout.
+    service.emit(
+      _credential(
+        pinLength: 4,
+        payload:
+            '{"fingerprint":{"sensor":'
+            '{"x":0.25,"y":0.75,"width":0.125,"height":0.0625,'
+            '"transform":"90"}}}',
+      ),
+    );
+    expect(
+      container.read(authenticationProvider).fingerprintSensor,
+      const Rect.fromLTRB(0.1875, 0.25, 0.25, 0.375),
+    );
+
     service.emit(
       _credential(pinLength: 4, payload: '{"fingerprint":{"scanning":true}}'),
     );
