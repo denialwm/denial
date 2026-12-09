@@ -46,7 +46,7 @@ system; it is a design contract, not authorization to implement or deploy it.
   they say otherwise.
 - Settings and Welcome are not in this repository. They are one GPUI program
   in denial-apps (`apps/settings`), which `tools/denial-settings` builds from
-  the denial-apps and gpui-touch commits `settings/SOURCE_LOCK.json` names
+  the denial-apps and gpui commits `settings/SOURCE_LOCK.json` names
   and every package installs. A Settings change lands in denial-apps and
   reaches Denial when the lock and the matching `flake.nix` inputs move to
   its pushed commit: `settings/README.md` has the steps.

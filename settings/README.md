@@ -2,7 +2,7 @@
 
 Settings and Welcome are one program: the GPUI application in
 [denial-apps](https://github.com/denialwm/denial-apps) (`apps/settings`),
-built against [gpui-touch](https://github.com/denialwm/gpui-touch). Denial
+built against [gpui](https://github.com/denialwm/gpui). Denial
 builds it and installs it with the `denial` package, on the desktop and the
 phones alike. Its source and its own README are in denial-apps; this folder
 holds what Denial adds.
@@ -19,7 +19,7 @@ command, which the `denial-plugin-manager` package carries
 
 | File | What it is |
 |---|---|
-| `SOURCE_LOCK.json` | The denial-apps and gpui-touch commits every format builds |
+| `SOURCE_LOCK.json` | The denial-apps and gpui commits every format builds |
 | `org.denialwm.Settings.desktop` | The launcher entry; the application names its windows `org.denialwm.Settings` |
 | `org.denialwm.Welcome.desktop` | Welcome's entry: the same program with `--welcome`, windows named `org.denialwm.Welcome` |
 
@@ -66,7 +66,7 @@ the check names another function, it goes there.
 
 ## Trying a change before it is locked
 
-Build the denial-apps and gpui-touch checkouts as they are on disk:
+Build the denial-apps and gpui checkouts as they are on disk:
 
 ```sh
 DENIAL_SETTINGS_SOURCE_ROOT=/path/holding/both tools/denial-settings build
@@ -77,9 +77,9 @@ this user's launcher entries at that build.
 
 ## Moving the lock
 
-1. Push the denial-apps (and gpui-touch) commit.
+1. Push the denial-apps (and gpui) commit.
 2. Put its hash in `SOURCE_LOCK.json` and in the `denialApps` (or
-   `gpuiTouch`) input URL in `flake.nix`, then run `nix flake lock`. The Nix
+   `gpui`) input URL in `flake.nix`, then run `nix flake lock`. The Nix
    lock check fails when the two differ.
 3. `tools/denial-settings build`, then commit the three files together.
 

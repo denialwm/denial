@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Settings and Welcome, one GPUI application from denial-apps built against
-# gpui-touch, and the Polkit agent, which shares its Cargo workspace.
+# denialwm/gpui, and the Polkit agent, which shares its Cargo workspace.
 # settings/SOURCE_LOCK.json names the commit of each repository; this tool
 # fetches them, builds both programs in one Cargo run, and installs them into
 # a package root.
@@ -22,7 +22,7 @@ LOCK="$ROOT/settings/SOURCE_LOCK.json"
 # The fetched commits, kept between builds: a checkout rewrites only the files
 # a new commit changed, so Cargo rebuilds only what changed.
 FETCH_ROOT="${DENIAL_SETTINGS_FETCH_ROOT:-$DEPENDENCY_ROOT/settings-source}"
-# A folder holding denial-apps and gpui-touch checkouts, built as they are on
+# A folder holding denial-apps and gpui checkouts, built as they are on
 # disk in place of the locked commits.
 LOCAL_SOURCE_ROOT="${DENIAL_SETTINGS_SOURCE_ROOT:-}"
 # Its own target, beside the compositor's: another workspace, another lock.
@@ -38,7 +38,7 @@ usage() {
 Usage: tools/denial-settings COMMAND
 
 Commands:
-  source      Fetch the locked denial-apps and gpui-touch commits; print the
+  source      Fetch the locked denial-apps and gpui commits; print the
               folder that holds both
   build       Build Settings, the Polkit agent and the plugin manager
   path        Print where build leaves the Settings executable
@@ -50,7 +50,7 @@ Commands:
 
 Environment:
   DENIAL_SETTINGS_SOURCE_ROOT
-                     A folder holding denial-apps and gpui-touch checkouts:
+                     A folder holding denial-apps and gpui checkouts:
                      build them as they are on disk, not the locked commits
   DENIAL_SETTINGS_TARGET
                      Cargo target directory (default: beside the compositor's)
@@ -89,12 +89,12 @@ fetch_one() {
   git -C "$clone" clean --quiet -ffd
 }
 
-# Prints the folder that holds the denial-apps and gpui-touch sources to
-# build. denial-apps finds gpui-touch beside itself.
+# Prints the folder that holds the denial-apps and gpui sources to
+# build. denial-apps finds gpui beside itself.
 source_root() {
   if [[ -n "$LOCAL_SOURCE_ROOT" ]]; then
     local checkout
-    for checkout in denial-apps gpui-touch; do
+    for checkout in denial-apps gpui; do
       [[ -f "$LOCAL_SOURCE_ROOT/$checkout/Cargo.toml" ]] \
         || die "DENIAL_SETTINGS_SOURCE_ROOT holds no $checkout: $LOCAL_SOURCE_ROOT"
     done
@@ -109,7 +109,7 @@ source_root() {
   (
     flock 9
     fetch_one denial-apps denial_apps
-    fetch_one gpui-touch gpui_touch
+    fetch_one gpui gpui
   ) 9>"$FETCH_ROOT/.lock"
   printf '%s\n' "$FETCH_ROOT"
 }
@@ -207,7 +207,7 @@ case "${1:-}" in
     stage "$2"
     ;;
   lock)
-    jq -r '"denial-apps \(.denial_apps.revision)\ngpui-touch \(.gpui_touch.revision)"' "$LOCK"
+    jq -r '"denial-apps \(.denial_apps.revision)\ngpui \(.gpui.revision)"' "$LOCK"
     ;;
   help|-h|--help|'') usage ;;
   *) die "unknown command '$1' (try '$0 help')" ;;

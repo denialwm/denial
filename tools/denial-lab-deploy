@@ -125,7 +125,7 @@ source_fingerprint_for_revision() {
 }
 source_fingerprint="$(source_fingerprint_for_revision "$revision")"
 # Settings is the GPUI application tools/denial-settings builds from the
-# locked denial-apps and gpui-touch commits. Cargo rebuilds it only when
+# locked denial-apps and gpui commits. Cargo rebuilds it only when
 # those changed, so it is built first and the program itself is what an
 # artifact is known by.
 DENIAL_BUILD_JOBS="$jobs" "$ROOT/tools/denial-settings" build

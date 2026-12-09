@@ -3,17 +3,17 @@
     "denialApps": {
       "flake": false,
       "locked": {
-        "lastModified": 1796838982,
-        "narHash": "sha256-tUuQHVwQ5+Vv1JmAyHDda/u6YU0aJL7PpoBnWQSQhtA=",
+        "lastModified": 1796852270,
+        "narHash": "sha256-0Nh20KowSiQuQi5lP5Hc3rpa6Oc0VGCjtC4UguklL7A=",
         "owner": "denialwm",
         "repo": "denial-apps",
-        "rev": "45549bb7bede0c9ea8c3bfdbe6e6d7703bf74f25",
+        "rev": "6e937d9be2696c676bfee8cc1759897f3fef1ef3",
         "type": "github"
       },
       "original": {
         "owner": "denialwm",
         "repo": "denial-apps",
-        "rev": "45549bb7bede0c9ea8c3bfdbe6e6d7703bf74f25",
+        "rev": "6e937d9be2696c676bfee8cc1759897f3fef1ef3",
         "type": "github"
       }
     },
@@ -34,20 +34,20 @@
         "type": "github"
       }
     },
-    "gpuiTouch": {
+    "gpui": {
       "flake": false,
       "locked": {
-        "lastModified": 1796758549,
-        "narHash": "sha256-B0pB6WBc7ncXtG66iab7nB7hDowbrazHtFW9u7Mb0vc=",
+        "lastModified": 1796852075,
+        "narHash": "sha256-/WQPIOPBWQe4m6W+wBDNbOz5Gl9lwz4mstu4WistkC0=",
         "owner": "denialwm",
-        "repo": "gpui-touch",
-        "rev": "121cd67fca862f0a81058699cb18e3162c5c8b1e",
+        "repo": "gpui",
+        "rev": "47e020d4be8b5e015a4564ac9ad4afd7c0ad6929",
         "type": "github"
       },
       "original": {
         "owner": "denialwm",
-        "repo": "gpui-touch",
-        "rev": "121cd67fca862f0a81058699cb18e3162c5c8b1e",
+        "repo": "gpui",
+        "rev": "47e020d4be8b5e015a4564ac9ad4afd7c0ad6929",
         "type": "github"
       }
     },
@@ -87,7 +87,7 @@
       "inputs": {
         "denialApps": "denialApps",
         "denialPlugins": "denialPlugins",
-        "gpuiTouch": "gpuiTouch",
+        "gpui": "gpui",
         "nixpkgs": "nixpkgs",
         "nixpkgsUnstable": "nixpkgsUnstable"
       }

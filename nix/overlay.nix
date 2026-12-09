@@ -5,9 +5,9 @@
   sourceRevision ? "unknown",
   flutterNixpkgs ? null,
   pluginCollection ? null,
-  # The denial-apps and gpui-touch commits settings/SOURCE_LOCK.json names.
+  # The denial-apps and gpui commits settings/SOURCE_LOCK.json names.
   denialApps ? null,
-  gpuiTouch ? null,
+  gpui ? null,
 }:
 
 final: _prev:
@@ -50,7 +50,7 @@ in
     taskbarSrc =
       if pluginCollection == null then null else pluginCollection + "/plugins/denial_taskbar";
     denialAppsSrc = denialApps;
-    gpuiTouchSrc = gpuiTouch;
+    gpuiSrc = gpui;
   };
   denialPluginManager = final.denial.pluginManager;
 }

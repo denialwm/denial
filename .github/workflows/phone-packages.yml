@@ -2,7 +2,7 @@ name: Publish phone packages
 run-name: Phone packages from Phonewave main
 
 # The phones' own packages: Phonewave's image/pack recipes and denial-gaming's
-# tools/pack recipes, built from Phonewave, denial-apps, gpui-touch and
+# tools/pack recipes, built from Phonewave, denial-apps, gpui and
 # denial-gaming main on the armed builder, signed with the release key and
 # published as the denial-phone Pacman repository at
 # packages.denialwm.org/phone/aarch64. A version already published is
@@ -76,7 +76,7 @@ jobs:
             exit 1
           fi
 
-      # The recipes find denial-apps, and denial-apps finds gpui-touch, beside
+      # The recipes find denial-apps, and denial-apps finds gpui, beside
       # Phonewave. Package versions count commits, so history is complete.
       # The clones stay on the builder with their ignored build output, and a
       # checkout rewrites only the files a commit changed, so Cargo rebuilds
@@ -87,10 +87,10 @@ jobs:
           set -euo pipefail
           sources=/srv/denial-builder/cache/phone-sources
           install -d -m 0700 "$sources"
-          for repository in phonewave denial-apps gpui-touch denial-gaming; do
+          for repository in phonewave denial-apps gpui denial-gaming; do
             clone="$sources/$repository"
             depth=()
-            [[ "$repository" != gpui-touch ]] || depth=(--depth 1)
+            [[ "$repository" != gpui ]] || depth=(--depth 1)
             [[ -d "$clone/.git" ]] || git init --quiet "$clone"
             git -C "$clone" fetch --quiet --prune "${depth[@]}" \
               "https://github.com/denialwm/$repository" \
@@ -138,7 +138,7 @@ jobs:
             cd "$packages"
             sha256sum -- *.pkg.tar.zst >SHA256SUMS
           )
-          for checkout in phonewave denial-apps gpui-touch denial-gaming; do
+          for checkout in phonewave denial-apps gpui denial-gaming; do
             printf '%s=%s\n' "$checkout" \
               "$(git -C "$PHONE_SOURCES/$checkout" rev-parse HEAD)"
           done >"$packages/SOURCES"

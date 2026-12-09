@@ -19,7 +19,7 @@
   yq-go,
   taskbarSrc ? null,
   denialAppsSrc ? null,
-  gpuiTouchSrc ? null,
+  gpuiSrc ? null,
   version ? "0.0.0+unknown",
   buildIdentity ? "nix.unknown",
   sourceRevision ? "unknown",
@@ -99,7 +99,7 @@ let
   # Settings, Welcome and the Polkit agent: GPUI programs from denial-apps, at the commits
   # settings/SOURCE_LOCK.json names.
   settingsApp = callPackage ./settings.nix {
-    inherit denialAppsSrc gpuiTouchSrc;
+    inherit denialAppsSrc gpuiSrc;
     version = "0.0.0";
   };
   pluginBuildKit = callPackage ./plugin-build-kit.nix {

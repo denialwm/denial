@@ -39,7 +39,7 @@ Desktop layout remains unaffected.
 Version 2 of `denial_insets_manager_v1` lets an application lay a surface out
 around the on-screen keyboard instead of having the shell lift it. The client
 calls `get_keyboard_inset(id, wl_surface)` and keeps the returned
-`denial_keyboard_inset_v1` for as long as it wants that behaviour. gpui-touch
+`denial_keyboard_inset_v1` for as long as it wants that behaviour. `denialwm/gpui`
 does this in `Window::handle_keyboard_inset`:
 
 ```rust

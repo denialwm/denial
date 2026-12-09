@@ -110,7 +110,7 @@ MANIFEST="$COMPOSITOR_ROOT/Cargo.toml"
 BUNDLE="${DENIAL_PC_BUNDLE:-$ROOT/dart_shell/build/linux/$DENIAL_FLUTTER_ARCH/release/bundle}"
 BUNDLE_ASSEMBLY="${DENIAL_PC_BUNDLE_ASSEMBLY:-$BUILD_ROOT/flutter/release}"
 # Settings and Welcome are one GPUI application, which tools/denial-settings
-# builds from the denial-apps and gpui-touch commits settings/SOURCE_LOCK.json
+# builds from the denial-apps and gpui commits settings/SOURCE_LOCK.json
 # names.
 SETTINGS_BINARY="${DENIAL_SETTINGS_BINARY:-$("$ROOT/tools/denial-settings" path)}"
 # The Polkit agent, built with Settings. It also draws the portal's Access

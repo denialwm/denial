@@ -6,7 +6,7 @@
   flutterSource,
   pluginCollection,
   denialApps,
-  gpuiTouch,
+  gpui,
 }:
 
 runCommand "denial-nix-lock-consistency"
@@ -38,8 +38,8 @@ runCommand "denial-nix-lock-consistency"
     # Every format builds Settings from the same two commits.
     test "$(jq -er .denial_apps.revision \
       ${source}/settings/SOURCE_LOCK.json)" = '${denialApps.rev}'
-    test "$(jq -er .gpui_touch.revision \
-      ${source}/settings/SOURCE_LOCK.json)" = '${gpuiTouch.rev}'
+    test "$(jq -er .gpui.revision \
+      ${source}/settings/SOURCE_LOCK.json)" = '${gpui.rev}'
     engine_revision="$(tr -d '\n' < \
       ${source}/prebuilt/flutter-engine/linux-x64-release/ENGINE_REVISION)"
     jq -e \
