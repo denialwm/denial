@@ -714,15 +714,152 @@ pub(super) fn intern_clips(
     }
 }
 
+pub(super) const GRADE_NONE: f32 = 0.0;
+pub(super) const GRADE_STRAIGHT: f32 = -1.0;
+pub(super) const GRADE_LOOK: f32 = -2.0;
+
+/// One client color grade; std430 layout of `ColorGrade` in `shaders/window.glsl`.
+/// Reproduces `SCANOUT_FRAGMENT_SHADER` (alpha unpremultiplication, transfer
+/// decode, gamut/scale matrix, tone map, gamma 2.2 re-encode, and app 3D look).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(super) struct ColorGrade {
+    /// Transfer function decode parameters (`decode_params`).
+    pub(super) params: [f32; 4],
+    /// Column 0 of `to_scene` in `.xyz`, `luma.x` in `.w`.
+    pub(super) col0: [f32; 4],
+    /// Column 1 of `to_scene` in `.xyz`, `luma.y` in `.w`.
+    pub(super) col1: [f32; 4],
+    /// Column 2 of `to_scene` in `.xyz`, `luma.z` in `.w`.
+    pub(super) col2: [f32; 4],
+    /// Content peak, knee, headroom, extended flag.
+    pub(super) tone: [f32; 4],
+    /// x: alpha_mode (1 premul electrical, 2 premul optical, 3 straight),
+    /// y: convert (0 or 1),
+    /// z: decode code (0..=8),
+    /// w: has_look (0 or 1).
+    pub(super) meta: [u32; 4],
+}
+
+const _: () = assert!(std::mem::size_of::<ColorGrade>() == 96);
+
+/// Native Vulkan client color grade attached to a draw.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(super) enum ClientGrade {
+    #[default]
+    None,
+    /// `AlphaMode::Straight` only (no transform, no look): zero SSBO reads.
+    Straight,
+    /// App 3D look LUT only (`AlphaMode::PremultipliedElectrical`, no transform):
+    /// zero SSBO reads.
+    LookOnly,
+    /// Full `ColorGrade` record in the frame's binding-7 storage buffer.
+    Full(ColorGrade),
+}
+
+impl ClientGrade {
+    pub(super) fn from_parts(
+        transform: Option<denial_color::color_space::SurfaceTransform>,
+        alpha: denial_color::color_space::AlphaMode,
+        has_look: bool,
+    ) -> Self {
+        use denial_color::color_space::AlphaMode;
+        match (transform, alpha, has_look) {
+            (None, AlphaMode::PremultipliedElectrical, false) => Self::None,
+            (None, AlphaMode::Straight, false) => Self::Straight,
+            (None, AlphaMode::PremultipliedElectrical, true) => Self::LookOnly,
+            (transform, alpha, has_look) => {
+                let alpha_mode = alpha as u32 + 1;
+                let conv = match transform {
+                    Some(t) => Some((t.decode as u32, t.params, t.matrix, t.luma, t.tone)),
+                    // Alpha premultiplied in linear light needs the gamma 2.2
+                    // decode even when the pixels already match the scene.
+                    None if alpha == AlphaMode::PremultipliedOptical => Some((
+                        0,
+                        [2.2, 0.0, 0.0, 0.0],
+                        [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
+                        [0.2126, 0.7152, 0.0722],
+                        [1.0, 1.0, 1.0, 0.0],
+                    )),
+                    None => None,
+                };
+                let grade = match conv {
+                    Some((decode, params, m, luma, tone)) => ColorGrade {
+                        params,
+                        col0: [m[0], m[1], m[2], luma[0]],
+                        col1: [m[3], m[4], m[5], luma[1]],
+                        col2: [m[6], m[7], m[8], luma[2]],
+                        tone,
+                        meta: [alpha_mode, 1, decode, u32::from(has_look)],
+                    },
+                    None => ColorGrade {
+                        params: [0.0; 4],
+                        col0: [1.0, 0.0, 0.0, 0.0],
+                        col1: [0.0, 1.0, 0.0, 0.0],
+                        col2: [0.0, 0.0, 1.0, 0.0],
+                        tone: [0.0; 4],
+                        meta: [alpha_mode, 0, 0, u32::from(has_look)],
+                    },
+                };
+                Self::Full(grade)
+            }
+        }
+    }
+
+    pub(super) fn is_none(self) -> bool {
+        matches!(self, Self::None)
+    }
+
+    pub(super) fn hash_into(self, state: &mut impl std::hash::Hasher) {
+        match self {
+            Self::None => state.write_u8(0),
+            Self::Straight => state.write_u8(1),
+            Self::LookOnly => state.write_u8(2),
+            Self::Full(grade) => {
+                state.write_u8(3);
+                hash_words(&grade, state);
+            }
+        }
+    }
+}
+
 impl Draw {
-    /// A window drawn over its material: `glass` indexes the material's
-    /// record (window_glass.frag).
-    /// Its client is graded through an app look (window.glsl).
-    pub(super) fn with_look(mut self, look: bool) -> Self {
-        self.params[3] = if look { 1.0 } else { 0.0 };
+    /// Applies a native Vulkan color grade (`window.glsl`), interning any
+    /// `ColorGrade` record into `grades`.
+    pub(super) fn with_grade(mut self, grade: ClientGrade, grades: &mut Vec<ColorGrade>) -> Self {
+        self.params[3] = match grade {
+            ClientGrade::None => GRADE_NONE,
+            ClientGrade::Straight => GRADE_STRAIGHT,
+            ClientGrade::LookOnly => GRADE_LOOK,
+            ClientGrade::Full(record) => {
+                let index = match grades.iter().position(|existing| existing == &record) {
+                    Some(index) => index,
+                    None => {
+                        let index = grades.len();
+                        grades.push(record);
+                        index
+                    }
+                };
+                (index + 1) as f32
+            }
+        };
         self
     }
 
+    pub(super) fn is_graded(&self) -> bool {
+        self.params[3] != GRADE_NONE
+    }
+
+    /// Its client is graded through an app look (window.glsl), without surface
+    /// color-space conversion or straight alpha.
+    #[cfg(test)]
+    pub(super) fn with_look(mut self, look: bool) -> Self {
+        self.params[3] = if look { GRADE_LOOK } else { GRADE_NONE };
+        self
+    }
+
+    /// A window drawn over its material: `glass` indexes the material's
+    /// record (window_glass.frag).
     pub(super) fn with_glass(mut self, glass: u32) -> Self {
         self.flags[3] = glass;
         self
@@ -912,6 +1049,9 @@ impl Draw {
         }
         if self.params[1] != 1.0 {
             return Some("drawn with opacity");
+        }
+        if self.is_graded() {
+            return Some("client is color graded");
         }
         match self.flags[0] {
             KIND_TEXTURE if self.flags[2] != 0 => return Some("merged layer"),
@@ -2495,6 +2635,7 @@ impl Words for GlassFlatPass {}
 impl Words for Shape {}
 impl Words for GradStop {}
 impl Words for TexQuad {}
+impl Words for ColorGrade {}
 
 const _: () = assert!(std::mem::size_of::<ClipRecord>() == 112);
 
@@ -2584,6 +2725,11 @@ impl Draw {
         let mut record = *self;
         record.clip_first = 0;
         record.layers_first = 0;
+        // Where a ColorGrade sits in the frame's grade buffer is not what it
+        // is: its actual parameters are hashed into the client's content hash.
+        if record.params[3] >= 1.0 {
+            record.params[3] = 1.0;
+        }
         hash_words(&record, state);
         let span = ClipSpan {
             first: self.clip_first,
@@ -5366,5 +5512,75 @@ pub(super) mod tests {
             ..clip
         };
         assert!(hard.split_rect_rrect([0.0, 0.0, 400.0, 400.0]).is_none());
+    }
+
+    #[test]
+    fn client_grade_fast_paths_and_full_record_deduplication() {
+        use denial_color::color_space::{AlphaMode, ImageDescription, RenderIntent, SceneEncoding};
+
+        assert_eq!(
+            ClientGrade::from_parts(None, AlphaMode::PremultipliedElectrical, false),
+            ClientGrade::None
+        );
+        assert_eq!(
+            ClientGrade::from_parts(None, AlphaMode::Straight, false),
+            ClientGrade::Straight
+        );
+        assert_eq!(
+            ClientGrade::from_parts(None, AlphaMode::PremultipliedElectrical, true),
+            ClientGrade::LookOnly
+        );
+
+        let optical = ClientGrade::from_parts(None, AlphaMode::PremultipliedOptical, false);
+        let ClientGrade::Full(optical_rec) = optical else {
+            panic!("PremultipliedOptical needs full ColorGrade decode");
+        };
+        assert_eq!(optical_rec.meta, [2, 1, 0, 0]);
+        assert_eq!(optical_rec.params[0], 2.2);
+
+        let pq = ImageDescription::windows_bt2100()
+            .transform(RenderIntent::Perceptual, SceneEncoding::SDR)
+            .expect("BT.2100 PQ transform");
+        let combined = ClientGrade::from_parts(Some(pq), AlphaMode::Straight, true);
+        let ClientGrade::Full(pq_rec) = combined else {
+            panic!("PQ + Straight + look needs full ColorGrade");
+        };
+        assert_eq!(pq_rec.meta, [3, 1, pq.decode as u32, 1]);
+        assert_eq!(pq_rec.col0, [pq.matrix[0], pq.matrix[1], pq.matrix[2], pq.luma[0]]);
+        assert_eq!(pq_rec.col1, [pq.matrix[3], pq.matrix[4], pq.matrix[5], pq.luma[1]]);
+        assert_eq!(pq_rec.col2, [pq.matrix[6], pq.matrix[7], pq.matrix[8], pq.luma[2]]);
+        assert_eq!(pq_rec.tone, pq.tone);
+
+        let mut grades = Vec::new();
+        let base = Draw {
+            flags: [KIND_TEXTURE, 0, 0, 0],
+            params: [0.0, 1.0, 1.0, 0.0],
+            ..Draw::default()
+        };
+        assert!(base.is_simple_slice());
+        assert!(!base.is_graded());
+
+        let straight_draw = base.with_grade(ClientGrade::Straight, &mut grades);
+        assert!(grades.is_empty());
+        assert_eq!(straight_draw.params[3], GRADE_STRAIGHT);
+        assert!(straight_draw.is_graded());
+        assert!(!straight_draw.is_simple_slice());
+        assert_eq!(
+            straight_draw.why_no_cover(true, None, (256, 256)),
+            Some("client is color graded")
+        );
+
+        let look_draw = base.with_grade(ClientGrade::LookOnly, &mut grades);
+        assert!(grades.is_empty());
+        assert_eq!(look_draw.params[3], GRADE_LOOK);
+        assert!(!look_draw.is_simple_slice());
+
+        let pq_draw_a = base.with_grade(combined, &mut grades);
+        let pq_draw_b = base.with_grade(combined, &mut grades);
+        let optical_draw = base.with_grade(optical, &mut grades);
+        assert_eq!(grades.len(), 2);
+        assert_eq!(pq_draw_a.params[3], 1.0);
+        assert_eq!(pq_draw_b.params[3], 1.0);
+        assert_eq!(optical_draw.params[3], 2.0);
     }
 }

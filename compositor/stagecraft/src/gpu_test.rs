@@ -4578,6 +4578,7 @@ fn op_golden_differential_and_timing() {
                     &shapes,
                     &grad_stops,
                     &tex_quads,
+                    &[],
                     [[0.0; 4]; 2],
                     &[],
                     &steps,
@@ -4997,5 +4998,350 @@ fn superset_frost_reuses_under_outside_tracked_damage_and_invalidates_on_overlap
     assert!(
         m4.fresh,
         "moving into an earlier damaged region after damage clears must rebuild frost"
+    );
+}
+
+fn shm_solid_client(
+    texture_id: i64,
+    revision: u64,
+    rgba: [u8; 4],
+    color: Option<Arc<denial_color::color_space::SurfaceColor>>,
+    look: Option<Arc<denial_color::output_color::Lut>>,
+) -> super::Client {
+    let mut pixels = Vec::with_capacity((W * H * 4) as usize);
+    for _ in 0..(W * H) {
+        pixels.extend_from_slice(&rgba);
+    }
+    let mut frame = crate::ShmTextureFrame::new_owned(W, H, revision, pixels).expect("shm frame");
+    frame.color = color;
+    let whole = Rect {
+        left: 0.0,
+        top: 0.0,
+        right: W as f32,
+        bottom: H as f32,
+    };
+    super::Client::Image {
+        placement: record::Placement::new(whole, (W, H), None).expect("placement"),
+        sampled: super::SampledClient {
+            texture_id,
+            generation: revision,
+            source: crate::ExternalTextureSource::Shm(frame),
+        },
+        look,
+    }
+}
+
+fn render_graded_client(
+    composer: &super::SceneComposer,
+    target: &GbmBuffer,
+    background: [u8; 4],
+    client: super::Client,
+) -> ([u8; 4], u32, u32) {
+    let mut copy = CopyAs {
+        image: None,
+        calls: 0,
+    };
+    let mut staged = empty_staged(-1);
+    staged.output_from_scene = Matrix3::IDENTITY;
+    let mut merge_keys = Vec::new();
+    let ndc_from_scene = record::ndc_from_target(W, H);
+    {
+        let mut state = super::lock(&composer.state);
+        // Background layer (opaque premultiplied).
+        let bg_client = shm_solid_client(1, 1, background, None, None);
+        let bg_resolved = composer
+            .resolved_image(&mut state, &mut staged, &mut merge_keys, bg_client, &mut copy)
+            .expect("bg resolve")
+            .expect("bg client");
+        let bg_draw = record::texture(
+            &record::tests::plain_local(),
+            ClipSpan::default(),
+            &ndc_from_scene,
+            &bg_resolved.placement,
+            bg_resolved.size,
+        )
+        .expect("bg draw");
+        let bg_idx = staged.draws.len() as u32;
+        staged.draws.push(bg_draw);
+        staged.steps.push(Step::Draws(Batch {
+            image: bg_resolved.image,
+            look: Arc::clone(&composer.no_look),
+            nearest: true,
+            first: bg_idx,
+            count: 1,
+            content: 0,
+            damage_tracked: false,
+            layers: None,
+        }));
+
+        // Foreground graded client.
+        let fg_resolved = composer
+            .resolved_image(&mut state, &mut staged, &mut merge_keys, client, &mut copy)
+            .expect("fg resolve")
+            .expect("fg client");
+        let look_image = composer
+            .look_image(&state, &mut staged, fg_resolved.look.as_ref())
+            .expect("look image");
+        let fg_draw = record::texture(
+            &record::tests::plain_local(),
+            ClipSpan::default(),
+            &ndc_from_scene,
+            &fg_resolved.placement,
+            fg_resolved.size,
+        )
+        .expect("fg draw")
+        .with_grade(fg_resolved.grade, &mut staged.grades);
+        let fg_idx = staged.draws.len() as u32;
+        staged.draws.push(fg_draw);
+        staged.steps.push(Step::Draws(Batch {
+            image: fg_resolved.image,
+            look: look_image,
+            nearest: true,
+            first: fg_idx,
+            count: 1,
+            content: 0,
+            damage_tracked: false,
+            layers: None,
+        }));
+    }
+    let converted = staged.converted;
+    let whole_damage = [denial_flutter_engine::sys::FlutterRect {
+        left: 0.0,
+        top: 0.0,
+        right: f64::from(W),
+        bottom: f64::from(H),
+    }];
+    let damage = super::FrameDamage {
+        frame: &whole_damage,
+        buffer: &whole_damage,
+    };
+    let submitted = composer
+        .submit(&mut staged, 1, damage, None)
+        .expect("submit graded client");
+    if let Some(done) = submitted.completion {
+        assert!(wait_fd(done.as_fd(), 5000), "graded submit timeout");
+    }
+    (pixel(target, W / 2, H / 2), converted, copy.calls)
+}
+
+/// A straight-alpha client renders identically to a premultiplied reference
+/// natively in Stagecraft Vulkan with zero GLES conversions.
+#[test]
+#[ignore = "needs a GPU"]
+fn straight_alpha_client_matches_premultiplied_reference_without_conversion() {
+    use denial_color::color_space::{AlphaMode, SurfaceColor};
+
+    let (composer, target) = composer_with_target();
+    let bg = [20, 40, 80, 255];
+    let straight_color = Arc::new(SurfaceColor {
+        description: None,
+        alpha: AlphaMode::Straight,
+        ycbcr: None,
+    });
+    let (straight_px, converted, copy_calls) = render_graded_client(
+        &composer,
+        &target,
+        bg,
+        shm_solid_client(2, 1, [200, 100, 40, 128], Some(straight_color), None),
+    );
+    assert_eq!(converted, 0, "straight alpha must not use GLES conversion");
+    assert_eq!(copy_calls, 0, "straight alpha must not invoke Resolve::copy");
+
+    // Premultiplied equivalent of straight [200, 100, 40] at alpha 128/255:
+    // round(200 * 128 / 255) = 100, round(100 * 128 / 255) = 50, round(40 * 128 / 255) = 20.
+    let (premul_px, ref_converted, _) = render_graded_client(
+        &composer,
+        &target,
+        bg,
+        shm_solid_client(3, 1, [100, 50, 20, 128], None, None),
+    );
+    assert_eq!(ref_converted, 0);
+    // Over bg [20, 40, 80, 255] with alpha 128/255 (~0.502):
+    // R = 100 + 20 * (1 - 0.502) ~= 110, G = 50 + 40 * 0.498 ~= 70, B = 20 + 80 * 0.498 ~= 60, A = 255.
+    assert!(
+        straight_px[0].abs_diff(110) <= 2
+            && straight_px[1].abs_diff(70) <= 2
+            && straight_px[2].abs_diff(60) <= 2
+            && straight_px[3] == 255,
+        "straight alpha pixel should match expected blend ~[110, 70, 60, 255], got {straight_px:?}"
+    );
+    for c in 0..4 {
+        assert!(
+            straight_px[c].abs_diff(premul_px[c]) <= 1,
+            "channel {c}: straight={straight_px:?} vs premul={premul_px:?}"
+        );
+    }
+}
+
+/// Native Vulkan evaluation of `SurfaceTransform` (Linear -> gamma 2.2,
+/// BT.2020 PQ -> sRGB gamma 2.2, and `PremultipliedOptical` alpha) with zero
+/// GLES conversions.
+#[test]
+#[ignore = "needs a GPU"]
+fn surface_transform_renders_accurately_without_conversion() {
+    use denial_color::color_space::{
+        AlphaMode, DescriptionRecord, ImageDescription, RenderIntent, SurfaceColor,
+        TransferFunction, tf,
+    };
+
+    let (composer, target) = composer_with_target();
+    let black = [0, 0, 0, 255];
+
+    // 1. Extended Linear sRGB -> scene gamma 2.2:
+    // linear (64/255, 128/255, 0) -> (0.251^(1/2.2)*255 ~= 136, 0.502^(1/2.2)*255 ~= 186, 0).
+    let mut linear_desc = ImageDescription::srgb();
+    linear_desc.tf = TransferFunction::Named(tf::EXT_LINEAR);
+    let linear_color = Arc::new(SurfaceColor {
+        description: Some((
+            DescriptionRecord::new(linear_desc, false),
+            RenderIntent::Relative,
+        )),
+        alpha: AlphaMode::PremultipliedElectrical,
+        ycbcr: None,
+    });
+    let (lin_px, converted, copy_calls) = render_graded_client(
+        &composer,
+        &target,
+        black,
+        shm_solid_client(10, 1, [64, 128, 0, 255], Some(linear_color), None),
+    );
+    assert_eq!(converted, 0, "linear SurfaceTransform must not convert via GLES");
+    assert_eq!(copy_calls, 0);
+    let exp_r = ((64.0f32 / 255.0).powf(1.0 / 2.2) * 255.0).round() as u8;
+    let exp_g = ((128.0f32 / 255.0).powf(1.0 / 2.2) * 255.0).round() as u8;
+    assert!(
+        lin_px[0].abs_diff(exp_r) <= 2 && lin_px[1].abs_diff(exp_g) <= 2 && lin_px[2] <= 1,
+        "linear->sRGB got {lin_px:?}, expected ~[{exp_r}, {exp_g}, 0, 255]"
+    );
+
+    // 2. BT.2020 PQ -> sRGB SDR (reference white 203 cd/m^2, PQ code 148/255 ~= 0.5804 -> ~1.0).
+    let pq_color = Arc::new(SurfaceColor {
+        description: Some((
+            DescriptionRecord::new(ImageDescription::windows_bt2100(), false),
+            RenderIntent::Relative,
+        )),
+        alpha: AlphaMode::PremultipliedElectrical,
+        ycbcr: None,
+    });
+    let (pq_white, converted, copy_calls) = render_graded_client(
+        &composer,
+        &target,
+        black,
+        shm_solid_client(11, 1, [148, 148, 148, 255], Some(Arc::clone(&pq_color)), None),
+    );
+    assert_eq!(converted, 0, "PQ BT.2020 SurfaceTransform must not convert via GLES");
+    assert_eq!(copy_calls, 0);
+    assert!(
+        pq_white[0] >= 250 && pq_white[1] >= 250 && pq_white[2] >= 250,
+        "PQ 203-nit white should map to ~255, got {pq_white:?}"
+    );
+
+    // Mid-gray PQ (code 115/255): compare directly against ST 2084 EOTF ->
+    // 10000 / 203 reference white -> gamma 2.2 encode.
+    let (pq_mid, converted, _) = render_graded_client(
+        &composer,
+        &target,
+        black,
+        shm_solid_client(11, 2, [115, 115, 115, 255], Some(pq_color), None),
+    );
+    assert_eq!(converted, 0);
+    let v = 115.0f64 / 255.0;
+    let e = v.powf(1.0 / 78.84375);
+    let pq_nits = ((e - 0.8359375).max(0.0) / (18.8515625 - 18.6875 * e))
+        .powf(1.0 / 0.1593017578125)
+        * 10_000.0;
+    let exp_pq_mid = ((pq_nits / 203.0).clamp(0.0, 1.0).powf(1.0 / 2.2) * 255.0).round() as u8;
+    assert!(
+        pq_mid[0].abs_diff(exp_pq_mid) <= 2
+            && pq_mid[0].abs_diff(pq_mid[1]) <= 1
+            && pq_mid[1].abs_diff(pq_mid[2]) <= 1,
+        "PQ mid-gray got {pq_mid:?}, expected ~[{exp_pq_mid}, {exp_pq_mid}, {exp_pq_mid}, 255]"
+    );
+
+    // 3. PremultipliedOptical (no explicit description, alpha premultiplied in linear light):
+    // input [64, 0, 0, 128] -> linear 0.251^2.2 / 0.502 -> gamma 2.2 -> premul * 0.502 ~= 44.
+    let optical_color = Arc::new(SurfaceColor {
+        description: None,
+        alpha: AlphaMode::PremultipliedOptical,
+        ycbcr: None,
+    });
+    let (opt_px, converted, copy_calls) = render_graded_client(
+        &composer,
+        &target,
+        black,
+        shm_solid_client(12, 1, [64, 0, 0, 128], Some(optical_color), None),
+    );
+    assert_eq!(converted, 0, "PremultipliedOptical must not convert via GLES");
+    assert_eq!(copy_calls, 0);
+    let a = 128.0f32 / 255.0;
+    let linear = (64.0f32 / 255.0).powf(2.2) / a;
+    let exp_opt = (linear.powf(1.0 / 2.2) * a * 255.0).round() as u8;
+    assert!(
+        opt_px[0].abs_diff(exp_opt) <= 2 && opt_px[1] <= 1 && opt_px[2] <= 1,
+        "PremultipliedOptical got {opt_px:?}, expected ~[{exp_opt}, 0, 0, 255]"
+    );
+}
+
+/// App 3D look LUT combined with `SurfaceTransform` and `AlphaMode::Straight`
+/// evaluates natively in Stagecraft Vulkan with zero GLES conversions.
+#[test]
+#[ignore = "needs a GPU"]
+fn combined_surface_transform_straight_alpha_and_look_without_conversion() {
+    use denial_color::color_space::{
+        AlphaMode, DescriptionRecord, ImageDescription, RenderIntent, SurfaceColor,
+        TransferFunction, tf,
+    };
+    use denial_color::output_color::Lut;
+
+    let (composer, target) = composer_with_target();
+    let black = [0, 0, 0, 255];
+
+    // 2x2x2 inverting look LUT (red fastest).
+    let mut texels = Vec::new();
+    for b in 0..2 {
+        for g in 0..2 {
+            for r in 0..2 {
+                texels.extend([1.0 - r as f32, 1.0 - g as f32, 1.0 - b as f32, 1.0]);
+            }
+        }
+    }
+    let look = Arc::new(Lut {
+        title: Some("invert".to_owned()),
+        size: 2,
+        texels,
+    });
+
+    let mut linear_desc = ImageDescription::srgb();
+    linear_desc.tf = TransferFunction::Named(tf::EXT_LINEAR);
+    let color = Arc::new(SurfaceColor {
+        description: Some((
+            DescriptionRecord::new(linear_desc, false),
+            RenderIntent::Relative,
+        )),
+        alpha: AlphaMode::Straight,
+        ycbcr: None,
+    });
+
+    // Straight linear red 64/255 at half alpha 128/255:
+    // 1. Straight RGB = (0.251, 0, 0) (not divided by alpha)
+    // 2. Linear -> gamma 2.2 = (0.251^(1/2.2), 0, 0) ~= (0.533, 0, 0)
+    // 3. Invert look LUT = (1 - 0.533, 1, 1) ~= (0.467, 1, 1)
+    // 4. Premultiply by alpha 128/255 ~= 0.502 -> (~60, ~128, ~128) over black.
+    let (px, converted, copy_calls) = render_graded_client(
+        &composer,
+        &target,
+        black,
+        shm_solid_client(20, 1, [64, 0, 0, 128], Some(color), Some(look)),
+    );
+    assert_eq!(converted, 0, "combined transform+straight+look must not convert via GLES");
+    assert_eq!(copy_calls, 0);
+
+    let a = 128.0f32 / 255.0;
+    let encoded_r = (64.0f32 / 255.0).powf(1.0 / 2.2);
+    let exp_r = ((1.0 - encoded_r) * a * 255.0).round() as u8;
+    let exp_gb = (a * 255.0).round() as u8;
+    assert!(
+        px[0].abs_diff(exp_r) <= 2 && px[1].abs_diff(exp_gb) <= 2 && px[2].abs_diff(exp_gb) <= 2,
+        "combined grade got {px:?}, expected ~[{exp_r}, {exp_gb}, {exp_gb}, 255]"
     );
 }

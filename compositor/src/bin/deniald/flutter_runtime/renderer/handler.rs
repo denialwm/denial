@@ -877,6 +877,15 @@ impl FlutterGlHandler {
         !lock(&self.ready_frames).is_empty() || !lock(&self.completed_noop_renders).is_empty()
     }
 
+    pub(in crate::flutter_runtime) fn has_ready_frame_for(&self, output: OutputId) -> bool {
+        lock(&self.ready_frames)
+            .iter()
+            .any(|frame| frame.output_id == output)
+            || lock(&self.completed_noop_renders)
+                .iter()
+                .any(|(candidate, _)| *candidate == output)
+    }
+
     pub(in crate::flutter_runtime) fn publish_output(
         &self,
         output: &ReadyOutputFrame,
@@ -1105,6 +1114,113 @@ impl FlutterGlHandler {
             .get(&texture_id)?
             .current
             .clone()
+    }
+
+    pub(in crate::flutter_runtime) fn capture_direct_bypass_baseline(
+        &self,
+        direct: &denial_stagecraft::plane_candidates::Direct,
+        metadata_revision: u64,
+    ) -> Option<DirectBypassBaseline> {
+        // Only pure direct scanout or a deterministic transparent overlay that
+        // does not depend on the cover's pixels can bypass Flutter.
+        if direct.overlay.is_some() && (!direct.transparent || direct.key.is_none()) {
+            return None;
+        }
+        if direct.buffer.dmabuf.y_inverted() {
+            return None;
+        }
+        let guard = direct.buffer.guard.as_ref()?;
+        if guard.owned_native().is_some() {
+            return None;
+        }
+        let latch = guard.latch();
+        let matched = {
+            let sources = lock(&self.external_texture_sources);
+            let mut found = None;
+            for (&texture_id, slot) in sources.iter() {
+                let Some((source, presentation, layer)) =
+                    slot.match_direct_source(&direct.buffer.dmabuf, latch)
+                else {
+                    continue;
+                };
+                if found.is_some() {
+                    // Require a unique owning texture slot.
+                    return None;
+                }
+                found = Some((texture_id, source.clone(), presentation, layer));
+            }
+            found?
+        };
+        let (texture_id, source, presentation, layer) = matched;
+        if self.composer_grade(texture_id, &source).is_some() {
+            return None;
+        }
+        let mut dependents = vec![texture_id];
+        self.expand_native_texture_changes(&mut dependents);
+        let merged_texture_id = match dependents.as_slice() {
+            [single] if *single == texture_id => None,
+            [first, second] if *first == texture_id => Some(*second),
+            _ => return None,
+        };
+        let ExternalTextureSource::Dmabuf {
+            dmabuf,
+            color,
+            opaque,
+            ..
+        } = source
+        else {
+            return None;
+        };
+        Some(DirectBypassBaseline {
+            texture_id,
+            merged_texture_id,
+            metadata_revision,
+            format: AllocatorBuffer::format(&dmabuf),
+            size: (dmabuf.width(), dmabuf.height()),
+            presentation,
+            layer,
+            color,
+            opaque,
+            desktop_lut_generation: crate::output_color::desktop_lut_generation(),
+            desktop_look_present: crate::output_color::desktop_look_present(),
+            correction_enabled: crate::output_color::correction_enabled(),
+            hdr_generation: crate::output_color::hdr_generation(),
+            scene_encoding: crate::output_color::scene_encoding(),
+        })
+    }
+
+    pub(in crate::flutter_runtime) fn try_consume_direct_bypass(
+        &self,
+        baseline: &DirectBypassBaseline,
+        output_interval: Duration,
+    ) -> Option<DirectBypassCandidate> {
+        if !baseline.color_state_unchanged() || self.app_look(baseline.texture_id).is_some() {
+            return None;
+        }
+        let mut dependents = vec![baseline.texture_id];
+        self.expand_native_texture_changes(&mut dependents);
+        let dependents_match = match (baseline.merged_texture_id, dependents.as_slice()) {
+            (None, [single]) => *single == baseline.texture_id,
+            (Some(merged), [first, second]) => {
+                *first == baseline.texture_id
+                    && *second == merged
+                    && self.uses_native_window_texture(merged)
+            }
+            _ => false,
+        };
+        if !dependents_match {
+            return None;
+        }
+        let (candidate, more_queued) = {
+            let mut sources = lock(&self.external_texture_sources);
+            sources
+                .get_mut(&baseline.texture_id)?
+                .try_consume_bypass(baseline, output_interval)?
+        };
+        if more_queued {
+            self.note_sampled_queued_textures([baseline.texture_id]);
+        }
+        Some(candidate)
     }
 
     pub(in crate::flutter_runtime) fn mark_external_texture_sampled(

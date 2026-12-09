@@ -27,7 +27,7 @@ use std::{
 
 use super::material::{self, Frost};
 use super::memory_ledger::{self, MemoryLedger};
-use super::record::{ClipRecord, Draw, FrostPlan, Glass, GradStop, Shape, TexQuad};
+use super::record::{ClipRecord, ColorGrade, Draw, FrostPlan, Glass, GradStop, Shape, TexQuad};
 use super::shell_queue;
 
 type Result<T> = std::result::Result<T, String>;
@@ -1241,8 +1241,8 @@ impl GpuInner {
     fn create_objects(&mut self) -> Result<()> {
         let stages = vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT;
         // Draws, glass records, clips, path clip edges, direct-draw shapes,
-        // gradient stops, direct-draw textured quads.
-        let draws: [_; 7] = std::array::from_fn(|binding| {
+        // gradient stops, direct-draw textured quads, client color grades.
+        let draws: [_; 8] = std::array::from_fn(|binding| {
             vk::DescriptorSetLayoutBinding::default()
                 .binding(binding as u32)
                 .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
@@ -1346,7 +1346,7 @@ impl GpuInner {
                 .map_err(|e| vk_error("command pool", e))?;
             let sizes = [vk::DescriptorPoolSize::default()
                 .ty(vk::DescriptorType::STORAGE_BUFFER)
-                .descriptor_count(7 * MAX_FRAMES as u32)];
+                .descriptor_count(8 * MAX_FRAMES as u32)];
             self.descriptor_pool = d
                 .create_descriptor_pool(
                     &vk::DescriptorPoolCreateInfo::default()
@@ -1825,6 +1825,7 @@ impl Gpu {
 
     /// Whether a frame's record buffer can hold these records: each region
     /// must fit one storage descriptor.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn records_fit(
         &self,
         draws: usize,
@@ -1834,6 +1835,7 @@ impl Gpu {
         shapes: usize,
         grad_stops: usize,
         tex_quads: usize,
+        grades: usize,
     ) -> bool {
         Records::default()
             .grown(Records {
@@ -1844,6 +1846,7 @@ impl Gpu {
                 shapes,
                 grad_stops,
                 tex_quads,
+                grades,
             })
             .ranges()
             .iter()
@@ -3089,6 +3092,7 @@ struct Records {
     shapes: usize,
     grad_stops: usize,
     tex_quads: usize,
+    grades: usize,
 }
 
 /// A path clip edge: x0, y0, x1, y1 in its clip's space.
@@ -3103,7 +3107,7 @@ const _: () = {
 };
 
 impl Records {
-    const SIZES: [usize; 7] = [
+    const SIZES: [usize; 8] = [
         std::mem::size_of::<Draw>(),
         std::mem::size_of::<Glass>(),
         std::mem::size_of::<ClipRecord>(),
@@ -3111,9 +3115,10 @@ impl Records {
         std::mem::size_of::<Shape>(),
         std::mem::size_of::<GradStop>(),
         std::mem::size_of::<TexQuad>(),
+        std::mem::size_of::<ColorGrade>(),
     ];
 
-    fn counts(self) -> [usize; 7] {
+    fn counts(self) -> [usize; 8] {
         [
             self.draws,
             self.glasses,
@@ -3122,11 +3127,12 @@ impl Records {
             self.shapes,
             self.grad_stops,
             self.tex_quads,
+            self.grades,
         ]
     }
 
     fn from_counts(
-        [draws, glasses, clips, edges, shapes, grad_stops, tex_quads]: [usize; 7],
+        [draws, glasses, clips, edges, shapes, grad_stops, tex_quads, grades]: [usize; 8],
     ) -> Self {
         Self {
             draws,
@@ -3136,6 +3142,7 @@ impl Records {
             shapes,
             grad_stops,
             tex_quads,
+            grades,
         }
     }
 
@@ -3156,8 +3163,9 @@ impl Records {
     }
 
     /// Each region's byte offset and length: draws, glass records, clips,
-    /// edges, direct-draw shapes, gradient stops, direct-draw textured quads.
-    fn ranges(self) -> [(u64, u64); 7] {
+    /// edges, direct-draw shapes, gradient stops, direct-draw textured quads,
+    /// client color grades.
+    fn ranges(self) -> [(u64, u64); 8] {
         let counts = self.counts();
         let mut offset = 0u64;
         std::array::from_fn(|i| {
@@ -3578,7 +3586,7 @@ impl Frame {
                 )
                 .map_err(|e| vk_error("draw descriptor set", e))?[0];
         }
-        frame.reserve(Records::from_counts([1; 7]))?;
+        frame.reserve(Records::from_counts([1; 8]))?;
         if gpu.timing.is_some() {
             // SAFETY: a query pool on the live device; Drop destroys it.
             frame.queries = unsafe {
@@ -3767,7 +3775,7 @@ impl Frame {
                 .offset(offset)
                 .range(range)]
         });
-        let writes: [_; 7] = std::array::from_fn(|binding| {
+        let writes: [_; 8] = std::array::from_fn(|binding| {
             vk::WriteDescriptorSet::default()
                 .dst_set(self.draws_set)
                 .dst_binding(binding as u32)
@@ -3853,6 +3861,7 @@ impl Frame {
             &[],
             &[],
             &[],
+            &[],
             [[0.0; 4]; 2],
             merges,
             steps,
@@ -3880,6 +3889,7 @@ impl Frame {
         shapes: &[Shape],
         grad_stops: &[GradStop],
         tex_quads: &[TexQuad],
+        grades: &[ColorGrade],
         direct_ndc: [[f32; 4]; 2],
         merges: &[Merge],
         steps: &[Step],
@@ -3973,6 +3983,7 @@ impl Frame {
             shapes,
             grad_stops,
             tex_quads,
+            grades,
             direct_ndc,
         };
         self.reserve(scene.records())?;
@@ -4028,8 +4039,16 @@ impl Frame {
         // SAFETY: each region of the mapping starts on a 256-byte boundary,
         // holds at least these records (reserve), and no pending work reads it.
         unsafe {
-            let [draw_at, glass_at, clip_at, edge_at, shape_at, grad_at, tex_at] =
-                self.records.ranges().map(|(offset, _)| offset);
+            let [
+                draw_at,
+                glass_at,
+                clip_at,
+                edge_at,
+                shape_at,
+                grad_at,
+                tex_at,
+                grade_at,
+            ] = self.records.ranges().map(|(offset, _)| offset);
             copy_records(self.draws.mapped, draw_at, scene.draws);
             copy_records(self.draws.mapped, glass_at, scene.glasses);
             copy_records(self.draws.mapped, clip_at, scene.clips);
@@ -4037,6 +4056,7 @@ impl Frame {
             copy_records(self.draws.mapped, shape_at, scene.shapes);
             copy_records(self.draws.mapped, grad_at, scene.grad_stops);
             copy_records(self.draws.mapped, tex_at, scene.tex_quads);
+            copy_records(self.draws.mapped, grade_at, scene.grades);
         }
         let gpu = Arc::clone(&self.gpu);
         let d = &gpu.device;
@@ -4768,6 +4788,7 @@ struct SubmitScene<'a> {
     shapes: &'a [Shape],
     grad_stops: &'a [GradStop],
     tex_quads: &'a [TexQuad],
+    grades: &'a [ColorGrade],
     direct_ndc: [[f32; 4]; 2],
 }
 
@@ -4781,6 +4802,7 @@ impl SubmitScene<'_> {
             shapes: self.shapes.len(),
             grad_stops: self.grad_stops.len(),
             tex_quads: self.tex_quads.len(),
+            grades: self.grades.len(),
         }
     }
 }

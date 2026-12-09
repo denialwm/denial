@@ -299,6 +299,7 @@ struct Session<'a, 'event_loop> {
     events: RuntimeState,
     scheduler: output_scheduler::OutputScheduler,
     frame_scheduler: frame_scheduler::FrameScheduler,
+    bypass_tracker: frames::DirectBypassTracker,
     volition_events: output_scheduler::VolitionEvents,
     worker_wake: Arc<std::sync::atomic::AtomicBool>,
     screenshot_manager: Option<screenshot::ScreenshotManager>,
@@ -324,6 +325,8 @@ struct Session<'a, 'event_loop> {
     delivered_vsyncs: u64,
     /// Page flips presented by schedulers that were since replaced.
     retired_output_flips: u64,
+    /// Zero-engine direct-scanout bypass frames published by replaced schedulers.
+    retired_direct_bypass_frames: u64,
 }
 
 impl Session<'_, '_> {
@@ -333,6 +336,9 @@ impl Session<'_, '_> {
         self.retired_output_flips = self
             .retired_output_flips
             .saturating_add(self.scheduler.presented_frames());
+        self.retired_direct_bypass_frames = self
+            .retired_direct_bypass_frames
+            .saturating_add(self.scheduler.direct_bypass_frames());
         (self.scheduler, self.frame_scheduler) = create_frame_schedulers(
             self.drm,
             &self.volition_events,
@@ -341,6 +347,7 @@ impl Session<'_, '_> {
             self.flutter,
             &mut self.events,
         )?;
+        self.bypass_tracker.reset();
         Ok(())
     }
 
@@ -750,7 +757,11 @@ impl Session<'_, '_> {
                 &self.events,
                 &cursor_demand,
             );
-            collect_flutter_output_damage(self.flutter, &mut self.frame_scheduler);
+            frames::collect_flutter_output_damage_tracked(
+                self.flutter,
+                &mut self.frame_scheduler,
+                &mut self.bypass_tracker,
+            );
             if dispatch_when_background_slice_expires(
                 background_started,
                 self.event_loop,
@@ -1180,6 +1191,7 @@ pub(super) fn run_flutter_event_loop(
         events,
         scheduler,
         frame_scheduler,
+        bypass_tracker: frames::DirectBypassTracker::default(),
         volition_events,
         worker_wake,
         screenshot_manager,
@@ -1204,6 +1216,7 @@ pub(super) fn run_flutter_event_loop(
         raster_frames: 0,
         delivered_vsyncs: 0,
         retired_output_flips: 0,
+        retired_direct_bypass_frames: 0,
     };
     session.run()?;
     // A real login session hands KMS ownership back to its display manager.
@@ -1217,8 +1230,12 @@ pub(super) fn run_flutter_event_loop(
     let output_page_flips = session
         .retired_output_flips
         .saturating_add(session.scheduler.presented_frames());
+    let direct_bypass_frames = session
+        .retired_direct_bypass_frames
+        .saturating_add(session.scheduler.direct_bypass_frames());
     info!(
         raster_frames = session.raster_frames,
+        direct_bypass_frames,
         output_page_flips,
         delivered_vsyncs = session.delivered_vsyncs,
         elapsed_ms = elapsed.as_secs_f64() * 1_000.0,

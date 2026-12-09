@@ -342,6 +342,8 @@ pub struct Staged {
     grad_stops: Vec<record::GradStop>,
     /// Direct-drawn textured quad records (`Step::TexQuads`).
     tex_quads: Vec<record::TexQuad>,
+    /// Native Vulkan client color grades (`window.glsl` binding 7).
+    grades: Vec<record::ColorGrade>,
     /// Scene-to-NDC affine transform rows for direct-draw pipelines.
     direct_ndc: [[f32; 4]; 2],
     steps: Vec<Step>,
@@ -436,6 +438,7 @@ impl Staged {
             shapes,
             grad_stops,
             tex_quads,
+            grades,
             direct_ndc,
             steps,
             backdrop_tokens,
@@ -480,6 +483,7 @@ impl Staged {
         shapes.clear();
         grad_stops.clear();
         tex_quads.clear();
+        grades.clear();
         *direct_ndc = Default::default();
         steps.clear();
         backdrop_tokens.clear();
@@ -2217,6 +2221,7 @@ impl SceneComposer {
             &staged.shapes,
             &staged.grad_stops,
             &staged.tex_quads,
+            &staged.grades,
             staged.direct_ndc,
             &staged.merges,
             &staged.steps,
@@ -3584,21 +3589,54 @@ impl Client {
         matches!(self, Self::Image { .. })
     }
 
+    /// Native Vulkan color grade this client requires when sampled directly.
+    /// `Client::Converted` was already graded by GLES.
+    fn color_grade(&self) -> record::ClientGrade {
+        match self {
+            Self::Image { sampled, look, .. } => {
+                let color = sampled.source.color();
+                let transform = color.as_deref().and_then(|color| {
+                    color.transform(denial_color::output_color::scene_encoding())
+                });
+                let alpha = color
+                    .as_deref()
+                    .map_or_else(Default::default, |color| color.alpha);
+                record::ClientGrade::from_parts(transform, alpha, look.is_some())
+            }
+            Self::Merged { look, .. } => record::ClientGrade::from_parts(
+                None,
+                denial_color::color_space::AlphaMode::PremultipliedElectrical,
+                look.is_some(),
+            ),
+            Self::Missing | Self::Omitted(_) | Self::Converted { .. } => record::ClientGrade::None,
+        }
+    }
+
     /// What the client's image holds: equal values, equal pixels.
     fn content(&self) -> u64 {
         let mut content = record::FastHasher::new();
         match self {
             Self::Missing | Self::Omitted(_) => {}
-            Self::Image { sampled, .. } | Self::Converted { sampled, .. } => {
+            Self::Image { sampled, look, .. } => {
+                sampled.hash_content(&mut content);
+                self.color_grade().hash_into(&mut content);
+                if let Some(look) = look {
+                    content.write_usize(Arc::as_ptr(look) as usize);
+                }
+            }
+            Self::Converted { sampled, .. } => {
                 sampled.hash_content(&mut content);
             }
-            Self::Merged { merged, .. } => {
+            Self::Merged { merged, look, .. } => {
                 for layer in &merged.layers {
                     layer.sampled.hash_content(&mut content);
                     let values = layer.quad.iter().chain(layer.uv.iter().flatten());
                     for value in values.chain(&layer.limits).chain([&layer.opacity]) {
                         content.write_u32(value.to_bits());
                     }
+                }
+                if let Some(look) = look {
+                    content.write_usize(Arc::as_ptr(look) as usize);
                 }
             }
         }
@@ -3639,6 +3677,7 @@ struct ResolvedClient {
     size: (u32, u32),
     placement: Placement,
     look: Option<Arc<Lut>>,
+    grade: record::ClientGrade,
     /// Its pixels hide what lies under them.
     opaque: bool,
     /// A native window drawn from its layers: their images and where each
@@ -4061,13 +4100,15 @@ impl SceneComposer {
         resolve: &mut dyn Resolve,
     ) -> Result<Option<ResolvedClient>, Decline> {
         let declared_opaque = client.declared_opaque();
-        let whole = |image: Arc<Image>, placement, look| {
+        let grade = client.color_grade();
+        let whole = |image: Arc<Image>, placement, look, grade| {
             Some(ResolvedClient {
                 size: image.size,
                 opaque: image.opaque || declared_opaque,
                 image,
                 placement,
                 look,
+                grade,
                 layers: None,
             })
         };
@@ -4082,14 +4123,14 @@ impl SceneComposer {
                 match self.client_image(state, &mut staged.uploads, &sampled, resolve, true)? {
                     Resolved::Read(image) => {
                         staged.clients.push(sampled);
-                        Ok(whole(image, placement, look))
+                        Ok(whole(image, placement, look, grade))
                     }
                     // GLES read it; the pool holds the buffer until a
                     // present follows that read.
                     Resolved::Copied(image) => {
                         staged.converted += 1;
                         staged.credits.push(sampled);
-                        Ok(whole(image, placement, look))
+                        Ok(whole(image, placement, look, grade))
                     }
                     Resolved::Unreadable => {
                         staged.omitted.push(sampled);
@@ -4110,7 +4151,7 @@ impl SceneComposer {
                 resolved_once(staged, &sampled)?;
                 staged.converted += 1;
                 staged.credits.push(sampled);
-                Ok(whole(image, placement, None))
+                Ok(whole(image, placement, None, record::ClientGrade::None))
             }
             Client::Merged {
                 placement,
@@ -4119,11 +4160,11 @@ impl SceneComposer {
             } => {
                 if self.gpu.layered() && merged.layerable(&placement) {
                     return self
-                        .layered_client(state, staged, merged, placement, look, resolve)
+                        .layered_client(state, staged, merged, placement, look, grade, resolve)
                         .map(Some);
                 }
                 let image = self.merged_image(state, staged, merge_keys, merged, resolve)?;
-                Ok(whole(image, placement, look))
+                Ok(whole(image, placement, look, grade))
             }
         }
     }
@@ -4158,6 +4199,7 @@ impl SceneComposer {
     /// A native window drawn from its layers: each layer's own image, which
     /// one draw samples where a merged image would hold it. Nothing is
     /// copied.
+    #[allow(clippy::too_many_arguments)]
     fn layered_client(
         &self,
         state: &mut State,
@@ -4165,6 +4207,7 @@ impl SceneComposer {
         merged: MergedClient,
         placement: Placement,
         look: Option<Arc<Lut>>,
+        grade: record::ClientGrade,
         resolve: &mut dyn Resolve,
     ) -> Result<ResolvedClient, Decline> {
         // A merged image of the window is not shown again.
@@ -4208,6 +4251,7 @@ impl SceneComposer {
             size: merged.size,
             placement,
             look,
+            grade,
             opaque,
             layers: Some((images, layers)),
         })
@@ -4538,7 +4582,8 @@ impl SceneComposer {
                         let client = resolve.client(*texture_id, *bounds)?;
                         let content = client.content();
                         let tracked = client.damage_tracked();
-                        let plane = observing
+                        let has_grade = !client.color_grade().is_none();
+                        let plane = (observing && !has_grade)
                             .then(|| plane_candidates::source(&client))
                             .flatten();
                         let Some(mut client) = self.resolved_image(
@@ -4562,7 +4607,7 @@ impl SceneComposer {
                             client.size,
                         )
                         .ok_or("texture transform")?
-                        .with_look(client.look.is_some());
+                        .with_grade(client.grade, &mut staged.grades);
                         let layers = client.layer(&mut draw, &mut staged.draws)?;
                         let image = client.image;
                         let cover = staged.note_cover(&draw, (width, height), || {
@@ -4630,7 +4675,8 @@ impl SceneComposer {
                         let client = resolve.client(*texture_id, *texture_bounds)?;
                         let content = client.content();
                         let tracked = client.damage_tracked();
-                        let plane = observing
+                        let has_grade = !client.color_grade().is_none();
+                        let plane = (observing && !has_grade)
                             .then(|| plane_candidates::source(&client))
                             .flatten();
                         let mut client = self.resolved_image(
@@ -4641,6 +4687,9 @@ impl SceneComposer {
                             resolve,
                         )?;
                         let look = client.as_mut().and_then(|client| client.look.take());
+                        let grade = client
+                            .as_ref()
+                            .map_or(record::ClientGrade::None, |client| client.grade);
                         let look_image = self.look_image(&state, &mut staged, look.as_ref())?;
                         let mut draw = record::window(
                             local,
@@ -4654,7 +4703,7 @@ impl SceneComposer {
                                 .map(|client| (&client.placement, client.size)),
                         )
                         .ok_or("window transform")?
-                        .with_look(look.is_some());
+                        .with_grade(grade, &mut staged.grades);
                         let layers = match &mut client {
                             Some(client) => client.layer(&mut draw, &mut staged.draws)?,
                             None => None,
@@ -4880,6 +4929,7 @@ impl SceneComposer {
                 staged.shapes.len(),
                 staged.grad_stops.len(),
                 staged.tex_quads.len(),
+                staged.grades.len(),
             ) {
                 return Err("records exceed a storage buffer");
             }

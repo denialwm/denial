@@ -400,10 +400,30 @@ impl FlutterGlHandler {
 }
 
 impl FlutterGlHandler {
+    /// Lazily binds the raster EGL context on the calling thread when a GLES
+    /// fallback path (client conversion, scanout blit, retired GL binding
+    /// cleanup, or GLES fencing) actually needs it.
+    pub(super) fn ensure_render_context_current(&self) -> bool {
+        lock(&self.render_context).make_current()
+    }
+
     /// Fences the raster context's work for this present. On failure the
     /// frame's samples are finished and released and the runtime is told.
     fn present_gles_fence(&self) -> Option<OwnedFd> {
-        let context = lock(&self.render_context);
+        let mut context = lock(&self.render_context);
+        if !context.make_current() {
+            drop(context);
+            let reason = "could not bind raster EGL context for Flutter native fence".to_owned();
+            error!("{reason}");
+            self.gles_finish();
+            let sampled = self.seal_sampled_buffers();
+            let _ = self.publish_sampled_buffer_release(None, sampled);
+            let _ = self.events.send(RuntimeEvent::FatalRender {
+                generation: self.generation,
+                reason,
+            });
+            return None;
+        }
         // The fence also follows the composer's submissions.
         self.gles_catch_up_on(context.context.display());
         let created_fence = {
@@ -483,7 +503,16 @@ impl OpenGlHandler for FlutterGlHandler {
             self.render_audit.as_ref(),
             RenderAuditStage::ContextMakeCurrent,
         );
-        let current = lock(&self.render_context).make_current();
+        // Under Stagecraft Vulkan (`FlutterRendererType_kVulkan`), Impeller
+        // Vulkan never calls OpenGL on the raster thread; `denial_begin_frame`
+        // only marks the start of a raster pass. Defer binding `render_context`
+        // until an actual GLES fallback path (conversion, scanout blit, or
+        // GLES fencing) runs, so pure-Vulkan frames issue zero EGL calls.
+        let current = if self.scene_composer.is_some() {
+            true
+        } else {
+            lock(&self.render_context).make_current()
+        };
         if current {
             self.collect_gpu_timings();
         }
@@ -890,7 +919,11 @@ impl OpenGlHandler for FlutterGlHandler {
                 // otherwise unused root SurfaceFrame. A frame the composer
                 // did not draw ends here too: what earlier attempts left to
                 // the composer is released, or retries would pile it up.
-                self.composer_reap();
+                if lock(&self.render_context).context.is_current() {
+                    self.composer_reap();
+                } else {
+                    self.composer_reap_vulkan();
+                }
                 return true;
             }
             error!(
@@ -927,8 +960,19 @@ impl OpenGlHandler for FlutterGlHandler {
                     self.render_audit.as_ref(),
                     RenderAuditStage::PresentRetire,
                 );
-                self.destroy_retired_external_bindings();
-                self.composer_reap();
+                if self
+                    .retired_external_bindings
+                    .pending
+                    .load(Ordering::Relaxed)
+                    && self.ensure_render_context_current()
+                {
+                    self.destroy_retired_external_bindings();
+                }
+                if lock(&self.render_context).context.is_current() {
+                    self.composer_reap();
+                } else {
+                    self.composer_reap_vulkan();
+                }
             }
             // A staged scene is drawn by Vulkan; the engine rendered nothing
             // into this buffer.
@@ -998,6 +1042,7 @@ impl OpenGlHandler for FlutterGlHandler {
                 None => frame,
             };
             if composed.is_none()
+                && self.scene_composer.is_none()
                 && let Some(gpu_timing) = &self.gpu_timing
             {
                 let _stage = RenderAuditCallbackTimer::new(
@@ -1026,12 +1071,18 @@ impl OpenGlHandler for FlutterGlHandler {
                         self.render_audit.as_ref(),
                         RenderAuditStage::PresentBlit,
                     );
-                    self.blit_to_scanout(framebuffer, frame.buffer_damage)
+                    if needs_blit && !self.ensure_render_context_current() {
+                        None
+                    } else {
+                        self.blit_to_scanout(framebuffer, frame.buffer_damage)
+                    }
                 };
                 let Some(area) = area else {
                     // Vulkan may still read what this transaction sampled.
                     self.composer_wait_idle();
-                    if let Some(gpu_timing) = &self.gpu_timing {
+                    if self.scene_composer.is_none()
+                        && let Some(gpu_timing) = &self.gpu_timing
+                    {
                         let _stage = RenderAuditCallbackTimer::new(
                             self.render_audit.as_ref(),
                             RenderAuditStage::PresentGpuMarkers,
@@ -1052,6 +1103,7 @@ impl OpenGlHandler for FlutterGlHandler {
             };
             let used_composer = composed.is_some();
             if !used_composer
+                && self.scene_composer.is_none()
                 && let Some(gpu_timing) = &self.gpu_timing
             {
                 let _stage = RenderAuditCallbackTimer::new(
@@ -1505,6 +1557,9 @@ impl FlutterGlHandler {
         let Some(gpu_timing) = &self.gpu_timing else {
             return;
         };
+        if !lock(&self.render_context).context.is_current() {
+            return;
+        }
         let update = lock(gpu_timing).poll();
         if let Some(audit) = &self.render_audit {
             let completed = update

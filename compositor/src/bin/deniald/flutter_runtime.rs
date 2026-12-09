@@ -31,7 +31,7 @@ use denial_flutter_engine::{
 };
 use sha2::{Digest, Sha256};
 use smithay::backend::allocator::dmabuf::{Dmabuf, WeakDmabuf};
-use smithay::backend::allocator::{Buffer as AllocatorBuffer, Fourcc, Modifier};
+use smithay::backend::allocator::{Buffer as AllocatorBuffer, Format, Fourcc, Modifier};
 use smithay::backend::egl::display::EGLDisplayHandle;
 use smithay::backend::egl::fence::EGLFence;
 use smithay::backend::egl::{EGLContext, ffi as egl_ffi, get_proc_address};
@@ -657,6 +657,74 @@ fn encode_key_event(event: KeyboardRecord, output: &mut Vec<u8>) {
     }
 }
 
+/// Snapshot of the exact plane and source contract established when Flutter
+/// and Stagecraft last produced a `Direct` frame for an output.
+///
+/// Holds no `Dmabuf` or `ExternalBufferGuard`, so retaining it never pins a
+/// client's swapchain buffer.
+#[derive(Clone, Debug)]
+pub(crate) struct DirectBypassBaseline {
+    pub(crate) texture_id: i64,
+    pub(crate) merged_texture_id: Option<i64>,
+    pub(crate) metadata_revision: u64,
+    pub(in crate::flutter_runtime) format: Format,
+    pub(in crate::flutter_runtime) size: (u32, u32),
+    pub(in crate::flutter_runtime) presentation: denial_flutter_engine::ExternalTexturePresentation,
+    pub(in crate::flutter_runtime) layer: Option<renderer::native_window::LayerPlacement>,
+    pub(in crate::flutter_runtime) color: Option<Arc<crate::color_space::SurfaceColor>>,
+    pub(in crate::flutter_runtime) opaque: bool,
+    pub(in crate::flutter_runtime) desktop_lut_generation: u64,
+    pub(in crate::flutter_runtime) desktop_look_present: bool,
+    pub(in crate::flutter_runtime) correction_enabled: bool,
+    pub(in crate::flutter_runtime) hdr_generation: u64,
+    pub(in crate::flutter_runtime) scene_encoding: crate::color_space::SceneEncoding,
+}
+
+impl DirectBypassBaseline {
+    pub(crate) fn allows_dirty_texture(&self, texture_id: i64) -> bool {
+        texture_id == self.texture_id || self.merged_texture_id == Some(texture_id)
+    }
+
+    pub(in crate::flutter_runtime) fn color_state_unchanged(&self) -> bool {
+        crate::output_color::desktop_lut_generation() == self.desktop_lut_generation
+            && crate::output_color::desktop_look_present() == self.desktop_look_present
+            && crate::output_color::correction_enabled() == self.correction_enabled
+            && crate::output_color::hdr_generation() == self.hdr_generation
+            && crate::output_color::scene_encoding() == self.scene_encoding
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test(texture_id: i64, merged_texture_id: Option<i64>) -> Self {
+        Self {
+            texture_id,
+            merged_texture_id,
+            metadata_revision: 5,
+            format: Format {
+                code: Fourcc::Argb8888,
+                modifier: Modifier::Linear,
+            },
+            size: (1920, 1080),
+            presentation: denial_flutter_engine::ExternalTexturePresentation::default(),
+            layer: None,
+            color: None,
+            opaque: true,
+            desktop_lut_generation: crate::output_color::desktop_lut_generation(),
+            desktop_look_present: crate::output_color::desktop_look_present(),
+            correction_enabled: crate::output_color::correction_enabled(),
+            hdr_generation: crate::output_color::hdr_generation(),
+            scene_encoding: crate::output_color::scene_encoding(),
+        }
+    }
+}
+
+/// A client DMA-BUF consumed directly from `ExternalTextureSlot` for a
+/// zero-engine direct-scanout page flip.
+pub(crate) struct DirectBypassCandidate {
+    pub(crate) dmabuf: Dmabuf,
+    pub(crate) guard: denial_stagecraft::client_buffer::ExternalBufferGuard,
+    pub(crate) feedback: Option<crate::surface_feedback::SurfaceFeedback>,
+}
+
 impl FlutterRuntime {
     pub(super) fn has_produced_frame(&self) -> bool {
         self.first_frame_received
@@ -674,6 +742,96 @@ impl FlutterRuntime {
 
     pub(super) fn screens_off(&self) -> bool {
         self.outputs_visible == Some(false)
+    }
+
+    pub(super) fn has_pending_vsync(&self) -> bool {
+        self.handler.has_pending_vsync()
+    }
+
+    pub(super) fn is_texture_registered(&self, texture_id: i64) -> bool {
+        self.registered_external_textures.contains(&texture_id)
+    }
+
+    fn texture_exclusive_to_output(&self, texture_id: i64, output: OutputId) -> bool {
+        self.texture_output_membership
+            .get(&texture_id)
+            .is_some_and(|membership| membership.outputs() == [output])
+    }
+
+    /// Inspects pending per-output texture updates (after staging any
+    /// sampled-queued textures) before `collect_flutter_output_damage` drains
+    /// them into `FrameScheduler`.
+    pub(super) fn for_each_output_update(
+        &mut self,
+        mut visit: impl FnMut(OutputId, &BTreeSet<i64>),
+    ) {
+        self.changed_texture_scratch.clear();
+        self.handler
+            .take_sampled_queued_textures(&mut self.changed_texture_scratch);
+        if !self.changed_texture_scratch.is_empty() {
+            self.stage_changed_textures();
+        }
+        for (output, textures) in &self.pending_output_updates {
+            visit(*output, textures);
+        }
+    }
+
+    /// Captures the zero-engine direct-scanout baseline for a newly published
+    /// `Direct` frame when its source texture is uniquely owned by `output`.
+    pub(super) fn capture_direct_bypass_baseline(
+        &self,
+        output: OutputId,
+        direct: &denial_stagecraft::plane_candidates::Direct,
+        metadata_revision: u64,
+    ) -> Option<DirectBypassBaseline> {
+        let baseline = self
+            .handler
+            .capture_direct_bypass_baseline(direct, metadata_revision)?;
+        if !self.registered_external_textures.contains(&baseline.texture_id)
+            || !self.texture_exclusive_to_output(baseline.texture_id, output)
+        {
+            return None;
+        }
+        if let Some(merged_id) = baseline.merged_texture_id
+            && (!self.registered_external_textures.contains(&merged_id)
+                || !self.texture_exclusive_to_output(merged_id, output))
+        {
+            return None;
+        }
+        Some(baseline)
+    }
+
+    /// Attempts to consume a fresh compatible DMA-BUF from `baseline`'s texture
+    /// slot for a zero-engine direct-scanout flip on `output`. Returns `None`
+    /// without mutating the slot if any safety invariant fails.
+    pub(super) fn try_consume_direct_bypass(
+        &self,
+        output: OutputId,
+        baseline: &DirectBypassBaseline,
+        output_interval: Duration,
+    ) -> Option<DirectBypassCandidate> {
+        if self.output_rotation_animation_active()
+            || self.handler.has_pending_vsync()
+            || self
+                .lock_frame_gate
+                .render_token(self.authentication.locked_epoch())
+                != 0
+            || self.fingerprint_scene.render_epoch(output) != 0
+            || !self.handler.output_target_available(output)
+            || self.handler.has_ready_frame_for(output)
+            || !self.registered_external_textures.contains(&baseline.texture_id)
+            || !self.texture_exclusive_to_output(baseline.texture_id, output)
+        {
+            return None;
+        }
+        if let Some(merged_id) = baseline.merged_texture_id
+            && (!self.registered_external_textures.contains(&merged_id)
+                || !self.texture_exclusive_to_output(merged_id, output))
+        {
+            return None;
+        }
+        self.handler
+            .try_consume_direct_bypass(baseline, output_interval)
     }
 }
 

@@ -634,6 +634,7 @@ impl Session<'_, '_> {
             topology,
             scheduler,
             frame_scheduler,
+            bypass_tracker,
             flutter,
             events,
             ..
@@ -667,7 +668,9 @@ impl Session<'_, '_> {
         }
         events.frontend_mut().settings.current_sensor_rotation =
             output_configuration.sensor_rotation;
+        scheduler.clear_direct_bypass_baselines();
         frame_scheduler.reconfigure(scanouts, now);
+        bypass_tracker.mark_all_shell_dirty();
         Ok(())
     }
 

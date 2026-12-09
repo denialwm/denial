@@ -25,8 +25,9 @@ struct Draw {
   vec4 content;
   // Window frame color, premultiplied.
   vec4 frame;
-  // x radius, y opacity, z surface opacity, w 1 when the client has an
-  // app look (window.glsl).
+  // x radius, y opacity, z surface opacity, w color grade mode:
+  // 0.0 ungraded, -1.0 straight alpha only, -2.0 premultiplied app look only,
+  // >= 1.0 full ColorGrade at color_grades[uint(w) - 1u] (window.glsl).
   vec4 params;
   // x kind (0 slice, 1 texture, 2 window), y clip count, z a window's
   // surface or a merged layer's edge (compose.frag), w a window's material

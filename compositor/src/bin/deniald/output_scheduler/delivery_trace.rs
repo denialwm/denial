@@ -109,6 +109,36 @@ impl DeliveryTrace {
         }
     }
 
+    pub(super) fn publish_bypass(
+        &mut self,
+        id: u64,
+        output: denial_core::topology::OutputId,
+        generation: u64,
+        slot: usize,
+        request: OutputFrameRequest,
+    ) -> DeliveryFrame {
+        self.published += 1;
+        let now = Instant::now();
+        DeliveryFrame {
+            id,
+            output: output.0,
+            generation,
+            slot,
+            transaction: 0,
+            request,
+            rendered_at: Some(now),
+            published_at: now,
+            fence_observed_at: Some(now),
+            queued_at: None,
+            submitted_at: None,
+            edge: None,
+            terminal_at: None,
+            physical_us: None,
+            kms_sequence: None,
+            outcome: Outcome::Pending,
+        }
+    }
+
     pub(super) fn finish(
         &mut self,
         frame: Option<DeliveryFrame>,
@@ -305,6 +335,7 @@ mod tests {
             .install_ready(OutputFrame {
                 delivery: Some(record),
                 index: 1,
+                owns_output_slot: true,
                 capture_revision: 1,
                 request: record.request,
                 submitted_at: now,

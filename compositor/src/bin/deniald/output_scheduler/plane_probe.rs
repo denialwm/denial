@@ -85,6 +85,8 @@ pub(super) struct PlaneProbe {
     plane_properties: HashMap<plane::Handle, CachedPlaneProperties>,
     /// Direct arrangements refused in a row.
     refusals: u32,
+    /// Set once direct scanout has been disabled for the rest of the session.
+    disabled: bool,
 }
 
 impl PlaneProbe {
@@ -93,6 +95,10 @@ impl PlaneProbe {
             list_planes(scanout);
         }
         Self::default()
+    }
+
+    pub(super) fn is_disabled(&self) -> bool {
+        self.disabled
     }
 
     /// The framebuffer showing `dmabuf`, opaque (a cover's pixels are), made
@@ -300,6 +306,7 @@ impl PlaneProbe {
                     direct.buffer
                 );
                 if self.refusals == REFUSALS {
+                    self.disabled = true;
                     plane_candidates::disable("TEST_ONLY refused direct arrangements in a row");
                 }
             }

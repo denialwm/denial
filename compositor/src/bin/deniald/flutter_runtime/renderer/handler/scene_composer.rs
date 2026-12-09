@@ -87,7 +87,12 @@ impl FlutterGlHandler {
     /// The engine samples composer storage with GLES, after every
     /// submission.
     pub(super) fn composer_prepare_gles_read(&self) -> bool {
-        self.gles_catch_up();
+        if !lock(&self.gles_owed).is_empty() && !self.ensure_render_context_current() {
+            self.composer_wait_idle();
+            lock(&self.gles_owed).clear();
+        } else {
+            self.gles_catch_up();
+        }
         if let Some(composer) = &self.scene_composer {
             composer.prepare_gles_read();
         }
@@ -127,14 +132,20 @@ impl FlutterGlHandler {
         }
     }
 
-    /// `glFinish`, which also waits for every composer submission.
+    /// `glFinish`, which also waits for every composer submission. Under
+    /// Stagecraft Vulkan the raster EGL context is bound lazily, so when no
+    /// EGL context is current on this thread there is no GLES work to finish.
     pub(super) fn gles_finish(&self) {
         for fence in std::mem::take(&mut *lock(&self.gles_owed)) {
             super::stagecraft::wait_completion(&fence);
         }
-        // SAFETY: callers run on the render thread with the raster context
-        // current.
-        unsafe { (self.gl.finish)() };
+        // SAFETY: `eglGetCurrentContext` is thread-local and lock-free (safe
+        // even when a caller holds `self.render_context` locked); `glFinish`
+        // runs only when a GLES context is current on this thread.
+        if unsafe { egl_ffi::egl::GetCurrentContext() != egl_ffi::egl::NO_CONTEXT } {
+            // SAFETY: an EGL context is current on this thread.
+            unsafe { (self.gl.finish)() };
+        }
     }
 
     pub(super) fn composer_stage(&self, source: SceneSource<'_>) -> bool {
@@ -252,12 +263,14 @@ impl FlutterGlHandler {
             generation: source.generation(),
             source,
         };
-        // Graded the way the GLES pass grades it, before the composer
-        // filters it. A buffer the compositor writes is copied too: GLES
-        // orders that copy after its writes.
-        if grade.is_none() && !owned_native {
+        // Stagecraft evaluates SurfaceTransform, AlphaMode (Straight /
+        // PremultipliedOptical), and app 3D look LUTs natively in Vulkan.
+        // Only buffers the compositor itself wrote via GLES (`owned_native`)
+        // take the GLES conversion pass here so GLES orders that copy after
+        // its writes; unimportable buffers still fall back via `Resolve::copy`.
+        if !owned_native {
             return Ok(Client::Image {
-                look: None,
+                look: grade.and_then(|grade| grade.look),
                 placement,
                 sampled,
             });
@@ -295,8 +308,8 @@ impl FlutterGlHandler {
             return Ok(Some(image));
         }
         let display = {
-            let context = lock(&self.render_context);
-            if !context.context.is_current() {
+            let mut context = lock(&self.render_context);
+            if !context.make_current() {
                 return Err("client conversion without the raster context");
             }
             context.context.display().clone()
@@ -493,11 +506,15 @@ impl FlutterGlHandler {
                     ProducerWait::None => None,
                     ProducerWait::Existing(fence) => Some(fence),
                     ProducerWait::Fresh => {
-                        let context = lock(&self.render_context);
+                        let mut context = lock(&self.render_context);
+                        if !context.make_current() {
+                            return Err("could not bind raster EGL context for Stagecraft fence"
+                                .to_owned());
+                        }
                         self.gles_catch_up_on(context.context.display());
                         let exported =
                             EGLFence::create(context.context.display()).and_then(|fence| {
-                                // SAFETY: present runs with the raster context current.
+                                // SAFETY: the raster context was just made current above.
                                 unsafe { (self.gl.flush)() };
                                 fence.export()
                             });
@@ -663,8 +680,8 @@ impl FlutterGlHandler {
     ) -> Option<denial_flutter_engine::scene::TextureImageVk> {
         let composer = self.scene_composer.as_ref()?;
         let display = {
-            let context = lock(&self.render_context);
-            if !context.context.is_current() {
+            let mut context = lock(&self.render_context);
+            if !context.make_current() {
                 return None;
             }
             context.context.display().clone()
@@ -760,8 +777,8 @@ impl FlutterGlHandler {
         let Some(composer) = &self.scene_composer else {
             return false;
         };
-        let context = lock(&self.render_context);
-        if !context.context.is_current() {
+        let mut context = lock(&self.render_context);
+        if !context.make_current() {
             return false;
         }
         self.gles_catch_up_on(context.context.display());
