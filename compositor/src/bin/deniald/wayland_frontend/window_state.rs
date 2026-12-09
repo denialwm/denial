@@ -189,15 +189,8 @@ impl WaylandFrontend {
     }
 
     pub(super) fn window_for_id(&self, window_id: u64) -> Option<Window> {
-        self.space
-            .elements()
-            .find(|window| {
-                self.window_root_surface(window)
-                    .as_ref()
-                    .and_then(|surface| self.surface_id(surface))
-                    == Some(window_id)
-            })
-            .cloned()
+        let surface = self.surfaces_by_id.get(&window_id)?;
+        self.window_for_root_surface(surface)
     }
 
     pub(super) fn window_shell_fullscreen_locked(&self, window: &Window) -> bool {
@@ -343,9 +336,9 @@ impl WaylandFrontend {
     }
 
     pub(super) fn window_for_root_surface(&self, surface: &WlSurface) -> Option<Window> {
-        self.space
-            .elements()
-            .find(|window| self.window_root_surface(window).as_ref() == Some(surface))
+        self.output_window_membership
+            .window_by_key(&surface.id())
+            .filter(|window| smithay::utils::IsAlive::alive(*window))
             .cloned()
     }
 
@@ -1024,7 +1017,6 @@ impl WaylandFrontend {
                 output_transform,
             );
         });
-        self.refresh_color_feedback();
         if let Some(toplevel) = window.toplevel() {
             // XDG deliberately permits a size-less initial configure so a
             // client can choose its own dimensions. Publish the standard
@@ -1035,30 +1027,30 @@ impl WaylandFrontend {
                 .map(|bounds| super::app_scale::client_bounds(toplevel.wl_surface(), bounds));
             toplevel.with_pending_state(|pending| pending.bounds = bounds);
         }
+        let mut output_changed = false;
         if let Some(root_surface) = self.window_root_surface(window) {
             if let Some(window_id) = self.surface_id(&root_surface) {
                 self.input_root_ids.insert(root_surface.id(), window_id);
             } else {
                 self.input_root_ids.remove(&root_surface.id());
             }
-            self.output_window_membership
+            output_changed = self
+                .output_window_membership
                 .update(root_surface.id(), window.clone(), output);
+        }
+        if output_changed {
+            self.refresh_color_feedback();
         }
     }
 
     pub(super) fn remove_window_output_membership(&mut self, surface: &WlSurface) {
         use smithay::desktop::space::SpaceElement;
-        if let Some(window) = self
-            .space
-            .elements()
-            .find(|window| window.wl_surface().as_deref() == Some(surface))
-        {
+        self.input_root_ids.remove(&surface.id());
+        if let Some(window) = self.output_window_membership.remove(&surface.id()) {
             for entry in &self.outputs {
                 window.output_leave(&entry.output);
             }
         }
-        self.input_root_ids.remove(&surface.id());
-        self.output_window_membership.remove(&surface.id());
     }
 
     pub(super) fn rebuild_window_output_membership(&mut self) {
@@ -1619,16 +1611,17 @@ impl WaylandFrontend {
         changed
     }
 
-    pub(super) fn remove_surface_state(&mut self, surface: &WlSurface, remove_identity: bool) {
+    pub(super) fn remove_surface_state(
+        &mut self,
+        surface: &WlSurface,
+        remove_identity: bool,
+    ) -> bool {
         let object_id = surface.id();
+        let removes_toplevel = self.window_for_root_surface(surface).is_some();
         self.remove_window_output_membership(surface);
         self.idle_inhibitors.remove_surface(surface);
         self.invalidate_idle_inhibition();
         let stable_id = self.surface_ids.get(&object_id).copied();
-        let removes_toplevel = self
-            .space
-            .elements()
-            .any(|window| self.window_root_surface(window).as_ref() == Some(surface));
 
         self.buffered_surfaces.remove(&object_id);
         let layout_changed = self.window_layout.remove(&object_id);
@@ -1733,5 +1726,6 @@ impl WaylandFrontend {
             // final safety net so surviving tiles still receive their resize.
             self.arrange_layout_windows();
         }
+        layout_changed
     }
 }

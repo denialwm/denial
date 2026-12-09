@@ -209,6 +209,7 @@ pub(super) struct FrameTimelineManager {
     game: Option<GameWindow>,
     next_game: u64,
     open_direct: Option<OpenDirectSlot>,
+    expired_tokens_scratch: Vec<FrameToken>,
 }
 
 /// How often the CPU floors follow focus, interaction and the frames made.
@@ -264,6 +265,7 @@ impl FrameTimelineManager {
             game: None,
             next_game: 1,
             open_direct: None,
+            expired_tokens_scratch: Vec::new(),
         }
     }
 
@@ -612,17 +614,15 @@ impl FrameTimelineManager {
         output_sequence: u64,
         keep: Option<FrameToken>,
     ) {
-        let due = self
-            .grants
-            .iter()
-            .filter_map(|(token, record)| {
-                (record.output == output
-                    && record.latch_output_sequence <= output_sequence
-                    && Some(*token) != keep)
-                    .then_some(*token)
-            })
-            .collect::<Vec<_>>();
-        for token in due {
+        let mut due = std::mem::take(&mut self.expired_tokens_scratch);
+        due.clear();
+        due.extend(self.grants.iter().filter_map(|(token, record)| {
+            (record.output == output
+                && record.latch_output_sequence <= output_sequence
+                && Some(*token) != keep)
+                .then_some(*token)
+        }));
+        for token in due.drain(..) {
             let Some(record) = self.grants.get(&token) else {
                 continue;
             };
@@ -650,6 +650,7 @@ impl FrameTimelineManager {
                 );
             }
         }
+        self.expired_tokens_scratch = due;
     }
 
     fn publish(

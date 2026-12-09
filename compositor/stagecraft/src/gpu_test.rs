@@ -2226,8 +2226,9 @@ fn a_native_window_is_staged_from_its_layers() {
         calls: 0,
     };
     let mut staged = empty_staged(1);
+    let mut merge_keys = Vec::new();
     let mut client = composer
-        .resolved_image(&mut state, &mut staged, window(4), &mut copy)
+        .resolved_image(&mut state, &mut staged, &mut merge_keys, window(4), &mut copy)
         .expect("not declined")
         .expect("a client");
     assert!(staged.merges.is_empty(), "nothing is merged");
@@ -2256,7 +2257,7 @@ fn a_native_window_is_staged_from_its_layers() {
 
     let mut staged = empty_staged(1);
     let client = composer
-        .resolved_image(&mut state, &mut staged, window(5), &mut copy)
+        .resolved_image(&mut state, &mut staged, &mut merge_keys, window(5), &mut copy)
         .expect("not declined")
         .expect("a client");
     assert!(client.layers.is_none());
@@ -4400,6 +4401,7 @@ fn op_golden_differential_and_timing() {
                     [[0.0; 4]; 2],
                     &[],
                     &steps,
+                    &[],
                     &[],
                     WHOLE,
                     0,

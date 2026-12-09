@@ -2,10 +2,35 @@
 
 use super::managed_window::ManagedWindow;
 use super::*;
+use std::cell::RefCell;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 #[derive(Default)]
 struct PublishedSurfaceAlpha(Option<u32>);
+
+const PUBLISHED_ALPHA_NONE: u64 = u64::MAX;
+
+const fn encode_published_alpha(alpha: Option<u32>) -> u64 {
+    match alpha {
+        Some(value) => value as u64,
+        None => PUBLISHED_ALPHA_NONE,
+    }
+}
+
+struct PublishedSingleSurface {
+    valid: AtomicBool,
+    alpha: AtomicU64,
+}
+
+impl Default for PublishedSingleSurface {
+    fn default() -> Self {
+        Self {
+            valid: AtomicBool::new(false),
+            alpha: AtomicU64::new(PUBLISHED_ALPHA_NONE),
+        }
+    }
+}
 
 /// Buffer identities/revisions deliberately do not participate: only changes
 /// to the ordered sampling description require rebuilding Flutter's layers.
@@ -118,17 +143,28 @@ pub(super) fn surface_tree_metadata_changed(surface: &WlSurface) -> bool {
     while let Some(parent) = get_parent(&root) {
         root = parent;
     }
-    let tree = with_states(&root, |states| {
+    let (tree, single_surface) = with_states(&root, |states| {
         states
             .data_map
             .insert_if_missing_threadsafe(|| {
                 Arc::new(Mutex::new(PublishedSurfaceTree::default()))
             });
-        Arc::clone(
-            states
-                .data_map
-                .get::<Arc<Mutex<PublishedSurfaceTree>>>()
-                .expect("inserted above"),
+        states
+            .data_map
+            .insert_if_missing_threadsafe(|| Arc::new(PublishedSingleSurface::default()));
+        (
+            Arc::clone(
+                states
+                    .data_map
+                    .get::<Arc<Mutex<PublishedSurfaceTree>>>()
+                    .expect("inserted above"),
+            ),
+            Arc::clone(
+                states
+                    .data_map
+                    .get::<Arc<PublishedSingleSurface>>()
+                    .expect("inserted above"),
+            ),
         )
     });
     let mut previous = tree.lock().unwrap_or_else(|p| p.into_inner());
@@ -182,7 +218,17 @@ pub(super) fn surface_tree_metadata_changed(surface: &WlSurface) -> bool {
         },
         |_, _, _| true,
     );
-    previous.finish(index, changed)
+    let changed = previous.finish(index, changed);
+    if previous.entries.len() == 1 && previous.entries[0].surface == root.id() {
+        single_surface.alpha.store(
+            encode_published_alpha(previous.entries[0].alpha),
+            Ordering::Release,
+        );
+        single_surface.valid.store(true, Ordering::Release);
+    } else {
+        single_surface.valid.store(false, Ordering::Release);
+    }
+    changed
 }
 
 const fn layer_shell_content_kind(layer: WlrLayer) -> WindowContentKind {
@@ -614,10 +660,8 @@ impl WaylandFrontend {
 
     pub(super) fn owning_toplevel_surface(&self, surface: &WlSurface) -> Option<WlSurface> {
         let candidate = self.toplevel_candidate_surface(surface);
-        self.space
-            .elements()
-            .any(|window| self.window_root_surface(window).as_ref() == Some(&candidate))
-            .then_some(candidate)
+        self.window_for_root_surface(&candidate)
+            .map(|_| candidate)
     }
 
     pub(super) fn remove_surface_shm_frame(&mut self, surface_id: &ObjectId) {
@@ -636,6 +680,7 @@ impl WaylandFrontend {
         &mut self,
         surface: &WlSurface,
         buffer: &wl_buffer::WlBuffer,
+        track_transparency: bool,
     ) -> bool {
         let surface_id = surface.id();
         // The new snapshot replaces the previous one, so the previous one's
@@ -660,6 +705,7 @@ impl WaylandFrontend {
             revision,
             available_cache_bytes,
             &self.shm_snapshot_pool,
+            track_transparency,
         ) {
             Ok(Some(frame)) => {
                 let frame_bytes = rgba_payload_len(frame.width(), frame.height())
@@ -750,15 +796,44 @@ impl WaylandFrontend {
         committed_surfaces.clear();
         let mut buffer_surface_ids = std::mem::take(&mut self.published_surface_ids_scratch);
         buffer_surface_ids.clear();
-        with_surface_tree_upward(
-            root,
-            (),
-            |_, _, _| TraversalAction::DoChildren(()),
-            |surface, _, _| committed_surfaces.push(surface.clone()),
-            |_, _, _| true,
-        );
-
-        let mut metadata_changed = !cursor_fast_path && surface_tree_metadata_changed(root);
+        let is_leaf_root = get_parent(root).is_none()
+            && smithay::wayland::compositor::get_children(root).is_empty();
+        let mut metadata_changed = if is_leaf_root {
+            committed_surfaces.push(root.clone());
+            if cursor_fast_path {
+                false
+            } else {
+                let single_surface_unchanged = self.pending_surface_commits.get(&root.id())
+                    != Some(&SurfaceCommitKind::Metadata)
+                    && with_states(root, |states| {
+                        states
+                            .data_map
+                            .get::<Arc<PublishedSingleSurface>>()
+                            .is_some_and(|marker| {
+                                marker.valid.load(Ordering::Acquire)
+                                    && marker.alpha.load(Ordering::Acquire)
+                                        == encode_published_alpha(
+                                            states
+                                                .cached_state
+                                                .get::<AlphaModifierSurfaceCachedState>()
+                                                .current()
+                                                .multiplier(),
+                                        )
+                            })
+                    });
+                !single_surface_unchanged && surface_tree_metadata_changed(root)
+            }
+        } else {
+            with_surface_tree_upward(
+                root,
+                (),
+                |_, _, _| TraversalAction::DoChildren(()),
+                |surface, _, _| committed_surfaces.push(surface.clone()),
+                |_, _, _| true,
+            );
+            !cursor_fast_path && surface_tree_metadata_changed(root)
+        };
+        let has_toplevel = known_toplevel.is_some_and(|toplevel| toplevel.is_some());
         for surface in committed_surfaces.drain(..) {
             if cursor_fast_path {
                 // Alpha is synchronized surface state. Inspect it when the root
@@ -805,9 +880,14 @@ impl WaylandFrontend {
                 self.remove_surface_shm_frame(&surface.id());
             } else if let Some(buffer) = current_buffer {
                 self.surface_buffer_revisions.remove(&surface.id());
+                let track_transparency = cursor_fast_path
+                    || (!has_toplevel
+                        && (self.cursor_root_for(&surface).is_some()
+                            || smithay::wayland::compositor::get_role(&surface)
+                                .is_none_or(|role| role == "cursor")));
                 if (self.pending_shm_snapshots.remove(&surface.id())
                     || !self.surface_shm_frames.contains_key(&surface.id()))
-                    && self.update_surface_shm_frame(&surface, &buffer)
+                    && self.update_surface_shm_frame(&surface, &buffer, track_transparency)
                 {
                     // Flutter composes the snapshot, so release the buffer
                     // now rather than when the client attaches another one.
@@ -1015,6 +1095,62 @@ impl WaylandFrontend {
                 popup_surface_id,
             ),
         };
+        struct PreparedSurfaceLayer {
+            surface_id: u64,
+            dst: Size<i32, Logical>,
+            location: Point<f64, Logical>,
+            size: Size<f64, Logical>,
+            transform: Transform,
+            scale: i32,
+            source: Rectangle<f64, smithay::utils::Buffer>,
+            opaque: bool,
+            dmabuf: Option<Dmabuf>,
+            buffer_guard: Option<smithay::backend::renderer::utils::Buffer>,
+            damage: Option<BufferDamage>,
+        }
+        struct InlineStack<T, const N: usize> {
+            inline: [Option<T>; N],
+            len: usize,
+            overflow: Vec<T>,
+        }
+        impl<T, const N: usize> InlineStack<T, N> {
+            fn new() -> Self {
+                Self {
+                    inline: [const { None }; N],
+                    len: 0,
+                    overflow: Vec::new(),
+                }
+            }
+            fn push(&mut self, value: T) {
+                if self.overflow.is_empty() && self.len < N {
+                    self.inline[self.len] = Some(value);
+                    self.len += 1;
+                } else {
+                    self.overflow.push(value);
+                }
+            }
+            fn last_mut(&mut self) -> Option<&mut T> {
+                if !self.overflow.is_empty() {
+                    self.overflow.last_mut()
+                } else if self.len > 0 {
+                    self.inline[self.len - 1].as_mut()
+                } else {
+                    None
+                }
+            }
+            fn pop(&mut self) -> Option<T> {
+                if !self.overflow.is_empty() {
+                    self.overflow.pop()
+                } else if self.len > 0 {
+                    self.len -= 1;
+                    self.inline[self.len].take()
+                } else {
+                    None
+                }
+            }
+        }
+        let prepared_stack: RefCell<InlineStack<(ObjectId, Option<PreparedSurfaceLayer>), 8>> =
+            RefCell::new(InlineStack::new());
         with_surface_tree_upward(
             root,
             SurfaceTreeContext {
@@ -1030,53 +1166,88 @@ impl WaylandFrontend {
                 let renderer_state = renderer_state
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
-                match renderer_state.view() {
-                    Some(view) => {
-                        let Some(surface_id) = self.surface_id(surface) else {
-                            return TraversalAction::SkipChildren;
-                        };
-                        TraversalAction::DoChildren(SurfaceTreeContext {
-                            location: saturating_point_add(context.location, view.offset),
-                            exact: exact_rect(surface, root, states, &view, context),
-                            parent_surface_id: surface_id,
+                let Some(view) = renderer_state.view() else {
+                    return TraversalAction::SkipChildren;
+                };
+                let Some(surface_id) = self.surface_id(surface) else {
+                    return TraversalAction::SkipChildren;
+                };
+                let exact = exact_rect(surface, root, states, &view, context);
+                let prepared = if view.dst.w > 0 && view.dst.h > 0 {
+                    let transform = renderer_state.buffer_transform();
+                    let scale = renderer_state.buffer_scale().max(1);
+                    let source = renderer_state
+                        .buffer_size()
+                        .map(|buffer_size| {
+                            surface_crop_to_buffer(
+                                view.src,
+                                f64::from(scale),
+                                transform,
+                                buffer_size.to_f64(),
+                            )
                         })
-                    }
-                    None => TraversalAction::SkipChildren,
-                }
+                        .unwrap_or_default();
+                    let opaque = surface_opaque(states, &renderer_state);
+                    let renderer_buffer = renderer_state.buffer();
+                    let dmabuf = renderer_buffer
+                        .and_then(|buffer| get_dmabuf(buffer).ok())
+                        .cloned();
+                    let buffer_guard = dmabuf.as_ref().and_then(|_| renderer_buffer.cloned());
+                    let damage = if dmabuf.is_some()
+                        && buffer_guard.is_some()
+                        && i64::try_from(surface_id).is_ok()
+                    {
+                        self.buffer_damage(surface, &renderer_state)
+                    } else {
+                        None
+                    };
+                    Some(PreparedSurfaceLayer {
+                        surface_id,
+                        dst: view.dst,
+                        location: exact.0,
+                        size: exact.1,
+                        transform,
+                        scale,
+                        source,
+                        opaque,
+                        dmabuf,
+                        buffer_guard,
+                        damage,
+                    })
+                } else {
+                    None
+                };
+                prepared_stack.borrow_mut().push((surface.id(), prepared));
+                TraversalAction::DoChildren(SurfaceTreeContext {
+                    location: saturating_point_add(context.location, view.offset),
+                    exact,
+                    parent_surface_id: surface_id,
+                })
             },
             |surface, states, context| {
-                let Some(surface_id) = self.surface_id(surface) else {
-                    return;
+                let prepared = {
+                    let mut stack = prepared_stack.borrow_mut();
+                    match stack.last_mut() {
+                        Some((id, entry)) if *id == surface.id() => entry.take(),
+                        _ => return,
+                    }
                 };
-                let Some(renderer_state) = states.data_map.get::<RendererSurfaceStateUserData>()
+                let Some(PreparedSurfaceLayer {
+                    surface_id,
+                    dst,
+                    location,
+                    size,
+                    transform,
+                    scale,
+                    source,
+                    opaque,
+                    dmabuf,
+                    buffer_guard,
+                    damage,
+                }) = prepared
                 else {
                     return;
                 };
-                let renderer_state = renderer_state
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                let Some(view) = renderer_state.view() else {
-                    return;
-                };
-                if view.dst.w <= 0 || view.dst.h <= 0 {
-                    return;
-                }
-
-                let (location, size) = exact_rect(surface, root, states, &view, context);
-                let transform = renderer_state.buffer_transform();
-                let scale = renderer_state.buffer_scale().max(1);
-                let source = renderer_state
-                    .buffer_size()
-                    .map(|buffer_size| {
-                        surface_crop_to_buffer(
-                            view.src,
-                            f64::from(scale),
-                            transform,
-                            buffer_size.to_f64(),
-                        )
-                    })
-                    .unwrap_or_default();
-                let renderer_buffer = renderer_state.buffer();
                 let opacity = states
                     .cached_state
                     .get::<AlphaModifierSurfaceCachedState>()
@@ -1087,11 +1258,6 @@ impl WaylandFrontend {
                 // still advance so producers are not waiting for an impossible sample.
                 let expects_sample =
                     expects_sample && opacity > 0.0 && self.surface_expects_sample(surface_id);
-                let opaque = surface_opaque(states, &renderer_state);
-                let dmabuf = renderer_buffer
-                    .and_then(|buffer| get_dmabuf(buffer).ok())
-                    .cloned();
-                let buffer_guard = dmabuf.as_ref().and_then(|_| renderer_buffer.cloned());
                 let release = crate::client_release::current(states);
                 let latched = crate::client_release::latched(states);
                 let (texture_id, width, height) = if let (Some(dmabuf), Some(buffer_guard)) =
@@ -1116,7 +1282,7 @@ impl WaylandFrontend {
                         revision,
                         expects_sample,
                     );
-                    if let Some(damage) = self.buffer_damage(surface, &renderer_state) {
+                    if let Some(damage) = damage {
                         frame.set_damage(damage);
                     }
                     textures.push(frame);
@@ -1167,7 +1333,7 @@ impl WaylandFrontend {
                         .get::<SurfaceCachedState>()
                         .current()
                         .geometry;
-                    popup_visible_geometry(declared, view.dst)
+                    popup_visible_geometry(declared, dst)
                 } else {
                     None
                 };
@@ -1195,7 +1361,10 @@ impl WaylandFrontend {
                     window_geometry,
                 });
             },
-            |_, _, _| true,
+            |_, _, _| {
+                prepared_stack.borrow_mut().pop();
+                true
+            },
         );
     }
 

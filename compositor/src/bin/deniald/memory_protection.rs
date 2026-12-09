@@ -116,16 +116,13 @@ impl ApplicationScopes {
     pub(super) fn connect() -> Self {
         let available = std::env::var_os("XDG_RUNTIME_DIR")
             .is_some_and(|runtime| Path::new(&runtime).join("systemd").is_dir());
-        let connect = || -> zbus::Result<_> {
-            zbus::blocking::connection::Builder::session()?
-                .method_timeout(Duration::from_secs(5))
-                .build()
-        };
-        let manager = available.then(connect).and_then(|connection| {
-            connection
-                .inspect_err(|error| warn!(%error, "applications stay in Denial's login scope"))
-                .ok()
-        });
+        let manager = available
+            .then(crate::bus::blocking_session)
+            .and_then(|connection| {
+                connection
+                    .inspect_err(|error| warn!(%error, "applications stay in Denial's login scope"))
+                    .ok()
+            });
         Self { manager }
     }
 
@@ -156,21 +153,25 @@ fn move_early_descendants(
     name: &str,
     unit: &str,
 ) -> zbus::Result<()> {
-    const MOVE_CHECKS: u32 = 100;
+    // Exponential backoff capped at ~63 ms total instead of stalling the child
+    // reaper for 200 ms with 100 fixed 2 ms sleeps.
+    const MOVE_WAIT_MS: &[u64] = &[1, 2, 4, 8, 16, 16, 16];
     const ATTEMPTS: u32 = 3;
-    let own = control_group("self");
-    for _ in 0..MOVE_CHECKS {
-        if control_group(pid) != own {
+    let Some(own) = control_group("self") else {
+        return Ok(());
+    };
+    for &delay_ms in MOVE_WAIT_MS {
+        if control_group(pid).as_deref() != Some(own.as_str()) {
             break;
         }
-        std::thread::sleep(Duration::from_millis(2));
+        std::thread::sleep(Duration::from_millis(delay_ms));
     }
     // One that ended before systemd looked fails the request: look again.
     let mut result = Ok(());
     for attempt in 1..=ATTEMPTS {
         let mut pids = Vec::new();
         collect_descendants(pid, &mut pids);
-        pids.retain(|pid| control_group(pid) == own);
+        pids.retain(|pid| control_group(pid).as_deref() == Some(own.as_str()));
         if pids.is_empty() {
             return Ok(());
         }

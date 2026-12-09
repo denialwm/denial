@@ -1,7 +1,7 @@
 //! Low-frequency sensor readings from steinerd: the device's orientation, the
 //! light around it and whether something is close to its screen.
 //!
-//! D-Bus is deliberately isolated on a helper thread per sensor. The
+//! D-Bus is deliberately isolated on a single shared sensor worker thread. The
 //! compositor receives only changes worth acting on through calloop, so sensor
 //! service activation, reconnects and property reads can never delay a render
 //! tick.
@@ -10,6 +10,7 @@
 //! the DSP stops sending.
 
 use std::fmt::Debug;
+use std::io;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
@@ -18,7 +19,6 @@ use std::time::Duration;
 use futures_lite::{StreamExt, future};
 use smithay::reexports::calloop::channel::{Channel, Sender, channel};
 use tracing::{debug, info, warn};
-use zbus::blocking::Proxy;
 use zbus::zvariant::OwnedValue;
 
 const SENSOR_SERVICE: &str = "org.steinerd";
@@ -49,76 +49,256 @@ pub(super) trait Reading: Copy + Debug + PartialEq + Send + 'static {
     }
 }
 
+/// Demand handle for one sensor driven by the shared [`SensorWorker`].
 pub(super) struct SystemSensor {
-    demand: Arc<Demand>,
-    _worker: JoinHandle<()>,
+    wanted: Arc<AtomicBool>,
+    hub: Arc<HubWake>,
 }
 
 impl SystemSensor {
-    /// The sensor stays unclaimed until it is `wanted`, at first or later.
-    pub(super) fn start<R: Reading>(wanted: bool) -> Result<(Self, Channel<R>), std::io::Error> {
-        let (events, source) = channel();
-        let demand = Arc::new(Demand {
-            wanted: AtomicBool::new(wanted),
-            changed: crate::wakeup::Wakeup::new()?,
-        });
-        let worker_demand = Arc::clone(&demand);
-        let worker = thread::Builder::new()
-            .name(format!("denial-{}", R::SENSOR))
-            .spawn(move || {
-                crate::cpu_scheduling::normalize_current_worker(R::SENSOR);
-                monitor(events, &worker_demand);
-            })?;
-        Ok((
-            Self {
-                demand,
-                _worker: worker,
-            },
-            source,
-        ))
-    }
-
     /// Claims the sensor, or releases it. The last reading stays applied
     /// while the claim is released.
     pub(super) fn set_wanted(&self, wanted: bool) {
-        if self.demand.wanted.swap(wanted, Ordering::AcqRel) != wanted {
-            self.demand.changed.wake();
+        if self.wanted.swap(wanted, Ordering::AcqRel) != wanted {
+            self.hub.changed.wake();
         }
     }
 }
 
-struct Demand {
-    wanted: AtomicBool,
-    changed: crate::wakeup::Wakeup,
+/// Collects steinerd sensors to run on a single shared OS thread and wakeup FD.
+pub(super) struct SensorHub {
+    hub: Arc<HubWake>,
+    slots: Vec<Box<dyn SensorSlot>>,
 }
 
-impl Demand {
+impl SensorHub {
+    pub(super) fn new() -> io::Result<Self> {
+        Ok(Self {
+            hub: Arc::new(HubWake {
+                changed: crate::wakeup::Wakeup::new()?,
+                closed: AtomicBool::new(false),
+            }),
+            slots: Vec::new(),
+        })
+    }
+
+    /// Registers a sensor; it stays unclaimed until `wanted` is true.
+    pub(super) fn register<R: Reading>(&mut self, wanted: bool) -> (SystemSensor, Channel<R>) {
+        let (events, source) = channel();
+        let wanted = Arc::new(AtomicBool::new(wanted));
+        let sensor = SystemSensor {
+            wanted: Arc::clone(&wanted),
+            hub: Arc::clone(&self.hub),
+        };
+        self.slots.push(Box::new(TypedSensor::<R> {
+            wanted,
+            events,
+            published: None,
+            claimed: false,
+            closed: false,
+        }));
+        (sensor, source)
+    }
+
+    /// Spawns the single shared `denial-sensors` worker for every registered
+    /// sensor.
+    pub(super) fn start(self) -> io::Result<SensorWorker> {
+        let hub = Arc::clone(&self.hub);
+        let worker_hub = Arc::clone(&self.hub);
+        let slots = self.slots;
+        let worker = thread::Builder::new()
+            .name("denial-sensors".into())
+            .spawn(move || {
+                crate::cpu_scheduling::normalize_current_worker("sensors");
+                future::block_on(monitor(slots, &worker_hub));
+            })?;
+        Ok(SensorWorker {
+            hub,
+            _worker: worker,
+        })
+    }
+}
+
+/// Keeps the shared sensor worker alive for the session.
+pub(super) struct SensorWorker {
+    hub: Arc<HubWake>,
+    _worker: JoinHandle<()>,
+}
+
+impl Drop for SensorWorker {
+    fn drop(&mut self) {
+        self.hub.close();
+    }
+}
+
+struct HubWake {
+    changed: crate::wakeup::Wakeup,
+    closed: AtomicBool,
+}
+
+impl HubWake {
+    fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+    }
+
+    fn close(&self) {
+        if !self.closed.swap(true, Ordering::AcqRel) {
+            self.changed.wake();
+        }
+    }
+
+    async fn wait_closed(&self) {
+        while !self.is_closed() {
+            self.changed.wait().await;
+        }
+    }
+}
+
+trait SensorSlot: Send {
+    fn sensor_name(&self) -> &'static str;
+    fn present_property(&self) -> &'static str;
+    fn value_property(&self) -> &'static str;
+    fn starts_with_last(&self) -> bool;
+
+    fn wanted(&self) -> bool;
+    fn is_claimed(&self) -> bool;
+    fn set_claimed(&mut self, claimed: bool);
+    fn is_closed(&self) -> bool;
+    fn mark_closed(&mut self);
+    fn reset_published(&mut self);
+
+    fn publish_value(&mut self, value: OwnedValue) -> Result<Result<(), zbus::Error>, ()>;
+    fn publish_none(&mut self) -> Result<(), ()>;
+}
+
+struct TypedSensor<R: Reading> {
+    wanted: Arc<AtomicBool>,
+    events: Sender<R>,
+    published: Option<R>,
+    claimed: bool,
+    closed: bool,
+}
+
+impl<R: Reading> SensorSlot for TypedSensor<R> {
+    fn sensor_name(&self) -> &'static str {
+        R::SENSOR
+    }
+
+    fn present_property(&self) -> &'static str {
+        R::PRESENT
+    }
+
+    fn value_property(&self) -> &'static str {
+        R::PROPERTY
+    }
+
+    fn starts_with_last(&self) -> bool {
+        R::STARTS_WITH_LAST
+    }
+
     fn wanted(&self) -> bool {
         self.wanted.load(Ordering::Acquire)
     }
 
-    fn wait_until_wanted(&self) {
-        while !self.wanted() {
-            future::block_on(self.changed.wait());
+    fn is_claimed(&self) -> bool {
+        self.claimed
+    }
+
+    fn set_claimed(&mut self, claimed: bool) {
+        self.claimed = claimed;
+    }
+
+    fn is_closed(&self) -> bool {
+        self.closed
+    }
+
+    fn mark_closed(&mut self) {
+        self.closed = true;
+    }
+
+    fn reset_published(&mut self) {
+        self.published = None;
+    }
+
+    fn publish_value(&mut self, value: OwnedValue) -> Result<Result<(), zbus::Error>, ()> {
+        match R::Value::try_from(value) {
+            Ok(typed) => {
+                let reading = R::read(typed);
+                publish(&self.events, &mut self.published, reading).map(Ok)
+            }
+            Err(error) => Ok(Err(error.into())),
+        }
+    }
+
+    fn publish_none(&mut self) -> Result<(), ()> {
+        publish(&self.events, &mut self.published, R::NONE)
+    }
+}
+
+async fn monitor(mut slots: Vec<Box<dyn SensorSlot>>, hub: &HubWake) {
+    loop {
+        if !wait_until_any_wanted(&slots, hub).await {
+            return;
+        }
+        match monitor_bus(&mut slots, hub).await {
+            MonitorResult::Closed => return,
+            MonitorResult::Disconnected(error) => {
+                if !publish_none_all(&mut slots) {
+                    return;
+                }
+                debug!(%error, "system bus is unavailable to sensors");
+                future::or(hub.wait_closed(), async {
+                    async_io::Timer::after(RECONNECT_DELAY).await;
+                })
+                .await;
+                if hub.is_closed() {
+                    return;
+                }
+            }
         }
     }
 }
 
-fn monitor<R: Reading>(events: Sender<R>, demand: &Demand) {
-    let mut published = None;
+async fn wait_until_any_wanted(slots: &[Box<dyn SensorSlot>], hub: &HubWake) -> bool {
     loop {
-        demand.wait_until_wanted();
-        match monitor_bus(&events, &mut published, demand) {
-            MonitorResult::Closed => return,
-            MonitorResult::Disconnected(error) => {
-                if publish(&events, &mut published, R::NONE).is_err() {
-                    return;
-                }
-                debug!(%error, "system bus is unavailable to a sensor");
-                thread::sleep(RECONNECT_DELAY);
-            }
+        if hub.is_closed() || !any_open(slots) {
+            return false;
+        }
+        if any_wanted(slots) {
+            return true;
+        }
+        hub.changed.wait().await;
+    }
+}
+
+fn any_open(slots: &[Box<dyn SensorSlot>]) -> bool {
+    slots.iter().any(|slot| !slot.is_closed())
+}
+
+fn any_wanted(slots: &[Box<dyn SensorSlot>]) -> bool {
+    slots
+        .iter()
+        .any(|slot| !slot.is_closed() && slot.wanted())
+}
+
+fn any_claimed(slots: &[Box<dyn SensorSlot>]) -> bool {
+    slots.iter().any(|slot| slot.is_claimed())
+}
+
+fn needs_reconcile(slots: &[Box<dyn SensorSlot>]) -> bool {
+    slots.iter().any(|slot| {
+        let should_claim = !slot.is_closed() && slot.wanted();
+        slot.is_claimed() != should_claim
+    })
+}
+
+fn publish_none_all(slots: &mut [Box<dyn SensorSlot>]) -> bool {
+    for slot in slots.iter_mut() {
+        if !slot.is_closed() && slot.publish_none().is_err() {
+            slot.mark_closed();
         }
     }
+    any_open(slots)
 }
 
 enum MonitorResult {
@@ -126,11 +306,12 @@ enum MonitorResult {
     Disconnected(String),
 }
 
-enum SensorResult {
+enum ServiceResult {
     Closed,
+    Idle,
+    Disconnected(String),
     Failed(String),
     OwnerChanged { present: bool },
-    Unwanted,
 }
 
 enum Wake<C, O> {
@@ -139,136 +320,301 @@ enum Wake<C, O> {
     Demand,
 }
 
-/// Follows the sensor for as long as one system bus connection lives. A
-/// missing or failed sensor service is never polled: the worker sleeps until
-/// steinerd gains a new owner, which also covers a later start.
-fn monitor_bus<R: Reading>(
-    events: &Sender<R>,
-    published: &mut Option<R>,
-    demand: &Demand,
-) -> MonitorResult {
-    let connection = match crate::bus::blocking_system() {
+enum OwnerWait<O> {
+    Closed,
+    Owner(Option<O>),
+}
+
+/// Follows all registered sensors for as long as one system bus connection
+/// lives. A missing or failed sensor service is never polled: the worker
+/// sleeps until steinerd gains a new owner, which also covers a later start.
+async fn monitor_bus(slots: &mut [Box<dyn SensorSlot>], hub: &HubWake) -> MonitorResult {
+    let connection = match crate::bus::system().await {
         Ok(connection) => connection,
         Err(error) => return MonitorResult::Disconnected(error.to_string()),
     };
-    let proxy = match Proxy::new(&connection, SENSOR_SERVICE, SENSOR_PATH, SENSOR_INTERFACE) {
-        Ok(proxy) => proxy,
+    let proxy = match zbus::proxy::Builder::<zbus::Proxy<'_>>::new(&connection)
+        .destination(SENSOR_SERVICE)
+        .and_then(|builder| builder.path(SENSOR_PATH))
+        .and_then(|builder| builder.interface(SENSOR_INTERFACE))
+        .map(|builder| builder.cache_properties(zbus::proxy::CacheProperties::No))
+    {
+        Ok(builder) => match builder.build().await {
+            Ok(proxy) => proxy,
+            Err(error) => return MonitorResult::Disconnected(error.to_string()),
+        },
+        Err(error) => return MonitorResult::Disconnected(error.to_string()),
+    };
+    let properties_proxy = match zbus::fdo::PropertiesProxy::builder(&connection)
+        .destination(SENSOR_SERVICE)
+        .and_then(|builder| builder.path(SENSOR_PATH))
+        .map(|builder| builder.cache_properties(zbus::proxy::CacheProperties::No))
+    {
+        Ok(builder) => match builder.build().await {
+            Ok(proxy) => proxy,
+            Err(error) => return MonitorResult::Disconnected(error.to_string()),
+        },
         Err(error) => return MonitorResult::Disconnected(error.to_string()),
     };
     // Subscribe before the first claim, so an owner which appears while a
     // claim fails still wakes the worker.
-    let mut owners = match future::block_on(proxy.inner().receive_owner_changed()) {
+    let mut owners = match proxy.receive_owner_changed().await {
         Ok(owners) => owners,
         Err(error) => return MonitorResult::Disconnected(error.to_string()),
     };
     loop {
-        demand.wait_until_wanted();
-        let present = match follow_sensor(&proxy, &mut owners, events, published, demand) {
-            SensorResult::Closed => return MonitorResult::Closed,
-            SensorResult::Unwanted => {
-                // The next claim starts with its own first reading.
-                *published = None;
-                continue;
+        if !wait_until_any_wanted(slots, hub).await {
+            return MonitorResult::Closed;
+        }
+        // Discard stale owner notifications that arrived while idle.
+        while let Some(event) = future::poll_once(owners.next()).await {
+            if event.is_none() {
+                return MonitorResult::Disconnected("system bus closed".to_owned());
             }
-            SensorResult::Failed(error) => {
-                debug!(%error, sensor = R::SENSOR, "sensor service is unavailable");
+        }
+        let present = match follow_sensors(&proxy, &properties_proxy, &mut owners, slots, hub).await
+        {
+            ServiceResult::Closed => return MonitorResult::Closed,
+            ServiceResult::Idle => continue,
+            ServiceResult::Disconnected(error) => return MonitorResult::Disconnected(error),
+            ServiceResult::Failed(error) => {
+                debug!(%error, "sensor service is unavailable");
                 false
             }
-            SensorResult::OwnerChanged { present } => present,
+            ServiceResult::OwnerChanged { present } => present,
         };
-        if publish(events, published, R::NONE).is_err() {
+        if !publish_none_all(slots) {
             return MonitorResult::Closed;
         }
         if present {
             continue;
         }
         loop {
-            match future::block_on(owners.next()) {
-                None => return MonitorResult::Disconnected("system bus closed".to_owned()),
-                Some(Some(_)) => break,
-                Some(None) => {}
+            let wake = future::or(
+                async {
+                    hub.wait_closed().await;
+                    OwnerWait::Closed
+                },
+                async { OwnerWait::Owner(owners.next().await) },
+            )
+            .await;
+            match wake {
+                OwnerWait::Closed => return MonitorResult::Closed,
+                OwnerWait::Owner(None) => {
+                    return MonitorResult::Disconnected("system bus closed".to_owned());
+                }
+                OwnerWait::Owner(Some(Some(_))) => break,
+                OwnerWait::Owner(Some(None)) => {}
             }
         }
     }
 }
 
-fn follow_sensor<R: Reading, O>(
-    proxy: &Proxy<'_>,
+async fn follow_sensors<O>(
+    proxy: &zbus::Proxy<'_>,
+    properties_proxy: &zbus::fdo::PropertiesProxy<'_>,
     owners: &mut O,
-    events: &Sender<R>,
-    published: &mut Option<R>,
-    demand: &Demand,
-) -> SensorResult
+    slots: &mut [Box<dyn SensorSlot>],
+    hub: &HubWake,
+) -> ServiceResult
 where
     O: futures_lite::Stream<Item = Option<zbus::names::UniqueName<'static>>> + Unpin,
 {
-    let mut changes = future::block_on(
-        proxy
-            .inner()
-            .receive_property_changed::<R::Value>(R::PROPERTY),
-    );
-    if let Err(error) = proxy.call::<_, _, ()>("Claim", &(R::SENSOR,)) {
-        return SensorResult::Failed(error.to_string());
-    }
+    let mut property_changes = match properties_proxy.receive_properties_changed().await {
+        Ok(stream) => stream,
+        Err(error) => return ServiceResult::Failed(error.to_string()),
+    };
 
-    let present = proxy.get_property::<bool>(R::PRESENT).unwrap_or(false);
-    if R::STARTS_WITH_LAST || !present {
-        let initial = if present {
-            proxy
-                .get_property::<R::Value>(R::PROPERTY)
-                .map_or(R::NONE, R::read)
-        } else {
-            R::NONE
-        };
-        if publish(events, published, initial).is_err() {
-            drop(changes);
-            let _ = proxy.call::<_, _, ()>("Release", &(R::SENSOR,));
-            return SensorResult::Closed;
+    loop {
+        if hub.is_closed() || !any_open(slots) {
+            release_all(proxy, slots).await;
+            return ServiceResult::Closed;
         }
-    }
-    if present {
-        info!(sensor = R::SENSOR, "claimed a system sensor");
-    }
+        if let Err(error) = reconcile_claims(proxy, slots).await {
+            release_all(proxy, slots).await;
+            return ServiceResult::Failed(error);
+        }
+        if !any_open(slots) {
+            release_all(proxy, slots).await;
+            return ServiceResult::Closed;
+        }
+        if !any_claimed(slots) {
+            return ServiceResult::Idle;
+        }
+        if needs_reconcile(slots) {
+            continue;
+        }
 
-    let result = loop {
-        let sensor = future::race(async { Wake::Change(changes.next().await) }, async {
-            Wake::Owner(owners.next().await)
-        });
+        let sensor = future::race(
+            async { Wake::Change(property_changes.next().await) },
+            async { Wake::Owner(owners.next().await) },
+        );
         let demand_changed = async {
-            demand.changed.wait().await;
+            hub.changed.wait().await;
             Wake::Demand
         };
-        let wake = future::block_on(future::or(demand_changed, sensor));
-        let change = match wake {
-            Wake::Demand if demand.wanted() => continue,
-            Wake::Demand => break SensorResult::Unwanted,
-            Wake::Change(Some(change)) => change,
+        match future::or(demand_changed, sensor).await {
+            Wake::Demand => continue,
+            Wake::Change(Some(signal)) => {
+                if let Err(error) = handle_property_signal(proxy, slots, signal).await {
+                    release_all(proxy, slots).await;
+                    return ServiceResult::Failed(error);
+                }
+            }
             Wake::Change(None) => {
-                break SensorResult::Failed("sensor signal stream ended".to_owned());
+                release_all(proxy, slots).await;
+                return ServiceResult::Failed("sensor signal stream ended".to_owned());
             }
             // A new owner has no claim to release; the bus closing is seen
             // again by the caller's owner stream.
             Wake::Owner(Some(owner)) => {
-                return SensorResult::OwnerChanged {
+                clear_claims(slots);
+                return ServiceResult::OwnerChanged {
                     present: owner.is_some(),
                 };
             }
-            Wake::Owner(None) => return SensorResult::Failed("system bus closed".to_owned()),
-        };
-        let reading = match future::block_on(change.get()) {
-            Ok(value) => R::read(value),
-            Err(error) => {
-                warn!(%error, sensor = R::SENSOR, "could not read a sensor update");
-                break SensorResult::Failed(error.to_string());
+            Wake::Owner(None) => {
+                clear_claims(slots);
+                return ServiceResult::Disconnected("system bus closed".to_owned());
             }
-        };
-        if publish(events, published, reading).is_err() {
-            break SensorResult::Closed;
+        }
+    }
+}
+
+async fn reconcile_claims(
+    proxy: &zbus::Proxy<'_>,
+    slots: &mut [Box<dyn SensorSlot>],
+) -> Result<(), String> {
+    for slot in slots.iter_mut() {
+        let should_claim = !slot.is_closed() && slot.wanted();
+        if should_claim && !slot.is_claimed() {
+            if let Err(error) = proxy.call::<_, _, ()>("Claim", &(slot.sensor_name(),)).await {
+                return Err(error.to_string());
+            }
+            slot.set_claimed(true);
+            let present = proxy
+                .get_property::<bool>(slot.present_property())
+                .await
+                .unwrap_or(false);
+            if slot.starts_with_last() || !present {
+                let published = if present {
+                    match proxy
+                        .get_property::<OwnedValue>(slot.value_property())
+                        .await
+                    {
+                        Ok(value) => match slot.publish_value(value) {
+                            Ok(Ok(())) => Ok(()),
+                            Ok(Err(_)) => slot.publish_none(),
+                            Err(()) => Err(()),
+                        },
+                        Err(_) => slot.publish_none(),
+                    }
+                } else {
+                    slot.publish_none()
+                };
+                if published.is_err() {
+                    slot.mark_closed();
+                    let _ = proxy
+                        .call::<_, _, ()>("Release", &(slot.sensor_name(),))
+                        .await;
+                    slot.set_claimed(false);
+                    continue;
+                }
+            }
+            if present {
+                info!(sensor = slot.sensor_name(), "claimed a system sensor");
+            }
+        } else if !should_claim && slot.is_claimed() {
+            let _ = proxy
+                .call::<_, _, ()>("Release", &(slot.sensor_name(),))
+                .await;
+            slot.set_claimed(false);
+            // The next claim starts with its own first reading.
+            slot.reset_published();
+        }
+    }
+    Ok(())
+}
+
+async fn handle_property_signal(
+    proxy: &zbus::Proxy<'_>,
+    slots: &mut [Box<dyn SensorSlot>],
+    signal: zbus::fdo::PropertiesChanged,
+) -> Result<(), String> {
+    let args = match signal.args() {
+        Ok(args) => args,
+        Err(error) => {
+            debug!(%error, "could not decode sensor property signal");
+            return Ok(());
         }
     };
-    drop(changes);
-    let _ = proxy.call::<_, _, ()>("Release", &(R::SENSOR,));
-    result
+    if args.interface_name.as_str() != SENSOR_INTERFACE {
+        return Ok(());
+    }
+    for slot in slots.iter_mut() {
+        if slot.is_closed() || !slot.is_claimed() {
+            continue;
+        }
+        let property = slot.value_property();
+        let owned = if let Some(value) = args.changed_properties.get(&property) {
+            match OwnedValue::try_from(value) {
+                Ok(owned) => Some(owned),
+                Err(error) => {
+                    warn!(%error, sensor = slot.sensor_name(), "could not read a sensor update");
+                    return Err(error.to_string());
+                }
+            }
+        } else if args
+            .invalidated_properties
+            .iter()
+            .any(|name| *name == property)
+        {
+            match proxy.get_property::<OwnedValue>(property).await {
+                Ok(owned) => Some(owned),
+                Err(error) => {
+                    warn!(%error, sensor = slot.sensor_name(), "could not read a sensor update");
+                    return Err(error.to_string());
+                }
+            }
+        } else {
+            None
+        };
+        if let Some(owned) = owned {
+            match slot.publish_value(owned) {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => {
+                    warn!(%error, sensor = slot.sensor_name(), "could not read a sensor update");
+                    return Err(error.to_string());
+                }
+                Err(()) => {
+                    slot.mark_closed();
+                    let _ = proxy
+                        .call::<_, _, ()>("Release", &(slot.sensor_name(),))
+                        .await;
+                    slot.set_claimed(false);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn release_all(proxy: &zbus::Proxy<'_>, slots: &mut [Box<dyn SensorSlot>]) {
+    for slot in slots.iter_mut() {
+        if slot.is_claimed() {
+            let _ = proxy
+                .call::<_, _, ()>("Release", &(slot.sensor_name(),))
+                .await;
+            slot.set_claimed(false);
+            slot.reset_published();
+        }
+    }
+}
+
+fn clear_claims(slots: &mut [Box<dyn SensorSlot>]) {
+    for slot in slots.iter_mut() {
+        slot.set_claimed(false);
+    }
 }
 
 fn publish<R: Reading>(

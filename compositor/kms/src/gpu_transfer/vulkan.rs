@@ -93,6 +93,7 @@ pub struct VulkanTransfer {
     pending: Option<Arc<PairInner>>,
     poisoned: bool,
     timestamp_result_warned: bool,
+    regions_scratch: Vec<vk::BufferImageCopy>,
 }
 
 impl VulkanTransfer {
@@ -302,6 +303,7 @@ impl VulkanTransfer {
             pending: None,
             poisoned: false,
             timestamp_result_warned: false,
+            regions_scratch: Vec::new(),
         })
     }
 
@@ -700,28 +702,29 @@ impl VulkanTransfer {
         mut timing: Option<&mut super::Timings>,
         area: Option<&[[i32; 4]]>,
     ) -> Result<()> {
-        let regions: Vec<vk::BufferImageCopy> = match area {
-            None => vec![pair.0.region],
-            Some(rects) => rects
-                .iter()
-                .map(|&[x, y, width, height]| {
-                    let whole = pair.0.region;
-                    // Buffer texels are addressed from bufferOffset, not from
-                    // imageOffset: start at the rectangle's first texel.
-                    let texel = u64::from(y as u32) * u64::from(whole.buffer_row_length)
-                        + u64::from(x as u32);
-                    whole
-                        .buffer_offset(whole.buffer_offset + texel * 4)
-                        .image_offset(vk::Offset3D { x, y, z: 0 })
-                        .image_extent(vk::Extent3D {
-                            width: width as u32,
-                            height: height as u32,
-                            depth: 1,
-                        })
-                })
-                .collect(),
-        };
-        if regions.is_empty() {
+        self.regions_scratch.clear();
+        match area {
+            None => self.regions_scratch.push(pair.0.region),
+            Some(rects) => {
+                let whole = pair.0.region;
+                self.regions_scratch
+                    .extend(rects.iter().map(|&[x, y, width, height]| {
+                        // Buffer texels are addressed from bufferOffset, not from
+                        // imageOffset: start at the rectangle's first texel.
+                        let texel = u64::from(y as u32) * u64::from(whole.buffer_row_length)
+                            + u64::from(x as u32);
+                        whole
+                            .buffer_offset(whole.buffer_offset + texel * 4)
+                            .image_offset(vk::Offset3D { x, y, z: 0 })
+                            .image_extent(vk::Extent3D {
+                                width: width as u32,
+                                height: height as u32,
+                                depth: 1,
+                            })
+                    }));
+            }
+        }
+        if self.regions_scratch.is_empty() {
             if let Some(timing) = timing.as_deref_mut() {
                 timing.vk_gpu_us = None;
             }
@@ -801,7 +804,7 @@ impl VulkanTransfer {
                 pair.0.image,
                 vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
                 pair.0.buffer,
-                &regions,
+                &self.regions_scratch,
             );
             let release_image = vk::ImageMemoryBarrier::default()
                 .src_access_mask(vk::AccessFlags::TRANSFER_READ)

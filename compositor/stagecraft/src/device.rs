@@ -21,7 +21,7 @@ use std::{
     os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, IntoRawFd, OwnedFd, RawFd},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
 
@@ -186,6 +186,68 @@ const _: () = {
     }
 };
 
+/// Embedded SPIR-V for the fused compute frost shader (`frost_fused.comp`).
+const FROST_FUSED_SPV: &[u8] = include_bytes!("shaders/frost_fused.comp.spv");
+
+/// 64-bit FNV-1a digest over every embedded SPIR-V module so any shader
+/// rebuild automatically keys a fresh on-disk Vulkan pipeline cache.
+fn shaders_spv_hash() -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut mix = |bytes: &[u8]| {
+        for &b in bytes {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        h ^= 0xff;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    };
+    for program in Program::ALL {
+        let spec = program.spec();
+        mix(spec.vert_spv);
+        mix(spec.frag_spv);
+    }
+    mix(FROST_FUSED_SPV);
+    h
+}
+
+fn pipeline_cache_path(properties: &vk::PhysicalDeviceProperties) -> Option<std::path::PathBuf> {
+    let base = std::env::var_os("XDG_CACHE_HOME")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .filter(|v| !v.is_empty())
+                .map(|home| std::path::PathBuf::from(home).join(".cache"))
+        })?;
+    let filename = format!(
+        "stagecraft-pipeline-cache-{:04x}-{:04x}-{:08x}-{:016x}.bin",
+        properties.vendor_id,
+        properties.device_id,
+        properties.driver_version,
+        shaders_spv_hash(),
+    );
+    Some(base.join("denial").join(filename))
+}
+
+fn save_pipeline_cache(path: &std::path::Path, data: &[u8]) {
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    let Some(parent) = path.parent() else {
+        return;
+    };
+    if std::fs::create_dir_all(parent).is_err() {
+        return;
+    }
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_extension(format!("tmp.{}.{seq}", std::process::id()));
+    if std::fs::write(&tmp, data).is_ok() {
+        if std::fs::rename(&tmp, path).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+    } else {
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
+
 /// Further layers a layered draw samples beside its own image.
 pub(super) const LAYERS: usize = 3;
 
@@ -315,11 +377,21 @@ pub(super) fn vulkan_format(fourcc: Fourcc) -> Option<(vk::Format, bool)> {
 pub(super) fn ycbcr_format(fourcc: Fourcc) -> Option<vk::Format> {
     match fourcc {
         Fourcc::Nv12 => Some(vk::Format::G8_B8R8_2PLANE_420_UNORM),
+        // Planes Y, CrCb: the conversion swaps the chroma back.
+        Fourcc::Nv21 => Some(vk::Format::G8_B8R8_2PLANE_420_UNORM),
+        Fourcc::Nv16 => Some(vk::Format::G8_B8R8_2PLANE_422_UNORM),
         Fourcc::P010 => Some(vk::Format::G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16),
+        Fourcc::Yuv420 => Some(vk::Format::G8_B8_R8_3PLANE_420_UNORM),
         // Planes Y, Cr, Cb: the conversion swaps the chroma back.
         Fourcc::Yvu420 => Some(vk::Format::G8_B8_R8_3PLANE_420_UNORM),
         _ => None,
     }
+}
+
+/// Whether `fourcc` stores Cr before Cb so the YCbCr conversion must swap
+/// chroma channels (`Yvu420`, `Nv21`).
+pub(super) fn ycbcr_chroma_swapped(fourcc: Fourcc) -> bool {
+    matches!(fourcc, Fourcc::Yvu420 | Fourcc::Nv21)
 }
 
 /// How a YCbCr image's samples become RGB.
@@ -612,6 +684,10 @@ pub(super) struct GpuInner {
     command_pool: vk::CommandPool,
     descriptor_pool: vk::DescriptorPool,
     pipeline_cache: vk::PipelineCache,
+    /// On-disk location for persisting `pipeline_cache` across restarts.
+    pipeline_cache_path: Option<std::path::PathBuf>,
+    /// Set whenever a graphics or compute pipeline was compiled in this session.
+    pipeline_cache_dirty: AtomicBool,
     /// By program, target format and pipeline layout (the shared one, or a
     /// YCbCr conversion's).
     pipelines: Mutex<HashMap<(Program, vk::Format, vk::PipelineLayout), vk::Pipeline>>,
@@ -634,6 +710,8 @@ pub(super) struct GpuInner {
     /// Last `shell_queue::generation()` covered by a Stagecraft submission's
     /// `slices_written` barrier.
     last_shell_queue_gen: AtomicU64,
+    /// Reusable command/sync slots for fallback `Gpu::transfer` submissions.
+    transfer_pool: Mutex<Vec<TransferSlot>>,
 }
 
 impl Drop for GpuInner {
@@ -645,6 +723,19 @@ impl Drop for GpuInner {
             {
                 let _queue = shell_queue::lock();
                 let _ = self.device.device_wait_idle();
+            }
+            if self.pipeline_cache != vk::PipelineCache::null()
+                && self.pipeline_cache_dirty.load(Ordering::Acquire)
+                && let Some(path) = self.pipeline_cache_path.as_deref()
+                && let Ok(data) = self.device.get_pipeline_cache_data(self.pipeline_cache)
+                && !data.is_empty()
+            {
+                save_pipeline_cache(path, &data);
+            }
+            for slot in lock(&self.transfer_pool).drain(..) {
+                self.device.destroy_semaphore(slot.wait, None);
+                self.device.destroy_fence(slot.fence, None);
+                self.device.destroy_command_pool(slot.pool, None);
             }
             // Its blocks go before the device; every image holding one of
             // its allocations is gone with its Arc to this owner.
@@ -986,6 +1077,8 @@ impl Gpu {
             command_pool: vk::CommandPool::null(),
             descriptor_pool: vk::DescriptorPool::null(),
             pipeline_cache: vk::PipelineCache::null(),
+            pipeline_cache_path: pipeline_cache_path(&properties),
+            pipeline_cache_dirty: AtomicBool::new(false),
             pipelines: Mutex::new(HashMap::new()),
             ycbcr_conversion,
             ycbcr: Mutex::new(Vec::new()),
@@ -993,6 +1086,7 @@ impl Gpu {
             extents: Mutex::new(HashMap::new()),
             allocator: Mutex::new(None),
             last_shell_queue_gen: AtomicU64::new(shell_queue::generation()),
+            transfer_pool: Mutex::new(Vec::new()),
         };
         // From here on, Drop destroys whatever was created (null handles are
         // ignored by vkDestroy*).
@@ -1232,10 +1326,7 @@ impl GpuInner {
                 let f = module(spec.frag_name, spec.frag_spv)?;
                 self.modules[program as usize] = (v, f);
             }
-            self.frost_compute_module = module(
-                "frost_fused.comp",
-                include_bytes!("shaders/frost_fused.comp.spv"),
-            )?;
+            self.frost_compute_module = module("frost_fused.comp", FROST_FUSED_SPV)?;
             for (index, filter) in [vk::Filter::NEAREST, vk::Filter::LINEAR]
                 .into_iter()
                 .enumerate()
@@ -1263,9 +1354,23 @@ impl GpuInner {
                     None,
                 )
                 .map_err(|e| vk_error("descriptor pool", e))?;
-            self.pipeline_cache = d
-                .create_pipeline_cache(&vk::PipelineCacheCreateInfo::default(), None)
-                .map_err(|e| vk_error("pipeline cache", e))?;
+            let initial_cache = self
+                .pipeline_cache_path
+                .as_deref()
+                .and_then(|path| std::fs::read(path).ok())
+                .filter(|bytes| !bytes.is_empty());
+            self.pipeline_cache = match initial_cache.as_deref() {
+                Some(bytes) => d
+                    .create_pipeline_cache(
+                        &vk::PipelineCacheCreateInfo::default().initial_data(bytes),
+                        None,
+                    )
+                    .or_else(|_| {
+                        d.create_pipeline_cache(&vk::PipelineCacheCreateInfo::default(), None)
+                    }),
+                None => d.create_pipeline_cache(&vk::PipelineCacheCreateInfo::default(), None),
+            }
+            .map_err(|e| vk_error("pipeline cache", e))?;
         }
         Ok(())
     }
@@ -1294,6 +1399,7 @@ impl GpuInner {
                 .create_compute_pipelines(self.pipeline_cache, &[create], None)
         }
         .map_err(|(_, e)| vk_error("frost compute pipeline", e))?[0];
+        self.pipeline_cache_dirty.store(true, Ordering::Release);
         *slot = pipeline;
         Ok(pipeline)
     }
@@ -1382,6 +1488,7 @@ impl GpuInner {
                 .create_graphics_pipelines(self.pipeline_cache, &[create], None)
         }
         .map_err(|(_, e)| vk_error("pipeline", e))?[0];
+        self.pipeline_cache_dirty.store(true, Ordering::Release);
         pipelines.insert((program, format, layout), pipeline);
         Ok(pipeline)
     }
@@ -1577,8 +1684,10 @@ unsafe impl Sync for BorrowedRelease {}
 pub struct Image {
     gpu: Arc<GpuInner>,
     pub(super) image: vk::Image,
-    memory: vk::DeviceMemory,
-    /// Where a private image lives in the allocator's blocks; `memory` is
+    /// Imported or dedicated Vulkan device memories bound to `image` (up to 4
+    /// unique plane fds for disjoint DMA-BUFs; unused slots are null).
+    memories: [vk::DeviceMemory; 4],
+    /// Where a private image lives in the allocator's blocks; `memories` are
     /// then null.
     allocation: Option<Allocation>,
     pub(super) view: vk::ImageView,
@@ -1588,6 +1697,10 @@ pub struct Image {
     pub(super) sampled_layout: vk::ImageLayout,
     /// Shared with other users: ownership moves through FOREIGN.
     pub(super) external: bool,
+    /// Written by Impeller on the shared Vulkan queue (shell slices and
+    /// zero-copy borrowed Impeller textures): requires the shell-queue memory
+    /// barrier when `shell_queue::generation()` has advanced.
+    pub(super) impeller_written: bool,
     /// A target materials can copy from.
     pub(super) copyable: bool,
     /// Sampled with alpha one: a format without alpha.
@@ -1610,13 +1723,14 @@ impl Image {
         Self {
             gpu: Arc::clone(gpu),
             image,
-            memory: vk::DeviceMemory::null(),
+            memories: [vk::DeviceMemory::null(); 4],
             allocation: None,
             view: vk::ImageView::null(),
             format,
             size,
             sampled_layout,
             external: false,
+            impeller_written: false,
             copyable: false,
             opaque: false,
             ycbcr: None,
@@ -1656,7 +1770,9 @@ impl Drop for Image {
         unsafe {
             self.gpu.device.destroy_image_view(self.view, None);
             self.gpu.device.destroy_image(self.image, None);
-            self.gpu.device.free_memory(self.memory, None);
+            for memory in self.memories {
+                self.gpu.device.free_memory(memory, None);
+            }
         }
         if let Some(allocation) = self.allocation.take()
             && let Some(allocator) = lock(&self.gpu.allocator).as_mut()
@@ -1690,6 +1806,7 @@ impl Gpu {
             vk::ImageLayout::from_raw(layout_raw as i32),
         );
         image.view = vk::ImageView::from_raw(view_raw);
+        image.impeller_written = true;
         image.borrowed_release = Some(BorrowedRelease { release, ctx });
         Arc::new(image)
     }
@@ -1789,12 +1906,30 @@ impl Gpu {
         } else {
             usage.flags()
         };
-        let mut handles = dmabuf.handles();
-        let first = handles.next().ok_or("Stagecraft DMA-BUF has no plane")?;
-        let identity = file_identity(first)?;
-        for handle in handles {
-            if file_identity(handle)? != identity {
-                return Err("Stagecraft does not import disjoint planes".into());
+        let plane_handles: Vec<_> = dmabuf.handles().collect();
+        if plane_handles.is_empty() || plane_handles.len() != planes {
+            return Err("Stagecraft DMA-BUF has mismatched plane count".into());
+        }
+        let identities: Vec<_> = plane_handles
+            .iter()
+            .map(|&handle| file_identity(handle))
+            .collect::<Result<_>>()?;
+        let first_identity = identities[0];
+        let disjoint = identities.iter().any(|&id| id != first_identity);
+        const MEMORY_PLANE_ASPECTS: [vk::ImageAspectFlags; 4] = [
+            vk::ImageAspectFlags::MEMORY_PLANE_0_EXT,
+            vk::ImageAspectFlags::MEMORY_PLANE_1_EXT,
+            vk::ImageAspectFlags::MEMORY_PLANE_2_EXT,
+            vk::ImageAspectFlags::MEMORY_PLANE_3_EXT,
+        ];
+        if disjoint {
+            if planes > MEMORY_PLANE_ASPECTS.len() {
+                return Err("Stagecraft does not support more than 4 disjoint planes".into());
+            }
+            if !features.contains(vk::FormatFeatureFlags::DISJOINT) {
+                return Err(
+                    "Stagecraft device does not support disjoint planes for this format".into(),
+                );
             }
         }
         let layouts: Vec<_> = dmabuf
@@ -1812,7 +1947,7 @@ impl Gpu {
             .drm_format_modifier(modifier)
             .plane_layouts(&layouts);
         let mut external = vk::ExternalMemoryImageCreateInfo::default().handle_types(DMA_BUF);
-        let create = vk::ImageCreateInfo::default()
+        let mut create = vk::ImageCreateInfo::default()
             .image_type(vk::ImageType::TYPE_2D)
             .format(vk_format)
             .extent(vk::Extent3D {
@@ -1829,6 +1964,9 @@ impl Gpu {
             .initial_layout(vk::ImageLayout::UNDEFINED)
             .push_next(&mut explicit)
             .push_next(&mut external);
+        if disjoint {
+            create = create.flags(vk::ImageCreateFlags::DISJOINT);
+        }
         let d = &gpu.device;
         // SAFETY: the modifier, plane count and extent were validated above.
         let image = unsafe { d.create_image(&create, None) }.map_err(|e| vk_error("image", e))?;
@@ -1842,39 +1980,128 @@ impl Gpu {
         imported.external = true;
         imported.copyable = copyable;
         imported.opaque = opaque && usage == Usage::Sampled;
-        // SAFETY: queries on live objects.
-        let requirements = unsafe { d.get_image_memory_requirements(image) };
-        let mut fd_properties = vk::MemoryFdPropertiesKHR::default();
-        unsafe {
-            gpu.memory_fd
-                .get_memory_fd_properties(DMA_BUF, first.as_raw_fd(), &mut fd_properties)
+        if disjoint {
+            let mut plane_reqs = [vk::MemoryRequirements::default(); 4];
+            for (i, req_slot) in plane_reqs[..planes].iter_mut().enumerate() {
+                let mut plane_info = vk::ImagePlaneMemoryRequirementsInfo::default()
+                    .plane_aspect(MEMORY_PLANE_ASPECTS[i]);
+                let req_info = vk::ImageMemoryRequirementsInfo2::default()
+                    .image(image)
+                    .push_next(&mut plane_info);
+                let mut req2 = vk::MemoryRequirements2::default();
+                // SAFETY: `image` is live with DISJOINT + DRM_FORMAT_MODIFIER_EXT.
+                unsafe { d.get_image_memory_requirements2(&req_info, &mut req2) };
+                *req_slot = req2.memory_requirements;
+            }
+            // Deduplicate plane fds by file identity so planes sharing an fd
+            // import one VkDeviceMemory while distinct fds import their own.
+            let mut unique_ids: Vec<(libc::dev_t, libc::ino_t)> = Vec::with_capacity(planes);
+            let mut unique_size = [0u64; 4];
+            let mut unique_bits = [u32::MAX; 4];
+            let mut unique_handle_idx = [0usize; 4];
+            let mut plane_unique = [0usize; 4];
+            for i in 0..planes {
+                let idx = if let Some(existing) =
+                    unique_ids.iter().position(|&id| id == identities[i])
+                {
+                    existing
+                } else {
+                    let idx = unique_ids.len();
+                    unique_ids.push(identities[i]);
+                    unique_handle_idx[idx] = i;
+                    idx
+                };
+                unique_size[idx] = unique_size[idx].max(plane_reqs[i].size);
+                unique_bits[idx] &= plane_reqs[i].memory_type_bits;
+                plane_unique[i] = idx;
+            }
+            for u in 0..unique_ids.len() {
+                let handle = plane_handles[unique_handle_idx[u]];
+                let mut fd_properties = vk::MemoryFdPropertiesKHR::default();
+                // SAFETY: queries on live objects.
+                unsafe {
+                    gpu.memory_fd.get_memory_fd_properties(
+                        DMA_BUF,
+                        handle.as_raw_fd(),
+                        &mut fd_properties,
+                    )
+                }
+                .map_err(|e| vk_error("disjoint memory fd properties", e))?;
+                let type_index = gpu
+                    .memory_type(
+                        unique_bits[u] & fd_properties.memory_type_bits,
+                        vk::MemoryPropertyFlags::empty(),
+                    )
+                    .ok_or("Stagecraft found no memory type for the disjoint DMA-BUF")?;
+                let fd = duplicate(handle)?;
+                let mut import = vk::ImportMemoryFdInfoKHR::default()
+                    .handle_type(DMA_BUF)
+                    .fd(fd.as_raw_fd());
+                // Per VUID-VkMemoryDedicatedAllocateInfo-image-01797, disjoint
+                // images must not chain VkMemoryDedicatedAllocateInfo.
+                let allocate = vk::MemoryAllocateInfo::default()
+                    .allocation_size(unique_size[u])
+                    .memory_type_index(type_index)
+                    .push_next(&mut import);
+                // SAFETY: a successful import takes ownership of the descriptor;
+                // `imported`'s Drop frees all stored memories on failure.
+                imported.memories[u] = unsafe { d.allocate_memory(&allocate, None) }
+                    .map_err(|e| vk_error("import disjoint memory", e))?;
+                let _ = fd.into_raw_fd();
+            }
+            let mut plane_binds: [vk::BindImagePlaneMemoryInfo<'_>; 4] =
+                std::array::from_fn(|i| {
+                    vk::BindImagePlaneMemoryInfo::default().plane_aspect(MEMORY_PLANE_ASPECTS[i])
+                });
+            let mut bind_infos: Vec<vk::BindImageMemoryInfo<'_>> = Vec::with_capacity(planes);
+            for (i, plane_bind) in plane_binds[..planes].iter_mut().enumerate() {
+                bind_infos.push(
+                    vk::BindImageMemoryInfo::default()
+                        .image(image)
+                        .memory(imported.memories[plane_unique[i]])
+                        .memory_offset(0)
+                        .push_next(plane_bind),
+                );
+            }
+            // SAFETY: each plane's memory was imported for its requirements.
+            unsafe { d.bind_image_memory2(&bind_infos) }
+                .map_err(|e| vk_error("bind disjoint memory", e))?;
+        } else {
+            let first = plane_handles[0];
+            // SAFETY: queries on live objects.
+            let requirements = unsafe { d.get_image_memory_requirements(image) };
+            let mut fd_properties = vk::MemoryFdPropertiesKHR::default();
+            unsafe {
+                gpu.memory_fd
+                    .get_memory_fd_properties(DMA_BUF, first.as_raw_fd(), &mut fd_properties)
+            }
+            .map_err(|e| vk_error("memory fd properties", e))?;
+            let type_index = gpu
+                .memory_type(
+                    requirements.memory_type_bits & fd_properties.memory_type_bits,
+                    vk::MemoryPropertyFlags::empty(),
+                )
+                .ok_or("Stagecraft found no memory type for the DMA-BUF")?;
+            let fd = duplicate(first)?;
+            let mut import = vk::ImportMemoryFdInfoKHR::default()
+                .handle_type(DMA_BUF)
+                .fd(fd.as_raw_fd());
+            let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().image(image);
+            let allocate = vk::MemoryAllocateInfo::default()
+                .allocation_size(requirements.size)
+                .memory_type_index(type_index)
+                .push_next(&mut import)
+                .push_next(&mut dedicated);
+            // SAFETY: a successful import takes ownership of the descriptor.
+            imported.memories[0] = unsafe { d.allocate_memory(&allocate, None) }
+                .map_err(|e| vk_error("import memory", e))?;
+            let _ = fd.into_raw_fd();
+            // SAFETY: the memory was allocated for this image.
+            unsafe { d.bind_image_memory(image, imported.memories[0], 0) }
+                .map_err(|e| vk_error("bind memory", e))?;
         }
-        .map_err(|e| vk_error("memory fd properties", e))?;
-        let type_index = gpu
-            .memory_type(
-                requirements.memory_type_bits & fd_properties.memory_type_bits,
-                vk::MemoryPropertyFlags::empty(),
-            )
-            .ok_or("Stagecraft found no memory type for the DMA-BUF")?;
-        let fd = duplicate(first)?;
-        let mut import = vk::ImportMemoryFdInfoKHR::default()
-            .handle_type(DMA_BUF)
-            .fd(fd.as_raw_fd());
-        let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().image(image);
-        let allocate = vk::MemoryAllocateInfo::default()
-            .allocation_size(requirements.size)
-            .memory_type_index(type_index)
-            .push_next(&mut import)
-            .push_next(&mut dedicated);
-        // SAFETY: a successful import takes ownership of the descriptor.
-        imported.memory = unsafe { d.allocate_memory(&allocate, None) }
-            .map_err(|e| vk_error("import memory", e))?;
-        let _ = fd.into_raw_fd();
-        // SAFETY: the memory was allocated for this image.
-        unsafe { d.bind_image_memory(image, imported.memory, 0) }
-            .map_err(|e| vk_error("bind memory", e))?;
         let mut ycbcr_info = if yuv.is_ok() {
-            let swapped = format.code == Fourcc::Yvu420;
+            let swapped = ycbcr_chroma_swapped(format.code);
             let ycbcr = gpu.ycbcr(ycbcr_key(
                 vk_format,
                 features,
@@ -1935,7 +2162,9 @@ impl Gpu {
         size: (u32, u32),
         usage: vk::ImageUsageFlags,
     ) -> Result<Image> {
-        self.allocate_private("slice", size, 1, usage, true)
+        let mut image = self.allocate_private("slice", size, 1, usage, true)?;
+        image.impeller_written = true;
+        Ok(image)
     }
 
     fn allocate_private(
@@ -2093,8 +2322,9 @@ impl Gpu {
         )?))
     }
 
-    /// Records `commands` into a one-off command buffer, submits it and
-    /// waits for the queue. Rare setup work only.
+    /// Records `commands` into a one-off command buffer, submits it with a
+    /// dedicated fence, and waits only for that fence outside the shared queue
+    /// lock. Rare setup work and standalone tests only.
     fn one_off(
         &self,
         what: &'static str,
@@ -2102,8 +2332,9 @@ impl Gpu {
     ) -> Result<()> {
         let gpu = &self.0;
         let d = &gpu.device;
-        // SAFETY: a one-off submission on the live device; the buffer is
-        // freed after the queue went idle.
+        // SAFETY: a one-off submission on the live device; the fence and
+        // command buffer are cleaned up after the fence signals (or before
+        // any submission occurred).
         unsafe {
             let command = d
                 .allocate_command_buffers(
@@ -2113,6 +2344,13 @@ impl Gpu {
                         .command_buffer_count(1),
                 )
                 .map_err(|e| vk_error(what, e))?[0];
+            let fence = match d.create_fence(&vk::FenceCreateInfo::default(), None) {
+                Ok(fence) => fence,
+                Err(error) => {
+                    d.free_command_buffers(gpu.command_pool, &[command]);
+                    return Err(vk_error(what, error));
+                }
+            };
             let result = (|| {
                 d.begin_command_buffer(
                     command,
@@ -2122,25 +2360,26 @@ impl Gpu {
                 commands(d, command);
                 d.end_command_buffer(command)?;
                 let commands = [vk::CommandBufferSubmitInfo::default().command_buffer(command)];
-                let _queue = shell_queue::lock();
-                d.queue_submit2(
-                    gpu.queue,
-                    &[vk::SubmitInfo2::default().command_buffer_infos(&commands)],
-                    vk::Fence::null(),
-                )?;
-                d.queue_wait_idle(gpu.queue)
+                {
+                    let _queue = shell_queue::lock();
+                    d.queue_submit2(
+                        gpu.queue,
+                        &[vk::SubmitInfo2::default().command_buffer_infos(&commands)],
+                        fence,
+                    )?;
+                }
+                d.wait_for_fences(&[fence], true, u64::MAX)
             })();
+            d.destroy_fence(fence, None);
             d.free_command_buffers(gpu.command_pool, &[command]);
             result.map_err(|e| vk_error(what, e))
         }
     }
 
-    /// An app look as a filtered RGBA16F 3D image: `size`³ RGBA texels, red
-    /// fastest (the `.cube` order), as GLES uploads it.
-    pub(super) fn look_image(&self, size: u32, texels: &[f32]) -> Result<Arc<Image>> {
+    fn allocate_look_image(&self, size: u32, texel_count: usize) -> Result<Arc<Image>> {
         let gpu = &self.0;
         let d = &gpu.device;
-        if size == 0 || texels.len() != (size as usize).pow(3) * 4 {
+        if size == 0 || texel_count != (size as usize).pow(3) * 4 {
             return Err("Stagecraft: look with a wrong texel count".into());
         }
         let format = vk::Format::R16G16B16A16_SFLOAT;
@@ -2169,9 +2408,7 @@ impl Gpu {
             (size, size),
             vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
         );
-        let bytes = (texels.len() * 2) as vk::DeviceSize;
-        // SAFETY: allocations on the live device; the staging buffer is
-        // destroyed below, after the one-off copy completed.
+        // SAFETY: allocations on the live device; Image's Drop frees on failure.
         unsafe {
             let requirements = d.get_image_memory_requirements(image);
             let type_index = gpu
@@ -2180,7 +2417,7 @@ impl Gpu {
                     vk::MemoryPropertyFlags::DEVICE_LOCAL,
                 )
                 .ok_or("Stagecraft found no device memory")?;
-            look.memory = d
+            look.memories[0] = d
                 .allocate_memory(
                     &vk::MemoryAllocateInfo::default()
                         .allocation_size(requirements.size)
@@ -2188,7 +2425,7 @@ impl Gpu {
                     None,
                 )
                 .map_err(|e| vk_error("look memory", e))?;
-            d.bind_image_memory(image, look.memory, 0)
+            d.bind_image_memory(image, look.memories[0], 0)
                 .map_err(|e| vk_error("bind look", e))?;
             look.view = d
                 .create_image_view(
@@ -2201,6 +2438,36 @@ impl Gpu {
                 )
                 .map_err(|e| vk_error("look view", e))?;
         }
+        Ok(Arc::new(look))
+    }
+
+    /// Allocates an RGBA16F 3D look image and prepares a `LookUpload` to be
+    /// queued into the next `Frame::submit_with_shapes` command buffer with
+    /// zero synchronous fence or queue waits on the render thread.
+    pub(super) fn look_image_staged(
+        &self,
+        size: u32,
+        texels: &[f32],
+    ) -> Result<(Arc<Image>, LookUpload)> {
+        let image = self.allocate_look_image(size, texels.len())?;
+        let texels_f16: Vec<u16> = texels.iter().map(|&v| f16_bits(v)).collect();
+        let upload = LookUpload {
+            image: Arc::clone(&image),
+            size,
+            texels_f16,
+        };
+        Ok((image, upload))
+    }
+
+    /// An app look as a filtered RGBA16F 3D image: `size`^3 RGBA texels, red
+    /// fastest (the `.cube` order), uploaded synchronously via a dedicated
+    /// fence (startup `no_look` and standalone tests).
+    pub(super) fn look_image(&self, size: u32, texels: &[f32]) -> Result<Arc<Image>> {
+        let gpu = &self.0;
+        let d = &gpu.device;
+        let look = self.allocate_look_image(size, texels.len())?;
+        let image = look.image;
+        let bytes = (texels.len() * 2) as vk::DeviceSize;
         let mut staging = MappedBuffer::new(
             gpu,
             bytes,
@@ -2253,10 +2520,10 @@ impl Gpu {
                 .dst_access_mask(vk::AccessFlags2::SHADER_SAMPLED_READ)],
             );
         });
-        // SAFETY: `one_off` waited for the queue (or failed before submitting).
+        // SAFETY: `one_off` waited for its fence (or failed before submitting).
         unsafe { staging.destroy(d) };
         uploaded?;
-        Ok(Arc::new(look))
+        Ok(look)
     }
 }
 
@@ -2622,34 +2889,6 @@ unsafe fn push_images(
     };
 }
 
-/// Pushes binding 3 (a layered draw's further layers) into descriptor set 1.
-///
-/// # Safety
-/// `command` is in the recording state and every layer image is retained until
-/// the submission completes.
-unsafe fn push_layers(gpu: &GpuInner, command: vk::CommandBuffer, layers: &Layers, nearest: bool) {
-    let infos: [vk::DescriptorImageInfo; LAYERS] = std::array::from_fn(|layer| {
-        vk::DescriptorImageInfo::default()
-            .sampler(gpu.samplers[usize::from(!nearest)])
-            .image_view(layers[layer].view)
-            .image_layout(layers[layer].sampled_layout)
-    });
-    let writes = [vk::WriteDescriptorSet::default()
-        .dst_binding(3)
-        .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-        .image_info(&infos)];
-    // SAFETY: upheld by caller.
-    unsafe {
-        gpu.push.cmd_push_descriptor_set(
-            command,
-            vk::PipelineBindPoint::GRAPHICS,
-            gpu.layout,
-            1,
-            &writes,
-        )
-    };
-}
-
 /// A native window's layers merged into its image before the frame draws:
 /// `batches` name the layers' draw records, in paint order.
 pub(super) struct Merge {
@@ -2768,8 +3007,18 @@ pub(super) struct Upload {
     pub(super) fresh: bool,
 }
 
-/// Staging kept by an idle frame between uploads; more is freed.
-const STAGING_KEPT: u64 = 4 << 20;
+/// 3D LUT texels copied into a newly allocated 3D look image
+/// (`Gpu::look_image_staged`) inside the frame's command buffer before draws.
+pub(super) struct LookUpload {
+    pub(super) image: Arc<Image>,
+    pub(super) size: u32,
+    pub(super) texels_f16: Vec<u16>,
+}
+
+/// Staging kept by an idle frame between uploads; buffers larger than this are
+/// freed only after `STAGING_IDLE_SHRINK_FRAMES` consecutive zero-upload frames.
+const STAGING_KEPT: u64 = 16 << 20;
+const STAGING_IDLE_SHRINK_FRAMES: u32 = 120;
 
 /// How many draw, glass and clip records and path clip edges a frame's
 /// record buffer holds, in that order. Each region is a power of two of at
@@ -2970,6 +3219,7 @@ struct RecordScratch {
     release: Vec<vk::ImageMemoryBarrier2<'static>>,
     repair_regions: Vec<vk::ImageCopy>,
     copies: Vec<u64>,
+    look_copies: Vec<u64>,
     frost_done: Vec<bool>,
     written: Vec<[i32; 4]>,
     batch_materials: Vec<usize>,
@@ -3005,6 +3255,8 @@ pub(super) struct Frame {
     scratch: RecordScratch,
     /// Host-visible source of the frame's uploads; empty until one.
     staging: MappedBuffer,
+    /// Consecutive zero-upload frames while `staging.capacity > STAGING_KEPT`.
+    staging_idle_frames: u32,
     /// GPU timestamps of the pending submission (`gpu_timing`); null
     /// unless timing.
     queries: vk::QueryPool,
@@ -3225,6 +3477,7 @@ impl Frame {
             keep: Vec::new(),
             scratch: RecordScratch::default(),
             staging: MappedBuffer::EMPTY,
+            staging_idle_frames: 0,
             queries: vk::QueryPool::null(),
             query_kinds: Vec::new(),
             query_instances: 0,
@@ -3451,26 +3704,37 @@ impl Frame {
         Ok(())
     }
 
-    /// Makes the staging buffer hold `bytes` (none frees it, as does a
-    /// frame without uploads holding more than `STAGING_KEPT`).
+    /// Makes the staging buffer hold `bytes`. Buffers larger than
+    /// `STAGING_KEPT` are shrunk only after `STAGING_IDLE_SHRINK_FRAMES`
+    /// consecutive zero-upload submissions so 1440p/4K SHM windows do not
+    /// thrash staging allocations.
     fn reserve_staging(&mut self, bytes: u64) -> Result<()> {
-        if bytes <= self.staging.capacity
-            && (bytes > 0 || self.staging.capacity <= STAGING_KEPT)
-        {
+        if bytes > 0 {
+            self.staging_idle_frames = 0;
+            if bytes <= self.staging.capacity {
+                return Ok(());
+            }
+            // SAFETY: the frame is idle; no pending work reads the old buffer.
+            unsafe { self.staging.destroy(&self.gpu.device) };
+            let capacity = bytes.next_power_of_two().max(64 << 10);
+            self.staging = MappedBuffer::new(
+                &self.gpu,
+                capacity,
+                vk::BufferUsageFlags::TRANSFER_SRC,
+                "staging",
+            )?;
             return Ok(());
         }
-        // SAFETY: the frame is idle; no pending work reads the old buffer.
-        unsafe { self.staging.destroy(&self.gpu.device) };
-        if bytes == 0 {
-            return Ok(());
+        if self.staging.capacity > STAGING_KEPT {
+            self.staging_idle_frames = self.staging_idle_frames.saturating_add(1);
+            if self.staging_idle_frames >= STAGING_IDLE_SHRINK_FRAMES {
+                // SAFETY: the frame is idle; no pending work reads the old buffer.
+                unsafe { self.staging.destroy(&self.gpu.device) };
+                self.staging_idle_frames = 0;
+            }
+        } else {
+            self.staging_idle_frames = 0;
         }
-        let capacity = bytes.next_power_of_two().max(64 << 10);
-        self.staging = MappedBuffer::new(
-            &self.gpu,
-            capacity,
-            vk::BufferUsageFlags::TRANSFER_SRC,
-            "staging",
-        )?;
         Ok(())
     }
 
@@ -3517,6 +3781,7 @@ impl Frame {
             merges,
             steps,
             uploads,
+            &[],
             area,
             from,
             backdrop,
@@ -3543,6 +3808,7 @@ impl Frame {
         merges: &[Merge],
         steps: &[Step],
         uploads: &[Upload],
+        look_uploads: &[LookUpload],
         area: [i32; 4],
         from: u32,
         backdrop: Option<(&Arc<Image>, [i32; 4])>,
@@ -3570,10 +3836,17 @@ impl Frame {
             area[0] <= 0 && area[1] <= 0 && area[2] >= width as i32 && area[3] >= height as i32;
         let area = target_to_vk_rect(area, (width, height));
         let draws_target = !is_empty_rect(area);
+        let backdrop_last = steps
+            .iter()
+            .rposition(|step| matches!(step, Step::Material(m) if m.fresh && m.frozen.is_none()))
+            .map_or(0, |last| last + 1);
         let backdrop = backdrop
             .map(|(image, reads)| (image, target_to_vk_rect(reads, (width, height))))
             .filter(|&(image, reads)| {
-                draws_target && !is_empty_rect(reads) && image.size == target.size
+                draws_target
+                    && backdrop_last > 0
+                    && !is_empty_rect(reads)
+                    && image.size == target.size
             });
         // The rest of what the frame changes comes from the buffer shown
         // before it, copied in before the frame draws.
@@ -3627,8 +3900,9 @@ impl Frame {
             direct_ndc,
         };
         self.reserve(scene.records())?;
-        // Each upload's pixels, packed into staging in order.
+        // Each SHM upload and staged 3D look LUT, packed into staging in order.
         self.scratch.copies.clear();
+        self.scratch.look_copies.clear();
         let mut staged_bytes = 0u64;
         for upload in uploads {
             let pixels = upload.frame.pixels();
@@ -3638,11 +3912,22 @@ impl Frame {
             self.scratch.copies.push(staged_bytes);
             staged_bytes += pixels.len() as u64;
         }
+        for look in look_uploads {
+            // R16G16B16A16_SFLOAT texel block size is 8 bytes.
+            staged_bytes = staged_bytes.next_multiple_of(8);
+            self.scratch.look_copies.push(staged_bytes);
+            staged_bytes += (look.texels_f16.len() * 2) as u64;
+        }
         self.reserve_staging(staged_bytes)?;
         for (upload, &offset) in uploads.iter().zip(&self.scratch.copies) {
             // SAFETY: staging holds `staged_bytes`, and no pending work
             // reads it (the frame is idle).
             unsafe { copy_records(self.staging.mapped, offset, upload.frame.pixels()) };
+        }
+        for (look, &offset) in look_uploads.iter().zip(&self.scratch.look_copies) {
+            // SAFETY: staging holds `staged_bytes`, `offset` is 8-byte aligned,
+            // and no pending work reads it (the frame is idle).
+            unsafe { copy_records(self.staging.mapped, offset, &look.texels_f16) };
         }
         // SAFETY: each region of the mapping starts on a 256-byte boundary,
         // holds at least these records (reserve), and no pending work reads it.
@@ -3665,6 +3950,9 @@ impl Frame {
         self.keep.push(Arc::clone(target));
         for upload in uploads {
             retain_image(&mut self.keep, &upload.image);
+        }
+        for look in look_uploads {
+            retain_image(&mut self.keep, &look.image);
         }
         for merge in merges {
             let images = merge
@@ -3729,25 +4017,27 @@ impl Frame {
             return Err("Stagecraft: materials on a target it cannot copy".into());
         }
         let foreign = vk::QUEUE_FAMILY_FOREIGN_EXT;
-        // The backdrop's old contents are never shown again: discarded.
-        let backdrop_barrier = |release: bool| {
+        // The backdrop's old contents are never shown again: discarded. After
+        // its final frost batch, backdrop stays in SHADER_READ_ONLY_OPTIMAL
+        // with no release back to FOREIGN because nothing else reads it; the
+        // next frame (as backdrop or full target) waits on FRAGMENT/COMPUTE
+        // frost reads before transitioning from UNDEFINED.
+        let backdrop_acquire = || {
             let img = backdrop.map_or(vk::Image::null(), |(image, _)| image.image);
-            if release {
-                image_barrier(img, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL, vk::ImageLayout::GENERAL)
-                    .src_queue_family_index(gpu.family)
-                    .dst_queue_family_index(foreign)
-                    .src_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
-                    .src_access_mask(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE)
-            } else {
-                image_barrier(img, vk::ImageLayout::UNDEFINED, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
-                    .src_stage_mask(
-                        vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT
-                            | vk::PipelineStageFlags2::COPY,
-                    )
-                    .src_access_mask(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE)
-                    .dst_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
-                    .dst_access_mask(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE)
-            }
+            image_barrier(
+                img,
+                vk::ImageLayout::UNDEFINED,
+                vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+            )
+            .src_stage_mask(
+                vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT
+                    | vk::PipelineStageFlags2::COPY
+                    | vk::PipelineStageFlags2::FRAGMENT_SHADER
+                    | vk::PipelineStageFlags2::COMPUTE_SHADER,
+            )
+            .src_access_mask(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE)
+            .dst_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
+            .dst_access_mask(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE)
         };
         // Sampled images stay GENERAL: ownership moves, the layout does not,
         // so the barriers carry no decompression.
@@ -3782,14 +4072,17 @@ impl Frame {
         } else if whole {
             // The target's old contents are replaced: no ownership to take,
             // nothing to keep. Order after any earlier submission on this
-            // queue that wrote or repair-copied from this target.
+            // queue that wrote, repair-copied, or frost-sampled this target.
             image_barrier(
                 target.image,
                 vk::ImageLayout::UNDEFINED,
                 vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
             )
             .src_stage_mask(
-                vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT | vk::PipelineStageFlags2::COPY,
+                vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT
+                    | vk::PipelineStageFlags2::COPY
+                    | vk::PipelineStageFlags2::FRAGMENT_SHADER
+                    | vk::PipelineStageFlags2::COMPUTE_SHADER,
             )
             .src_access_mask(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE)
             .dst_access_mask(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE)
@@ -3820,7 +4113,7 @@ impl Frame {
                 .filter(|image| image.external)
                 .map(|image| sampled_barrier(image.image, true))
                 .chain(draws_target.then_some(target_acquire))
-                .chain(backdrop.map(|_| backdrop_barrier(false))),
+                .chain(backdrop.map(|_| backdrop_acquire())),
         );
         self.scratch.release.clear();
         self.scratch.release.extend(
@@ -3838,8 +4131,7 @@ impl Frame {
                     .dst_queue_family_index(foreign)
                     .src_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
                     .src_access_mask(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE)
-                }))
-                .chain(backdrop.map(|_| backdrop_barrier(true))),
+                })),
         );
         if let Some(repair) = &repair {
             self.scratch.release.push(
@@ -3858,8 +4150,10 @@ impl Frame {
         if let Some((image, _)) = backdrop {
             retain_image(&mut self.keep, image);
         }
+        let samples_impeller = self.keep[1..].iter().any(|image| image.impeller_written);
         let shell_gen = shell_queue::generation();
-        let shell_wrote_slices = shell_gen != gpu.last_shell_queue_gen.load(Ordering::Acquire);
+        let emit_shell_barrier = samples_impeller
+            && shell_gen != gpu.last_shell_queue_gen.load(Ordering::Acquire);
         // SAFETY: the frame is idle, every handle is live and retained by
         // `keep` until the submission completes.
         unsafe {
@@ -3885,30 +4179,32 @@ impl Frame {
                 );
                 stamps.stamp(Some(gpu_timing::REPAIR));
             }
-            if !uploads.is_empty() {
+            if !uploads.is_empty() || !look_uploads.is_empty() {
                 record_uploads(
                     d,
                     command,
                     self.staging.buffer,
                     uploads,
                     &self.scratch.copies,
+                    look_uploads,
+                    &self.scratch.look_copies,
                     &mut self.scratch.upload_barriers,
                     &mut self.scratch.acquire,
                 );
             }
-            // With the engine on this queue, its slice passes precede this
-            // submission and leave each slice SHADER_READ_ONLY_OPTIMAL, the
-            // layout the composer samples it in: one barrier makes their
-            // writes, and the layout transitions whatever stage Impeller
-            // ended them in, visible to sampling. Only emitted when the engine
-            // actually submitted on the shared queue since the previous frame.
+            // With the engine on this queue, its slice/texture passes precede
+            // this submission and leave each image SHADER_READ_ONLY_OPTIMAL:
+            // one barrier makes their writes visible to sampling. Only emitted
+            // when the engine submitted on the shared queue since the last
+            // barrier AND this submission actually samples an Impeller image
+            // (skipped completely on client-only / fullscreen game frames).
             // Post-copy upload barriers are merged into `acquire` above.
             let slices_written = [vk::MemoryBarrier2::default()
                 .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
                 .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
                 .dst_stage_mask(vk::PipelineStageFlags2::FRAGMENT_SHADER)
                 .dst_access_mask(vk::AccessFlags2::SHADER_SAMPLED_READ)];
-            let memory_barriers: &[vk::MemoryBarrier2<'_>] = if shell_wrote_slices {
+            let memory_barriers: &[vk::MemoryBarrier2<'_>] = if emit_shell_barrier {
                 &slices_written
             } else {
                 &[]
@@ -3947,23 +4243,15 @@ impl Frame {
             let (query_kinds, query_instances) = if draws_target {
                 let mut recorder = PassRecorder::new(&gpu, command, target, scene, stamps);
                 if let Some((image, reads)) = backdrop {
-                    let last = steps
-                        .iter()
-                        .rposition(
-                            |step| matches!(step, Step::Material(material) if material.fresh),
-                        )
-                        .map_or(0, |last| last + 1);
-                    if last > 0 {
-                        recorder.record_into(
-                            image,
-                            0,
-                            true,
-                            reads,
-                            &steps[..last],
-                            false,
-                            &mut self.scratch,
-                        )?;
-                    }
+                    recorder.record_into(
+                        image,
+                        0,
+                        true,
+                        reads,
+                        &steps[..backdrop_last],
+                        false,
+                        &mut self.scratch,
+                    )?;
                 }
                 recorder.record_into(
                     target,
@@ -4009,7 +4297,7 @@ impl Frame {
             d.queue_submit2(gpu.queue, &[submit], self.fence)
         }
         .map_err(|e| vk_error("submit", e))?;
-        if shell_wrote_slices {
+        if emit_shell_barrier {
             gpu.last_shell_queue_gen
                 .fetch_max(shell_gen, Ordering::Release);
         }
@@ -4095,25 +4383,30 @@ unsafe fn record_repair(
     }
 }
 
-/// Copies staged SHM pixel buffers into their destination images and appends
-/// the `TRANSFER_DST_OPTIMAL -> SHADER_READ_ONLY_OPTIMAL` barriers to
-/// `post_copy` so the caller can merge them with the frame's acquire barrier.
+/// Copies staged SHM pixel buffers and newly allocated 3D look LUTs into their
+/// destination images and appends the `TRANSFER_DST_OPTIMAL ->
+/// SHADER_READ_ONLY_OPTIMAL` barriers to `post_copy` so the caller can merge
+/// them with the frame's acquire barrier.
 ///
 /// # Safety
 /// Recording into `command` outside rendering; `staging` holds the bytes at
-/// each `copies` offset and every destination image is retained.
+/// each `copies` and `look_copies` offset and every destination image is
+/// retained.
+#[allow(clippy::too_many_arguments)]
 unsafe fn record_uploads(
     d: &ash::Device,
     command: vk::CommandBuffer,
     staging: vk::Buffer,
     uploads: &[Upload],
     copies: &[u64],
+    look_uploads: &[LookUpload],
+    look_copies: &[u64],
     to_copy: &mut Vec<vk::ImageMemoryBarrier2<'static>>,
     post_copy: &mut Vec<vk::ImageMemoryBarrier2<'static>>,
 ) {
-    // Earlier submissions on this queue may still sample or write the image:
-    // the copy waits for both. Every upload overwrites the whole image, so
-    // UNDEFINED discards old contents and transitions directly to
+    // Earlier submissions on this queue may still sample or write an SHM
+    // image: the copy waits for both. Every upload overwrites the whole image,
+    // so UNDEFINED discards old contents and transitions directly to
     // TRANSFER_DST_OPTIMAL.
     to_copy.clear();
     for upload in uploads {
@@ -4135,6 +4428,17 @@ unsafe fn record_uploads(
         };
         to_copy.push(barrier);
     }
+    for look in look_uploads {
+        to_copy.push(
+            image_barrier(
+                look.image.image,
+                vk::ImageLayout::UNDEFINED,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+            )
+            .dst_stage_mask(vk::PipelineStageFlags2::COPY)
+            .dst_access_mask(vk::AccessFlags2::TRANSFER_WRITE),
+        );
+    }
     // SAFETY: upheld by caller.
     unsafe {
         image_barriers(d, command, to_copy.as_slice());
@@ -4155,11 +4459,40 @@ unsafe fn record_uploads(
                     })],
             );
         }
+        for (look, &offset) in look_uploads.iter().zip(look_copies) {
+            d.cmd_copy_buffer_to_image(
+                command,
+                staging,
+                look.image.image,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                &[vk::BufferImageCopy::default()
+                    .buffer_offset(offset)
+                    .image_subresource(color_layers())
+                    .image_extent(vk::Extent3D {
+                        width: look.size,
+                        height: look.size,
+                        depth: look.size,
+                    })],
+            );
+        }
     }
     for upload in uploads {
         post_copy.push(
             image_barrier(
                 upload.image.image,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+            )
+            .src_stage_mask(vk::PipelineStageFlags2::COPY)
+            .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+            .dst_stage_mask(vk::PipelineStageFlags2::FRAGMENT_SHADER)
+            .dst_access_mask(vk::AccessFlags2::SHADER_SAMPLED_READ),
+        );
+    }
+    for look in look_uploads {
+        post_copy.push(
+            image_barrier(
+                look.image.image,
                 vk::ImageLayout::TRANSFER_DST_OPTIMAL,
                 vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
             )
@@ -4335,6 +4668,7 @@ struct PassRecorder<'a> {
     bound_binding0: Option<(vk::ImageView, bool, vk::PipelineLayout)>,
     bound_look: Option<vk::ImageView>,
     bound_frost: Option<vk::ImageView>,
+    bound_layers: Option<([vk::ImageView; LAYERS], bool)>,
     direct_ndc_pushed: bool,
     current_scissor: vk::Rect2D,
     skip_shapes_before: Option<u32>,
@@ -4404,6 +4738,7 @@ impl<'a> PassRecorder<'a> {
             bound_binding0: None,
             bound_look: None,
             bound_frost: None,
+            bound_layers: None,
             direct_ndc_pushed: false,
             current_scissor: vk::Rect2D::default(),
             skip_shapes_before: None,
@@ -4914,6 +5249,7 @@ impl<'a> PassRecorder<'a> {
         self.bound_binding0 = None;
         self.bound_look = None;
         self.bound_frost = None;
+        self.bound_layers = None;
         self.direct_ndc_pushed = false;
     }
 
@@ -4950,6 +5286,7 @@ impl<'a> PassRecorder<'a> {
         nearest: bool,
         look: Option<&Image>,
         frost: Option<&Image>,
+        layers: Option<&Layers>,
     ) {
         let layout = self.gpu.layout_for(image);
         if self.bound_layout != layout {
@@ -4960,7 +5297,9 @@ impl<'a> PassRecorder<'a> {
         let need_b0 = self.bound_binding0 != Some(b0_key);
         let need_frost = frost.is_some_and(|f| self.bound_frost != Some(f.view));
         let need_look = look.is_some_and(|l| self.bound_look != Some(l.view));
-        if !need_b0 && !need_frost && !need_look {
+        let layers_key = layers.map(|l| (std::array::from_fn(|i| l[i].view), nearest));
+        let need_layers = layers_key.is_some() && self.bound_layers != layers_key;
+        if !need_b0 && !need_frost && !need_look && !need_layers {
             return;
         }
         let gpu = self.gpu;
@@ -4975,7 +5314,16 @@ impl<'a> PassRecorder<'a> {
             need_frost.then(|| info(frost.unwrap(), false)),
             need_look.then(|| info(look.unwrap(), false)),
         ];
-        let mut writes = [vk::WriteDescriptorSet::default(); 3];
+        let layer_infos: Option<[vk::DescriptorImageInfo; LAYERS]> = need_layers.then(|| {
+            let l = layers.unwrap();
+            std::array::from_fn(|layer| {
+                vk::DescriptorImageInfo::default()
+                    .sampler(gpu.samplers[usize::from(!nearest)])
+                    .image_view(l[layer].view)
+                    .image_layout(l[layer].sampled_layout)
+            })
+        });
+        let mut writes = [vk::WriteDescriptorSet::default(); 4];
         let mut count = 0;
         for (binding, info) in infos.iter().enumerate() {
             if let Some(info) = info {
@@ -4985,6 +5333,13 @@ impl<'a> PassRecorder<'a> {
                     .image_info(info);
                 count += 1;
             }
+        }
+        if let Some(layer_infos) = &layer_infos {
+            writes[count] = vk::WriteDescriptorSet::default()
+                .dst_binding(3)
+                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                .image_info(layer_infos);
+            count += 1;
         }
         // SAFETY: upheld by caller.
         unsafe {
@@ -5005,12 +5360,21 @@ impl<'a> PassRecorder<'a> {
         if need_look {
             self.bound_look = look.map(|l| l.view);
         }
+        if need_layers {
+            self.bound_layers = layers_key;
+        }
     }
 
-    unsafe fn ensure_bound_image(&mut self, batch: &Batch) {
+    unsafe fn ensure_bound_image(&mut self, batch: &Batch, need_look: bool) {
         // SAFETY: upheld by caller.
         unsafe {
-            self.ensure_images(&batch.image, batch.nearest, Some(&batch.look), None);
+            self.ensure_images(
+                &batch.image,
+                batch.nearest,
+                need_look.then_some(&batch.look),
+                None,
+                batch.layers.as_ref(),
+            );
         }
     }
 
@@ -5129,7 +5493,7 @@ impl<'a> PassRecorder<'a> {
         let command = self.command;
         // SAFETY: recording inside an active render pass; handles are retained.
         unsafe {
-            self.ensure_images(image, false, None, None);
+            self.ensure_images(image, false, None, None, None);
             if !flat_rects.is_empty() {
                 self.use_program(flat_program)?;
                 self.push(flat_pass.as_ref().unwrap());
@@ -5161,10 +5525,9 @@ impl<'a> PassRecorder<'a> {
         let count = batch.first + batch.count - first;
         // SAFETY: recording inside an active render pass; handles are retained.
         unsafe {
-            if let Some(layers) = &batch.layers {
+            if batch.layers.is_some() {
                 self.use_program(Program::ComposeLayered)?;
-                self.ensure_bound_image(batch);
-                push_layers(gpu, command, layers, batch.nearest);
+                self.ensure_bound_image(batch, true);
                 for draw_index in first..first + count {
                     self.push(&draw_index);
                     d.cmd_draw(command, 4, 1, 0, draw_index);
@@ -5176,6 +5539,7 @@ impl<'a> PassRecorder<'a> {
                 )));
                 return Ok(());
             } else {
+                let mut need_look = true;
                 if count == 1 {
                     let d0 = &scene.draws[first as usize];
                     match batch.image.ycbcr {
@@ -5184,6 +5548,7 @@ impl<'a> PassRecorder<'a> {
                             self.push(&first);
                         }
                         None if d0.is_simple_slice() => {
+                            need_look = false;
                             let pass = d0.slice_simple_pass();
                             self.use_program(slice_simple_program(
                                 d0.is_opaque_client(),
@@ -5206,7 +5571,7 @@ impl<'a> PassRecorder<'a> {
                                             * (inner.extent.height as u64)
                                             >= 32 * 32)
                                 {
-                                    self.ensure_bound_image(batch);
+                                    self.ensure_bound_image(batch, inner != outer);
                                     self.use_program(slice_simple_program(
                                         d0.is_opaque_client(),
                                         pass.opacity,
@@ -5242,6 +5607,7 @@ impl<'a> PassRecorder<'a> {
                 } else if (first..first + count)
                     .all(|i| scene.draws[i as usize].is_simple_slice())
                 {
+                    need_look = false;
                     let all_opaque = (first..first + count).all(|i| {
                         let di = &scene.draws[i as usize];
                         di.is_opaque_client() && is_full_opacity(di.opacity())
@@ -5254,7 +5620,7 @@ impl<'a> PassRecorder<'a> {
                 } else {
                     self.use_program(Program::Compose)?;
                 }
-                self.ensure_bound_image(batch);
+                self.ensure_bound_image(batch, need_look);
             }
             d.cmd_draw(command, 4, count, 0, first);
             self.instances += count;
@@ -5360,7 +5726,7 @@ impl<'a> PassRecorder<'a> {
                     // sample the glyph atlas with linear filtering there.
                     let run_nearest = nearest
                         && !matches!(prog, Program::DirectTexBlur | Program::DirectTexBlurClipped);
-                    this.ensure_images(image, run_nearest, None, None);
+                    this.ensure_images(image, run_nearest, None, None, None);
                 },
             )
         }
@@ -5412,7 +5778,7 @@ impl<'a> PassRecorder<'a> {
         // SAFETY: recording outside any active render pass; handles are retained.
         unsafe {
             self.begin_rendering(inner_vk, vk::AttachmentLoadOp::DONT_CARE, [0.0; 4]);
-            self.ensure_images(&frost.tile, false, None, None);
+            self.ensure_images(&frost.tile, false, None, None, None);
             let flat_pass = self.glass_flat_pass(material.record);
             self.push(&flat_pass);
             self.use_program(Program::GlassFlatOpaque)?;
@@ -5486,12 +5852,12 @@ impl<'a> PassRecorder<'a> {
                 window.nearest,
                 Some(&window.look),
                 Some(&frost.tile),
+                window.layers.as_ref(),
             );
             if window.layers.is_some() || window.image.ycbcr.is_some() {
                 self.push(&win_push);
-                if let Some(layers) = &window.layers {
+                if window.layers.is_some() {
                     self.use_program(Program::WindowGlassLayered)?;
-                    push_layers(gpu, command, layers, window.nearest);
                 } else {
                     self.use_program_for(Program::WindowGlass, &window.image)?;
                 }
@@ -5709,12 +6075,15 @@ impl<'a> PassRecorder<'a> {
                                     self.push_step_bounds(later, &mut scratch.written);
                                 }
                             }
+                            let restore_target_attachment =
+                                draw_after_last_frost || next_frost.is_some();
                             material::record_batch(
                                 gpu,
                                 command,
                                 self.into,
                                 steps,
                                 &scratch.batch_materials,
+                                restore_target_attachment,
                                 &mut scratch.material_barriers,
                             )?;
                             self.stamps.stamp(Some(gpu_timing::FROST));
@@ -5803,6 +6172,17 @@ impl<'a> PassRecorder<'a> {
     }
 }
 
+/// Maximum idle fallback transfer slots kept pooled on `GpuInner`.
+const MAX_TRANSFER_SLOTS: usize = 4;
+
+/// Reusable Vulkan command/sync objects for fallback image transfers.
+struct TransferSlot {
+    pool: vk::CommandPool,
+    command: vk::CommandBuffer,
+    fence: vk::Fence,
+    wait: vk::Semaphore,
+}
+
 /// One ownership and layout change of images the engine's Vulkan renderer
 /// samples while it composes a frame the composer could not stage. Lending
 /// waits for `wait` (GLES writes) and moves each image from where the
@@ -5812,9 +6192,7 @@ impl<'a> PassRecorder<'a> {
 /// second scope. Keeps the images until its fence signals.
 pub(super) struct Transfer {
     gpu: Arc<GpuInner>,
-    pool: vk::CommandPool,
-    wait: vk::Semaphore,
-    fence: vk::Fence,
+    slot: Option<TransferSlot>,
     submitted: bool,
     images: Vec<Arc<Image>>,
 }
@@ -5828,36 +6206,75 @@ impl Gpu {
     ) -> Result<Transfer> {
         let gpu = Arc::clone(&self.0);
         let d = &gpu.device;
+        let reused = lock(&gpu.transfer_pool).pop();
+        let (slot, was_reused) = match reused {
+            Some(slot) => (slot, true),
+            None => {
+                let mut created = TransferSlot {
+                    pool: vk::CommandPool::null(),
+                    command: vk::CommandBuffer::null(),
+                    fence: vk::Fence::null(),
+                    wait: vk::Semaphore::null(),
+                };
+                // SAFETY: allocations on the live device; cleaned up on failure.
+                let init = unsafe {
+                    (|| -> Result<()> {
+                        created.pool = d
+                            .create_command_pool(
+                                &vk::CommandPoolCreateInfo::default()
+                                    .flags(vk::CommandPoolCreateFlags::TRANSIENT)
+                                    .queue_family_index(gpu.family),
+                                None,
+                            )
+                            .map_err(|e| vk_error("transfer command pool", e))?;
+                        created.fence = d
+                            .create_fence(&vk::FenceCreateInfo::default(), None)
+                            .map_err(|e| vk_error("transfer fence", e))?;
+                        created.wait = d
+                            .create_semaphore(&vk::SemaphoreCreateInfo::default(), None)
+                            .map_err(|e| vk_error("transfer semaphore", e))?;
+                        created.command = d
+                            .allocate_command_buffers(
+                                &vk::CommandBufferAllocateInfo::default()
+                                    .command_pool(created.pool)
+                                    .level(vk::CommandBufferLevel::PRIMARY)
+                                    .command_buffer_count(1),
+                            )
+                            .map_err(|e| vk_error("transfer command buffer", e))?[0];
+                        Ok(())
+                    })()
+                };
+                if let Err(err) = init {
+                    // SAFETY: nothing uses these handles yet; Vulkan ignores null handles.
+                    unsafe {
+                        d.destroy_semaphore(created.wait, None);
+                        d.destroy_fence(created.fence, None);
+                        d.destroy_command_pool(created.pool, None);
+                    }
+                    return Err(err);
+                }
+                (created, false)
+            }
+        };
+        let command = slot.command;
+        let fence = slot.fence;
+        let wait_sem = slot.wait;
+        let pool = slot.pool;
         let mut transfer = Transfer {
             gpu: Arc::clone(&gpu),
-            pool: vk::CommandPool::null(),
-            wait: vk::Semaphore::null(),
-            fence: vk::Fence::null(),
+            slot: Some(slot),
             submitted: false,
             images,
         };
-        // SAFETY: objects on the live device, destroyed by Drop; the pool is
-        // this transfer's own, so no other thread records into it.
-        let command = unsafe {
-            transfer.pool = d
-                .create_command_pool(
-                    &vk::CommandPoolCreateInfo::default()
-                        .flags(vk::CommandPoolCreateFlags::TRANSIENT)
-                        .queue_family_index(gpu.family),
-                    None,
-                )
-                .map_err(|e| vk_error("transfer command pool", e))?;
-            transfer.fence = d
-                .create_fence(&vk::FenceCreateInfo::default(), None)
-                .map_err(|e| vk_error("transfer fence", e))?;
-            d.allocate_command_buffers(
-                &vk::CommandBufferAllocateInfo::default()
-                    .command_pool(transfer.pool)
-                    .level(vk::CommandBufferLevel::PRIMARY)
-                    .command_buffer_count(1),
-            )
-            .map_err(|e| vk_error("transfer command buffer", e))?[0]
-        };
+        if was_reused {
+            // SAFETY: pooled slots are idle; resetting prepares them for reuse.
+            unsafe {
+                d.reset_fences(&[fence])
+                    .map_err(|e| vk_error("reset transfer fence", e))?;
+                d.reset_command_pool(pool, vk::CommandPoolResetFlags::empty())
+                    .map_err(|e| vk_error("reset transfer command pool", e))?;
+            }
+        }
         let foreign = vk::QUEUE_FAMILY_FOREIGN_EXT;
         let barriers: Vec<_> = transfer
             .images
@@ -5904,7 +6321,7 @@ impl Gpu {
             .dst_stage_mask(vk::PipelineStageFlags2::FRAGMENT_SHADER)
             .dst_access_mask(vk::AccessFlags2::SHADER_SAMPLED_READ)];
         let memory: &[vk::MemoryBarrier2] = if lend { &written } else { &[] };
-        // SAFETY: recording into the command buffer allocated above.
+        // SAFETY: recording into the command buffer owned by this transfer.
         unsafe {
             d.begin_command_buffer(
                 command,
@@ -5923,13 +6340,10 @@ impl Gpu {
         }
         let mut wait_storage = [vk::SemaphoreSubmitInfo::default(); 1];
         let waits: &[vk::SemaphoreSubmitInfo] = if let Some(fd) = wait {
-            // SAFETY: a semaphore on the live device, destroyed by Drop.
-            transfer.wait = unsafe {
-                d.create_semaphore(&vk::SemaphoreCreateInfo::default(), None)
-            }
-            .map_err(|e| vk_error("transfer semaphore", e))?;
+            // SAFETY: `wait_sem` is idle; temporary import restores permanent
+            // payload once the submitted wait completes.
             wait_storage[0] =
-                unsafe { gpu.import_wait_semaphore(transfer.wait, fd, "import transfer wait")? };
+                unsafe { gpu.import_wait_semaphore(wait_sem, fd, "import transfer wait")? };
             &wait_storage
         } else {
             &[]
@@ -5941,7 +6355,7 @@ impl Gpu {
         // SAFETY: recorded above; the queue is used behind the shared lock.
         unsafe {
             let _queue = shell_queue::lock();
-            d.queue_submit2(gpu.queue, &[submit], transfer.fence)
+            d.queue_submit2(gpu.queue, &[submit], fence)
         }
         .map_err(|e| vk_error("submit transfer", e))?;
         transfer.submitted = true;
@@ -5952,29 +6366,43 @@ impl Gpu {
 impl Transfer {
     /// Its submission completed.
     pub(super) fn done(&self) -> bool {
+        let Some(slot) = &self.slot else {
+            return true;
+        };
         // SAFETY: a submitted fence of the live device.
-        unsafe { self.gpu.device.get_fence_status(self.fence) }.unwrap_or(true)
+        unsafe { self.gpu.device.get_fence_status(slot.fence) }.unwrap_or(true)
     }
 }
 
 impl Drop for Transfer {
     fn drop(&mut self) {
+        let Some(slot) = self.slot.take() else {
+            return;
+        };
         let d = &self.gpu.device;
         // SAFETY: a submitted fence of the live device. A device that hangs
         // gets two seconds.
         let idle = !self.submitted
-            || unsafe { d.wait_for_fences(&[self.fence], true, 2_000_000_000) }.is_ok();
+            || unsafe { d.wait_for_fences(&[slot.fence], true, 2_000_000_000) }.is_ok();
         if !idle {
             // Still in use by a hung queue: keep everything it references.
             tracing::error!("Stagecraft transfer did not complete; leaking its images");
             std::mem::forget(std::mem::take(&mut self.images));
             return;
         }
-        // SAFETY: nothing pending uses these objects any more; Vulkan ignores null handles.
+        self.images.clear();
+        if self.submitted && !device_lost() {
+            let mut pool = lock(&self.gpu.transfer_pool);
+            if pool.len() < MAX_TRANSFER_SLOTS {
+                pool.push(slot);
+                return;
+            }
+        }
+        // SAFETY: nothing pending uses these objects any more.
         unsafe {
-            d.destroy_semaphore(self.wait, None);
-            d.destroy_fence(self.fence, None);
-            d.destroy_command_pool(self.pool, None);
+            d.destroy_semaphore(slot.wait, None);
+            d.destroy_fence(slot.fence, None);
+            d.destroy_command_pool(slot.pool, None);
         }
     }
 }
@@ -6119,5 +6547,47 @@ mod ycbcr_tests {
         };
         let empty = intersect_rect(full, disjoint);
         assert_eq!(empty.extent.width, 0);
+    }
+
+    #[test]
+    fn ycbcr_format_and_chroma_swap_cover_planar_and_semiplanar_fourccs() {
+        assert_eq!(
+            ycbcr_format(Fourcc::Nv12),
+            Some(vk::Format::G8_B8R8_2PLANE_420_UNORM)
+        );
+        assert!(!ycbcr_chroma_swapped(Fourcc::Nv12));
+
+        assert_eq!(
+            ycbcr_format(Fourcc::Nv21),
+            Some(vk::Format::G8_B8R8_2PLANE_420_UNORM)
+        );
+        assert!(ycbcr_chroma_swapped(Fourcc::Nv21));
+
+        assert_eq!(
+            ycbcr_format(Fourcc::Nv16),
+            Some(vk::Format::G8_B8R8_2PLANE_422_UNORM)
+        );
+        assert!(!ycbcr_chroma_swapped(Fourcc::Nv16));
+
+        assert_eq!(
+            ycbcr_format(Fourcc::P010),
+            Some(vk::Format::G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16)
+        );
+        assert!(!ycbcr_chroma_swapped(Fourcc::P010));
+
+        assert_eq!(
+            ycbcr_format(Fourcc::Yuv420),
+            Some(vk::Format::G8_B8_R8_3PLANE_420_UNORM)
+        );
+        assert!(!ycbcr_chroma_swapped(Fourcc::Yuv420));
+
+        assert_eq!(
+            ycbcr_format(Fourcc::Yvu420),
+            Some(vk::Format::G8_B8_R8_3PLANE_420_UNORM)
+        );
+        assert!(ycbcr_chroma_swapped(Fourcc::Yvu420));
+
+        assert_eq!(ycbcr_format(Fourcc::Argb8888), None);
+        assert_ne!(shaders_spv_hash(), 0);
     }
 }

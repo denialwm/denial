@@ -121,7 +121,8 @@ pub use convert::ConvertKey;
 pub use device::Image;
 pub use device::ShellDevice;
 use device::{
-    Batch, Frame, Gpu, Layers, MAX_FRAMES, MaterialStep, Merge, Step, Upload, Usage, WindowDraw,
+    Batch, Frame, Gpu, Layers, LookUpload, MAX_FRAMES, MaterialStep, Merge, Step, Upload, Usage,
+    WindowDraw,
 };
 use material::Frost;
 pub use record::Placement;
@@ -380,6 +381,12 @@ pub struct Staged {
     pub omitted: Vec<SampledClient>,
     /// SHM pixels the frame copies before it draws.
     uploads: Vec<Upload>,
+    /// Newly allocated 3D look LUTs copied into device images inside this
+    /// frame's command buffer before draws.
+    look_uploads: Vec<LookUpload>,
+    /// Looks allocated during `stage` to commit into `state.looks` once this
+    /// frame's submission succeeds.
+    pending_looks: Vec<(Weak<Lut>, Arc<Image>)>,
     /// Native windows merged before the frame draws, and what each image
     /// holds once the submission succeeded.
     merges: Vec<Merge>,
@@ -446,6 +453,8 @@ impl Staged {
             credits,
             omitted,
             uploads,
+            look_uploads,
+            pending_looks,
             merges,
             merged_windows,
             merges_reused,
@@ -488,6 +497,8 @@ impl Staged {
         credits.clear();
         omitted.clear();
         uploads.clear();
+        look_uploads.clear();
+        pending_looks.clear();
         merges.clear();
         merged_windows.clear();
         *merges_reused = 0;
@@ -604,7 +615,10 @@ impl Staged {
 
 struct MergedWindow {
     texture_id: i64,
-    keys: Vec<MergeKey>,
+    /// Present when this window's keys must be stored into `state.merged` on
+    /// submit (`drawn == true`); `None` when unchanged and reused directly
+    /// from `state.merged`.
+    keys: Option<Vec<MergeKey>>,
     image: Arc<Image>,
     drawn: bool,
 }
@@ -659,6 +673,8 @@ struct RectSplitScratch {
 struct StageScratch {
     reduced: Vec<Clip>,
     open: Vec<(ClipSpan, f32)>,
+    strip_clips: Vec<ClipRecord>,
+    merge_keys: Vec<MergeKey>,
     direct: DirectScratch,
     above: Vec<[i32; 4]>,
     above_below: Vec<[i32; 4]>,
@@ -672,6 +688,7 @@ struct StageScratch {
 impl StageScratch {
     /// Drops any GPU resource references so scratch retains only capacities.
     fn clear_handles(&mut self) {
+        self.merge_keys.clear();
         self.direct.wrapped_imgs.clear();
         self.kept_steps.clear();
     }
@@ -734,6 +751,8 @@ struct State {
     staged_scratch: Option<Staged>,
     stage_scratch: StageScratch,
     submit_scratch: SubmitScratch,
+    /// Reusable buffer of retired slice allocation IDs collected during `reap`.
+    reap_retired: Vec<u64>,
     scratch: Scene,
     /// GLES sampled composer storage since the last submission.
     gles_read: bool,
@@ -1388,23 +1407,27 @@ impl SceneComposer {
                 slice.engine_ref = false;
             }
         }
-        let s = &*state;
-        let staged_slices = s
-            .staged
-            .as_ref()
-            .map_or(&[][..], |(_, staged)| staged.slices.as_slice());
-        let retired: Vec<u64> = s
-            .slices
-            .iter()
-            .filter(|(allocation, slice)| {
-                !slice.engine_ref
-                    && slice.last_serial <= completed
-                    && !staged_slices.iter().any(|key| key.allocation == **allocation)
-            })
-            .map(|(allocation, _)| *allocation)
-            .collect();
+        let mut retired = std::mem::take(&mut state.reap_retired);
+        retired.clear();
+        {
+            let s = &*state;
+            let staged_slices = s
+                .staged
+                .as_ref()
+                .map_or(&[][..], |(_, staged)| staged.slices.as_slice());
+            retired.extend(
+                s.slices
+                    .iter()
+                    .filter(|(allocation, slice)| {
+                        !slice.engine_ref
+                            && slice.last_serial <= completed
+                            && !staged_slices.iter().any(|key| key.allocation == **allocation)
+                    })
+                    .map(|(allocation, _)| *allocation),
+            );
+        }
         let serial = state.serial;
-        for allocation in retired {
+        for allocation in retired.drain(..) {
             let Some(slice) = state.slices.remove(&allocation) else {
                 continue;
             };
@@ -1413,6 +1436,7 @@ impl SceneComposer {
                 self.slice_pool.put(image);
             }
         }
+        state.reap_retired = retired;
         state.clients.retain(|weak, import| {
             !weak.is_gone() && serial - import.last_serial < CLIENT_IMPORT_IDLE_SUBMITS
         });
@@ -2165,6 +2189,7 @@ impl SceneComposer {
             &staged.merges,
             &staged.steps,
             &staged.uploads,
+            &staged.look_uploads,
             area,
             from,
             backdrop.as_ref().map(|(image, reads)| (image, *reads)),
@@ -2172,6 +2197,12 @@ impl SceneComposer {
             wait,
         )?;
         state.serial = serial;
+        // Commit any 3D look images uploaded in this submission only after
+        // submission succeeded so a declined/skipped frame never caches an
+        // uninitialized image.
+        for (weak_lut, image) in staged.pending_looks.drain(..) {
+            state.looks.push((weak_lut, image));
+        }
         if !transparent {
             state.shown.insert(view_id, Arc::clone(&target));
         } else if let Some((key, _)) = held {
@@ -2214,9 +2245,11 @@ impl SceneComposer {
             .drain(..)
             .filter(|window| window.drawn)
         {
-            state
-                .merged
-                .insert(window.texture_id, (window.image, Some(window.keys)));
+            if let Some(keys) = window.keys {
+                state
+                    .merged
+                    .insert(window.texture_id, (window.image, Some(keys)));
+            }
         }
         for client in &staged.clients {
             match &client.source {
@@ -2392,6 +2425,13 @@ impl SceneComposer {
         frost_meta.resize_with(glasses.len(), || None);
         let axis_aligned = is_axis_aligned(output_from_scene);
         let scene_from_target = output_from_scene.inverse().map(|inv| record::rows(&inv));
+        // When every non-frozen material carries a valid engine backdrop token,
+        // reuse is decided by token + stacked lower-material remakes alone:
+        // skip O(D) hashing of draws, shapes, and glyphs below materials.
+        let all_tokenized = steps[..=last_material].iter().all(|step| match step {
+            Step::Material(m) if m.frozen.is_none() => backdrop_tokens[m.record as usize].is_some(),
+            _ => true,
+        });
         drawn.clear();
         below_scratch.clear();
         let mut clip_cache = record::ClipHashCache::default();
@@ -2400,33 +2440,41 @@ impl SceneComposer {
             let material = match step {
                 Step::Material(material) => material,
                 other => {
-                    record_drawn_step(
-                        other,
-                        output_from_scene,
-                        axis_aligned,
-                        scene_from_target,
-                        draws,
-                        clips,
-                        edges,
-                        shapes,
-                        grad_stops,
-                        tex_quads,
-                        size,
-                        from,
-                        &mut above,
-                        &mut clip_cache,
-                        drawn,
-                    );
+                    if all_tokenized {
+                        if let Step::Draws(batch) = other {
+                            above |= batch.first + batch.count >= from;
+                        }
+                    } else {
+                        record_drawn_step(
+                            other,
+                            output_from_scene,
+                            axis_aligned,
+                            scene_from_target,
+                            draws,
+                            clips,
+                            edges,
+                            shapes,
+                            grad_stops,
+                            tex_quads,
+                            size,
+                            from,
+                            &mut above,
+                            &mut clip_cache,
+                            drawn,
+                        );
+                    }
                     continue;
                 }
             };
             let record = material.record as usize;
             if let Some((_, content)) = &material.frozen {
-                // No frost to make: what it draws is its record and frost.
-                let mut fingerprint = record::FastHasher::new();
-                fingerprint.write_u64(*content);
-                glasses[record].hash_into(clips, edges, &mut fingerprint);
-                drawn.push(DrawnEntry::plain(outputs[record], fingerprint.finish()));
+                if !all_tokenized {
+                    // No frost to make: what it draws is its record and frost.
+                    let mut fingerprint = record::FastHasher::new();
+                    fingerprint.write_u64(*content);
+                    glasses[record].hash_into(clips, edges, &mut fingerprint);
+                    drawn.push(DrawnEntry::plain(outputs[record], fingerprint.finish()));
+                }
                 continue;
             }
             let group_key = (material.window.is_none())
@@ -2445,19 +2493,34 @@ impl SceneComposer {
                 material.below = 0;
                 material.made = shared.made;
                 remade_why[4] += 1;
-                let mut fingerprint = record::FastHasher::new();
-                fingerprint.write_u64(material.made);
-                glasses[record].hash_into(clips, edges, &mut fingerprint);
-                drawn.push(DrawnEntry {
-                    snap: DrawnSnap {
-                        bounds: outputs[record],
-                        fingerprint: fingerprint.finish(),
-                        interior: None,
-                        dim: None,
-                    },
-                    tracked: false,
-                    remade: shared.fresh,
-                });
+                if all_tokenized {
+                    if shared.fresh {
+                        drawn.push(DrawnEntry {
+                            snap: DrawnSnap {
+                                bounds: outputs[record],
+                                fingerprint: 0,
+                                interior: None,
+                                dim: None,
+                            },
+                            tracked: false,
+                            remade: true,
+                        });
+                    }
+                } else {
+                    let mut fingerprint = record::FastHasher::new();
+                    fingerprint.write_u64(material.made);
+                    glasses[record].hash_into(clips, edges, &mut fingerprint);
+                    drawn.push(DrawnEntry {
+                        snap: DrawnSnap {
+                            bounds: outputs[record],
+                            fingerprint: fingerprint.finish(),
+                            interior: None,
+                            dim: None,
+                        },
+                        tracked: false,
+                        remade: shared.fresh,
+                    });
+                }
                 continue;
             }
             let is_group_leader = group_key.and_then(|key| {
@@ -2476,8 +2539,15 @@ impl SceneComposer {
             if let Some((_, shared_plan)) = is_group_leader {
                 material.plan = shared_plan;
             }
-            let peel_dim = from == 0 && material.window.is_none();
+            let token = backdrop_tokens[record];
+            let peel_dim = from == 0 && material.window.is_none() && token.is_none();
             let below_for = |region: [i32; 4], scratch: &mut Vec<usize>| {
+                if all_tokenized {
+                    let below_changed = drawn
+                        .iter()
+                        .any(|entry| entry.remade && record::pixels_overlap(entry.snap.bounds, region));
+                    return (0u64, false, below_changed, 1.0f32);
+                }
                 let (mut damaged, mut below_changed) = (false, false);
                 let (below, dim_scale) = hash_below_region(
                     &drawn,
@@ -2494,7 +2564,6 @@ impl SceneComposer {
                 );
                 (below, damaged, below_changed, dim_scale)
             };
-            let token = backdrop_tokens[record];
             let cached = group_key
                 .and_then(|(_, gid)| state.frosts.get(&(*view_id, FrostKey::Group(gid))))
                 .or_else(|| state.frosts.get(&(*view_id, FrostKey::Record(material.record))));
@@ -2739,6 +2808,28 @@ impl SceneComposer {
             material.made = drawn_made;
             if glasses[record].is_anchor() {
                 // Frost-only anchor draws no pixels to the target.
+                continue;
+            }
+            if all_tokenized {
+                if fresh {
+                    let bounds = match &material.window {
+                        Some(window) => record::pixels_union(
+                            outputs[record],
+                            draws[window.draw as usize].bounds(size),
+                        ),
+                        None => outputs[record],
+                    };
+                    drawn.push(DrawnEntry {
+                        snap: DrawnSnap {
+                            bounds,
+                            fingerprint: 0,
+                            interior: None,
+                            dim: None,
+                        },
+                        tracked: false,
+                        remade: true,
+                    });
+                }
                 continue;
             }
             // What the material draws, for the materials above it.
@@ -3862,6 +3953,7 @@ impl SceneComposer {
         &self,
         state: &mut State,
         staged: &mut Staged,
+        merge_keys: &mut Vec<MergeKey>,
         client: Client,
         resolve: &mut dyn Resolve,
     ) -> Result<Option<ResolvedClient>, Decline> {
@@ -3927,7 +4019,7 @@ impl SceneComposer {
                         .layered_client(state, staged, merged, placement, look, resolve)
                         .map(Some);
                 }
-                let image = self.merged_image(state, staged, merged, resolve)?;
+                let image = self.merged_image(state, staged, merge_keys, merged, resolve)?;
                 Ok(whole(image, placement, look))
             }
         }
@@ -4024,17 +4116,25 @@ impl SceneComposer {
         &self,
         state: &mut State,
         staged: &mut Staged,
+        keys: &mut Vec<MergeKey>,
         merged: MergedClient,
         resolve: &mut dyn Resolve,
     ) -> Result<Arc<Image>, Decline> {
-        let keys: Vec<MergeKey> = merged.layers.iter().map(MergeKey::new).collect();
+        keys.clear();
+        keys.extend(merged.layers.iter().map(MergeKey::new));
         // Shown twice in one frame: the first resolution stands.
         if let Some(window) = staged
             .merged_windows
             .iter()
             .find(|window| window.texture_id == merged.texture_id)
         {
-            if window.keys != keys || window.image.size != merged.size {
+            let prev_keys = window.keys.as_deref().or_else(|| {
+                state
+                    .merged
+                    .get(&merged.texture_id)
+                    .and_then(|(_, held)| held.as_deref())
+            });
+            if prev_keys != Some(keys.as_slice()) || window.image.size != merged.size {
                 return Err("texture changed while staging");
             }
             return Ok(Arc::clone(&window.image));
@@ -4044,8 +4144,10 @@ impl SceneComposer {
             .get(&merged.texture_id)
             .filter(|(image, _)| image.size == merged.size);
         let (reused, area) = match cached {
-            Some((image, Some(held))) if *held == keys => (Some((Arc::clone(image), false)), None),
-            Some((image, Some(held))) => match changed_area(held, &keys, &merged.layers, image.size)
+            Some((image, Some(held))) if held.as_slice() == keys.as_slice() => {
+                (Some((Arc::clone(image), false)), None)
+            }
+            Some((image, Some(held))) => match changed_area(held, keys, &merged.layers, image.size)
             {
                 Some(None) => (Some((Arc::clone(image), true)), None),
                 other => (None, other.flatten()),
@@ -4060,7 +4162,7 @@ impl SceneComposer {
             staged.merges_reused += 1;
             staged.merged_windows.push(MergedWindow {
                 texture_id: merged.texture_id,
-                keys,
+                keys: drawn.then(|| keys.clone()),
                 image: Arc::clone(&image),
                 drawn,
             });
@@ -4128,17 +4230,21 @@ impl SceneComposer {
         // The cache takes the image once a submission drew it.
         staged.merged_windows.push(MergedWindow {
             texture_id: merged.texture_id,
-            keys,
+            keys: Some(keys.clone()),
             image: Arc::clone(&image),
             drawn: true,
         });
         Ok(image)
     }
 
-    /// The image for a client's look; the stand-in for none.
+    /// The image for a client's look; the stand-in for none. New looks are
+    /// allocated without blocking and uploaded inside this frame's command
+    /// buffer (`staged.look_uploads`), then committed to `state.looks` once
+    /// the submission succeeds.
     fn look_image(
         &self,
-        state: &mut State,
+        state: &State,
+        staged: &mut Staged,
         look: Option<&Arc<Lut>>,
     ) -> Result<Arc<Image>, Decline> {
         let Some(look) = look else {
@@ -4147,16 +4253,23 @@ impl SceneComposer {
         if let Some((_, image)) = state
             .looks
             .iter()
+            .chain(staged.pending_looks.iter())
             .find(|(held, _)| std::ptr::eq(held.as_ptr(), Arc::as_ptr(look)))
         {
             return Ok(Arc::clone(image));
         }
         let size = u32::try_from(look.size).map_err(|_| "app look size")?;
-        let image = self.gpu.look_image(size, &look.texels).map_err(|error| {
-            tracing::warn!(%error, "app look stays on GLES composition");
-            "app look upload"
-        })?;
-        state.looks.push((Arc::downgrade(look), Arc::clone(&image)));
+        let (image, upload) = self
+            .gpu
+            .look_image_staged(size, &look.texels)
+            .map_err(|error| {
+                tracing::warn!(%error, "app look stays on GLES composition");
+                "app look upload"
+            })?;
+        staged.look_uploads.push(upload);
+        staged
+            .pending_looks
+            .push((Arc::downgrade(look), Arc::clone(&image)));
         Ok(image)
     }
 
@@ -4249,6 +4362,8 @@ impl SceneComposer {
                 let StageScratch {
                     reduced,
                     open,
+                    strip_clips,
+                    merge_keys,
                     direct: direct_scratch,
                     ..
                 } = &mut stage_scratch;
@@ -4323,13 +4438,19 @@ impl SceneComposer {
                         let plane = observing
                             .then(|| plane_candidates::source(&client))
                             .flatten();
-                        let Some(mut client) =
-                            self.resolved_image(&mut state, &mut staged, client, resolve)?
+                        let Some(mut client) = self.resolved_image(
+                            &mut state,
+                            &mut staged,
+                            merge_keys,
+                            client,
+                            resolve,
+                        )?
                         else {
                             continue;
                         };
                         let opaque = client.opaque;
-                        let look_image = self.look_image(&mut state, client.look.as_ref())?;
+                        let look_image =
+                            self.look_image(&state, &mut staged, client.look.as_ref())?;
                         let mut draw = record::texture(
                             local,
                             clips,
@@ -4409,10 +4530,15 @@ impl SceneComposer {
                         let plane = observing
                             .then(|| plane_candidates::source(&client))
                             .flatten();
-                        let mut client =
-                            self.resolved_image(&mut state, &mut staged, client, resolve)?;
+                        let mut client = self.resolved_image(
+                            &mut state,
+                            &mut staged,
+                            merge_keys,
+                            client,
+                            resolve,
+                        )?;
                         let look = client.as_mut().and_then(|client| client.look.take());
-                        let look_image = self.look_image(&mut state, look.as_ref())?;
+                        let look_image = self.look_image(&state, &mut staged, look.as_ref())?;
                         let mut draw = record::window(
                             local,
                             clips,
@@ -4593,6 +4719,7 @@ impl SceneComposer {
                             &local.scene_from_local,
                             &material.bounds,
                             &mut staged.clips,
+                            strip_clips,
                         );
                         let Some(mut draw) = record::material(
                             material,
@@ -5065,6 +5192,7 @@ fn strip_containing_clips(
     scene_from_local: &Matrix3,
     bounds: &Rect,
     records: &mut Vec<ClipRecord>,
+    scratch: &mut Vec<ClipRecord>,
 ) -> ClipSpan {
     if clips.is_empty() {
         return clips;
@@ -5099,12 +5227,14 @@ fn strip_containing_clips(
     if !records[c0..c1].iter().any(|cl| cl.contains_scene_quad(sbox)) {
         return clips;
     }
-    let kept: Vec<ClipRecord> = records[c0..c1]
-        .iter()
-        .copied()
-        .filter(|cl| !cl.contains_scene_quad(sbox))
-        .collect();
-    record::intern_clip_records(&kept, ClipSpan::default(), records)
+    scratch.clear();
+    scratch.extend(
+        records[c0..c1]
+            .iter()
+            .copied()
+            .filter(|cl| !cl.contains_scene_quad(sbox)),
+    );
+    record::intern_clip_records(scratch, ClipSpan::default(), records)
 }
 
 /// Splits large hollow stroked borders, rounded-clip solid sheets, and wavy
@@ -5171,7 +5301,7 @@ fn split_direct_shape(
             if let Some(p) = clamp_piece(body_sh, body) {
                 out.push(p);
             }
-            for strip in strips {
+            for strip in strips.into_iter().flatten() {
                 if let Some(p) = clamp_piece(sh, strip) {
                     out.push(p);
                 }
@@ -5908,14 +6038,15 @@ fn cull_after_frosts_with_scratch(
             }
         };
     // Subtracts all covers in `above` from `bounds` (clamped to `target`).
-    // Returns `Some(empty)` if fully covered, `Some(pieces)` (1..=6 rects) if
-    // the exposed pieces save at least `MIN_MATERIAL_SPARED` pixels (for
-    // example the 4 thin bevel border strips around a full-screen rounded glass
-    // shade), or `None` if nothing meaningful can be clipped.
+    // Returns `Some((_, 0))` if fully covered, `Some((pieces, len))` (1..=6
+    // rects on the stack) if the exposed pieces save at least
+    // `MIN_MATERIAL_SPARED` pixels (for example the 4 thin bevel border strips
+    // around a full-screen rounded glass shade), or `None` if nothing
+    // meaningful can be clipped.
     let clip_against = |above: &[[i32; 4]],
                         bounds: [i32; 4],
                         split: &mut RectSplitScratch|
-     -> Option<Vec<[i32; 4]>> {
+     -> Option<([[i32; 4]; 6], usize)> {
         let clamped = record::pixels_intersect(bounds, target);
         if record::pixels_empty(clamped) || above.is_empty() {
             return None;
@@ -5924,7 +6055,7 @@ fn cull_after_frosts_with_scratch(
             .iter()
             .any(|&cover| record::pixels_contain(cover, clamped))
         {
-            return Some(Vec::new());
+            return Some(([[0; 4]; 6], 0));
         }
         if !above.iter().any(|&c| record::pixels_overlap(clamped, c)) {
             return None;
@@ -5944,27 +6075,24 @@ fn cull_after_frosts_with_scratch(
             &mut split.pieces,
             &mut split.pieces_next,
         );
+        let mut out = [[0i32; 4]; 6];
         let mut kept_count = 0usize;
         let mut kept_area = 0i64;
         for &p in &split.pieces {
             let pi = p.map(|v| v as i32);
             if !record::pixels_empty(pi) {
+                if kept_count < out.len() {
+                    out[kept_count] = pi;
+                }
                 kept_count += 1;
                 kept_area += rect_area(pi);
             }
         }
         if kept_count == 0 {
-            return Some(Vec::new());
+            return Some((out, 0));
         }
-        if kept_count <= 6 && rect_area(clamped) - kept_area >= MIN_MATERIAL_SPARED {
-            let mut out = Vec::with_capacity(kept_count);
-            for &p in &split.pieces {
-                let pi = p.map(|v| v as i32);
-                if !record::pixels_empty(pi) {
-                    out.push(pi);
-                }
-            }
-            return Some(out);
+        if kept_count <= out.len() && rect_area(clamped) - kept_area >= MIN_MATERIAL_SPARED {
+            return Some((out, kept_count));
         }
         None
     };
@@ -6012,10 +6140,7 @@ fn cull_after_frosts_with_scratch(
                             )
                         });
                         if !shared_above
-                            && matches!(
-                                clip_against(above, bounds, split),
-                                Some(ref pieces) if pieces.is_empty()
-                            )
+                            && matches!(clip_against(above, bounds, split), Some((_, 0)))
                         {
                             staged.culled_materials += 1;
                             if let Some(window) = &material.window {
@@ -6041,15 +6166,16 @@ fn cull_after_frosts_with_scratch(
                 }
                 let bounds = staged.material_bounds(&material, size);
                 match clip_against(above, bounds, split) {
-                    Some(pieces) if pieces.is_empty() => {
+                    Some((_, 0)) => {
                         staged.culled_materials += 1;
                         if let Some(window) = &material.window {
                             staged.draws[window.draw as usize].hide();
                         }
                         continue;
                     }
-                    Some(pieces) => {
-                        material.visible = pieces;
+                    Some((pieces, len)) => {
+                        material.visible.clear();
+                        material.visible.extend_from_slice(&pieces[..len]);
                     }
                     None => {}
                 }

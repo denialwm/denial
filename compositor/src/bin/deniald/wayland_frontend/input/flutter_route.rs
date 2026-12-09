@@ -245,17 +245,21 @@ pub(super) fn process_flutter_input_event(
                 }
             }
             let swipe_directions = swipe_scroll_directions(state, Some(position));
-            let gesture = if deck_touch {
-                TouchGestureUpdate::default()
+            let (gesture, precomputed_target) = if deck_touch {
+                (TouchGestureUpdate::default(), None)
             } else {
                 let frontend = state.frontend_mut();
                 frontend
                     .touch_gestures
                     .set_swipe_directions(swipe_directions);
                 let phone = frontend.point_on_phone(position);
-                let target = (!secure_locked && !phone && !software_keyboard_touch)
-                    .then(|| frontend.touch_window_target_at(position))
-                    .flatten();
+                let (target, precomputed_target) =
+                    if !secure_locked && !phone && !software_keyboard_touch {
+                        let (touch_target, input_target) = frontend.touch_down_hit_test(position);
+                        (touch_target, Some(input_target))
+                    } else {
+                        (None, None)
+                    };
                 let desktop_background = !secure_locked
                     && !phone
                     && !software_keyboard_touch
@@ -264,11 +268,12 @@ pub(super) fn process_flutter_input_event(
                         .input_layout
                         .as_ref()
                         .is_some_and(|layout| !layout.exclusive_shell());
-                if desktop_background {
+                let gesture = if desktop_background {
                     frontend.touch_gestures.down_on_desktop(slot, position)
                 } else {
                     frontend.touch_gestures.down(slot, position, target)
-                }
+                };
+                (gesture, precomputed_target)
             };
             let gesture_consumed = gesture.consume;
             let flush_clients = apply_touch_gesture_update(state, gesture);
@@ -279,6 +284,10 @@ pub(super) fn process_flutter_input_event(
                 InputTarget::Flutter
             } else if secure_locked {
                 state.frontend_mut().locked_input_target(position)
+            } else if !flush_clients
+                && let Some(target) = precomputed_target
+            {
+                target
             } else {
                 state.frontend_mut().input_target(position)
             };

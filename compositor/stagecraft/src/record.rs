@@ -465,7 +465,10 @@ impl ClipRecord {
     /// axis-aligned `ClipRRect` into an unclipped corner-free interior rect
     /// (eligible for `ShapeRect` and `cull_after_frosts` splitting) plus up to
     /// two thin rounded corner strips that keep the clip.
-    pub(super) fn split_rect_rrect(&self, rect: [f32; 4]) -> Option<([f32; 4], Vec<[f32; 4]>)> {
+    pub(super) fn split_rect_rrect(
+        &self,
+        rect: [f32; 4],
+    ) -> Option<([f32; 4], [Option<[f32; 4]>; 2])> {
         if self.path[3] != 0 || self.is_hard() {
             return None;
         }
@@ -502,13 +505,10 @@ impl ClipRecord {
         if body_area < 65536.0 || body_area < full_area * 0.5 {
             return None;
         }
-        let mut strips = Vec::with_capacity(2);
-        if inner_t > ct {
-            strips.push([cl, ct, cr, inner_t]);
-        }
-        if inner_b < cb {
-            strips.push([cl, inner_b, cr, cb]);
-        }
+        let strips = [
+            (inner_t > ct).then_some([cl, ct, cr, inner_t]),
+            (inner_b < cb).then_some([cl, inner_b, cr, cb]),
+        ];
         Some((body, strips))
     }
 
@@ -5323,5 +5323,48 @@ pub(super) mod tests {
             [0.0, 200.0, 0.0, 0.0],
         ];
         assert!(path_inscribed_interior([0.0, 0.0, 200.0, 200.0], &box_edges, false, 1.5).is_none());
+    }
+
+    #[test]
+    fn split_rect_rrect_partitions_interior_and_corner_strips() {
+        let clip = ClipRecord {
+            m0: [1.0, 0.0, 0.0, 0.0],
+            m1: [0.0, 1.0, 0.0, 0.0],
+            m2: [0.0, 0.0, 1.0, 0.0],
+            rect: [0.0, 0.0, 400.0, 400.0],
+            radii_top: [24.0, 24.0, 24.0, 24.0],
+            radii_bottom: [16.0, 16.0, 16.0, 16.0],
+            path: [0; 4],
+        };
+        let (body, strips) = clip
+            .split_rect_rrect([0.0, 0.0, 400.0, 400.0])
+            .expect("large rounded clip splits");
+        assert_eq!(body, [0.0, 26.0, 400.0, 382.0]);
+        assert_eq!(
+            strips,
+            [
+                Some([0.0, 0.0, 400.0, 26.0]),
+                Some([0.0, 382.0, 400.0, 400.0]),
+            ]
+        );
+
+        // Top-only rounded clip produces a single top strip and None for bottom.
+        let top_only = ClipRecord {
+            radii_bottom: [0.0; 4],
+            ..clip
+        };
+        let (body, strips) = top_only
+            .split_rect_rrect([0.0, 0.0, 400.0, 400.0])
+            .expect("top-only rounded clip splits");
+        assert_eq!(body, [0.0, 26.0, 400.0, 400.0]);
+        assert_eq!(strips, [Some([0.0, 0.0, 400.0, 26.0]), None]);
+
+        // Hard rect clip returns None.
+        let hard = ClipRecord {
+            radii_top: [0.0; 4],
+            radii_bottom: [0.0; 4],
+            ..clip
+        };
+        assert!(hard.split_rect_rrect([0.0, 0.0, 400.0, 400.0]).is_none());
     }
 }

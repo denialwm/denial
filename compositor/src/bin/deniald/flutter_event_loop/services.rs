@@ -2,7 +2,8 @@
 
 use super::*;
 use orientation_sensor::Orientation;
-use system_sensor::{Reading, SystemSensor};
+use smithay::reexports::calloop::channel::Channel;
+use system_sensor::{Reading, SensorHub, SensorWorker, SystemSensor};
 
 pub(super) fn start_notification_server(
     event_loop: &mut EventLoop<'_, RuntimeState>,
@@ -53,52 +54,70 @@ pub(super) fn start_notification_server(
     }
 }
 
-/// steinerd's sensors, each following what uses it.
+/// steinerd's sensors, each following what uses it on one shared worker thread.
 #[derive(Default)]
 pub(super) struct Sensors {
     pub(super) orientation: Option<SystemSensor>,
     pub(super) light: Option<SystemSensor>,
     pub(super) proximity: Option<SystemSensor>,
+    _worker: Option<SensorWorker>,
 }
 
 pub(super) fn start_sensors(
     event_loop: &mut EventLoop<'_, RuntimeState>,
 ) -> Result<Sensors, Box<dyn Error>> {
-    Ok(Sensors {
-        orientation: start_sensor(event_loop, true, |state, orientation: Orientation| {
+    let mut hub = match SensorHub::new() {
+        Ok(hub) => hub,
+        Err(error) => {
+            warn!(%error, "could not start the sensor worker");
+            return Ok(Sensors::default());
+        }
+    };
+    let (orientation, orientation_source) = hub.register(true);
+    let (light, light_source) = hub.register(false);
+    let (proximity, proximity_source) = hub.register(false);
+    let worker = match hub.start() {
+        Ok(worker) => worker,
+        Err(error) => {
+            warn!(%error, "could not start the sensor worker");
+            return Ok(Sensors::default());
+        }
+    };
+    insert_sensor_source(
+        event_loop,
+        orientation_source,
+        |state, orientation: Orientation| {
             orientation.update_pending(&mut state.pending_orientation);
-        })?,
-        light: start_sensor(event_loop, false, |state, light| {
-            state.automatic_brightness.note(light);
-        })?,
-        proximity: start_sensor(event_loop, false, |state, near| {
-            state.call_proximity.note(near);
-        })?,
+        },
+    )?;
+    insert_sensor_source(event_loop, light_source, |state, light| {
+        state.automatic_brightness.note(light);
+    })?;
+    insert_sensor_source(event_loop, proximity_source, |state, near| {
+        state.call_proximity.note(near);
+    })?;
+    Ok(Sensors {
+        orientation: Some(orientation),
+        light: Some(light),
+        proximity: Some(proximity),
+        _worker: Some(worker),
     })
 }
 
-fn start_sensor<R: Reading>(
+fn insert_sensor_source<R: Reading>(
     event_loop: &mut EventLoop<'_, RuntimeState>,
-    wanted: bool,
+    source: Channel<R>,
     note: impl Fn(&mut RuntimeState, R) + 'static,
-) -> Result<Option<SystemSensor>, Box<dyn Error>> {
-    match SystemSensor::start(wanted) {
-        Ok((sensor, source)) => {
-            event_loop.handle().insert_source(
-                source,
-                move |event, _, state: &mut RuntimeState| {
-                    if let ChannelEvent::Msg(reading) = event {
-                        note(state, reading);
-                    }
-                },
-            )?;
-            Ok(Some(sensor))
-        }
-        Err(error) => {
-            warn!(%error, sensor = R::SENSOR, "could not start a sensor worker");
-            Ok(None)
-        }
-    }
+) -> Result<(), Box<dyn Error>> {
+    event_loop.handle().insert_source(
+        source,
+        move |event, _, state: &mut RuntimeState| {
+            if let ChannelEvent::Msg(reading) = event {
+                note(state, reading);
+            }
+        },
+    )?;
+    Ok(())
 }
 
 pub(super) fn start_text_prediction(

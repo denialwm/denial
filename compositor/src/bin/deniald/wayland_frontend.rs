@@ -294,6 +294,8 @@ fn dmabuf_import_queue_has_capacity(pending: usize) -> bool {
 struct OutputWindowMembership<K, V> {
     output_by_window: HashMap<K, OutputId>,
     windows_by_output: HashMap<OutputId, Vec<(K, V)>>,
+    windows_by_root: HashMap<K, V>,
+    touch_device_outputs: std::cell::RefCell<HashMap<String, Option<(usize, OutputId)>>>,
     generation: u64,
 }
 
@@ -302,6 +304,8 @@ impl<K, V> Default for OutputWindowMembership<K, V> {
         Self {
             output_by_window: HashMap::new(),
             windows_by_output: HashMap::new(),
+            windows_by_root: HashMap::new(),
+            touch_device_outputs: std::cell::RefCell::new(HashMap::new()),
             generation: 0,
         }
     }
@@ -312,24 +316,21 @@ impl<K: Clone + Eq + Hash, V> OutputWindowMembership<K, V> {
         self.generation
     }
 
-    fn update(&mut self, key: K, value: V, output: Option<OutputId>) -> bool {
-        if self.output_by_window.get(&key).copied() == output {
-            return false;
-        }
-        self.remove(&key);
-        let Some(output) = output else {
-            return true;
-        };
-        self.output_by_window.insert(key.clone(), output);
-        self.windows_by_output
-            .entry(output)
-            .or_default()
-            .push((key, value));
-        self.generation = self.generation.wrapping_add(1);
-        true
+    fn window_by_key(&self, key: &K) -> Option<&V> {
+        self.windows_by_root.get(key)
     }
 
-    fn remove(&mut self, key: &K) -> Option<V> {
+    fn touch_device_outputs(
+        &self,
+    ) -> &std::cell::RefCell<HashMap<String, Option<(usize, OutputId)>>> {
+        &self.touch_device_outputs
+    }
+
+    fn remove_touch_device(&self, sysname: &str) {
+        self.touch_device_outputs.borrow_mut().remove(sysname);
+    }
+
+    fn remove_output_entry(&mut self, key: &K) -> Option<V> {
         let output = self.output_by_window.remove(key)?;
         let windows = self
             .windows_by_output
@@ -347,9 +348,38 @@ impl<K: Clone + Eq + Hash, V> OutputWindowMembership<K, V> {
         Some(value)
     }
 
+    fn update(&mut self, key: K, value: V, output: Option<OutputId>) -> bool
+    where
+        V: Clone,
+    {
+        self.windows_by_root.insert(key.clone(), value.clone());
+        if self.output_by_window.get(&key).copied() == output {
+            return false;
+        }
+        self.remove_output_entry(&key);
+        let Some(output) = output else {
+            return true;
+        };
+        self.output_by_window.insert(key.clone(), output);
+        self.windows_by_output
+            .entry(output)
+            .or_default()
+            .push((key, value));
+        self.generation = self.generation.wrapping_add(1);
+        true
+    }
+
+    fn remove(&mut self, key: &K) -> Option<V> {
+        let removed_root = self.windows_by_root.remove(key);
+        let removed_output = self.remove_output_entry(key);
+        removed_root.or(removed_output)
+    }
+
     fn clear(&mut self) {
         self.output_by_window.clear();
         self.windows_by_output.clear();
+        self.windows_by_root.clear();
+        self.touch_device_outputs.borrow_mut().clear();
         self.generation = self.generation.wrapping_add(1);
     }
 

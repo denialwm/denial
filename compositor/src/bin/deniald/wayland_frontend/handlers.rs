@@ -413,18 +413,26 @@ impl Cacheable for SurfaceCommitMetadata {
 }
 
 fn surface_tree_has_frame_callbacks(root: &WlSurface) -> bool {
-    let mut found = false;
+    let found = std::cell::Cell::new(false);
     with_surface_tree_downward(
         root,
         (),
-        |_, _, &()| TraversalAction::DoChildren(()),
-        |_, states, &()| {
-            let mut attributes = states.cached_state.get::<SurfaceAttributes>();
-            found |= !attributes.current().frame_callbacks.is_empty();
+        |_, _, &()| {
+            if found.get() {
+                TraversalAction::Break
+            } else {
+                TraversalAction::DoChildren(())
+            }
         },
-        |_, _, &()| true,
+        |_, states, &()| {
+            if !found.get() {
+                let mut attributes = states.cached_state.get::<SurfaceAttributes>();
+                found.set(!attributes.current().frame_callbacks.is_empty());
+            }
+        },
+        |_, _, &()| !found.get(),
     );
-    found
+    found.get()
 }
 
 #[derive(Debug)]
@@ -1249,25 +1257,35 @@ impl CompositorHandler for RuntimeState {
             }
         };
         super::color_management::note_committed_color(surface, &toplevel_candidate);
-        let buffer_update = with_states(surface, |states| {
-            let mut attributes = states.cached_state.get::<SurfaceAttributes>();
-            let current = attributes.current();
-            match current.buffer.as_ref() {
-                Some(BufferAssignment::NewBuffer(buffer)) => Some(Some(buffer.clone())),
-                Some(BufferAssignment::Removed) => Some(None),
-                None => None,
+        let (buffer_update, commit_metadata, self_has_frame_callbacks) =
+            with_states(surface, |states| {
+                let mut attributes = states.cached_state.get::<SurfaceAttributes>();
+                let current = attributes.current();
+                let buffer_update = match current.buffer.as_ref() {
+                    Some(BufferAssignment::NewBuffer(buffer)) => Some(Some(buffer.clone())),
+                    Some(BufferAssignment::Removed) => Some(None),
+                    None => None,
+                };
+                let self_has_frame_callbacks = !current.frame_callbacks.is_empty();
+                drop(attributes);
+                let mut metadata = states.cached_state.get::<SurfaceCommitMetadata>();
+                (
+                    buffer_update,
+                    std::mem::take(metadata.current()),
+                    self_has_frame_callbacks,
+                )
+            });
+        let has_damage = commit_metadata.has_damage;
+        let mut has_frame_callbacks =
+            !synchronized && (commit_metadata.has_frame_callbacks || self_has_frame_callbacks);
+        if !synchronized && !has_frame_callbacks {
+            let children = smithay::wayland::compositor::get_children(surface);
+            if !children.is_empty() {
+                has_frame_callbacks = children
+                    .iter()
+                    .any(|child| surface_tree_has_frame_callbacks(child));
             }
-        });
-        let commit_metadata = with_states(surface, |states| {
-            let mut metadata = states.cached_state.get::<SurfaceCommitMetadata>();
-            std::mem::take(metadata.current())
-        });
-        let (has_damage, has_frame_callbacks) = (
-            commit_metadata.has_damage,
-            commit_metadata.has_frame_callbacks,
-        );
-        let has_frame_callbacks =
-            !synchronized && (has_frame_callbacks || surface_tree_has_frame_callbacks(surface));
+        }
         let previous_sampling = with_renderer_surface_state(surface, |state| {
             (
                 state.view(),
@@ -1651,8 +1669,17 @@ impl CompositorHandler for RuntimeState {
             frontend.drag_icon = None;
             frontend.pending_drag_icon = true;
         }
-        frontend.remove_surface_state(surface, true);
-        self.scene_sync.mark_dirty();
+        let tracked_in_scene = frontend.surface_id(surface).is_some_and(|id| {
+            frontend.scene_surface_windows.contains_key(&id)
+                || frontend.scene_layer_surface_roots.contains(&id)
+        }) || frontend.window_for_root_surface(surface).is_some()
+            || frontend.popups.find_popup(surface).is_some()
+            || frontend.layer_root_surface(surface).is_some()
+            || frontend.input_method.owns_popup_surface(surface);
+        let layout_changed = frontend.remove_surface_state(surface, true);
+        if tracked_in_scene || layout_changed {
+            self.scene_sync.mark_dirty();
+        }
     }
 }
 
@@ -2054,19 +2081,39 @@ impl XdgShellHandler for RuntimeState {
     }
 
     fn app_id_changed(&mut self, surface: ToplevelSurface) {
-        let frontend = self.frontend_mut();
-        if let Some(window) = frontend.window_for_root_surface(surface.wl_surface()) {
-            frontend.update_foreign_toplevel(&window);
+        let (tracked, window_id) = {
+            let frontend = self.frontend_mut();
+            let root = surface.wl_surface();
+            if let Some(window) = frontend.window_for_root_surface(root) {
+                frontend.update_foreign_toplevel(&window);
+                (true, frontend.surface_id(root))
+            } else {
+                (false, None)
+            }
+        };
+        if let Some(window_id) = window_id {
+            self.scene_sync.mark_window_dirty(window_id);
+        } else if tracked {
+            self.scene_sync.mark_dirty();
         }
-        self.scene_sync.mark_dirty();
     }
 
     fn title_changed(&mut self, surface: ToplevelSurface) {
-        let frontend = self.frontend_mut();
-        if let Some(window) = frontend.window_for_root_surface(surface.wl_surface()) {
-            frontend.update_foreign_toplevel(&window);
+        let (tracked, window_id) = {
+            let frontend = self.frontend_mut();
+            let root = surface.wl_surface();
+            if let Some(window) = frontend.window_for_root_surface(root) {
+                frontend.update_foreign_toplevel(&window);
+                (true, frontend.surface_id(root))
+            } else {
+                (false, None)
+            }
+        };
+        if let Some(window_id) = window_id {
+            self.scene_sync.mark_window_dirty(window_id);
+        } else if tracked {
+            self.scene_sync.mark_dirty();
         }
-        self.scene_sync.mark_dirty();
     }
 
     fn reposition_request(
@@ -2357,14 +2404,7 @@ impl XdgShellHandler for RuntimeState {
         super::input::cancel_touch_for_surface(self, surface.wl_surface());
         let window = self
             .frontend()
-            .space
-            .elements()
-            .find(|window| {
-                window
-                    .toplevel()
-                    .is_some_and(|toplevel| toplevel.wl_surface() == surface.wl_surface())
-            })
-            .cloned();
+            .window_for_root_surface(surface.wl_surface());
         let was_focused = window
             .as_ref()
             .is_some_and(|window| release_window_focus(self, window));

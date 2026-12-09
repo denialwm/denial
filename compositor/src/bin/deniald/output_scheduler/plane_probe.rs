@@ -69,6 +69,7 @@ struct Colour {
 struct CachedPlaneProperties {
     standard: Result<[property::Handle; 10], String>,
     colour: Option<Colour>,
+    in_fence_fd: Option<property::Handle>,
 }
 
 #[derive(Default)]
@@ -340,9 +341,13 @@ impl PlaneProbe {
                         error = format!("overlay plane {} is taken", u32::from(info.handle));
                         continue;
                     };
+                    let cached = self.cached_plane(fd, info.handle);
+                    let properties = cached.standard.clone()?;
+                    let in_fence_fd = cached.in_fence_fd;
                     let plane = volition::CursorPlane {
                         object: info.handle,
-                        properties: self.plane_properties_for(fd, info.handle)?,
+                        properties,
+                        in_fence_fd,
                     };
                     scanout.overlay.get_or_init(|| Overlay::new(plane, claim));
                     return Ok(Some(u32::from(info.handle)));
@@ -372,12 +377,15 @@ impl PlaneProbe {
 pub(super) fn overlay_commit(
     scanout: &Scanout,
     shown: Option<(framebuffer::Handle, [i32; 4])>,
+    in_fence: Option<Arc<OwnedFd>>,
 ) -> Option<volition::CursorCommit> {
+    let plane = scanout.overlay.get()?.plane;
     Some(volition::CursorCommit {
-        plane: scanout.overlay.get()?.plane,
+        plane,
         values: shown.map_or([0; 10], |(framebuffer, rect)| {
             plane_values(scanout, framebuffer, rect.map(|v| v as f32), rect)
         }),
+        in_fence: in_fence.filter(|_| shown.is_some() && plane.takes_in_fence()),
     })
 }
 
@@ -510,8 +518,8 @@ fn enum_values<const N: usize>(
     })
 }
 
-/// Reads all standard plane properties and optional YCbCr colour properties in
-/// a single DRM property scan per plane.
+/// Reads all standard plane properties, optional `IN_FENCE_FD`, and optional
+/// YCbCr colour properties in a single DRM property scan per plane.
 fn query_plane_properties(fd: &DrmDeviceFd, plane: plane::Handle) -> CachedPlaneProperties {
     let properties = match fd.get_properties(plane) {
         Ok(properties) => properties,
@@ -519,6 +527,7 @@ fn query_plane_properties(fd: &DrmDeviceFd, plane: plane::Handle) -> CachedPlane
             return CachedPlaneProperties {
                 standard: Err(error.to_string()),
                 colour: None,
+                in_fence_fd: None,
             };
         }
     };
@@ -526,6 +535,7 @@ fn query_plane_properties(fd: &DrmDeviceFd, plane: plane::Handle) -> CachedPlane
     let mut standard_handles: [Option<property::Handle>; 10] = [None; 10];
     let mut encoding: Option<(property::Handle, [Option<u64>; 3])> = None;
     let mut range: Option<(property::Handle, [Option<u64>; 2])> = None;
+    let mut in_fence_fd: Option<property::Handle> = None;
     for &handle in handles {
         let Ok(info) = fd.get_property(handle) else {
             continue;
@@ -535,6 +545,8 @@ fn query_plane_properties(fd: &DrmDeviceFd, plane: plane::Handle) -> CachedPlane
         };
         if let Some(index) = PLANE_PROPERTIES.iter().position(|&target| target == name) {
             standard_handles[index] = Some(handle);
+        } else if name == "IN_FENCE_FD" {
+            in_fence_fd = Some(handle);
         } else if name == "COLOR_ENCODING" {
             encoding = Some((
                 handle,
@@ -578,7 +590,11 @@ fn query_plane_properties(fd: &DrmDeviceFd, plane: plane::Handle) -> CachedPlane
         encodings,
         ranges,
     });
-    CachedPlaneProperties { standard, colour }
+    CachedPlaneProperties {
+        standard,
+        colour,
+        in_fence_fd,
+    }
 }
 
 /// Logs the planes `scanout`'s CRTC can use, once per output name.

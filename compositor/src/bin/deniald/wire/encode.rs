@@ -109,7 +109,7 @@ impl WireBridge {
         self.snapshot_surface_ids_scratch.clear();
         let mut surface_count = 0usize;
         let mut whole_list_error = None;
-        let mut rejected = Vec::new();
+        let mut rejected: Option<Vec<u64>> = None;
         let window_surface_ids = &mut self.window_surface_ids_scratch;
         let snapshot_surface_ids = &mut self.snapshot_surface_ids_scratch;
         let previously_rejected = &self.rejected_window_ids;
@@ -146,11 +146,14 @@ impl WireBridge {
                         "left an invalid window out of the shell snapshot"
                     );
                 }
-                rejected.push(window.window_id);
+                rejected.get_or_insert_with(Vec::new).push(window.window_id);
                 false
             }
         });
-        self.rejected_window_ids = rejected;
+        match rejected {
+            Some(rejected) => self.rejected_window_ids = rejected,
+            None => self.rejected_window_ids.clear(),
+        }
         if windows.len() > MAX_WINDOWS {
             return Err(WireError::Count);
         }
@@ -191,55 +194,79 @@ impl WireBridge {
         // Metadata invalidation is conservative (e.g. surface-tree commits).
         // Do not wake Dart for a snapshot that is byte-for-byte equivalent in
         // meaning. Texture generations travel independently of this stream.
-        if self.windows_revision.is_some()
-            && self.windows == windows
-            && self.restored_window_ids == self.restored_window_ids_scratch
-        {
-            self.windows_revision = Some(revision);
-            return Ok((None, windows));
-        }
         let delta = self.window_deltas && self.windows_revision.is_some();
+        self.changed_window_indices_scratch.clear();
+        if delta {
+            let restored_differs = self.restored_window_ids != self.restored_window_ids_scratch;
+            if restored_differs {
+                self.window_surface_ids_scratch.clear();
+                self.window_surface_ids_scratch
+                    .extend(self.restored_window_ids.iter().copied());
+                self.snapshot_surface_ids_scratch.clear();
+                self.snapshot_surface_ids_scratch
+                    .extend(self.restored_window_ids_scratch.iter().copied());
+            }
+            let prev_restored = &self.window_surface_ids_scratch;
+            let next_restored = &self.snapshot_surface_ids_scratch;
+            let same_order = self.windows.len() == windows.len()
+                && self
+                    .windows
+                    .iter()
+                    .zip(windows.iter())
+                    .all(|(previous, current)| previous.window_id == current.window_id);
+            if same_order {
+                for (index, (previous, current)) in
+                    self.windows.iter().zip(windows.iter()).enumerate()
+                {
+                    let changed = previous != current
+                        || (restored_differs
+                            && prev_restored.contains(&current.window_id)
+                                != next_restored.contains(&current.window_id));
+                    if changed {
+                        self.changed_window_indices_scratch.push(index);
+                    }
+                }
+                if self.changed_window_indices_scratch.is_empty() && !restored_differs {
+                    self.windows_revision = Some(revision);
+                    return Ok((None, windows));
+                }
+            } else {
+                self.previous_window_index_scratch.clear();
+                self.previous_window_index_scratch
+                    .reserve(self.windows.len());
+                for (index, window) in self.windows.iter().enumerate() {
+                    self.previous_window_index_scratch
+                        .insert(window.window_id, index);
+                }
+                for (index, window) in windows.iter().enumerate() {
+                    let changed = self
+                        .previous_window_index_scratch
+                        .get(&window.window_id)
+                        .is_none_or(|&old_index| self.windows[old_index] != *window)
+                        || (restored_differs
+                            && prev_restored.contains(&window.window_id)
+                                != next_restored.contains(&window.window_id));
+                    if changed {
+                        self.changed_window_indices_scratch.push(index);
+                    }
+                }
+            }
+        } else {
+            if self.windows_revision.is_some()
+                && self.windows == windows
+                && self.restored_window_ids == self.restored_window_ids_scratch
+            {
+                self.windows_revision = Some(revision);
+                return Ok((None, windows));
+            }
+            self.changed_window_indices_scratch.extend(0..windows.len());
+        }
         std::mem::swap(&mut self.windows, &mut windows);
         self.windows_revision = Some(revision);
         std::mem::swap(
             &mut self.restored_window_ids,
             &mut self.restored_window_ids_scratch,
         );
-        self.changed_window_indices_scratch.clear();
-        if !delta {
-            self.changed_window_indices_scratch
-                .extend(0..self.windows.len());
-        } else {
-            self.previous_window_index_scratch.clear();
-            self.previous_window_index_scratch.reserve(windows.len());
-            for (index, window) in windows.iter().enumerate() {
-                self.previous_window_index_scratch
-                    .insert(window.window_id, index);
-            }
-            let restored_differs = self.restored_window_ids_scratch != self.restored_window_ids;
-            if restored_differs {
-                self.window_surface_ids_scratch.clear();
-                self.window_surface_ids_scratch
-                    .extend(self.restored_window_ids_scratch.iter().copied());
-                self.snapshot_surface_ids_scratch.clear();
-                self.snapshot_surface_ids_scratch
-                    .extend(self.restored_window_ids.iter().copied());
-            }
-            let prev_restored = &self.window_surface_ids_scratch;
-            let next_restored = &self.snapshot_surface_ids_scratch;
-            for (index, window) in self.windows.iter().enumerate() {
-                let changed = self
-                    .previous_window_index_scratch
-                    .get(&window.window_id)
-                    .is_none_or(|&old_index| windows[old_index] != *window)
-                    || (restored_differs
-                        && prev_restored.contains(&window.window_id)
-                            != next_restored.contains(&window.window_id));
-                if changed {
-                    self.changed_window_indices_scratch.push(index);
-                }
-            }
-        }
         let sequence = self.take_sequence();
         self.outbound_builder.reset();
         let order = if delta {

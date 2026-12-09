@@ -464,8 +464,11 @@ unsafe fn draw_pass<T: Copy>(
 }
 
 /// Records one or more independent frosts from `target`, which is outside a
-/// render pass in `COLOR_ATTACHMENT_OPTIMAL` and is left that way. Each
-/// frost's `tile` ends in `SHADER_READ_ONLY_OPTIMAL`.
+/// render pass in `COLOR_ATTACHMENT_OPTIMAL`. When `restore_target_attachment`
+/// is true, `target` is transitioned back to `COLOR_ATTACHMENT_OPTIMAL`; when
+/// false (the final frost batch of a backdrop-only pass), `target` stays in
+/// `SHADER_READ_ONLY_OPTIMAL`. Each frost's `tile` ends in
+/// `SHADER_READ_ONLY_OPTIMAL`.
 ///
 /// # Safety
 /// `command` is recording, outside rendering; every handle is live until the
@@ -476,6 +479,7 @@ pub(super) unsafe fn record_batch(
     target: &Image,
     steps: &[Step],
     batch: &[usize],
+    restore_target_attachment: bool,
     barriers: &mut Vec<vk::ImageMemoryBarrier2<'static>>,
 ) -> Result<()> {
     if batch.is_empty() {
@@ -607,7 +611,9 @@ pub(super) unsafe fn record_batch(
 
     if !any_blur {
         barriers.clear();
-        barriers.push(barrier(target.image, target_sampled, ATTACHMENT));
+        if restore_target_attachment {
+            barriers.push(barrier(target.image, target_sampled, ATTACHMENT));
+        }
         for &index in batch {
             let (frost, plan) = item(index);
             let from = if is_compute(plan) {
@@ -624,10 +630,13 @@ pub(super) unsafe fn record_batch(
 
     let blur = blur.unwrap();
     if any_indirect_blur {
-        // Stage 2: return target -> ATTACHMENT, compute and graphics tiles ->
-        // SAMPLED, and indirect fallback blurred scratches -> ATTACHMENT.
+        // Stage 2: return target -> ATTACHMENT (when restoring), compute and
+        // graphics tiles -> SAMPLED, and indirect fallback blurred scratches ->
+        // ATTACHMENT.
         barriers.clear();
-        barriers.push(barrier(target.image, target_sampled, ATTACHMENT));
+        if restore_target_attachment {
+            barriers.push(barrier(target.image, target_sampled, ATTACHMENT));
+        }
         for &index in batch {
             let (frost, plan) = item(index);
             if is_compute(plan) {
@@ -706,9 +715,12 @@ pub(super) unsafe fn record_batch(
         unsafe { image_barriers(d, command, barriers.as_slice()) };
     } else {
         // Every fallback blurred frost ran horizontal blur directly from target:
-        // return target -> ATTACHMENT and prepare vertical passes in one barrier.
+        // return target -> ATTACHMENT (when restoring) and prepare vertical
+        // passes in one barrier.
         barriers.clear();
-        barriers.push(barrier(target.image, target_sampled, ATTACHMENT));
+        if restore_target_attachment {
+            barriers.push(barrier(target.image, target_sampled, ATTACHMENT));
+        }
         for &index in batch {
             let (frost, plan) = item(index);
             if is_compute(plan) {

@@ -2,6 +2,31 @@
 
 use super::*;
 
+fn validate_buffer_update_texture_ids(
+    frames: &[ExternalTextureFrame],
+    published: &HashSet<i64>,
+    scratch: &mut Vec<i64>,
+) -> bool {
+    scratch.clear();
+    scratch.reserve(frames.len());
+    for frame in frames {
+        if frame.texture_id <= 0 || !published.contains(&frame.texture_id) {
+            scratch.clear();
+            return false;
+        }
+        scratch.push(frame.texture_id);
+    }
+    if scratch.len() > 1 {
+        scratch.sort_unstable();
+        if scratch.windows(2).any(|pair| pair[0] == pair[1]) {
+            scratch.clear();
+            return false;
+        }
+    }
+    scratch.clear();
+    true
+}
+
 fn accept_scene_texture_identifier(texture_id: i64, desired: &mut HashSet<i64>) -> bool {
     texture_id > 0 && desired.insert(texture_id)
 }
@@ -287,34 +312,27 @@ impl FlutterRuntime {
         })
     }
 
-    /// Replace sources for textures whose published surface layout is
-    /// unchanged. Registration and Dart window metadata remain untouched.
-    pub fn sync_wayland_buffers(
+    /// Attempts to replace sources for published textures without aborting on
+    /// stale or duplicate identifiers. Returns `false` when the caller should
+    /// fall back to a full scene rebuild.
+    pub fn try_sync_wayland_buffers(
         &mut self,
         mut frames: Vec<ExternalTextureFrame>,
-    ) -> Result<Vec<ExternalTextureFrame>, Box<dyn Error>> {
+    ) -> (bool, Vec<ExternalTextureFrame>) {
         let mut texture_ids = mem::take(&mut self.scene_texture_id_scratch);
-        texture_ids.clear();
-        for frame in &frames {
-            if frame.texture_id <= 0
-                || !self.scene_texture_ids.contains(&frame.texture_id)
-                || texture_ids.contains(&frame.texture_id)
-            {
-                self.scene_texture_id_scratch = texture_ids;
-                return Err(
-                    "buffer-only updates must target unique published external textures".into(),
-                );
-            }
-            texture_ids.push(frame.texture_id);
+        let valid =
+            validate_buffer_update_texture_ids(&frames, &self.scene_texture_ids, &mut texture_ids);
+        self.scene_texture_id_scratch = texture_ids;
+        if !valid {
+            frames.clear();
+            return (false, frames);
         }
 
         self.changed_texture_scratch.clear();
         self.handler
             .set_external_texture_sources(frames.drain(..), &mut self.changed_texture_scratch);
         self.stage_changed_textures();
-        texture_ids.clear();
-        self.scene_texture_id_scratch = texture_ids;
-        Ok(frames)
+        (true, frames)
     }
 
     fn unregister_scene_texture(&mut self, texture_id: i64) -> Result<(), Box<dyn Error>> {
@@ -430,5 +448,50 @@ mod tests {
         let mut removed = vec![MERGED];
         defer_native_texture_retirement(&mut removed, &mut retiring, &HashSet::new(), later);
         assert!(removed.is_empty());
+    }
+
+    #[test]
+    fn buffer_update_validation_rejects_stale_non_positive_and_duplicate_textures() {
+        let shm = |texture_id| {
+            ExternalTextureFrame::from_shm(
+                texture_id,
+                ShmTextureFrame::new_owned(1, 1, 1, vec![0, 0, 0, 255]).unwrap(),
+                true,
+            )
+        };
+        let published = HashSet::from([10, 20, 30]);
+        let mut scratch = Vec::new();
+
+        assert!(validate_buffer_update_texture_ids(
+            &[],
+            &published,
+            &mut scratch
+        ));
+        assert!(validate_buffer_update_texture_ids(
+            &[shm(20)],
+            &published,
+            &mut scratch
+        ));
+        assert!(validate_buffer_update_texture_ids(
+            &[shm(30), shm(10), shm(20)],
+            &published,
+            &mut scratch
+        ));
+        assert!(!validate_buffer_update_texture_ids(
+            &[shm(0)],
+            &published,
+            &mut scratch
+        ));
+        assert!(!validate_buffer_update_texture_ids(
+            &[shm(99)],
+            &published,
+            &mut scratch
+        ));
+        assert!(!validate_buffer_update_texture_ids(
+            &[shm(10), shm(20), shm(10)],
+            &published,
+            &mut scratch
+        ));
+        assert!(scratch.is_empty());
     }
 }

@@ -5,9 +5,13 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use smithay::utils::{Logical, Point, Rectangle, Size};
+use tracing::warn;
 
 const FORMAT_VERSION: u32 = 3;
 const LEGACY_FORMAT_VERSION: u32 = 1;
@@ -17,6 +21,7 @@ const MAX_PLACEMENTS: usize = 256;
 const MAX_APP_ID_BYTES: usize = 512;
 const MAX_CONNECTOR_BYTES: usize = 256;
 const MAX_WINDOW_DIMENSION: i32 = 16_384;
+const PERSIST_DEBOUNCE: Duration = Duration::from_millis(500);
 
 type StoreResult<T> = Result<T, Box<dyn Error + Send + Sync>>;
 
@@ -168,11 +173,76 @@ struct PlacementFile {
     placements: Vec<PersistedPlacement>,
 }
 
+struct PersistState {
+    pending: Option<Vec<PersistedPlacement>>,
+    debounce_until: Option<Instant>,
+    flush_requested: bool,
+    closing: bool,
+    exited: bool,
+    generation: u64,
+    flushed_generation: u64,
+    write_count: u64,
+    last_error: Option<String>,
+}
+
+impl Default for PersistState {
+    fn default() -> Self {
+        Self {
+            pending: None,
+            debounce_until: None,
+            flush_requested: false,
+            closing: false,
+            exited: false,
+            generation: 0,
+            flushed_generation: 0,
+            write_count: 0,
+            last_error: None,
+        }
+    }
+}
+
+struct PersistWorker {
+    shared: Arc<(Mutex<PersistState>, Condvar)>,
+    handle: Option<JoinHandle<()>>,
+}
+
+struct ExitGuard<'a>(&'a (Mutex<PersistState>, Condvar));
+
+impl Drop for ExitGuard<'_> {
+    fn drop(&mut self) {
+        let (state, changed) = self.0;
+        state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .exited = true;
+        changed.notify_all();
+    }
+}
+
 pub(super) struct WindowPlacementStore {
     path: Option<PathBuf>,
     placements: HashMap<WindowIdentity, SavedWindowGeometry>,
     next_serial: u64,
     dirty: bool,
+    debounce: Duration,
+    writer: Option<PersistWorker>,
+}
+
+impl Drop for WindowPlacementStore {
+    fn drop(&mut self) {
+        let Some(mut writer) = self.writer.take() else {
+            return;
+        };
+        let (state, changed) = &*writer.shared;
+        {
+            let mut guard = state.lock().unwrap_or_else(PoisonError::into_inner);
+            guard.closing = true;
+        }
+        changed.notify_all();
+        if let Some(handle) = writer.handle.take() {
+            let _ = handle.join();
+        }
+    }
 }
 
 impl WindowPlacementStore {
@@ -264,6 +334,8 @@ impl WindowPlacementStore {
             placements,
             next_serial,
             dirty: loaded_legacy_format,
+            debounce: PERSIST_DEBOUNCE,
+            writer: None,
         })
     }
 
@@ -273,6 +345,8 @@ impl WindowPlacementStore {
             placements: HashMap::new(),
             next_serial: 0,
             dirty: false,
+            debounce: PERSIST_DEBOUNCE,
+            writer: None,
         }
     }
 
@@ -340,20 +414,50 @@ impl WindowPlacementStore {
         Ok(!unchanged)
     }
 
+    /// Forces any pending debounced placement snapshot to disk and waits for
+    /// the background writer to finish syncing and renaming it.
+    #[allow(dead_code)]
+    pub fn flush(&mut self) -> StoreResult<()> {
+        let Some(writer) = &self.writer else {
+            return Ok(());
+        };
+        let (state, changed) = &*writer.shared;
+        let mut guard = state.lock().unwrap_or_else(PoisonError::into_inner);
+        let target = guard.generation;
+        if guard.pending.is_some() || guard.flushed_generation != target {
+            guard.flush_requested = true;
+            changed.notify_all();
+            guard = changed
+                .wait_while(guard, |state| {
+                    !state.exited && (state.pending.is_some() || state.flushed_generation != target)
+                })
+                .unwrap_or_else(PoisonError::into_inner);
+            if guard.flushed_generation != target {
+                return Err(io::Error::other(
+                    "window placement background writer stopped before flushing",
+                )
+                .into());
+            }
+        }
+        if let Some(error) = &guard.last_error {
+            return Err(io::Error::other(error.clone()).into());
+        }
+        Ok(())
+    }
+
     fn persist(&mut self) -> StoreResult<()> {
         let Some(path) = self.path.clone() else {
             self.dirty = false;
             return Ok(());
         };
-        let Some(parent) = path.parent() else {
+        if path.parent().is_none() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "window placement state path has no parent",
             )
             .into());
-        };
-        fs::create_dir_all(parent)?;
-        let mut records = self
+        }
+        let records = self
             .placements
             .iter()
             .map(|(identity, geometry)| PersistedPlacement {
@@ -361,40 +465,132 @@ impl WindowPlacementStore {
                 geometry: geometry.clone(),
             })
             .collect::<Vec<_>>();
-        records.sort_by(|left, right| left.identity.cmp(&right.identity));
-        let mut payload = serde_json::to_vec_pretty(&PlacementFile {
-            version: FORMAT_VERSION,
-            placements: records,
-        })?;
-        payload.push(b'\n');
-        if payload.len() as u64 > MAX_FILE_BYTES {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "serialized window placement state exceeds the size limit",
-            )
-            .into());
+        let debounce = self.debounce;
+        let writer = self.ensure_writer(path)?;
+        let (state, changed) = &*writer.shared;
+        {
+            let mut guard = state.lock().unwrap_or_else(PoisonError::into_inner);
+            guard.pending = Some(records);
+            guard.debounce_until = Instant::now().checked_add(debounce);
+            guard.generation = guard.generation.wrapping_add(1);
         }
-
-        let temporary = temporary_path(&path);
-        let result = (|| -> StoreResult<()> {
-            let mut file = OpenOptions::new()
-                .create(true)
-                .truncate(true)
-                .write(true)
-                .mode(0o600)
-                .open(&temporary)?;
-            file.write_all(&payload)?;
-            file.sync_all()?;
-            fs::rename(&temporary, &path)?;
-            Ok(())
-        })();
-        if result.is_err() {
-            let _ = fs::remove_file(&temporary);
-        } else {
-            self.dirty = false;
-        }
-        result
+        changed.notify_all();
+        self.dirty = false;
+        Ok(())
     }
+
+    fn ensure_writer(&mut self, path: PathBuf) -> StoreResult<&PersistWorker> {
+        if self.writer.is_none() {
+            let shared = Arc::new((Mutex::new(PersistState::default()), Condvar::new()));
+            let worker_shared = Arc::clone(&shared);
+            let handle = thread::Builder::new()
+                .name("denial-placement-io".into())
+                .spawn(move || {
+                    crate::cpu_scheduling::normalize_current_worker("placement-io");
+                    run_persist_worker(path, &worker_shared);
+                })?;
+            self.writer = Some(PersistWorker {
+                shared,
+                handle: Some(handle),
+            });
+        }
+        Ok(self.writer.as_ref().expect("writer initialized above"))
+    }
+}
+
+fn run_persist_worker(path: PathBuf, shared: &(Mutex<PersistState>, Condvar)) {
+    let _exit = ExitGuard(shared);
+    let (state, changed) = shared;
+    let mut guard = state.lock().unwrap_or_else(PoisonError::into_inner);
+    loop {
+        if guard.pending.is_none() {
+            if guard.closing {
+                return;
+            }
+            guard = changed
+                .wait(guard)
+                .unwrap_or_else(PoisonError::into_inner);
+            continue;
+        }
+        if !guard.closing
+            && !guard.flush_requested
+            && let Some(deadline) = guard.debounce_until
+        {
+            let now = Instant::now();
+            if now < deadline {
+                let (next_guard, _) = changed
+                    .wait_timeout(guard, deadline.saturating_duration_since(now))
+                    .unwrap_or_else(PoisonError::into_inner);
+                guard = next_guard;
+                continue;
+            }
+        }
+        let records = guard.pending.take().expect("pending snapshot checked above");
+        let target_generation = guard.generation;
+        guard.debounce_until = None;
+        guard.flush_requested = false;
+        drop(guard);
+
+        let result = write_placements(&path, records);
+
+        guard = state.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.write_count = guard.write_count.saturating_add(1);
+        match result {
+            Ok(()) => guard.last_error = None,
+            Err(error) => {
+                warn!(
+                    %error,
+                    path = %path.display(),
+                    "could not persist window placement state"
+                );
+                guard.last_error = Some(error.to_string());
+            }
+        }
+        guard.flushed_generation = target_generation;
+        changed.notify_all();
+    }
+}
+
+fn write_placements(path: &Path, mut records: Vec<PersistedPlacement>) -> StoreResult<()> {
+    let Some(parent) = path.parent() else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "window placement state path has no parent",
+        )
+        .into());
+    };
+    fs::create_dir_all(parent)?;
+    records.sort_by(|left, right| left.identity.cmp(&right.identity));
+    let mut payload = serde_json::to_vec_pretty(&PlacementFile {
+        version: FORMAT_VERSION,
+        placements: records,
+    })?;
+    payload.push(b'\n');
+    if payload.len() as u64 > MAX_FILE_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "serialized window placement state exceeds the size limit",
+        )
+        .into());
+    }
+
+    let temporary = temporary_path(path);
+    let result = (|| -> StoreResult<()> {
+        let mut file = OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .mode(0o600)
+            .open(&temporary)?;
+        file.write_all(&payload)?;
+        file.sync_all()?;
+        fs::rename(&temporary, path)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    result
 }
 
 pub(super) fn default_state_path() -> Option<PathBuf> {
@@ -429,4 +625,161 @@ fn valid_connector(connector: &str) -> bool {
 
 fn valid_size(size: Size<i32, Logical>) -> bool {
     (1..=MAX_WINDOW_DIMENSION).contains(&size.w) && (1..=MAX_WINDOW_DIMENSION).contains(&size.h)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+
+    static NEXT_FIXTURE: AtomicUsize = AtomicUsize::new(0);
+
+    struct PlacementFixture {
+        dir: PathBuf,
+        path: PathBuf,
+    }
+
+    impl PlacementFixture {
+        fn new() -> Self {
+            let sequence = NEXT_FIXTURE.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "denial-window-placements-{}-{sequence}",
+                std::process::id()
+            ));
+            fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("window-placements.json");
+            Self { dir, path }
+        }
+    }
+
+    impl Drop for PlacementFixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn output_rect() -> Rectangle<i32, Logical> {
+        Rectangle::new(Point::from((0, 0)), Size::from((1920, 1080)))
+    }
+
+    #[test]
+    fn rapid_remembers_coalesce_into_a_single_background_write_on_flush() {
+        let fixture = PlacementFixture::new();
+        let mut store = WindowPlacementStore::empty(Some(fixture.path.clone()));
+        store.debounce = Duration::from_secs(10);
+        let identity = WindowIdentity::wayland("org.example.app").unwrap();
+
+        for step in 0..8 {
+            let geometry = Rectangle::new(
+                Point::from((100 + step * 10, 50 + step * 5)),
+                Size::from((800, 600)),
+            );
+            assert!(
+                store
+                    .remember(
+                        identity.clone(),
+                        "DP-1",
+                        output_rect(),
+                        geometry,
+                        WindowPlacementState::default(),
+                    )
+                    .unwrap()
+            );
+        }
+
+        // Still debouncing: nothing written to disk yet.
+        assert!(!fixture.path.exists());
+
+        store.flush().unwrap();
+        let write_count = store
+            .writer
+            .as_ref()
+            .unwrap()
+            .shared
+            .0
+            .lock()
+            .unwrap()
+            .write_count;
+        assert_eq!(write_count, 1);
+
+        let reloaded = WindowPlacementStore::load(Some(fixture.path.clone())).unwrap();
+        let restored = reloaded
+            .restored_placement(&identity, [("DP-1".to_owned(), output_rect())], output_rect())
+            .unwrap();
+        assert_eq!(
+            restored.geometry,
+            Rectangle::new(Point::from((170, 85)), Size::from((800, 600)))
+        );
+    }
+
+    #[test]
+    fn drop_flushes_pending_debounced_snapshot_before_returning() {
+        let fixture = PlacementFixture::new();
+        let identity = WindowIdentity::wayland("org.example.editor").unwrap();
+        let target = Rectangle::new(Point::from((240, 120)), Size::from((900, 700)));
+        {
+            let mut store = WindowPlacementStore::empty(Some(fixture.path.clone()));
+            store.debounce = Duration::from_secs(60);
+            store
+                .remember(
+                    identity.clone(),
+                    "eDP-1",
+                    output_rect(),
+                    target,
+                    WindowPlacementState {
+                        maximized: true,
+                        fullscreen: false,
+                    },
+                )
+                .unwrap();
+            assert!(!fixture.path.exists());
+        }
+
+        let reloaded = WindowPlacementStore::load(Some(fixture.path.clone())).unwrap();
+        let restored = reloaded
+            .restored_placement(
+                &identity,
+                [("eDP-1".to_owned(), output_rect())],
+                output_rect(),
+            )
+            .unwrap();
+        assert_eq!(restored.geometry, target);
+        assert_eq!(
+            restored.state,
+            WindowPlacementState {
+                maximized: true,
+                fullscreen: false,
+            }
+        );
+    }
+
+    #[test]
+    fn debounce_window_persists_without_explicit_flush() {
+        let fixture = PlacementFixture::new();
+        let mut store = WindowPlacementStore::empty(Some(fixture.path.clone()));
+        store.debounce = Duration::from_millis(25);
+        let identity = WindowIdentity::wayland("org.example.terminal").unwrap();
+        let geometry = Rectangle::new(Point::from((40, 60)), Size::from((640, 480)));
+        store
+            .remember(
+                identity.clone(),
+                "DP-1",
+                output_rect(),
+                geometry,
+                WindowPlacementState::default(),
+            )
+            .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !fixture.path.exists() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(fixture.path.exists());
+        let reloaded = WindowPlacementStore::load(Some(fixture.path.clone())).unwrap();
+        let restored = reloaded
+            .restored_placement(&identity, [("DP-1".to_owned(), output_rect())], output_rect())
+            .unwrap();
+        assert_eq!(restored.geometry, geometry);
+    }
 }

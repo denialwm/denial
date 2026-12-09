@@ -132,6 +132,7 @@ impl HardwareCursor {
             plane: volition::CursorPlane {
                 object: info.handle,
                 properties,
+                in_fence_fd: None,
             },
             crtc: scanout.output.crtc.into(),
             size,
@@ -165,6 +166,7 @@ impl HardwareCursor {
         volition::CursorCommit {
             plane: self.plane,
             values,
+            in_fence: None,
         }
     }
 
@@ -366,7 +368,7 @@ impl Drop for HardwareCursor {
         if self.scanning || self.queued.is_some() {
             let _ = self
                 .command(None)
-                .apply(self.fd.as_fd(), AtomicCommitFlags::empty());
+                .apply(self.fd.as_fd(), AtomicCommitFlags::NONBLOCK);
         }
     }
 }

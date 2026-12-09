@@ -1,7 +1,8 @@
+use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::os::fd::OwnedFd;
 use std::process::Stdio;
-use std::sync::Mutex;
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use denial_core::topology::SCALE_BASE;
@@ -91,6 +92,8 @@ struct ActiveXWayland {
     /// The settings' apps scale, which X11 apps get through their DPI.
     apps_scale: f64,
     display: u32,
+    resource_dpi: ResourceDpiPublisher,
+    last_configure_geometry: HashMap<u32, Rectangle<i32, Logical>>,
 }
 
 impl ActiveXWayland {
@@ -148,6 +151,8 @@ impl XWaylandState {
                 scale_120,
                 apps_scale,
                 display: xdisplay,
+                resource_dpi: ResourceDpiPublisher::default(),
+                last_configure_geometry: HashMap::new(),
             }),
         })
     }
@@ -406,21 +411,83 @@ pub(super) fn publish_settings(
 
 /// Qt's and Xlib's X11 clients take their DPI from `Xft.dpi` in the root
 /// window's RESOURCE_MANAGER, not from XSETTINGS, so it carries the same DPI.
-/// Written from a thread of its own: Xwayland may be waiting on this
-/// compositor while the connection is made.
-fn publish_resource_dpi(display_number: u32, dpi: u32) {
-    let spawned = std::thread::Builder::new()
-        .name("denial-x11-resources".into())
-        .spawn(move || {
-            if let Err(error) = set_resource_dpi(display_number, dpi) {
-                warn!(
-                    %error,
-                    display_number, "could not publish Xft.dpi to X11 resources"
-                );
-            }
-        });
-    if let Err(error) = spawned {
-        warn!(%error, "could not start the X11 resources thread");
+/// A single reusable coalescing worker serializes updates so rapid scale
+/// changes never race on RESOURCE_MANAGER or spawn unbounded OS threads.
+#[derive(Default)]
+struct ResourceDpiSlot {
+    pending: Option<(u32, u32)>,
+    closed: bool,
+}
+
+impl ResourceDpiSlot {
+    fn queue(&mut self, display_number: u32, dpi: u32) {
+        self.pending = Some((display_number, dpi));
+    }
+
+    fn take(&mut self) -> Option<(u32, u32)> {
+        self.pending.take()
+    }
+}
+
+#[derive(Default)]
+struct ResourceDpiPublisher {
+    shared: Arc<(Mutex<ResourceDpiSlot>, Condvar)>,
+    worker_started: bool,
+}
+
+impl ResourceDpiPublisher {
+    fn publish(&mut self, display_number: u32, dpi: u32) {
+        {
+            let (lock, cvar) = &*self.shared;
+            let mut slot = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            slot.queue(display_number, dpi);
+            cvar.notify_one();
+        }
+        if self.worker_started {
+            return;
+        }
+        let shared = Arc::clone(&self.shared);
+        match std::thread::Builder::new()
+            .name("denial-x11-resources".into())
+            .spawn(move || {
+                let (lock, cvar) = &*shared;
+                loop {
+                    let task = {
+                        let mut slot = lock
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        while slot.pending.is_none() && !slot.closed {
+                            slot = cvar
+                                .wait(slot)
+                                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        }
+                        match slot.take() {
+                            Some(task) => task,
+                            None => break,
+                        }
+                    };
+                    if let Err(error) = set_resource_dpi(task.0, task.1) {
+                        warn!(
+                            %error,
+                            display_number = task.0,
+                            "could not publish Xft.dpi to X11 resources"
+                        );
+                    }
+                }
+            }) {
+            Ok(_) => self.worker_started = true,
+            Err(error) => warn!(%error, "could not start the X11 resources thread"),
+        }
+    }
+}
+
+impl Drop for ResourceDpiPublisher {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.shared;
+        let mut slot = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        slot.closed = true;
+        slot.pending = None;
+        cvar.notify_all();
     }
 }
 
@@ -493,7 +560,9 @@ impl super::WaylandFrontend {
         let app_scale_120 = active.app_scale_120();
         if let Some(xwm) = active.xwm.as_mut() {
             publish_settings(xwm, app_scale_120, self.settings.cursor_size())?;
-            publish_resource_dpi(active.display, dpi(app_scale_120));
+            active
+                .resource_dpi
+                .publish(active.display, dpi(app_scale_120));
         }
         Ok(true)
     }
@@ -505,7 +574,9 @@ impl super::WaylandFrontend {
             let app_scale_120 = active.app_scale_120();
             if let Some(xwm) = active.xwm.as_mut() {
                 publish_settings(xwm, app_scale_120, cursor_size)?;
-                publish_resource_dpi(active.display, dpi(app_scale_120));
+                active
+                    .resource_dpi
+                    .publish(active.display, dpi(app_scale_120));
             }
         }
         Ok(())
@@ -604,7 +675,8 @@ fn spawn_server(
                 {
                     error!(%error, "could not publish Xwayland settings");
                 }
-                publish_resource_dpi(active.display, dpi(active.app_scale_120()));
+                let initial_dpi = dpi(active.app_scale_120());
+                active.resource_dpi.publish(active.display, initial_dpi);
                 active.xwm = Some(xwm);
                 if let Some((shapes, source)) = start_frame_input(&xwm_loop_handle, active.display)
                 {
@@ -696,6 +768,7 @@ fn restart_xwayland_attempt(state: &mut RuntimeState, attempt: u32) {
             active.client = client;
             active.display = display_number;
             active.started = Instant::now();
+            active.last_configure_geometry.clear();
             warn!(display = %format_args!(":{display_number}"), "restarted Xwayland");
         }
         // The old server may still hold the display's sockets while it exits,
@@ -1285,8 +1358,11 @@ impl XwmHandler for RuntimeState {
     }
 
     fn unmapped_window(&mut self, _xwm: XwmId, window: X11Surface) {
-        if let Some(shapes) = self.frontend_mut().xwayland.frame_input() {
-            shapes.forget(window.window_id());
+        if let Some(active) = self.frontend_mut().xwayland.active.as_mut() {
+            active.last_configure_geometry.remove(&window.window_id());
+            if let Some(shapes) = active.frame_input.as_mut() {
+                shapes.forget(window.window_id());
+            }
         }
         // Mapped again, it is followed afresh and reported only if it lets
         // clicks through then.
@@ -1295,8 +1371,11 @@ impl XwmHandler for RuntimeState {
     }
 
     fn destroyed_window(&mut self, _xwm: XwmId, window: X11Surface) {
-        if let Some(shapes) = self.frontend_mut().xwayland.frame_input() {
-            shapes.forget(window.window_id());
+        if let Some(active) = self.frontend_mut().xwayland.active.as_mut() {
+            active.last_configure_geometry.remove(&window.window_id());
+            if let Some(shapes) = active.frame_input.as_mut() {
+                shapes.forget(window.window_id());
+            }
         }
         unmap_x11_window(self, &window);
         if let Some(root) = root_surface_for_x11(&window) {
@@ -1373,7 +1452,16 @@ impl XwmHandler for RuntimeState {
             return;
         };
         let frontend = self.frontend_mut();
+        let previous_location = frontend.space.element_location(&element);
+        let previous_geometry = frontend
+            .xwayland
+            .active
+            .as_mut()
+            .and_then(|active| active.last_configure_geometry.insert(window.window_id(), geometry));
         if window.is_override_redirect() {
+            if previous_location == Some(geometry.loc) && previous_geometry == Some(geometry) {
+                return;
+            }
             // Override-redirect geometry belongs to the client. Menus, combo
             // boxes and other popup surfaces must follow it exactly.
             frontend
@@ -1386,7 +1474,14 @@ impl XwmHandler for RuntimeState {
             // or by a stale pre-grab coordinate. Managed placement is always
             // owned by the compositor.
             let target = frontend.window_geometry_target(&element);
-            frontend.space.relocate_element(&element, target.loc);
+            if previous_location == Some(target.loc)
+                && (previous_geometry == Some(geometry) || geometry == target)
+            {
+                return;
+            }
+            if previous_location != Some(target.loc) {
+                frontend.space.relocate_element(&element, target.loc);
+            }
         }
         frontend.update_window_output_membership(&element);
         frontend.refresh_image_copy_constraints_if_changed();
@@ -1394,25 +1489,38 @@ impl XwmHandler for RuntimeState {
     }
 
     fn property_notify(&mut self, _xwm: XwmId, window: X11Surface, property: WmWindowProperty) {
-        if let Some(element) = window_for_x11(self, &window) {
+        if !x11_property_affects_scene(property) {
+            return;
+        }
+        let Some(element) = window_for_x11(self, &window) else {
+            return;
+        };
+        if matches!(property, WmWindowProperty::Title | WmWindowProperty::Class) {
             self.frontend_mut().update_foreign_toplevel(&element);
-            if matches!(property, WmWindowProperty::Hints)
-                && window.hints().is_some_and(|hints| hints.urgent)
-            {
-                self.frontend_mut().set_wants_attention(&element, true);
+        }
+        if matches!(property, WmWindowProperty::Hints) {
+            let urgent = window.hints().is_some_and(|hints| hints.urgent);
+            if urgent && self.frontend_mut().set_wants_attention(&element, true) {
+                self.scene_sync.mark_dirty();
             }
+            return;
         }
-        if matches!(
-            property,
-            WmWindowProperty::NormalHints
-                | WmWindowProperty::TransientFor
-                | WmWindowProperty::WindowType
-                | WmWindowProperty::MotifHints
-        ) && let Some(element) = window_for_x11(self, &window)
-        {
+        if x11_property_affects_layout(property) {
             self.frontend_mut().reconcile_window_layout(&element);
+            self.scene_sync.mark_dirty();
+            return;
         }
-        self.scene_sync.mark_dirty();
+        let window_id = {
+            let frontend = self.frontend();
+            frontend
+                .window_root_surface(&element)
+                .and_then(|root| frontend.surface_id(&root))
+        };
+        if let Some(window_id) = window_id {
+            self.scene_sync.mark_window_dirty(window_id);
+        } else {
+            self.scene_sync.mark_dirty();
+        }
     }
 
     fn demands_attention_request(&mut self, _xwm: XwmId, window: X11Surface) {
@@ -1743,9 +1851,36 @@ impl XwmHandler for RuntimeState {
     }
 }
 
+const fn x11_property_affects_layout(property: WmWindowProperty) -> bool {
+    matches!(
+        property,
+        WmWindowProperty::NormalHints
+            | WmWindowProperty::TransientFor
+            | WmWindowProperty::WindowType
+            | WmWindowProperty::MotifHints
+    )
+}
+
+const fn x11_property_affects_scene(property: WmWindowProperty) -> bool {
+    matches!(
+        property,
+        WmWindowProperty::Title
+            | WmWindowProperty::Class
+            | WmWindowProperty::Hints
+            | WmWindowProperty::NormalHints
+            | WmWindowProperty::TransientFor
+            | WmWindowProperty::WindowType
+            | WmWindowProperty::MotifHints
+            | WmWindowProperty::Opacity
+    )
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{initial_map_activates, with_resource_dpi};
+    use super::{
+        ResourceDpiSlot, WmWindowProperty, initial_map_activates, with_resource_dpi,
+        x11_property_affects_scene,
+    };
 
     #[test]
     fn resource_dpi_replaces_its_line_and_keeps_the_others() {
@@ -1754,6 +1889,33 @@ mod tests {
             with_resource_dpi("Xcursor.size:\t32\nXft.dpi:\t96\n", 192),
             "Xcursor.size:\t32\nXft.dpi:\t192\n"
         );
+    }
+
+    #[test]
+    fn resource_dpi_slot_coalesces_rapid_updates_to_latest() {
+        let mut slot = ResourceDpiSlot::default();
+        slot.queue(0, 96);
+        slot.queue(0, 144);
+        slot.queue(0, 192);
+        assert_eq!(slot.take(), Some((0, 192)));
+        assert_eq!(slot.take(), None);
+    }
+
+    #[test]
+    fn x11_property_filter_ignores_unexposed_atoms() {
+        assert!(x11_property_affects_scene(WmWindowProperty::Title));
+        assert!(x11_property_affects_scene(WmWindowProperty::Class));
+        assert!(x11_property_affects_scene(WmWindowProperty::Hints));
+        assert!(x11_property_affects_scene(WmWindowProperty::NormalHints));
+        assert!(x11_property_affects_scene(WmWindowProperty::TransientFor));
+        assert!(x11_property_affects_scene(WmWindowProperty::WindowType));
+        assert!(x11_property_affects_scene(WmWindowProperty::MotifHints));
+        assert!(x11_property_affects_scene(WmWindowProperty::Opacity));
+        assert!(!x11_property_affects_scene(WmWindowProperty::Protocols));
+        assert!(!x11_property_affects_scene(WmWindowProperty::StartupId));
+        assert!(!x11_property_affects_scene(WmWindowProperty::Pid));
+        assert!(!x11_property_affects_scene(WmWindowProperty::FrameExtents));
+        assert!(!x11_property_affects_scene(WmWindowProperty::Other(42)));
     }
 
     #[test]

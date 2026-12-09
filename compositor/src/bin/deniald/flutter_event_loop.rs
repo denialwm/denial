@@ -130,16 +130,9 @@ fn create_frame_schedulers(
     ),
     Box<dyn Error>,
 > {
-    let scheduler = output_scheduler::OutputScheduler::new(
-        drm,
-        volition_events.clone(),
-        scanouts,
-        swapchain.outputs(),
-        flutter,
-        events,
-    )?;
     // Refresh this CRTC timing policy at every initial/modeset/recovery
-    // scheduler boundary. Unknown CRTCs continue to reject future metadata.
+    // scheduler boundary before constructing `OutputScheduler`, so initial
+    // pipeline blanking and future metadata both observe the active mode.
     events.presentation_timings = scanouts
         .iter()
         .filter(|s| s.powered)
@@ -150,6 +143,14 @@ fn create_frame_schedulers(
             )
         })
         .collect();
+    let scheduler = output_scheduler::OutputScheduler::new(
+        drm,
+        volition_events.clone(),
+        scanouts,
+        swapchain.outputs(),
+        flutter,
+        events,
+    )?;
     let mut frame_scheduler = frame_scheduler::FrameScheduler::new(scanouts, Instant::now());
     frame_scheduler.set_clock_by_motion(flutter.reports_scene_changes());
     Ok((scheduler, frame_scheduler))
@@ -462,13 +463,15 @@ impl Session<'_, '_> {
     /// Runs until the session ends: a shutdown request, the shell logging
     /// out, or the finite run's deadline or frame limit.
     fn run(&mut self) -> Result<(), Box<dyn Error>> {
+        let mut next_iteration_now: Option<Instant> = None;
         loop {
             if self.service_kms_lifecycle()? {
+                next_iteration_now = None;
                 continue;
             }
             self.synchronize_software_dimming()?;
             self.events.frontend_mut().reap_capture_source_reads();
-            let iteration_now = Instant::now();
+            let iteration_now = next_iteration_now.take().unwrap_or_else(Instant::now);
             if self.events.dpms_topology.service_deadline(iteration_now) {
                 self.events.topology_dirty = true;
                 info!("DPMS wake topology grace expired; applying the observed connector state");
@@ -665,13 +668,13 @@ impl Session<'_, '_> {
             self.cancel_invalid_screenshot_selection()?;
             if background_services_due {
                 synchronize_periodic_shell_services(self.flutter, &mut self.events)?;
-            }
-            if dispatch_when_background_slice_expires(
-                background_started,
-                self.event_loop,
-                &mut self.events,
-            )? {
-                continue;
+                if dispatch_when_background_slice_expires(
+                    background_started,
+                    self.event_loop,
+                    &mut self.events,
+                )? {
+                    continue;
+                }
             }
             synchronize_flutter_scene_and_input(
                 &self.output_control,
@@ -793,7 +796,9 @@ impl Session<'_, '_> {
             self.event_loop
                 .dispatch(dispatch_timeout, &mut self.events)?;
             if !frames_wanted {
-                self.frame_scheduler.resume_ticks(Instant::now());
+                let woke_at = Instant::now();
+                self.frame_scheduler.resume_ticks(woke_at);
+                next_iteration_now = Some(woke_at);
             }
         }
     }

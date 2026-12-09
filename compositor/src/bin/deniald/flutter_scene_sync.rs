@@ -37,10 +37,13 @@ pub(super) fn try_synchronize_flutter_buffers(
         return Ok(false);
     };
 
-    let textures = runtime.sync_wayland_buffers(textures)?;
+    let (applied, textures) = runtime.try_sync_wayland_buffers(textures);
     events
         .frontend_mut()
         .recycle_flutter_dirty_textures(textures);
+    if !applied {
+        return Ok(false);
+    }
     events.scene_sync.mark_buffers_synchronized(buffer_revision);
     Ok(true)
 }

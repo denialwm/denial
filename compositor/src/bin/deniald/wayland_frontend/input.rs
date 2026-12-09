@@ -1,6 +1,8 @@
-use std::collections::HashSet;
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::ffi::OsStr;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use denial_core::topology::OutputTransform;
 use smithay::backend::input::{
@@ -115,20 +117,20 @@ pub(super) fn cancel_touch_for_surface(state: &mut RuntimeState, surface: &WlSur
     affected
 }
 
-pub(super) fn touch_output_for_device<'a>(
-    frontend: &'a WaylandFrontend,
+fn resolve_touch_output_index(
+    frontend: &WaylandFrontend,
     device: &LibinputDevice,
-) -> Option<&'a super::WaylandOutput> {
+) -> Option<usize> {
     if let Some(name) = device.output_name() {
         return frontend
             .outputs
             .iter()
-            .find(|output| output.connector == name.as_ref());
+            .position(|output| output.connector == name.as_ref());
     }
     frontend
         .outputs
         .iter()
-        .find(|output| {
+        .position(|output| {
             ["DSI-", "eDP-", "LVDS-"]
                 .iter()
                 .any(|prefix| output.connector.starts_with(prefix))
@@ -137,8 +139,30 @@ pub(super) fn touch_output_for_device<'a>(
             frontend
                 .outputs
                 .iter()
-                .find(|output| output.logical_geometry == frontend.touch_bounds)
+                .position(|output| output.logical_geometry == frontend.touch_bounds)
         })
+}
+
+pub(super) fn touch_output_for_device<'a>(
+    frontend: &'a WaylandFrontend,
+    device: &LibinputDevice,
+) -> Option<&'a super::WaylandOutput> {
+    let sysname = device.sysname();
+    let cache = frontend.output_window_membership.touch_device_outputs();
+    if let Some(&cached) = cache.borrow().get(sysname) {
+        match cached {
+            Some((index, id)) => {
+                if let Some(output) = frontend.outputs.get(index).filter(|o| o.id == id) {
+                    return Some(output);
+                }
+            }
+            None => return None,
+        }
+    }
+    let resolved = resolve_touch_output_index(frontend, device)
+        .map(|index| (index, frontend.outputs[index].id));
+    cache.borrow_mut().insert(sysname.to_owned(), resolved);
+    resolved.map(|(index, _)| &frontend.outputs[index])
 }
 
 fn touch_device_mapping(
@@ -240,13 +264,27 @@ const SHELL_MAIN_KEYS: [u32; 55] = {
     keys
 };
 
+/// Bumped whenever `install_keyboard_settings` installs a replacement keymap so
+/// cached layout key tables never alias a reused keymap address.
+static SHELL_KEYMAP_REVISION: AtomicU64 = AtomicU64::new(0);
+
 /// Which key of the active layout types each character, alone, with Shift,
 /// with AltGr or with both. A layout types what it shows: `a` is the key
 /// right of Tab on AZERTY, `@` is AltGr with `ò` on the Italian layout.
 struct ShellLayoutKeys {
-    state: xkb::State,
+    strokes: HashMap<char, ShellKeyStroke>,
+}
+
+struct CachedShellLayoutKeys {
+    keymap_ptr: usize,
+    keymap_revision: u64,
     layout: xkb::LayoutIndex,
-    levels: Vec<(xkb::ModMask, bool, Option<u32>)>,
+    keys: ShellLayoutKeys,
+}
+
+thread_local! {
+    static SHELL_LAYOUT_KEYS_CACHE: RefCell<Option<CachedShellLayoutKeys>> =
+        const { RefCell::new(None) };
 }
 
 impl ShellLayoutKeys {
@@ -254,7 +292,9 @@ impl ShellLayoutKeys {
         let shift = 1_u32
             .checked_shl(keymap.mod_get_index(xkb::MOD_NAME_SHIFT))
             .unwrap_or(0);
-        let mut levels = vec![(0, false, None), (shift, true, None)];
+        let mut levels = [(0, false, None), (shift, true, None), (0, false, None), (0, false, None)];
+        let mut level_count = 2usize;
+        let mut state = xkb::State::new(keymap);
         // AltGr is the right Alt key where it gives ISO_Level3_Shift, else
         // any key that does; the mask is what pressing it sets.
         const RIGHT_ALT: u32 = 100;
@@ -265,34 +305,30 @@ impl ShellLayoutKeys {
                 .any(|sym| sym.raw() == xkb::keysyms::KEY_ISO_Level3_Shift)
         });
         if let Some(evdev) = level3 {
-            let mut pressed = xkb::State::new(keymap);
-            pressed.update_key(
+            state.update_key(
                 Keycode::new(evdev + XKB_KEYCODE_OFFSET),
                 xkb::KeyDirection::Down,
             );
-            let mask = pressed.serialize_mods(xkb::STATE_MODS_DEPRESSED);
+            let mask = state.serialize_mods(xkb::STATE_MODS_DEPRESSED);
             if mask != 0 {
-                levels.push((mask, false, Some(evdev)));
-                levels.push((mask | shift, true, Some(evdev)));
+                levels[2] = (mask, false, Some(evdev));
+                levels[3] = (mask | shift, true, Some(evdev));
+                level_count = 4;
             }
         }
-        Self {
-            state: xkb::State::new(keymap),
-            layout,
-            levels,
-        }
-    }
-
-    fn stroke(&mut self, character: char) -> Option<ShellKeyStroke> {
+        let mut strokes = HashMap::with_capacity(128);
         // Plain and Shift before AltGr, and within each the main keys first.
-        for levels in [&self.levels[..2], &self.levels[2..]] {
+        for level_group in [&levels[..2], &levels[2..level_count]] {
             for keys in SHELL_TEXT_KEY_GROUPS {
-                for &(mask, shift, level3) in levels {
-                    self.state.update_mask(mask, 0, 0, 0, 0, self.layout);
+                for &(mask, shift, level3) in level_group {
+                    state.update_mask(mask, 0, 0, 0, 0, layout);
                     for &evdev in keys {
                         let keycode = Keycode::new(evdev + XKB_KEYCODE_OFFSET);
-                        if self.state.key_get_utf32(keycode) == u32::from(character) {
-                            return Some(ShellKeyStroke {
+                        let codepoint = state.key_get_utf32(keycode);
+                        if codepoint != 0
+                            && let Some(character) = char::from_u32(codepoint)
+                        {
+                            strokes.entry(character).or_insert(ShellKeyStroke {
                                 evdev_keycode: evdev,
                                 shift,
                                 level3,
@@ -302,7 +338,11 @@ impl ShellLayoutKeys {
                 }
             }
         }
-        None
+        Self { strokes }
+    }
+
+    fn stroke(&self, character: char) -> Option<ShellKeyStroke> {
+        self.strokes.get(&character).copied()
     }
 }
 
@@ -319,11 +359,31 @@ fn shell_text_key_strokes(
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let layout = xkb.active_layout().0;
-        // SAFETY: the keymap and the states made from it end with this call.
-        let mut keys = ShellLayoutKeys::new(unsafe { xkb.keymap() }, layout);
-        text.chars()
-            .map(|character| keys.stroke(character))
-            .collect()
+        // SAFETY: the keymap reference ends with this closure; only the
+        // precomputed character table is retained across calls.
+        let keymap = unsafe { xkb.keymap() };
+        let keymap_ptr = keymap.get_raw_ptr() as usize;
+        let keymap_revision = SHELL_KEYMAP_REVISION.load(Ordering::Acquire);
+        SHELL_LAYOUT_KEYS_CACHE.with(|cache| {
+            let mut cache = cache.borrow_mut();
+            let hit = cache.as_ref().is_some_and(|entry| {
+                entry.keymap_ptr == keymap_ptr
+                    && entry.keymap_revision == keymap_revision
+                    && entry.layout == layout
+            });
+            if !hit {
+                *cache = Some(CachedShellLayoutKeys {
+                    keymap_ptr,
+                    keymap_revision,
+                    layout,
+                    keys: ShellLayoutKeys::new(keymap, layout),
+                });
+            }
+            let keys = &cache.as_ref().expect("populated above").keys;
+            text.chars()
+                .map(|character| keys.stroke(character))
+                .collect()
+        })
     })
 }
 
@@ -548,13 +608,14 @@ pub(crate) fn dispatch_shell_keyboard(
             true
         }
         super::super::wire::KeyboardCommand::Text(text) => {
+            let strokes = shell_text_key_strokes(state, &keyboard, text);
             // An editor takes any text, the layout only its own characters.
-            if shell_text_key_strokes(state, &keyboard, text).contains(&None)
+            if strokes.contains(&None)
                 && let Some(delivered) = state.frontend_mut().commit_shell_keyboard_text(None, text)
             {
                 return delivered;
             }
-            type_shell_text(state, &keyboard, text, time)
+            inject_shell_text_strokes(state, &keyboard, text, &strokes, time)
         }
         super::super::wire::KeyboardCommand::Replace { replaced, text } => {
             let frontend = state.frontend_mut();
@@ -603,9 +664,19 @@ fn type_shell_text(
     text: &str,
     time: InputTime,
 ) -> bool {
-    let mut delivered = false;
     let strokes = shell_text_key_strokes(state, keyboard, text);
-    for (character, stroke) in text.chars().zip(strokes) {
+    inject_shell_text_strokes(state, keyboard, text, &strokes, time)
+}
+
+fn inject_shell_text_strokes(
+    state: &mut RuntimeState,
+    keyboard: &KeyboardHandle<RuntimeState>,
+    text: &str,
+    strokes: &[Option<ShellKeyStroke>],
+    time: InputTime,
+) -> bool {
+    let mut delivered = false;
+    for (character, &stroke) in text.chars().zip(strokes.iter()) {
         let Some(stroke) = stroke else {
             warn!(%character, "ignored character the active keyboard layout lacks");
             continue;
@@ -785,7 +856,7 @@ mod layout_key_tests {
 
     #[test]
     fn each_layout_types_its_own_characters() {
-        let mut us = keys("us");
+        let us = keys("us");
         assert_eq!(us.stroke('a'), stroke(30, false, None));
         assert_eq!(us.stroke('A'), stroke(30, true, None));
         assert_eq!(us.stroke('1'), stroke(2, false, None));
@@ -795,7 +866,7 @@ mod layout_key_tests {
         assert_eq!(us.stroke('*'), stroke(9, true, None));
         assert_eq!(us.stroke('<'), stroke(51, true, None));
 
-        let mut azerty = keys("fr");
+        let azerty = keys("fr");
         assert_eq!(azerty.stroke('a'), stroke(16, false, None));
         assert_eq!(azerty.stroke('q'), stroke(30, false, None));
         assert_eq!(azerty.stroke('1'), stroke(2, true, None));
@@ -804,7 +875,7 @@ mod layout_key_tests {
         assert_eq!(azerty.stroke('*'), stroke(43, false, None));
         assert_eq!(azerty.stroke('<'), stroke(86, false, None));
 
-        let mut italian = keys("it");
+        let italian = keys("it");
         assert_eq!(italian.stroke('-'), stroke(53, false, None));
         assert_eq!(italian.stroke('è'), stroke(26, false, None));
         assert_eq!(italian.stroke('@'), stroke(16, false, Some(100)));
@@ -1275,32 +1346,24 @@ impl WaylandFrontend {
             .filter(|region| self.local_windows.contains(region.window_id))
     }
 
-    fn touch_window_target_at(&self, position: Point<f64, Logical>) -> Option<TouchWindowTarget> {
-        let layout = self.input_layout.as_ref()?;
-        let scene_position = position - self.atlas_origin;
-        if layout.exclusive_shell()
-            || layout
-                .shell_regions
-                .iter()
-                .any(|region| region.contains(scene_position.x, scene_position.y))
-        {
-            return None;
-        }
-        let region = layout
-            .windows
-            .iter()
-            .find(|region| region_accepts_input(region, scene_position))?;
-        let geometry = if self.local_windows.contains(region.window_id) {
-            self.local_flutter_window_geometry(region.window_id)?
-        } else {
-            let window = self.window_for_id(region.window_id)?;
-            let geometry = self.window_geometry_target(&window);
+    fn touch_window_target_for_region(
+        &self,
+        region: &InputWindowRegion,
+        scene_position: Point<f64, Logical>,
+        window: Option<&smithay::desktop::Window>,
+    ) -> Option<TouchWindowTarget> {
+        let geometry = if let Some(window) = window {
+            let geometry = self.window_geometry_target(window);
             super::super::wire::WindowGeometry {
                 x: f64::from(geometry.loc.x),
                 y: f64::from(geometry.loc.y),
                 width: f64::from(geometry.size.w),
                 height: f64::from(geometry.size.h),
             }
+        } else if self.local_windows.contains(region.window_id) {
+            self.local_flutter_window_geometry(region.window_id)?
+        } else {
+            return None;
         };
         Some(TouchWindowTarget {
             window_id: region.window_id,
@@ -1319,6 +1382,113 @@ impl WaylandFrontend {
             },
             geometry_locked: region.geometry_locked(),
         })
+    }
+
+    fn touch_down_hit_test(
+        &mut self,
+        position: Point<f64, Logical>,
+    ) -> (Option<TouchWindowTarget>, InputTarget) {
+        let Some(layout) = self.input_layout.as_ref() else {
+            return (None, InputTarget::Flutter);
+        };
+        let scene_position = position - self.atlas_origin;
+        if layout.exclusive_shell()
+            || layout
+                .shell_regions
+                .iter()
+                .any(|region| region.contains(scene_position.x, scene_position.y))
+        {
+            return (None, InputTarget::Flutter);
+        }
+
+        let mut first_region_seen = false;
+        let mut touch_target = None;
+        let mut hit_local_window = false;
+        let mut resolved = None;
+        for (layout_index, region) in layout.windows.iter().enumerate() {
+            if !region_accepts_input(region, scene_position) {
+                continue;
+            }
+            if self.local_windows.contains(region.window_id) {
+                if !first_region_seen {
+                    touch_target =
+                        self.touch_window_target_for_region(region, scene_position, None);
+                }
+                hit_local_window = true;
+                break;
+            }
+            let window = self.window_for_id(region.window_id);
+            if !first_region_seen {
+                first_region_seen = true;
+                touch_target = window.as_ref().and_then(|window| {
+                    self.touch_window_target_for_region(region, scene_position, Some(window))
+                });
+            }
+            let Some(surface) = self.surfaces_by_id.get(&region.surface_id).cloned() else {
+                continue;
+            };
+            if self.input_method.owns_popup_surface(&surface) {
+                resolved = Some(ClientInputRoute {
+                    window: None,
+                    layer_root: None,
+                    surface,
+                    region: *region,
+                    layout_index,
+                    scene_origin: self.atlas_origin,
+                });
+                break;
+            }
+            if let Some((layer_root, _)) = self.layer_root_surface(&surface) {
+                if self.surface_id(&layer_root) != Some(region.window_id) {
+                    continue;
+                }
+                let route = ClientInputRoute {
+                    window: None,
+                    layer_root: Some(layer_root),
+                    surface,
+                    region: *region,
+                    layout_index,
+                    scene_origin: self.atlas_origin,
+                };
+                if route.focus_at_if_hit(position).is_none() {
+                    continue;
+                }
+                resolved = Some(route);
+                break;
+            }
+            let Some(window) = window else {
+                continue;
+            };
+            let Some(root_surface) = self.window_root_surface(&window) else {
+                continue;
+            };
+            if self.owning_toplevel_surface(&surface).as_ref() != Some(&root_surface) {
+                continue;
+            }
+            let route = ClientInputRoute {
+                window: Some(window),
+                layer_root: None,
+                surface,
+                region: *region,
+                layout_index,
+                scene_origin: self.atlas_origin,
+            };
+            if route.focus_at_if_hit(position).is_none() {
+                continue;
+            }
+            resolved = Some(route);
+            break;
+        }
+
+        if hit_local_window {
+            self.client_input_route_cache = None;
+            return (touch_target, InputTarget::Flutter);
+        }
+        if let Some(route) = resolved {
+            self.client_input_route_cache = Some(route.clone());
+            return (touch_target, InputTarget::Client(route));
+        }
+        (touch_target, InputTarget::Flutter)
     }
 
     fn input_target(&mut self, position: Point<f64, Logical>) -> InputTarget {
@@ -1378,6 +1548,15 @@ pub(in super::super) fn init_libinput(
                 InputBatchEvent::Input(event) => {
                     batch.flush_clients |=
                         process_input_event(state, event, &mut had_user_activity);
+                }
+                InputBatchEvent::PointerMotion(motion) => {
+                    had_user_activity = true;
+                    batch.flush_clients |= flutter_route::route_relative_pointer_motion(
+                        state,
+                        motion.delta,
+                        motion.delta_unaccel,
+                        motion.time,
+                    );
                 }
                 // libinput is independent from the Wayland client socket
                 // source. Flush after Smithay has drained the complete batch:
@@ -1918,6 +2097,11 @@ fn process_input_event(
         state.power_button.remove_device(device.sysname());
         tablet_clients_changed = tablet::unregister_device(state, device);
         state.input_devices.remove(device.sysname());
+        if let Some(frontend) = state.wayland.as_ref() {
+            frontend
+                .output_window_membership
+                .remove_touch_device(device.sysname());
+        }
         {
             state.screen_off_touch.remove_device(device.sysname());
             state.input_device_capabilities_changed |=
@@ -2160,6 +2344,7 @@ pub(in super::super) fn install_keyboard_settings(
             options: Some(names.options),
         },
     )?;
+    SHELL_KEYMAP_REVISION.fetch_add(1, Ordering::Release);
     keyboard.change_repeat_info(
         i32::try_from(settings.repeat_rate_hz)?,
         i32::try_from(settings.repeat_delay_ms)?,

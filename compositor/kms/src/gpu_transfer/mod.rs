@@ -967,6 +967,7 @@ impl GpuTarget {
         if let Some(timer) = timer {
             timer.end();
         }
+        #[cfg(debug_assertions)]
         check_gl(gl, "destination bridge sampling draw")?;
         let fence = EGLFence::create(&destination.display)
             .map_err(|error| format!("destination draw fence: {error}"))?;
@@ -981,6 +982,12 @@ impl GpuTarget {
             timing.gl_draw_us = micros(start);
         }
         let wait_start = timing.as_ref().map(|_| Instant::now());
+        // Keep the worker-side completion wait: destination GLES still samples
+        // `source`/`bridge` until this fence signals, while `Worker::prepare`
+        // drops `native` immediately, `Worker::run` releases `retained` and can
+        // retire `GpuTarget`/`ImageTexture` on the next command, `VulkanTransfer`
+        // requires prior destination reads to finish before re-acquiring `bridge`,
+        // and `GlTimer::read` requires draw completion.
         if !fence
             .client_wait(Some(COMPLETION_TIMEOUT), false)
             .map_err(|error| format!("destination draw completion: {error}"))?

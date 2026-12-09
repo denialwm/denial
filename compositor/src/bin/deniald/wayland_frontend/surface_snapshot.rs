@@ -110,6 +110,7 @@ pub(super) fn snapshot_shm_buffer(
     revision: u64,
     available_cache_bytes: usize,
     snapshot_pool: &Arc<ShmSnapshotPool>,
+    track_transparency: bool,
 ) -> Result<Option<ShmTextureFrame>, Box<dyn Error>> {
     if let Ok(pixel) = get_single_pixel_buffer(buffer) {
         return single_pixel_frame(pixel, revision)
@@ -119,9 +120,11 @@ pub(super) fn snapshot_shm_buffer(
     let snapshot = with_buffer_contents(
         buffer,
         |source, pool_len, data: BufferData| -> Result<ShmTextureFrame, Box<dyn Error>> {
-            let force_opaque = match data.format {
-                wl_shm::Format::Argb8888 => false,
-                wl_shm::Format::Xrgb8888 => true,
+            let (is_rgba_order, force_opaque) = match data.format {
+                wl_shm::Format::Argb8888 => (false, false),
+                wl_shm::Format::Xrgb8888 => (false, true),
+                wl_shm::Format::Abgr8888 => (true, false),
+                wl_shm::Format::Xbgr8888 => (true, true),
                 format => {
                     return Err(format!("unsupported advertised SHM format {format:?}").into());
                 }
@@ -134,23 +137,45 @@ pub(super) fn snapshot_shm_buffer(
                 pool_len,
                 available_cache_bytes,
             )?;
+            let copy_row = |src: *const u8, dst: *mut u8, track_row_transparency: bool| -> bool {
+                // SAFETY: callers validate that src and dst cover one row of
+                // `layout.width` pixels without overlap.
+                unsafe {
+                    if is_rgba_order {
+                        shm_pixel_copy::copy_shm_rgba8888(
+                            src,
+                            dst,
+                            layout.width,
+                            force_opaque,
+                            track_row_transparency,
+                        )
+                    } else {
+                        shm_pixel_copy::copy_shm_8888(
+                            src,
+                            dst,
+                            layout.width,
+                            force_opaque,
+                            track_row_transparency,
+                        )
+                    }
+                }
+            };
             if let Some(mut pending) = snapshot_pool
                 .acquire_mapped(u32::try_from(layout.width)?, u32::try_from(layout.height)?)
             {
                 let copied = pending.write(|destination, stride| {
-                    let mut transparent = true;
+                    let mut transparent = track_transparency;
                     for row in 0..layout.height {
                         // SAFETY: the validated SHM range is guarded by
                         // with_buffer_contents; pending.write checks destination
                         // stride/extent and owns an unpublished exclusive BO.
-                        transparent &= unsafe {
-                            shm_pixel_copy::copy_shm_8888(
-                                source.add(layout.offset + row * layout.stride),
-                                destination.add(row * stride),
-                                layout.width,
-                                force_opaque,
-                            )
-                        };
+                        let src = unsafe { source.add(layout.offset + row * layout.stride) };
+                        let dst = unsafe { destination.add(row * stride) };
+                        if transparent {
+                            transparent = copy_row(src, dst, true);
+                        } else {
+                            copy_row(src, dst, false);
+                        }
                     }
                     transparent
                 });
@@ -170,7 +195,7 @@ pub(super) fn snapshot_shm_buffer(
             let mut rgba = snapshot_pool.acquire(layout.payload_len);
             rgba.try_reserve_exact(layout.payload_len)
                 .map_err(|error| format!("could not reserve SHM snapshot memory: {error}"))?;
-            let mut transparent = true;
+            let mut transparent = track_transparency;
             for row in 0..layout.height {
                 let source_offset = layout.offset + row * layout.stride;
                 let destination_offset = row * layout.row_bytes;
@@ -180,18 +205,17 @@ pub(super) fn snapshot_shm_buffer(
                 // its destination range, which may still be uninitialized.
                 // Copying raw bytes avoids creating a Rust reference to SHM
                 // that is writable from another process.
-                transparent &= unsafe {
-                    shm_pixel_copy::copy_shm_8888(
-                        source.add(source_offset),
-                        rgba.as_mut_ptr().add(destination_offset),
-                        layout.width,
-                        force_opaque,
-                    )
-                };
+                let src = unsafe { source.add(source_offset) };
+                let dst = unsafe { rgba.as_mut_ptr().add(destination_offset) };
+                if transparent {
+                    transparent = copy_row(src, dst, true);
+                } else {
+                    copy_row(src, dst, false);
+                }
             }
             // SAFETY: capacity was reserved above and every byte in every
-            // packed row was initialized by copy_shm_8888. Set length only
-            // after all SHM accesses succeed; no zero-fill or second pass.
+            // packed row was initialized by copy_row. Set length only after all
+            // SHM accesses succeed; no zero-fill or second pass.
             unsafe { rgba.set_len(layout.payload_len) };
             ShmTextureFrame::new_pooled(
                 u32::try_from(layout.width)?,
