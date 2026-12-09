@@ -64,6 +64,9 @@ Commands:
 
 Environment:
   DENIAL_BUILDER_SSH         SSH target (default: 192.168.1.18)
+  DENIAL_BUILDER_ARM_LOCAL   Set to 1 to arm SSH_TARGET before dispatching
+                             manual workflows instead of relying on GCP
+                             auto-start (default: 0)
   DENIAL_BUILDER_REPOSITORY  GitHub owner/repository (default: denialwm/denial)
 
 The builder stores neither a GitHub PAT nor a package-signing key. The arm
