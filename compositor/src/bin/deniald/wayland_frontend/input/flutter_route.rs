@@ -852,20 +852,33 @@ pub(crate) fn reconcile_flutter_pointer_route(state: &mut RuntimeState) {
     route_pointer_motion(state, position, target, time, None);
 }
 
-pub(super) fn pointer_constraint_blocks_motion(
-    pointer: &PointerHandle<RuntimeState>,
-    proposed_focus: &Option<(ClientSurface, Point<f64, Logical>)>,
+pub(super) fn pointer_constraint_blocks_motion<D>(
+    pointer: &PointerHandle<D>,
+    proposed_focus: &Option<(D::PointerFocus, Point<f64, Logical>)>,
     proposed_location: Point<f64, Logical>,
     reactivation_suppressed: impl FnOnce(&WlSurface) -> bool,
-) -> bool {
+) -> bool
+where
+    D: smithay::input::SeatHandler
+        + smithay::wayland::pointer_constraints::PointerConstraintsHandler
+        + 'static,
+    D::PointerFocus: WaylandFocus,
+{
     let Some(current_focus) = pointer.current_focus() else {
         return false;
     };
-    with_pointer_constraint(&current_focus, pointer, |constraint| {
+    let Some(current_surface) = current_focus.wl_surface() else {
+        return false;
+    };
+    // Evaluate before `with_pointer_constraint`: Smithay holds the surface's
+    // `SurfaceData` mutex for the closure, and looking up the owning window via
+    // `get_parent` inside it recursively locks the same mutex and deadlocks.
+    let suppressed = reactivation_suppressed(&current_surface);
+    with_pointer_constraint(&current_surface, pointer, |constraint| {
         let Some(constraint) = constraint else {
             return false;
         };
-        if reactivation_suppressed(&current_focus) {
+        if suppressed {
             // SUPER+Escape is an explicit user override. Even if Xwayland
             // replaces its constraint before the pointer leaves the game,
             // keep it inactive until a plain click acknowledges re-entry.
@@ -1883,5 +1896,195 @@ pub(in super::super) fn route_pointer_button(
             }
             true
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use smithay::input::{Seat, SeatHandler, SeatState};
+    use smithay::reexports::wayland_protocols::wp::pointer_constraints::zv1::server::zwp_pointer_constraints_v1::ZwpPointerConstraintsV1;
+    use smithay::reexports::wayland_server::backend::ClientData;
+    use smithay::reexports::wayland_server::protocol::wl_compositor::WlCompositor;
+    use smithay::reexports::wayland_server::{Client, Display, Resource};
+    use smithay::wayland::GlobalData;
+    use smithay::wayland::compositor::{CompositorClientState, CompositorHandler, CompositorState};
+    use smithay::wayland::pointer_constraints::{PointerConstraintsHandler, PointerConstraintsState};
+    use std::io::Write;
+    use std::os::unix::net::UnixStream;
+    use std::sync::{Arc, mpsc};
+    use std::time::Duration;
+
+    struct ConstraintTestState {
+        compositor: CompositorState,
+        seat_state: SeatState<Self>,
+        _constraints: PointerConstraintsState,
+        surface: Option<WlSurface>,
+    }
+
+    #[derive(Default)]
+    struct TestClient(CompositorClientState);
+    impl ClientData for TestClient {}
+
+    impl CompositorHandler for ConstraintTestState {
+        fn compositor_state(&mut self) -> &mut CompositorState {
+            &mut self.compositor
+        }
+
+        fn client_compositor_state<'a>(&self, client: &'a Client) -> &'a CompositorClientState {
+            &client.get_data::<TestClient>().unwrap().0
+        }
+
+        fn new_surface(&mut self, surface: &WlSurface) {
+            self.surface = Some(surface.clone());
+        }
+
+        fn commit(&mut self, _: &WlSurface) {}
+    }
+
+    impl SeatHandler for ConstraintTestState {
+        type KeyboardFocus = WlSurface;
+        type PointerFocus = WlSurface;
+        type TouchFocus = WlSurface;
+
+        fn seat_state(&mut self) -> &mut SeatState<Self> {
+            &mut self.seat_state
+        }
+    }
+
+    impl PointerConstraintsHandler for ConstraintTestState {
+        fn new_constraint(&mut self, surface: &WlSurface, pointer: &PointerHandle<Self>) {
+            with_pointer_constraint(surface, pointer, |constraint| {
+                if let Some(constraint) = constraint {
+                    constraint.activate();
+                }
+            });
+        }
+
+        fn cursor_position_hint(
+            &mut self,
+            _: &WlSurface,
+            _: &PointerHandle<Self>,
+            _: Point<f64, Logical>,
+        ) {
+        }
+    }
+
+    smithay::delegate_dispatch2!(ConstraintTestState);
+
+    #[test]
+    fn pointer_constraint_suppression_does_not_deadlock_on_surface_parent_lookup() {
+        let (done, result) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let mut display = Display::<ConstraintTestState>::new().unwrap();
+            let mut handle = display.handle();
+            let mut seat_state = SeatState::<ConstraintTestState>::new();
+            let mut seat: Seat<ConstraintTestState> = seat_state.new_wl_seat(&handle, "seat0");
+            let pointer = seat.add_pointer();
+            let mut state = ConstraintTestState {
+                compositor: CompositorState::new::<ConstraintTestState>(&handle),
+                seat_state,
+                _constraints: PointerConstraintsState::new::<ConstraintTestState>(&handle),
+                surface: None,
+            };
+
+            let (mut writer, reader) = UnixStream::pair().unwrap();
+            let client = handle
+                .insert_client(reader, Arc::new(TestClient::default()))
+                .unwrap();
+            let compositor = client
+                .create_resource::<WlCompositor, _, ConstraintTestState>(&handle, 6, GlobalData)
+                .unwrap();
+            let constraints = client
+                .create_resource::<ZwpPointerConstraintsV1, _, ConstraintTestState>(
+                    &handle,
+                    1,
+                    GlobalData,
+                )
+                .unwrap();
+
+            fn send(writer: &mut UnixStream, words: &[u32]) {
+                for word in words {
+                    writer.write_all(&word.to_ne_bytes()).unwrap();
+                }
+            }
+
+            // wl_display(1).get_registry(id=2)
+            send(&mut writer, &[1, (12_u32 << 16) | 1, 2]);
+            // wl_registry(2).bind(name=1 "wl_seat", version=5, new_id=3)
+            let iface = b"wl_seat\0";
+            let mut bind = vec![
+                2,
+                (((4 + 4 + 4 + 4 + iface.len() + 4 + 4) as u32) << 16),
+                1,
+                iface.len() as u32,
+            ];
+            for chunk in iface.chunks_exact(4) {
+                bind.push(u32::from_ne_bytes(chunk.try_into().unwrap()));
+            }
+            bind.push(5);
+            bind.push(3);
+            send(&mut writer, &bind);
+            // wl_compositor.create_surface(id=4)
+            send(&mut writer, &[compositor.id().protocol_id(), 12_u32 << 16, 4]);
+            // wl_seat(3).get_pointer(id=5)
+            send(&mut writer, &[3, 12_u32 << 16, 5]);
+            // zwp_pointer_constraints_v1.lock_pointer(id=6, surface=4, pointer=5, region=0, lifetime=2)
+            send(
+                &mut writer,
+                &[
+                    constraints.id().protocol_id(),
+                    (28_u32 << 16) | 1,
+                    6,
+                    4,
+                    5,
+                    0,
+                    2,
+                ],
+            );
+            display.dispatch_clients(&mut state).unwrap();
+
+            let surface = state
+                .surface
+                .clone()
+                .expect("create_surface was dispatched");
+            let was_active = with_pointer_constraint(&surface, &pointer, |constraint| {
+                constraint.is_some_and(|c| c.is_active())
+            });
+            assert!(was_active, "lock_pointer constraint must be created and active");
+            let focus = Some((surface.clone(), Point::from((0.0, 0.0))));
+            pointer.motion(
+                &mut state,
+                focus.clone(),
+                &MotionEvent {
+                    location: Point::from((10.0, 10.0)),
+                    serial: SERIAL_COUNTER.next_serial(),
+                    time: InputTime::now(),
+                },
+            );
+
+            // Mirror `pointer_constraint_released_for_surface` -> `get_parent(surface)`:
+            // if evaluated inside `with_pointer_constraint`, Smithay's surface lock
+            // self-deadlocks immediately on this thread.
+            let blocked = pointer_constraint_blocks_motion(
+                &pointer,
+                &focus,
+                Point::from((12.0, 10.0)),
+                |focused| {
+                    assert!(get_parent(focused).is_none());
+                    true
+                },
+            );
+            assert!(!blocked);
+            let still_active = with_pointer_constraint(&surface, &pointer, |constraint| {
+                constraint.is_some_and(|c| c.is_active())
+            });
+            assert!(!still_active);
+            done.send(()).unwrap();
+        });
+        result
+            .recv_timeout(Duration::from_secs(2))
+            .expect("pointer_constraint_blocks_motion deadlocked re-entering Smithay surface lock");
+        worker.join().unwrap();
     }
 }
