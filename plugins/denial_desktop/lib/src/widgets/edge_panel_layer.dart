@@ -746,6 +746,12 @@ class _EdgePanelContent extends ConsumerWidget {
                       touchY: word.touchY,
                       manualCapital: word.manualCapital,
                     ),
+                    onSwipe: (swipe) => bridge.requestSwipePrediction(
+                      serial: swipe.serial,
+                      x: swipe.x,
+                      y: swipe.y,
+                      milliseconds: swipe.milliseconds,
+                    ),
                   ),
                 ),
               ),

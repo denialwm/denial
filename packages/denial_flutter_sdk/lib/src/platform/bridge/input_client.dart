@@ -63,6 +63,26 @@ final class BridgeInputClient {
     );
   }
 
+  void requestSwipePrediction({
+    required int serial,
+    required List<double> x,
+    required List<double> y,
+    required List<int> milliseconds,
+  }) {
+    if (x.isEmpty) {
+      return;
+    }
+
+    _context.sendWire(
+      _context.codec.encodeSwipePredictionRequest(
+        serial: serial,
+        x: x,
+        y: y,
+        milliseconds: milliseconds,
+      ),
+    );
+  }
+
   void sendKeyboardKey(String key, {bool ctrl = false}) {
     if (key.isEmpty) {
       return;

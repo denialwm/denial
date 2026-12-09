@@ -3,6 +3,7 @@ import 'dart:math' as math;
 
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart' show Icons;
+import 'package:flutter/scheduler.dart' show Ticker;
 import 'package:flutter/widgets.dart';
 
 import 'package:denial_flutter_sdk/localization.dart';
@@ -93,6 +94,26 @@ class ShellOskWordRequest {
   final bool manualCapital;
 }
 
+/// A finger's path across the letters, from touch down to lift.
+class ShellOskSwipe {
+  const ShellOskSwipe({
+    required this.serial,
+    required this.x,
+    required this.y,
+    required this.milliseconds,
+  });
+
+  /// Shares [ShellOskWordRequest.serial]'s count: the newest request wins.
+  final int serial;
+
+  /// One entry per sample: [x] in letter pitches right of the center of the
+  /// top letter row's first key, [y] in row pitches below it,
+  /// [milliseconds] since the finger landed, never decreasing.
+  final List<double> x;
+  final List<double> y;
+  final List<int> milliseconds;
+}
+
 /// The software keyboard's keys.
 ///
 /// One recognizer takes every touch on the panel and maps it to the key
@@ -103,6 +124,10 @@ class ShellOskWordRequest {
 /// With [predictions] the panel shows suggestions for the word being typed
 /// above the keys, corrects a mistyped word when a space or punctuation
 /// follows it, and undoes that correction on the next Backspace.
+///
+/// With [onSwipe] too, a finger that lands on a letter and travels past its
+/// neighbours swipes instead of typing: it leaves a trail in the accent
+/// color, and its path goes to [onSwipe] when it lifts.
 ///
 /// Esc, Tab, Ctrl, Alt and the four arrows sit at the sides of a landscape
 /// panel, and in a row above the keys of a portrait one while [shortcuts];
@@ -123,6 +148,7 @@ class ShellOskPanel extends StatefulWidget {
     this.textInputStates,
     this.predictions,
     this.onPredict,
+    this.onSwipe,
     this.shortcuts = false,
     this.onShortcutsChanged,
   });
@@ -144,6 +170,7 @@ class ShellOskPanel extends StatefulWidget {
   /// Answers to [onPredict]. Without them the panel has no strip.
   final Stream<DenialTextPrediction>? predictions;
   final ValueChanged<ShellOskWordRequest>? onPredict;
+  final ValueChanged<ShellOskSwipe>? onSwipe;
 
   /// A portrait panel shows its row of shortcut keys.
   final bool shortcuts;
@@ -188,6 +215,12 @@ class _Touch {
   /// Accented letters a long press opened, and the one under the finger.
   List<String>? accents;
   int accent = 0;
+
+  /// Where the finger went and when, while it may still swipe.
+  List<({Offset position, Duration time})>? path;
+
+  /// The finger swipes: it types no key, and its path is the word.
+  bool swiping = false;
 }
 
 /// A correction the next Backspace takes back.
@@ -210,9 +243,18 @@ class _ShellOskPanelState extends State<ShellOskPanel> {
   static const _repeatDelay = Duration(milliseconds: 400);
   static const _repeatInterval = Duration(milliseconds: 55);
 
+  /// How far a finger travels from where it landed, in key pitches, before
+  /// it swipes: past the next key, so a finger that slides onto its
+  /// neighbour still types the neighbour.
+  static const _swipeStart = 1.0;
+
+  /// Samples kept of one swipe; deniald takes no more.
+  static const _swipeSamples = 4096;
+
   late final _OskTouchRecognizer _recognizer = _OskTouchRecognizer(this);
   final _pressed = _PressedKeys();
   final _popup = ValueNotifier<_Bubble?>(null);
+  final _trail = _SwipeTrail();
   final _touches = <int, _Touch>{};
   _OskGeometry? _geometry;
   bool _visible = true;
@@ -307,6 +349,7 @@ class _ShellOskPanelState extends State<ShellOskPanel> {
     _recognizer.dispose();
     _pressed.dispose();
     _popup.dispose();
+    _trail.dispose();
     _strip.dispose();
     super.dispose();
   }
@@ -593,6 +636,16 @@ class _ShellOskPanelState extends State<ShellOskPanel> {
   bool _touchDown(int pointer, Offset position, Duration time) {
     final key = _geometry?.keyAt(position);
     if (!_visible || key == null) return false;
+    // A swipe is one finger's.
+    if (_touches.values.any((touch) => touch.swiping)) return false;
+    final swipes =
+        _touches.isEmpty &&
+        widget.onSwipe != null &&
+        _predicts &&
+        _layer == _OskLayer.letters &&
+        key.spec.isLetter &&
+        !_ctrlArmed &&
+        !_altArmed;
     // A finger that lands commits the keys still held: fast typists touch
     // the next key before lifting the last.
     for (final MapEntry(key: other, value: touch)
@@ -604,7 +657,11 @@ class _ShellOskPanelState extends State<ShellOskPanel> {
         _commit(touch.key.spec, touch: touch);
       }
     }
+    for (final touch in _touches.values) {
+      touch.path = null;
+    }
     final touch = _Touch(key, position);
+    if (swipes) touch.path = [(position: position, time: time)];
     _touches[pointer] = touch;
     widget.onKeyDown?.call();
     _pressed.press(key.spec);
@@ -644,10 +701,26 @@ class _ShellOskPanelState extends State<ShellOskPanel> {
     return true;
   }
 
-  void _touchMove(int pointer, Offset position) {
+  void _touchMove(int pointer, Offset position, Duration time) {
     final touch = _touches[pointer];
     final geometry = _geometry;
-    if (touch == null || touch.done || geometry == null) return;
+    if (touch == null || geometry == null) return;
+    final path = touch.path;
+    if (path != null && path.length < _swipeSamples) {
+      path.add((position: position, time: time));
+    }
+    if (touch.swiping) {
+      _trail.add(position);
+      return;
+    }
+    if (touch.done) return;
+    if (path != null &&
+        touch.accents == null &&
+        (position - path.first.position).distance >=
+            geometry.pitch * _swipeStart) {
+      _startSwipe(touch);
+      return;
+    }
     final accents = touch.accents;
     if (accents != null) {
       final bubble = _Bubble(touch.key, accents, 0);
@@ -679,6 +752,53 @@ class _ShellOskPanelState extends State<ShellOskPanel> {
     }
   }
 
+  /// The finger swipes from here on: its key does not type, and the trail
+  /// starts where it landed.
+  void _startSwipe(_Touch touch) {
+    touch.swiping = true;
+    touch.done = true;
+    touch.longPress?.cancel();
+    touch.longPress = null;
+    _pressed.lift(touch.key.spec, heldFor: _PressedKeys.minimum);
+    _popup.value = null;
+    _trail.begin([for (final sample in touch.path!) sample.position]);
+  }
+
+  /// Sends the swiped path, in the units of [ShellOskSwipe].
+  void _sendSwipe(List<({Offset position, Duration time})> path) {
+    final geometry = _geometry;
+    final onSwipe = widget.onSwipe;
+    if (geometry == null || onSwipe == null || geometry.rows.isEmpty) return;
+    final top = geometry.rows.first;
+    if (top.isEmpty) return;
+    final origin = top.first.rect.center;
+    final start = path.first.time;
+    final milliseconds = <int>[];
+    var last = 0;
+    for (final sample in path) {
+      last = math.max(last, (sample.time - start).inMilliseconds);
+      milliseconds.add(last);
+    }
+    // Suggestions for the word before belong to it no more.
+    _requestedWord = null;
+    _prediction = null;
+    _strip.value = const [];
+    onSwipe(
+      ShellOskSwipe(
+        serial: ++_predictionSerial,
+        x: [
+          for (final sample in path)
+            (sample.position.dx - origin.dx) / geometry.pitch,
+        ],
+        y: [
+          for (final sample in path)
+            (sample.position.dy - origin.dy) / geometry.rowPitch,
+        ],
+        milliseconds: milliseconds,
+      ),
+    );
+  }
+
   void _openAccents(_Touch touch) {
     touch.longPress = null;
     final accents = _accentsFor(touch.key.spec);
@@ -692,13 +812,20 @@ class _ShellOskPanelState extends State<ShellOskPanel> {
   void _touchUp(int pointer) {
     final touch = _touches.remove(pointer);
     if (touch == null) return;
-    if (!touch.done) _commit(touch.key.spec, touch: touch);
+    if (touch.swiping) {
+      _trail.end();
+      _sendSwipe(touch.path!);
+    } else if (!touch.done) {
+      _commit(touch.key.spec, touch: touch);
+    }
     _release(touch);
   }
 
   void _touchCancel(int pointer) {
     final touch = _touches.remove(pointer);
-    if (touch != null) _release(touch);
+    if (touch == null) return;
+    if (touch.swiping) _trail.end();
+    _release(touch);
   }
 
   void _release(_Touch touch) {
@@ -720,6 +847,7 @@ class _ShellOskPanelState extends State<ShellOskPanel> {
     _repeat = null;
     _pressed.clear();
     _popup.value = null;
+    _trail.clear();
   }
 
   // Key actions.
@@ -1058,6 +1186,16 @@ class _ShellOskPanelState extends State<ShellOskPanel> {
                     ),
                   ),
                 ),
+                Positioned.fill(
+                  child: IgnorePointer(
+                    child: RepaintBoundary(
+                      child: _SwipeTrailLayer(
+                        trail: _trail,
+                        color: context.shellTheme.accentPalette.primary,
+                      ),
+                    ),
+                  ),
+                ),
                 ValueListenableBuilder<_Bubble?>(
                   valueListenable: _popup,
                   builder: (context, bubble, _) => bubble == null
@@ -1118,7 +1256,7 @@ class _OskTouchRecognizer extends OneSequenceGestureRecognizer {
           resolvePointer(event.pointer, GestureDisposition.rejected);
         }
       case PointerMoveEvent():
-        _panel._touchMove(event.pointer, event.localPosition);
+        _panel._touchMove(event.pointer, event.localPosition, event.timeStamp);
       case PointerUpEvent():
         claim(event.pointer);
         _panel._touchUp(event.pointer);
@@ -1652,6 +1790,148 @@ class _KeyPopup extends StatelessWidget {
       ),
     );
   }
+}
+
+/// The points a swiping finger passed and when, oldest first. Each fades
+/// out [fade] after the finger passed it, the rest of the trail once the
+/// finger lifts.
+class _SwipeTrail extends ChangeNotifier {
+  static const fade = Duration(milliseconds: 400);
+
+  final _clock = Stopwatch()..start();
+  final points = <({Offset position, Duration at})>[];
+
+  /// A finger still draws the trail.
+  bool drawing = false;
+
+  Duration get now => _clock.elapsed;
+
+  void begin(List<Offset> positions) {
+    points.clear();
+    final at = now;
+    for (final position in positions) {
+      points.add((position: position, at: at));
+    }
+    drawing = true;
+    notifyListeners();
+  }
+
+  void add(Offset position) {
+    points.add((position: position, at: now));
+    notifyListeners();
+  }
+
+  void end() {
+    drawing = false;
+    notifyListeners();
+  }
+
+  void clear() {
+    if (points.isEmpty && !drawing) return;
+    points.clear();
+    drawing = false;
+    notifyListeners();
+  }
+
+  /// Drops the points that faded out; true while something still shows.
+  bool prune() {
+    final oldest = now - fade;
+    final faded = points.indexWhere((point) => point.at > oldest);
+    if (faded < 0) {
+      points.clear();
+    } else if (faded > 0) {
+      // Keep the last faded point: the oldest segment ends there.
+      points.removeRange(0, faded - 1);
+    }
+    notifyListeners();
+    return drawing || points.isNotEmpty;
+  }
+}
+
+/// Draws a [_SwipeTrail], ticking while any of it shows so it fades even
+/// when the finger rests.
+class _SwipeTrailLayer extends StatefulWidget {
+  const _SwipeTrailLayer({required this.trail, required this.color});
+
+  final _SwipeTrail trail;
+  final Color color;
+
+  @override
+  State<_SwipeTrailLayer> createState() => _SwipeTrailLayerState();
+}
+
+class _SwipeTrailLayerState extends State<_SwipeTrailLayer>
+    with SingleTickerProviderStateMixin {
+  late final Ticker _ticker = createTicker((_) {
+    if (!widget.trail.prune()) _ticker.stop();
+  });
+
+  @override
+  void initState() {
+    super.initState();
+    widget.trail.addListener(_changed);
+  }
+
+  @override
+  void didUpdateWidget(_SwipeTrailLayer oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.trail != widget.trail) {
+      oldWidget.trail.removeListener(_changed);
+      widget.trail.addListener(_changed);
+    }
+  }
+
+  void _changed() {
+    final trail = widget.trail;
+    if ((trail.drawing || trail.points.isNotEmpty) && !_ticker.isActive) {
+      _ticker.start();
+    }
+  }
+
+  @override
+  void dispose() {
+    widget.trail.removeListener(_changed);
+    _ticker.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) =>
+      CustomPaint(painter: _SwipeTrailPainter(widget.trail, widget.color));
+}
+
+class _SwipeTrailPainter extends CustomPainter {
+  _SwipeTrailPainter(this.trail, this.color) : super(repaint: trail);
+
+  final _SwipeTrail trail;
+  final Color color;
+
+  static const double _width = 7;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final points = trail.points;
+    if (points.length < 2) return;
+    final now = trail.now;
+    final fade = _SwipeTrail.fade.inMicroseconds;
+    final paint = Paint()
+      ..style = PaintingStyle.stroke
+      ..strokeCap = StrokeCap.round;
+    for (var index = 1; index < points.length; index++) {
+      final point = points[index];
+      // 1 where the finger is, 0 where the trail has faded.
+      final life = (1 - (now - point.at).inMicroseconds / fade).clamp(0.0, 1.0);
+      if (life == 0) continue;
+      paint
+        ..color = color.withValues(alpha: color.a * (0.25 + 0.75 * life))
+        ..strokeWidth = _width * (0.3 + 0.7 * life);
+      canvas.drawLine(points[index - 1].position, point.position, paint);
+    }
+  }
+
+  @override
+  bool shouldRepaint(_SwipeTrailPainter oldDelegate) =>
+      oldDelegate.trail != trail || oldDelegate.color != color;
 }
 
 /// Three suggestions, the one a space commits in the middle, and at the

@@ -665,6 +665,27 @@ class DenialWireCodec {
     );
   }
 
+  /// A swipe across the letters: one sample per entry, [x] in letter
+  /// pitches right of the center of the top letter row's first key, [y] in
+  /// row pitches below it, [milliseconds] since the finger landed.
+  Uint8List encodeSwipePredictionRequest({
+    required int serial,
+    required List<double> x,
+    required List<double> y,
+    required List<int> milliseconds,
+  }) {
+    return _encodeEnvelope(
+      generated.PayloadTypeId.TextPredictionRequest,
+      generated.TextPredictionRequestObjectBuilder(
+        serial: serial,
+        word: '',
+        swipeX: x,
+        swipeY: y,
+        swipeMs: milliseconds,
+      ),
+    );
+  }
+
   Uint8List encodeKeyboardPanelDismissal(int activationSerial) {
     return _encodeEnvelope(
       generated.PayloadTypeId.KeyboardCommand,

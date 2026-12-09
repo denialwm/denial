@@ -8599,6 +8599,9 @@ impl<'a> TextPredictionRequest<'a> {
   pub const VT_TOUCH_X: flatbuffers::VOffsetT = 8;
   pub const VT_TOUCH_Y: flatbuffers::VOffsetT = 10;
   pub const VT_MANUAL_CAPITAL: flatbuffers::VOffsetT = 12;
+  pub const VT_SWIPE_X: flatbuffers::VOffsetT = 14;
+  pub const VT_SWIPE_Y: flatbuffers::VOffsetT = 16;
+  pub const VT_SWIPE_MS: flatbuffers::VOffsetT = 18;
 
   #[inline]
   pub unsafe fn init_from_table(table: flatbuffers::Table<'a>) -> Self {
@@ -8611,6 +8614,9 @@ impl<'a> TextPredictionRequest<'a> {
   ) -> flatbuffers::WIPOffset<TextPredictionRequest<'bldr>> {
     let mut builder = TextPredictionRequestBuilder::new(_fbb);
     builder.add_serial(args.serial);
+    if let Some(x) = args.swipe_ms { builder.add_swipe_ms(x); }
+    if let Some(x) = args.swipe_y { builder.add_swipe_y(x); }
+    if let Some(x) = args.swipe_x { builder.add_swipe_x(x); }
     if let Some(x) = args.touch_y { builder.add_touch_y(x); }
     if let Some(x) = args.touch_x { builder.add_touch_x(x); }
     if let Some(x) = args.word { builder.add_word(x); }
@@ -8654,6 +8660,27 @@ impl<'a> TextPredictionRequest<'a> {
     // which contains a valid value in this slot
     unsafe { self._tab.get::<bool>(TextPredictionRequest::VT_MANUAL_CAPITAL, Some(false)).unwrap()}
   }
+  #[inline]
+  pub fn swipe_x(&self) -> Option<flatbuffers::Vector<'a, f32>> {
+    // Safety:
+    // Created from valid Table for this object
+    // which contains a valid value in this slot
+    unsafe { self._tab.get::<flatbuffers::ForwardsUOffset<flatbuffers::Vector<'a, f32>>>(TextPredictionRequest::VT_SWIPE_X, None)}
+  }
+  #[inline]
+  pub fn swipe_y(&self) -> Option<flatbuffers::Vector<'a, f32>> {
+    // Safety:
+    // Created from valid Table for this object
+    // which contains a valid value in this slot
+    unsafe { self._tab.get::<flatbuffers::ForwardsUOffset<flatbuffers::Vector<'a, f32>>>(TextPredictionRequest::VT_SWIPE_Y, None)}
+  }
+  #[inline]
+  pub fn swipe_ms(&self) -> Option<flatbuffers::Vector<'a, u32>> {
+    // Safety:
+    // Created from valid Table for this object
+    // which contains a valid value in this slot
+    unsafe { self._tab.get::<flatbuffers::ForwardsUOffset<flatbuffers::Vector<'a, u32>>>(TextPredictionRequest::VT_SWIPE_MS, None)}
+  }
 }
 
 impl flatbuffers::Verifiable for TextPredictionRequest<'_> {
@@ -8668,6 +8695,9 @@ impl flatbuffers::Verifiable for TextPredictionRequest<'_> {
      .visit_field::<flatbuffers::ForwardsUOffset<flatbuffers::Vector<'_, f32>>>("touch_x", Self::VT_TOUCH_X, false)?
      .visit_field::<flatbuffers::ForwardsUOffset<flatbuffers::Vector<'_, f32>>>("touch_y", Self::VT_TOUCH_Y, false)?
      .visit_field::<bool>("manual_capital", Self::VT_MANUAL_CAPITAL, false)?
+     .visit_field::<flatbuffers::ForwardsUOffset<flatbuffers::Vector<'_, f32>>>("swipe_x", Self::VT_SWIPE_X, false)?
+     .visit_field::<flatbuffers::ForwardsUOffset<flatbuffers::Vector<'_, f32>>>("swipe_y", Self::VT_SWIPE_Y, false)?
+     .visit_field::<flatbuffers::ForwardsUOffset<flatbuffers::Vector<'_, u32>>>("swipe_ms", Self::VT_SWIPE_MS, false)?
      .finish();
     Ok(())
   }
@@ -8678,6 +8708,9 @@ pub struct TextPredictionRequestArgs<'a> {
     pub touch_x: Option<flatbuffers::WIPOffset<flatbuffers::Vector<'a, f32>>>,
     pub touch_y: Option<flatbuffers::WIPOffset<flatbuffers::Vector<'a, f32>>>,
     pub manual_capital: bool,
+    pub swipe_x: Option<flatbuffers::WIPOffset<flatbuffers::Vector<'a, f32>>>,
+    pub swipe_y: Option<flatbuffers::WIPOffset<flatbuffers::Vector<'a, f32>>>,
+    pub swipe_ms: Option<flatbuffers::WIPOffset<flatbuffers::Vector<'a, u32>>>,
 }
 impl<'a> Default for TextPredictionRequestArgs<'a> {
   #[inline]
@@ -8688,6 +8721,9 @@ impl<'a> Default for TextPredictionRequestArgs<'a> {
       touch_x: None,
       touch_y: None,
       manual_capital: false,
+      swipe_x: None,
+      swipe_y: None,
+      swipe_ms: None,
     }
   }
 }
@@ -8718,6 +8754,18 @@ impl<'a: 'b, 'b, A: flatbuffers::Allocator + 'a> TextPredictionRequestBuilder<'a
     self.fbb_.push_slot::<bool>(TextPredictionRequest::VT_MANUAL_CAPITAL, manual_capital, false);
   }
   #[inline]
+  pub fn add_swipe_x(&mut self, swipe_x: flatbuffers::WIPOffset<flatbuffers::Vector<'b , f32>>) {
+    self.fbb_.push_slot_always::<flatbuffers::WIPOffset<_>>(TextPredictionRequest::VT_SWIPE_X, swipe_x);
+  }
+  #[inline]
+  pub fn add_swipe_y(&mut self, swipe_y: flatbuffers::WIPOffset<flatbuffers::Vector<'b , f32>>) {
+    self.fbb_.push_slot_always::<flatbuffers::WIPOffset<_>>(TextPredictionRequest::VT_SWIPE_Y, swipe_y);
+  }
+  #[inline]
+  pub fn add_swipe_ms(&mut self, swipe_ms: flatbuffers::WIPOffset<flatbuffers::Vector<'b , u32>>) {
+    self.fbb_.push_slot_always::<flatbuffers::WIPOffset<_>>(TextPredictionRequest::VT_SWIPE_MS, swipe_ms);
+  }
+  #[inline]
   pub fn new(_fbb: &'b mut flatbuffers::FlatBufferBuilder<'a, A>) -> TextPredictionRequestBuilder<'a, 'b, A> {
     let start = _fbb.start_table();
     TextPredictionRequestBuilder {
@@ -8740,6 +8788,9 @@ impl core::fmt::Debug for TextPredictionRequest<'_> {
       ds.field("touch_x", &self.touch_x());
       ds.field("touch_y", &self.touch_y());
       ds.field("manual_capital", &self.manual_capital());
+      ds.field("swipe_x", &self.swipe_x());
+      ds.field("swipe_y", &self.swipe_y());
+      ds.field("swipe_ms", &self.swipe_ms());
       ds.finish()
   }
 }

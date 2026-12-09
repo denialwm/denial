@@ -155,6 +155,13 @@ fn serve(inbox: &Shared, answers: &Sender<TextPrediction>) {
                 guard = wake.wait(guard).unwrap_or_else(|error| error.into_inner());
             }
         };
+        if !request.swipe.is_empty() {
+            // No swipe decoder yet: the path arrives and goes unanswered.
+            let samples = request.swipe.len();
+            let duration_ms = request.swipe.last().map_or(0, |sample| sample.ms);
+            info!(samples, duration_ms, "keyboard swipe without a decoder");
+            continue;
+        }
         let (predictor, languages) = match loaded.as_ref() {
             Some(ready) => ready,
             None => {
@@ -347,6 +354,7 @@ mod tests {
                 None,
             ],
             manual_capital: false,
+            swipe: Vec::new(),
         };
         let prediction = answer(&predictor, &languages, request);
         assert_eq!(prediction.serial, 3);
@@ -386,6 +394,7 @@ mod tests {
             word: "becuase".into(),
             touches: Vec::new(),
             manual_capital: false,
+            swipe: Vec::new(),
         });
         assert!(service.is_worker_running());
 

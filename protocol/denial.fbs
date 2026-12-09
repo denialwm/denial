@@ -764,6 +764,14 @@ table TextPredictionRequest {
   // The user typed the first capital, not the keyboard's sentence start: a
   // name, which only a name may replace.
   manual_capital:bool;
+  // A finger swiped across the letters instead; word and touches are then
+  // empty. One entry per sample, from touch down to lift: swipe_x in letter
+  // pitches right of the center of the top letter row's first key, swipe_y
+  // in row pitches below it, swipe_ms in milliseconds since the finger
+  // landed, never decreasing.
+  swipe_x:[float];
+  swipe_y:[float];
+  swipe_ms:[uint];
 }
 
 // Suggestions for the newest TextPredictionRequest.

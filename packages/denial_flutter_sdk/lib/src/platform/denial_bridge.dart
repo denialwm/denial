@@ -522,6 +522,21 @@ class DenialBridge {
     manualCapital: manualCapital,
   );
 
+  /// Asks for the words a swipe across the letters may mean, like
+  /// [requestTextPrediction]; see [DenialWireCodec.encodeSwipePredictionRequest]
+  /// for the path's units.
+  void requestSwipePrediction({
+    required int serial,
+    required List<double> x,
+    required List<double> y,
+    required List<int> milliseconds,
+  }) => _input.requestSwipePrediction(
+    serial: serial,
+    x: x,
+    y: y,
+    milliseconds: milliseconds,
+  );
+
   void dismissKeyboardPanel(int activationSerial) =>
       _input.dismissKeyboardPanel(activationSerial);
 
