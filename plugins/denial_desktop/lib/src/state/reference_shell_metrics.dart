@@ -1,3 +1,5 @@
+import 'dart:math' as math;
+
 import 'package:flutter/widgets.dart';
 
 class ReferenceShellMetrics {
@@ -55,14 +57,19 @@ class ReferenceShellMetrics {
     return Rect.fromLTWH(left, top, width, gestureHitHeight);
   }
 
+  /// Where the keyboard's swipe starts: along the right of the bottom edge,
+  /// never over the home swipe's area. On a narrow view (a phone at a large
+  /// scale) the two would overlap, and a swipe meant for the app switcher
+  /// would open the keyboard.
   static Rect edgePanelGestureRect(Size viewSize) {
     final width = edgePanelGestureWidth.clamp(0.0, viewSize.width);
+    final left = math.max(viewSize.width - width, gestureRect(viewSize).right);
     final top = viewSize.height - edgePanelGestureHeight - gestureBottomInset;
-    return Rect.fromLTWH(
-      viewSize.width - width,
+    return Rect.fromLTRB(
+      left,
       top,
-      width,
-      edgePanelGestureHeight,
+      viewSize.width,
+      top + edgePanelGestureHeight,
     );
   }
 

@@ -1,5 +1,3 @@
-import 'dart:math' as math;
-
 import 'package:denial_desktop/src/state/reference_shell_controller.dart';
 import 'package:denial_desktop/src/state/reference_shell_metrics.dart';
 
@@ -398,14 +396,10 @@ class _EdgePanelGestureTarget extends ConsumerWidget {
     final controller = ref.read(referenceShellProvider.notifier);
     final size = MediaQuery.sizeOf(context);
     final target = ReferenceShellMetrics.edgePanelGestureRect(size);
-    final free = math.max(
-      target.left,
-      ReferenceShellMetrics.gestureRect(size).right,
-    );
     return Positioned(
       right: 0,
       bottom: ReferenceShellMetrics.gestureBottomInset,
-      width: ReferenceShellMetrics.edgePanelGestureWidth,
+      width: target.width,
       height: ReferenceShellMetrics.edgePanelGestureHeight,
       child: TextFieldTapRegion(
         child: IgnorePointer(
@@ -425,10 +419,7 @@ class _EdgePanelGestureTarget extends ConsumerWidget {
                 : Stack(
                     children: [
                       Positioned(
-                        left:
-                            (free + size.width) / 2 -
-                            _pillWidth / 2 -
-                            target.left,
+                        left: target.width / 2 - _pillWidth / 2,
                         bottom:
                             ReferenceShellMetrics.gesturePillCentre -
                             ReferenceShellMetrics.gestureBottomInset -
