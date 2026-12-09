@@ -515,6 +515,18 @@ class _ShellOskPanelState extends State<ShellOskPanel> {
         input.contentPurpose == _ContentType.purposeName;
   }
 
+  /// A finger may swipe across the letters, with or without an editor:
+  /// never in a secret field, nor in one an input method composes.
+  bool get _swipes {
+    if (widget.onSwipe == null || _layer != _OskLayer.letters) return false;
+    final input = _input;
+    if (input == null || !input.active) return true;
+    return !input.inputMethod &&
+        input.contentHint &
+                (_ContentType.hintHidden | _ContentType.hintSensitive) ==
+            0;
+  }
+
   /// Corrections suit the editor: not names, and not an editor that
   /// states hints without asking for spellchecking or completion.
   bool get _autocorrects {
@@ -640,9 +652,7 @@ class _ShellOskPanelState extends State<ShellOskPanel> {
     if (_touches.values.any((touch) => touch.swiping)) return false;
     final swipes =
         _touches.isEmpty &&
-        widget.onSwipe != null &&
-        _predicts &&
-        _layer == _OskLayer.letters &&
+        _swipes &&
         key.spec.isLetter &&
         !_ctrlArmed &&
         !_altArmed;
