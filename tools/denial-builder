@@ -8,6 +8,7 @@ NIX_CACHE_CONFIG="${ROOT}/nix/cachix-cache.json"
 
 readonly REPOSITORY="${DENIAL_BUILDER_REPOSITORY:-denialwm/denial}"
 readonly SSH_TARGET="${DENIAL_BUILDER_SSH:-192.168.1.18}"
+readonly ARM_LOCAL="${DENIAL_BUILDER_ARM_LOCAL:-0}"
 readonly RUNNER_SERVICE='denial-actions-runner.service'
 # Read-only for the runner: ProtectSystem=strict leaves /srv readable.
 readonly REMOTE_ARM64_SYSROOT='/srv/denial-builder/sysroot/aarch64'
@@ -407,35 +408,40 @@ qualify_builder() {
   run_manual_workflow \
     builder-qualification.yml \
     Qualification \
-    main
+    main \
+    "$ARM_LOCAL"
 }
 
 validate_builder() {
   run_manual_workflow \
     branch-validation.yml \
     'Main production validation' \
-    main
+    main \
+    "$ARM_LOCAL"
 }
 
 nix_cache_builder() {
   run_manual_workflow \
     nix-cache.yml \
     'Main Nix cache build' \
-    main
+    main \
+    "$ARM_LOCAL"
 }
 
 validate_dev_builder() {
   run_manual_workflow \
     branch-validation.yml \
     'Dev validation' \
-    dev
+    dev \
+    "$ARM_LOCAL"
 }
 
 phone_packages_builder() {
   run_manual_workflow \
     phone-packages.yml \
     'Phone packages' \
-    main
+    main \
+    "$ARM_LOCAL"
 }
 
 # Nix runs only by hand and never gates a release; say where its run of the

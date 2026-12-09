@@ -11,7 +11,41 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  start-builder:
+    name: Start GCP builder VM
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment: denial-builder
+    permissions:
+      contents: read
+      id-token: write
+
+    steps:
+      - name: Check out builder actions and sysroot list
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 1
+          persist-credentials: false
+          sparse-checkout: |
+            .github/actions
+            packaging/aarch64-sysroot.packages
+
+      - name: Start GCP builder
+        uses: ./.github/actions/gcp-builder-start
+        with:
+          app_id: ${{ vars.DENIAL_BUILDER_APP_ID }}
+          app_private_key: ${{ secrets.DENIAL_BUILDER_APP_PRIVATE_KEY }}
+          wif_provider: ${{ vars.DENIAL_GCP_WIF_PROVIDER }}
+          service_account: ${{ vars.DENIAL_GCP_SERVICE_ACCOUNT }}
+          project: ${{ vars.DENIAL_GCP_PROJECT }}
+          zone: ${{ vars.DENIAL_GCP_ZONE }}
+          instance: ${{ vars.DENIAL_GCP_INSTANCE }}
+          machine_type: ${{ vars.DENIAL_GCP_MACHINE_MAIN }}
+
   qualify:
+    needs: start-builder
     if: github.ref == 'refs/heads/main'
     runs-on:
       - self-hosted
@@ -85,10 +119,9 @@ jobs:
         shell: bash
         env:
           DENIAL_FLUTTER_ENGINE_CACHE_ROOT: /srv/denial-builder/cache/flutter-engine
-          DENIAL_FLUTTER_ENGINE_JOBS: "16"
         run: |
           set -euo pipefail
-          tools/denial-flutter-engine build
+          DENIAL_FLUTTER_ENGINE_JOBS="$(nproc)" tools/denial-flutter-engine build
 
       - name: State the boundary
         shell: bash
@@ -96,3 +129,37 @@ jobs:
           printf '%s\n' \
             'Builder qualification passed.' \
             'No package was built, signed, attested, or published.'
+
+  stop-builder:
+    name: Stop GCP builder VM
+    needs:
+      - start-builder
+      - qualify
+    if: always() && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment: denial-builder
+    permissions:
+      contents: read
+      id-token: write
+
+    steps:
+      - name: Check out builder actions
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 1
+          persist-credentials: false
+          sparse-checkout: |
+            .github/actions
+
+      - name: Stop GCP builder
+        uses: ./.github/actions/gcp-builder-stop
+        with:
+          app_id: ${{ vars.DENIAL_BUILDER_APP_ID }}
+          app_private_key: ${{ secrets.DENIAL_BUILDER_APP_PRIVATE_KEY }}
+          wif_provider: ${{ vars.DENIAL_GCP_WIF_PROVIDER }}
+          service_account: ${{ vars.DENIAL_GCP_SERVICE_ACCOUNT }}
+          project: ${{ vars.DENIAL_GCP_PROJECT }}
+          zone: ${{ vars.DENIAL_GCP_ZONE }}
+          instance: ${{ vars.DENIAL_GCP_INSTANCE }}

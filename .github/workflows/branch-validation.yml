@@ -52,12 +52,49 @@ jobs:
           .#checks.x86_64-linux.engine-manifest
           --no-link --print-build-logs
 
+  # Start and resize the ephemeral GCP builder VM only when build inputs changed.
+  start-builder:
+    name: Start GCP builder VM
+    needs: authorize
+    if: needs.authorize.outputs.build == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment: denial-builder
+    permissions:
+      contents: read
+      id-token: write
+
+    steps:
+      - name: Check out builder actions and sysroot list
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 1
+          persist-credentials: false
+          sparse-checkout: |
+            .github/actions
+            packaging/aarch64-sysroot.packages
+
+      - name: Start GCP builder
+        uses: ./.github/actions/gcp-builder-start
+        with:
+          app_id: ${{ vars.DENIAL_BUILDER_APP_ID }}
+          app_private_key: ${{ secrets.DENIAL_BUILDER_APP_PRIVATE_KEY }}
+          wif_provider: ${{ vars.DENIAL_GCP_WIF_PROVIDER }}
+          service_account: ${{ vars.DENIAL_GCP_SERVICE_ACCOUNT }}
+          project: ${{ vars.DENIAL_GCP_PROJECT }}
+          zone: ${{ vars.DENIAL_GCP_ZONE }}
+          instance: ${{ vars.DENIAL_GCP_INSTANCE }}
+          machine_type: ${{ github.ref == 'refs/heads/main' && vars.DENIAL_GCP_MACHINE_MAIN || vars.DENIAL_GCP_MACHINE_DEV }}
+
   # Dev builds each push whose build inputs changed. Main builds its
   # production candidate only when dispatched, before a release; a promotion
   # merge builds nothing, since authorize proves it is a validated dev tree.
   build:
     name: Build and test ${{ github.ref_name }} candidates
-    needs: authorize
+    needs:
+      - authorize
+      - start-builder
     if: needs.authorize.outputs.build == 'true'
     runs-on:
       - self-hosted
@@ -137,7 +174,7 @@ jobs:
               '/srv/denial-builder/cache/flutter-engine'
             printf 'DENIAL_ALPINE_CACHE_ROOT=%s\n' \
               '/srv/denial-builder/cache/alpine'
-            printf 'DENIAL_FLUTTER_ENGINE_JOBS=%s\n' '16'
+            printf 'DENIAL_FLUTTER_ENGINE_JOBS=%s\n' "$(nproc)"
             printf 'EVIDENCE_ROOT=%s\n' \
               "$RUNNER_TEMP/denial-${VALIDATION_BRANCH}-evidence"
             printf 'BACKGROUND_ROOT=%s\n' \
@@ -357,6 +394,41 @@ jobs:
           if-no-files-found: ignore
           retention-days: 1
           compression-level: 0
+
+  stop-builder:
+    name: Stop GCP builder VM
+    needs:
+      - authorize
+      - start-builder
+      - build
+    if: always() && needs.authorize.outputs.build == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment: denial-builder
+    permissions:
+      contents: read
+      id-token: write
+
+    steps:
+      - name: Check out builder actions
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 1
+          persist-credentials: false
+          sparse-checkout: |
+            .github/actions
+
+      - name: Stop GCP builder
+        uses: ./.github/actions/gcp-builder-stop
+        with:
+          app_id: ${{ vars.DENIAL_BUILDER_APP_ID }}
+          app_private_key: ${{ secrets.DENIAL_BUILDER_APP_PRIVATE_KEY }}
+          wif_provider: ${{ vars.DENIAL_GCP_WIF_PROVIDER }}
+          service_account: ${{ vars.DENIAL_GCP_SERVICE_ACCOUNT }}
+          project: ${{ vars.DENIAL_GCP_PROJECT }}
+          zone: ${{ vars.DENIAL_GCP_ZONE }}
+          instance: ${{ vars.DENIAL_GCP_INSTANCE }}
 
   verify:
     name: Independently verify candidate artifacts
