@@ -12,9 +12,10 @@
 
 use std::time::Instant;
 
-use crate::layout::Point;
+use crate::layout::{KeyboardLayout, Point};
 use crate::lexicon::{Lexicon, key_char, key_of};
 use crate::predict::{Predictor, Typed};
+use crate::swipe::{SwipeDecoder, SwipeSample};
 
 #[derive(Clone, Debug)]
 pub struct Typist {
@@ -519,5 +520,315 @@ pub fn run_pairs(predictor: &Predictor, text: &str, keep: usize) -> PairReport {
         }
         report.strip_right += usize::from(prediction.strip(3).any(|word| rights.contains(&word)));
     }
+    report
+}
+
+/// Parameters for a simulated human swiper (minimum-jerk Catmull-Rom paths
+/// with spatial noise, corner-cutting, and realistic touch sampling).
+#[derive(Clone, Debug)]
+pub struct Swiper {
+    /// Per-waypoint spatial noise standard deviation, in key pitches.
+    pub noise: f32,
+    /// Global downward thumb bias, in key pitches.
+    pub bias_y: f32,
+    /// Per-word constant offset drift standard deviation, in key pitches.
+    pub drift: f32,
+    /// Fraction interior waypoints are pulled toward the chord between their
+    /// neighbours (fast swipers cut corners slightly short of keys).
+    pub corner_cut: f32,
+    /// Per-sample touchscreen jitter, in key pitches.
+    pub jitter: f32,
+    /// Simulated touchscreen sample period in milliseconds (10 ms = 100 Hz).
+    pub sample_period_ms: f32,
+}
+
+impl Default for Swiper {
+    fn default() -> Self {
+        Self {
+            noise: 0.22,
+            bias_y: 0.06,
+            drift: 0.10,
+            corner_cut: 0.14,
+            jitter: 0.025,
+            sample_period_ms: 10.0,
+        }
+    }
+}
+
+/// Generates a realistic swipe trajectory for `word` on `layout` using a
+/// deterministic seeded RNG.
+pub fn simulate_swipe(
+    layout: &KeyboardLayout,
+    swiper: &Swiper,
+    word: &str,
+    seed: u64,
+    stream: u64,
+) -> Vec<SwipeSample> {
+    let mut rng = Rng::new(seed, stream);
+    simulate_swipe_with_rng(layout, swiper, word, &mut rng)
+}
+
+fn catmull_rom(p0: f32, p1: f32, p2: f32, p3: f32, t: f32) -> f32 {
+    let t2 = t * t;
+    let t3 = t2 * t;
+    0.5 * ((2.0 * p1)
+        + (-p0 + p2) * t
+        + (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * t2
+        + (-p0 + 3.0 * p1 - 3.0 * p2 + p3) * t3)
+}
+
+fn simulate_swipe_with_rng(
+    layout: &KeyboardLayout,
+    swiper: &Swiper,
+    word: &str,
+    rng: &mut Rng,
+) -> Vec<SwipeSample> {
+    let pitch = layout.pitch();
+    let row_pitch = layout.row_pitch();
+    let letters: Vec<u8> = word
+        .chars()
+        .filter(|&c| c != '\'')
+        .filter_map(key_char)
+        .filter(|&b| layout.center(b).is_some())
+        .collect();
+    if letters.len() < 2 {
+        return Vec::new();
+    }
+
+    let drift_x = rng.gaussian() * swiper.drift * pitch;
+    let drift_y = (swiper.bias_y + rng.gaussian() * swiper.drift) * row_pitch;
+    let speed_scale = (0.7 + rng.unit() * 0.7).clamp(0.55, 1.6);
+
+    // Build waypoints with per-key noise; double letters add a slight local
+    // wiggle/dwell waypoint near the same key.
+    let mut raw_pts: Vec<(Point, bool)> = Vec::with_capacity(letters.len());
+    for (idx, &byte) in letters.iter().enumerate() {
+        let c = layout.center(byte).expect("filtered");
+        let is_repeat = idx > 0 && letters[idx - 1] == byte;
+        let nx = rng.gaussian() * swiper.noise * pitch;
+        let ny = rng.gaussian() * swiper.noise * row_pitch;
+        let p = if is_repeat {
+            let angle = rng.unit() * std::f32::consts::TAU;
+            let rad = (0.12 + rng.unit() * 0.14) * pitch;
+            Point::new(
+                c.x + drift_x + angle.cos() * rad,
+                c.y + drift_y + angle.sin() * rad * 0.7,
+            )
+        } else {
+            Point::new(c.x + drift_x + nx, c.y + drift_y + ny)
+        };
+        raw_pts.push((p, is_repeat));
+    }
+
+    // Apply corner-cutting to interior non-repeat waypoints.
+    let mut pts: Vec<Point> = raw_pts.iter().map(|(p, _)| *p).collect();
+    if swiper.corner_cut > 0.0 && pts.len() >= 3 {
+        let cut = (swiper.corner_cut * (0.6 + rng.unit() * 0.8)).clamp(0.0, 0.35);
+        let orig = pts.clone();
+        for i in 1..pts.len() - 1 {
+            if !raw_pts[i].1 {
+                let mid_x = 0.5 * (orig[i - 1].x + orig[i + 1].x);
+                let mid_y = 0.5 * (orig[i - 1].y + orig[i + 1].y);
+                pts[i].x = orig[i].x + (mid_x - orig[i].x) * cut;
+                pts[i].y = orig[i].y + (mid_y - orig[i].y) * cut;
+            }
+        }
+    }
+
+    let mut samples = Vec::new();
+    let mut elapsed_ms = 0.0f32;
+    let period = swiper.sample_period_ms.max(4.0);
+    let m = pts.len();
+
+    for seg in 0..m - 1 {
+        let p0 = pts[seg.saturating_sub(1)];
+        let p1 = pts[seg];
+        let p2 = pts[seg + 1];
+        let p3 = pts[(seg + 2).min(m - 1)];
+
+        let dist_pitches = ((p2.x - p1.x) / pitch).hypot((p2.y - p1.y) / row_pitch);
+        let seg_ms = if raw_pts[seg + 1].1 {
+            (65.0 + rng.unit() * 45.0) * speed_scale
+        } else {
+            (48.0 + 24.0 * dist_pitches + rng.unit() * 18.0) * speed_scale
+        };
+        let steps = (seg_ms / period).round().max(2.0) as usize;
+
+        for s in 0..steps {
+            if seg > 0 && s == 0 {
+                continue;
+            }
+            let u = s as f32 / steps as f32;
+            // Minimum-jerk progress profile (slow near corners, faster mid-segment).
+            let mj = u * u * u * (10.0 + u * (-15.0 + 6.0 * u));
+            let blend = 0.55 * mj + 0.45 * u;
+            let px = catmull_rom(p0.x, p1.x, p2.x, p3.x, blend)
+                + rng.gaussian() * swiper.jitter * pitch;
+            let py = catmull_rom(p0.y, p1.y, p2.y, p3.y, blend)
+                + rng.gaussian() * swiper.jitter * row_pitch;
+            let (sx, sy) = layout.to_swipe_coords(Point::new(px, py));
+            let ms = (elapsed_ms + u * seg_ms).round().max(0.0) as u32;
+            let ms = samples.last().map_or(ms, |prev: &SwipeSample| prev.ms.max(ms));
+            samples.push(SwipeSample { x: sx, y: sy, ms });
+        }
+        elapsed_ms += seg_ms;
+    }
+    let last_pt = pts[m - 1];
+    let (sx, sy) = layout.to_swipe_coords(last_pt);
+    let end_ms = elapsed_ms.round().max(0.0) as u32;
+    let end_ms = samples.last().map_or(end_ms, |prev| prev.ms.max(end_ms));
+    samples.push(SwipeSample {
+        x: sx,
+        y: sy,
+        ms: end_ms,
+    });
+    samples
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct SwipeFailure {
+    pub target: String,
+    pub predicted: String,
+    pub strip: String,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct SwipeReport {
+    pub words: usize,
+    pub top1: usize,
+    pub top3: usize,
+    pub top5: usize,
+    pub latencies_us: Vec<u32>,
+    pub failures: Vec<SwipeFailure>,
+}
+
+impl SwipeReport {
+    fn merge(&mut self, other: SwipeReport, keep: usize) {
+        self.words += other.words;
+        self.top1 += other.top1;
+        self.top3 += other.top3;
+        self.top5 += other.top5;
+        self.latencies_us.extend(other.latencies_us);
+        for f in other.failures {
+            if self.failures.len() < keep {
+                self.failures.push(f);
+            }
+        }
+    }
+
+    pub fn top1_rate(&self) -> f64 {
+        ratio(self.top1, self.words)
+    }
+
+    pub fn top3_rate(&self) -> f64 {
+        ratio(self.top3, self.words)
+    }
+
+    pub fn top5_rate(&self) -> f64 {
+        ratio(self.top5, self.words)
+    }
+
+    pub fn latency_percentile(&self, percentile: f64) -> u32 {
+        let mut sorted = self.latencies_us.clone();
+        sorted.sort_unstable();
+        sorted
+            .get(((sorted.len() as f64 - 1.0) * percentile).round() as usize)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    pub fn summary(&self) -> String {
+        format!(
+            "words {}  top1 {:.2}%  top3 {:.2}%  top5 {:.2}%  p50 {}us p95 {}us p99 {}us",
+            self.words,
+            100.0 * self.top1_rate(),
+            100.0 * self.top3_rate(),
+            100.0 * self.top5_rate(),
+            self.latency_percentile(0.50),
+            self.latency_percentile(0.95),
+            self.latency_percentile(0.99),
+        )
+    }
+}
+
+/// Benchmarks `decoder` on a corpus using simulated human swipes.
+pub fn run_swipe(
+    decoder: &SwipeDecoder,
+    lexicon: &Lexicon,
+    layout: &KeyboardLayout,
+    swiper: &Swiper,
+    samples: &[Sample],
+    options: &Options,
+) -> SwipeReport {
+    let swipeable: Vec<&Sample> = samples
+        .iter()
+        .filter(|s| {
+            s.in_lexicon
+                && s.target
+                    .chars()
+                    .filter(|&c| c != '\'')
+                    .filter_map(key_char)
+                    .filter(|&b| layout.center(b).is_some())
+                    .count()
+                    >= 2
+        })
+        .collect();
+    let threads = options.threads.max(1).min(swipeable.len().max(1));
+    let chunk = swipeable.len().div_ceil(threads).max(1);
+    let mut report = SwipeReport::default();
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = swipeable
+            .chunks(chunk)
+            .enumerate()
+            .map(|(part, slice)| {
+                scope.spawn(move || {
+                    let mut local = SwipeReport::default();
+                    let mut ws = decoder.workspace();
+                    for (offset, sample) in slice.iter().enumerate() {
+                        let path = simulate_swipe(
+                            layout,
+                            swiper,
+                            &sample.target,
+                            options.seed,
+                            (part * chunk + offset) as u64,
+                        );
+                        if path.len() < 2 {
+                            continue;
+                        }
+                        let started = Instant::now();
+                        let pred = decoder.predict(&path, lexicon, &mut ws);
+                        local
+                            .latencies_us
+                            .push(started.elapsed().as_micros().min(u128::from(u32::MAX)) as u32);
+                        let target_lower = sample.target.to_lowercase();
+                        let matches = |w: &str| {
+                            w == sample.target || w.to_lowercase() == target_lower
+                        };
+                        let r1 = pred.best.as_deref().is_some_and(matches);
+                        let r3 = pred.strip(3).any(matches);
+                        let r5 = pred.strip(5).any(matches);
+                        local.words += 1;
+                        local.top1 += usize::from(r1);
+                        local.top3 += usize::from(r3);
+                        local.top5 += usize::from(r5);
+                        if !r1 && local.failures.len() < options.keep_failures {
+                            local.failures.push(SwipeFailure {
+                                target: sample.target.clone(),
+                                predicted: pred.best.clone().unwrap_or_default(),
+                                strip: pred.strip(3).collect::<Vec<_>>().join(", "),
+                            });
+                        }
+                    }
+                    local
+                })
+            })
+            .collect();
+        for handle in handles {
+            report.merge(
+                handle.join().expect("swipe benchmark thread"),
+                options.keep_failures,
+            );
+        }
+    });
     report
 }

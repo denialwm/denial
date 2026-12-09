@@ -232,6 +232,14 @@ class _Autocorrection {
   final String separator;
 }
 
+class _SwipedWord {
+  const _SwipedWord(this.prefix, this.word, this.alternatives);
+
+  final String prefix;
+  final String word;
+  final List<String> alternatives;
+}
+
 /// Every row but the bottom one is this much taller than it.
 const _tallRow = 1.067;
 
@@ -295,6 +303,9 @@ class _ShellOskPanelState extends State<ShellOskPanel> {
   bool _wordManualCapital = false;
   Set<String> _languages = const {};
   _Autocorrection? _undo;
+  _SwipedWord? _swiped;
+  int? _pendingSwipeSerial;
+  _Shift _pendingSwipeShift = _Shift.off;
 
   @override
   void initState() {
@@ -386,6 +397,8 @@ class _ShellOskPanelState extends State<ShellOskPanel> {
     _ctrlArmed = false;
     _altArmed = false;
     _undo = null;
+    _swiped = null;
+    _pendingSwipeSerial = null;
     _wordTouches.clear();
     _wordManualCapital = false;
     _requestedWord = null;
@@ -572,12 +585,63 @@ class _ShellOskPanelState extends State<ShellOskPanel> {
     );
   }
 
+  String _formatSwipedWord(String word, _Shift shift) {
+    if (word.isEmpty || shift == _Shift.off) return word;
+    if (shift == _Shift.locked) return word.toUpperCase();
+    // Keep words that already have their own capitals ("I'm", "Monday").
+    if (word != word.toLowerCase()) return word;
+    final first = word[0];
+    final upper = _layout.capitals[first] ?? first.toUpperCase();
+    return upper + word.substring(1);
+  }
+
+  bool get _needsSwipeSpace {
+    if (_typed.isEmpty) return false;
+    final last = _typed[_typed.length - 1];
+    return !' \n\t([{"\'/-'.contains(last);
+  }
+
   void _handlePrediction(DenialTextPrediction prediction) {
     _languages = prediction.languages.toSet();
     final word = prediction.word;
-    if (prediction.serial != _predictionSerial ||
-        word.isEmpty ||
-        word != _requestedWord) {
+    if (prediction.serial != _predictionSerial) return;
+    if (word.isEmpty) {
+      if (prediction.serial != _pendingSwipeSerial) return;
+      _pendingSwipeSerial = null;
+      final best = prediction.correction;
+      if (best == null || best.isEmpty) return;
+      final shift = _pendingSwipeShift;
+      final committed = _formatSwipedWord(best, shift);
+      final alts = <String>[
+        committed,
+        for (final suggestion in prediction.suggestions)
+          if (suggestion.isNotEmpty) _formatSwipedWord(suggestion, shift),
+      ];
+      final uniqueAlts = <String>[];
+      for (final alt in alts) {
+        if (!uniqueAlts.contains(alt)) uniqueAlts.add(alt);
+        if (uniqueAlts.length >= 3) break;
+      }
+      final prefix = _needsSwipeSpace ? ' ' : '';
+      final beforeShift = _shift;
+      widget.onKey?.call(ShellOskKeyIntent.text(prefix + committed));
+      _remember(prefix + committed);
+      _undo = null;
+      _wordTouches.clear();
+      _wordManualCapital = false;
+      _requestedWord = null;
+      _prediction = null;
+      _swiped = _SwipedWord(prefix, committed, uniqueAlts);
+      _strip.value = uniqueAlts;
+      if (_shift == _Shift.once) {
+        _shift = _Shift.off;
+        _shiftAutomatic = false;
+      }
+      _updateAutoShift();
+      if (_shift != beforeShift) setState(() {});
+      return;
+    }
+    if (word != _requestedWord) {
       return;
     }
     _prediction = prediction;
@@ -610,6 +674,22 @@ class _ShellOskPanelState extends State<ShellOskPanel> {
   }
 
   void _pickSuggestion(String choice) {
+    final swiped = _swiped;
+    if (swiped != null) {
+      widget.onKeyDown?.call();
+      if (choice != swiped.word) {
+        widget.onKey?.call(ShellOskKeyIntent.replace(swiped.word, choice));
+        _replaceTyped(swiped.word, choice);
+        final reordered = [
+          choice,
+          for (final alt in swiped.alternatives)
+            if (alt != choice) alt,
+        ];
+        _swiped = _SwipedWord(swiped.prefix, choice, reordered);
+        _strip.value = reordered;
+      }
+      return;
+    }
     final word = _word;
     if (word.isEmpty) return;
     widget.onKeyDown?.call();
@@ -792,10 +872,14 @@ class _ShellOskPanelState extends State<ShellOskPanel> {
     // Suggestions for the word before belong to it no more.
     _requestedWord = null;
     _prediction = null;
+    _swiped = null;
     _strip.value = const [];
+    final serial = ++_predictionSerial;
+    _pendingSwipeSerial = serial;
+    _pendingSwipeShift = _shift;
     onSwipe(
       ShellOskSwipe(
-        serial: ++_predictionSerial,
+        serial: serial,
         x: [
           for (final sample in path)
             (sample.position.dx - origin.dx) / geometry.pitch,
@@ -868,8 +952,11 @@ class _ShellOskPanelState extends State<ShellOskPanel> {
   void _update(VoidCallback change) {
     final before = (_layer, _shift, _ctrlArmed, _altArmed);
     final undo = _undo;
+    final swiped = _swiped;
     change();
     if (identical(_undo, undo)) _undo = null;
+    if (identical(_swiped, swiped)) _swiped = null;
+    _pendingSwipeSerial = null;
     _updateAutoShift();
     _wordChanged();
     if ((_layer, _shift, _ctrlArmed, _altArmed) != before) setState(() {});
@@ -1004,6 +1091,16 @@ class _ShellOskPanelState extends State<ShellOskPanel> {
       _sendCursorKey(
         ShellOskKeyIntent.backspace(ctrl: _ctrlArmed, alt: _altArmed),
       );
+      return;
+    }
+    final swiped = _swiped;
+    if (swiped != null) {
+      final full = swiped.prefix + swiped.word;
+      widget.onKey?.call(ShellOskKeyIntent.replace(full, ''));
+      _update(() {
+        _replaceTyped(full, '');
+        _strip.value = const [];
+      });
       return;
     }
     final undo = _undo;
@@ -1916,34 +2013,189 @@ class _SwipeTrailPainter extends CustomPainter {
   final _SwipeTrail trail;
   final Color color;
 
-  static const double _width = 7;
+  static const double _baseHalfWidth = 6.2;
+  static const double _speedBoost = 2.4;
 
   @override
   void paint(Canvas canvas, Size size) {
-    final points = trail.points;
-    if (points.length < 2) return;
+    final raw = trail.points;
+    if (raw.length < 2) return;
     final now = trail.now;
-    final fade = _SwipeTrail.fade.inMicroseconds;
-    // Opaque segments in one layer, made translucent together: the joints
-    // where round ends overlap would show as darker dots otherwise.
-    canvas.saveLayer(
-      Offset.zero & size,
-      Paint()
-        ..color = Color.from(alpha: color.a * 0.9, red: 0, green: 0, blue: 0),
-    );
-    final paint = Paint()
-      ..style = PaintingStyle.stroke
-      ..strokeCap = StrokeCap.round
-      ..color = color.withValues(alpha: 1);
-    for (var index = 1; index < points.length; index++) {
-      final point = points[index];
-      // 1 where the finger is, 0 where the trail has faded: the tail thins.
-      final life = (1 - (now - point.at).inMicroseconds / fade).clamp(0.0, 1.0);
-      if (life == 0) continue;
-      paint.strokeWidth = _width * (0.15 + 0.85 * life);
-      canvas.drawLine(points[index - 1].position, point.position, paint);
+    final fade = _SwipeTrail.fade.inMicroseconds.toDouble();
+
+    // 1. Keep live points, deduplicating jittery near-identical samples while
+    //    always preserving the leading fingertip.
+    final live = <({Offset pos, double life, double speed})>[];
+    for (var i = 0; i < raw.length; i++) {
+      final p = raw[i];
+      final life = (1.0 - (now - p.at).inMicroseconds / fade).clamp(0.0, 1.0);
+      if (life <= 0.0 && i < raw.length - 1) continue;
+      if (live.isNotEmpty) {
+        final prev = live.last;
+        final dist = (p.position - prev.pos).distance;
+        if (dist < 2.2 && i < raw.length - 1) continue;
+        final dtMs = math.max(
+          1.0,
+          (p.at - raw[math.max(0, i - 1)].at).inMicroseconds / 1000.0,
+        );
+        final speed = ((dist / dtMs - 0.3) / 1.8).clamp(0.0, 1.0);
+        live.add((pos: p.position, life: life, speed: speed));
+      } else {
+        live.add((pos: p.position, life: life, speed: 0.0));
+      }
     }
-    canvas.restore();
+    if (live.length < 2) return;
+
+    // 2. Smooth interior spine points and subdivide long segments for a fluid
+    //    curved blade arc.
+    final smoothed = <({Offset pos, double life, double speed})>[live.first];
+    for (var i = 1; i < live.length - 1; i++) {
+      final prev = live[i - 1];
+      final cur = live[i];
+      final next = live[i + 1];
+      final pos = Offset(
+        0.25 * prev.pos.dx + 0.5 * cur.pos.dx + 0.25 * next.pos.dx,
+        0.25 * prev.pos.dy + 0.5 * cur.pos.dy + 0.25 * next.pos.dy,
+      );
+      final speed = 0.25 * prev.speed + 0.5 * cur.speed + 0.25 * next.speed;
+      smoothed.add((pos: pos, life: cur.life, speed: speed));
+    }
+    smoothed.add(live.last);
+
+    final spine = <({Offset pos, double life, double speed})>[smoothed.first];
+    for (var i = 1; i < smoothed.length; i++) {
+      final a = smoothed[i - 1];
+      final b = smoothed[i];
+      final dist = (b.pos - a.pos).distance;
+      if (dist > 14.0) {
+        final steps = (dist / 12.0).ceil().clamp(2, 6);
+        for (var s = 1; s < steps; s++) {
+          final t = s / steps;
+          spine.add((
+            pos: Offset.lerp(a.pos, b.pos, t)!,
+            life: a.life + (b.life - a.life) * t,
+            speed: a.speed + (b.speed - a.speed) * t,
+          ));
+        }
+      }
+      spine.add(b);
+    }
+
+    final n = spine.length;
+    if (n < 2) return;
+
+    // 3. Compute cumulative arc length and unit normals along the spine.
+    final arc = List<double>.filled(n, 0.0);
+    for (var i = 1; i < n; i++) {
+      arc[i] = arc[i - 1] + (spine[i].pos - spine[i - 1].pos).distance;
+    }
+    final totalArc = arc.last;
+    if (totalArc < 1.0) return;
+
+    final normals = List<Offset>.filled(n, Offset.zero);
+    for (var i = 0; i < n; i++) {
+      final prev = spine[i > 0 ? i - 1 : i].pos;
+      final next = spine[i + 1 < n ? i + 1 : i].pos;
+      var tangent = next - prev;
+      var len = tangent.distance;
+      if (len < 1e-3 && i > 0) {
+        tangent = spine[i].pos - spine[i - 1].pos;
+        len = tangent.distance;
+      }
+      if (len < 1e-3) {
+        normals[i] = i > 0 ? normals[i - 1] : const Offset(0, 1);
+      } else {
+        normals[i] = Offset(-tangent.dy / len, tangent.dx / len);
+      }
+    }
+
+    // 4. Build tapered blade ribbon helper: needle tail -> swelling speed-
+    //    reactive blade belly -> razor leading point.
+    Path buildRibbon({
+      required double widthScale,
+      required double minLife,
+      required double power,
+    }) {
+      final left = <Offset>[];
+      final right = <Offset>[];
+      final tipWindow = math.min(26.0, totalArc * 0.22);
+      for (var i = 0; i < n; i++) {
+        final s = spine[i];
+        if (s.life < minLife && i < n - 1) continue;
+        final normLife = ((s.life - minLife) / (1.0 - minLife)).clamp(0.0, 1.0);
+        final tail = math.pow(normLife, power).toDouble();
+        final distFromTip = totalArc - arc[i];
+        final head = tipWindow > 0.5
+            ? (distFromTip / tipWindow).clamp(0.0, 1.0)
+            : 1.0;
+        // Smooth blade tip swell: 0 at exact tip, sharp curve to 1 just behind.
+        final tipProfile = math.sqrt(head);
+        final halfW =
+            (_baseHalfWidth + _speedBoost * s.speed) *
+            widthScale *
+            tail *
+            tipProfile;
+        final off = normals[i] * halfW;
+        left.add(s.pos + off);
+        right.add(s.pos - off);
+      }
+      final path = Path();
+      if (left.length < 2) return path;
+      path.moveTo(left.first.dx, left.first.dy);
+      for (var i = 1; i < left.length; i++) {
+        path.lineTo(left[i].dx, left[i].dy);
+      }
+      for (var i = right.length - 1; i >= 0; i--) {
+        path.lineTo(right[i].dx, right[i].dy);
+      }
+      path.close();
+      return path;
+    }
+
+    final headLife = spine.last.life;
+    final baseAlpha = color.a * headLife.clamp(0.0, 1.0);
+
+    // Pass 1: Soft outer energy aura.
+    final auraPath = buildRibbon(widthScale: 1.75, minLife: 0.0, power: 1.35);
+    canvas.drawPath(
+      auraPath,
+      Paint()
+        ..style = PaintingStyle.fill
+        ..color = color.withValues(alpha: baseAlpha * 0.34)
+        ..maskFilter = const MaskFilter.blur(BlurStyle.normal, 6.5),
+    );
+
+    // Pass 2: Main slash ribbon (unified filled polygon, zero joint dots).
+    final bladePath = buildRibbon(widthScale: 1.0, minLife: 0.0, power: 1.45);
+    canvas.drawPath(
+      bladePath,
+      Paint()
+        ..style = PaintingStyle.fill
+        ..color = color.withValues(alpha: baseAlpha * 0.88),
+    );
+
+    // Pass 3: Luminous white-hot inner edge along the newest 68% of the arc.
+    const white = Color(0xFFFFFFFF);
+    final coreColor = Color.lerp(color, white, 0.76) ?? white;
+    final corePath = buildRibbon(widthScale: 0.38, minLife: 0.32, power: 1.25);
+    canvas.drawPath(
+      corePath,
+      Paint()
+        ..style = PaintingStyle.fill
+        ..color = coreColor.withValues(alpha: baseAlpha * 0.92),
+    );
+
+    // Subtle glint right at the cutting edge while the finger is moving.
+    if (trail.drawing && headLife > 0.5) {
+      final tip = spine.last.pos;
+      canvas.drawCircle(
+        tip,
+        5.0 + 2.0 * spine.last.speed,
+        Paint()
+          ..color = coreColor.withValues(alpha: baseAlpha * 0.55)
+          ..maskFilter = const MaskFilter.blur(BlurStyle.normal, 4.0),
+      );
+    }
   }
 
   @override

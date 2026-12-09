@@ -636,7 +636,11 @@ pub(crate) fn dispatch_shell_keyboard(
                     for _ in replaced.chars() {
                         inject_shell_key_stroke(state, &keyboard, backspace, false, time);
                     }
-                    type_shell_text(state, &keyboard, text, time)
+                    if text.is_empty() {
+                        true
+                    } else {
+                        type_shell_text(state, &keyboard, text, time)
+                    }
                 }
             }
         }

@@ -104,5 +104,24 @@ a held-out one (the words in between, another seed). Its output is
 These are mostly spelling mistakes rather than typing slips, so read them
 as a second opinion.
 
+## Swipe decoding
+
+`src/swipe.rs` decodes continuous touch paths with a layout-agnostic 1D
+dilated temporal convolutional network (~175K parameters, ~186 KiB INT8
+gzipped in `data/swipe.model.gz`) and a CTC prefix beam search directly over
+`Lexicon`'s trie. Because the network projects spectral spatial emissions onto
+the active `KeyboardLayout` at runtime, one weight file serves QWERTY, QWERTZ,
+AZERTY, Dvorak, Colemak, and any installed language word list.
+
+Inference is pure Rust (only `std` and `flate2`).
+
+```sh
+D=~/.cache/denial/text-prediction
+denial-predict swipe hello world tomorrow because "don't"
+denial-predict swipe-bench $D/prose/en/*.txt --noise 0.15,0.22,0.30 --threads 1
+denial-predict --lang en,it swipe-bench $D/prose/it/*.txt --noise 0.22
+denial-predict --layout azerty swipe-bench $D/prose/en/*.txt --noise 0.22
+```
+
 `cargo test --release -p denial-text-prediction` checks behaviour cases and
-an accuracy floor on `tests/data/messages.txt`.
+an accuracy floor on `tests/data/messages.txt` for both tapping and swiping.

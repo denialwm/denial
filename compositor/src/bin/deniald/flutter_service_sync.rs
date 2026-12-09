@@ -427,7 +427,18 @@ pub(super) fn synchronize_shell_keyboard(
         && !events.secure_session_locked()
         && let Some(service) = events.text_prediction.as_ref()
     {
-        service.ask(request);
+        let (xkb_layout, xkb_variant) = events
+            .wayland
+            .as_ref()
+            .and_then(|frontend| {
+                let keyboard = frontend.settings.keyboard();
+                keyboard
+                    .layouts
+                    .get(frontend.active_keyboard_layout)
+                    .map(|l| (l.layout.clone(), l.variant.clone()))
+            })
+            .unwrap_or_else(|| ("us".to_owned(), String::new()));
+        service.ask(request, xkb_layout, xkb_variant);
     }
     if let Some(prediction) = events.pending_text_prediction.take() {
         runtime.send_text_prediction(&prediction)?;

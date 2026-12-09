@@ -38,7 +38,7 @@ final class BridgeInputClient {
   }
 
   void sendKeyboardReplace(String replaced, String text) {
-    if (replaced.isEmpty || text.isEmpty) {
+    if (replaced.isEmpty) {
       return;
     }
 

@@ -42,3 +42,16 @@ Words LatinIME lacks were added with frequencies fitted to LatinIME's scale,
 less a fixed penalty. Words with apostrophes, letters Italian does not use,
 endings that are not Italian, English words, and unaccented spellings of
 accented words were left out.
+
+## swipe.model.gz
+
+- 175,425-parameter layout-agnostic 1D TCN trained from scratch, per-column
+  symmetric INT8 quantized and gzipped.
+- Training dataset: FUTO [`futo-org/swipe.futo.org`](https://huggingface.co/datasets/futo-org/swipe.futo.org)
+  `train.jsonl` split (763,096 filtered human swipes, MIT License, Copyright
+  2025 FUTO), augmented with joint layout-preserving geometric transforms and
+  10% synthetic randomized-layout swipes. `dev.jsonl` and `test.jsonl` were
+  held out for validation and evaluation.
+- Generated SHA-256:
+  `761ae201d372bad8d01af73cfcd1fbed9312d05d9854639e649048e26dfbcfca`
+- License: GPL-3.0-or-later (trained from scratch on MIT-licensed data).

@@ -2128,7 +2128,7 @@ fn keyboard_replace(replaced: &str, text: &str) -> Vec<u8> {
 }
 
 #[test]
-fn keyboard_replace_needs_both_texts() {
+fn keyboard_replace_allows_empty_replacement_for_deletion() {
     let mut bridge = bridge();
     bridge
         .handle(&keyboard_replace("perche", "perché"))
@@ -2140,8 +2140,15 @@ fn keyboard_replace_needs_both_texts() {
             text: "perché".into()
         }
     );
+    bridge.handle(&keyboard_replace("hello", "")).unwrap();
+    assert_eq!(
+        bridge.pending_keyboard_commands.pop_front().unwrap(),
+        KeyboardCommand::Replace {
+            replaced: "hello".into(),
+            text: String::new()
+        }
+    );
     assert!(bridge.handle(&keyboard_replace("", "a")).is_err());
-    assert!(bridge.handle(&keyboard_replace("a", "")).is_err());
     assert!(bridge.pending_keyboard_commands.is_empty());
 }
 

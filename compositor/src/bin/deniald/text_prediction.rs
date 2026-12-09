@@ -16,7 +16,10 @@ use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
 use denial_text_prediction::lexicon::{decode, key_char};
-use denial_text_prediction::{KeyboardLayout, Lexicon, Point, Predictor, Tuning, Typed};
+use denial_text_prediction::{
+    KeyboardLayout, Lexicon, Point, Predictor, SwipeDecoder, SwipeLayout, SwipeSample,
+    SwipeWorkspace, Tuning, Typed,
+};
 use smithay::reexports::calloop::channel::{Channel, Sender, channel};
 use tracing::{info, warn};
 
@@ -32,9 +35,15 @@ const MAX_LANGUAGES: usize = 8;
 const LAYOUT_WIDTH: f32 = 632.0;
 const LAYOUT_ROW_HEIGHT: f32 = 70.0;
 
+struct QueuedRequest {
+    request: TextPredictionRequest,
+    xkb_layout: String,
+    xkb_variant: String,
+}
+
 #[derive(Default)]
 struct Inbox {
-    request: Option<TextPredictionRequest>,
+    queued: Option<QueuedRequest>,
     closed: bool,
 }
 
@@ -65,12 +74,21 @@ impl TextPredictionService {
     }
 
     /// Replaces any question still waiting and starts the worker on first use.
-    pub(super) fn ask(&self, request: TextPredictionRequest) {
+    pub(super) fn ask(
+        &self,
+        request: TextPredictionRequest,
+        xkb_layout: String,
+        xkb_variant: String,
+    ) {
         let (inbox, wake) = &*self.inbox;
         inbox
             .lock()
             .unwrap_or_else(|error| error.into_inner())
-            .request = Some(request);
+            .queued = Some(QueuedRequest {
+            request,
+            xkb_layout,
+            xkb_variant,
+        });
         self.ensure_worker_started();
         wake.notify_one();
     }
@@ -139,34 +157,52 @@ impl Drop for TextPredictionService {
     }
 }
 
+struct LoadedEngine {
+    predictor: Predictor,
+    swipe: Option<(SwipeDecoder, SwipeWorkspace)>,
+    languages: Vec<String>,
+    xkb_layout: String,
+    xkb_variant: String,
+}
+
+impl LoadedEngine {
+    fn sync_layout(&mut self, layout: &str, variant: &str) {
+        if self.xkb_layout == layout && self.xkb_variant == variant {
+            return;
+        }
+        let keyboard = KeyboardLayout::for_xkb(layout, variant, LAYOUT_WIDTH, LAYOUT_ROW_HEIGHT);
+        if let Some((decoder, _)) = self.swipe.as_mut() {
+            decoder.layout = SwipeLayout::from_keyboard(&keyboard);
+        }
+        self.predictor.layout = keyboard;
+        self.xkb_layout.clear();
+        self.xkb_layout.push_str(layout);
+        self.xkb_variant.clear();
+        self.xkb_variant.push_str(variant);
+    }
+}
+
 fn serve(inbox: &Shared, answers: &Sender<TextPrediction>) {
     let (inbox, wake) = &**inbox;
-    let mut loaded: Option<(Predictor, Vec<String>)> = None;
+    let mut loaded: Option<LoadedEngine> = None;
     loop {
-        let mut request = {
+        let mut queued = {
             let mut guard = inbox.lock().unwrap_or_else(|error| error.into_inner());
             loop {
                 if guard.closed {
                     return;
                 }
-                if let Some(request) = guard.request.take() {
-                    break request;
+                if let Some(queued) = guard.queued.take() {
+                    break queued;
                 }
                 guard = wake.wait(guard).unwrap_or_else(|error| error.into_inner());
             }
         };
-        if !request.swipe.is_empty() {
-            // No swipe decoder yet: the path arrives and goes unanswered.
-            let samples = request.swipe.len();
-            let duration_ms = request.swipe.last().map_or(0, |sample| sample.ms);
-            info!(samples, duration_ms, "keyboard swipe without a decoder");
-            continue;
-        }
-        let (predictor, languages) = match loaded.as_ref() {
+        let engine = match loaded.as_mut() {
             Some(ready) => ready,
             None => {
                 let started = Instant::now();
-                let ready = match load() {
+                let ready = match load(&queued.xkb_layout, &queued.xkb_variant) {
                     Ok(ready) => ready,
                     Err(error) => {
                         warn!(%error, "the keyboard has no word suggestions");
@@ -174,8 +210,9 @@ fn serve(inbox: &Shared, answers: &Sender<TextPrediction>) {
                     }
                 };
                 info!(
-                    languages = ?ready.1,
-                    words = ready.0.lexicon.len(),
+                    languages = ?ready.languages,
+                    words = ready.predictor.lexicon.len(),
+                    swipe_ready = ready.swipe.is_some(),
                     elapsed_ms = started.elapsed().as_millis() as u64,
                     "keyboard word suggestions ready"
                 );
@@ -183,19 +220,51 @@ fn serve(inbox: &Shared, answers: &Sender<TextPrediction>) {
                 if guard.closed {
                     return;
                 }
-                if let Some(newer) = guard.request.take() {
-                    request = newer;
+                if let Some(newer) = guard.queued.take() {
+                    queued = newer;
                 }
                 drop(guard);
                 loaded.insert(ready)
             }
         };
-        if answers
-            .send(answer(predictor, languages, request))
-            .is_err()
-        {
+        engine.sync_layout(&queued.xkb_layout, &queued.xkb_variant);
+        let reply = if !queued.request.swipe.is_empty() {
+            answer_swipe(engine, queued.request)
+        } else {
+            answer(&engine.predictor, &engine.languages, queued.request)
+        };
+        if answers.send(reply).is_err() {
             return;
         }
+    }
+}
+
+fn answer_swipe(engine: &mut LoadedEngine, request: TextPredictionRequest) -> TextPrediction {
+    let Some((decoder, ws)) = engine.swipe.as_mut() else {
+        return TextPrediction {
+            serial: request.serial,
+            word: String::new(),
+            correction: None,
+            suggestions: Vec::new(),
+            languages: engine.languages.clone(),
+        };
+    };
+    let path: Vec<SwipeSample> = request
+        .swipe
+        .iter()
+        .map(|s| SwipeSample {
+            x: s.x,
+            y: s.y,
+            ms: s.ms,
+        })
+        .collect();
+    let prediction = decoder.predict(&path, &engine.predictor.lexicon, ws);
+    TextPrediction {
+        serial: request.serial,
+        word: String::new(),
+        correction: prediction.best,
+        suggestions: prediction.suggestions,
+        languages: engine.languages.clone(),
     }
 }
 
@@ -234,7 +303,7 @@ fn answer(
 }
 
 /// English first, then the installed languages in name order.
-fn load() -> Result<(Predictor, Vec<String>), String> {
+fn load(xkb_layout: &str, xkb_variant: &str) -> Result<LoadedEngine, String> {
     let mut installed = installed_dictionaries();
     let english = match installed
         .iter()
@@ -258,11 +327,24 @@ fn load() -> Result<(Predictor, Vec<String>), String> {
         }
     }
     let lexicon = Lexicon::parse_all(&texts).map_err(|error| error.to_string())?;
-    let layout = KeyboardLayout::phone(LAYOUT_WIDTH, LAYOUT_ROW_HEIGHT);
-    Ok((
-        Predictor::new(lexicon, layout, Tuning::default()),
+    let layout = KeyboardLayout::for_xkb(xkb_layout, xkb_variant, LAYOUT_WIDTH, LAYOUT_ROW_HEIGHT);
+    let swipe = match SwipeDecoder::bundled(&layout) {
+        Ok(decoder) => {
+            let ws = decoder.workspace();
+            Some((decoder, ws))
+        }
+        Err(error) => {
+            warn!(%error, "could not load built-in swipe model");
+            None
+        }
+    };
+    Ok(LoadedEngine {
+        predictor: Predictor::new(lexicon, layout, Tuning::default()),
+        swipe,
         languages,
-    ))
+        xkb_layout: xkb_layout.to_owned(),
+        xkb_variant: xkb_variant.to_owned(),
+    })
 }
 
 fn read(path: &PathBuf) -> Result<String, String> {
@@ -389,13 +471,17 @@ mod tests {
             })
             .unwrap();
 
-        service.ask(TextPredictionRequest {
-            serial: 7,
-            word: "becuase".into(),
-            touches: Vec::new(),
-            manual_capital: false,
-            swipe: Vec::new(),
-        });
+        service.ask(
+            TextPredictionRequest {
+                serial: 7,
+                word: "becuase".into(),
+                touches: Vec::new(),
+                manual_capital: false,
+                swipe: Vec::new(),
+            },
+            "us".into(),
+            String::new(),
+        );
         assert!(service.is_worker_running());
 
         let mut received = None;
@@ -409,5 +495,42 @@ mod tests {
         assert_eq!(prediction.serial, 7);
         assert_eq!(prediction.correction.as_deref(), Some("because"));
         drop(service);
+    }
+
+    #[test]
+    fn swipe_request_decodes_word_through_bundled_model() {
+        let mut engine = load("us", "").expect("load engine");
+        let swiper = denial_text_prediction::bench::Swiper {
+            noise: 0.12,
+            ..Default::default()
+        };
+        let path = denial_text_prediction::bench::simulate_swipe(
+            &engine.predictor.layout,
+            &swiper,
+            "hello",
+            42,
+            1,
+        );
+        let wire_swipe = path
+            .into_iter()
+            .map(|s| crate::wire::SwipeSample {
+                x: s.x,
+                y: s.y,
+                ms: s.ms,
+            })
+            .collect();
+        let reply = answer_swipe(
+            &mut engine,
+            TextPredictionRequest {
+                serial: 9,
+                word: String::new(),
+                touches: Vec::new(),
+                manual_capital: false,
+                swipe: wire_swipe,
+            },
+        );
+        assert_eq!(reply.serial, 9);
+        assert!(reply.word.is_empty());
+        assert_eq!(reply.correction.as_deref(), Some("hello"));
     }
 }

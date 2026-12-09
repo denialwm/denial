@@ -860,14 +860,18 @@ fn decode_keyboard_command(command: fb::KeyboardCommand<'_>) -> Result<KeyboardC
             if command.flags() != 0 || command.key().is_some() {
                 return Err(WireError::Payload);
             }
-            validate_required_string(command.text())?;
+            if let Some(text) = command.text()
+                && text.len() > MAX_STRING_BYTES
+            {
+                return Err(WireError::String);
+            }
             validate_required_string(command.replaced())?;
             Ok(KeyboardCommand::Replace {
                 replaced: command
                     .replaced()
                     .expect("validated replaced text")
                     .to_owned(),
-                text: command.text().expect("validated replacement").to_owned(),
+                text: command.text().unwrap_or("").to_owned(),
             })
         }
         fb::KeyboardCommandKind::Key => {

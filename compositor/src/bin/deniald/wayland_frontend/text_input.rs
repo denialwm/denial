@@ -1167,7 +1167,7 @@ impl WaylandFrontend {
             return Some(false);
         }
         let transaction = InputMethodTransaction {
-            commit_string: Some(text.to_owned()),
+            commit_string: (!text.is_empty()).then(|| text.to_owned()),
             preedit_string: None,
             delete_surrounding: replaced.map(|replaced| (replaced.len() as u32, 0)),
         };
