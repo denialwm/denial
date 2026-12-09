@@ -233,14 +233,12 @@ fn dispatch_when_background_slice_expires(
 fn synchronize_periodic_power_configuration(
     runtime: &mut flutter_runtime::FlutterRuntime,
     flutter_launcher: &mut FlutterLauncher,
-    scanouts: &[Scanout],
     events: &mut RuntimeState,
 ) -> Result<(), Box<dyn Error>> {
     if flutter_launcher.synchronize_ui_development(runtime)? {
         events.flutter_reload_requested = true;
     }
     synchronize_idle_dpms_configuration(runtime, events);
-    synchronize_requested_display_power(runtime, scanouts, events);
     Ok(())
 }
 
@@ -708,6 +706,12 @@ impl Session<'_, '_> {
             // work. Drain them before a spent background slice can defer them;
             // otherwise busy frames can indefinitely postpone an app's close.
             process_flutter_event_batch(self.flutter, &mut self.events)?;
+            // A shell display-power request (such as double-tap to sleep on a
+            // quiet lock screen) is interactive work: drain it immediately and
+            // run the power-policy gate before the loop can sleep idle.
+            if synchronize_requested_display_power(self.flutter, self.scanouts, &mut self.events) {
+                continue;
+            }
             // Apply scene work-area changes before its input layout can switch
             // native presentation and restore desktop window geometry. This is
             // interactive state, so it must not wait for periodic shell services.
@@ -727,7 +731,6 @@ impl Session<'_, '_> {
                 synchronize_periodic_power_configuration(
                     self.flutter,
                     self.flutter_launcher,
-                    self.scanouts,
                     &mut self.events,
                 )?;
             }
