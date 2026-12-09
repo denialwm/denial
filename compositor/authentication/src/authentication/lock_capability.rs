@@ -7,9 +7,11 @@ use super::*;
 use futures_lite::future;
 use std::io::Read;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
-use zbus::blocking::{Connection, Proxy};
+use zbus::proxy::CacheProperties;
 use zbus::zvariant::OwnedObjectPath;
+use zbus::{Connection, Proxy, proxy::Builder as ProxyBuilder};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Capability {
@@ -51,37 +53,35 @@ fn classify(account: Option<Account>, fingerprint: Option<bool>) -> Capability {
 /// fingerprints is read again after this.
 const FINGERPRINT_RECHECK: Duration = Duration::from_secs(30);
 
-pub(super) fn run_worker(shared: &Arc<SharedAuthentication>) {
+pub(super) async fn run_worker(shared: Arc<SharedAuthentication>) {
     let shadow = ShadowWatch::new()
         .inspect_err(|error| {
             warn!(%error, "cannot watch /etc/shadow; rechecking the lock capability every 30 s");
         })
         .ok();
-    future::block_on(async {
-        while !lock_unpoisoned(&shared.state).stopping {
-            let (capability, settled) = probe().unwrap_or_else(|error| {
-                tracing::debug!(%error, "could not determine automatic lock capability");
-                (Capability::Unknown, false)
-            });
-            publish(shared, capability);
-            // Passwords and account locks change only with /etc/shadow.
-            let recheck = async {
-                match &shadow {
-                    Some(shadow) if settled => shadow.changed().await,
-                    Some(shadow) => {
-                        future::race(shadow.changed(), async {
-                            async_io::Timer::after(FINGERPRINT_RECHECK).await;
-                        })
-                        .await
-                    }
-                    None => {
+    while !lock_unpoisoned(&shared.state).stopping {
+        let (capability, settled) = probe().await.unwrap_or_else(|error| {
+            tracing::debug!(%error, "could not determine automatic lock capability");
+            (Capability::Unknown, false)
+        });
+        publish(&shared, capability);
+        // Passwords and account locks change only with /etc/shadow.
+        let recheck = async {
+            match &shadow {
+                Some(shadow) if settled => shadow.changed().await,
+                Some(shadow) => {
+                    future::race(shadow.changed(), async {
                         async_io::Timer::after(FINGERPRINT_RECHECK).await;
-                    }
+                    })
+                    .await
                 }
-            };
-            future::race(recheck, shared.capability_stop.wait()).await;
-        }
-    });
+                None => {
+                    async_io::Timer::after(FINGERPRINT_RECHECK).await;
+                }
+            }
+        };
+        future::race(recheck, shared.capability_stop.wait()).await;
+    }
 }
 
 fn publish(shared: &SharedAuthentication, capability: Capability) {
@@ -192,34 +192,48 @@ fn names_shadow(mut events: &[u8]) -> bool {
 }
 
 /// The capability, and whether only a change to /etc/shadow can alter it.
-fn probe() -> Result<(Capability, bool), String> {
+async fn probe() -> Result<(Capability, bool), String> {
     // An explicitly selected PAM stack can authenticate independently of a
     // local password. AccountsService cannot establish its capabilities.
     if configured_pam_service() != "login" {
         return Ok((Capability::Unknown, true));
     }
-    let connection = denial_platform::bus::blocking_system();
-    let account = match connection
-        .as_ref()
-        .ok()
-        .and_then(|connection| account(connection).ok())
-    {
-        Some(account) => account,
-        None => password_status().ok_or("account metadata is unavailable")?,
+    let connection = denial_platform::bus::system().await;
+    let account = match connection.as_ref().ok() {
+        Some(connection) => match account(connection).await.ok() {
+            Some(account) => account,
+            None => denial_platform::services::spawn_blocking("denial-passwd-probe", password_status)
+                .await
+                .ok()
+                .flatten()
+                .ok_or("account metadata is unavailable")?,
+        },
+        None => denial_platform::services::spawn_blocking("denial-passwd-probe", password_status)
+            .await
+            .ok()
+            .flatten()
+            .ok_or("account metadata is unavailable")?,
     };
     if !account.locked && account.password_mode == 0 {
         return Ok((Capability::Available, true));
     }
-    let fingerprint = connection
-        .as_ref()
-        .ok()
-        .and_then(|connection| fingerprint_enrolled(connection).ok())
-        .map(|enrolled| {
-            enrolled
-                && PamBackend::load()
+    let enrolled = match connection.as_ref().ok() {
+        Some(connection) => fingerprint_enrolled(connection).await.ok(),
+        None => None,
+    };
+    let fingerprint = match enrolled {
+        Some(true) => Some(
+            denial_platform::services::spawn_blocking("denial-pam-validate", || {
+                PamBackend::load()
                     .and_then(|backend| backend.validate_account())
                     .is_ok()
-        });
+            })
+            .await
+            .unwrap_or(false),
+        ),
+        Some(false) => Some(false),
+        None => None,
+    };
     Ok((classify(Some(account), fingerprint), false))
 }
 
@@ -245,6 +259,26 @@ fn parse_password_status(output: &str, username: &str) -> Option<Account> {
     }
 }
 
+/// Avoids leaking a raised compositor RLIMIT_NOFILE soft limit into passwd.
+/// Runs in the child between fork and exec: syscalls only, no allocation.
+fn cap_child_nofile_limit() -> io::Result<()> {
+    const CHILD_SOFT_NOFILE: libc::rlim_t = 1024;
+    const HIGH_NOFILE_THRESHOLD: libc::rlim_t = 4096;
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: getrlimit writes one rlimit into the valid stack pointer.
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } == 0
+        && limit.rlim_cur > HIGH_NOFILE_THRESHOLD
+    {
+        limit.rlim_cur = CHILD_SOFT_NOFILE.min(limit.rlim_max);
+        // SAFETY: setrlimit reads one rlimit from the valid stack pointer.
+        let _ = unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) };
+    }
+    Ok(())
+}
+
 fn password_status() -> Option<Account> {
     let username = current_username();
     if username.starts_with('-') || username.is_empty() {
@@ -254,14 +288,18 @@ fn password_status() -> Option<Account> {
     // Fixed paths avoid selecting an executable from the shell's PATH. -S is
     // read-only; never invoke passwd without it or provide password input.
     for path in ["/usr/bin/passwd", "/bin/passwd"] {
-        let Ok(mut child) = Command::new(path)
+        let mut command = Command::new(path);
+        command
             .args(["-S", &username])
             .env("LC_ALL", "C")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-        else {
+            .stderr(Stdio::null());
+        // SAFETY: the hook makes async-signal-safe syscalls only, with no allocation.
+        unsafe {
+            command.pre_exec(cap_child_nofile_limit);
+        }
+        let Ok(mut child) = command.spawn() else {
             continue;
         };
         let deadline = Instant::now() + Duration::from_secs(3);
@@ -293,34 +331,39 @@ fn password_status() -> Option<Account> {
     None
 }
 
-fn account(connection: &Connection) -> zbus::Result<Account> {
-    let manager = Proxy::new(
-        connection,
-        "org.freedesktop.Accounts",
-        "/org/freedesktop/Accounts",
-        "org.freedesktop.Accounts",
-    )?;
+async fn account(connection: &Connection) -> zbus::Result<Account> {
+    let manager = ProxyBuilder::<Proxy<'_>>::new(connection)
+        .destination("org.freedesktop.Accounts")?
+        .path("/org/freedesktop/Accounts")?
+        .interface("org.freedesktop.Accounts")?
+        .cache_properties(CacheProperties::No)
+        .build()
+        .await?;
+    // SAFETY: getuid has no preconditions or pointer arguments.
     // Use the native UID, never USER or another shell-supplied identity.
     let uid = unsafe { libc::getuid() };
-    let path: OwnedObjectPath = manager.call("FindUserById", &(i64::from(uid),))?;
-    let user = Proxy::new(
-        connection,
-        "org.freedesktop.Accounts",
-        path,
-        "org.freedesktop.Accounts.User",
-    )?;
+    let path: OwnedObjectPath = manager.call("FindUserById", &(i64::from(uid),)).await?;
+    let user = ProxyBuilder::<Proxy<'_>>::new(connection)
+        .destination("org.freedesktop.Accounts")?
+        .path(path)?
+        .interface("org.freedesktop.Accounts.User")?
+        .cache_properties(CacheProperties::No)
+        .build()
+        .await?;
     Ok(Account {
-        locked: user.get_property("Locked")?,
-        password_mode: user.get_property("PasswordMode")?,
+        locked: user.get_property("Locked").await?,
+        password_mode: user.get_property("PasswordMode").await?,
     })
 }
 
-fn fingerprint_enrolled(connection: &Connection) -> zbus::Result<bool> {
-    let bus = zbus::blocking::fdo::DBusProxy::new(connection)?;
+async fn fingerprint_enrolled(connection: &Connection) -> zbus::Result<bool> {
+    let bus = zbus::fdo::DBusProxy::new(connection).await?;
     // An absent, non-activatable service cannot provide native unlock.
-    let running = bus.name_has_owner("net.reactivated.Fprint".try_into()?)?;
+    let running = bus
+        .name_has_owner("net.reactivated.Fprint".try_into()?)
+        .await?;
     if !running {
-        let names = bus.list_activatable_names()?;
+        let names = bus.list_activatable_names().await?;
         if !names
             .iter()
             .any(|name| name.as_str() == "net.reactivated.Fprint")
@@ -328,21 +371,23 @@ fn fingerprint_enrolled(connection: &Connection) -> zbus::Result<bool> {
             return Ok(false);
         }
     }
-    let manager = Proxy::new(
-        connection,
-        "net.reactivated.Fprint",
-        "/net/reactivated/Fprint/Manager",
-        "net.reactivated.Fprint.Manager",
-    )?;
-    let devices: Vec<OwnedObjectPath> = manager.call("GetDevices", &())?;
+    let manager = ProxyBuilder::<Proxy<'_>>::new(connection)
+        .destination("net.reactivated.Fprint")?
+        .path("/net/reactivated/Fprint/Manager")?
+        .interface("net.reactivated.Fprint.Manager")?
+        .cache_properties(CacheProperties::No)
+        .build()
+        .await?;
+    let devices: Vec<OwnedObjectPath> = manager.call("GetDevices", &()).await?;
     for path in devices {
-        let device = Proxy::new(
-            connection,
-            "net.reactivated.Fprint",
-            path,
-            "net.reactivated.Fprint.Device",
-        )?;
-        let fingers: Vec<String> = device.call("ListEnrolledFingers", &("",))?;
+        let device = ProxyBuilder::<Proxy<'_>>::new(connection)
+            .destination("net.reactivated.Fprint")?
+            .path(path)?
+            .interface("net.reactivated.Fprint.Device")?
+            .cache_properties(CacheProperties::No)
+            .build()
+            .await?;
+        let fingers: Vec<String> = device.call("ListEnrolledFingers", &("",)).await?;
         if !fingers.is_empty() {
             return Ok(true);
         }

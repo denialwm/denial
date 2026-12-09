@@ -5,7 +5,6 @@ use std::error::Error;
 use denial_core::topology::{
     AtlasPlan, LogicalRect, OutputId, OutputSpec, OutputTransform, TopologySnapshot,
 };
-use smithay::backend::renderer::damage::OutputDamageTracker;
 use smithay::desktop::{Window, layer_map_for_output};
 use smithay::output::{Mode, Output, Scale};
 use smithay::reexports::wayland_server::Resource;
@@ -14,11 +13,9 @@ use smithay::utils::{Logical, Point, Rectangle, Size, Transform};
 use tracing::info;
 
 use super::managed_window::{ClientWindowState, ManagedWindow};
-#[cfg(feature = "flutter")]
 use super::shm_cache_budget_for_atlas;
 use super::{RuntimeState, WaylandFrontend, WaylandOutput};
 
-#[cfg(feature = "flutter")]
 #[derive(Debug, Default)]
 pub(crate) struct TopologyWindowReconciliation {
     pub(super) layout_membership_changed: bool,
@@ -27,12 +24,8 @@ pub(crate) struct TopologyWindowReconciliation {
     pub(super) windows_to_return: Vec<(u64, OutputId)>,
 }
 
-#[cfg(feature = "flutter")]
 pub(crate) type TopologyUpdate = TopologyWindowReconciliation;
-#[cfg(not(feature = "flutter"))]
-pub(super) type TopologyUpdate = ();
 
-#[cfg(feature = "flutter")]
 fn windows_on_retired_outputs(
     registry: &super::window_registry::WindowRegistry,
     retained_outputs: &std::collections::HashSet<OutputId>,
@@ -92,7 +85,6 @@ impl WaylandFrontend {
         let center = rectangle_center(geometry);
         let mut best: Option<(usize, OutputCandidateScore)> = None;
         for (index, entry) in self.outputs.iter().enumerate() {
-            #[cfg(feature = "flutter")]
             if self.input_deck_output == Some(entry.id)
                 || (self.input_deck_output.is_some() && !entry.powered)
             {
@@ -217,7 +209,6 @@ impl WaylandFrontend {
         self.arrange_layout_windows();
         // Maximize and shares of the work area are rules; the layout above
         // already placed its own windows again.
-        #[cfg(feature = "flutter")]
         self.replace_shell_placed_windows();
     }
 
@@ -238,7 +229,6 @@ impl WaylandFrontend {
     ) -> Result<TopologyUpdate, Box<dyn Error>> {
         // Geometry, mode, transform, and output membership all invalidate the
         // meaning of outstanding exact frame opportunities as one operation.
-        #[cfg(feature = "flutter")]
         self.invalidate_frame_timeline();
         self.ticker_output = snapshot.ticker;
         let desktop_bounds = logical_bounds(snapshot)?;
@@ -252,7 +242,6 @@ impl WaylandFrontend {
             .iter()
             .map(|entry| (entry.id, entry.logical_geometry))
             .collect::<Vec<_>>();
-        #[cfg(feature = "flutter")]
         let windows_to_minimize = {
             let retained_outputs = snapshot
                 .outputs
@@ -261,7 +250,6 @@ impl WaylandFrontend {
                 .collect::<std::collections::HashSet<_>>();
             windows_on_retired_outputs(&self.window_registry, &retained_outputs)
         };
-        #[cfg(feature = "flutter")]
         self.remember_windows_of_leaving_desks(
             &snapshot
                 .outputs
@@ -427,7 +415,6 @@ impl WaylandFrontend {
             layer_map_for_output(&output.output).arrange();
         }
         self.refresh_color_outputs();
-        #[cfg(feature = "flutter")]
         self.reconcile_workspace_outputs();
 
         let new_output_geometries = self
@@ -435,7 +422,6 @@ impl WaylandFrontend {
             .iter()
             .map(|entry| (entry.id, entry.logical_geometry))
             .collect::<Vec<_>>();
-        #[cfg(feature = "flutter")]
         let windows_to_return = self.windows_returning_to_desks(
             &new_output_geometries
                 .iter()
@@ -528,49 +514,6 @@ impl WaylandFrontend {
             migrated_windows += 1;
         }
 
-        let atlas_mode = Mode {
-            size: (
-                i32::try_from(atlas.pixel_size.width)?,
-                i32::try_from(atlas.pixel_size.height)?,
-            )
-                .into(),
-            refresh: snapshot
-                .outputs
-                .iter()
-                .map(|output| output.refresh_millihz)
-                .max()
-                .map(i32::try_from)
-                .transpose()?
-                .unwrap_or(60_000),
-        };
-        for mode in self.atlas_output.modes() {
-            if mode != atlas_mode {
-                self.atlas_output.delete_mode(mode);
-            }
-        }
-        self.atlas_output.change_current_state(
-            Some(atlas_mode),
-            Some(Transform::Normal),
-            Some(Scale::Fractional(
-                atlas.engine_scale_120 as f64 / denial_core::topology::SCALE_BASE as f64,
-            )),
-            Some(
-                (
-                    atlas.logical_origin.0.round() as i32,
-                    atlas.logical_origin.1.round() as i32,
-                )
-                    .into(),
-            ),
-        );
-        self.atlas_output.set_preferred(atlas_mode);
-        self.space.map_output(
-            &self.atlas_output,
-            (
-                atlas.logical_origin.0.round() as i32,
-                atlas.logical_origin.1.round() as i32,
-            ),
-        );
-        self.damage_tracker = OutputDamageTracker::from_output(&self.atlas_output);
         self.desktop_bounds = desktop_bounds;
         self.touch_bounds = snapshot
             .outputs
@@ -584,11 +527,6 @@ impl WaylandFrontend {
             .unwrap_or(OutputTransform::Normal);
         self.atlas_origin = Point::from(atlas.logical_origin);
         self.atlas_scale = atlas.engine_scale_120 as f64 / denial_core::topology::SCALE_BASE as f64;
-        self.atlas_size = Size::from((
-            i32::try_from(atlas.pixel_size.width)?,
-            i32::try_from(atlas.pixel_size.height)?,
-        ));
-        #[cfg(feature = "flutter")]
         {
             self.shm_snapshot_budget_bytes =
                 shm_cache_budget_for_atlas(atlas.pixel_size.width, atlas.pixel_size.height);
@@ -605,13 +543,8 @@ impl WaylandFrontend {
             // arrange that model inside the new work areas.
             self.arrange_layout_windows();
         }
-        #[cfg(not(feature = "flutter"))]
-        if layout_membership_changed {
-            self.rebuild_window_layout();
-        }
         self.space.refresh();
         self.refresh_image_copy_constraints();
-        #[cfg(feature = "flutter")]
         self.refresh_eis_regions();
         // Hotplug runs outside Wayland client dispatch. Deliver global and
         // global_remove now: a sleeping client may send nothing for minutes,
@@ -627,17 +560,12 @@ impl WaylandFrontend {
             atlas_height = atlas.pixel_size.height,
             "updated live Wayland topology"
         );
-        #[cfg(feature = "flutter")]
         {
             Ok(TopologyWindowReconciliation {
                 layout_membership_changed,
                 windows_to_minimize,
                 windows_to_return,
             })
-        }
-        #[cfg(not(feature = "flutter"))]
-        {
-            Ok(())
         }
     }
 }
@@ -1001,7 +929,6 @@ mod tests {
         assert!(output_membership_changed(&before, &replaced));
     }
 
-    #[cfg(feature = "flutter")]
     #[test]
     fn retired_outputs_select_every_non_minimized_workspace_window() {
         use std::collections::HashSet;

@@ -1,13 +1,14 @@
 import 'package:denial_desktop/src/state/reference_shell_controller.dart';
 import 'package:denial_desktop/src/state/reference_shell_presentation.dart';
 
+import 'package:denial_flutter_sdk/models.dart' show DenialWindow;
 import 'package:denial_flutter_sdk/rendering.dart' show FrostedBackdrop;
 import 'package:denial_flutter_sdk/settings.dart' show shellSettingsProvider;
 
 import '../../widgets/overview/app_deck_layer.dart';
 import '../../widgets/shade/shade_progress.dart';
 
-import 'package:flutter/foundation.dart' show ValueListenable;
+import 'package:flutter/foundation.dart' show ValueListenable, listEquals;
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
@@ -22,7 +23,7 @@ class MobilePrimaryWindowLayer extends ConsumerWidget {
   Widget build(BuildContext context, WidgetRef ref) {
     final visual = ref.watch(
       referenceShellProvider.select(
-        (state) => (
+        (state) => _PrimaryWindowVisual(
           window: state.primaryWindow,
           behind: state.windowsBehindPrimary,
           homeActive: state.homeTransitionActive,
@@ -87,15 +88,19 @@ class MobileAppDeckLayer extends ConsumerWidget {
     );
     final controller = ref.read(referenceShellProvider.notifier);
     final deskBeside = ref.watch(phoneDeskProvider) != null;
+    final deckWindows = ref.watch(
+      referenceShellProvider.select(
+        (state) => _DeckWindows(
+          windows: state.deckApps,
+          windowsOver: state.deckWindowsByApp,
+        ),
+      ),
+    );
     return AppDeckLayer(
       deck: controller.deck,
       // The phone's apps; beside a desk the desk's stay off the deck.
-      windows: ref.watch(
-        referenceShellProvider.select((state) => state.deckApps),
-      ),
-      windowsOver: ref.watch(
-        referenceShellProvider.select((state) => state.deckWindowsByApp),
-      ),
+      windows: deckWindows.windows,
+      windowsOver: deckWindows.windowsOver,
       recents: recents,
       // Real glass: apps in recents filter the live scene, as in front.
       backdrop:
@@ -115,4 +120,57 @@ class MobileAppDeckLayer extends ConsumerWidget {
       onMoveWindowToDesk: deskBeside ? controller.moveToDesk : null,
     );
   }
+}
+
+class _PrimaryWindowVisual {
+  const _PrimaryWindowVisual({
+    required this.window,
+    required this.behind,
+    required this.homeActive,
+  });
+
+  final DenialWindow? window;
+  final List<DenialWindow> behind;
+  final bool homeActive;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is _PrimaryWindowVisual &&
+          other.window == window &&
+          other.homeActive == homeActive &&
+          listEquals(other.behind, behind);
+
+  @override
+  int get hashCode => Object.hash(window, homeActive, Object.hashAll(behind));
+}
+
+class _DeckWindows {
+  const _DeckWindows({required this.windows, required this.windowsOver});
+
+  final List<DenialWindow> windows;
+  final Map<int, List<DenialWindow>> windowsOver;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is _DeckWindows &&
+          listEquals(other.windows, windows) &&
+          _sameWindowsOver(other.windowsOver, windowsOver);
+
+  @override
+  int get hashCode => Object.hash(Object.hashAll(windows), windowsOver.length);
+}
+
+bool _sameWindowsOver(
+  Map<int, List<DenialWindow>> a,
+  Map<int, List<DenialWindow>> b,
+) {
+  if (identical(a, b)) return true;
+  if (a.length != b.length) return false;
+  for (final entry in a.entries) {
+    final other = b[entry.key];
+    if (other == null || !listEquals(entry.value, other)) return false;
+  }
+  return true;
 }

@@ -81,18 +81,29 @@ class RenderShadeBackdropScene extends RenderProxyBox {
     ShellThemeData theme,
     bool cached,
   ) {
-    if (_progress != progress) {
-      if (attached) _progress.removeListener(markNeedsPaint);
-      _progress = progress;
-      if (attached) _progress.addListener(markNeedsPaint);
+    final progressChanged = !identical(_progress, progress);
+    final dimChanged = !identical(_dim, dim);
+    final themeChanged = _theme != theme;
+    final cachedChanged = _cached != cached;
+    if (!progressChanged && !dimChanged && !themeChanged && !cachedChanged) {
+      return;
     }
-    if (_dim != dim) {
-      if (attached && _dim != _progress) _dim.removeListener(markNeedsPaint);
-      _dim = dim;
-      if (attached && _dim != _progress) _dim.addListener(markNeedsPaint);
+    if (attached && (progressChanged || dimChanged)) {
+      _progress.removeListener(markNeedsPaint);
+      if (!identical(_dim, _progress)) {
+        _dim.removeListener(markNeedsPaint);
+      }
     }
+    _progress = progress;
+    _dim = dim;
     _theme = theme;
     _cached = cached;
+    if (attached && (progressChanged || dimChanged)) {
+      _progress.addListener(markNeedsPaint);
+      if (!identical(_dim, _progress)) {
+        _dim.addListener(markNeedsPaint);
+      }
+    }
     markNeedsPaint();
   }
 
@@ -210,6 +221,7 @@ class _RenderShadeBackdropRegion extends RenderProxyBox {
   bool occludesNotifications;
   RenderShadeBackdropScene? _scene;
   Path? _shape;
+  Size? _lastSize;
   RenderSliverMultiBoxAdaptor? _sliver;
   RenderBox? _row;
   bool get participates =>
@@ -220,15 +232,25 @@ class _RenderShadeBackdropRegion extends RenderProxyBox {
           .transform(getTransformTo(target).storage);
 
   void update(BorderRadius value, bool occludes) {
+    if (radius == value && occludesNotifications == occludes) {
+      return;
+    }
+    final radiusChanged = radius != value;
     radius = value;
     occludesNotifications = occludes;
-    _shape = null;
+    if (radiusChanged) {
+      _shape = null;
+    }
     _scene?.markNeedsPaint();
   }
 
   @override
   void performLayout() {
     super.performLayout();
+    if (_lastSize == size) {
+      return;
+    }
+    _lastSize = size;
     _shape = null;
     _scene?.markNeedsPaint();
   }

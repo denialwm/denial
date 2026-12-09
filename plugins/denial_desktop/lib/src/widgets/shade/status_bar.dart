@@ -31,10 +31,31 @@ class _StatusGeometry {
   final double topPadding;
   final double referenceScale;
 
+  static const double collapsedHorizontalInset = 20;
+
   double get collapsedTop => topPadding + 10;
   static const collapsedHeight = ReferenceShellMetrics.statusBarHeight - 18;
   double get expandedTop => math.max(40 * referenceScale, topPadding);
   double get expandedHeight => 18 * referenceScale;
+
+  double get collapsedCenterY => collapsedTop + collapsedHeight / 2;
+  double get expandedCenterY => expandedTop + expandedHeight / 2;
+  double get expandedClusterInset => 35 * referenceScale;
+
+  double get clockStartTop =>
+      collapsedTop + (collapsedHeight - ShadeHeaderClock.fontSize) / 2;
+  double get clockEndTop =>
+      expandedTop +
+      expandedHeight +
+      ShadeHeaderClock.statusGap * referenceScale;
+  double get expandedClockInset => ShadeHeaderClock.inset * referenceScale;
+
+  double get dateStartTop =>
+      clockStartTop + ShadeHeaderClock.fontSize + ShadeHeaderClock.dateGap;
+  double get dateEndTop =>
+      clockEndTop +
+      ShadeHeaderClock.expandedFontSize +
+      ShadeHeaderClock.dateGap;
 
   /// The closed bar's strip; the open shade's header row reaches lower.
   double get closedHitHeight =>
@@ -42,70 +63,59 @@ class _StatusGeometry {
   double get openHitHeight =>
       math.max(closedHitHeight, expandedTop + expandedHeight);
 
-  /// The status row at [progress] of the shade, in screen coordinates.
-  List<Widget> foreground(
-    BuildContext context,
-    double progress,
-    Color foreground,
-  ) {
-    final fraction = ColorOsShadeMotion.translationFraction(progress);
-    final color = _statusColorAt(context, foreground, progress);
-    return [_cluster(fraction, color), ..._clock(context, fraction, color)];
-  }
-
-  /// The icons rise with the row into the shade header.
-  Widget _cluster(double fraction, Color color) {
-    final horizontal = 20 + (35 * referenceScale - 20) * fraction;
-    return Positioned(
-      top: collapsedTop + (expandedTop - collapsedTop) * fraction,
-      left: horizontal,
-      right: horizontal,
-      height: collapsedHeight + (expandedHeight - collapsedHeight) * fraction,
-      child: Row(
-        children: [
-          const Spacer(),
-          _StatusCluster(color: color),
-        ],
-      ),
+  Offset clusterTranslation(double fraction, TextDirection direction) {
+    final sign = direction == TextDirection.ltr ? 1.0 : -1.0;
+    return Offset(
+      -sign * (expandedClusterInset - collapsedHorizontalInset) * fraction,
+      (expandedCenterY - collapsedCenterY) * fraction,
     );
   }
 
-  /// The clock leaves the status row: it grows from its slot into the shade
-  /// header, in line with the tiles, and carries the date.
-  List<Widget> _clock(BuildContext context, double fraction, Color color) {
-    const clockSize = ShadeHeaderClock.fontSize;
-    final clockStartTop = collapsedTop + (collapsedHeight - clockSize) / 2;
-    final clockEndTop =
-        expandedTop +
-        expandedHeight +
-        ShadeHeaderClock.statusGap * referenceScale;
-    final clockTop = clockStartTop + (clockEndTop - clockStartTop) * fraction;
-    final clockStart =
-        20 + (ShadeHeaderClock.inset * referenceScale - 20) * fraction;
-    final clockScale = 1 + (ShadeHeaderClock.expandedScale - 1) * fraction;
-    final dateAlpha = unit((fraction - 0.6) / 0.4);
-    return [
-      PositionedDirectional(
-        start: clockStart,
-        top: clockTop,
-        child: Transform.scale(
-          scale: clockScale,
-          alignment: AlignmentDirectional.topStart,
-          child: _StatusClock(color: color),
-        ),
-      ),
-      if (dateAlpha > 0)
-        PositionedDirectional(
-          start: clockStart,
-          top: clockTop + clockSize * clockScale + ShadeHeaderClock.dateGap,
-          child: _StatusDate(
-            color: context.shellColors.textSecondary.withValues(
-              alpha: context.shellColors.textSecondary.a * dateAlpha,
-            ),
-          ),
-        ),
-    ];
+  Offset clockTranslation(double fraction, TextDirection direction) {
+    final sign = direction == TextDirection.ltr ? 1.0 : -1.0;
+    return Offset(
+      sign * (expandedClockInset - collapsedHorizontalInset) * fraction,
+      (clockEndTop - clockStartTop) * fraction,
+    );
   }
+
+  Offset dateTranslation(double fraction, TextDirection direction) {
+    final sign = direction == TextDirection.ltr ? 1.0 : -1.0;
+    return Offset(
+      sign * (expandedClockInset - collapsedHorizontalInset) * fraction,
+      (dateEndTop - dateStartTop) * fraction,
+    );
+  }
+
+  /// The closed status bar's row, in screen coordinates.
+  List<Widget> collapsedForeground(Color foreground) => [
+    Positioned(
+      top: collapsedTop,
+      left: collapsedHorizontalInset,
+      right: collapsedHorizontalInset,
+      height: collapsedHeight,
+      child: Row(
+        children: [
+          const Spacer(),
+          _StatusCluster(color: foreground),
+        ],
+      ),
+    ),
+    PositionedDirectional(
+      start: collapsedHorizontalInset,
+      top: clockStartTop,
+      child: _StatusClock(color: foreground),
+    ),
+  ];
+
+  @override
+  bool operator ==(Object other) =>
+      other is _StatusGeometry &&
+      other.topPadding == topPadding &&
+      other.referenceScale == referenceScale;
+
+  @override
+  int get hashCode => Object.hash(topPadding, referenceScale);
 }
 
 /// The status foreground over the current app, or white over a dark scene.
@@ -130,10 +140,10 @@ Color _statusForeground(BuildContext context, WidgetRef ref) {
 }
 
 /// The status color blends into the panel text as the shade opens.
-Color _statusColorAt(BuildContext context, Color foreground, double progress) {
+Color _statusColorAt(Color foreground, Color panelText, double progress) {
   return Color.lerp(
     foreground,
-    context.shellColors.panelText,
+    panelText,
     ColorOsShadeMotion.blurFraction(progress),
   )!;
 }
@@ -146,7 +156,7 @@ Color _statusColorAt(BuildContext context, Color foreground, double progress) {
 /// notifications through [ShadeHeaderStatusLayer]; the bar keeps only its
 /// drag surface. Over a full-screen app the row slides up out of sight and
 /// comes back down when the app leaves full screen.
-class ShadeStatusBar extends ConsumerWidget {
+class ShadeStatusBar extends ConsumerStatefulWidget {
   const ShadeStatusBar({
     super.key,
     this.shadeProgress,
@@ -162,11 +172,55 @@ class ShadeStatusBar extends ConsumerWidget {
   final bool underSheet;
 
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
+  ConsumerState<ShadeStatusBar> createState() => _ShadeStatusBarState();
+}
+
+class _ShadeStatusBarState extends ConsumerState<ShadeStatusBar> {
+  double _screenHeight = 0;
+  double _closedHitHeight = 0;
+  bool _covered = false;
+
+  bool _isCovered() {
+    final progress = widget.shadeProgress?.value ?? 0;
+    return widget.underSheet
+        ? _closedHitHeight > 0 && progress * _screenHeight >= _closedHitHeight
+        : progress > 0;
+  }
+
+  void _onProgress() {
+    final covered = _isCovered();
+    if (covered != _covered && mounted) setState(() => _covered = covered);
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    widget.shadeProgress?.addListener(_onProgress);
+  }
+
+  @override
+  void didUpdateWidget(covariant ShadeStatusBar oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.shadeProgress != widget.shadeProgress) {
+      oldWidget.shadeProgress?.removeListener(_onProgress);
+      widget.shadeProgress?.addListener(_onProgress);
+    }
+  }
+
+  @override
+  void dispose() {
+    widget.shadeProgress?.removeListener(_onProgress);
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
     final controller = ref.read(referenceShellProvider.notifier);
     final foreground = _statusForeground(context, ref);
-    final progress = shadeProgress ?? const AlwaysStoppedAnimation(0);
     final geometry = _StatusGeometry.of(context);
+    _screenHeight = MediaQuery.sizeOf(context).height;
+    _closedHitHeight = geometry.closedHitHeight;
+    _covered = _isCovered();
     final hidden = ref.watch(
       referenceShellProvider.select((state) => state.statusBarHidden),
     );
@@ -183,8 +237,10 @@ class ShadeStatusBar extends ConsumerWidget {
       child: GestureDetector(
         behavior: HitTestBehavior.opaque,
         onVerticalDragStart: (details) {
-          onDragStart?.call(details.localPosition);
-          controller.startQuickSettingsDrag(progress: shadeProgress?.value);
+          widget.onDragStart?.call(details.localPosition);
+          controller.startQuickSettingsDrag(
+            progress: widget.shadeProgress?.value,
+          );
         },
         onVerticalDragUpdate: (details) {
           controller.updateQuickSettingsDrag(
@@ -209,23 +265,13 @@ class ShadeStatusBar extends ConsumerWidget {
           distance: geometry.closedHitHeight,
           builder: (context, gone) => BurnInShift(
             child: RepaintBoundary(
-              child: AnimatedBuilder(
-                animation: progress,
-                // Only the change to and from closed rebuilds the row.
-                builder: (context, _) =>
-                    (underSheet
-                            ? progress.value *
-                                      MediaQuery.sizeOf(context).height >=
-                                  geometry.closedHitHeight
-                            : progress.value > 0) ||
-                        gone
-                    ? const SizedBox.expand()
-                    : Stack(
-                        fit: StackFit.expand,
-                        clipBehavior: Clip.none,
-                        children: geometry.foreground(context, 0, foreground),
-                      ),
-              ),
+              child: gone || _covered
+                  ? const SizedBox.expand()
+                  : Stack(
+                      fit: StackFit.expand,
+                      clipBehavior: Clip.none,
+                      children: geometry.collapsedForeground(foreground),
+                    ),
             ),
           ),
         ),
@@ -307,82 +353,346 @@ class _StatusBarSlideState extends State<_StatusBarSlide>
 /// The status row of an open shade: icons, clock and date, which the shade
 /// draws beneath its notifications so they scroll over it. It continues the
 /// status bar exactly, in the same screen coordinates.
-class ShadeHeaderStatusLayer extends ConsumerWidget {
+class ShadeHeaderStatusLayer extends ConsumerStatefulWidget {
   const ShadeHeaderStatusLayer({super.key, required this.progress});
 
   final Animation<double> progress;
 
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
+  ConsumerState<ShadeHeaderStatusLayer> createState() =>
+      _ShadeHeaderStatusLayerState();
+}
+
+class _ShadeHeaderStatusLayerState
+    extends ConsumerState<ShadeHeaderStatusLayer> {
+  final _clusterOffset = ValueNotifier<Offset>(Offset.zero);
+  final _clockOffset = ValueNotifier<Offset>(Offset.zero);
+  final _dateOffset = ValueNotifier<Offset>(Offset.zero);
+  late final _dateOpacity = ValueNotifier<double>(_dateAlpha());
+  late final Animation<double> _dateOpacityAnimation =
+      Animation<double>.fromValueListenable(_dateOpacity);
+
+  late bool _shown = widget.progress.value > 0;
+  _StatusGeometry? _geometry;
+  TextDirection? _direction;
+
+  double _dateAlpha() {
+    final fraction = ColorOsShadeMotion.translationFraction(
+      widget.progress.value,
+    );
+    return unit((fraction - 0.6) / 0.4);
+  }
+
+  void _syncOffsets() {
+    final geometry = _geometry;
+    final direction = _direction;
+    if (geometry == null || direction == null) return;
+    final fraction = ColorOsShadeMotion.translationFraction(
+      widget.progress.value,
+    );
+    _clusterOffset.value = geometry.clusterTranslation(fraction, direction);
+    _clockOffset.value = geometry.clockTranslation(fraction, direction);
+    _dateOffset.value = geometry.dateTranslation(fraction, direction);
+  }
+
+  void _onProgress() {
+    final shown = widget.progress.value > 0;
+    if (shown) {
+      _dateOpacity.value = _dateAlpha();
+      _syncOffsets();
+    }
+    if (shown != _shown && mounted) {
+      setState(() => _shown = shown);
+    }
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    widget.progress.addListener(_onProgress);
+  }
+
+  @override
+  void didUpdateWidget(covariant ShadeHeaderStatusLayer oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.progress != widget.progress) {
+      oldWidget.progress.removeListener(_onProgress);
+      widget.progress.addListener(_onProgress);
+      _shown = widget.progress.value > 0;
+      _dateOpacity.value = _dateAlpha();
+      _syncOffsets();
+    }
+  }
+
+  @override
+  void dispose() {
+    widget.progress.removeListener(_onProgress);
+    _clusterOffset.dispose();
+    _clockOffset.dispose();
+    _dateOffset.dispose();
+    _dateOpacity.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
     final foreground = _statusForeground(context, ref);
+    final panelText = context.shellColors.panelText;
+    final dateColor = context.shellColors.textSecondary;
     final geometry = _StatusGeometry.of(context);
+    final direction = Directionality.of(context);
+    if (_geometry != geometry || _direction != direction) {
+      _geometry = geometry;
+      _direction = direction;
+      _syncOffsets();
+    }
     return IgnorePointer(
       child: RepaintBoundary(
-        child: AnimatedBuilder(
-          animation: progress,
-          builder: (context, _) {
-            if (progress.value <= 0) return const SizedBox.expand();
-            return Stack(
-              fit: StackFit.expand,
-              clipBehavior: Clip.none,
-              children: geometry.foreground(
-                context,
-                progress.value,
-                foreground,
+        child: !_shown
+            ? const SizedBox.expand()
+            : Stack(
+                fit: StackFit.expand,
+                clipBehavior: Clip.none,
+                children: [
+                  Positioned(
+                    top: geometry.collapsedTop,
+                    left: _StatusGeometry.collapsedHorizontalInset,
+                    right: _StatusGeometry.collapsedHorizontalInset,
+                    height: _StatusGeometry.collapsedHeight,
+                    child: CompositedTranslation(
+                      translation: _clusterOffset,
+                      child: Row(
+                        children: [
+                          const Spacer(),
+                          _AnimatedStatusColor(
+                            progress: widget.progress,
+                            from: foreground,
+                            to: panelText,
+                            builder: (_, color) => _StatusCluster(color: color),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                  PositionedDirectional(
+                    start: _StatusGeometry.collapsedHorizontalInset,
+                    top: geometry.clockStartTop,
+                    child: CompositedTranslation(
+                      translation: _clockOffset,
+                      child: AnimatedBuilder(
+                        animation: widget.progress,
+                        child: _AnimatedStatusColor(
+                          progress: widget.progress,
+                          from: foreground,
+                          to: panelText,
+                          builder: (_, color) => _StatusClock(color: color),
+                        ),
+                        builder: (context, child) {
+                          final fraction =
+                              ColorOsShadeMotion.translationFraction(
+                                widget.progress.value,
+                              );
+                          return Transform.scale(
+                            scale:
+                                1 +
+                                (ShadeHeaderClock.expandedScale - 1) * fraction,
+                            alignment: AlignmentDirectional.topStart,
+                            child: child,
+                          );
+                        },
+                      ),
+                    ),
+                  ),
+                  PositionedDirectional(
+                    start: _StatusGeometry.collapsedHorizontalInset,
+                    top: geometry.dateStartTop,
+                    child: CompositedTranslation(
+                      translation: _dateOffset,
+                      child: FadeTransition(
+                        opacity: _dateOpacityAnimation,
+                        child: _StatusDate(color: dateColor),
+                      ),
+                    ),
+                  ),
+                ],
               ),
-            );
-          },
-        ),
       ),
     );
   }
 }
 
-class _StatusClock extends ConsumerWidget {
+/// Rebuilds only when the status foreground's blended color actually changes
+/// along [progress] (never when [from] equals [to], and never past the blur
+/// ramp).
+class _AnimatedStatusColor extends StatefulWidget {
+  const _AnimatedStatusColor({
+    required this.progress,
+    required this.from,
+    required this.to,
+    required this.builder,
+  });
+
+  final Animation<double> progress;
+  final Color from;
+  final Color to;
+  final Widget Function(BuildContext context, Color color) builder;
+
+  @override
+  State<_AnimatedStatusColor> createState() => _AnimatedStatusColorState();
+}
+
+class _AnimatedStatusColorState extends State<_AnimatedStatusColor> {
+  late Color _color = _compute();
+
+  Color _compute() =>
+      _statusColorAt(widget.from, widget.to, widget.progress.value);
+
+  @override
+  void initState() {
+    super.initState();
+    widget.progress.addListener(_onProgress);
+  }
+
+  @override
+  void didUpdateWidget(covariant _AnimatedStatusColor oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.progress != widget.progress) {
+      oldWidget.progress.removeListener(_onProgress);
+      widget.progress.addListener(_onProgress);
+    }
+    _color = _compute();
+  }
+
+  void _onProgress() {
+    final next = _compute();
+    if (next != _color && mounted) {
+      setState(() => _color = next);
+    }
+  }
+
+  @override
+  void dispose() {
+    widget.progress.removeListener(_onProgress);
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => widget.builder(context, _color);
+}
+
+typedef _ClockFormatKey = ({
+  int year,
+  int month,
+  int day,
+  int hour,
+  int minute,
+  Locale? locale,
+});
+
+_ClockFormatKey _clockFormatKey(BuildContext context, DateTime now) => (
+  year: now.year,
+  month: now.month,
+  day: now.day,
+  hour: now.hour,
+  minute: now.minute,
+  locale: Localizations.maybeLocaleOf(context),
+);
+
+class _StatusClock extends ConsumerStatefulWidget {
   const _StatusClock({required this.color});
 
   final Color color;
 
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
+  ConsumerState<_StatusClock> createState() => _StatusClockState();
+}
+
+class _StatusClockState extends ConsumerState<_StatusClock> {
+  static final TextStyle _baseStyle = ShellText.statusClock.copyWith(
+    fontSize: ShadeHeaderClock.fontSize,
+    fontWeight: FontWeight.w700,
+    letterSpacing: 0.2,
+  );
+
+  _ClockFormatKey? _cachedKey;
+  String? _cachedTime;
+  String? _cachedPrefix;
+  String? _cachedSuffix;
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _cachedKey = null;
+  }
+
+  @override
+  Widget build(BuildContext context) {
     final now = ref.watch(clockProvider).value ?? DateTime.now();
-    final time = localizedTime(context, now);
-    final base = ShellText.statusClock.copyWith(
-      fontSize: ShadeHeaderClock.fontSize,
-      fontWeight: FontWeight.w700,
-      letterSpacing: 0.2,
-    );
-    final separator = time.indexOf(':');
+    final key = _clockFormatKey(context, now);
+    if (_cachedKey != key || _cachedTime == null) {
+      final time = localizedTime(context, now);
+      final separator = time.indexOf(':');
+      _cachedKey = key;
+      _cachedTime = time;
+      if (separator <= 0 || separator == time.length - 1) {
+        _cachedPrefix = null;
+        _cachedSuffix = null;
+      } else {
+        _cachedPrefix = time.substring(0, separator + 1);
+        _cachedSuffix = time.substring(separator + 1);
+      }
+    }
+    final prefix = _cachedPrefix;
+    final suffix = _cachedSuffix;
     return Text.rich(
       TextSpan(
-        children: separator <= 0 || separator == time.length - 1
-            ? <InlineSpan>[TextSpan(text: time)]
+        children: prefix == null || suffix == null
+            ? <InlineSpan>[TextSpan(text: _cachedTime!)]
             : <InlineSpan>[
-                TextSpan(text: time.substring(0, separator + 1)),
+                TextSpan(text: prefix),
                 TextSpan(
-                  text: time.substring(separator + 1),
-                  style: TextStyle(color: color.withValues(alpha: 0.62)),
+                  text: suffix,
+                  style: TextStyle(color: widget.color.withValues(alpha: 0.62)),
                 ),
               ],
       ),
-      style: base.copyWith(color: color),
+      style: _baseStyle.copyWith(color: widget.color),
     );
   }
 }
 
-class _StatusDate extends ConsumerWidget {
+class _StatusDate extends ConsumerStatefulWidget {
   const _StatusDate({required this.color});
 
   final Color color;
 
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
+  ConsumerState<_StatusDate> createState() => _StatusDateState();
+}
+
+class _StatusDateState extends ConsumerState<_StatusDate> {
+  _ClockFormatKey? _cachedKey;
+  String? _cachedDate;
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _cachedKey = null;
+  }
+
+  @override
+  Widget build(BuildContext context) {
     final now = ref.watch(clockProvider).value ?? DateTime.now();
+    final key = _clockFormatKey(context, now);
+    if (_cachedKey != key || _cachedDate == null) {
+      _cachedKey = key;
+      _cachedDate = localizedLongDate(context, now);
+    }
     return Text(
-      localizedLongDate(context, now),
+      _cachedDate!,
       maxLines: 1,
       style: ShellText.base.copyWith(
-        color: color,
+        color: widget.color,
         fontSize: ShadeHeaderClock.dateFontSize,
         height: 1,
         fontWeight: FontWeight.w500,

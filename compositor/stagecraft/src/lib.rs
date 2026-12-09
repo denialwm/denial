@@ -101,14 +101,14 @@ mod shell_queue;
 mod slice_pool;
 
 use std::collections::HashMap;
-use std::hash::{DefaultHasher, Hash, Hasher};
+use std::hash::{Hash, Hasher};
 use std::os::fd::{AsFd, OwnedFd};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
 use denial_flutter_engine::scene::{
-    BLEND_SRC, BLEND_SRC_OVER, Matrix3, Rect, Sampling, Scene, SceneEntry, SceneSource, SliceKey,
-    SliceWriterVk,
+    BLEND_DST, BLEND_SRC, BLEND_SRC_OVER, Clip, DirectRanges, Matrix3, Rect, Sampling, Scene,
+    SceneEntry, SceneSource, SliceKey, SliceWriterVk,
 };
 use denial_flutter_engine::sys;
 use smithay::backend::allocator::dmabuf::{AsDmabuf, Dmabuf, WeakDmabuf};
@@ -121,7 +121,8 @@ pub use convert::ConvertKey;
 pub use device::Image;
 pub use device::ShellDevice;
 use device::{
-    Batch, Frame, Gpu, Layers, MAX_FRAMES, MaterialStep, Merge, Step, Upload, Usage, WindowDraw,
+    Batch, Frame, Gpu, Layers, LookUpload, MAX_FRAMES, MaterialStep, Merge, Step, Upload, Usage,
+    WindowDraw,
 };
 use material::Frost;
 pub use record::Placement;
@@ -231,12 +232,8 @@ const FRAME_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 const CLIENT_IMPORT_IDLE_SUBMITS: u64 = 64;
 
 /// One version of a slice's storage.
-struct Slice {
-    /// GLES-written slices only; zero GL names for Vulkan-written ones.
-    _bo: Option<GbmBuffer>,
-    egl_image: usize,
-    gl_texture: u32,
-    image: Arc<Image>,
+struct Slice<I = Image> {
+    image: Arc<I>,
     /// The engine still references this version.
     engine_ref: bool,
     /// The last submission that sampled it.
@@ -267,7 +264,7 @@ pub struct SampledClient {
 impl SampledClient {
     /// Feeds the buffer into `state`: its storage and the revision of its
     /// pixels.
-    fn hash_content(&self, state: &mut DefaultHasher) {
+    fn hash_content(&self, state: &mut record::FastHasher) {
         state.write_i64(self.texture_id);
         state.write_u64(self.generation);
         match &self.source {
@@ -279,7 +276,7 @@ impl SampledClient {
 
 /// What a slice version holds: a rewrite renders a new generation.
 fn slice_content(key: &SliceKey) -> u64 {
-    let mut content = DefaultHasher::new();
+    let mut content = record::FastHasher::new();
     content.write_u64(key.allocation);
     content.write_u64(key.generation);
     content.finish()
@@ -292,6 +289,236 @@ pub struct Submitted {
     /// Scene pixels it changed beyond the engine's damage, which the frame's
     /// damage must take for the scanout copy and the other buffers.
     pub added: Option<sys::FlutterRect>,
+}
+
+/// Outcome of [`SceneComposer::submit_or_skip`].
+pub enum SubmitOutcome {
+    Submitted(Submitted),
+    /// The view already shows this exact frame: empty frame damage, no new
+    /// frosts, uploads, merges, or direct scanout, and the caller did not
+    /// require a present. Nothing was submitted to Vulkan.
+    Unchanged,
+}
+
+/// Outcome of [`SceneComposer::replay_retained`].
+pub enum ReplayOutcome {
+    /// The retained scene was re-resolved with fresh client buffer(s) and
+    /// submitted natively in Vulkan without waking Flutter.
+    Submitted {
+        submitted: Submitted,
+        clients: Vec<SampledClient>,
+        frame_damage: Vec<sys::FlutterRect>,
+        buffer_damage: Vec<sys::FlutterRect>,
+        shows_cursor: bool,
+    },
+    /// Every tracked client buffer matched the previously presented scene and
+    /// no fresh frosts were required (`must_present` was false).
+    Unchanged { clients: Vec<SampledClient> },
+    /// No compatible retained scene exists (missing, invalidated, client
+    /// geometry/grade/type changed, or a GLES wait is owed). Caller falls back
+    /// to Flutter.
+    Fallback,
+}
+
+/// Per-client-draw metadata captured during `stage` so eligible composed
+/// frames can be retained and replayed without waking Flutter when only client
+/// buffers update.
+#[derive(Clone)]
+struct TrackedClientSpec {
+    scene_texture_id: i64,
+    sampled_texture_id: i64,
+    bounds: Rect,
+    target_bounds: [i32; 4],
+    draw_index: u32,
+    image_ptr: usize,
+    size: (u32, u32),
+    placement: Placement,
+    opaque: bool,
+    ycbcr: bool,
+    grade: record::ClientGrade,
+    look: Option<Weak<Lut>>,
+    generation: u64,
+    backing: Backing,
+}
+
+#[derive(Clone)]
+struct RetainedClient {
+    scene_texture_id: i64,
+    sampled_texture_id: i64,
+    bounds: Rect,
+    target_bounds: [i32; 4],
+    visible: bool,
+    size: (u32, u32),
+    placement: Placement,
+    opaque: bool,
+    ycbcr: bool,
+    grade: record::ClientGrade,
+    look: Option<Weak<Lut>>,
+    last_generation: u64,
+    last_backing: Backing,
+}
+
+impl RetainedClient {
+    fn tracks_texture(&self, texture_id: i64) -> bool {
+        self.scene_texture_id == texture_id
+            || self.sampled_texture_id == texture_id
+            || crate::native_window::surface_texture(self.scene_texture_id) == texture_id
+    }
+}
+
+#[derive(Clone, Copy)]
+enum RetainedStepBinding {
+    Batch { step_idx: usize, client_idx: usize },
+    Window { step_idx: usize, client_idx: usize },
+}
+
+/// Snapshot of a pure-Vulkan composed `Staged` scene taken before per-submit
+/// frost resolution and post-frost culling mutate it.
+///
+/// Holds Stagecraft-owned slice `Arc<Image>`s (immutable once rendered by
+/// Impeller) and zero client buffers, zero client `Arc<Image>`s, zero app LUT
+/// `Arc<Image>`s, and zero borrowed Impeller `DirectImage`s.
+struct RetainedScene {
+    id: u64,
+    view_id: i64,
+    size: (u32, u32),
+    output_from_scene: Matrix3,
+    scene_revision: u64,
+    draws: Vec<Draw>,
+    glasses: Vec<Glass>,
+    clips: Vec<ClipRecord>,
+    edges: Vec<[f32; 4]>,
+    shapes: Vec<record::Shape>,
+    grad_stops: Vec<record::GradStop>,
+    grades: Vec<record::ColorGrade>,
+    direct_ndc: [[f32; 4]; 2],
+    steps: Vec<Step>,
+    engine_tokens: Vec<Option<i64>>,
+    backdrop_groups: Vec<Option<i64>>,
+    outputs: Vec<[i32; 4]>,
+    slices: Vec<SliceKey>,
+    shown_textures: Vec<i64>,
+    hidden_textures: Vec<i64>,
+    clients: Vec<RetainedClient>,
+    step_bindings: Vec<RetainedStepBinding>,
+}
+
+impl RetainedScene {
+    /// Checks whether `staged` satisfies the structural invariants required
+    /// for safe zero-Flutter scene retention.
+    fn is_eligible(staged: &Staged) -> bool {
+        staged.direct.is_none()
+            && staged.scene_revision & ENGINE_COMPOSED == 0
+            && staged.converted == 0
+            && staged.merges.is_empty()
+            && staged.merged_windows.is_empty()
+            && staged.layered == 0
+            && staged.omitted.is_empty()
+            && staged.credits.is_empty()
+            && !staged.has_missing_client
+            && staged.tex_quads.is_empty()
+            && !staged
+                .steps
+                .iter()
+                .any(|step| matches!(step, Step::TexQuads { .. }))
+            && !staged.clients.is_empty()
+            && !staged.tracked_clients.is_empty()
+    }
+
+    fn tracks_texture(&self, texture_id: i64) -> bool {
+        self.clients
+            .iter()
+            .any(|client| client.tracks_texture(texture_id))
+    }
+
+    fn tracks_all_textures(&self, dirty_textures: &[i64]) -> bool {
+        !dirty_textures.is_empty()
+            && dirty_textures
+                .iter()
+                .all(|&texture_id| self.tracks_texture(texture_id))
+    }
+
+    /// Populates `out` with a fresh mutable copy of this retained scene ready
+    /// for client image injection, frost resolution, and submission.
+    fn populate_staged(&self, out: &mut Staged) {
+        out.clear();
+        out.view_id = self.view_id;
+        out.output_from_scene = self.output_from_scene;
+        out.scene_revision = self.scene_revision;
+        out.draws.extend_from_slice(&self.draws);
+        out.glasses.extend_from_slice(&self.glasses);
+        out.clips.extend_from_slice(&self.clips);
+        out.edges.extend_from_slice(&self.edges);
+        out.shapes.extend_from_slice(&self.shapes);
+        out.grad_stops.extend_from_slice(&self.grad_stops);
+        out.grades.extend_from_slice(&self.grades);
+        out.direct_ndc = self.direct_ndc;
+        out.steps.extend(self.steps.iter().map(clone_step));
+        // Clear engine backdrop tokens on replay so `resolve_frosts` hashes
+        // steps below each material and reacts to updated client damage.
+        out.backdrop_tokens.resize(self.glasses.len(), None);
+        out.engine_tokens.extend_from_slice(&self.engine_tokens);
+        out.backdrop_groups.extend_from_slice(&self.backdrop_groups);
+        out.outputs.extend_from_slice(&self.outputs);
+        out.slices.extend_from_slice(&self.slices);
+        out.shown_textures.extend_from_slice(&self.shown_textures);
+        out.hidden_textures.extend_from_slice(&self.hidden_textures);
+    }
+}
+
+fn clone_step(step: &Step) -> Step {
+    match step {
+        Step::Draws(batch) => Step::Draws(Batch {
+            image: Arc::clone(&batch.image),
+            look: Arc::clone(&batch.look),
+            nearest: batch.nearest,
+            first: batch.first,
+            count: batch.count,
+            content: batch.content,
+            damage_tracked: batch.damage_tracked,
+            layers: batch.layers.clone(),
+        }),
+        Step::Material(material) => Step::Material(MaterialStep {
+            record: material.record,
+            plan: material.plan,
+            frost: None,
+            fresh: false,
+            below: 0,
+            made: 0,
+            window: material.window.as_ref().map(|window| WindowDraw {
+                draw: window.draw,
+                image: Arc::clone(&window.image),
+                look: Arc::clone(&window.look),
+                nearest: window.nearest,
+                content: window.content,
+                layers: window.layers.clone(),
+                opaque_surface: window.opaque_surface,
+            }),
+            frozen: material
+                .frozen
+                .as_ref()
+                .map(|(image, content)| (Arc::clone(image), *content)),
+            shared_with_leader: None,
+            visible: Vec::new(),
+        }),
+        Step::Shapes { first, count } => Step::Shapes {
+            first: *first,
+            count: *count,
+        },
+        Step::TexQuads {
+            image,
+            nearest,
+            first,
+            count,
+            content,
+        } => Step::TexQuads {
+            image: Arc::clone(image),
+            nearest: *nearest,
+            first: *first,
+            count: *count,
+            content: *content,
+        },
+    }
 }
 
 /// The scene rectangle holding target pixels `rect`.
@@ -316,6 +543,7 @@ pub struct FrameDamage<'a> {
 }
 
 /// A frame accepted by `stage`, presented with its view's root frame.
+#[derive(Default)]
 pub struct Staged {
     view_id: i64,
     /// Maps the engine's damage to target pixels.
@@ -329,12 +557,34 @@ pub struct Staged {
     clips: Vec<ClipRecord>,
     /// The scene's path clip edges, which path clips name by index.
     edges: Vec<[f32; 4]>,
+    /// Direct-drawn shape records (`Step::Shapes`).
+    shapes: Vec<record::Shape>,
+    /// Linear gradient stops referenced by `shapes`.
+    grad_stops: Vec<record::GradStop>,
+    /// Direct-drawn textured quad records (`Step::TexQuads`).
+    tex_quads: Vec<record::TexQuad>,
+    /// Native Vulkan client color grades (`window.glsl` binding 7).
+    grades: Vec<record::ColorGrade>,
+    /// Scene-to-NDC affine transform rows for direct-draw pipelines.
+    direct_ndc: [[f32; 4]; 2],
     steps: Vec<Step>,
     /// Each material's backdrop token when it tracks all the frost reads,
     /// by record.
     backdrop_tokens: Vec<Option<i64>>,
     /// Each material's backdrop token as the engine names it, by record.
     engine_tokens: Vec<Option<i64>>,
+    /// Each material's shared `BackdropGroup` identifier, by record.
+    backdrop_groups: Vec<Option<i64>>,
+    /// Per-record frost cache metadata (below snapshot, baked dim scale, glass
+    /// hash) retained when a frost is created or reused, indexed by glass index.
+    frost_meta: Vec<Option<FrostMeta>>,
+    /// Per-record solid premultiplied overlay folded into `glass_flat.frag`
+    /// inside a standalone glass's flat interior (`[0; 4]` when unused).
+    flat_overlays: Vec<[f32; 4]>,
+    /// Per-record cached `Glass::flat_cover` result, populated once per frame
+    /// by `ensure_flat_covers` and shared across frost resolution, post-frost
+    /// culling, and flat overlay folding.
+    flat_covers: Vec<Option<[i32; 4]>>,
     /// Target pixels each material's draw can change, by record.
     outputs: Vec<[i32; 4]>,
     /// Diagnostic: cached frosts by why they were judged (a frost made
@@ -354,6 +604,12 @@ pub struct Staged {
     pub omitted: Vec<SampledClient>,
     /// SHM pixels the frame copies before it draws.
     uploads: Vec<Upload>,
+    /// Newly allocated 3D look LUTs copied into device images inside this
+    /// frame's command buffer before draws.
+    look_uploads: Vec<LookUpload>,
+    /// Looks allocated during `stage` to commit into `state.looks` once this
+    /// frame's submission succeeds.
+    pending_looks: Vec<(Weak<Lut>, Arc<Image>)>,
     /// Native windows merged before the frame draws, and what each image
     /// holds once the submission succeeded.
     merges: Vec<Merge>,
@@ -386,9 +642,126 @@ pub struct Staged {
     /// The frame goes direct (`plane_candidates`): the composer draws only
     /// its overlay region.
     direct: Option<plane_candidates::Direct>,
+    /// True if any `SceneEntry::Texture` or `SceneEntry::Window` resolved to
+    /// `Client::Missing`, which disqualifies scene retention.
+    has_missing_client: bool,
+    /// Per-client-draw specs recorded during `stage` for scene retention.
+    tracked_clients: Vec<TrackedClientSpec>,
 }
 
 impl Staged {
+    /// Clears every per-frame buffer and resets scalar state while preserving
+    /// allocated vector and map capacities for reuse on the next frame.
+    fn clear(&mut self) {
+        let Self {
+            view_id,
+            output_from_scene,
+            scene_revision,
+            draws,
+            glasses,
+            clips,
+            edges,
+            shapes,
+            grad_stops,
+            tex_quads,
+            grades,
+            direct_ndc,
+            steps,
+            backdrop_tokens,
+            engine_tokens,
+            backdrop_groups,
+            frost_meta,
+            flat_overlays,
+            flat_covers,
+            outputs,
+            remade_why,
+            frosts_allocated,
+            slices,
+            slices_rewritten,
+            clients,
+            credits,
+            omitted,
+            uploads,
+            look_uploads,
+            pending_looks,
+            merges,
+            merged_windows,
+            merges_reused,
+            layered,
+            converted,
+            covers,
+            culled_draws,
+            culled_materials,
+            split_draws,
+            client_draws,
+            shown_textures,
+            hidden_textures,
+            full_cover,
+            direct,
+            has_missing_client,
+            tracked_clients,
+        } = self;
+        *view_id = 0;
+        *output_from_scene = Matrix3::default();
+        *scene_revision = 0;
+        draws.clear();
+        glasses.clear();
+        clips.clear();
+        edges.clear();
+        shapes.clear();
+        grad_stops.clear();
+        tex_quads.clear();
+        grades.clear();
+        *direct_ndc = Default::default();
+        steps.clear();
+        backdrop_tokens.clear();
+        engine_tokens.clear();
+        backdrop_groups.clear();
+        frost_meta.clear();
+        flat_overlays.clear();
+        flat_covers.clear();
+        outputs.clear();
+        *remade_why = [0; 6];
+        *frosts_allocated = 0;
+        slices.clear();
+        *slices_rewritten = 0;
+        clients.clear();
+        credits.clear();
+        omitted.clear();
+        uploads.clear();
+        look_uploads.clear();
+        pending_looks.clear();
+        merges.clear();
+        merged_windows.clear();
+        *merges_reused = 0;
+        *layered = 0;
+        *converted = 0;
+        covers.clear();
+        *culled_draws = 0;
+        *culled_materials = 0;
+        *split_draws = 0;
+        client_draws.clear();
+        shown_textures.clear();
+        hidden_textures.clear();
+        *full_cover = None;
+        *direct = None;
+        *has_missing_client = false;
+        tracked_clients.clear();
+    }
+
+    /// Populates `flat_covers` once per glass record if not already computed.
+    fn ensure_flat_covers(&mut self, size: (u32, u32)) {
+        if self.flat_covers.len() == self.glasses.len() {
+            return;
+        }
+        self.flat_covers.clear();
+        self.flat_covers.extend(
+            self.glasses
+                .iter()
+                .map(|g| g.flat_cover(&self.clips, &self.edges, size)),
+        );
+    }
+
     /// Whether the frame goes direct, and how.
     pub fn direct(&self) -> Option<&plane_candidates::Direct> {
         self.direct.as_ref()
@@ -418,15 +791,176 @@ impl Staged {
         }
         None
     }
+
+    fn frost_key(&self, material: &MaterialStep) -> FrostKey {
+        if material.window.is_none()
+            && let Some(gid) = self
+                .backdrop_groups
+                .get(material.record as usize)
+                .copied()
+                .flatten()
+        {
+            FrostKey::Group(gid)
+        } else {
+            FrostKey::Record(material.record)
+        }
+    }
+
+    fn material_bounds(&self, material: &MaterialStep, size: (u32, u32)) -> [i32; 4] {
+        let output = self.outputs[material.record as usize];
+        match &material.window {
+            Some(window) => {
+                record::pixels_union(output, self.draws[window.draw as usize].bounds(size))
+            }
+            None => output,
+        }
+    }
+
+    fn push_material(
+        &mut self,
+        draw: record::MaterialDraw,
+        backdrop_token: Option<i64>,
+        backdrop_group: Option<i64>,
+        frozen: Option<(Arc<Image>, u64)>,
+        window: Option<WindowDraw>,
+    ) {
+        let record = self.glasses.len() as u32;
+        self.glasses.push(draw.glass);
+        // An untracked frost is kept by the engine's damage.
+        self.backdrop_tokens
+            .push(backdrop_token.filter(|_| draw.tracked));
+        self.engine_tokens.push(backdrop_token);
+        self.backdrop_groups.push(backdrop_group);
+        self.outputs.push(draw.output);
+        self.steps.push(Step::Material(MaterialStep {
+            record,
+            plan: draw.plan,
+            frost: None,
+            fresh: false,
+            below: 0,
+            made: 0,
+            window,
+            frozen,
+            shared_with_leader: None,
+            visible: Vec::new(),
+        }));
+    }
 }
 
 struct MergedWindow {
     texture_id: i64,
-    keys: Vec<MergeKey>,
+    /// Present when this window's keys must be stored into `state.merged` on
+    /// submit (`drawn == true`); `None` when unchanged and reused directly
+    /// from `state.merged`.
+    keys: Option<Vec<MergeKey>>,
     image: Arc<Image>,
     drawn: bool,
 }
 
+struct SharedFrost {
+    frost: Arc<Frost>,
+    plan: FrostPlan,
+    made: u64,
+    fresh: bool,
+    leader: u32,
+    frost_scale: f32,
+}
+
+struct GroupCandidate {
+    leader: u32,
+    base_plan: FrostPlan,
+    base_is_real: bool,
+    anchor_region: Option<[i32; 4]>,
+    region: Option<[i32; 4]>,
+    count: usize,
+    real_count: usize,
+    compatible: bool,
+}
+
+/// Reusable scratch vectors for `SceneComposer::stage_direct`.
+#[derive(Default)]
+struct DirectScratch {
+    local_clips: Vec<ClipRecord>,
+    local_clip_inscribed: Vec<Option<[f32; 4]>>,
+    mat_clip_inscribed: Vec<Option<[f32; 4]>>,
+    scratch_clips: Vec<ClipRecord>,
+    wrapped_imgs: Vec<(Arc<device::Image>, u64)>,
+    shape_runs: Vec<(u32, u32)>,
+    strip_buf: Vec<[f32; 4]>,
+    tex_runs: Vec<(u32, u32)>,
+}
+
+/// Reusable scratch vectors for `visible_rect_pieces_with_scratch`,
+/// `subtract_sorted_holes_into`, and `cull_after_frosts`'s `clip_against`.
+#[derive(Default)]
+struct RectSplitScratch {
+    holes: Vec<[f32; 4]>,
+    parts: Vec<[f32; 4]>,
+    parts_next: Vec<[f32; 4]>,
+    pieces: Vec<[f32; 4]>,
+    pieces_next: Vec<[f32; 4]>,
+    scene_pieces: Vec<[f32; 4]>,
+}
+
+/// Reusable scratch buffers for `SceneComposer::stage` and `cull`.
+#[derive(Default)]
+struct StageScratch {
+    reduced: Vec<Clip>,
+    open: Vec<(ClipSpan, f32)>,
+    strip_clips: Vec<ClipRecord>,
+    merge_keys: Vec<MergeKey>,
+    direct: DirectScratch,
+    above: Vec<[i32; 4]>,
+    above_below: Vec<[i32; 4]>,
+    covered: Vec<u32>,
+    reads: Vec<[i32; 4]>,
+    kept_steps: Vec<Step>,
+    runs: Vec<(u32, u32)>,
+    split: RectSplitScratch,
+}
+
+impl StageScratch {
+    /// Drops any GPU resource references so scratch retains only capacities.
+    fn clear_handles(&mut self) {
+        self.merge_keys.clear();
+        self.direct.wrapped_imgs.clear();
+        self.kept_steps.clear();
+    }
+}
+
+/// Reusable scratch buffers for `submit_or_skip`, `submit_locked`,
+/// `resolve_frosts`, `cull_after_frosts`, `fold_glass_flat_overlays`, and
+/// `prune_dormant_frosts`.
+#[derive(Default)]
+struct SubmitScratch {
+    frame_damage: Vec<[i32; 4]>,
+    fresh_leaders: Vec<u32>,
+    repair_rects: Vec<[i32; 4]>,
+    pieces: Vec<[f32; 4]>,
+    active_frosts: Vec<FrostKey>,
+    dormant_ages: Vec<u32>,
+    group_candidates: HashMap<(bool, i64), GroupCandidate>,
+    shared_groups: HashMap<(bool, i64), (u32, FrostPlan)>,
+    shared_resolved: HashMap<(bool, i64), SharedFrost>,
+    drawn: Vec<DrawnEntry>,
+    below_scratch: Vec<usize>,
+    snap_scratch: Vec<usize>,
+    above: Vec<[i32; 4]>,
+    above_next: Vec<[i32; 4]>,
+    kept_steps: Vec<Step>,
+    runs: Vec<(u32, u32)>,
+    split: RectSplitScratch,
+}
+
+impl SubmitScratch {
+    /// Drops any GPU resource references so scratch retains only capacities.
+    fn clear_handles(&mut self) {
+        self.shared_resolved.clear();
+        self.kept_steps.clear();
+    }
+}
+
+#[derive(Default)]
 struct State {
     targets: HashMap<u32, Arc<Image>>,
     /// The transparent overlay buffer beside each output buffer, by the
@@ -448,15 +982,19 @@ struct State {
     /// The view `ticket` was begun for.
     ticket_view: i64,
     staged: Option<(u64, Staged)>,
+    staged_scratch: Option<Staged>,
+    stage_scratch: StageScratch,
+    submit_scratch: SubmitScratch,
+    /// Reusable buffer of retired slice allocation IDs collected during `reap`.
+    reap_retired: Vec<u64>,
     scratch: Scene,
-    /// The last submission's completion while it may still run.
-    last_completion: Option<OwnedFd>,
     /// GLES sampled composer storage since the last submission.
     gles_read: bool,
     /// A failed submission: decline every later frame.
     broken: bool,
-    /// Frosts by view and material order, as last submitted.
-    frosts: HashMap<(i64, u32), CachedFrost>,
+    /// Frosts by view and either material order or shared `BackdropGroup` id
+    /// (group keys stay stable when sibling tiles slide on or off screen).
+    frosts: HashMap<(i64, FrostKey), CachedFrost>,
     /// Views whose last frame the composer did not draw (GLES did, or none
     /// was presented): the engine's damage no longer says what changed
     /// since the composer's last frame, so the next one redraws and reports
@@ -480,9 +1018,18 @@ struct State {
     tally: Tally,
     /// Diagnostic: the last `Staged::full_cover` logged, by view.
     full_covers: HashMap<i64, Option<Option<&'static str>>>,
+    /// Retained pure-Vulkan composed scenes by view, replayed directly when
+    /// only client buffers update and the shell UI is unchanged.
+    retained: HashMap<i64, RetainedScene>,
+    next_retained_id: u64,
 }
 
 impl State {
+    fn next_retained_id(&mut self) -> u64 {
+        self.next_retained_id = self.next_retained_id.wrapping_add(1).max(1);
+        self.next_retained_id
+    }
+
     /// `view_id` showed a frame the composer did not draw.
     fn unaccount(&mut self, view_id: i64) {
         crate::client_visibility::forget(view_id);
@@ -497,6 +1044,7 @@ impl State {
     /// in the images they have: a direct frame with glass above its video
     /// makes them every frame.
     fn partly_drawn(&mut self, view_id: i64) {
+        self.retained.remove(&view_id);
         for (_, cached) in self
             .frosts
             .iter_mut()
@@ -507,6 +1055,63 @@ impl State {
         self.shown.remove(&view_id);
         if !self.unaccounted.contains(&view_id) {
             self.unaccounted.push(view_id);
+        }
+    }
+
+    /// Retains active frosts for `view_id` and keeps downscaled untracked
+    /// frosts dormant for a bounded window so reopening a drawer/shade/folder
+    /// over an unchanged backdrop hits the cache on frame 1, dropping
+    /// immediately if any frame damage touches the cached region.
+    fn prune_dormant_frosts(
+        &mut self,
+        view_id: i64,
+        active_frosts: &[FrostKey],
+        backdrop_groups: &[Option<i64>],
+        frame_damage: &[[i32; 4]],
+        dormant_ages: &mut Vec<u32>,
+    ) {
+        let update_dormant = |cached: &mut CachedFrost| -> bool {
+            if cached.stale
+                || cached.plan.halvings == 0
+                || cached.backdrop_token.is_some()
+                || cached.idle_frames >= DORMANT_FROST_TTL_FRAMES
+                || frame_damage
+                    .iter()
+                    .any(|&d| record::pixels_overlap(d, cached.plan.region))
+            {
+                return false;
+            }
+            cached.idle_frames += 1;
+            true
+        };
+        self.frosts.retain(|&(view, key), cached| {
+            view != view_id
+                || active_frosts.contains(&key)
+                || matches!(key, FrostKey::Group(gid) if backdrop_groups.contains(&Some(gid)))
+                || update_dormant(cached)
+        });
+        dormant_ages.clear();
+        dormant_ages.extend(
+            self.frosts
+                .iter()
+                .filter(|((v, _), c)| *v == view_id && c.idle_frames > 0)
+                .map(|(_, c)| c.idle_frames),
+        );
+        if dormant_ages.len() > MAX_DORMANT_FROSTS_PER_VIEW {
+            dormant_ages.sort_unstable();
+            let cutoff = dormant_ages[MAX_DORMANT_FROSTS_PER_VIEW - 1];
+            let mut kept = 0usize;
+            self.frosts.retain(|&(v, _), c| {
+                if v != view_id || c.idle_frames == 0 {
+                    return true;
+                }
+                if c.idle_frames <= cutoff && kept < MAX_DORMANT_FROSTS_PER_VIEW {
+                    kept += 1;
+                    true
+                } else {
+                    false
+                }
+            });
         }
     }
 }
@@ -586,6 +1191,9 @@ struct Tally {
     /// freshly allocated.
     slices_pooled: u64,
     slices_allocated: u64,
+    /// Composed frames replayed directly from a retained Stagecraft scene
+    /// without waking Flutter.
+    retained_replays: u64,
 }
 
 impl Tally {
@@ -633,6 +1241,7 @@ impl Tally {
         self.slices_rewritten += u64::from(staged.slices_rewritten);
         self.engine_frames += u64::from(staged.scene_revision & ENGINE_COMPOSED != 0);
         self.vulkan_frames += 1;
+        log_frame_breakdown(self.vulkan_frames, staged, pixels, whole, size);
         self.log(gpu, pool);
     }
 
@@ -711,6 +1320,7 @@ impl Tally {
             slices_rewritten = self.slices_rewritten,
             slices_pooled = self.slices_pooled,
             slices_allocated = self.slices_allocated,
+            retained_replays = self.retained_replays,
             redrawn_percent = format_args!(
                 "{:.1}",
                 self.redrawn * 100.0 / self.vulkan_frames.max(1) as f64
@@ -774,6 +1384,111 @@ fn kinds_fill(kinds: &[(String, u64)], pooled_slices: u64) -> String {
         .join(", ")
 }
 
+/// Opt-in per-frame breakdown log (`DENIAL_STAGECRAFT_FRAME_LOG=1`).
+fn log_frame_breakdown(frame: u64, staged: &Staged, pixels: i64, whole: i64, size: (u32, u32)) {
+    static FRAME_LOG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*FRAME_LOG.get_or_init(|| {
+        std::env::var_os("DENIAL_STAGECRAFT_FRAME_LOG")
+            .is_some_and(|v| !v.is_empty() && v != "0")
+    }) {
+        return;
+    }
+    let (mut mats, mut fresh, mut flat_g, mut full_g) = (0u32, 0u32, 0u32, 0u32);
+    let mut fresh_desc = Vec::new();
+    for step in &staged.steps {
+        let Step::Material(m) = step else {
+            continue;
+        };
+        mats += 1;
+        let has_flat = staged
+            .flat_covers
+            .get(m.record as usize)
+            .copied()
+            .unwrap_or_else(|| {
+                staged.glasses[m.record as usize].flat_cover(&staged.clips, &staged.edges, size)
+            })
+            .is_some();
+        if has_flat {
+            flat_g += 1;
+        } else {
+            full_g += 1;
+        }
+        if m.fresh {
+            fresh += 1;
+            let (w, h) = m.plan.region_size();
+            let gid = staged
+                .backdrop_groups
+                .get(m.record as usize)
+                .copied()
+                .flatten()
+                .unwrap_or(-1);
+            fresh_desc.push(format!(
+                "r{}:g{}:h{}:{}x{}:s{:.1}",
+                m.record, gid, m.plan.halvings, w, h, m.plan.raw_sigma[0]
+            ));
+        }
+    }
+    if fresh == 0 && mats <= 2 && staged.slices_rewritten == 0 {
+        return;
+    }
+    let (mut sh_rect, mut sh_path, mut sh_other) = (0u32, 0u32, 0u32);
+    for sh in &staged.shapes {
+        if sh.flags[0] == record::SHAPE_KIND_PATH {
+            sh_path += 1;
+        } else if sh.is_flat_solid_rect() {
+            sh_rect += 1;
+        } else {
+            sh_other += 1;
+        }
+    }
+    tracing::info!(
+        frame,
+        redrawn_pct = format!("{:.0}", 100.0 * pixels as f64 / whole.max(1) as f64),
+        mats,
+        flat_g,
+        full_g,
+        fresh,
+        why = format!("{:?}", staged.remade_why),
+        frosts = fresh_desc.join(","),
+        sh_rect,
+        sh_path,
+        sh_other,
+        tex = staged.tex_quads.len(),
+        slices = staged.slices_rewritten,
+        "stagecraft_frame"
+    );
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum FrostKey {
+    Record(u32),
+    Group(i64),
+}
+
+struct FrostMeta {
+    below_snapshot: Arc<[DrawnSnap]>,
+    dim_scale: f32,
+    glass_hash: u64,
+}
+
+impl Default for FrostMeta {
+    fn default() -> Self {
+        Self {
+            below_snapshot: Arc::default(),
+            dim_scale: 1.0,
+            glass_hash: 0,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct DrawnSnap {
+    bounds: [i32; 4],
+    fingerprint: u64,
+    interior: Option<([i32; 4], u64, bool)>,
+    dim: Option<([i32; 4], f32)>,
+}
+
 struct CachedFrost {
     frost: Arc<Frost>,
     plan: FrostPlan,
@@ -783,13 +1498,35 @@ struct CachedFrost {
     engine_token: Option<i64>,
     /// What it read below its material (`SceneComposer::resolve_frosts`).
     below: u64,
+    /// Snapshot of drawn entries that produced `frost`, enabling exact
+    /// subregion superset reuse when unrelated entries animate outside the
+    /// current material's read region.
+    below_snapshot: Arc<[DrawnSnap]>,
+    /// Uniform black dim multiplier baked into `frost` when it was rendered
+    /// (in `[0.5, 1.0]`, 1.0 when no trailing dim scrim was peeled).
+    dim_scale: f32,
+    /// Hash of the material's `Glass` record (with `frost_scale = 1.0`) so
+    /// dirty-region isolation knows when the material itself did not change.
+    glass_hash: u64,
     /// The submission it was made for: what the materials above it read of
     /// it.
     made: u64,
     /// Made from a frame the next one does not build on (`partly_drawn`):
     /// only its images are reused.
     stale: bool,
+    /// Consecutive frames of this view where this frost was not referenced
+    /// (`0` while active). Bounded dormant retention lets reopening a drawer,
+    /// folder, or shade over an unchanged backdrop hit the cached frost on
+    /// frame 1 instead of rebuilding it twice.
+    idle_frames: u32,
 }
+
+/// How many frames a downscaled untracked frost may stay dormant when its
+/// widget closes (drawer, shade, folder) before being evicted.
+const DORMANT_FROST_TTL_FRAMES: u32 = 300;
+/// Maximum dormant frosts kept per view in `state.frosts`
+/// (each downscaled 1/8-res full-screen frost is ~160 KiB).
+const MAX_DORMANT_FROSTS_PER_VIEW: usize = 4;
 
 pub struct SceneComposer {
     gpu: Gpu,
@@ -804,6 +1541,12 @@ pub struct SceneComposer {
     /// Clients GLES converted for the composer (convert.rs). Taken after
     /// `state` when both are held.
     converts: Mutex<convert::Pool>,
+    /// Lock-free mirror of `converts.unwaited` for `producer_wait` and
+    /// `conversions_waited`.
+    has_unwaited_conversions: AtomicBool,
+    /// Lock-free mirror of `!converts.reads.is_empty()` for
+    /// `has_converted_reads` and `take_converted_reads`.
+    has_conversion_reads: AtomicBool,
     next_allocation: AtomicU64,
     dropped: Mutex<Vec<SliceKey>>,
     /// Retired slice images for later versions; taken before `state`'s
@@ -854,35 +1597,14 @@ impl SceneComposer {
             slice_modifiers,
             float_modifiers,
             converts: convert::pool(),
+            has_unwaited_conversions: AtomicBool::new(false),
+            has_conversion_reads: AtomicBool::new(false),
             next_allocation: AtomicU64::new(1),
             dropped: Mutex::new(Vec::new()),
             slice_pool: SlicePool::new(),
             state: Mutex::new(State {
-                targets: HashMap::new(),
-                overlays: HashMap::new(),
-                overlay_held: HashMap::new(),
-                slices: HashMap::new(),
-                clients: HashMap::new(),
-                uploads: HashMap::new(),
-                merged: HashMap::new(),
-                frames: Vec::new(),
-                serial: 0,
-                completed: 0,
-                ticket: 0,
-                ticket_view: 0,
-                staged: None,
-                scratch: Scene::default(),
-                last_completion: None,
-                gles_read: false,
-                broken: false,
-                frosts: HashMap::new(),
-                unaccounted: Vec::new(),
-                shown: HashMap::new(),
                 redraw_catch_up: redraw_catch_up(),
-                last_gles_fence: None,
-                looks: Vec::new(),
-                tally: Tally::default(),
-                full_covers: HashMap::new(),
+                ..State::default()
             }),
         })
     }
@@ -915,12 +1637,19 @@ impl SceneComposer {
         }
     }
 
-    /// Releases what finished submissions held and destroys slice versions
-    /// nothing uses any more. Raster thread, raster context current.
-    pub fn reap(&self, gl: &crate::GlApi, display: &crate::EGLDisplayHandle) {
-        self.reap_conversions(gl, display);
+    /// Releases finished Vulkan submissions, returns unused slice versions to
+    /// the slice pool, and prunes idle client and SHM imports. Needs no GL/EGL
+    /// context and may be called on any frame path.
+    pub fn reap_vulkan(&self) {
         let dropped = std::mem::take(&mut *lock(&self.dropped));
-        let mut state = lock(&self.state);
+        let retired = {
+            let mut state = lock(&self.state);
+            Self::reap_vulkan_locked(&mut state, dropped)
+        };
+        self.pool_retired_slices(retired);
+    }
+
+    fn reap_vulkan_locked(state: &mut State, dropped: Vec<SliceKey>) -> Vec<Arc<Image>> {
         let mut completed = state.completed;
         for frame in &mut state.frames {
             if frame.idle() {
@@ -928,65 +1657,117 @@ impl SceneComposer {
             }
         }
         state.completed = completed;
-        if state
-            .last_completion
-            .as_ref()
-            .is_some_and(|fd| device::wait_fd(fd.as_fd(), 0))
-        {
-            state.last_completion = None;
-        }
-        for key in dropped {
-            if let Some(slice) = state.slices.get_mut(&key.allocation) {
-                slice.engine_ref = false;
-            }
-        }
-        let staged: Vec<SliceKey> = state
+        let mut scratch = std::mem::take(&mut state.reap_retired);
+        let staged_slices = state
             .staged
             .as_ref()
-            .map(|(_, staged)| staged.slices.clone())
-            .unwrap_or_default();
-        let retired: Vec<u64> = state
-            .slices
-            .iter()
-            .filter(|(allocation, slice)| {
-                !slice.engine_ref
-                    && slice.last_serial <= completed
-                    && !staged.iter().any(|key| key.allocation == **allocation)
-            })
-            .map(|(allocation, _)| *allocation)
-            .collect();
+            .map_or(&[][..], |(_, staged)| staged.slices.as_slice());
+        let retired = retire_slices(
+            &mut state.slices,
+            dropped,
+            staged_slices,
+            completed,
+            &mut scratch,
+        );
+        state.reap_retired = scratch;
         let serial = state.serial;
-        for allocation in retired {
-            let Some(slice) = state.slices.remove(&allocation) else {
-                continue;
-            };
-            destroy_gl(gl, display, &slice);
+        state.clients.retain(|weak, import| {
+            !weak.is_gone() && serial.saturating_sub(import.last_serial) < CLIENT_IMPORT_IDLE_SUBMITS
+        });
+        state.uploads.retain(|_, import| {
+            serial.saturating_sub(import.last_serial) < CLIENT_IMPORT_IDLE_SUBMITS
+        });
+        retired
+    }
+
+    fn pool_retired_slices(&self, retired: Vec<Arc<Image>>) {
+        // Runs outside `self.state`: `slice_pool` must never be acquired while
+        // holding `self.state` (it may spawn/join its janitor or destroy
+        // evicted Vulkan images).
+        for image in retired {
             // A Vulkan-written version nothing else holds goes to the pool.
-            if slice.egl_image == 0
-                && let Ok(image) = Arc::try_unwrap(slice.image)
-            {
+            if let Ok(image) = Arc::try_unwrap(image) {
                 self.slice_pool.put(image);
             }
         }
-        state.clients.retain(|weak, import| {
-            !weak.is_gone() && serial - import.last_serial < CLIENT_IMPORT_IDLE_SUBMITS
-        });
-        state
-            .uploads
-            .retain(|_, import| serial - import.last_serial < CLIENT_IMPORT_IDLE_SUBMITS);
+    }
+
+    /// Destroys retired GLES client-conversion targets whose Vulkan images are
+    /// no longer held by any frame. Raster thread, raster context current.
+    pub fn reap_gles(&self, gl: &crate::GlApi, display: &crate::EGLDisplayHandle) {
+        self.reap_conversions(gl, display);
+    }
+
+    /// Releases what finished submissions held and destroys slice versions
+    /// nothing uses any more. Raster thread, raster context current.
+    pub fn reap(&self, gl: &crate::GlApi, display: &crate::EGLDisplayHandle) {
+        self.reap_vulkan();
+        self.reap_gles(gl, display);
     }
 
     /// Drops a texture's SHM image once its source is gone; frames that
     /// still sample it hold it until they complete.
     pub fn forget_texture(&self, texture_id: i64) {
         self.forget_conversions(texture_id);
-        let mut state = lock(&self.state);
-        let retired = (
-            state.uploads.remove(&texture_id),
-            state.merged.remove(&texture_id),
-        );
-        drop(state);
+        let mut dropped_retained = Vec::new();
+        let retired = {
+            let mut state = lock(&self.state);
+            state.retained.retain(|_, retained| {
+                let keep = !retained.tracks_texture(texture_id);
+                if !keep {
+                    // Collect outside the lock so SlicePool reaping can happen cleanly.
+                    dropped_retained.push(retained.view_id);
+                }
+                keep
+            });
+            (
+                state.uploads.remove(&texture_id),
+                state.merged.remove(&texture_id),
+            )
+        };
         drop(retired);
+        if !dropped_retained.is_empty() {
+            self.reap_vulkan();
+        }
+    }
+
+    /// Invalidates retained scene(s) for `view_id` (or all views when `None`)
+    /// and immediately reaps any released slices back to `SlicePool`.
+    pub fn invalidate_retained(&self, view_id: Option<i64>) {
+        let removed = {
+            let mut state = lock(&self.state);
+            match view_id {
+                Some(view_id) => state.retained.remove(&view_id).is_some(),
+                None => {
+                    let had = !state.retained.is_empty();
+                    state.retained.clear();
+                    had
+                }
+            }
+        };
+        if removed {
+            self.reap_vulkan();
+        }
+    }
+
+    /// Returns whether `view_id` holds a retained scene that tracks every
+    /// texture in `dirty_textures` and can attempt a pure-Vulkan replay.
+    pub fn has_retained_for_textures(&self, view_id: i64, dirty_textures: &[i64]) -> bool {
+        if dirty_textures.is_empty() || self.has_unwaited_conversions.load(Ordering::Acquire) {
+            return false;
+        }
+        let state = lock(&self.state);
+        if state.broken
+            || state.gles_read
+            || state.unaccounted.contains(&view_id)
+            || !state.shown.contains_key(&view_id)
+        {
+            return false;
+        }
+        state
+            .retained
+            .get(&view_id)
+            .is_some_and(|retained| retained.tracks_all_textures(dirty_textures))
     }
 
     /// None unless every buffer in `framebuffers` (at least one) was
@@ -1058,8 +1839,18 @@ impl SceneComposer {
         ticket == state.ticket
             && !state.unaccounted.contains(&view_id)
             && state.frosts.iter().any(|(&(view, _), cached)| {
-                view == view_id && !cached.stale && cached.engine_token == Some(token)
+                view == view_id
+                    && !cached.stale
+                    && cached.idle_frames == 0
+                    && cached.engine_token == Some(token)
             })
+    }
+
+    /// Returns a finished `Staged` frame's backing allocations to the composer
+    /// so the next frame reuses them instead of reallocating.
+    pub fn recycle_staged(&self, mut staged: Staged) {
+        staged.clear();
+        lock(&self.state).staged_scratch = Some(staged);
     }
 
     /// A begun frame the composer will not draw: the engine composes it or
@@ -1069,8 +1860,10 @@ impl SceneComposer {
     /// redraws whole.
     pub fn abandon_staged(&self) {
         let mut state = lock(&self.state);
-        if let Some((_, staged)) = state.staged.take() {
+        if let Some((_, mut staged)) = state.staged.take() {
             state.unaccount(staged.view_id);
+            staged.clear();
+            state.staged_scratch = Some(staged);
         }
     }
 
@@ -1080,8 +1873,10 @@ impl SceneComposer {
             .staged
             .as_ref()
             .is_some_and(|(staged, _)| *staged == ticket)
+            && let Some((_, mut staged)) = state.staged.take()
         {
-            state.staged = None;
+            staged.clear();
+            state.staged_scratch = Some(staged);
         }
         if ticket == state.ticket {
             let view_id = state.ticket_view;
@@ -1213,25 +2008,41 @@ impl SceneComposer {
         if width == 0 || height == 0 || width > 16384 || height > 16384 {
             return None;
         }
+        // Reclaim slices the engine dropped and the GPU finished before
+        // checking the pool so rewrites immediately reuse them.
+        self.reap_vulkan();
         // The engine renders into storage at least its size. A pooled image
         // a little larger serves: slices change size as the shell moves
         // (recents cards, the overview).
         let pooled = self.slice_pool.take(width, height);
-        {
+        let max_target = {
             let mut state = lock(&self.state);
             state.tally.slices_pooled += u64::from(pooled.is_some());
             state.tally.slices_allocated += u64::from(pooled.is_none());
-        }
+            if pooled.is_none() {
+                state
+                    .targets
+                    .values()
+                    .fold((0u32, 0u32), |(max_w, max_h), target| {
+                        (max_w.max(target.size.0), max_h.max(target.size.1))
+                    })
+            } else {
+                (0, 0)
+            }
+        };
         // A pooled image's contents are discarded: the engine clears every
         // slice it renders, from UNDEFINED.
         let image = if let Some(image) = pooled {
             image
         } else {
             // A miss gets storage a step larger, so a growing slice reuses
-            // it for the next frames instead of allocating each one.
+            // it for the next frames instead of allocating each one, capped at
+            // the output target's 64-pixel-aligned extent so full-viewport
+            // slices do not overshoot into the next ladder rung.
+            let (cap_w, cap_h) = slice_target_cap(width, height, max_target);
             self.gpu
                 .slice_image(
-                    (slice_step(width), slice_step(height)),
+                    (slice_extent(width, cap_w), slice_extent(height, cap_h)),
                     ash::vk::ImageUsageFlags::COLOR_ATTACHMENT
                         | ash::vk::ImageUsageFlags::INPUT_ATTACHMENT
                         | ash::vk::ImageUsageFlags::SAMPLED
@@ -1256,9 +2067,6 @@ impl SceneComposer {
             height: image.size.1,
         };
         let slice = Slice {
-            _bo: None,
-            egl_image: 0,
-            gl_texture: 0,
             image: Arc::new(image),
             engine_ref: true,
             last_serial: 0,
@@ -1284,12 +2092,13 @@ impl SceneComposer {
 
     /// Blocks until every submission completed. Failure paths only.
     pub fn wait_idle(&self) {
-        let state = lock(&self.state);
-        if let Some(fence) = &state.last_completion
-            && !device::wait_fd(fence.as_fd(), -1)
-        {
-            tracing::error!("could not wait for Stagecraft's last submission");
+        let mut state = lock(&self.state);
+        let mut completed = state.completed;
+        for frame in &mut state.frames {
+            frame.wait_idle();
+            completed = completed.max(frame.serial);
         }
+        state.completed = completed;
     }
 
     pub fn take_staged(&self, view_id: i64) -> Option<Staged> {
@@ -1311,7 +2120,7 @@ impl SceneComposer {
     pub fn producer_wait(&self) -> ProducerWait {
         let mut state = lock(&self.state);
         // Slices precede the submission on the same queue.
-        if state.gles_read || lock(&self.converts).unwaited {
+        if state.gles_read || self.has_unwaited_conversions.load(Ordering::Acquire) {
             return ProducerWait::Fresh;
         }
         match state.last_gles_fence.as_ref().and_then(share) {
@@ -1336,8 +2145,619 @@ impl SceneComposer {
         damage: FrameDamage<'_>,
         wait: Option<OwnedFd>,
     ) -> Result<Submitted, String> {
+        match self.submit_or_skip(staged, framebuffer, damage, true, |_| Ok(wait))? {
+            SubmitOutcome::Submitted(submitted) => Ok(submitted),
+            SubmitOutcome::Unchanged => unreachable!("must_present submit never skips"),
+        }
+    }
+
+    /// Captures a pure-Vulkan `RetainedScene` snapshot from `staged` prior to
+    /// `resolve_frosts` / `cull_after_frosts` mutation. Returns `None` if any
+    /// safety invariant is violated (e.g. borrowed Impeller images, GLES
+    /// conversions, merged windows, aliased client images, or unknown step
+    /// images).
+    fn capture_retained(
+        &self,
+        state: &mut State,
+        staged: &Staged,
+        size: (u32, u32),
+    ) -> Option<RetainedScene> {
+        if !RetainedScene::is_eligible(staged) {
+            return None;
+        }
+        // Reject aliasing where two distinct scene texture IDs happened to
+        // share the same underlying VkImage pointer.
+        for (i, a) in staged.tracked_clients.iter().enumerate() {
+            for b in &staged.tracked_clients[i + 1..] {
+                if a.image_ptr == b.image_ptr && a.scene_texture_id != b.scene_texture_id {
+                    return None;
+                }
+            }
+        }
+        let mut clients = Vec::with_capacity(staged.tracked_clients.len());
+        let mut any_visible = false;
+        for spec in &staged.tracked_clients {
+            let draw = staged.draws.get(spec.draw_index as usize)?;
+            let visible = !draw.hidden();
+            any_visible |= visible;
+            clients.push(RetainedClient {
+                scene_texture_id: spec.scene_texture_id,
+                sampled_texture_id: spec.sampled_texture_id,
+                bounds: spec.bounds,
+                target_bounds: spec.target_bounds,
+                visible,
+                size: spec.size,
+                placement: spec.placement,
+                opaque: spec.opaque,
+                ycbcr: spec.ycbcr,
+                grade: spec.grade,
+                look: spec.look.clone(),
+                last_generation: spec.generation,
+                last_backing: spec.backing.clone(),
+            });
+        }
+        if !any_visible {
+            return None;
+        }
+        let mut steps = Vec::with_capacity(staged.steps.len());
+        let mut step_bindings = Vec::new();
+        for (step_idx, step) in staged.steps.iter().enumerate() {
+            match step {
+                Step::Draws(batch) => {
+                    if batch.layers.is_some() {
+                        return None;
+                    }
+                    let ptr = Arc::as_ptr(&batch.image) as usize;
+                    if let Some(client_idx) = staged
+                        .tracked_clients
+                        .iter()
+                        .position(|spec| spec.image_ptr == ptr)
+                    {
+                        steps.push(Step::Draws(Batch {
+                            image: Arc::clone(&self.placeholder),
+                            look: Arc::clone(&self.no_look),
+                            nearest: batch.nearest,
+                            first: batch.first,
+                            count: batch.count,
+                            content: batch.content,
+                            damage_tracked: batch.damage_tracked,
+                            layers: None,
+                        }));
+                        step_bindings.push(RetainedStepBinding::Batch {
+                            step_idx,
+                            client_idx,
+                        });
+                    } else {
+                        // Every non-client draw batch must reference either
+                        // Stagecraft's placeholder or an immutable slice owned
+                        // by `state.slices`.
+                        let is_owned_slice = Arc::ptr_eq(&batch.image, &self.placeholder)
+                            || staged.slices.iter().any(|key| {
+                                state
+                                    .slices
+                                    .get(&key.allocation)
+                                    .is_some_and(|slice| Arc::ptr_eq(&slice.image, &batch.image))
+                            });
+                        if !is_owned_slice {
+                            return None;
+                        }
+                        steps.push(clone_step(step));
+                    }
+                }
+                Step::Material(material) => {
+                    let cloned = match &material.window {
+                        Some(window) => {
+                            if window.layers.is_some() {
+                                return None;
+                            }
+                            let client_idx = staged
+                                .tracked_clients
+                                .iter()
+                                .position(|spec| spec.draw_index == window.draw)?;
+                            step_bindings.push(RetainedStepBinding::Window {
+                                step_idx,
+                                client_idx,
+                            });
+                            Step::Material(MaterialStep {
+                                record: material.record,
+                                plan: material.plan,
+                                frost: None,
+                                fresh: false,
+                                below: 0,
+                                made: 0,
+                                window: Some(WindowDraw {
+                                    draw: window.draw,
+                                    image: Arc::clone(&self.placeholder),
+                                    look: Arc::clone(&self.no_look),
+                                    nearest: window.nearest,
+                                    content: window.content,
+                                    layers: None,
+                                    opaque_surface: window.opaque_surface,
+                                }),
+                                frozen: material
+                                    .frozen
+                                    .as_ref()
+                                    .map(|(image, content)| (Arc::clone(image), *content)),
+                                shared_with_leader: None,
+                                visible: Vec::new(),
+                            })
+                        }
+                        None => clone_step(step),
+                    };
+                    steps.push(cloned);
+                }
+                Step::Shapes { .. } => {
+                    steps.push(clone_step(step));
+                }
+                Step::TexQuads { .. } => {
+                    // Never retain borrowed Impeller DirectImages.
+                    return None;
+                }
+            }
+        }
+        let id = state.next_retained_id();
+        Some(RetainedScene {
+            id,
+            view_id: staged.view_id,
+            size,
+            output_from_scene: staged.output_from_scene,
+            scene_revision: staged.scene_revision,
+            draws: staged.draws.clone(),
+            glasses: staged.glasses.clone(),
+            clips: staged.clips.clone(),
+            edges: staged.edges.clone(),
+            shapes: staged.shapes.clone(),
+            grad_stops: staged.grad_stops.clone(),
+            grades: staged.grades.clone(),
+            direct_ndc: staged.direct_ndc,
+            steps,
+            engine_tokens: staged.engine_tokens.clone(),
+            backdrop_groups: staged.backdrop_groups.clone(),
+            outputs: staged.outputs.clone(),
+            slices: staged.slices.clone(),
+            shown_textures: staged.shown_textures.clone(),
+            hidden_textures: staged.hidden_textures.clone(),
+            clients,
+            step_bindings,
+        })
+    }
+
+    /// Replays `view_id`'s retained composed scene directly into `framebuffer`
+    /// with freshly resolved client buffer(s), recomputing damage and frosts
+    /// natively in Vulkan without waking Flutter or touching EGL/GLES.
+    pub fn replay_retained(
+        &self,
+        view_id: i64,
+        framebuffer: u32,
+        existing_damage: &[sys::FlutterRect],
+        must_present: bool,
+        resolve: &mut dyn Resolve,
+        make_acquire_wait: impl FnOnce(Option<OwnedFd>, &[SampledClient]) -> Option<OwnedFd>,
+    ) -> Result<ReplayOutcome, String> {
+        if self.has_unwaited_conversions.load(Ordering::Acquire) {
+            return Ok(ReplayOutcome::Fallback);
+        }
+        // Snapshot client specs outside `self.state` so `resolve.client` never
+        // nests locks with `self.state`.
+        let (retained_id, target_size, specs) = {
+            let state = lock(&self.state);
+            if state.broken
+                || state.gles_read
+                || state.unaccounted.contains(&view_id)
+                || !state.shown.contains_key(&view_id)
+            {
+                return Ok(ReplayOutcome::Fallback);
+            }
+            let Some(target) = state.targets.get(&framebuffer) else {
+                return Ok(ReplayOutcome::Fallback);
+            };
+            let Some(retained) = state.retained.get(&view_id) else {
+                return Ok(ReplayOutcome::Fallback);
+            };
+            if retained.size != target.size {
+                return Ok(ReplayOutcome::Fallback);
+            }
+            (retained.id, target.size, retained.clients.clone())
+        };
+
+        struct ResolvedReplayClient {
+            sampled: SampledClient,
+            look: Option<Arc<Lut>>,
+            content: u64,
+            declared_opaque: bool,
+            backing: Backing,
+            changed: bool,
+        }
+
+        let mut resolved = Vec::with_capacity(specs.len());
+        for spec in &specs {
+            let Ok(client) = resolve.client(spec.scene_texture_id, spec.bounds) else {
+                return Ok(ReplayOutcome::Fallback);
+            };
+            let content = client.content();
+            let declared_opaque = client.declared_opaque();
+            let grade = client.color_grade();
+            let Client::Image {
+                placement,
+                sampled,
+                look,
+            } = client
+            else {
+                return Ok(ReplayOutcome::Fallback);
+            };
+            if placement != spec.placement
+                || sampled.source.pixel_size() != spec.size
+                || grade != spec.grade
+            {
+                return Ok(ReplayOutcome::Fallback);
+            }
+            let same_look = match (&spec.look, &look) {
+                (None, None) => true,
+                (Some(prev), Some(curr)) => {
+                    prev.as_ptr() == Arc::as_ptr(curr) && prev.strong_count() > 0
+                }
+                _ => false,
+            };
+            if !same_look {
+                return Ok(ReplayOutcome::Fallback);
+            }
+            let backing = Backing::of(&sampled.source);
+            let changed = sampled.texture_id != spec.sampled_texture_id
+                || sampled.generation != spec.last_generation
+                || backing != spec.last_backing;
+            resolved.push(ResolvedReplayClient {
+                sampled,
+                look,
+                content,
+                declared_opaque,
+                backing,
+                changed,
+            });
+        }
+
+        let mut state = match self.lock_free_frame() {
+            Ok(state) => state,
+            Err(error) => {
+                let mut state = lock(&self.state);
+                if device::device_lost() {
+                    state.broken = true;
+                }
+                state.unaccount(view_id);
+                return Err(error);
+            }
+        };
+        if state.broken
+            || state.gles_read
+            || self.has_unwaited_conversions.load(Ordering::Acquire)
+            || state.unaccounted.contains(&view_id)
+            || !state.shown.contains_key(&view_id)
+            || state
+                .targets
+                .get(&framebuffer)
+                .is_none_or(|t| t.size != target_size)
+            || state
+                .retained
+                .get(&view_id)
+                .is_none_or(|retained| retained.id != retained_id)
+        {
+            return Ok(ReplayOutcome::Fallback);
+        }
+
+        let mut staged = state.staged_scratch.take().unwrap_or_default();
+        let (step_bindings, client_meta) = {
+            let retained = state.retained.get(&view_id).expect("checked retained");
+            retained.populate_staged(&mut staged);
+            let meta = retained
+                .clients
+                .iter()
+                .map(|c| (c.visible, c.target_bounds, c.size, c.opaque, c.ycbcr))
+                .collect::<Vec<_>>();
+            (retained.step_bindings.clone(), meta)
+        };
+
+        let mut frame_damage = Vec::new();
+        let mut client_images = Vec::with_capacity(resolved.len());
+        let mut updates = Vec::with_capacity(resolved.len());
+        let mut fallback = false;
+        for (entry, &(visible, target_bounds, expected_size, expected_opaque, expected_ycbcr)) in
+            resolved.into_iter().zip(&client_meta)
+        {
+            if resolved_once(&staged, &entry.sampled).is_err() {
+                fallback = true;
+                break;
+            }
+            let imported = match &entry.sampled.source {
+                crate::ExternalTextureSource::Dmabuf { dmabuf, .. } => {
+                    let weak = dmabuf.weak();
+                    if let Some(import) = state.clients.get(&weak) {
+                        Ok(Arc::clone(&import.image))
+                    } else {
+                        let matrix = entry.sampled.source.color().and_then(|color| color.ycbcr);
+                        match self.gpu.import(dmabuf, Usage::Sampled, matrix) {
+                            Ok(image) => {
+                                let last_serial = state.serial;
+                                state.clients.insert(
+                                    weak,
+                                    ClientImport {
+                                        image: Arc::clone(&image),
+                                        last_serial,
+                                    },
+                                );
+                                Ok(image)
+                            }
+                            Err(_) => Err(()),
+                        }
+                    }
+                }
+                crate::ExternalTextureSource::Shm(frame) => self
+                    .shm_image(&mut state, &mut staged.uploads, entry.sampled.texture_id, frame)
+                    .map_err(|_| ()),
+            };
+            let Ok(image) = imported else {
+                fallback = true;
+                break;
+            };
+            if image.size != expected_size
+                || (image.opaque || entry.declared_opaque) != expected_opaque
+                || image.ycbcr.is_some() != expected_ycbcr
+            {
+                fallback = true;
+                break;
+            }
+            let Ok(look_image) = self.look_image(&state, &mut staged, entry.look.as_ref()) else {
+                fallback = true;
+                break;
+            };
+            if entry.changed && visible {
+                let Some(rect) = scene_rect(&staged.output_from_scene, target_bounds) else {
+                    fallback = true;
+                    break;
+                };
+                frame_damage.push(rect);
+            }
+            updates.push((
+                entry.sampled.texture_id,
+                entry.sampled.generation,
+                entry.backing,
+            ));
+            client_images.push((image, look_image, entry.content));
+            staged.clients.push(entry.sampled);
+        }
+
+        if fallback {
+            staged.clear();
+            state.staged_scratch = Some(staged);
+            return Ok(ReplayOutcome::Fallback);
+        }
+
+        for binding in step_bindings {
+            match binding {
+                RetainedStepBinding::Batch {
+                    step_idx,
+                    client_idx,
+                } => {
+                    let (image, look_image, content) = &client_images[client_idx];
+                    if let Some(Step::Draws(batch)) = staged.steps.get_mut(step_idx) {
+                        batch.image = Arc::clone(image);
+                        batch.look = Arc::clone(look_image);
+                        batch.content = *content;
+                    }
+                }
+                RetainedStepBinding::Window {
+                    step_idx,
+                    client_idx,
+                } => {
+                    let (image, look_image, content) = &client_images[client_idx];
+                    if let Some(Step::Material(material)) = staged.steps.get_mut(step_idx)
+                        && let Some(window) = material.window.as_mut()
+                    {
+                        window.image = Arc::clone(image);
+                        window.look = Arc::clone(look_image);
+                        window.content = *content;
+                    }
+                }
+            }
+        }
+
+        let mut frosts_resolved = false;
+        if !must_present && frame_damage.is_empty() && staged.uploads.is_empty() {
+            let mut scratch = std::mem::take(&mut state.submit_scratch);
+            let res = Self::resolve_frosts_with_scratch(
+                &state,
+                &self.gpu,
+                &mut staged,
+                target_size,
+                0,
+                &[],
+                &mut scratch,
+            );
+            scratch.clear_handles();
+            state.submit_scratch = scratch;
+            if let Err(error) = res {
+                if device::device_lost() {
+                    state.broken = true;
+                }
+                state.unaccount(view_id);
+                staged.clear();
+                state.staged_scratch = Some(staged);
+                return Err(error);
+            }
+            frosts_resolved = true;
+            let any_fresh_frost = staged
+                .steps
+                .iter()
+                .any(|step| matches!(step, Step::Material(material) if material.fresh));
+            if !any_fresh_frost {
+                if let Some(retained) = state.retained.get_mut(&view_id) {
+                    for (client, (sampled_id, generation, backing)) in
+                        retained.clients.iter_mut().zip(updates)
+                    {
+                        client.sampled_texture_id = sampled_id;
+                        client.last_generation = generation;
+                        client.last_backing = backing;
+                    }
+                }
+                let clients = std::mem::take(&mut staged.clients);
+                staged.clear();
+                state.staged_scratch = Some(staged);
+                drop(state);
+                self.reap_vulkan();
+                return Ok(ReplayOutcome::Unchanged { clients });
+            }
+        }
+
+        let mut buffer_damage = Vec::with_capacity(existing_damage.len() + frame_damage.len());
+        buffer_damage.extend_from_slice(existing_damage);
+        buffer_damage.extend_from_slice(&frame_damage);
+
+        let existing_gles_wait = match state.last_gles_fence.as_ref().and_then(share) {
+            Some(fence) => Some(fence),
+            None => {
+                state.last_gles_fence = None;
+                None
+            }
+        };
+        let wait = make_acquire_wait(existing_gles_wait, &staged.clients);
+        let result = Self::submit_locked(
+            &mut state,
+            &self.gpu,
+            &self.slice_pool,
+            &mut staged,
+            framebuffer,
+            FrameDamage {
+                frame: &frame_damage,
+                buffer: &buffer_damage,
+            },
+            wait,
+            frosts_resolved,
+        );
+        let outcome = match result {
+            Ok(submitted) => {
+                if let Some(retained) = state.retained.get_mut(&view_id) {
+                    for (client, (sampled_id, generation, backing)) in
+                        retained.clients.iter_mut().zip(updates)
+                    {
+                        client.sampled_texture_id = sampled_id;
+                        client.last_generation = generation;
+                        client.last_backing = backing;
+                    }
+                }
+                state.tally.retained_replays = state.tally.retained_replays.saturating_add(1);
+                if let Some(added) = submitted.added {
+                    frame_damage.push(added);
+                    buffer_damage.push(added);
+                }
+                let shows_cursor = staged.shows_cursor();
+                let clients = std::mem::take(&mut staged.clients);
+                Ok(ReplayOutcome::Submitted {
+                    submitted,
+                    clients,
+                    frame_damage,
+                    buffer_damage,
+                    shows_cursor,
+                })
+            }
+            Err(error) => {
+                if device::device_lost() {
+                    state.broken = true;
+                }
+                state.unaccount(view_id);
+                Err(error)
+            }
+        };
+        staged.clear();
+        state.staged_scratch = Some(staged);
+        drop(state);
+        self.reap_vulkan();
+        outcome
+    }
+
+    /// Like [`Self::submit`], but when `must_present` is false and the staged
+    /// frame changes nothing on a view Stagecraft already shows (empty frame
+    /// damage, no fresh frosts, no uploads, merges, or direct scanout), skips
+    /// GPU work and returns [`SubmitOutcome::Unchanged`] without invoking
+    /// `make_wait` or waiting on other outputs' in-flight submissions.
+    pub fn submit_or_skip(
+        &self,
+        staged: &mut Staged,
+        framebuffer: u32,
+        damage: FrameDamage<'_>,
+        must_present: bool,
+        make_wait: impl FnOnce(&Staged) -> Result<Option<OwnedFd>, String>,
+    ) -> Result<SubmitOutcome, String> {
+        let mut frosts_resolved = false;
+        let mut candidate_retained = None;
+        let mut captured_retained = false;
+        if !must_present
+            && staged.direct.is_none()
+            && staged.uploads.is_empty()
+            && staged.merges.is_empty()
+        {
+            let mut state = lock(&self.state);
+            let view_id = staged.view_id;
+            if !state.unaccounted.contains(&view_id)
+                && state.shown.contains_key(&view_id)
+                && damage.frame.is_empty()
+                && let Some(target) = state.targets.get(&framebuffer)
+            {
+                let size = target.size;
+                candidate_retained = self.capture_retained(&mut state, staged, size);
+                captured_retained = true;
+                let mut scratch = std::mem::take(&mut state.submit_scratch);
+                let resolved = Self::resolve_frosts_with_scratch(
+                    &state,
+                    &self.gpu,
+                    staged,
+                    size,
+                    0,
+                    &[],
+                    &mut scratch,
+                );
+                scratch.clear_handles();
+                state.submit_scratch = scratch;
+                if let Err(error) = resolved {
+                    if device::device_lost() {
+                        state.broken = true;
+                    }
+                    state.unaccount(view_id);
+                    return Err(error);
+                }
+                frosts_resolved = true;
+                let any_fresh_frost = staged
+                    .steps
+                    .iter()
+                    .any(|step| matches!(step, Step::Material(material) if material.fresh));
+                if !any_fresh_frost {
+                    if let Some(retained) = candidate_retained {
+                        state.retained.insert(view_id, retained);
+                    } else {
+                        state.retained.remove(&view_id);
+                    }
+                    crate::client_visibility::composed(
+                        view_id,
+                        &staged.shown_textures,
+                        &staged.hidden_textures,
+                    );
+                    drop(state);
+                    self.reap_vulkan();
+                    return Ok(SubmitOutcome::Unchanged);
+                }
+            }
+        }
+        let wait = match make_wait(staged) {
+            Ok(wait) => wait,
+            Err(error) => {
+                lock(&self.state).unaccount(staged.view_id);
+                return Err(error);
+            }
+        };
         let (mut state, result) = match self.lock_free_frame() {
             Ok(mut state) => {
+                if !captured_retained
+                    && let Some(target_size) = state.targets.get(&framebuffer).map(|t| t.size)
+                {
+                    candidate_retained = self.capture_retained(&mut state, staged, target_size);
+                }
                 let result = Self::submit_locked(
                     &mut state,
                     &self.gpu,
@@ -1346,6 +2766,7 @@ impl SceneComposer {
                     framebuffer,
                     damage,
                     wait,
+                    frosts_resolved,
                 );
                 (state, result)
             }
@@ -1357,11 +2778,18 @@ impl SceneComposer {
             }
             state.unaccount(staged.view_id);
         } else {
+            if let Some(retained) = candidate_retained {
+                state.retained.insert(staged.view_id, retained);
+            } else {
+                state.retained.remove(&staged.view_id);
+            }
             // `producer_wait` gave a fresh fence while conversions were
             // unwaited: this submission followed them.
             self.conversions_waited();
         }
-        result
+        drop(state);
+        self.reap_vulkan();
+        result.map(SubmitOutcome::Submitted)
     }
 
     /// The state, once a frame is free to record or one more may be made.
@@ -1387,24 +2815,24 @@ impl SceneComposer {
                 .frames
                 .iter()
                 .min_by_key(|frame| frame.serial)
-                .and_then(Frame::pending_completion);
+                .map(|frame| (frame.pending_completion(), frame.fence_handle()));
             drop(state);
             let left = deadline.saturating_duration_since(std::time::Instant::now());
             let waited = match oldest {
-                Some(completion) => device::wait_fd(
+                Some((Some(completion), _)) => device::wait_fd(
                     completion.as_fd(),
                     left.as_millis().min(i32::MAX as u128) as i32,
                 ),
-                // Tracked by its fence alone (its completion could not be
-                // exported or copied): look again shortly.
+                Some((None, fence)) => match self.gpu.wait_fence(fence, left) {
+                    Ok(signaled) => signaled,
+                    Err(error) => return Err(error),
+                },
                 None => {
                     std::thread::sleep(left.min(std::time::Duration::from_millis(1)));
                     false
                 }
             };
             if waited {
-                // The sync file signals just before the fence: let the
-                // fence catch up rather than spin on the lock.
                 std::thread::yield_now();
             }
         }
@@ -1418,6 +2846,36 @@ impl SceneComposer {
         framebuffer: u32,
         damage: FrameDamage<'_>,
         wait: Option<OwnedFd>,
+        frosts_resolved: bool,
+    ) -> Result<Submitted, String> {
+        let mut scratch = std::mem::take(&mut state.submit_scratch);
+        let result = Self::submit_locked_with_scratch(
+            state,
+            gpu,
+            pool,
+            staged,
+            framebuffer,
+            damage,
+            wait,
+            frosts_resolved,
+            &mut scratch,
+        );
+        scratch.clear_handles();
+        state.submit_scratch = scratch;
+        result
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn submit_locked_with_scratch(
+        state: &mut State,
+        gpu: &Gpu,
+        pool: &SlicePool,
+        staged: &mut Staged,
+        framebuffer: u32,
+        damage: FrameDamage<'_>,
+        wait: Option<OwnedFd>,
+        frosts_resolved: bool,
+        scratch: &mut SubmitScratch,
     ) -> Result<Submitted, String> {
         // A transparent direct frame draws into the overlay buffer beside
         // the output buffer, from the draw above its cover.
@@ -1447,8 +2905,26 @@ impl SceneComposer {
         let to_target = |rects| target_damage(rects, output_from_scene, size);
         let view_id = staged.view_id;
         let unaccounted = state.unaccounted.contains(&view_id);
-        let frame_damage: Vec<[i32; 4]> = to_target(damage.frame).collect();
-        Self::resolve_frosts(state, gpu, staged, size, &frame_damage)?;
+        scratch.frame_damage.clear();
+        scratch.frame_damage.extend(to_target(damage.frame));
+        if !frosts_resolved {
+            let frame_damage = std::mem::take(&mut scratch.frame_damage);
+            let res = Self::resolve_frosts_with_scratch(
+                state,
+                gpu,
+                staged,
+                size,
+                from,
+                &frame_damage,
+                scratch,
+            );
+            scratch.frame_damage = frame_damage;
+            res?;
+        }
+        if from == 0 {
+            cull_after_frosts_with_scratch(staged, size, scratch);
+            fold_glass_flat_overlays_with_scratch(staged, size, scratch);
+        }
         // What the frame redraws: the buffer's damage, and every frost made
         // again with all it reads, so its copy sees this frame below it
         // (outside the damage the target holds the previous frame, the
@@ -1470,18 +2946,32 @@ impl SceneComposer {
         let mut inputs = [0; 4];
         // What the materials above a transparent frame's cover read.
         let mut reads = [0; 4];
-        let mut above = false;
+        scratch.fresh_leaders.clear();
+        scratch
+            .fresh_leaders
+            .extend(staged.steps.iter().filter_map(|step| match step {
+                Step::Material(m) if m.fresh => Some(m.record),
+                _ => None,
+            }));
+        let mut above = from == 0;
         for step in &staged.steps {
             match step {
                 Step::Draws(batch) => above |= batch.first + batch.count >= from,
-                Step::Material(material) if material.fresh => {
+                Step::Material(material)
+                    if material.fresh
+                        || material
+                            .shared_with_leader
+                            .is_some_and(|leader| scratch.fresh_leaders.contains(&leader)) =>
+                {
                     added = record::pixels_union(added, staged.outputs[material.record as usize]);
-                    inputs = record::pixels_union(inputs, material.plan.region);
-                    if above {
-                        reads = record::pixels_union(reads, material.plan.region);
+                    if material.fresh {
+                        inputs = record::pixels_union(inputs, material.plan.region);
+                        if above {
+                            reads = record::pixels_union(reads, material.plan.region);
+                        }
                     }
                 }
-                Step::Material(_) => {}
+                Step::Material(_) | Step::Shapes { .. } | Step::TexQuads { .. } => {}
             }
         }
         // Their frosts read the client below, which the overlay does not
@@ -1504,18 +2994,31 @@ impl SceneComposer {
         // screen would otherwise make the next frame draw everything again.
         let own =
             to_target(damage.frame).fold(record::pixels_union(added, inputs), record::pixels_union);
-        let previous = state
-            .shown
-            .get(&view_id)
-            .filter(|_| region.is_none() && !state.redraw_catch_up && !record::pixels_empty(own));
-        let mut repair_rects = Vec::new();
+        let own_px = u64::from((own[2] - own[0]).max(0) as u32)
+            * u64::from((own[3] - own[1]).max(0) as u32);
+        let whole_px = u64::from(whole[2].max(0) as u32) * u64::from(whole[3].max(0) as u32);
+        // When the frame's own damage already covers >= 70% of the target,
+        // repairing the thin untouched strips via unaligned AFBC vkCmdCopyImage
+        // plus extra barriers and GENERAL acquire costs more than redrawing the
+        // whole target in a single UNDEFINED/CLEAR pass.
+        let prefer_whole = region.is_none()
+            && !state.redraw_catch_up
+            && whole_px > 0
+            && own_px < whole_px
+            && own_px * 10 >= whole_px * 7;
+        let own = if prefer_whole { whole } else { own };
+        let previous = state.shown.get(&view_id).filter(|_| {
+            region.is_none() && !state.redraw_catch_up && !prefer_whole && !record::pixels_empty(own)
+        });
+        scratch.repair_rects.clear();
         if previous.is_some() {
             let own_f = own.map(|v| v as f32);
-            let mut pieces = Vec::new();
             for rect in to_target(damage.buffer) {
-                pieces.clear();
-                record::rect_subtract(rect.map(|v| v as f32), own_f, &mut pieces);
-                repair_rects.extend(pieces.iter().map(|piece| piece.map(|v| v as i32)));
+                scratch.pieces.clear();
+                record::rect_subtract(rect.map(|v| v as f32), own_f, &mut scratch.pieces);
+                scratch
+                    .repair_rects
+                    .extend(scratch.pieces.iter().map(|piece| piece.map(|v| v as i32)));
             }
         }
         // An overlay buffer holding what lies above already but the glass
@@ -1538,23 +3041,28 @@ impl SceneComposer {
         };
         let repair = previous.map(|source| device::Repair {
             source,
-            rects: &repair_rects,
+            rects: &scratch.repair_rects,
         });
-        // Client buffers pass to the composer and back to their owner in
-        // each submission; one still running may not have handed back what
-        // this one takes: start after it. (A GLES wait already follows it.)
-        let wait = wait.or_else(|| state.last_completion.as_ref().and_then(share));
+        staged.ensure_flat_covers(size);
         let serial = state.serial + 1;
-        let completion = state.frames[index].submit(
+        let completion = state.frames[index].submit_with_shapes(
             serial,
             &target,
             &staged.draws,
             &staged.glasses,
+            &staged.flat_overlays,
+            Some(&staged.flat_covers),
             &staged.clips,
             &staged.edges,
+            &staged.shapes,
+            &staged.grad_stops,
+            &staged.tex_quads,
+            &staged.grades,
+            staged.direct_ndc,
             &staged.merges,
             &staged.steps,
             &staged.uploads,
+            &staged.look_uploads,
             area,
             from,
             backdrop.as_ref().map(|(image, reads)| (image, *reads)),
@@ -1562,12 +3070,18 @@ impl SceneComposer {
             wait,
         )?;
         state.serial = serial;
+        // Commit any 3D look images uploaded in this submission only after
+        // submission succeeded so a declined/skipped frame never caches an
+        // uninitialized image.
+        for (weak_lut, image) in staged.pending_looks.drain(..) {
+            state.looks.push((weak_lut, image));
+        }
         if !transparent {
             state.shown.insert(view_id, Arc::clone(&target));
         } else if let Some((key, _)) = held {
             state.overlay_held.insert(framebuffer, key);
         }
-        state.tally.repaired += u64::from(!repair_rects.is_empty());
+        state.tally.repaired += u64::from(!scratch.repair_rects.is_empty());
         let coverage = |rect: [i32; 4]| {
             if record::pixels_empty(rect) {
                 0.0
@@ -1598,80 +3112,77 @@ impl SceneComposer {
                 slice.last_serial = serial;
             }
         }
-        for upload in &staged.uploads {
-            if let Some(import) = state
-                .uploads
-                .values_mut()
-                .find(|import| Arc::ptr_eq(&import.image, &upload.image))
-            {
-                import.pixels = Some(upload.frame.pixels_id());
-            }
-        }
         // The merged images now hold these layers.
         for window in staged
             .merged_windows
             .drain(..)
             .filter(|window| window.drawn)
         {
-            state
-                .merged
-                .insert(window.texture_id, (window.image, Some(window.keys)));
+            if let Some(keys) = window.keys {
+                state
+                    .merged
+                    .insert(window.texture_id, (window.image, Some(keys)));
+            }
         }
-        let mut sampled = |image: &Arc<Image>| {
-            for import in state.clients.values_mut() {
-                if Arc::ptr_eq(&import.image, image) {
-                    import.last_serial = serial;
+        for client in &staged.clients {
+            match &client.source {
+                crate::ExternalTextureSource::Dmabuf { dmabuf, .. } => {
+                    if let Some(import) = state.clients.get_mut(&dmabuf.weak()) {
+                        import.last_serial = serial;
+                    }
+                }
+                crate::ExternalTextureSource::Shm(_) => {
+                    if let Some(import) = state.uploads.get_mut(&client.texture_id) {
+                        import.last_serial = serial;
+                        if let Some(upload) = staged
+                            .uploads
+                            .iter()
+                            .find(|upload| Arc::ptr_eq(&upload.image, &import.image))
+                        {
+                            import.pixels = Some(upload.frame.pixels_id());
+                        }
+                    }
                 }
             }
-            for import in state.uploads.values_mut() {
-                if Arc::ptr_eq(&import.image, image) {
-                    import.last_serial = serial;
-                }
-            }
-        };
-        for batch in staged.merges.iter().flat_map(|merge| &merge.batches) {
-            sampled(&batch.image);
         }
+        scratch.active_frosts.clear();
         for step in &staged.steps {
-            let layers = match step {
-                Step::Draws(batch) => batch.layers.as_ref(),
-                Step::Material(material) => material
-                    .window
-                    .as_ref()
-                    .and_then(|window| window.layers.as_ref()),
+            let Step::Material(material) = step else {
+                continue;
             };
-            for image in layers.into_iter().flat_map(|layers| layers.iter()) {
-                sampled(image);
-            }
-            match step {
-                Step::Draws(batch) => sampled(&batch.image),
-                Step::Material(material) => {
-                    if let Some(window) = &material.window {
-                        sampled(&window.image);
-                    }
-                    if let Some(frost) = &material.frost {
-                        state.frosts.insert(
-                            (staged.view_id, material.record),
-                            CachedFrost {
-                                frost: Arc::clone(frost),
-                                plan: material.plan,
-                                backdrop_token: staged.backdrop_tokens[material.record as usize],
-                                engine_token: staged.engine_tokens[material.record as usize],
-                                below: material.below,
-                                made: material.made,
-                                stale: false,
-                            },
-                        );
-                    }
-                }
+            if material.shared_with_leader.is_none()
+                && let Some(frost) = &material.frost
+            {
+                let meta = staged
+                    .frost_meta
+                    .get_mut(material.record as usize)
+                    .and_then(Option::take)
+                    .unwrap_or_default();
+                let entry = CachedFrost {
+                    frost: Arc::clone(frost),
+                    plan: material.plan,
+                    backdrop_token: staged.backdrop_tokens[material.record as usize],
+                    engine_token: staged.engine_tokens[material.record as usize],
+                    below: material.below,
+                    below_snapshot: meta.below_snapshot,
+                    dim_scale: meta.dim_scale,
+                    glass_hash: meta.glass_hash,
+                    made: material.made,
+                    stale: false,
+                    idle_frames: 0,
+                };
+                let key = staged.frost_key(material);
+                scratch.active_frosts.push(key);
+                state.frosts.insert((staged.view_id, key), entry);
             }
         }
-        // Materials this view no longer shows.
-        let count = staged.glasses.len() as u32;
-        state
-            .frosts
-            .retain(|&(view, order), _| view != staged.view_id || order < count);
-        state.last_completion = completion.as_ref().and_then(share);
+        state.prune_dormant_frosts(
+            staged.view_id,
+            &scratch.active_frosts,
+            &staged.backdrop_groups,
+            &scratch.frame_damage,
+            &mut scratch.dormant_ages,
+        );
         if region.is_some() {
             state.partly_drawn(view_id);
             plane_candidates::overlay_drawn(view_id, staged.direct.as_ref().and_then(|d| d.key));
@@ -1705,160 +3216,1064 @@ impl SceneComposer {
     /// damage reaches into the region, so a window repainting far from a
     /// material leaves its frost. Changes above a material, which the
     /// engine's damage also reports, leave its frost as it is.
+    #[cfg(test)]
     fn resolve_frosts(
         state: &State,
         gpu: &Gpu,
         staged: &mut Staged,
         size: (u32, u32),
+        from: u32,
         damage: &[[i32; 4]],
     ) -> Result<(), String> {
+        Self::resolve_frosts_with_scratch(
+            state,
+            gpu,
+            staged,
+            size,
+            from,
+            damage,
+            &mut SubmitScratch::default(),
+        )
+    }
+
+    fn resolve_frosts_with_scratch(
+        state: &State,
+        gpu: &Gpu,
+        staged: &mut Staged,
+        size: (u32, u32),
+        from: u32,
+        damage: &[[i32; 4]],
+        scratch: &mut SubmitScratch,
+    ) -> Result<(), String> {
+        let Some(last_material) = staged
+            .steps
+            .iter()
+            .rposition(|step| matches!(step, Step::Material(_)))
+        else {
+            return Ok(());
+        };
+        staged.ensure_flat_covers(size);
         // The submission this frame becomes.
         let serial = state.serial + 1;
         let Staged {
             view_id,
+            output_from_scene,
             draws,
             glasses,
             clips,
             edges,
+            shapes,
+            grad_stops,
+            tex_quads,
             steps,
             backdrop_tokens,
+            backdrop_groups,
+            frost_meta,
+            flat_covers,
             outputs,
             remade_why,
             frosts_allocated,
             ..
         } = staged;
-        // What each step drew so far, in paint order: where, a fingerprint
-        // of what, and whether its content changes are left to `damage`.
-        let mut drawn: Vec<([i32; 4], u64, bool)> = Vec::new();
-        // What materials whose frosts are made this frame draw: a tracked
-        // token does not see it change.
-        let mut remade: Vec<[i32; 4]> = Vec::new();
-        for step in steps.iter_mut() {
+        let SubmitScratch {
+            group_candidates,
+            shared_groups,
+            shared_resolved,
+            drawn,
+            below_scratch,
+            snap_scratch,
+            ..
+        } = scratch;
+        plan_backdrop_groups(
+            steps,
+            glasses,
+            backdrop_groups,
+            size,
+            from,
+            group_candidates,
+            shared_groups,
+        );
+        shared_resolved.clear();
+        frost_meta.clear();
+        frost_meta.resize_with(glasses.len(), || None);
+        let axis_aligned = is_axis_aligned(output_from_scene);
+        let scene_from_target = output_from_scene.inverse().map(|inv| record::rows(&inv));
+        // When every non-frozen material carries a valid engine backdrop token,
+        // reuse is decided by token + stacked lower-material remakes alone:
+        // skip O(D) hashing of draws, shapes, and glyphs below materials.
+        let all_tokenized = steps[..=last_material].iter().all(|step| match step {
+            Step::Material(m) if m.frozen.is_none() => backdrop_tokens[m.record as usize].is_some(),
+            _ => true,
+        });
+        drawn.clear();
+        below_scratch.clear();
+        let mut clip_cache = record::ClipHashCache::default();
+        let mut above = from == 0;
+        for step in &mut steps[..=last_material] {
             let material = match step {
-                Step::Draws(batch) => {
-                    let range = batch.first as usize..(batch.first + batch.count) as usize;
-                    for draw in &draws[range] {
-                        let mut fingerprint = DefaultHasher::new();
-                        if !batch.damage_tracked {
-                            fingerprint.write_u64(batch.content);
+                Step::Material(material) => material,
+                other => {
+                    if all_tokenized {
+                        if let Step::Draws(batch) = other {
+                            above |= batch.first + batch.count >= from;
                         }
-                        fingerprint.write_usize(Arc::as_ptr(&batch.look) as usize);
-                        fingerprint.write_u8(u8::from(batch.nearest));
-                        draw.hash_into(clips, edges, &mut fingerprint);
-                        drawn.push((
-                            draw.bounds(size),
-                            fingerprint.finish(),
-                            batch.damage_tracked,
-                        ));
+                    } else {
+                        record_drawn_step(
+                            other,
+                            output_from_scene,
+                            axis_aligned,
+                            scene_from_target,
+                            draws,
+                            clips,
+                            edges,
+                            shapes,
+                            grad_stops,
+                            tex_quads,
+                            size,
+                            from,
+                            &mut above,
+                            &mut clip_cache,
+                            drawn,
+                        );
                     }
                     continue;
                 }
-                Step::Material(material) => material,
             };
             let record = material.record as usize;
             if let Some((_, content)) = &material.frozen {
-                // No frost to make: what it draws is its record and frost.
-                let mut fingerprint = DefaultHasher::new();
-                fingerprint.write_u64(*content);
-                glasses[record].hash_into(clips, edges, &mut fingerprint);
-                drawn.push((outputs[record], fingerprint.finish(), false));
+                if !all_tokenized {
+                    // No frost to make: what it draws is its record and frost.
+                    let mut fingerprint = record::FastHasher::new();
+                    fingerprint.write_u64(*content);
+                    glasses[record].hash_into(clips, edges, &mut fingerprint);
+                    drawn.push(DrawnEntry::plain(outputs[record], fingerprint.finish()));
+                }
                 continue;
             }
-            let region = material.plan.region;
-            let mut below = DefaultHasher::new();
-            let mut damaged = false;
-            for &(bounds, fingerprint, tracked) in drawn
-                .iter()
-                .filter(|(bounds, ..)| record::pixels_overlap(*bounds, region))
+            let group_key = (material.window.is_none())
+                .then(|| backdrop_groups.get(record).copied().flatten())
+                .flatten()
+                .map(|gid| (above, gid));
+            if let Some(key) = group_key
+                && let Some(shared) = shared_resolved.get(&key)
             {
-                below.write_u64(fingerprint);
-                damaged = damaged || (tracked && damage_reaches(damage, bounds, region));
+                glasses[record].place_frost(&shared.plan, shared.frost.last_storage());
+                glasses[record].set_frost_scale(shared.frost_scale);
+                material.plan = shared.plan;
+                material.frost = Some(Arc::clone(&shared.frost));
+                material.fresh = false;
+                material.shared_with_leader = Some(shared.leader);
+                material.below = 0;
+                material.made = shared.made;
+                remade_why[4] += 1;
+                if all_tokenized {
+                    if shared.fresh {
+                        drawn.push(DrawnEntry {
+                            snap: DrawnSnap {
+                                bounds: outputs[record],
+                                fingerprint: 0,
+                                interior: None,
+                                dim: None,
+                            },
+                            tracked: false,
+                            remade: true,
+                        });
+                    }
+                } else {
+                    let mut fingerprint = record::FastHasher::new();
+                    fingerprint.write_u64(material.made);
+                    glasses[record].hash_into(clips, edges, &mut fingerprint);
+                    drawn.push(DrawnEntry {
+                        snap: DrawnSnap {
+                            bounds: outputs[record],
+                            fingerprint: fingerprint.finish(),
+                            interior: None,
+                            dim: None,
+                        },
+                        tracked: false,
+                        remade: shared.fresh,
+                    });
+                }
+                continue;
             }
-            let below = below.finish();
+            let is_group_leader = group_key.and_then(|key| {
+                shared_groups
+                    .get(&key)
+                    .filter(|&&(leader, _)| leader == material.record)
+                    .map(|&(_, plan)| (key, plan))
+            });
+            if glasses[record].is_anchor() && is_group_leader.is_none() {
+                // Anchor with no visible real siblings in this BackdropGroup:
+                // skip frost work completely.
+                material.frost = None;
+                material.fresh = false;
+                continue;
+            }
+            if let Some((_, shared_plan)) = is_group_leader {
+                material.plan = shared_plan;
+            }
             let token = backdrop_tokens[record];
-            let cached = state.frosts.get(&(*view_id, material.record));
-            let below_changed = remade
-                .iter()
-                .any(|&output| record::pixels_overlap(output, region));
-            let unchanged = |cached: &CachedFrost| {
+            let peel_dim = from == 0 && material.window.is_none() && token.is_none();
+            let below_for = |region: [i32; 4], scratch: &mut Vec<usize>| {
+                if all_tokenized {
+                    let below_changed = drawn
+                        .iter()
+                        .any(|entry| entry.remade && record::pixels_overlap(entry.snap.bounds, region));
+                    return (0u64, false, below_changed, 1.0f32);
+                }
+                let (mut damaged, mut below_changed) = (false, false);
+                let (below, dim_scale) = hash_below_region(
+                    &drawn,
+                    |e| &e.snap,
+                    region,
+                    peel_dim,
+                    scratch,
+                    |entry, used_interior| {
+                        if !damaged && !used_interior && entry.tracked {
+                            damaged = damage_reaches(damage, entry.snap.bounds, region);
+                        }
+                        below_changed |= entry.remade;
+                    },
+                );
+                (below, damaged, below_changed, dim_scale)
+            };
+            let cached = group_key
+                .and_then(|(_, gid)| state.frosts.get(&(*view_id, FrostKey::Group(gid))))
+                .or_else(|| state.frosts.get(&(*view_id, FrostKey::Record(material.record))));
+            let is_unchanged = |cached: &CachedFrost, below: u64, damaged: bool| {
                 !cached.stale
                     && match token {
                         Some(_) => cached.backdrop_token == token,
                         None => cached.below == below && !damaged,
                     }
             };
-            // Diagnostic: why a cached frost is made again.
-            remade_why[match cached {
-                Some(_) if below_changed => 0,
-                Some(cached) if cached.plan != material.plan => 1,
-                Some(cached) if !unchanged(cached) => 2 + usize::from(token.is_none()),
-                Some(_) => 4,
-                None => 5,
-            }] += 1;
-            let (frost, kept) = match cached {
-                Some(cached)
-                    if !below_changed && cached.plan == material.plan && unchanged(cached) =>
+            // A cached frost covering a cell-aligned superset of the needed
+            // region (with the same blur kernel and unchanged backdrop under
+            // either the whole cached region or strictly under the current
+            // material's needed region) serves moving/shrinking sheets and
+            // sliding untracked window cards (e.g. Recents) without re-blurring.
+            // Invariant: whenever `saved_below` is `Some((r, ..))`, `below_scratch`
+            // holds the exact `drawn` indices from `collect_below` for `r`.
+            let superset_ok = material.window.is_none() || token.is_none();
+            let mut saved_below: Option<([i32; 4], u64, bool, bool, f32)> = None;
+            let superset_hit = cached.and_then(|cached| {
+                let compatible = cached.plan == material.plan
+                    || (superset_ok && cached.plan.covers(&material.plan));
+                if !compatible {
+                    return None;
+                }
+                let (c_below, c_damaged, c_below_changed, c_dim) =
+                    below_for(cached.plan.region, below_scratch);
+                saved_below = Some((
+                    cached.plan.region,
+                    c_below,
+                    c_damaged,
+                    c_below_changed,
+                    c_dim,
+                ));
+                if !c_below_changed && is_unchanged(cached, c_below, c_damaged) {
+                    return Some((
+                        cached,
+                        cached.below,
+                        Arc::clone(&cached.below_snapshot),
+                        c_dim / cached.dim_scale,
+                    ));
+                }
+                // Subregion-exact superset reuse: if unrelated animations or
+                // damage occurred strictly outside `material.plan.region`
+                // (which already includes full blur kernel margin + refraction
+                // reach), every texel this material reads is still
+                // bit-identical to `cached.frost`.
+                if superset_ok
+                    && token.is_none()
+                    && !cached.stale
+                    && !cached.below_snapshot.is_empty()
                 {
-                    (Arc::clone(&cached.frost), Some(cached.made))
+                    let (sub_below, sub_damaged, sub_changed, sub_dim) =
+                        if material.plan.region == cached.plan.region {
+                            (c_below, c_damaged, c_below_changed, c_dim)
+                        } else {
+                            let res = below_for(material.plan.region, below_scratch);
+                            saved_below =
+                                Some((material.plan.region, res.0, res.1, res.2, res.3));
+                            res
+                        };
+                    let (snap_hash, snap_dim) = hash_below_region(
+                        &cached.below_snapshot,
+                        |s| s,
+                        material.plan.region,
+                        peel_dim,
+                        snap_scratch,
+                        |_, _| {},
+                    );
+                    if !sub_changed && !sub_damaged && sub_below == snap_hash {
+                        let baked = cached.dim_scale * snap_dim;
+                        if baked >= 0.5 {
+                            let (stored_below, stored_snap) = if c_damaged {
+                                (
+                                    c_below ^ 1,
+                                    poison_damaged_snapshot(
+                                        &cached.below_snapshot,
+                                        damage,
+                                        cached.plan.region,
+                                    ),
+                                )
+                            } else {
+                                (cached.below, Arc::clone(&cached.below_snapshot))
+                            };
+                            return Some((cached, stored_below, stored_snap, sub_dim / baked));
+                        }
+                    }
                 }
-                Some(cached) if cached.frost.fits(&material.plan) => {
-                    (Arc::clone(&cached.frost), None)
-                }
-                _ => {
-                    *frosts_allocated += 1;
-                    (Arc::new(Frost::with_room(gpu, material.plan)?), None)
-                }
-            };
-            if kept.is_none() {
-                remade.push(outputs[record]);
-            }
+                None
+            });
+            let (frost, kept, below, snapshot, stored_dim_scale, frost_scale, dirty_why) =
+                if let Some((cached, c_below, c_snapshot, f_scale)) = superset_hit {
+                    remade_why[4] += 1;
+                    material.plan = cached.plan;
+                    (
+                        Arc::clone(&cached.frost),
+                        Some(cached.made),
+                        c_below,
+                        c_snapshot,
+                        cached.dim_scale,
+                        f_scale,
+                        4usize,
+                    )
+                } else {
+                    // When a material with downscaled blur misses only because its
+                    // region moved or grew over a static backdrop, expand the frost
+                    // once to the whole output so the rest of the slide/swipe reuses
+                    // it via the superset path above (subregion snapshots keep it
+                    // immune to unrelated outside animations). Also keep an already
+                    // full-output plan instead of shrinking back to a sliver and
+                    // ping-ponging on the very next frame.
+                    let mut expanded = false;
+                    let full_region = [0, 0, size.0 as i32, size.1 as i32];
+                    if superset_ok
+                        && material.plan.halvings >= 1
+                        && let Some(cached) = cached
+                        && !cached.stale
+                        && cached.plan.same_blur(&material.plan)
+                        && let Some(whole_plan) = material.plan.with_region(full_region, size)
+                        && whole_plan.covers(&material.plan)
+                    {
+                        let keep_full = cached.plan.region == full_region
+                            || (!cached.plan.covers(&material.plan) && {
+                                let (old_below, old_damaged, old_below_changed, _) =
+                                    if let Some((r, b, d, bc, dim)) = saved_below
+                                        && r == cached.plan.region
+                                    {
+                                        (b, d, bc, dim)
+                                    } else {
+                                        let res = below_for(cached.plan.region, below_scratch);
+                                        saved_below = Some((
+                                            cached.plan.region,
+                                            res.0,
+                                            res.1,
+                                            res.2,
+                                            res.3,
+                                        ));
+                                        res
+                                    };
+                                !old_below_changed && is_unchanged(cached, old_below, old_damaged)
+                            });
+                        if keep_full {
+                            material.plan = whole_plan;
+                            expanded = true;
+                        }
+                    }
+                    let (below, damaged, below_changed, cur_dim) =
+                        if let Some((r, b, d, bc, dim)) = saved_below
+                            && r == material.plan.region
+                        {
+                            (b, d, bc, dim)
+                        } else {
+                            below_for(material.plan.region, below_scratch)
+                        };
+                    // Diagnostic: why a cached frost is made again.
+                    let why_idx = match cached {
+                        Some(_) if below_changed => 0,
+                        Some(cached) if expanded || cached.plan != material.plan => 1,
+                        Some(cached) if !is_unchanged(cached, below, damaged) => {
+                            2 + usize::from(token.is_none())
+                        }
+                        Some(_) => 4,
+                        None => 5,
+                    };
+                    remade_why[why_idx] += 1;
+                    let frost = match cached {
+                        Some(cached) if cached.frost.fits(&material.plan) => {
+                            Arc::clone(&cached.frost)
+                        }
+                        _ => {
+                            *frosts_allocated += 1;
+                            Arc::new(Frost::with_room(gpu, material.plan)?)
+                        }
+                    };
+                    let snap: Arc<[DrawnSnap]> = if superset_ok && token.is_none() {
+                        below_scratch.iter().map(|&idx| drawn[idx].snap).collect()
+                    } else {
+                        Arc::default()
+                    };
+                    (frost, None, below, snap, cur_dim, 1.0f32, why_idx)
+                };
             glasses[record].place_frost(&material.plan, frost.last_storage());
+            let fresh = kept.is_none();
+            let cur_glass_hash = if fresh {
+                let mut gh = record::FastHasher::new();
+                glasses[record].hash_into(clips, edges, &mut gh);
+                gh.finish()
+            } else {
+                cached.map_or(0, |c| c.glass_hash)
+            };
+            glasses[record].set_frost_scale(frost_scale);
+            let made = kept.unwrap_or(serial);
+            // Dirty-region isolation: if a cached standalone frost rebuilt only
+            // because a small subset of entries below it changed (and its own
+            // geometry/plan/dim stayed identical), compute the expanded dirty
+            // bounding box so higher frosts whose read region stays strictly
+            // outside that box do not cascade-rebuild.
+            let isolated_dirty = if fresh
+                && dirty_why == 3
+                && material.window.is_none()
+                && !glasses[record].is_anchor()
+                && let Some(prev) = cached
+                && prev.plan == material.plan
+                && prev.glass_hash == cur_glass_hash
+                && (prev.dim_scale - stored_dim_scale).abs() <= 1e-6
+                && !prev.below_snapshot.is_empty()
+                && !snapshot.is_empty()
+            {
+                isolated_dirty_box(
+                    &prev.below_snapshot,
+                    &snapshot,
+                    &material.plan,
+                    outputs[record],
+                )
+                .map(|dirty_box| (prev.made, dirty_box))
+            } else {
+                None
+            };
+            frost_meta[record] = Some(FrostMeta {
+                below_snapshot: snapshot,
+                dim_scale: stored_dim_scale,
+                glass_hash: cur_glass_hash,
+            });
+            if let Some((key, _)) = is_group_leader {
+                shared_resolved.insert(
+                    key,
+                    SharedFrost {
+                        frost: Arc::clone(&frost),
+                        plan: material.plan,
+                        made,
+                        fresh,
+                        leader: material.record,
+                        frost_scale,
+                    },
+                );
+            }
             material.frost = Some(frost);
-            material.fresh = kept.is_none();
+            material.fresh = fresh;
+            material.shared_with_leader = None;
             material.below = below;
-            material.made = kept.unwrap_or(serial);
+            let drawn_made = isolated_dirty.map_or(made, |(prev_made, _)| prev_made);
+            material.made = drawn_made;
+            if glasses[record].is_anchor() {
+                // Frost-only anchor draws no pixels to the target.
+                continue;
+            }
+            if all_tokenized {
+                if fresh {
+                    let bounds = match &material.window {
+                        Some(window) => record::pixels_union(
+                            outputs[record],
+                            draws[window.draw as usize].bounds(size),
+                        ),
+                        None => outputs[record],
+                    };
+                    drawn.push(DrawnEntry {
+                        snap: DrawnSnap {
+                            bounds,
+                            fingerprint: 0,
+                            interior: None,
+                            dim: None,
+                        },
+                        tracked: false,
+                        remade: true,
+                    });
+                }
+                continue;
+            }
             // What the material draws, for the materials above it.
-            let mut fingerprint = DefaultHasher::new();
-            fingerprint.write_u64(material.made);
+            let mut fingerprint = record::FastHasher::new();
+            fingerprint.write_u64(drawn_made);
             glasses[record].hash_into(clips, edges, &mut fingerprint);
             let mut bounds = outputs[record];
-            if let Some(window) = &material.window {
+            let interior = if let Some(window) = &material.window {
                 let draw = &draws[window.draw as usize];
                 fingerprint.write_u64(window.content);
                 fingerprint.write_usize(Arc::as_ptr(&window.look) as usize);
                 fingerprint.write_u8(u8::from(window.nearest));
                 draw.hash_into(clips, edges, &mut fingerprint);
                 bounds = record::pixels_union(bounds, draw.bounds(size));
+                None
+            } else {
+                let glass = &glasses[record];
+                flat_covers[record].map(|rect| {
+                    let mut inner = record::FastHasher::new();
+                    inner.write_u8(2);
+                    glass.hash_flat_interior(drawn_made, &mut inner);
+                    (rect, inner.finish(), from == 0 && glass.is_opaque_flat())
+                })
+            };
+            drawn.push(DrawnEntry {
+                snap: DrawnSnap {
+                    bounds,
+                    fingerprint: fingerprint.finish(),
+                    interior,
+                    dim: None,
+                },
+                tracked: false,
+                remade: fresh && isolated_dirty.is_none(),
+            });
+            if let Some((_, dirty_box)) = isolated_dirty {
+                drawn.push(DrawnEntry {
+                    snap: DrawnSnap {
+                        bounds: dirty_box,
+                        fingerprint: serial,
+                        interior: None,
+                        dim: None,
+                    },
+                    tracked: false,
+                    remade: true,
+                });
             }
-            drawn.push((bounds, fingerprint.finish(), false));
         }
+        shared_resolved.clear();
         Ok(())
     }
 
-    /// Destroys every GL object. Render-thread shutdown, context current.
-    pub fn shutdown(&self, gl: &crate::GlApi, display: &crate::EGLDisplayHandle) {
+    /// Releases all Vulkan composer resources without touching GL/EGL. Used
+    /// during teardown when the raster EGL context was never realized.
+    pub fn shutdown_vulkan(&self) {
         let mut state = lock(&self.state);
         state.staged = None;
+        state.staged_scratch = None;
+        state.retained.clear();
+        state.stage_scratch.clear_handles();
+        state.submit_scratch.clear_handles();
         // Frames wait for their submissions as they drop.
         state.frames.clear();
-        for (_, slice) in state.slices.drain() {
-            destroy_gl(gl, display, &slice);
-        }
+        state.slices.clear();
         state.clients.clear();
         state.uploads.clear();
+        state.merged.clear();
         state.frosts.clear();
         state.shown.clear();
         state.targets.clear();
         state.overlays.clear();
         state.overlay_held.clear();
-        drop(state);
+        state.looks.clear();
+        state.last_gles_fence = None;
+    }
+
+    /// Destroys every Vulkan and GL object. Render-thread shutdown, context current.
+    pub fn shutdown(&self, gl: &crate::GlApi, display: &crate::EGLDisplayHandle) {
+        self.shutdown_vulkan();
         self.shutdown_conversions(gl, display);
     }
 }
 
+fn is_axis_aligned(m: &Matrix3) -> bool {
+    let m = m.0;
+    (m[1] == 0.0 && m[3] == 0.0) || (m[0] == 0.0 && m[4] == 0.0)
+}
+
+/// Maps a scene-space quad `[l, t, r, b]` through an affine `output_from_scene`
+/// matrix to target-pixel bounds `(float_bounds, rounded_out_int_bounds)`.
+fn scene_quad_to_target(m: &Matrix3, q: [f32; 4]) -> ([f32; 4], [i32; 4]) {
+    let m = m.0;
+    let pt = |x: f32, y: f32| (m[0] * x + m[1] * y + m[2], m[3] * x + m[4] * y + m[5]);
+    let c0 = pt(q[0], q[1]);
+    let c1 = pt(q[2], q[1]);
+    let c2 = pt(q[0], q[3]);
+    let c3 = pt(q[2], q[3]);
+    let bf = [
+        c0.0.min(c1.0).min(c2.0).min(c3.0),
+        c0.1.min(c1.1).min(c2.1).min(c3.1),
+        c0.0.max(c1.0).max(c2.0).max(c3.0),
+        c0.1.max(c1.1).max(c2.1).max(c3.1),
+    ];
+    let bi = [
+        bf[0].floor() as i32,
+        bf[1].floor() as i32,
+        bf[2].ceil() as i32,
+        bf[3].ceil() as i32,
+    ];
+    (bf, bi)
+}
+
+/// Target-pixel rectangle strictly covered by an axis-aligned scene-space rect
+/// (`ceil` inside left/top, `floor` inside right/bottom), clamped to `target`.
+fn scene_rect_inner_cover(m: &Matrix3, r: [f32; 4], target: [i32; 4]) -> [i32; 4] {
+    let m = m.0;
+    let r0 = (m[0] * r[0] + m[1] * r[1] + m[2], m[3] * r[0] + m[4] * r[1] + m[5]);
+    let r1 = (m[0] * r[2] + m[1] * r[3] + m[2], m[3] * r[2] + m[4] * r[3] + m[5]);
+    record::pixels_intersect(
+        [
+            r0.0.min(r1.0).ceil() as i32,
+            r0.1.min(r1.1).ceil() as i32,
+            r0.0.max(r1.0).floor() as i32,
+            r0.1.max(r1.1).floor() as i32,
+        ],
+        target,
+    )
+}
+
+/// What each step drew so far in `resolve_frosts`, in paint order: its
+/// snapshot (`bounds`, `fingerprint`, optional flat `interior`, optional
+/// uniform black `dim`), whether content changes are left to `damage`, and
+/// whether it is a material whose frost was remade this frame.
+struct DrawnEntry {
+    snap: DrawnSnap,
+    tracked: bool,
+    remade: bool,
+}
+
+impl DrawnEntry {
+    fn plain(bounds: [i32; 4], fingerprint: u64) -> Self {
+        Self {
+            snap: DrawnSnap {
+                bounds,
+                fingerprint,
+                interior: None,
+                dim: None,
+            },
+            tracked: false,
+            remade: false,
+        }
+    }
+}
+
+/// Selects the slice indices that contribute to `region`, stopping below any
+/// opaque interior overwrite and optionally peeling trailing uniform black dim
+/// scrims (writing indices into `matching` and returning `dim_scale`).
+fn collect_below<T>(
+    entries: &[T],
+    snap_of: impl Fn(&T) -> &DrawnSnap,
+    region: [i32; 4],
+    peel_dim: bool,
+    matching: &mut Vec<usize>,
+) -> f32 {
+    matching.clear();
+    let start = entries
+        .iter()
+        .rposition(|entry| {
+            snap_of(entry)
+                .interior
+                .is_some_and(|(rect, _, opaque)| opaque && record::pixels_contain(rect, region))
+        })
+        .unwrap_or(0);
+    matching.extend(
+        (start..entries.len())
+            .filter(|&i| record::pixels_overlap(snap_of(&entries[i]).bounds, region)),
+    );
+    let mut dim_scale = 1.0f32;
+    if peel_dim {
+        while let Some(&last) = matching.last() {
+            if let Some((d_rect, d_scale)) = snap_of(&entries[last]).dim
+                && record::pixels_contain(d_rect, region)
+                && dim_scale * d_scale >= 0.5
+            {
+                dim_scale *= d_scale;
+                matching.pop();
+            } else {
+                break;
+            }
+        }
+    }
+    dim_scale
+}
+
+/// Hashes the entries contributing to `region`, invoking `on_entry(entry,
+/// used_interior)` for each matching entry. Returns `(hash, dim_scale)`.
+fn hash_below_region<T>(
+    entries: &[T],
+    snap_of: impl Fn(&T) -> &DrawnSnap,
+    region: [i32; 4],
+    peel_dim: bool,
+    scratch: &mut Vec<usize>,
+    mut on_entry: impl FnMut(&T, bool),
+) -> (u64, f32) {
+    let dim_scale = collect_below(entries, &snap_of, region, peel_dim, scratch);
+    let mut h = record::FastHasher::new();
+    for &idx in scratch.iter() {
+        let entry = &entries[idx];
+        let snap = snap_of(entry);
+        let used_interior = if let Some((rect, inner_fp, _)) = snap.interior
+            && record::pixels_contain(rect, region)
+        {
+            h.write_u64(inner_fp);
+            true
+        } else {
+            h.write_u64(snap.fingerprint);
+            false
+        };
+        on_entry(entry, used_interior);
+    }
+    (h.finish(), dim_scale)
+}
+
+/// Pre-scans `steps` for `BackdropGroup` siblings with matching blur parameters
+/// on the same side of any direct-overlay cover (`from`), writing each
+/// eligible group's `(leader_record, shared_plan)` into `out`.
+fn plan_backdrop_groups(
+    steps: &[Step],
+    glasses: &[Glass],
+    backdrop_groups: &[Option<i64>],
+    size: (u32, u32),
+    from: u32,
+    candidates: &mut HashMap<(bool, i64), GroupCandidate>,
+    out: &mut HashMap<(bool, i64), (u32, FrostPlan)>,
+) {
+    out.clear();
+    if !backdrop_groups.iter().any(Option::is_some) {
+        return;
+    }
+    candidates.clear();
+    let mut scan_above = from == 0;
+    for step in steps {
+        match step {
+            Step::Draws(batch) => scan_above |= batch.first + batch.count >= from,
+            Step::Material(material)
+                if material.frozen.is_none() && material.window.is_none() =>
+            {
+                let Some(gid) = backdrop_groups
+                    .get(material.record as usize)
+                    .copied()
+                    .flatten()
+                else {
+                    continue;
+                };
+                let is_real = !glasses[material.record as usize].is_anchor();
+                let key = (scan_above, gid);
+                match candidates.get_mut(&key) {
+                    Some(entry) => {
+                        if material.plan.same_raw_blur(&entry.base_plan) {
+                            if is_real
+                                && (!entry.base_is_real
+                                    || material.plan.levels() > entry.base_plan.levels())
+                            {
+                                entry.base_plan = material.plan;
+                                entry.base_is_real = true;
+                            }
+                            if is_real {
+                                entry.region = Some(entry.region.map_or(
+                                    material.plan.region,
+                                    |prev| record::pixels_union(prev, material.plan.region),
+                                ));
+                                entry.real_count += 1;
+                            } else {
+                                entry.anchor_region = Some(entry.anchor_region.map_or(
+                                    material.plan.region,
+                                    |prev| record::pixels_union(prev, material.plan.region),
+                                ));
+                            }
+                            entry.count += 1;
+                        } else {
+                            entry.compatible = false;
+                        }
+                    }
+                    None => {
+                        candidates.insert(
+                            key,
+                            GroupCandidate {
+                                leader: material.record,
+                                base_plan: material.plan,
+                                base_is_real: is_real,
+                                anchor_region: (!is_real).then_some(material.plan.region),
+                                region: is_real.then_some(material.plan.region),
+                                count: 1,
+                                real_count: usize::from(is_real),
+                                compatible: true,
+                            },
+                        );
+                    }
+                }
+            }
+            Step::Material(_) | Step::Shapes { .. } | Step::TexQuads { .. } => {}
+        }
+    }
+    for (key, candidate) in candidates.drain() {
+        if !candidate.compatible || candidate.count < 2 || candidate.real_count == 0 {
+            continue;
+        }
+        let Some(children) = candidate.region else {
+            continue;
+        };
+        // When a BackdropGroup has a fixed anchor (e.g. Quick Settings
+        // panel), keep its full viewport region stable instead of
+        // growing/shrinking as children slide in and out.
+        let region = candidate
+            .anchor_region
+            .map_or(children, |ar| record::pixels_union(ar, children));
+        if let Some(plan) = candidate.base_plan.with_region(region, size) {
+            out.insert(key, (candidate.leader, plan));
+        }
+    }
+}
+
+/// Records a non-material step's painted footprints into `drawn` for higher
+/// materials' frost fingerprinting in `resolve_frosts`.
+#[allow(clippy::too_many_arguments)]
+fn record_drawn_step(
+    step: &Step,
+    output_from_scene: &Matrix3,
+    axis_aligned: bool,
+    scene_from_target: Option<[[f32; 4]; 3]>,
+    draws: &[Draw],
+    clips: &[ClipRecord],
+    edges: &[[f32; 4]],
+    shapes: &[record::Shape],
+    grad_stops: &[record::GradStop],
+    tex_quads: &[record::TexQuad],
+    size: (u32, u32),
+    from: u32,
+    above: &mut bool,
+    clip_cache: &mut record::ClipHashCache,
+    drawn: &mut Vec<DrawnEntry>,
+) {
+    match step {
+        Step::Draws(batch) => {
+            *above |= batch.first + batch.count >= from;
+            let range = batch.first as usize..(batch.first + batch.count) as usize;
+            for draw in &draws[range] {
+                if draw.hidden() {
+                    continue;
+                }
+                let mut fingerprint = record::FastHasher::new();
+                if !batch.damage_tracked {
+                    fingerprint.write_u64(batch.content);
+                }
+                fingerprint.write_usize(Arc::as_ptr(&batch.look) as usize);
+                fingerprint.write_u8(u8::from(batch.nearest));
+                draw.hash_into_cached(clips, edges, &mut fingerprint, clip_cache);
+                let interior = (!batch.damage_tracked)
+                    .then(|| draw.constant_sample_interior(size))
+                    .flatten()
+                    .map(|rect| {
+                        let mut inner = record::FastHasher::new();
+                        inner.write_u8(1);
+                        inner.write_u64(batch.content);
+                        inner.write_usize(Arc::as_ptr(&batch.look) as usize);
+                        inner.write_u8(u8::from(batch.nearest));
+                        draw.hash_constant_sample(&mut inner);
+                        (rect, inner.finish(), false)
+                    });
+                drawn.push(DrawnEntry {
+                    snap: DrawnSnap {
+                        bounds: draw.bounds(size),
+                        fingerprint: fingerprint.finish(),
+                        interior,
+                        dim: None,
+                    },
+                    tracked: batch.damage_tracked,
+                    remade: false,
+                });
+            }
+        }
+        Step::Shapes { first, count } => {
+            let target = [0, 0, size.0 as i32, size.1 as i32];
+            for sh in &shapes[*first as usize..(*first + *count) as usize] {
+                if sh.quad == [0.0; 4] {
+                    continue;
+                }
+                let mut h = record::FastHasher::new();
+                h.write_u8(2);
+                sh.hash_into_cached(clips, grad_stops, edges, &mut h, clip_cache);
+                // Solid filled rect/rrect (unclipped or axis-aligned clipped)
+                // has a flat constant interior so sliding or resizing backing
+                // sheets do not invalidate frosts sitting strictly inside them.
+                let (max_rx, max_ry) = sh.max_radii();
+                let interior = if axis_aligned
+                    && sh.flags[0] == record::SHAPE_KIND_RRECT
+                    && sh.flags[2] == 0
+                    && sh.params0[0] <= 0.0
+                    && let Some(inner_scene) = record::intersect(
+                        [
+                            sh.rect[0] + max_rx,
+                            sh.rect[1] + max_ry,
+                            sh.rect[2] - max_rx,
+                            sh.rect[3] - max_ry,
+                        ],
+                        sh.quad,
+                    )
+                {
+                    let ([mut tl, mut tt, mut tr, mut tb], _) =
+                        scene_quad_to_target(output_from_scene, inner_scene);
+                    let clip_ok = if sh.flags[1] > 0 {
+                        if let Some(sft) = scene_from_target
+                            && let Some([cl, ct, cr, cb]) = record::shrink_rect_by_clips(
+                                [tl, tt, tr, tb],
+                                &sft,
+                                ClipSpan {
+                                    first: sh.aux[0],
+                                    count: sh.flags[1],
+                                },
+                                clips,
+                                edges,
+                            )
+                        {
+                            (tl, tt, tr, tb) = (cl, ct, cr, cb);
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        true
+                    };
+                    // Preserve exact screen edges when the rect reaches or
+                    // crosses them (no interior AA edge).
+                    let (w, h_px) = (size.0 as i32, size.1 as i32);
+                    let left = if tl <= 0.0 { 0 } else { tl.ceil() as i32 + 1 };
+                    let top = if tt <= 0.0 { 0 } else { tt.ceil() as i32 + 1 };
+                    let right = if tr >= w as f32 { w } else { tr.floor() as i32 - 1 };
+                    let bottom = if tb >= h_px as f32 {
+                        h_px
+                    } else {
+                        tb.floor() as i32 - 1
+                    };
+                    let rect = record::pixels_intersect([left, top, right, bottom], target);
+                    if clip_ok && !record::pixels_empty(rect) {
+                        let mut inner = record::FastHasher::new();
+                        inner.write_u8(3);
+                        for c in sh.color {
+                            inner.write_u32(c.to_bits());
+                        }
+                        inner.write_u32(sh.params0[3].to_bits());
+                        let opaque = from == 0 && sh.effective_alpha() >= 1.0 - 1e-4;
+                        Some((rect, inner.finish(), opaque))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                // Unclipped axis-aligned pure-black translucent fill over an
+                // opaque main target scales target RGB linearly by `(1 - alpha)`
+                // inside its exact covered pixels.
+                let a = sh.effective_alpha().clamp(0.0, 1.0);
+                let dim = if from == 0
+                    && axis_aligned
+                    && sh.is_flat_solid_rect()
+                    && sh.color[0] == 0.0
+                    && sh.color[1] == 0.0
+                    && sh.color[2] == 0.0
+                    && a <= 0.5
+                    && let Some(inner_scene) = record::intersect(sh.rect, sh.quad)
+                {
+                    let rect = scene_rect_inner_cover(output_from_scene, inner_scene, target);
+                    (!record::pixels_empty(rect)).then_some((rect, 1.0 - a))
+                } else {
+                    None
+                };
+                drawn.push(DrawnEntry {
+                    snap: DrawnSnap {
+                        bounds: scene_quad_to_target(output_from_scene, sh.quad).1,
+                        fingerprint: h.finish(),
+                        interior,
+                        dim,
+                    },
+                    tracked: false,
+                    remade: false,
+                });
+            }
+        }
+        Step::TexQuads {
+            nearest,
+            first,
+            count,
+            content,
+            ..
+        } => {
+            for tq in &tex_quads[*first as usize..(*first + *count) as usize] {
+                if tq.quad == [0.0; 4] {
+                    continue;
+                }
+                let mut h = record::FastHasher::new();
+                h.write_u8(3);
+                h.write_u64(*content);
+                h.write_u8(u8::from(*nearest));
+                tq.hash_into_cached(clips, edges, &mut h, clip_cache);
+                drawn.push(DrawnEntry::plain(
+                    scene_quad_to_target(output_from_scene, tq.quad).1,
+                    h.finish(),
+                ));
+            }
+        }
+        Step::Material(_) => {}
+    }
+}
+
+/// Computes the expanded dirty bounding box when a cached standalone frost
+/// rebuilt only because a subset of entries below it changed, so higher frosts
+/// outside that box do not cascade-rebuild.
+fn isolated_dirty_box(
+    old_s: &[DrawnSnap],
+    new_s: &[DrawnSnap],
+    plan: &FrostPlan,
+    output: [i32; 4],
+) -> Option<[i32; 4]> {
+    let same = |a: &DrawnSnap, b: &DrawnSnap| {
+        a.bounds == b.bounds && a.fingerprint == b.fingerprint && a.interior == b.interior
+    };
+    let mut dirty: Option<[i32; 4]> = None;
+    let mut add = |r: [i32; 4]| {
+        dirty = Some(dirty.map_or(r, |acc| record::pixels_union(acc, r)));
+    };
+    if old_s.len() == new_s.len() {
+        for (a, b) in old_s.iter().zip(new_s) {
+            if !same(a, b) {
+                add(a.bounds);
+                add(b.bounds);
+            }
+        }
+    } else {
+        let min_len = old_s.len().min(new_s.len());
+        let pre = (0..min_len)
+            .take_while(|&i| same(&old_s[i], &new_s[i]))
+            .count();
+        let suf = (0..min_len - pre)
+            .take_while(|&i| same(&old_s[old_s.len() - 1 - i], &new_s[new_s.len() - 1 - i]))
+            .count();
+        for a in &old_s[pre..old_s.len() - suf] {
+            add(a.bounds);
+        }
+        for b in &new_s[pre..new_s.len() - suf] {
+            add(b.bounds);
+        }
+    }
+    let d = dirty?;
+    let cell = (1i32 << plan.halvings) as f32;
+    let max_r = plan.radius[0].max(plan.radius[1]);
+    let pad = ((max_r + 2.0) * cell + 96.0).ceil() as i32;
+    let expanded = record::pixels_intersect(
+        [
+            d[0].saturating_sub(pad),
+            d[1].saturating_sub(pad),
+            d[2].saturating_add(pad),
+            d[3].saturating_add(pad),
+        ],
+        output,
+    );
+    (!record::pixels_empty(expanded) && !record::pixels_contain(expanded, output))
+        .then_some(expanded)
+}
+
 /// Storage for a slice extent the pool cannot serve: the next step of a
-/// ladder of multiples of 64 about a fifth apart (…, 1408, 1728, 2112, 2560,
-/// 3072, …), at most 16384.
+/// ladder of multiples of 64 about a fifth apart (..., 1408, 1728, 2112, 2560,
+/// 3072, ...), at most 16384.
 fn slice_step(extent: u32) -> u32 {
     let mut step: u32 = 64;
     while step < extent {
@@ -1867,21 +4282,109 @@ fn slice_step(extent: u32) -> u32 {
     step.min(16384)
 }
 
-fn destroy_gl(gl: &crate::GlApi, display: &crate::EGLDisplayHandle, slice: &Slice) {
-    if slice.egl_image == 0 {
-        return;
+/// Output target cap `(cap_w, cap_h)` for a fresh slice of `(width, height)`
+/// given the largest imported target `(max_w, max_h)`. Matches rotated
+/// full-viewport slices `(max_h, max_w)` as well as upright `(max_w, max_h)`.
+fn slice_target_cap(width: u32, height: u32, max_target: (u32, u32)) -> (u32, u32) {
+    if width <= max_target.0 && height <= max_target.1 {
+        max_target
+    } else if width <= max_target.1 && height <= max_target.0 {
+        (max_target.1, max_target.0)
+    } else {
+        max_target
     }
-    // SAFETY: the raster context is current; the engine no longer uses the
-    // texture (drop_engine_ref) and GL keeps storage alive for its own queued
-    // commands.
-    unsafe {
-        if slice.gl_texture != 0 {
-            (gl.delete_textures)(1, &slice.gl_texture);
+}
+
+/// Storage for a slice extent the pool cannot serve: steps up the `slice_step`
+/// ladder for growing slices, capped at `target_extent.next_multiple_of(64)`
+/// when `extent <= target_extent` so full-viewport slices do not overshoot the
+/// display into the next ladder rung.
+fn slice_extent(extent: u32, target_extent: u32) -> u32 {
+    let stepped = slice_step(extent);
+    if target_extent > 0 && extent <= target_extent {
+        let cap = target_extent.min(16384).next_multiple_of(64);
+        stepped.min(cap)
+    } else {
+        stepped
+    }
+}
+
+/// Marks `dropped` slices as no longer referenced by the engine and removes
+/// every finished, unreferenced, unstaged slice with no external `Arc` holders
+/// so the caller can return its storage to `SlicePool` after dropping `state`.
+fn retire_slices<I>(
+    slices: &mut HashMap<u64, Slice<I>>,
+    dropped: Vec<SliceKey>,
+    staged_slices: &[SliceKey],
+    completed: u64,
+    scratch: &mut Vec<u64>,
+) -> Vec<Arc<I>> {
+    for key in dropped {
+        if let Some(slice) = slices.get_mut(&key.allocation) {
+            slice.engine_ref = false;
         }
-        smithay::backend::egl::ffi::egl::DestroyImageKHR(
-            display.handle,
-            slice.egl_image as *const std::ffi::c_void,
-        );
+    }
+    scratch.clear();
+    scratch.extend(
+        slices
+            .iter()
+            .filter(|(allocation, slice)| {
+                !slice.engine_ref
+                    && slice.last_serial <= completed
+                    && !staged_slices
+                        .iter()
+                        .any(|key| key.allocation == **allocation)
+                    && Arc::strong_count(&slice.image) == 1
+            })
+            .map(|(allocation, _)| *allocation),
+    );
+    let mut retired = Vec::with_capacity(scratch.len());
+    for allocation in scratch.drain(..) {
+        if let Some(slice) = slices.remove(&allocation) {
+            retired.push(slice.image);
+        }
+    }
+    retired
+}
+
+/// Sentinel fingerprint marking a damaged sub-region of a cached superset frost
+/// whose texels outside the currently sampled subregion are no longer valid.
+const DAMAGED_SNAPSHOT_FINGERPRINT: u64 = u64::MAX;
+
+/// Appends poison entries for each `damage` rect overlapping `cached_region`
+/// so a subsequent frame cannot reuse stale texels if the material later
+/// moves into the damaged area after damage clears.
+fn poison_damaged_snapshot(
+    snapshot: &Arc<[DrawnSnap]>,
+    damage: &[[i32; 4]],
+    cached_region: [i32; 4],
+) -> Arc<[DrawnSnap]> {
+    let mut next: Option<Vec<DrawnSnap>> = None;
+    for &rect in damage {
+        let clipped = record::pixels_intersect(rect, cached_region);
+        if record::pixels_empty(clipped) {
+            continue;
+        }
+        let current = next.as_deref().unwrap_or(snapshot);
+        if current.iter().any(|entry| {
+            entry.fingerprint == DAMAGED_SNAPSHOT_FINGERPRINT
+                && entry.interior.is_none()
+                && entry.dim.is_none()
+                && record::pixels_contain(entry.bounds, clipped)
+        }) {
+            continue;
+        }
+        next.get_or_insert_with(|| snapshot.to_vec())
+            .push(DrawnSnap {
+                bounds: clipped,
+                fingerprint: DAMAGED_SNAPSHOT_FINGERPRINT,
+                interior: None,
+                dim: None,
+            });
+    }
+    match next {
+        Some(vec) => Arc::from(vec),
+        None => Arc::clone(snapshot),
     }
 }
 
@@ -1931,21 +4434,54 @@ impl Client {
         matches!(self, Self::Image { .. })
     }
 
+    /// Native Vulkan color grade this client requires when sampled directly.
+    /// `Client::Converted` was already graded by GLES.
+    fn color_grade(&self) -> record::ClientGrade {
+        match self {
+            Self::Image { sampled, look, .. } => {
+                let color = sampled.source.color();
+                let transform = color.as_deref().and_then(|color| {
+                    color.transform(denial_color::output_color::scene_encoding())
+                });
+                let alpha = color
+                    .as_deref()
+                    .map_or_else(Default::default, |color| color.alpha);
+                record::ClientGrade::from_parts(transform, alpha, look.is_some())
+            }
+            Self::Merged { look, .. } => record::ClientGrade::from_parts(
+                None,
+                denial_color::color_space::AlphaMode::PremultipliedElectrical,
+                look.is_some(),
+            ),
+            Self::Missing | Self::Omitted(_) | Self::Converted { .. } => record::ClientGrade::None,
+        }
+    }
+
     /// What the client's image holds: equal values, equal pixels.
     fn content(&self) -> u64 {
-        let mut content = DefaultHasher::new();
+        let mut content = record::FastHasher::new();
         match self {
             Self::Missing | Self::Omitted(_) => {}
-            Self::Image { sampled, .. } | Self::Converted { sampled, .. } => {
+            Self::Image { sampled, look, .. } => {
+                sampled.hash_content(&mut content);
+                self.color_grade().hash_into(&mut content);
+                if let Some(look) = look {
+                    content.write_usize(Arc::as_ptr(look) as usize);
+                }
+            }
+            Self::Converted { sampled, .. } => {
                 sampled.hash_content(&mut content);
             }
-            Self::Merged { merged, .. } => {
+            Self::Merged { merged, look, .. } => {
                 for layer in &merged.layers {
                     layer.sampled.hash_content(&mut content);
                     let values = layer.quad.iter().chain(layer.uv.iter().flatten());
                     for value in values.chain(&layer.limits).chain([&layer.opacity]) {
                         content.write_u32(value.to_bits());
                     }
+                }
+                if let Some(look) = look {
+                    content.write_usize(Arc::as_ptr(look) as usize);
                 }
             }
         }
@@ -1986,6 +4522,7 @@ struct ResolvedClient {
     size: (u32, u32),
     placement: Placement,
     look: Option<Arc<Lut>>,
+    grade: record::ClientGrade,
     /// Its pixels hide what lies under them.
     opaque: bool,
     /// A native window drawn from its layers: their images and where each
@@ -2350,15 +4887,21 @@ impl SceneComposer {
         frame: &crate::ShmTextureFrame,
     ) -> Result<Arc<Image>, Decline> {
         let size = (frame.width(), frame.height());
+        let format = frame.format();
         if state
             .uploads
             .get(&texture_id)
-            .is_none_or(|import| import.image.size != size)
+            .is_none_or(|import| {
+                import.image.size != size || !import.image.matches_shm_format(format)
+            })
         {
-            let image = self.gpu.upload_image(size).map_err(|error| {
-                tracing::warn!(%error, "SHM client stays on GLES composition");
-                "SHM image"
-            })?;
+            let image = self
+                .gpu
+                .upload_image_with_format(size, format)
+                .map_err(|error| {
+                    tracing::warn!(%error, "SHM client stays on GLES composition");
+                    "SHM image"
+                })?;
             state.uploads.insert(
                 texture_id,
                 ShmImport {
@@ -2397,17 +4940,20 @@ impl SceneComposer {
         &self,
         state: &mut State,
         staged: &mut Staged,
+        merge_keys: &mut Vec<MergeKey>,
         client: Client,
         resolve: &mut dyn Resolve,
     ) -> Result<Option<ResolvedClient>, Decline> {
         let declared_opaque = client.declared_opaque();
-        let whole = |image: Arc<Image>, placement, look| {
+        let grade = client.color_grade();
+        let whole = |image: Arc<Image>, placement, look, grade| {
             Some(ResolvedClient {
                 size: image.size,
                 opaque: image.opaque || declared_opaque,
                 image,
                 placement,
                 look,
+                grade,
                 layers: None,
             })
         };
@@ -2422,14 +4968,14 @@ impl SceneComposer {
                 match self.client_image(state, &mut staged.uploads, &sampled, resolve, true)? {
                     Resolved::Read(image) => {
                         staged.clients.push(sampled);
-                        Ok(whole(image, placement, look))
+                        Ok(whole(image, placement, look, grade))
                     }
                     // GLES read it; the pool holds the buffer until a
                     // present follows that read.
                     Resolved::Copied(image) => {
                         staged.converted += 1;
                         staged.credits.push(sampled);
-                        Ok(whole(image, placement, look))
+                        Ok(whole(image, placement, look, grade))
                     }
                     Resolved::Unreadable => {
                         staged.omitted.push(sampled);
@@ -2450,7 +4996,7 @@ impl SceneComposer {
                 resolved_once(staged, &sampled)?;
                 staged.converted += 1;
                 staged.credits.push(sampled);
-                Ok(whole(image, placement, None))
+                Ok(whole(image, placement, None, record::ClientGrade::None))
             }
             Client::Merged {
                 placement,
@@ -2459,18 +5005,46 @@ impl SceneComposer {
             } => {
                 if self.gpu.layered() && merged.layerable(&placement) {
                     return self
-                        .layered_client(state, staged, merged, placement, look, resolve)
+                        .layered_client(state, staged, merged, placement, look, grade, resolve)
                         .map(Some);
                 }
-                let image = self.merged_image(state, staged, merged, resolve)?;
-                Ok(whole(image, placement, look))
+                let image = self.merged_image(state, staged, merge_keys, merged, resolve)?;
+                Ok(whole(image, placement, look, grade))
             }
         }
+    }
+
+    /// Resolves one native window layer's buffer, crediting it to `staged`,
+    /// and returns `(image, opaque)`.
+    fn resolve_layer_image(
+        &self,
+        state: &mut State,
+        staged: &mut Staged,
+        sampled: SampledClient,
+        resolve: &mut dyn Resolve,
+    ) -> Result<(Arc<Image>, bool), Decline> {
+        resolved_once(staged, &sampled)?;
+        let (image, copied) =
+            match self.client_image(state, &mut staged.uploads, &sampled, resolve, false)? {
+                Resolved::Read(image) => (image, false),
+                Resolved::Copied(image) => (image, true),
+                // GLES cannot read it either and leaves the window to its surfaces.
+                Resolved::Unreadable => return Err("native window input GLES cannot read"),
+            };
+        let opaque = image.opaque || sampled.source.opaque();
+        if copied {
+            staged.converted += 1;
+            staged.credits.push(sampled);
+        } else {
+            staged.clients.push(sampled);
+        }
+        Ok((image, opaque))
     }
 
     /// A native window drawn from its layers: each layer's own image, which
     /// one draw samples where a merged image would hold it. Nothing is
     /// copied.
+    #[allow(clippy::too_many_arguments)]
     fn layered_client(
         &self,
         state: &mut State,
@@ -2478,6 +5052,7 @@ impl SceneComposer {
         merged: MergedClient,
         placement: Placement,
         look: Option<Arc<Lut>>,
+        grade: record::ClientGrade,
         resolve: &mut dyn Resolve,
     ) -> Result<ResolvedClient, Decline> {
         // A merged image of the window is not shown again.
@@ -2501,35 +5076,17 @@ impl SceneComposer {
         let mut layers = Vec::with_capacity(merged.layers.len());
         let mut opaque = false;
         for layer in merged.layers {
-            resolved_once(staged, &layer.sampled)?;
-            let (image, copied) = match self.client_image(
-                state,
-                &mut staged.uploads,
-                &layer.sampled,
-                resolve,
-                false,
-            )? {
-                Resolved::Read(image) => (image, false),
-                Resolved::Copied(image) => (image, true),
-                // As the merge: GLES cannot read it either and leaves
-                // the window to its surfaces.
-                Resolved::Unreadable => return Err("native window input GLES cannot read"),
-            };
+            let (image, layer_opaque) =
+                self.resolve_layer_image(state, staged, layer.sampled, resolve)?;
             let placed = record::Layer {
                 quad: layer.quad,
                 uv: layer.uv,
                 limits: layer.limits,
                 opacity: layer.opacity,
             };
-            opaque |= (image.opaque || layer.sampled.source.opaque()) && placed.fills(merged.size);
+            opaque |= layer_opaque && placed.fills(merged.size);
             images.push(image);
             layers.push(placed);
-            if copied {
-                staged.converted += 1;
-                staged.credits.push(layer.sampled);
-            } else {
-                staged.clients.push(layer.sampled);
-            }
         }
         staged.credits.extend(merged.unseen);
         staged.layered += 1;
@@ -2539,6 +5096,7 @@ impl SceneComposer {
             size: merged.size,
             placement,
             look,
+            grade,
             opaque,
             layers: Some((images, layers)),
         })
@@ -2550,17 +5108,25 @@ impl SceneComposer {
         &self,
         state: &mut State,
         staged: &mut Staged,
+        keys: &mut Vec<MergeKey>,
         merged: MergedClient,
         resolve: &mut dyn Resolve,
     ) -> Result<Arc<Image>, Decline> {
-        let keys: Vec<MergeKey> = merged.layers.iter().map(MergeKey::new).collect();
+        keys.clear();
+        keys.extend(merged.layers.iter().map(MergeKey::new));
         // Shown twice in one frame: the first resolution stands.
         if let Some(window) = staged
             .merged_windows
             .iter()
             .find(|window| window.texture_id == merged.texture_id)
         {
-            if window.keys != keys || window.image.size != merged.size {
+            let prev_keys = window.keys.as_deref().or_else(|| {
+                state
+                    .merged
+                    .get(&merged.texture_id)
+                    .and_then(|(_, held)| held.as_deref())
+            });
+            if prev_keys != Some(keys.as_slice()) || window.image.size != merged.size {
                 return Err("texture changed while staging");
             }
             return Ok(Arc::clone(&window.image));
@@ -2569,32 +5135,18 @@ impl SceneComposer {
             .merged
             .get(&merged.texture_id)
             .filter(|(image, _)| image.size == merged.size);
-        if let Some((image, Some(held))) = cached
-            && *held == keys
-        {
-            let image = Arc::clone(image);
-            staged
-                .credits
-                .extend(merged.layers.into_iter().map(|layer| layer.sampled));
-            staged.credits.extend(merged.unseen);
-            staged.merges_reused += 1;
-            staged.merged_windows.push(MergedWindow {
-                texture_id: merged.texture_id,
-                keys,
-                image: Arc::clone(&image),
-                drawn: false,
-            });
-            return Ok(image);
-        }
-        // What changed since the image was last drawn, when only its
-        // layers' buffers did: the rest of the image stays.
-        let area = match cached {
-            Some((image, Some(held))) => changed_area(held, &keys, &merged.layers, image.size),
-            _ => None,
+        let (reused, area) = match cached {
+            Some((image, Some(held))) if held.as_slice() == keys.as_slice() => {
+                (Some((Arc::clone(image), false)), None)
+            }
+            Some((image, Some(held))) => match changed_area(held, keys, &merged.layers, image.size)
+            {
+                Some(None) => (Some((Arc::clone(image), true)), None),
+                other => (None, other.flatten()),
+            },
+            _ => (None, None),
         };
-        if let Some(None) = area {
-            // Nothing that shows changed.
-            let image = Arc::clone(&cached.expect("changed from a drawn image").0);
+        if let Some((image, drawn)) = reused {
             staged
                 .credits
                 .extend(merged.layers.into_iter().map(|layer| layer.sampled));
@@ -2602,13 +5154,12 @@ impl SceneComposer {
             staged.merges_reused += 1;
             staged.merged_windows.push(MergedWindow {
                 texture_id: merged.texture_id,
-                keys,
+                keys: drawn.then(|| keys.clone()),
                 image: Arc::clone(&image),
-                drawn: true,
+                drawn,
             });
             return Ok(image);
         }
-        let area = area.flatten();
         let image = match cached {
             Some((image, _)) => Arc::clone(image),
             None => {
@@ -2637,20 +5188,7 @@ impl SceneComposer {
         );
         let mut batches: Vec<Batch> = Vec::with_capacity(merged.layers.len());
         for layer in merged.layers {
-            resolved_once(staged, &layer.sampled)?;
-            let (input, copied) = match self.client_image(
-                state,
-                &mut staged.uploads,
-                &layer.sampled,
-                resolve,
-                false,
-            )? {
-                Resolved::Read(image) => (image, false),
-                Resolved::Copied(image) => (image, true),
-                // The GLES merge cannot read it either and leaves the
-                // window to its surfaces.
-                Resolved::Unreadable => return Err("native window input GLES cannot read"),
-            };
+            let (input, _) = self.resolve_layer_image(state, staged, layer.sampled, resolve)?;
             let draw = record::merged_layer(
                 merged.size,
                 layer.quad,
@@ -2674,12 +5212,6 @@ impl SceneComposer {
                     layers: None,
                 }),
             }
-            if copied {
-                staged.converted += 1;
-                staged.credits.push(layer.sampled);
-            } else {
-                staged.clients.push(layer.sampled);
-            }
         }
         staged.credits.extend(merged.unseen);
         staged.merges.push(Merge {
@@ -2690,17 +5222,21 @@ impl SceneComposer {
         // The cache takes the image once a submission drew it.
         staged.merged_windows.push(MergedWindow {
             texture_id: merged.texture_id,
-            keys,
+            keys: Some(keys.clone()),
             image: Arc::clone(&image),
             drawn: true,
         });
         Ok(image)
     }
 
-    /// The image for a client's look; the stand-in for none.
+    /// The image for a client's look; the stand-in for none. New looks are
+    /// allocated without blocking and uploaded inside this frame's command
+    /// buffer (`staged.look_uploads`), then committed to `state.looks` once
+    /// the submission succeeds.
     fn look_image(
         &self,
-        state: &mut State,
+        state: &State,
+        staged: &mut Staged,
         look: Option<&Arc<Lut>>,
     ) -> Result<Arc<Image>, Decline> {
         let Some(look) = look else {
@@ -2709,16 +5245,23 @@ impl SceneComposer {
         if let Some((_, image)) = state
             .looks
             .iter()
+            .chain(staged.pending_looks.iter())
             .find(|(held, _)| std::ptr::eq(held.as_ptr(), Arc::as_ptr(look)))
         {
             return Ok(Arc::clone(image));
         }
         let size = u32::try_from(look.size).map_err(|_| "app look size")?;
-        let image = self.gpu.look_image(size, &look.texels).map_err(|error| {
-            tracing::warn!(%error, "app look stays on GLES composition");
-            "app look upload"
-        })?;
-        state.looks.push((Arc::downgrade(look), Arc::clone(&image)));
+        let (image, upload) = self
+            .gpu
+            .look_image_staged(size, &look.texels)
+            .map_err(|error| {
+                tracing::warn!(%error, "app look stays on GLES composition");
+                "app look upload"
+            })?;
+        staged.look_uploads.push(upload);
+        staged
+            .pending_looks
+            .push((Arc::downgrade(look), Arc::clone(&image)));
         Ok(image)
     }
 
@@ -2738,6 +5281,8 @@ impl SceneComposer {
             return Err("stale ticket");
         }
         let mut scene = std::mem::take(&mut state.scratch);
+        let mut staged = state.staged_scratch.take().unwrap_or_default();
+        let mut stage_scratch = std::mem::take(&mut state.stage_scratch);
         // Looks that are gone; frames in flight keep their images.
         state.looks.retain(|(look, _)| look.strong_count() > 0);
         let result = (|| {
@@ -2750,41 +5295,17 @@ impl SceneComposer {
                 .output_from_scene
                 .inverse()
                 .ok_or("output transform")?;
-            let mut staged = Staged {
-                view_id: scene.view_id,
-                output_from_scene: scene.output_from_scene,
-                scene_revision: scene.revision,
-                draws: Vec::with_capacity(scene.entries.len() + scene.blits.len()),
-                glasses: Vec::new(),
-                clips: Vec::new(),
-                edges: scene.path_edges.clone(),
-                steps: Vec::new(),
-                backdrop_tokens: Vec::new(),
-                engine_tokens: Vec::new(),
-                outputs: Vec::new(),
-                remade_why: [0; 6],
-                frosts_allocated: 0,
-                slices: Vec::new(),
-                slices_rewritten: scene.rewritten.len() as u32,
-                clients: Vec::new(),
-                credits: Vec::new(),
-                omitted: Vec::new(),
-                uploads: Vec::new(),
-                merges: Vec::new(),
-                merged_windows: Vec::new(),
-                merges_reused: 0,
-                layered: 0,
-                converted: 0,
-                covers: Vec::new(),
-                culled_draws: 0,
-                culled_materials: 0,
-                split_draws: 0,
-                client_draws: Vec::new(),
-                shown_textures: Vec::new(),
-                hidden_textures: Vec::new(),
-                full_cover: None,
-                direct: None,
-            };
+            let [direct_ndc0, direct_ndc1, _] = record::rows(&ndc_from_scene);
+            staged.clear();
+            staged.view_id = scene.view_id;
+            staged.output_from_scene = scene.output_from_scene;
+            staged.scene_revision = scene.revision;
+            staged
+                .draws
+                .reserve(scene.entries.len() + scene.blits.len());
+            staged.edges.extend_from_slice(&scene.path_edges);
+            staged.direct_ndc = [direct_ndc0, direct_ndc1];
+            staged.slices_rewritten = scene.rewritten.len() as u32;
             let observing =
                 denial_core::environment::planes() != denial_core::environment::Planes::Off;
             let mut observer = plane_candidates::Observer::default();
@@ -2829,18 +5350,24 @@ impl SceneComposer {
             let slack = screen.map_or(0.0, |screen| {
                 (screen[2] - screen[0]) / width.max(1) as f32 / 64.0
             });
-            let mut reduced = Vec::new();
-            let mut last_clips = ClipSpan::default();
-            let mut reduce = |range: std::ops::Range<usize>, records: &mut Vec<ClipRecord>| {
-                record::reduce_clips(&scene.clips[range], screen, slack, &mut reduced);
-                last_clips = record::intern_clips(&reduced, last_clips, records);
-                last_clips
-            };
-            // Open materials, innermost last: the clips and opacity of the
-            // slices they contain. Cuts inside carry the material's mutators
-            // in their own.
-            let mut open: Vec<(ClipSpan, f32)> = Vec::new();
-            for entry in &scene.entries {
+            {
+                let StageScratch {
+                    reduced,
+                    open,
+                    strip_clips,
+                    merge_keys,
+                    direct: direct_scratch,
+                    ..
+                } = &mut stage_scratch;
+                reduced.clear();
+                open.clear();
+                let mut last_clips = ClipSpan::default();
+                let mut reduce = |range: std::ops::Range<usize>, records: &mut Vec<ClipRecord>| {
+                    record::reduce_clips(&scene.clips[range], screen, slack, reduced);
+                    last_clips = record::intern_clips(reduced, last_clips, records);
+                    last_clips
+                };
+                for entry in &scene.entries {
                 match entry {
                     SceneEntry::Slice {
                         key,
@@ -2882,6 +5409,15 @@ impl SceneComposer {
                             );
                         }
                     }
+                    SceneEntry::Direct(ranges) => {
+                        self.stage_direct(
+                            &scene,
+                            &mut staged,
+                            direct_scratch,
+                            open.last().copied(),
+                            ranges,
+                        )?;
+                    }
                     SceneEntry::Texture {
                         texture_id,
                         bounds,
@@ -2889,18 +5425,41 @@ impl SceneComposer {
                     } => {
                         let clips = reduce(local.clips.clone(), &mut staged.clips);
                         let client = resolve.client(*texture_id, *bounds)?;
+                        if matches!(client, Client::Missing) {
+                            staged.has_missing_client = true;
+                        }
+                        let image_spec = match &client {
+                            Client::Image { sampled, look, .. } => Some((
+                                sampled.texture_id,
+                                sampled.generation,
+                                Backing::of(&sampled.source),
+                                look.as_ref().map(Arc::downgrade),
+                            )),
+                            _ => None,
+                        };
                         let content = client.content();
                         let tracked = client.damage_tracked();
-                        let plane = observing
+                        let has_grade = !client.color_grade().is_none();
+                        let plane = (observing && !has_grade)
                             .then(|| plane_candidates::source(&client))
                             .flatten();
-                        let Some(mut client) =
-                            self.resolved_image(&mut state, &mut staged, client, resolve)?
+                        let prev_converted = staged.converted;
+                        let Some(mut client) = self.resolved_image(
+                            &mut state,
+                            &mut staged,
+                            merge_keys,
+                            client,
+                            resolve,
+                        )?
                         else {
                             continue;
                         };
                         let opaque = client.opaque;
-                        let look_image = self.look_image(&mut state, client.look.as_ref())?;
+                        let client_size = client.size;
+                        let client_placement = client.placement;
+                        let client_grade = client.grade;
+                        let look_image =
+                            self.look_image(&state, &mut staged, client.look.as_ref())?;
                         let mut draw = record::texture(
                             local,
                             clips,
@@ -2909,7 +5468,7 @@ impl SceneComposer {
                             client.size,
                         )
                         .ok_or("texture transform")?
-                        .with_look(client.look.is_some());
+                        .with_grade(client.grade, &mut staged.grades);
                         let layers = client.layer(&mut draw, &mut staged.draws)?;
                         let image = client.image;
                         let cover = staged.note_cover(&draw, (width, height), || {
@@ -2931,20 +5490,14 @@ impl SceneComposer {
                         // Diagnostic: the first few clips that keep a client over
                         // the whole output from covering it.
                         if staged.full_cover == Some(Some("clipped")) {
-                            static SEEN: std::sync::atomic::AtomicU32 =
-                                std::sync::atomic::AtomicU32::new(0);
-                            if SEEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 6 {
-                                info!(
-                                    texture_id,
-                                    clips = ?&scene.clips[local.clips.clone()],
-                                    screen = ?record::screen_in_scene(&scene.output_from_scene, (width, height)),
-                                    output_from_scene = ?scene.output_from_scene,
-                                    scene_from_local = ?local.scene_from_local,
-                                    bounds = ?bounds,
-                                    placement = ?client.placement,
-                                    "a clipped client over the whole output"
-                                );
-                            }
+                            log_clipped_cover(
+                                "texture",
+                                *texture_id,
+                                &scene,
+                                local,
+                                (width, height),
+                                bounds,
+                            );
                         }
                         let index = staged.draws.len() as u32;
                         staged
@@ -2954,6 +5507,31 @@ impl SceneComposer {
                             for cover in draw.opaque(None, (width, height)).into_iter().flatten() {
                                 staged.covers.push((index, cover));
                             }
+                            if layers.is_none() {
+                                draw = draw.with_opaque_client(true);
+                            }
+                        }
+                        if layers.is_none()
+                            && staged.converted == prev_converted
+                            && let Some((sampled_texture_id, generation, backing, look)) =
+                                image_spec
+                        {
+                            staged.tracked_clients.push(TrackedClientSpec {
+                                scene_texture_id: *texture_id,
+                                sampled_texture_id,
+                                bounds: *bounds,
+                                target_bounds: draw.bounds((width, height)),
+                                draw_index: index,
+                                image_ptr: Arc::as_ptr(&image) as usize,
+                                size: client_size,
+                                placement: client_placement,
+                                opaque,
+                                ycbcr: image.ycbcr.is_some(),
+                                grade: client_grade,
+                                look,
+                                generation,
+                                backing,
+                            });
                         }
                         let tracked = tracked && layers.is_none();
                         push(
@@ -2978,15 +5556,38 @@ impl SceneComposer {
                     } => {
                         let clips = reduce(local.clips.clone(), &mut staged.clips);
                         let client = resolve.client(*texture_id, *texture_bounds)?;
+                        if matches!(client, Client::Missing) {
+                            staged.has_missing_client = true;
+                        }
+                        let image_spec = match &client {
+                            Client::Image { sampled, look, .. } => Some((
+                                sampled.texture_id,
+                                sampled.generation,
+                                Backing::of(&sampled.source),
+                                look.as_ref().map(Arc::downgrade),
+                            )),
+                            _ => None,
+                        };
                         let content = client.content();
                         let tracked = client.damage_tracked();
-                        let plane = observing
+                        let has_grade = !client.color_grade().is_none();
+                        let plane = (observing && !has_grade)
                             .then(|| plane_candidates::source(&client))
                             .flatten();
-                        let mut client =
-                            self.resolved_image(&mut state, &mut staged, client, resolve)?;
+                        let prev_converted = staged.converted;
+                        let mut client = self.resolved_image(
+                            &mut state,
+                            &mut staged,
+                            merge_keys,
+                            client,
+                            resolve,
+                        )?;
                         let look = client.as_mut().and_then(|client| client.look.take());
-                        let look_image = self.look_image(&mut state, look.as_ref())?;
+                        let grade = client
+                            .as_ref()
+                            .map_or(record::ClientGrade::None, |client| client.grade);
+                        let client_size = client.as_ref().map(|client| client.size);
+                        let look_image = self.look_image(&state, &mut staged, look.as_ref())?;
                         let mut draw = record::window(
                             local,
                             clips,
@@ -2999,7 +5600,7 @@ impl SceneComposer {
                                 .map(|client| (&client.placement, client.size)),
                         )
                         .ok_or("window transform")?
-                        .with_look(look.is_some());
+                        .with_grade(grade, &mut staged.grades);
                         let layers = match &mut client {
                             Some(client) => client.layer(&mut draw, &mut staged.draws)?,
                             None => None,
@@ -3039,6 +5640,16 @@ impl SceneComposer {
                                 .then(|| record::window_surface(texture_transform, placement))
                                 .flatten()
                         });
+                        // An opaque client covering the whole window content at
+                        // full surface_opacity never enters window_glass.frag's
+                        // frost branch, so skip the material and its frost pass.
+                        let behind = if layers.is_none()
+                            && surface.is_some_and(|surf| draw.opaque_covers_window_content(surf))
+                        {
+                            None
+                        } else {
+                            behind
+                        };
                         let cover =
                             staged.note_cover(&draw, (width, height), || match (&image, &behind) {
                                 (None, _) => Some("window without a client image"),
@@ -3067,26 +5678,44 @@ impl SceneComposer {
                         }
                         // Diagnostic, as for textures.
                         if staged.full_cover == Some(Some("clipped")) {
-                            static SEEN: std::sync::atomic::AtomicU32 =
-                                std::sync::atomic::AtomicU32::new(0);
-                            if SEEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 6 {
-                                info!(
-                                    texture_id,
-                                    clips = ?&scene.clips[local.clips.clone()],
-                                    screen = ?record::screen_in_scene(&scene.output_from_scene, (width, height)),
-                                    output_from_scene = ?scene.output_from_scene,
-                                    scene_from_local = ?local.scene_from_local,
-                                    bounds = ?style.bounds,
-                                    content = ?style.content_bounds,
-                                    "a clipped window over the whole output"
-                                );
-                            }
+                            log_clipped_cover(
+                                "window",
+                                *texture_id,
+                                &scene,
+                                local,
+                                (width, height),
+                                &style.bounds,
+                            );
                         }
-                        if image.is_some() {
+                        let draw_index = staged.draws.len() as u32;
+                        if let Some((img, placement)) = &image {
                             staged.client_draws.push((
                                 crate::native_window::surface_texture(*texture_id),
-                                staged.draws.len() as u32,
+                                draw_index,
                             ));
+                            if layers.is_none()
+                                && staged.converted == prev_converted
+                                && let Some(size) = client_size
+                                && let Some((sampled_texture_id, generation, backing, look_weak)) =
+                                    image_spec
+                            {
+                                staged.tracked_clients.push(TrackedClientSpec {
+                                    scene_texture_id: *texture_id,
+                                    sampled_texture_id,
+                                    bounds: *texture_bounds,
+                                    target_bounds: draw.bounds((width, height)),
+                                    draw_index,
+                                    image_ptr: Arc::as_ptr(img) as usize,
+                                    size,
+                                    placement: *placement,
+                                    opaque,
+                                    ycbcr: img.ycbcr.is_some(),
+                                    grade,
+                                    look: look_weak,
+                                    generation,
+                                    backing,
+                                });
+                            }
                         }
                         let Some((material, behind)) = behind else {
                             if surface.is_some() {
@@ -3095,6 +5724,9 @@ impl SceneComposer {
                                     draw.opaque(surface, (width, height)).into_iter().flatten()
                                 {
                                     staged.covers.push((index, cover));
+                                }
+                                if layers.is_none() {
+                                    draw = draw.with_opaque_client(true);
                                 }
                             }
                             let tracked = tracked && layers.is_none();
@@ -3115,29 +5747,21 @@ impl SceneComposer {
                         let record = staged.glasses.len() as u32;
                         let index = staged.draws.len() as u32;
                         staged.draws.push(draw.with_glass(record));
-                        staged.glasses.push(behind.glass);
-                        staged
-                            .backdrop_tokens
-                            .push(material.backdrop_token.filter(|_| behind.tracked));
-                        staged.engine_tokens.push(material.backdrop_token);
-                        staged.outputs.push(behind.output);
-                        staged.steps.push(Step::Material(MaterialStep {
-                            record,
-                            plan: behind.plan,
-                            frost: None,
-                            fresh: false,
-                            below: 0,
-                            made: 0,
-                            frozen: None,
-                            window: Some(WindowDraw {
+                        staged.push_material(
+                            behind,
+                            material.backdrop_token,
+                            None,
+                            None,
+                            Some(WindowDraw {
                                 draw: index,
                                 image: bound,
                                 look: look_image,
                                 nearest,
                                 content,
                                 layers,
+                                opaque_surface: surface,
                             }),
-                        }));
+                        );
                     }
                     SceneEntry::MaterialBegin { material, local } => {
                         if !copyable {
@@ -3149,22 +5773,41 @@ impl SceneComposer {
                             return Err("material content clip");
                         }
                         // `src` is drawn as source-over: the layer is opaque
-                        // where the material draws.
-                        if !matches!(material.blend_mode, BLEND_SRC | BLEND_SRC_OVER) {
+                        // where the material draws. `dst` with a `BackdropGroup`
+                        // is a frost-only group anchor that draws no pixels.
+                        let is_anchor = material.blend_mode == BLEND_DST
+                            && material.backdrop_group.is_some();
+                        if !is_anchor && !matches!(material.blend_mode, BLEND_SRC | BLEND_SRC_OVER)
+                        {
                             return Err("material blend mode");
                         }
                         let clips = reduce(local.clips.clone(), &mut staged.clips);
                         open.push((clips, local.opacity));
-                        let Some(draw) = record::material(
+                        // Drop any containing axis-aligned clips for the material
+                        // surface itself (e.g. PageView ClipRect around Quick
+                        // Tiles strictly inside the viewport), keeping the full
+                        // `clips` on `open` for child draws.
+                        let material_clips = strip_containing_clips(
+                            clips,
+                            &local.scene_from_local,
+                            &material.bounds,
+                            &mut staged.clips,
+                            strip_clips,
+                        );
+                        let Some(mut draw) = record::material(
                             material,
                             local,
-                            clips,
+                            material_clips,
                             &scene.output_from_scene,
                             (width, height),
                         )?
                         else {
                             continue;
                         };
+                        if is_anchor {
+                            draw.glass.set_anchor();
+                            draw.output = [0; 4];
+                        }
                         // Frozen glass samples the slice its frost was copied
                         // into, kept for the frame like the shown slices.
                         let frozen = match &material.frozen {
@@ -3181,31 +5824,21 @@ impl SceneComposer {
                             }
                             None => None,
                         };
-                        let record = staged.glasses.len() as u32;
-                        staged.glasses.push(draw.glass);
-                        // An untracked frost is kept by the engine's damage.
-                        staged
-                            .backdrop_tokens
-                            .push(material.backdrop_token.filter(|_| draw.tracked));
-                        staged.engine_tokens.push(material.backdrop_token);
-                        staged.outputs.push(draw.output);
-                        staged.steps.push(Step::Material(MaterialStep {
-                            record,
-                            plan: draw.plan,
-                            frost: None,
-                            fresh: false,
-                            below: 0,
-                            made: 0,
-                            window: None,
+                        staged.push_material(
+                            draw,
+                            material.backdrop_token,
+                            material.backdrop_group,
                             frozen,
-                        }));
+                            None,
+                        );
                     }
                     SceneEntry::MaterialEnd => {
                         open.pop();
                     }
                 }
+                }
             }
-            cull(&mut staged, (width, height));
+            cull_with_scratch(&mut staged, (width, height), &mut stage_scratch);
             if observing {
                 staged.direct = observer.finish(&staged, (width, height));
             }
@@ -3214,13 +5847,20 @@ impl SceneComposer {
                 staged.glasses.len(),
                 staged.clips.len(),
                 staged.edges.len(),
+                staged.shapes.len(),
+                staged.grad_stops.len(),
+                staged.tex_quads.len(),
+                staged.grades.len(),
             ) {
                 return Err("records exceed a storage buffer");
             }
-            Ok(staged)
+            Ok(())
         })();
+        stage_scratch.clear_handles();
+        state.stage_scratch = stage_scratch;
+        state.scratch = scene;
         match result {
-            Ok(staged) => {
+            Ok(()) => {
                 if state.full_covers.get(&staged.view_id) != Some(&staged.full_cover) {
                     state.full_covers.insert(staged.view_id, staged.full_cover);
                     match staged.full_cover {
@@ -3235,35 +5875,663 @@ impl SceneComposer {
                         None => info!(view = staged.view_id, "no client over the whole output"),
                     }
                 }
-                let ticket = scene.ticket;
-                state.scratch = scene;
-                state.staged = Some((ticket, staged));
+                state.retained.remove(&staged.view_id);
+                let ticket = state.scratch.ticket;
+                if let Some((_, mut displaced)) = state.staged.replace((ticket, staged)) {
+                    displaced.clear();
+                    state.staged_scratch = Some(displaced);
+                }
                 Ok(())
             }
             Err(reason) => {
-                state.scratch = scene;
+                staged.clear();
+                state.staged_scratch = Some(staged);
                 Err(reason)
             }
         }
     }
+
+    /// Stages one `SceneEntry::Direct` slice into `staged`: wraps borrowed
+    /// Impeller images, folds axis-aligned clips on the CPU, splits large
+    /// hollow borders / rounded-clip solid sheets / wavy paths into fast-path
+    /// interiors plus strips, and emits merged `Shapes` / `TexQuads` steps.
+    fn stage_direct(
+        &self,
+        scene: &Scene,
+        staged: &mut Staged,
+        scratch: &mut DirectScratch,
+        mat_open: Option<(ClipSpan, f32)>,
+        ranges: &DirectRanges,
+    ) -> Result<(), Decline> {
+        let mat_opacity = mat_open.map_or(1.0, |(_, op)| op);
+        let edge_base = staged.edges.len() as u32;
+        staged
+            .edges
+            .extend_from_slice(&scene.direct_edges[ranges.edges.clone()]);
+
+        // Convert slice-local clips into ClipRecords; fold axis-aligned rect
+        // clips and interior rrect clips on the CPU so shapes and text quads
+        // inside drawers/shades/cards hit zero-SSBO fast paths and off-screen
+        // draws are culled immediately.
+        let DirectScratch {
+            local_clips,
+            local_clip_inscribed,
+            mat_clip_inscribed,
+            scratch_clips,
+            wrapped_imgs,
+            shape_runs,
+            strip_buf,
+            tex_runs,
+        } = scratch;
+        local_clips.clear();
+        local_clips.extend(scene.direct_clips[ranges.clips.clone()].iter().map(|c| {
+            match c.kind {
+                0 => ClipRecord::rect(c.rect),
+                1 => ClipRecord::rrect(
+                    c.rect,
+                    [c.radii[0], c.radii[1], c.radii[2], c.radii[3]],
+                    [c.radii[4], c.radii[5], c.radii[6], c.radii[7]],
+                ),
+                2 => ClipRecord::oval(c.rect),
+                _ => ClipRecord::path_clip_fill(
+                    c.rect,
+                    edge_base + c.edge_first,
+                    c.edge_count,
+                    c.even_odd != 0,
+                ),
+            }
+        }));
+        local_clip_inscribed.clear();
+        local_clip_inscribed.extend(
+            local_clips
+                .iter()
+                .map(|c| c.path_inscribed_scene_rect(&staged.edges, 1.5)),
+        );
+        mat_clip_inscribed.clear();
+        if let Some((m_span, _)) = mat_open {
+            let m0 = m_span.first as usize;
+            let m1 = (m0 + m_span.count as usize).min(staged.clips.len());
+            mat_clip_inscribed.extend(
+                staged.clips[m0..m1]
+                    .iter()
+                    .map(|c| c.path_inscribed_scene_rect(&staged.edges, 1.5)),
+            );
+        }
+        let mut last_kept_span = ClipSpan::default();
+        let mut fold_direct_clips = |c_first: u32,
+                                     c_count: u32,
+                                     quad: &mut [f32; 4],
+                                     mut uv_rect: Option<&mut [f32; 4]>,
+                                     staged_clips: &mut Vec<ClipRecord>,
+                                     edges: &[[f32; 4]]|
+         -> Option<ClipSpan> {
+            scratch_clips.clear();
+            if let Some((m_span, _)) = mat_open {
+                let m0 = m_span.first as usize;
+                let m1 = (m0 + m_span.count as usize).min(staged_clips.len());
+                if !fold_clip_slice(
+                    &staged_clips[m0..m1],
+                    edges,
+                    Some(mat_clip_inscribed.as_slice()),
+                    quad,
+                    uv_rect.as_deref_mut(),
+                    scratch_clips,
+                ) {
+                    return None;
+                }
+            }
+            let l0 = c_first as usize;
+            let l1 = (l0 + c_count as usize).min(local_clips.len());
+            if !fold_clip_slice(
+                &local_clips[l0..l1],
+                edges,
+                Some(&local_clip_inscribed[l0..l1]),
+                quad,
+                uv_rect,
+                scratch_clips,
+            ) {
+                return None;
+            }
+            let span = record::intern_clip_records(scratch_clips, last_kept_span, staged_clips);
+            if !span.is_empty() {
+                last_kept_span = span;
+            }
+            Some(span)
+        };
+
+        // Wrap borrowed Impeller Vulkan images zero-copy.
+        let raw_imgs = &scene.direct_images[ranges.images.clone()];
+        wrapped_imgs.clear();
+        wrapped_imgs.reserve(raw_imgs.len());
+        for di in raw_imgs {
+            let (Some(retain), Some(release)) = (di.retain, di.release) else {
+                return Err("direct image missing lifetime hooks");
+            };
+            if di.image == 0 || di.image_view == 0 || di.width == 0 || di.height == 0 {
+                return Err("direct image invalid handle");
+            }
+            // SAFETY: engine's retain returns an owned token for release.
+            let token = unsafe { retain(di.user_data) };
+            if token.is_null() {
+                return Err("direct image retain failed");
+            }
+            let img = unsafe {
+                self.gpu.wrap_borrowed_vk_image(
+                    di.image,
+                    di.image_view,
+                    di.format,
+                    di.layout,
+                    (di.width, di.height),
+                    release,
+                    token,
+                )
+            };
+            wrapped_imgs.push((img, di.content_id));
+        }
+
+        // Build Shape records (splitting large hollow stroked borders, rounded-clip
+        // solid rects, and wavy path fills into fast interiors plus strips).
+        let raw_stops = &scene.direct_grad_stops[ranges.grad_stops.clone()];
+        let raw_shapes = &scene.direct_shapes[ranges.shapes.clone()];
+        shape_runs.clear();
+        shape_runs.reserve(raw_shapes.len());
+        strip_buf.clear();
+        for ds in raw_shapes {
+            let radii = [
+                [ds.radii[0], ds.radii[1]],
+                [ds.radii[2], ds.radii[3]],
+                [ds.radii[4], ds.radii[5]],
+                [ds.radii[6], ds.radii[7]],
+            ];
+            let aa = ds.aa != 0;
+            let mut sh = match ds.kind {
+                0 => record::Shape::rect(ds.rect, ds.rgba, aa),
+                1 => record::Shape::rrect(ds.rect, radii, ds.rgba, ds.stroke_width, aa),
+                2 => {
+                    let cx = 0.5 * (ds.rect[0] + ds.rect[2]);
+                    let cy = 0.5 * (ds.rect[1] + ds.rect[3]);
+                    let rad = 0.5 * (ds.rect[2] - ds.rect[0]);
+                    record::Shape::circle(cx, cy, rad, ds.rgba, ds.stroke_width, aa)
+                }
+                3 => record::Shape::oval(ds.rect, ds.rgba, ds.stroke_width, aa),
+                4 => record::Shape::rrect_blur(ds.rect, ds.radii[0], ds.blur_sigma, ds.rgba),
+                _ => record::Shape::path(
+                    ds.rect,
+                    edge_base + ds.edge_first,
+                    ds.edge_count,
+                    ds.even_odd != 0,
+                    ds.rgba,
+                    aa,
+                ),
+            };
+            let run_start = staged.shapes.len() as u32;
+            let Some(cspan) = fold_direct_clips(
+                ds.clip_first,
+                ds.clip_count,
+                &mut sh.quad,
+                None,
+                &mut staged.clips,
+                &staged.edges,
+            ) else {
+                staged.culled_draws += 1;
+                shape_runs.push((run_start, run_start));
+                continue;
+            };
+            if ds.grad_count > 0 {
+                let g0 = ds.grad_first as usize;
+                let g1 = (g0 + ds.grad_count as usize).min(raw_stops.len());
+                let (first, count) = record::push_grad_stops(
+                    raw_stops[g0..g1].iter().map(|s| (s.stop, s.rgba)),
+                    &mut staged.grad_stops,
+                );
+                sh = sh.with_linear_gradient(
+                    [ds.grad_pts[0], ds.grad_pts[1]],
+                    [ds.grad_pts[2], ds.grad_pts[3]],
+                    ds.tile_mode,
+                    ds.rgba[3],
+                    first,
+                    count,
+                );
+            }
+            if !cspan.is_empty() {
+                sh = sh.with_clips(cspan);
+            }
+            let total_op = ds.opacity * mat_opacity;
+            if (total_op - 1.0).abs() > 1e-6 {
+                sh = sh.with_opacity(total_op);
+            }
+            split_direct_shape(
+                sh,
+                ds.rgba,
+                total_op,
+                ds.grad_count > 0,
+                &mut staged.clips,
+                &staged.edges,
+                strip_buf,
+                &mut staged.shapes,
+            );
+            shape_runs.push((run_start, staged.shapes.len() as u32));
+        }
+
+        // Build TexQuad records.
+        let raw_tex = &scene.direct_tex_quads[ranges.tex_quads.clone()];
+        tex_runs.clear();
+        tex_runs.reserve(raw_tex.len());
+        for dt in raw_tex {
+            let Some((img, _)) = wrapped_imgs.get(dt.image_idx as usize) else {
+                return Err("direct tex quad invalid image index");
+            };
+            let mut rgba = dt.rgba;
+            rgba[3] *= mat_opacity;
+            let mut tq = match dt.mode {
+                0 => record::TexQuad::image(dt.dst, dt.src, img.size, rgba[3], dt.strict != 0),
+                1 => record::TexQuad::glyph(
+                    dt.dst,
+                    dt.src,
+                    img.size,
+                    rgba,
+                    false,
+                    dt.use_alpha_channel != 0,
+                    dt.gamma_correct != 0,
+                ),
+                2 => record::TexQuad::glyph(
+                    dt.dst,
+                    dt.src,
+                    img.size,
+                    rgba,
+                    true,
+                    dt.use_alpha_channel != 0,
+                    false,
+                ),
+                _ => record::TexQuad::glyph_blur(
+                    dt.dst,
+                    dt.src,
+                    img.size,
+                    rgba,
+                    dt.blur_sigma,
+                    dt.use_alpha_channel != 0,
+                ),
+            };
+            let run_start = staged.tex_quads.len() as u32;
+            let Some(cspan) = fold_direct_clips(
+                dt.clip_first,
+                dt.clip_count,
+                &mut tq.quad,
+                Some(&mut tq.uv_rect),
+                &mut staged.clips,
+                &staged.edges,
+            ) else {
+                staged.culled_draws += 1;
+                tex_runs.push((run_start, run_start));
+                continue;
+            };
+            if !cspan.is_empty() {
+                tq = tq.with_clips(cspan);
+            }
+            staged.tex_quads.push(tq);
+            tex_runs.push((run_start, staged.tex_quads.len() as u32));
+        }
+
+        // Emit Steps in exact paint order, merging adjacent batches.
+        let step_range = |runs: &[(u32, u32)], first: u32, count: u32| -> Option<(u32, u32)> {
+            let i0 = first as usize;
+            let i1 = (i0 + count as usize).min(runs.len());
+            if i0 >= i1 {
+                return None;
+            }
+            let start = runs[i0].0;
+            let len = runs[i1 - 1].1 - start;
+            (len > 0).then_some((start, len))
+        };
+        for st in &scene.direct_steps[ranges.steps.clone()] {
+            if st.count == 0 {
+                continue;
+            }
+            if st.is_tex == 0 {
+                let Some((first, count)) = step_range(shape_runs, st.first, st.count) else {
+                    continue;
+                };
+                if let Some(Step::Shapes {
+                    first: prev_first,
+                    count: prev_count,
+                }) = staged.steps.last_mut()
+                    && *prev_first + *prev_count == first
+                {
+                    *prev_count += count;
+                } else {
+                    staged.steps.push(Step::Shapes { first, count });
+                }
+            } else {
+                let Some((img, content_id)) = wrapped_imgs.get(st.image_idx as usize) else {
+                    return Err("direct step invalid image index");
+                };
+                let Some((first, count)) = step_range(tex_runs, st.first, st.count) else {
+                    continue;
+                };
+                let nearest = st.nearest != 0;
+                if let Some(Step::TexQuads {
+                    image: prev_img,
+                    nearest: prev_nearest,
+                    first: prev_first,
+                    count: prev_count,
+                    ..
+                }) = staged.steps.last_mut()
+                    && prev_img.view == img.view
+                    && *prev_nearest == nearest
+                    && *prev_first + *prev_count == first
+                {
+                    *prev_count += count;
+                } else {
+                    staged.steps.push(Step::TexQuads {
+                        image: Arc::clone(img),
+                        nearest,
+                        first,
+                        count,
+                        content: *content_id,
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
-/// The parts of a flat draw that covers above leave visible, when they
-/// spare enough pixels to be worth more draws; None otherwise. Pixels a
-/// frost above reads (`reads`) stay drawn, even under a cover.
-fn visible_pieces(
-    draw: &record::Draw,
+fn log_clipped_cover(
+    kind: &str,
+    texture_id: i64,
+    scene: &Scene,
+    local: &denial_flutter_engine::scene::EntryLocal,
+    size: (u32, u32),
+    bounds: &Rect,
+) {
+    static SEEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    if SEEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 6 {
+        info!(
+            kind,
+            texture_id,
+            clips = ?&scene.clips[local.clips.clone()],
+            screen = ?record::screen_in_scene(&scene.output_from_scene, size),
+            output_from_scene = ?scene.output_from_scene,
+            scene_from_local = ?local.scene_from_local,
+            ?bounds,
+            "a clipped client over the whole output"
+        );
+    }
+}
+
+/// Drops any axis-aligned clips in `clips` that strictly contain `bounds`
+/// mapped through `scene_from_local`, returning the tighter clip span (or
+/// `clips` unchanged when none drop or the transform is projective).
+fn strip_containing_clips(
+    clips: ClipSpan,
+    scene_from_local: &Matrix3,
+    bounds: &Rect,
+    records: &mut Vec<ClipRecord>,
+    scratch: &mut Vec<ClipRecord>,
+) -> ClipSpan {
+    if clips.is_empty() {
+        return clips;
+    }
+    let m = scene_from_local.0;
+    if m[6] != 0.0 || m[7] != 0.0 || m[8] <= 0.0 {
+        return clips;
+    }
+    let inv_w = 1.0 / m[8];
+    let [mut sl, mut st, mut sr, mut sb] = [
+        f32::INFINITY,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        f32::NEG_INFINITY,
+    ];
+    for (x, y) in [
+        (bounds.left, bounds.top),
+        (bounds.right, bounds.top),
+        (bounds.left, bounds.bottom),
+        (bounds.right, bounds.bottom),
+    ] {
+        let sx = (m[0] * x + m[1] * y + m[2]) * inv_w;
+        let sy = (m[3] * x + m[4] * y + m[5]) * inv_w;
+        sl = sl.min(sx);
+        st = st.min(sy);
+        sr = sr.max(sx);
+        sb = sb.max(sy);
+    }
+    let sbox = [sl, st, sr, sb];
+    let c0 = clips.first as usize;
+    let c1 = c0 + clips.count as usize;
+    if !records[c0..c1].iter().any(|cl| cl.contains_scene_quad(sbox)) {
+        return clips;
+    }
+    scratch.clear();
+    scratch.extend(
+        records[c0..c1]
+            .iter()
+            .copied()
+            .filter(|cl| !cl.contains_scene_quad(sbox)),
+    );
+    record::intern_clip_records(scratch, ClipSpan::default(), records)
+}
+
+/// Splits large hollow stroked borders, rounded-clip solid sheets, and wavy
+/// path fills into fast-path interiors plus strips, pushing the resulting
+/// shape record(s) into `out`.
+#[allow(clippy::too_many_arguments)]
+fn split_direct_shape(
+    sh: record::Shape,
+    rgba: [f32; 4],
+    total_op: f32,
+    has_grad: bool,
+    clips: &mut Vec<ClipRecord>,
+    edges: &[[f32; 4]],
+    strip_buf: &mut Vec<[f32; 4]>,
+    out: &mut Vec<record::Shape>,
+) {
+    let push_strips =
+        |hole: [f32; 4], strip_buf: &mut Vec<[f32; 4]>, out: &mut Vec<record::Shape>| {
+            strip_buf.clear();
+            record::rect_subtract(sh.quad, hole, strip_buf);
+            for &strip in strip_buf.iter() {
+                let mut piece = sh;
+                piece.quad = strip;
+                out.push(piece);
+            }
+        };
+    if sh.flags[0] == record::SHAPE_KIND_RRECT && sh.params0[0] > 0.0 {
+        let pad = 0.5 * sh.params0[0] + 1.5;
+        let (max_rx, max_ry) = sh.max_radii();
+        let hole = [
+            sh.rect[0] + pad.max(max_rx),
+            sh.rect[1] + pad.max(max_ry),
+            sh.rect[2] - pad.max(max_rx),
+            sh.rect[3] - pad.max(max_ry),
+        ];
+        if hole[2] > hole[0]
+            && hole[3] > hole[1]
+            && (hole[2] - hole[0]) * (hole[3] - hole[1]) >= 16384.0
+        {
+            push_strips(hole, strip_buf, out);
+            return;
+        }
+    } else if sh.flags[0] == record::SHAPE_KIND_RRECT
+        && sh.flags[1] == 1
+        && sh.flags[2] == 0
+        && sh.params0[0] <= 0.0
+        && sh.radii_top == [0.0; 4]
+        && sh.radii_bottom == [0.0; 4]
+    {
+        let q = sh.quad;
+        let area = (q[2] - q[0]).max(0.0) * (q[3] - q[1]).max(0.0);
+        if area >= 100_000.0
+            && let Some(cl) = clips.get(sh.aux[0] as usize).copied()
+            && let Some((body, strips)) = cl.split_rect_rrect(sh.rect)
+        {
+            let clamp_piece = |mut piece: record::Shape, r: [f32; 4]| {
+                piece.rect = r;
+                piece.quad = record::intersect(r, sh.quad)?;
+                Some(piece)
+            };
+            let mut body_sh = sh;
+            body_sh.flags[1] = 0;
+            body_sh.aux[0] = 0;
+            if let Some(p) = clamp_piece(body_sh, body) {
+                out.push(p);
+            }
+            for strip in strips.into_iter().flatten() {
+                if let Some(p) = clamp_piece(sh, strip) {
+                    out.push(p);
+                }
+            }
+            return;
+        }
+    } else if sh.flags[0] == record::SHAPE_KIND_PATH && !has_grad && sh.flags[2] >= 5 {
+        let ef = sh.aux[1] as usize;
+        let ec = sh.flags[2] as usize;
+        if let Some(path_edges) = edges.get(ef..ef.saturating_add(ec))
+            && let Some(inner) =
+                record::path_inscribed_interior(sh.rect, path_edges, sh.flags[3] != 0, 1.5)
+        {
+            let [ql, qt, qr, qb] = sh.quad;
+            // Snap the safe interior strictly inside the integer pixel
+            // grid so the solid body and outer path strips partition
+            // `sh.quad` with zero overlap.
+            let body = [
+                inner[0].max(ql).ceil(),
+                inner[1].max(qt).ceil(),
+                inner[2].min(qr).floor(),
+                inner[3].min(qb).floor(),
+            ];
+            if body[2] > body[0]
+                && body[3] > body[1]
+                && (body[2] - body[0]) * (body[3] - body[1]) >= 2048.0
+            {
+                let mut body_sh = record::Shape::rect(body, rgba, false);
+                if (total_op - 1.0).abs() > 1e-6 {
+                    body_sh = body_sh.with_opacity(total_op);
+                }
+                // Re-fold clips against the smaller interior body so
+                // enclosing ClipRRect / ClipPath can drop cleanly.
+                if sh.flags[1] > 0 {
+                    let c0 = sh.aux[0] as usize;
+                    let c1 = (c0 + sh.flags[1] as usize).min(clips.len());
+                    let mut kept = Vec::new();
+                    let mut body_quad = body_sh.quad;
+                    if fold_clip_slice(
+                        &clips[c0..c1],
+                        edges,
+                        None,
+                        &mut body_quad,
+                        None,
+                        &mut kept,
+                    ) {
+                        body_sh.quad = body_quad;
+                        body_sh.rect = body_quad;
+                        let span = record::intern_clip_records(&kept, ClipSpan::default(), clips);
+                        if !span.is_empty() {
+                            body_sh = body_sh.with_clips(span);
+                        }
+                        out.push(body_sh);
+                    }
+                } else {
+                    out.push(body_sh);
+                }
+                push_strips(body, strip_buf, out);
+                return;
+            }
+        }
+    }
+    out.push(sh);
+}
+
+/// Folds `clips` onto `quad` (and optional `uv_rect`), appending surviving GPU
+/// clips to `kept`. Reuses precomputed `inscribed` path interiors when
+/// provided. Returns `false` if any clip culls the quad completely.
+fn fold_clip_slice(
+    clips: &[ClipRecord],
+    edges: &[[f32; 4]],
+    inscribed: Option<&[Option<[f32; 4]>]>,
+    quad: &mut [f32; 4],
+    mut uv_rect: Option<&mut [f32; 4]>,
+    kept: &mut Vec<ClipRecord>,
+) -> bool {
+    for (i, &cl) in clips.iter().enumerate() {
+        let fold = match inscribed {
+            Some(pre) => cl.fold_quad_with_inscribed(
+                quad,
+                uv_rect.as_deref_mut(),
+                edges,
+                pre.get(i).copied(),
+            ),
+            None => cl.fold_quad_with_edges(quad, uv_rect.as_deref_mut(), edges),
+        };
+        match fold {
+            record::ClipFold::Culled => return false,
+            record::ClipFold::Drop => {}
+            record::ClipFold::Keep => kept.push(cl),
+        }
+    }
+    true
+}
+
+/// Subtracts `holes` (sorted largest first in place) from `rect`, writing
+/// surviving pieces into `pieces` and skipping any hole whose subtraction
+/// would exceed `max_pieces`.
+fn subtract_sorted_holes_into(
+    rect: [f32; 4],
+    holes: &mut [[f32; 4]],
+    max_pieces: usize,
+    pieces: &mut Vec<[f32; 4]>,
+    next: &mut Vec<[f32; 4]>,
+) {
+    holes.sort_unstable_by(|a, b| {
+        let aa = (a[2] - a[0]).max(0.0) * (a[3] - a[1]).max(0.0);
+        let bb = (b[2] - b[0]).max(0.0) * (b[3] - b[1]).max(0.0);
+        bb.total_cmp(&aa)
+    });
+    pieces.clear();
+    pieces.push(rect);
+    for &hole in holes.iter() {
+        next.clear();
+        for &piece in pieces.iter() {
+            record::rect_subtract(piece, hole, next);
+        }
+        if next.is_empty() {
+            pieces.clear();
+            return;
+        }
+        if next.len() > max_pieces {
+            // Skip this smaller hole rather than discarding large occluders
+            // already subtracted.
+            continue;
+        }
+        std::mem::swap(pieces, next);
+    }
+}
+
+/// The parts of a target-pixel rectangle `rect` that covers above leave
+/// visible, when they spare enough pixels to be worth more draws: writes them
+/// into `scratch.pieces` and returns `true`, else `false`. Pixels a frost
+/// above reads (`reads`) stay drawn, even under a cover.
+fn visible_rect_pieces_with_scratch(
+    rect: [f32; 4],
     size: (u32, u32),
     above: &[[i32; 4]],
     reads: &[[i32; 4]],
-) -> Option<Vec<[f32; 4]>> {
+    scratch: &mut RectSplitScratch,
+) -> bool {
     /// Fewer spared pixels than this keep the draw whole.
     const MIN_SPARED: f32 = 16384.0;
     /// More pieces than this keep the draw whole.
     const MAX_PIECES: usize = 8;
-    let rect = draw.flat_rect(size)?;
-    let target = [0.0, 0.0, size.0 as f32, size.1 as f32];
+    let overlaps_rect = |r: [f32; 4]| {
+        r[0] < rect[2] && r[2] > rect[0] && r[1] < rect[3] && r[3] > rect[1]
+    };
     let float = |r: [i32; 4]| r.map(|v| v as f32);
+    // Zero-allocation early overlap check before subtracting `reads` or
+    // touching scratch buffers.
+    if above.is_empty() || !above.iter().any(|&c| overlaps_rect(float(c))) {
+        return false;
+    }
+    let target = [0.0, 0.0, size.0 as f32, size.1 as f32];
     // What of a rectangle lies on the target.
     let area = |rect: [f32; 4]| {
         let [l, t, r, b] = [
@@ -3275,38 +6543,87 @@ fn visible_pieces(
         (r - l).max(0.0) * (b - t).max(0.0)
     };
     // Covers over the draw, less what frosts read.
-    let mut holes = Vec::new();
+    scratch.holes.clear();
     for &cover in above {
-        let mut parts = vec![float(cover)];
+        let cover_f = float(cover);
+        if !overlaps_rect(cover_f) {
+            continue;
+        }
+        if reads.is_empty() {
+            scratch.holes.push(cover_f);
+            continue;
+        }
+        scratch.parts.clear();
+        scratch.parts.push(cover_f);
         for &read in reads {
-            let mut next = Vec::new();
-            for part in parts {
-                record::rect_subtract(part, float(read), &mut next);
+            let read_f = float(read);
+            if read_f[0] >= cover_f[2]
+                || read_f[2] <= cover_f[0]
+                || read_f[1] >= cover_f[3]
+                || read_f[3] <= cover_f[1]
+            {
+                continue;
             }
-            parts = next;
+            scratch.parts_next.clear();
+            for &part in &scratch.parts {
+                record::rect_subtract(part, read_f, &mut scratch.parts_next);
+            }
+            std::mem::swap(&mut scratch.parts, &mut scratch.parts_next);
+            if scratch.parts.is_empty() {
+                break;
+            }
         }
-        holes.extend(parts.into_iter().filter(|hole| {
-            hole[0] < rect[2] && hole[2] > rect[0] && hole[1] < rect[3] && hole[3] > rect[1]
-        }));
-    }
-    if holes.is_empty() {
-        return None;
-    }
-    let mut pieces = vec![rect];
-    for hole in holes {
-        let mut next = Vec::new();
-        for piece in pieces {
-            record::rect_subtract(piece, hole, &mut next);
+        for &part in &scratch.parts {
+            if overlaps_rect(part) {
+                scratch.holes.push(part);
+            }
         }
-        if next.len() > MAX_PIECES {
-            return None;
-        }
-        pieces = next;
     }
-    pieces.retain(|&piece| area(piece) > 0.0);
-    let spared = area(rect) - pieces.iter().map(|&piece| area(piece)).sum::<f32>();
+    if scratch.holes.is_empty() {
+        return false;
+    }
+    subtract_sorted_holes_into(
+        rect,
+        &mut scratch.holes,
+        MAX_PIECES,
+        &mut scratch.pieces,
+        &mut scratch.pieces_next,
+    );
+    scratch.pieces.retain(|&piece| area(piece) > 0.0);
+    let spared = area(rect) - scratch.pieces.iter().map(|&piece| area(piece)).sum::<f32>();
     // Nothing left would mean a covered draw, which `hidden` leaves out.
-    (spared >= MIN_SPARED && !pieces.is_empty()).then_some(pieces)
+    spared >= MIN_SPARED && !scratch.pieces.is_empty()
+}
+
+/// The parts of a flat draw that covers above leave visible, when they
+/// spare enough pixels to be worth more draws: writes them into
+/// `scratch.pieces` and returns `true`, else `false`.
+fn visible_pieces_with_scratch(
+    draw: &record::Draw,
+    size: (u32, u32),
+    above: &[[i32; 4]],
+    reads: &[[i32; 4]],
+    scratch: &mut RectSplitScratch,
+) -> bool {
+    let Some(rect) = draw.flat_rect(size) else {
+        return false;
+    };
+    visible_rect_pieces_with_scratch(rect, size, above, reads, scratch)
+}
+
+/// Converts a target-pixel rectangle piece back into scene coordinates
+/// (clamped to `quad`) for an axis-aligned `output_from_scene` matrix.
+fn target_piece_to_scene(m: [f32; 9], quad: [f32; 4], piece: [f32; 4]) -> Option<[f32; 4]> {
+    let scene = record::invert_axis_aligned_rect([m[0], m[1], m[2]], [m[3], m[4], m[5]], piece)?;
+    record::intersect(quad, scene)
+}
+
+/// Returns a copy of `tq` cropped to `sub_quad` with linearly remapped UV coordinates.
+fn tex_quad_piece(tq: record::TexQuad, sub_quad: [f32; 4]) -> record::TexQuad {
+    let mut out = tq;
+    out.uv_rect = record::remap_uv(tq.quad, tq.uv_rect, sub_quad);
+    out.quad = sub_quad;
+    out
 }
 
 /// Why `cull` leaves a draw out.
@@ -3318,6 +6635,291 @@ enum Hidden {
     Covered,
 }
 
+fn hidden_in(target: [i32; 4], above: &[[i32; 4]], bounds: [i32; 4]) -> Option<Hidden> {
+    let bounds = record::pixels_intersect(bounds, target);
+    if record::pixels_empty(bounds) {
+        Some(Hidden::OffTarget)
+    } else if above
+        .iter()
+        .any(|&cover| record::pixels_contain(cover, bounds))
+    {
+        Some(Hidden::Covered)
+    } else {
+        None
+    }
+}
+
+/// Adds `cover` to `above`, dropping any smaller rectangles already contained
+/// inside it (and skipping `cover` when an existing rectangle contains it) so
+/// large sheets immediately dominate smaller tiles above them.
+fn push_cover(above: &mut Vec<[i32; 4]>, cover: [i32; 4]) {
+    if above.iter().any(|&c| record::pixels_contain(c, cover)) {
+        return;
+    }
+    above.retain(|&c| !record::pixels_contain(cover, c));
+    above.push(cover);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cull_draws_step(
+    draws: &mut Vec<Draw>,
+    culled_draws: &mut u32,
+    split_draws: &mut u32,
+    batch: Batch,
+    size: (u32, u32),
+    above: &mut Vec<[i32; 4]>,
+    reads: &[[i32; 4]],
+    mut covers: Option<&mut Vec<(u32, [i32; 4])>>,
+    mut covered_out: Option<&mut Vec<u32>>,
+    cull_off_target: bool,
+    runs: &mut Vec<(u32, u32)>,
+    split: &mut RectSplitScratch,
+    kept: &mut Vec<Step>,
+) {
+    if !cull_off_target && above.is_empty() {
+        kept.push(Step::Draws(batch));
+        return;
+    }
+    let target = [0, 0, size.0 as i32, size.1 as i32];
+    let mut shown = 0u32;
+    runs.clear();
+    let mut end = batch.first + batch.count;
+    for index in (batch.first..batch.first + batch.count).rev() {
+        let draw = &mut draws[index as usize];
+        let why = hidden_in(target, above, draw.bounds(size));
+        if let Some(why) = why.filter(|&w| cull_off_target || w == Hidden::Covered) {
+            draw.hide();
+            *culled_draws += 1;
+            if why == Hidden::Covered
+                && let Some(out) = covered_out.as_deref_mut()
+            {
+                out.push(index);
+            }
+        } else {
+            shown += 1;
+            if visible_pieces_with_scratch(draw, size, above, reads, split) {
+                let first = draws.len() as u32;
+                let draw = draws[index as usize];
+                draws[index as usize] = draw.piece(split.pieces[0], size);
+                draws.extend(split.pieces[1..].iter().map(|&piece| draw.piece(piece, size)));
+                *split_draws += 1;
+                runs.push((index + 1, end - index - 1));
+                runs.push((first, split.pieces.len() as u32 - 1));
+                end = index + 1;
+            }
+        }
+        if let Some(covers) = covers.as_deref_mut() {
+            while let Some(&(cover_index, cover)) = covers.last()
+                && cover_index >= index
+            {
+                covers.pop();
+                if cover_index == index {
+                    push_cover(above, cover);
+                }
+            }
+        }
+    }
+    if shown > 0 {
+        if runs.is_empty() {
+            kept.push(Step::Draws(batch));
+        } else {
+            runs.push((batch.first, end - batch.first));
+            for (first, count) in runs.drain(..).filter(|&(_, count)| count > 0) {
+                kept.push(Step::Draws(Batch {
+                    image: Arc::clone(&batch.image),
+                    look: Arc::clone(&batch.look),
+                    nearest: batch.nearest,
+                    first,
+                    count,
+                    content: batch.content,
+                    damage_tracked: batch.damage_tracked,
+                    layers: batch.layers.clone(),
+                }));
+            }
+        }
+    }
+}
+
+/// Picks the visible target-space pieces for a splittable shape or image quad,
+/// respecting frost `reads` and below-frost covers `above_below`. Writes
+/// surviving pieces into `split.pieces` and returns `true` when splitting.
+fn splittable_pieces_with_scratch(
+    bf: [f32; 4],
+    size: (u32, u32),
+    above: &[[i32; 4]],
+    above_below: &[[i32; 4]],
+    reads: &[[i32; 4]],
+    needed_by_frost: bool,
+    split: &mut RectSplitScratch,
+) -> bool {
+    if !above.is_empty() && !needed_by_frost {
+        visible_rect_pieces_with_scratch(bf, size, above, reads, split)
+    } else if !above_below.is_empty() {
+        visible_rect_pieces_with_scratch(bf, size, above_below, &[], split)
+    } else {
+        false
+    }
+}
+
+trait DirectQuad: Copy {
+    fn quad(&self) -> [f32; 4];
+    fn set_quad(&mut self, quad: [f32; 4]);
+    fn can_split(&self) -> bool;
+    fn into_piece(self, sub_quad: [f32; 4]) -> Self;
+    fn opaque_rect(&self) -> Option<[f32; 4]> {
+        None
+    }
+}
+
+impl DirectQuad for record::Shape {
+    fn quad(&self) -> [f32; 4] {
+        self.quad
+    }
+    fn set_quad(&mut self, quad: [f32; 4]) {
+        self.quad = quad;
+    }
+    fn can_split(&self) -> bool {
+        self.is_flat_solid_rect()
+    }
+    fn into_piece(mut self, sub_quad: [f32; 4]) -> Self {
+        self.quad = sub_quad;
+        self
+    }
+    fn opaque_rect(&self) -> Option<[f32; 4]> {
+        (self.is_flat_solid_rect() && self.effective_alpha() >= 1.0 - 1e-4).then_some(self.rect)
+    }
+}
+
+impl DirectQuad for record::TexQuad {
+    fn quad(&self) -> [f32; 4] {
+        self.quad
+    }
+    fn set_quad(&mut self, quad: [f32; 4]) {
+        self.quad = quad;
+    }
+    fn can_split(&self) -> bool {
+        self.flags[0] == record::TEX_MODE_IMAGE && self.flags[1] == 0
+    }
+    fn into_piece(self, sub_quad: [f32; 4]) -> Self {
+        tex_quad_piece(self, sub_quad)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cull_direct_step<T: DirectQuad>(
+    items: &mut Vec<T>,
+    culled_draws: &mut u32,
+    split_draws: &mut u32,
+    output_from_scene: &Matrix3,
+    first: u32,
+    count: u32,
+    size: (u32, u32),
+    above: &mut Vec<[i32; 4]>,
+    mut above_below: Option<&mut Vec<[i32; 4]>>,
+    reads: &[[i32; 4]],
+    cull_off_target: bool,
+    runs: &mut Vec<(u32, u32)>,
+    split: &mut RectSplitScratch,
+    mut emit: impl FnMut(u32, u32),
+) {
+    if !cull_off_target
+        && above.is_empty()
+        && above_below.as_deref().is_none_or(Vec::is_empty)
+    {
+        emit(first, count);
+        return;
+    }
+    let target = [0, 0, size.0 as i32, size.1 as i32];
+    let axis_aligned = is_axis_aligned(output_from_scene);
+    let m = output_from_scene.0;
+    let mut shown = 0u32;
+    runs.clear();
+    let mut end = first + count;
+    for index in (first..first + count).rev() {
+        let item = items[index as usize];
+        let quad = item.quad();
+        if quad == [0.0; 4] {
+            continue;
+        }
+        let (bf, b) = scene_quad_to_target(output_from_scene, quad);
+        let needed_by_frost = reads.iter().any(|&r| record::pixels_overlap(r, b));
+        let below_slice = above_below.as_deref().map_or(&[][..], Vec::as_slice);
+        let is_hidden = |covers: &[[i32; 4]]| {
+            hidden_in(target, covers, b)
+                .is_some_and(|w| cull_off_target || w == Hidden::Covered)
+        };
+        if is_hidden(below_slice) || (!needed_by_frost && is_hidden(above)) {
+            items[index as usize].set_quad([0.0; 4]);
+            *culled_draws += 1;
+            continue;
+        }
+        shown += 1;
+        if axis_aligned
+            && item.can_split()
+            && splittable_pieces_with_scratch(
+                bf,
+                size,
+                above,
+                below_slice,
+                reads,
+                needed_by_frost,
+                split,
+            )
+        {
+            split.scene_pieces.clear();
+            split.scene_pieces.extend(
+                split
+                    .pieces
+                    .iter()
+                    .filter_map(|&p| target_piece_to_scene(m, quad, p)),
+            );
+            if !split.scene_pieces.is_empty() {
+                let extra_first = items.len() as u32;
+                items[index as usize] = item.into_piece(split.scene_pieces[0]);
+                for &sp in &split.scene_pieces[1..] {
+                    items.push(item.into_piece(sp));
+                }
+                *split_draws += 1;
+                if split.scene_pieces.len() > 1 {
+                    runs.push((index + 1, end - index - 1));
+                    runs.push((extra_first, split.scene_pieces.len() as u32 - 1));
+                    end = index + 1;
+                }
+            }
+        }
+        // An unclipped opaque filled solid rectangle acts as an occluder for
+        // everything below it, including behind frosts above it.
+        // Rounded/clipped shapes wait until `cull_after_frosts()` so sliding
+        // tiles never mutate geometry before `resolve_frosts()`.
+        if axis_aligned
+            && let Some(rect) = item.opaque_rect()
+        {
+            let inner = scene_rect_inner_cover(output_from_scene, rect, target);
+            if !record::pixels_empty(inner) {
+                push_cover(above, inner);
+                if let Some(ab) = above_below.as_deref_mut() {
+                    push_cover(ab, inner);
+                }
+            }
+        }
+    }
+    if shown > 0 {
+        if runs.is_empty() {
+            emit(first, count);
+        } else {
+            runs.push((first, end - first));
+            for (r_first, r_count) in runs.drain(..).filter(|&(_, c)| c > 0) {
+                emit(r_first, r_count);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+fn cull(staged: &mut Staged, size: (u32, u32)) {
+    cull_with_scratch(staged, size, &mut StageScratch::default());
+}
+
 /// Leaves out what opaque draws above hide: a hidden draw gets a quad
 /// without area, a hidden material (its frost, its glass and the window
 /// over it) its step. Only one cover must hold a hidden draw whole; the
@@ -3325,99 +6927,63 @@ enum Hidden {
 ///
 /// A cached frost of a material left out keeps taking the engine's damage,
 /// so it is made again when the material shows again.
-fn cull(staged: &mut Staged, size: (u32, u32)) {
-    let mut above: Vec<[i32; 4]> = Vec::new();
+fn cull_with_scratch(staged: &mut Staged, size: (u32, u32), scratch: &mut StageScratch) {
+    let StageScratch {
+        above,
+        above_below,
+        covered,
+        reads,
+        kept_steps: kept,
+        runs,
+        split,
+        ..
+    } = scratch;
+    above.clear();
+    // Covers strictly below every material popped so far in the top-to-bottom
+    // scan: these overwrite the target before any frost above reads it, so they
+    // safely cull hidden shapes/quads even inside `reads`.
+    above_below.clear();
     let mut covers = std::mem::take(&mut staged.covers);
     // Pixels past the target do not exist: only what a draw changes on it
     // must be covered, and a draw that changes nothing there is hidden.
     let target = [0, 0, size.0 as i32, size.1 as i32];
-    let hidden = |above: &[[i32; 4]], bounds: [i32; 4]| {
-        let bounds = record::pixels_intersect(bounds, target);
-        if record::pixels_empty(bounds) {
-            Some(Hidden::OffTarget)
-        } else if above
-            .iter()
-            .any(|&cover| record::pixels_contain(cover, bounds))
-        {
-            Some(Hidden::Covered)
-        } else {
-            None
-        }
-    };
     // Draws hidden under covers: their clients are hidden on this target.
-    let mut covered = Vec::new();
+    covered.clear();
     // What the frosts of materials above read from the target: a cover
     // above them hides nothing there from the draws below.
-    let mut reads: Vec<[i32; 4]> = Vec::new();
+    reads.clear();
     let mut steps = std::mem::take(&mut staged.steps);
-    let mut kept = Vec::with_capacity(steps.len());
+    kept.clear();
+    kept.reserve(steps.len());
     while let Some(step) = steps.pop() {
         match step {
-            Step::Draws(batch) => {
-                let mut shown = 0;
-                // The batch's runs of draws, topmost first: a draw split
-                // into pieces is followed by its pieces, at the end of the
-                // draw records.
-                let mut runs: Vec<(u32, u32)> = Vec::new();
-                let mut end = batch.first + batch.count;
-                for index in (batch.first..batch.first + batch.count).rev() {
-                    let draw = &mut staged.draws[index as usize];
-                    if let Some(why) = hidden(&above, draw.bounds(size)) {
-                        draw.hide();
-                        staged.culled_draws += 1;
-                        if why == Hidden::Covered {
-                            covered.push(index);
-                        }
-                    } else {
-                        shown += 1;
-                        if let Some(pieces) = visible_pieces(draw, size, &above, &reads) {
-                            let first = staged.draws.len() as u32;
-                            let draw = staged.draws[index as usize];
-                            staged.draws[index as usize] = draw.piece(pieces[0], size);
-                            staged
-                                .draws
-                                .extend(pieces[1..].iter().map(|&piece| draw.piece(piece, size)));
-                            staged.split_draws += 1;
-                            runs.push((index + 1, end - index - 1));
-                            runs.push((first, pieces.len() as u32 - 1));
-                            end = index + 1;
-                        }
-                    }
-                    while let Some(&(cover_index, cover)) = covers.last()
-                        && cover_index >= index
-                    {
-                        covers.pop();
-                        if cover_index == index {
-                            above.push(cover);
-                        }
-                    }
-                }
-                runs.push((batch.first, end - batch.first));
-                if shown > 0 {
-                    for (first, count) in runs.into_iter().filter(|&(_, count)| count > 0) {
-                        kept.push(Step::Draws(Batch {
-                            image: Arc::clone(&batch.image),
-                            look: Arc::clone(&batch.look),
-                            nearest: batch.nearest,
-                            first,
-                            count,
-                            content: batch.content,
-                            damage_tracked: batch.damage_tracked,
-                            layers: batch.layers.clone(),
-                        }));
-                    }
-                }
-            }
+            Step::Draws(batch) => cull_draws_step(
+                &mut staged.draws,
+                &mut staged.culled_draws,
+                &mut staged.split_draws,
+                batch,
+                size,
+                above,
+                reads,
+                Some(&mut covers),
+                Some(covered),
+                true,
+                runs,
+                split,
+                kept,
+            ),
             Step::Material(material) => {
-                let output = staged.outputs[material.record as usize];
-                let bounds = match &material.window {
-                    Some(window) => record::pixels_union(
-                        output,
-                        staged.draws[window.draw as usize].bounds(size),
-                    ),
-                    None => output,
-                };
-                if let Some(why) = hidden(&above, bounds) {
+                if staged.glasses[material.record as usize].is_anchor() {
+                    // A BackdropGroup anchor can expand its shared frost up to
+                    // the whole target in resolve_frosts(); protect everything
+                    // below it from pre-frost culling/splitting.
+                    above_below.clear();
+                    reads.push(target);
+                    kept.push(Step::Material(material));
+                    continue;
+                }
+                let bounds = staged.material_bounds(&material, size);
+                if let Some(why) = hidden_in(target, above, bounds) {
                     staged.culled_materials += 1;
                     if let Some(window) = &material.window {
                         staged.draws[window.draw as usize].hide();
@@ -3426,14 +6992,66 @@ fn cull(staged: &mut Staged, size: (u32, u32)) {
                         }
                     }
                 } else {
+                    above_below.clear();
                     reads.push(material.plan.region);
                     kept.push(Step::Material(material));
                 }
             }
+            Step::Shapes { first, count } => cull_direct_step(
+                &mut staged.shapes,
+                &mut staged.culled_draws,
+                &mut staged.split_draws,
+                &staged.output_from_scene,
+                first,
+                count,
+                size,
+                above,
+                Some(above_below),
+                reads,
+                true,
+                runs,
+                split,
+                |r_first, r_count| {
+                    kept.push(Step::Shapes {
+                        first: r_first,
+                        count: r_count,
+                    });
+                },
+            ),
+            Step::TexQuads {
+                image,
+                nearest,
+                first,
+                count,
+                content,
+            } => cull_direct_step(
+                &mut staged.tex_quads,
+                &mut staged.culled_draws,
+                &mut staged.split_draws,
+                &staged.output_from_scene,
+                first,
+                count,
+                size,
+                above,
+                Some(above_below),
+                reads,
+                true,
+                runs,
+                split,
+                |r_first, r_count| {
+                    kept.push(Step::TexQuads {
+                        image: Arc::clone(&image),
+                        nearest,
+                        first: r_first,
+                        count: r_count,
+                        content,
+                    });
+                },
+            ),
         }
     }
     kept.reverse();
-    staged.steps = kept;
+    staged.steps = std::mem::replace(kept, steps);
     staged.covers = covers;
     for &(texture_id, index) in &staged.client_draws {
         if !staged.draws[index as usize].hidden() {
@@ -3449,6 +7067,605 @@ fn cull(staged: &mut Staged, size: (u32, u32)) {
         {
             staged.hidden_textures.push(texture_id);
         }
+    }
+}
+
+#[cfg(test)]
+fn cull_after_frosts(staged: &mut Staged, size: (u32, u32)) {
+    cull_after_frosts_with_scratch(staged, size, &mut SubmitScratch::default());
+}
+
+/// After `resolve_frosts`, leaves out or clips draws and cached materials
+/// covered by cached-frost (or frozen) opaque glass / window-glass steps above
+/// them on the main target.
+///
+/// Invariant during the top-to-bottom scan: every rectangle in `above` will be
+/// completely overwritten by an opaque cached-frost material after the current
+/// step in paint order and before any fresh frost above reads it.
+fn cull_after_frosts_with_scratch(
+    staged: &mut Staged,
+    size: (u32, u32),
+    scratch: &mut SubmitScratch,
+) {
+    if staged.glasses.is_empty()
+        || !staged
+            .steps
+            .iter()
+            .any(|step| matches!(step, Step::Material(m) if !m.fresh || m.frozen.is_some()))
+    {
+        return;
+    }
+    staged.ensure_flat_covers(size);
+    const MIN_MATERIAL_SPARED: i64 = 16384;
+    let target = [0, 0, size.0 as i32, size.1 as i32];
+    let rect_area = |r: [i32; 4]| -> i64 {
+        i64::from((r[2] - r[0]).max(0)) * i64::from((r[3] - r[1]).max(0))
+    };
+    let subtract_rect_i32 =
+        |r: [i32; 4], hole: [i32; 4], pieces: &mut Vec<[f32; 4]>, out: &mut Vec<[i32; 4]>| {
+            pieces.clear();
+            record::rect_subtract(r.map(|v| v as f32), hole.map(|v| v as f32), pieces);
+            for piece in pieces.iter() {
+                let p = piece.map(|v| v as i32);
+                if !record::pixels_empty(p) {
+                    out.push(p);
+                }
+            }
+        };
+    // Subtracts all covers in `above` from `bounds` (clamped to `target`).
+    // Returns `Some((_, 0))` if fully covered, `Some((pieces, len))` (1..=6
+    // rects on the stack) if the exposed pieces save at least
+    // `MIN_MATERIAL_SPARED` pixels (for example the 4 thin bevel border strips
+    // around a full-screen rounded glass shade), or `None` if nothing
+    // meaningful can be clipped.
+    let clip_against = |above: &[[i32; 4]],
+                        bounds: [i32; 4],
+                        split: &mut RectSplitScratch|
+     -> Option<([[i32; 4]; 6], usize)> {
+        let clamped = record::pixels_intersect(bounds, target);
+        if record::pixels_empty(clamped) || above.is_empty() {
+            return None;
+        }
+        if above
+            .iter()
+            .any(|&cover| record::pixels_contain(cover, clamped))
+        {
+            return Some(([[0; 4]; 6], 0));
+        }
+        if !above.iter().any(|&c| record::pixels_overlap(clamped, c)) {
+            return None;
+        }
+        split.holes.clear();
+        split.holes.extend(
+            above
+                .iter()
+                .copied()
+                .filter(|&c| record::pixels_overlap(clamped, c))
+                .map(|c| c.map(|v| v as f32)),
+        );
+        subtract_sorted_holes_into(
+            clamped.map(|v| v as f32),
+            &mut split.holes,
+            8,
+            &mut split.pieces,
+            &mut split.pieces_next,
+        );
+        let mut out = [[0i32; 4]; 6];
+        let mut kept_count = 0usize;
+        let mut kept_area = 0i64;
+        for &p in &split.pieces {
+            let pi = p.map(|v| v as i32);
+            if !record::pixels_empty(pi) {
+                if kept_count < out.len() {
+                    out[kept_count] = pi;
+                }
+                kept_count += 1;
+                kept_area += rect_area(pi);
+            }
+        }
+        if kept_count == 0 {
+            return Some((out, 0));
+        }
+        if kept_count <= out.len() && rect_area(clamped) - kept_area >= MIN_MATERIAL_SPARED {
+            return Some((out, kept_count));
+        }
+        None
+    };
+    let SubmitScratch {
+        above,
+        above_next,
+        pieces,
+        kept_steps: kept,
+        runs,
+        split,
+        ..
+    } = scratch;
+    above.clear();
+    let mut steps = std::mem::take(&mut staged.steps);
+    kept.clear();
+    kept.reserve(steps.len());
+    while let Some(step) = steps.pop() {
+        match step {
+            Step::Draws(batch) => cull_draws_step(
+                &mut staged.draws,
+                &mut staged.culled_draws,
+                &mut staged.split_draws,
+                batch,
+                size,
+                above,
+                &[],
+                None,
+                None,
+                false,
+                runs,
+                split,
+                kept,
+            ),
+            Step::Material(mut material) => {
+                let is_anchor = staged.glasses[material.record as usize].is_anchor();
+                let fresh_non_frozen = material.fresh && material.frozen.is_none();
+                if is_anchor || fresh_non_frozen {
+                    if !is_anchor {
+                        let bounds = staged.material_bounds(&material, size);
+                        let shared_above = kept.iter().any(|s| {
+                            matches!(
+                                s,
+                                Step::Material(other)
+                                    if other.shared_with_leader == Some(material.record)
+                            )
+                        });
+                        if !shared_above
+                            && matches!(clip_against(above, bounds, split), Some((_, 0)))
+                        {
+                            staged.culled_materials += 1;
+                            if let Some(window) = &material.window {
+                                staged.draws[window.draw as usize].hide();
+                            }
+                            continue;
+                        }
+                    }
+                    if !is_anchor || (material.frost.is_some() && fresh_non_frozen) {
+                        // Covers collected so far sit above this fresh frost, so
+                        // subtract its read region from them so everything below
+                        // still renders what this frost reads.
+                        let region = material.plan.region;
+                        above_next.clear();
+                        above_next.reserve(above.len());
+                        for cover in above.drain(..) {
+                            subtract_rect_i32(cover, region, pieces, above_next);
+                        }
+                        std::mem::swap(above, above_next);
+                        kept.push(Step::Material(material));
+                    }
+                    continue;
+                }
+                let bounds = staged.material_bounds(&material, size);
+                match clip_against(above, bounds, split) {
+                    Some((_, 0)) => {
+                        staged.culled_materials += 1;
+                        if let Some(window) = &material.window {
+                            staged.draws[window.draw as usize].hide();
+                        }
+                        continue;
+                    }
+                    Some((pieces, len)) => {
+                        material.visible.clear();
+                        material.visible.extend_from_slice(&pieces[..len]);
+                    }
+                    None => {}
+                }
+                let glass = &staged.glasses[material.record as usize];
+                if let Some(window) = &material.window {
+                    if window.layers.is_none() && window.image.ycbcr.is_none() {
+                        let covers = staged.draws[window.draw as usize]
+                            .window_glass_opaque_covers(glass, window.opaque_surface, size);
+                        for cover in covers.into_iter().flatten() {
+                            push_cover(above, cover);
+                        }
+                    }
+                } else if glass.is_opaque_flat()
+                    && let Some(cover) = staged.flat_covers[material.record as usize]
+                {
+                    push_cover(above, cover);
+                }
+                kept.push(Step::Material(material));
+            }
+            Step::Shapes { first, count } => cull_direct_step(
+                &mut staged.shapes,
+                &mut staged.culled_draws,
+                &mut staged.split_draws,
+                &staged.output_from_scene,
+                first,
+                count,
+                size,
+                above,
+                None,
+                &[],
+                false,
+                runs,
+                split,
+                |r_first, r_count| {
+                    kept.push(Step::Shapes {
+                        first: r_first,
+                        count: r_count,
+                    });
+                },
+            ),
+            Step::TexQuads {
+                image,
+                nearest,
+                first,
+                count,
+                content,
+            } => cull_direct_step(
+                &mut staged.tex_quads,
+                &mut staged.culled_draws,
+                &mut staged.split_draws,
+                &staged.output_from_scene,
+                first,
+                count,
+                size,
+                above,
+                None,
+                &[],
+                false,
+                runs,
+                split,
+                |r_first, r_count| {
+                    kept.push(Step::TexQuads {
+                        image: Arc::clone(&image),
+                        nearest,
+                        first: r_first,
+                        count: r_count,
+                        content,
+                    });
+                },
+            ),
+        }
+    }
+    kept.reverse();
+    staged.steps = std::mem::replace(kept, steps);
+}
+
+/// Folds an immediately-following unclipped solid translucent rectangle (such
+/// as a shade or drawer backing tint) into a standalone opaque glass's
+/// `GlassFlatPass.overlay` inside its flat interior, subtracting the flat
+/// interior from the rectangle so only the narrow bevel border strips draw.
+fn fold_glass_flat_overlays_with_scratch(
+    staged: &mut Staged,
+    size: (u32, u32),
+    scratch: &mut SubmitScratch,
+) {
+    if !is_axis_aligned(&staged.output_from_scene) || staged.glasses.is_empty() {
+        return;
+    }
+    staged.ensure_flat_covers(size);
+    let m = staged.output_from_scene.0;
+    let target = [0, 0, size.0 as i32, size.1 as i32];
+    staged.flat_overlays.clear();
+    staged.flat_overlays.resize(staged.glasses.len(), [0.0; 4]);
+
+    let mut old_steps = std::mem::take(&mut staged.steps);
+    let SubmitScratch {
+        kept_steps: new_steps,
+        split,
+        ..
+    } = scratch;
+    new_steps.clear();
+    new_steps.reserve(old_steps.len() + 4);
+    let mut iter = old_steps.drain(..).peekable();
+    while let Some(step) = iter.next() {
+        let mut flat_fold: Option<(u32, [i32; 4])> = None;
+        if let Step::Material(mat) = &step
+            && mat.window.is_none()
+            && mat.frozen.is_none()
+            && mat.visible.is_empty()
+        {
+            let g = &staged.glasses[mat.record as usize];
+            if g.is_opaque_flat()
+                && !g.has_overlay()
+                && let Some(fr) = staged.flat_covers[mat.record as usize]
+                && (i64::from(fr[2] - fr[0]) * i64::from(fr[3] - fr[1])) >= 64 * 64
+            {
+                flat_fold = Some((mat.record, fr));
+            }
+        }
+        new_steps.push(step);
+        let Some((record, flat_rect)) = flat_fold else {
+            continue;
+        };
+        let Some(&Step::Shapes { first, count }) = iter.peek() else {
+            continue;
+        };
+        let mut folded_at: Option<(u32, bool, [f32; 4])> = None;
+        for si in first..first + count {
+            let sh = staged.shapes[si as usize];
+            if sh.quad == [0.0; 4] {
+                continue;
+            }
+            let (bf, bi) = scene_quad_to_target(&staged.output_from_scene, sh.quad);
+            let b = record::pixels_intersect(bi, target);
+            if !record::pixels_overlap(b, flat_rect) {
+                continue;
+            }
+            // First shape in paint order overlapping `flat_rect`: fold it if it
+            // is an unclipped solid translucent rectangle covering `flat_rect`.
+            if sh.is_flat_solid_rect() {
+                let op = sh.params0[3];
+                let a = sh.effective_alpha();
+                if a > 0.0
+                    && a < 1.0 - 1e-4
+                    && let Some(inner) = record::intersect(sh.rect, sh.quad)
+                {
+                    let cover =
+                        scene_rect_inner_cover(&staged.output_from_scene, inner, target);
+                    if record::pixels_contain(cover, flat_rect) {
+                        let premul = [
+                            sh.color[0] * op,
+                            sh.color[1] * op,
+                            sh.color[2] * op,
+                            a,
+                        ];
+                        if record::pixels_contain(flat_rect, b) {
+                            folded_at = Some((si, true, premul));
+                        } else if visible_rect_pieces_with_scratch(
+                            bf,
+                            size,
+                            &[flat_rect],
+                            &[],
+                            split,
+                        ) {
+                            split.scene_pieces.clear();
+                            split.scene_pieces.extend(
+                                split
+                                    .pieces
+                                    .iter()
+                                    .filter_map(|&p| target_piece_to_scene(m, sh.quad, p)),
+                            );
+                            if !split.scene_pieces.is_empty() {
+                                folded_at = Some((si, false, premul));
+                            }
+                        }
+                    }
+                }
+            }
+            break;
+        }
+        if let Some((si, fully_covered, premul)) = folded_at {
+            let _ = iter.next();
+            staged.flat_overlays[record as usize] = premul;
+            if fully_covered {
+                staged.shapes[si as usize].quad = [0.0; 4];
+                new_steps.push(Step::Shapes { first, count });
+            } else if split.scene_pieces.len() == 1 {
+                staged.shapes[si as usize].quad = split.scene_pieces[0];
+                new_steps.push(Step::Shapes { first, count });
+            } else {
+                let sh = staged.shapes[si as usize];
+                let extra_first = staged.shapes.len() as u32;
+                staged.shapes[si as usize].quad = split.scene_pieces[0];
+                for &sp in &split.scene_pieces[1..] {
+                    let mut piece = sh;
+                    piece.quad = sp;
+                    staged.shapes.push(piece);
+                }
+                let end = first + count;
+                new_steps.push(Step::Shapes {
+                    first,
+                    count: si - first + 1,
+                });
+                new_steps.push(Step::Shapes {
+                    first: extra_first,
+                    count: split.scene_pieces.len() as u32 - 1,
+                });
+                if si + 1 < end {
+                    new_steps.push(Step::Shapes {
+                        first: si + 1,
+                        count: end - (si + 1),
+                    });
+                }
+            }
+        }
+    }
+    drop(iter);
+    staged.steps = std::mem::replace(new_steps, old_steps);
+}
+
+#[cfg(test)]
+mod retained_scene_tests {
+    use super::*;
+
+    fn sample_shm_client(texture_id: i64, revision: u64) -> SampledClient {
+        let frame =
+            crate::ShmTextureFrame::new_owned(2, 2, revision, vec![0u8; 16]).expect("shm frame");
+        SampledClient {
+            texture_id,
+            generation: revision,
+            source: crate::ExternalTextureSource::Shm(frame),
+        }
+    }
+
+    fn eligible_staged_scene() -> Staged {
+        let mut staged = Staged::default();
+        staged.view_id = -1;
+        staged.scene_revision = 7;
+        let sampled = sample_shm_client(42, 1);
+        let backing = Backing::of(&sampled.source);
+        let bounds = Rect {
+            left: 0.0,
+            top: 0.0,
+            right: 400.0,
+            bottom: 300.0,
+        };
+        let placement = Placement::new(bounds, (2, 2), None).expect("valid placement");
+        staged.clients.push(sampled);
+        staged.tracked_clients.push(TrackedClientSpec {
+            scene_texture_id: 42,
+            sampled_texture_id: 42,
+            bounds,
+            target_bounds: [0, 0, 400, 300],
+            draw_index: 0,
+            image_ptr: 0x1000,
+            size: (2, 2),
+            placement,
+            opaque: true,
+            ycbcr: false,
+            grade: record::ClientGrade::None,
+            look: None,
+            generation: 1,
+            backing,
+        });
+        staged
+    }
+
+    #[test]
+    fn eligibility_accepts_pure_composed_and_rejects_unsafe_scenes() {
+        let base = eligible_staged_scene();
+        assert!(RetainedScene::is_eligible(&base));
+
+        // Direct-scanout frames belong to Track 3A, not retained composition.
+        let mut direct_staged = eligible_staged_scene();
+        direct_staged.scene_revision = ENGINE_COMPOSED | 1;
+        assert!(!RetainedScene::is_eligible(&direct_staged));
+
+        // GLES-converted clients cannot replay without GLES.
+        let mut converted = eligible_staged_scene();
+        converted.converted = 1;
+        assert!(!RetainedScene::is_eligible(&converted));
+
+        // Layered multi-surface native windows are disqualified.
+        let mut layered = eligible_staged_scene();
+        layered.layered = 1;
+        assert!(!RetainedScene::is_eligible(&layered));
+
+        // Borrowed Impeller DirectImages (TexQuads) must never be retained.
+        let mut with_tex_quad = eligible_staged_scene();
+        with_tex_quad.tex_quads.push(record::TexQuad::image(
+            [0.0, 0.0, 10.0, 10.0],
+            [0.0, 0.0, 10.0, 10.0],
+            (10, 10),
+            1.0,
+            false,
+        ));
+        assert!(!RetainedScene::is_eligible(&with_tex_quad));
+
+        // Missing or omitted/credited clients disqualify retention.
+        let mut missing = eligible_staged_scene();
+        missing.has_missing_client = true;
+        assert!(!RetainedScene::is_eligible(&missing));
+
+        let mut omitted = eligible_staged_scene();
+        omitted.omitted.push(sample_shm_client(99, 1));
+        assert!(!RetainedScene::is_eligible(&omitted));
+
+        let mut credited = eligible_staged_scene();
+        credited.credits.push(sample_shm_client(99, 1));
+        assert!(!RetainedScene::is_eligible(&credited));
+
+        // Scenes with no client textures have nothing to replay.
+        let mut no_clients = eligible_staged_scene();
+        no_clients.clients.clear();
+        assert!(!RetainedScene::is_eligible(&no_clients));
+
+        // Direct shapes (pure POD, no borrowed VkImage) remain eligible.
+        let mut with_shapes = eligible_staged_scene();
+        with_shapes
+            .shapes
+            .push(record::Shape::rect([0.0, 0.0, 100.0, 50.0], [1.0; 4], false));
+        with_shapes.steps.push(Step::Shapes { first: 0, count: 1 });
+        assert!(RetainedScene::is_eligible(&with_shapes));
+    }
+
+    #[test]
+    fn retained_client_tracks_direct_and_native_window_textures() {
+        let sampled = sample_shm_client(55, 2);
+        let bounds = Rect {
+            left: 10.0,
+            top: 20.0,
+            right: 210.0,
+            bottom: 120.0,
+        };
+        let merged_id = (1_i64 << 62) | 55;
+        let client = RetainedClient {
+            scene_texture_id: merged_id,
+            sampled_texture_id: 55,
+            bounds,
+            target_bounds: [10, 20, 210, 120],
+            visible: true,
+            size: (2, 2),
+            placement: Placement::new(bounds, (2, 2), None).expect("placement"),
+            opaque: true,
+            ycbcr: false,
+            grade: record::ClientGrade::None,
+            look: None,
+            last_generation: 2,
+            last_backing: Backing::of(&sampled.source),
+        };
+        let retained = RetainedScene {
+            id: 1,
+            view_id: -1,
+            size: (1920, 1080),
+            output_from_scene: Matrix3::default(),
+            scene_revision: 1,
+            draws: Vec::new(),
+            glasses: Vec::new(),
+            clips: Vec::new(),
+            edges: Vec::new(),
+            shapes: Vec::new(),
+            grad_stops: Vec::new(),
+            grades: Vec::new(),
+            direct_ndc: Default::default(),
+            steps: Vec::new(),
+            engine_tokens: Vec::new(),
+            backdrop_groups: Vec::new(),
+            outputs: Vec::new(),
+            slices: Vec::new(),
+            shown_textures: vec![55],
+            hidden_textures: Vec::new(),
+            clients: vec![client],
+            step_bindings: Vec::new(),
+        };
+
+        assert!(retained.tracks_all_textures(&[55]));
+        assert!(retained.tracks_all_textures(&[merged_id]));
+        assert!(retained.tracks_all_textures(&[55, merged_id]));
+        assert!(!retained.tracks_all_textures(&[]));
+        assert!(!retained.tracks_all_textures(&[55, 999]));
+    }
+
+    #[test]
+    fn invalidation_releases_retained_slice_arcs_for_reclamation() {
+        let key = SliceKey {
+            allocation: 7,
+            generation: 1,
+        };
+        let slice_image = Arc::new(123u32);
+        let retained_ref = Arc::clone(&slice_image);
+        let mut slices = HashMap::new();
+        slices.insert(
+            key.allocation,
+            Slice {
+                image: slice_image,
+                engine_ref: true,
+                last_serial: 4,
+            },
+        );
+        let mut scratch = Vec::new();
+
+        // Engine drops its reference and submission 4 finishes, but the
+        // retained scene still holds an Arc reference so the slice must not
+        // be recycled yet.
+        let retired = retire_slices(&mut slices, vec![key], &[], 4, &mut scratch);
+        assert!(retired.is_empty());
+        assert!(slices.contains_key(&key.allocation));
+
+        // Dropping the retained scene releases its Arc; the next reap reclaims
+        // the slice uniquely so SlicePool can reuse it.
+        drop(retained_ref);
+        let retired = retire_slices(&mut slices, Vec::new(), &[], 4, &mut scratch);
+        assert_eq!(retired.len(), 1);
+        assert!(!slices.contains_key(&key.allocation));
+        assert_eq!(Arc::try_unwrap(retired.into_iter().next().unwrap()), Ok(123u32));
     }
 }
 

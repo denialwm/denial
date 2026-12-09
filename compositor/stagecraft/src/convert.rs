@@ -9,6 +9,7 @@
 //! instead of allocated.
 
 use std::collections::HashMap;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -98,8 +99,6 @@ pub(super) struct Pool {
     /// Clients GLES read since the last submission that waited for GLES:
     /// their buffers stay held until a present's fence follows the read.
     reads: Vec<SampledClient>,
-    /// GLES wrote an image no submission has waited for yet.
-    pub(super) unwaited: bool,
     /// Copies GLES made for the engine's own composition of a frame the
     /// composer could not stage, and whether they are lent.
     lending: Lending,
@@ -155,6 +154,20 @@ fn warn_client_copied(texture_id: i64, size: (u32, u32)) {
 }
 
 impl SceneComposer {
+    /// Returns the already-converted image for `texture_id` if it matches
+    /// `key` (refreshing its idle timestamp), without touching GLES.
+    pub fn converted_cached(&self, texture_id: i64, key: &ConvertKey) -> Option<Arc<Image>> {
+        let mut pool = lock(&self.converts);
+        let entry = pool.entries.get_mut(&texture_id)?;
+        if let Some((held, target)) = &entry.current
+            && held.same(key)
+        {
+            entry.used = Instant::now();
+            return Some(Arc::clone(&target.image));
+        }
+        None
+    }
+
     /// The image showing `key` for `texture_id`: the one drawn before when
     /// it shows it already, else `draw` writes the GL texture it is given
     /// (the raster context is current) into a free or new image. The read
@@ -196,7 +209,8 @@ impl SceneComposer {
             generation: sampled.generation,
             source: sampled.source.clone(),
         });
-        pool.unwaited = true;
+        self.has_conversion_reads.store(true, Ordering::Release);
+        self.has_unwaited_conversions.store(true, Ordering::Release);
         if let Err(error) = drawn {
             tracing::warn!(
                 texture_id = sampled.texture_id,
@@ -364,18 +378,28 @@ impl SceneComposer {
 
     /// Whether GLES read clients whose buffers are still held.
     pub fn has_converted_reads(&self) -> bool {
-        !lock(&self.converts).reads.is_empty()
+        self.has_conversion_reads.load(Ordering::Acquire)
     }
 
     /// Clients GLES read for conversions so far; their buffers go back once
     /// a GLES fence placed after the reads signals.
     pub fn take_converted_reads(&self) -> Vec<SampledClient> {
-        std::mem::take(&mut lock(&self.converts).reads)
+        if !self.has_conversion_reads.load(Ordering::Acquire) {
+            return Vec::new();
+        }
+        let mut pool = lock(&self.converts);
+        self.has_conversion_reads.store(false, Ordering::Release);
+        std::mem::take(&mut pool.reads)
     }
 
     /// A submission waited for every GLES command issued before it.
     pub(super) fn conversions_waited(&self) {
-        lock(&self.converts).unwaited = false;
+        if !self.has_unwaited_conversions.load(Ordering::Acquire) {
+            return;
+        }
+        let _pool = lock(&self.converts);
+        self.has_unwaited_conversions
+            .store(false, Ordering::Release);
     }
 
     /// Images of a texture the engine let go, destroyed once free.
@@ -459,7 +483,9 @@ impl SceneComposer {
             unsafe { (gl.finish)() };
             pool.reads.clear();
         }
-        pool.unwaited = false;
+        self.has_conversion_reads.store(false, Ordering::Release);
+        self.has_unwaited_conversions
+            .store(false, Ordering::Release);
     }
 }
 

@@ -214,14 +214,24 @@ pub(super) fn focus_changed(pid: Option<libc::pid_t>) {
     }
 }
 
+/// Minimum spacing between timestamp updates while an interaction boost is
+/// already active, keeping high-rate input off `SeqCst` atomics.
+const INTERACTION_THROTTLE_MS: u64 = 50;
+
 /// Called for every user input event. Only the start of an interaction
 /// reaches the worker; later events just extend its hold time.
 pub(super) fn note_interaction() {
     let Some(sender) = SENDER.get() else {
         return;
     };
-    LAST_INPUT_MS.store(now_ms(), Ordering::SeqCst);
-    if !INTERACTING.swap(true, Ordering::SeqCst) {
+    let now = now_ms();
+    if INTERACTING.load(Ordering::Relaxed)
+        && now.saturating_sub(LAST_INPUT_MS.load(Ordering::Relaxed)) < INTERACTION_THROTTLE_MS
+    {
+        return;
+    }
+    LAST_INPUT_MS.store(now, Ordering::SeqCst);
+    if !INTERACTING.load(Ordering::SeqCst) && !INTERACTING.swap(true, Ordering::SeqCst) {
         let _ = sender.send(Event::Interaction);
     }
 }

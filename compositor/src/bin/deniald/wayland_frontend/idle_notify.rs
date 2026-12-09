@@ -3,14 +3,29 @@
 //! input that resets Denial's own inactivity policy. Idle notifications honor
 //! visible idle inhibitors; input-idle notifications (version 2) do not.
 
+use denial_core::topology::OutputId;
 use smithay::wayland::idle_notify::{IdleNotifierHandler, IdleNotifierState};
 
+use super::super::ambient_display::AmbientDisplay;
 use super::{RuntimeState, WaylandFrontend};
 
 impl WaylandFrontend {
     /// The user acted: running idle timeouts restart, and idle clients resume.
     pub(crate) fn note_idle_activity(&mut self) {
         self.idle_notifier.notify_activity(&self.seat);
+    }
+
+    /// Whether any output that general user activity can wake is currently
+    /// powered off or covered by the always-on display.
+    pub(crate) fn any_output_needs_activity_wake(
+        &self,
+        ignored_output: Option<OutputId>,
+        ambient_display: &AmbientDisplay,
+    ) -> bool {
+        self.outputs.iter().any(|output| {
+            Some(output.id) != ignored_output
+                && (!output.powered || ambient_display.covers(output.id))
+        })
     }
 }
 

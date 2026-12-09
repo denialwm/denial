@@ -436,6 +436,12 @@ struct CallbackState {
         sys::VoidCallback,
         *mut c_void,
     ) -> sys::FlutterEngineResult,
+    send_platform_message_response: unsafe extern "C" fn(
+        sys::FlutterEngine,
+        *const sys::FlutterPlatformMessageResponseHandle,
+        *const u8,
+        usize,
+    ) -> sys::FlutterEngineResult,
     raster_sentinel_pending: AtomicBool,
     render_shutdown: RenderShutdownBarrier,
     /// The engine renders with Vulkan: backing stores are Vulkan stores.
@@ -698,6 +704,10 @@ impl EngineHost {
             post_render_thread_task: library
                 .proc_table()
                 .PostRenderThreadTask
+                .expect("validated Flutter proc table"),
+            send_platform_message_response: library
+                .proc_table()
+                .SendPlatformMessageResponse
                 .expect("validated Flutter proc table"),
             raster_sentinel_pending: AtomicBool::new(false),
             render_shutdown: RenderShutdownBarrier::default(),
@@ -1777,6 +1787,23 @@ unsafe extern "C" fn platform_message(
             .platform_message_budget
             .try_acquire(decoded_size.unwrap_or(0))
         else {
+            if !message.response_handle.is_null() {
+                let engine = state.engine_handle.load(Ordering::Acquire);
+                if engine != 0 {
+                    // SAFETY: Flutter owns this response handle until exactly
+                    // one response is sent, and `engine` is the live engine
+                    // retaining `state`. Sending an empty reply avoids leaking
+                    // the C++ handle and hanging the Dart Future on saturation.
+                    unsafe {
+                        (state.send_platform_message_response)(
+                            engine as sys::FlutterEngine,
+                            message.response_handle,
+                            ptr::null(),
+                            0,
+                        );
+                    }
+                }
+            }
             return;
         };
         let (mut decoded_channel, mut payload) = state.platform_message_budget.acquire_storage();

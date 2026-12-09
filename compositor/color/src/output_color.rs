@@ -2,7 +2,6 @@
 //! to BT.2100 PQ for a display in HDR, applied after composition so captures
 //! keep the scene.
 // Only the Flutter compositor reads displays and applies looks.
-#![cfg_attr(not(feature = "flutter"), allow(dead_code))]
 
 use super::color_space::{
     BT2020, Matrix, SRGB, SceneEncoding, Xy, bradford, invert, multiply, rgb_to_xyz, xyz,
@@ -170,8 +169,14 @@ pub struct HdrDisplay {
 }
 
 static HDR_DISPLAYS: Mutex<Vec<HdrDisplay>> = Mutex::new(Vec::new());
+/// Bumped on every `set_hdr_displays` call; zero until HDR displays are set.
+static HDR_GENERATION: AtomicU64 = AtomicU64::new(0);
 /// The scene's headroom as `f64` bits; zero while every output is SDR.
 static SCENE_HEADROOM: AtomicU64 = AtomicU64::new(0);
+
+pub fn hdr_generation() -> u64 {
+    HDR_GENERATION.load(Ordering::Acquire)
+}
 
 pub fn hdr_displays() -> Vec<HdrDisplay> {
     HDR_DISPLAYS
@@ -189,11 +194,15 @@ pub fn set_hdr_displays(displays: Vec<HdrDisplay>) {
                 .map(|mode| HdrOutput::new(display.display, mode).headroom())
         })
         .reduce(f64::max);
-    SCENE_HEADROOM.store(headroom.map_or(0, f64::to_bits), Ordering::Release);
     *HDR_DISPLAYS.lock().unwrap_or_else(PoisonError::into_inner) = displays;
+    SCENE_HEADROOM.store(headroom.map_or(0, f64::to_bits), Ordering::Release);
+    HDR_GENERATION.fetch_add(1, Ordering::AcqRel);
 }
 
 pub fn hdr_output(id: OutputId) -> Option<HdrOutput> {
+    if SCENE_HEADROOM.load(Ordering::Acquire) == 0 {
+        return None;
+    }
     HDR_DISPLAYS
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
@@ -252,6 +261,9 @@ pub fn desktop_lut_generation() -> u64 {
 }
 
 pub fn desktop_lut() -> Option<Arc<Lut>> {
+    if !desktop_look_present() {
+        return None;
+    }
     DESKTOP_LUT
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
@@ -266,8 +278,12 @@ pub fn desktop_look_present() -> bool {
 }
 
 pub fn set_desktop_lut(lut: Option<Lut>) {
+    set_desktop_lut_arc(lut.map(Arc::new));
+}
+
+pub fn set_desktop_lut_arc(lut: Option<Arc<Lut>>) {
     let present = lut.is_some();
-    *DESKTOP_LUT.lock().unwrap_or_else(PoisonError::into_inner) = lut.map(Arc::new);
+    *DESKTOP_LUT.lock().unwrap_or_else(PoisonError::into_inner) = lut;
     DESKTOP_LOOK.store(present, Ordering::Release);
     DESKTOP_LUT_GENERATION.fetch_add(1, Ordering::AcqRel);
 }
@@ -298,10 +314,14 @@ pub fn app_luts() -> Vec<(String, Arc<Lut>)> {
 }
 
 pub fn set_app_lut(app_id: &str, lut: Option<Lut>) {
+    set_app_lut_arc(app_id, lut.map(Arc::new));
+}
+
+pub fn set_app_lut_arc(app_id: &str, lut: Option<Arc<Lut>>) {
     let mut luts = APP_LUTS.lock().unwrap_or_else(PoisonError::into_inner);
     match lut {
         Some(lut) => {
-            luts.insert(app_id.to_owned(), Arc::new(lut));
+            luts.insert(app_id.to_owned(), lut);
         }
         None => {
             luts.remove(app_id);
@@ -970,9 +990,14 @@ mod tests {
                 primaries: SignalPrimaries::Bt2020,
             }),
         };
+        let g0 = hdr_generation();
         set_hdr_displays(vec![entry(None)]);
+        let g1 = hdr_generation();
+        assert!(g1 > g0);
         assert_eq!(scene_encoding(), SceneEncoding::SDR);
         set_hdr_displays(vec![entry(Some(203.0))]);
+        let g2 = hdr_generation();
+        assert!(g2 > g1);
         let scene = scene_encoding();
         assert!(scene.extended && (scene.headroom - 455.5 / 203.0).abs() < 1e-3);
         assert_eq!(
@@ -980,6 +1005,7 @@ mod tests {
             Some(203.0)
         );
         set_hdr_displays(Vec::new());
+        assert!(hdr_generation() > g2);
         assert_eq!(scene_encoding(), SceneEncoding::SDR);
     }
 }

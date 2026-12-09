@@ -399,6 +399,7 @@ struct BacklightDevice {
 struct BacklightWorker {
     connection: zbus::blocking::Connection,
     displays: HashMap<String, BacklightDevice>,
+    cached_file: Option<(PathBuf, fs::File)>,
 }
 
 impl BacklightWorker {
@@ -408,6 +409,7 @@ impl BacklightWorker {
         let mut worker = Self {
             connection,
             displays: HashMap::new(),
+            cached_file: None,
         };
         worker.refresh_displays();
         info!(
@@ -418,6 +420,7 @@ impl BacklightWorker {
     }
 
     fn refresh_displays(&mut self) {
+        self.cached_file = None;
         self.displays = discover_backlights(
             Path::new("/sys/class/backlight"),
             Path::new("/sys/class/drm"),
@@ -466,17 +469,22 @@ impl BrightnessProvider for BacklightWorker {
         // A seatd session may already have access through a udev rule or run
         // as root without logind. Use that existing permission; otherwise let
         // logind authorize the request for the active session as before.
-        match write_backlight_value(&path, value) {
+        match write_backlight_cached(&mut self.cached_file, &path, value) {
             Ok(()) => return Ok(()),
             Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {}
             Err(error) => return Err(format!("kernel backlight write failed: {error}")),
         }
-        let proxy = zbus::blocking::Proxy::new(
+        let proxy = zbus::blocking::proxy::Builder::<zbus::blocking::Proxy<'_>>::new(
             &self.connection,
-            "org.freedesktop.login1",
-            "/org/freedesktop/login1/session/auto",
-            "org.freedesktop.login1.Session",
         )
+        .destination("org.freedesktop.login1")
+        .and_then(|builder| builder.path("/org/freedesktop/login1/session/auto"))
+        .and_then(|builder| builder.interface("org.freedesktop.login1.Session"))
+        .and_then(|builder| {
+            builder
+                .cache_properties(zbus::proxy::CacheProperties::No)
+                .build()
+        })
         .map_err(|error| format!("could not open the logind session: {error}"))?;
         let _: () = proxy
             .call("SetBrightness", &("backlight", name.as_str(), value))
@@ -506,6 +514,37 @@ fn ease_out_cubic(t: f64) -> f64 {
     1.0 - (1.0 - t).powi(3)
 }
 
+fn open_backlight_file(path: &Path) -> io::Result<fs::File> {
+    // Never create a replacement if the kernel device disappeared.
+    fs::OpenOptions::new()
+        .write(true)
+        .open(path.join("brightness"))
+}
+
+fn write_backlight_cached(
+    cached_file: &mut Option<(PathBuf, fs::File)>,
+    path: &Path,
+    value: u32,
+) -> io::Result<()> {
+    if let Some((cached_path, file)) = cached_file.as_mut() {
+        if cached_path == path
+            && io::Seek::seek(file, io::SeekFrom::Start(0))
+                .and_then(|_| write_backlight_attribute(file, value))
+                .is_ok()
+        {
+            return Ok(());
+        }
+        // Path changed or the cached descriptor failed (for example after a
+        // device reset or rebind); close it and reopen below.
+        *cached_file = None;
+    }
+    let mut file = open_backlight_file(path)?;
+    write_backlight_attribute(&mut file, value)?;
+    *cached_file = Some((path.to_path_buf(), file));
+    Ok(())
+}
+
+#[cfg(test)]
 fn write_backlight_value(path: &Path, value: u32) -> io::Result<()> {
     // Never create a replacement if the kernel device disappeared.
     let mut attribute = fs::OpenOptions::new()
@@ -1296,3 +1335,67 @@ pub(super) fn run_brightness_worker(
 #[cfg(test)]
 #[path = "brightness_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod cached_file_tests {
+    use std::os::fd::AsRawFd;
+    use std::sync::atomic::AtomicUsize;
+
+    use super::*;
+
+    static NEXT_CACHE_FIXTURE: AtomicUsize = AtomicUsize::new(0);
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new() -> Self {
+            let sequence = NEXT_CACHE_FIXTURE.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "denial-backlight-cache-{}-{sequence}",
+                std::process::id()
+            ));
+            fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn cached_backlight_handle_is_reused_and_reopened_on_path_change() {
+        let dir = TempDir::new();
+        let panel_a = dir.0.join("panel_a");
+        let panel_b = dir.0.join("panel_b");
+        fs::create_dir(&panel_a).unwrap();
+        fs::create_dir(&panel_b).unwrap();
+        fs::write(panel_a.join("brightness"), "0\n").unwrap();
+        fs::write(panel_b.join("brightness"), "0\n").unwrap();
+
+        let mut cached = None;
+        write_backlight_cached(&mut cached, &panel_a, 12).unwrap();
+        let first_fd = cached.as_ref().unwrap().1.as_raw_fd();
+        assert_eq!(read_u32(&panel_a.join("brightness")).unwrap(), 12);
+
+        // Consecutive writes to the same panel reuse the open descriptor.
+        write_backlight_cached(&mut cached, &panel_a, 120).unwrap();
+        assert_eq!(cached.as_ref().unwrap().1.as_raw_fd(), first_fd);
+        assert_eq!(read_u32(&panel_a.join("brightness")).unwrap(), 120);
+
+        // Switching paths replaces the cached handle cleanly.
+        write_backlight_cached(&mut cached, &panel_b, 80).unwrap();
+        assert_eq!(cached.as_ref().unwrap().0, panel_b);
+        assert_eq!(read_u32(&panel_b.join("brightness")).unwrap(), 80);
+
+        // Missing attribute is never recreated.
+        let missing = dir.0.join("missing");
+        fs::create_dir(&missing).unwrap();
+        let err = write_backlight_cached(&mut cached, &missing, 50).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+        assert!(cached.is_none());
+        assert!(!missing.join("brightness").exists());
+    }
+}

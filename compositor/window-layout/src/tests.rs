@@ -1643,7 +1643,6 @@ fn scrolling_lone_cross_constraints_bound_geometry_and_do_not_hide_steps() {
     }
 }
 
-#[cfg(feature = "flutter")]
 #[test]
 fn scrolling_keyboard_width_reset_clears_rotated_cross_size_without_remapping_height_reset() {
     use crate::keyboard_resize::{KeyboardResize, ResizeStep};

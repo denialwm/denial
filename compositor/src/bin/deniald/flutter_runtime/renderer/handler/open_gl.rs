@@ -104,7 +104,6 @@ impl FlutterGlHandler {
                     // As smithay's GlesRenderer: a layout EGL cannot render
                     // to is sampled only as an external texture.
                     let external = !context
-                        .context
                         .display()
                         .dmabuf_render_formats()
                         .contains(&dmabuf.format());
@@ -115,7 +114,7 @@ impl FlutterGlHandler {
                     };
                     // A YCbCr surface that names its matrix samples with it.
                     let matrix = color.as_deref().and_then(|color| color.ycbcr);
-                    let display = context.context.display();
+                    let display = context.display();
                     let image = match matrix.map_or_else(
                         || display.create_image_from_dmabuf(&dmabuf),
                         |matrix| create_ycbcr_image(display, &dmabuf, matrix),
@@ -136,6 +135,14 @@ impl FlutterGlHandler {
                         }
                     };
                     drop(context);
+                    let Ok(gl) = self.ensure_gl() else {
+                        // SAFETY: `image` was created on `self.display` and has
+                        // not escaped this call.
+                        unsafe {
+                            egl_ffi::egl::DestroyImageKHR(self.display.handle, image);
+                        }
+                        return None;
+                    };
                     let mut name = 0;
                     if let Some(error) = self.take_gl_error() {
                         warn!(
@@ -145,29 +152,29 @@ impl FlutterGlHandler {
                     }
                     // SAFETY: the Flutter render context is current on this callback thread.
                     unsafe {
-                        (self.gl.gen_textures)(1, &mut name);
-                        (self.gl.bind_texture)(target, name);
-                        (self.gl.tex_parameter_i)(
+                        (gl.gen_textures)(1, &mut name);
+                        (gl.bind_texture)(target, name);
+                        (gl.tex_parameter_i)(
                             target,
                             gl::TEXTURE_MIN_FILTER,
                             gl::LINEAR as i32,
                         );
-                        (self.gl.tex_parameter_i)(
+                        (gl.tex_parameter_i)(
                             target,
                             gl::TEXTURE_MAG_FILTER,
                             gl::LINEAR as i32,
                         );
-                        (self.gl.tex_parameter_i)(
+                        (gl.tex_parameter_i)(
                             target,
                             gl::TEXTURE_WRAP_S,
                             gl::CLAMP_TO_EDGE as i32,
                         );
-                        (self.gl.tex_parameter_i)(
+                        (gl.tex_parameter_i)(
                             target,
                             gl::TEXTURE_WRAP_T,
                             gl::CLAMP_TO_EDGE as i32,
                         );
-                        (self.gl.image_target_texture)(target, image.cast());
+                        (gl.image_target_texture)(target, image.cast());
                     }
                     let gl_error = self.take_gl_error();
                     if name == 0 || gl_error.is_some() {
@@ -175,7 +182,7 @@ impl FlutterGlHandler {
                         // current render context and has not escaped this call.
                         unsafe {
                             if name != 0 {
-                                (self.gl.delete_textures)(1, &name);
+                                (gl.delete_textures)(1, &name);
                             }
                         }
                         // SAFETY: the image was created on this EGL display and
@@ -282,6 +289,9 @@ impl FlutterGlHandler {
                         );
                         return None;
                     };
+                    let Ok(gl) = self.ensure_gl() else {
+                        return None;
+                    };
                     let mut name = 0;
                     if let Some(error) = self.take_gl_error() {
                         warn!(
@@ -295,29 +305,29 @@ impl FlutterGlHandler {
                     // context current; `frame.pixels()` contains the complete
                     // validated width-by-height RGBA payload.
                     unsafe {
-                        (self.gl.gen_textures)(1, &mut name);
-                        (self.gl.bind_texture)(gl::TEXTURE_2D, name);
-                        (self.gl.tex_parameter_i)(
+                        (gl.gen_textures)(1, &mut name);
+                        (gl.bind_texture)(gl::TEXTURE_2D, name);
+                        (gl.tex_parameter_i)(
                             gl::TEXTURE_2D,
                             gl::TEXTURE_MIN_FILTER,
                             gl::LINEAR as i32,
                         );
-                        (self.gl.tex_parameter_i)(
+                        (gl.tex_parameter_i)(
                             gl::TEXTURE_2D,
                             gl::TEXTURE_MAG_FILTER,
                             gl::LINEAR as i32,
                         );
-                        (self.gl.tex_parameter_i)(
+                        (gl.tex_parameter_i)(
                             gl::TEXTURE_2D,
                             gl::TEXTURE_WRAP_S,
                             gl::CLAMP_TO_EDGE as i32,
                         );
-                        (self.gl.tex_parameter_i)(
+                        (gl.tex_parameter_i)(
                             gl::TEXTURE_2D,
                             gl::TEXTURE_WRAP_T,
                             gl::CLAMP_TO_EDGE as i32,
                         );
-                        (self.gl.tex_image_2d)(
+                        (gl.tex_image_2d)(
                             gl::TEXTURE_2D,
                             0,
                             gl::RGBA as i32,
@@ -335,7 +345,7 @@ impl FlutterGlHandler {
                         // current render context and has not escaped this call.
                         unsafe {
                             if name != 0 {
-                                (self.gl.delete_textures)(1, &name);
+                                (gl.delete_textures)(1, &name);
                             }
                         }
                         if let Some(error) = gl_error {
@@ -400,18 +410,54 @@ impl FlutterGlHandler {
 }
 
 impl FlutterGlHandler {
+    /// Lazily binds the raster EGL context on the calling thread when a GLES
+    /// fallback path (client conversion, scanout blit, retired GL binding
+    /// cleanup, or GLES fencing) actually needs it.
+    pub(super) fn ensure_render_context_current(&self) -> bool {
+        lock(&self.render_context).make_current() && self.ensure_gl().is_ok()
+    }
+
     /// Fences the raster context's work for this present. On failure the
     /// frame's samples are finished and released and the runtime is told.
     fn present_gles_fence(&self) -> Option<OwnedFd> {
-        let context = lock(&self.render_context);
+        let mut context = lock(&self.render_context);
+        if !context.make_current() {
+            drop(context);
+            let reason = "could not bind raster EGL context for Flutter native fence".to_owned();
+            error!("{reason}");
+            self.gles_finish();
+            let sampled = self.seal_sampled_buffers();
+            let _ = self.publish_sampled_buffer_release(None, sampled);
+            let _ = self.events.send(RuntimeEvent::FatalRender {
+                generation: self.generation,
+                reason,
+            });
+            return None;
+        }
+        let gl = match self.ensure_gl() {
+            Ok(gl) => gl,
+            Err(error) => {
+                drop(context);
+                let reason = format!("could not load GLES procs for Flutter native fence: {error}");
+                error!("{reason}");
+                self.gles_finish();
+                let sampled = self.seal_sampled_buffers();
+                let _ = self.publish_sampled_buffer_release(None, sampled);
+                let _ = self.events.send(RuntimeEvent::FatalRender {
+                    generation: self.generation,
+                    reason,
+                });
+                return None;
+            }
+        };
         // The fence also follows the composer's submissions.
-        self.gles_catch_up_on(context.context.display());
+        self.gles_catch_up_on(context.display());
         let created_fence = {
             let _stage = RenderAuditCallbackTimer::new(
                 self.render_audit.as_ref(),
                 RenderAuditStage::PresentFenceCreate,
             );
-            EGLFence::create(context.context.display())
+            EGLFence::create(context.display())
         };
         let fence = match created_fence {
             Ok(fence) => {
@@ -425,7 +471,7 @@ impl FlutterGlHandler {
                         RenderAuditStage::PresentFlush,
                     );
                     // SAFETY: present owns the current raster GLES context.
-                    unsafe { (self.gl.flush)() };
+                    unsafe { (gl.flush)() };
                 }
                 let exported_fence = {
                     let _stage = RenderAuditCallbackTimer::new(
@@ -483,7 +529,16 @@ impl OpenGlHandler for FlutterGlHandler {
             self.render_audit.as_ref(),
             RenderAuditStage::ContextMakeCurrent,
         );
-        let current = lock(&self.render_context).make_current();
+        // Under Stagecraft Vulkan (`FlutterRendererType_kVulkan`), Impeller
+        // Vulkan never calls OpenGL on the raster thread; `denial_begin_frame`
+        // only marks the start of a raster pass. Defer binding `render_context`
+        // until an actual GLES fallback path (conversion, scanout blit, or
+        // GLES fencing) runs, so pure-Vulkan frames issue zero EGL calls.
+        let current = if self.scene_composer.is_some() {
+            true
+        } else {
+            lock(&self.render_context).make_current()
+        };
         if current {
             self.collect_gpu_timings();
         }
@@ -500,13 +555,13 @@ impl OpenGlHandler for FlutterGlHandler {
 
     fn clear_current(&self) -> bool {
         let mut render_context = lock(&self.render_context);
-        if render_context.context.is_current() {
+        if render_context.is_current() {
             return render_context.clear_current();
         }
         drop(render_context);
 
         let mut resource_context = lock(&self.resource_context);
-        if resource_context.context.is_current() {
+        if resource_context.is_current() {
             return resource_context.clear_current();
         }
 
@@ -653,10 +708,12 @@ impl OpenGlHandler for FlutterGlHandler {
         // present_view, so a handoff or Rendering target left at this point
         // was abandoned. Keeping either would block every later frame.
         let stale_handoff = lock(&self.pending_output_presentation).take();
-        let (ready, abandoned) = {
+        let (ready, abandoned, completed_in_transaction) = {
             let mut broker = lock(&self.broker);
             let ready = broker.finish_transaction();
-            (ready, broker.retire_abandoned_renders())
+            let abandoned = broker.retire_abandoned_renders();
+            let completed = broker.completed_in_transaction();
+            (ready, abandoned, completed)
         };
         if stale_handoff.is_some() || abandoned != 0 {
             error!(
@@ -667,14 +724,20 @@ impl OpenGlHandler for FlutterGlHandler {
             self.notify_frame_ready();
         }
         lock(&self.raster_sampled_feedback).clear();
-        // Retired composer storage goes back even when no frame presented.
-        let context_current = lock(&self.render_context).context.is_current();
-        if context_current {
-            self.composer_reap();
-        }
-        // A view's root present takes its staged frame in this task.
+        // A view's root present takes its staged frame in this task. Abandon
+        // any unpresented staged frame before reaping so its retired slices
+        // and conversion targets can be reclaimed immediately.
         if let Some(composer) = &self.scene_composer {
             composer.abandon_staged();
+        }
+        // Retired composer storage goes back even when no frame presented.
+        // Pure-Vulkan slice and frame reaping needs no EGL context; GLES
+        // conversion cleanup runs only when the raster context is current.
+        let context_current = lock(&self.render_context).is_current();
+        if context_current {
+            self.composer_reap();
+        } else {
+            self.composer_reap_vulkan();
         }
         // Client buffers GLES read for the composer go back behind a fence
         // of their own, whether or not a frame presented.
@@ -690,19 +753,21 @@ impl OpenGlHandler for FlutterGlHandler {
             self.publish_ready_frames(ready);
         } else {
             lock(&self.sampled_buffer_release_fence).take();
-            if let Some(audit) = &self.render_audit {
+            if !completed_in_transaction
+                && let Some(audit) = &self.render_audit
+            {
                 lock(audit).record_empty_transaction();
             }
-        }
-        if matches!(
-            previous,
-            FlutterProducerState::Requested | FlutterProducerState::Rasterizing
-        ) {
-            self.rearm_abandoned_samples();
+            if matches!(
+                previous,
+                FlutterProducerState::Requested | FlutterProducerState::Rasterizing
+            ) {
+                self.rearm_abandoned_samples();
+            }
             let batch = self.seal_sampled_buffers();
             if batch.is_some() {
-                // The raster transaction returned without present(), so no
-                // exportable fence exists. Match the C++ conservative path.
+                // Any sampled buffers still unsealed here came from an
+                // abandoned view without an exportable fence.
                 self.gles_finish();
                 self.publish_sampled_buffer_release(None, batch);
             }
@@ -781,21 +846,27 @@ impl OpenGlHandler for FlutterGlHandler {
                 return None;
             }
         };
-        // Leave the selected FBO current as required by the embedder OpenGL
-        // contract. Denial's versioned engine stack queries the attached
-        // level-zero texture and wraps it as borrowed storage; Skia owns the
-        // stencil and dynamic-MSAA resources used to render into it.
-        // SAFETY: Flutter calls this with the render context current.
-        unsafe {
-            (self.gl.bind_framebuffer)(gl::FRAMEBUFFER, framebuffer);
-            (self.gl.viewport)(0, 0, size.width as i32, size.height as i32);
+        if self.scene_composer.is_none() {
+            // Leave the selected FBO current as required by the embedder OpenGL
+            // contract. Denial's versioned engine stack queries the attached
+            // level-zero texture and wraps it as borrowed storage; Skia owns the
+            // stencil and dynamic-MSAA resources used to render into it. Under
+            // Vulkan (`scene_composer.is_some()`), Flutter renders via
+            // `DenialDescribedRenderTarget` and never touches the GLES FBO.
+            let gl = self
+                .loaded_gl()
+                .expect("pure-GLES mode loaded GlApi at startup");
+            // SAFETY: Flutter calls this with the render context current.
+            unsafe {
+                (gl.bind_framebuffer)(gl::FRAMEBUFFER, framebuffer);
+                (gl.viewport)(0, 0, size.width as i32, size.height as i32);
+            }
+            if let Some(gpu_timing) = &self.gpu_timing {
+                lock(gpu_timing).begin(framebuffer);
+            }
         }
-        if let Some(gpu_timing) = &self.gpu_timing {
-            lock(gpu_timing).begin(framebuffer);
-        }
-        let format = lock(&self.targets)
-            .iter()
-            .find(|target| target.render_framebuffer == framebuffer)
+        let format = self
+            .target_info(framebuffer)
             .map_or(gl::RGBA8, |target| target.gl_format);
         Some(CompositorBackingStore {
             framebuffer,
@@ -811,21 +882,15 @@ impl OpenGlHandler for FlutterGlHandler {
         // Flutter returns only its temporary render-target borrow. The native
         // target stays in OutputBufferBroker and is recycled after KMS ownership is
         // released, not when the engine destroys its wrapper.
-        lock(&self.targets).iter().any(|target| {
-            target.render_framebuffer == backing_store.framebuffer
-                && backing_store.user_data == backing_store.framebuffer as usize
-        })
+        backing_store.user_data == backing_store.framebuffer as usize
+            && self.target_info(backing_store.framebuffer).is_some()
     }
 
     fn present_view(&self, view: PresentView<'_>) -> bool {
-        let target = lock(&self.targets)
-            .iter()
-            .find(|target| {
-                target.render_view_id.get() == view.view_id
-                    && target.render_framebuffer == view.backing_store.framebuffer
-            })
-            .copied();
-        let Some(target) = target else {
+        let Some(target) = self.target_info.iter().find(|target| {
+            target.render_view_id.get() == view.view_id
+                && target.render_framebuffer == view.backing_store.framebuffer
+        }) else {
             error!(
                 view_id = view.view_id,
                 framebuffer = view.backing_store.framebuffer,
@@ -883,7 +948,11 @@ impl OpenGlHandler for FlutterGlHandler {
                 // otherwise unused root SurfaceFrame. A frame the composer
                 // did not draw ends here too: what earlier attempts left to
                 // the composer is released, or retries would pile it up.
-                self.composer_reap();
+                if lock(&self.render_context).is_current() {
+                    self.composer_reap();
+                } else {
+                    self.composer_reap_vulkan();
+                }
                 return true;
             }
             error!(
@@ -902,11 +971,14 @@ impl OpenGlHandler for FlutterGlHandler {
         }
         let view_id = pending.view_id;
         let framebuffer = pending.framebuffer;
+        let target_info = self.target_info(framebuffer);
+        let has_transfer = target_info.is_some_and(|target| target.has_transfer);
         let _audit_timer = RenderAuditCallbackTimer::new(
             self.render_audit.as_ref(),
             RenderAuditStage::PresentCallback,
         );
         self.begin_present();
+        let mut skipped_noop = false;
         let presented = (|| {
             // Surface removal and cache eviction can happen on the platform
             // thread, where issuing GL/EGL destruction calls is forbidden. A
@@ -917,8 +989,19 @@ impl OpenGlHandler for FlutterGlHandler {
                     self.render_audit.as_ref(),
                     RenderAuditStage::PresentRetire,
                 );
-                self.destroy_retired_external_bindings();
-                self.composer_reap();
+                if self
+                    .retired_external_bindings
+                    .pending
+                    .load(Ordering::Relaxed)
+                    && self.ensure_render_context_current()
+                {
+                    self.destroy_retired_external_bindings();
+                }
+                if lock(&self.render_context).is_current() {
+                    self.composer_reap();
+                } else {
+                    self.composer_reap_vulkan();
+                }
             }
             // A staged scene is drawn by Vulkan; the engine rendered nothing
             // into this buffer.
@@ -926,21 +1009,46 @@ impl OpenGlHandler for FlutterGlHandler {
             let mut added_damage = None;
             let mut direct = None;
             let composed = match self.composer_take_staged(view_id) {
-                Some(staged) => match self.composer_submit(
-                    staged,
-                    framebuffer,
-                    super::stagecraft::FrameDamage {
-                        frame: frame.frame_damage,
-                        buffer: frame.buffer_damage,
-                    },
-                ) {
-                    Ok((submitted, frame_direct)) => {
-                        added_damage = submitted.added;
-                        direct = frame_direct;
-                        Some(submitted.completion)
+                Some(staged) => {
+                    let must_present = lock(&self.broker).request_must_present(view_id, framebuffer)
+                        || !lock(&self.raster_sampled_buffers).is_empty()
+                        || !lock(&self.raster_sampled_feedback).is_empty();
+                    match self.composer_submit(
+                        staged,
+                        framebuffer,
+                        super::stagecraft::FrameDamage {
+                            frame: frame.frame_damage,
+                            buffer: frame.buffer_damage,
+                        },
+                        must_present,
+                    ) {
+                        Ok(super::scene_composer::ComposerSubmit::Unchanged) => {
+                            let Some((output_id, dirty_serial)) =
+                                lock(&self.broker).complete_noop(view_id, framebuffer)
+                            else {
+                                error!(
+                                    view_id,
+                                    framebuffer,
+                                    "Flutter presented an unchanged output FBO that was not rendering"
+                                );
+                                return false;
+                            };
+                            lock(&self.completed_noop_renders).push((output_id, dirty_serial));
+                            self.notify_frame_ready();
+                            skipped_noop = true;
+                            return true;
+                        }
+                        Ok(super::scene_composer::ComposerSubmit::Submitted(
+                            submitted,
+                            frame_direct,
+                        )) => {
+                            added_damage = submitted.added;
+                            direct = frame_direct;
+                            Some(submitted.completion)
+                        }
+                        Err(()) => return false,
                     }
-                    Err(()) => return false,
-                },
+                }
                 None => {
                     self.composer_gles_presented(view_id);
                     None
@@ -963,6 +1071,7 @@ impl OpenGlHandler for FlutterGlHandler {
                 None => frame,
             };
             if composed.is_none()
+                && self.scene_composer.is_none()
                 && let Some(gpu_timing) = &self.gpu_timing
             {
                 let _stage = RenderAuditCallbackTimer::new(
@@ -971,11 +1080,8 @@ impl OpenGlHandler for FlutterGlHandler {
                 );
                 lock(gpu_timing).mark_flutter_complete(framebuffer);
             }
-            let needs_blit = lock(&self.targets)
-                .iter()
-                .find(|target| target.render_framebuffer == framebuffer)
-                .is_some_and(|target| target.needs_blit());
-            if direct.is_some() && (needs_blit || self.transfers.contains_key(&framebuffer)) {
+            let needs_blit = target_info.is_some_and(|target| target.needs_blit);
+            if direct.is_some() && (needs_blit || has_transfer) {
                 // The display reads a copy of this buffer, which a direct
                 // frame drew only in part: never again this session.
                 denial_stagecraft::plane_candidates::disable("output buffer copied for scanout");
@@ -986,33 +1092,47 @@ impl OpenGlHandler for FlutterGlHandler {
                 return false;
             }
             // GLES already waits for the submission (composer_submit), so the
-            // copy to scanout reads what Vulkan drew.
-            let scanout_area = {
-                let _stage = RenderAuditCallbackTimer::new(
-                    self.render_audit.as_ref(),
-                    RenderAuditStage::PresentBlit,
-                );
-                self.blit_to_scanout(framebuffer, frame.buffer_damage)
-            };
-            let Some(scanout_area) = scanout_area else {
-                // Vulkan may still read what this transaction sampled.
-                self.composer_wait_idle();
-                if let Some(gpu_timing) = &self.gpu_timing {
+            // copy to scanout reads what Vulkan drew. `scanout_area` is only
+            // needed for a scanout copy or cross-GPU transfer.
+            let scanout_area = if needs_blit || has_transfer {
+                let area = {
                     let _stage = RenderAuditCallbackTimer::new(
                         self.render_audit.as_ref(),
-                        RenderAuditStage::PresentGpuMarkers,
+                        RenderAuditStage::PresentBlit,
                     );
-                    lock(gpu_timing).finish(framebuffer);
-                }
-                let sampled = self.seal_sampled_buffers();
-                // A failed copy cannot produce a KMS fence. Finish Flutter's
-                // sampling before releasing client buffers, then let the next
-                // acquisition invalidate and recycle this rendering slot.
-                self.gles_finish();
-                let _ = self.publish_sampled_buffer_release(None, sampled);
-                return false;
+                    if needs_blit && !self.ensure_render_context_current() {
+                        None
+                    } else {
+                        self.blit_to_scanout(framebuffer, frame.buffer_damage)
+                    }
+                };
+                let Some(area) = area else {
+                    // Vulkan may still read what this transaction sampled.
+                    self.composer_wait_idle();
+                    if self.scene_composer.is_none()
+                        && let Some(gpu_timing) = &self.gpu_timing
+                    {
+                        let _stage = RenderAuditCallbackTimer::new(
+                            self.render_audit.as_ref(),
+                            RenderAuditStage::PresentGpuMarkers,
+                        );
+                        lock(gpu_timing).finish(framebuffer);
+                    }
+                    let sampled = self.seal_sampled_buffers();
+                    // A failed copy cannot produce a KMS fence. Finish Flutter's
+                    // sampling before releasing client buffers, then let the next
+                    // acquisition invalidate and recycle this rendering slot.
+                    self.gles_finish();
+                    let _ = self.publish_sampled_buffer_release(None, sampled);
+                    return false;
+                };
+                area
+            } else {
+                None
             };
-            if composed.is_none()
+            let used_composer = composed.is_some();
+            if !used_composer
+                && self.scene_composer.is_none()
                 && let Some(gpu_timing) = &self.gpu_timing
             {
                 let _stage = RenderAuditCallbackTimer::new(
@@ -1023,11 +1143,15 @@ impl OpenGlHandler for FlutterGlHandler {
             }
             let fence = match composed {
                 // Without a copy, Vulkan's completion is the frame's fence.
-                Some(Some(completion)) if !needs_blit => completion,
+                Some(Some(completion)) if !needs_blit => Some(completion),
+                // Direct-scanout undrawn frame or already-completed Vulkan
+                // submission without a scanout copy or cross-GPU transfer:
+                // nothing on GLES to flush or fence.
+                Some(None) if !needs_blit && !has_transfer => None,
                 _ => match self.present_gles_fence() {
                     Some(fence) => {
                         self.composer_gles_fenced(&fence);
-                        fence
+                        Some(fence)
                     }
                     None => {
                         self.composer_wait_idle();
@@ -1035,7 +1159,6 @@ impl OpenGlHandler for FlutterGlHandler {
                     }
                 },
             };
-            let fence = Some(fence);
             let _publish_stage = RenderAuditCallbackTimer::new(
                 self.render_audit.as_ref(),
                 RenderAuditStage::PresentPublish,
@@ -1052,37 +1175,43 @@ impl OpenGlHandler for FlutterGlHandler {
             if let Some(audit) = &self.render_audit {
                 lock(audit).record_present(
                     view_id,
-                    lock(&self.targets)
-                        .iter()
-                        .find(|target| target.render_framebuffer == framebuffer)
-                        .map_or(self.desktop_size, |target| target.size),
+                    target_info.map_or(self.desktop_size, |target| target.size),
                     frame.frame_damage,
                     frame.buffer_damage,
                 );
             }
-            let release_fence = match fence.as_ref() {
-                Some(fence) => match fence.as_fd().try_clone_to_owned() {
-                    Ok(fence) => Some(fence),
-                    Err(error) => {
-                        warn!(%error, "could not duplicate Flutter render fence; using glFinish for sampled buffers");
-                        self.gles_finish();
-                        // The fence may be Vulkan's, which glFinish does not
-                        // cover.
-                        super::stagecraft::wait_completion(fence);
+            let has_sampled_buffers = !lock(&self.raster_sampled_buffers).is_empty();
+            if has_sampled_buffers {
+                let release_fence = match fence.as_ref() {
+                    Some(fence) => match fence.as_fd().try_clone_to_owned() {
+                        Ok(fence) => Some(fence),
+                        Err(error) => {
+                            warn!(%error, "could not duplicate Flutter render fence; using glFinish for sampled buffers");
+                            self.gles_finish();
+                            // The fence may be Vulkan's, which glFinish does not
+                            // cover.
+                            super::stagecraft::wait_completion(fence);
+                            None
+                        }
+                    },
+                    None => {
+                        // Fence-less GLES output presentation is only reachable
+                        // after a synchronous GL completion fallback; an already
+                        // completed or direct-undrawn Vulkan frame needs no GL
+                        // finish.
+                        if !used_composer {
+                            self.gles_finish();
+                        }
                         None
                     }
-                },
-                None => {
-                    // Fence-less output presentation is only reachable after
-                    // a synchronous GL completion fallback.
-                    self.gles_finish();
-                    None
-                }
-            };
-            *lock(&self.sampled_buffer_release_fence) = release_fence;
+                };
+                *lock(&self.sampled_buffer_release_fence) = release_fence;
+            }
             let rendered_at = self.render_audit.as_ref().map(|_| Instant::now());
             let sampled_feedback = std::mem::take(&mut *lock(&self.raster_sampled_feedback));
-            if let Some(transfer) = self.transfers.get(&framebuffer) {
+            if has_transfer
+                && let Some(transfer) = self.transfers.get(&framebuffer)
+            {
                 let Some(source_fence) = fence else {
                     return false;
                 };
@@ -1092,9 +1221,11 @@ impl OpenGlHandler for FlutterGlHandler {
                 // Client surfaces were sampled only by Flutter, not by later
                 // stages. Their release follows the source writer, while KMS
                 // receives only the final destination writer's completion.
-                let sampled = self.seal_sampled_buffers();
-                let source_release = lock(&self.sampled_buffer_release_fence).take();
-                self.publish_sampled_buffer_release(source_release, sampled);
+                if has_sampled_buffers {
+                    let sampled = self.seal_sampled_buffers();
+                    let source_release = lock(&self.sampled_buffer_release_fence).take();
+                    self.publish_sampled_buffer_release(source_release, sampled);
+                }
                 let owner = lock(&self.completion_owner).clone();
                 let frame_damage = frame.frame_damage.to_vec();
                 let buffer_damage = frame.buffer_damage.to_vec();
@@ -1145,24 +1276,39 @@ impl OpenGlHandler for FlutterGlHandler {
                 }
                 return true;
             }
-            if !lock(&self.broker).mark_ready_with_feedback(
-                view_id,
-                framebuffer,
-                frame.frame_damage,
-                frame.buffer_damage,
-                FrameCompletion {
-                    fence,
-                    rendered_at,
-                    feedback: sampled_feedback,
-                    direct,
-                },
-            ) {
-                error!(
+            let ready = {
+                let mut broker = lock(&self.broker);
+                if !broker.mark_ready_with_feedback(
                     view_id,
-                    framebuffer, "Flutter presented an output FBO that was not rendering"
-                );
-                return false;
+                    framebuffer,
+                    frame.frame_damage,
+                    frame.buffer_damage,
+                    FrameCompletion {
+                        fence,
+                        rendered_at,
+                        feedback: sampled_feedback,
+                        direct,
+                    },
+                ) {
+                    error!(
+                        view_id,
+                        framebuffer, "Flutter presented an output FBO that was not rendering"
+                    );
+                    return false;
+                }
+                broker.finish_framebuffer(framebuffer)
+            };
+            if has_sampled_buffers {
+                let sampled = self.seal_sampled_buffers();
+                if let Some(audit) = &self.render_audit {
+                    lock(audit).record_sampled_textures(sampled.as_ref());
+                }
+                let release_fence = lock(&self.sampled_buffer_release_fence).take();
+                self.publish_sampled_buffer_release(release_fence, sampled);
+            } else if let Some(audit) = &self.render_audit {
+                lock(audit).record_sampled_textures(None);
             }
+            self.publish_ready_frames(ready);
             true
         })();
         if !presented {
@@ -1171,7 +1317,8 @@ impl OpenGlHandler for FlutterGlHandler {
             self.composer_frame_lost(view_id);
         }
         if presented
-            && !self.transfers.contains_key(&framebuffer)
+            && !skipped_noop
+            && !has_transfer
             && let Some(audit) = &self.render_audit
         {
             lock(audit).record_output_ready(Instant::now());
@@ -1194,9 +1341,9 @@ impl OpenGlHandler for FlutterGlHandler {
                 framebuffer,
                 "Flutter requested damage for an unknown output FBO"
             );
-            let size = lock(&self.targets)
-                .iter()
-                .find(|target| target.render_framebuffer as isize == framebuffer)
+            let size = u32::try_from(framebuffer)
+                .ok()
+                .and_then(|framebuffer| self.target_info(framebuffer))
                 .map_or(self.desktop_size, |target| target.size);
             damage.push(sys::FlutterRect {
                 left: 0.0,
@@ -1350,6 +1497,9 @@ impl OpenGlHandler for FlutterGlHandler {
         } else {
             eprintln!("flutter[{tag}]: {message}");
         }
+        if !self.scan_vm_service_uri {
+            return;
+        }
         let Some(uri) = vm_service_uri_from_log(message) else {
             return;
         };
@@ -1366,17 +1516,16 @@ impl FlutterGlHandler {
     /// sized: their storage belongs to the client or to the output pool.
     fn report_texture_memory(&self) {
         let (depth_stencils, depth_stencil_bytes, targets) = {
-            let targets = lock(&self.targets);
             let mut outputs = Vec::new();
             let mut bytes = 0u64;
-            for target in targets.iter() {
+            for target in self.target_info.iter() {
                 if !outputs.contains(&target.output_id) {
                     outputs.push(target.output_id);
                     // DEPTH24_STENCIL8, one per output.
                     bytes += u64::from(target.size.width) * u64::from(target.size.height) * 4;
                 }
             }
-            (outputs.len(), bytes, targets.len())
+            (outputs.len(), bytes, self.target_info.len())
         };
         let (graded_windows, graded_textures, graded_bytes, graded_sizes, looks) = {
             let grades = lock(&self.window_grades);
@@ -1437,6 +1586,9 @@ impl FlutterGlHandler {
         let Some(gpu_timing) = &self.gpu_timing else {
             return;
         };
+        if !lock(&self.render_context).is_current() {
+            return;
+        }
         let update = lock(gpu_timing).poll();
         if let Some(audit) = &self.render_audit {
             let completed = update

@@ -1,9 +1,7 @@
 //! Atomic hotplug planning, scanout reconciliation, commit, and rollback.
 
-#[cfg(feature = "flutter")]
-use super::kms_render::render_blank_output_swapchains;
-use super::kms_render::{current_scanout_state, render_diagnostic_atlas};
-use super::kms_session::{ScanoutFramebufferSource, service_session_lifecycle};
+use super::kms_render::{current_scanout_state, render_blank_output_swapchains};
+use super::kms_session::service_session_lifecycle;
 use super::*;
 
 pub(super) struct HotplugRequest<'a, 'event_loop> {
@@ -16,17 +14,12 @@ pub(super) struct HotplugRequest<'a, 'event_loop> {
     pub(super) topology: &'a mut TopologyManager,
     pub(super) outputs: Vec<ConnectedOutput>,
     pub(super) configuration: &'a RuntimeOutputConfiguration,
-    pub(super) frame_number: u64,
     pub(super) event_loop: &'a mut EventLoop<'event_loop, RuntimeState>,
     pub(super) events: &'a mut RuntimeState,
-    #[cfg(feature = "flutter")]
-    /// Absent only in the diagnostic frame loop, which runs no shell.
-    pub(super) flutter: Option<&'a mut flutter_runtime::FlutterRuntime>,
-    #[cfg(feature = "flutter")]
-    pub(super) flutter_launcher: Option<&'a mut FlutterLauncher>,
+    pub(super) flutter: &'a mut flutter_runtime::FlutterRuntime,
+    pub(super) flutter_launcher: &'a mut FlutterLauncher,
 }
 
-#[cfg(feature = "flutter")]
 pub(super) struct ResidentModeRequest<'a, 'event_loop> {
     pub(super) drm: &'a mut DrmDevice,
     pub(super) swapchain: &'a mut RenderSwapchains,
@@ -45,7 +38,6 @@ pub(super) struct ResidentModeRequest<'a, 'event_loop> {
 /// its native output pools, and every untouched CRTC. The general hotplug
 /// transaction intentionally replaces all pools; this narrower transaction
 /// exists so one output's timing change does not blank unrelated displays.
-#[cfg(feature = "flutter")]
 pub(super) fn apply_resident_mode_topology(
     request: ResidentModeRequest<'_, '_>,
 ) -> Result<(), Box<dyn Error>> {
@@ -104,9 +96,7 @@ pub(super) fn apply_resident_mode_topology(
     let plans = atlas
         .render_outputs(&snapshot)
         .ok_or("resident modeset produced invalid physical render targets")?;
-    let pools = swapchain
-        .outputs()
-        .ok_or("resident modeset has no physical Flutter output pools")?;
+    let pools = swapchain.outputs();
     if plans.len() != pools.outputs.len()
         || plans.iter().any(|plan| {
             pools
@@ -227,17 +217,6 @@ pub(super) fn apply_resident_mode_topology(
     Ok(())
 }
 
-/// Replaces the shut-down runtime a restart left in place.
-#[cfg(feature = "flutter")]
-fn install_runtime(
-    slot: &mut Option<&mut flutter_runtime::FlutterRuntime>,
-    runtime: flutter_runtime::FlutterRuntime,
-) {
-    if let Some(slot) = slot.as_deref_mut() {
-        *slot = runtime;
-    }
-}
-
 pub(super) fn apply_hotplug_topology(
     request: HotplugRequest<'_, '_>,
 ) -> Result<(), Box<dyn Error>> {
@@ -251,20 +230,13 @@ pub(super) fn apply_hotplug_topology(
         topology,
         outputs,
         configuration,
-        frame_number,
         event_loop,
         events,
-        #[cfg(feature = "flutter")]
-        mut flutter,
-        #[cfg(feature = "flutter")]
-        mut flutter_launcher,
+        flutter,
+        flutter_launcher,
     } = request;
     if outputs.is_empty() {
         return Err("all DRM outputs were disconnected during the frame loop".into());
-    }
-    #[cfg(feature = "flutter")]
-    if flutter.is_some() && flutter_launcher.is_none() {
-        return Err("dynamic Flutter topology has no launcher".into());
     }
 
     // Topology publication is part of the transaction too: advance the epoch
@@ -276,19 +248,14 @@ pub(super) fn apply_hotplug_topology(
     let old_snapshot = topology.snapshot();
     let mut progress = HotplugProgress::default();
     let mut reconciliation = reconcile_scanouts(drm, scanouts, restore_state, outputs, &atlas)?;
-    #[cfg(feature = "flutter")]
-    let linear_render_targets = flutter_launcher
-        .as_deref()
-        .is_some_and(FlutterLauncher::uses_offscreen_blit);
+    let linear_render_targets = flutter_launcher.uses_offscreen_blit();
 
-    #[cfg(feature = "flutter")]
-    let staged: Result<RenderSwapchains, Box<dyn Error>> = if flutter.is_some() {
-        let plans = atlas
-            .render_outputs(&snapshot)
-            .ok_or_else(|| -> Box<dyn Error> {
-                "hotplug topology produced invalid physical render targets".into()
-            });
-        plans.and_then(|plans| {
+    let staged: Result<RenderSwapchains, Box<dyn Error>> = atlas
+        .render_outputs(&snapshot)
+        .ok_or_else(|| -> Box<dyn Error> {
+            "hotplug topology produced invalid physical render targets".into()
+        })
+        .and_then(|plans| {
             OutputSwapchains::allocate(
                 allocator,
                 &plans,
@@ -296,29 +263,11 @@ pub(super) fn apply_hotplug_topology(
                 renderer.egl_context().dmabuf_render_formats(),
                 linear_render_targets,
             )
-            .map(|swapchains| RenderSwapchains::Outputs {
+            .map(|swapchains| RenderSwapchains {
                 desktop_size: atlas.pixel_size,
                 swapchains,
             })
-        })
-    } else {
-        shared_atlas_format(
-            reconciliation.scanouts(),
-            renderer.egl_context().dmabuf_render_formats(),
-        )
-        .and_then(|format| {
-            AtlasSwapchain::allocate(allocator, atlas.pixel_size, &format)
-                .map(RenderSwapchains::Atlas)
-        })
-    };
-    #[cfg(not(feature = "flutter"))]
-    let staged = shared_atlas_format(
-        reconciliation.scanouts(),
-        renderer.egl_context().dmabuf_render_formats(),
-    )
-    .and_then(|format| {
-        AtlasSwapchain::allocate(allocator, atlas.pixel_size, &format).map(RenderSwapchains::Atlas)
-    });
+        });
     let mut staged = match staged {
         Ok(staged) => staged,
         Err(error) => {
@@ -331,79 +280,29 @@ pub(super) fn apply_hotplug_topology(
     // Prepare every buffer while the old engine and both pools are live.
     // Keep the actual EGL contexts/FBOs: recreating a validated target after
     // shutdown can fail. Rollback needs its own unstarted renderer as well.
-    #[cfg(feature = "flutter")]
-    let (mut prepared, mut rollback_prepared) = if flutter.is_some() {
-        let preparation = (|| -> Result<_, Box<dyn Error>> {
-            let launcher = flutter_launcher.as_deref().unwrap();
-            let prepared = launcher.prepare_output_targets(
-                renderer,
-                staged
-                    .outputs()
-                    .ok_or("hotplug staging lost its physical output pools")?,
-                atlas.pixel_size,
-            )?;
-            let rollback = launcher.prepare_output_targets(
-                renderer,
-                swapchain
-                    .outputs()
-                    .ok_or("previous Flutter topology has no output pools")?,
-                swapchain.desktop_size(),
-            )?;
-            Ok((Some(prepared), Some(rollback)))
-        })();
-        match preparation {
-            Ok(prepared) => prepared,
-            Err(error) => {
-                let failures = rollback_hotplug_scanouts(
-                    reconciliation,
-                    &old_framebuffers,
-                    &mut progress,
-                    events,
-                );
-                return Err(hotplug_transaction_error(
-                    format!("Flutter output target preparation failed: {error}"),
-                    failures,
-                ));
-            }
+    let preparation = (|| -> Result<_, Box<dyn Error>> {
+        let prepared =
+            flutter_launcher.prepare_output_targets(renderer, staged.outputs(), atlas.pixel_size)?;
+        let rollback = flutter_launcher.prepare_output_targets(
+            renderer,
+            swapchain.outputs(),
+            swapchain.desktop_size(),
+        )?;
+        Ok((prepared, rollback))
+    })();
+    let (mut prepared, mut rollback_prepared) = match preparation {
+        Ok((prepared, rollback)) => (Some(prepared), Some(rollback)),
+        Err(error) => {
+            let failures =
+                rollback_hotplug_scanouts(reconciliation, &old_framebuffers, &mut progress, events);
+            return Err(hotplug_transaction_error(
+                format!("Flutter output target preparation failed: {error}"),
+                failures,
+            ));
         }
-    } else {
-        (None, None)
     };
 
-    #[cfg(feature = "flutter")]
-    let render_result = if flutter.is_some() {
-        render_blank_output_swapchains(
-            renderer,
-            staged
-                .outputs_mut()
-                .ok_or("hotplug staging lost its physical output pools")?,
-        )
-    } else {
-        let staged_atlas = staged
-            .atlas_mut()
-            .ok_or("hotplug diagnostic staging has no atlas swapchain")?;
-        render_diagnostic_atlas(
-            renderer,
-            &mut staged_atlas.buffers[staged_atlas.current].dmabuf,
-            staged_atlas.size,
-            reconciliation.scanouts(),
-            frame_number,
-        )
-    };
-    #[cfg(not(feature = "flutter"))]
-    let render_result = {
-        let staged_atlas = staged
-            .atlas_mut()
-            .ok_or("hotplug diagnostic staging has no atlas swapchain")?;
-        render_diagnostic_atlas(
-            renderer,
-            &mut staged_atlas.buffers[staged_atlas.current].dmabuf,
-            staged_atlas.size,
-            reconciliation.scanouts(),
-            frame_number,
-        )
-    };
-    if let Err(error) = render_result {
+    if let Err(error) = render_blank_output_swapchains(renderer, staged.outputs_mut()) {
         let failures =
             rollback_hotplug_scanouts(reconciliation, &old_framebuffers, &mut progress, events);
         return Err(hotplug_transaction_error(error.to_string(), failures));
@@ -475,244 +374,156 @@ pub(super) fn apply_hotplug_topology(
     }
     progress.mark_presented();
 
-    #[cfg(feature = "flutter")]
-    {
-        let restart_flutter = if let Some(old_runtime) = flutter.as_deref_mut() {
-            // Shut the old engine down while both its GBM pool and the reversible
-            // scanout journal are still alive. From this point onward replacing or
-            // unwinding the pool can no longer race EGLImage/target destruction.
-            let prepare_restart = (|| -> Result<(), Box<dyn Error>> {
-                old_runtime.process_events(events.flutter_events.drain(..))?;
-                if let Some(launcher) = flutter_launcher.as_deref_mut()
-                    && launcher.synchronize_ui_development(old_runtime)?
-                {
-                    events.flutter_reload_requested = true;
-                }
-                synchronize_authentication_boundary(events);
-                synchronize_clipboard(old_runtime, events)?;
-                synchronize_system_control_events(old_runtime, events)?;
-                synchronize_shell_keyboard(old_runtime, events)?;
-                synchronize_settings(old_runtime, events)?;
-                synchronize_system_bar_configuration(
-                    old_runtime,
-                    events,
-                    flutter_launcher.as_deref_mut(),
-                );
-                synchronize_flutter_window_management(old_runtime, events)?;
-                synchronize_flutter_input_layout(old_runtime, events)?;
-                Ok(())
-            })();
-            if let Err(error) = prepare_restart {
-                let failures = rollback_hotplug_scanouts(
-                    reconciliation,
-                    &old_framebuffers,
-                    &mut progress,
-                    events,
-                );
-                return Err(hotplug_transaction_error(
-                    format!("Flutter pre-restart drain failed: {error}"),
-                    failures,
-                ));
-            }
-            let shutdown = old_runtime.shutdown();
-            events.flutter_events.clear();
-            if let Err(error) = shutdown {
-                // A failed engine shutdown can retain workers and their resources;
-                // starting another engine is not safe in that case.
-                let failures = rollback_hotplug_scanouts(
-                    reconciliation,
-                    &old_framebuffers,
-                    &mut progress,
-                    events,
-                );
-                return Err(hotplug_transaction_error(
-                    format!("Flutter shutdown before restart failed: {error}"),
-                    failures,
-                ));
-            }
-            true
-        } else {
-            false
-        };
+    // Shut the old engine down while both its GBM pool and the reversible
+    // scanout journal are still alive. From this point onward replacing or
+    // unwinding the pool can no longer race EGLImage/target destruction.
+    let prepare_restart = (|| -> Result<(), Box<dyn Error>> {
+        flutter.process_events(events.flutter_events.drain(..))?;
+        if flutter_launcher.synchronize_ui_development(flutter)? {
+            events.flutter_reload_requested = true;
+        }
+        synchronize_authentication_boundary(events);
+        synchronize_clipboard(flutter, events)?;
+        synchronize_system_control_events(flutter, events)?;
+        synchronize_shell_keyboard(flutter, events)?;
+        synchronize_settings(flutter, events)?;
+        synchronize_system_bar_configuration(flutter, events, Some(&mut *flutter_launcher));
+        synchronize_flutter_window_management(flutter, events)?;
+        synchronize_flutter_input_layout(flutter, events)?;
+        Ok(())
+    })();
+    if let Err(error) = prepare_restart {
+        let failures =
+            rollback_hotplug_scanouts(reconciliation, &old_framebuffers, &mut progress, events);
+        return Err(hotplug_transaction_error(
+            format!("Flutter pre-restart drain failed: {error}"),
+            failures,
+        ));
+    }
+    let shutdown = flutter.shutdown();
+    events.flutter_events.clear();
+    if let Err(error) = shutdown {
+        // A failed engine shutdown can retain workers and their resources;
+        // starting another engine is not safe in that case.
+        let failures =
+            rollback_hotplug_scanouts(reconciliation, &old_framebuffers, &mut progress, events);
+        return Err(hotplug_transaction_error(
+            format!("Flutter shutdown before restart failed: {error}"),
+            failures,
+        ));
+    }
 
-        // Keep the journal and both buffer pools until the replacement engine is
-        // usable. Its prepared renderer already owns the validated EGL imports.
-        let replacement =
-            (|| -> Result<Option<flutter_runtime::FlutterRuntime>, Box<dyn Error>> {
-                let failures = reconciliation.clear_retired();
-                if !failures.is_empty() {
-                    return Err(format!(
-                        "failed to disable retired CRTCs: {}",
-                        failures.join("; ")
-                    )
-                    .into());
-                }
-                let window_reconciliation =
-                    if let Some(frontend) = events.wayland.as_mut() {
-                        Some(frontend.update_topology(&snapshot).map_err(|error| {
-                            format!("Wayland topology publication failed: {error}")
-                        })?)
-                    } else {
-                        None
-                    };
-                let runtime = if restart_flutter {
-                    let launcher = flutter_launcher.as_deref_mut().unwrap();
-                    let mut runtime = launcher.start_with_targets(
-                        renderer,
-                        staged
-                            .outputs()
-                            .ok_or("reconfigured Flutter topology has no physical output pools")?,
-                        reconciliation.scanouts(),
-                        &snapshot,
-                        &atlas,
-                        Some(
-                            prepared
-                                .take()
-                                .ok_or("replacement Flutter renderer was not prepared")?,
-                        ),
-                    )?;
-                    events.install_workspace_snapshot(&mut runtime)?;
-                    Some(runtime)
-                } else {
-                    None
-                };
-                if let Some(reconciliation) = window_reconciliation {
+    // Keep the journal and both buffer pools until the replacement engine is
+    // usable. Its prepared renderer already owns the validated EGL imports.
+    let replacement = (|| -> Result<flutter_runtime::FlutterRuntime, Box<dyn Error>> {
+        let failures = reconciliation.clear_retired();
+        if !failures.is_empty() {
+            return Err(format!(
+                "failed to disable retired CRTCs: {}",
+                failures.join("; ")
+            )
+            .into());
+        }
+        let window_reconciliation = if let Some(frontend) = events.wayland.as_mut() {
+            Some(
+                frontend
+                    .update_topology(&snapshot)
+                    .map_err(|error| format!("Wayland topology publication failed: {error}"))?,
+            )
+        } else {
+            None
+        };
+        let mut runtime = flutter_launcher.start_with_targets(
+            renderer,
+            staged.outputs(),
+            reconciliation.scanouts(),
+            &snapshot,
+            &atlas,
+            Some(
+                prepared
+                    .take()
+                    .ok_or("replacement Flutter renderer was not prepared")?,
+            ),
+        )?;
+        events.install_workspace_snapshot(&mut runtime)?;
+        if let Some(reconciliation) = window_reconciliation {
+            wayland_frontend::finalize_topology_window_reconciliation(events, reconciliation);
+        }
+        Ok(runtime)
+    })();
+    let replacement = match replacement {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            let mut failures =
+                rollback_hotplug_scanouts(reconciliation, &old_framebuffers, &mut progress, events);
+            let wayland_rollback = events
+                .wayland
+                .as_mut()
+                .map(|frontend| frontend.update_topology(&old_snapshot))
+                .transpose();
+            match wayland_rollback {
+                Ok(Some(reconciliation)) => {
                     wayland_frontend::finalize_topology_window_reconciliation(
                         events,
                         reconciliation,
                     );
                 }
+                Ok(None) => {}
+                Err(error) => {
+                    failures.push(format!("Wayland topology rollback failed: {error}"));
+                }
+            }
+            let restore = (|| -> Result<flutter_runtime::FlutterRuntime, Box<dyn Error>> {
+                let old_atlas = AtlasPlan::for_snapshot(&old_snapshot)
+                    .ok_or("previous Flutter topology has no atlas")?;
+                let mut runtime = flutter_launcher.start_with_targets(
+                    renderer,
+                    swapchain.outputs(),
+                    scanouts,
+                    &old_snapshot,
+                    &old_atlas,
+                    Some(
+                        rollback_prepared
+                            .take()
+                            .ok_or("rollback Flutter renderer was not prepared")?,
+                    ),
+                )?;
+                events.install_workspace_snapshot(&mut runtime)?;
                 Ok(runtime)
             })();
-        let replacement = match replacement {
-            Ok(runtime) => runtime,
-            Err(error) => {
-                let mut failures = rollback_hotplug_scanouts(
-                    reconciliation,
-                    &old_framebuffers,
-                    &mut progress,
-                    events,
-                );
-                let wayland_rollback = events
-                    .wayland
-                    .as_mut()
-                    .map(|frontend| frontend.update_topology(&old_snapshot))
-                    .transpose();
-                match wayland_rollback {
-                    Ok(Some(reconciliation)) => {
-                        wayland_frontend::finalize_topology_window_reconciliation(
-                            events,
-                            reconciliation,
-                        );
-                    }
-                    Ok(None) => {}
-                    Err(error) => {
-                        failures.push(format!("Wayland topology rollback failed: {error}"));
-                    }
+            match restore {
+                Ok(runtime) => {
+                    *flutter = runtime;
+                    events.begin_replacement_flutter_generation(old_size);
+                    warn!(
+                        "restored Flutter on the previous output pools after rejected topology change"
+                    );
                 }
-                if restart_flutter {
-                    let restore =
-                        (|| -> Result<flutter_runtime::FlutterRuntime, Box<dyn Error>> {
-                            let old_atlas = AtlasPlan::for_snapshot(&old_snapshot)
-                                .ok_or("previous Flutter topology has no atlas")?;
-                            let mut runtime = flutter_launcher
-                                .as_deref_mut()
-                                .unwrap()
-                                .start_with_targets(
-                                    renderer,
-                                    swapchain
-                                        .outputs()
-                                        .ok_or("previous Flutter topology has no output pools")?,
-                                    scanouts,
-                                    &old_snapshot,
-                                    &old_atlas,
-                                    Some(
-                                        rollback_prepared
-                                            .take()
-                                            .ok_or("rollback Flutter renderer was not prepared")?,
-                                    ),
-                                )?;
-                            events.install_workspace_snapshot(&mut runtime)?;
-                            Ok(runtime)
-                        })();
-                    match restore {
-                        Ok(runtime) => {
-                            install_runtime(&mut flutter, runtime);
-                            events.begin_replacement_flutter_generation(old_size);
-                            warn!(
-                                "restored Flutter on the previous output pools after rejected topology change"
-                            );
-                        }
-                        // The runtime stays shut down; its loop ends with this error.
-                        Err(error) => {
-                            failures.push(format!("Flutter rollback restart failed: {error}"))
-                        }
-                    }
+                // The runtime stays shut down; its loop ends with this error.
+                Err(error) => {
+                    failures.push(format!("Flutter rollback restart failed: {error}"))
                 }
-                return Err(hotplug_transaction_error(error.to_string(), failures));
             }
-        };
-
-        let retired_scanouts = reconciliation.commit();
-        *topology = staged_topology;
-        events.output_control_dirty = true;
-        let retired = std::mem::replace(swapchain, staged);
-        if let Some(runtime) = replacement {
-            install_runtime(&mut flutter, runtime);
-            events.begin_replacement_flutter_generation(swapchain.desktop_size());
-            info!(
-                generation = flutter_launcher.as_deref().unwrap().generation,
-                "restarted Flutter with reconfigured native output pools"
-            );
+            return Err(hotplug_transaction_error(error.to_string(), failures));
         }
-        progress.mark_finalized();
-        // Release the unused rollback FBOs before retiring their native pool.
-        drop(rollback_prepared);
-        drop(retired_scanouts);
-        drop(retired);
-    }
+    };
 
-    #[cfg(not(feature = "flutter"))]
-    {
-        let retired_clear_failures = reconciliation.clear_retired();
-        if !retired_clear_failures.is_empty() {
-            let mut failures =
-                rollback_hotplug_scanouts(reconciliation, &old_framebuffers, &mut progress, events);
-            failures.splice(0..0, retired_clear_failures);
-            return Err(hotplug_transaction_error(
-                "failed to disable retired CRTCs".into(),
-                failures,
-            ));
-        }
+    let retired_scanouts = reconciliation.commit();
+    *topology = staged_topology;
+    events.output_control_dirty = true;
+    let retired = std::mem::replace(swapchain, staged);
+    *flutter = replacement;
+    events.begin_replacement_flutter_generation(swapchain.desktop_size());
+    info!(
+        generation = flutter_launcher.generation,
+        "restarted Flutter with reconfigured native output pools"
+    );
+    progress.mark_finalized();
+    // Release the unused rollback FBOs before retiring their native pool.
+    drop(rollback_prepared);
+    drop(retired_scanouts);
+    drop(retired);
 
-        let frontend_error = events
-            .wayland
-            .as_mut()
-            .and_then(|frontend| frontend.update_topology(&snapshot).err())
-            .map(|error| error.to_string());
-        if let Some(error) = frontend_error {
-            let mut failures =
-                rollback_hotplug_scanouts(reconciliation, &old_framebuffers, &mut progress, events);
-            if let Some(frontend) = events.wayland.as_mut()
-                && let Err(rollback_error) = frontend.update_topology(&old_snapshot)
-            {
-                failures.push(format!(
-                    "Wayland topology rollback failed: {rollback_error}"
-                ));
-            }
-            return Err(hotplug_transaction_error(
-                format!("Wayland topology publication failed: {error}"),
-                failures,
-            ));
-        }
-
-        let retired_scanouts = reconciliation.commit();
-        *topology = staged_topology;
-        let retired = std::mem::replace(swapchain, staged);
-        progress.mark_finalized();
-        drop(retired_scanouts);
-        drop(retired);
-    }
 
     info!(
         outputs = scanouts.len(),
@@ -933,28 +744,20 @@ pub(super) fn reconcile_scanouts<'a>(
 pub(super) fn scanout_rollback_framebuffers(
     swapchain: &RenderSwapchains,
 ) -> Result<ScanoutRollbackFramebuffers, Box<dyn Error>> {
-    #[cfg(feature = "flutter")]
-    if let Some(swapchains) = swapchain.outputs() {
-        let outputs = swapchains
-            .outputs
-            .iter()
-            .map(|pool| {
-                let framebuffer = pool
-                    .buffers
-                    .get(pool.current)
-                    .ok_or("physical output rollback index exceeds its pool")?
-                    .framebuffer();
-                Ok((pool.output_id, (framebuffer, pool.size)))
-            })
-            .collect::<Result<BTreeMap<_, _>, Box<dyn Error>>>()?;
-        return Ok(ScanoutRollbackFramebuffers::Outputs(outputs));
-    }
-    Ok(ScanoutRollbackFramebuffers::Atlas(
-        swapchain
-            .atlas()
-            .ok_or("diagnostic rollback has no atlas swapchain")?
-            .current_framebuffer(),
-    ))
+    let outputs = swapchain
+        .outputs()
+        .outputs
+        .iter()
+        .map(|pool| {
+            let framebuffer = pool
+                .buffers
+                .get(pool.current)
+                .ok_or("physical output rollback index exceeds its pool")?
+                .framebuffer();
+            Ok((pool.output_id, (framebuffer, pool.size)))
+        })
+        .collect::<Result<BTreeMap<_, _>, Box<dyn Error>>>()?;
+    Ok(ScanoutRollbackFramebuffers(outputs))
 }
 
 pub(super) fn rollback_hotplug_scanouts(
@@ -966,7 +769,6 @@ pub(super) fn rollback_hotplug_scanouts(
     events.pending.clear();
     let hardware = progress.rollback_required();
     let failures = reconciliation.rollback(old_framebuffers, hardware);
-    #[cfg(feature = "flutter")]
     if !failures.is_empty() {
         events.kms_presentation_recovery_requested = true;
     }
@@ -994,7 +796,7 @@ pub(super) fn hotplug_transaction_error(
 pub(super) fn wait_for_page_flips(
     drm: &mut DrmDevice,
     scanouts: &[Scanout],
-    framebuffers: &dyn ScanoutFramebufferSource,
+    swapchain: &RenderSwapchains,
     event_loop: &mut EventLoop<'_, RuntimeState>,
     events: &mut RuntimeState,
 ) -> Result<(), Box<dyn Error>> {
@@ -1004,7 +806,7 @@ pub(super) fn wait_for_page_flips(
         service_session_lifecycle(
             drm,
             scanouts,
-            framebuffers,
+            swapchain,
             event_loop,
             events,
             Some(deadline),
@@ -1024,108 +826,4 @@ pub(super) fn wait_for_page_flips(
     // queue, and it does not use this helper in steady state.
     events.completed_page_flips.clear();
     Ok(())
-}
-
-pub(super) fn source_rects_for_atlas(
-    atlas: &AtlasPlan,
-    scanouts: &[Scanout],
-) -> Result<Vec<PixelRect>, Box<dyn Error>> {
-    if atlas.outputs.len() != scanouts.len() {
-        return Err("atlas/output count mismatch during layout transition".into());
-    }
-    scanouts
-        .iter()
-        .map(|scanout| {
-            atlas
-                .outputs
-                .iter()
-                .find(|output| output.id == scanout.output.id)
-                .map(|output| output.source_rect)
-                .ok_or_else(|| {
-                    format!(
-                        "{} is missing from the reconfigured atlas",
-                        scanout.output.name
-                    )
-                    .into()
-                })
-        })
-        .collect()
-}
-
-pub(super) fn restore_source_rects(scanouts: &mut [Scanout], source_rects: &[PixelRect]) {
-    for (scanout, source_rect) in scanouts.iter_mut().zip(source_rects) {
-        scanout.source_rect = *source_rect;
-    }
-}
-
-pub(super) fn queue_atlas_page_flip(
-    drm: &DrmDevice,
-    scanouts: &[Scanout],
-    framebuffer: framebuffer::Handle,
-    fence: Option<BorrowedFd<'_>>,
-) -> Result<(), Box<dyn Error>> {
-    drm.atomic_commit(
-        AtomicCommitFlags::PAGE_FLIP_EVENT | AtomicCommitFlags::NONBLOCK,
-        atlas_plane_request(scanouts, framebuffer, fence)?,
-    )?;
-    Ok(())
-}
-
-pub(super) fn test_atlas_page_flip(
-    drm: &DrmDevice,
-    scanouts: &[Scanout],
-    framebuffer: framebuffer::Handle,
-) -> Result<(), Box<dyn Error>> {
-    drm.atomic_commit(
-        AtomicCommitFlags::TEST_ONLY,
-        atlas_plane_request(scanouts, framebuffer, None)?,
-    )?;
-    Ok(())
-}
-
-pub(super) fn atlas_plane_request(
-    scanouts: &[Scanout],
-    framebuffer: framebuffer::Handle,
-    fence: Option<BorrowedFd<'_>>,
-) -> Result<AtomicModeReq, Box<dyn Error>> {
-    let mut request = AtomicModeReq::new();
-    for scanout in scanouts.iter().filter(|scanout| scanout.powered) {
-        let properties = scanout.plane_properties;
-        let plane: RawResourceHandle = scanout.surface.plane().into();
-        request.add_raw_property(
-            plane,
-            properties.framebuffer,
-            u64::from(u32::from(framebuffer)),
-        );
-        request.add_raw_property(
-            plane,
-            properties.source_x,
-            u64::from(scanout.source_rect.x) << 16,
-        );
-        request.add_raw_property(
-            plane,
-            properties.source_y,
-            u64::from(scanout.source_rect.y) << 16,
-        );
-        request.add_raw_property(
-            plane,
-            properties.source_width,
-            u64::from(scanout.source_rect.width) << 16,
-        );
-        request.add_raw_property(
-            plane,
-            properties.source_height,
-            u64::from(scanout.source_rect.height) << 16,
-        );
-        if let Some((property, value)) = scanout.rotation_property(scanout.output.transform)? {
-            request.add_raw_property(plane, property, value);
-        }
-        if let Some(property) = properties.in_fence_fd {
-            let value = fence
-                .map(|fence| (i64::from(fence.as_raw_fd())) as u64)
-                .unwrap_or(u64::MAX);
-            request.add_raw_property(plane, property, value);
-        }
-    }
-    Ok(request)
 }

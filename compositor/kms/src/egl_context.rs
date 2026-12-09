@@ -1,18 +1,14 @@
 use std::error::Error;
-#[cfg(feature = "flutter")]
 use std::ops::Deref;
 
 use smithay::backend::egl::context::{ContextPriority, GlAttributes, PixelFormatRequirements};
-#[cfg(feature = "flutter")]
 use smithay::backend::egl::ffi as egl_ffi;
 use smithay::backend::egl::{EGLContext, EGLDisplay, Error as EglError};
 use tracing::{info, warn};
 
 const PREFERRED_GLES_VERSION: (u8, u8) = (3, 2);
 const FALLBACK_GLES_VERSION: (u8, u8) = (3, 0);
-#[cfg(feature = "flutter")]
 const EGL_CONTEXT_RELEASE_BEHAVIOR_KHR: egl_ffi::EGLint = 0x2097;
-#[cfg(feature = "flutter")]
 const EGL_CONTEXT_RELEASE_BEHAVIOR_NONE_KHR: egl_ffi::EGLint = 0;
 
 fn attributes(version: (u8, u8)) -> GlAttributes {
@@ -80,7 +76,6 @@ pub fn create_render_context(display: &EGLDisplay) -> Result<EGLContext, Box<dyn
     })
 }
 
-#[cfg(feature = "flutter")]
 pub fn create_screencopy_context(shared: &EGLContext) -> Result<EGLContext, Box<dyn Error>> {
     create_preferred_context("screencopy", |attributes, requirements| {
         EGLContext::new_shared_with_config_and_priority(
@@ -97,7 +92,6 @@ pub fn create_screencopy_context(shared: &EGLContext) -> Result<EGLContext, Box<
     })
 }
 
-#[cfg(feature = "flutter")]
 pub struct SharedEglContext {
     context: EGLContext,
     display: EGLDisplay,
@@ -106,10 +100,8 @@ pub struct SharedEglContext {
 
 // SAFETY: this wrapper has the same threading contract as Smithay's
 // EGLContext: it may move between threads only while it is not current.
-#[cfg(feature = "flutter")]
 unsafe impl Send for SharedEglContext {}
 
-#[cfg(feature = "flutter")]
 impl Deref for SharedEglContext {
     type Target = EGLContext;
 
@@ -118,7 +110,6 @@ impl Deref for SharedEglContext {
     }
 }
 
-#[cfg(feature = "flutter")]
 impl Drop for SharedEglContext {
     fn drop(&mut self) {
         // The Smithay wrapper is externally managed, so this owner must both
@@ -132,7 +123,68 @@ impl Drop for SharedEglContext {
     }
 }
 
-#[cfg(feature = "flutter")]
+/// Deferred shared GLES context that postpones `eglCreateContext` until a
+/// GLES path actually needs to bind it, allowing pure-Vulkan Stagecraft
+/// sessions to run and shut down with zero EGL contexts created.
+pub struct LazySharedEglContext {
+    role: &'static str,
+    display: EGLDisplay,
+    config: egl_ffi::egl::types::EGLConfig,
+    share_context: egl_ffi::egl::types::EGLContext,
+    context: Option<SharedEglContext>,
+}
+
+// SAFETY: `display`, `config`, and `share_context` are immutable handles from
+// the compositor's live root EGL context, and `context` follows
+// `SharedEglContext`'s Send contract (moves between threads only while unbound).
+unsafe impl Send for LazySharedEglContext {}
+
+impl LazySharedEglContext {
+    /// Captures the share-group handles without calling `eglCreateContext`.
+    pub fn new_deferred(role: &'static str, shared: &EGLContext) -> Self {
+        Self {
+            role,
+            display: shared.display().clone(),
+            config: shared.config_id(),
+            share_context: shared.get_context_handle(),
+            context: None,
+        }
+    }
+
+    /// Returns the EGL display without realizing the underlying GLES context.
+    pub fn display(&self) -> &EGLDisplay {
+        &self.display
+    }
+
+    /// Whether `eglCreateContext` has already been invoked for this slot.
+    pub fn is_created(&self) -> bool {
+        self.context.is_some()
+    }
+
+    /// Whether this context has been created and is currently bound on this thread.
+    pub fn is_current(&self) -> bool {
+        self.context.as_ref().is_some_and(|ctx| ctx.is_current())
+    }
+
+    /// Returns the created context, if it has already been realized.
+    pub fn get(&self) -> Option<&SharedEglContext> {
+        self.context.as_ref()
+    }
+
+    /// Realizes the shared GLES context on first use and returns a reference to it.
+    pub fn get_or_create(&mut self) -> Result<&SharedEglContext, Box<dyn Error>> {
+        if self.context.is_none() {
+            // SAFETY: `display`, `config`, and `share_context` were captured from
+            // the live compositor root EGLContext, which outlives this wrapper.
+            let created = unsafe {
+                create_shared_context_raw(self.role, &self.display, self.config, self.share_context)
+            }?;
+            self.context = Some(created);
+        }
+        Ok(self.context.as_ref().expect("just created"))
+    }
+}
+
 fn supports(display: &EGLDisplay, extension: &str) -> bool {
     display
         .extensions()
@@ -140,12 +192,13 @@ fn supports(display: &EGLDisplay, extension: &str) -> bool {
         .any(|candidate| candidate == extension)
 }
 
-#[cfg(feature = "flutter")]
-fn create_shared_version(
-    shared: &EGLContext,
+unsafe fn create_shared_version_raw(
+    display: &EGLDisplay,
+    config: egl_ffi::egl::types::EGLConfig,
+    share_context: egl_ffi::egl::types::EGLContext,
     version: (u8, u8),
 ) -> Result<SharedEglContext, Box<dyn Error>> {
-    let display = shared.display().clone();
+    let display = display.clone();
     let mut attributes = Vec::<egl_ffi::EGLint>::with_capacity(13);
     if supports(&display, "EGL_IMG_context_priority") {
         attributes.push(egl_ffi::egl::CONTEXT_PRIORITY_LEVEL_IMG as egl_ffi::EGLint);
@@ -180,16 +233,10 @@ fn create_shared_version(
 
     let display_handle = display.get_display_handle();
     let raw_display = **display_handle;
-    let config = shared.config_id();
     // SAFETY: the display/config/share handles all belong to the live
     // compositor EGL context, and `attributes` is terminated by EGL_NONE.
     let raw = unsafe {
-        egl_ffi::egl::CreateContext(
-            raw_display,
-            config,
-            shared.get_context_handle(),
-            attributes.as_ptr(),
-        )
+        egl_ffi::egl::CreateContext(raw_display, config, share_context, attributes.as_ptr())
     };
     if raw == egl_ffi::egl::NO_CONTEXT {
         // SAFETY: eglGetError reads and clears this thread's EGL error state.
@@ -222,12 +269,13 @@ fn create_shared_version(
     })
 }
 
-#[cfg(feature = "flutter")]
-pub fn create_shared_context(
+unsafe fn create_shared_context_raw(
     role: &'static str,
-    shared: &EGLContext,
+    display: &EGLDisplay,
+    config: egl_ffi::egl::types::EGLConfig,
+    share_context: egl_ffi::egl::types::EGLContext,
 ) -> Result<SharedEglContext, Box<dyn Error>> {
-    let no_implicit_flush = supports(shared.display(), "EGL_KHR_context_flush_control");
+    let no_implicit_flush = supports(display, "EGL_KHR_context_flush_control");
     if !no_implicit_flush {
         warn!(
             role,
@@ -235,7 +283,9 @@ pub fn create_shared_context(
         );
     }
 
-    match create_shared_version(shared, PREFERRED_GLES_VERSION) {
+    match unsafe {
+        create_shared_version_raw(display, config, share_context, PREFERRED_GLES_VERSION)
+    } {
         Ok(context) => {
             info!(
                 role,
@@ -251,22 +301,40 @@ pub fn create_shared_context(
                 %error,
                 "could not create shared GLES 3.2 context; falling back to GLES 3.0"
             );
-            create_shared_version(shared, FALLBACK_GLES_VERSION)
-                .inspect(|_context| {
-                    info!(
-                        role,
-                        version = "3.0",
-                        no_implicit_flush,
-                        "created hardware shared GLES context"
-                    );
-                })
-                .map_err(|fallback| {
-                    format!(
-                        "could not create {role} shared GLES 3.2 ({error}) or GLES 3.0 ({fallback})"
-                    )
-                    .into()
-                })
+            unsafe {
+                create_shared_version_raw(display, config, share_context, FALLBACK_GLES_VERSION)
+            }
+            .inspect(|_context| {
+                info!(
+                    role,
+                    version = "3.0",
+                    no_implicit_flush,
+                    "created hardware shared GLES context"
+                );
+            })
+            .map_err(|fallback| {
+                format!(
+                    "could not create {role} shared GLES 3.2 ({error}) or GLES 3.0 ({fallback})"
+                )
+                .into()
+            })
         }
+    }
+}
+
+pub fn create_shared_context(
+    role: &'static str,
+    shared: &EGLContext,
+) -> Result<SharedEglContext, Box<dyn Error>> {
+    // SAFETY: `shared` is a live EGLContext whose display, config, and handle
+    // remain valid for the duration of this call.
+    unsafe {
+        create_shared_context_raw(
+            role,
+            shared.display(),
+            shared.config_id(),
+            shared.get_context_handle(),
+        )
     }
 }
 

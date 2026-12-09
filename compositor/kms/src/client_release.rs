@@ -11,7 +11,6 @@
 //! is released on the CPU.
 use smithay::backend::renderer::utils::RendererSurfaceStateUserData;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
-#[cfg(feature = "flutter")]
 use smithay::wayland::compositor::SurfaceData;
 use smithay::wayland::compositor::{BufferAssignment, SurfaceAttributes, with_states};
 use smithay::wayland::drm_syncobj::{DrmSyncPoint, DrmSyncobjCachedState};
@@ -39,7 +38,6 @@ impl ClientRelease {
     /// one queue complete in order, so the newest covers every earlier
     /// sample. The Vulkan composer adds a second queue: a sample on the other
     /// one that may still run is merged in.
-    #[cfg(feature = "flutter")]
     pub fn sampled_by(&self, fence: &Arc<OwnedFd>) {
         let mut sampled = self
             .sampled
@@ -65,8 +63,7 @@ impl ClientRelease {
     }
 }
 
-#[cfg(feature = "flutter")]
-fn poll_fence(fence: &OwnedFd, timeout_ms: i32) -> bool {
+pub fn poll_fence(fence: &OwnedFd, timeout_ms: i32) -> bool {
     use std::os::fd::AsRawFd;
     let mut pollfd = libc::pollfd {
         fd: fence.as_raw_fd(),
@@ -82,18 +79,15 @@ fn poll_fence(fence: &OwnedFd, timeout_ms: i32) -> bool {
     }
 }
 
-#[cfg(feature = "flutter")]
 fn signalled(fence: &OwnedFd) -> bool {
     poll_fence(fence, 0)
 }
 
-#[cfg(feature = "flutter")]
 fn wait(fence: &OwnedFd) {
     poll_fence(fence, -1);
 }
 
 /// A sync_file that signals once both do (SYNC_IOC_MERGE).
-#[cfg(feature = "flutter")]
 pub fn merge(first: &OwnedFd, second: &OwnedFd) -> std::io::Result<OwnedFd> {
     use std::os::fd::{AsRawFd, FromRawFd};
     #[repr(C)]
@@ -133,7 +127,6 @@ impl Drop for ClientRelease {
                 Ok(()) => return,
                 Err(error) => {
                     warn!(%error, "could not attach a release fence; signalling once it signals");
-                    #[cfg(feature = "flutter")]
                     wait(&fence);
                 }
             }
@@ -206,7 +199,6 @@ pub fn replace(surface: &WlSurface, point: Option<DrmSyncPoint>) {
     drop((previous, unused));
 }
 
-#[cfg(feature = "flutter")]
 /// The release a new guard of the surface's current buffer must carry.
 pub fn current(states: &SurfaceData) -> Option<Arc<ClientRelease>> {
     states.data_map.get::<CurrentRelease>().and_then(|slot| {
@@ -254,7 +246,6 @@ struct CurrentAcquire(Mutex<Option<Arc<OwnedFd>>>);
 
 /// Whether the surface's commits latch without waiting for their acquire
 /// fence: its buffers go to a plane.
-#[cfg(feature = "flutter")]
 pub fn latches_unsignaled(surface: &WlSurface) -> bool {
     with_states(surface, |states| {
         states
@@ -267,7 +258,6 @@ pub fn latches_unsignaled(surface: &WlSurface) -> bool {
 /// After a commit attached or removed a buffer: keep the new buffer's acquire
 /// fence when the commit applied before it signalled. Only a surface that was
 /// ever on a plane latches unsignaled; any other skips the look.
-#[cfg(feature = "flutter")]
 pub fn replace_acquire(surface: &WlSurface) {
     with_states(surface, |states| {
         if states.data_map.get::<Arc<ScanoutLatch>>().is_none() {
@@ -294,7 +284,6 @@ pub fn replace_acquire(surface: &WlSurface) {
 
 /// What a new guard of the surface's current buffer carries
 /// (`ScanoutLatch`).
-#[cfg(feature = "flutter")]
 pub fn latched(states: &SurfaceData) -> Latched {
     Latched {
         acquire: states.data_map.get::<CurrentAcquire>().and_then(|slot| {

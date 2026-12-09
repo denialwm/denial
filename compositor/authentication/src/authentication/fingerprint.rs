@@ -1,21 +1,25 @@
 //! Optional fprintd verification, independent of the password conversation.
 //!
-//! Each scan owns a private system-bus connection and is pinned to one daemon
+//! Each scan uses the shared system-bus connection and is pinned to one daemon
 //! owner and one lock epoch. Neither Flutter nor an unsolicited bus signal can
-//! supply an authentication result. Dropping the connection also releases the
-//! claim if a daemon disappears or a method times out during cleanup.
+//! supply an authentication result. When a scan ends, the claimed reader is
+//! stopped and released on a helper thread before the next scan can claim it.
 
 use super::*;
 use denial_platform::wakeup::Wakeup;
 use futures_lite::{StreamExt, future};
 use std::cell::Cell;
 use tracing::debug;
-use zbus::blocking::{Connection, Proxy, connection::Builder};
+#[cfg(test)]
+use zbus::blocking::connection::Builder;
+use zbus::blocking::{Connection, Proxy, proxy::Builder as ProxyBuilder};
+use zbus::proxy::CacheProperties;
 use zbus::zvariant::OwnedObjectPath;
 
 const SERVICE: &str = "net.reactivated.Fprint";
 const MANAGER: &str = "/net/reactivated/Fprint/Manager";
 const DEVICE_INTERFACE: &str = "net.reactivated.Fprint.Device";
+#[cfg(test)]
 const CALL_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_UNAVAILABLE_RETRY: Duration = Duration::from_secs(30);
 const WAKE_SETTLE_DELAY: Duration = Duration::ZERO;
@@ -71,25 +75,21 @@ impl FingerprintBackend for FprintBackend {
             let _ = releasing.join();
         }
         let result = (|| {
-            let connection = Builder::system()?.method_timeout(CALL_TIMEOUT).build()?;
+            let connection = denial_platform::bus::blocking_system()?;
             let result = verify_connection(&connection, armed, scanning, cancelled, changed);
-            // A separate connection per operation prevents old signals from
-            // crossing a retry and ensures any abandoned claim is released.
+            // Release any claimed reader on a helper thread so the next scan
+            // joins it before claiming again, while keeping the shared bus open.
             match result {
                 Ok((verification, Some(device))) => {
                     let releasing = thread::Builder::new()
                         .name("fingerprint-release".into())
                         .spawn(move || {
                             stop_and_release(&device);
-                            let _ = connection.close();
                         });
                     self.releasing = releasing.ok();
                     Ok(verification)
                 }
-                result => {
-                    let _ = connection.close();
-                    result.map(|(verification, _)| verification)
-                }
+                result => result.map(|(verification, _)| verification),
             }
         })();
         match result {
@@ -123,22 +123,22 @@ fn verify_connection(
     if cancelled() {
         return Ok((Verification::Cancelled, None));
     }
-    let manager = Proxy::new(
-        connection,
-        SERVICE,
-        MANAGER,
-        "net.reactivated.Fprint.Manager",
-    )?;
+    let manager = ProxyBuilder::<Proxy<'_>>::new(connection)
+        .destination(SERVICE)?
+        .path(MANAGER)?
+        .interface("net.reactivated.Fprint.Manager")?
+        .cache_properties(CacheProperties::No)
+        .build()?;
     // Activate fprintd before resolving its unique bus owner.
     let _: Vec<OwnedObjectPath> = manager.call("GetDevices", &())?;
     let bus = zbus::blocking::fdo::DBusProxy::new(connection)?;
     let owner = bus.get_name_owner(SERVICE.try_into()?)?;
-    let manager = Proxy::new(
-        connection,
-        owner.clone(),
-        MANAGER,
-        "net.reactivated.Fprint.Manager",
-    )?;
+    let manager = ProxyBuilder::<Proxy<'_>>::new(connection)
+        .destination(owner.clone())?
+        .path(MANAGER)?
+        .interface("net.reactivated.Fprint.Manager")?
+        .cache_properties(CacheProperties::No)
+        .build()?;
     let devices: Vec<OwnedObjectPath> = manager.call("GetDevices", &())?;
     for path in devices {
         if cancelled() {

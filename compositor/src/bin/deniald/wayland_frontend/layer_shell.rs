@@ -42,16 +42,23 @@ impl WaylandFrontend {
         })
     }
 
-    pub(super) fn layer_root_surface(&self, surface: &WlSurface) -> Option<(WlSurface, OutputId)> {
-        let root = self.toplevel_candidate_surface(surface);
+    pub(super) fn layer_root_for_candidate(
+        &self,
+        root: &WlSurface,
+    ) -> Option<(WlSurface, OutputId)> {
         self.outputs.iter().find_map(|entry| {
             let map = layer_map_for_output(&entry.output);
             map.layer_for_surface(
-                &root,
+                root,
                 WindowSurfaceType::TOPLEVEL | WindowSurfaceType::SUBSURFACE,
             )
             .map(|layer| (layer.wl_surface().clone(), entry.id))
         })
+    }
+
+    pub(super) fn layer_root_surface(&self, surface: &WlSurface) -> Option<(WlSurface, OutputId)> {
+        let root = self.toplevel_candidate_surface(surface);
+        self.layer_root_for_candidate(&root)
     }
 
     pub(super) fn layer_keyboard_focus_for_surface(
@@ -81,17 +88,19 @@ impl WaylandFrontend {
         None
     }
 
-    pub(super) fn commit_layer_surface(&mut self, surface: &WlSurface) -> bool {
-        let Some((root, output_id)) = self.layer_root_surface(surface) else {
-            return false;
-        };
-        if root != *surface {
+    pub(super) fn commit_layer_surface(
+        &mut self,
+        surface: &WlSurface,
+        root: &WlSurface,
+        output_id: OutputId,
+    ) -> bool {
+        if root != surface {
             return false;
         }
         let Some(output) = self.outputs.iter().find(|entry| entry.id == output_id) else {
             return false;
         };
-        let initial_configure_sent = with_states(&root, |states| {
+        let initial_configure_sent = with_states(root, |states| {
             states
                 .data_map
                 .get::<LayerSurfaceData>()
@@ -104,7 +113,7 @@ impl WaylandFrontend {
         let mut map = layer_map_for_output(&output.output);
         let changed = map.arrange();
         if !initial_configure_sent
-            && let Some(layer) = map.layer_for_surface(&root, WindowSurfaceType::TOPLEVEL)
+            && let Some(layer) = map.layer_for_surface(root, WindowSurfaceType::TOPLEVEL)
         {
             layer.layer_surface().send_configure();
         }
@@ -134,6 +143,7 @@ impl WlrLayerShellHandler for RuntimeState {
         _layer: WlrLayer,
         namespace: String,
     ) {
+        super::handlers::install_layer_surface_unmap_compatibility_hooks(surface.wl_surface());
         let frontend = self.frontend_mut();
         if super::app_scale::leave_apps(surface.wl_surface()) {
             for entry in &frontend.outputs {
@@ -196,7 +206,6 @@ impl WlrLayerShellHandler for RuntimeState {
         // A layer surface that held the keyboard, such as a dialog the user
         // tapped, gives it back to the window under it, as a closed window
         // does; otherwise nothing has the keyboard until the next tap.
-        #[cfg(feature = "flutter")]
         let held_keyboard = {
             let target = KeyboardFocusTarget::Wayland(surface.wl_surface().clone());
             let frontend = self.frontend_mut();
@@ -221,7 +230,6 @@ impl WlrLayerShellHandler for RuntimeState {
             map.unmap_layer(&layer);
             break;
         }
-        #[cfg(feature = "flutter")]
         {
             frontend
                 .pending_layer_frame_callback_roots
@@ -230,11 +238,10 @@ impl WlrLayerShellHandler for RuntimeState {
                 .parked_wallpaper_frame_roots
                 .remove(&surface.wl_surface().id());
             frontend
-                .hidden_surface_frames
-                .remove(&surface.wl_surface().id());
+                .surfaces
+                .clear_hidden_frame(&surface.wl_surface().id());
         }
         frontend.remove_surface_state(surface.wl_surface(), false);
-        #[cfg(feature = "flutter")]
         if held_keyboard && !super::window_management::activate_topmost_window(self) {
             let keyboard = self.frontend().seat.get_keyboard();
             if let Some(keyboard) = keyboard {

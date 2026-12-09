@@ -1,0 +1,177 @@
+#version 450
+precision highp float;
+precision highp int;
+// Single-dispatch shared-memory (LDS) fused frost pass: box-downsamples the
+// bottom-up target into a 32x32 LDS tile (16x16 output + 8-texel apron on
+// every side), runs the horizontal Gaussian blur in LDS, then the vertical
+// Gaussian blur and writes the final frost texels directly to the storage
+// image. Replaces 3 graphics render passes (Downsample -> H-Blur -> V-Blur),
+// 4 pipeline barriers, and the intermediate `frost.scratch` image.
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D source;
+layout(set = 0, binding = 1, rgba8) writeonly uniform image2D dst;
+
+layout(push_constant) uniform FrostFusedPass {
+  // Normalized texture coordinate of tap (0, 0) for frost texel (0, 0).
+  vec2 origin;
+  // Normalized step per frost texel: (+sx / TW, -sy / TH).
+  vec2 pixel_step;
+  // Normalized step between 2x2 bilinear taps: (+2 / TW, -2 / TH).
+  vec2 tap_step;
+  // Active frost level dimensions (width, height).
+  uvec2 out_size;
+  // Number of bilinear taps per axis: max(1, sx / 2), max(1, sy / 2).
+  uvec2 taps;
+  // 1.0 / float(taps.x * taps.y).
+  float inv_count;
+  // Horizontal and vertical Gaussian sigmas in frost texels.
+  float sigma_x;
+  float sigma_y;
+  // Integer discrete Gaussian radii (0..=8) along X and Y.
+  uint rx;
+  uint ry;
+  uint _pad;
+}
+pass;
+
+// +1 row padding avoids power-of-two LDS bank conflicts across lanes.
+shared mediump vec4 tile_in[32][33];
+shared mediump vec4 tile_h[32][17];
+shared float wx[9];
+shared float wy[9];
+
+mediump vec4 sampleDownsampled(ivec2 coord) {
+  const vec2 base = pass.origin + vec2(coord) * pass.pixel_step;
+  const vec2 step = pass.tap_step;
+  if (pass.taps.x == 1u && pass.taps.y == 1u) {
+    return textureLod(source, base, 0.0);
+  }
+  if (pass.taps.x == 2u && pass.taps.y == 2u) {
+    const float x1 = base.x + step.x;
+    const float y1 = base.y + step.y;
+    const mediump vec4 sum =
+        textureLod(source, base, 0.0) +
+        textureLod(source, vec2(x1, base.y), 0.0) +
+        textureLod(source, vec2(base.x, y1), 0.0) +
+        textureLod(source, vec2(x1, y1), 0.0);
+    return sum * 0.25;
+  }
+  if (pass.taps.x == 4u && pass.taps.y == 4u) {
+    const float x0 = base.x;
+    const float x1 = base.x + step.x;
+    const float x2 = base.x + step.x * 2.0;
+    const float x3 = base.x + step.x * 3.0;
+    const float y0 = base.y;
+    const float y1 = base.y + step.y;
+    const float y2 = base.y + step.y * 2.0;
+    const float y3 = base.y + step.y * 3.0;
+    const mediump vec4 r0 =
+        textureLod(source, vec2(x0, y0), 0.0) +
+        textureLod(source, vec2(x1, y0), 0.0) +
+        textureLod(source, vec2(x2, y0), 0.0) +
+        textureLod(source, vec2(x3, y0), 0.0);
+    const mediump vec4 r1 =
+        textureLod(source, vec2(x0, y1), 0.0) +
+        textureLod(source, vec2(x1, y1), 0.0) +
+        textureLod(source, vec2(x2, y1), 0.0) +
+        textureLod(source, vec2(x3, y1), 0.0);
+    const mediump vec4 r2 =
+        textureLod(source, vec2(x0, y2), 0.0) +
+        textureLod(source, vec2(x1, y2), 0.0) +
+        textureLod(source, vec2(x2, y2), 0.0) +
+        textureLod(source, vec2(x3, y2), 0.0);
+    const mediump vec4 r3 =
+        textureLod(source, vec2(x0, y3), 0.0) +
+        textureLod(source, vec2(x1, y3), 0.0) +
+        textureLod(source, vec2(x2, y3), 0.0) +
+        textureLod(source, vec2(x3, y3), 0.0);
+    return (r0 + r1 + r2 + r3) * 0.0625;
+  }
+  mediump vec4 sum = vec4(0.0);
+  for (uint iy = 0u; iy < pass.taps.y; ++iy) {
+    const float v = base.y + float(iy) * step.y;
+    for (uint ix = 0u; ix < pass.taps.x; ++ix) {
+      sum += textureLod(source, vec2(base.x + float(ix) * step.x, v), 0.0);
+    }
+  }
+  const mediump float inv_count = pass.inv_count;
+  return sum * inv_count;
+}
+
+void main() {
+  // Compute normalized discrete Gaussian weights once per workgroup (exact f32).
+  if (gl_LocalInvocationIndex == 0u) {
+    const float falloff_x = -0.5 / (pass.sigma_x * pass.sigma_x);
+    float total_x = 1.0;
+    wx[0] = 1.0;
+    for (uint k = 1u; k <= pass.rx; ++k) {
+      const float w = exp(float(k * k) * falloff_x);
+      wx[k] = w;
+      total_x += 2.0 * w;
+    }
+    const float inv_x = 1.0 / total_x;
+    for (uint k = 0u; k <= pass.rx; ++k) {
+      wx[k] *= inv_x;
+    }
+  } else if (gl_LocalInvocationIndex == 1u) {
+    const float falloff_y = -0.5 / (pass.sigma_y * pass.sigma_y);
+    float total_y = 1.0;
+    wy[0] = 1.0;
+    for (uint k = 1u; k <= pass.ry; ++k) {
+      const float w = exp(float(k * k) * falloff_y);
+      wy[k] = w;
+      total_y += 2.0 * w;
+    }
+    const float inv_y = 1.0 / total_y;
+    for (uint k = 0u; k <= pass.ry; ++k) {
+      wy[k] *= inv_y;
+    }
+  }
+
+  const ivec2 wg_origin = ivec2(gl_WorkGroupID.xy) * 16;
+  const ivec2 max_coord = ivec2(pass.out_size) - ivec2(1);
+  const int lx = int(gl_LocalInvocationID.x);
+  const int ly = int(gl_LocalInvocationID.y);
+
+  // Stage 1: load 32x32 downsampled input tile (4 elements per thread), clamping
+  // apron coordinates to [0, out_size - 1] to match blur.frag's kClamp edges.
+  for (int oy = 0; oy < 32; oy += 16) {
+    const int sy = clamp(wg_origin.y + ly + oy - 8, 0, max_coord.y);
+    for (int ox = 0; ox < 32; ox += 16) {
+      const int sx = clamp(wg_origin.x + lx + ox - 8, 0, max_coord.x);
+      tile_in[ly + oy][lx + ox] = sampleDownsampled(ivec2(sx, sy));
+    }
+  }
+  memoryBarrierShared();
+  barrier();
+
+  // Stage 2: horizontal Gaussian blur into 32x16 LDS tile (2 elements per thread).
+  const int rx = int(pass.rx);
+  const mediump float wx0 = wx[0];
+  for (int oy = 0; oy < 32; oy += 16) {
+    const int ty = ly + oy;
+    mediump vec4 acc = tile_in[ty][lx + 8] * wx0;
+    for (int k = 1; k <= rx; ++k) {
+      const mediump float w = wx[k];
+      acc += (tile_in[ty][lx + 8 - k] + tile_in[ty][lx + 8 + k]) * w;
+    }
+    tile_h[ty][lx] = acc;
+  }
+  memoryBarrierShared();
+  barrier();
+
+  // Stage 3: vertical Gaussian blur and direct store to frost.tile.
+  const ivec2 out_coord = wg_origin + ivec2(lx, ly);
+  if (out_coord.x < int(pass.out_size.x) && out_coord.y < int(pass.out_size.y)) {
+    const int ry = int(pass.ry);
+    const mediump float wy0 = wy[0];
+    mediump vec4 acc = tile_h[ly + 8][lx] * wy0;
+    for (int k = 1; k <= ry; ++k) {
+      const mediump float w = wy[k];
+      acc += (tile_h[ly + 8 - k][lx] + tile_h[ly + 8 + k][lx]) * w;
+    }
+    imageStore(dst, out_coord, acc);
+  }
+}

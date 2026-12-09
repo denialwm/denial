@@ -23,7 +23,6 @@ use smithay::reexports::wayland_server::{
 use smithay::utils::Rectangle;
 use tracing::debug;
 
-#[cfg(feature = "flutter")]
 use super::super::flutter_runtime::TextInputSnapshot;
 use super::input_method::{EditorEndpoint, EditorSnapshot, InputMethodTransaction};
 use super::{RuntimeState, WaylandFrontend};
@@ -37,7 +36,6 @@ const TOUCH_AUTHORIZATION_WINDOW: Duration = Duration::from_millis(250);
 #[path = "text_input/panel.rs"]
 mod panel;
 
-#[cfg(feature = "flutter")]
 fn finite_i32(value: f64) -> i32 {
     value
         .round()
@@ -531,7 +529,6 @@ impl TextSessionBroker {
         self.flutter_touch_authorization_deadline = None;
     }
 
-    #[cfg(feature = "flutter")]
     fn observe_flutter_editor(&mut self, generation: u64, snapshot: TextInputSnapshot) -> bool {
         if self.flutter.as_ref().is_some_and(|current| {
             current.generation > generation
@@ -697,7 +694,6 @@ impl TextInputManager {
         self.broker.shell_capture
     }
 
-    #[cfg(feature = "flutter")]
     pub(super) fn observe_flutter_editor(&mut self, generation: u64, snapshot: TextInputSnapshot) {
         self.broker.observe_flutter_editor(generation, snapshot);
     }
@@ -1123,7 +1119,6 @@ fn parse_available_actions(bytes: &[u8]) -> Option<Vec<u32>> {
 }
 
 impl WaylandFrontend {
-    #[cfg(feature = "flutter")]
     pub(in super::super) fn shell_captures_keyboard(&self) -> bool {
         self.text_input.shell_captures_keyboard()
     }
@@ -1159,7 +1154,6 @@ impl WaylandFrontend {
     /// method does, replacing `replaced` just before the cursor first. `None`
     /// when no editor speaks text-input; `Some(false)` when the editor's text
     /// shows the cursor is no longer after `replaced`.
-    #[cfg(feature = "flutter")]
     pub(crate) fn commit_shell_keyboard_text(
         &mut self,
         replaced: Option<&str>,
@@ -1195,7 +1189,6 @@ impl WaylandFrontend {
         })
     }
 
-    #[cfg(feature = "flutter")]
     pub(crate) fn software_keyboard_state(&self) -> SoftwareKeyboardState {
         SoftwareKeyboardState {
             input_method: self.input_method.serves_editor(),
@@ -1203,7 +1196,6 @@ impl WaylandFrontend {
         }
     }
 
-    #[cfg(feature = "flutter")]
     pub(crate) fn observe_flutter_text_editor(
         &mut self,
         generation: u64,
@@ -1213,7 +1205,6 @@ impl WaylandFrontend {
         self.synchronize_input_method()
     }
 
-    #[cfg(feature = "flutter")]
     pub(crate) fn drain_flutter_input_method_transactions(
         &mut self,
     ) -> impl Iterator<Item = (u64, i64, InputMethodTransaction)> + '_ {
@@ -1225,7 +1216,6 @@ impl WaylandFrontend {
 /// before the replacement does: unless the text before the cursor already
 /// ends with `replaced`, the word before the cursor only has to start it. An
 /// empty word or a selection means the cursor moved.
-#[cfg(feature = "flutter")]
 fn replacement_fits(surrounding: &str, cursor: u32, anchor: u32, replaced: &str) -> bool {
     if cursor != anchor {
         return false;
@@ -1251,7 +1241,6 @@ fn replacement_fits(surrounding: &str, cursor: u32, anchor: u32, replaced: &str)
 mod tests {
     use super::*;
 
-    #[cfg(feature = "flutter")]
     #[test]
     fn replacement_needs_the_word_before_the_cursor() {
         assert!(replacement_fits("so teh", 6, 6, "teh"));

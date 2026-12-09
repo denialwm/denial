@@ -1,4 +1,3 @@
-#[cfg(feature = "flutter")]
 use super::super::render_audit_enabled;
 use super::focus::request_keyboard_focus;
 use super::managed_window::{ManagedWindow, set_client_title_bar};
@@ -6,14 +5,13 @@ use super::window_management::{
     ManagedClientStateRequest, activate_window, apply_managed_client_state_request,
     managed_client_grab_allowed,
 };
-#[cfg(feature = "flutter")]
 use super::window_management::{
     activate_topmost_window, apply_managed_minimize, queue_client_window_placement_for_monitor,
     queue_restored_window_state, queue_window_placement, release_window_focus,
 };
 use super::*;
 use smithay::backend::renderer::utils::RendererSurfaceStateUserData;
-#[cfg(feature = "flutter")]
+use smithay::reexports::calloop::EventSource;
 use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
 use smithay::wayland::selection::{SelectionSource, SelectionTarget};
 use smithay::wayland::xdg_activation::{
@@ -42,7 +40,6 @@ fn initial_toplevel_location(
     ))
 }
 
-#[cfg(feature = "flutter")]
 struct SurfaceCommitAudit {
     interval_started: Instant,
     commits: u64,
@@ -55,7 +52,6 @@ struct SurfaceCommitAudit {
     sampling_change_commits: u64,
 }
 
-#[cfg(feature = "flutter")]
 impl Default for SurfaceCommitAudit {
     fn default() -> Self {
         Self {
@@ -72,7 +68,6 @@ impl Default for SurfaceCommitAudit {
     }
 }
 
-#[cfg(feature = "flutter")]
 #[derive(Clone, Copy)]
 struct SurfaceCommitAuditSample {
     visual_update: bool,
@@ -84,7 +79,6 @@ struct SurfaceCommitAuditSample {
     sampling_changed: bool,
 }
 
-#[cfg(feature = "flutter")]
 fn record_surface_commit_audit(
     frontend: &WaylandFrontend,
     surface: &WlSurface,
@@ -196,7 +190,6 @@ impl WaylandClientBudget {
     }
 }
 
-#[cfg(feature = "flutter")]
 const fn commit_affects_published_scene(
     effectively_synchronized: bool,
     has_desktop_owner: bool,
@@ -209,7 +202,6 @@ const fn commit_affects_published_scene(
     !effectively_synchronized && has_desktop_owner && published_visual_update
 }
 
-#[cfg(feature = "flutter")]
 const fn commit_has_visual_update(
     first_buffer: bool,
     buffer_attached: bool,
@@ -225,7 +217,6 @@ const fn commit_has_visual_update(
     first_buffer || buffer_attached || buffer_removed || sampling_changed
 }
 
-#[cfg(feature = "flutter")]
 const fn surface_commit_kind(
     first_buffer: bool,
     buffer_attached: bool,
@@ -247,7 +238,6 @@ const fn surface_commit_kind(
     }
 }
 
-#[cfg(feature = "flutter")]
 fn opaque_regions_signature(regions: Option<&[Rectangle<i32, Logical>]>) -> (usize, u64) {
     let Some(regions) = regions else {
         return (0, 0);
@@ -399,14 +389,12 @@ impl ClientData for DenialClientState {
 #[derive(Clone)]
 struct DenialSurfaceOwner(ClientId);
 
-#[cfg(feature = "flutter")]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct SurfaceCommitMetadata {
     has_damage: bool,
     has_frame_callbacks: bool,
 }
 
-#[cfg(feature = "flutter")]
 impl SurfaceCommitMetadata {
     fn merge_into_current(self, current: &mut Self) {
         current.has_damage |= self.has_damage;
@@ -414,7 +402,6 @@ impl SurfaceCommitMetadata {
     }
 }
 
-#[cfg(feature = "flutter")]
 impl Cacheable for SurfaceCommitMetadata {
     fn commit(&mut self, _display: &DisplayHandle) -> Self {
         std::mem::take(self)
@@ -425,20 +412,27 @@ impl Cacheable for SurfaceCommitMetadata {
     }
 }
 
-#[cfg(feature = "flutter")]
 fn surface_tree_has_frame_callbacks(root: &WlSurface) -> bool {
-    let mut found = false;
+    let found = std::cell::Cell::new(false);
     with_surface_tree_downward(
         root,
         (),
-        |_, _, &()| TraversalAction::DoChildren(()),
-        |_, states, &()| {
-            let mut attributes = states.cached_state.get::<SurfaceAttributes>();
-            found |= !attributes.current().frame_callbacks.is_empty();
+        |_, _, &()| {
+            if found.get() {
+                TraversalAction::Break
+            } else {
+                TraversalAction::DoChildren(())
+            }
         },
-        |_, _, &()| true,
+        |_, states, &()| {
+            if !found.get() {
+                let mut attributes = states.cached_state.get::<SurfaceAttributes>();
+                found.set(!attributes.current().frame_callbacks.is_empty());
+            }
+        },
+        |_, _, &()| !found.get(),
     );
-    found
+    found.get()
 }
 
 #[derive(Debug)]
@@ -503,14 +497,12 @@ fn signal_unclaimed_release_point(surface: &WlSurface) {
     }
 }
 
-#[cfg(feature = "flutter")]
 #[derive(Clone)]
 struct PendingFrameDeadline {
     blocker: frame_timeline::FrameDeadlineBlocker,
     token: Option<RegistrationToken>,
 }
 
-#[cfg(feature = "flutter")]
 impl PendingFrameDeadline {
     fn miss<Data>(&mut self, loop_handle: &LoopHandle<'_, Data>) -> Option<bool> {
         if !self.blocker.miss_if_pending() {
@@ -535,7 +527,6 @@ impl PendingFrameDeadline {
     }
 }
 
-#[cfg(feature = "flutter")]
 fn install_frame_deadline_blocker(
     loop_handle: &LoopHandle<'static, RuntimeState>,
     surface: &WlSurface,
@@ -578,49 +569,107 @@ fn install_frame_deadline_blocker(
     })
 }
 
-/// Counts a frame toward its window's CPU floor once the frame is ready: when
-/// its acquire fence signals. A game commits each frame while its GPU work
-/// still runs, and a surface on a plane is shown only once that fence
-/// signals, so the commit's own time would hide every late frame. False when
-/// there is no fence to watch; the frame is ready at commit then.
-#[cfg(feature = "flutter")]
+/// Counts a frame toward its window's CPU floor once its explicit acquire
+/// fence signals, for a direct-plane commit that latches unsignaled and does
+/// not install a commit blocker of its own. Non-latched commits share their
+/// existing acquire watcher so the same DMA-BUF fd is never registered twice
+/// on calloop's epoll instance.
 fn count_game_frame_when_ready(
     loop_handle: &LoopHandle<'static, RuntimeState>,
     surface: &WlSurface,
-    acquire_point: Option<&smithay::wayland::drm_syncobj::DrmSyncPoint>,
-    dmabuf: Option<&Dmabuf>,
+    acquire_point: &smithay::wayland::drm_syncobj::DrmSyncPoint,
 ) -> bool {
     let counted = surface.clone();
-    let count = move |state: &mut RuntimeState| {
-        if counted.is_alive() {
-            state.frontend_mut().count_game_frame(&counted);
-        }
-    };
-    let watched = if let Some(point) = acquire_point {
-        point.generate_blocker().ok().and_then(|(_, source)| {
+    acquire_point
+        .generate_blocker()
+        .ok()
+        .and_then(|(_, source)| {
             loop_handle
                 .insert_source(source, move |_, _, state| {
-                    count(state);
+                    if counted.is_alive() {
+                        state.frontend_mut().count_game_frame(&counted);
+                    }
                     Ok(())
                 })
                 .ok()
         })
-    } else if let Some(dmabuf) = dmabuf {
-        dmabuf
-            .generate_blocker(Interest::READ)
-            .ok()
-            .and_then(|(_, source)| {
-                loop_handle
-                    .insert_source(source, move |_, _, state| {
-                        count(state);
-                        Ok(())
-                    })
-                    .ok()
-            })
+        .is_some()
+}
+
+fn install_acquire_blocker<B, S>(
+    state: &mut RuntimeState,
+    loop_handle: &LoopHandle<'static, RuntimeState>,
+    surface: &WlSurface,
+    client: &Client,
+    blocker: B,
+    source: S,
+    count_game_frame: bool,
+    frame_target: Option<frame_timeline::FrameTargetReservation>,
+    kind: &'static str,
+) where
+    B: Blocker + Send + 'static,
+    S: EventSource<Ret = std::io::Result<()>> + 'static,
+{
+    let mut frame_deadline_blocker = if let Some(target) = frame_target {
+        let deadline_blocker = state.frontend().frame_target_blocker(target);
+        let Some(blocker) = install_frame_deadline_blocker(
+            loop_handle,
+            surface,
+            client,
+            target,
+            deadline_blocker,
+        ) else {
+            state
+                .frontend_mut()
+                .frame_target_missed(target, surface.id());
+            cancel_unsynchronized_surface_commit(surface);
+            return;
+        };
+        Some(blocker)
     } else {
         None
     };
-    watched.is_some()
+    let source_client = client.clone();
+    let deadline_handle = loop_handle.clone();
+    let counted_surface = surface.clone();
+    let mut failed_deadline = frame_deadline_blocker.clone();
+    match loop_handle.insert_source(source, move |_, _, state| {
+        if count_game_frame && counted_surface.is_alive() {
+            state.frontend_mut().count_game_frame(&counted_surface);
+        }
+        if let (Some(deadline), Some(target)) = (frame_deadline_blocker.as_mut(), frame_target)
+            && let Some(ready) = deadline.release_if_on_time(&deadline_handle, Instant::now())
+        {
+            let frontend = state.frontend_mut();
+            if ready {
+                frontend.frame_target_ready(target, counted_surface.id());
+            } else {
+                frontend.frame_target_missed(target, counted_surface.id());
+            }
+        }
+        let display_handle = state.frontend().display_handle.clone();
+        state
+            .client_compositor_state(&source_client)
+            .blocker_cleared(state, &display_handle);
+        Ok(())
+    }) {
+        Ok(_) => add_blocker(surface, blocker),
+        Err(error) => {
+            if let (Some(deadline), Some(target)) = (failed_deadline.as_mut(), frame_target)
+                && deadline.miss(loop_handle).is_some()
+            {
+                state
+                    .frontend_mut()
+                    .frame_target_missed(target, surface.id());
+            }
+            error!(
+                ?error,
+                surface_id = ?surface.id(),
+                "could not monitor {kind}"
+            );
+            cancel_unsynchronized_surface_commit(surface);
+        }
+    }
 }
 
 fn install_surface_readiness_hook(surface: &WlSurface) {
@@ -629,7 +678,6 @@ fn install_surface_readiness_hook(surface: &WlSurface) {
         // surface hooks are Send + Sync, while calloop handles are confined to
         // the compositor thread that executes this hook.
         let loop_handle = state.frontend().loop_handle.clone();
-        #[cfg(feature = "flutter")]
         state.frontend_mut().note_thawing_commit_arrived(surface);
         let (acquire_point, dmabuf, has_new_buffer) = with_states(surface, |states| {
             let mut syncobj = states.cached_state.get::<DrmSyncobjCachedState>();
@@ -655,7 +703,6 @@ fn install_surface_readiness_hook(surface: &WlSurface) {
                     !pending.frame_callbacks.is_empty(),
                 )
             };
-            #[cfg(feature = "flutter")]
             {
                 *states.cached_state.get::<SurfaceCommitMetadata>().pending() =
                     SurfaceCommitMetadata {
@@ -663,41 +710,30 @@ fn install_surface_readiness_hook(surface: &WlSurface) {
                         has_frame_callbacks,
                     };
             }
-            #[cfg(not(feature = "flutter"))]
-            let _ = (has_damage, has_frame_callbacks);
             (acquire_point, dmabuf, has_new_buffer)
         });
-        #[cfg(feature = "flutter")]
-        if has_new_buffer
-            && state.frontend().counts_game_frames(surface)
-            && !count_game_frame_when_ready(
-                &loop_handle,
-                surface,
-                acquire_point.as_ref(),
-                dmabuf.as_ref(),
-            )
-        {
-            state.frontend_mut().count_game_frame(surface);
-        }
-        #[cfg(feature = "flutter")]
+        let count_game_frame = has_new_buffer && state.frontend().counts_game_frames(surface);
         let on_plane = dmabuf.is_some() && crate::client_release::latches_unsignaled(surface);
-        #[cfg(feature = "flutter")]
         let frame_target =
             state
                 .frontend_mut()
                 .accept_frame_timeline_commit(surface, has_new_buffer, on_plane);
-        let Some(dmabuf) = dmabuf else {
-            #[cfg(feature = "flutter")]
+        let complete_ready = |state: &mut RuntimeState, count_now: bool| {
+            if count_now {
+                state.frontend_mut().count_game_frame(surface);
+            }
             if let Some(target) = frame_target {
                 state
                     .frontend_mut()
                     .frame_target_ready(target, surface.id());
             }
+        };
+        let Some(dmabuf) = dmabuf else {
+            complete_ready(state, count_game_frame);
             return;
         };
         let Some(client) = surface.client() else {
             warn!(surface_id = ?surface.id(), "DMA-BUF commit has no owning Wayland client");
-            #[cfg(feature = "flutter")]
             if let Some(target) = frame_target {
                 state
                     .frontend_mut()
@@ -709,13 +745,10 @@ fn install_surface_readiness_hook(surface: &WlSurface) {
 
         // A surface on a plane latches unsignaled: the commit applies now and
         // the flip waits for its acquire fence (`ScanoutLatch`).
-        #[cfg(feature = "flutter")]
-        if on_plane && acquire_point.is_some() {
-            if let Some(target) = frame_target {
-                state
-                    .frontend_mut()
-                    .frame_target_ready(target, surface.id());
-            }
+        if on_plane && let Some(point) = acquire_point.as_ref() {
+            let count_now =
+                count_game_frame && !count_game_frame_when_ready(&loop_handle, surface, point);
+            complete_ready(state, count_now);
             return;
         }
         if let Some(acquire_point) = acquire_point {
@@ -727,7 +760,6 @@ fn install_surface_readiness_hook(surface: &WlSurface) {
                         surface_id = ?surface.id(),
                         "could not create explicit DMA-BUF acquire blocker"
                     );
-                    #[cfg(feature = "flutter")]
                     if let Some(target) = frame_target {
                         state
                             .frontend_mut()
@@ -737,75 +769,18 @@ fn install_surface_readiness_hook(surface: &WlSurface) {
                     return;
                 }
             };
-            #[cfg(feature = "flutter")]
-            let mut frame_deadline_blocker = if let Some(target) = frame_target {
-                let deadline_blocker = state.frontend().frame_target_blocker(target);
-                let Some(blocker) = install_frame_deadline_blocker(
-                    &loop_handle,
-                    surface,
-                    &client,
-                    target,
-                    deadline_blocker,
-                ) else {
-                    state
-                        .frontend_mut()
-                        .frame_target_missed(target, surface.id());
-                    cancel_unsynchronized_surface_commit(surface);
-                    return;
-                };
-                Some(blocker)
-            } else {
-                None
-            };
-            let source_client = client.clone();
-            #[cfg(feature = "flutter")]
-            let deadline_handle = loop_handle.clone();
-            #[cfg(feature = "flutter")]
-            let source_surface = surface.id();
-            #[cfg(feature = "flutter")]
-            let mut failed_deadline = frame_deadline_blocker.clone();
-            match loop_handle.insert_source(source, move |_, _, state| {
-                #[cfg(feature = "flutter")]
-                if let (Some(deadline), Some(target)) =
-                    (frame_deadline_blocker.as_mut(), frame_target)
-                    && let Some(ready) =
-                        deadline.release_if_on_time(&deadline_handle, Instant::now())
-                {
-                    let frontend = state.frontend_mut();
-                    if ready {
-                        frontend.frame_target_ready(target, source_surface.clone());
-                    } else {
-                        frontend.frame_target_missed(target, source_surface.clone());
-                    }
-                }
-                let display_handle = state.frontend().display_handle.clone();
-                state
-                    .client_compositor_state(&source_client)
-                    .blocker_cleared(state, &display_handle);
-                Ok(())
-            }) {
-                Ok(_) => {
-                    add_blocker(surface, blocker);
-                    return;
-                }
-                Err(error) => {
-                    #[cfg(feature = "flutter")]
-                    if let (Some(deadline), Some(target)) = (failed_deadline.as_mut(), frame_target)
-                        && deadline.miss(&loop_handle).is_some()
-                    {
-                        state
-                            .frontend_mut()
-                            .frame_target_missed(target, surface.id());
-                    }
-                    error!(
-                        ?error,
-                        surface_id = ?surface.id(),
-                        "could not monitor explicit DMA-BUF acquire point"
-                    );
-                    cancel_unsynchronized_surface_commit(surface);
-                    return;
-                }
-            }
+            install_acquire_blocker(
+                state,
+                &loop_handle,
+                surface,
+                &client,
+                blocker,
+                source,
+                count_game_frame,
+                frame_target,
+                "explicit DMA-BUF acquire point",
+            );
+            return;
         }
 
         // Clients without wp_linux_drm_syncobj_v1 still publish their producer
@@ -813,67 +788,20 @@ fn install_surface_readiness_hook(surface: &WlSurface) {
         // transaction until the exclusive fence is readable, matching the old
         // C++ compositor's implicit-sync fallback.
         let Ok((blocker, source)) = dmabuf.generate_blocker(Interest::READ) else {
-            #[cfg(feature = "flutter")]
-            if let Some(target) = frame_target {
-                state
-                    .frontend_mut()
-                    .frame_target_ready(target, surface.id());
-            }
+            complete_ready(state, count_game_frame);
             return;
         };
-        #[cfg(feature = "flutter")]
-        let mut frame_deadline_blocker = if let Some(target) = frame_target {
-            let deadline_blocker = state.frontend().frame_target_blocker(target);
-            let Some(blocker) = install_frame_deadline_blocker(
-                &loop_handle,
-                surface,
-                &client,
-                target,
-                deadline_blocker,
-            ) else {
-                state
-                    .frontend_mut()
-                    .frame_target_missed(target, surface.id());
-                cancel_unsynchronized_surface_commit(surface);
-                return;
-            };
-            Some(blocker)
-        } else {
-            None
-        };
-        let source_client = client.clone();
-        #[cfg(feature = "flutter")]
-        let deadline_handle = loop_handle.clone();
-        #[cfg(feature = "flutter")]
-        let source_surface = surface.id();
-        match loop_handle.insert_source(source, move |_, _, state| {
-            #[cfg(feature = "flutter")]
-            if let (Some(deadline), Some(target)) = (frame_deadline_blocker.as_mut(), frame_target)
-                && let Some(ready) = deadline.release_if_on_time(&deadline_handle, Instant::now())
-            {
-                let frontend = state.frontend_mut();
-                if ready {
-                    frontend.frame_target_ready(target, source_surface.clone());
-                } else {
-                    frontend.frame_target_missed(target, source_surface.clone());
-                }
-            }
-            let display_handle = state.frontend().display_handle.clone();
-            state
-                .client_compositor_state(&source_client)
-                .blocker_cleared(state, &display_handle);
-            Ok(())
-        }) {
-            Ok(_) => add_blocker(surface, blocker),
-            Err(error) => {
-                error!(
-                    ?error,
-                    surface_id = ?surface.id(),
-                    "could not monitor implicit DMA-BUF acquire fence"
-                );
-                cancel_unsynchronized_surface_commit(surface);
-            }
-        }
+        install_acquire_blocker(
+            state,
+            &loop_handle,
+            surface,
+            &client,
+            blocker,
+            source,
+            count_game_frame,
+            frame_target,
+            "implicit DMA-BUF acquire fence",
+        );
     });
 }
 
@@ -930,12 +858,22 @@ const fn should_restore_layer_surface_client_state(
 ///
 /// Initial invalid commits, invalid changes to mapped surfaces, and remaps that
 /// attach a new buffer still go through Smithay's normal strict validation.
-fn install_layer_surface_unmap_compatibility_hooks(surface: &WlSurface) {
-    with_states(surface, |states| {
-        states
+pub(super) fn install_layer_surface_unmap_compatibility_hooks(surface: &WlSurface) {
+    let already_installed = with_states(surface, |states| {
+        let installed = states
             .data_map
-            .insert_if_missing_threadsafe(LayerSurfaceUnmapCompatibilityState::default);
+            .get::<LayerSurfaceUnmapCompatibilityState>()
+            .is_some();
+        if !installed {
+            states
+                .data_map
+                .insert_if_missing_threadsafe(LayerSurfaceUnmapCompatibilityState::default);
+        }
+        installed
     });
+    if already_installed {
+        return;
+    }
 
     add_pre_commit_hook::<RuntimeState, _>(surface, |_state, _display, surface| {
         let is_layer_surface =
@@ -1057,7 +995,7 @@ fn install_layer_surface_unmap_compatibility_hooks(surface: &WlSurface) {
     });
 }
 
-#[cfg(all(test, feature = "flutter"))]
+#[cfg(test)]
 mod frame_deadline_source_tests {
     use super::*;
     use smithay::reexports::calloop::EventLoop;
@@ -1287,7 +1225,6 @@ impl CompositorHandler for RuntimeState {
             return;
         }
         install_surface_readiness_hook(surface);
-        install_layer_surface_unmap_compatibility_hooks(surface);
         if xwayland::is_client(&client) {
             xwayland::pass_each_serial_once(surface);
         }
@@ -1302,44 +1239,53 @@ impl CompositorHandler for RuntimeState {
     fn commit(&mut self, surface: &WlSurface) {
         super::app_scale::convert_committed(surface);
         let synchronized = is_sync_subsurface(surface);
-        super::color_management::note_committed_color(
-            surface,
-            &self.frontend().toplevel_candidate_surface(surface),
-        );
-        let buffer_update = with_states(surface, |states| {
-            let mut attributes = states.cached_state.get::<SurfaceAttributes>();
-            let current = attributes.current();
-            match current.buffer.as_ref() {
-                Some(BufferAssignment::NewBuffer(buffer)) => Some(Some(buffer.clone())),
-                Some(BufferAssignment::Removed) => Some(None),
-                None => None,
+        let mut tree_root = surface.clone();
+        while let Some(parent) = get_parent(&tree_root) {
+            tree_root = parent;
+        }
+        let root_committed = tree_root == *surface;
+        let (window, owning_toplevel, toplevel_candidate) = {
+            let frontend = self.frontend();
+            if let Some(window) = frontend.window_for_root_surface(&tree_root) {
+                (Some(window), Some(tree_root.clone()), tree_root.clone())
+            } else {
+                let candidate = frontend.toplevel_candidate_for_tree_root(&tree_root);
+                let owning_toplevel = (candidate != tree_root
+                    && frontend.window_for_root_surface(&candidate).is_some())
+                .then(|| candidate.clone());
+                (None, owning_toplevel, candidate)
             }
-        });
-        #[cfg(feature = "flutter")]
-        let commit_metadata = with_states(surface, |states| {
-            let mut metadata = states.cached_state.get::<SurfaceCommitMetadata>();
-            std::mem::take(metadata.current())
-        });
-        #[cfg(feature = "flutter")]
-        let (has_damage, has_frame_callbacks) = (
-            commit_metadata.has_damage,
-            commit_metadata.has_frame_callbacks,
-        );
-        #[cfg(feature = "flutter")]
-        let has_frame_callbacks =
-            !synchronized && (has_frame_callbacks || surface_tree_has_frame_callbacks(surface));
-        #[cfg(not(feature = "flutter"))]
-        let (has_damage, has_frame_callbacks) = with_states(surface, |states| {
-            let mut attributes = states.cached_state.get::<SurfaceAttributes>();
-            let current = attributes.current();
-            (
-                !current.damage.is_empty(),
-                !current.frame_callbacks.is_empty(),
-            )
-        });
-        #[cfg(not(feature = "flutter"))]
-        let _ = (has_damage, has_frame_callbacks);
-        #[cfg(feature = "flutter")]
+        };
+        super::color_management::note_committed_color(surface, &toplevel_candidate);
+        let (buffer_update, commit_metadata, self_has_frame_callbacks) =
+            with_states(surface, |states| {
+                let mut attributes = states.cached_state.get::<SurfaceAttributes>();
+                let current = attributes.current();
+                let buffer_update = match current.buffer.as_ref() {
+                    Some(BufferAssignment::NewBuffer(buffer)) => Some(Some(buffer.clone())),
+                    Some(BufferAssignment::Removed) => Some(None),
+                    None => None,
+                };
+                let self_has_frame_callbacks = !current.frame_callbacks.is_empty();
+                drop(attributes);
+                let mut metadata = states.cached_state.get::<SurfaceCommitMetadata>();
+                (
+                    buffer_update,
+                    std::mem::take(metadata.current()),
+                    self_has_frame_callbacks,
+                )
+            });
+        let has_damage = commit_metadata.has_damage;
+        let mut has_frame_callbacks =
+            !synchronized && (commit_metadata.has_frame_callbacks || self_has_frame_callbacks);
+        if !synchronized && !has_frame_callbacks {
+            let children = smithay::wayland::compositor::get_children(surface);
+            if !children.is_empty() {
+                has_frame_callbacks = children
+                    .iter()
+                    .any(|child| surface_tree_has_frame_callbacks(child));
+            }
+        }
         let previous_sampling = with_renderer_surface_state(surface, |state| {
             (
                 state.view(),
@@ -1353,7 +1299,7 @@ impl CompositorHandler for RuntimeState {
             let frontend = self.frontend();
             (
                 buffer_update.as_ref().is_some_and(Option::is_some)
-                    && !frontend.buffered_surfaces.contains(&surface.id()),
+                    && !frontend.surfaces.has_buffer(&surface.id()),
                 buffer_update.as_ref().is_some_and(Option::is_some),
                 buffer_update.as_ref().is_some_and(Option::is_none),
             )
@@ -1364,33 +1310,28 @@ impl CompositorHandler for RuntimeState {
         if let Some(buffer) = buffer_update {
             let frontend = self.frontend_mut();
             if let Some(buffer) = buffer {
-                #[cfg(feature = "flutter")]
                 if get_dmabuf(&buffer).is_ok() {
-                    frontend.pending_shm_snapshots.remove(&surface.id());
+                    frontend.surfaces.clear_pending_shm_snapshot(&surface.id());
                 } else {
-                    frontend.pending_shm_snapshots.insert(surface.id());
+                    frontend.surfaces.mark_pending_shm_snapshot(surface.id());
                 }
-                #[cfg(not(feature = "flutter"))]
-                let _ = buffer;
-                frontend.buffered_surfaces.insert(surface.id());
+                frontend.surfaces.set_has_buffer(surface.id(), true);
             } else {
-                frontend.buffered_surfaces.remove(&surface.id());
-                #[cfg(feature = "flutter")]
-                frontend.pending_shm_snapshots.remove(&surface.id());
+                frontend.surfaces.set_has_buffer(surface.id(), false);
+                frontend.surfaces.clear_pending_shm_snapshot(&surface.id());
             }
         }
         let attached_release = crate::client_release::take_attached(surface);
         // Read before the renderer state takes the commit's sync points.
-        #[cfg(feature = "flutter")]
         if buffer_attached || buffer_removed {
             crate::client_release::replace_acquire(surface);
         }
         on_commit_buffer_handler::<Self>(surface);
+        self.frontend_mut().refresh_surface_fast_rect_hit(surface);
         if buffer_attached || buffer_removed {
             crate::client_release::replace(surface, attached_release);
         }
         signal_unclaimed_release_point(surface);
-        #[cfg(feature = "flutter")]
         if matches!(
             self.frontend()
                 .cursor_status,
@@ -1423,18 +1364,12 @@ impl CompositorHandler for RuntimeState {
         if input_method_changed {
             self.scene_sync.mark_dirty();
         }
-        #[cfg(feature = "flutter")]
         let mut restored_window_state = None;
-        #[cfg(feature = "flutter")]
         let mut opened_away = None;
-        #[cfg(feature = "flutter")]
         let mut client_sized_window_state = None;
-        #[cfg(feature = "flutter")]
         let mut auxiliary_toplevel_state = None;
-        #[cfg(feature = "flutter")]
         let mut committed_window_metadata_changed = false;
         let frontend = self.frontend_mut();
-        #[cfg(feature = "flutter")]
         let sampling_changed = previous_sampling
             != with_renderer_surface_state(surface, |state| {
                 (
@@ -1445,16 +1380,13 @@ impl CompositorHandler for RuntimeState {
                     opaque_regions_signature(state.opaque_regions()),
                 )
             });
-        #[cfg(feature = "flutter")]
         let commit_kind = surface_commit_kind(
             first_buffer,
             buffer_attached,
             buffer_removed,
             sampling_changed,
         );
-        #[cfg(feature = "flutter")]
         let visual_update = commit_kind.is_some();
-        #[cfg(feature = "flutter")]
         record_surface_commit_audit(
             frontend,
             surface,
@@ -1468,23 +1400,17 @@ impl CompositorHandler for RuntimeState {
                 sampling_changed,
             },
         );
-        #[cfg(feature = "flutter")]
         if let Some(kind) = commit_kind {
             frontend.queue_surface_commit(surface, kind);
         }
-        #[cfg(feature = "flutter")]
         frontend.thaw_on_commit(surface, visual_update);
-        #[cfg(feature = "flutter")]
         let mut published_surface_commits = None;
-        #[cfg(feature = "flutter")]
         let active_cursor_root = (!synchronized)
             .then(|| frontend.active_cursor_root_for(surface))
             .flatten();
-        #[cfg(feature = "flutter")]
         let drag_icon_root = (!synchronized)
             .then(|| frontend.drag_icon_root_for(surface))
             .flatten();
-        #[cfg(feature = "flutter")]
         if frontend.drag_icon.as_ref() == Some(surface) {
             let delta = with_states(surface, |states| {
                 states
@@ -1499,12 +1425,10 @@ impl CompositorHandler for RuntimeState {
                 frontend.pending_drag_icon = true;
             }
         }
-        #[cfg(feature = "flutter")]
         let cursor_callback_root = (!synchronized)
             .then(|| frontend.cursor_root_for(surface))
             .flatten();
         if !synchronized {
-            #[cfg(feature = "flutter")]
             {
                 // A callback-only Chromium commit must not create a new
                 // external-texture generation. Pending synchronized child
@@ -1516,82 +1440,74 @@ impl CompositorHandler for RuntimeState {
                     let commits = frontend.publish_cursor_surface_commits(cursor_root);
                     frontend.record_cursor_surface_commits(cursor_root, commits);
                 } else {
-                    published_surface_commits = Some(frontend.publish_surface_commits(surface));
+                    published_surface_commits = Some(
+                        frontend.publish_surface_commits_for_toplevel(
+                            surface,
+                            owning_toplevel.as_ref(),
+                        ),
+                    );
                 }
             }
-            let mut root = surface.clone();
-            while let Some(parent) = get_parent(&root) {
-                root = parent;
-            }
-            let root_committed = root == *surface;
-            let window = frontend.window_for_root_surface(&root);
-            if let Some(window) = window {
-                #[cfg(feature = "flutter")]
+            if let Some(ref window) = window {
                 let previous_content_geometry = window.geometry();
-                #[cfg(feature = "flutter")]
-                let previous_target_geometry = frontend.window_geometry_target(&window);
+                let previous_target_geometry = frontend.window_geometry_target(window);
                 // app_id, parent, constraints and explicit state requests are
                 // final for the XDG initial commit. Resolve placement here,
                 // immediately before the first configure. Normal toplevels
                 // retain only Denial's location intent and receive a zero-size
                 // configure so the client can reveal its own dimensions.
-                #[cfg(feature = "flutter")]
                 if root_committed {
-                    opened_away = frontend.open_by_rule(&window);
+                    opened_away = frontend.open_by_rule(window);
                 }
-                frontend.reconcile_window_layout(&window);
+                frontend.reconcile_window_layout(window);
                 if root_committed {
                     // After reconciliation: hints sent with the first buffer
                     // still decide whether the window tiles.
-                    let shown = !buffer_removed && frontend.buffered_surfaces.contains(&root.id());
-                    if let Some(record) = frontend.ensure_window_record_for_surface(&root.id()) {
+                    let shown =
+                        !buffer_removed && frontend.surfaces.has_buffer(&tree_root.id());
+                    if let Some(record) =
+                        frontend.ensure_window_record_for_surface(&tree_root.id())
+                    {
                         record.shown = shown;
                     }
                 }
-                let restored = frontend.restore_xdg_window_placement(&window);
-                #[cfg(feature = "flutter")]
+                let restored = frontend.restore_xdg_window_placement(window);
                 if let Some((restored, target)) = restored {
                     restored_window_state = Some((window.clone(), restored, target));
                 }
-                #[cfg(not(feature = "flutter"))]
-                let _ = restored;
                 window.on_commit();
                 if root_committed
                     && !buffer_removed
-                    && let Some(managed) = ManagedWindow::new(&window)
+                    && let Some(managed) = ManagedWindow::new(window)
                 {
                     // The latest coalesced size remains in Smithay's pending
                     // state until the preceding request reaches this commit.
                     managed.flush_pending_resize();
                 }
-                #[cfg(feature = "flutter")]
                 if frontend.mobile_shell
-                    && frontend.recorded_exact_window_geometry(&window).is_none()
+                    && frontend.recorded_exact_window_geometry(window).is_none()
                 {
-                    frontend.configure_mobile_window(&window);
+                    frontend.configure_mobile_window(window);
                 }
-                frontend.reconcile_committed_window_geometry(&window);
+                frontend.reconcile_committed_window_geometry(window);
                 if root_committed {
                     if buffer_removed {
-                        frontend.forget_xdg_transient_window_placement(&window);
+                        frontend.forget_xdg_transient_window_placement(window);
                     } else {
-                        frontend.reconcile_xdg_transient_window_placement(&window);
+                        frontend.reconcile_xdg_transient_window_placement(window);
                     }
                 }
-                #[cfg(feature = "flutter")]
-                let client_sized_target = frontend.reconcile_client_sized_window_placement(&window);
-                #[cfg(feature = "flutter")]
+                let client_sized_target = frontend.reconcile_client_sized_window_placement(window);
                 let auxiliary_toplevel_target =
-                    frontend.reconcile_initial_auxiliary_toplevel_placement(&window);
-                #[cfg(feature = "flutter")]
+                    frontend.reconcile_initial_auxiliary_toplevel_placement(window);
                 {
-                    let current_target_geometry = frontend.window_geometry_target(&window);
+                    let current_target_geometry = frontend.window_geometry_target(window);
                     if previous_target_geometry != current_target_geometry
                         || previous_content_geometry != window.geometry()
                         || first_buffer
                         || buffer_removed
                     {
-                        frontend.update_window_output_membership(&window);
+                        frontend.update_window_output_membership(window);
                     }
                     committed_window_metadata_changed |= previous_content_geometry
                         != window.geometry()
@@ -1600,35 +1516,34 @@ impl CompositorHandler for RuntimeState {
                 }
                 if root_committed {
                     if buffer_removed {
-                        frontend.remove_foreign_toplevel(&root);
+                        frontend.remove_foreign_toplevel(&tree_root);
                     } else {
                         if first_buffer {
-                            frontend.announce_foreign_toplevel(&window);
-                        } else {
-                            frontend.update_foreign_toplevel(&window);
+                            frontend.announce_foreign_toplevel(window);
                         }
-                        frontend.refresh_image_copy_constraints_if_changed();
+                        if frontend.has_image_copy_sessions() {
+                            frontend.refresh_image_copy_constraints_if_changed();
+                        }
                     }
                 }
-                #[cfg(feature = "flutter")]
                 if let Some(target) = client_sized_target {
                     client_sized_window_state = Some((window.clone(), target));
                 }
-                #[cfg(feature = "flutter")]
                 if let Some(target) = auxiliary_toplevel_target {
-                    auxiliary_toplevel_state = Some((window, target));
+                    auxiliary_toplevel_state = Some((window.clone(), target));
                 }
-                #[cfg(not(feature = "flutter"))]
-                let _ = frontend.reconcile_client_sized_window_placement(&window);
             }
         }
-        #[cfg(feature = "flutter")]
-        let owning_toplevel = frontend.owning_toplevel_surface(surface);
-        #[cfg(feature = "flutter")]
-        let owning_layer = frontend.layer_root_surface(surface).map(|(root, _)| root);
-        #[cfg(feature = "flutter")]
-        let input_method_popup = frontend.input_method.popup_root_surface(surface);
-        #[cfg(feature = "flutter")]
+        let (owning_layer, input_method_popup) = if owning_toplevel.is_some() {
+            (None, None)
+        } else {
+            let owning_layer = frontend.layer_root_for_candidate(&toplevel_candidate);
+            let input_method_popup = owning_layer
+                .is_none()
+                .then(|| frontend.input_method.popup_root_surface(surface))
+                .flatten();
+            (owning_layer, input_method_popup)
+        };
         if has_frame_callbacks {
             // A client cursor's scheduling contract is independent of
             // whether policy currently lets Flutter display its artwork.
@@ -1642,7 +1557,7 @@ impl CompositorHandler for RuntimeState {
                 frontend
                     .pending_cursor_frame_callback_roots
                     .insert(cursor_root.id());
-            } else if let Some(layer_root) = owning_layer.as_ref() {
+            } else if let Some((layer_root, _)) = owning_layer.as_ref() {
                 frontend
                     .pending_layer_frame_callback_roots
                     .insert(layer_root.id());
@@ -1651,39 +1566,36 @@ impl CompositorHandler for RuntimeState {
                     .pending_input_method_frame_callbacks
                     .insert(popup_root.id());
             } else {
-                let owner = owning_toplevel
-                    .as_ref()
-                    .cloned()
-                    .unwrap_or_else(|| frontend.toplevel_candidate_surface(surface));
+                let owner = owning_toplevel.as_ref().unwrap_or(&toplevel_candidate);
                 frontend.queue_window_frame_callbacks(owner.id());
             }
         }
-        #[cfg(feature = "flutter")]
         let has_published_owner =
             owning_toplevel.is_some() || owning_layer.is_some() || input_method_popup.is_some();
-        #[cfg(feature = "flutter")]
         let published_visual_update = published_surface_commits.as_ref().is_some_and(|published| {
             published.metadata_changed || !published.buffer_surface_ids.is_empty()
         });
-        #[cfg(feature = "flutter")]
         let affects_published_scene = commit_affects_published_scene(
             synchronized,
             has_published_owner,
             published_visual_update,
         );
-        handle_xdg_commit(&mut frontend.popups, &frontend.space, surface);
-        let layer_geometry_changed = frontend.commit_layer_surface(surface);
-        #[cfg(not(feature = "flutter"))]
-        let _ = layer_geometry_changed;
-        #[cfg(feature = "flutter")]
+        handle_xdg_commit(
+            &mut frontend.popups,
+            root_committed.then_some(window.as_ref()).flatten(),
+            surface,
+        );
+        let layer_geometry_changed = if let Some((layer_root, output_id)) = owning_layer.as_ref() {
+            frontend.commit_layer_surface(surface, layer_root, *output_id)
+        } else {
+            false
+        };
         if let Some(opened) = opened_away {
             super::window_rules::settle(self, opened);
         }
-        #[cfg(feature = "flutter")]
         if let Some((window, restored, target)) = restored_window_state {
             queue_restored_window_state(self, &window, restored, target);
         }
-        #[cfg(feature = "flutter")]
         if let Some((window, target)) = client_sized_window_state {
             queue_client_window_placement_for_monitor(
                 self,
@@ -1694,7 +1606,6 @@ impl CompositorHandler for RuntimeState {
                 WindowPlacementChange::Resize,
             );
         }
-        #[cfg(feature = "flutter")]
         if let Some((window, target)) = auxiliary_toplevel_state {
             queue_client_window_placement_for_monitor(
                 self,
@@ -1705,11 +1616,9 @@ impl CompositorHandler for RuntimeState {
                 WindowPlacementChange::Move,
             );
         }
-        #[cfg(feature = "flutter")]
         if layer_geometry_changed {
             self.scene_sync.mark_dirty();
         }
-        #[cfg(feature = "flutter")]
         if let Some(published) = published_surface_commits {
             if committed_window_metadata_changed {
                 // Placement reconciliation can rearrange sibling tiles and
@@ -1731,8 +1640,6 @@ impl CompositorHandler for RuntimeState {
             self.frontend_mut()
                 .recycle_published_surface_ids(published.buffer_surface_ids);
         }
-        #[cfg(not(feature = "flutter"))]
-        self.scene_sync.mark_dirty();
     }
 
     fn destroyed(&mut self, surface: &WlSurface) {
@@ -1757,26 +1664,43 @@ impl CompositorHandler for RuntimeState {
         {
             client_state.unregister_surface(&surface.id());
         }
-        let frontend = self.frontend_mut();
-        frontend.remove_foreign_toplevel(surface);
-        #[cfg(feature = "flutter")]
-        if frontend.drag_icon.as_ref() == Some(surface) {
-            frontend.drag_icon = None;
-            frontend.pending_drag_icon = true;
+        let orphaned_window = self.frontend().window_for_root_surface(surface);
+        let was_focused = orphaned_window
+            .as_ref()
+            .is_some_and(|window| release_window_focus(self, window));
+        let (tracked_in_scene, layout_changed) = {
+            let frontend = self.frontend_mut();
+            frontend.remove_foreign_toplevel(surface);
+            if frontend.drag_icon.as_ref() == Some(surface) {
+                frontend.drag_icon = None;
+                frontend.pending_drag_icon = true;
+            }
+            let tracked_in_scene = frontend.surface_id(surface).is_some_and(|id| {
+                frontend.scene_surface_windows.contains_key(&id)
+                    || frontend.scene_layer_surface_roots.contains(&id)
+            }) || orphaned_window.is_some()
+                || frontend.popups.find_popup(surface).is_some()
+                || frontend.layer_root_surface(surface).is_some()
+                || frontend.input_method.owns_popup_surface(surface);
+            let layout_changed = frontend.remove_surface_state(surface, true);
+            (tracked_in_scene, layout_changed)
+        };
+        if was_focused {
+            activate_topmost_window(self);
         }
-        frontend.remove_surface_state(surface, true);
-        self.scene_sync.mark_dirty();
+        if tracked_in_scene || layout_changed {
+            self.scene_sync.mark_dirty();
+        }
     }
 }
 
 impl BufferHandler for RuntimeState {
-    fn buffer_destroyed(&mut self, _buffer: &wl_buffer::WlBuffer) {
+    fn buffer_destroyed(&mut self, buffer: &wl_buffer::WlBuffer) {
         // Clients may destroy a buffer once it is released, including SHM
         // buffers that deniald releases right after snapshotting them. The
-        // surface keeps those contents, so it stays buffered. Republishing
-        // the scene also drops the renderer's binding of a destroyed dma-buf.
-        self.scene_sync.mark_dirty();
-        self.frontend_mut().buffer_destroyed();
+        // surface keeps those contents, so it stays buffered.
+        let is_dmabuf = get_dmabuf(buffer).is_ok();
+        self.frontend_mut().buffer_destroyed(is_dmabuf);
     }
 }
 
@@ -1842,12 +1766,7 @@ impl SeatHandler for RuntimeState {
 
     fn cursor_image(&mut self, _seat: &Seat<Self>, image: CursorImageStatus) {
         let frontend = self.frontend_mut();
-        #[cfg(feature = "flutter")]
         frontend.update_tablet_cursor_image(image);
-        #[cfg(not(feature = "flutter"))]
-        {
-            frontend.cursor_status = image;
-        }
     }
 
     fn led_state_changed(
@@ -1862,7 +1781,6 @@ impl SeatHandler for RuntimeState {
     }
 
     fn focus_changed(&mut self, seat: &Seat<Self>, focused: Option<&KeyboardFocusTarget>) {
-        #[cfg(feature = "flutter")]
         if focused.is_some_and(|focus| !matches!(focus, KeyboardFocusTarget::Flutter)) {
             self.frontend_mut().clear_local_flutter_focus();
         }
@@ -1907,11 +1825,9 @@ impl SeatHandler for RuntimeState {
                 .map(|credentials| credentials.pid),
         };
         crate::cpu_scheduling::focus_changed(focused_process);
-        #[cfg(feature = "flutter")]
         self.frontend_mut()
             .cpu_floor_focus(focused_surface.as_ref(), focused_process);
         set_data_device_focus(&display_handle, seat, client);
-        #[cfg(feature = "flutter")]
         {
             super::clipboard_io::release_deferred_clipboard_capture(self, focused_surface.as_ref());
         }
@@ -1930,22 +1846,15 @@ impl TabletSeatHandler for RuntimeState {
         image: CursorImageStatus,
     ) {
         let frontend = self.frontend_mut();
-        #[cfg(feature = "flutter")]
         frontend.update_cursor_image(image);
-        #[cfg(not(feature = "flutter"))]
-        {
-            frontend.cursor_status = image;
-        }
     }
 }
 
 impl PointerConstraintsHandler for RuntimeState {
     fn new_constraint(&mut self, surface: &WlSurface, pointer: &PointerHandle<Self>) {
-        #[cfg(feature = "flutter")]
         if self.secure_session_locked() {
             return;
         }
-        #[cfg(feature = "flutter")]
         if self
             .wayland
             .as_ref()
@@ -1979,7 +1888,6 @@ impl SelectionHandler for RuntimeState {
         source: Option<SelectionSource>,
         _seat: Seat<Self>,
     ) {
-        #[cfg(feature = "flutter")]
         if self.secure_session_locked() {
             return;
         }
@@ -2008,7 +1916,6 @@ impl SelectionHandler for RuntimeState {
         _seat: Seat<Self>,
         user_data: &super::super::clipboard::ClipboardSelection,
     ) {
-        #[cfg(feature = "flutter")]
         if self.secure_session_locked() {
             return;
         }
@@ -2055,17 +1962,13 @@ impl DndGrabHandler for RuntimeState {
         _seat: Seat<Self>,
         _location: Point<f64, Logical>,
     ) {
-        #[cfg(feature = "flutter")]
         {
             super::shell_drop::finish(self, target.is_none(), validated);
             self.frontend_mut().finish_drag();
         }
-        #[cfg(not(feature = "flutter"))]
-        let _ = (target, validated);
     }
 
     fn cancelled(&mut self, _seat: Seat<Self>, _location: Point<f64, Logical>) {
-        #[cfg(feature = "flutter")]
         {
             super::shell_drop::finish(self, false, false);
             self.frontend_mut().finish_drag();
@@ -2082,7 +1985,6 @@ impl WaylandDndGrabHandler for RuntimeState {
         serial: Serial,
         type_: GrabType,
     ) {
-        #[cfg(feature = "flutter")]
         if self.secure_session_locked() {
             source.cancel();
             return;
@@ -2100,14 +2002,10 @@ impl WaylandDndGrabHandler for RuntimeState {
                     return;
                 };
                 let display_handle = self.frontend().display_handle.clone();
-                #[cfg(feature = "flutter")]
                 let source = self.frontend_mut().shell_drops.start(source);
                 let grab = DnDGrab::new_pointer(&display_handle, start_data, source, seat);
                 pointer.set_grab(self, grab, serial, Focus::Keep);
-                #[cfg(feature = "flutter")]
                 self.frontend_mut().start_client_drag(icon);
-                #[cfg(not(feature = "flutter"))]
-                let _ = icon;
             }
             GrabType::Touch => source.cancel(),
         }
@@ -2132,7 +2030,6 @@ impl XdgShellHandler for RuntimeState {
             let frontend = self.frontend_mut();
             frontend.register_window(&focus);
             frontend.defer_initial_auxiliary_toplevel_placement(&focus);
-            #[cfg(feature = "flutter")]
             if frontend.windows_covered() {
                 // Opened behind the lock screen: suspended from the start.
                 surface.with_pending_state(|pending| {
@@ -2142,15 +2039,11 @@ impl XdgShellHandler for RuntimeState {
             let window = Window::new_wayland_window(surface);
             let offset = frontend.next_window_offset;
             frontend.next_window_offset = (frontend.next_window_offset + 48).min(384);
-            #[cfg(feature = "flutter")]
             let output_geometry = frontend.new_window_output_geometry();
-            #[cfg(not(feature = "flutter"))]
-            let output_geometry = frontend.fallback_output_geometry();
             let location = initial_toplevel_location(output_geometry, offset);
             frontend.space.map_element(window.clone(), location, true);
             frontend.update_window_output_membership(&window);
             frontend.remember_layout_insertion_anchor(&window);
-            #[cfg(feature = "flutter")]
             if own_dialog && let Some(window_id) = frontend.surface_id(&focus) {
                 frontend.set_window_pinned(window_id, None, true, false);
             }
@@ -2162,10 +2055,7 @@ impl XdgShellHandler for RuntimeState {
                     }
                 }
             }
-            #[cfg(feature = "flutter")]
             let initial_activation = frontend.surface_id(&focus).filter(|_| !own_dialog);
-            #[cfg(not(feature = "flutter"))]
-            let initial_activation = None::<u64>;
             initial_activation
         };
         if !own_dialog {
@@ -2176,14 +2066,11 @@ impl XdgShellHandler for RuntimeState {
                 SERIAL_COUNTER.next_serial(),
             );
         }
-        #[cfg(feature = "flutter")]
         if let Some(window_id) = initial_activation {
             self.window_events
                 .pending
                 .push(PendingWindowEvent::Activated(window_id));
         }
-        #[cfg(not(feature = "flutter"))]
-        let _ = initial_activation;
         self.scene_sync.mark_dirty();
     }
 
@@ -2205,19 +2092,39 @@ impl XdgShellHandler for RuntimeState {
     }
 
     fn app_id_changed(&mut self, surface: ToplevelSurface) {
-        let frontend = self.frontend_mut();
-        if let Some(window) = frontend.window_for_root_surface(surface.wl_surface()) {
-            frontend.update_foreign_toplevel(&window);
+        let (tracked, window_id) = {
+            let frontend = self.frontend_mut();
+            let root = surface.wl_surface();
+            if let Some(window) = frontend.window_for_root_surface(root) {
+                frontend.update_foreign_toplevel(&window);
+                (true, frontend.surface_id(root))
+            } else {
+                (false, None)
+            }
+        };
+        if let Some(window_id) = window_id {
+            self.scene_sync.mark_window_dirty(window_id);
+        } else if tracked {
+            self.scene_sync.mark_dirty();
         }
-        self.scene_sync.mark_dirty();
     }
 
     fn title_changed(&mut self, surface: ToplevelSurface) {
-        let frontend = self.frontend_mut();
-        if let Some(window) = frontend.window_for_root_surface(surface.wl_surface()) {
-            frontend.update_foreign_toplevel(&window);
+        let (tracked, window_id) = {
+            let frontend = self.frontend_mut();
+            let root = surface.wl_surface();
+            if let Some(window) = frontend.window_for_root_surface(root) {
+                frontend.update_foreign_toplevel(&window);
+                (true, frontend.surface_id(root))
+            } else {
+                (false, None)
+            }
+        };
+        if let Some(window_id) = window_id {
+            self.scene_sync.mark_window_dirty(window_id);
+        } else if tracked {
+            self.scene_sync.mark_dirty();
         }
-        self.scene_sync.mark_dirty();
     }
 
     fn reposition_request(
@@ -2232,15 +2139,12 @@ impl XdgShellHandler for RuntimeState {
         });
         let frontend = self.frontend_mut();
         frontend.unconstrain_popup(&surface);
-        #[cfg(feature = "flutter")]
         // The new popup state becomes current only when the client acknowledges
         // this configure and commits the popup surface. Queueing metadata on
         // that surface publishes the committed position even when the client
         // reuses its buffer without attaching or damaging it.
         frontend.queue_surface_commit(surface.wl_surface(), SurfaceCommitKind::Metadata);
         surface.send_repositioned(token);
-        #[cfg(not(feature = "flutter"))]
-        self.scene_sync.mark_dirty();
     }
 
     fn move_request(&mut self, surface: ToplevelSurface, seat: wl_seat::WlSeat, serial: Serial) {
@@ -2258,13 +2162,10 @@ impl XdgShellHandler for RuntimeState {
         let Some(seat) = Seat::from_resource(&seat) else {
             return;
         };
-        #[cfg(feature = "flutter")]
         let start_data = self
             .frontend_mut()
             .take_client_pointer_press(surface.wl_surface(), serial)
             .or_else(|| checked_pointer_grab(&seat, surface.wl_surface(), serial));
-        #[cfg(not(feature = "flutter"))]
-        let start_data = checked_pointer_grab(&seat, surface.wl_surface(), serial);
         let Some(start_data) = start_data else {
             warn!(
                 ?serial,
@@ -2277,7 +2178,6 @@ impl XdgShellHandler for RuntimeState {
             .space
             .element_location(&window)
             .unwrap_or_default();
-        #[cfg(feature = "flutter")]
         {
             let geometry = self.frontend().window_geometry_target(&window);
             queue_window_placement(
@@ -2322,13 +2222,10 @@ impl XdgShellHandler for RuntimeState {
         let Some(seat) = Seat::from_resource(&seat) else {
             return;
         };
-        #[cfg(feature = "flutter")]
         let start_data = self
             .frontend_mut()
             .take_client_pointer_press(surface.wl_surface(), serial)
             .or_else(|| checked_pointer_grab(&seat, surface.wl_surface(), serial));
-        #[cfg(not(feature = "flutter"))]
-        let start_data = checked_pointer_grab(&seat, surface.wl_surface(), serial);
         let Some(start_data) = start_data else {
             warn!(
                 ?serial,
@@ -2343,7 +2240,6 @@ impl XdgShellHandler for RuntimeState {
                 frontend.window_geometry_target(&window).size,
             )
         };
-        #[cfg(feature = "flutter")]
         {
             let geometry = self.frontend().window_geometry_target(&window);
             queue_window_placement(
@@ -2423,7 +2319,6 @@ impl XdgShellHandler for RuntimeState {
     }
 
     fn minimize_request(&mut self, _surface: ToplevelSurface) {
-        #[cfg(feature = "flutter")]
         if let Some(window) = self
             .wayland
             .as_ref()
@@ -2466,7 +2361,6 @@ impl XdgShellHandler for RuntimeState {
             }
         };
 
-        #[cfg(feature = "flutter")]
         {
             let frontend = self.frontend_mut();
             frontend.client_pointer_capture = None;
@@ -2494,7 +2388,6 @@ impl XdgShellHandler for RuntimeState {
             return;
         }
 
-        #[cfg(feature = "flutter")]
         if self
             .wayland
             .as_ref()
@@ -2512,7 +2405,6 @@ impl XdgShellHandler for RuntimeState {
         if let Some(pointer) = pointer {
             pointer.set_grab(self, PopupPointerGrab::new(&grab), serial, Focus::Keep);
         }
-        #[cfg(feature = "flutter")]
         {
             self.frontend_mut().client_popup_grab = Some(grab);
         }
@@ -2521,6 +2413,9 @@ impl XdgShellHandler for RuntimeState {
 
     fn toplevel_destroyed(&mut self, surface: ToplevelSurface) {
         super::input::cancel_touch_for_surface(self, surface.wl_surface());
+        // Look up directly in `Space` because `ToplevelSurface::alive()` is
+        // already false here and `wl_surface.destroy` may have already cleared
+        // output membership.
         let window = self
             .frontend()
             .space
@@ -2531,7 +2426,6 @@ impl XdgShellHandler for RuntimeState {
                     .is_some_and(|toplevel| toplevel.wl_surface() == surface.wl_surface())
             })
             .cloned();
-        #[cfg(feature = "flutter")]
         let was_focused = window
             .as_ref()
             .is_some_and(|window| release_window_focus(self, window));
@@ -2552,7 +2446,6 @@ impl XdgShellHandler for RuntimeState {
                 frontend.space.unmap_elem(&window);
             }
         }
-        #[cfg(feature = "flutter")]
         if was_focused {
             activate_topmost_window(self);
         }
@@ -2700,16 +2593,12 @@ impl XdgDecorationHandler for RuntimeState {
     }
 }
 
-fn handle_xdg_commit(popups: &mut PopupManager, space: &Space<Window>, surface: &WlSurface) {
-    if let Some(window) = space
-        .elements()
-        .find(|window| {
-            window
-                .toplevel()
-                .is_some_and(|top| top.wl_surface() == surface)
-        })
-        .cloned()
-    {
+fn handle_xdg_commit(
+    popups: &mut PopupManager,
+    root_window: Option<&Window>,
+    surface: &WlSurface,
+) {
+    if let Some(toplevel) = root_window.and_then(Window::toplevel) {
         let initial_configure_sent = with_states(surface, |states| {
             states
                 .data_map
@@ -2720,10 +2609,7 @@ fn handle_xdg_commit(popups: &mut PopupManager, space: &Space<Window>, surface: 
                 .initial_configure_sent
         });
         if !initial_configure_sent {
-            window
-                .toplevel()
-                .expect("XDG window without toplevel")
-                .send_configure();
+            toplevel.send_configure();
         }
     }
 

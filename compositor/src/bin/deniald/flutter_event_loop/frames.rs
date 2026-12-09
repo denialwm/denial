@@ -3,6 +3,231 @@
 
 use super::*;
 
+#[derive(Debug)]
+struct OutputBypassDirtiness {
+    /// True whenever anything other than pure client texture updates dirtied
+    /// this output (Dart frame, fingerprint, output rotation, refresh switch,
+    /// repaint request, power/topology reconfigure). Starts true until a
+    /// normal Flutter frame completes on this output.
+    shell_dirty: bool,
+    shell_epoch: u64,
+    dirty_textures: BTreeMap<i64, u64>,
+    /// Dispatched normal Flutter renders `(dirty_serial, shell_epoch,
+    /// global_shell_epoch, seq)` so completing an older render only retires
+    /// the dirtiness it actually covered.
+    dispatched_flutter: Vec<(u64, u64, u64, u64)>,
+    /// Client texture IDs presented via zero-engine bypass or retained replay
+    /// since the last Flutter render on this output, forwarded when Flutter resumes.
+    bypassed_textures: BTreeSet<i64>,
+    /// Wayland scene metadata revision active when the last normal Flutter
+    /// frame completed on this output (gates retained scene replay).
+    retained_metadata_revision: Option<u64>,
+}
+
+impl Default for OutputBypassDirtiness {
+    fn default() -> Self {
+        Self {
+            shell_dirty: true,
+            shell_epoch: 0,
+            dirty_textures: BTreeMap::new(),
+            dispatched_flutter: Vec::new(),
+            bypassed_textures: BTreeSet::new(),
+            retained_metadata_revision: None,
+        }
+    }
+}
+
+/// Tracks per-output shell vs client-texture dirtiness alongside
+/// `FrameScheduler` so zero-engine direct-scanout bypass and retained scene
+/// replay trigger only when client textures are the sole change on an output.
+#[derive(Debug, Default)]
+pub(super) struct DirectBypassTracker {
+    outputs: BTreeMap<OutputId, OutputBypassDirtiness>,
+    global_shell_epoch: u64,
+    seq: u64,
+}
+
+impl DirectBypassTracker {
+    fn next_seq(&mut self) -> u64 {
+        self.seq = self.seq.wrapping_add(1).max(1);
+        self.seq
+    }
+
+    pub(super) fn reset(&mut self) {
+        self.outputs.clear();
+        self.global_shell_epoch = self.global_shell_epoch.wrapping_add(1);
+    }
+
+    pub(super) fn mark_all_shell_dirty(&mut self) {
+        self.global_shell_epoch = self.global_shell_epoch.wrapping_add(1);
+        for state in self.outputs.values_mut() {
+            state.shell_dirty = true;
+            state.shell_epoch = state.shell_epoch.wrapping_add(1);
+            state.retained_metadata_revision = None;
+        }
+    }
+
+    pub(super) fn mark_shell_dirty(&mut self, output: OutputId) {
+        let state = self.outputs.entry(output).or_default();
+        state.shell_dirty = true;
+        state.shell_epoch = state.shell_epoch.wrapping_add(1);
+        state.retained_metadata_revision = None;
+    }
+
+    pub(super) fn record_texture_updates(
+        &mut self,
+        output: OutputId,
+        texture_ids: impl IntoIterator<Item = i64>,
+    ) {
+        let seq = self.next_seq();
+        let state = self.outputs.entry(output).or_default();
+        for texture_id in texture_ids {
+            state.dirty_textures.insert(texture_id, seq);
+        }
+    }
+
+    pub(super) fn can_bypass(
+        &self,
+        output: OutputId,
+        baseline: &flutter_runtime::DirectBypassBaseline,
+    ) -> bool {
+        let Some(state) = self.outputs.get(&output) else {
+            return false;
+        };
+        if state.shell_dirty || state.dirty_textures.is_empty() {
+            return false;
+        }
+        state.dirty_textures.contains_key(&baseline.texture_id)
+            && state
+                .dirty_textures
+                .keys()
+                .all(|&texture_id| baseline.allows_dirty_texture(texture_id))
+    }
+
+    /// Returns the dirty client texture IDs eligible for a zero-Flutter
+    /// retained Stagecraft scene replay on `output` when its shell UI is clean
+    /// and Wayland scene metadata matches `metadata_revision`.
+    pub(super) fn retained_dirty_textures(
+        &self,
+        output: OutputId,
+        metadata_revision: u64,
+    ) -> Option<Vec<i64>> {
+        let state = self.outputs.get(&output)?;
+        if state.shell_dirty
+            || state.dirty_textures.is_empty()
+            || state.retained_metadata_revision != Some(metadata_revision)
+        {
+            return None;
+        }
+        Some(state.dirty_textures.keys().copied().collect())
+    }
+
+    pub(super) fn note_flutter_dispatched(&mut self, output: OutputId, dirty_serial: u64) {
+        let global_epoch = self.global_shell_epoch;
+        let seq = self.seq;
+        let state = self.outputs.entry(output).or_default();
+        if state.dispatched_flutter.len() >= 8 {
+            state.dispatched_flutter.remove(0);
+        }
+        state
+            .dispatched_flutter
+            .push((dirty_serial, state.shell_epoch, global_epoch, seq));
+    }
+
+    pub(super) fn complete_flutter_render(
+        &mut self,
+        output: OutputId,
+        dirty_serial: u64,
+        output_still_dirty: bool,
+        metadata_revision: Option<u64>,
+    ) {
+        let global_epoch = self.global_shell_epoch;
+        let state = self.outputs.entry(output).or_default();
+        if let Some(pos) = state
+            .dispatched_flutter
+            .iter()
+            .position(|(serial, _, _, _)| *serial == dirty_serial)
+        {
+            let (_, shell_epoch, dispatched_global, seq) = state.dispatched_flutter[pos];
+            state.dispatched_flutter.drain(..=pos);
+            if state.shell_epoch == shell_epoch && global_epoch == dispatched_global {
+                state.shell_dirty = false;
+                state.retained_metadata_revision = metadata_revision;
+            }
+            state.dirty_textures.retain(|_, tex_seq| *tex_seq > seq);
+            state.bypassed_textures.clear();
+        } else if !output_still_dirty {
+            state.shell_dirty = false;
+            state.retained_metadata_revision = metadata_revision;
+            state.dirty_textures.clear();
+            state.bypassed_textures.clear();
+            state.dispatched_flutter.clear();
+        }
+    }
+
+    pub(super) fn complete_bypass(
+        &mut self,
+        output: OutputId,
+        baseline: &flutter_runtime::DirectBypassBaseline,
+        output_still_dirty: bool,
+    ) {
+        let state = self.outputs.entry(output).or_default();
+        state.dirty_textures.remove(&baseline.texture_id);
+        if let Some(merged) = baseline.merged_texture_id {
+            state.dirty_textures.remove(&merged);
+        }
+        if !output_still_dirty {
+            state.dirty_textures.clear();
+        }
+        state.bypassed_textures.insert(baseline.texture_id);
+        if let Some(merged) = baseline.merged_texture_id {
+            state.bypassed_textures.insert(merged);
+        }
+    }
+
+    pub(super) fn complete_retained_replay(
+        &mut self,
+        output: OutputId,
+        texture_ids: &[i64],
+        output_still_dirty: bool,
+    ) {
+        let state = self.outputs.entry(output).or_default();
+        for &texture_id in texture_ids {
+            state.dirty_textures.remove(&texture_id);
+            state.bypassed_textures.insert(texture_id);
+        }
+        if !output_still_dirty {
+            state.dirty_textures.clear();
+        }
+    }
+
+    pub(super) fn take_bypassed_textures_for_resume(
+        &mut self,
+        output: OutputId,
+        out: &mut Vec<i64>,
+    ) {
+        if let Some(state) = self.outputs.get_mut(&output)
+            && !state.bypassed_textures.is_empty()
+        {
+            out.extend(std::mem::take(&mut state.bypassed_textures));
+        }
+    }
+}
+
+pub(super) fn collect_flutter_output_damage_tracked(
+    runtime: &mut flutter_runtime::FlutterRuntime,
+    frame_scheduler: &mut frame_scheduler::FrameScheduler,
+    bypass_tracker: &mut DirectBypassTracker,
+) {
+    if !runtime.has_output_updates() {
+        return;
+    }
+    runtime.for_each_output_update(|output, texture_ids| {
+        bypass_tracker.record_texture_updates(output, texture_ids.iter().copied());
+    });
+    collect_flutter_output_damage(runtime, frame_scheduler);
+}
+
 impl Session<'_, '_> {
     pub(super) fn service_kms_lifecycle(&mut self) -> Result<bool, Box<dyn Error>> {
         let Self {
@@ -58,15 +283,23 @@ impl Session<'_, '_> {
         if events.volition_events.is_empty() {
             return Ok(false);
         }
-        let volition_events = std::mem::take(&mut events.volition_events);
-        let Some(stall) = scheduler.acknowledge_volition_events(
+        let mut pending_volition = std::mem::take(&mut events.volition_events);
+        let result = scheduler.acknowledge_volition_events(
             drm,
             flutter,
-            volition_events,
+            pending_volition.drain(..),
             scanouts,
             events,
-        )?
-        else {
+        );
+        pending_volition.clear();
+        if events.volition_events.is_empty() {
+            events.volition_events = pending_volition;
+        }
+        let stall = result?;
+        for watch in scheduler.drain_ready_fence_watches() {
+            install_ready_fence_watch(event_loop, watch)?;
+        }
+        let Some(stall) = stall else {
             return Ok(false);
         };
         let commit = stall.commit();
@@ -134,6 +367,7 @@ impl Session<'_, '_> {
     pub(super) fn service_page_flip_completions(
         &mut self,
         iteration_now: Instant,
+        background_services_due: bool,
     ) -> Result<bool, Box<dyn Error>> {
         let Self {
             renderer,
@@ -145,6 +379,7 @@ impl Session<'_, '_> {
             flutter,
             scheduler,
             frame_scheduler,
+            bypass_tracker,
             ..
         } = self;
         let (changed, power) = events
@@ -157,25 +392,38 @@ impl Session<'_, '_> {
         crate::user_verify::service(flutter, events);
         if changed {
             frame_scheduler.mark_all_dirty();
+            bypass_tracker.mark_all_shell_dirty();
             wayland_frontend::reset_all_input_devices(events);
         }
         if std::mem::take(&mut events.control.repaint_outputs) {
             frame_scheduler.mark_all_dirty();
+            bypass_tracker.mark_all_shell_dirty();
         }
         for app_id in std::mem::take(&mut events.control.repaint_apps) {
             let textures = flutter.app_texture_ids(&app_id);
             for scanout in scanouts.iter() {
                 frame_scheduler.mark_app_dirty(scanout.output.id, textures.iter().copied());
             }
+            bypass_tracker.mark_all_shell_dirty();
         }
         let runtime = &mut **flutter;
-        let pools = swapchain
-            .outputs_mut()
-            .ok_or("page-flip completion has no physical output pools")?;
+        let pools = swapchain.outputs_mut();
         scheduler.discover_refresh(drm, scanouts, pools);
-        request_refresh_rates(scheduler, scanouts, frame_scheduler, events);
-        scheduler.handle_completions(runtime, pools, scanouts, events)?;
-        follow_refresh_switches(scheduler, scanouts, frame_scheduler, events);
+        request_refresh_rates(
+            scheduler,
+            scanouts,
+            frame_scheduler,
+            bypass_tracker,
+            events,
+            background_services_due,
+        );
+        scheduler.handle_completions(runtime, pools, scanouts, events, |output| {
+            frame_scheduler.next_tick(output)
+        })?;
+        for watch in scheduler.drain_ready_fence_watches() {
+            install_ready_fence_watch(event_loop, watch)?;
+        }
+        follow_refresh_switches(scheduler, scanouts, frame_scheduler, bypass_tracker, events);
         // After completions, so a color commit waits for as few flips as
         // possible.
         synchronize_plane_color(drm, pools, events);
@@ -221,17 +469,43 @@ impl Session<'_, '_> {
             flutter: runtime,
             scheduler,
             swapchain,
+            scanout_allocator,
             scanouts,
             events,
             event_loop,
             frame_scheduler,
+            bypass_tracker,
             raster_frames,
             ..
         } = self;
         // Raster completion is published before its callback wakeup. Retire that
         // wakeup and transfer the finished batch before the timeline decision.
         runtime.observe_frame_ready_events(&mut events.flutter_events);
-        submit_ready_frames(runtime, scheduler, swapchain, scanouts, events)?;
+        let metadata_revision = events
+            .scene_sync
+            .pending_metadata_revision()
+            .is_none()
+            .then(|| events.scene_sync.metadata_revision());
+        runtime.take_noop_renders(|output, dirty_serial| {
+            frame_scheduler.complete_render(output, dirty_serial);
+            bypass_tracker.complete_flutter_render(
+                output,
+                dirty_serial,
+                frame_scheduler.output_dirty(output),
+                metadata_revision,
+            );
+        });
+        submit_ready_frames(
+            runtime,
+            scheduler,
+            swapchain,
+            scanout_allocator,
+            scanouts,
+            events,
+        )?;
+        for watch in scheduler.drain_ready_fence_watches() {
+            install_ready_fence_watch(event_loop, watch)?;
+        }
         let mut published = false;
         loop {
             let Some(ready) =
@@ -241,17 +515,33 @@ impl Session<'_, '_> {
             };
             let output = ready.output_id;
             let dirty_serial = ready.request.dirty_serial;
-            if let Some(watch) = scheduler.publish_ready(runtime, ready)? {
+            if let Some(watch) = scheduler.publish_ready(runtime, ready, metadata_revision)? {
                 install_ready_fence_watch(event_loop, watch)?;
             }
             frame_scheduler.complete_render(output, dirty_serial);
+            bypass_tracker.complete_flutter_render(
+                output,
+                dirty_serial,
+                frame_scheduler.output_dirty(output),
+                metadata_revision,
+            );
             *raster_frames = raster_frames.saturating_add(1);
             published = true;
         }
         // A freshly published frame may be ready for handoff immediately. Keep
         // that submission on this wake even when no output timeline tick is due.
         if published {
-            submit_ready_frames(runtime, scheduler, swapchain, scanouts, events)?;
+            submit_ready_frames(
+                runtime,
+                scheduler,
+                swapchain,
+                scanout_allocator,
+                scanouts,
+                events,
+            )?;
+            for watch in scheduler.drain_ready_fence_watches() {
+                install_ready_fence_watch(event_loop, watch)?;
+            }
         }
         Ok(())
     }
@@ -260,17 +550,23 @@ impl Session<'_, '_> {
         let Self {
             flutter: runtime,
             scheduler,
+            swapchain,
+            scanout_allocator,
+            scanouts,
+            event_loop,
             topology,
+            screenshot_manager,
             ready_output_apply,
             frame_limit,
             raster_frames,
             delivered_vsyncs,
             frame_scheduler,
+            bypass_tracker,
             events,
             ..
         } = self;
         let ready_output_apply = ready_output_apply.is_some();
-        let (frame_limit, raster_frames) = (*frame_limit, *raster_frames);
+        let frame_limit = *frame_limit;
         // Publish a Wayland buffer committed immediately before an output
         // deadline so the same timer decision sees its dirty state.
         try_synchronize_flutter_buffers(runtime, events)?;
@@ -280,6 +576,7 @@ impl Session<'_, '_> {
             let advance = runtime.advance_output_rotation_animation(frame_now)?;
             if advance.advanced {
                 frame_scheduler.mark_all_dirty();
+                bypass_tracker.mark_all_shell_dirty();
             }
             if advance.geometry_published {
                 let snapshot = topology.snapshot();
@@ -288,33 +585,181 @@ impl Session<'_, '_> {
                 synchronize_resident_flutter_geometry_state(events, &atlas);
             }
         }
-        collect_flutter_output_damage(runtime, frame_scheduler);
-        runtime.take_scene_changes(|output, at| frame_scheduler.record_shell_motion(output, at));
+        collect_flutter_output_damage_tracked(runtime, frame_scheduler, bypass_tracker);
+        frame_scheduler.set_pointer_output(events.frontend().pointer_output_id());
+        runtime.take_scene_changes(|output, changed, at| {
+            frame_scheduler.record_shell_scene_draw(output, changed, at);
+        });
+        if let Some((output, at)) = runtime.take_shell_hint() {
+            frame_scheduler.hint_shell_output(output, at);
+        }
 
         let transaction_waiting = output_transaction_waiting(
             ready_output_apply,
             !events.control.output_applies.is_empty(),
             events.resident_geometry_reconfigure_requested,
         );
-        if transaction_waiting || frame_limit.is_some_and(|limit| raster_frames >= limit) {
+        if transaction_waiting || frame_limit.is_some_and(|limit| *raster_frames >= limit) {
             return Ok(());
         }
+        let mut flutter_requested = false;
         let frame_action = runtime.with_frame_readiness(|pending, target_available| {
+            flutter_requested = pending.flutter_requested;
             frame_scheduler.step_with_output_readiness(frame_now, pending, |output| {
                 (scheduler.render_available(output), target_available(output))
             })
         });
-        if let frame_scheduler::FrameAction::Render { flutter_output } = frame_action
-            && let frame_scheduler::FrameAction::Render {
-                flutter_output: Some(_),
-            } = runtime.render_authorized_outputs(
-                frame_scheduler.render_requests(),
-                frame_scheduler.render_texture_ids(),
-                flutter_output,
-            )?
-        {
-            frame_scheduler.flutter_frame_dispatched();
-            *delivered_vsyncs = delivered_vsyncs.saturating_add(1);
+        if flutter_requested {
+            bypass_tracker.mark_all_shell_dirty();
+        }
+        if let frame_scheduler::FrameAction::Render { flutter_output } = frame_action {
+            if flutter_output.is_some() {
+                bypass_tracker.mark_all_shell_dirty();
+            }
+            let rotation_active = runtime.output_rotation_animation_active();
+            let screenshot_waiting = screenshot_manager
+                .as_ref()
+                .is_some_and(|manager| manager.waiting_since().is_some());
+            let has_pending_screencopies = events.frontend().has_pending_screencopies();
+            let metadata_pending = events.scene_sync.pending_metadata_revision().is_some();
+            let metadata_revision = events.scene_sync.metadata_revision();
+            let global_bypass_allowed = flutter_output.is_none()
+                && !flutter_requested
+                && !rotation_active
+                && !screenshot_waiting
+                && !has_pending_screencopies
+                && !metadata_pending;
+
+            let (planned_requests, planned_textures) = {
+                let (requests, texture_ids) = frame_scheduler.render_requests_and_textures_mut();
+                for request in requests.iter_mut() {
+                    let output = request.tick.output;
+                    let cursor = runtime.frame_cursor(output);
+                    request.cursor = cursor;
+                    request.must_present |= rotation_active
+                        || screenshot_waiting
+                        || scheduler.output_must_present(output, cursor)
+                        || events.frontend().has_pending_screencopy_for_output(output);
+                }
+                (requests.to_vec(), texture_ids.collect::<Vec<_>>())
+            };
+
+            let mut bypassed = Vec::new();
+            let mut replayed = Vec::new();
+            let mut flutter_requests = Vec::with_capacity(planned_requests.len());
+            for request in planned_requests {
+                let output = request.tick.output;
+                let can_try_bypass = global_bypass_allowed
+                    && !events.fingerprint.strict_epoch_for(output)
+                    && !events.fingerprint.exclusive_for(output);
+                if can_try_bypass
+                    && let Some(baseline) =
+                        scheduler.direct_bypass_baseline(output, scanouts, request.cursor)
+                    && baseline.metadata_revision == metadata_revision
+                    && bypass_tracker.can_bypass(output, &baseline)
+                    && let Some(candidate) = runtime.try_consume_direct_bypass(
+                        output,
+                        &baseline,
+                        request.tick.nominal_interval,
+                    )
+                {
+                    scheduler.publish_direct_bypass(request, candidate, scanouts)?;
+                    bypassed.push((output, request.dirty_serial, baseline));
+                } else if can_try_bypass
+                    && scheduler.retained_replay_eligible(output, request.cursor)
+                    && let Some(dirty_textures) =
+                        bypass_tracker.retained_dirty_textures(output, metadata_revision)
+                    && let Some(replay) =
+                        runtime.try_replay_retained_scene(output, request, &dirty_textures)
+                {
+                    match replay {
+                        flutter_runtime::RetainedReplayResult::Ready(ready) => {
+                            if let Some(watch) = scheduler.publish_retained_replay(
+                                runtime,
+                                ready,
+                                Some(metadata_revision),
+                            )? {
+                                install_ready_fence_watch(event_loop, watch)?;
+                            }
+                            *raster_frames = raster_frames.saturating_add(1);
+                        }
+                        flutter_runtime::RetainedReplayResult::Unchanged => {}
+                    }
+                    replayed.push((output, request.dirty_serial, dirty_textures));
+                } else {
+                    flutter_requests.push(request);
+                }
+            }
+            if !bypassed.is_empty() || !replayed.is_empty() {
+                for (output, dirty_serial, baseline) in &bypassed {
+                    frame_scheduler.complete_render(*output, *dirty_serial);
+                    bypass_tracker.complete_bypass(
+                        *output,
+                        baseline,
+                        frame_scheduler.output_dirty(*output),
+                    );
+                }
+                for (output, dirty_serial, dirty_textures) in &replayed {
+                    frame_scheduler.complete_render(*output, *dirty_serial);
+                    bypass_tracker.complete_retained_replay(
+                        *output,
+                        dirty_textures,
+                        frame_scheduler.output_dirty(*output),
+                    );
+                }
+                submit_ready_frames(
+                    runtime,
+                    scheduler,
+                    swapchain,
+                    scanout_allocator,
+                    scanouts,
+                    events,
+                )?;
+                for watch in scheduler.drain_ready_fence_watches() {
+                    install_ready_fence_watch(event_loop, watch)?;
+                }
+            }
+            if !flutter_requests.is_empty() {
+                let mut flutter_textures = planned_textures;
+                if !bypassed.is_empty() || !replayed.is_empty() {
+                    flutter_textures.retain(|&texture_id| {
+                        !bypassed
+                            .iter()
+                            .any(|(_, _, baseline)| baseline.allows_dirty_texture(texture_id))
+                            && !replayed
+                                .iter()
+                                .any(|(_, _, textures)| textures.contains(&texture_id))
+                    });
+                }
+                let mut resume_textures = Vec::new();
+                for request in &flutter_requests {
+                    bypass_tracker
+                        .take_bypassed_textures_for_resume(request.tick.output, &mut resume_textures);
+                }
+                for texture_id in resume_textures {
+                    if runtime.is_texture_registered(texture_id) {
+                        flutter_textures.push(texture_id);
+                    }
+                }
+                let action = runtime.render_authorized_outputs(
+                    &mut flutter_requests,
+                    flutter_textures,
+                    flutter_output,
+                )?;
+                if let frame_scheduler::FrameAction::Render {
+                    flutter_output: dispatched_flutter,
+                } = action
+                {
+                    for request in &flutter_requests {
+                        bypass_tracker
+                            .note_flutter_dispatched(request.tick.output, request.dirty_serial);
+                    }
+                    if dispatched_flutter.is_some() {
+                        frame_scheduler.flutter_frame_dispatched();
+                        *delivered_vsyncs = delivered_vsyncs.saturating_add(1);
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -337,7 +782,7 @@ impl Session<'_, '_> {
         Ok(())
     }
 
-    /// Whether the open slot's buffer was handed to the engine.
+    /// Whether the open slot's buffer was handed to KMS or the engine.
     fn render_direct_slot(&mut self) -> Result<bool, Box<dyn Error>> {
         let Some((tick, texture)) = self.events.frontend().ready_direct_slot() else {
             return Ok(false);
@@ -354,18 +799,84 @@ impl Session<'_, '_> {
             return Ok(false);
         }
         try_synchronize_flutter_buffers(self.flutter, &mut self.events)?;
-        collect_flutter_output_damage(self.flutter, &mut self.frame_scheduler);
-        let Some(request) = self
+        collect_flutter_output_damage_tracked(
+            self.flutter,
+            &mut self.frame_scheduler,
+            &mut self.bypass_tracker,
+        );
+        let Some(mut request) = self
             .frame_scheduler
             .direct_slot_request(tick, texture, Instant::now())
         else {
             return Ok(false);
         };
-        Ok(matches!(
+        let output = request.tick.output;
+        request.cursor = self.flutter.frame_cursor(output);
+        let screenshot_waiting = self
+            .screenshot_manager
+            .as_ref()
+            .is_some_and(|manager| manager.waiting_since().is_some());
+        let can_try_bypass = !self.flutter.has_pending_vsync()
+            && !self.flutter.output_rotation_animation_active()
+            && !screenshot_waiting
+            && !self.events.frontend().has_pending_screencopies()
+            && self.events.scene_sync.pending_metadata_revision().is_none()
+            && !self.events.fingerprint.strict_epoch_for(output)
+            && !self.events.fingerprint.exclusive_for(output);
+        if can_try_bypass
+            && let Some(baseline) =
+                self.scheduler
+                    .direct_bypass_baseline(output, self.scanouts, request.cursor)
+            && baseline.texture_id == texture
+            && baseline.metadata_revision == self.events.scene_sync.metadata_revision()
+            && self.bypass_tracker.can_bypass(output, &baseline)
+            && let Some(candidate) = self.flutter.try_consume_direct_bypass(
+                output,
+                &baseline,
+                request.tick.nominal_interval,
+            )
+        {
+            self.scheduler
+                .publish_direct_bypass(request, candidate, self.scanouts)?;
+            self.frame_scheduler
+                .complete_render(output, request.dirty_serial);
+            self.bypass_tracker.complete_bypass(
+                output,
+                &baseline,
+                self.frame_scheduler.output_dirty(output),
+            );
+            submit_ready_frames(
+                self.flutter,
+                &mut self.scheduler,
+                self.swapchain,
+                self.scanout_allocator,
+                self.scanouts,
+                &mut self.events,
+            )?;
+            for watch in self.scheduler.drain_ready_fence_watches() {
+                install_ready_fence_watch(self.event_loop, watch)?;
+            }
+            return Ok(true);
+        }
+        let mut textures = vec![texture];
+        let mut resume_textures = Vec::new();
+        self.bypass_tracker
+            .take_bypassed_textures_for_resume(output, &mut resume_textures);
+        for id in resume_textures {
+            if self.flutter.is_texture_registered(id) {
+                textures.push(id);
+            }
+        }
+        let rendered = matches!(
             self.flutter
-                .render_authorized_outputs(&[request], [texture], None)?,
+                .render_authorized_outputs(&mut [request], textures, None)?,
             frame_scheduler::FrameAction::Render { .. }
-        ))
+        );
+        if rendered {
+            self.bypass_tracker
+                .note_flutter_dispatched(output, request.dirty_serial);
+        }
+        Ok(rendered)
     }
 
     pub(super) fn dispatch_output_ticks(&mut self) -> Result<(), Box<dyn Error>> {
@@ -387,9 +898,7 @@ impl Session<'_, '_> {
             if unused {
                 scheduler.cursor_tick(
                     tick.output,
-                    swapchain
-                        .outputs()
-                        .ok_or("cursor tick has no physical output pools")?,
+                    swapchain.outputs(),
                     scanouts,
                     Instant::now(),
                 );
@@ -403,9 +912,7 @@ impl Session<'_, '_> {
                 tick,
                 renderer,
                 runtime,
-                swapchain
-                    .outputs()
-                    .ok_or("screencopy has no physical output pools")?,
+                swapchain.outputs(),
                 scanouts,
                 events,
             )?;
@@ -425,7 +932,9 @@ impl Session<'_, '_> {
             swapchain,
             scheduler,
             frame_scheduler,
+            bypass_tracker,
             flutter,
+            event_loop,
             events,
             ..
         } = self;
@@ -438,7 +947,7 @@ impl Session<'_, '_> {
         }
         dpms::synchronize_wake_key(scanouts, events);
         synchronize_power_button(scanouts, events);
-        synchronize_fingerprint_display_wake(scanouts, scheduler, events);
+        synchronize_fingerprint_display_wake(scanouts, scheduler, events, now);
         synchronize_sleep_transition(scanouts, events);
         if !scanout_rebased {
             ambient_display::hold_power_off(flutter, scheduler, scanouts, events, now);
@@ -446,11 +955,16 @@ impl Session<'_, '_> {
         if !scanout_rebased && !events.output_power_requests.is_empty() {
             let power_changed =
                 apply_output_power_requests(flutter, scheduler, swapchain, scanouts, events)?;
+            for watch in scheduler.drain_ready_fence_watches() {
+                install_ready_fence_watch(event_loop, watch)?;
+            }
             if power_changed {
+                flutter.invalidate_retained_scenes();
                 frame_scheduler.reconfigure(scanouts, Instant::now());
+                bypass_tracker.mark_all_shell_dirty();
             }
         }
-        ambient_display::synchronize_wake(flutter, scanouts, events);
+        ambient_display::synchronize_wake(flutter, scanouts, events, now);
         release_sleep_delay_if_ready(scanouts, events);
         let lit = scanouts.iter().any(|scanout| {
             scanout.powered && !events.ambient_display.refreshing(scanout.output.id)
@@ -527,7 +1041,9 @@ fn request_refresh_rates(
     scheduler: &mut output_scheduler::OutputScheduler,
     scanouts: &[Scanout],
     frame_scheduler: &mut frame_scheduler::FrameScheduler,
+    bypass_tracker: &mut DirectBypassTracker,
     events: &mut RuntimeState,
+    background_services_due: bool,
 ) {
     let Some(frontend) = events.wayland.as_mut() else {
         return;
@@ -545,13 +1061,15 @@ fn request_refresh_rates(
     frontend.update_cpu_floors();
     let votes = frontend.refresh_votes();
     // A holder that exited without letting go loses its hold.
-    events.control.refresh_holds.retain(|hold| {
-        let alive = hold.alive();
-        if !alive {
-            info!(holder = %hold.holder, "refresh: hold ended with its process");
-        }
-        alive
-    });
+    if background_services_due && !events.control.refresh_holds.is_empty() {
+        events.control.refresh_holds.retain(|hold| {
+            let alive = hold.alive();
+            if !alive {
+                info!(holder = %hold.holder, "refresh: hold ended with its process");
+            }
+            alive
+        });
+    }
     let held = events
         .control
         .refresh_holds
@@ -572,6 +1090,7 @@ fn request_refresh_rates(
                 "refresh: switching for a hold or fullscreen content"
             );
             frame_scheduler.mark_output_dirty(output);
+            bypass_tracker.mark_shell_dirty(output);
         }
     }
 }
@@ -582,6 +1101,7 @@ fn follow_refresh_switches(
     scheduler: &mut output_scheduler::OutputScheduler,
     scanouts: &mut [Scanout],
     frame_scheduler: &mut frame_scheduler::FrameScheduler,
+    bypass_tracker: &mut DirectBypassTracker,
     events: &mut RuntimeState,
 ) {
     let changes = scheduler.take_refresh_changes();
@@ -613,4 +1133,134 @@ fn follow_refresh_switches(
         );
     }
     frame_scheduler.reconfigure(scanouts, Instant::now());
+    bypass_tracker.mark_all_shell_dirty();
+}
+
+#[cfg(test)]
+mod direct_bypass_tracker_tests {
+    use super::*;
+
+    fn test_baseline(
+        texture_id: i64,
+        merged_texture_id: Option<i64>,
+    ) -> flutter_runtime::DirectBypassBaseline {
+        flutter_runtime::DirectBypassBaseline::for_test(texture_id, merged_texture_id)
+    }
+
+    #[test]
+    fn tracker_allows_only_clean_shell_with_matching_direct_texture_and_resumes_cleanly() {
+        let output = OutputId(1);
+        let baseline = test_baseline(101, None);
+        let mut tracker = DirectBypassTracker::default();
+
+        // Untracked / initial output cannot bypass before a normal Flutter render completes.
+        tracker.record_texture_updates(output, [101]);
+        assert!(!tracker.can_bypass(output, &baseline));
+
+        // First normal Flutter render completes -> shell is now clean.
+        tracker.note_flutter_dispatched(output, 1);
+        tracker.complete_flutter_render(output, 1, false, Some(5));
+
+        // No dirty texture yet -> nothing to bypass.
+        assert!(!tracker.can_bypass(output, &baseline));
+
+        // Direct client commits a fresh frame -> eligible for bypass!
+        tracker.record_texture_updates(output, [101]);
+        assert!(tracker.can_bypass(output, &baseline));
+
+        // Bypass completes and records texture 101 for future Flutter resume.
+        tracker.complete_bypass(output, &baseline, false);
+        assert!(!tracker.can_bypass(output, &baseline));
+
+        // Another client texture dirty alongside direct texture -> fallback.
+        tracker.record_texture_updates(output, [101, 202]);
+        assert!(!tracker.can_bypass(output, &baseline));
+
+        // Shell becomes dirty (e.g. Dart frame / OSD) -> fallback, and resume
+        // hands bypassed texture 101 back to Flutter so damage catches up.
+        tracker.mark_all_shell_dirty();
+        assert!(!tracker.can_bypass(output, &baseline));
+        let mut resume = Vec::new();
+        tracker.take_bypassed_textures_for_resume(output, &mut resume);
+        assert_eq!(resume, vec![101]);
+        // Second take is empty.
+        resume.clear();
+        tracker.take_bypassed_textures_for_resume(output, &mut resume);
+        assert!(resume.is_empty());
+
+        // Normal Flutter render dispatches; while it is in-flight, direct client
+        // commits another buffer. Completing the older Flutter render must clear
+        // shell_dirty while keeping texture 101 pending for immediate bypass.
+        tracker.note_flutter_dispatched(output, 2);
+        tracker.record_texture_updates(output, [101]);
+        tracker.complete_flutter_render(output, 2, true, Some(5));
+        assert!(tracker.can_bypass(output, &baseline));
+    }
+
+    #[test]
+    fn tracker_supports_merged_native_window_dependent_texture_and_blocks_on_shell_dirty() {
+        let output = OutputId(2);
+        let merged = (1_i64 << 62) | 9;
+        let baseline = test_baseline(55, Some(merged));
+        let mut tracker = DirectBypassTracker::default();
+
+        tracker.note_flutter_dispatched(output, 1);
+        tracker.complete_flutter_render(output, 1, false, Some(5));
+
+        // Both surface texture 55 and its dependent merged texture are allowed.
+        tracker.record_texture_updates(output, [55, merged]);
+        assert!(tracker.can_bypass(output, &baseline));
+        tracker.complete_bypass(output, &baseline, false);
+
+        // Only the merged texture without the surface texture is not enough.
+        tracker.record_texture_updates(output, [merged]);
+        assert!(!tracker.can_bypass(output, &baseline));
+
+        // Per-output shell dirty (e.g. refresh switch) blocks bypass until next
+        // Flutter render completes, and reset clears all state.
+        tracker.record_texture_updates(output, [55, merged]);
+        tracker.mark_shell_dirty(output);
+        assert!(!tracker.can_bypass(output, &baseline));
+        tracker.reset();
+        tracker.record_texture_updates(output, [55, merged]);
+        assert!(!tracker.can_bypass(output, &baseline));
+    }
+
+    #[test]
+    fn tracker_gates_retained_replay_on_clean_shell_and_metadata_revision_and_resumes() {
+        let output = OutputId(3);
+        let mut tracker = DirectBypassTracker::default();
+
+        // Dirty textures before first Flutter render cannot replay.
+        tracker.record_texture_updates(output, [201, 202]);
+        assert!(tracker.retained_dirty_textures(output, 10).is_none());
+
+        // Complete a normal Flutter render at metadata revision 10.
+        tracker.note_flutter_dispatched(output, 1);
+        tracker.complete_flutter_render(output, 1, false, Some(10));
+        assert!(tracker.retained_dirty_textures(output, 10).is_none());
+
+        // Multiple client windows update while shell is clean -> retained replay
+        // receives all dirty textures when metadata revision matches.
+        tracker.record_texture_updates(output, [201, 202]);
+        assert_eq!(
+            tracker.retained_dirty_textures(output, 10),
+            Some(vec![201, 202])
+        );
+        // Metadata revision bump immediately blocks retained replay.
+        assert!(tracker.retained_dirty_textures(output, 11).is_none());
+
+        // Completing retained replay clears dirty_textures and queues them for
+        // resume when Flutter later wakes up.
+        tracker.complete_retained_replay(output, &[201, 202], false);
+        assert!(tracker.retained_dirty_textures(output, 10).is_none());
+
+        // Shell becomes dirty -> blocks replay, and resume hands back replayed textures.
+        tracker.record_texture_updates(output, [201]);
+        tracker.mark_shell_dirty(output);
+        assert!(tracker.retained_dirty_textures(output, 10).is_none());
+        let mut resume = Vec::new();
+        tracker.take_bypassed_textures_for_resume(output, &mut resume);
+        assert_eq!(resume, vec![201, 202]);
+    }
 }

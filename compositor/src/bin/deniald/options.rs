@@ -20,7 +20,6 @@ const MIN_OUTPUT_SCALE: f64 = 0.25;
 const MAX_OUTPUT_SCALE: f64 = 8.0;
 const MANAGED_OUTPUT_CONFIG_HEADER: &str = "# Output settings managed by Denial output control.";
 static OUTPUT_CONFIG_TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
-pub(super) const SIMULATED_HOTPLUG_GAP_FRAMES: u64 = 30;
 const DEFAULT_SYSTEM_BAR_THICKNESS: f64 = 32.0;
 pub(super) const MAX_SYSTEM_BAR_THICKNESS: f64 = 512.0;
 const DEFAULT_MAXIMIZE_PADDING: f64 = 10.0;
@@ -188,10 +187,6 @@ pub(super) struct Options {
     pub(super) scrolling_layout_axes: BTreeMap<String, ScrollingLayoutAxis>,
     pub(super) vrr_outputs: BTreeSet<String>,
     pub(super) disabled_outputs: BTreeSet<String>,
-    pub(super) next_positions: BTreeMap<String, LogicalPoint>,
-    pub(super) reconfigure_at_frame: Option<u64>,
-    pub(super) rescan_at_frame: Option<u64>,
-    pub(super) simulate_hotplug_at_frame: Option<u64>,
     pub(super) wayland: bool,
     pub(super) xwayland: bool,
     /// Whether the session starts Denial's PolicyKit authentication agent.
@@ -202,6 +197,8 @@ pub(super) struct Options {
     pub(super) flutter_debug_bundle: Option<PathBuf>,
     pub(super) flutter_ui_workspace: Option<PathBuf>,
     pub(super) start_locked: bool,
+    /// Suppress the mobile shell's SIM PIN prompt and SIM-triggered session lock.
+    pub(super) no_sim_pin: bool,
     pub(super) work_area: WorkAreaOptions,
     frames: u64,
 }
@@ -231,10 +228,6 @@ impl Options {
             scrolling_layout_axes: BTreeMap::new(),
             vrr_outputs: BTreeSet::new(),
             disabled_outputs: BTreeSet::new(),
-            next_positions: BTreeMap::new(),
-            reconfigure_at_frame: None,
-            rescan_at_frame: None,
-            simulate_hotplug_at_frame: None,
             wayland: false,
             xwayland: false,
             polkit_agent: true,
@@ -244,6 +237,7 @@ impl Options {
             flutter_debug_bundle: None,
             flutter_ui_workspace: None,
             start_locked: false,
+            no_sim_pin: false,
             work_area: WorkAreaOptions::default(),
             frames: 0,
         }
@@ -268,10 +262,6 @@ impl Options {
         let mut scrolling_layout_axes = BTreeMap::new();
         let mut vrr_outputs = BTreeSet::new();
         let mut disabled_outputs = BTreeSet::new();
-        let mut next_positions = BTreeMap::new();
-        let mut reconfigure_at_frame = None;
-        let mut rescan_at_frame = None;
-        let mut simulate_hotplug_at_frame = None;
         let mut wayland = false;
         let mut xwayland = cfg!(feature = "xwayland");
         let mut polkit_agent = true;
@@ -281,6 +271,7 @@ impl Options {
         let mut flutter_debug_bundle = None;
         let mut flutter_ui_workspace = None;
         let mut start_locked = false;
+        let mut no_sim_pin = false;
         let mut system_bar_argument = None;
         let mut maximize_padding_argument = None;
         let mut frames = 0;
@@ -316,49 +307,10 @@ impl Options {
                     let (name, position) = parse_output_position(&value)?;
                     insert_output_position(&mut positions, name, position, "--output-position")?;
                 }
-                "--next-output-position" => {
-                    let value = args.next().ok_or("--next-output-position needs NAME=X,Y")?;
-                    let (name, position) = parse_output_position(&value)?;
-                    insert_output_position(
-                        &mut next_positions,
-                        name,
-                        position,
-                        "--next-output-position",
-                    )?;
-                }
-                "--reconfigure-at-frame" => {
-                    let frame = args
-                        .next()
-                        .ok_or("--reconfigure-at-frame needs a value")?
-                        .parse()?;
-                    if frame == 0 {
-                        return Err("--reconfigure-at-frame must be greater than zero".into());
-                    }
-                    reconfigure_at_frame = Some(frame);
-                }
-                "--rescan-at-frame" => {
-                    let frame = args
-                        .next()
-                        .ok_or("--rescan-at-frame needs a value")?
-                        .parse()?;
-                    if frame == 0 {
-                        return Err("--rescan-at-frame must be greater than zero".into());
-                    }
-                    rescan_at_frame = Some(frame);
-                }
-                "--simulate-hotplug-at-frame" => {
-                    let frame: u64 = args
-                        .next()
-                        .ok_or("--simulate-hotplug-at-frame needs a value")?
-                        .parse()?;
-                    if frame == 0 {
-                        return Err("--simulate-hotplug-at-frame must be greater than zero".into());
-                    }
-                    simulate_hotplug_at_frame = Some(frame);
-                }
                 "--wayland" => wayland = true,
                 "--no-xwayland" => xwayland = false,
                 "--no-polkit-agent" => polkit_agent = false,
+                "--no-sim-pin" => no_sim_pin = true,
                 "--start-locked" => start_locked = true,
                 "--flutter-bundle" => {
                     flutter_bundle = Some(PathBuf::from(
@@ -400,12 +352,10 @@ impl Options {
                         "Usage: deniald [--device PATH] [--render-device PATH] [--max-outputs N] \
                          [--output-config PATH] \
                          [--output-position NAME=X,Y] \
-                         [--next-output-position NAME=X,Y --reconfigure-at-frame N] \
-                         [--rescan-at-frame N] \
-                         [--simulate-hotplug-at-frame N] \
                          [--wayland] \
                          [--no-xwayland] \
                          [--no-polkit-agent] \
+                         [--no-sim-pin] \
                          [--flutter-bundle PATH] \
                          [--software-rendering] \
                          [--flutter-offscreen-blit] \
@@ -417,7 +367,7 @@ impl Options {
                          [--maximize-padding PIXELS] \
                          [--commit-seconds N | --frames N]\n\
                          With --flutter-bundle, omitting both limits runs until logout.\n\
-                         Without Flutter, N=0 performs atomic TEST_ONLY without changing scanout.\n\
+                         Without --flutter-bundle, performs atomic TEST_ONLY without changing scanout.\n\
                          Control: SIGUSR1 safely refreshes the embedded Flutter bundle in process."
                     );
                     return Ok(Self::terminal());
@@ -473,42 +423,8 @@ impl Options {
         if frames != 0 && commit_seconds != 0 {
             return Err("--frames and --commit-seconds are mutually exclusive".into());
         }
-        match (reconfigure_at_frame, next_positions.is_empty()) {
-            (Some(_), true) => {
-                return Err(
-                    "--reconfigure-at-frame needs at least one --next-output-position".into(),
-                );
-            }
-            (Some(frame), false) if frames == 0 || frame > frames => {
-                return Err("reconfiguration frame must be within --frames".into());
-            }
-            (None, false) => {
-                return Err(
-                    "--next-output-position needs --reconfigure-at-frame and --frames".into(),
-                );
-            }
-            _ => {}
-        }
-        if rescan_at_frame.is_some_and(|frame| frames == 0 || frame > frames) {
-            return Err("rescan frame must be within --frames".into());
-        }
-        if simulate_hotplug_at_frame.is_some_and(|frame| {
-            frames == 0
-                || frame
-                    .checked_add(SIMULATED_HOTPLUG_GAP_FRAMES)
-                    .is_none_or(|reconnect| reconnect > frames)
-        }) {
-            return Err(
-                "simulated hotplug and reconnect frames must both be within --frames".into(),
-            );
-        }
-        if simulate_hotplug_at_frame.is_some()
-            && (reconfigure_at_frame.is_some() || rescan_at_frame.is_some())
-        {
-            return Err(
-                "--simulate-hotplug-at-frame cannot be combined with another frame transition"
-                    .into(),
-            );
+        if (frames != 0 || commit_seconds != 0) && flutter_bundle.is_none() {
+            return Err("--frames and --commit-seconds require --flutter-bundle".into());
         }
         if flutter_bundle.is_some() && !wayland {
             return Err("--flutter-bundle requires --wayland".into());
@@ -532,8 +448,8 @@ impl Options {
         if start_locked && flutter_bundle.is_none() {
             return Err("--start-locked requires --flutter-bundle".into());
         }
-        if wayland && frames == 0 && flutter_bundle.is_none() {
-            return Err("--wayland without Flutter currently requires --frames".into());
+        if wayland && flutter_bundle.is_none() {
+            return Err("--wayland requires --flutter-bundle".into());
         }
         Ok(Self {
             device,
@@ -550,10 +466,6 @@ impl Options {
             scrolling_layout_axes,
             vrr_outputs,
             disabled_outputs,
-            next_positions,
-            reconfigure_at_frame,
-            rescan_at_frame,
-            simulate_hotplug_at_frame,
             wayland,
             xwayland,
             polkit_agent,
@@ -563,6 +475,7 @@ impl Options {
             flutter_debug_bundle,
             flutter_ui_workspace,
             start_locked,
+            no_sim_pin,
             work_area,
             frames,
         })
@@ -1557,6 +1470,15 @@ mod tests {
 
         assert!(default.polkit_agent);
         assert!(!disabled.polkit_agent);
+    }
+
+    #[test]
+    fn sim_pin_prompt_is_on_by_default_and_can_be_disabled() {
+        let default = Options::parse_from(Vec::<String>::new()).unwrap();
+        let disabled = Options::parse_from(["--no-sim-pin".to_owned()]).unwrap();
+
+        assert!(!default.no_sim_pin);
+        assert!(disabled.no_sim_pin);
     }
 
     #[test]

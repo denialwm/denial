@@ -24,7 +24,6 @@ pub(super) fn mode_timing(mode: &Mode) -> ModeTiming {
 }
 
 #[derive(Clone, Copy, Debug)]
-#[cfg_attr(not(feature = "flutter"), allow(dead_code))]
 pub(super) struct PageFlipCompletion {
     pub(super) crtc: crtc::Handle,
     pub(super) observed_at: Instant,
@@ -34,7 +33,6 @@ pub(super) struct PageFlipCompletion {
     pub(super) sequence: Option<u64>,
 }
 
-#[cfg(feature = "flutter")]
 #[derive(Clone, Copy, Debug)]
 pub(super) struct PresentedOutput {
     pub(super) id: OutputId,

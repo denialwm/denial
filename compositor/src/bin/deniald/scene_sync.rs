@@ -5,25 +5,18 @@
 //! a previously synchronized Flutter frame is waiting for KMS, and clearing a
 //! dirty flag after that flip would lose the newer commit.
 
-#[cfg(feature = "flutter")]
 use std::collections::{HashMap, HashSet};
 
 #[derive(Debug, Default, Eq, PartialEq)]
 pub(super) struct SceneSyncState {
     metadata_revision: u64,
-    #[cfg(feature = "flutter")]
     // `None` guarantees an initial empty snapshot too. Flutter needs that
     // publication to establish its authoritative window list.
     synchronized_metadata_revision: Option<u64>,
-    #[cfg(feature = "flutter")]
     buffer_revision: u64,
-    #[cfg(feature = "flutter")]
     synchronized_buffer_revision: u64,
-    #[cfg(feature = "flutter")]
     dirty_surfaces: HashMap<u64, u64>,
-    #[cfg(feature = "flutter")]
     dirty_windows: HashSet<u64>,
-    #[cfg(feature = "flutter")]
     full_metadata: bool,
 }
 
@@ -34,7 +27,6 @@ pub(super) struct SceneSyncState {
 /// its first buffer there is no `WindowDescription` to send to Dart, but focus
 /// and placement events generated during that interval must survive until the
 /// first renderable snapshot.
-#[cfg(feature = "flutter")]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum WindowEventDisposition {
     Send,
@@ -42,7 +34,6 @@ pub(super) enum WindowEventDisposition {
     Drop,
 }
 
-#[cfg(feature = "flutter")]
 pub(super) const fn window_event_disposition(
     published: bool,
     live_toplevel: bool,
@@ -57,27 +48,23 @@ pub(super) const fn window_event_disposition(
 }
 
 impl SceneSyncState {
-    #[cfg(feature = "flutter")]
     pub(super) fn metadata_revision(&self) -> u64 {
         self.metadata_revision
     }
 
     pub(super) fn mark_dirty(&mut self) {
-        #[cfg(feature = "flutter")]
         {
             self.full_metadata = true;
             self.dirty_windows.clear();
         }
         // A wrap is not realistically reachable, but invalidating the
         // acknowledgement preserves correctness if it ever happens.
-        #[cfg(feature = "flutter")]
         if self.metadata_revision == u64::MAX {
             self.synchronized_metadata_revision = None;
         }
         self.metadata_revision = self.metadata_revision.wrapping_add(1);
     }
 
-    #[cfg(feature = "flutter")]
     pub(super) fn mark_window_dirty(&mut self, window_id: u64) {
         if self.metadata_revision == u64::MAX {
             self.mark_dirty();
@@ -87,13 +74,11 @@ impl SceneSyncState {
         }
     }
 
-    #[cfg(feature = "flutter")]
     pub(super) fn metadata_windows(&self) -> Option<&HashSet<u64>> {
         (!self.full_metadata && self.synchronized_metadata_revision.is_some())
             .then_some(&self.dirty_windows)
     }
 
-    #[cfg(feature = "flutter")]
     pub(super) fn mark_surfaces_dirty(&mut self, surface_ids: impl IntoIterator<Item = u64>) {
         let mut surface_ids = surface_ids.into_iter().peekable();
         if surface_ids.peek().is_none() {
@@ -120,23 +105,19 @@ impl SceneSyncState {
         }
     }
 
-    #[cfg(feature = "flutter")]
     pub(super) fn pending_metadata_revision(&self) -> Option<u64> {
         (self.synchronized_metadata_revision != Some(self.metadata_revision))
             .then_some(self.metadata_revision)
     }
 
-    #[cfg(feature = "flutter")]
     pub(super) fn pending_buffer_revision(&self) -> Option<u64> {
         (self.synchronized_buffer_revision != self.buffer_revision).then_some(self.buffer_revision)
     }
 
-    #[cfg(feature = "flutter")]
     pub(super) const fn buffer_revision(&self) -> u64 {
         self.buffer_revision
     }
 
-    #[cfg(feature = "flutter")]
     pub(super) fn dirty_surface_ids(&self, revision: u64) -> impl Iterator<Item = u64> + '_ {
         self.dirty_surfaces
             .iter()
@@ -145,7 +126,6 @@ impl SceneSyncState {
             })
     }
 
-    #[cfg(feature = "flutter")]
     pub(super) fn mark_metadata_synchronized(
         &mut self,
         metadata_revision: u64,
@@ -159,20 +139,18 @@ impl SceneSyncState {
         self.mark_buffers_synchronized(buffer_revision);
     }
 
-    #[cfg(feature = "flutter")]
     pub(super) fn mark_buffers_synchronized(&mut self, revision: u64) {
         self.synchronized_buffer_revision = revision;
         self.dirty_surfaces
             .retain(|_, dirty_revision| *dirty_revision > revision);
     }
 
-    #[cfg(feature = "flutter")]
     pub(super) fn invalidate_runtime(&mut self) {
         self.synchronized_metadata_revision = None;
     }
 }
 
-#[cfg(all(test, feature = "flutter"))]
+#[cfg(test)]
 mod incremental_metadata_tests {
     use super::*;
 

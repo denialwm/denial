@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:math' as math;
 
+import 'package:flutter/foundation.dart' show ValueListenable;
 import 'package:flutter/gestures.dart' show kPrimaryMouseButton;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -10,6 +11,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:denial_flutter_sdk/input.dart';
 import 'package:denial_flutter_sdk/localization.dart';
 import 'package:denial_flutter_sdk/models.dart';
+import 'package:denial_flutter_sdk/rendering.dart' show CompositedTranslation;
 import 'package:denial_flutter_sdk/settings.dart';
 
 import '../state/clipboard_tray.dart';
@@ -45,6 +47,13 @@ class _ClipboardTrayLayerState extends ConsumerState<ClipboardTrayLayer>
     with TickerProviderStateMixin {
   late final AnimationController _motion;
   late final StreamSubscription<Offset> _cursorPositionSubscription;
+  final ValueNotifier<Offset> _trayTranslation = ValueNotifier<Offset>(
+    Offset.zero,
+  );
+  final ValueNotifier<Offset> _entryDragOrigin = ValueNotifier<Offset>(
+    Offset.zero,
+  );
+  Offset _hiddenTrayOffset = Offset.zero;
   _ClipboardEntryDragState? _entryDrag;
 
   @override
@@ -62,11 +71,18 @@ class _ClipboardTrayLayerState extends ConsumerState<ClipboardTrayLayer>
     _motion
       ..removeListener(_publishMotion)
       ..dispose();
+    _trayTranslation.dispose();
+    _entryDragOrigin.dispose();
     unawaited(_cursorPositionSubscription.cancel());
     super.dispose();
   }
 
+  void _syncTrayTranslation() {
+    _trayTranslation.value = _hiddenTrayOffset * (1 - _motion.value);
+  }
+
   void _publishMotion() {
+    _syncTrayTranslation();
     ref.read(clipboardTrayProvider.notifier).setMotionProgress(_motion.value);
   }
 
@@ -157,12 +173,16 @@ class _ClipboardTrayLayerState extends ConsumerState<ClipboardTrayLayer>
                 .clamp(0.0, 1.0)
                 .toDouble(),
     );
+    final anchorOffset = Offset(
+      sourceRect.width * anchor.dx,
+      sourceRect.height * anchor.dy,
+    );
+    _entryDragOrigin.value = position - anchorOffset;
     setState(() {
       _entryDrag = _ClipboardEntryDragState(
         entry: entry,
-        position: position,
         size: sourceRect.size,
-        anchor: anchor,
+        anchorOffset: anchorOffset,
       );
     });
     unawaited(_startNativeEntryDrag(entry.id));
@@ -179,15 +199,14 @@ class _ClipboardTrayLayerState extends ConsumerState<ClipboardTrayLayer>
 
   void _updateEntryDragPosition(Offset position) {
     final drag = _entryDrag;
-    if (drag == null ||
-        !position.dx.isFinite ||
-        !position.dy.isFinite ||
-        position == drag.position) {
+    if (drag == null || !position.dx.isFinite || !position.dy.isFinite) {
       return;
     }
-    setState(() {
-      _entryDrag = drag.copyWith(position: position);
-    });
+    final nextOrigin = position - drag.anchorOffset;
+    if (nextOrigin == _entryDragOrigin.value) {
+      return;
+    }
+    _entryDragOrigin.value = nextOrigin;
   }
 
   void _finishEntryDrag() {
@@ -207,7 +226,15 @@ class _ClipboardTrayLayerState extends ConsumerState<ClipboardTrayLayer>
       shellSettingsProvider.select((settings) => settings.layout),
     );
     final displayLayout = ref.watch(deskDisplayLayoutProvider);
-    final tray = ref.watch(clipboardTrayProvider);
+    final tray = ref.watch(
+      clipboardTrayProvider.select(
+        (state) => (
+          open: state.open,
+          painted: state.painted,
+          monitorId: state.monitorId,
+        ),
+      ),
+    );
     ref.listen<bool>(
       clipboardTrayProvider.select((state) => state.open),
       (_, open) => _animateTo(open),
@@ -216,7 +243,10 @@ class _ClipboardTrayLayerState extends ConsumerState<ClipboardTrayLayer>
     final edge = layout.clipboardTrayEdge;
     final viewSize = MediaQuery.sizeOf(context);
     final canvas = Offset.zero & viewSize;
-    final requestedOutput = clipboardTrayTargetOutput(tray, displayLayout);
+    final requestedOutput = clipboardTrayTargetOutputForMonitor(
+      tray.monitorId,
+      displayLayout,
+    );
     final requestedOutputRect = requestedOutput?.logicalRect.intersect(canvas);
     final outputRect =
         requestedOutputRect == null || requestedOutputRect.isEmpty
@@ -224,6 +254,12 @@ class _ClipboardTrayLayerState extends ConsumerState<ClipboardTrayLayer>
         : requestedOutputRect;
     final extent = clipboardTrayExtentForSize(layout, outputRect.size);
     final trayRect = _trayRect(outputRect, edge, extent);
+    final hiddenOffset = _hiddenOffset(edge, extent);
+    if (_hiddenTrayOffset != hiddenOffset) {
+      _hiddenTrayOffset = hiddenOffset;
+      _syncTrayTranslation();
+    }
+    final devicePixelRatio = MediaQuery.devicePixelRatioOf(context);
     final entryDrag = _entryDrag;
     final trayVisible = tray.open || tray.painted;
     final dismissActive = tray.open && entryDrag == null;
@@ -261,15 +297,9 @@ class _ClipboardTrayLayerState extends ConsumerState<ClipboardTrayLayer>
                 children: [
                   Positioned.fromRect(
                     rect: trayRect.shift(-outputRect.topLeft),
-                    child: AnimatedBuilder(
-                      animation: _motion,
-                      builder: (context, child) {
-                        final hiddenOffset = _hiddenOffset(edge, extent);
-                        return Transform.translate(
-                          offset: hiddenOffset * (1 - _motion.value),
-                          child: child,
-                        );
-                      },
+                    child: CompositedTranslation(
+                      translation: _trayTranslation,
+                      devicePixelRatio: devicePixelRatio,
                       child: ShellInputRegion(
                         debugLabel: 'Clipboard history tray',
                         active: tray.painted,
@@ -295,7 +325,8 @@ class _ClipboardTrayLayerState extends ConsumerState<ClipboardTrayLayer>
               ),
             ),
           ),
-          if (entryDrag != null) _DraggedClipboardEntry(state: entryDrag),
+          if (entryDrag != null)
+            _DraggedClipboardEntry(state: entryDrag, origin: _entryDragOrigin),
         ],
       ),
     );

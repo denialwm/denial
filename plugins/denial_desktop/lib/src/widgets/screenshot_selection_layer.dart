@@ -1,3 +1,4 @@
+import 'package:flutter/foundation.dart' show ValueListenable;
 import 'package:flutter/gestures.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
@@ -45,8 +46,12 @@ class _ScreenshotSelectionSurfaceState
   final FocusNode _focusNode = FocusNode(
     debugLabel: 'screenshot-region-selection',
   );
+  late final ValueNotifier<Rect?> _liveSelection = ValueNotifier<Rect?>(
+    widget.session.selection,
+  );
   late final AnimationController _take;
   int? _pointer;
+  Offset? _dragAnchor;
   Rect? _takenSelection;
 
   bool get _isTaking => _takenSelection != null;
@@ -64,8 +69,18 @@ class _ScreenshotSelectionSurfaceState
   }
 
   @override
+  void didUpdateWidget(covariant _ScreenshotSelectionSurface oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (_pointer == null &&
+        oldWidget.session.selection != widget.session.selection) {
+      _liveSelection.value = widget.session.selection;
+    }
+  }
+
+  @override
   void dispose() {
     _take.dispose();
+    _liveSelection.dispose();
     _focusNode.dispose();
     super.dispose();
   }
@@ -89,31 +104,45 @@ class _ScreenshotSelectionSurfaceState
       return;
     }
     _pointer = event.pointer;
-    ref
-        .read(screenshotSelectionProvider.notifier)
-        .start(_clamp(event.localPosition, size));
+    final point = _clamp(event.localPosition, size);
+    _dragAnchor = point;
+    _liveSelection.value = Rect.fromPoints(point, point);
   }
 
   void _handlePointerMove(PointerMoveEvent event, Size size) {
     if (_isTaking || _pointer != event.pointer) {
       return;
     }
-    ref
-        .read(screenshotSelectionProvider.notifier)
-        .update(_clamp(event.localPosition, size));
+    final anchor = _dragAnchor;
+    if (anchor == null) {
+      return;
+    }
+    _liveSelection.value = Rect.fromPoints(
+      anchor,
+      _clamp(event.localPosition, size),
+    );
   }
 
   void _handlePointerUp(PointerUpEvent event, Size size) {
     if (_pointer != event.pointer) {
       return;
     }
+    final anchor = _dragAnchor;
     _pointer = null;
+    _dragAnchor = null;
+    if (anchor == null) {
+      _liveSelection.value = null;
+      return;
+    }
     final controller = ref.read(screenshotSelectionProvider.notifier);
+    controller.start(anchor);
     controller.update(_clamp(event.localPosition, size));
     final selection = controller.complete();
     if (selection == null) {
+      _liveSelection.value = null;
       return;
     }
+    _liveSelection.value = selection;
     setState(() => _takenSelection = selection);
     _focusNode.unfocus();
     _take.duration = MediaQuery.disableAnimationsOf(context)
@@ -127,6 +156,8 @@ class _ScreenshotSelectionSurfaceState
       return;
     }
     _pointer = null;
+    _dragAnchor = null;
+    _liveSelection.value = null;
     ref.read(screenshotSelectionProvider.notifier).resetDrag();
   }
 
@@ -162,6 +193,8 @@ class _ScreenshotSelectionSurfaceState
 
   void _cancel() {
     _pointer = null;
+    _dragAnchor = null;
+    _liveSelection.value = null;
     final requestId = widget.session.requestId;
     // Mark the texture layer gone before native unregisters it. This queues
     // Flutter's replacement frame first and avoids holding the frozen atlas
@@ -172,7 +205,6 @@ class _ScreenshotSelectionSurfaceState
 
   @override
   Widget build(BuildContext context) {
-    final selection = widget.session.selection;
     final hint = context.l10n.screenshotSelectionHint;
     final theme = ShellTheme.of(context);
     return ShellInputRegion(
@@ -220,41 +252,59 @@ class _ScreenshotSelectionSurfaceState
                       RepaintBoundary(
                         child: CustomPaint(
                           painter: _ScreenshotSelectionPainter(
-                            selection: selection,
+                            selection: _liveSelection,
                             accent: theme.accent,
                             radius: theme.scaledRadius(8),
                           ),
                         ),
                       ),
-                      if (selection case final rect?
-                          when rect.width >= 72 && rect.height >= 44)
-                        Positioned(
-                          left: rect.left + 8,
-                          top: rect.top + 8,
-                          child: IgnorePointer(
-                            child: DecoratedBox(
-                              decoration: BoxDecoration(
-                                color: context.shellColors.surfaceContainerLow,
-                                borderRadius: context.shellTheme.borderRadius(
-                                  8,
-                                ),
-                              ),
-                              child: Padding(
-                                padding: const EdgeInsets.symmetric(
-                                  horizontal: 8,
-                                  vertical: 4,
-                                ),
-                                child: Text(
-                                  '${rect.width.round()} × ${rect.height.round()}',
-                                  style: ShellText.base.copyWith(
-                                    fontSize: 12,
-                                    fontWeight: FontWeight.w700,
-                                  ),
-                                ),
-                              ),
+                      Positioned.fill(
+                        child: IgnorePointer(
+                          child: RepaintBoundary(
+                            child: ValueListenableBuilder<Rect?>(
+                              valueListenable: _liveSelection,
+                              builder: (context, rect, _) {
+                                if (rect == null ||
+                                    rect.width < 72 ||
+                                    rect.height < 44) {
+                                  return const SizedBox.shrink();
+                                }
+                                return Stack(
+                                  fit: StackFit.expand,
+                                  children: [
+                                    Positioned(
+                                      left: rect.left + 8,
+                                      top: rect.top + 8,
+                                      child: DecoratedBox(
+                                        decoration: BoxDecoration(
+                                          color: context
+                                              .shellColors
+                                              .surfaceContainerLow,
+                                          borderRadius: context.shellTheme
+                                              .borderRadius(8),
+                                        ),
+                                        child: Padding(
+                                          padding: const EdgeInsets.symmetric(
+                                            horizontal: 8,
+                                            vertical: 4,
+                                          ),
+                                          child: Text(
+                                            '${rect.width.round()} × ${rect.height.round()}',
+                                            style: ShellText.base.copyWith(
+                                              fontSize: 12,
+                                              fontWeight: FontWeight.w700,
+                                            ),
+                                          ),
+                                        ),
+                                      ),
+                                    ),
+                                  ],
+                                );
+                              },
                             ),
                           ),
                         ),
+                      ),
                     ],
                   ),
                 ),
@@ -402,16 +452,16 @@ class _ScreenshotSelectionPainter extends CustomPainter {
     required this.selection,
     required this.accent,
     required this.radius,
-  });
+  }) : super(repaint: selection);
 
-  final Rect? selection;
+  final ValueListenable<Rect?> selection;
   final Color accent;
   final double radius;
 
   @override
   void paint(Canvas canvas, Size size) {
     final canvasRect = Offset.zero & size;
-    final selected = selection?.intersect(canvasRect);
+    final selected = selection.value?.intersect(canvasRect);
     final scrim = Path()..fillType = PathFillType.evenOdd;
     scrim.addRect(canvasRect);
     if (selected != null && !selected.isEmpty) {

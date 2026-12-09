@@ -86,6 +86,7 @@ class QuickSettingsShade extends ConsumerWidget {
     required this.progress,
     this.active = true,
     this.closed = false,
+    this.live,
     this.page = ShadePage.quickSettings,
     this.onPageChanged,
     this.sheet,
@@ -94,6 +95,12 @@ class QuickSettingsShade extends ConsumerWidget {
   final Animation<double> progress;
   final bool active;
   final bool closed;
+
+  /// True while the shade is visible or animating. When false (completely
+  /// closed and offstage), the shade drops live provider subscriptions and
+  /// returns an inert placeholder. Defaults to `active || !closed`, so a
+  /// non-interactive preview with `active: false, closed: false` still renders.
+  final bool? live;
   final ShadePage page;
   final ValueChanged<ShadePage>? onPageChanged;
 
@@ -105,6 +112,10 @@ class QuickSettingsShade extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
+    final isLive = live ?? (active || !closed);
+    if (!isLive) {
+      return const SizedBox.shrink();
+    }
     final controller = ref.read(referenceShellProvider.notifier);
     final sheet = this.sheet;
     final contents = sheet ?? progress;
@@ -132,9 +143,12 @@ class QuickSettingsShade extends ConsumerWidget {
                     _FullScreenShade(
                       progress: contents,
                       slide: sheet == null ? null : progress,
-                      // Notifications scroll over the status row. It turns
-                      // into the shade's header in place, or comes down on
-                      // the sheet already open.
+                      // Notifications scroll over the status row, so it stays
+                      // beneath them on the notifications page; on quick
+                      // settings nothing overlaps the header, so painting it
+                      // above keeps its sliding glyphs out of the tiles'
+                      // BackdropGroup frost hash during shade motion.
+                      headerAboveChild: page == ShadePage.quickSettings,
                       header: ShadeHeaderStatusLayer(progress: contents),
                       child: Focus(
                         autofocus: active,
@@ -153,12 +167,17 @@ class QuickSettingsShade extends ConsumerWidget {
                           child: _ColorOsReferenceViewport(
                             child: ColorOsShadeContentTranslation(
                               progress: contents,
-                              child: _ShadeChrome(
-                                progress: contents,
-                                closed: closed,
-                                active: active,
-                                page: page,
-                                onPageChanged: onPageChanged,
+                              // Sibling tiles and sliders sit above the shade's
+                              // glass and backing tint without overlapping each
+                              // other, so they share one frosted backdrop here.
+                              child: BackdropGroup(
+                                child: _ShadeChrome(
+                                  progress: contents,
+                                  closed: closed,
+                                  active: active,
+                                  page: page,
+                                  onPageChanged: onPageChanged,
+                                ),
                               ),
                             ),
                           ),
@@ -202,14 +221,17 @@ class _FullScreenShade extends StatefulWidget {
     required this.progress,
     required this.header,
     required this.child,
+    this.headerAboveChild = false,
     this.slide,
   });
 
   final Animation<double> progress;
 
-  /// Drawn over the shade's material, beneath [child].
+  /// Drawn over the shade's material, beneath [child] unless
+  /// [headerAboveChild] is set (quick settings, where nothing overlaps it).
   final Widget header;
   final Widget child;
+  final bool headerAboveChild;
 
   /// Moves the material and [child] down as one sheet, from above the
   /// screen at 0 to covering it at 1. The [header] stays in place.
@@ -298,22 +320,36 @@ class _FullScreenShadeState extends State<_FullScreenShade> {
                         (1 - ShadeBackdropScene.dim.a),
               )
         : null;
+    final baseGradient = backing != null
+        ? null
+        : theme.panelGradient(
+            context.shellColors.panelBackground,
+            context.shellColors.panelBackgroundBottom,
+          );
+    // Scale the fill's own alpha instead of wrapping a full-screen
+    // RepaintBoundary in FadeTransition: avoids pushing a 1080x2400
+    // OpacityLayer slice fallback during shade motion and lets Stagecraft fold
+    // the solid glass backing directly into glass_flat.frag.
     final background = AnimatedBuilder(
       animation: progress,
-      child: DecoratedBox(
-        decoration: backing != null
-            ? BoxDecoration(color: backing)
-            : BoxDecoration(
-                gradient: theme.panelGradient(
-                  context.shellColors.panelBackground,
-                  context.shellColors.panelBackgroundBottom,
-                ),
-              ),
-      ),
-      builder: (context, background) => Opacity(
-        opacity: ColorOsShadeMotion.blurFraction(progress.value),
-        child: background,
-      ),
+      builder: (context, _) {
+        final opacity = ColorOsShadeMotion.blurFraction(progress.value);
+        if (opacity <= 0) return const SizedBox.shrink();
+        return DecoratedBox(
+          decoration: BoxDecoration(
+            color: backing == null
+                ? null
+                : opacity >= 1
+                ? backing
+                : backing.withValues(alpha: backing.a * opacity),
+            gradient: baseGradient == null
+                ? null
+                : opacity >= 1
+                ? baseGradient
+                : baseGradient.scale(opacity),
+          ),
+        );
+      },
     );
     final cache = _frostedShadeBackdrop(context);
     if (cache != null) {
@@ -387,7 +423,6 @@ class _FullScreenShadeState extends State<_FullScreenShade> {
               !ShadeBackdropScene.sharesBlur(context) &&
               theme.effectivePanelOpacity < 1.0,
           strength: blur,
-          separateChild: true,
           borderRadius: radius,
           child: composedShade!,
         );
@@ -411,8 +446,9 @@ class _FullScreenShadeState extends State<_FullScreenShade> {
                 borderRadius: radius,
                 child: glass(background, radius),
               ),
-              header,
+              if (!widget.headerAboveChild) header,
               child,
+              if (widget.headerAboveChild) header,
             ],
           ),
         ),
@@ -427,8 +463,9 @@ class _FullScreenShadeState extends State<_FullScreenShade> {
             fit: StackFit.expand,
             children: [
               Positioned.fill(child: background),
-              header,
+              if (!widget.headerAboveChild) header,
               child,
+              if (widget.headerAboveChild) header,
             ],
           ),
           BorderRadius.zero,
@@ -659,6 +696,7 @@ class _ShadePagerState extends State<_ShadePager>
               progress: widget.progress,
               closed: widget.closed,
               active: widget.active,
+              live: true,
             ),
           ),
           PositionedDirectional(
@@ -666,7 +704,7 @@ class _ShadePagerState extends State<_ShadePager>
             top: 0,
             bottom: 0,
             width: column,
-            child: _ControlCenterPage(progress: widget.progress),
+            child: _ControlCenterPage(progress: widget.progress, active: true),
           ),
         ],
       ),
@@ -689,6 +727,8 @@ class _ShadePagerState extends State<_ShadePager>
         Widget buildPage(ShadePage page) {
           final index = _index(page, direction);
           final isCurrent = index == currentIndex;
+          final offstage = !isCurrent && _dragFraction == 0;
+          final pageLive = !offstage;
           return Positioned.fill(
             child: CompositedTranslation(
               translation: _pageTranslations[index],
@@ -701,13 +741,17 @@ class _ShadePagerState extends State<_ShadePager>
                   // its settle moves it. Keep it laid out, but do not paint
                   // its glass and lists off screen.
                   child: Offstage(
-                    offstage: !isCurrent && _dragFraction == 0,
+                    offstage: offstage,
                     child: page == ShadePage.quickSettings
-                        ? _ControlCenterPage(progress: widget.progress)
+                        ? _ControlCenterPage(
+                            progress: widget.progress,
+                            active: pageLive,
+                          )
                         : _NotificationCenterPage(
                             progress: widget.progress,
                             closed: widget.closed,
                             active: widget.active && isCurrent,
+                            live: pageLive,
                           ),
                   ),
                 ),
@@ -733,8 +777,24 @@ class _ShadePagerState extends State<_ShadePager>
             child: Stack(
               fit: StackFit.expand,
               children: [
-                buildPage(ShadePage.notifications),
+                // Zero-draw anchor captures the shared BackdropGroup frost before either page paints.
+                if (context.shellTheme.effectivePanelOpacity < 1)
+                  Positioned(
+                    left: 0,
+                    top: 0,
+                    width: 1,
+                    height: 1,
+                    child: IgnorePointer(
+                      child: ShellBackdropBlur(
+                        grouped: true,
+                        blur: true,
+                        blendMode: BlendMode.dst,
+                        child: const SizedBox.expand(),
+                      ),
+                    ),
+                  ),
                 buildPage(ShadePage.quickSettings),
+                buildPage(ShadePage.notifications),
               ],
             ),
           ),
@@ -791,12 +851,16 @@ class _ColorOsReferenceViewport extends StatelessWidget {
 }
 
 class _ControlCenterPage extends StatelessWidget {
-  const _ControlCenterPage({required this.progress});
+  const _ControlCenterPage({required this.progress, this.active = true});
 
   final Animation<double> progress;
+  final bool active;
 
   @override
   Widget build(BuildContext context) {
+    if (!active) {
+      return const SizedBox.shrink();
+    }
     final padding = MediaQuery.paddingOf(context);
     return ShadeDismissGesture(
       progress: progress,
@@ -830,7 +894,10 @@ class _ControlCenterPage extends StatelessWidget {
                 primary: false,
                 padding: const EdgeInsets.fromLTRB(28, 0, 28, 24),
                 child: RepaintBoundary(
-                  child: _QuickSettingsTilesSection(progress: progress),
+                  child: _QuickSettingsTilesSection(
+                    progress: progress,
+                    active: active,
+                  ),
                 ),
               ),
             ),
@@ -847,14 +914,19 @@ class _NotificationCenterPage extends ConsumerWidget {
     required this.progress,
     required this.closed,
     required this.active,
+    this.live = true,
   });
 
   final Animation<double> progress;
   final bool closed;
   final bool active;
+  final bool live;
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
+    if (!live) {
+      return const SizedBox.shrink();
+    }
     final padding = MediaQuery.paddingOf(context);
     final empty =
         ref.watch(
@@ -885,6 +957,7 @@ class _NotificationCenterPage extends ConsumerWidget {
                     progress: progress,
                     closed: closed,
                     active: active,
+                    live: live,
                   ),
                   if (empty) const _EmptyNotifications(),
                 ],
@@ -899,19 +972,62 @@ class _NotificationCenterPage extends ConsumerWidget {
 }
 
 class _QuickSettingsTilesSection extends ConsumerWidget {
-  const _QuickSettingsTilesSection({required this.progress});
+  const _QuickSettingsTilesSection({
+    required this.progress,
+    this.active = true,
+  });
 
   final Animation<double> progress;
+  final bool active;
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
+    if (!active) {
+      return const SizedBox.shrink();
+    }
     final profile = ref.watch(
       quickSettingsProvider.select((state) => state.profile),
     );
     final quickSettingsController = ref.read(quickSettingsProvider.notifier);
-    final network = ref.watch(networkConnectivityProvider);
+    final wifi = ref.watch(
+      networkConnectivityProvider.select((state) {
+        final snapshot = state.snapshot;
+        return (
+          initializing: state.initializing,
+          radioChanging: state.radioChanging,
+          serviceAvailable: snapshot.serviceAvailable,
+          wifiDeviceAvailable: snapshot.wifiDeviceAvailable,
+          wirelessHardwareEnabled: snapshot.wirelessHardwareEnabled,
+          wirelessEnabled: snapshot.wirelessEnabled,
+          radioPermission: snapshot.radioPermission,
+          status: snapshot.status,
+          connectedSsid: snapshot.connectedNetwork?.ssid,
+        );
+      }),
+    );
     final networkController = ref.read(networkConnectivityProvider.notifier);
-    final bluetooth = ref.watch(bluetoothProvider);
+    final bluetooth = ref.watch(
+      bluetoothProvider.select((state) {
+        var connectedCount = 0;
+        String? connectedName;
+        for (final device in state.devices) {
+          if (device.connected) {
+            connectedCount += 1;
+            connectedName ??= device.name;
+          }
+        }
+        return (
+          initializing: state.initializing,
+          serviceAvailable: state.serviceAvailable,
+          available: state.available,
+          powered: state.powered,
+          powerChanging: state.powerChanging,
+          discovering: state.discovering,
+          connectedCount: connectedCount,
+          connectedName: connectedName,
+        );
+      }),
+    );
     final bluetoothController = ref.read(bluetoothProvider.notifier);
     final notificationPolicy = (
       doNotDisturb: ref.watch(
@@ -925,14 +1041,13 @@ class _QuickSettingsTilesSection extends ConsumerWidget {
       desktopNotificationsProvider.notifier,
     );
     final l10n = context.l10n;
-    final networkSnapshot = network.snapshot;
     final wifiToggleEnabled =
-        !network.initializing &&
-        networkSnapshot.serviceAvailable &&
-        networkSnapshot.wifiDeviceAvailable &&
-        networkSnapshot.wirelessHardwareEnabled &&
-        networkSnapshot.radioPermission != NetworkPermission.denied &&
-        !network.radioChanging;
+        !wifi.initializing &&
+        wifi.serviceAvailable &&
+        wifi.wifiDeviceAvailable &&
+        wifi.wirelessHardwareEnabled &&
+        wifi.radioPermission != NetworkPermission.denied &&
+        !wifi.radioChanging;
     final bluetoothToggleEnabled =
         !bluetooth.initializing &&
         bluetooth.serviceAvailable &&
@@ -950,11 +1065,19 @@ class _QuickSettingsTilesSection extends ConsumerWidget {
         1;
     // The shoulder triggers touch in the app in front: its spots are
     // placed over it.
-    final triggerApp = ref.watch(phoneTriggersAvailableProvider)
+    final (
+      triggerAppId,
+      triggerAppTitle,
+    ) = ref.watch(phoneTriggersAvailableProvider)
         ? ref.watch(
-            referenceShellProvider.select((state) => state.foregroundWindow),
+            referenceShellProvider.select(
+              (state) => (
+                state.foregroundWindow?.appId,
+                state.foregroundWindow?.title,
+              ),
+            ),
           )
-        : null;
+        : (null, null);
     final footerTiles = [
       if (rotationLock.supported)
         QuickTile(
@@ -1010,18 +1133,16 @@ class _QuickSettingsTilesSection extends ConsumerWidget {
             onTap: () => tile.activate(ref),
           ),
     ];
-    final triggerTile = triggerApp == null
+    final triggerTile = triggerAppId == null
         ? null
         : QuickTile(
             icon: Icons.gamepad_rounded,
             title: l10n.triggerPointsTile,
-            subtitle: triggerApp.title,
+            subtitle: triggerAppTitle,
             active: false,
             onTap: () {
               ref.read(referenceShellProvider.notifier).closeQuickSettings();
-              ref
-                  .read(triggerPointsEditorProvider.notifier)
-                  .open(triggerApp.appId);
+              ref.read(triggerPointsEditorProvider.notifier).open(triggerAppId);
             },
           );
     final view = MediaQuery.sizeOf(context);
@@ -1031,17 +1152,15 @@ class _QuickSettingsTilesSection extends ConsumerWidget {
       heightFactor: view.width > view.height ? _landscapeShadeGrowth : 1,
       footerTiles: footerTiles,
       spareTile: triggerTile,
-      mobileDataTile: const MobileDataTile(),
-      brightnessControl: const _BrightnessRangeBar(),
-      volumeControl: const _VolumeRangeBar(),
-      wifi:
-          networkSnapshot.wirelessEnabled &&
-          networkSnapshot.wifiDeviceAvailable,
-      wifiSubtitle: wifiStatusLabel(network, l10n),
+      mobileDataTile: MobileDataTile(active: active),
+      brightnessControl: _BrightnessRangeBar(active: active),
+      volumeControl: _VolumeRangeBar(active: active),
+      wifi: wifi.wirelessEnabled && wifi.wifiDeviceAvailable,
+      wifiSubtitle: _wifiStatusLabel(wifi, l10n),
       wifiEnabled: wifiToggleEnabled,
-      wifiBusy: network.radioChanging,
+      wifiBusy: wifi.radioChanging,
       bluetooth: bluetooth.powered && bluetooth.available,
-      bluetoothSubtitle: bluetoothStatusLabel(bluetooth, l10n),
+      bluetoothSubtitle: _bluetoothStatusLabel(bluetooth, l10n),
       bluetoothEnabled: bluetoothToggleEnabled,
       bluetoothBusy: bluetooth.powerChanging,
       dnd: notificationPolicy.doNotDisturb,
@@ -1074,11 +1193,104 @@ class _QuickSettingsTilesSection extends ConsumerWidget {
   }
 }
 
+typedef _QuickSettingsWifiView = ({
+  bool initializing,
+  bool radioChanging,
+  bool serviceAvailable,
+  bool wifiDeviceAvailable,
+  bool wirelessHardwareEnabled,
+  bool wirelessEnabled,
+  NetworkPermission radioPermission,
+  NetworkConnectivityStatus status,
+  String? connectedSsid,
+});
+
+typedef _QuickSettingsBluetoothView = ({
+  bool initializing,
+  bool serviceAvailable,
+  bool available,
+  bool powered,
+  bool powerChanging,
+  bool discovering,
+  int connectedCount,
+  String? connectedName,
+});
+
+String _wifiStatusLabel(_QuickSettingsWifiView wifi, AppLocalizations l10n) {
+  if (wifi.initializing) {
+    return l10n.wifiLoadingService;
+  }
+  if (!wifi.serviceAvailable) {
+    return l10n.wifiServiceUnavailableShort;
+  }
+  if (!wifi.wifiDeviceAvailable) {
+    return l10n.wifiNoAdapter;
+  }
+  if (!wifi.wirelessHardwareEnabled) {
+    return l10n.wifiHardwareDisabled;
+  }
+  if (!wifi.wirelessEnabled) {
+    return l10n.commonOff;
+  }
+  final connected = wifi.connectedSsid;
+  return switch (wifi.status) {
+    NetworkConnectivityStatus.connecting => l10n.commonConnecting,
+    NetworkConnectivityStatus.online => connected ?? l10n.commonOnline,
+    NetworkConnectivityStatus.captivePortal =>
+      connected == null
+          ? l10n.wifiSignInRequired
+          : l10n.wifiNamedStatus(connected, l10n.wifiSignInRequired),
+    NetworkConnectivityStatus.limited =>
+      connected == null
+          ? l10n.wifiLimitedConnection
+          : l10n.wifiNamedStatus(connected, l10n.commonLimited),
+    NetworkConnectivityStatus.local =>
+      connected == null
+          ? l10n.wifiLocalConnection
+          : l10n.wifiNamedStatus(connected, l10n.wifiLocalOnly),
+    NetworkConnectivityStatus.disconnected => l10n.commonNotConnected,
+    NetworkConnectivityStatus.disabled => l10n.commonOff,
+    NetworkConnectivityStatus.unavailable => l10n.commonUnavailable,
+  };
+}
+
+String _bluetoothStatusLabel(
+  _QuickSettingsBluetoothView bluetooth,
+  AppLocalizations l10n,
+) {
+  if (bluetooth.initializing) {
+    return l10n.bluetoothLoadingService;
+  }
+  if (!bluetooth.serviceAvailable) {
+    return l10n.bluetoothServiceUnavailableShort;
+  }
+  if (!bluetooth.available) {
+    return l10n.bluetoothNoAdapterShort;
+  }
+  if (!bluetooth.powered) {
+    return l10n.commonOff;
+  }
+  if (bluetooth.connectedCount > 0) {
+    return bluetooth.connectedCount == 1
+        ? bluetooth.connectedName!
+        : l10n.bluetoothDevicesConnected(bluetooth.connectedCount);
+  }
+  if (bluetooth.discovering) {
+    return l10n.commonScanning;
+  }
+  return l10n.commonOn;
+}
+
 class _BrightnessRangeBar extends ConsumerWidget {
-  const _BrightnessRangeBar();
+  const _BrightnessRangeBar({this.active = true});
+
+  final bool active;
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
+    if (!active) {
+      return const SizedBox.shrink();
+    }
     final output = ref.watch(
       sceneDisplayLayoutProvider(ShellPart.of(context))
           .select((layout) => layout?.mainOutput),
@@ -1105,10 +1317,15 @@ class _BrightnessRangeBar extends ConsumerWidget {
 }
 
 class _VolumeRangeBar extends ConsumerWidget {
-  const _VolumeRangeBar();
+  const _VolumeRangeBar({this.active = true});
+
+  final bool active;
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
+    if (!active) {
+      return const SizedBox.shrink();
+    }
     final volume = ref.watch(
       quickSettingsProvider.select((state) => state.volume),
     );

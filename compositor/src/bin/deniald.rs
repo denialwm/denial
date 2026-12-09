@@ -1,16 +1,13 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 #![deny(clippy::undocumented_unsafe_blocks)]
 
-#[cfg(feature = "flutter")]
 #[path = "deniald/ambient_display.rs"]
 mod ambient_display;
 #[path = "deniald/application_theming.rs"]
 mod application_theming;
-#[cfg(feature = "flutter")]
 use denial_authentication as authentication;
 use denial_platform::bus;
 use denial_kms::client_release;
-#[cfg(feature = "flutter")]
 use denial_stagecraft::client_visibility;
 use denial_clipboard as clipboard;
 use denial_color::color_grade;
@@ -21,55 +18,38 @@ use denial_platform::cpu_scheduling;
 mod memory_protection;
 #[path = "deniald/open_file_limit.rs"]
 mod open_file_limit;
-#[cfg(feature = "flutter")]
 #[path = "deniald/dpms.rs"]
 mod dpms;
 use denial_kms::egl_context;
-#[cfg(feature = "flutter")]
 #[path = "deniald/fingerprint_presentation.rs"]
 mod fingerprint_presentation;
-#[cfg(feature = "flutter")]
 #[path = "deniald/fingerprint_verify.rs"]
 mod fingerprint_verify;
-#[cfg(feature = "flutter")]
 #[path = "deniald/user_verify.rs"]
 mod user_verify;
-#[cfg(feature = "flutter")]
 #[path = "deniald/flutter_event_loop.rs"]
 mod flutter_event_loop;
-#[cfg(feature = "flutter")]
 #[path = "deniald/flutter_launcher.rs"]
 mod flutter_launcher;
-#[cfg(feature = "flutter")]
 #[path = "deniald/flutter_runtime.rs"]
 mod flutter_runtime;
-#[cfg(feature = "flutter")]
 #[path = "deniald/flutter_scene_sync.rs"]
 mod flutter_scene_sync;
-#[cfg(feature = "flutter")]
 #[path = "deniald/flutter_service_sync.rs"]
 mod flutter_service_sync;
-#[cfg(feature = "flutter")]
 #[path = "deniald/flutter_session.rs"]
 mod flutter_session;
-#[cfg(feature = "flutter")]
 #[path = "deniald/flutter_settings_sync.rs"]
 mod flutter_settings_sync;
-#[path = "deniald/frame_loop.rs"]
-mod frame_loop;
-#[cfg(feature = "flutter")]
 #[path = "deniald/frame_scheduler.rs"]
 mod frame_scheduler;
 #[path = "deniald/gamma_control.rs"]
 mod gamma_control;
 #[path = "deniald/graphics_memory.rs"]
 mod graphics_memory;
-#[cfg(feature = "flutter")]
 use denial_kms::gpu_transfer;
 use denial_kms::hotplug_transaction;
-#[cfg(feature = "flutter")]
 use denial_system_controls::idle_policy;
-#[cfg(feature = "flutter")]
 #[path = "deniald/input_deck.rs"]
 mod input_deck;
 use denial_window_layout::keyboard_resize;
@@ -83,46 +63,35 @@ use denial_kms::kms_state;
 mod lid_switch;
 #[path = "deniald/lifecycle.rs"]
 mod lifecycle;
-#[cfg(feature = "flutter")]
 #[path = "deniald/local_windows.rs"]
 mod local_windows;
-#[cfg(feature = "flutter")]
 use denial_platform::loop_wake;
 #[path = "deniald/native_shortcut.rs"]
 mod native_shortcut;
-#[cfg(feature = "flutter")]
 #[path = "deniald/notification_server.rs"]
 mod notification_server;
 #[path = "deniald/options.rs"]
 mod options;
-#[cfg(feature = "flutter")]
 #[path = "deniald/orientation_sensor.rs"]
 mod orientation_sensor;
-#[cfg(feature = "flutter")]
 #[path = "deniald/system_sensor.rs"]
 mod system_sensor;
-#[cfg(feature = "flutter")]
 #[path = "deniald/automatic_brightness.rs"]
 mod automatic_brightness;
-#[cfg(feature = "flutter")]
 #[path = "deniald/call_proximity.rs"]
 mod call_proximity;
 use denial_color::output_color;
-#[cfg(feature = "flutter")]
 use denial_color::plane_color;
-#[cfg(feature = "flutter")]
 #[path = "deniald/output_control.rs"]
 mod output_control;
 #[path = "deniald/output_policy.rs"]
 mod output_policy;
-#[cfg(feature = "flutter")]
 #[path = "deniald/output_scheduler.rs"]
 mod output_scheduler;
 #[path = "deniald/output_topology.rs"]
 mod output_topology;
 #[path = "deniald/plugin_actions.rs"]
 mod plugin_actions;
-#[cfg(feature = "flutter")]
 #[path = "deniald/plugin_bundle.rs"]
 mod plugin_bundle;
 #[path = "deniald/portal_ipc.rs"]
@@ -133,10 +102,8 @@ mod presentation_clock;
 mod runtime_state;
 #[path = "deniald/scene_sync.rs"]
 mod scene_sync;
-#[cfg(feature = "flutter")]
 #[path = "deniald/screen_off_touch.rs"]
 mod screen_off_touch;
-#[cfg(feature = "flutter")]
 #[path = "deniald/screenshot.rs"]
 mod screenshot;
 #[path = "deniald/session_activation.rs"]
@@ -145,42 +112,31 @@ mod session_activation;
 mod session_end;
 #[path = "deniald/settings.rs"]
 mod settings;
-#[cfg(feature = "flutter")]
 #[path = "deniald/settings_watch.rs"]
 mod settings_watch;
-#[cfg(feature = "flutter")]
 #[path = "deniald/sleep_transition.rs"]
 mod sleep_transition;
 #[path = "deniald/startup.rs"]
 mod startup;
-#[cfg(feature = "flutter")]
 use denial_stagecraft::surface_feedback;
 use denial_system_controls as system_controls;
-#[cfg(feature = "flutter")]
 #[path = "deniald/text_prediction.rs"]
 mod text_prediction;
-#[cfg(feature = "flutter")]
 #[path = "deniald/touchpad_gestures.rs"]
 mod touchpad_gestures;
-#[cfg(feature = "flutter")]
 #[path = "deniald/ui_development.rs"]
 mod ui_development;
-#[cfg(feature = "flutter")]
 use denial_platform::wakeup;
 #[path = "deniald/wayland_frontend.rs"]
 mod wayland_frontend;
 #[path = "deniald/welcome.rs"]
 mod welcome;
-#[cfg(feature = "flutter")]
 #[path = "deniald/wifi_power_save.rs"]
 mod wifi_power_save;
-#[cfg(feature = "flutter")]
 #[path = "deniald/charge_hold.rs"]
 mod charge_hold;
-#[cfg(feature = "flutter")]
 #[path = "deniald/lights.rs"]
 mod lights;
-#[cfg(feature = "flutter")]
 #[path = "deniald/window_events.rs"]
 mod window_events;
 #[path = "deniald/window_grab.rs"]
@@ -188,19 +144,15 @@ mod window_grab;
 use denial_window_layout as window_layout;
 #[path = "deniald/window_placement_store.rs"]
 mod window_placement_store;
-#[cfg(feature = "flutter")]
 #[path = "deniald/wire.rs"]
 mod wire;
-#[cfg(feature = "flutter")]
 #[path = "deniald/x11_input_method.rs"]
 mod x11_input_method;
-#[cfg(feature = "flutter")]
 #[path = "deniald/xcursor_sentinel.rs"]
 mod xcursor_sentinel;
-#[cfg(all(feature = "flutter", feature = "xwayland"))]
+#[cfg(feature = "xwayland")]
 #[path = "deniald/xembed_tray.rs"]
 mod xembed_tray;
-#[cfg(feature = "flutter")]
 #[path = "deniald/xembed_tray_protocol.rs"]
 mod xembed_tray_protocol;
 #[cfg(feature = "xwayland")]
@@ -210,34 +162,26 @@ mod xwayland_exec;
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::error::Error;
 use std::ffi::OsStr;
-#[cfg(feature = "flutter")]
 use std::ffi::OsString;
 use std::fs::OpenOptions;
 use std::os::fd::OwnedFd;
-use std::os::fd::{AsRawFd, BorrowedFd};
 use std::os::unix::fs::MetadataExt;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::path::Path;
-#[cfg(feature = "flutter")]
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-#[cfg(feature = "flutter")]
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use calloop::signals::{Signal, Signals};
-#[cfg(feature = "flutter")]
 use denial_core::portal_protocol::{DesktopAccentColor, DesktopThemeSnapshot};
 use denial_core::topology::{
-    AtlasPlan, LogicalPoint, OutputId, OutputSpec, OutputTransform, PixelRect, PixelSize,
-    SCALE_BASE, TopologyChange, TopologyManager, TopologySnapshot,
+    AtlasPlan, LogicalPoint, OutputId, OutputSpec, OutputTransform, PixelSize, SCALE_BASE,
+    TopologyChange, TopologyManager, TopologySnapshot,
 };
 use smithay::backend::allocator::gbm::{GbmAllocator, GbmBufferFlags, GbmDevice};
-#[cfg(feature = "flutter")]
 use smithay::backend::allocator::{Fourcc, Modifier};
-use smithay::backend::drm::{
-    DrmDevice, DrmDeviceFd, DrmEvent, DrmEventTime, DrmSurface, PlaneState, VrrSupport,
-};
+use smithay::backend::drm::{DrmDevice, DrmDeviceFd, DrmEvent, DrmEventTime, DrmSurface, VrrSupport};
 use smithay::backend::egl::EGLDisplay;
 use smithay::backend::input::AxisSource;
 use smithay::backend::renderer::gles::GlesRenderer;
@@ -245,14 +189,12 @@ use smithay::backend::session::libseat::{LibSeatSession, LibSeatSessionNotifier}
 use smithay::backend::session::{Event as SessionEvent, Session};
 use smithay::backend::udev::{UdevBackend, UdevEvent};
 use smithay::output::Mode as OutputMode;
-#[cfg(feature = "flutter")]
 use smithay::reexports::calloop::channel::Sender;
 use smithay::reexports::calloop::{Dispatcher, EventLoop, RegistrationToken};
-#[cfg(feature = "flutter")]
 use smithay::reexports::calloop::{Interest, Mode as PollMode, PostAction, generic::Generic};
 use smithay::reexports::drm::control::{
-    AtomicCommitFlags, Device as ControlDevice, Mode, ModeTypeFlags, RawResourceHandle,
-    atomic::AtomicModeReq, connector, crtc, framebuffer, property,
+    AtomicCommitFlags, Device as ControlDevice, Mode, ModeTypeFlags, RawResourceHandle, connector,
+    crtc, framebuffer, property,
 };
 use smithay::reexports::rustix::fs::OFlags;
 use smithay::utils::DeviceFd;
@@ -261,60 +203,47 @@ use tracing::{debug, error, info, warn};
 
 const DEFAULT_QT_QPA_PLATFORMTHEME: &str = "xdgdesktopportal";
 
-#[cfg(feature = "flutter")]
 use dpms::{
     apply_output_power_requests, collect_output_power_requests, synchronize_idle_dpms,
     synchronize_idle_dpms_configuration, synchronize_power_button,
     synchronize_requested_display_power,
 };
-#[cfg(feature = "flutter")]
 use flutter_event_loop::{FlutterEventLoopContext, run_flutter_event_loop};
-#[cfg(feature = "flutter")]
 use flutter_scene_sync::{
     collect_flutter_output_damage, synchronize_flutter_input_layout, synchronize_flutter_scene,
     synchronize_wayland_cursor, try_synchronize_flutter_buffers,
 };
-#[cfg(feature = "flutter")]
 use flutter_service_sync::{
     publish_software_keyboard_state, synchronize_authentication_boundary, synchronize_clipboard,
     synchronize_fingerprint_display_wake, synchronize_notification_events,
     synchronize_shell_keyboard, synchronize_system_control_events, synchronize_xembed_tray,
 };
-#[cfg(feature = "flutter")]
 use flutter_session::{
     ActiveOutputConfirmation, FlutterReloadOutcome, begin_output_confirmation,
     cancel_active_screenshot, install_ready_fence_watch, install_sampled_buffer_releases,
     screenshot_buffer_modifier, screenshot_composite_sources, submit_ready_frames,
 };
-#[cfg(feature = "flutter")]
 use flutter_settings_sync::{
     ResidentGeometry, apply_automatic_orientation, apply_resident_output_geometry,
     send_flutter_window_event, synchronize_fingerprint_unlock, synchronize_flutter_window_commands,
     synchronize_flutter_window_management, synchronize_resident_flutter_geometry_state,
     synchronize_settings, synchronize_system_bar_configuration,
 };
-use frame_loop::{FrameLoopContext, run_frame_loop};
 use hotplug_transaction::{
     HotplugProgress, ScanoutKey, ScanoutOrigin, plan_reconcile,
 };
-use kms_render::{current_scanout_state, plane_state, render_diagnostic_atlas};
-use kms_session::hold_static_scanout;
+use kms_render::current_scanout_state;
 use kms_state::{
-    AtlasPlaneProperties, AtlasSwapchain, ConnectedOutput, KmsContext, LayoutTransition,
-    PreviousScanoutState, ReconciledScanoutOrigin, RenderSwapchains, RestoreState, Scanout,
-    ScanoutAllocator, ScanoutReconciliation, ScanoutRollbackFramebuffers, scanout_gbm_flags,
-    shared_atlas_format,
+    AtlasPlaneProperties, ConnectedOutput, KmsContext, PreviousScanoutState,
+    ReconciledScanoutOrigin, RenderSwapchains, RestoreState, Scanout, ScanoutAllocator,
+    ScanoutReconciliation, ScanoutRollbackFramebuffers, scanout_gbm_flags,
 };
-#[cfg(feature = "flutter")]
 use flutter_launcher::{FlutterLaunchConfiguration, FlutterLauncher};
-#[cfg(feature = "flutter")]
 use kms_state::OutputSwapchains;
 use lifecycle::{InactiveDispatch, LifecycleState, ShutdownReason, inactive_dispatch};
 use native_shortcut::{NativeEscapeShortcut, ShortcutManager};
-#[cfg(feature = "flutter")]
 use notification_server::NotificationServer;
-use options::{Options, RuntimeLimit, SIMULATED_HOTPLUG_GAP_FRAMES};
-#[cfg(feature = "flutter")]
+use options::{Options, RuntimeLimit};
 use output_control::{
     ControlEvent, OutputConfirmationAction, OutputControlFailure, OutputControlServer,
     PendingOutputApply, PendingOutputConfirmation, PendingSettingsControl, PendingSoftwareDimming,
@@ -326,28 +255,22 @@ use output_topology::{
     connected_outputs, scan_connected_connectors, stage_output_vrr, topology_for_outputs,
     update_topology_for_outputs,
 };
-#[cfg(feature = "flutter")]
 use output_topology::{
     configuration_from_output_request, output_control_state, output_request_changes_only_transforms,
 };
-#[cfg(feature = "flutter")]
 use portal_ipc::PortalIpcServer;
-#[cfg(feature = "flutter")]
 use presentation_clock::PresentedOutput;
 use presentation_clock::{PageFlipCompletion, monotonic_now, presentation_instant};
 use runtime_state::RuntimeState;
 use scene_sync::SceneSyncState;
-#[cfg(feature = "flutter")]
 use scene_sync::{WindowEventDisposition, window_event_disposition};
 use session_activation::{
     finish_previous_graphical_session, preserves_predecessor_kms_state,
     publish_session_activation_environment, stop_systemd_graphical_session,
 };
-#[cfg(feature = "flutter")]
 use sleep_transition::{release_sleep_delay_if_ready, synchronize_sleep_transition};
 use startup::run;
 use system_controls::SystemControls;
-#[cfg(feature = "flutter")]
 use window_events::{PendingWindowEvent, PendingWindowEventQueue};
 
 const WHEEL_ANGLE_PER_STEP: f64 = 15.0;
@@ -374,24 +297,81 @@ fn logical_axis_scroll_delta(
     }
 }
 
-#[cfg(feature = "flutter")]
 const NOTIFICATION_EVENT_QUEUE_CAPACITY: usize = 512;
-#[cfg(feature = "flutter")]
 const DPMS_WAKE_TOPOLOGY_GRACE: Duration = Duration::from_secs(5);
-#[cfg(feature = "flutter")]
 const KMS_PRESENTATION_RECOVERY_RETRY: Duration = Duration::from_millis(250);
-#[cfg(feature = "flutter")]
 const COMPOSITOR_BACKGROUND_SLICE: Duration = Duration::from_millis(2);
-#[cfg(feature = "flutter")]
 const MAX_FLUTTER_EVENTS_PER_ITERATION: usize = 128;
 
-#[cfg(feature = "flutter")]
 use denial_core::environment::render_audit_enabled;
 
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn configure_allocator() {
+    use std::ffi::c_int;
+
+    const M_TRIM_THRESHOLD: c_int = -1;
+    const M_MMAP_THRESHOLD: c_int = -3;
+    const M_ARENA_MAX: c_int = -8;
+    const ALLOCATOR_ARENA_MAX: c_int = 2;
+    const ALLOCATOR_MMAP_THRESHOLD: c_int = 128 * 1024;
+    const ALLOCATOR_TRIM_THRESHOLD: c_int = 256 * 1024;
+
+    // SAFETY: glibc on Linux exports `mallopt(int, int) -> int` from libc.
+    unsafe extern "C" {
+        fn mallopt(param: c_int, value: c_int) -> c_int;
+    }
+
+    if std::env::var_os("MALLOC_ARENA_MAX").is_none() {
+        // SAFETY: Called on the sole startup thread before spawning workers;
+        // limiting glibc per-thread arenas prevents unbounded 64 MiB arena
+        // proliferation across graphics, Flutter, and compositor threads.
+        unsafe {
+            let _ = mallopt(M_ARENA_MAX, ALLOCATOR_ARENA_MAX);
+        }
+    }
+    if std::env::var_os("MALLOC_MMAP_THRESHOLD_").is_none() {
+        // SAFETY: Called on the sole startup thread before spawning workers;
+        // routing >128 KiB transient allocations through mmap/munmap returns
+        // pages to the kernel immediately on drop instead of pinning [heap].
+        unsafe {
+            let _ = mallopt(M_MMAP_THRESHOLD, ALLOCATOR_MMAP_THRESHOLD);
+        }
+    }
+    if std::env::var_os("MALLOC_TRIM_THRESHOLD_").is_none() {
+        // SAFETY: Called on the sole startup thread before spawning workers;
+        // lowering M_TRIM_THRESHOLD returns freed heap pages promptly.
+        unsafe {
+            let _ = mallopt(M_TRIM_THRESHOLD, ALLOCATOR_TRIM_THRESHOLD);
+        }
+    }
+}
+
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+fn configure_allocator() {}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+pub(crate) fn trim_allocator_heap() {
+    use std::ffi::c_int;
+
+    // SAFETY: glibc on Linux exports `malloc_trim(size_t) -> int` from libc.
+    unsafe extern "C" {
+        fn malloc_trim(pad: usize) -> c_int;
+    }
+
+    // SAFETY: `malloc_trim(0)` is thread-safe in glibc and releases unused
+    // arena pages back to the kernel without invalidating live allocations.
+    unsafe {
+        let _ = malloc_trim(0);
+    }
+}
+
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+pub(crate) fn trim_allocator_heap() {}
+
 fn main() {
+    configure_allocator();
     #[cfg(feature = "xwayland")]
     xwayland_exec::run_if_requested();
-    #[cfg(feature = "flutter")]
     if std::env::args_os()
         .skip(1)
         .eq([std::ffi::OsString::from("--fingerprint-settings")])
@@ -403,7 +383,6 @@ fn main() {
         }
         return;
     }
-    #[cfg(feature = "flutter")]
     if std::env::args_os()
         .skip(1)
         .eq([std::ffi::OsString::from("--lock-pin")])
@@ -417,7 +396,6 @@ fn main() {
     }
 
     let result = denial_main();
-    #[cfg(feature = "flutter")]
     let result = result.and_then(|()| gpu_transfer::finish_process_workers().map_err(Into::into));
     if let Err(error) = result {
         // Returning Result::Err from main becomes status 1, which display
@@ -446,35 +424,44 @@ fn denial_main() -> Result<(), Box<dyn Error>> {
             std::env::set_var("MESA_LOADER_DRIVER_OVERRIDE", "kms_swrast");
         }
     }
-    #[cfg(feature = "flutter")]
     if options.wayland && options.flutter_bundle.is_some() {
         xcursor_sentinel::install()?;
     }
-    if options.start_locked {
-        // SAFETY: option parsing happens on the process's only thread, before
-        // libseat, authentication, Flutter, or any other worker is started.
-        // Dart reads this once to make its very first visual state match the
-        // already-locked native security gate.
-        unsafe {
+    // SAFETY: option parsing happens on the process's only thread, before
+    // libseat, authentication, Flutter, or any other worker is started.
+    // Dart reads this once to make its very first visual state match the
+    // already-locked native security gate; clear any inherited value when
+    // starting unlocked so it cannot contradict the native gate.
+    unsafe {
+        if options.start_locked {
             std::env::set_var("DENIAL_START_LOCKED", "1");
             std::env::set_var("DENIA_START_LOCKED", "1");
+        } else {
+            std::env::remove_var("DENIAL_START_LOCKED");
+            std::env::remove_var("DENIA_START_LOCKED");
         }
     }
 
     // Colors only on a terminal: in the journal or a file they are escape
     // bytes that make journald store each record as binary. The journal also
     // stamps each record itself.
-    let log_builder = tracing_subscriber::fmt()
-        .with_writer(std::io::stderr)
-        .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stderr()))
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "denial=info,smithay=info".into()),
-        );
-    if std::env::var_os("JOURNAL_STREAM").is_some() {
-        log_builder.without_time().init();
-    } else {
-        log_builder.init();
+    {
+        use tracing_subscriber::prelude::*;
+
+        let filter =
+            denial_core::log_filter::LogFilter::from_default_env_or("denial=info,smithay=info");
+        let fmt_layer = tracing_subscriber::fmt::layer()
+            .with_writer(std::io::stderr)
+            .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stderr()));
+        if std::env::var_os("JOURNAL_STREAM").is_some() {
+            tracing_subscriber::registry()
+                .with(fmt_layer.without_time().with_filter(filter))
+                .init();
+        } else {
+            tracing_subscriber::registry()
+                .with(fmt_layer.with_filter(filter))
+                .init();
+        }
     }
 
     if options.software_rendering {
@@ -508,6 +495,9 @@ fn denial_main() -> Result<(), Box<dyn Error>> {
             std::env::set_var(graphics_memory::OPAQUE_WINDOWS_ENV, "1");
         } else {
             std::env::remove_var(graphics_memory::OPAQUE_WINDOWS_ENV);
+        }
+        if options.no_sim_pin {
+            std::env::set_var("DENIAL_NO_SIM_PIN", "1");
         }
     }
     run(options)

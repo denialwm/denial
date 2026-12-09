@@ -27,6 +27,15 @@ use tracing::warn;
 use super::app_scale::client_size;
 use super::{KeyboardFocusTarget, WindowIdentity};
 
+/// A client's window title or app id as Denial passes it on: cut at the first
+/// NUL, as X11 and C clients read it. Wayland string arguments cannot carry
+/// NUL, and wayland-server panics on one (an X11 `_NET_WM_NAME` of
+/// `"ProtonFixes\0"` restarted the session), so every title and app id is
+/// read through here.
+pub(super) fn protocol_text(text: &str) -> &str {
+    text.split('\0').next().unwrap_or_default()
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum ResizeConfigureIntent {
     NotNeeded,
@@ -344,17 +353,17 @@ impl<'a> ManagedWindow<'a> {
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
                     if let Some(value) = &attributes.title {
-                        title.push_str(value);
+                        title.push_str(protocol_text(value));
                     }
                     if let Some(value) = &attributes.app_id {
-                        app_id.push_str(value);
+                        app_id.push_str(protocol_text(value));
                     }
                 });
             }
             #[cfg(feature = "xwayland")]
             ManagedWindowProtocol::X11(surface) => {
-                title.push_str(&surface.title());
-                app_id.push_str(&surface.class());
+                title.push_str(protocol_text(&surface.title()));
+                app_id.push_str(protocol_text(&surface.class()));
             }
         }
     }
@@ -632,7 +641,6 @@ impl<'a> ManagedWindow<'a> {
     /// The frontend deliberately keeps its authoritative geometry contract
     /// unchanged. XDG clients receive normal interactive-resize state while
     /// X11 clients need the complete temporary ConfigureWindow rectangle.
-    #[cfg(feature = "flutter")]
     pub(super) fn prepare_layout_preview(&self, target: Rectangle<i32, Logical>, finished: bool) {
         match self.protocol {
             ManagedWindowProtocol::Xdg(toplevel) if toplevel.wl_surface().is_alive() => {

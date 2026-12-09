@@ -10,47 +10,36 @@
 use std::collections::HashMap;
 use std::error::Error;
 use std::io;
-#[cfg(feature = "flutter")]
 use std::io::{Read, Write};
-#[cfg(feature = "flutter")]
 use std::os::fd::{AsRawFd, OwnedFd};
-#[cfg(feature = "flutter")]
 use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicBool, Ordering};
-#[cfg(feature = "flutter")]
 use std::sync::mpsc::{self, SyncSender, TryRecvError, TrySendError};
 use std::sync::{Arc, Mutex};
-#[cfg(feature = "flutter")]
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
-#[cfg(feature = "flutter")]
 use std::time::Instant;
 
 use denial_core::topology::OutputId;
 use smithay::backend::allocator::format::FormatSet;
 use smithay::backend::allocator::{Buffer as AllocatorBuffer, Fourcc, dmabuf::Dmabuf};
 use smithay::backend::drm::DrmNode;
-#[cfg(feature = "flutter")]
 use smithay::backend::egl::EGLContext;
 use smithay::backend::renderer::element::{
     Id, Kind,
     surface::{WaylandSurfaceRenderElement, render_elements_from_surface_tree},
 };
 use smithay::backend::renderer::gles::{GlesRenderer, GlesTexture};
-#[cfg(feature = "flutter")]
 use smithay::backend::renderer::sync::SyncPoint;
 use smithay::backend::renderer::utils::CommitCounter;
 use smithay::backend::renderer::utils::draw_render_elements;
 use smithay::backend::renderer::{
     Bind, Blit, Color32F, ExportMem, Frame, ImportDma, Offscreen, Renderer, TextureFilter,
 };
-#[cfg(feature = "flutter")]
 use smithay::backend::renderer::{Texture, element::Element};
 use smithay::desktop::Window;
 use smithay::output::{Output, WeakOutput};
-#[cfg(feature = "flutter")]
 use smithay::reexports::calloop::channel::{Event as ChannelEvent, Sender, channel};
-#[cfg(feature = "flutter")]
 use smithay::reexports::calloop::{
     Interest, Mode, PostAction,
     generic::Generic,
@@ -67,8 +56,6 @@ use smithay::reexports::wayland_server::protocol::{
 use smithay::reexports::wayland_server::{
     Client, DataInit, Dispatch, DisplayHandle, GlobalDispatch, New, Resource, Weak,
 };
-#[cfg(not(feature = "flutter"))]
-use smithay::utils::Point;
 use smithay::utils::{Buffer as BufferCoords, Logical, Physical, Rectangle, Size, Transform};
 use smithay::wayland::dmabuf::get_dmabuf;
 use smithay::wayland::foreign_toplevel_list::{
@@ -91,10 +78,8 @@ use tracing::{debug, warn};
 
 use super::managed_window::ManagedWindow;
 
-#[cfg(feature = "flutter")]
 use super::super::{egl_context, flutter_runtime::OutputBufferLease};
 use super::{RuntimeState, WaylandFrontend};
-#[cfg(feature = "flutter")]
 use crate::frame_scheduler::{CaptureCursorDemand, FrameCursor};
 
 const PROTOCOL_VERSION: u32 = 3;
@@ -102,17 +87,14 @@ const BYTES_PER_PIXEL: i32 = 4;
 const MAX_PENDING_SCREENCOPIES: usize = 64;
 const MAX_COPIES_PER_PRESENTATION: usize = 4;
 const MAX_TOPLEVEL_COPIES_PER_DISPATCH: usize = 4;
-#[cfg(feature = "flutter")]
 const MAX_IN_FLIGHT_SCREENCOPIES: usize = 4;
 /// How long a capture source keeps its snapshot textures after its last
 /// capture. A recorder or a screen share captures far more often and keeps
 /// reusing them; a screenshot's full-output texture goes soon after.
-#[cfg(feature = "flutter")]
 const SNAPSHOT_IDLE: Duration = Duration::from_secs(2);
 /// A capture without cursor that follows another on the same output this soon
 /// belongs to a stream. Streams take the frames as they come: holding the
 /// cursor back for each of them would hide it from the screen.
-#[cfg(feature = "flutter")]
 const CURSOR_FREE_STREAM_GAP: Duration = Duration::from_millis(250);
 
 pub(crate) struct OutputCompositeSource {
@@ -160,7 +142,6 @@ impl CaptureHistory {
     }
 
     /// Whether this stream already delivered a frame of `kind`.
-    #[cfg(feature = "flutter")]
     fn delivered(&self, kind: CaptureTargetKind) -> bool {
         self.0.lock().unwrap().contains_key(&kind)
     }
@@ -356,14 +337,12 @@ struct PendingScreencopy {
     history: Option<CaptureHistory>,
 }
 
-#[cfg(feature = "flutter")]
 #[derive(Debug)]
 enum CaptureDestination {
     Shm(WlBuffer),
     Dmabuf(Dmabuf),
 }
 
-#[cfg(feature = "flutter")]
 #[derive(Debug)]
 struct CaptureJob {
     token: u64,
@@ -375,14 +354,12 @@ struct CaptureJob {
     destination: CaptureDestination,
 }
 
-#[cfg(feature = "flutter")]
 #[derive(Debug)]
 enum CapturePayload {
     Shm,
     Dmabuf,
 }
 
-#[cfg(feature = "flutter")]
 #[derive(Debug)]
 struct CaptureCompletion {
     token: u64,
@@ -390,7 +367,6 @@ struct CaptureCompletion {
     result: Result<CapturePayload, String>,
 }
 
-#[cfg(feature = "flutter")]
 struct InFlightScreencopy {
     request: PendingScreencopy,
     presented: Duration,
@@ -399,7 +375,6 @@ struct InFlightScreencopy {
     cancelled: Arc<AtomicBool>,
 }
 
-#[cfg(feature = "flutter")]
 enum CaptureSourceOwner {
     Output {
         output: OutputId,
@@ -411,7 +386,6 @@ enum CaptureSourceOwner {
     },
 }
 
-#[cfg(feature = "flutter")]
 struct CaptureSourceRead {
     _texture: GlesTexture,
     owner: CaptureSourceOwner,
@@ -419,18 +393,15 @@ struct CaptureSourceRead {
 
 /// The owner is kept even if a protocol request disappears. Only the fence,
 /// not client liveness or transfer completion, permits its release.
-#[cfg(feature = "flutter")]
 struct FenceOwned<T> {
     ready: SyncPoint,
     resource: T,
 }
 
-#[cfg(feature = "flutter")]
 fn reap_fence_owned<T>(resources: &mut HashMap<u64, FenceOwned<T>>) {
     resources.retain(|_, resource| !resource.ready.is_reached());
 }
 
-#[cfg(feature = "flutter")]
 struct CaptureTransfer {
     job: CaptureJob,
     started: Instant,
@@ -440,7 +411,6 @@ struct CaptureTransfer {
     fence: Option<OwnedFd>,
 }
 
-#[cfg(feature = "flutter")]
 impl CaptureTransfer {
     fn pending(&self) -> &SyncPoint {
         match &self.copy {
@@ -450,13 +420,11 @@ impl CaptureTransfer {
     }
 }
 
-#[cfg(feature = "flutter")]
 struct CaptureCopy {
     readback: Option<GlesTexture>,
     failure: Option<String>,
 }
 
-#[cfg(feature = "flutter")]
 #[derive(Debug)]
 struct CaptureWorker {
     jobs: Option<SyncSender<CaptureJob>>,
@@ -465,7 +433,6 @@ struct CaptureWorker {
     worker: Option<JoinHandle<()>>,
 }
 
-#[cfg(feature = "flutter")]
 impl CaptureWorker {
     fn start(context: EGLContext, completions: Sender<CaptureCompletion>) -> io::Result<Self> {
         let (jobs, receiver) = mpsc::sync_channel::<CaptureJob>(MAX_IN_FLIGHT_SCREENCOPIES);
@@ -633,7 +600,6 @@ impl CaptureWorker {
     }
 }
 
-#[cfg(feature = "flutter")]
 impl Drop for CaptureWorker {
     fn drop(&mut self) {
         self.shutdown();
@@ -643,7 +609,6 @@ impl Drop for CaptureWorker {
 /// Sleeps until a transfer's fence signals or a job arrives on `wake`. A
 /// fence the driver cannot export is checked again after a millisecond.
 /// Cancellation sets no fence; a cancelled transfer ends with its GPU work.
-#[cfg(feature = "flutter")]
 fn wait_for_transfers(transfers: &mut [CaptureTransfer], wake: Option<&UnixStream>) {
     let mut descriptors = Vec::with_capacity(transfers.len() + 1);
     let mut timeout = -1;
@@ -694,24 +659,17 @@ pub(super) struct ScreencopyManager {
     pending: Vec<PendingScreencopy>,
     dmabuf_formats: FormatSet,
     render_node: Option<DrmNode>,
-    #[cfg(feature = "flutter")]
     worker: Option<CaptureWorker>,
-    #[cfg(feature = "flutter")]
     in_flight: HashMap<u64, InFlightScreencopy>,
-    #[cfg(feature = "flutter")]
     next_token: u64,
-    #[cfg(feature = "flutter")]
     source_reads: HashMap<u64, FenceOwned<CaptureSourceRead>>,
-    #[cfg(feature = "flutter")]
     snapshots: HashMap<CaptureTargetKind, SnapshotPool>,
     output_revisions: HashMap<OutputId, u64>,
     /// When each output last served a capture without cursor.
-    #[cfg(feature = "flutter")]
     cursor_free_served: HashMap<OutputId, Instant>,
 }
 
 /// A capture source's snapshot textures, reused from capture to capture.
-#[cfg(feature = "flutter")]
 struct SnapshotPool {
     textures: Vec<GlesTexture>,
     /// The last capture that took one, or the last check that found one
@@ -734,35 +692,73 @@ impl ScreencopyManager {
             pending: Vec::new(),
             dmabuf_formats: FormatSet::default(),
             render_node: None,
-            #[cfg(feature = "flutter")]
             worker: None,
-            #[cfg(feature = "flutter")]
             in_flight: HashMap::new(),
-            #[cfg(feature = "flutter")]
             next_token: 1,
-            #[cfg(feature = "flutter")]
             source_reads: HashMap::new(),
-            #[cfg(feature = "flutter")]
             snapshots: HashMap::new(),
             output_revisions: HashMap::new(),
-            #[cfg(feature = "flutter")]
             cursor_free_served: HashMap::new(),
         }
     }
 }
 
-#[cfg(feature = "flutter")]
 impl Drop for ScreencopyManager {
     fn drop(&mut self) {
+        const DROP_FENCE_WAIT_BUDGET: Duration = Duration::from_secs(2);
         // Drain worker GPU work before releasing client resources. A snapshot
         // rejected by the worker queue can still own an outstanding source
         // read, so retire that fence as well before dropping its owner.
         if let Some(mut worker) = self.worker.take() {
             worker.shutdown();
         }
+        let deadline = Instant::now() + DROP_FENCE_WAIT_BUDGET;
         for read in self.source_reads.values() {
-            while !read.ready.is_reached() {
-                let _ = read.ready.wait();
+            if read.ready.is_reached() {
+                continue;
+            }
+            if let Some(fence) = read.ready.export() {
+                loop {
+                    if read.ready.is_reached() {
+                        break;
+                    }
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        warn!("timed out waiting for screencopy source fence during shutdown");
+                        break;
+                    }
+                    let timeout_ms = i32::try_from(remaining.as_millis())
+                        .unwrap_or(i32::MAX)
+                        .max(1);
+                    let mut pollfd = libc::pollfd {
+                        fd: fence.as_raw_fd(),
+                        events: libc::POLLIN,
+                        revents: 0,
+                    };
+                    // SAFETY: `pollfd` references the live `fence` descriptor
+                    // for the duration of this call.
+                    let ready = unsafe { libc::poll(&mut pollfd, 1, timeout_ms) };
+                    if ready > 0 {
+                        break;
+                    }
+                    if ready == 0 {
+                        warn!("timed out waiting for screencopy source fence during shutdown");
+                        break;
+                    }
+                    let error = io::Error::last_os_error();
+                    if error.kind() != io::ErrorKind::Interrupted {
+                        warn!(
+                            %error,
+                            "failed polling screencopy source fence during shutdown"
+                        );
+                        break;
+                    }
+                }
+            } else if let Err(error) = read.ready.wait() {
+                warn!(
+                    ?error,
+                    "screencopy source fence wait failed during shutdown"
+                );
             }
         }
     }
@@ -1103,7 +1099,7 @@ fn output_composite_source_transform(transform: Transform) -> Transform {
     transform
 }
 
-#[cfg(all(test, feature = "flutter"))]
+#[cfg(test)]
 mod capture_lifetime_tests {
     use super::*;
     use smithay::backend::renderer::sync::{Fence, Interrupted};
@@ -1283,7 +1279,6 @@ mod capture_rotation_tests {
     }
 }
 
-#[cfg(feature = "flutter")]
 fn submit_capture_transfer(
     renderer: &mut GlesRenderer,
     job: &mut CaptureJob,
@@ -1352,7 +1347,6 @@ fn submit_capture_transfer(
     })
 }
 
-#[cfg(feature = "flutter")]
 fn read_capture_to_shm(
     renderer: &mut GlesRenderer,
     texture: &mut GlesTexture,
@@ -1371,65 +1365,6 @@ fn read_capture_to_shm(
     copy_pixels_to_shm(buffer, pixels, size)
 }
 
-#[cfg(not(feature = "flutter"))]
-fn render_toplevel_capture(
-    renderer: &mut GlesRenderer,
-    window: &Window,
-    scale: f64,
-    target: CaptureTarget,
-    buffer: &mut PendingBuffer,
-) -> Result<(), Box<dyn Error>> {
-    let physical_bbox: Rectangle<i32, Physical> = window.bbox().to_physical_precise_round(scale);
-    if physical_bbox.size != target.size || target.transform != Transform::Normal {
-        return Err(io::Error::other("toplevel capture geometry changed").into());
-    }
-    let location: Point<i32, Physical> = (-physical_bbox.loc.x, -physical_bbox.loc.y).into();
-    let surface = window
-        .wl_surface()
-        .ok_or_else(|| io::Error::other("toplevel capture source has no Wayland surface"))?;
-    let elements: Vec<WaylandSurfaceRenderElement<GlesRenderer>> =
-        render_elements_from_surface_tree(
-            renderer,
-            &surface,
-            location,
-            scale,
-            1.0,
-            Kind::Unspecified,
-        );
-    let damage = Rectangle::from_size(target.size);
-
-    match buffer {
-        PendingBuffer::Dmabuf { dmabuf, .. } => {
-            let mut framebuffer = renderer.bind(dmabuf)?;
-            let mut frame = renderer.render(&mut framebuffer, target.size, Transform::Normal)?;
-            frame.clear(Color32F::new(0.0, 0.0, 0.0, 1.0), &[damage])?;
-            draw_render_elements(&mut frame, scale, &elements, &[damage])?;
-            frame.finish()?.wait()?;
-        }
-        PendingBuffer::Shm(buffer) => {
-            let texture_size: Size<i32, BufferCoords> = (target.size.w, target.size.h).into();
-            let mut rendered = <GlesRenderer as Offscreen<GlesTexture>>::create_buffer(
-                renderer,
-                Fourcc::Xrgb8888,
-                texture_size,
-            )?;
-            let mut framebuffer = renderer.bind(&mut rendered)?;
-            let mut frame = renderer.render(&mut framebuffer, target.size, Transform::Normal)?;
-            frame.clear(Color32F::new(0.0, 0.0, 0.0, 1.0), &[damage])?;
-            draw_render_elements(&mut frame, scale, &elements, &[damage])?;
-            frame.finish()?.wait()?;
-            let mapping = renderer.copy_framebuffer(
-                &framebuffer,
-                as_buffer_rect(damage),
-                Fourcc::Xrgb8888,
-            )?;
-            let pixels = renderer.map_texture(&mapping)?;
-            let pixels = capture_pixels_to_vec(pixels, target.size)?;
-            copy_pixels_to_shm(buffer, &pixels, target.size)?;
-        }
-    }
-    Ok(())
-}
 
 fn foreign_toplevel_metadata(window: &Window) -> (String, String) {
     ManagedWindow::new(window)
@@ -1440,7 +1375,6 @@ fn foreign_toplevel_metadata(window: &Window) -> (String, String) {
 impl WaylandFrontend {
     pub(super) fn announce_foreign_toplevel(&mut self, window: &Window) {
         // An app opened, closed or renamed: bypass charging looks again.
-        #[cfg(feature = "flutter")]
         {
             self.charge_hold_dirty = true;
         }
@@ -1471,11 +1405,6 @@ impl WaylandFrontend {
     }
 
     pub(super) fn update_foreign_toplevel(&mut self, window: &Window) {
-        // An app opened, closed or renamed: bypass charging looks again.
-        #[cfg(feature = "flutter")]
-        {
-            self.charge_hold_dirty = true;
-        }
         let Some(surface) = self.window_root_surface(window) else {
             return;
         };
@@ -1483,22 +1412,26 @@ impl WaylandFrontend {
             return;
         };
         let (title, app_id) = foreign_toplevel_metadata(window);
-        let changed = handle.title() != title || handle.app_id() != app_id;
-        if !changed {
+        let title_changed = handle.title() != title;
+        let app_id_changed = handle.app_id() != app_id;
+        if !title_changed && !app_id_changed {
             return;
         }
         handle.send_title(&title);
         handle.send_app_id(&app_id);
         handle.send_done();
+        if app_id_changed {
+            // An app changed its id: bypass charging looks again.
+            self.charge_hold_dirty = true;
+        }
     }
 
     pub(super) fn remove_foreign_toplevel(&mut self, surface: &WlSurface) {
         // An app opened, closed or renamed: bypass charging looks again.
-        #[cfg(feature = "flutter")]
         {
             self.charge_hold_dirty = true;
         }
-        let stable_id = self.surface_ids.get(&surface.id()).copied();
+        let stable_id = self.surfaces.stable_id(&surface.id());
         let Some(handle) = self.screencopy.foreign_toplevels.remove(&surface.id()) else {
             return;
         };
@@ -1565,7 +1498,7 @@ impl WaylandFrontend {
             .upgrade()
             .ok()?;
         let window = self.window_for_root_surface(&surface)?;
-        let stable_id = *self.surface_ids.get(&surface.id())?;
+        let stable_id = self.surfaces.stable_id(&surface.id())?;
         let output = self.output_for_geometry(self.window_geometry_target(&window))?;
         let scale = output.output.current_scale().fractional_scale();
         let physical_bbox: Rectangle<i32, Physical> =
@@ -1738,7 +1671,6 @@ impl WaylandFrontend {
             }
             keep
         });
-        #[cfg(feature = "flutter")]
         for capture in self.screencopy.in_flight.values_mut() {
             if capture.request.frame.matches_legacy(&frame) {
                 capture.cancelled.store(true, Ordering::Release);
@@ -1754,7 +1686,6 @@ impl WaylandFrontend {
             }
             keep
         });
-        #[cfg(feature = "flutter")]
         for capture in self.screencopy.in_flight.values_mut() {
             if capture.request.frame.matches_image_copy(frame) {
                 capture.cancelled.store(true, Ordering::Release);
@@ -1762,7 +1693,6 @@ impl WaylandFrontend {
         }
     }
 
-    #[cfg(feature = "flutter")]
     pub(super) fn init_screencopy_worker(
         &mut self,
         renderer: &GlesRenderer,
@@ -1812,7 +1742,14 @@ impl WaylandFrontend {
         self.screencopy.image_copy_capture.cleanup();
     }
 
+    pub(super) fn has_image_copy_sessions(&self) -> bool {
+        !self.screencopy.image_copy_sessions.is_empty()
+    }
+
     pub(super) fn refresh_image_copy_constraints_if_changed(&mut self) {
+        if self.screencopy.image_copy_sessions.is_empty() {
+            return;
+        }
         let sessions = std::mem::take(&mut self.screencopy.image_copy_sessions);
         let mut retained = Vec::with_capacity(sessions.len());
         for session in sessions {
@@ -1832,14 +1769,15 @@ impl WaylandFrontend {
         self.screencopy.image_copy_capture.cleanup();
     }
 
-    #[cfg(feature = "flutter")]
     pub(crate) fn has_pending_screencopies(&self) -> bool {
         !self.screencopy.pending.is_empty()
     }
 
     /// Adds what the waiting output captures need from the cursor.
-    #[cfg(feature = "flutter")]
     pub(crate) fn screencopy_cursor_demand(&self, demand: &mut CaptureCursorDemand) {
+        if self.screencopy.pending.is_empty() {
+            return;
+        }
         let now = Instant::now();
         for request in &self.screencopy.pending {
             let Some(output) = request.target.output() else {
@@ -1852,7 +1790,6 @@ impl WaylandFrontend {
     }
 
     /// A capture without cursor that continues a stream takes any frame.
-    #[cfg(feature = "flutter")]
     fn streams_cursor_free(
         &self,
         request: &PendingScreencopy,
@@ -1884,83 +1821,6 @@ impl WaylandFrontend {
         self.presentation.monotonic_now()
     }
 
-    #[cfg(not(feature = "flutter"))]
-    pub(crate) fn process_toplevel_screencopies(
-        &mut self,
-        renderer: &mut GlesRenderer,
-    ) -> Result<(), Box<dyn Error>> {
-        let presented = self.screencopy_clock_now();
-        let mut retained = Vec::with_capacity(self.screencopy.pending.len());
-        let mut copied = 0usize;
-        for mut request in std::mem::take(&mut self.screencopy.pending) {
-            let Some(toplevel) = request.target.toplevel() else {
-                retained.push(request);
-                continue;
-            };
-            if copied >= MAX_TOPLEVEL_COPIES_PER_DISPATCH {
-                retained.push(request);
-                continue;
-            }
-            if !request.frame.is_alive() {
-                request.frame.release_buffer(&request.buffer);
-                continue;
-            }
-            if !request.buffer.resource().is_alive() {
-                request.frame.fail(CaptureFailureReason::Unknown);
-                continue;
-            }
-
-            let source = self
-                .surfaces_by_id
-                .get(&toplevel)
-                .and_then(|surface| self.window_for_root_surface(surface))
-                .and_then(|window| {
-                    let output = self.output_for_geometry(self.window_geometry_target(&window))?;
-                    Some((window, output.output.current_scale().fractional_scale()))
-                });
-            let result = source
-                .ok_or_else(|| "toplevel capture source is no longer mapped".into())
-                .and_then(|(window, scale): (Window, f64)| {
-                    render_toplevel_capture(
-                        renderer,
-                        &window,
-                        scale,
-                        request.target,
-                        &mut request.buffer,
-                    )
-                });
-            request.frame.release_buffer(&request.buffer);
-            match result {
-                Ok(()) => {
-                    request.frame.success(request.target, presented);
-                    debug!(
-                        toplevel,
-                        width = request.target.size.w,
-                        height = request.target.size.h,
-                        "completed foreign-toplevel image capture"
-                    );
-                }
-                Err(error) => {
-                    request.frame.fail(CaptureFailureReason::Unknown);
-                    warn!(
-                        %error,
-                        toplevel,
-                        width = request.target.size.w,
-                        height = request.target.size.h,
-                        "foreign-toplevel image capture failed"
-                    );
-                }
-            }
-            copied += 1;
-        }
-        retained.append(&mut self.screencopy.pending);
-        self.screencopy.pending = retained;
-        if copied != 0 {
-            renderer.cleanup_texture_cache()?;
-            self.display_handle.flush_clients()?;
-        }
-        Ok(())
-    }
 
     /// Publish the scene revision only after the matching page flip. A repair
     /// repaint retains its revision, including after an unpresented dirty
@@ -1969,7 +1829,6 @@ impl WaylandFrontend {
         self.screencopy.output_revisions.insert(output, revision);
     }
 
-    #[cfg(feature = "flutter")]
     fn capture_texture(
         &mut self,
         renderer: &mut GlesRenderer,
@@ -2009,7 +1868,6 @@ impl WaylandFrontend {
     /// Drops the snapshot textures of capture sources that have not captured
     /// for [`SNAPSHOT_IDLE`]: without this, one screenshot kept a texture the
     /// size of the output for the rest of the session.
-    #[cfg(feature = "flutter")]
     pub(crate) fn release_idle_capture_snapshots(
         &mut self,
         renderer: &mut GlesRenderer,
@@ -2041,7 +1899,6 @@ impl WaylandFrontend {
     }
 
     /// When [`Self::release_idle_capture_snapshots`] next has work.
-    #[cfg(feature = "flutter")]
     pub(crate) fn capture_snapshots_release_at(&self) -> Option<Instant> {
         self.screencopy
             .snapshots
@@ -2050,12 +1907,10 @@ impl WaylandFrontend {
             .min()
     }
 
-    #[cfg(feature = "flutter")]
     pub(crate) fn reap_capture_source_reads(&mut self) {
         reap_fence_owned(&mut self.screencopy.source_reads);
     }
 
-    #[cfg(feature = "flutter")]
     fn track_capture_source_read(
         &mut self,
         texture: GlesTexture,
@@ -2111,14 +1966,12 @@ impl WaylandFrontend {
         }
     }
 
-    #[cfg(feature = "flutter")]
     fn next_capture_token(&mut self) -> u64 {
         let token = self.screencopy.next_token.max(1);
         self.screencopy.next_token = token.checked_add(1).unwrap_or(1);
         token
     }
 
-    #[cfg(feature = "flutter")]
     fn submit_screencopy(
         &mut self,
         request: PendingScreencopy,
@@ -2173,11 +2026,13 @@ impl WaylandFrontend {
         }
     }
 
-    #[cfg(feature = "flutter")]
     pub(crate) fn process_toplevel_screencopies(
         &mut self,
         renderer: &mut GlesRenderer,
     ) -> Result<(), Box<dyn Error>> {
+        if self.screencopy.pending.is_empty() {
+            return Ok(());
+        }
         self.reap_capture_source_reads();
         let presented = self.screencopy_clock_now();
         let mut retained = Vec::with_capacity(self.screencopy.pending.len());
@@ -2311,7 +2166,6 @@ impl WaylandFrontend {
         Ok(())
     }
 
-    #[cfg(feature = "flutter")]
     pub(crate) fn process_screencopies(
         &mut self,
         renderer: &mut GlesRenderer,
@@ -2432,7 +2286,6 @@ impl WaylandFrontend {
         Ok(())
     }
 
-    #[cfg(feature = "flutter")]
     fn finish_screencopy(&mut self, completion: CaptureCompletion) {
         let Some(capture) = self.screencopy.in_flight.remove(&completion.token) else {
             return;
@@ -2495,7 +2348,6 @@ impl WaylandFrontend {
 
     pub(super) fn fail_screencopies_for_output(&mut self, output: OutputId) {
         self.screencopy.output_revisions.remove(&output);
-        #[cfg(feature = "flutter")]
         self.screencopy
             .snapshots
             .remove(&CaptureTargetKind::Output(output));
@@ -2511,7 +2363,6 @@ impl WaylandFrontend {
             }
         }
         self.screencopy.pending = retained;
-        #[cfg(feature = "flutter")]
         for capture in self.screencopy.in_flight.values_mut() {
             if capture.request.target.output() == Some(output) {
                 capture.cancelled.store(true, Ordering::Release);
@@ -2524,7 +2375,6 @@ impl WaylandFrontend {
     }
 
     fn fail_screencopies_for_toplevel(&mut self, toplevel: u64) {
-        #[cfg(feature = "flutter")]
         self.screencopy
             .snapshots
             .remove(&CaptureTargetKind::Toplevel(toplevel));
@@ -2540,7 +2390,6 @@ impl WaylandFrontend {
             }
         }
         self.screencopy.pending = retained;
-        #[cfg(feature = "flutter")]
         for capture in self.screencopy.in_flight.values_mut() {
             if capture.request.target.toplevel() == Some(toplevel) {
                 capture.cancelled.store(true, Ordering::Release);
@@ -2558,7 +2407,6 @@ impl WaylandFrontend {
             request.frame.release_buffer(&request.buffer);
             request.frame.fail(CaptureFailureReason::Unknown);
         }
-        #[cfg(feature = "flutter")]
         for capture in self.screencopy.in_flight.values_mut() {
             capture.cancelled.store(true, Ordering::Release);
         }
@@ -2655,7 +2503,6 @@ impl ImageCopyCaptureHandler for RuntimeState {
 
     fn session_destroyed(&mut self, session: ImageCopySessionRef) {
         if let Some(frontend) = self.wayland.as_mut() {
-            #[cfg(feature = "flutter")]
             if let Some(target) =
                 frontend.image_copy_target(&session.source(), session.draw_cursor())
             {
@@ -2764,3 +2611,7 @@ impl Dispatch<ZwlrScreencopyFrameV1, ScreencopyFrameData> for RuntimeState {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "foreign_toplevel_tests.rs"]
+mod foreign_toplevel_tests;

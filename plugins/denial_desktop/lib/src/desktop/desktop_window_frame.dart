@@ -24,6 +24,7 @@ import '../widgets/desktop_window_reveal.dart';
 import 'desktop_held_pets.dart';
 import 'desktop_overview_preview_interaction.dart';
 import 'desktop_pixel_alignment.dart';
+import 'desktop_scene_selection.dart';
 import 'desktop_texture_resize.dart';
 import 'desktop_widget_transition.dart';
 import 'desktop_window_coordinator.dart';
@@ -187,6 +188,7 @@ class DesktopClosingWindowFrame extends ConsumerWidget {
               active: false,
               maximized: closing.maximized,
               interactive: false,
+              watchLiveTitle: false,
               margins: closing.frameMargins,
               scale: DesktopMetrics.shellScaleOf(closing.window.monitorId),
               child: content,
@@ -195,7 +197,7 @@ class DesktopClosingWindowFrame extends ConsumerWidget {
       ),
     );
     if (closing.outputClip case final outputClip?) {
-      result = ClipPath(
+      result = ClipRect(
         clipper: _WorkspaceOutputClipper(
           outputClip.shift(-closing.frame.topLeft),
         ),
@@ -277,18 +279,26 @@ class DesktopWindowFrame extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final window =
-        ref.watch(
-          referenceShellProvider.select(
-            (state) => state.desk.windowByObjectId(this.window.objectId),
-          ),
-        ) ??
+        ref
+            .watch(
+              referenceShellProvider.select(
+                (state) => DesktopSceneWindow(
+                  state.desk.windowByObjectId(this.window.objectId),
+                ),
+              ),
+            )
+            .window ??
         this.window;
     final liveGeometry = ref.watch(
       desktopWorkspaceProvider.select((state) {
         final placement = state.placements[this.placement.objectId];
         return placement == null
             ? null
-            : (frameSize: placement.frame.size, dragging: placement.dragging);
+            : (
+                frame: placement.frame,
+                dragging: placement.dragging,
+                resizing: placement.resizing,
+              );
       }),
     );
     final selectedPlacement = ref.read(
@@ -307,9 +317,9 @@ class DesktopWindowFrame extends ConsumerWidget {
       ),
     );
     final followsLivePlacement =
-        this.placement.dragging &&
-        liveGeometry?.dragging == true &&
-        selectedPlacement != null;
+        selectedPlacement != null &&
+        ((this.placement.dragging && liveGeometry?.dragging == true) ||
+            (this.placement.resizing && liveGeometry?.resizing == true));
     final placement = followsLivePlacement ? selectedPlacement : this.placement;
     final outputPixelGrid = ref.watch(
       deskDisplayLayoutProvider.select(
@@ -401,7 +411,8 @@ class DesktopWindowFrame extends ConsumerWidget {
         : Motion.md3EmphasizedDecelerate;
     return DesktopAnimatedWindowPosition(
       separateSurfaceOpacity: true,
-      duration: placement.dragging || suppressPositionAnimation
+      duration:
+          placement.dragging || placement.resizing || suppressPositionAnimation
           ? Duration.zero
           : duration,
       rect: frame,
@@ -430,6 +441,8 @@ class DesktopWindowFrame extends ConsumerWidget {
         transition: workspaceTransition,
         orientation: workspaceSwitchingOrientation,
         outputRect: outputRect,
+        devicePixelRatio: devicePixelRatio,
+        clipToOutput: false,
         duration: MediaQuery.disableAnimationsOf(context)
             ? Duration.zero
             : Motion.workspaceSwitch,
@@ -496,7 +509,8 @@ class DesktopWindowFrame extends ConsumerWidget {
                         outset: drawsServerFrame
                             ? DesktopWindowShadowPainter.shadowOutset
                             : 0,
-                        child: DesktopOverviewPreviewInteraction(
+                        child: _DesktopOverviewPreviewFrame(
+                          window: window,
                           compositorRoutesInput: !window.isLocalFlutter,
                           shellFrameMargins: pluginFrame == null || transformed
                               ? null
@@ -509,13 +523,6 @@ class DesktopWindowFrame extends ConsumerWidget {
                           previewScale: transformed
                               ? desktopPreviewScale(frame, placement.frame)
                               : 1.0,
-                          label: desktopWidget
-                              ? context.l10n.desktopRestoreWindow(
-                                  localizedWindowTitle(context, window),
-                                )
-                              : context.l10n.desktopActivateWindow(
-                                  localizedWindowTitle(context, window),
-                                ),
                           onTap: onOverviewTap,
                           onClose: onOverviewClose,
                           onDragStart: onOverviewDragStart,
@@ -603,6 +610,87 @@ class DesktopWindowFrame extends ConsumerWidget {
   }
 }
 
+/// Supplies the live localized semantics label to
+/// [DesktopOverviewPreviewInteraction] so title-only updates do not rebuild
+/// [DesktopWindowFrame] or its window content subtree.
+class _DesktopOverviewPreviewFrame extends ConsumerWidget {
+  const _DesktopOverviewPreviewFrame({
+    required this.window,
+    required this.compositorRoutesInput,
+    required this.shellFrameMargins,
+    required this.overviewActive,
+    required this.overview,
+    required this.desktopWidget,
+    required this.dragging,
+    required this.selected,
+    required this.previewScale,
+    required this.onTap,
+    required this.onClose,
+    required this.onDragStart,
+    required this.onDragUpdate,
+    required this.onDragEnd,
+    required this.onDragCancel,
+    required this.child,
+  });
+
+  final DenialWindow window;
+  final bool compositorRoutesInput;
+  final EdgeInsets? shellFrameMargins;
+  final bool overviewActive;
+  final bool overview;
+  final bool desktopWidget;
+  final bool dragging;
+  final bool selected;
+  final double previewScale;
+  final VoidCallback onTap;
+  final VoidCallback onClose;
+  final VoidCallback onDragStart;
+  final ValueChanged<Offset> onDragUpdate;
+  final VoidCallback onDragEnd;
+  final VoidCallback onDragCancel;
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final interactive =
+        (overviewActive && overview) || (!overviewActive && desktopWidget);
+    final liveTitle = interactive
+        ? ref.watch(
+            referenceShellProvider.select(
+              (state) => state.desk.windowByObjectId(window.objectId)?.title,
+            ),
+          )
+        : null;
+    final trimmed = (liveTitle ?? window.title).trim();
+    final title = trimmed.isNotEmpty
+        ? trimmed
+        : window.appId.trim().isNotEmpty
+        ? window.appId.trim()
+        : context.l10n.windowUntitled(window.windowId);
+    final label = desktopWidget
+        ? context.l10n.desktopRestoreWindow(title)
+        : context.l10n.desktopActivateWindow(title);
+    return DesktopOverviewPreviewInteraction(
+      compositorRoutesInput: compositorRoutesInput,
+      shellFrameMargins: shellFrameMargins,
+      overviewActive: overviewActive,
+      overview: overview,
+      desktopWidget: desktopWidget,
+      dragging: dragging,
+      selected: selected,
+      previewScale: previewScale,
+      label: label,
+      onTap: onTap,
+      onClose: onClose,
+      onDragStart: onDragStart,
+      onDragUpdate: onDragUpdate,
+      onDragEnd: onDragEnd,
+      onDragCancel: onDragCancel,
+      child: child,
+    );
+  }
+}
+
 class DesktopWorkspaceWindowTransition extends StatefulWidget {
   const DesktopWorkspaceWindowTransition({
     super.key,
@@ -611,6 +699,8 @@ class DesktopWorkspaceWindowTransition extends StatefulWidget {
     required this.orientation,
     required this.outputRect,
     required this.duration,
+    this.devicePixelRatio,
+    this.clipToOutput = true,
     required this.child,
   });
 
@@ -619,6 +709,12 @@ class DesktopWorkspaceWindowTransition extends StatefulWidget {
   final WorkspaceSwitchingOrientation orientation;
   final Rect? outputRect;
   final Duration duration;
+  final double? devicePixelRatio;
+
+  /// Clips the sliding window to [outputRect]. Callers whose ancestor already
+  /// clips to the output viewport (such as [DesktopAnimatedWindowPosition]) can
+  /// set this to false to avoid a redundant clip layer.
+  final bool clipToOutput;
   final Widget child;
 
   @override
@@ -630,6 +726,7 @@ class _DesktopWorkspaceWindowTransitionState
     extends State<DesktopWorkspaceWindowTransition>
     with SingleTickerProviderStateMixin {
   late final AnimationController _controller;
+  final ValueNotifier<Offset> _translation = ValueNotifier<Offset>(Offset.zero);
   Offset _begin = Offset.zero;
   Offset _end = Offset.zero;
   Offset _distance = Offset.zero;
@@ -646,10 +743,15 @@ class _DesktopWorkspaceWindowTransitionState
     )!;
   }
 
+  void _syncTranslation() {
+    _translation.value = _offset;
+  }
+
   @override
   void initState() {
     super.initState();
-    _controller = AnimationController(vsync: this, value: 1);
+    _controller = AnimationController(vsync: this, value: 1)
+      ..addListener(_syncTranslation);
     _updateTransition();
   }
 
@@ -690,6 +792,7 @@ class _DesktopWorkspaceWindowTransitionState
       _controller.stop();
       _begin = _end = _distance = Offset.zero;
       _controller.value = 1;
+      _syncTranslation();
       return;
     }
     final entering = placement.workspaceId == transition!.toWorkspace;
@@ -721,41 +824,49 @@ class _DesktopWorkspaceWindowTransitionState
           : Offset.zero;
       _controller.forward(from: 0);
     }
+    _syncTranslation();
   }
 
   @override
   void dispose() {
+    _controller.removeListener(_syncTranslation);
     _controller.dispose();
+    _translation.dispose();
     super.dispose();
   }
 
   @override
   Widget build(BuildContext context) {
+    final translated = CompositedTranslation(
+      translation: _translation,
+      devicePixelRatio: widget.devicePixelRatio,
+      child: widget.child,
+    );
+    if (!widget.clipToOutput) {
+      return translated;
+    }
     final resolvedOutput = widget.outputRect;
-    return ClipPath(
+    return ClipRect(
       clipper: _participates && resolvedOutput != null
           ? _WorkspaceOutputClipper(
               resolvedOutput.shift(-widget.placement.frame.topLeft),
             )
           : null,
-      clipBehavior: _participates ? Clip.hardEdge : Clip.none,
-      child: AnimatedBuilder(
-        animation: _controller,
-        child: widget.child,
-        builder: (context, child) =>
-            Transform.translate(offset: _offset, child: child),
-      ),
+      clipBehavior: _participates && resolvedOutput != null
+          ? Clip.hardEdge
+          : Clip.none,
+      child: translated,
     );
   }
 }
 
-class _WorkspaceOutputClipper extends CustomClipper<Path> {
+class _WorkspaceOutputClipper extends CustomClipper<Rect> {
   const _WorkspaceOutputClipper(this.outputRect);
 
   final Rect outputRect;
 
   @override
-  Path getClip(Size size) => Path()..addRect(outputRect);
+  Rect getClip(Size size) => outputRect;
 
   @override
   bool shouldReclip(covariant _WorkspaceOutputClipper oldClipper) =>

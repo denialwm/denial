@@ -30,7 +30,8 @@ pub(crate) const ROOT: u32 = 0;
 pub type Languages = u8;
 
 pub struct Lexicon {
-    words: Vec<Box<str>>,
+    word_data: String,
+    word_offsets: Vec<u32>,
     frequency: Vec<u8>,
     offensive: Vec<bool>,
     languages: Vec<Languages>,
@@ -127,14 +128,14 @@ impl Lexicon {
                 reason: "more than eight word lists",
             });
         }
-        let mut entries: Vec<(Vec<u8>, Box<str>, u8, bool, Languages)> = Vec::new();
+        let mut entries: Vec<(Vec<u8>, &str, u8, bool, Languages)> = Vec::new();
         let mut shortcuts: HashMap<Box<str>, (Box<str>, Languages)> = HashMap::new();
         for (language, text) in texts.iter().enumerate() {
             let bit: Languages = 1 << language;
             Self::parse_into(text.as_ref(), bit, &mut entries, &mut shortcuts)?;
         }
         // One entry per written form.
-        entries.sort_by(|a, b| a.1.cmp(&b.1).then(b.2.cmp(&a.2)));
+        entries.sort_by(|a, b| a.1.cmp(b.1).then(b.2.cmp(&a.2)));
         entries.dedup_by(|later, kept| {
             if later.1 != kept.1 {
                 return false;
@@ -143,15 +144,15 @@ impl Lexicon {
             kept.4 |= later.4;
             true
         });
-        entries.sort_by(|a, b| a.0.cmp(&b.0).then(b.2.cmp(&a.2)).then(a.1.cmp(&b.1)));
+        entries.sort_by(|a, b| a.0.cmp(&b.0).then(b.2.cmp(&a.2)).then(a.1.cmp(b.1)));
         Self::build(entries, shortcuts)
     }
 
     #[allow(clippy::type_complexity)]
-    fn parse_into(
-        text: &str,
+    fn parse_into<'a>(
+        text: &'a str,
         language: Languages,
-        entries: &mut Vec<(Vec<u8>, Box<str>, u8, bool, Languages)>,
+        entries: &mut Vec<(Vec<u8>, &'a str, u8, bool, Languages)>,
         shortcuts: &mut HashMap<Box<str>, (Box<str>, Languages)>,
     ) -> Result<(), LoadError> {
         for (index, line) in text.lines().enumerate() {
@@ -185,14 +186,14 @@ impl Lexicon {
             if key.is_empty() {
                 return Err(bad("empty word"));
             }
-            entries.push((key, word.into(), frequency, offensive, language));
+            entries.push((key, word, frequency, offensive, language));
         }
         Ok(())
     }
 
     #[allow(clippy::type_complexity)]
     fn build(
-        entries: Vec<(Vec<u8>, Box<str>, u8, bool, Languages)>,
+        entries: Vec<(Vec<u8>, &str, u8, bool, Languages)>,
         shortcuts: HashMap<Box<str>, (Box<str>, Languages)>,
     ) -> Result<Self, LoadError> {
         let mut nodes = vec![Node {
@@ -243,12 +244,22 @@ impl Lexicon {
             previous = key;
         }
 
-        let mut words = Vec::with_capacity(entries.len());
+        let total_bytes: usize = entries.iter().map(|(_, word, ..)| word.len()).sum();
+        if total_bytes > u32::MAX as usize {
+            return Err(LoadError::Format {
+                line: 0,
+                reason: "word list exceeds 4 GiB",
+            });
+        }
+        let mut word_data = String::with_capacity(total_bytes);
+        let mut word_offsets = Vec::with_capacity(entries.len() + 1);
+        word_offsets.push(0);
         let mut frequency = Vec::with_capacity(entries.len());
         let mut offensive = Vec::with_capacity(entries.len());
         let mut languages = Vec::with_capacity(entries.len());
         for (_, word, value, flag, language) in entries {
-            words.push(word);
+            word_data.push_str(word);
+            word_offsets.push(word_data.len() as u32);
             frequency.push(value);
             offensive.push(flag);
             languages.push(language);
@@ -267,7 +278,8 @@ impl Lexicon {
             nodes[owner].best = nodes[owner].best.max(best);
         }
         Ok(Self {
-            words,
+            word_data,
+            word_offsets,
             frequency,
             offensive,
             languages,
@@ -277,11 +289,11 @@ impl Lexicon {
     }
 
     pub fn len(&self) -> usize {
-        self.words.len()
+        self.frequency.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.words.is_empty()
+        self.frequency.is_empty()
     }
 
     pub(crate) fn node(&self, index: u32) -> &Node {
@@ -296,7 +308,10 @@ impl Lexicon {
     }
 
     pub fn word(&self, entry: u32) -> &str {
-        &self.words[entry as usize]
+        let index = entry as usize;
+        let start = self.word_offsets[index] as usize;
+        let end = self.word_offsets[index + 1] as usize;
+        &self.word_data[start..end]
     }
 
     pub fn frequency(&self, entry: u32) -> u8 {
@@ -413,5 +428,21 @@ mod tests {
         assert_eq!(lexicon.node(hell).best, 150);
         let hel = lexicon.find(b"hel").unwrap();
         assert_eq!(lexicon.node(hel).best, 160);
+    }
+
+    #[test]
+    fn empty_lexicon_and_contiguous_utf8_words() {
+        let empty = Lexicon::parse("").unwrap();
+        assert!(empty.is_empty());
+        assert_eq!(empty.len(), 0);
+        assert!(!empty.contains_key(b"the"));
+
+        let lexicon = Lexicon::parse("perché\t159\nCittà\t20\n").unwrap();
+        assert_eq!(lexicon.len(), 2);
+        assert!(!lexicon.is_empty());
+        let citta = lexicon.entries(b"citta").start;
+        let perche = lexicon.entries(b"perche").start;
+        assert_eq!(lexicon.word(citta), "Città");
+        assert_eq!(lexicon.word(perche), "perché");
     }
 }

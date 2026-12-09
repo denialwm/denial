@@ -33,6 +33,7 @@ class _LockBackdrop extends ConsumerWidget {
                     ? 'lock-wallpaper-blur'
                     : 'lock-wallpaper-blur-${output.monitorId}',
               ),
+              enabled: settings.blurRadius > 0,
               imageFilter: ImageFilter.blur(
                 sigmaX: settings.blurRadius,
                 sigmaY: settings.blurRadius,
@@ -663,18 +664,54 @@ class _LockDepthForegroundState extends ConsumerState<_LockDepthForeground> {
   ui.Image? _source;
   ui.Image? _mask;
   (double, Size)? _maskKey;
+  ui.Image? _shaderMask;
+  (double, double, double)? _shaderKey;
+  ShaderCallback? _shaderCallback;
   int _generation = 0;
 
   @override
   void dispose() {
     _generation++;
+    _clearShader();
     _source?.dispose();
     _mask?.dispose();
     super.dispose();
   }
 
+  void _clearShader() {
+    _shaderMask = null;
+    _shaderKey = null;
+    _shaderCallback = null;
+  }
+
+  ShaderCallback _shaderCallbackFor(
+    ui.Image mask,
+    double cover,
+    double tx,
+    double ty,
+  ) {
+    final key = (cover, tx, ty);
+    final cached = _shaderCallback;
+    if (cached != null && identical(_shaderMask, mask) && _shaderKey == key) {
+      return cached;
+    }
+    final matrix = Matrix4.diagonal3Values(cover, cover, 1.0)
+      ..setTranslationRaw(tx, ty, 0.0);
+    final shader = ImageShader(
+      mask,
+      TileMode.clamp,
+      TileMode.clamp,
+      matrix.storage,
+      filterQuality: FilterQuality.medium,
+    );
+    _shaderMask = mask;
+    _shaderKey = key;
+    return _shaderCallback = (_) => shader;
+  }
+
   void _forget() {
     _generation++;
+    _clearShader();
     _source?.dispose();
     _mask?.dispose();
     _source = null;
@@ -731,8 +768,12 @@ class _LockDepthForegroundState extends ConsumerState<_LockDepthForeground> {
       return;
     }
     setState(() {
-      _mask?.dispose();
+      final previous = _mask;
       _mask = result;
+      if (identical(_shaderMask, previous)) {
+        _clearShader();
+      }
+      previous?.dispose();
     });
   }
 
@@ -801,23 +842,16 @@ class _LockDepthForegroundState extends ConsumerState<_LockDepthForeground> {
         if (mask == null) {
           return const SizedBox.shrink();
         }
-        final matrix = Matrix4.diagonal3Values(cover, cover, 1.0)
-          ..setTranslationRaw(
-            (size.width - source.width * cover) * (alignment.x + 1) / 2,
-            (size.height - source.height * cover) * (alignment.y + 1) / 2,
-            0.0,
-          );
+        final tx = (size.width - source.width * cover) * (alignment.x + 1) / 2;
+        final ty =
+            (size.height - source.height * cover) * (alignment.y + 1) / 2;
         return IgnorePointer(
-          child: ShaderMask(
-            blendMode: BlendMode.dstIn,
-            shaderCallback: (_) => ImageShader(
-              mask,
-              TileMode.clamp,
-              TileMode.clamp,
-              matrix.storage,
-              filterQuality: FilterQuality.medium,
+          child: RepaintBoundary(
+            child: ShaderMask(
+              blendMode: BlendMode.dstIn,
+              shaderCallback: _shaderCallbackFor(mask, cover, tx, ty),
+              child: const _LockBackdrop(),
             ),
-            child: const _LockBackdrop(),
           ),
         );
       },
@@ -879,60 +913,65 @@ class _LockNotifications extends ConsumerWidget {
           physics: const NeverScrollableScrollPhysics(),
           // Above the clock, the newest card sits next to it.
           reverse: above,
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              // The media card sits next to the clock.
-              if (media && !above)
-                _LockMediaCard(
-                  showDetails: !hidden,
-                  fade: fade,
-                  onOpen: () => onOpen(mediaPlayerOpenKey),
-                ),
-              for (final group in above ? groups.reversed : groups)
-                Padding(
-                  key: ValueKey(group.key),
-                  padding: EdgeInsets.fromLTRB(
-                    metrics.visual(MobileNotificationCard.horizontalMargin),
-                    0,
-                    metrics.visual(MobileNotificationCard.horizontalMargin),
-                    metrics.visual(MobileNotificationMetrics.rowSpacing),
+          child: BackdropGroup(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                // The media card sits next to the clock.
+                if (media && !above)
+                  _LockMediaCard(
+                    showDetails: !hidden,
+                    fade: fade,
+                    onOpen: () => onOpen(mediaPlayerOpenKey),
                   ),
-                  // Swiped aside, it leaves the history; a swipe up still
-                  // opens the phone.
-                  child: Dismissible(
+                for (final group in above ? groups.reversed : groups)
+                  Padding(
                     key: ValueKey(group.key),
-                    direction: group.clearable
-                        ? MobileUiMetrics.notificationDismissDirection(context)
-                        : DismissDirection.none,
-                    confirmDismiss: (_) async {
-                      // The controller drops the rows when it can.
-                      notifications.dismissGroupFromHistory(group.key);
-                      return false;
-                    },
-                    child: _LockNotificationPress(
-                      onTap: () {
-                        ref.read(hapticsServiceProvider).pulse();
-                        onOpen(group.key);
+                    padding: EdgeInsets.fromLTRB(
+                      metrics.visual(MobileNotificationCard.horizontalMargin),
+                      0,
+                      metrics.visual(MobileNotificationCard.horizontalMargin),
+                      metrics.visual(MobileNotificationMetrics.rowSpacing),
+                    ),
+                    // Swiped aside, it leaves the history; a swipe up still
+                    // opens the phone.
+                    child: Dismissible(
+                      key: ValueKey(group.key),
+                      direction: group.clearable
+                          ? MobileUiMetrics.notificationDismissDirection(
+                              context,
+                            )
+                          : DismissDirection.none,
+                      confirmDismiss: (_) async {
+                        // The controller drops the rows when it can.
+                        notifications.dismissGroupFromHistory(group.key);
+                        return false;
                       },
-                      child: MobileNotificationCard(
-                        notification: group.newest.notification,
-                        group: group,
-                        interactive: false,
-                        previewMode: state.lockPreview,
-                        fade: fade,
+                      child: _LockNotificationPress(
+                        onTap: () {
+                          ref.read(hapticsServiceProvider).pulse();
+                          onOpen(group.key);
+                        },
+                        child: MobileNotificationCard(
+                          notification: group.newest.notification,
+                          group: group,
+                          interactive: false,
+                          previewMode: state.lockPreview,
+                          groupedBackdrop: true,
+                          fade: fade,
+                        ),
                       ),
                     ),
                   ),
-                ),
-              if (media && above)
-                _LockMediaCard(
-                  showDetails: !hidden,
-                  fade: fade,
-                  onOpen: () => onOpen(mediaPlayerOpenKey),
-                ),
-            ],
+                if (media && above)
+                  _LockMediaCard(
+                    showDetails: !hidden,
+                    fade: fade,
+                    onOpen: () => onOpen(mediaPlayerOpenKey),
+                  ),
+              ],
+            ),
           ),
         ),
       ),
@@ -976,6 +1015,7 @@ class _LockMediaCard extends ConsumerWidget {
         child: MobileMediaCard(
           playback: playback,
           showDetails: showDetails,
+          groupedBackdrop: true,
           fade: fade,
         ),
       ),

@@ -28,6 +28,8 @@ use std::error::Error;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::thread::{self, JoinHandle};
 
 use smithay::reexports::calloop::{Interest, LoopHandle, Mode, PostAction, generic::Generic};
 use smithay::reexports::udev;
@@ -36,7 +38,6 @@ use super::RuntimeState;
 
 const SUPPLIES: &str = "/sys/class/power_supply";
 /// An empty message on it: a power supply changed.
-#[cfg(feature = "flutter")]
 pub(super) const CHANGED_CHANNEL: &std::ffi::CStr = c"denial/power_supply";
 
 /// Follows the power supplies' events, which come with each plug and each
@@ -80,7 +81,6 @@ fn charger_event(state: &mut RuntimeState) {
 
 /// Tells the shell a power supply changed, once for the events since the
 /// last time.
-#[cfg(feature = "flutter")]
 pub(super) fn publish(
     runtime: &mut super::flutter_runtime::FlutterRuntime,
     state: &mut RuntimeState,
@@ -171,6 +171,88 @@ impl ChargingSettings {
     }
 }
 
+#[derive(Default)]
+struct ChargeHoldWriteState {
+    pending: Option<bool>,
+    closing: bool,
+}
+
+/// Lazily-started `SCHED_OTHER` worker that writes `charge_behaviour` sysfs
+/// attributes off the `SCHED_RR` compositor thread and flushes synchronously
+/// on `Drop` so exit always releases the hold.
+struct ChargeHoldWriter {
+    shared: Arc<(Mutex<ChargeHoldWriteState>, Condvar)>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl ChargeHoldWriter {
+    fn start(supplies: PathBuf) -> std::io::Result<Self> {
+        let shared = Arc::new((Mutex::new(ChargeHoldWriteState::default()), Condvar::new()));
+        let worker_shared = Arc::clone(&shared);
+        let handle = thread::Builder::new()
+            .name("denial-charge-io".into())
+            .spawn(move || {
+                crate::cpu_scheduling::normalize_current_worker("charge-io");
+                run_charge_hold_writer(supplies, &worker_shared);
+            })?;
+        Ok(Self {
+            shared,
+            handle: Some(handle),
+        })
+    }
+
+    fn submit(&self, held: bool) {
+        let (state, changed) = &*self.shared;
+        {
+            let mut guard = state.lock().unwrap_or_else(PoisonError::into_inner);
+            guard.pending = Some(held);
+        }
+        changed.notify_all();
+    }
+
+    fn flush_and_stop(&mut self, final_hold: Option<bool>) {
+        let (state, changed) = &*self.shared;
+        {
+            let mut guard = state.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(held) = final_hold {
+                guard.pending = Some(held);
+            }
+            guard.closing = true;
+        }
+        changed.notify_all();
+        if let Some(handle) = self.handle.take()
+            && handle.join().is_err()
+        {
+            tracing::warn!("charge hold sysfs worker panicked during shutdown");
+        }
+    }
+}
+
+impl Drop for ChargeHoldWriter {
+    fn drop(&mut self) {
+        self.flush_and_stop(None);
+    }
+}
+
+fn run_charge_hold_writer(supplies: PathBuf, shared: &(Mutex<ChargeHoldWriteState>, Condvar)) {
+    let (state, changed) = shared;
+    let mut guard = state.lock().unwrap_or_else(PoisonError::into_inner);
+    loop {
+        let Some(held) = guard.pending.take() else {
+            if guard.closing {
+                return;
+            }
+            guard = changed.wait(guard).unwrap_or_else(PoisonError::into_inner);
+            continue;
+        };
+        drop(guard);
+        for attribute in batteries(&supplies) {
+            write(&attribute, held);
+        }
+        guard = state.lock().unwrap_or_else(PoisonError::into_inner);
+    }
+}
+
 pub(super) struct ChargeHold {
     supplies: PathBuf,
     /// What Denial last asked of the batteries.
@@ -183,12 +265,18 @@ pub(super) struct ChargeHold {
     /// above it: a wanted hold charges.
     recharging: bool,
     /// Whether a power supply changed since the shell was last told.
-    changed: bool,
+    pub(super) changed: bool,
+    /// Whether sysfs writes are offloaded to a background worker (true in
+    /// production, false in synchronous unit tests).
+    offload_writes: bool,
+    writer: Option<ChargeHoldWriter>,
 }
 
 impl Default for ChargeHold {
     fn default() -> Self {
-        Self::with_supplies(SUPPLIES)
+        let mut hold = Self::with_supplies(SUPPLIES);
+        hold.offload_writes = true;
+        hold
     }
 }
 
@@ -201,6 +289,8 @@ impl ChargeHold {
             charger: None,
             recharging: false,
             changed: false,
+            offload_writes: false,
+            writer: None,
         }
     }
 
@@ -213,18 +303,17 @@ impl ChargeHold {
     /// lets it go; writes only when that changes.
     pub(super) fn sync(&mut self, revision: u64, wanted: bool, settings: &ChargingSettings) {
         self.revision = Some(revision);
-        let level = level(&self.supplies);
-        let recharging = wanted
-            && match level {
+        let held = if wanted {
+            let level = level(&self.supplies);
+            let recharging = match level {
                 Some(level) if level < u32::from(settings.floor) => true,
                 Some(level) if level >= u32::from(settings.floor) + u32::from(settings.margin) => {
                     false
                 }
                 _ => self.recharging,
             };
-        if recharging != self.recharging {
-            self.recharging = recharging;
-            if wanted {
+            if recharging != self.recharging {
+                self.recharging = recharging;
                 tracing::info!(
                     level = ?level,
                     floor = settings.floor,
@@ -232,14 +321,31 @@ impl ChargeHold {
                     "bypass charging follows the floor"
                 );
             }
-        }
-        let held = wanted && !recharging;
+            !recharging
+        } else {
+            self.recharging = false;
+            false
+        };
         // At start too: a Denial that stopped without letting go left the
         // hold on.
         if self.held == Some(held) {
             return;
         }
         self.held = Some(held);
+        if self.offload_writes {
+            if self.writer.is_none() {
+                match ChargeHoldWriter::start(self.supplies.clone()) {
+                    Ok(writer) => self.writer = Some(writer),
+                    Err(error) => {
+                        tracing::warn!(%error, "could not start charge hold writer; writing synchronously");
+                    }
+                }
+            }
+            if let Some(writer) = &self.writer {
+                writer.submit(held);
+                return;
+            }
+        }
         for attribute in batteries(&self.supplies) {
             write(&attribute, held);
         }
@@ -255,7 +361,12 @@ impl ChargeHold {
 
 impl Drop for ChargeHold {
     fn drop(&mut self) {
-        if self.held == Some(true) {
+        let release = (self.held == Some(true)).then_some(false);
+        if let Some(mut writer) = self.writer.take() {
+            writer.flush_and_stop(release);
+            return;
+        }
+        if release.is_some() {
             for attribute in batteries(&self.supplies) {
                 write(&attribute, false);
             }
@@ -494,5 +605,35 @@ mod tests {
         assert!(!hold.charger_pulled());
         fs::write(usb.join("online"), "1\n").unwrap();
         assert!(!hold.charger_pulled());
+    }
+
+    #[test]
+    fn offloaded_charge_hold_writes_in_background_and_releases_on_drop() {
+        let supplies = Supplies::new("offload");
+        let battery = supplies.supply(
+            "bat",
+            &[
+                ("type", "Battery\n"),
+                ("charge_behaviour", "[auto] inhibit-charge\n"),
+                ("capacity", "50\n"),
+            ],
+        );
+        let attribute = battery.join("charge_behaviour");
+        let settings = ChargingSettings {
+            bypass: true,
+            ..ChargingSettings::default()
+        };
+        let mut hold = ChargeHold::with_supplies(&supplies.0);
+        hold.offload_writes = true;
+        hold.sync(1, true, &settings);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while read(&attribute) != "inhibit-charge" && std::time::Instant::now() < deadline {
+            thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(read(&attribute), "inhibit-charge");
+        // Restore driver format so Drop sees inhibit-charge as supported.
+        fs::write(&attribute, "auto [inhibit-charge]\n").unwrap();
+        drop(hold);
+        assert_eq!(read(&attribute), "auto");
     }
 }

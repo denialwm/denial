@@ -127,17 +127,36 @@ struct PendingOutputPresentation {
     presentation_time_nanos: u64,
 }
 
+/// Immutable per-target metadata queried on the raster hot path without
+/// locking `targets`.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct GlTargetInfo {
+    pub(super) output_id: OutputId,
+    pub(super) render_view_id: RenderViewId,
+    pub(super) configuration_generation: u64,
+    pub(super) size: PixelSize,
+    pub(super) buffer_index: usize,
+    pub(super) render_framebuffer: u32,
+    pub(super) gl_format: u32,
+    pub(super) needs_blit: bool,
+    pub(super) has_transfer: bool,
+}
+
 pub(in crate::flutter_runtime) struct FlutterGlHandler {
     render_context: Mutex<ContextBinding>,
     resource_context: Mutex<ContextBinding>,
     display: Arc<EGLDisplayHandle>,
-    gl: GlApi,
+    gl: std::sync::OnceLock<GlApi>,
+    target_info: Box<[GlTargetInfo]>,
     targets: Mutex<Vec<GlTarget>>,
     transfers: HashMap<u32, Arc<crate::gpu_transfer::TransferTarget>>,
     pub(in crate::flutter_runtime) completion_owner: Mutex<Weak<FlutterGlHandler>>,
     shader_blit: Mutex<Option<ShaderBlit>>,
     /// The copy for external textures, made the first time one is copied.
     external_shader_blit: Mutex<Option<ShaderBlit>>,
+    /// Persistent scratch FBO reused by `draw_graded` instead of allocating
+    /// and deleting one per conversion or graded window copy.
+    convert_fbo: Mutex<u32>,
     /// App ids by external texture, for app looks.
     texture_apps: Mutex<HashMap<i64, Arc<str>>>,
     window_grades: Mutex<WindowGrades>,
@@ -146,7 +165,12 @@ pub(in crate::flutter_runtime) struct FlutterGlHandler {
     pending_output_presentation: Mutex<Option<PendingOutputPresentation>>,
     gpu_deadline_hints: gpu_deadline::GpuDeadlineHints,
     external_texture_sources: Mutex<HashMap<i64, ExternalTextureSlot>>,
+    /// Textures whose `current` buffer was sampled while a queued successor
+    /// waits to advance on the next output tick.
+    sampled_queued_textures: Mutex<Vec<i64>>,
+    has_sampled_queued_textures: AtomicBool,
     native_clients: Mutex<NativeClientState>,
+    cursor_placed: AtomicBool,
     native_fallback_pending: AtomicBool,
     raster_sampled_buffers: Mutex<Vec<SampledBufferHold>>,
     raster_sampled_feedback: Mutex<Vec<crate::surface_feedback::SurfaceFeedback>>,
@@ -170,293 +194,295 @@ pub(in crate::flutter_runtime) struct FlutterGlHandler {
     platform_task_budget: Arc<PlatformTaskBudget>,
     platform_tasks: CoalescedInbox<PendingPlatformTask>,
     ready_frames: Mutex<VecDeque<ReadyOutputFrame>>,
+    /// Unchanged Stagecraft renders retired without a GPU submit or KMS flip.
+    completed_noop_renders: Mutex<Vec<(OutputId, u64)>>,
     frame_ready_wakeup: CoalescedWakeup,
     queue_overflow_wakeup: CoalescedWakeup,
     pub(in crate::flutter_runtime) render_audit: Option<Mutex<RenderDamageAudit>>,
     gpu_timing: Option<Mutex<GpuTimingState>>,
     events: Sender<RuntimeEvent>,
     generation: u64,
+    scan_vm_service_uri: bool,
     desktop_size: PixelSize,
     producer: ProducerArbiter,
     shutdown_started: AtomicBool,
     /// `None` where Vulkan cannot open the GPU: frames stay on GLES.
     scene_composer: Option<stagecraft::SceneComposer>,
+    /// Whether Stagecraft's GPU supports multi-layer native window draws
+    /// without merging into an intermediate image.
+    composer_layered: bool,
+    /// Precomputed `(size, copyable)` per render view for Stagecraft staging.
+    composer_view_info: HashMap<i64, ((u32, u32), bool)>,
+    /// Recycled per-frame slot lookup scratch for `StageResolver`.
+    composer_stage_slots: Mutex<HashMap<i64, Option<scene_composer::SlotView>>>,
     /// Composer submissions the raster context has not waited for yet. With
     /// the Vulkan shell GLES draws nothing in most frames: the wait is
     /// queued before its next command (`gles_catch_up`), not per frame.
     gles_owed: Mutex<Vec<OwnedFd>>,
-    /// Output views whose last draws changed the scene itself, not only client
-    /// buffers, with when. The frame scheduler reads them to clock the shell
-    /// from the outputs it moves on.
-    scene_changes: Mutex<Vec<(i64, Instant)>>,
+    /// Output views drawn by the rasterizer, whether the shell scene itself
+    /// changed (not only client buffers), and when. The frame scheduler reads
+    /// them to clock the shell from the outputs it moves on and retire hints
+    /// or quiet outputs promptly.
+    scene_changes: Mutex<Vec<(i64, bool, Instant)>>,
+    /// Snapshot of global color-management state captured per render view when
+    /// Stagecraft retained its last composed scene.
+    retained_color_states: Mutex<HashMap<i64, scene_composer::RetainedColorState>>,
 }
 
 impl FlutterGlHandler {
+    pub(super) fn ensure_gl(&self) -> Result<GlApi, Box<dyn Error>> {
+        if let Some(&gl) = self.gl.get() {
+            return Ok(gl);
+        }
+        let gl = GlApi::load()?;
+        let _ = self.gl.set(gl);
+        Ok(gl)
+    }
+
+    pub(super) fn loaded_gl(&self) -> Option<GlApi> {
+        self.gl.get().copied()
+    }
+
     pub(in crate::flutter_runtime) fn assign_generation(&mut self, generation: u64) {
         self.generation = generation;
     }
 
+    pub(in crate::flutter_runtime) fn assign_scan_vm_service_uri(&mut self, enabled: bool) {
+        self.scan_vm_service_uri = enabled;
+    }
+
     pub(in crate::flutter_runtime) fn new<'a>(
-        render_context: egl_context::SharedEglContext,
-        resource_context: egl_context::SharedEglContext,
+        mut render_context: egl_context::LazySharedEglContext,
+        mut resource_context: egl_context::LazySharedEglContext,
         output_pools: impl IntoIterator<Item = OutputRenderTargetPool<'a>>,
         desktop_size: PixelSize,
         offscreen_blit: bool,
         events: Sender<RuntimeEvent>,
         generation: u64,
     ) -> Result<Arc<Self>, Box<dyn Error>> {
+        let output_pools = output_pools.into_iter().collect::<Vec<_>>();
         let display = render_context.display().get_display_handle();
-        // SAFETY: this context was just created and has never been current on
-        // another thread. It is unbound before ownership reaches Flutter.
-        unsafe { render_context.make_current()? };
-        let gl = GlApi::load()?;
         let render_audit_active = render_audit_enabled();
-        let gpu_timing = render_audit_active.then(GpuTimingState::load).flatten();
+        let scene_composer = scene_composer::create_scene_composer(render_context.display());
+        let any_offscreen = offscreen_blit
+            || output_pools
+                .iter()
+                .any(|pool| pool.dmabufs.iter().any(|(_, render)| render.is_some()));
+
         let mut depth_stencils = Vec::new();
-        info!(
-            offscreen_blit,
-            "creating Flutter physical-output texture targets"
-        );
         let mut targets = Vec::new();
         let mut broker_descriptors = Vec::new();
         let mut transfers = HashMap::new();
-        let scene_composer = scene_composer::create_scene_composer(&render_context);
-        let needs_gles_stencil = scene_composer.is_none();
+        let mut composer_view_info = HashMap::new();
+        let mut shader_blit = None;
+        let gl_slot = std::sync::OnceLock::new();
+        let mut gpu_timing = None;
+        let mut zero_egl_vulkan = false;
 
-        for pool in output_pools {
-            let width =
-                i32::try_from(pool.size.width).map_err(|_| "Flutter output width exceeds GLES")?;
-            let height = i32::try_from(pool.size.height)
-                .map_err(|_| "Flutter output height exceeds GLES")?;
-            let mut depth_stencil = 0;
-            // Impeller GLES wraps Denial's supplied FBO. One packed attachment
-            // can be shared by one output's rotating FBOs because the raster
-            // runner is serial and clears it for each render pass. With the
-            // composer the engine renders with Vulkan and never draws into
-            // these FBOs: they get none.
-            let allocation_error = if !needs_gles_stencil {
-                gl::NO_ERROR
-            } else {
-                // SAFETY: this new GLES context is current and the arguments
-                // and output pointer are valid.
-                unsafe {
-                    let _ = (gl.get_error)();
-                    (gl.gen_renderbuffers)(1, &mut depth_stencil);
-                    (gl.bind_renderbuffer)(gl::RENDERBUFFER, depth_stencil);
-                    (gl.renderbuffer_storage)(
-                        gl::RENDERBUFFER,
-                        gl::DEPTH24_STENCIL8,
-                        width,
-                        height,
-                    );
-                }
-                depth_stencils.push(depth_stencil);
-                // SAFETY: the same GLES context remains current.
-                unsafe { (gl.get_error)() }
-            };
-            if needs_gles_stencil && (depth_stencil == 0 || allocation_error != gl::NO_ERROR) {
-                warn!(
-                    renderbuffer = depth_stencil,
-                    error = format_args!("{allocation_error:#x}"),
-                    "Impeller GLES depth/stencil allocation failed"
-                );
-                destroy_depth_stencils(gl, &mut depth_stencils);
-                destroy_targets(gl, &display, &mut targets);
-                render_context.unbind()?;
-                return Err("could not allocate Impeller GLES depth/stencil storage".into());
-            }
-
-            let target_start = targets.len();
-            let mut transparent = true;
-            for (buffer_index, (scanout_dmabuf, render_dmabuf)) in
-                pool.dmabufs.into_iter().enumerate()
-            {
-                let scanout_format = AllocatorBuffer::format(scanout_dmabuf);
-                // Gamut-corrected outputs render off-screen even when the
-                // rest of the session renders straight into scanout.
-                let offscreen = offscreen_blit || render_dmabuf.is_some();
-                let image = match render_view(scanout_dmabuf).and_then(|view| {
-                    Ok(render_context.display().create_image_from_dmabuf(&view)?)
-                }) {
-                    Ok(image) => image,
-                    Err(error) => {
-                        destroy_targets(gl, &display, &mut targets);
-                        destroy_depth_stencils(gl, &mut depth_stencils);
-                        render_context.unbind()?;
-                        return Err(error);
+        // Pure-Vulkan startup fast path: when Stagecraft is active and no
+        // output needs a GLES offscreen scanout copy, register every pool
+        // directly with Vulkan using synthetic non-zero FBO IDs so neither
+        // `render_context` nor `resource_context` calls `eglCreateContext`.
+        if let Some(composer) = &scene_composer
+            && !any_offscreen
+        {
+            let mut next_synthetic_fbo = 1u32;
+            let mut all_imported = true;
+            for pool in &output_pools {
+                let target_start = targets.len();
+                let mut transparent = true;
+                for (buffer_index, (scanout_dmabuf, _)) in pool.dmabufs.iter().enumerate() {
+                    let scanout_format = AllocatorBuffer::format(*scanout_dmabuf);
+                    let fbo = next_synthetic_fbo;
+                    next_synthetic_fbo = next_synthetic_fbo
+                        .checked_add(1)
+                        .ok_or("Flutter output target count exceeds u32")?;
+                    let target = GlTarget {
+                        output_id: pool.output_id,
+                        render_view_id: pool.render_view_id,
+                        configuration_generation: pool.configuration_generation,
+                        size: pool.size,
+                        buffer_index,
+                        gl_backed: false,
+                        scanout_image: 0,
+                        render_image: 0,
+                        scanout_texture: 0,
+                        scanout_framebuffer: 0,
+                        render_texture: 0,
+                        render_framebuffer: fbo,
+                        gl_format: if scanout_format.code == Fourcc::Xrgb2101010 {
+                            gl::RGB10_A2
+                        } else {
+                            gl::RGBA8
+                        },
+                        gamut: pool.color.map(|color| color.matrix),
+                        pq_white: pool.color.map_or(0.0, |color| color.pq_white),
+                        copied: None,
+                    };
+                    if let Some(Some(transfer)) = pool.transfers.get(buffer_index) {
+                        transfers.insert(fbo, Arc::clone(transfer));
                     }
-                };
-                let mut target = GlTarget {
-                    output_id: pool.output_id,
-                    render_view_id: pool.render_view_id,
-                    configuration_generation: pool.configuration_generation,
-                    size: pool.size,
-                    buffer_index,
-                    scanout_image: image as usize,
-                    render_image: 0,
-                    scanout_texture: 0,
-                    scanout_framebuffer: 0,
-                    render_texture: 0,
-                    render_framebuffer: 0,
-                    gl_format: match render_dmabuf
-                        .map(|dmabuf| AllocatorBuffer::format(dmabuf).code)
-                    {
-                        Some(Fourcc::Abgr16161616f) => gl::RGBA16F,
-                        _ if scanout_format.code == Fourcc::Xrgb2101010 => gl::RGB10_A2,
-                        _ => gl::RGBA8,
-                    },
-                    gamut: pool.color.map(|color| color.matrix),
-                    pq_white: pool.color.map_or(0.0, |color| color.pq_white),
-                    copied: None,
-                };
-                let import_error;
-                // SAFETY: a compatible GLES context is current and all output
-                // pointers reference live local integers.
-                unsafe {
-                    // Attribute a driver error to this import, not to a prior
-                    // output or depth/stencil allocation.
-                    let _ = (gl.get_error)();
-                    (gl.gen_textures)(1, &mut target.scanout_texture);
-                    (gl.bind_texture)(gl::TEXTURE_2D, target.scanout_texture);
-                    (gl.tex_parameter_i)(
-                        gl::TEXTURE_2D,
-                        gl::TEXTURE_MIN_FILTER,
-                        gl::NEAREST as i32,
+                    composer.add_target(fbo, scanout_dmabuf);
+                    transparent &= pool
+                        .overlays
+                        .get(buffer_index)
+                        .copied()
+                        .flatten()
+                        .is_some_and(|overlay| composer.add_overlay(fbo, overlay));
+                    targets.push(target);
+                }
+                denial_stagecraft::plane_candidates::transparent(
+                    pool.render_view_id.get(),
+                    transparent,
+                );
+                let framebuffers = targets[target_start..]
+                    .iter()
+                    .map(|target| target.render_framebuffer)
+                    .collect::<Vec<_>>();
+                if let Some(copyable) = composer.targets_copyable(framebuffers.iter().copied()) {
+                    composer_view_info.insert(
+                        pool.render_view_id.get(),
+                        ((pool.size.width, pool.size.height), copyable),
                     );
-                    (gl.tex_parameter_i)(
-                        gl::TEXTURE_2D,
-                        gl::TEXTURE_MAG_FILTER,
-                        gl::NEAREST as i32,
-                    );
-                    (gl.tex_parameter_i)(
-                        gl::TEXTURE_2D,
-                        gl::TEXTURE_WRAP_S,
-                        gl::CLAMP_TO_EDGE as i32,
-                    );
-                    (gl.tex_parameter_i)(
-                        gl::TEXTURE_2D,
-                        gl::TEXTURE_WRAP_T,
-                        gl::CLAMP_TO_EDGE as i32,
-                    );
-                    (gl.image_target_texture)(gl::TEXTURE_2D, image.cast());
-                    import_error = (gl.get_error)();
-                    (gl.gen_framebuffers)(1, &mut target.scanout_framebuffer);
-                    (gl.bind_framebuffer)(gl::FRAMEBUFFER, target.scanout_framebuffer);
-                    (gl.framebuffer_texture_2d)(
-                        gl::FRAMEBUFFER,
-                        gl::COLOR_ATTACHMENT0,
-                        gl::TEXTURE_2D,
-                        target.scanout_texture,
-                        0,
-                    );
-                    if !offscreen && depth_stencil != 0 {
-                        (gl.framebuffer_renderbuffer)(
-                            gl::FRAMEBUFFER,
-                            gl::DEPTH_STENCIL_ATTACHMENT,
+                } else {
+                    all_imported = false;
+                    break;
+                }
+                broker_descriptors.push((
+                    pool.output_id,
+                    pool.render_view_id,
+                    pool.configuration_generation,
+                    pool.size,
+                    pool.initial_scanout,
+                    framebuffers,
+                ));
+            }
+            if all_imported && targets.len() >= 3 {
+                zero_egl_vulkan = true;
+            } else {
+                targets.clear();
+                transfers.clear();
+                composer_view_info.clear();
+                broker_descriptors.clear();
+                composer.shutdown_vulkan();
+            }
+        }
+
+        if !zero_egl_vulkan {
+            if scene_composer.is_none() {
+                // Pure-GLES sessions still realize both shared contexts eagerly
+                // at startup so context-creation errors surface immediately.
+                resource_context.get_or_create()?;
+            }
+            let raw_render = render_context.get_or_create()?;
+            // SAFETY: this context was just created and has never been current on
+            // another thread. It is unbound before ownership reaches Flutter.
+            unsafe { raw_render.make_current()? };
+            let gl = GlApi::load()?;
+            let _ = gl_slot.set(gl);
+            gpu_timing = render_audit_active.then(GpuTimingState::load).flatten();
+            info!(
+                offscreen_blit,
+                "creating Flutter physical-output texture targets"
+            );
+            let needs_gles_stencil = scene_composer.is_none();
+
+            for pool in &output_pools {
+                let width = i32::try_from(pool.size.width)
+                    .map_err(|_| "Flutter output width exceeds GLES")?;
+                let height = i32::try_from(pool.size.height)
+                    .map_err(|_| "Flutter output height exceeds GLES")?;
+                let mut depth_stencil = 0;
+                // Impeller GLES wraps Denial's supplied FBO. One packed attachment
+                // can be shared by one output's rotating FBOs because the raster
+                // runner is serial and clears it for each render pass. With the
+                // composer the engine renders with Vulkan and never draws into
+                // these FBOs: they get none.
+                let allocation_error = if !needs_gles_stencil {
+                    gl::NO_ERROR
+                } else {
+                    // SAFETY: this new GLES context is current and the arguments
+                    // and output pointer are valid.
+                    unsafe {
+                        let _ = (gl.get_error)();
+                        (gl.gen_renderbuffers)(1, &mut depth_stencil);
+                        (gl.bind_renderbuffer)(gl::RENDERBUFFER, depth_stencil);
+                        (gl.renderbuffer_storage)(
                             gl::RENDERBUFFER,
-                            depth_stencil,
+                            gl::DEPTH24_STENCIL8,
+                            width,
+                            height,
                         );
                     }
-                }
-                // Direct mode exposes this imported texture to Flutter. Offscreen
-                // mode keeps it only as the destination of the final native-size
-                // copy, so effects and partial repaint never need to read it.
-                let mut actual_samples = 0;
-                let mut actual_stencil_bits = 0;
-                // SAFETY: the same compatible GLES context remains current, the
-                // newly created framebuffer is still bound, and the output
-                // pointer references a live local integer.
-                let (framebuffer_status, attachment_error) = unsafe {
-                    let attachment_error = (gl.get_error)();
-                    let status = (gl.check_framebuffer_status)(gl::FRAMEBUFFER);
-                    (gl.get_integer_v)(gl::SAMPLES, &mut actual_samples);
-                    (gl.get_integer_v)(gl::STENCIL_BITS, &mut actual_stencil_bits);
-                    (status, attachment_error)
+                    depth_stencils.push(depth_stencil);
+                    // SAFETY: the same GLES context remains current.
+                    unsafe { (gl.get_error)() }
                 };
-                if target.scanout_texture == 0
-                    || target.scanout_framebuffer == 0
-                    || import_error != gl::NO_ERROR
-                    || attachment_error != gl::NO_ERROR
-                    || framebuffer_status != gl::FRAMEBUFFER_COMPLETE
-                    || (!offscreen && actual_samples > 1)
-                    || (needs_gles_stencil && !offscreen && actual_stencil_bits < 8)
-                {
+                if needs_gles_stencil && (depth_stencil == 0 || allocation_error != gl::NO_ERROR) {
                     warn!(
-                        output = ?pool.output_id,
-                        buffer_index,
-                        width,
-                        height,
-                        format = ?scanout_dmabuf.format(),
-                        import_error = format_args!("{import_error:#x}"),
-                        attachment_error = format_args!("{attachment_error:#x}"),
-                        texture = target.scanout_texture,
-                        framebuffer = target.scanout_framebuffer,
-                        status = framebuffer_status,
-                        actual_samples,
-                        actual_stencil_bits,
-                        "Flutter output scanout FBO creation failed"
+                        renderbuffer = depth_stencil,
+                        error = format_args!("{allocation_error:#x}"),
+                        "Impeller GLES depth/stencil allocation failed"
                     );
-                    let mut failed = vec![target];
-                    destroy_targets(gl, &display, &mut failed);
-                    destroy_targets(gl, &display, &mut targets);
                     destroy_depth_stencils(gl, &mut depth_stencils);
-                    render_context.unbind()?;
-                    return Err(format!(
-                        "Flutter output {:?} buffer {buffer_index} ({width}x{height}, {:?}) scanout framebuffer failed: status={framebuffer_status:#x}, import_error={import_error:#x}, attachment_error={attachment_error:#x}",
-                        pool.output_id, scanout_dmabuf.format(),
-                    ).into());
+                    destroy_targets(gl, &display, &mut targets);
+                    raw_render.unbind()?;
+                    return Err("could not allocate Impeller GLES depth/stencil storage".into());
                 }
 
-                if offscreen {
-                    let Some(render_dmabuf) = render_dmabuf else {
-                        let mut failed = vec![target];
-                        destroy_targets(gl, &display, &mut failed);
-                        destroy_targets(gl, &display, &mut targets);
-                        destroy_depth_stencils(gl, &mut depth_stencils);
-                        render_context.unbind()?;
-                        return Err("offscreen blit target is missing its render DMA-BUF".into());
-                    };
-                    // The scene matches scanout, or is half float for an HDR
-                    // output whose copy encodes PQ. The allocator chose and
-                    // checked its layout.
-                    let render_format = AllocatorBuffer::format(render_dmabuf);
-                    if render_format.code != scanout_format.code
-                        && render_format.code != Fourcc::Abgr16161616f
-                    {
-                        let mut failed = vec![target];
-                        destroy_targets(gl, &display, &mut failed);
-                        destroy_targets(gl, &display, &mut targets);
-                        destroy_depth_stencils(gl, &mut depth_stencils);
-                        render_context.unbind()?;
-                        return Err(format!(
-                            "offscreen Flutter render target {render_format:?} does not match {:?} scanout",
-                            scanout_format.code
-                        )
-                        .into());
-                    }
-                    let render_image = match render_view(render_dmabuf).and_then(|view| {
-                        Ok(render_context.display().create_image_from_dmabuf(&view)?)
+                let target_start = targets.len();
+                let mut transparent = true;
+                for (buffer_index, (scanout_dmabuf, render_dmabuf)) in
+                    pool.dmabufs.iter().enumerate()
+                {
+                    let scanout_format = AllocatorBuffer::format(*scanout_dmabuf);
+                    // Gamut-corrected outputs render off-screen even when the
+                    // rest of the session renders straight into scanout.
+                    let offscreen = offscreen_blit || render_dmabuf.is_some();
+                    let image = match render_view(scanout_dmabuf).and_then(|view| {
+                        Ok(raw_render.display().create_image_from_dmabuf(&view)?)
                     }) {
                         Ok(image) => image,
                         Err(error) => {
-                            let mut failed = vec![target];
-                            destroy_targets(gl, &display, &mut failed);
                             destroy_targets(gl, &display, &mut targets);
                             destroy_depth_stencils(gl, &mut depth_stencils);
-                            render_context.unbind()?;
+                            raw_render.unbind()?;
                             return Err(error);
                         }
                     };
-                    target.render_image = render_image as usize;
-                    // Flutter's root target is the scene GBM DMA-BUF: LINEAR
-                    // under `--flutter-offscreen-blit`, so backdrop reads cannot
-                    // inherit UBWC compression, else the scanout's layout.
-                    // SAFETY: the compatible GLES context remains current and all
-                    // names and attachment dimensions belong to this handler.
+                    let mut target = GlTarget {
+                        output_id: pool.output_id,
+                        render_view_id: pool.render_view_id,
+                        configuration_generation: pool.configuration_generation,
+                        size: pool.size,
+                        buffer_index,
+                        gl_backed: true,
+                        scanout_image: image as usize,
+                        render_image: 0,
+                        scanout_texture: 0,
+                        scanout_framebuffer: 0,
+                        render_texture: 0,
+                        render_framebuffer: 0,
+                        gl_format: match render_dmabuf
+                            .map(|dmabuf| AllocatorBuffer::format(dmabuf).code)
+                        {
+                            Some(Fourcc::Abgr16161616f) => gl::RGBA16F,
+                            _ if scanout_format.code == Fourcc::Xrgb2101010 => gl::RGB10_A2,
+                            _ => gl::RGBA8,
+                        },
+                        gamut: pool.color.map(|color| color.matrix),
+                        pq_white: pool.color.map_or(0.0, |color| color.pq_white),
+                        copied: None,
+                    };
+                    let import_error;
+                    // SAFETY: a compatible GLES context is current and all output
+                    // pointers reference live local integers.
                     unsafe {
+                        // Attribute a driver error to this import, not to a prior
+                        // output or depth/stencil allocation.
                         let _ = (gl.get_error)();
-                        (gl.gen_textures)(1, &mut target.render_texture);
-                        (gl.bind_texture)(gl::TEXTURE_2D, target.render_texture);
+                        (gl.gen_textures)(1, &mut target.scanout_texture);
+                        (gl.bind_texture)(gl::TEXTURE_2D, target.scanout_texture);
                         (gl.tex_parameter_i)(
                             gl::TEXTURE_2D,
                             gl::TEXTURE_MIN_FILTER,
@@ -477,17 +503,18 @@ impl FlutterGlHandler {
                             gl::TEXTURE_WRAP_T,
                             gl::CLAMP_TO_EDGE as i32,
                         );
-                        (gl.image_target_texture)(gl::TEXTURE_2D, render_image.cast());
-                        (gl.gen_framebuffers)(1, &mut target.render_framebuffer);
-                        (gl.bind_framebuffer)(gl::FRAMEBUFFER, target.render_framebuffer);
+                        (gl.image_target_texture)(gl::TEXTURE_2D, image.cast());
+                        import_error = (gl.get_error)();
+                        (gl.gen_framebuffers)(1, &mut target.scanout_framebuffer);
+                        (gl.bind_framebuffer)(gl::FRAMEBUFFER, target.scanout_framebuffer);
                         (gl.framebuffer_texture_2d)(
                             gl::FRAMEBUFFER,
                             gl::COLOR_ATTACHMENT0,
                             gl::TEXTURE_2D,
-                            target.render_texture,
+                            target.scanout_texture,
                             0,
                         );
-                        if depth_stencil != 0 {
+                        if !offscreen && depth_stencil != 0 {
                             (gl.framebuffer_renderbuffer)(
                                 gl::FRAMEBUFFER,
                                 gl::DEPTH_STENCIL_ATTACHMENT,
@@ -496,111 +523,264 @@ impl FlutterGlHandler {
                             );
                         }
                     }
-                    actual_samples = 0;
-                    actual_stencil_bits = 0;
-                    // SAFETY: the newly created render framebuffer is still bound
-                    // in the current compatible GLES context.
-                    let render_status = unsafe {
+                    // Direct mode exposes this imported texture to Flutter. Offscreen
+                    // mode keeps it only as the destination of the final native-size
+                    // copy, so effects and partial repaint never need to read it.
+                    let mut actual_samples = 0;
+                    let mut actual_stencil_bits = 0;
+                    // SAFETY: the same compatible GLES context remains current, the
+                    // newly created framebuffer is still bound, and the output
+                    // pointer references a live local integer.
+                    let (framebuffer_status, attachment_error) = unsafe {
+                        let attachment_error = (gl.get_error)();
                         let status = (gl.check_framebuffer_status)(gl::FRAMEBUFFER);
                         (gl.get_integer_v)(gl::SAMPLES, &mut actual_samples);
                         (gl.get_integer_v)(gl::STENCIL_BITS, &mut actual_stencil_bits);
-                        status
+                        (status, attachment_error)
                     };
-                    // SAFETY: querying the current context's error queue has no
-                    // additional pointer or object-lifetime requirements.
-                    let render_error = unsafe { (gl.get_error)() };
-                    if target.render_texture == 0
-                        || target.render_framebuffer == 0
-                        || render_status != gl::FRAMEBUFFER_COMPLETE
-                        || render_error != gl::NO_ERROR
-                        || actual_samples > 1
-                        || (needs_gles_stencil && actual_stencil_bits < 8)
+                    if target.scanout_texture == 0
+                        || target.scanout_framebuffer == 0
+                        || import_error != gl::NO_ERROR
+                        || attachment_error != gl::NO_ERROR
+                        || framebuffer_status != gl::FRAMEBUFFER_COMPLETE
+                        || (!offscreen && actual_samples > 1)
+                        || (needs_gles_stencil && !offscreen && actual_stencil_bits < 8)
                     {
                         warn!(
-                            texture = target.render_texture,
-                            framebuffer = target.render_framebuffer,
-                            status = render_status,
-                            error = format_args!("{render_error:#x}"),
+                            output = ?pool.output_id,
+                            buffer_index,
+                            width,
+                            height,
+                            format = ?scanout_dmabuf.format(),
+                            import_error = format_args!("{import_error:#x}"),
+                            attachment_error = format_args!("{attachment_error:#x}"),
+                            texture = target.scanout_texture,
+                            framebuffer = target.scanout_framebuffer,
+                            status = framebuffer_status,
                             actual_samples,
                             actual_stencil_bits,
-                            "Flutter offscreen output FBO creation failed"
+                            "Flutter output scanout FBO creation failed"
                         );
                         let mut failed = vec![target];
                         destroy_targets(gl, &display, &mut failed);
                         destroy_targets(gl, &display, &mut targets);
                         destroy_depth_stencils(gl, &mut depth_stencils);
-                        render_context.unbind()?;
-                        return Err("a Flutter offscreen output framebuffer is incomplete".into());
+                        raw_render.unbind()?;
+                        return Err(format!(
+                            "Flutter output {:?} buffer {buffer_index} ({width}x{height}, {:?}) scanout framebuffer failed: status={framebuffer_status:#x}, import_error={import_error:#x}, attachment_error={attachment_error:#x}",
+                            pool.output_id, scanout_dmabuf.format(),
+                        ).into());
                     }
-                } else {
-                    target.render_framebuffer = target.scanout_framebuffer;
+
+                    if offscreen {
+                        let Some(render_dmabuf) = render_dmabuf else {
+                            let mut failed = vec![target];
+                            destroy_targets(gl, &display, &mut failed);
+                            destroy_targets(gl, &display, &mut targets);
+                            destroy_depth_stencils(gl, &mut depth_stencils);
+                            raw_render.unbind()?;
+                            return Err("offscreen blit target is missing its render DMA-BUF".into());
+                        };
+                        // The scene matches scanout, or is half float for an HDR
+                        // output whose copy encodes PQ. The allocator chose and
+                        // checked its layout.
+                        let render_format = AllocatorBuffer::format(*render_dmabuf);
+                        if render_format.code != scanout_format.code
+                            && render_format.code != Fourcc::Abgr16161616f
+                        {
+                            let mut failed = vec![target];
+                            destroy_targets(gl, &display, &mut failed);
+                            destroy_targets(gl, &display, &mut targets);
+                            destroy_depth_stencils(gl, &mut depth_stencils);
+                            raw_render.unbind()?;
+                            return Err(format!(
+                                "offscreen Flutter render target {render_format:?} does not match {:?} scanout",
+                                scanout_format.code
+                            )
+                            .into());
+                        }
+                        let render_image = match render_view(render_dmabuf).and_then(|view| {
+                            Ok(raw_render.display().create_image_from_dmabuf(&view)?)
+                        }) {
+                            Ok(image) => image,
+                            Err(error) => {
+                                let mut failed = vec![target];
+                                destroy_targets(gl, &display, &mut failed);
+                                destroy_targets(gl, &display, &mut targets);
+                                destroy_depth_stencils(gl, &mut depth_stencils);
+                                raw_render.unbind()?;
+                                return Err(error);
+                            }
+                        };
+                        target.render_image = render_image as usize;
+                        // Flutter's root target is the scene GBM DMA-BUF: LINEAR
+                        // under `--flutter-offscreen-blit`, so backdrop reads cannot
+                        // inherit UBWC compression, else the scanout's layout.
+                        // SAFETY: the compatible GLES context remains current and all
+                        // names and attachment dimensions belong to this handler.
+                        unsafe {
+                            let _ = (gl.get_error)();
+                            (gl.gen_textures)(1, &mut target.render_texture);
+                            (gl.bind_texture)(gl::TEXTURE_2D, target.render_texture);
+                            (gl.tex_parameter_i)(
+                                gl::TEXTURE_2D,
+                                gl::TEXTURE_MIN_FILTER,
+                                gl::NEAREST as i32,
+                            );
+                            (gl.tex_parameter_i)(
+                                gl::TEXTURE_2D,
+                                gl::TEXTURE_MAG_FILTER,
+                                gl::NEAREST as i32,
+                            );
+                            (gl.tex_parameter_i)(
+                                gl::TEXTURE_2D,
+                                gl::TEXTURE_WRAP_S,
+                                gl::CLAMP_TO_EDGE as i32,
+                            );
+                            (gl.tex_parameter_i)(
+                                gl::TEXTURE_2D,
+                                gl::TEXTURE_WRAP_T,
+                                gl::CLAMP_TO_EDGE as i32,
+                            );
+                            (gl.image_target_texture)(gl::TEXTURE_2D, render_image.cast());
+                            (gl.gen_framebuffers)(1, &mut target.render_framebuffer);
+                            (gl.bind_framebuffer)(gl::FRAMEBUFFER, target.render_framebuffer);
+                            (gl.framebuffer_texture_2d)(
+                                gl::FRAMEBUFFER,
+                                gl::COLOR_ATTACHMENT0,
+                                gl::TEXTURE_2D,
+                                target.render_texture,
+                                0,
+                            );
+                            if depth_stencil != 0 {
+                                (gl.framebuffer_renderbuffer)(
+                                    gl::FRAMEBUFFER,
+                                    gl::DEPTH_STENCIL_ATTACHMENT,
+                                    gl::RENDERBUFFER,
+                                    depth_stencil,
+                                );
+                            }
+                        }
+                        actual_samples = 0;
+                        actual_stencil_bits = 0;
+                        // SAFETY: the newly created render framebuffer is still bound
+                        // in the current compatible GLES context.
+                        let render_status = unsafe {
+                            let status = (gl.check_framebuffer_status)(gl::FRAMEBUFFER);
+                            (gl.get_integer_v)(gl::SAMPLES, &mut actual_samples);
+                            (gl.get_integer_v)(gl::STENCIL_BITS, &mut actual_stencil_bits);
+                            status
+                        };
+                        // SAFETY: querying the current context's error queue has no
+                        // additional pointer or object-lifetime requirements.
+                        let render_error = unsafe { (gl.get_error)() };
+                        if target.render_texture == 0
+                            || target.render_framebuffer == 0
+                            || render_status != gl::FRAMEBUFFER_COMPLETE
+                            || render_error != gl::NO_ERROR
+                            || actual_samples > 1
+                            || (needs_gles_stencil && actual_stencil_bits < 8)
+                        {
+                            warn!(
+                                texture = target.render_texture,
+                                framebuffer = target.render_framebuffer,
+                                status = render_status,
+                                error = format_args!("{render_error:#x}"),
+                                actual_samples,
+                                actual_stencil_bits,
+                                "Flutter offscreen output FBO creation failed"
+                            );
+                            let mut failed = vec![target];
+                            destroy_targets(gl, &display, &mut failed);
+                            destroy_targets(gl, &display, &mut targets);
+                            destroy_depth_stencils(gl, &mut depth_stencils);
+                            raw_render.unbind()?;
+                            return Err("a Flutter offscreen output framebuffer is incomplete".into());
+                        }
+                    } else {
+                        target.render_framebuffer = target.scanout_framebuffer;
+                    }
+                    if let Some(Some(transfer)) = pool.transfers.get(buffer_index) {
+                        transfers.insert(target.render_framebuffer, Arc::clone(transfer));
+                    }
+                    if let Some(composer) = &scene_composer {
+                        composer.add_target(
+                            target.render_framebuffer,
+                            render_dmabuf.unwrap_or(scanout_dmabuf),
+                        );
+                        // Direct frames draw into the transparent buffer beside
+                        // it; the view has them when every buffer has one.
+                        transparent &= pool
+                            .overlays
+                            .get(buffer_index)
+                            .copied()
+                            .flatten()
+                            .is_some_and(|overlay| {
+                                composer.add_overlay(target.render_framebuffer, overlay)
+                            });
+                    }
+                    targets.push(target);
                 }
-                if let Some(Some(transfer)) = pool.transfers.get(buffer_index) {
-                    transfers.insert(target.render_framebuffer, Arc::clone(transfer));
-                }
-                if let Some(composer) = &scene_composer {
-                    composer.add_target(
-                        target.render_framebuffer,
-                        render_dmabuf.unwrap_or(scanout_dmabuf),
+                if scene_composer.is_some() {
+                    denial_stagecraft::plane_candidates::transparent(
+                        pool.render_view_id.get(),
+                        transparent,
                     );
-                    // Direct frames draw into the transparent buffer beside
-                    // it; the view has them when every buffer has one.
-                    transparent &= pool
-                        .overlays
-                        .get(buffer_index)
-                        .copied()
-                        .flatten()
-                        .is_some_and(|overlay| {
-                            composer.add_overlay(target.render_framebuffer, overlay)
-                        });
                 }
-                targets.push(target);
+                let framebuffers = targets[target_start..]
+                    .iter()
+                    .map(|target| target.render_framebuffer)
+                    .collect::<Vec<_>>();
+                if let Some(composer) = &scene_composer
+                    && let Some(copyable) = composer.targets_copyable(framebuffers.iter().copied())
+                {
+                    composer_view_info.insert(
+                        pool.render_view_id.get(),
+                        ((pool.size.width, pool.size.height), copyable),
+                    );
+                }
+                broker_descriptors.push((
+                    pool.output_id,
+                    pool.render_view_id,
+                    pool.configuration_generation,
+                    pool.size,
+                    pool.initial_scanout,
+                    framebuffers,
+                ));
             }
-            if scene_composer.is_some() {
-                denial_stagecraft::plane_candidates::transparent(
-                    pool.render_view_id.get(),
-                    transparent,
-                );
+            let eager_shader_blit =
+                scene_composer.is_none() || targets.iter().any(|target| target.needs_blit());
+            shader_blit = if eager_shader_blit {
+                match create_shader_blit(gl) {
+                    Ok(pipeline) => Some(pipeline),
+                    Err(error) => {
+                        destroy_targets(gl, &display, &mut targets);
+                        destroy_depth_stencils(gl, &mut depth_stencils);
+                        raw_render.unbind()?;
+                        return Err(error);
+                    }
+                }
+            } else {
+                None
+            };
+            // SAFETY: zero is the default GLES object and the context is current.
+            unsafe {
+                (gl.use_program)(0);
+                (gl.bind_framebuffer)(gl::FRAMEBUFFER, 0);
+                (gl.bind_texture)(gl::TEXTURE_2D, 0);
+                (gl.bind_renderbuffer)(gl::RENDERBUFFER, 0);
             }
-            let framebuffers = targets[target_start..]
-                .iter()
-                .map(|target| target.render_framebuffer)
-                .collect::<Vec<_>>();
-            broker_descriptors.push((
-                pool.output_id,
-                pool.render_view_id,
-                pool.configuration_generation,
-                pool.size,
-                pool.initial_scanout,
-                framebuffers,
-            ));
-        }
-        let mut shader_blit = match create_shader_blit(gl) {
-            Ok(pipeline) => Some(pipeline),
-            Err(error) => {
+            raw_render.unbind()?;
+
+            if targets.len() < 3 {
+                // SAFETY: Flutter does not own this context yet.
+                unsafe { raw_render.make_current()? };
+                destroy_shader_blit(gl, &mut shader_blit);
                 destroy_targets(gl, &display, &mut targets);
                 destroy_depth_stencils(gl, &mut depth_stencils);
-                render_context.unbind()?;
-                return Err(error);
+                raw_render.unbind()?;
+                return Err("Flutter presentation needs physical output buffer pools".into());
             }
-        };
-        // SAFETY: zero is the default GLES object and the context is current.
-        unsafe {
-            (gl.use_program)(0);
-            (gl.bind_framebuffer)(gl::FRAMEBUFFER, 0);
-            (gl.bind_texture)(gl::TEXTURE_2D, 0);
-            (gl.bind_renderbuffer)(gl::RENDERBUFFER, 0);
-        }
-        render_context.unbind()?;
-
-        if targets.len() < 3 {
-            // SAFETY: Flutter does not own this context yet.
-            unsafe { render_context.make_current()? };
-            destroy_shader_blit(gl, &mut shader_blit);
-            destroy_targets(gl, &display, &mut targets);
-            destroy_depth_stencils(gl, &mut depth_stencils);
-            render_context.unbind()?;
-            return Err("Flutter presentation needs physical output buffer pools".into());
         }
         let broker = match OutputBufferBroker::new(broker_descriptors.iter().map(
             |(output_id, render_view_id, configuration_generation, size, initial, framebuffers)| {
@@ -616,25 +796,39 @@ impl FlutterGlHandler {
         )) {
             Ok(broker) => broker,
             Err(error) => {
-                // Keep the constructor's new validation path leak-free: GL
-                // targets do not own automatic destructors.
-                // SAFETY: target construction has finished, the render
-                // context is unbound, and Flutter does not own it yet.
-                unsafe { render_context.make_current()? };
-                destroy_shader_blit(gl, &mut shader_blit);
-                destroy_targets(gl, &display, &mut targets);
-                destroy_depth_stencils(gl, &mut depth_stencils);
-                render_context.unbind()?;
+                if let Some(gl) = gl_slot.get().copied()
+                    && let Some(raw_render) = render_context.get()
+                {
+                    // Keep the constructor's new validation path leak-free: GL
+                    // targets do not own automatic destructors.
+                    // SAFETY: target construction has finished, the render
+                    // context is unbound, and Flutter does not own it yet.
+                    unsafe { raw_render.make_current()? };
+                    destroy_shader_blit(gl, &mut shader_blit);
+                    destroy_targets(gl, &display, &mut targets);
+                    destroy_depth_stencils(gl, &mut depth_stencils);
+                    raw_render.unbind()?;
+                } else if let Some(composer) = &scene_composer {
+                    composer.shutdown_vulkan();
+                }
                 return Err(error.into());
             }
         };
-        info!(
-            outputs = broker.pools.len(),
-            buffers = targets.len(),
-            offscreen_blit,
-            render_modifier = ?offscreen_blit.then_some(Modifier::Linear),
-            "imported native output pools into Flutter EGL context"
-        );
+        if zero_egl_vulkan {
+            info!(
+                outputs = broker.pools.len(),
+                buffers = targets.len(),
+                "registered native output pools with Stagecraft Vulkan (zero EGL contexts created)"
+            );
+        } else {
+            info!(
+                outputs = broker.pools.len(),
+                buffers = targets.len(),
+                offscreen_blit,
+                render_modifier = ?offscreen_blit.then_some(Modifier::Linear),
+                "imported native output pools into Flutter EGL context"
+            );
+        }
         let render_audit = render_audit_active.then(|| {
             info!(
                 target: "deniald::render_audit",
@@ -646,24 +840,55 @@ impl FlutterGlHandler {
             Mutex::new(RenderDamageAudit::new())
         });
 
-        // Capability probing happens before Flutter owns this context. Later
-        // composition uses this same raster context and its reader fences.
-        unsafe { render_context.make_current()? };
-        let mut native_clients = NativeClientState::new(&render_context, gl, &display);
-        if let Err(error) = render_context.unbind() {
-            native_clients.destroy();
-            return Err(error.into());
-        }
+        // Capability probing happens before Flutter owns this context in pure
+        // GLES mode. Under Stagecraft Vulkan, NativeWindowGl and its render-node
+        // pool initialize lazily only if a GLES fallback merge is requested.
+        let native_clients = if scene_composer.is_some() {
+            NativeClientState::deferred()
+        } else {
+            let gl = *gl_slot.get().expect("pure GLES loaded GlApi");
+            let raw_render = render_context
+                .get()
+                .expect("pure GLES created render_context");
+            // SAFETY: Flutter does not own this context yet.
+            unsafe { raw_render.make_current()? };
+            let mut native_clients = NativeClientState::new(raw_render, gl, &display);
+            if let Err(error) = raw_render.unbind() {
+                native_clients.destroy();
+                return Err(error.into());
+            }
+            native_clients
+        };
+        let target_info = targets
+            .iter()
+            .map(|target| GlTargetInfo {
+                output_id: target.output_id,
+                render_view_id: target.render_view_id,
+                configuration_generation: target.configuration_generation,
+                size: target.size,
+                buffer_index: target.buffer_index,
+                render_framebuffer: target.render_framebuffer,
+                gl_format: target.gl_format,
+                needs_blit: target.needs_blit(),
+                has_transfer: transfers.contains_key(&target.render_framebuffer),
+            })
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+        let composer_layered = scene_composer
+            .as_ref()
+            .is_some_and(composer_supports_layered);
         Ok(Arc::new(Self {
             render_context: Mutex::new(ContextBinding::new(render_context)),
             resource_context: Mutex::new(ContextBinding::new(resource_context)),
             display,
-            gl,
+            gl: gl_slot,
+            target_info,
             targets: Mutex::new(targets),
             transfers,
             completion_owner: Mutex::new(Weak::new()),
             shader_blit: Mutex::new(shader_blit),
             external_shader_blit: Mutex::new(None),
+            convert_fbo: Mutex::new(0),
             texture_apps: Mutex::new(HashMap::new()),
             window_grades: Mutex::new(WindowGrades::default()),
             depth_stencils: Mutex::new(depth_stencils),
@@ -671,7 +896,10 @@ impl FlutterGlHandler {
             pending_output_presentation: Mutex::new(None),
             gpu_deadline_hints: gpu_deadline::GpuDeadlineHints::default(),
             external_texture_sources: Mutex::new(HashMap::new()),
+            sampled_queued_textures: Mutex::new(Vec::new()),
+            has_sampled_queued_textures: AtomicBool::new(false),
             native_clients: Mutex::new(native_clients),
+            cursor_placed: AtomicBool::new(false),
             native_fallback_pending: AtomicBool::new(false),
             raster_sampled_buffers: Mutex::new(Vec::new()),
             raster_sampled_feedback: Mutex::new(Vec::new()),
@@ -697,28 +925,69 @@ impl FlutterGlHandler {
             platform_task_budget: Arc::new(PlatformTaskBudget::default()),
             platform_tasks: CoalescedInbox::with_capacity(INITIAL_PLATFORM_TASK_BATCH_CAPACITY),
             ready_frames: Mutex::new(VecDeque::with_capacity(8)),
+            completed_noop_renders: Mutex::new(Vec::new()),
             frame_ready_wakeup: CoalescedWakeup::default(),
             queue_overflow_wakeup: CoalescedWakeup::default(),
             render_audit,
             gpu_timing: gpu_timing.map(Mutex::new),
             events,
             generation,
+            scan_vm_service_uri: false,
             desktop_size,
             producer: ProducerArbiter::new(),
             shutdown_started: AtomicBool::new(false),
             scene_composer,
+            composer_layered,
+            composer_view_info,
+            composer_stage_slots: Mutex::new(HashMap::new()),
             scene_changes: Mutex::new(Vec::new()),
+            retained_color_states: Mutex::new(HashMap::new()),
         }))
+    }
+
+    pub(super) fn target_info(&self, render_framebuffer: u32) -> Option<&GlTargetInfo> {
+        self.target_info
+            .iter()
+            .find(|target| target.render_framebuffer == render_framebuffer)
+    }
+
+    /// Imports lazily allocated transparent overlay buffers for one output
+    /// into Stagecraft's `SceneComposer` and publishes transparency readiness.
+    pub(in crate::flutter_runtime) fn register_output_overlays(
+        &self,
+        output_id: OutputId,
+        render_view_id: RenderViewId,
+        overlays: &[&Dmabuf],
+    ) -> bool {
+        let Some(composer) = &self.scene_composer else {
+            return false;
+        };
+        let mut matched = 0usize;
+        let mut all_ok = true;
+        for target in self
+            .target_info
+            .iter()
+            .filter(|target| target.output_id == output_id && target.render_view_id == render_view_id)
+        {
+            matched += 1;
+            all_ok &= overlays
+                .get(target.buffer_index)
+                .is_some_and(|dmabuf| composer.add_overlay(target.render_framebuffer, dmabuf));
+        }
+        let transparent = matched > 0 && all_ok;
+        denial_stagecraft::plane_candidates::transparent(render_view_id.get(), transparent);
+        transparent
     }
 
     /// Raster thread, after an output view's draw.
     pub(in crate::flutter_runtime) fn record_scene_change(&self, view_id: i64, changed: bool) {
-        if changed {
-            lock(&self.scene_changes).push((view_id, Instant::now()));
-        }
+        lock(&self.scene_changes).push((view_id, changed, Instant::now()));
     }
 
-    pub(in crate::flutter_runtime) fn take_scene_changes(&self, into: &mut Vec<(i64, Instant)>) {
+    pub(in crate::flutter_runtime) fn take_scene_changes(
+        &self,
+        into: &mut Vec<(i64, bool, Instant)>,
+    ) {
         into.append(&mut lock(&self.scene_changes));
     }
 
@@ -733,8 +1002,33 @@ impl FlutterGlHandler {
         frames.remove(index)
     }
 
+    pub(in crate::flutter_runtime) fn take_noop_renders(
+        &self,
+        mut complete: impl FnMut(OutputId, u64),
+    ) {
+        let completed = {
+            let mut queue = lock(&self.completed_noop_renders);
+            if queue.is_empty() {
+                return;
+            }
+            std::mem::take(&mut *queue)
+        };
+        for (output, dirty_serial) in completed {
+            complete(output, dirty_serial);
+        }
+    }
+
     pub(in crate::flutter_runtime) fn has_ready_frames(&self) -> bool {
-        !lock(&self.ready_frames).is_empty()
+        !lock(&self.ready_frames).is_empty() || !lock(&self.completed_noop_renders).is_empty()
+    }
+
+    pub(in crate::flutter_runtime) fn has_ready_frame_for(&self, output: OutputId) -> bool {
+        lock(&self.ready_frames)
+            .iter()
+            .any(|frame| frame.output_id == output)
+            || lock(&self.completed_noop_renders)
+                .iter()
+                .any(|(candidate, _)| *candidate == output)
     }
 
     pub(in crate::flutter_runtime) fn publish_output(
@@ -875,7 +1169,10 @@ impl FlutterGlHandler {
         for texture_id in texture_ids {
             if let Some(slot) = sources.get_mut(texture_id) {
                 slot.advance(output_interval);
-                if slot.has_queued() {
+                // Sample-gated slots are staged when the raster thread actually
+                // samples `current`, preventing hidden textures from re-dirtying
+                // outputs on every tick.
+                if slot.has_queued() && !slot.waiting_for_sample() {
                     deferred.push(*texture_id);
                 }
             }
@@ -891,30 +1188,50 @@ impl FlutterGlHandler {
         &self,
         texture_ids: &[i64],
     ) -> Vec<(i64, Vec<[f64; 4]>)> {
+        if texture_ids.is_empty() {
+            return Vec::new();
+        }
         let windows = self.native_window_plans(texture_ids);
         let mut sources = lock(&self.external_texture_sources);
+        if !windows.iter().any(|(_, plan)| plan.is_some()) {
+            let mut damage = Vec::new();
+            for &texture_id in texture_ids {
+                if let Some(slot) = sources.get_mut(&texture_id) {
+                    let has_canvas = slot.canvas_size().is_some();
+                    let _ = slot.take_layer_change();
+                    if let Some(rects) = slot.take_unit_damage()
+                        && has_canvas
+                    {
+                        damage.push((texture_id, rects));
+                    }
+                }
+            }
+            return damage;
+        }
         // Per input texture: its unit rects and canvas size, None if whole.
-        let mut taken = HashMap::new();
+        let mut taken = HashMap::with_capacity(texture_ids.len());
         let mut moved = Vec::new();
-        for texture_id in texture_ids {
-            if let Some(slot) = sources.get_mut(texture_id) {
+        for &texture_id in texture_ids {
+            if let Some(slot) = sources.get_mut(&texture_id) {
                 let canvas = slot.canvas_size();
                 // A layer placed anew changed more than its new rect.
                 if slot.take_layer_change() {
-                    moved.push(*texture_id);
+                    moved.push(texture_id);
                 }
-                taken.insert(*texture_id, slot.take_unit_damage().zip(canvas));
+                taken.insert(texture_id, slot.take_unit_damage().zip(canvas));
             }
         }
-        let mut damage = taken
-            .iter()
-            .filter_map(|(texture_id, taken)| Some((*texture_id, taken.as_ref()?.0.clone())))
-            .collect::<Vec<_>>();
+        let mut damage = Vec::with_capacity(taken.len() + windows.len());
         for (texture_id, plan) in windows {
             let Some(plan) = plan else {
                 continue;
             };
             if let Some(rects) = Self::native_window_damage(&plan, &taken, &moved, &sources) {
+                damage.push((texture_id, rects));
+            }
+        }
+        for (texture_id, entry) in taken {
+            if let Some((rects, _)) = entry {
                 damage.push((texture_id, rects));
             }
         }
@@ -944,22 +1261,159 @@ impl FlutterGlHandler {
             .clone()
     }
 
+    pub(in crate::flutter_runtime) fn capture_direct_bypass_baseline(
+        &self,
+        direct: &denial_stagecraft::plane_candidates::Direct,
+        metadata_revision: u64,
+    ) -> Option<DirectBypassBaseline> {
+        // Only pure direct scanout or a deterministic transparent overlay that
+        // does not depend on the cover's pixels can bypass Flutter.
+        if direct.overlay.is_some() && (!direct.transparent || direct.key.is_none()) {
+            return None;
+        }
+        if direct.buffer.dmabuf.y_inverted() {
+            return None;
+        }
+        let guard = direct.buffer.guard.as_ref()?;
+        if guard.owned_native().is_some() {
+            return None;
+        }
+        let latch = guard.latch();
+        let matched = {
+            let sources = lock(&self.external_texture_sources);
+            let mut found = None;
+            for (&texture_id, slot) in sources.iter() {
+                let Some((source, presentation, layer)) =
+                    slot.match_direct_source(&direct.buffer.dmabuf, latch)
+                else {
+                    continue;
+                };
+                if found.is_some() {
+                    // Require a unique owning texture slot.
+                    return None;
+                }
+                found = Some((texture_id, source.clone(), presentation, layer));
+            }
+            found?
+        };
+        let (texture_id, source, presentation, layer) = matched;
+        if self.composer_grade(texture_id, &source).is_some() {
+            return None;
+        }
+        let mut dependents = vec![texture_id];
+        self.expand_native_texture_changes(&mut dependents);
+        let merged_texture_id = match dependents.as_slice() {
+            [single] if *single == texture_id => None,
+            [first, second] if *first == texture_id => Some(*second),
+            _ => return None,
+        };
+        let ExternalTextureSource::Dmabuf {
+            dmabuf,
+            color,
+            opaque,
+            ..
+        } = source
+        else {
+            return None;
+        };
+        Some(DirectBypassBaseline {
+            texture_id,
+            merged_texture_id,
+            metadata_revision,
+            format: AllocatorBuffer::format(&dmabuf),
+            size: (dmabuf.width(), dmabuf.height()),
+            presentation,
+            layer,
+            color,
+            opaque,
+            desktop_lut_generation: crate::output_color::desktop_lut_generation(),
+            desktop_look_present: crate::output_color::desktop_look_present(),
+            correction_enabled: crate::output_color::correction_enabled(),
+            hdr_generation: crate::output_color::hdr_generation(),
+            scene_encoding: crate::output_color::scene_encoding(),
+        })
+    }
+
+    pub(in crate::flutter_runtime) fn try_consume_direct_bypass(
+        &self,
+        baseline: &DirectBypassBaseline,
+        output_interval: Duration,
+    ) -> Option<DirectBypassCandidate> {
+        if !baseline.color_state_unchanged() || self.app_look(baseline.texture_id).is_some() {
+            return None;
+        }
+        let mut dependents = vec![baseline.texture_id];
+        self.expand_native_texture_changes(&mut dependents);
+        let dependents_match = match (baseline.merged_texture_id, dependents.as_slice()) {
+            (None, [single]) => *single == baseline.texture_id,
+            (Some(merged), [first, second]) => {
+                *first == baseline.texture_id
+                    && *second == merged
+                    && self.uses_native_window_texture(merged)
+            }
+            _ => false,
+        };
+        if !dependents_match {
+            return None;
+        }
+        let (candidate, more_queued) = {
+            let mut sources = lock(&self.external_texture_sources);
+            sources
+                .get_mut(&baseline.texture_id)?
+                .try_consume_bypass(baseline, output_interval)?
+        };
+        if more_queued {
+            self.note_sampled_queued_textures([baseline.texture_id]);
+        }
+        Some(candidate)
+    }
+
     pub(in crate::flutter_runtime) fn mark_external_texture_sampled(
         &self,
         texture_id: i64,
         generation: u64,
     ) {
-        let mut sources = lock(&self.external_texture_sources);
-        let Some(slot) = sources.get_mut(&texture_id) else {
-            return;
+        let woke = {
+            let mut sources = lock(&self.external_texture_sources);
+            sources
+                .get_mut(&texture_id)
+                .is_some_and(|slot| slot.mark_sampled(generation))
         };
-        if slot
-            .current
-            .as_ref()
-            .is_some_and(|source| source.generation() == generation)
-        {
-            slot.current_sampled = true;
+        if woke {
+            self.note_sampled_queued_textures([texture_id]);
         }
+    }
+
+    pub(super) fn note_sampled_queued_textures(
+        &self,
+        texture_ids: impl IntoIterator<Item = i64>,
+    ) {
+        let mut iter = texture_ids.into_iter().peekable();
+        if iter.peek().is_none() {
+            return;
+        }
+        let mut queued = lock(&self.sampled_queued_textures);
+        for texture_id in iter {
+            if !queued.contains(&texture_id) {
+                queued.push(texture_id);
+            }
+        }
+        self.has_sampled_queued_textures
+            .store(true, Ordering::Release);
+    }
+
+    pub(in crate::flutter_runtime) fn has_sampled_queued_textures(&self) -> bool {
+        self.has_sampled_queued_textures.load(Ordering::Acquire)
+    }
+
+    pub(in crate::flutter_runtime) fn take_sampled_queued_textures(&self, out: &mut Vec<i64>) {
+        if !self.has_sampled_queued_textures.load(Ordering::Acquire) {
+            return;
+        }
+        let mut queued = lock(&self.sampled_queued_textures);
+        out.append(&mut *queued);
+        self.has_sampled_queued_textures
+            .store(false, Ordering::Release);
     }
 
     fn record_sampled_feedback(&self, feedback: Option<crate::surface_feedback::SurfaceFeedback>) {
@@ -1068,6 +1522,14 @@ impl FlutterGlHandler {
     pub(in crate::flutter_runtime) fn remove_external_texture_source(&self, texture_id: i64) {
         self.remove_native_window(texture_id);
         lock(&self.external_texture_sources).remove(&texture_id);
+        if self.has_sampled_queued_textures.load(Ordering::Acquire) {
+            let mut queued = lock(&self.sampled_queued_textures);
+            queued.retain(|&id| id != texture_id);
+            if queued.is_empty() {
+                self.has_sampled_queued_textures
+                    .store(false, Ordering::Release);
+            }
+        }
         let retired_dmabufs = lock(&self.dmabuf_texture_cache).remove(&texture_id);
         let retired_shm =
             lock(&self.shm_texture_cache).remove_where(|(owner, _)| *owner == texture_id);
@@ -1217,47 +1679,51 @@ impl FlutterGlHandler {
         &self,
         buffers: Vec<Weak<LeasedBuffer>>,
     ) {
-        let mut render_context = lock(&self.render_context);
-        let bound = !render_context.context.is_current();
-        if bound && !render_context.make_current() {
-            // The engine images keep their buffers until Flutter retires them.
-            return;
-        }
         let holds = buffers
             .iter()
             .filter_map(Weak::upgrade)
             .filter_map(|leased| lock(&leased).take())
             .collect::<Vec<_>>();
-        if !holds.is_empty() {
-            // Composer frames sampled them too.
-            self.gles_catch_up_on(render_context.context.display());
-            let fence = match EGLFence::create(render_context.context.display()) {
-                Ok(fence) => {
-                    // SAFETY: the render context is current on this thread.
-                    unsafe { (self.gl.flush)() };
-                    fence
-                        .export()
-                        .inspect_err(
-                            |error| warn!(%error, "unregistered texture fence export failed"),
-                        )
-                        .ok()
-                }
-                Err(error) => {
-                    warn!(%error, "unregistered texture fence creation failed");
-                    None
-                }
-            };
-            if fence.is_none() {
-                self.gles_finish();
-            }
-            self.publish_sampled_buffer_release(
-                fence,
-                Some(SampledBufferHoldBatch {
-                    holds: Some(holds),
-                    pool: Arc::downgrade(&self.sampled_buffer_batch_pool),
-                }),
-            );
+        if holds.is_empty() {
+            return;
         }
+        let mut render_context = lock(&self.render_context);
+        let bound = !render_context.is_current();
+        if bound && !render_context.make_current() {
+            // The engine images keep their buffers until Flutter retires them.
+            return;
+        }
+        let gl = self.ensure_gl().ok();
+        // Composer frames sampled them too.
+        self.gles_catch_up_on(render_context.display());
+        let fence = match (gl, EGLFence::create(render_context.display())) {
+            (Some(gl), Ok(fence)) => {
+                // SAFETY: the render context is current on this thread.
+                unsafe { (gl.flush)() };
+                fence
+                    .export()
+                    .inspect_err(|error| warn!(%error, "unregistered texture fence export failed"))
+                    .ok()
+            }
+            (None, _) => {
+                warn!("could not load GLES procs for unregistered texture fence");
+                None
+            }
+            (_, Err(error)) => {
+                warn!(%error, "unregistered texture fence creation failed");
+                None
+            }
+        };
+        if fence.is_none() {
+            self.gles_finish();
+        }
+        self.publish_sampled_buffer_release(
+            fence,
+            Some(SampledBufferHoldBatch {
+                holds: Some(holds),
+                pool: Arc::downgrade(&self.sampled_buffer_batch_pool),
+            }),
+        );
         if bound {
             render_context.clear_current();
         }
@@ -1286,7 +1752,7 @@ impl FlutterGlHandler {
     }
 
     pub(in crate::flutter_runtime) fn try_request_frame(&self) -> bool {
-        self.producer.try_request(Instant::now())
+        self.producer.try_request()
     }
 
     pub(in crate::flutter_runtime) fn cancel_requested_frame(&self) {
@@ -1370,38 +1836,50 @@ impl FlutterGlHandler {
         render_framebuffer: u32,
         repainted: &[sys::FlutterRect],
     ) -> Option<ScanoutArea> {
-        let target = lock(&self.targets)
-            .iter()
-            .find(|target| target.render_framebuffer == render_framebuffer)
-            .copied();
-        let Some(target) = target else {
+        let Some(info) = self.target_info(render_framebuffer) else {
             error!(
                 framebuffer = render_framebuffer,
                 "Flutter presented an unknown physical-output target"
             );
             return None;
         };
-        let mut region = DamageRegion::empty(target.size.width, target.size.height);
+        let mut region = DamageRegion::empty(info.size.width, info.size.height);
         region.replace_from_flutter(repainted);
         let mut rects = [[0; 4]; MAX_DAMAGE_RECTS];
         let count = region.write_pixel_rects(&mut rects);
-        if !target.needs_blit() {
+        if !info.needs_blit {
             // KMS shows the scene target itself: what the frame repainted.
             return Some((!region.is_full()).then(|| rects[..count].to_vec()));
         }
         // The copy reads what the composer drew.
         self.gles_catch_up();
+        let gl = match self.ensure_gl() {
+            Ok(gl) => gl,
+            Err(error) => {
+                error!(%error, "could not load GLES procs for scanout copy");
+                return None;
+            }
+        };
 
         let mut shader_blit_slot = lock(&self.shader_blit);
-        let Some(shader_blit) = shader_blit_slot.as_mut() else {
-            error!("offscreen Flutter target has no shader-copy pipeline");
-            return None;
-        };
+        if shader_blit_slot.is_none() {
+            match create_shader_blit(gl) {
+                Ok(pipeline) => *shader_blit_slot = Some(pipeline),
+                Err(error) => {
+                    drop(shader_blit_slot);
+                    error!(%error, "could not create offscreen Flutter shader-copy pipeline");
+                    return None;
+                }
+            }
+        }
+        let shader_blit = shader_blit_slot
+            .as_mut()
+            .expect("shader_blit initialized above");
         let look_generation = crate::output_color::desktop_lut_generation();
         if shader_blit.look_generation != look_generation {
             let lut = crate::output_color::desktop_lut();
             let texels = lut.as_deref().map(|lut| (lut.texels.as_slice(), lut.size));
-            if let Err(error) = replace_desktop_look(self.gl, shader_blit, texels, look_generation)
+            if let Err(error) = replace_desktop_look(gl, shader_blit, texels, look_generation)
             {
                 error!(
                     error = format_args!("{error:#x}"),
@@ -1412,6 +1890,18 @@ impl FlutterGlHandler {
         let shader_blit = *shader_blit;
         drop(shader_blit_slot);
 
+        let mut targets = lock(&self.targets);
+        let Some(target) = targets
+            .iter_mut()
+            .find(|target| target.render_framebuffer == render_framebuffer)
+        else {
+            drop(targets);
+            error!(
+                framebuffer = render_framebuffer,
+                "Flutter presented an unknown physical-output target"
+            );
+            return None;
+        };
         // The switch compares a display with and without correction; a PQ
         // display always needs its BT.2020 matrix.
         let gamut = target
@@ -1424,30 +1914,44 @@ impl FlutterGlHandler {
         };
         // The rest of the scanout buffer still shows its scene target unless
         // the buffer is new or the color state moved since its last copy.
-        let same_state = lock(&self.targets)
-            .iter_mut()
-            .find(|target| target.render_framebuffer == render_framebuffer)
-            .is_some_and(|target| target.copied.replace(state) == Some(state));
+        let same_state = target.copied.replace(state) == Some(state);
+        let target = *target;
+        drop(targets);
         let area = (same_state && !region.is_full()).then(|| &rects[..count]);
         if area.is_some_and(<[_]>::is_empty) {
             return Some(Some(Vec::new()));
         }
 
-        if let Err(error) = copy_to_scanout(
-            self.gl,
-            target.render_texture,
-            target.scanout_framebuffer,
-            target.size,
-            shader_blit,
-            CopyColor {
-                look: shader_blit.look_texture,
-                alpha: 0,
-                convert: None,
-                gamut,
-                pq_white: target.pq_white,
-            },
-            area,
-        ) {
+        let color = CopyColor {
+            look: shader_blit.look_texture,
+            alpha: 0,
+            convert: None,
+            gamut,
+            pq_white: target.pq_white,
+        };
+        let copied = if self.scene_composer.is_none() {
+            copy_to_scanout(
+                gl,
+                target.render_texture,
+                target.scanout_framebuffer,
+                target.size,
+                shader_blit,
+                color,
+                area,
+            )
+        } else {
+            super::super::gl_resources::copy_to_scanout_with_state(
+                gl,
+                target.render_texture,
+                target.scanout_framebuffer,
+                target.size,
+                shader_blit,
+                color,
+                area,
+                false,
+            )
+        };
+        if let Err(error) = copied {
             // The buffer may hold part of this copy.
             if let Some(target) = lock(&self.targets)
                 .iter_mut()
@@ -1505,8 +2009,10 @@ impl FlutterGlHandler {
         let alpha = color.map_or_else(Default::default, |color| color.alpha);
         let mut grades = lock(&self.window_grades);
         if look.is_none() && transform.is_none() && alpha == Default::default() {
-            if grades.graded.remove(&prepared.texture_id).is_some() {
-                grades.prune_looks(self.gl);
+            if grades.graded.remove(&prepared.texture_id).is_some()
+                && let Some(gl) = self.loaded_gl()
+            {
+                grades.prune_looks(gl);
             }
             return prepared;
         }
@@ -1553,9 +2059,10 @@ impl FlutterGlHandler {
         prepared: &PreparedExternalTexture,
         grade: Grade,
     ) -> Result<Arc<CachedTextureBinding>, u32> {
-        let shader_blit = (*lock(&self.shader_blit)).ok_or(gl::INVALID_OPERATION)?;
+        let gl = self.ensure_gl().map_err(|_| gl::INVALID_OPERATION)?;
+        let shader_blit = self.ensure_shader_blit()?;
         let look_texture = match &grade.look {
-            Some(look) => grades.look_texture(self.gl, look)?,
+            Some(look) => grades.look_texture(gl, look)?,
             None => 0,
         };
         let size = (prepared.width, prepared.height);
@@ -1603,7 +2110,7 @@ impl FlutterGlHandler {
                 spares,
             },
         );
-        grades.prune_looks(self.gl);
+        grades.prune_looks(gl);
         Ok(target)
     }
 
@@ -1619,48 +2126,88 @@ impl FlutterGlHandler {
         shader_blit: ShaderBlit,
         color: CopyColor,
     ) -> Result<(), u32> {
+        let gl = self.ensure_gl().map_err(|_| gl::INVALID_OPERATION)?;
         let shader_blit = if external {
             self.external_shader_blit()?
         } else {
             shader_blit
         };
+        let preserve_gl_state = self.scene_composer.is_none();
+        let mut fbo = lock(&self.convert_fbo);
         let mut previous_framebuffer = 0;
-        let mut framebuffer = 0;
         // SAFETY: the caller keeps the render context current; the target
         // texture belongs to it.
-        let status = unsafe {
-            (self.gl.get_integer_v)(gl::DRAW_FRAMEBUFFER_BINDING, &mut previous_framebuffer);
-            (self.gl.gen_framebuffers)(1, &mut framebuffer);
-            (self.gl.bind_framebuffer)(gl::DRAW_FRAMEBUFFER, framebuffer);
-            (self.gl.framebuffer_texture_2d)(
+        unsafe {
+            if preserve_gl_state {
+                (gl.get_integer_v)(gl::DRAW_FRAMEBUFFER_BINDING, &mut previous_framebuffer);
+            }
+            if *fbo == 0 {
+                (gl.gen_framebuffers)(1, &mut *fbo);
+                if *fbo == 0 {
+                    return Err(gl::OUT_OF_MEMORY);
+                }
+            }
+            let framebuffer = *fbo;
+            (gl.bind_framebuffer)(gl::DRAW_FRAMEBUFFER, framebuffer);
+            (gl.framebuffer_texture_2d)(
                 gl::DRAW_FRAMEBUFFER,
                 gl::COLOR_ATTACHMENT0,
                 gl::TEXTURE_2D,
                 target,
                 0,
             );
-            let status = (self.gl.check_framebuffer_status)(gl::DRAW_FRAMEBUFFER);
-            (self.gl.bind_framebuffer)(gl::DRAW_FRAMEBUFFER, previous_framebuffer as u32);
-            status
-        };
-        let copied = if status == gl::FRAMEBUFFER_COMPLETE {
-            copy_to_scanout(self.gl, source, framebuffer, size, shader_blit, color, None)
-        } else {
-            Err(status)
-        };
-        // SAFETY: the framebuffer was created above in the current context.
-        unsafe { (self.gl.delete_framebuffers)(1, &framebuffer) };
+        }
+        let copied = super::super::gl_resources::copy_to_bound_framebuffer(
+            gl,
+            source,
+            size,
+            shader_blit,
+            color,
+            None,
+            preserve_gl_state,
+        );
+        // `convert_fbo` remains the draw binding. Detach `target` so the
+        // scratch FBO never pins recycled or deleted textures, then restore
+        // the caller's framebuffer (or 0 when no GLES shell state is saved).
+        // SAFETY: the render context remains current and `*fbo` is live.
+        unsafe {
+            (gl.framebuffer_texture_2d)(
+                gl::DRAW_FRAMEBUFFER,
+                gl::COLOR_ATTACHMENT0,
+                gl::TEXTURE_2D,
+                0,
+                0,
+            );
+            (gl.bind_framebuffer)(gl::DRAW_FRAMEBUFFER, previous_framebuffer as u32);
+        }
         copied
+    }
+
+    /// The copy program for 2D textures. The render context is current.
+    pub(super) fn ensure_shader_blit(&self) -> Result<ShaderBlit, u32> {
+        let gl = self.ensure_gl().map_err(|_| gl::INVALID_OPERATION)?;
+        let mut slot = lock(&self.shader_blit);
+        if let Some(shader_blit) = *slot {
+            return Ok(shader_blit);
+        }
+        match create_shader_blit(gl) {
+            Ok(shader_blit) => Ok(*slot.insert(shader_blit)),
+            Err(error) => {
+                warn!(%error, "could not make the copy program for 2D textures");
+                Err(gl::INVALID_OPERATION)
+            }
+        }
     }
 
     /// The copy program for external textures. The render context is
     /// current.
     fn external_shader_blit(&self) -> Result<ShaderBlit, u32> {
+        let gl = self.ensure_gl().map_err(|_| gl::INVALID_OPERATION)?;
         let mut slot = lock(&self.external_shader_blit);
         if let Some(shader_blit) = *slot {
             return Ok(shader_blit);
         }
-        match create_external_shader_blit(self.gl) {
+        match create_external_shader_blit(gl) {
             Ok(shader_blit) => Ok(*slot.insert(shader_blit)),
             Err(error) => {
                 warn!(%error, "could not make the copy program for external textures");
@@ -1674,6 +2221,7 @@ impl FlutterGlHandler {
         size: PixelSize,
         float: bool,
     ) -> Result<Arc<CachedTextureBinding>, u32> {
+        let gl = self.ensure_gl().map_err(|_| gl::INVALID_OPERATION)?;
         let (internal_format, kind) = if float {
             (gl::RGBA16F, gl::HALF_FLOAT)
         } else {
@@ -1687,18 +2235,18 @@ impl FlutterGlHandler {
         let mut previous_texture = 0;
         // SAFETY: the render context is current; no pixels are read.
         let error = unsafe {
-            (self.gl.get_integer_v)(gl::TEXTURE_BINDING_2D, &mut previous_texture);
-            (self.gl.gen_textures)(1, &mut texture);
-            (self.gl.bind_texture)(gl::TEXTURE_2D, texture);
+            (gl.get_integer_v)(gl::TEXTURE_BINDING_2D, &mut previous_texture);
+            (gl.gen_textures)(1, &mut texture);
+            (gl.bind_texture)(gl::TEXTURE_2D, texture);
             for (name, value) in [
                 (gl::TEXTURE_MIN_FILTER, gl::LINEAR),
                 (gl::TEXTURE_MAG_FILTER, gl::LINEAR),
                 (gl::TEXTURE_WRAP_S, gl::CLAMP_TO_EDGE),
                 (gl::TEXTURE_WRAP_T, gl::CLAMP_TO_EDGE),
             ] {
-                (self.gl.tex_parameter_i)(gl::TEXTURE_2D, name, value as i32);
+                (gl.tex_parameter_i)(gl::TEXTURE_2D, name, value as i32);
             }
-            (self.gl.tex_image_2d)(
+            (gl.tex_image_2d)(
                 gl::TEXTURE_2D,
                 0,
                 internal_format as i32,
@@ -1709,13 +2257,13 @@ impl FlutterGlHandler {
                 kind,
                 ptr::null(),
             );
-            let error = (self.gl.get_error)();
-            (self.gl.bind_texture)(gl::TEXTURE_2D, previous_texture as u32);
+            let error = (gl.get_error)();
+            (gl.bind_texture)(gl::TEXTURE_2D, previous_texture as u32);
             error
         };
         if texture == 0 || error != gl::NO_ERROR {
             // SAFETY: the texture, when made, has not escaped this call.
-            unsafe { (self.gl.delete_textures)(1, &texture) };
+            unsafe { (gl.delete_textures)(1, &texture) };
             return Err(if error == gl::NO_ERROR {
                 gl::OUT_OF_MEMORY
             } else {
@@ -1740,23 +2288,50 @@ impl FlutterGlHandler {
         let mut shader_blit = lock(&self.shader_blit);
         let mut external_shader_blit = lock(&self.external_shader_blit);
         let mut depth_stencils = lock(&self.depth_stencils);
+        let mut convert_fbo = lock(&self.convert_fbo);
         if targets.is_empty()
             && shader_blit.is_none()
             && external_shader_blit.is_none()
             && depth_stencils.is_empty()
+            && *convert_fbo == 0
         {
             return true;
         }
         let mut context = lock(&self.render_context);
+        if !context.is_created() {
+            // Pure-Vulkan session where no GLES fallback ever realized the
+            // raster EGL context: release Vulkan state cleanly with zero EGL
+            // context creation.
+            drop(context);
+            self.composer_shutdown_vulkan();
+            lock(&self.native_clients).destroy();
+            let cached_dmabufs = lock(&self.dmabuf_texture_cache).drain();
+            let cached_shm = lock(&self.shm_texture_cache).drain();
+            drop((cached_dmabufs, cached_shm));
+            targets.clear();
+            return true;
+        }
+        let Some(raw_context) = context.context.get() else {
+            return true;
+        };
         // SAFETY: either no engine has received this handler, or EngineHost
         // has shut down and joined its workers. A failed shutdown leaks its
         // callback-state Arc, preventing the final handler drop and cleanup.
-        if let Err(error) = unsafe { context.context.make_current() } {
+        if let Err(error) = unsafe { raw_context.make_current() } {
             error!(%error, "could not bind Flutter context for output-target cleanup");
             return false;
         }
         context.owner = Some(thread::current().id());
         drop(context);
+        let gl = match self.ensure_gl() {
+            Ok(gl) => gl,
+            Err(error) => {
+                error!(%error, "could not load GLES procs for output-target cleanup");
+                self.composer_shutdown_vulkan();
+                targets.clear();
+                return lock(&self.render_context).clear_current();
+            }
+        };
         self.composer_shutdown();
         let mut context = lock(&self.render_context);
         lock(&self.native_clients).destroy();
@@ -1767,12 +2342,18 @@ impl FlutterGlHandler {
         if let Some(gpu_timing) = &self.gpu_timing {
             lock(gpu_timing).clear();
         }
-        lock(&self.window_grades).clear(self.gl);
+        lock(&self.window_grades).clear(gl);
         self.destroy_retired_external_bindings();
-        destroy_shader_blit(self.gl, &mut shader_blit);
-        destroy_shader_blit(self.gl, &mut external_shader_blit);
-        destroy_targets(self.gl, &self.display, &mut targets);
-        destroy_depth_stencils(self.gl, &mut depth_stencils);
+        if *convert_fbo != 0 {
+            let fbo = *convert_fbo;
+            // SAFETY: the render context is current and `fbo` was created in it.
+            unsafe { (gl.delete_framebuffers)(1, &fbo) };
+            *convert_fbo = 0;
+        }
+        destroy_shader_blit(gl, &mut shader_blit);
+        destroy_shader_blit(gl, &mut external_shader_blit);
+        destroy_targets(gl, &self.display, &mut targets);
+        destroy_depth_stencils(gl, &mut depth_stencils);
         context.clear_current()
     }
 
@@ -1800,6 +2381,12 @@ impl FlutterGlHandler {
             let mut pending = lock(&self.retired_external_bindings.bindings);
             mem::swap(&mut *retired, &mut *pending);
         }
+        if retired.is_empty() {
+            return;
+        }
+        let Ok(gl) = self.ensure_gl() else {
+            return;
+        };
         let shutting_down = self.shutdown_started.load(Ordering::Acquire);
         if shutting_down
             && retired
@@ -1826,7 +2413,7 @@ impl FlutterGlHandler {
             // current, and every object was created by that context.
             unsafe {
                 if binding.texture != 0 {
-                    (self.gl.delete_textures)(1, &binding.texture);
+                    (gl.delete_textures)(1, &binding.texture);
                 }
                 if let Some(image) = binding.dmabuf_image
                     && image != 0
@@ -1842,7 +2429,7 @@ impl FlutterGlHandler {
         // context next flushes, which may be long after the last client
         // that needed GLES went away: until then a closed app's buffers stay.
         // SAFETY: the Flutter render context is current, as above.
-        unsafe { (self.gl.flush)() };
+        unsafe { (gl.flush)() };
     }
 
     /// Reserves a cache hit for the immediately following Flutter texture
@@ -1970,17 +2557,33 @@ impl FlutterGlHandler {
         const GL_NO_ERROR: u32 = 0;
         const MAX_DRAINED_ERRORS: usize = 16;
 
+        let gl = self.ensure_gl().ok()?;
         let mut first = None;
         for _ in 0..MAX_DRAINED_ERRORS {
             // SAFETY: every caller runs from a Flutter callback with this
             // handler's render context current.
-            let error = unsafe { (self.gl.get_error)() };
+            let error = unsafe { (gl.get_error)() };
             if error == GL_NO_ERROR {
                 break;
             }
             first.get_or_insert(error);
         }
         first
+    }
+
+    pub(in crate::flutter_runtime) fn invalidate_retained_scenes(&self, view_id: Option<i64>) {
+        {
+            let mut states = lock(&self.retained_color_states);
+            match view_id {
+                Some(view_id) => {
+                    states.remove(&view_id);
+                }
+                None => states.clear(),
+            }
+        }
+        if let Some(composer) = &self.scene_composer {
+            composer.invalidate_retained(view_id);
+        }
     }
 }
 
@@ -1990,6 +2593,41 @@ impl Drop for FlutterGlHandler {
         // runtime shutdown already drains the targets; cleanup is idempotent.
         let _ = self.destroy_targets();
     }
+}
+
+/// Mirrors `stagecraft`'s `GpuInner::layered` limit check so native window
+/// staging skips cloning `DamageHistory` when Stagecraft will draw layers
+/// directly instead of merging into an intermediate image.
+fn composer_supports_layered(composer: &stagecraft::SceneComposer) -> bool {
+    const LAYERED_COMPONENTS: u32 = 120;
+    let device = composer.shell_device();
+    // SAFETY: `device.instance` is live for the composer's lifetime and the
+    // procedure name is NUL-terminated.
+    let proc_fn = unsafe {
+        stagecraft::shell_instance_proc(
+            device.instance,
+            c"vkGetPhysicalDeviceProperties".as_ptr(),
+        )
+    };
+    let Some(proc_fn) = proc_fn else {
+        return false;
+    };
+    // SAFETY: `vkGetPhysicalDeviceProperties` matches
+    // `ash::vk::PFN_vkGetPhysicalDeviceProperties`.
+    let get_properties = unsafe {
+        mem::transmute::<unsafe extern "system" fn(), ash::vk::PFN_vkGetPhysicalDeviceProperties>(
+            proc_fn,
+        )
+    };
+    let mut properties = ash::vk::PhysicalDeviceProperties::default();
+    // SAFETY: `device.physical` belongs to `device.instance` and `properties`
+    // is a valid writable output struct.
+    unsafe { get_properties(device.physical, &mut properties) };
+    properties
+        .limits
+        .max_vertex_output_components
+        .min(properties.limits.max_fragment_input_components)
+        >= LAYERED_COMPONENTS
 }
 
 pub(in crate::flutter_runtime) fn vm_service_uri_from_log(message: &str) -> Option<&str> {

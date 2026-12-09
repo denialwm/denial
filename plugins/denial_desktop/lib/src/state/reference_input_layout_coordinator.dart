@@ -30,6 +30,8 @@ class ReferenceInputLayoutCoordinator {
     required ReferenceShellState state,
     required Size viewSize,
     required ShellInteractionSnapshot interactions,
+    double edgePanelProgress = 0.0,
+    double edgePanelViewportScroll = 0.0,
     double topInset = 0.0,
     bool appsMoving = false,
     DenialWindow? overLockWindow,
@@ -43,19 +45,21 @@ class ReferenceInputLayoutCoordinator {
     _composer = composer;
 
     final quickSettingsActive = state.quickSettingsEngaged;
+    final resolvedEdgePanelProgress = state.edgePanelVisible
+        ? 1.0
+        : edgePanelProgress.clamp(0.0, 1.0).toDouble();
     final edgePanelActive =
-        state.edgePanelVisible || state.edgePanelDragProgress > 0.0;
-    final edgePanelProgress = state.edgePanelDragProgress;
+        state.edgePanelEngaged || resolvedEdgePanelProgress > 0.0;
     final shortcuts = state.oskShortcuts;
     final edgePanelRect = ReferenceShellMetrics.edgePanelRect(
       viewSize,
-      edgePanelProgress,
+      resolvedEdgePanelProgress,
       shortcuts: shortcuts,
     );
     List<Rect> softwareKeyboardRegions({required bool scrollStripVisible}) =>
         ReferenceShellMetrics.softwareKeyboardRegions(
           viewSize,
-          progress: edgePanelProgress,
+          progress: resolvedEdgePanelProgress,
           scrollStripVisible: scrollStripVisible,
           shortcuts: shortcuts,
         );
@@ -107,7 +111,7 @@ class ReferenceInputLayoutCoordinator {
       final rect = ReferenceShellMetrics.systemOverlayRect(
         viewSize,
         overlay.geometry!.size,
-        edgePanelProgress,
+        resolvedEdgePanelProgress,
         shortcuts: shortcuts,
       );
       _publishInputLayout(
@@ -138,9 +142,7 @@ class ReferenceInputLayoutCoordinator {
     // regions do too, and there is no lifted scene for the strip to pan.
     final appLifted = !state.primaryWindowHandlesKeyboard;
     final contentOffset = edgePanelActive && appLifted
-        ? state.edgePanelViewportScroll
-              .clamp(0.0, edgePanelRect.height)
-              .toDouble()
+        ? edgePanelViewportScroll.clamp(0.0, edgePanelRect.height).toDouble()
         : 0.0;
     final inputBottom = edgePanelActive
         ? edgePanelRect.top.clamp(0.0, viewSize.height).toDouble()

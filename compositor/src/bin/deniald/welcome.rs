@@ -5,7 +5,6 @@
 
 pub(super) const APP_ID: &str = "org.denialwm.Welcome";
 
-#[cfg(feature = "flutter")]
 pub(super) fn launch_arguments() -> Option<Vec<String>> {
     let config = std::env::var_os("XDG_CONFIG_HOME")
         .map(std::path::PathBuf::from)

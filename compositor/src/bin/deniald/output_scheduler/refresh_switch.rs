@@ -36,6 +36,10 @@ pub(super) struct RefreshSwitch {
     /// The user's mode first, then the rates `TEST_ONLY` accepted, each with
     /// its mode blob.
     modes: Vec<(Mode, u64)>,
+    /// Cached rates in mHz matching `modes` (user's first).
+    rates_mhz: Vec<u32>,
+    /// Last `(frame_rate, hold)` passed to `request()`.
+    last_request: Option<(Option<u32>, Option<u32>)>,
     /// What KMS shows (`modes` index).
     shown: usize,
     /// What the policy asks for.
@@ -106,11 +110,14 @@ impl RefreshSwitch {
             shown = modes[shown].0.vrefresh(),
             "refresh: rates the output switches between without a modeset"
         );
+        let rates_mhz = modes.iter().map(|(mode, _)| millihertz(*mode)).collect();
         Some(Self {
             drm: drm.device_fd().clone(),
             crtc,
             mode_id,
             modes,
+            rates_mhz,
+            last_request: None,
             shown,
             wanted: shown,
             in_flight: None,
@@ -119,20 +126,27 @@ impl RefreshSwitch {
 
     /// Every rate, in mHz, the user's first.
     pub(super) fn rates(&self) -> Vec<u32> {
-        self.modes
-            .iter()
-            .map(|(mode, _)| millihertz(*mode))
-            .collect()
+        self.rates_mhz.clone()
     }
 
     /// Asks for `hold` mHz when the output has that rate, else for the rate
     /// that suits content made at `frame_rate` mHz, else the user's rate.
     /// Whether that changes what the output wants.
     pub(super) fn request(&mut self, frame_rate: Option<u32>, hold: Option<u32>) -> bool {
-        let wanted = pick(&self.rates(), frame_rate, hold);
+        let key = (frame_rate, hold);
+        if self.last_request == Some(key) {
+            return false;
+        }
+        self.last_request = Some(key);
+        let wanted = pick(&self.rates_mhz, frame_rate, hold);
         let changed = wanted != self.wanted;
         self.wanted = wanted;
         changed
+    }
+
+    /// Whether a seamless refresh change is queued or currently in flight.
+    pub(super) fn pending(&self) -> bool {
+        self.wanted != self.shown || self.in_flight.is_some()
     }
 
     /// The request for the next flip: `request` with the switch, when one

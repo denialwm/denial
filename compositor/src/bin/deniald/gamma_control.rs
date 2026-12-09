@@ -384,7 +384,6 @@ pub(super) fn synchronize_gamma_control(
     internal_requests: &[SoftwareDimmingRequest],
     force_reapply: bool,
 ) -> Vec<SoftwareDimmingState> {
-    #[cfg(feature = "flutter")]
     let pending_controls = events
         .control
         .software_dimming
@@ -392,7 +391,6 @@ pub(super) fn synchronize_gamma_control(
         .map(PendingSoftwareDimming::into_parts)
         .collect::<Vec<_>>();
     let requests = internal_requests.to_vec();
-    #[cfg(feature = "flutter")]
     let requests = {
         let mut requests = requests;
         requests.extend(pending_controls.iter().map(|(request, _)| *request));
@@ -436,7 +434,6 @@ pub(super) fn synchronize_gamma_control(
             frontend.gamma_control_failed(output);
         }
     }
-    #[cfg(feature = "flutter")]
     {
         for ((request, reply), state) in pending_controls
             .into_iter()

@@ -8,12 +8,22 @@
 //! waits and status queries need no lock.
 
 use std::ffi::{CStr, c_char};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 
 use ash::vk;
 
 /// Held around every use of the shared queue.
 static QUEUE: Mutex<()> = Mutex::new(());
+
+/// Incremented on every engine `vkQueueSubmit` / `vkQueueSubmit2` through this
+/// wrapper so Stagecraft only emits the global slice-write barrier when the
+/// engine actually submitted work since Stagecraft's previous submission.
+static GENERATION: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn generation() -> u64 {
+    GENERATION.load(Ordering::Acquire)
+}
 
 /// The loader's entry points behind the locked ones. Device-level commands
 /// resolved through the instance are loader trampolines: they dispatch on
@@ -28,19 +38,22 @@ struct Procs {
     device_wait_idle: vk::PFN_vkDeviceWaitIdle,
 }
 
-static PROCS: Mutex<Option<Procs>> = Mutex::new(None);
+static PROCS: OnceLock<Procs> = OnceLock::new();
 
 pub(super) fn lock() -> MutexGuard<'static, ()> {
     QUEUE.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 fn procs() -> Option<Procs> {
-    *PROCS.lock().unwrap_or_else(PoisonError::into_inner)
+    PROCS.get().copied()
 }
 
 /// Records the loader's entry points from a live instance. Called when the
 /// composer's device is created for the engine.
 pub(super) fn install(entry: &ash::Entry, instance: vk::Instance) -> Result<(), String> {
+    if PROCS.get().is_some() {
+        return Ok(());
+    }
     let get_instance_proc_addr = entry.static_fn().get_instance_proc_addr;
     // SAFETY: resolution on a live instance with NUL-terminated names; each
     // pointer is transmuted to the signature its name defines.
@@ -74,7 +87,7 @@ pub(super) fn install(entry: &ash::Entry, instance: vk::Instance) -> Result<(), 
                 resolve(c"vkDeviceWaitIdle").ok_or_else(|| missing(c"vkDeviceWaitIdle"))?,
             ),
         };
-        *PROCS.lock().unwrap_or_else(PoisonError::into_inner) = Some(procs);
+        let _ = PROCS.set(procs);
     }
     Ok(())
 }
@@ -140,7 +153,9 @@ unsafe extern "system" fn submit(
     };
     let _queue = lock();
     // SAFETY: forwarded as received, with the queue externally synchronized.
-    unsafe { (procs.queue_submit)(queue, count, submits, fence) }
+    let result = unsafe { (procs.queue_submit)(queue, count, submits, fence) };
+    GENERATION.fetch_add(1, Ordering::Release);
+    result
 }
 
 unsafe extern "system" fn submit2(
@@ -154,7 +169,9 @@ unsafe extern "system" fn submit2(
     };
     let _queue = lock();
     // SAFETY: as `submit`. vkQueueSubmit2KHR is the same command.
-    unsafe { (procs.queue_submit2)(queue, count, submits, fence) }
+    let result = unsafe { (procs.queue_submit2)(queue, count, submits, fence) };
+    GENERATION.fetch_add(1, Ordering::Release);
+    result
 }
 
 unsafe extern "system" fn queue_wait_idle(queue: vk::Queue) -> vk::Result {

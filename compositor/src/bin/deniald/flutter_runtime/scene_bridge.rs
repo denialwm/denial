@@ -2,6 +2,31 @@
 
 use super::*;
 
+fn validate_buffer_update_texture_ids(
+    frames: &[ExternalTextureFrame],
+    published: &HashSet<i64>,
+    scratch: &mut Vec<i64>,
+) -> bool {
+    scratch.clear();
+    scratch.reserve(frames.len());
+    for frame in frames {
+        if frame.texture_id <= 0 || !published.contains(&frame.texture_id) {
+            scratch.clear();
+            return false;
+        }
+        scratch.push(frame.texture_id);
+    }
+    if scratch.len() > 1 {
+        scratch.sort_unstable();
+        if scratch.windows(2).any(|pair| pair[0] == pair[1]) {
+            scratch.clear();
+            return false;
+        }
+    }
+    scratch.clear();
+    true
+}
+
 fn accept_scene_texture_identifier(texture_id: i64, desired: &mut HashSet<i64>) -> bool {
     texture_id > 0 && desired.insert(texture_id)
 }
@@ -42,7 +67,94 @@ fn texture_apps(windows: &[wire::WindowDescription]) -> HashMap<i64, Arc<str>> {
     apps
 }
 
+fn same_window_textures(a: &wire::WindowDescription, b: &wire::WindowDescription) -> bool {
+    a.window_id == b.window_id
+        && a.content_kind.is_layer_shell() == b.content_kind.is_layer_shell()
+        && a.texture_id == b.texture_id
+        && a.client_texture.map(|client| client.texture_id)
+            == b.client_texture.map(|client| client.texture_id)
+        && a.surfaces.len() == b.surfaces.len()
+        && a.surfaces
+            .iter()
+            .zip(b.surfaces.iter())
+            .all(|(sa, sb)| sa.texture_id == sb.texture_id)
+}
+
+#[derive(Clone, Copy)]
+struct WindowMembershipDiff {
+    textures_unchanged: bool,
+    apps_unchanged: bool,
+}
+
+fn diff_window_membership(
+    previous: &[wire::WindowDescription],
+    current: &[wire::WindowDescription],
+) -> WindowMembershipDiff {
+    if previous.len() != current.len() {
+        return WindowMembershipDiff {
+            textures_unchanged: false,
+            apps_unchanged: false,
+        };
+    }
+    let mut apps_unchanged = true;
+    let mut order_matched = true;
+    for (a, b) in previous.iter().zip(current.iter()) {
+        if a.window_id != b.window_id {
+            order_matched = false;
+            break;
+        }
+        if !same_window_textures(a, b) {
+            return WindowMembershipDiff {
+                textures_unchanged: false,
+                apps_unchanged: false,
+            };
+        }
+        if a.app_id != b.app_id {
+            apps_unchanged = false;
+        }
+    }
+    if order_matched {
+        return WindowMembershipDiff {
+            textures_unchanged: true,
+            apps_unchanged,
+        };
+    }
+    if previous.len() > 64 {
+        return WindowMembershipDiff {
+            textures_unchanged: false,
+            apps_unchanged: false,
+        };
+    }
+    apps_unchanged = true;
+    for b in current {
+        let Some(a) = previous.iter().find(|a| a.window_id == b.window_id) else {
+            return WindowMembershipDiff {
+                textures_unchanged: false,
+                apps_unchanged: false,
+            };
+        };
+        if !same_window_textures(a, b) {
+            return WindowMembershipDiff {
+                textures_unchanged: false,
+                apps_unchanged: false,
+            };
+        }
+        if a.app_id != b.app_id {
+            apps_unchanged = false;
+        }
+    }
+    WindowMembershipDiff {
+        textures_unchanged: true,
+        apps_unchanged,
+    }
+}
+
 impl FlutterRuntime {
+    /// Drops cached GL/Vulkan bindings for client dma-bufs that no longer exist.
+    pub(crate) fn drop_gone_dmabuf_bindings(&self) {
+        self.handler.drop_gone_dmabuf_bindings();
+    }
+
     /// The textures of an app's windows, to sample again after its look changes.
     pub(crate) fn app_texture_ids(&self, app_id: &str) -> Vec<i64> {
         self.handler.app_texture_ids(app_id)
@@ -148,18 +260,23 @@ impl FlutterRuntime {
             (changed, recycled_windows)
         };
         if window_snapshot_changed {
-            self.handler
-                .set_texture_apps(texture_apps(self.wire.window_descriptions()));
-            let next_windows = window_texture_map(self.wire.window_descriptions());
-            let retired = self
-                .window_close_texture_leases
-                .publish(next_windows, Instant::now());
-            if retired.lease_count > 0 {
-                warn!(
-                    count = retired.lease_count,
-                    limit = MAX_RETAINED_WINDOW_CLOSE_LEASES,
-                    "retired old window close-frame leases at the safety limit"
-                );
+            let current = self.wire.window_descriptions();
+            let diff = diff_window_membership(&windows, current);
+            if !diff.apps_unchanged {
+                self.handler.set_texture_apps(texture_apps(current));
+            }
+            if !diff.textures_unchanged {
+                let next_windows = window_texture_map(current);
+                let retired = self
+                    .window_close_texture_leases
+                    .publish(next_windows, Instant::now());
+                if retired.lease_count > 0 {
+                    warn!(
+                        count = retired.lease_count,
+                        limit = MAX_RETAINED_WINDOW_CLOSE_LEASES,
+                        "retired old window close-frame leases at the safety limit"
+                    );
+                }
             }
         }
         removed.extend(
@@ -195,34 +312,27 @@ impl FlutterRuntime {
         })
     }
 
-    /// Replace sources for textures whose published surface layout is
-    /// unchanged. Registration and Dart window metadata remain untouched.
-    pub fn sync_wayland_buffers(
+    /// Attempts to replace sources for published textures without aborting on
+    /// stale or duplicate identifiers. Returns `false` when the caller should
+    /// fall back to a full scene rebuild.
+    pub fn try_sync_wayland_buffers(
         &mut self,
         mut frames: Vec<ExternalTextureFrame>,
-    ) -> Result<Vec<ExternalTextureFrame>, Box<dyn Error>> {
+    ) -> (bool, Vec<ExternalTextureFrame>) {
         let mut texture_ids = mem::take(&mut self.scene_texture_id_scratch);
-        texture_ids.clear();
-        for frame in &frames {
-            if frame.texture_id <= 0
-                || !self.scene_texture_ids.contains(&frame.texture_id)
-                || texture_ids.contains(&frame.texture_id)
-            {
-                self.scene_texture_id_scratch = texture_ids;
-                return Err(
-                    "buffer-only updates must target unique published external textures".into(),
-                );
-            }
-            texture_ids.push(frame.texture_id);
+        let valid =
+            validate_buffer_update_texture_ids(&frames, &self.scene_texture_ids, &mut texture_ids);
+        self.scene_texture_id_scratch = texture_ids;
+        if !valid {
+            frames.clear();
+            return (false, frames);
         }
 
         self.changed_texture_scratch.clear();
         self.handler
             .set_external_texture_sources(frames.drain(..), &mut self.changed_texture_scratch);
         self.stage_changed_textures();
-        texture_ids.clear();
-        self.scene_texture_id_scratch = texture_ids;
-        Ok(frames)
+        (true, frames)
     }
 
     fn unregister_scene_texture(&mut self, texture_id: i64) -> Result<(), Box<dyn Error>> {
@@ -338,5 +448,50 @@ mod tests {
         let mut removed = vec![MERGED];
         defer_native_texture_retirement(&mut removed, &mut retiring, &HashSet::new(), later);
         assert!(removed.is_empty());
+    }
+
+    #[test]
+    fn buffer_update_validation_rejects_stale_non_positive_and_duplicate_textures() {
+        let shm = |texture_id| {
+            ExternalTextureFrame::from_shm(
+                texture_id,
+                ShmTextureFrame::new_owned(1, 1, 1, vec![0, 0, 0, 255]).unwrap(),
+                true,
+            )
+        };
+        let published = HashSet::from([10, 20, 30]);
+        let mut scratch = Vec::new();
+
+        assert!(validate_buffer_update_texture_ids(
+            &[],
+            &published,
+            &mut scratch
+        ));
+        assert!(validate_buffer_update_texture_ids(
+            &[shm(20)],
+            &published,
+            &mut scratch
+        ));
+        assert!(validate_buffer_update_texture_ids(
+            &[shm(30), shm(10), shm(20)],
+            &published,
+            &mut scratch
+        ));
+        assert!(!validate_buffer_update_texture_ids(
+            &[shm(0)],
+            &published,
+            &mut scratch
+        ));
+        assert!(!validate_buffer_update_texture_ids(
+            &[shm(99)],
+            &published,
+            &mut scratch
+        ));
+        assert!(!validate_buffer_update_texture_ids(
+            &[shm(10), shm(20), shm(10)],
+            &published,
+            &mut scratch
+        ));
+        assert!(scratch.is_empty());
     }
 }

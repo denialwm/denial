@@ -1,9 +1,10 @@
 name: Publish phone packages
 run-name: Phone packages from Phonewave main
 
-# The phones' own packages: Phonewave's image/pack recipes, built from
-# Phonewave, denial-apps and gpui-touch main on the armed builder, signed with
-# the release key and published as the denial-phone Pacman repository at
+# The phones' own packages: Phonewave's image/pack recipes and denial-gaming's
+# tools/pack recipes, built from Phonewave, denial-apps, gpui-touch and
+# denial-gaming main on the armed builder, signed with the release key and
+# published as the denial-phone Pacman repository at
 # packages.denialwm.org/phone/aarch64. A version already published is
 # downloaded, not built, and keeps its published bytes. Started by
 # tools/denial-builder phone-packages.
@@ -19,8 +20,42 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  start-builder:
+    name: Start GCP builder VM
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment: denial-builder
+    permissions:
+      contents: read
+      id-token: write
+
+    steps:
+      - name: Check out builder actions and sysroot list
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 1
+          persist-credentials: false
+          sparse-checkout: |
+            .github/actions
+            packaging/aarch64-sysroot.packages
+
+      - name: Start GCP builder
+        uses: ./.github/actions/gcp-builder-start
+        with:
+          app_id: ${{ vars.DENIAL_BUILDER_APP_ID }}
+          app_private_key: ${{ secrets.DENIAL_BUILDER_APP_PRIVATE_KEY }}
+          wif_provider: ${{ vars.DENIAL_GCP_WIF_PROVIDER }}
+          service_account: ${{ vars.DENIAL_GCP_SERVICE_ACCOUNT }}
+          project: ${{ vars.DENIAL_GCP_PROJECT }}
+          zone: ${{ vars.DENIAL_GCP_ZONE }}
+          instance: ${{ vars.DENIAL_GCP_INSTANCE }}
+          machine_type: ${{ vars.DENIAL_GCP_MACHINE_PHONE }}
+
   build:
     name: Build phone packages
+    needs: start-builder
     if: github.ref == 'refs/heads/main'
     runs-on:
       - self-hosted
@@ -52,7 +87,7 @@ jobs:
           set -euo pipefail
           sources=/srv/denial-builder/cache/phone-sources
           install -d -m 0700 "$sources"
-          for repository in phonewave denial-apps gpui-touch; do
+          for repository in phonewave denial-apps gpui-touch denial-gaming; do
             clone="$sources/$repository"
             depth=()
             [[ "$repository" != gpui-touch ]] || depth=(--depth 1)
@@ -69,9 +104,14 @@ jobs:
         shell: bash
         env:
           CARGO_HOME: /srv/denial-builder/cache/cargo
+          CCACHE_DIR: /srv/denial-builder/cache/ccache
           PHONEWAVE_CACHE: ${{ runner.temp }}/phonewave-cache
           PHONEWAVE_PUBLISHED: https://packages.denialwm.org/phone/aarch64
           PHONEWAVE_SYSROOT: /srv/denial-builder/sysroot/aarch64
+          DENIAL_GAMING_CACHE: /srv/denial-builder/cache/denial-gaming
+          DENIAL_GAMING_PUBLISHED: https://packages.denialwm.org/phone/aarch64
+          DENIAL_GAMING_SYSROOT: /srv/denial-builder/sysroot/aarch64
+          DENIAL_GAMING_PACKED: "1"
         run: |
           set -euo pipefail
           # The recipes build with stable Rust, as on a workstation.
@@ -79,20 +119,26 @@ jobs:
             --target aarch64-unknown-linux-gnu
           rustup default stable
           "$PHONE_SOURCES/phonewave/image/pack"
+          "$PHONE_SOURCES/denial-gaming/tools/pack"
 
       - name: Collect the packages and their sources
         shell: bash
+        env:
+          DENIAL_GAMING_CACHE: /srv/denial-builder/cache/denial-gaming
+          DENIAL_GAMING_SYSROOT: /srv/denial-builder/sysroot/aarch64
         run: |
           set -euo pipefail
           packages="$RUNNER_TEMP/phone-packages"
           install -d -m 0755 "$packages"
           cp -- "$RUNNER_TEMP"/phonewave-cache/image/packages/*.pkg.tar.zst \
             "$packages/"
+          mapfile -t dg_files < <("$PHONE_SOURCES/denial-gaming/tools/pack" --list)
+          cp -- "${dg_files[@]}" "$packages/"
           (
             cd "$packages"
             sha256sum -- *.pkg.tar.zst >SHA256SUMS
           )
-          for checkout in phonewave denial-apps gpui-touch; do
+          for checkout in phonewave denial-apps gpui-touch denial-gaming; do
             printf '%s=%s\n' "$checkout" \
               "$(git -C "$PHONE_SOURCES/$checkout" rev-parse HEAD)"
           done >"$packages/SOURCES"
@@ -108,6 +154,40 @@ jobs:
           if-no-files-found: error
           retention-days: 7
           compression-level: 0
+
+  stop-builder:
+    name: Stop GCP builder VM
+    needs:
+      - start-builder
+      - build
+    if: always() && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment: denial-builder
+    permissions:
+      contents: read
+      id-token: write
+
+    steps:
+      - name: Check out builder actions
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 1
+          persist-credentials: false
+          sparse-checkout: |
+            .github/actions
+
+      - name: Stop GCP builder
+        uses: ./.github/actions/gcp-builder-stop
+        with:
+          app_id: ${{ vars.DENIAL_BUILDER_APP_ID }}
+          app_private_key: ${{ secrets.DENIAL_BUILDER_APP_PRIVATE_KEY }}
+          wif_provider: ${{ vars.DENIAL_GCP_WIF_PROVIDER }}
+          service_account: ${{ vars.DENIAL_GCP_SERVICE_ACCOUNT }}
+          project: ${{ vars.DENIAL_GCP_PROJECT }}
+          zone: ${{ vars.DENIAL_GCP_ZONE }}
+          instance: ${{ vars.DENIAL_GCP_INSTANCE }}
 
   sign:
     name: Sign phone packages

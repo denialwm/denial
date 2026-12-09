@@ -1,30 +1,24 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::error::Error;
 use std::ffi::{OsStr, OsString};
-#[cfg(feature = "flutter")]
 use std::hash::Hash;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use denial_core::topology::{AtlasPlan, OutputId, OutputTransform, TopologySnapshot};
 use super::output_topology::ScrollingLayoutAxis;
-#[cfg(feature = "flutter")]
 use smithay::backend::allocator::Buffer as AllocatorBuffer;
 use smithay::backend::allocator::dmabuf::Dmabuf;
 use smithay::backend::drm::{DrmDeviceFd, DrmNode};
-#[cfg(feature = "flutter")]
 use smithay::backend::input::InputTime;
 use smithay::backend::egl::EGLDevice;
 use smithay::backend::renderer::Bind;
-use smithay::backend::renderer::damage::OutputDamageTracker;
-use smithay::backend::renderer::element::surface::WaylandSurfaceRenderElement;
 use smithay::backend::renderer::gles::GlesRenderer;
 use smithay::backend::renderer::utils::on_commit_buffer_handler;
-#[cfg(feature = "flutter")]
 use smithay::backend::renderer::utils::{
-    CommitCounter, RendererSurfaceStateUserData, with_renderer_surface_state,
+    RendererSurfaceStateUserData, with_renderer_surface_state,
 };
-use smithay::backend::renderer::{Color32F, Frame, ImportDma, Renderer};
+use smithay::backend::renderer::{ImportDma, Renderer};
 use smithay::backend::session::libseat::LibSeatSession;
 use smithay::desktop::{
     LayerSurface as DesktopLayerSurface, PopupKeyboardGrab, PopupKind, PopupManager,
@@ -32,18 +26,16 @@ use smithay::desktop::{
     find_popup_root_surface, get_popup_toplevel_coords, layer_map_for_output,
 };
 use smithay::input::dnd::{DnDGrab, DndGrabHandler, GrabType, Source};
-#[cfg(feature = "flutter")]
 use smithay::input::keyboard::xkb;
 use smithay::input::keyboard::XkbConfig;
 use smithay::input::pointer::{
     CursorImageStatus, CursorImageSurfaceData, Focus, PointerHandle,
 };
 use smithay::input::{Seat, SeatHandler, SeatState};
-use smithay::output::{Mode, Output, PhysicalProperties, Scale, Subpixel};
+use smithay::output::{Output, PhysicalProperties, Subpixel};
 use smithay::reexports::calloop::{
     EventLoop, Interest, LoopHandle, Mode as PollMode, PostAction, generic::Generic,
 };
-#[cfg(feature = "flutter")]
 use smithay::reexports::calloop::RegistrationToken;
 use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel;
 use smithay::reexports::wayland_protocols::xdg::decoration::zv1::server::zxdg_toplevel_decoration_v1::Mode as XdgDecorationMode;
@@ -63,10 +55,8 @@ use smithay::wayland::compositor::{
     CompositorState, SurfaceAttributes, add_blocker, add_post_commit_hook, add_pre_commit_hook,
     get_parent, is_sync_subsurface, with_states,
 };
-#[cfg(feature = "flutter")]
 use smithay::wayland::compositor::Cacheable;
 use smithay::wayland::cursor_shape::CursorShapeManagerState;
-#[cfg(feature = "flutter")]
 use smithay::wayland::compositor::{
     TraversalAction, with_surface_tree_downward, with_surface_tree_upward,
 };
@@ -115,16 +105,12 @@ use smithay::wayland::xdg_activation::XdgActivationState;
 use smithay::wayland::xdg_foreign::{XdgForeignHandler, XdgForeignState};
 use tracing::{error, info, warn};
 
-#[cfg(feature = "flutter")]
 use super::PendingWindowEvent;
 use super::RuntimeState;
-#[cfg(feature = "flutter")]
 use super::flutter_runtime::{
-    BufferDamage, ExternalTextureFrame, ShmSnapshotPool, ShmTextureFrame,
+    BufferDamage, ExternalTextureFrame, ShmSnapshotPool,
 };
-#[cfg(feature = "flutter")]
 use super::frame_scheduler::FrameTick;
-#[cfg(feature = "flutter")]
 use super::local_windows::{LocalFlutterWindows, LocalWindowError};
 use super::native_shortcut::ShortcutManager;
 use super::settings::SettingsManager;
@@ -138,7 +124,6 @@ use super::window_placement_store::{
     RestoredWindowPlacement, WindowIdentity, WindowPlacementState, WindowPlacementStore,
     default_state_path,
 };
-#[cfg(feature = "flutter")]
 use super::wire::{
     CursorStateDescription, CursorStateKind, InputLayoutSnapshot, SurfaceLayerDescription,
     SurfaceRoleDescription, WindowContentKind, WindowDescription, WindowGeometry,
@@ -161,60 +146,46 @@ mod color_management;
 mod cursor_state;
 #[path = "wayland_frontend/focus.rs"]
 mod focus;
-#[cfg(feature = "flutter")]
 #[path = "wayland_frontend/frame_timeline.rs"]
 mod frame_timeline;
 #[path = "wayland_frontend/gamma_control.rs"]
 mod gamma_control;
 #[path = "wayland_frontend/handlers.rs"]
 mod handlers;
-#[cfg(feature = "flutter")]
 #[path = "wayland_frontend/idle_inhibit.rs"]
 mod idle_inhibit;
-#[cfg(feature = "flutter")]
 #[path = "wayland_frontend/idle_notify.rs"]
 mod idle_notify;
 #[path = "wayland_frontend/input.rs"]
 mod input;
-#[cfg(feature = "flutter")]
 #[path = "wayland_frontend/input_deck.rs"]
 mod input_deck;
-#[cfg(feature = "flutter")]
 #[path = "wayland_frontend/input_hotplug.rs"]
 mod input_hotplug;
 #[path = "wayland_frontend/input_timestamps.rs"]
 mod input_timestamps;
-#[cfg(feature = "flutter")]
 pub(super) use input_deck::{snapshot as input_deck_snapshot, synchronize_input_deck};
 #[path = "wayland_frontend/input_method.rs"]
 pub(super) mod input_method;
-#[cfg(feature = "flutter")]
 #[path = "wayland_frontend/exact_placement.rs"]
 mod exact_placement;
-#[cfg(feature = "flutter")]
 #[path = "wayland_frontend/insets.rs"]
 mod insets;
 #[path = "wayland_frontend/managed_window.rs"]
 mod managed_window;
-#[cfg(feature = "flutter")]
 pub(super) use focus::{restore_shell_keyboard_focus, suspend_keyboard_focus_for_shell};
-#[cfg(feature = "flutter")]
 pub(super) use input::{dispatch_shell_keyboard, reconcile_flutter_pointer_route};
-#[cfg(feature = "flutter")]
 pub(super) use input::eis::command as eis_command;
 #[path = "wayland_frontend/input_source.rs"]
 mod input_source;
 #[path = "wayland_frontend/layer_shell.rs"]
 mod layer_shell;
-#[cfg(feature = "flutter")]
 #[path = "wayland_frontend/minimized.rs"]
 mod minimized;
 #[path = "wayland_frontend/output_power.rs"]
 mod output_power;
-#[cfg(feature = "flutter")]
 #[path = "wayland_frontend/pet.rs"]
 mod pet;
-#[cfg(feature = "flutter")]
 #[path = "wayland_frontend/phone_desk.rs"]
 mod phone_desk;
 #[path = "wayland_frontend/presentation.rs"]
@@ -228,27 +199,21 @@ mod startup;
 pub(crate) use startup::FrontendConfig;
 #[path = "wayland_frontend/surface_pipeline.rs"]
 mod surface_pipeline;
-#[cfg(feature = "flutter")]
 pub(crate) use screencopy::{
     OutputCompositeSource, compose_output_targets_to_atlas, copy_atlas_region_to_memory,
 };
-#[cfg(feature = "flutter")]
 use surface_pipeline::SurfaceTreeRoot;
-#[cfg(feature = "flutter")]
 pub(crate) use surface_pipeline::canvas_rect_to_buffer;
-#[cfg(feature = "flutter")]
 #[path = "wayland_frontend/surface_snapshot.rs"]
 mod surface_snapshot;
 #[path = "wayland_frontend/text_input.rs"]
 mod text_input;
 #[path = "wayland_frontend/topology.rs"]
 mod topology;
-#[cfg(feature = "flutter")]
 #[path = "wayland_frontend/touch_gestures.rs"]
 mod touch_gestures;
 #[path = "wayland_frontend/window_layout.rs"]
 mod window_layout_adapter;
-#[cfg(feature = "flutter")]
 pub(crate) use window_layout_adapter::LayoutDropTarget;
 #[path = "wayland_frontend/session_apps.rs"]
 mod session_apps;
@@ -256,26 +221,22 @@ mod session_apps;
 mod shortcuts_inhibit;
 #[path = "wayland_frontend/window_management.rs"]
 mod window_management;
-#[cfg(feature = "flutter")]
+#[path = "wayland_frontend/surface_table.rs"]
+mod surface_table;
 #[path = "wayland_frontend/window_outputs.rs"]
 mod window_outputs;
-#[cfg(feature = "flutter")]
 #[path = "wayland_frontend/window_place.rs"]
 mod window_place;
-#[cfg(feature = "flutter")]
 #[path = "wayland_frontend/window_presentation.rs"]
 mod window_presentation;
-#[cfg(feature = "flutter")]
 #[path = "wayland_frontend/window_rules.rs"]
 mod window_rules;
-#[cfg(feature = "flutter")]
 #[path = "wayland_frontend/shell_drop.rs"]
 mod shell_drop;
 #[path = "wayland_frontend/window_registry.rs"]
 mod window_registry;
 #[path = "wayland_frontend/window_state.rs"]
 mod window_state;
-#[cfg(feature = "flutter")]
 #[path = "wayland_frontend/workspace.rs"]
 mod workspace;
 #[cfg_attr(
@@ -286,29 +247,23 @@ mod workspace;
 mod xwayland;
 
 pub(super) use clipboard_io::DeferredClipboardCapture;
-#[cfg(feature = "flutter")]
 pub(super) use clipboard_io::{apply_clipboard_actions, cancel_clipboard_captures};
 use focus::{ClientSurface, KeyboardFocusTarget};
 use handlers::{MAX_WAYLAND_CLIENTS, WaylandClientBudget};
-#[cfg(feature = "flutter")]
 use idle_inhibit::IdleInhibitors;
-#[cfg(feature = "flutter")]
 use input::{ClientInputRoute, RoutedPointerTarget};
 pub(super) use input::{init_libinput, reset_all_input_devices};
-#[cfg(feature = "flutter")]
 pub(super) use input::{
     install_keyboard_settings, install_mouse_settings, install_touchpad_settings,
 };
-#[cfg(feature = "flutter")]
 use input_method::EditorEndpoint;
 use input_method::InputMethodManager;
 use managed_window::toplevel_has_state;
 use output_power::OutputPowerManager;
-#[cfg(feature = "flutter")]
-use surface_snapshot::{rgba_payload_len, shm_cache_budget_for_atlas, snapshot_shm_buffer};
+use surface_snapshot::{shm_cache_budget_for_atlas, snapshot_shm_buffer};
+use surface_table::{FastRectHit, SurfaceTable};
 pub(crate) use text_input::SoftwareKeyboardState;
 use text_input::{SeatFocusKind, TextInputManager};
-#[cfg(feature = "flutter")]
 pub(crate) use shell_drop::{
     REPLY_CHANNEL as SHELL_DROP_REPLY_CHANNEL, ShellDropReply, synchronize_shell_drops,
 };
@@ -318,16 +273,13 @@ use topology::{
     output_logical_bounds, saturating_point_sub,
 };
 use window_management::{ShellFrame, ShellFrames};
-#[cfg(feature = "flutter")]
 pub(super) use window_management::{
     apply_window_commands, finalize_topology_window_reconciliation, finish_desk_window_drag,
     queue_local_flutter_window_placement, queue_transient_window_placement, queue_window_placement,
     refuse_window_commands, synchronize_over_lock_window,
 };
-#[cfg(feature = "flutter")]
 use window_management::{shell_content_geometry, shell_frame_geometry};
 use window_registry::{WindowId, WindowRegistry};
-#[cfg(feature = "flutter")]
 pub(crate) use window_rules::WindowRule;
 
 const MAX_PENDING_DMABUF_IMPORTS: usize = 128;
@@ -335,49 +287,53 @@ const XDG_ACTIVATION_TOKEN_LIFETIME: Duration = Duration::from_secs(10);
 /// How often a window or layer surface the composer hides gets its frame
 /// callbacks: once a second, a little early so a client timing them lands
 /// within it.
-#[cfg(feature = "flutter")]
 const HIDDEN_FRAME_INTERVAL: Duration = Duration::from_millis(995);
 
 fn dmabuf_import_queue_has_capacity(pending: usize) -> bool {
     pending < MAX_PENDING_DMABUF_IMPORTS
 }
 
-#[cfg(feature = "flutter")]
 #[derive(Debug)]
 struct OutputWindowMembership<K, V> {
     output_by_window: HashMap<K, OutputId>,
     windows_by_output: HashMap<OutputId, Vec<(K, V)>>,
+    windows_by_root: HashMap<K, V>,
+    touch_device_outputs: std::cell::RefCell<HashMap<String, Option<(usize, OutputId)>>>,
+    generation: u64,
 }
 
-#[cfg(feature = "flutter")]
 impl<K, V> Default for OutputWindowMembership<K, V> {
     fn default() -> Self {
         Self {
             output_by_window: HashMap::new(),
             windows_by_output: HashMap::new(),
+            windows_by_root: HashMap::new(),
+            touch_device_outputs: std::cell::RefCell::new(HashMap::new()),
+            generation: 0,
         }
     }
 }
 
-#[cfg(feature = "flutter")]
 impl<K: Clone + Eq + Hash, V> OutputWindowMembership<K, V> {
-    fn update(&mut self, key: K, value: V, output: Option<OutputId>) -> bool {
-        if self.output_by_window.get(&key).copied() == output {
-            return false;
-        }
-        self.remove(&key);
-        let Some(output) = output else {
-            return true;
-        };
-        self.output_by_window.insert(key.clone(), output);
-        self.windows_by_output
-            .entry(output)
-            .or_default()
-            .push((key, value));
-        true
+    fn generation(&self) -> u64 {
+        self.generation
     }
 
-    fn remove(&mut self, key: &K) -> Option<V> {
+    fn window_by_key(&self, key: &K) -> Option<&V> {
+        self.windows_by_root.get(key)
+    }
+
+    fn touch_device_outputs(
+        &self,
+    ) -> &std::cell::RefCell<HashMap<String, Option<(usize, OutputId)>>> {
+        &self.touch_device_outputs
+    }
+
+    fn remove_touch_device(&self, sysname: &str) {
+        self.touch_device_outputs.borrow_mut().remove(sysname);
+    }
+
+    fn remove_output_entry(&mut self, key: &K) -> Option<V> {
         let output = self.output_by_window.remove(key)?;
         let windows = self
             .windows_by_output
@@ -391,12 +347,43 @@ impl<K: Clone + Eq + Hash, V> OutputWindowMembership<K, V> {
         if windows.is_empty() {
             self.windows_by_output.remove(&output);
         }
+        self.generation = self.generation.wrapping_add(1);
         Some(value)
+    }
+
+    fn update(&mut self, key: K, value: V, output: Option<OutputId>) -> bool
+    where
+        V: Clone,
+    {
+        self.windows_by_root.insert(key.clone(), value.clone());
+        if self.output_by_window.get(&key).copied() == output {
+            return false;
+        }
+        self.remove_output_entry(&key);
+        let Some(output) = output else {
+            return true;
+        };
+        self.output_by_window.insert(key.clone(), output);
+        self.windows_by_output
+            .entry(output)
+            .or_default()
+            .push((key, value));
+        self.generation = self.generation.wrapping_add(1);
+        true
+    }
+
+    fn remove(&mut self, key: &K) -> Option<V> {
+        let removed_root = self.windows_by_root.remove(key);
+        let removed_output = self.remove_output_entry(key);
+        removed_root.or(removed_output)
     }
 
     fn clear(&mut self) {
         self.output_by_window.clear();
         self.windows_by_output.clear();
+        self.windows_by_root.clear();
+        self.touch_device_outputs.borrow_mut().clear();
+        self.generation = self.generation.wrapping_add(1);
     }
 
     fn windows(&self, output: OutputId) -> impl Iterator<Item = &V> {
@@ -408,7 +395,49 @@ impl<K: Clone + Eq + Hash, V> OutputWindowMembership<K, V> {
     }
 }
 
-#[cfg(feature = "flutter")]
+#[derive(Debug, Default)]
+struct ParkedWallpaperRoots {
+    roots: HashSet<ObjectId>,
+    generation: u64,
+}
+
+impl ParkedWallpaperRoots {
+    fn is_empty(&self) -> bool {
+        self.roots.is_empty()
+    }
+
+    fn contains(&self, id: &ObjectId) -> bool {
+        self.roots.contains(id)
+    }
+
+    fn insert(&mut self, id: ObjectId) -> bool {
+        let inserted = self.roots.insert(id);
+        if inserted {
+            self.generation = self.generation.wrapping_add(1);
+        }
+        inserted
+    }
+
+    fn remove(&mut self, id: &ObjectId) -> bool {
+        let removed = self.roots.remove(id);
+        if removed {
+            self.generation = self.generation.wrapping_add(1);
+        }
+        removed
+    }
+
+    fn take(&mut self) -> HashSet<ObjectId> {
+        if !self.roots.is_empty() {
+            self.generation = self.generation.wrapping_add(1);
+        }
+        std::mem::take(&mut self.roots)
+    }
+
+    fn generation(&self) -> u64 {
+        self.generation
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum CursorPublication {
     Hidden,
@@ -416,7 +445,6 @@ pub(super) enum CursorPublication {
     Surface(WlSurface),
 }
 
-#[cfg(feature = "flutter")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ClientCursorIntent {
     Hidden,
@@ -424,7 +452,6 @@ enum ClientCursorIntent {
     Surface,
 }
 
-#[cfg(feature = "flutter")]
 fn resolved_client_cursor_intent(
     intent: ClientCursorIntent,
     allow_surface: bool,
@@ -439,7 +466,6 @@ fn resolved_client_cursor_intent(
     }
 }
 
-#[cfg(feature = "flutter")]
 fn cursor_hotspot_after_buffer_delta(
     mut hotspot: Point<i32, Logical>,
     buffer_delta: Point<i32, Logical>,
@@ -448,12 +474,10 @@ fn cursor_hotspot_after_buffer_delta(
     hotspot
 }
 
-#[cfg(feature = "flutter")]
 fn cursor_frame_callback_matches(cursor_output: Option<OutputId>, tick_output: OutputId) -> bool {
     cursor_output.is_none_or(|output| output == tick_output)
 }
 
-#[cfg(feature = "flutter")]
 fn accepted_flutter_cursor_shape(
     target: RoutedPointerTarget,
     shape: &'static str,
@@ -461,7 +485,6 @@ fn accepted_flutter_cursor_shape(
     matches!(target, RoutedPointerTarget::Flutter).then_some(shape)
 }
 
-#[cfg(feature = "flutter")]
 fn cursor_position_for_modality(pointer_visible: bool, position: (f64, f64)) -> Option<(f64, f64)> {
     pointer_visible.then_some(position)
 }
@@ -471,7 +494,6 @@ mod output_metadata;
 
 pub(super) struct WaylandFrontend {
     output_metadata_device: DrmDeviceFd,
-    pub start_time: Instant,
     socket_name: OsString,
     loop_handle: LoopHandle<'static, RuntimeState>,
     pub display_handle: DisplayHandle,
@@ -502,120 +524,69 @@ pub(super) struct WaylandFrontend {
     /// A client destroyed a buffer since the renderer's dma-buf cache was
     /// last pruned: its test import holds the buffer's memory until then.
     destroyed_buffers_unpruned: bool,
-    /// Surfaces with an attached buffer. Destroying a released buffer
-    /// keeps its contents (wl_surface.attach), so only a null attach or
-    /// the surface's destruction removes an entry.
-    buffered_surfaces: HashSet<ObjectId>,
-    #[cfg(feature = "flutter")]
-    surface_shm_frames: HashMap<ObjectId, ShmTextureFrame>,
-    #[cfg(feature = "flutter")]
+    /// A client destroyed a dma-buf since the Flutter renderer last dropped
+    /// bindings of gone dma-bufs.
+    dmabuf_bindings_dirty: bool,
+    /// Unified per-surface metadata table (buffer presence, SHM snapshots,
+    /// pending commits, revisions, damage commits, stable IDs, input root IDs,
+    /// hidden frame throttling, and flat hit-test cache).
+    surfaces: SurfaceTable,
     shm_snapshot_pool: Arc<ShmSnapshotPool>,
-    #[cfg(feature = "flutter")]
     shm_snapshot_bytes: usize,
-    #[cfg(feature = "flutter")]
     shm_snapshot_budget_bytes: usize,
-    #[cfg(feature = "flutter")]
     next_shm_revision: u64,
-    #[cfg(feature = "flutter")]
-    pending_surface_commits: HashMap<ObjectId, SurfaceCommitKind>,
-    #[cfg(feature = "flutter")]
     committed_surfaces_scratch: Vec<WlSurface>,
-    #[cfg(feature = "flutter")]
     published_surface_ids_scratch: Vec<u64>,
-    #[cfg(feature = "flutter")]
     scene_windows_scratch: Vec<WindowDescription>,
-    #[cfg(feature = "flutter")]
     scene_textures_scratch: Vec<ExternalTextureFrame>,
-    #[cfg(feature = "flutter")]
     scene_popups_scratch: Vec<(PopupKind, Point<i32, Logical>)>,
-    #[cfg(feature = "flutter")]
     scene_surface_windows: HashMap<u64, u64>,
-    #[cfg(feature = "flutter")]
     scene_surface_windows_scratch: HashMap<u64, u64>,
-    #[cfg(feature = "flutter")]
     scene_layer_surface_roots: HashSet<u64>,
-    #[cfg(feature = "flutter")]
     scene_layer_surface_roots_scratch: HashSet<u64>,
+    scene_elements_scratch: Vec<Window>,
+    scene_previous_index_scratch: HashMap<u64, usize>,
     window_membership_scratch: Vec<Window>,
-    #[cfg(feature = "flutter")]
     output_window_membership: OutputWindowMembership<ObjectId, Window>,
-    #[cfg(feature = "flutter")]
     pending_frame_callback_windows: HashSet<ObjectId>,
-    /// When each window or layer surface the composer hides was last given
-    /// its frame callbacks, by root surface: it gets them once per
-    /// `HIDDEN_FRAME_INTERVAL`.
-    #[cfg(feature = "flutter")]
-    hidden_surface_frames: HashMap<ObjectId, Instant>,
-    #[cfg(feature = "flutter")]
     minimized_windows: minimized::MinimizedWindows,
-    #[cfg(feature = "flutter")]
     pending_layer_frame_callback_roots: HashSet<ObjectId>,
     /// Wallpapers (background layer surfaces) that asked for a frame while
     /// no output showed them, by root surface. They get it once one does:
     /// a wallpaper under an app or behind a dark screen draws nothing.
-    #[cfg(feature = "flutter")]
-    parked_wallpaper_frame_roots: HashSet<ObjectId>,
-    #[cfg(feature = "flutter")]
+    parked_wallpaper_frame_roots: ParkedWallpaperRoots,
+    parked_wallpaper_shown_cache: std::cell::Cell<Option<((u64, u64, u64, u64), bool)>>,
     pending_input_method_frame_callbacks: HashSet<ObjectId>,
-    #[cfg(feature = "flutter")]
     local_windows: LocalFlutterWindows,
-    #[cfg(feature = "flutter")]
-    pending_shm_snapshots: HashSet<ObjectId>,
-    #[cfg(feature = "flutter")]
-    surface_buffer_revisions: HashMap<ObjectId, u64>,
-    /// The commit of each surface's last built texture frame: the next
-    /// frame's buffer damage is counted from it.
-    #[cfg(feature = "flutter")]
-    surface_damage_commits: std::sync::Mutex<HashMap<ObjectId, CommitCounter>>,
-    #[cfg(feature = "flutter")]
     next_buffer_revision: u64,
-    surface_ids: HashMap<ObjectId, u64>,
     surfaces_by_id: HashMap<u64, WlSurface>,
     next_surface_id: u64,
     window_registry: WindowRegistry,
     window_layout: Box<dyn WindowLayout<ObjectId>>,
-    #[cfg(feature = "flutter")]
     workspace_drop_preview: Option<window_management::WorkspaceDropPreview>,
-    #[cfg(feature = "flutter")]
     input_layout: Option<InputLayoutSnapshot>,
-    #[cfg(feature = "flutter")]
     shell_keyboard_focus: Option<KeyboardFocusTarget>,
-    #[cfg(feature = "flutter")]
-    input_root_ids: HashMap<ObjectId, u64>,
-    #[cfg(feature = "flutter")]
     input_visibility_known: bool,
-    #[cfg(feature = "flutter")]
     sampled_surface_ids: HashSet<u64>,
-    #[cfg(feature = "flutter")]
     client_input_route_cache: Option<ClientInputRoute>,
-    #[cfg(feature = "flutter")]
     client_pointer_capture: Option<ClientInputRoute>,
-    #[cfg(feature = "flutter")]
     pointer_constraint_escape: input::PointerConstraintEscape,
-    #[cfg(feature = "flutter")]
     client_pointer_buttons: HashSet<u32>,
-    #[cfg(feature = "flutter")]
     retired_pointer_buttons: HashSet<u32>,
-    #[cfg(feature = "flutter")]
     client_pointer_presses: Vec<input::ClientPointerPress>,
     /// The newest explicit XDG popup grab installed on the seat.
-    #[cfg(feature = "flutter")]
     client_popup_grab: Option<smithay::desktop::PopupGrab<RuntimeState>>,
-    #[cfg(feature = "flutter")]
     flutter_pointer_press: Option<FlutterPointerPress>,
     /// A move or resize the shell started from its own chrome holds the
     /// pointer. Flutter still owns the press it began with, and is told when
     /// it ends.
-    #[cfg(feature = "flutter")]
     shell_window_grab_active: bool,
     /// The latest contact the shell holds: what a move or resize started from
     /// the shell's chrome by touch takes over.
-    #[cfg(feature = "flutter")]
     flutter_touch_press: Option<FlutterTouchPress>,
     /// The contact that drives a shell-started move or resize. Its motion
     /// moves the pointer grab and its lift releases it; the shell's own view
     /// of the contact was cancelled when the grab began.
-    #[cfg(feature = "flutter")]
     shell_touch_grab_slot: Option<i32>,
     /// The frames the shell draws around decorated windows.
     shell_frames: ShellFrames,
@@ -624,26 +595,16 @@ pub(super) struct WaylandFrontend {
     output_shell_frames: std::collections::HashMap<i64, ShellFrames>,
     /// Whether the running shell declared `shell_frames` itself. A frame
     /// belongs to the shell that draws it and does not outlive it.
-    #[cfg(feature = "flutter")]
     shell_frames_declared: bool,
-    #[cfg(feature = "flutter")]
     clipboard_drag_active: bool,
-    #[cfg(feature = "flutter")]
     client_drag_active: bool,
-    #[cfg(feature = "flutter")]
     shell_drops: shell_drop::ShellDrops,
-    #[cfg(feature = "flutter")]
     drag_icon: Option<WlSurface>,
-    #[cfg(feature = "flutter")]
     drag_icon_offset: Point<i32, Logical>,
-    #[cfg(feature = "flutter")]
     pending_drag_icon: bool,
-    #[cfg(feature = "flutter")]
     pending_drag_frame_callback_roots: HashSet<ObjectId>,
-    #[cfg(feature = "flutter")]
     compositor_pointer_grab_active: bool,
     wayland_pointer_buttons: HashSet<u32>,
-    #[cfg(feature = "flutter")]
     routed_pointer_target: RoutedPointerTarget,
     /// Whether the most recent pointing modality is a physical pointer.
     ///
@@ -651,75 +612,46 @@ pub(super) struct WaylandFrontend {
     /// when no mouse or touchpad has produced input.  Keep that protocol state
     /// independent from cursor visibility so opening a client cannot invent a
     /// cursor on a touch-only system.
-    #[cfg(feature = "flutter")]
     pointer_cursor_visible: bool,
     /// Last-writer-wins handoff from the routed pointer owner's cursor request
     /// to the Flutter-owned software cursor.
-    #[cfg(feature = "flutter")]
     pending_cursor_state: Option<CursorPublication>,
-    #[cfg(feature = "flutter")]
     published_cursor_state: Option<CursorPublication>,
-    #[cfg(feature = "flutter")]
     pending_cursor_metadata: bool,
-    #[cfg(feature = "flutter")]
     pending_cursor_buffer_surface_ids: HashSet<u64>,
-    #[cfg(feature = "flutter")]
     cursor_state_layers_scratch: Vec<SurfaceLayerDescription>,
-    #[cfg(feature = "flutter")]
     cursor_state_textures_scratch: Vec<ExternalTextureFrame>,
-    #[cfg(feature = "flutter")]
     pending_cursor_frame_callback_roots: HashSet<ObjectId>,
-    #[cfg(feature = "flutter")]
     cursor_output: Option<OutputId>,
-    #[cfg(feature = "flutter")]
     cursor_output_scale: Option<f64>,
     /// Latest compositor-authoritative pointer position for cursor painting
     /// while Flutter pointer hit testing is intentionally inactive.
     ///
     /// This bypasses Flutter hit testing while a Wayland client owns input.
-    #[cfg(feature = "flutter")]
     pending_cursor_position: Option<(f64, f64)>,
-    #[cfg(feature = "flutter")]
     flutter_touch_slots: HashSet<i32>,
-    #[cfg(feature = "flutter")]
     client_touch_routes: HashMap<i32, ClientInputRoute>,
     /// Client contacts that started in a shell edge-swipe region and may
     /// still be claimed by Flutter.
-    #[cfg(feature = "flutter")]
     edge_swipe_candidates: HashMap<i32, input::edge_swipe::EdgeSwipeCandidate>,
-    #[cfg(feature = "flutter")]
     client_touch_frame_pending: bool,
-    #[cfg(feature = "flutter")]
     touch_gestures: touch_gestures::TouchGestureState,
-    #[cfg(feature = "flutter")]
     flutter_keyboard_keys: HashSet<u32>,
-    #[cfg(feature = "flutter")]
     shell_keyboard_keys: HashSet<u32>,
-    #[cfg(feature = "flutter")]
     flutter_compose: Option<xkb::compose::State>,
-    #[cfg(feature = "flutter")]
     flutter_repeat_key: Option<u32>,
     /// The window the cursor last entered, for `layout.focusFollowsCursor`.
-    #[cfg(feature = "flutter")]
     cursor_entered_window: Option<u64>,
     /// The emulated-input connections, oldest first.
-    #[cfg(feature = "flutter")]
     eis_connections: Vec<input::eis::EisConnection>,
-    #[cfg(feature = "flutter")]
     flutter_repeat_generation: u64,
-    #[cfg(feature = "flutter")]
     flutter_repeat_token: Option<RegistrationToken>,
     retired_keyboard_keys: HashSet<u32>,
-    #[cfg(feature = "flutter")]
     workspaces_enabled: bool,
-    #[cfg(feature = "flutter")]
     workspace_count: u8,
-    #[cfg(feature = "flutter")]
     active_workspaces: HashMap<OutputId, u8>,
-    #[cfg(feature = "flutter")]
     workspace_focus_history: HashMap<(OutputId, u8), u64>,
     window_placements: WindowPlacementStore,
-    #[cfg(feature = "flutter")]
     window_rules: Vec<window_rules::WindowRule>,
     pub _output_manager_state: OutputManagerState,
     pub seat_state: SeatState<RuntimeState>,
@@ -731,7 +663,6 @@ pub(super) struct WaylandFrontend {
     session: LibSeatSession,
     layer_shell_state: WlrLayerShellState,
     libinput: smithay::reexports::input::Libinput,
-    #[cfg(feature = "flutter")]
     input_rescan: input_hotplug::InputRescan,
     pub(super) settings: SettingsManager,
     pub(super) shortcuts: ShortcutManager,
@@ -739,26 +670,17 @@ pub(super) struct WaylandFrontend {
     pub(super) active_keyboard_layout: usize,
     pub(super) keyboard_configuration_changed: bool,
     presentation: presentation::PresentationTracker,
-    #[cfg(feature = "flutter")]
     frame_timeline: frame_timeline::FrameTimelineManager,
-    #[cfg(feature = "flutter")]
     pets: pet::Pets,
-    #[cfg(feature = "flutter")]
     mobile_shell: bool,
     /// The output under the last touch down or button press.
-    #[cfg(feature = "flutter")]
     last_press_output: Option<OutputId>,
-    #[cfg(feature = "flutter")]
     idle_inhibitors: IdleInhibitors,
-    #[cfg(feature = "flutter")]
     idle_inhibition_dirty: bool,
     /// Windows were shown, hidden, opened or closed since bypass charging
     /// last looked at which apps are on screen.
-    #[cfg(feature = "flutter")]
     charge_hold_dirty: bool,
-    #[cfg(feature = "flutter")]
     idle_inhibition_cached: bool,
-    #[cfg(feature = "flutter")]
     idle_notifier: smithay::wayland::idle_notify::IdleNotifierState<RuntimeState>,
     output_power: OutputPowerManager,
     shortcuts_inhibit: shortcuts_inhibit::ShortcutsInhibit,
@@ -767,18 +689,14 @@ pub(super) struct WaylandFrontend {
     color_management: color_management::ColorManagement,
     screencopy: screencopy::ScreencopyManager,
     text_input: TextInputManager,
-    #[cfg(feature = "flutter")]
     keyboard_insets: insets::KeyboardInsets,
     input_method: InputMethodManager,
     outputs: Vec<WaylandOutput>,
     scrolling_layout_axes: BTreeMap<String, ScrollingLayoutAxis>,
     work_area: crate::options::WorkAreaOptions,
     ticker_output: Option<OutputId>,
-    pub atlas_output: Output,
-    damage_tracker: OutputDamageTracker,
     next_window_offset: i32,
     desktop_bounds: smithay::utils::Rectangle<i32, Logical>,
-    #[cfg(feature = "flutter")]
     input_deck_output: Option<OutputId>,
     touch_bounds: smithay::utils::Rectangle<i32, Logical>,
     touch_transform: OutputTransform,
@@ -789,10 +707,8 @@ pub(super) struct WaylandFrontend {
     cursor_status: CursorImageStatus,
     atlas_origin: Point<f64, Logical>,
     atlas_scale: f64,
-    atlas_size: Size<i32, Physical>,
 }
 
-#[cfg(feature = "flutter")]
 #[derive(Clone, Copy, Debug)]
 struct FlutterPointerPress {
     button: u32,
@@ -802,7 +718,6 @@ struct FlutterPointerPress {
 }
 
 /// The latest contact the shell took, where it went down.
-#[cfg(feature = "flutter")]
 #[derive(Clone, Copy, Debug)]
 struct FlutterTouchPress {
     slot: i32,
@@ -1134,7 +1049,6 @@ mod window_geometry_intent_tests {
     }
 }
 
-#[cfg(feature = "flutter")]
 #[derive(Clone, Copy)]
 struct SurfaceTreeContext {
     location: Point<i32, Logical>,
@@ -1144,19 +1058,15 @@ struct SurfaceTreeContext {
     parent_surface_id: u64,
 }
 
-#[cfg(feature = "flutter")]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum SurfaceCommitKind {
     BufferOnly,
     Metadata,
 }
 
-#[cfg(feature = "flutter")]
 const BORDER_ALPHA_MAX_INSET: i32 = 16;
-#[cfg(feature = "flutter")]
 const BORDER_ALPHA_MIN_COVERAGE_PERCENT: i64 = 90;
 
-#[cfg(feature = "flutter")]
 fn classify_window_opacity(
     surface_bounds: Rectangle<i32, Logical>,
     content: Rectangle<i32, Logical>,
@@ -1213,7 +1123,6 @@ fn classify_window_opacity(
     }
 }
 
-#[cfg(feature = "flutter")]
 impl SurfaceCommitKind {
     const fn merge(self, next: Self) -> Self {
         if matches!(self, Self::Metadata) || matches!(next, Self::Metadata) {
@@ -1224,13 +1133,11 @@ impl SurfaceCommitKind {
     }
 }
 
-#[cfg(feature = "flutter")]
 struct PublishedSurfaceCommits {
     metadata_changed: bool,
     buffer_surface_ids: Vec<u64>,
 }
 
-#[cfg(feature = "flutter")]
 fn input_routing_changed(
     current: Option<&InputLayoutSnapshot>,
     next: &InputLayoutSnapshot,
@@ -1244,7 +1151,6 @@ fn input_routing_changed(
     })
 }
 
-#[cfg(feature = "flutter")]
 fn input_visibility_changed(
     current: Option<&InputLayoutSnapshot>,
     next: &InputLayoutSnapshot,
@@ -1252,7 +1158,6 @@ fn input_visibility_changed(
     current.is_none_or(|current| current.visible_surface_ids != next.visible_surface_ids)
 }
 
-#[cfg(feature = "flutter")]
 fn flutter_compose_state() -> Option<xkb::compose::State> {
     let locale = ["LC_ALL", "LC_CTYPE", "LANG"]
         .into_iter()
@@ -1337,7 +1242,6 @@ fn init_listener(
     Ok(socket_name)
 }
 
-#[cfg(feature = "flutter")]
 fn transform_to_wire(transform: Transform) -> u32 {
     match transform {
         Transform::Normal => 0,
@@ -1376,7 +1280,6 @@ fn socket_peer_credentials(stream: &std::os::unix::net::UnixStream) -> Option<li
     Some(unsafe { credentials.assume_init() })
 }
 
-#[cfg(feature = "flutter")]
 pub(super) fn is_root_client(client: &Client) -> bool {
     client
         .get_data::<handlers::DenialClientState>()
@@ -1384,7 +1287,6 @@ pub(super) fn is_root_client(client: &Client) -> bool {
 }
 
 /// Root, or the user the session runs as.
-#[cfg(feature = "flutter")]
 pub(super) fn is_session_user_client(client: &Client) -> bool {
     // SAFETY: getuid has no preconditions.
     let session_uid = unsafe { libc::getuid() };
@@ -1394,7 +1296,7 @@ pub(super) fn is_session_user_client(client: &Client) -> bool {
         .is_some_and(|uid| uid == 0 || uid == session_uid)
 }
 
-#[cfg(all(test, feature = "flutter"))]
+#[cfg(test)]
 pub(super) fn fingerprint_test_client(uid: Option<u32>) -> Arc<dyn ClientData> {
     let mut data = handlers::DenialClientState::default();
     data.peer_uid = uid;

@@ -74,6 +74,7 @@ pub const ENTRY_WINDOW: u32 = 3;
 pub const ENTRY_MATERIAL_BEGIN: u32 = 4;
 pub const ENTRY_MATERIAL_END: u32 = 5;
 pub const ENTRY_WINDOW_MATERIAL: u32 = 6;
+pub const ENTRY_DIRECT: u32 = 7;
 
 /// `kDenialFlutterPlatformViewMutationTypeClipPath`.
 const MUTATION_CLIP_PATH: sys::FlutterPlatformViewMutationType = 0x4450_0001;
@@ -85,6 +86,8 @@ const MATERIAL_GLASS: u32 = 2;
 
 /// `DlBlendMode::kSrc`.
 pub const BLEND_SRC: u32 = 1;
+/// `DlBlendMode::kDst` (frost-only `BackdropGroup` anchor).
+pub const BLEND_DST: u32 = 2;
 /// `DlBlendMode::kSrcOver`.
 pub const BLEND_SRC_OVER: u32 = 3;
 
@@ -105,6 +108,125 @@ impl Sampling {
             _ => Self::Linear,
         }
     }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DirectClip {
+    pub kind: u32,
+    pub even_odd: u32,
+    pub edge_first: u32,
+    pub edge_count: u32,
+    pub rect: [f32; 4],
+    pub radii: [f32; 8],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DirectGradStop {
+    pub rgba: [f32; 4],
+    pub stop: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DirectShape {
+    pub kind: u32,
+    pub aa: u32,
+    pub even_odd: u32,
+    pub tile_mode: u32,
+    pub clip_first: u32,
+    pub clip_count: u32,
+    pub grad_first: u32,
+    pub grad_count: u32,
+    pub edge_first: u32,
+    pub edge_count: u32,
+    pub rect: [f32; 4],
+    pub radii: [f32; 8],
+    pub rgba: [f32; 4],
+    pub stroke_width: f32,
+    pub blur_sigma: f32,
+    pub opacity: f32,
+    pub grad_pts: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DirectTexQuad {
+    pub mode: u32,
+    pub image_idx: u32,
+    pub nearest: u32,
+    pub strict: u32,
+    pub clip_first: u32,
+    pub clip_count: u32,
+    pub use_alpha_channel: u32,
+    pub gamma_correct: u32,
+    pub dst: [f32; 4],
+    pub src: [f32; 4],
+    pub rgba: [f32; 4],
+    pub blur_sigma: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct DirectImage {
+    pub image: u64,
+    pub image_view: u64,
+    pub format: u32,
+    pub layout: u32,
+    pub width: u32,
+    pub height: u32,
+    pub content_id: u64,
+    pub retain: Option<unsafe extern "C" fn(*mut c_void) -> *mut c_void>,
+    pub release: Option<unsafe extern "C" fn(*mut c_void)>,
+    pub user_data: *mut c_void,
+}
+
+impl PartialEq for DirectImage {
+    fn eq(&self, other: &Self) -> bool {
+        self.image == other.image
+            && self.image_view == other.image_view
+            && self.format == other.format
+            && self.layout == other.layout
+            && self.width == other.width
+            && self.height == other.height
+            && self.content_id == other.content_id
+    }
+}
+
+// SAFETY: `DirectImage` pointers are only read synchronously during `stage` on
+// the raster thread while the engine's scene arrays are alive.
+unsafe impl Send for DirectImage {}
+unsafe impl Sync for DirectImage {}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DirectStep {
+    pub is_tex: u32,
+    pub image_idx: u32,
+    pub nearest: u32,
+    pub first: u32,
+    pub count: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct RawDirectSlice {
+    pub struct_size: usize,
+    pub shape_count: usize,
+    pub shapes: *const DirectShape,
+    pub grad_stop_count: usize,
+    pub grad_stops: *const DirectGradStop,
+    pub clip_count: usize,
+    pub clips: *const DirectClip,
+    pub edge_count: usize,
+    pub edges: *const [f32; 4],
+    pub tex_quad_count: usize,
+    pub tex_quads: *const DirectTexQuad,
+    pub image_count: usize,
+    pub images: *const DirectImage,
+    pub step_count: usize,
+    pub steps: *const DirectStep,
 }
 
 #[repr(C)]
@@ -136,6 +258,7 @@ pub(crate) struct RawEntry {
     pub material: *const RawMaterial,
     pub clip_path_count: usize,
     pub clip_paths: *const RawClipPath,
+    pub direct: *const RawDirectSlice,
 }
 
 /// `DenialFlutterClipPath`.
@@ -190,6 +313,8 @@ pub(crate) struct RawMaterial {
     pub frozen_frost_rect: sys::FlutterRect,
     pub frozen_overlay: [f64; 4],
     pub frozen_opacity: f64,
+    pub has_backdrop_group: bool,
+    pub backdrop_group: i64,
 }
 
 #[repr(C)]
@@ -230,6 +355,12 @@ pub(crate) struct RawComposer {
 /// A 2D projective transform, row-major: `[x', y', w'] = M * [x, y, 1]`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Matrix3(pub [f32; 9]);
+
+impl Default for Matrix3 {
+    fn default() -> Self {
+        Self::IDENTITY
+    }
+}
 
 impl Matrix3 {
     pub const IDENTITY: Self = Self([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]);
@@ -397,6 +528,9 @@ pub struct Material {
     /// Changes whenever the scene below the material changes; None when the
     /// engine does not track it.
     pub backdrop_token: Option<i64>,
+    /// Shared backdrop group identifier when the material came from
+    /// `BackdropFilter.grouped`.
+    pub backdrop_group: Option<i64>,
     /// Behind a window: the client alpha the material needs, 0..1.
     pub alpha_threshold: f32,
     /// Glass over a frost made once for the scene, instead of the scene
@@ -404,40 +538,42 @@ pub struct Material {
     pub frozen: Option<FrozenFrost>,
 }
 
+fn flutter_radii(shape: &sys::FlutterRoundedRect) -> [[f32; 2]; 4] {
+    let radius = |size: &sys::FlutterSize| [size.width as f32, size.height as f32];
+    [
+        radius(&shape.upper_left_corner_radius),
+        radius(&shape.upper_right_corner_radius),
+        radius(&shape.lower_right_corner_radius),
+        radius(&shape.lower_left_corner_radius),
+    ]
+}
+
 impl Material {
     fn from_raw(raw: &RawMaterial) -> Option<Self> {
         let glass = match raw.filter {
             MATERIAL_BLUR => None,
-            MATERIAL_GLASS => {
-                let shape = &raw.shape;
-                let radius = |size: &sys::FlutterSize| [size.width as f32, size.height as f32];
-                Some(Glass {
-                    shape: Rect::from_flutter(&shape.rect),
-                    radii: [
-                        radius(&shape.upper_left_corner_radius),
-                        radius(&shape.upper_right_corner_radius),
-                        radius(&shape.lower_right_corner_radius),
-                        radius(&shape.lower_left_corner_radius),
-                    ],
-                    thickness: raw.thickness as f32,
-                    refraction: raw.refraction as f32,
-                    dispersion: raw.dispersion as f32,
-                    saturation: raw.saturation as f32,
-                    tint: raw.tint,
-                    tint_strength: raw.tint_strength as f32,
-                    brightness: raw.brightness as f32,
-                    light_angle: raw.light_angle as f32,
-                    light_intensity: raw.light_intensity as f32,
-                    edge_strength: raw.edge_strength as f32,
-                    bevel_width_scale: raw.bevel_width_scale as f32,
-                    refraction_depth_scale: raw.refraction_depth_scale as f32,
-                    rim_width: raw.rim_width as f32,
-                    rim_falloff: raw.rim_falloff as f32,
-                    opposite_light_strength: raw.opposite_light_strength as f32,
-                })
-            }
+            MATERIAL_GLASS => Some(Glass {
+                shape: Rect::from_flutter(&raw.shape.rect),
+                radii: flutter_radii(&raw.shape),
+                thickness: raw.thickness as f32,
+                refraction: raw.refraction as f32,
+                dispersion: raw.dispersion as f32,
+                saturation: raw.saturation as f32,
+                tint: raw.tint,
+                tint_strength: raw.tint_strength as f32,
+                brightness: raw.brightness as f32,
+                light_angle: raw.light_angle as f32,
+                light_intensity: raw.light_intensity as f32,
+                edge_strength: raw.edge_strength as f32,
+                bevel_width_scale: raw.bevel_width_scale as f32,
+                refraction_depth_scale: raw.refraction_depth_scale as f32,
+                rim_width: raw.rim_width as f32,
+                rim_falloff: raw.rim_falloff as f32,
+                opposite_light_strength: raw.opposite_light_strength as f32,
+            }),
             _ => return None,
         };
+        let has_group_fields = raw.struct_size >= std::mem::size_of::<RawMaterial>();
         Some(Self {
             glass,
             sigma: [raw.sigma_x as f32, raw.sigma_y as f32],
@@ -447,11 +583,10 @@ impl Material {
                 .has_content_clip
                 .then(|| Rect::from_flutter(&raw.content_clip)),
             backdrop_token: raw.has_backdrop_token.then_some(raw.backdrop_token),
+            backdrop_group: (has_group_fields && raw.has_backdrop_group)
+                .then_some(raw.backdrop_group),
             alpha_threshold: raw.alpha_threshold as f32,
-            frozen: (raw.struct_size >= std::mem::size_of::<RawMaterial>()
-                && raw.has_frozen_frost
-                && glass.is_some())
-            .then(|| FrozenFrost {
+            frozen: (raw.has_frozen_frost && glass.is_some()).then(|| FrozenFrost {
                 key: raw.frozen_frost,
                 bottom_up: raw.frozen_frost_bottom_up,
                 storage_size: (
@@ -477,6 +612,18 @@ pub struct EntryLocal {
     pub clips: std::ops::Range<usize>,
     pub sampling: Sampling,
     pub freeze: bool,
+}
+
+/// Ranges into [`Scene`]'s direct-draw arrays for one `SceneEntry::Direct`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DirectRanges {
+    pub shapes: std::ops::Range<usize>,
+    pub grad_stops: std::ops::Range<usize>,
+    pub clips: std::ops::Range<usize>,
+    pub edges: std::ops::Range<usize>,
+    pub tex_quads: std::ops::Range<usize>,
+    pub images: std::ops::Range<usize>,
+    pub steps: std::ops::Range<usize>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -515,11 +662,13 @@ pub enum SceneEntry {
     },
     /// Closes the innermost open material.
     MaterialEnd,
+    /// Direct-drawn UI slice rendered straight into scanout by Stagecraft.
+    Direct(DirectRanges),
 }
 
 /// One staged output frame. Kept by the embedder and refilled every frame,
 /// so staging allocates only when a scene outgrows every earlier one.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Scene {
     pub view_id: i64,
     pub ticket: u64,
@@ -534,24 +683,13 @@ pub struct Scene {
     /// along x are left out; they never cross a row.
     pub path_edges: Vec<[f32; 4]>,
     pub rewritten: Vec<SliceKey>,
-}
-
-impl Default for Scene {
-    fn default() -> Self {
-        Self {
-            view_id: 0,
-            ticket: 0,
-            revision: 0,
-            width: 0,
-            height: 0,
-            output_from_scene: Matrix3::IDENTITY,
-            entries: Vec::new(),
-            blits: Vec::new(),
-            clips: Vec::new(),
-            path_edges: Vec::new(),
-            rewritten: Vec::new(),
-        }
-    }
+    pub direct_shapes: Vec<DirectShape>,
+    pub direct_grad_stops: Vec<DirectGradStop>,
+    pub direct_clips: Vec<DirectClip>,
+    pub direct_edges: Vec<[f32; 4]>,
+    pub direct_tex_quads: Vec<DirectTexQuad>,
+    pub direct_images: Vec<DirectImage>,
+    pub direct_steps: Vec<DirectStep>,
 }
 
 /// The engine's borrowed scene, valid only during the `stage` callback.
@@ -597,6 +735,37 @@ unsafe fn borrowed<'a, T>(pointer: *const T, count: usize) -> &'a [T] {
         // SAFETY: upheld by the caller.
         unsafe { std::slice::from_raw_parts(pointer, count) }
     }
+}
+
+unsafe fn extend_borrowed<T: Copy>(
+    out: &mut Vec<T>,
+    pointer: *const T,
+    count: usize,
+) -> std::ops::Range<usize> {
+    let start = out.len();
+    out.extend_from_slice(unsafe { borrowed(pointer, count) });
+    start..out.len()
+}
+
+/// Copies a `#[repr(C)]` struct led by `struct_size: usize` when that size
+/// matches `allowed_a` or `allowed_b` (both `<= size_of::<T>()`), zero-filling
+/// trailing fields. Returns `(value, struct_size)`.
+unsafe fn read_versioned<T: Copy>(
+    src: *const u8,
+    allowed_a: usize,
+    allowed_b: usize,
+) -> Option<(T, usize)> {
+    debug_assert!(allowed_a <= std::mem::size_of::<T>() && allowed_b <= std::mem::size_of::<T>());
+    if src.is_null() {
+        return None;
+    }
+    let size = unsafe { src.cast::<usize>().read() };
+    if size != allowed_a && size != allowed_b {
+        return None;
+    }
+    let mut out = unsafe { std::mem::zeroed::<T>() };
+    unsafe { std::ptr::copy_nonoverlapping(src, std::ptr::from_mut(&mut out).cast::<u8>(), size) };
+    Some((out, size))
 }
 
 /// Appends a path's polygon edges to `edges`. None when the contours do not
@@ -667,16 +836,10 @@ unsafe fn resolve_mutations(
             sys::FlutterPlatformViewMutationType_kFlutterPlatformViewMutationTypeClipRoundedRect => {
                 // SAFETY: the type tag selects the union member.
                 let rounded = unsafe { &mutation.__bindgen_anon_1.clip_rounded_rect };
-                let radius = |size: &sys::FlutterSize| [size.width as f32, size.height as f32];
                 clips.push(Clip {
                     scene_to_clip: transform.inverse()?,
                     rect: Rect::from_flutter(&rounded.rect),
-                    radii: [
-                        radius(&rounded.upper_left_corner_radius),
-                        radius(&rounded.upper_right_corner_radius),
-                        radius(&rounded.lower_right_corner_radius),
-                        radius(&rounded.lower_left_corner_radius),
-                    ],
+                    radii: flutter_radii(rounded),
                     path: None,
                 });
             }
@@ -711,6 +874,13 @@ unsafe fn copy_scene(raw: &RawScene, scene: &mut Scene) -> bool {
     scene.clips.clear();
     scene.path_edges.clear();
     scene.rewritten.clear();
+    scene.direct_shapes.clear();
+    scene.direct_grad_stops.clear();
+    scene.direct_clips.clear();
+    scene.direct_edges.clear();
+    scene.direct_tex_quads.clear();
+    scene.direct_images.clear();
+    scene.direct_steps.clear();
     scene.view_id = raw.view_id;
     scene.ticket = raw.ticket;
     scene.revision = raw.scene_revision;
@@ -721,27 +891,61 @@ unsafe fn copy_scene(raw: &RawScene, scene: &mut Scene) -> bool {
     scene
         .rewritten
         .extend_from_slice(unsafe { borrowed(raw.rewritten, raw.rewritten_count) });
-    // The engine's entry stride must be this build's before the array is
-    // read as RawEntry at all.
-    // SAFETY: upheld by the caller; struct_size leads every layout.
-    if raw.entry_count > 0
-        && (raw.entries.is_null()
-            || unsafe { raw.entries.cast::<usize>().read() } != std::mem::size_of::<RawEntry>())
-    {
+    if raw.entry_count > 0 && raw.entries.is_null() {
         return false;
     }
-    // SAFETY: upheld by the caller, with the stride checked above.
-    for entry in unsafe { borrowed(raw.entries, raw.entry_count) } {
-        if entry.struct_size != std::mem::size_of::<RawEntry>() {
+    const V1_ENTRY_SIZE: usize = std::mem::offset_of!(RawEntry, direct);
+    let mut entry_stride = 0usize;
+    for idx in 0..raw.entry_count {
+        let (allowed_a, allowed_b) = if idx == 0 {
+            (V1_ENTRY_SIZE, std::mem::size_of::<RawEntry>())
+        } else {
+            (entry_stride, entry_stride)
+        };
+        // SAFETY: `raw.entries` has `raw.entry_count` contiguous elements of
+        // `entry_stride` bytes (established by index 0).
+        let src = unsafe { raw.entries.cast::<u8>().add(idx * entry_stride) };
+        let Some((entry, size)) = (unsafe { read_versioned::<RawEntry>(src, allowed_a, allowed_b) })
+        else {
             return false;
-        }
+        };
+        entry_stride = size;
+        let entry = &entry;
         match entry.kind {
-            ENTRY_SLICE => {
-                let first = scene.blits.len();
+            ENTRY_DIRECT => {
+                if entry.direct.is_null() {
+                    return false;
+                }
+                let d = unsafe { &*entry.direct };
+                if d.struct_size != std::mem::size_of::<RawDirectSlice>() {
+                    return false;
+                }
                 // SAFETY: upheld by the caller.
-                scene
-                    .blits
-                    .extend_from_slice(unsafe { borrowed(entry.blits, entry.blit_count) });
+                let direct = unsafe {
+                    SceneEntry::Direct(DirectRanges {
+                        shapes: extend_borrowed(&mut scene.direct_shapes, d.shapes, d.shape_count),
+                        grad_stops: extend_borrowed(
+                            &mut scene.direct_grad_stops,
+                            d.grad_stops,
+                            d.grad_stop_count,
+                        ),
+                        clips: extend_borrowed(&mut scene.direct_clips, d.clips, d.clip_count),
+                        edges: extend_borrowed(&mut scene.direct_edges, d.edges, d.edge_count),
+                        tex_quads: extend_borrowed(
+                            &mut scene.direct_tex_quads,
+                            d.tex_quads,
+                            d.tex_quad_count,
+                        ),
+                        images: extend_borrowed(&mut scene.direct_images, d.images, d.image_count),
+                        steps: extend_borrowed(&mut scene.direct_steps, d.steps, d.step_count),
+                    })
+                };
+                scene.entries.push(direct);
+            }
+            ENTRY_SLICE => {
+                // SAFETY: upheld by the caller.
+                let blits =
+                    unsafe { extend_borrowed(&mut scene.blits, entry.blits, entry.blit_count) };
                 let linear = Sampling::from_raw(entry.sampling) != Sampling::Nearest;
                 scene.entries.push(SceneEntry::Slice {
                     key: entry.slice,
@@ -754,7 +958,7 @@ unsafe fn copy_scene(raw: &RawScene, scene: &mut Scene) -> bool {
                     } else {
                         1.0
                     },
-                    blits: first..scene.blits.len(),
+                    blits,
                 });
             }
             ENTRY_MATERIAL_END => scene.entries.push(SceneEntry::MaterialEnd),
@@ -779,15 +983,20 @@ unsafe fn copy_scene(raw: &RawScene, scene: &mut Scene) -> bool {
                 };
                 let material = if matches!(entry.kind, ENTRY_MATERIAL_BEGIN | ENTRY_WINDOW_MATERIAL)
                 {
-                    if entry.material.is_null() {
+                    // SAFETY: struct_size leads RawMaterial; accept both the
+                    // previous layout (without backdrop_group) and the current
+                    // one by copying only the prefix the engine initialized.
+                    const V1_SIZE: usize = std::mem::offset_of!(RawMaterial, has_backdrop_group);
+                    let Some((raw, _)) = (unsafe {
+                        read_versioned::<RawMaterial>(
+                            entry.material.cast::<u8>(),
+                            V1_SIZE,
+                            std::mem::size_of::<RawMaterial>(),
+                        )
+                    }) else {
                         return false;
-                    }
-                    // SAFETY: upheld by the caller.
-                    let raw = unsafe { &*entry.material };
-                    if raw.struct_size != std::mem::size_of::<RawMaterial>() {
-                        return false;
-                    }
-                    let Some(material) = Material::from_raw(raw) else {
+                    };
+                    let Some(material) = Material::from_raw(&raw) else {
                         return false;
                     };
                     Some(material)
@@ -855,12 +1064,22 @@ mod tests {
         assert_eq!(std::mem::size_of::<SliceKey>(), 16);
         assert_eq!(std::mem::size_of::<SliceWriter>(), 40);
         assert_eq!(std::mem::size_of::<SliceBlit>(), 64);
-        assert_eq!(std::mem::size_of::<RawEntry>(), 360);
+        assert_eq!(std::mem::size_of::<RawEntry>(), 368);
+        assert_eq!(std::mem::offset_of!(RawEntry, direct), 360);
+        assert_eq!(std::mem::size_of::<DirectClip>(), 64);
+        assert_eq!(std::mem::size_of::<DirectGradStop>(), 20);
+        assert_eq!(std::mem::size_of::<DirectShape>(), 132);
+        assert_eq!(std::mem::size_of::<DirectTexQuad>(), 84);
+        assert_eq!(std::mem::size_of::<DirectImage>(), 64);
+        assert_eq!(std::mem::size_of::<DirectStep>(), 20);
+        assert_eq!(std::mem::size_of::<RawDirectSlice>(), 120);
         assert_eq!(std::mem::offset_of!(RawEntry, material), 336);
         assert_eq!(std::mem::offset_of!(RawEntry, clip_paths), 352);
         assert_eq!(std::mem::size_of::<RawClipPath>(), 40);
-        assert_eq!(std::mem::size_of::<RawMaterial>(), 464);
+        assert_eq!(std::mem::size_of::<RawMaterial>(), 480);
         assert_eq!(std::mem::offset_of!(RawMaterial, has_frozen_frost), 344);
+        assert_eq!(std::mem::offset_of!(RawMaterial, has_backdrop_group), 464);
+        assert_eq!(std::mem::offset_of!(RawMaterial, backdrop_group), 472);
         assert_eq!(std::mem::offset_of!(RawMaterial, frozen_frost), 352);
         assert_eq!(
             std::mem::offset_of!(RawMaterial, frozen_frost_bottom_up),

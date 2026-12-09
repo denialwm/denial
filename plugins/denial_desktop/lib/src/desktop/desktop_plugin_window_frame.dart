@@ -6,7 +6,9 @@ import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../features/default_shell/panel_composition.dart';
+import '../state/reference_shell_controller.dart';
 import '../widgets/desktop_visibility_transition.dart';
+import 'window_frames/built_in_window_frame.dart';
 
 /// A window inside the frame the selected [ShellWindowFrame] draws.
 ///
@@ -26,6 +28,7 @@ class DesktopPluginWindowFrame extends StatelessWidget {
     required this.active,
     required this.maximized,
     required this.interactive,
+    this.watchLiveTitle = true,
     required this.margins,
     this.reach = EdgeInsets.zero,
     this.scale = 1.0,
@@ -37,6 +40,10 @@ class DesktopPluginWindowFrame extends StatelessWidget {
   final bool active;
   final bool maximized;
   final bool interactive;
+
+  /// Watches the window's live title in a leaf consumer so title-only updates
+  /// rebuild plugin frames without rebuilding `DesktopWindowFrame`.
+  final bool watchLiveTitle;
   final EdgeInsets margins;
 
   /// The band outside the frame that [DesktopWindowFrameReach] gives it now.
@@ -49,6 +56,21 @@ class DesktopPluginWindowFrame extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final frameMargins = margins / scale;
+    final scaledMargins = _frameMargins(frameMargins);
+    final scaledReach = _frameMargins(reach / scale);
+    Widget buildFrame(BuildContext context, DenialWindow frameWindow) =>
+        frame.build(
+          context,
+          frame: ShellWindowFrameContext(
+            window: frameWindow,
+            active: active,
+            maximized: maximized,
+            interactive: interactive,
+            margins: scaledMargins,
+            reach: scaledReach,
+            services: ShellServicesScope.of(context),
+          ),
+        );
     return DesktopFrameScale(
       scale: scale,
       child: Stack(
@@ -62,20 +84,30 @@ class DesktopPluginWindowFrame extends StatelessWidget {
                 scale: scale,
                 child: DesktopFrameMarginsHitTest(
                   margins: frameMargins,
-                  child: Builder(
-                    builder: (context) => frame.build(
-                      context,
-                      frame: ShellWindowFrameContext(
-                        window: window,
-                        active: active,
-                        maximized: maximized,
-                        interactive: interactive,
-                        margins: _frameMargins(frameMargins),
-                        reach: _frameMargins(reach / scale),
-                        services: ShellServicesScope.of(context),
-                      ),
-                    ),
-                  ),
+                  child: !watchLiveTitle || frame is BuiltInWindowFrame
+                      ? Builder(
+                          builder: (context) => buildFrame(context, window),
+                        )
+                      : Consumer(
+                          builder: (context, ref, _) {
+                            final liveTitle = ref.watch(
+                              referenceShellProvider.select(
+                                (state) => state.desk
+                                    .windowByObjectId(window.objectId)
+                                    ?.title,
+                              ),
+                            );
+                            final frameWindow =
+                                liveTitle == null || liveTitle == window.title
+                                ? window
+                                : ref
+                                          .read(referenceShellProvider)
+                                          .desk
+                                          .windowByObjectId(window.objectId) ??
+                                      window;
+                            return buildFrame(context, frameWindow);
+                          },
+                        ),
                 ),
               ),
             ),

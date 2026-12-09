@@ -7,6 +7,7 @@
 //! commands receive one response and close; explicit subscriptions remain
 //! open and receive revisioned snapshots as state changes.
 
+use std::collections::BTreeMap;
 use std::error::Error;
 use std::ffi::OsString;
 use std::fs::{self, DirBuilder, Permissions};
@@ -17,7 +18,7 @@ use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt}
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, RwLock, mpsc};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError, RwLock, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -311,7 +312,6 @@ pub(super) fn next_serial(serial: u64) -> u64 {
     }
 }
 
-#[cfg(feature = "flutter")]
 fn is_wallpaper_layer(
     kind: super::wire::WindowContentKind,
     size: (f64, f64),
@@ -329,7 +329,7 @@ fn is_wallpaper_layer(
     }
 }
 
-#[cfg(all(test, feature = "flutter"))]
+#[cfg(test)]
 mod wallpaper_status_tests {
     use super::is_wallpaper_layer;
     use crate::wire::WindowContentKind::*;
@@ -368,7 +368,7 @@ mod wallpaper_status_tests {
 
 /// A mapped desktop background supplied by a Wayland client. This can be a
 /// still-image client too; the protocol deliberately does not claim animation.
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 struct WallpaperSurface {
     monitor_id: i64,
     app_id: String,
@@ -379,6 +379,7 @@ pub(super) struct OutputControlPublisher {
     snapshot: Arc<RwLock<OutputControlSnapshot>>,
     settings_documents: SettingsDocumentPublisher,
     wallpaper: Arc<RwLock<Option<Vec<WallpaperSurface>>>>,
+    wallpaper_published: Arc<AtomicBool>,
 }
 
 impl OutputControlPublisher {
@@ -390,6 +391,7 @@ impl OutputControlPublisher {
         Self {
             snapshot: Arc::new(RwLock::new(OutputControlSnapshot::new(initial))),
             wallpaper: Arc::new(RwLock::new(None)),
+            wallpaper_published: Arc::new(AtomicBool::new(false)),
             settings_documents: SettingsDocumentPublisher::new(
                 settings_revision,
                 settings_document,
@@ -415,8 +417,13 @@ impl OutputControlPublisher {
             snapshot.primary_output = state.primary_output;
             snapshot.outputs = state.outputs;
             snapshot.pending_confirmation = state.pending_confirmation;
+            self.wallpaper_published.store(false, Ordering::Release);
         }
         snapshot.clone()
+    }
+
+    pub(super) fn has_published_wallpaper(&self) -> bool {
+        self.wallpaper_published.load(Ordering::Acquire)
     }
 
     pub(super) fn publish_if_dirty<E>(
@@ -433,36 +440,79 @@ impl OutputControlPublisher {
     }
 
     /// Metadata only: never copy or capture wallpaper pixels for Settings.
-    #[cfg(feature = "flutter")]
     pub(super) fn publish_wallpaper(&self, windows: &[super::wire::WindowDescription]) {
+        let has_wallpaper_candidate = windows.iter().any(|window| {
+            matches!(
+                window.content_kind,
+                super::wire::WindowContentKind::LayerShellBackground
+                    | super::wire::WindowContentKind::LayerShellBottom
+            )
+        });
+        if !has_wallpaper_candidate {
+            let already_empty = self
+                .wallpaper
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .as_deref()
+                .is_some_and(|surfaces| surfaces.is_empty());
+            if !already_empty {
+                *self
+                    .wallpaper
+                    .write()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Vec::new());
+            }
+            self.wallpaper_published.store(true, Ordering::Release);
+            return;
+        }
         let outputs = self
             .snapshot
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let surfaces = windows
+        let matching = |window: &&super::wire::WindowDescription| {
+            let output_size = outputs
+                .outputs
+                .iter()
+                .find(|output| output.monitor_id == window.monitor_id)
+                .map(|output| (output.logical_width, output.logical_height));
+            is_wallpaper_layer(
+                window.content_kind,
+                (window.surface_width, window.surface_height),
+                output_size,
+            ) && !window.minimized
+                && window.opacity > 0.0
+        };
+        {
+            let current = self
+                .wallpaper
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(existing) = current.as_deref() {
+                let mut next = windows.iter().filter(&matching);
+                let unchanged = existing.iter().all(|surface| {
+                    next.next().is_some_and(|window| {
+                        window.monitor_id == surface.monitor_id && window.app_id == surface.app_id
+                    })
+                }) && next.next().is_none();
+                if unchanged {
+                    self.wallpaper_published.store(true, Ordering::Release);
+                    return;
+                }
+            }
+        }
+        let surfaces: Vec<WallpaperSurface> = windows
             .iter()
-            .filter(|window| {
-                let output_size = outputs
-                    .outputs
-                    .iter()
-                    .find(|output| output.monitor_id == window.monitor_id)
-                    .map(|output| (output.logical_width, output.logical_height));
-                is_wallpaper_layer(
-                    window.content_kind,
-                    (window.surface_width, window.surface_height),
-                    output_size,
-                ) && !window.minimized
-                    && window.opacity > 0.0
-            })
+            .filter(&matching)
             .map(|window| WallpaperSurface {
                 monitor_id: window.monitor_id,
                 app_id: window.app_id.clone(),
             })
             .collect();
+        drop(outputs);
         *self
             .wallpaper
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(surfaces);
+        self.wallpaper_published.store(true, Ordering::Release);
     }
 
     fn wallpaper_status(&self) -> Value {
@@ -999,11 +1049,144 @@ fn desktop_lut_state() -> Value {
     json!({"lut": lut.map(|lut| json!({"size": lut.size, "title": lut.title}))})
 }
 
+struct DesktopBakeJob {
+    look: super::color_grade::Look,
+    keep: bool,
+    generation: u64,
+    events: Option<SyncSender<ControlEvent>>,
+}
+
+struct AppBakeJob {
+    look: super::color_grade::Look,
+    generation: u64,
+    events: Option<SyncSender<ControlEvent>>,
+}
+
+#[derive(Default)]
+struct LutBakeQueue {
+    desktop: Option<DesktopBakeJob>,
+    apps: BTreeMap<String, AppBakeJob>,
+}
+
+/// Lazily-started `SCHED_OTHER` worker that bakes 3D color-grading LUTs off
+/// the control and compositor threads, coalescing rapid slider moves so only
+/// the latest parameters per target are baked.
+struct LutBakeWorker {
+    shared: Arc<(Mutex<LutBakeQueue>, Condvar)>,
+}
+
+impl LutBakeWorker {
+    fn global() -> Option<&'static Self> {
+        static WORKER: OnceLock<Option<LutBakeWorker>> = OnceLock::new();
+        WORKER
+            .get_or_init(|| {
+                let shared = Arc::new((Mutex::new(LutBakeQueue::default()), Condvar::new()));
+                let worker_shared = Arc::clone(&shared);
+                match thread::Builder::new()
+                    .name("denial-lut-bake".into())
+                    .spawn(move || {
+                        crate::cpu_scheduling::normalize_current_worker("lut-bake");
+                        run_lut_bake_worker(&worker_shared);
+                    }) {
+                    Ok(_) => Some(Self { shared }),
+                    Err(error) => {
+                        warn!(%error, "could not start 3D LUT bake worker");
+                        None
+                    }
+                }
+            })
+            .as_ref()
+    }
+
+    fn enqueue_desktop(
+        &self,
+        look: super::color_grade::Look,
+        keep: bool,
+        generation: u64,
+        events: Option<SyncSender<ControlEvent>>,
+    ) {
+        let (queue, changed) = &*self.shared;
+        {
+            let mut guard = queue.lock().unwrap_or_else(PoisonError::into_inner);
+            guard.desktop = Some(DesktopBakeJob {
+                look,
+                keep,
+                generation,
+                events,
+            });
+        }
+        changed.notify_one();
+    }
+
+    fn enqueue_app(
+        &self,
+        app_id: String,
+        look: super::color_grade::Look,
+        generation: u64,
+        events: Option<SyncSender<ControlEvent>>,
+    ) {
+        let (queue, changed) = &*self.shared;
+        {
+            let mut guard = queue.lock().unwrap_or_else(PoisonError::into_inner);
+            guard.apps.insert(
+                app_id,
+                AppBakeJob {
+                    look,
+                    generation,
+                    events,
+                },
+            );
+        }
+        changed.notify_one();
+    }
+}
+
+fn run_lut_bake_worker(shared: &(Mutex<LutBakeQueue>, Condvar)) {
+    let (queue, changed) = shared;
+    loop {
+        let (desktop_job, app_job) = {
+            let mut guard = queue.lock().unwrap_or_else(PoisonError::into_inner);
+            while guard.desktop.is_none() && guard.apps.is_empty() {
+                guard = changed.wait(guard).unwrap_or_else(PoisonError::into_inner);
+            }
+            if let Some(job) = guard.desktop.take() {
+                (Some(job), None)
+            } else {
+                (None, guard.apps.pop_first())
+            }
+        };
+
+        if let Some(job) = desktop_job {
+            let baked = job.look.baked_arc(job.keep);
+            if super::color_grade::desktop_look_generation() == job.generation {
+                super::output_color::set_desktop_lut_arc(baked);
+                if let Some(events) = &job.events {
+                    let _ = events.try_send(ControlEvent::RepaintOutputs);
+                }
+                denial_platform::loop_wake::wake();
+            }
+        }
+        if let Some((app_id, job)) = app_job {
+            let baked = job.look.baked_arc(false);
+            if super::color_grade::app_look_generation(&app_id) == job.generation {
+                super::output_color::set_app_lut_arc(&app_id, baked);
+                if let Some(events) = &job.events {
+                    let _ = events.try_send(ControlEvent::RepaintApp(app_id));
+                }
+                denial_platform::loop_wake::wake();
+            }
+        }
+    }
+}
+
 /// Repaints with the new look. Gaining or losing one also rebuilds the pools
 /// of outputs that copy their scene only for the look: the event loop
 /// compares each installed pool with the look (`synchronize_plane_color`).
-fn change_desktop_lut(lut: Option<super::output_color::Lut>, events: &SyncSender<ControlEvent>) {
-    super::output_color::set_desktop_lut(lut);
+fn change_desktop_lut(
+    lut: Option<Arc<super::output_color::Lut>>,
+    events: &SyncSender<ControlEvent>,
+) {
+    super::output_color::set_desktop_lut_arc(lut);
     // A full queue already holds work that draws a new frame.
     let _ = events.try_send(ControlEvent::RepaintOutputs);
 }
@@ -1056,15 +1239,13 @@ fn change_grade(
     match params.app_id.as_deref() {
         Some("") => return Err(("invalid_params", "app_id is empty".to_owned())),
         Some(app_id) => {
-            change_app_look(app_id, |look| look.grade = params.grade);
-            // A full queue already holds work that draws a new frame.
-            let _ = events.try_send(ControlEvent::RepaintApp(app_id.to_owned()));
+            change_app_look_async(app_id, |look| look.grade = params.grade, Some(events));
             if params.save {
                 save_color(events, ColorChange::AppGrade(app_id.to_owned(), saved));
             }
         }
         None => {
-            change_desktop_look(|look| look.grade = params.grade, events);
+            change_desktop_look_async(|look| look.grade = params.grade, events);
             if params.save {
                 save_color(events, ColorChange::DesktopGrade(saved));
             }
@@ -1077,13 +1258,52 @@ fn change_desktop_look(
     change: impl FnOnce(&mut super::color_grade::Look),
     events: &SyncSender<ControlEvent>,
 ) {
-    super::color_grade::change_desktop_look(change, |lut| change_desktop_lut(lut, events));
+    super::color_grade::change_desktop_look(change, |lut| {
+        change_desktop_lut(lut.map(Arc::new), events)
+    });
 }
 
-fn change_app_look(app_id: &str, change: impl FnOnce(&mut super::color_grade::Look)) {
-    super::color_grade::change_app_look(app_id, change, |lut| {
-        super::output_color::set_app_lut(app_id, lut);
-    });
+fn change_desktop_look_async(
+    change: impl FnOnce(&mut super::color_grade::Look),
+    events: &SyncSender<ControlEvent>,
+) {
+    let (look, keep, generation) = super::color_grade::update_desktop_look(change);
+    if !look.needs_bake(keep) {
+        if super::color_grade::desktop_look_generation() == generation {
+            change_desktop_lut(look.baked_arc(keep), events);
+        }
+        return;
+    }
+    if let Some(worker) = LutBakeWorker::global() {
+        worker.enqueue_desktop(look, keep, generation, Some(events.clone()));
+    } else if super::color_grade::desktop_look_generation() == generation {
+        change_desktop_lut(look.baked_arc(keep), events);
+    }
+}
+
+fn change_app_look_async(
+    app_id: &str,
+    change: impl FnOnce(&mut super::color_grade::Look),
+    events: Option<&SyncSender<ControlEvent>>,
+) {
+    let (look, generation) = super::color_grade::update_app_look(app_id, change);
+    if !look.needs_bake(false) {
+        if super::color_grade::app_look_generation(app_id) == generation {
+            super::output_color::set_app_lut_arc(app_id, look.baked_arc(false));
+            if let Some(events) = events {
+                let _ = events.try_send(ControlEvent::RepaintApp(app_id.to_owned()));
+            }
+        }
+        return;
+    }
+    if let Some(worker) = LutBakeWorker::global() {
+        worker.enqueue_app(app_id.to_owned(), look, generation, events.cloned());
+    } else if super::color_grade::app_look_generation(app_id) == generation {
+        super::output_color::set_app_lut_arc(app_id, look.baked_arc(false));
+        if let Some(events) = events {
+            let _ = events.try_send(ControlEvent::RepaintApp(app_id.to_owned()));
+        }
+    }
 }
 
 fn save_color(events: &SyncSender<ControlEvent>, change: ColorChange) {
@@ -1111,23 +1331,34 @@ pub(super) fn restore_color(color: &ColorSettings) {
             }
         }
     };
-    super::color_grade::change_desktop_look(
-        |look| {
+    let (desktop_look, keep, desktop_generation) =
+        super::color_grade::update_desktop_look(|look| {
             look.base = base(color.desktop_lut.as_ref(), None);
             look.grade = color.desktop_grade.unwrap_or_default();
-        },
-        super::output_color::set_desktop_lut,
-    );
+        });
+    if !desktop_look.needs_bake(keep) {
+        if super::color_grade::desktop_look_generation() == desktop_generation {
+            super::output_color::set_desktop_lut_arc(desktop_look.baked_arc(keep));
+        }
+    } else if let Some(worker) = LutBakeWorker::global() {
+        worker.enqueue_desktop(desktop_look, keep, desktop_generation, None);
+    } else if super::color_grade::desktop_look_generation() == desktop_generation {
+        super::output_color::set_desktop_lut_arc(desktop_look.baked_arc(keep));
+    }
     let apps = color
         .app_luts
         .keys()
         .chain(color.app_grades.keys())
         .collect::<std::collections::BTreeSet<_>>();
     for app_id in apps {
-        change_app_look(app_id, |look| {
-            look.base = base(color.app_luts.get(app_id), Some(app_id));
-            look.grade = color.app_grades.get(app_id).copied().unwrap_or_default();
-        });
+        change_app_look_async(
+            app_id,
+            |look| {
+                look.base = base(color.app_luts.get(app_id), Some(app_id));
+                look.grade = color.app_grades.get(app_id).copied().unwrap_or_default();
+            },
+            None,
+        );
     }
     for (output, mode) in &color.hdr {
         super::output_color::set_hdr_request(output, Some(*mode));
@@ -1686,10 +1917,12 @@ fn handle_connection(
                             let saved = params_path
                                 .filter(|_| lut.is_some())
                                 .map(|path| saved_lut_path(&path));
-                            change_app_look(&app_id, |look| look.base = lut.map(Arc::new));
-                            save_color(events, ColorChange::AppLut(app_id.clone(), saved));
-                            // A full queue already holds work that draws a new frame.
-                            let _ = events.try_send(ControlEvent::RepaintApp(app_id));
+                            change_app_look_async(
+                                &app_id,
+                                |look| look.base = lut.map(Arc::new),
+                                Some(events),
+                            );
+                            save_color(events, ColorChange::AppLut(app_id, saved));
                             success_response(request.id, app_luts_state())
                         }
                         Err((code, message)) => error_response(Some(request.id), code, message),
@@ -1701,7 +1934,7 @@ fn handle_connection(
         "color.lut.load" => match serde_json::from_value::<ColorLutParams>(request.params) {
             Ok(params) => match load_cube(&params.path) {
                 Ok(lut) => {
-                    change_desktop_look(|look| look.base = Some(Arc::new(lut)), events);
+                    change_desktop_look_async(|look| look.base = Some(Arc::new(lut)), events);
                     save_color(
                         events,
                         ColorChange::DesktopLut(Some(saved_lut_path(&params.path))),
@@ -1713,7 +1946,7 @@ fn handle_connection(
             Err(error) => error_response(Some(request.id), "invalid_params", error.to_string()),
         },
         "color.lut.clear" => {
-            change_desktop_look(|look| look.base = None, events);
+            change_desktop_look_async(|look| look.base = None, events);
             save_color(events, ColorChange::DesktopLut(None));
             success_response(request.id, desktop_lut_state())
         }

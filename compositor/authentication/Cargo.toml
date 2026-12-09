@@ -8,8 +8,9 @@ description = "Denial's session lock and authentication: PIN, password through P
 
 [dependencies]
 argon2 = { version = "=0.5.3", default-features = false, features = ["alloc", "password-hash"] }
+async-channel = "=2.5.0"
 async-io = "=2.6.0"
-denial-platform = { path = "../platform", features = ["flutter"] }
+denial-platform = { path = "../platform" }
 futures-lite = "=2.6.1"
 libc = "0.2"
 libloading = "0.9"

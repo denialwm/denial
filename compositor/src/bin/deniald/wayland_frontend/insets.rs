@@ -67,7 +67,6 @@ fn configure_mobile_toplevel(
     toplevel.send_pending_configure();
 }
 
-#[cfg(feature = "flutter")]
 pub(super) fn configure_desktop_toplevel(
     toplevel: &ToplevelSurface,
     size: Size<i32, Logical>,
@@ -104,7 +103,6 @@ pub(super) fn configure_desktop_toplevel(
 
 /// Mobile-only windows have no previous desktop placement. Retain the client
 /// size where it fits and center it inside the desktop's reserved work area.
-#[cfg(feature = "flutter")]
 fn initial_desktop_geometry(
     size: Size<i32, Logical>,
     bounds: Rectangle<i32, Logical>,
@@ -300,7 +298,6 @@ impl WaylandFrontend {
 }
 
 impl WaylandFrontend {
-    #[cfg(feature = "flutter")]
     pub(super) fn set_mobile_presentation(&mut self, mobile: bool) -> bool {
         if self.mobile_shell == mobile {
             return false;

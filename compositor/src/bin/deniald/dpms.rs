@@ -10,7 +10,6 @@ pub(super) fn collect_output_power_requests(events: &mut RuntimeState) {
         .map(wayland_frontend::WaylandFrontend::take_output_power_requests)
         .unwrap_or_default();
     for request in requests {
-        #[cfg(feature = "flutter")]
         events
             .idle_policy
             .note_external_power_request(request.output, request.powered);
@@ -132,7 +131,6 @@ impl DpmsTopologyGuard {
 /// KEY_WAKEUP, such as a touch controller's double tap, is a key press that
 /// also lights the built-in panel, even beside a desk where other keys leave
 /// it dark. It never turns a lit panel off and never unlocks.
-#[cfg(feature = "flutter")]
 pub(super) fn synchronize_wake_key(scanouts: &[Scanout], events: &mut RuntimeState) {
     if !std::mem::take(&mut events.wake_key_pressed) {
         return;
@@ -168,10 +166,8 @@ pub(super) fn synchronize_wake_key(scanouts: &[Scanout], events: &mut RuntimeSta
     info!(output = %panel.output.name, "wake key requested display wake");
 }
 
-#[cfg(feature = "flutter")]
 /// Tells the idle policy whether a desk shares the session with the phone,
 /// and locks if the phone's panel is left dark and alone.
-#[cfg(feature = "flutter")]
 fn synchronize_phone_with_desk(events: &mut RuntimeState, now: Instant) {
     let phone = events
         .wayland
@@ -194,7 +190,6 @@ pub(super) fn synchronize_power_button(scanouts: &[Scanout], events: &mut Runtim
     if events.power_button.take_screenshot() {
         events.screenshot_requested = true;
     }
-    #[cfg(feature = "flutter")]
     synchronize_phone_with_desk(events, Instant::now());
     let phone = events.idle_policy.phone_output();
     // In the mobile shell a lit screen goes dark on release, so Volume Down
@@ -312,7 +307,6 @@ fn toggle_screen(scanouts: &[Scanout], events: &mut RuntimeState) {
     events.queue_idle_power_requests(actions.power_requests);
 }
 
-#[cfg(feature = "flutter")]
 pub(super) fn synchronize_idle_dpms(scanouts: &[Scanout], events: &mut RuntimeState, now: Instant) {
     // Presentation and the always-on clock own bounded wakes and restore
     // the prior power state.
@@ -366,7 +360,6 @@ pub(super) fn synchronize_idle_dpms(scanouts: &[Scanout], events: &mut RuntimeSt
     }
 }
 
-#[cfg(feature = "flutter")]
 pub(super) fn synchronize_idle_dpms_configuration(
     runtime: &mut flutter_runtime::FlutterRuntime,
     events: &mut RuntimeState,
@@ -408,7 +401,6 @@ pub(super) fn synchronize_idle_dpms_configuration(
     );
 }
 
-#[cfg(feature = "flutter")]
 pub(super) fn synchronize_requested_display_power(
     runtime: &mut flutter_runtime::FlutterRuntime,
     scanouts: &[Scanout],
@@ -436,7 +428,6 @@ pub(super) fn synchronize_requested_display_power(
     }
 }
 
-#[cfg(feature = "flutter")]
 pub(super) fn apply_output_power_requests(
     runtime: &mut flutter_runtime::FlutterRuntime,
     scheduler: &mut output_scheduler::OutputScheduler,
@@ -522,7 +513,7 @@ pub(super) fn apply_output_power_requests(
             for &(output, scanout_index, framebuffer_index) in &cleared {
                 let pool = swapchain
                     .outputs()
-                    .and_then(|outputs| outputs.for_output(output))
+                    .for_output(output)
                     .ok_or("DPMS rollback output has no physical buffer pool")?;
                 let framebuffer = pool
                     .buffers
@@ -595,9 +586,7 @@ pub(super) fn apply_output_power_requests(
                 scanout_index,
                 framebuffer_index,
                 scanouts,
-                swapchain
-                    .outputs()
-                    .ok_or("DPMS wake has no physical output pools")?,
+                swapchain.outputs(),
             )?;
             scanouts[scanout_index].powered = true;
             events.dpms_topology.note_wake(output, Instant::now());

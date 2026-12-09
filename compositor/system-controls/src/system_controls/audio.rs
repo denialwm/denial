@@ -275,6 +275,8 @@ struct PulseApi {
         ClientInfoCallback,
         *mut c_void,
     ) -> *mut PaOperation,
+    operation_cancel: unsafe extern "C" fn(*mut PaOperation),
+    operation_get_state: unsafe extern "C" fn(*const PaOperation) -> c_int,
     operation_unref: unsafe extern "C" fn(*mut PaOperation),
     cvolume_avg: unsafe extern "C" fn(*const PaCVolume) -> u32,
     cvolume_set: unsafe extern "C" fn(*mut PaCVolume, u32, u32) -> *mut PaCVolume,
@@ -332,6 +334,8 @@ impl PulseApi {
                 context_set_source_volume_by_name: symbol!("pa_context_set_source_volume_by_name"),
                 context_set_source_mute_by_name: symbol!("pa_context_set_source_mute_by_name"),
                 context_get_client_info: symbol!("pa_context_get_client_info"),
+                operation_cancel: symbol!("pa_operation_cancel"),
+                operation_get_state: symbol!("pa_operation_get_state"),
                 operation_unref: symbol!("pa_operation_unref"),
                 cvolume_avg: symbol!("pa_cvolume_avg"),
                 cvolume_set: symbol!("pa_cvolume_set"),
@@ -413,6 +417,7 @@ unsafe extern "C" fn on_context_state(_context: *mut PaContext, userdata: *mut c
 }
 
 struct PulseConnection {
+    api: Arc<PulseApi>,
     mainloop: *mut PaThreadedMainloop,
     context: *mut PaContext,
     signal: Box<PulseSignal>,
@@ -422,7 +427,7 @@ struct PulseConnection {
 
 impl PulseConnection {
     fn connect(
-        api: &PulseApi,
+        api: &Arc<PulseApi>,
         subscription_commands: SyncSender<AudioCommand>,
     ) -> Result<Self, &'static str> {
         // SAFETY: all handles are created and destroyed through the matching
@@ -439,6 +444,7 @@ impl PulseConnection {
                 return Err("could not allocate PulseAudio context");
             }
             let mut connection = Self {
+                api: Arc::clone(api),
                 mainloop,
                 context,
                 signal: Box::new(PulseSignal {
@@ -463,7 +469,7 @@ impl PulseConnection {
             if (api.context_connect)(context, ptr::null(), 0, ptr::null()) < 0
                 || (api.mainloop_start)(mainloop) < 0
             {
-                connection.close(api);
+                connection.close();
                 return Err("could not start PulseAudio connection");
             }
             connection.started = true;
@@ -476,7 +482,7 @@ impl PulseConnection {
             let ready = (api.context_get_state)(context) == PA_CONTEXT_READY;
             (api.mainloop_unlock)(mainloop);
             if !ready {
-                connection.close(api);
+                connection.close();
                 return Err("PulseAudio context did not become ready");
             }
 
@@ -502,7 +508,7 @@ impl PulseConnection {
             let subscribed = wait_for_success(api, &connection, operation, &query);
             (api.mainloop_unlock)(mainloop);
             if !subscribed {
-                connection.close(api);
+                connection.close();
                 return Err("could not subscribe to PulseAudio state changes");
             }
             info!("Denial Rust audio connected through native libpulse");
@@ -510,32 +516,42 @@ impl PulseConnection {
         }
     }
 
-    fn close(&mut self, api: &PulseApi) {
-        // SAFETY: close is called at most once for handles owned by this value.
+    fn close(&mut self) {
+        // SAFETY: close is idempotent and destroys handles owned by this value
+        // at most once while the retained PulseApi keeps libpulse loaded.
         unsafe {
             if !self.context.is_null() {
                 if self.started {
-                    (api.mainloop_lock)(self.mainloop);
-                    (api.context_set_subscribe_callback)(self.context, None, ptr::null_mut());
-                    (api.context_disconnect)(self.context);
-                    (api.mainloop_unlock)(self.mainloop);
+                    (self.api.mainloop_lock)(self.mainloop);
+                    (self.api.context_set_state_callback)(self.context, None, ptr::null_mut());
+                    (self.api.context_set_subscribe_callback)(self.context, None, ptr::null_mut());
+                    (self.api.context_disconnect)(self.context);
+                    (self.api.mainloop_unlock)(self.mainloop);
+                    (self.api.mainloop_stop)(self.mainloop);
+                    self.started = false;
+                } else {
+                    (self.api.context_set_state_callback)(self.context, None, ptr::null_mut());
+                    (self.api.context_set_subscribe_callback)(self.context, None, ptr::null_mut());
                 }
-                if self.started {
-                    (api.mainloop_stop)(self.mainloop);
-                }
-                self.started = false;
-                (api.context_unref)(self.context);
+                (self.api.context_unref)(self.context);
                 self.context = ptr::null_mut();
             }
             if !self.mainloop.is_null() {
-                (api.mainloop_free)(self.mainloop);
+                (self.api.mainloop_free)(self.mainloop);
                 self.mainloop = ptr::null_mut();
             }
         }
     }
 }
 
+impl Drop for PulseConnection {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
 const PA_CONTEXT_READY: c_int = 4;
+const PA_OPERATION_RUNNING: c_int = 0;
 
 fn context_state_is_good(state: c_int) -> bool {
     (0..=PA_CONTEXT_READY).contains(&state)
@@ -995,14 +1011,42 @@ fn query_default_source(api: &PulseApi, connection: &PulseConnection) -> Option<
     query_defaults(api, connection)?.1
 }
 
+/// Waits for `operation` to complete while the caller holds the threaded
+/// mainloop lock, cancelling it before unreferencing if it has not finished so
+/// libpulse cannot invoke the callback with a dangling stack pointer.
+///
+/// # Safety
+/// The caller must hold the threaded mainloop lock for `connection`, and
+/// `operation` must be a valid non-null operation created on `connection.context`
+/// whose callback userdata stays live until this function returns.
+unsafe fn wait_for_operation(
+    api: &PulseApi,
+    connection: &PulseConnection,
+    operation: *mut PaOperation,
+    mut done: impl FnMut() -> bool,
+) {
+    // SAFETY: caller guarantees the mainloop lock is held and operation is valid.
+    unsafe {
+        while !done()
+            && (api.operation_get_state)(operation) == PA_OPERATION_RUNNING
+            && context_state_is_good((api.context_get_state)(connection.context))
+        {
+            (api.mainloop_wait)(connection.mainloop);
+        }
+        if !done() || (api.operation_get_state)(operation) == PA_OPERATION_RUNNING {
+            (api.operation_cancel)(operation);
+        }
+        (api.operation_unref)(operation);
+    }
+}
+
 /// The default output and the default input.
 fn query_defaults(
     api: &PulseApi,
     connection: &PulseConnection,
 ) -> Option<(Option<CString>, Option<CString>)> {
     // SAFETY: the threaded mainloop lock serializes every context operation;
-    // the stack query stays live until its operation is complete or the
-    // context leaves a usable state.
+    // the stack query stays live until wait_for_operation finishes or cancels it.
     unsafe {
         let query = ServerQuery {
             mainloop: connection.mainloop,
@@ -1023,12 +1067,9 @@ fn query_defaults(
             (api.mainloop_unlock)(connection.mainloop);
             return None;
         }
-        while !lock_unpoisoned(&query.state).done
-            && context_state_is_good((api.context_get_state)(connection.context))
-        {
-            (api.mainloop_wait)(connection.mainloop);
-        }
-        (api.operation_unref)(operation);
+        wait_for_operation(api, connection, operation, || {
+            lock_unpoisoned(&query.state).done
+        });
         (api.mainloop_unlock)(connection.mainloop);
         let mut state = lock_unpoisoned(&query.state);
         Some((state.sink.take(), state.source.take()))
@@ -1036,7 +1077,7 @@ fn query_defaults(
 }
 
 fn query_sink(api: &PulseApi, connection: &PulseConnection, sink: &CStr) -> Option<PulseSinkState> {
-    // SAFETY: see query_default_sink; the same ownership and locking rules
+    // SAFETY: see query_defaults; the same ownership and locking rules
     // apply to this introspection operation.
     unsafe {
         let query = SinkQuery {
@@ -1058,12 +1099,9 @@ fn query_sink(api: &PulseApi, connection: &PulseConnection, sink: &CStr) -> Opti
             (api.mainloop_unlock)(connection.mainloop);
             return None;
         }
-        while !lock_unpoisoned(&query.state).done
-            && context_state_is_good((api.context_get_state)(connection.context))
-        {
-            (api.mainloop_wait)(connection.mainloop);
-        }
-        (api.operation_unref)(operation);
+        wait_for_operation(api, connection, operation, || {
+            lock_unpoisoned(&query.state).done
+        });
         (api.mainloop_unlock)(connection.mainloop);
         lock_unpoisoned(&query.state).sink.take()
     }
@@ -1097,12 +1135,9 @@ fn query_audio_devices(
             (api.mainloop_unlock)(connection.mainloop);
             return None;
         }
-        while !lock_unpoisoned(&query.state).done
-            && context_state_is_good((api.context_get_state)(connection.context))
-        {
-            (api.mainloop_wait)(connection.mainloop);
-        }
-        (api.operation_unref)(operation);
+        wait_for_operation(api, connection, operation, || {
+            lock_unpoisoned(&query.state).done
+        });
         (api.mainloop_unlock)(connection.mainloop);
         let mut state = lock_unpoisoned(&query.state);
         state
@@ -1118,7 +1153,7 @@ fn query_sink_input(
     stream_id: u32,
 ) -> Option<PulseSinkInputState> {
     // SAFETY: the threaded-mainloop lock serializes this operation and the
-    // stack query stays live through the terminal callback.
+    // stack query stays live until wait_for_operation finishes or cancels it.
     unsafe {
         let query = SinkInputQuery {
             mainloop: connection.mainloop,
@@ -1139,12 +1174,9 @@ fn query_sink_input(
             (api.mainloop_unlock)(connection.mainloop);
             return None;
         }
-        while !lock_unpoisoned(&query.state).done
-            && context_state_is_good((api.context_get_state)(connection.context))
-        {
-            (api.mainloop_wait)(connection.mainloop);
-        }
-        (api.operation_unref)(operation);
+        wait_for_operation(api, connection, operation, || {
+            lock_unpoisoned(&query.state).done
+        });
         (api.mainloop_unlock)(connection.mainloop);
         lock_unpoisoned(&query.state).input.take()
     }
@@ -1179,12 +1211,9 @@ fn query_sink_inputs(
             (api.mainloop_unlock)(connection.mainloop);
             return None;
         }
-        while !lock_unpoisoned(&query.state).done
-            && context_state_is_good((api.context_get_state)(connection.context))
-        {
-            (api.mainloop_wait)(connection.mainloop);
-        }
-        (api.operation_unref)(operation);
+        wait_for_operation(api, connection, operation, || {
+            lock_unpoisoned(&query.state).done
+        });
         (api.mainloop_unlock)(connection.mainloop);
         take_streams(api, connection, &query)
     }
@@ -1200,14 +1229,11 @@ fn wait_for_success(
         return false;
     }
     // SAFETY: caller holds the threaded mainloop lock; query stays alive until
-    // the operation callback finishes or the context fails.
+    // wait_for_operation finishes or cancels the operation.
     unsafe {
-        while !lock_unpoisoned(&query.state).done
-            && context_state_is_good((api.context_get_state)(connection.context))
-        {
-            (api.mainloop_wait)(connection.mainloop);
-        }
-        (api.operation_unref)(operation);
+        wait_for_operation(api, connection, operation, || {
+            lock_unpoisoned(&query.state).done
+        });
     }
     lock_unpoisoned(&query.state).success
 }
@@ -1679,10 +1705,7 @@ fn run_list(
         (api.mainloop_lock)(connection.mainloop);
         let operation = start(connection.context);
         if !operation.is_null() {
-            while !done() && context_state_is_good((api.context_get_state)(connection.context)) {
-                (api.mainloop_wait)(connection.mainloop);
-            }
-            (api.operation_unref)(operation);
+            wait_for_operation(api, connection, operation, done);
         }
         (api.mainloop_unlock)(connection.mainloop);
     }
@@ -1791,7 +1814,8 @@ pub(super) fn run_audio_worker(
         .inspect_err(|error| {
             warn!(%error, "native media audio controls are unavailable");
         })
-        .ok();
+        .ok()
+        .map(Arc::new);
     let mut calls = call_volume::CallVolume::default();
     let mut connection: Option<PulseConnection> = None;
     let mut failure_latched = false;
@@ -1827,7 +1851,6 @@ pub(super) fn run_audio_worker(
                 AudioCommand::SetCallVolume(step) => {
                     calls.handle(call_volume::Change::Set(step), &events);
                 }
-                #[cfg(feature = "flutter")]
                 AudioCommand::AdjustCallOnly(up) => {
                     calls.handle(call_volume::Change::Step(up), &events);
                 }
@@ -1987,13 +2010,13 @@ pub(super) fn run_audio_worker(
                 warn!("native PulseAudio operation failed; reconnecting");
             }
             if let Some(mut active) = connection.take() {
-                active.close(api);
+                active.close();
             }
         } else {
             failure_latched = false;
         }
     }
-    if let (Some(mut active), Some(api)) = (connection, &api) {
-        active.close(api);
+    if let Some(mut active) = connection {
+        active.close();
     }
 }

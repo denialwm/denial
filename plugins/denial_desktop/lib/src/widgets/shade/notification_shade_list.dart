@@ -207,11 +207,19 @@ class _RenderNotificationShadeList extends RenderSliverList {
     markNeedsSemanticsUpdate();
   }
 
+  double _mainAxisPosition(double baseY, double open, double exitDistance) {
+    final base = baseY * open;
+    return open >= 1 ? base : base - exitDistance * (1 - open);
+  }
+
   @override
   double childMainAxisPosition(RenderBox child) {
     final open = _open;
-    final base = super.childMainAxisPosition(child) * open;
-    return open >= 1 ? base : base - _exitDistance * (1 - open);
+    return _mainAxisPosition(
+      super.childMainAxisPosition(child),
+      open,
+      open >= 1 ? 0.0 : _exitDistance,
+    );
   }
 
   @override
@@ -223,6 +231,8 @@ class _RenderNotificationShadeList extends RenderSliverList {
     assert(constraints.axisDirection == AxisDirection.down);
     assert(constraints.growthDirection == GrowthDirection.forward);
     if (_cachedRows != null) return _cachedRows!;
+    final open = _open;
+    final exitDistance = open >= 1 ? 0.0 : _exitDistance;
     final rows = <_NotificationPaintRow>[];
     final byChild = <RenderObject, _NotificationPaintRow>{};
     for (var child = firstChild; child != null; child = childAfter(child)) {
@@ -233,7 +243,10 @@ class _RenderNotificationShadeList extends RenderSliverList {
       }
       final row = _NotificationPaintRow(
         child,
-        Offset(childCrossAxisPosition(child), childMainAxisPosition(child)),
+        Offset(
+          childCrossAxisPosition(child),
+          _mainAxisPosition(baseY, open, exitDistance),
+        ),
       );
       rows.add(row);
       byChild[child] = row;

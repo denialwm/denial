@@ -16,7 +16,6 @@
 //! shortcuts back until the app is focused again.
 
 use std::collections::{HashMap, HashSet};
-use std::time::Duration;
 
 use smithay::reexports::calloop::LoopHandle;
 use smithay::reexports::calloop::channel::{Event as ChannelEvent, Sender, channel};
@@ -49,9 +48,6 @@ const REMEMBER_CHOICE: &str = "remember";
 const ALLOWED: &str = "yes";
 const DENIED: &str = "no";
 const ASKED: &str = "ask";
-/// The store answers at once. The bound only keeps a wedged bus from holding
-/// a request; the dialog itself waits for the user without one.
-const PERMISSION_STORE_TIMEOUT: Duration = Duration::from_secs(2);
 
 pub(super) struct ShortcutsInhibit {
     state: KeyboardShortcutsInhibitState,
@@ -349,25 +345,26 @@ impl WaylandFrontend {
         }
         let handle = request.handle.clone();
         inhibit.request = None;
-        let closer = std::thread::Builder::new()
-            .name("denial-shortcuts".to_owned())
-            .spawn(move || {
-                let result = zbus::blocking::Connection::session().and_then(|bus| {
-                    bus.call_method(
-                        Some(ACCESS_SERVICE),
-                        handle.as_str(),
-                        Some(REQUEST_INTERFACE),
-                        "Close",
-                        &(),
-                    )
-                    .map(drop)
-                });
-                if let Err(error) = result {
-                    debug!(%error, "could not close the keyboard shortcuts prompt");
-                }
-            });
-        if let Err(error) = closer {
-            warn!(%error, "could not close the keyboard shortcuts prompt");
+        match denial_platform::services::spawn(async move {
+            let result = async {
+                let bus = crate::bus::session().await?;
+                bus.call_method(
+                    Some(ACCESS_SERVICE),
+                    handle.as_str(),
+                    Some(REQUEST_INTERFACE),
+                    "Close",
+                    &(),
+                )
+                .await
+                .map(drop)
+            }
+            .await;
+            if let Err(error) = result {
+                debug!(%error, "could not close the keyboard shortcuts prompt");
+            }
+        }) {
+            Ok(task) => task.detach(),
+            Err(error) => warn!(%error, "could not close the keyboard shortcuts prompt"),
         }
     }
 }
@@ -436,21 +433,49 @@ fn decide(prompt: &Prompt) -> zbus::Result<Decision> {
     let mut options: HashMap<&str, Value<'_>> = HashMap::new();
     options.insert("modal", Value::from(true));
     options.insert("choices", Value::from(choices));
-    let reply = zbus::blocking::Connection::session()?.call_method(
-        Some(ACCESS_SERVICE),
-        ACCESS_PATH,
-        Some(ACCESS_INTERFACE),
-        "AccessDialog",
-        &(
-            ObjectPath::try_from(prompt.handle.as_str())?,
-            prompt.app_id.as_str(),
-            "",
-            title.as_str(),
-            subtitle,
-            body.as_str(),
-            options,
-        ),
-    )?;
+    // The Access dialog waits for the user, longer than the shared session bus
+    // method timeout. Send the call and match its reply serial directly so it
+    // still reuses the shared session connection.
+    let bus = crate::bus::blocking_session()?;
+    let mut builder = zbus::Message::method_call(ACCESS_PATH, "AccessDialog")?
+        .destination(ACCESS_SERVICE)?
+        .interface(ACCESS_INTERFACE)?;
+    if let Some(sender) = bus.unique_name() {
+        builder = builder.sender(sender)?;
+    }
+    let request = builder.build(&(
+        ObjectPath::try_from(prompt.handle.as_str())?,
+        prompt.app_id.as_str(),
+        "",
+        title.as_str(),
+        subtitle,
+        body.as_str(),
+        options,
+    ))?;
+    let serial = request.primary_header().serial_num();
+    let mut replies = zbus::blocking::MessageIterator::from(&bus);
+    bus.send(&request)?;
+    let reply = loop {
+        let Some(message) = replies.next() else {
+            return Err(zbus::Error::InputOutput(
+                std::io::Error::new(
+                    std::io::ErrorKind::ConnectionAborted,
+                    "session bus closed while waiting for AccessDialog",
+                )
+                .into(),
+            ));
+        };
+        let message = message?;
+        if message.header().reply_serial() != Some(serial) {
+            continue;
+        }
+        match message.message_type() {
+            zbus::message::Type::MethodReturn => break message,
+            zbus::message::Type::Error => return Err(message.into()),
+            _ => continue,
+        }
+    };
+    drop(replies);
     let (response, results): (u32, HashMap<String, OwnedValue>) = reply.body().deserialize()?;
     let allowed = response == 0;
     let remember = results
@@ -484,9 +509,7 @@ fn decide(prompt: &Prompt) -> zbus::Result<Decision> {
 }
 
 fn permission_store() -> zbus::Result<zbus::blocking::Connection> {
-    zbus::blocking::connection::Builder::session()?
-        .method_timeout(PERMISSION_STORE_TIMEOUT)
-        .build()
+    crate::bus::blocking_session()
 }
 
 /// The app's stored answer: `yes`, `no`, `ask`, or another value to ask on.
@@ -526,25 +549,29 @@ fn store_answer(app_id: &str, value: &str) -> zbus::Result<()> {
     Ok(())
 }
 
-/// Follows changes to the stored answers on a worker for the rest of the
-/// session. False when the worker could not start.
+/// Follows changes to the stored answers on the shared async service
+/// executor for the rest of the session. False when the task could not start.
 fn watch_stored_answers(events: Sender<Event>) -> bool {
-    let worker = std::thread::Builder::new()
-        .name("denial-shortcuts-store".to_owned())
-        .spawn(move || {
-            crate::cpu_scheduling::normalize_current_worker("shortcuts");
-            if let Err(error) = follow_stored_answers(&events) {
-                warn!(%error, "could not follow stored keyboard shortcuts answers");
-            }
-        });
-    if let Err(error) = &worker {
-        warn!(%error, "could not follow stored keyboard shortcuts answers");
+    match denial_platform::services::spawn(async move {
+        if let Err(error) = follow_stored_answers(&events).await {
+            warn!(%error, "could not follow stored keyboard shortcuts answers");
+        }
+    }) {
+        Ok(task) => {
+            task.detach();
+            true
+        }
+        Err(error) => {
+            warn!(%error, "could not follow stored keyboard shortcuts answers");
+            false
+        }
     }
-    worker.is_ok()
 }
 
-fn follow_stored_answers(events: &Sender<Event>) -> zbus::Result<()> {
-    let bus = zbus::blocking::Connection::session()?;
+async fn follow_stored_answers(events: &Sender<Event>) -> zbus::Result<()> {
+    use futures_lite::StreamExt;
+
+    let bus = crate::bus::session().await?;
     // No sender: the store starts on demand. A forged signal only makes
     // Denial read the store again.
     let rule = zbus::MatchRule::builder()
@@ -555,7 +582,8 @@ fn follow_stored_answers(events: &Sender<Event>) -> zbus::Result<()> {
         .arg(0, PERMISSION_TABLE)?
         .arg(1, PERMISSION_ID)?
         .build();
-    for message in zbus::blocking::MessageIterator::for_match_rule(rule, &bus, None)? {
+    let mut stream = zbus::MessageStream::for_match_rule(rule, &bus, None).await?;
+    while let Some(message) = stream.next().await {
         let message = message?;
         let Ok((table, id, _deleted, _data, permissions)) = message.body().deserialize::<(
             String,

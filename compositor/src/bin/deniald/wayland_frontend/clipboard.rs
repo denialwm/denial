@@ -244,7 +244,13 @@ pub(super) fn release_deferred_clipboard_capture(
 }
 
 pub(crate) fn cancel_clipboard_captures(state: &mut RuntimeState) {
+    if state.clipboard_deferred_capture.is_none() && state.clipboard_capture_tokens.is_empty() {
+        return;
+    }
     state.clipboard_deferred_capture = None;
+    if state.clipboard_capture_tokens.is_empty() {
+        return;
+    }
     let Some(handle) = state
         .wayland
         .as_ref()
@@ -488,10 +494,7 @@ pub(crate) fn apply_clipboard_actions(state: &mut RuntimeState, actions: Vec<Cli
                     warn!(%error, "could not clear retained Xwayland clipboard");
                 }
             }
-            #[cfg(feature = "flutter")]
             ClipboardAction::StartDrag { item_id } => start_retained_drag(state, item_id),
-            #[cfg(not(feature = "flutter"))]
-            ClipboardAction::StartDrag { .. } => {}
         }
     }
 }
@@ -561,7 +564,6 @@ fn paste_into_focused_client(state: &mut RuntimeState) {
     debug!("pasted activated clipboard item into focused client");
 }
 
-#[cfg(feature = "flutter")]
 fn start_retained_drag(state: &mut RuntimeState, item_id: u64) {
     if state.secure_session_locked() || !state.flutter_input.pointer_captured() {
         warn!(

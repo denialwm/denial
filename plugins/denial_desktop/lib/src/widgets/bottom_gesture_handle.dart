@@ -129,6 +129,12 @@ class _BottomGestureHandleState extends ConsumerState<BottomGestureHandle>
 
   @override
   Widget build(BuildContext context) {
+    ref.listen<bool>(
+      referenceShellProvider.select((state) => state.quickSettingsVisible),
+      (_, visible) {
+        if (visible) _liquid.settleNow();
+      },
+    );
     final shell = ref.watch(
       referenceShellProvider.select(
         (state) => (

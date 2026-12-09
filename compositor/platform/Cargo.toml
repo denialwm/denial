@@ -7,15 +7,16 @@ publish = false
 description = "Denial's process plumbing: D-Bus connections, CPU scheduling and event-loop wakes"
 
 [features]
-flutter = ["dep:denial-flutter-engine"]
 xwayland = []
 
 [dependencies]
+async-channel = "=2.5.0"
+async-executor = "=1.14.0"
 async-io = "=2.6.0"
 calloop = "0.14"
 denial-core = { path = "../core", features = ["control"] }
 denial-frame-demand = { path = "../frame-demand" }
-denial-flutter-engine = { path = "../flutter-engine", optional = true }
+denial-flutter-engine = { path = "../flutter-engine" }
 libc = "0.2"
 tracing = { version = "0.1.37", features = ["max_level_trace", "release_max_level_info"] }
 zbus = "=5.18.0"

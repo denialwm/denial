@@ -10,11 +10,11 @@ description = "Denial's Vulkan scene composer, and the client buffers it and the
 name = "denial_stagecraft"
 
 [dependencies]
-ash = { version = "=0.38.0", default-features = false, features = ["loaded", "std", "debug"] }
-denial-color = { path = "../color", features = ["flutter"] }
+ash = { version = "=0.38.0", default-features = false, features = ["loaded", "std"] }
+denial-color = { path = "../color" }
 denial-core = { path = "../core" }
 denial-flutter-engine = { path = "../flutter-engine" }
-denial-kms = { path = "../kms", features = ["flutter"] }
+denial-kms = { path = "../kms" }
 gpu-allocator = { version = "=0.28.0", default-features = false, features = ["std", "vulkan"] }
 libc = "0.2"
 rustix = { version = "=1.1.4", features = ["fs"] }

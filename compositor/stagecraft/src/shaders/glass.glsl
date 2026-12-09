@@ -70,7 +70,9 @@ struct Glass {
   // Fades the material under the overlay; 1 for every other material.
   float material_opacity;
   uint color_identity;
-  uint pad2;
+  // Linear brightness multiplier applied to sampled frost RGB when reusing a
+  // cached frost across an animating uniform black dim scrim (1.0 otherwise).
+  float frost_scale;
   uint pad3;
   // Flat-interior half-extents: xy = half_size - max(bevel, 2),
   // zw = half_size - max_clamped_radius.

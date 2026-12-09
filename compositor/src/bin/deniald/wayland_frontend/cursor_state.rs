@@ -2,7 +2,6 @@
 
 use super::*;
 
-#[cfg(feature = "flutter")]
 fn finish_cursor_state(
     mut state: CursorStateDescription,
     mut unused_layers: Vec<SurfaceLayerDescription>,
@@ -18,7 +17,6 @@ fn finish_cursor_state(
 }
 
 impl WaylandFrontend {
-    #[cfg(feature = "flutter")]
     pub(super) fn start_client_drag(&mut self, icon: Option<WlSurface>) {
         self.client_drag_active = true;
         self.drag_icon = icon;
@@ -40,6 +38,11 @@ impl WaylandFrontend {
             self.pending_frame_callback_windows.remove(&icon.id());
             self.pending_drag_frame_callback_roots.insert(icon.id());
         }
+        if self.cursor_output.is_some()
+            && let CursorImageStatus::Surface(surface) = &self.cursor_status
+        {
+            self.leave_cursor_surface(surface);
+        }
         self.cursor_output = None;
         self.cursor_output_scale = None;
         self.pending_cursor_state = Some(self.resolved_client_cursor_publication());
@@ -50,16 +53,16 @@ impl WaylandFrontend {
 
     /// The press that began a drag stops holding the pointer on the window it
     /// began in: a drag goes to whatever is under the pointer.
-    #[cfg(feature = "flutter")]
     pub(super) fn release_pointer_capture_for_drag(&mut self) {
         self.client_pointer_capture = None;
     }
 
-    #[cfg(feature = "flutter")]
     pub(super) fn finish_drag(&mut self) {
         if let Some(icon) = self.drag_icon.take() {
             self.leave_cursor_surface(&icon);
         }
+        self.cursor_output = None;
+        self.cursor_output_scale = None;
         self.client_drag_active = false;
         self.pending_drag_icon = true;
         self.set_clipboard_drag_active(false);
@@ -67,7 +70,6 @@ impl WaylandFrontend {
         self.queue_cursor_position();
     }
 
-    #[cfg(feature = "flutter")]
     pub(super) fn drag_icon_root_for(&self, surface: &WlSurface) -> Option<WlSurface> {
         let icon = self.drag_icon.as_ref()?;
         let mut root = surface.clone();
@@ -77,7 +79,6 @@ impl WaylandFrontend {
         (root == *icon).then_some(root)
     }
 
-    #[cfg(feature = "flutter")]
     pub(super) fn record_drag_icon_commits(&mut self, commits: PublishedSurfaceCommits) {
         self.pending_drag_icon |=
             commits.metadata_changed || !commits.buffer_surface_ids.is_empty();
@@ -87,7 +88,6 @@ impl WaylandFrontend {
         self.update_cursor_output_membership();
     }
 
-    #[cfg(feature = "flutter")]
     pub(super) fn update_cursor_image(&mut self, image: CursorImageStatus) {
         let previous_surface = match &self.cursor_status {
             CursorImageStatus::Surface(surface) => Some(surface.clone()),
@@ -110,7 +110,6 @@ impl WaylandFrontend {
         }
     }
 
-    #[cfg(feature = "flutter")]
     pub(super) fn update_tablet_cursor_image(&mut self, image: CursorImageStatus) {
         self.cursor_status = image;
         if self.pointer_cursor_visible {
@@ -119,7 +118,6 @@ impl WaylandFrontend {
         }
     }
 
-    #[cfg(feature = "flutter")]
     fn queue_cursor_image_publication(&mut self) {
         let publication = self.resolved_client_cursor_publication();
         if matches!(publication, CursorPublication::Surface(_)) {
@@ -135,7 +133,6 @@ impl WaylandFrontend {
         }
     }
 
-    #[cfg(feature = "flutter")]
     pub(super) fn queue_cursor_publication(&mut self, publication: CursorPublication) {
         if self.pending_cursor_state.as_ref() == Some(&publication)
             || (self.pending_cursor_state.is_none()
@@ -146,7 +143,6 @@ impl WaylandFrontend {
         self.pending_cursor_state = Some(publication);
     }
 
-    #[cfg(feature = "flutter")]
     pub(crate) fn request_flutter_cursor_shape(&mut self, shape: &'static str) {
         if !self.pointer_cursor_visible {
             return;
@@ -160,7 +156,6 @@ impl WaylandFrontend {
         }
     }
 
-    #[cfg(feature = "flutter")]
     pub(super) fn set_clipboard_drag_active(&mut self, active: bool) {
         if self.clipboard_drag_active == active {
             if active && self.pointer_cursor_visible {
@@ -183,7 +178,6 @@ impl WaylandFrontend {
         self.update_cursor_output_membership();
     }
 
-    #[cfg(feature = "flutter")]
     pub(crate) fn set_compositor_pointer_grab_active(&mut self, active: bool) {
         if self.compositor_pointer_grab_active == active {
             return;
@@ -199,7 +193,6 @@ impl WaylandFrontend {
         self.update_cursor_output_membership();
     }
 
-    #[cfg(feature = "flutter")]
     pub(super) fn set_routed_pointer_target(&mut self, target: RoutedPointerTarget) {
         if self.routed_pointer_target == target {
             return;
@@ -231,7 +224,6 @@ impl WaylandFrontend {
         self.update_cursor_output_membership();
     }
 
-    #[cfg(feature = "flutter")]
     pub(crate) fn take_cursor_state_update(&mut self) -> Option<CursorPublication> {
         let state = if std::mem::take(&mut self.pending_drag_icon) {
             self.pending_cursor_state
@@ -244,7 +236,6 @@ impl WaylandFrontend {
         Some(state)
     }
 
-    #[cfg(feature = "flutter")]
     pub(crate) fn flutter_cursor_state(
         &mut self,
         publication: CursorPublication,
@@ -332,7 +323,6 @@ impl WaylandFrontend {
         (state, textures)
     }
 
-    #[cfg(feature = "flutter")]
     pub(crate) fn recycle_flutter_cursor_state(
         &mut self,
         mut state: CursorStateDescription,
@@ -346,7 +336,6 @@ impl WaylandFrontend {
         self.cursor_state_textures_scratch = textures;
     }
 
-    #[cfg(feature = "flutter")]
     pub(crate) fn take_cursor_buffer_updates(&mut self) -> Option<Vec<ExternalTextureFrame>> {
         if self.pending_cursor_metadata || self.pending_cursor_buffer_surface_ids.is_empty() {
             return None;
@@ -375,7 +364,6 @@ impl WaylandFrontend {
         Some(textures)
     }
 
-    #[cfg(feature = "flutter")]
     pub(crate) fn recycle_cursor_buffer_updates(
         &mut self,
         mut textures: Vec<ExternalTextureFrame>,
@@ -385,7 +373,6 @@ impl WaylandFrontend {
         self.cursor_state_textures_scratch = textures;
     }
 
-    #[cfg(feature = "flutter")]
     pub(super) fn record_cursor_surface_commits(
         &mut self,
         _root: &WlSurface,
@@ -405,6 +392,12 @@ impl WaylandFrontend {
             self.pending_cursor_buffer_surface_ids.clear();
             self.published_cursor_state = None;
             self.pending_cursor_state = Some(publication);
+            if !self.pending_cursor_metadata
+                && self.cursor_output.is_some()
+                && let CursorImageStatus::Surface(surface) = &self.cursor_status
+            {
+                self.leave_cursor_surface(surface);
+            }
             self.cursor_output = None;
             self.cursor_output_scale = None;
             self.update_cursor_output_membership();
@@ -417,7 +410,6 @@ impl WaylandFrontend {
         self.published_surface_ids_scratch = buffer_surface_ids;
     }
 
-    #[cfg(feature = "flutter")]
     pub(super) fn queue_cursor_position(&mut self) {
         self.update_cursor_output_membership();
         self.pending_cursor_position = cursor_position_for_modality(
@@ -426,7 +418,6 @@ impl WaylandFrontend {
         );
     }
 
-    #[cfg(feature = "flutter")]
     pub(super) fn set_pointer_cursor_visible(&mut self, visible: bool) {
         if self.pointer_cursor_visible == visible {
             return;
@@ -454,17 +445,14 @@ impl WaylandFrontend {
         self.update_cursor_output_membership();
     }
 
-    #[cfg(feature = "flutter")]
     pub(crate) fn clipboard_drag_needs_position(&self) -> bool {
         self.clipboard_drag_active
     }
 
-    #[cfg(feature = "flutter")]
     pub(crate) fn take_cursor_position_update(&mut self) -> Option<(f64, f64)> {
         self.pending_cursor_position.take()
     }
 
-    #[cfg(feature = "flutter")]
     pub(crate) fn queue_cursor_policy_update(&mut self) {
         if self.pointer_cursor_visible
             && matches!(self.routed_pointer_target, RoutedPointerTarget::Client(_))
@@ -475,7 +463,6 @@ impl WaylandFrontend {
         }
     }
 
-    #[cfg(feature = "flutter")]
     pub(super) fn resolved_client_cursor_publication(&self) -> CursorPublication {
         let intent = match &self.cursor_status {
             CursorImageStatus::Hidden => ClientCursorIntent::Hidden,
@@ -515,12 +502,11 @@ impl WaylandFrontend {
     /// gets the sentinel theme: X11 apps load it through Xwayland, and
     /// Wayland apps without the cursor-shape protocol (Qt before 6.5, older
     /// foot) load it themselves, so a marker can come from either.
-    #[cfg(feature = "flutter")]
     fn sentinel_cursor_override(
         &self,
         surface: &WlSurface,
     ) -> Option<crate::xcursor_sentinel::CursorOverride> {
-        let frame = self.surface_shm_frames.get(&surface.id())?;
+        let frame = self.surfaces.shm_frame(&surface.id())?;
         if frame.is_fully_transparent() {
             return Some(crate::xcursor_sentinel::CursorOverride::Hidden);
         }
@@ -531,7 +517,6 @@ impl WaylandFrontend {
         crate::xcursor_sentinel::override_for_marker(frame.width(), frame.height(), &pixel)
     }
 
-    #[cfg(feature = "flutter")]
     pub(super) fn active_cursor_root_for(&self, surface: &WlSurface) -> Option<WlSurface> {
         if !self.pointer_cursor_visible
             || self.clipboard_drag_active
@@ -544,7 +529,6 @@ impl WaylandFrontend {
         self.cursor_root_for(surface)
     }
 
-    #[cfg(feature = "flutter")]
     pub(super) fn cursor_root_for(&self, surface: &WlSurface) -> Option<WlSurface> {
         let CursorImageStatus::Surface(cursor_root) = &self.cursor_status else {
             return None;
@@ -556,21 +540,20 @@ impl WaylandFrontend {
         (root == *cursor_root).then_some(root)
     }
 
-    #[cfg(feature = "flutter")]
     pub(crate) fn cursor_output_id(&self) -> Option<OutputId> {
         self.cursor_output
     }
 
-    #[cfg(feature = "flutter")]
     pub(super) fn update_cursor_output_membership(&mut self) {
-        let cursor_surface = match self.resolved_client_cursor_publication() {
-            CursorPublication::Surface(surface)
-                if self.pointer_cursor_visible
-                    && matches!(self.routed_pointer_target, RoutedPointerTarget::Client(_)) =>
-            {
-                Some(surface)
+        let cursor_surface = if self.pointer_cursor_visible
+            && matches!(self.routed_pointer_target, RoutedPointerTarget::Client(_))
+        {
+            match self.resolved_client_cursor_publication() {
+                CursorPublication::Surface(surface) => Some(surface),
+                _ => None,
             }
-            _ => None,
+        } else {
+            None
         };
         let pointer = Point::from((
             self.pointer_location.x.floor() as i32,
@@ -586,10 +569,7 @@ impl WaylandFrontend {
         let next_output = next_output_entry.map(|entry| entry.id);
         let next_output_scale =
             next_output_entry.map(|entry| entry.output.current_scale().fractional_scale());
-        if self.cursor_output == next_output
-            && self.cursor_output_scale == next_output_scale
-            && (cursor_surface.is_some() || self.drag_icon.is_some())
-        {
+        if self.cursor_output == next_output && self.cursor_output_scale == next_output_scale {
             return;
         }
         self.cursor_output = next_output;
@@ -625,7 +605,6 @@ impl WaylandFrontend {
         }
     }
 
-    #[cfg(feature = "flutter")]
     fn leave_cursor_surface(&self, surface: &WlSurface) {
         with_surface_tree_downward(
             surface,
@@ -649,7 +628,7 @@ impl WaylandFrontend {
     }
 }
 
-#[cfg(all(test, feature = "flutter"))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::wire;

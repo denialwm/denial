@@ -505,11 +505,10 @@ impl Session<'_, '_> {
                 topology: self.topology,
                 outputs,
                 configuration: &configuration,
-                frame_number: self.raster_frames,
                 event_loop: self.event_loop,
                 events: &mut self.events,
-                flutter: Some(&mut *self.flutter),
-                flutter_launcher: Some(&mut *self.flutter_launcher),
+                flutter: &mut *self.flutter,
+                flutter_launcher: &mut *self.flutter_launcher,
             })
         };
         if let Err(error) = apply {
@@ -529,7 +528,7 @@ impl Session<'_, '_> {
             }
             // Rollback restarts Flutter on the retained old pools, so its new
             // broker must not receive completion events from the old scheduler.
-            self.replace_frame_schedulers("rollback lost its physical output pools")?;
+            self.replace_frame_schedulers()?;
             warn!(%message, "rejected output-control transaction");
             return Ok(());
         }
@@ -539,7 +538,7 @@ impl Session<'_, '_> {
             .set_scrolling_layout_axes(&configuration.scrolling_layout_axes);
         self.output_configuration = configuration;
         self.events.output_control_dirty = true;
-        self.replace_frame_schedulers("output scheduler has no physical output pools")?;
+        self.replace_frame_schedulers()?;
         self.apply_requested_output_power(desired_power)?;
         self.events.scanout_rebased = false;
         self.finish_output_apply(completion);
@@ -635,6 +634,7 @@ impl Session<'_, '_> {
             topology,
             scheduler,
             frame_scheduler,
+            bypass_tracker,
             flutter,
             events,
             ..
@@ -668,7 +668,10 @@ impl Session<'_, '_> {
         }
         events.frontend_mut().settings.current_sensor_rotation =
             output_configuration.sensor_rotation;
+        scheduler.clear_direct_bypass_baselines();
+        flutter.invalidate_retained_scenes();
         frame_scheduler.reconfigure(scanouts, now);
+        bypass_tracker.mark_all_shell_dirty();
         Ok(())
     }
 

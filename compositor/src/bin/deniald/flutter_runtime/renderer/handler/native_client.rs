@@ -7,6 +7,55 @@ use super::super::super::native_window_gl::{NativeWindowGl, NativeWindowInput};
 use super::*;
 use denial_stagecraft::native_window_pool::{NativeWindowPool, NativeWindowStorage};
 
+/// Matches `MAX_NATIVE_WINDOW_LAYERS` in `native_window.rs` so ordinary
+/// snapshots avoid heap allocations for temporary layer arrays.
+const MAX_STACK_LAYERS: usize = 32;
+/// Matches `stagecraft`'s `record::DRAW_LAYERS`: native windows with at most
+/// this many drawn layers draw directly in Vulkan without `merged_image`.
+const LAYERED_DRAW_LIMIT: usize = 4;
+
+fn rect_contains(outer: ClientRect, inner: ClientRect) -> bool {
+    outer.x <= inner.x
+        && outer.y <= inner.y
+        && outer.x + outer.width >= inner.x + inner.width
+        && outer.y + outer.height >= inner.y + inner.height
+}
+
+/// Computes per-layer visibility into `drawn[..layers.len()]` on the stack,
+/// returning `(drawn_count, last_drawn_index)`.
+fn compute_drawn_stack(
+    layers: &[NativeWindowLayer],
+    current: &[bool],
+    drawn: &mut [bool],
+) -> (usize, usize) {
+    let mut covers = [ClientRect {
+        x: 0.0,
+        y: 0.0,
+        width: 0.0,
+        height: 0.0,
+    }; MAX_STACK_LAYERS];
+    let mut cover_count = 0usize;
+    let mut drawn_count = 0usize;
+    let mut drawn_index = 0usize;
+    for (index, layer) in layers.iter().enumerate().rev() {
+        if !current[index]
+            || covers[..cover_count]
+                .iter()
+                .any(|&cover| rect_contains(cover, layer.visible))
+        {
+            continue;
+        }
+        drawn[index] = true;
+        drawn_count += 1;
+        drawn_index = index;
+        if layer.opaque && layer.opacity == 1.0 && cover_count < MAX_STACK_LAYERS {
+            covers[cover_count] = layer.visible;
+            cover_count += 1;
+        }
+    }
+    (drawn_count, drawn_index)
+}
+
 #[derive(Clone)]
 enum PixelIdentity {
     Dmabuf(Dmabuf, u64),
@@ -90,6 +139,18 @@ impl NativeSnapshot {
     }
 }
 #[derive(Default)]
+enum GlesPassInit {
+    #[default]
+    Unavailable,
+    /// Stagecraft Vulkan owns native window composition; the GLES merge pass
+    /// and its render-node pool initialize lazily only on a GLES fallback.
+    Deferred,
+    Ready,
+    /// Lazy GLES fallback initialization failed while Stagecraft remains active.
+    Failed,
+}
+
+#[derive(Default)]
 pub(super) struct NativeClientState {
     registry: NativeWindowRegistry,
     cursor_placement: Option<denial_flutter_engine::ExternalTexturePresentation>,
@@ -100,6 +161,7 @@ pub(super) struct NativeClientState {
     images: HashMap<i64, ClientImage>,
     pool: Option<Arc<NativeWindowPool>>,
     pass: Option<NativeWindowGl>,
+    gles_init: GlesPassInit,
     disabled: HashSet<i64>,
     hits: u64,
     misses: u64,
@@ -114,86 +176,128 @@ pub(in crate::flutter_runtime) struct NativeInputSample {
     feedback: Option<crate::surface_feedback::SurfaceFeedback>,
 }
 
+fn init_native_gles_pass(
+    egl_display: &smithay::backend::egl::EGLDisplay,
+    gl: GlApi,
+    display: &Arc<EGLDisplayHandle>,
+) -> Result<(Arc<NativeWindowPool>, NativeWindowGl, Modifier), Box<dyn Error>> {
+    let mut pass = None;
+    let setup = (|| -> Result<(Arc<NativeWindowPool>, Modifier), Box<dyn Error>> {
+        let device = smithay::backend::egl::EGLDevice::device_for_display(egl_display)?;
+        let node = device
+            .try_get_render_node()?
+            .ok_or("native client EGL device has no render node")?;
+        let path = node
+            .dev_path()
+            .ok_or("native client render node has no path")?;
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)?;
+        let device = smithay::backend::drm::DrmDeviceFd::new(smithay::utils::DeviceFd::from(
+            OwnedFd::from(file),
+        ));
+        let mut modifiers = egl_display
+            .dmabuf_render_formats()
+            .iter()
+            .filter(|format| format.code == Fourcc::Abgr8888)
+            .map(|format| format.modifier)
+            .collect::<Vec<_>>();
+        modifiers.sort_unstable_by_key(|modifier| u64::from(*modifier));
+        let pool = NativeWindowPool::new(device, modifiers)?;
+        // SAFETY: the caller holds the raster GLES context current; drain any
+        // stale error so `NativeWindowGl::new` checks only its own objects.
+        unsafe {
+            for _ in 0..16 {
+                if (gl.get_error)() == gl::NO_ERROR {
+                    break;
+                }
+            }
+        }
+        pass = Some(NativeWindowGl::new(|name| unsafe {
+            get_proc_address(name.to_str().expect("static GLES symbol"))
+        })?);
+        let storage = pool
+            .acquire([64, 64])?
+            .ok_or("native target probe budget")?;
+        let image = egl_display.create_image_from_dmabuf(storage.dmabuf())?;
+        let mut previous_texture = 0;
+        let mut name = 0;
+        // SAFETY: the raster GLES context is current; `previous_texture` and
+        // `name` are writable locals and `image` was just created on `display`.
+        unsafe {
+            (gl.get_integer_v)(gl::TEXTURE_BINDING_2D, &mut previous_texture);
+            (gl.gen_textures)(1, &mut name);
+            (gl.bind_texture)(gl::TEXTURE_2D, name);
+            (gl.image_target_texture)(gl::TEXTURE_2D, image.cast());
+        }
+        let result = pass.as_mut().unwrap().validate_target(name);
+        // SAFETY: the raster GLES context remains current and owns `name`.
+        unsafe {
+            (gl.bind_texture)(gl::TEXTURE_2D, previous_texture as u32);
+            (gl.delete_textures)(1, &name);
+            egl_ffi::egl::DestroyImageKHR(display.handle, image);
+        }
+        result?;
+        let probe_modifier = storage.dmabuf().format().modifier;
+        info!(
+            node = %path.display(),
+            modifier = ?probe_modifier,
+            max_live_bytes = 512 * 1024 * 1024,
+            "native client composition available: explicit GBM layout, EGL import and FBO probe"
+        );
+        Ok((pool, probe_modifier))
+    })();
+    match setup {
+        Ok((pool, probe_modifier)) => Ok((pool, pass.unwrap(), probe_modifier)),
+        Err(error) => {
+            if let Some(pass) = &mut pass {
+                pass.destroy();
+            }
+            Err(error)
+        }
+    }
+}
+
 impl NativeClientState {
+    pub(super) fn deferred() -> Self {
+        Self {
+            gles_init: GlesPassInit::Deferred,
+            ..Self::default()
+        }
+    }
+
     pub(super) fn new(
         context: &egl_context::SharedEglContext,
         gl: GlApi,
         display: &Arc<EGLDisplayHandle>,
     ) -> Self {
-        let mut pass = None;
-        let mut probe_modifier = None;
-        let setup = (|| -> Result<Arc<NativeWindowPool>, Box<dyn Error>> {
-            let device = smithay::backend::egl::EGLDevice::device_for_display(context.display())?;
-            let node = device
-                .try_get_render_node()?
-                .ok_or("native client EGL device has no render node")?;
-            let path = node
-                .dev_path()
-                .ok_or("native client render node has no path")?;
-            let file = std::fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open(&path)?;
-            let device = smithay::backend::drm::DrmDeviceFd::new(smithay::utils::DeviceFd::from(
-                OwnedFd::from(file),
-            ));
-            let mut modifiers = context
-                .display()
-                .dmabuf_render_formats()
-                .iter()
-                .filter(|format| format.code == Fourcc::Abgr8888)
-                .map(|format| format.modifier)
-                .collect::<Vec<_>>();
-            modifiers.sort_unstable_by_key(|modifier| u64::from(*modifier));
-            let pool = NativeWindowPool::new(device, modifiers)?;
-            pass = Some(NativeWindowGl::new(|name| unsafe {
-                get_proc_address(name.to_str().expect("static GLES symbol"))
-            })?);
-            let storage = pool
-                .acquire([64, 64])?
-                .ok_or("native target probe budget")?;
-            let image = context
-                .display()
-                .create_image_from_dmabuf(storage.dmabuf())?;
-            let mut name = 0;
-            unsafe {
-                (gl.gen_textures)(1, &mut name);
-                (gl.bind_texture)(gl::TEXTURE_2D, name);
-                (gl.image_target_texture)(gl::TEXTURE_2D, image.cast());
-            }
-            let result = pass.as_mut().unwrap().validate_target(name);
-            unsafe {
-                (gl.bind_texture)(gl::TEXTURE_2D, 0);
-                (gl.delete_textures)(1, &name);
-                egl_ffi::egl::DestroyImageKHR(display.handle, image);
-            }
-            result?;
-            probe_modifier = Some(storage.dmabuf().format().modifier);
-            info!(node=%path.display(),modifier=?probe_modifier,max_live_bytes=512*1024*1024,"native client composition available: explicit GBM layout, EGL import and FBO probe");
-            Ok(pool)
-        })();
-        match setup {
-            Ok(pool) => Self {
+        match init_native_gles_pass(context.display(), gl, display) {
+            Ok((pool, pass, probe_modifier)) => Self {
                 pool: Some(pool),
-                pass,
-                probe_modifier,
+                pass: Some(pass),
+                gles_init: GlesPassInit::Ready,
+                probe_modifier: Some(probe_modifier),
                 ..Self::default()
             },
             Err(error) => {
-                if let Some(pass) = &mut pass {
-                    pass.destroy();
-                }
-                warn!(%error,"native client composition unavailable; keeping surface trees");
+                warn!(%error, "native client composition unavailable; keeping surface trees");
                 Self::default()
             }
         }
     }
+
+    fn is_enabled(&self) -> bool {
+        !matches!(self.gles_init, GlesPassInit::Unavailable)
+    }
+
     pub(super) fn destroy(&mut self) {
         self.images.clear();
         if let Some(pass) = &mut self.pass {
             pass.destroy();
         }
         self.pass = None;
+        self.gles_init = GlesPassInit::Unavailable;
         if let Some(pool) = &self.pool {
             pool.clear_free();
         }
@@ -227,7 +331,7 @@ impl FlutterGlHandler {
         let (dmabuf_bindings, gone_bindings) =
             lock(&self.dmabuf_texture_cache).count(WeakDmabuf::is_gone);
         serde_json::json!({"dmabuf_bindings":dmabuf_bindings,"gone_dmabuf_bindings":gone_bindings,
-            "live_external_resources":self.external_texture_resource_budget.live(),"enabled":state.pass.is_some(), "cache_hits":state.hits,
+            "live_external_resources":self.external_texture_resource_budget.live(),"enabled":state.is_enabled(), "cache_hits":state.hits,
             "compositions":state.misses,"layer_draws":state.draws,"cached_windows":state.images.len(),
             "cached_images":images,"probe_modifier":state.probe_modifier.map(|m|format!("{m:?}")),
             "disabled_texture_ids":disabled,"live_allocation_bytes":state.pool.as_ref().map_or(0,|pool|pool.live_bytes())})
@@ -246,9 +350,10 @@ impl FlutterGlHandler {
     ) {
         let scene = crate::output_color::scene_encoding();
         let mut state = lock(&self.native_clients);
+        let mut frame_indices: Option<HashMap<i64, usize>> = None;
         for window in windows {
             window.client_texture = None;
-            if state.pass.is_none()
+            if !state.is_enabled()
                 || state.disabled.len() >= 32
                 || window.content_kind != wire::WindowContentKind::SurfaceTree
             {
@@ -270,12 +375,19 @@ impl FlutterGlHandler {
             if state.disabled.contains(&plan.texture_id) {
                 continue;
             }
+            let frame_indices = frame_indices.get_or_insert_with(|| {
+                let mut map = HashMap::with_capacity(frames.len());
+                for (index, frame) in frames.iter().enumerate() {
+                    map.entry(frame.texture_id).or_insert(index);
+                }
+                map
+            });
             // The pass maps crops only and copies pixels as they are: other
             // canvases and converted pixels need the engine.
             if plan.layers.iter().any(|layer| {
-                frames
-                    .iter()
-                    .find(|frame| frame.texture_id == layer.texture_id)
+                frame_indices
+                    .get(&layer.texture_id)
+                    .map(|&index| &frames[index])
                     .is_some_and(|frame| {
                         frame
                             .presentation
@@ -294,11 +406,8 @@ impl FlutterGlHandler {
             // Each buffer keeps the placement of its own commit until the
             // next one is drawn.
             for layer in &plan.layers {
-                if let Some(frame) = frames
-                    .iter_mut()
-                    .find(|frame| frame.texture_id == layer.texture_id)
-                {
-                    frame.layer = Some(layer.placement());
+                if let Some(&index) = frame_indices.get(&layer.texture_id) {
+                    frames[index].layer = Some(layer.placement());
                 }
             }
             window.client_texture = Some(wire::ClientTextureDescription {
@@ -335,9 +444,24 @@ impl FlutterGlHandler {
         if !refresh && let Some(snapshot) = &state.pending_cursor_inputs {
             return Some(snapshot.clone());
         }
+        let include_histories = state
+            .registry
+            .get(crate::flutter_runtime::cursor_scene::TEXTURE)
+            .is_some_and(|plan| {
+                !matches!(
+                    plan.plan.layers.as_slice(),
+                    [layer]
+                        if layer.transform == 0
+                            && layer.opacity == 1.0
+                            && layer.destination == plan.plan.canvas
+                )
+            });
         drop(state);
         let snapshot = self
-            .snapshot_inputs(crate::flutter_runtime::cursor_scene::TEXTURE)
+            .snapshot_inputs(
+                crate::flutter_runtime::cursor_scene::TEXTURE,
+                include_histories,
+            )
             .map(Arc::new);
         state = lock(&self.native_clients);
         state.pending_cursor_inputs = snapshot.clone();
@@ -350,10 +474,15 @@ impl FlutterGlHandler {
         snapshot: Option<Arc<NativeSnapshot>>,
         update: Option<Instant>,
     ) {
+        let has_cursor = placement.is_some() || snapshot.is_some() || update.is_some();
+        if !has_cursor && !self.cursor_placed.load(Ordering::Acquire) {
+            return;
+        }
         let mut state = lock(&self.native_clients);
         state.cursor_placement = placement;
         state.cursor_snapshot = snapshot;
         state.cursor_update = update;
+        self.cursor_placed.store(has_cursor, Ordering::Release);
     }
 
     pub(super) fn record_cursor_submit(&self) {
@@ -463,6 +592,9 @@ impl FlutterGlHandler {
         &self,
         texture_ids: &[i64],
     ) -> Vec<(i64, Option<Arc<VersionedWindowPlan>>)> {
+        if !texture_ids.iter().any(|&id| id >= (1_i64 << 62)) {
+            return Vec::new();
+        }
         let mut state = lock(&self.native_clients);
         let state = &mut *state;
         texture_ids
@@ -533,19 +665,141 @@ impl FlutterGlHandler {
     /// then and is not drawn, as in the surface tree. A buffer older than
     /// the plan is drawn as its own commit placed it. Either way the layers
     /// it does not cover are drawn.
-    fn native_snapshot(&self, texture_id: i64) -> Option<NativeSnapshot> {
+    fn native_snapshot(&self, texture_id: i64, include_histories: bool) -> Option<NativeSnapshot> {
         if texture_id == crate::flutter_runtime::cursor_scene::TEXTURE {
             return lock(&self.native_clients)
                 .cursor_snapshot
                 .as_deref()
                 .cloned();
         }
-        self.snapshot_inputs(texture_id)
+        self.snapshot_inputs(texture_id, include_histories)
     }
 
-    fn snapshot_inputs(&self, texture_id: i64) -> Option<NativeSnapshot> {
+    fn snapshot_inputs(&self, texture_id: i64, include_histories: bool) -> Option<NativeSnapshot> {
         let plan = lock(&self.native_clients).registry.get(texture_id)?;
         let sources = lock(&self.external_texture_sources);
+        if let [layer] = plan.plan.layers.as_slice() {
+            let slot = sources
+                .get(&layer.texture_id)
+                .filter(|slot| slot.current.is_some());
+            let mut placed = None;
+            let drawn = match slot {
+                None => false,
+                // A hidden surface's transparent pixel: nothing to draw.
+                Some(slot)
+                    if slot
+                        .current
+                        .as_ref()
+                        .is_some_and(ExternalTextureSource::shows_nothing) =>
+                {
+                    false
+                }
+                Some(slot) => match slot
+                    .layer
+                    .filter(|placement| *placement != layer.placement())
+                {
+                    None => true,
+                    Some(placement) => placed
+                        .get_or_insert_with(|| plan.plan.clone())
+                        .place(0, placement),
+                },
+            };
+            let source = slot.and_then(|slot| slot.current.clone());
+            let drawn_slot = slot.filter(|_| drawn);
+            let presentations = vec![drawn_slot.map(|slot| slot.presentation)];
+            let mut inputs = Vec::new();
+            let mut covered = Vec::new();
+            let mut histories = Vec::new();
+            match (drawn_slot, source) {
+                (Some(slot), Some(source)) => {
+                    inputs.push((layer.texture_id, source));
+                    if include_histories {
+                        histories.push(slot.history.clone());
+                    }
+                }
+                (None, Some(source)) => covered.push((layer.texture_id, source)),
+                _ => {}
+            }
+            return Some(NativeSnapshot {
+                plan,
+                placed,
+                inputs,
+                covered,
+                presentations,
+                histories,
+            });
+        }
+        let count = plan.plan.layers.len();
+        if count <= MAX_STACK_LAYERS {
+            let mut slots: [Option<&ExternalTextureSlot>; MAX_STACK_LAYERS] =
+                [None; MAX_STACK_LAYERS];
+            let mut placed = None;
+            let mut current = [false; MAX_STACK_LAYERS];
+            for (index, layer) in plan.plan.layers.iter().enumerate() {
+                let slot = sources
+                    .get(&layer.texture_id)
+                    .filter(|slot| slot.current.is_some());
+                slots[index] = slot;
+                current[index] = match slot {
+                    None => false,
+                    // A hidden surface's transparent pixel: nothing to draw.
+                    Some(slot)
+                        if slot
+                            .current
+                            .as_ref()
+                            .is_some_and(ExternalTextureSource::shows_nothing) =>
+                    {
+                        false
+                    }
+                    Some(slot) => match slot
+                        .layer
+                        .filter(|placement| *placement != layer.placement())
+                    {
+                        None => true,
+                        Some(placement) => placed
+                            .get_or_insert_with(|| plan.plan.clone())
+                            .place(index, placement),
+                    },
+                };
+            }
+            let mut drawn = [false; MAX_STACK_LAYERS];
+            let shown_layers = &placed.as_ref().unwrap_or(&plan.plan).layers;
+            let (drawn_count, _) =
+                compute_drawn_stack(shown_layers, &current[..count], &mut drawn[..count]);
+            let mut inputs = Vec::with_capacity(drawn_count);
+            let mut covered = Vec::new();
+            let mut presentations = Vec::with_capacity(count);
+            let mut histories = if include_histories {
+                Vec::with_capacity(drawn_count)
+            } else {
+                Vec::new()
+            };
+            for index in 0..count {
+                let layer = &plan.plan.layers[index];
+                let slot = slots[index];
+                let source = slot.and_then(|slot| slot.current.clone());
+                let drawn_slot = slot.filter(|_| drawn[index]);
+                presentations.push(drawn_slot.map(|slot| slot.presentation));
+                match (drawn_slot, source) {
+                    (Some(slot), Some(source)) => {
+                        inputs.push((layer.texture_id, source));
+                        if include_histories {
+                            histories.push(slot.history.clone());
+                        }
+                    }
+                    (None, Some(source)) => covered.push((layer.texture_id, source)),
+                    _ => {}
+                }
+            }
+            return Some(NativeSnapshot {
+                plan,
+                placed,
+                inputs,
+                covered,
+                presentations,
+                histories,
+            });
+        }
         let slots = plan
             .plan
             .layers
@@ -585,7 +839,11 @@ impl FlutterGlHandler {
         let mut inputs = Vec::with_capacity(plan.plan.layers.len());
         let mut covered = Vec::new();
         let mut presentations = Vec::with_capacity(plan.plan.layers.len());
-        let mut histories = Vec::with_capacity(plan.plan.layers.len());
+        let mut histories = if include_histories {
+            Vec::with_capacity(plan.plan.layers.len())
+        } else {
+            Vec::new()
+        };
         for ((layer, slot), drawn) in plan.plan.layers.iter().zip(slots).zip(drawn) {
             let source = slot.and_then(|slot| slot.current.clone());
             let slot = slot.filter(|_| drawn);
@@ -593,7 +851,9 @@ impl FlutterGlHandler {
             match (slot, source) {
                 (Some(slot), Some(source)) => {
                     inputs.push((layer.texture_id, source));
-                    histories.push(slot.history.clone());
+                    if include_histories {
+                        histories.push(slot.history.clone());
+                    }
                 }
                 (None, Some(source)) => covered.push((layer.texture_id, source)),
                 _ => {}
@@ -615,7 +875,7 @@ impl FlutterGlHandler {
         texture_id: i64,
         bounds: denial_flutter_engine::scene::Rect,
     ) -> Result<super::stagecraft::Client, super::stagecraft::Decline> {
-        use super::stagecraft::{Client, MergedClient, MergedLayer, Placement, SampledClient};
+        use super::stagecraft::{Client, Placement, SampledClient};
         let cursor = texture_id == crate::flutter_runtime::cursor_scene::TEXTURE;
         if cursor && let Some((id, source, presentation)) = self.direct_cursor() {
             let size = match &source {
@@ -642,19 +902,24 @@ impl FlutterGlHandler {
                 generation: source.generation(),
                 source,
             };
-            let color = sampled.source.color();
-            let needs_conversion = color
-                .as_deref()
-                .is_some_and(|c| c.needs_pass(crate::output_color::scene_encoding()));
-            if !needs_conversion
-                && !matches!(&sampled.source, ExternalTextureSource::Dmabuf {buffer_guard:Some(guard),..} if guard.owned_native().is_some())
-            {
+            let owned_native = matches!(
+                &sampled.source,
+                ExternalTextureSource::Dmabuf {
+                    buffer_guard: Some(guard),
+                    ..
+                } if guard.owned_native().is_some()
+            );
+            // Stagecraft evaluates SurfaceTransform and AlphaMode natively in
+            // Vulkan; only GLES-written compositor buffers (`owned_native`)
+            // need the GLES conversion pass.
+            if !owned_native {
                 return Ok(Client::Image {
                     placement,
                     sampled,
                     look: None,
                 });
             }
+            let color = sampled.source.color();
             let grade = color.as_deref().map(|c| Grade {
                 transform: c.transform(crate::output_color::scene_encoding()),
                 alpha: c.alpha,
@@ -669,14 +934,320 @@ impl FlutterGlHandler {
                 None => Client::Omitted(sampled),
             });
         }
-        let placement = cursor.then(|| self.cursor_placement()).flatten();
-        if cursor && placement.is_none() {
+        if !cursor {
+            return self.composer_merged_window(texture_id, bounds);
+        }
+        let placement = self.cursor_placement();
+        if placement.is_none() {
             return Ok(Client::Missing);
         }
         let snapshot = self
-            .native_snapshot(texture_id)
+            .native_snapshot(texture_id, true)
             .ok_or("native window plan")?;
-        if !cursor && let Some((input, source)) = snapshot.direct() {
+        self.composer_merged_from_snapshot(texture_id, bounds, placement, snapshot)
+    }
+
+    /// Pure-Vulkan, zero-GLES client resolution for retained scene replay on
+    /// the compositor thread. Accepts direct single-layer native windows and
+    /// direct cursors without mutating raster-thread feedback/sample queues.
+    pub(super) fn composer_merged_client_for_replay(
+        &self,
+        texture_id: i64,
+        bounds: denial_flutter_engine::scene::Rect,
+    ) -> Result<super::stagecraft::Client, super::stagecraft::Decline> {
+        use super::stagecraft::{Client, Placement, SampledClient};
+        if texture_id == crate::flutter_runtime::cursor_scene::TEXTURE {
+            let Some((id, source, presentation)) = self.direct_cursor() else {
+                return Err("replay cursor unavailable");
+            };
+            let size = source.pixel_size();
+            let placement =
+                Placement::new(bounds, size, Some(&presentation)).ok_or("replay cursor placement")?;
+            let owned_native = matches!(
+                &source,
+                ExternalTextureSource::Dmabuf {
+                    buffer_guard: Some(guard),
+                    ..
+                } if guard.owned_native().is_some()
+            );
+            if owned_native {
+                return Err("replay cursor requires GLES conversion");
+            }
+            let sampled = SampledClient {
+                texture_id: id,
+                generation: source.generation(),
+                source,
+            };
+            return Ok(Client::Image {
+                placement,
+                sampled,
+                look: None,
+            });
+        }
+        let plan = lock(&self.native_clients)
+            .registry
+            .get(texture_id)
+            .ok_or("replay native window plan")?;
+        let count = plan.plan.layers.len();
+        if count > MAX_STACK_LAYERS {
+            return Err("replay native window layer count");
+        }
+        let sources = lock(&self.external_texture_sources);
+        let mut slots: [Option<&ExternalTextureSlot>; MAX_STACK_LAYERS] = [None; MAX_STACK_LAYERS];
+        let mut placed = None;
+        let mut current = [false; MAX_STACK_LAYERS];
+        for (index, layer) in plan.plan.layers.iter().enumerate() {
+            let slot = sources
+                .get(&layer.texture_id)
+                .filter(|slot| slot.current.is_some());
+            slots[index] = slot;
+            current[index] = match slot {
+                None => false,
+                Some(slot)
+                    if slot
+                        .current
+                        .as_ref()
+                        .is_some_and(ExternalTextureSource::shows_nothing) =>
+                {
+                    false
+                }
+                Some(slot) => match slot
+                    .layer
+                    .filter(|placement| *placement != layer.placement())
+                {
+                    None => true,
+                    Some(placement) => placed
+                        .get_or_insert_with(|| plan.plan.clone())
+                        .place(index, placement),
+                },
+            };
+        }
+        let shown = placed.as_ref().unwrap_or(&plan.plan);
+        let mut drawn = [false; MAX_STACK_LAYERS];
+        let (drawn_count, drawn_index) =
+            compute_drawn_stack(&shown.layers, &current[..count], &mut drawn[..count]);
+        if drawn_count != 1 {
+            return Err("replay native window requires multiple layers");
+        }
+        // If any covered subsurface also holds a current buffer, fall back to
+        // Flutter so its sample/feedback credit stays exact.
+        for index in 0..count {
+            if !drawn[index] && slots[index].is_some() {
+                return Err("replay native window has covered subsurface");
+            }
+        }
+        let slot = slots[drawn_index].ok_or("replay native window missing slot")?;
+        let source = slot.current.as_ref().ok_or("replay native window missing source")?;
+        let (width, height) = source.pixel_size();
+        if !shown.fills_window(drawn_index, &slot.presentation, [width, height]) {
+            return Err("replay native window does not fill window");
+        }
+        let owned_native = matches!(
+            source,
+            ExternalTextureSource::Dmabuf {
+                buffer_guard: Some(guard),
+                ..
+            } if guard.owned_native().is_some()
+        );
+        if owned_native {
+            return Err("replay native window requires GLES conversion");
+        }
+        let input = shown.layers[drawn_index].texture_id;
+        let source = source.clone();
+        drop(sources);
+        let placement = Placement::new(bounds, (width, height), None)
+            .ok_or("replay native window placement")?;
+        let grade = self.composer_grade(texture_id, &source);
+        Ok(Client::Image {
+            look: grade.and_then(|grade| grade.look),
+            placement,
+            sampled: SampledClient {
+                texture_id: input,
+                generation: source.generation(),
+                source,
+            },
+        })
+    }
+
+    fn composer_merged_window(
+        &self,
+        texture_id: i64,
+        bounds: denial_flutter_engine::scene::Rect,
+    ) -> Result<super::stagecraft::Client, super::stagecraft::Decline> {
+        use super::stagecraft::{Client, MergedClient, MergedLayer, Placement, SampledClient};
+        let plan = lock(&self.native_clients)
+            .registry
+            .get(texture_id)
+            .ok_or("native window plan")?;
+        let count = plan.plan.layers.len();
+        if count <= MAX_STACK_LAYERS {
+            let sources = lock(&self.external_texture_sources);
+            let mut slots: [Option<&ExternalTextureSlot>; MAX_STACK_LAYERS] =
+                [None; MAX_STACK_LAYERS];
+            let mut placed = None;
+            let mut current = [false; MAX_STACK_LAYERS];
+            for (index, layer) in plan.plan.layers.iter().enumerate() {
+                let slot = sources
+                    .get(&layer.texture_id)
+                    .filter(|slot| slot.current.is_some());
+                slots[index] = slot;
+                current[index] = match slot {
+                    None => false,
+                    // A hidden surface's transparent pixel: nothing to draw.
+                    Some(slot)
+                        if slot
+                            .current
+                            .as_ref()
+                            .is_some_and(ExternalTextureSource::shows_nothing) =>
+                    {
+                        false
+                    }
+                    Some(slot) => match slot
+                        .layer
+                        .filter(|placement| *placement != layer.placement())
+                    {
+                        None => true,
+                        Some(placement) => placed
+                            .get_or_insert_with(|| plan.plan.clone())
+                            .place(index, placement),
+                    },
+                };
+            }
+            let shown = placed.as_ref().unwrap_or(&plan.plan);
+            let mut drawn = [false; MAX_STACK_LAYERS];
+            let (drawn_count, drawn_index) =
+                compute_drawn_stack(&shown.layers, &current[..count], &mut drawn[..count]);
+            if drawn_count == 1
+                && let Some(slot) = slots[drawn_index]
+                && let Some(source) = slot.current.as_ref()
+                && {
+                    let (width, height) = source.pixel_size();
+                    shown.fills_window(drawn_index, &slot.presentation, [width, height])
+                }
+            {
+                let input = shown.layers[drawn_index].texture_id;
+                let source = source.clone();
+                let mut covered = Vec::new();
+                for index in 0..count {
+                    if !drawn[index]
+                        && let Some(slot) = slots[index]
+                        && let Some(covered_source) = slot.current.as_ref()
+                    {
+                        covered.push(NativeInputSample {
+                            texture_id: shown.layers[index].texture_id,
+                            generation: covered_source.generation(),
+                            feedback: covered_source.feedback(),
+                        });
+                    }
+                }
+                drop(sources);
+                // Nothing reads the buffers it covers: they are shown as far as
+                // they can be.
+                self.finish_native_samples(covered);
+                let grade = self.composer_grade(texture_id, &source);
+                return self.composer_sampled(input, source, None, grade, bounds);
+            }
+            let scene = crate::output_color::scene_encoding();
+            let size = (shown.width, shown.height);
+            let needs_history = !self.composer_layered || drawn_count > LAYERED_DRAW_LIMIT;
+            let mut layers = Vec::with_capacity(drawn_count);
+            let mut unseen = Vec::new();
+            for index in 0..count {
+                let Some(slot) = slots[index] else {
+                    continue;
+                };
+                let Some(source) = slot.current.clone() else {
+                    continue;
+                };
+                let layer = &shown.layers[index];
+                if !drawn[index] {
+                    // A covered layer waits for no sample: its buffer counts as shown.
+                    unseen.push(SampledClient {
+                        texture_id: layer.texture_id,
+                        generation: source.generation(),
+                        source,
+                    });
+                    continue;
+                }
+                if !reproduces_presentation(&slot.presentation) {
+                    return Err("native window presentation");
+                }
+                let source_rect = layer.source;
+                let [x, y, width, height] = crate::wayland_frontend::canvas_rect_to_buffer(
+                    Some(&slot.presentation),
+                    [
+                        source_rect.x,
+                        source_rect.y,
+                        source_rect.width,
+                        source_rect.height,
+                    ],
+                );
+                let presented_layer = NativeWindowLayer {
+                    source: ClientRect::new(x, y, width, height)
+                        .ok_or("native window presentation")?,
+                    ..layer.clone()
+                };
+                if source.color().is_some_and(|color| {
+                    color.transform(scene).is_some() || color.alpha != Default::default()
+                }) {
+                    return Err("color conversion");
+                }
+                let buffer = match &source {
+                    ExternalTextureSource::Dmabuf { dmabuf, .. } => {
+                        [dmabuf.width() as u32, dmabuf.height() as u32]
+                    }
+                    ExternalTextureSource::Shm(frame) => [frame.width(), frame.height()],
+                };
+                let sampled = SampledClient {
+                    texture_id: layer.texture_id,
+                    generation: source.generation(),
+                    source,
+                };
+                // As the GLES pass: a layer it cannot place is not drawn, and
+                // its buffer still counts as shown.
+                let (Some(vertices), Some(limits)) = (
+                    shown.vertices(&presented_layer, buffer),
+                    presented_layer.sample_limits(buffer),
+                ) else {
+                    unseen.push(sampled);
+                    continue;
+                };
+                let [upper_left, upper_right, lower_left, lower_right] = vertices;
+                layers.push(MergedLayer {
+                    sampled,
+                    quad: [
+                        upper_left.position[0],
+                        upper_left.position[1],
+                        lower_right.position[0],
+                        lower_right.position[1],
+                    ],
+                    uv: [upper_left.uv, upper_right.uv, lower_left.uv],
+                    limits,
+                    opacity: presented_layer.opacity,
+                    history: if needs_history {
+                        slot.history.clone()
+                    } else {
+                        DamageHistory::default()
+                    },
+                });
+            }
+            drop(sources);
+            return Ok(Client::Merged {
+                placement: Placement::new(bounds, size, None).ok_or("native window placement")?,
+                merged: MergedClient {
+                    texture_id,
+                    app: self.texture_app(texture_id),
+                    size,
+                    layers,
+                    unseen,
+                },
+                look: self.app_look(texture_id),
+            });
+        }
+        let snapshot = self
+            .snapshot_inputs(texture_id, true)
+            .ok_or("native window plan")?;
+        if let Some((input, source)) = snapshot.direct() {
             let source = source.clone();
             // Nothing reads the buffers it covers: they are shown as far as
             // they can be.
@@ -684,6 +1255,17 @@ impl FlutterGlHandler {
             let grade = self.composer_grade(texture_id, &source);
             return self.composer_sampled(input, source, None, grade, bounds);
         }
+        self.composer_merged_from_snapshot(texture_id, bounds, None, snapshot)
+    }
+
+    fn composer_merged_from_snapshot(
+        &self,
+        texture_id: i64,
+        bounds: denial_flutter_engine::scene::Rect,
+        placement: Option<denial_flutter_engine::ExternalTexturePresentation>,
+        snapshot: NativeSnapshot,
+    ) -> Result<super::stagecraft::Client, super::stagecraft::Decline> {
+        use super::stagecraft::{Client, MergedClient, MergedLayer, Placement, SampledClient};
         // Layers that are not drawn are left out of both.
         let presented = snapshot
             .shown()
@@ -710,9 +1292,9 @@ impl FlutterGlHandler {
                 source,
             })
             .collect::<Vec<_>>();
-        for ((layer, (input_id, source)), history) in
-            presented.layers.iter().zip(inputs).zip(histories)
-        {
+        let mut histories = histories.into_iter();
+        for (layer, (input_id, source)) in presented.layers.iter().zip(inputs) {
+            let history = histories.next().unwrap_or_default();
             if source.color().is_some_and(|color| {
                 color.transform(scene).is_some() || color.alpha != Default::default()
             }) {
@@ -788,7 +1370,7 @@ impl FlutterGlHandler {
         {
             return None;
         }
-        let snapshot = self.native_snapshot(texture_id)?;
+        let snapshot = self.native_snapshot(texture_id, false)?;
         // A buffer sampled as it is takes the GL path, as the cursor's.
         if snapshot.direct().is_some() {
             return None;
@@ -844,6 +1426,63 @@ impl FlutterGlHandler {
         }
         Some(prepared)
     }
+    /// Lazily initializes `NativeWindowPool` and `NativeWindowGl` on the raster
+    /// thread with the raster GLES context current when a GLES fallback merge is
+    /// first needed under Stagecraft Vulkan.
+    fn ensure_native_gles_pass(&self) -> Result<Arc<NativeWindowPool>, String> {
+        {
+            let state = lock(&self.native_clients);
+            match state.gles_init {
+                GlesPassInit::Ready => {
+                    return state
+                        .pool
+                        .clone()
+                        .ok_or_else(|| "native pool unavailable".to_owned());
+                }
+                GlesPassInit::Unavailable | GlesPassInit::Failed => {
+                    return Err("native pool unavailable".into());
+                }
+                GlesPassInit::Deferred => {}
+            }
+        }
+        let egl_display = {
+            let context = lock(&self.render_context);
+            if !context.is_current() {
+                return Err("native GLES pass requires the raster context".into());
+            }
+            context.display().clone()
+        };
+        let gl = self
+            .ensure_gl()
+            .map_err(|error| format!("native GLES pass procs unavailable: {error}"))?;
+        let initialized = init_native_gles_pass(&egl_display, gl, &self.display);
+        let mut state = lock(&self.native_clients);
+        match initialized {
+            Ok((pool, mut pass, probe_modifier)) => {
+                if matches!(state.gles_init, GlesPassInit::Deferred) {
+                    state.pool = Some(Arc::clone(&pool));
+                    state.pass = Some(pass);
+                    state.probe_modifier = Some(probe_modifier);
+                    state.gles_init = GlesPassInit::Ready;
+                    Ok(pool)
+                } else {
+                    pass.destroy();
+                    state
+                        .pool
+                        .clone()
+                        .ok_or_else(|| "native pool unavailable".to_owned())
+                }
+            }
+            Err(error) => {
+                warn!(%error, "native client GLES composition unavailable; keeping surface trees");
+                if matches!(state.gles_init, GlesPassInit::Deferred) {
+                    state.gles_init = GlesPassInit::Failed;
+                }
+                Err(error.to_string())
+            }
+        }
+    }
+
     pub(super) fn prepare_native_with_gl(
         &self,
         texture_id: i64,
@@ -862,7 +1501,7 @@ impl FlutterGlHandler {
         }
         // None: the window left native composition after this frame was
         // scheduled.
-        let snapshot = self.native_snapshot(texture_id)?;
+        let snapshot = self.native_snapshot(texture_id, false)?;
         if let Some((input, source)) = snapshot.direct()
             && let Some(mut prepared) = self.prepare_source_with_gl(input, source.clone())
         {
@@ -893,16 +1532,10 @@ impl FlutterGlHandler {
         } = snapshot;
         let result = (|| -> Result<PreparedExternalTexture, String> {
             let presented = presented.ok_or("native client input presentation is not a crop")?;
-            let (pool, disabled) = {
-                let state = lock(&self.native_clients);
-                (
-                    state.pool.clone().ok_or("native pool unavailable")?,
-                    state.disabled.contains(&texture_id),
-                )
-            };
-            if disabled {
+            if lock(&self.native_clients).disabled.contains(&texture_id) {
                 return Err("native window already disabled".into());
             }
+            let pool = self.ensure_native_gles_pass()?;
             // Reclaim retired output BOs only after their final EGL/image
             // owner, then retain their storage through the next reader fence.
             self.destroy_retired_external_bindings();
@@ -1032,10 +1665,35 @@ impl FlutterGlHandler {
             }
         }
     }
-    pub(super) fn finish_native_samples(&self, samples: Vec<NativeInputSample>) {
-        for sample in samples {
-            self.record_sampled_feedback(sample.feedback);
-            self.mark_external_texture_sampled(sample.texture_id, sample.generation);
+    pub(super) fn finish_native_samples(&self, mut samples: Vec<NativeInputSample>) {
+        if samples.is_empty() {
+            return;
+        }
+        {
+            let mut sampled_feedback = None;
+            for sample in &mut samples {
+                if let Some(feedback) = sample.feedback.take().filter(|token| token.pending()) {
+                    let sampled =
+                        sampled_feedback.get_or_insert_with(|| lock(&self.raster_sampled_feedback));
+                    if !sampled.iter().any(|token| token.same(&feedback)) {
+                        sampled.push(feedback);
+                    }
+                }
+            }
+        }
+        let mut sampled_queued = Vec::new();
+        {
+            let mut sources = lock(&self.external_texture_sources);
+            for sample in samples {
+                if let Some(slot) = sources.get_mut(&sample.texture_id)
+                    && slot.mark_sampled(sample.generation)
+                {
+                    sampled_queued.push(sample.texture_id);
+                }
+            }
+        }
+        if !sampled_queued.is_empty() {
+            self.note_sampled_queued_textures(sampled_queued);
         }
     }
 }

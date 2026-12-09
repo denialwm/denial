@@ -100,31 +100,67 @@ impl WireBridge {
     }
 
     /// Leaves out each window that is invalid on its own, so one client's
-    /// bad surface cannot stop the session. Whole-list errors (counts,
-    /// surfaces shared between windows) still fail the update.
-    fn drop_invalid_windows(&mut self, windows: &mut Vec<WindowDescription>) {
-        let mut window_surface_ids = HashSet::new();
-        let mut rejected = Vec::new();
-        windows.retain(
-            |window| match validate_window(window, &mut window_surface_ids) {
-                Ok(()) => true,
-                Err(error) => {
-                    if !self.rejected_window_ids.contains(&window.window_id) {
-                        tracing::warn!(
-                            %error,
-                            window_id = window.window_id,
-                            app_id = window.app_id.as_str(),
-                            width = window.width,
-                            height = window.height,
-                            "left an invalid window out of the shell snapshot"
-                        );
+    /// bad surface cannot stop the session, and checks whole-list invariants
+    /// (counts, surfaces shared between windows) in the same pass.
+    fn drop_invalid_and_validate_windows(
+        &mut self,
+        windows: &mut Vec<WindowDescription>,
+    ) -> Result<(), WireError> {
+        self.snapshot_surface_ids_scratch.clear();
+        let mut surface_count = 0usize;
+        let mut whole_list_error = None;
+        let mut rejected: Option<Vec<u64>> = None;
+        let window_surface_ids = &mut self.window_surface_ids_scratch;
+        let snapshot_surface_ids = &mut self.snapshot_surface_ids_scratch;
+        let previously_rejected = &self.rejected_window_ids;
+        windows.retain(|window| match validate_window(window, window_surface_ids) {
+            Ok(()) => {
+                if whole_list_error.is_none() {
+                    match surface_count.checked_add(window.surfaces.len()) {
+                        Some(next) if next <= MAX_SURFACES => {
+                            surface_count = next;
+                            snapshot_surface_ids.reserve(window.surfaces.len());
+                            if window
+                                .surfaces
+                                .iter()
+                                .any(|surface| !snapshot_surface_ids.insert(surface.surface_id))
+                            {
+                                whole_list_error = Some(WireError::Identity);
+                            }
+                        }
+                        _ => {
+                            whole_list_error = Some(WireError::Count);
+                        }
                     }
-                    rejected.push(window.window_id);
-                    false
                 }
-            },
-        );
-        self.rejected_window_ids = rejected;
+                true
+            }
+            Err(error) => {
+                if !previously_rejected.contains(&window.window_id) {
+                    tracing::warn!(
+                        %error,
+                        window_id = window.window_id,
+                        app_id = window.app_id.as_str(),
+                        width = window.width,
+                        height = window.height,
+                        "left an invalid window out of the shell snapshot"
+                    );
+                }
+                rejected.get_or_insert_with(Vec::new).push(window.window_id);
+                false
+            }
+        });
+        match rejected {
+            Some(rejected) => self.rejected_window_ids = rejected,
+            None => self.rejected_window_ids.clear(),
+        }
+        if windows.len() > MAX_WINDOWS {
+            return Err(WireError::Count);
+        }
+        if let Some(error) = whole_list_error {
+            return Err(error);
+        }
+        Ok(())
     }
 
     /// Updates the authoritative snapshot and returns the displaced storage.
@@ -143,62 +179,114 @@ impl WireBridge {
         if self.windows_revision == Some(revision) {
             return Ok((None, windows));
         }
-        self.drop_invalid_windows(&mut windows);
-        let next_restored_window_ids = windows
-            .iter()
-            .filter(|window| !window.content_kind.is_layer_shell())
-            .filter_map(|window| {
-                restored_window_ids
-                    .contains(&window.window_id)
-                    .then_some(window.window_id)
-            })
-            .collect::<Vec<_>>();
-        validate_windows(&windows)?;
+        self.drop_invalid_and_validate_windows(&mut windows)?;
+        self.restored_window_ids_scratch.clear();
+        if !restored_window_ids.is_empty() {
+            for window in windows
+                .iter()
+                .filter(|window| !window.content_kind.is_layer_shell())
+            {
+                if restored_window_ids.contains(&window.window_id) {
+                    self.restored_window_ids_scratch.push(window.window_id);
+                }
+            }
+        }
         // Metadata invalidation is conservative (e.g. surface-tree commits).
         // Do not wake Dart for a snapshot that is byte-for-byte equivalent in
         // meaning. Texture generations travel independently of this stream.
-        if self.windows_revision.is_some()
-            && self.windows == windows
-            && self.restored_window_ids == next_restored_window_ids
-        {
-            self.windows_revision = Some(revision);
-            return Ok((None, windows));
-        }
         let delta = self.window_deltas && self.windows_revision.is_some();
+        self.changed_window_indices_scratch.clear();
+        if delta {
+            let restored_differs = self.restored_window_ids != self.restored_window_ids_scratch;
+            if restored_differs {
+                self.window_surface_ids_scratch.clear();
+                self.window_surface_ids_scratch
+                    .extend(self.restored_window_ids.iter().copied());
+                self.snapshot_surface_ids_scratch.clear();
+                self.snapshot_surface_ids_scratch
+                    .extend(self.restored_window_ids_scratch.iter().copied());
+            }
+            let prev_restored = &self.window_surface_ids_scratch;
+            let next_restored = &self.snapshot_surface_ids_scratch;
+            let same_order = self.windows.len() == windows.len()
+                && self
+                    .windows
+                    .iter()
+                    .zip(windows.iter())
+                    .all(|(previous, current)| previous.window_id == current.window_id);
+            if same_order {
+                for (index, (previous, current)) in
+                    self.windows.iter().zip(windows.iter()).enumerate()
+                {
+                    let changed = previous != current
+                        || (restored_differs
+                            && prev_restored.contains(&current.window_id)
+                                != next_restored.contains(&current.window_id));
+                    if changed {
+                        self.changed_window_indices_scratch.push(index);
+                    }
+                }
+                if self.changed_window_indices_scratch.is_empty() && !restored_differs {
+                    self.windows_revision = Some(revision);
+                    return Ok((None, windows));
+                }
+            } else {
+                self.previous_window_index_scratch.clear();
+                self.previous_window_index_scratch
+                    .reserve(self.windows.len());
+                for (index, window) in self.windows.iter().enumerate() {
+                    self.previous_window_index_scratch
+                        .insert(window.window_id, index);
+                }
+                for (index, window) in windows.iter().enumerate() {
+                    let changed = self
+                        .previous_window_index_scratch
+                        .get(&window.window_id)
+                        .is_none_or(|&old_index| self.windows[old_index] != *window)
+                        || (restored_differs
+                            && prev_restored.contains(&window.window_id)
+                                != next_restored.contains(&window.window_id));
+                    if changed {
+                        self.changed_window_indices_scratch.push(index);
+                    }
+                }
+            }
+        } else {
+            if self.windows_revision.is_some()
+                && self.windows == windows
+                && self.restored_window_ids == self.restored_window_ids_scratch
+            {
+                self.windows_revision = Some(revision);
+                return Ok((None, windows));
+            }
+            self.changed_window_indices_scratch.extend(0..windows.len());
+        }
         std::mem::swap(&mut self.windows, &mut windows);
         self.windows_revision = Some(revision);
-        let previous_restored =
-            std::mem::replace(&mut self.restored_window_ids, next_restored_window_ids);
+        std::mem::swap(
+            &mut self.restored_window_ids,
+            &mut self.restored_window_ids_scratch,
+        );
         let sequence = self.take_sequence();
         self.outbound_builder.reset();
-        let previous = windows
-            .iter()
-            .map(|window| (window.window_id, window))
-            .collect::<BTreeMap<_, _>>();
-        let changed = self
-            .windows
-            .iter()
-            .filter(|window| {
-                !delta
-                    || previous
-                        .get(&window.window_id)
-                        .is_none_or(|old| *old != *window)
-                    || previous_restored.contains(&window.window_id)
-                        != self.restored_window_ids.contains(&window.window_id)
-            })
-            .collect::<Vec<_>>();
-        let order = delta.then(|| {
-            self.windows
-                .iter()
-                .map(|window| window.window_id)
-                .collect::<Vec<_>>()
-        });
+        let order = if delta {
+            self.window_order_scratch.clear();
+            self.window_order_scratch
+                .extend(self.windows.iter().map(|window| window.window_id));
+            Some(self.window_order_scratch.as_slice())
+        } else {
+            None
+        };
         encode_windows_update(
             &mut self.outbound_builder,
             sequence,
-            &changed,
+            self.changed_window_indices_scratch
+                .iter()
+                .map(|&index| &self.windows[index]),
             &self.restored_window_ids,
-            order.as_deref(),
+            order,
+            &mut self.snapshot_windows_scratch,
+            &mut self.snapshot_surface_layers_scratch,
         )?;
         Ok((Some(self.outbound_builder.finished_data()), windows))
     }
@@ -723,18 +811,22 @@ impl WireBridge {
     }
 }
 
-fn create_window_snapshot<'a>(
+fn create_window_snapshot<'a, 'b>(
     builder: &mut FlatBufferBuilder<'a>,
-    descriptions: &[&WindowDescription],
+    descriptions: impl ExactSizeIterator<Item = &'b WindowDescription>,
     restored_window_ids: &[u64],
     window_order: Option<&[u64]>,
+    windows_scratch: &mut Vec<WIPOffset<fb::Window<'a>>>,
+    surface_layers_scratch: &mut Vec<WIPOffset<fb::SurfaceLayer<'a>>>,
 ) -> WIPOffset<fb::WindowSnapshot<'a>> {
-    let mut windows = Vec::with_capacity(descriptions.len());
+    windows_scratch.clear();
+    windows_scratch.reserve(descriptions.len());
     for description in descriptions {
-        let mut surface_layers = Vec::with_capacity(description.surfaces.len());
+        surface_layers_scratch.clear();
+        surface_layers_scratch.reserve(description.surfaces.len());
         for surface in &description.surfaces {
             let window_geometry = wire_window_geometry(surface);
-            surface_layers.push(fb::SurfaceLayer::create(
+            surface_layers_scratch.push(fb::SurfaceLayer::create(
                 builder,
                 &fb::SurfaceLayerArgs {
                     surface_id: surface.surface_id,
@@ -761,7 +853,7 @@ fn create_window_snapshot<'a>(
                 },
             ));
         }
-        let surface_layers = builder.create_vector(&surface_layers);
+        let surface_layers = builder.create_vector(surface_layers_scratch.as_slice());
         let title = builder.create_string(&description.title);
         let app_id = builder.create_string(&description.app_id);
         let held = description.pet.and_then(|pet| pet.held);
@@ -777,7 +869,7 @@ fn create_window_snapshot<'a>(
                 },
             )
         });
-        windows.push(fb::Window::create(
+        windows_scratch.push(fb::Window::create(
             builder,
             &fb::WindowArgs {
                 object_id: description.object_id,
@@ -837,7 +929,7 @@ fn create_window_snapshot<'a>(
             },
         ));
     }
-    let windows = builder.create_vector(&windows);
+    let windows = builder.create_vector(windows_scratch.as_slice());
     let restored_window_ids = builder.create_vector(restored_window_ids);
     let order = window_order.map(|order| builder.create_vector(order));
     fb::WindowSnapshot::create(
@@ -858,8 +950,16 @@ pub(super) fn encode_windows_response(
     descriptions: &[WindowDescription],
     restored_window_ids: &[u64],
 ) -> Result<(), WireError> {
-    let descriptions = descriptions.iter().collect::<Vec<_>>();
-    let snapshot = create_window_snapshot(builder, &descriptions, restored_window_ids, None);
+    let mut windows_scratch = Vec::new();
+    let mut surface_layers_scratch = Vec::new();
+    let snapshot = create_window_snapshot(
+        builder,
+        descriptions.iter(),
+        restored_window_ids,
+        None,
+        &mut windows_scratch,
+        &mut surface_layers_scratch,
+    );
     let response = fb::WindowResponse::create(
         builder,
         &fb::WindowResponseArgs {
@@ -872,14 +972,23 @@ pub(super) fn encode_windows_response(
     finish_response(builder, sequence, request_id, response)
 }
 
-fn encode_windows_update(
-    builder: &mut FlatBufferBuilder<'_>,
+fn encode_windows_update<'a, 'b>(
+    builder: &mut FlatBufferBuilder<'a>,
     sequence: u64,
-    descriptions: &[&WindowDescription],
+    descriptions: impl ExactSizeIterator<Item = &'b WindowDescription>,
     restored_window_ids: &[u64],
     window_order: Option<&[u64]>,
+    windows_scratch: &mut Vec<WIPOffset<fb::Window<'a>>>,
+    surface_layers_scratch: &mut Vec<WIPOffset<fb::SurfaceLayer<'a>>>,
 ) -> Result<(), WireError> {
-    let snapshot = create_window_snapshot(builder, descriptions, restored_window_ids, window_order);
+    let snapshot = create_window_snapshot(
+        builder,
+        descriptions,
+        restored_window_ids,
+        window_order,
+        windows_scratch,
+        surface_layers_scratch,
+    );
     let envelope = fb::Envelope::create(
         builder,
         &fb::EnvelopeArgs {

@@ -1,14 +1,11 @@
 //! Flutter-owned touch, pointer, gesture, and axis dispatch.
 
-#[cfg(feature = "flutter")]
 use smithay::desktop::PopupUngrabStrategy;
-#[cfg(feature = "flutter")]
 use smithay::wayland::seat::WaylandFocus;
 
 use super::super::focus::request_keyboard_focus;
 use super::*;
 
-#[cfg(feature = "flutter")]
 pub(super) fn apply_touch_gesture_update(
     state: &mut RuntimeState,
     update: TouchGestureUpdate,
@@ -19,7 +16,6 @@ pub(super) fn apply_touch_gesture_update(
     canceled_client_route || actions_pending
 }
 
-#[cfg(feature = "flutter")]
 pub(in super::super) fn cancel_captured_touch_routes(
     state: &mut RuntimeState,
     slots: &[i32],
@@ -62,7 +58,6 @@ pub(in super::super) fn cancel_captured_touch_routes(
 }
 
 /// Moves the window grab a contact drives to where the contact is now.
-#[cfg(feature = "flutter")]
 fn move_shell_touch_grab(
     state: &mut RuntimeState,
     position: Point<f64, Logical>,
@@ -94,7 +89,6 @@ fn move_shell_touch_grab(
 
 /// Ends the window grab a contact drives: the contact lifted or was taken
 /// away. Returns whether a contact drove one.
-#[cfg(feature = "flutter")]
 pub(in super::super) fn end_shell_touch_grab(state: &mut RuntimeState, time: InputTime) -> bool {
     let Some(frontend) = state.wayland.as_mut() else {
         return false;
@@ -124,7 +118,6 @@ pub(in super::super) fn end_shell_touch_grab(state: &mut RuntimeState, time: Inp
 /// Follows a client contact that started in a shell edge-swipe region. Once
 /// it travels inward, the client's touch is cancelled and the contact is
 /// handed to Flutter. Returns whether the contact now belongs to Flutter.
-#[cfg(feature = "flutter")]
 fn claim_edge_swipe(
     state: &mut RuntimeState,
     slot: i32,
@@ -175,10 +168,10 @@ fn claim_edge_swipe(
     true
 }
 
-#[cfg(feature = "flutter")]
 pub(super) fn process_flutter_input_event(
     state: &mut RuntimeState,
     event: InputEvent<LibinputInputBackend>,
+    touch_mapping: Option<(Rectangle<i32, Logical>, OutputTransform)>,
 ) -> bool {
     debug_assert!(!matches!(&event, InputEvent::Keyboard { .. }));
     let secure_locked = state.secure_session_locked();
@@ -210,7 +203,8 @@ pub(super) fn process_flutter_input_event(
             let (position, scene_position, software_keyboard_touch, deck_touch) = {
                 let frontend = state.frontend_mut();
                 let position = {
-                    let (bounds, transform) = touch_device_mapping(frontend, &touch_event.device());
+                    let (bounds, transform) = touch_mapping
+                        .unwrap_or_else(|| touch_device_mapping(frontend, &touch_event.device()));
                     output_bound_absolute_position(touch_event, bounds, transform)
                 };
                 let scene_position = position - frontend.atlas_origin;
@@ -251,17 +245,21 @@ pub(super) fn process_flutter_input_event(
                 }
             }
             let swipe_directions = swipe_scroll_directions(state, Some(position));
-            let gesture = if deck_touch {
-                TouchGestureUpdate::default()
+            let (gesture, precomputed_target) = if deck_touch {
+                (TouchGestureUpdate::default(), None)
             } else {
                 let frontend = state.frontend_mut();
                 frontend
                     .touch_gestures
                     .set_swipe_directions(swipe_directions);
                 let phone = frontend.point_on_phone(position);
-                let target = (!secure_locked && !phone && !software_keyboard_touch)
-                    .then(|| frontend.touch_window_target_at(position))
-                    .flatten();
+                let (target, precomputed_target) =
+                    if !secure_locked && !phone && !software_keyboard_touch {
+                        let (touch_target, input_target) = frontend.touch_down_hit_test(position);
+                        (touch_target, Some(input_target))
+                    } else {
+                        (None, None)
+                    };
                 let desktop_background = !secure_locked
                     && !phone
                     && !software_keyboard_touch
@@ -270,11 +268,12 @@ pub(super) fn process_flutter_input_event(
                         .input_layout
                         .as_ref()
                         .is_some_and(|layout| !layout.exclusive_shell());
-                if desktop_background {
+                let gesture = if desktop_background {
                     frontend.touch_gestures.down_on_desktop(slot, position)
                 } else {
                     frontend.touch_gestures.down(slot, position, target)
-                }
+                };
+                (gesture, precomputed_target)
             };
             let gesture_consumed = gesture.consume;
             let flush_clients = apply_touch_gesture_update(state, gesture);
@@ -285,6 +284,10 @@ pub(super) fn process_flutter_input_event(
                 InputTarget::Flutter
             } else if secure_locked {
                 state.frontend_mut().locked_input_target(position)
+            } else if !flush_clients
+                && let Some(target) = precomputed_target
+            {
+                target
             } else {
                 state.frontend_mut().input_target(position)
             };
@@ -358,7 +361,8 @@ pub(super) fn process_flutter_input_event(
             let (position, scene_position) = {
                 let frontend = state.frontend();
                 let position = {
-                    let (bounds, transform) = touch_device_mapping(frontend, &touch_event.device());
+                    let (bounds, transform) = touch_mapping
+                        .unwrap_or_else(|| touch_device_mapping(frontend, &touch_event.device()));
                     output_bound_absolute_position(touch_event, bounds, transform)
                 };
                 (position, position - frontend.atlas_origin)
@@ -406,22 +410,22 @@ pub(super) fn process_flutter_input_event(
             if claim_edge_swipe(state, slot, position, touch_event.time().micros()) {
                 return true;
             }
-            let focus = {
+            let motion_target = {
                 let frontend = state.frontend();
-                frontend
-                    .client_touch_routes
-                    .get(&slot)
-                    .map(|route| route.touch_at(position))
+                frontend.client_touch_routes.get(&slot).map(|route| {
+                    let touch = frontend.seat.get_touch().expect("seat has no touch");
+                    if touch.is_grabbed() {
+                        (touch, None, route.touch_location(position))
+                    } else {
+                        let (focus, location) = route.touch_at(position);
+                        (touch, Some(focus), location)
+                    }
+                })
             };
-            if let Some((focus, location)) = focus {
-                let touch = state
-                    .frontend()
-                    .seat
-                    .get_touch()
-                    .expect("seat has no touch");
+            if let Some((touch, focus, location)) = motion_target {
                 touch.motion(
                     state,
-                    Some(focus),
+                    focus,
                     &TouchMotionEvent {
                         slot: touch_event.slot(),
                         location,
@@ -570,7 +574,6 @@ pub(super) fn process_flutter_input_event(
     }
 }
 
-#[cfg(feature = "flutter")]
 pub(super) fn deliver_routed_flutter_pointer_motion(
     state: &mut RuntimeState,
     target: RoutedPointerTarget,
@@ -593,8 +596,41 @@ pub(super) fn deliver_routed_flutter_pointer_motion(
     }
 }
 
+fn resolve_pointer_motion_target(
+    frontend: &mut WaylandFrontend,
+    position: Point<f64, Logical>,
+    secure_locked: bool,
+    flutter_captured: bool,
+) -> (PointerMotionTarget, Option<Option<ClientInputRoute>>) {
+    if secure_locked || (flutter_captured && !frontend.clipboard_drag_active) {
+        return (PointerMotionTarget::FLUTTER, None);
+    }
+    if let Some(route) = frontend.client_pointer_capture.as_ref() {
+        return (PointerMotionTarget::client(route, position), None);
+    }
+    let focus_follows = frontend.settings.focus_follows_cursor();
+    let current_entered = frontend.cursor_entered_window;
+    match frontend.input_route_with_focus(position) {
+        Some((route, focus)) => {
+            let focus = focus.unwrap_or_else(|| route.focus_at(position));
+            let target = PointerMotionTarget::client_with_focus(route, focus);
+            let focus_route = if focus_follows {
+                let window_route = route.window.is_some().then_some(route);
+                let entered = window_route.map(|route| route.region.window_id);
+                (entered != current_entered).then(|| window_route.cloned())
+            } else {
+                None
+            };
+            (target, focus_route)
+        }
+        None => {
+            let focus_route = (focus_follows && current_entered.is_some()).then_some(None);
+            (PointerMotionTarget::FLUTTER, focus_route)
+        }
+    }
+}
+
 /// Pointer motion by a device delta, in device units before the scene scale.
-#[cfg(feature = "flutter")]
 pub(super) fn route_relative_pointer_motion(
     state: &mut RuntimeState,
     delta: Point<f64, Logical>,
@@ -603,33 +639,27 @@ pub(super) fn route_relative_pointer_motion(
 ) -> bool {
     let secure_locked = state.secure_session_locked();
     let flutter_captured = state.flutter_input.pointer_captured();
-    let (position, target, relative) = {
+    let (position, target, focus_route, relative) = {
         let frontend = state.frontend_mut();
         frontend.set_pointer_cursor_visible(true);
         let scale = frontend.atlas_scale.max(f64::EPSILON);
         let delta = Point::from((delta.x / scale, delta.y / scale));
         let position = frontend.clamp_pointer(frontend.pointer_location + delta);
-        let target = if secure_locked || (flutter_captured && !frontend.clipboard_drag_active) {
-            PointerMotionTarget::FLUTTER
-        } else if let Some(route) = frontend.client_pointer_capture.as_ref() {
-            PointerMotionTarget::client(route, position)
-        } else {
-            frontend.pointer_motion_target(position)
-        };
+        let (target, focus_route) =
+            resolve_pointer_motion_target(frontend, position, secure_locked, flutter_captured);
         let relative = RelativeMotionEvent {
             delta,
             delta_unaccel: Point::from((delta_unaccel.x / scale, delta_unaccel.y / scale)),
             time,
         };
-        (position, target, relative)
+        (position, target, focus_route, relative)
     };
     let routed = route_pointer_motion(state, position, target, time, Some(relative));
-    focus_window_under_cursor(state, position);
+    focus_window_under_cursor(state, focus_route);
     routed
 }
 
 /// Pointer motion to a desktop position, in global logical coordinates.
-#[cfg(feature = "flutter")]
 pub(super) fn route_absolute_pointer_motion(
     state: &mut RuntimeState,
     position: Point<f64, Logical>,
@@ -637,27 +667,21 @@ pub(super) fn route_absolute_pointer_motion(
 ) -> bool {
     let secure_locked = state.secure_session_locked();
     let flutter_captured = state.flutter_input.pointer_captured();
-    let (position, target) = {
+    let (position, target, focus_route) = {
         let frontend = state.frontend_mut();
         frontend.set_pointer_cursor_visible(true);
         let position = frontend.clamp_pointer(position);
-        let target = if secure_locked || (flutter_captured && !frontend.clipboard_drag_active) {
-            PointerMotionTarget::FLUTTER
-        } else if let Some(route) = frontend.client_pointer_capture.as_ref() {
-            PointerMotionTarget::client(route, position)
-        } else {
-            frontend.pointer_motion_target(position)
-        };
-        (position, target)
+        let (target, focus_route) =
+            resolve_pointer_motion_target(frontend, position, secure_locked, flutter_captured);
+        (position, target, focus_route)
     };
     let routed = route_pointer_motion(state, position, target, time, None);
-    focus_window_under_cursor(state, position);
+    focus_window_under_cursor(state, focus_route);
     routed
 }
 
 /// A scroll from any input backend, to the shell or the client under the
 /// pointer. Returns whether clients need a flush.
-#[cfg(feature = "flutter")]
 pub(super) fn route_scroll<B: InputBackend, E: PointerAxisEvent<B>>(
     state: &mut RuntimeState,
     axis: &E,
@@ -696,7 +720,6 @@ pub(super) fn route_scroll<B: InputBackend, E: PointerAxisEvent<B>>(
     }
 }
 
-#[cfg(feature = "flutter")]
 pub(in super::super) fn route_pointer_motion(
     state: &mut RuntimeState,
     position: Point<f64, Logical>,
@@ -730,12 +753,9 @@ pub(in super::super) fn route_pointer_motion(
         deliver_routed_flutter_pointer_motion(state, routed_target);
         return false;
     }
-    let blocked = pointer_constraint_blocks_motion(
-        &pointer,
-        &under,
-        position,
-        pointer_constraint_reactivation_suppressed(state, &pointer),
-    );
+    let blocked = pointer_constraint_blocks_motion(&pointer, &under, position, |surface| {
+        pointer_constraint_reactivation_suppressed(state, surface)
+    });
     if let Some(relative) = relative {
         let relative_focus = if blocked {
             pointer
@@ -769,7 +789,6 @@ pub(in super::super) fn route_pointer_motion(
     true
 }
 
-#[cfg(feature = "flutter")]
 pub(super) fn flutter_pointer_endpoint_is_synchronized(
     current: RoutedPointerTarget,
     desired: RoutedPointerTarget,
@@ -785,11 +804,7 @@ pub(super) fn flutter_pointer_endpoint_is_synchronized(
     }
 }
 
-#[cfg(feature = "flutter")]
 pub(crate) fn reconcile_flutter_pointer_route(state: &mut RuntimeState) {
-    if !state.flutter_active {
-        return;
-    }
     let pointer = state
         .frontend()
         .seat
@@ -837,20 +852,33 @@ pub(crate) fn reconcile_flutter_pointer_route(state: &mut RuntimeState) {
     route_pointer_motion(state, position, target, time, None);
 }
 
-pub(super) fn pointer_constraint_blocks_motion(
-    pointer: &PointerHandle<RuntimeState>,
-    proposed_focus: &Option<(ClientSurface, Point<f64, Logical>)>,
+pub(super) fn pointer_constraint_blocks_motion<D>(
+    pointer: &PointerHandle<D>,
+    proposed_focus: &Option<(D::PointerFocus, Point<f64, Logical>)>,
     proposed_location: Point<f64, Logical>,
-    reactivation_suppressed: bool,
-) -> bool {
+    reactivation_suppressed: impl FnOnce(&WlSurface) -> bool,
+) -> bool
+where
+    D: smithay::input::SeatHandler
+        + smithay::wayland::pointer_constraints::PointerConstraintsHandler
+        + 'static,
+    D::PointerFocus: WaylandFocus,
+{
     let Some(current_focus) = pointer.current_focus() else {
         return false;
     };
-    with_pointer_constraint(&current_focus, pointer, |constraint| {
+    let Some(current_surface) = current_focus.wl_surface() else {
+        return false;
+    };
+    // Evaluate before `with_pointer_constraint`: Smithay holds the surface's
+    // `SurfaceData` mutex for the closure, and looking up the owning window via
+    // `get_parent` inside it recursively locks the same mutex and deadlocks.
+    let suppressed = reactivation_suppressed(&current_surface);
+    with_pointer_constraint(&current_surface, pointer, |constraint| {
         let Some(constraint) = constraint else {
             return false;
         };
-        if reactivation_suppressed {
+        if suppressed {
             // SUPER+Escape is an explicit user override. Even if Xwayland
             // replaces its constraint before the pointer leaves the game,
             // keep it inactive until a plain click acknowledges re-entry.
@@ -888,32 +916,19 @@ pub(super) fn pointer_constraint_blocks_motion(
 
 pub(super) fn pointer_constraint_reactivation_suppressed(
     state: &RuntimeState,
-    pointer: &PointerHandle<RuntimeState>,
+    surface: &WlSurface,
 ) -> bool {
-    #[cfg(feature = "flutter")]
-    {
-        let Some(surface) = pointer.current_focus() else {
-            return false;
-        };
-        state
-            .wayland
-            .as_ref()
-            .is_some_and(|frontend| frontend.pointer_constraint_released_for_surface(&surface))
-    }
-    #[cfg(not(feature = "flutter"))]
-    {
-        let _ = (state, pointer);
-        false
-    }
+    state
+        .wayland
+        .as_ref()
+        .is_some_and(|frontend| frontend.pointer_constraint_released_for_surface(surface))
 }
 
-#[cfg(feature = "flutter")]
 fn route_super_scrolling_layout_wheel<B: InputBackend, E: PointerAxisEvent<B>>(
     state: &mut RuntimeState,
     event: &E,
 ) -> bool {
     if event.source() != AxisSource::Wheel
-        || !state.flutter_active
         || state.secure_session_locked()
         || !state.native_escape_shortcut.super_pressed()
     {
@@ -952,7 +967,6 @@ pub(super) fn route_pointer_axis<B: InputBackend, E: PointerAxisEvent<B>>(
     state: &mut RuntimeState,
     event: &E,
 ) {
-    #[cfg(feature = "flutter")]
     if route_super_scrolling_layout_wheel(state, event) {
         return;
     }
@@ -1005,7 +1019,6 @@ pub(super) fn route_pointer_axis<B: InputBackend, E: PointerAxisEvent<B>>(
 /// Smithay's popup pointer grab would dismiss the popup chain itself, but only
 /// while it still owns the press, so the press would reach its client without
 /// the activation an ordinary press receives. Returns whether the grab ended.
-#[cfg(feature = "flutter")]
 fn dismiss_foreign_popup_grab(
     state: &mut RuntimeState,
     pointer: &PointerHandle<RuntimeState>,
@@ -1037,11 +1050,13 @@ fn dismiss_foreign_popup_grab(
 /// pointer moves the focus: no button held, no grab or capture, the shell not
 /// holding the keyboard, the session not locked. Leaving windows for the
 /// shell or the desktop keeps the focus where it is.
-#[cfg(feature = "flutter")]
-fn focus_window_under_cursor(state: &mut RuntimeState, position: Point<f64, Logical>) {
-    if !state.frontend().settings.focus_follows_cursor() {
+fn focus_window_under_cursor(
+    state: &mut RuntimeState,
+    route_update: Option<Option<ClientInputRoute>>,
+) {
+    let Some(route) = route_update else {
         return;
-    }
+    };
     let idle = !state.secure_session_locked() && !state.flutter_input.pointer_captured() && {
         let frontend = state.frontend();
         frontend.client_pointer_capture.is_none()
@@ -1056,19 +1071,17 @@ fn focus_window_under_cursor(state: &mut RuntimeState, position: Point<f64, Logi
                 .get_keyboard()
                 .is_some_and(|keyboard| keyboard.is_grabbed())
     };
-    let route = {
+    if !idle {
+        return;
+    }
+    let entered = route.as_ref().map(|route| route.region.window_id);
+    {
         let frontend = state.frontend_mut();
-        let route = frontend
-            .input_route(position)
-            .filter(|route| route.window.is_some())
-            .cloned();
-        let entered = route.as_ref().map(|route| route.region.window_id);
-        if !idle || entered == frontend.cursor_entered_window {
+        if entered == frontend.cursor_entered_window {
             return;
         }
         frontend.cursor_entered_window = entered;
-        route
-    };
+    }
     let Some(route) = route else {
         return;
     };
@@ -1077,7 +1090,6 @@ fn focus_window_under_cursor(state: &mut RuntimeState, position: Point<f64, Logi
     }
 }
 
-#[cfg(feature = "flutter")]
 pub(super) fn activate_client_route(
     state: &mut RuntimeState,
     route: &ClientInputRoute,
@@ -1139,7 +1151,6 @@ pub(super) fn activate_client_route(
     scene_changed
 }
 
-#[cfg(feature = "flutter")]
 pub(in super::super) fn release_client_geometry_for_shell_grab(
     state: &mut RuntimeState,
     window: &smithay::desktop::Window,
@@ -1207,7 +1218,6 @@ pub(in super::super) fn release_client_geometry_for_shell_grab(
     state.scene_sync.mark_dirty();
 }
 
-#[cfg(feature = "flutter")]
 pub(super) fn begin_local_super_pointer_grab(
     state: &mut RuntimeState,
     region: InputWindowRegion,
@@ -1269,7 +1279,6 @@ pub(super) fn begin_local_super_pointer_grab(
     true
 }
 
-#[cfg(feature = "flutter")]
 pub(super) fn begin_super_pointer_grab(
     state: &mut RuntimeState,
     route: &ClientInputRoute,
@@ -1427,7 +1436,6 @@ pub(super) fn begin_super_pointer_grab(
 /// `edges` (`WINDOW_RESIZE_*`) makes it a resize. Flutter keeps the press it
 /// began with and is told when the button comes up, so its own gesture ends
 /// normally; the window itself has one writer for the whole drag, this grab.
-#[cfg(feature = "flutter")]
 pub(in super::super) fn begin_shell_window_grab(
     state: &mut RuntimeState,
     window_id: u64,
@@ -1674,44 +1682,6 @@ pub(in super::super) fn begin_shell_window_grab(
     true
 }
 
-pub(super) fn process_wayland_keyboard_transition(
-    state: &mut RuntimeState,
-    keycode: Keycode,
-    key_state: KeyState,
-    time: InputTime,
-) {
-    #[cfg(not(feature = "flutter"))]
-    focus_exclusive_layer_for_keyboard_event(state);
-    let keyboard = state
-        .frontend()
-        .seat
-        .get_keyboard()
-        .expect("seat has no keyboard");
-    let consume_retired = retired_key_consumes_transition(
-        &mut state.frontend_mut().retired_keyboard_keys,
-        keycode.raw(),
-        key_state,
-    );
-    super::super::input_method::input_key(
-        state,
-        &keyboard,
-        keycode,
-        key_state,
-        SERIAL_COUNTER.next_serial(),
-        time,
-        move |_, _, _| {
-            if consume_retired {
-                FilterResult::Intercept(())
-            } else {
-                FilterResult::Forward
-            }
-        },
-    );
-    #[cfg(feature = "flutter")]
-    synchronize_active_keyboard_layout(state, &keyboard);
-}
-
-#[cfg(feature = "flutter")]
 pub(in super::super) fn route_pointer_button(
     state: &mut RuntimeState,
     button_code: u32,
@@ -1926,5 +1896,195 @@ pub(in super::super) fn route_pointer_button(
             }
             true
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use smithay::input::{Seat, SeatHandler, SeatState};
+    use smithay::reexports::wayland_protocols::wp::pointer_constraints::zv1::server::zwp_pointer_constraints_v1::ZwpPointerConstraintsV1;
+    use smithay::reexports::wayland_server::backend::ClientData;
+    use smithay::reexports::wayland_server::protocol::wl_compositor::WlCompositor;
+    use smithay::reexports::wayland_server::{Client, Display, Resource};
+    use smithay::wayland::GlobalData;
+    use smithay::wayland::compositor::{CompositorClientState, CompositorHandler, CompositorState};
+    use smithay::wayland::pointer_constraints::{PointerConstraintsHandler, PointerConstraintsState};
+    use std::io::Write;
+    use std::os::unix::net::UnixStream;
+    use std::sync::{Arc, mpsc};
+    use std::time::Duration;
+
+    struct ConstraintTestState {
+        compositor: CompositorState,
+        seat_state: SeatState<Self>,
+        _constraints: PointerConstraintsState,
+        surface: Option<WlSurface>,
+    }
+
+    #[derive(Default)]
+    struct TestClient(CompositorClientState);
+    impl ClientData for TestClient {}
+
+    impl CompositorHandler for ConstraintTestState {
+        fn compositor_state(&mut self) -> &mut CompositorState {
+            &mut self.compositor
+        }
+
+        fn client_compositor_state<'a>(&self, client: &'a Client) -> &'a CompositorClientState {
+            &client.get_data::<TestClient>().unwrap().0
+        }
+
+        fn new_surface(&mut self, surface: &WlSurface) {
+            self.surface = Some(surface.clone());
+        }
+
+        fn commit(&mut self, _: &WlSurface) {}
+    }
+
+    impl SeatHandler for ConstraintTestState {
+        type KeyboardFocus = WlSurface;
+        type PointerFocus = WlSurface;
+        type TouchFocus = WlSurface;
+
+        fn seat_state(&mut self) -> &mut SeatState<Self> {
+            &mut self.seat_state
+        }
+    }
+
+    impl PointerConstraintsHandler for ConstraintTestState {
+        fn new_constraint(&mut self, surface: &WlSurface, pointer: &PointerHandle<Self>) {
+            with_pointer_constraint(surface, pointer, |constraint| {
+                if let Some(constraint) = constraint {
+                    constraint.activate();
+                }
+            });
+        }
+
+        fn cursor_position_hint(
+            &mut self,
+            _: &WlSurface,
+            _: &PointerHandle<Self>,
+            _: Point<f64, Logical>,
+        ) {
+        }
+    }
+
+    smithay::delegate_dispatch2!(ConstraintTestState);
+
+    #[test]
+    fn pointer_constraint_suppression_does_not_deadlock_on_surface_parent_lookup() {
+        let (done, result) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let mut display = Display::<ConstraintTestState>::new().unwrap();
+            let mut handle = display.handle();
+            let mut seat_state = SeatState::<ConstraintTestState>::new();
+            let mut seat: Seat<ConstraintTestState> = seat_state.new_wl_seat(&handle, "seat0");
+            let pointer = seat.add_pointer();
+            let mut state = ConstraintTestState {
+                compositor: CompositorState::new::<ConstraintTestState>(&handle),
+                seat_state,
+                _constraints: PointerConstraintsState::new::<ConstraintTestState>(&handle),
+                surface: None,
+            };
+
+            let (mut writer, reader) = UnixStream::pair().unwrap();
+            let client = handle
+                .insert_client(reader, Arc::new(TestClient::default()))
+                .unwrap();
+            let compositor = client
+                .create_resource::<WlCompositor, _, ConstraintTestState>(&handle, 6, GlobalData)
+                .unwrap();
+            let constraints = client
+                .create_resource::<ZwpPointerConstraintsV1, _, ConstraintTestState>(
+                    &handle,
+                    1,
+                    GlobalData,
+                )
+                .unwrap();
+
+            fn send(writer: &mut UnixStream, words: &[u32]) {
+                for word in words {
+                    writer.write_all(&word.to_ne_bytes()).unwrap();
+                }
+            }
+
+            // wl_display(1).get_registry(id=2)
+            send(&mut writer, &[1, (12_u32 << 16) | 1, 2]);
+            // wl_registry(2).bind(name=1 "wl_seat", version=5, new_id=3)
+            let iface = b"wl_seat\0";
+            let mut bind = vec![
+                2,
+                (((4 + 4 + 4 + 4 + iface.len() + 4 + 4) as u32) << 16),
+                1,
+                iface.len() as u32,
+            ];
+            for chunk in iface.chunks_exact(4) {
+                bind.push(u32::from_ne_bytes(chunk.try_into().unwrap()));
+            }
+            bind.push(5);
+            bind.push(3);
+            send(&mut writer, &bind);
+            // wl_compositor.create_surface(id=4)
+            send(&mut writer, &[compositor.id().protocol_id(), 12_u32 << 16, 4]);
+            // wl_seat(3).get_pointer(id=5)
+            send(&mut writer, &[3, 12_u32 << 16, 5]);
+            // zwp_pointer_constraints_v1.lock_pointer(id=6, surface=4, pointer=5, region=0, lifetime=2)
+            send(
+                &mut writer,
+                &[
+                    constraints.id().protocol_id(),
+                    (28_u32 << 16) | 1,
+                    6,
+                    4,
+                    5,
+                    0,
+                    2,
+                ],
+            );
+            display.dispatch_clients(&mut state).unwrap();
+
+            let surface = state
+                .surface
+                .clone()
+                .expect("create_surface was dispatched");
+            let was_active = with_pointer_constraint(&surface, &pointer, |constraint| {
+                constraint.is_some_and(|c| c.is_active())
+            });
+            assert!(was_active, "lock_pointer constraint must be created and active");
+            let focus = Some((surface.clone(), Point::from((0.0, 0.0))));
+            pointer.motion(
+                &mut state,
+                focus.clone(),
+                &MotionEvent {
+                    location: Point::from((10.0, 10.0)),
+                    serial: SERIAL_COUNTER.next_serial(),
+                    time: InputTime::now(),
+                },
+            );
+
+            // Mirror `pointer_constraint_released_for_surface` -> `get_parent(surface)`:
+            // if evaluated inside `with_pointer_constraint`, Smithay's surface lock
+            // self-deadlocks immediately on this thread.
+            let blocked = pointer_constraint_blocks_motion(
+                &pointer,
+                &focus,
+                Point::from((12.0, 10.0)),
+                |focused| {
+                    assert!(get_parent(focused).is_none());
+                    true
+                },
+            );
+            assert!(!blocked);
+            let still_active = with_pointer_constraint(&surface, &pointer, |constraint| {
+                constraint.is_some_and(|c| c.is_active())
+            });
+            assert!(!still_active);
+            done.send(()).unwrap();
+        });
+        result
+            .recv_timeout(Duration::from_secs(2))
+            .expect("pointer_constraint_blocks_motion deadlocked re-entering Smithay surface lock");
+        worker.join().unwrap();
     }
 }

@@ -379,6 +379,12 @@ pub struct FrameDemand {
     threads: HashMap<u32, ThreadState>,
     /// Each busy thread's clamps, by thread.
     clamps: Vec<Clamp>,
+    /// Reusable scratch buffer for percentile selection in `frame`.
+    demands_scratch: Vec<u32>,
+    /// Reusable scratch buffer for sorting busy threads in `place`.
+    busy_scratch: Vec<(u32, f64)>,
+    /// Reusable scratch buffer for building the next clamp set in `place`.
+    clamps_scratch: Vec<Clamp>,
 }
 
 impl FrameDemand {
@@ -402,6 +408,9 @@ impl FrameDemand {
             frames_seen: 0,
             threads: HashMap::new(),
             clamps: Vec::new(),
+            demands_scratch: Vec::new(),
+            busy_scratch: Vec::new(),
+            clamps_scratch: Vec::new(),
         }
     }
 
@@ -538,9 +547,11 @@ impl FrameDemand {
             self.frames.pop_front();
         }
         if self.frames.len() >= MIN_FRAMES {
-            let mut demands: Vec<u32> = self.frames.iter().map(|(_, khz)| *khz).collect();
-            let rank = demands.len() - 1 - demands.len() / UNCOVERED;
-            self.target = *demands.select_nth_unstable(rank).1;
+            self.demands_scratch.clear();
+            self.demands_scratch
+                .extend(self.frames.iter().map(|(_, khz)| *khz));
+            let rank = self.demands_scratch.len() - 1 - self.demands_scratch.len() / UNCOVERED;
+            self.target = *self.demands_scratch.select_nth_unstable(rank).1;
             self.follow(interval, cpu_missed);
         }
         self.place()
@@ -648,30 +659,36 @@ impl FrameDemand {
 
     /// Gives every busy thread the clock; returns whether a clamp changed.
     fn place(&mut self) -> bool {
-        let mut busy: Vec<(u32, f64)> = self
-            .threads
-            .iter()
-            .filter(|(_, state)| state.busy >= BUSY_MIN)
-            .map(|(thread, state)| (*thread, state.demand))
-            .collect();
-        busy.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+        self.busy_scratch.clear();
+        self.busy_scratch.extend(
+            self.threads
+                .iter()
+                .filter(|(_, state)| state.busy >= BUSY_MIN)
+                .map(|(thread, state)| (*thread, state.demand)),
+        );
+        self.busy_scratch
+            .sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
         let top = self.topology.top_cpus().unwrap_or(usize::MAX);
-        let mut clamps: Vec<Clamp> = busy
-            .iter()
-            .enumerate()
-            .map(|(rank, (thread, _))| {
-                let floor = self.topology.floor(self.clock, rank < top);
-                Clamp {
-                    thread: *thread,
-                    floor,
-                    ceiling: UTIL_MAX,
-                }
-            })
-            .filter(|clamp| clamp.floor > 0)
-            .collect();
-        clamps.sort_unstable();
-        let changed = clamps != self.clamps;
-        self.clamps = clamps;
+        self.clamps_scratch.clear();
+        self.clamps_scratch.extend(
+            self.busy_scratch
+                .iter()
+                .enumerate()
+                .map(|(rank, (thread, _))| {
+                    let floor = self.topology.floor(self.clock, rank < top);
+                    Clamp {
+                        thread: *thread,
+                        floor,
+                        ceiling: UTIL_MAX,
+                    }
+                })
+                .filter(|clamp| clamp.floor > 0),
+        );
+        self.clamps_scratch.sort_unstable();
+        let changed = self.clamps_scratch != self.clamps;
+        if changed {
+            std::mem::swap(&mut self.clamps, &mut self.clamps_scratch);
+        }
         changed
     }
 }
@@ -1253,5 +1270,31 @@ mod tests {
         }
         assert_eq!(game.demand.misses().cpu, 0);
         assert!(game.demand.budget() >= budget);
+    }
+
+    #[test]
+    fn steady_state_frames_reuse_scratch_buffers_without_reallocating() {
+        let mut game = Game::new(&REDMAGIC);
+        // Fill the full 10-second window so capacities reach steady state.
+        game.frames(700, cycles(8.0, 2.5));
+        let demands_ptr = game.demand.demands_scratch.as_ptr();
+        let demands_cap = game.demand.demands_scratch.capacity();
+        let busy_ptr = game.demand.busy_scratch.as_ptr();
+        let busy_cap = game.demand.busy_scratch.capacity();
+        let clamps_ptr = game.demand.clamps.as_ptr();
+        let clamps_scratch_ptr = game.demand.clamps_scratch.as_ptr();
+        assert!(demands_cap >= MIN_FRAMES);
+        assert!(busy_cap >= 3);
+
+        // Steady-state frames should reuse all three scratch buffers in place.
+        game.frames(120, cycles(8.0, 2.5));
+        assert_eq!(game.demand.demands_scratch.as_ptr(), demands_ptr);
+        assert_eq!(game.demand.demands_scratch.capacity(), demands_cap);
+        assert_eq!(game.demand.busy_scratch.as_ptr(), busy_ptr);
+        assert_eq!(game.demand.busy_scratch.capacity(), busy_cap);
+        assert!(
+            game.demand.clamps.as_ptr() == clamps_ptr
+                || game.demand.clamps.as_ptr() == clamps_scratch_ptr
+        );
     }
 }

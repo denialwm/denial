@@ -1,9 +1,11 @@
 import 'package:denial_desktop/src/state/reference_shell_controller.dart';
 
+import 'dart:collection' show UnmodifiableListView;
 import 'dart:typed_data';
 
 import 'package:denial_flutter_sdk/services.dart';
 import 'package:denial_sdk/system.dart';
+import 'package:flutter/foundation.dart' show listEquals, setEquals;
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_riverpod/misc.dart' show ProviderListenable;
@@ -63,29 +65,100 @@ final _workspacesEnabled = Provider.autoDispose(
 final _trayVisible = Provider.autoDispose(
   (ref) => ref.watch(systemTrayProvider.select((items) => items.isNotEmpty)),
 );
+
+/// Immutable list view with element-wise equality so Riverpod providers and
+/// `.select()` suppress notifications when projected lists have identical items.
+final class _EqualList<T> extends UnmodifiableListView<T> {
+  _EqualList(super.source);
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is _EqualList<T> && listEquals(this, other);
+
+  @override
+  int get hashCode => Object.hashAll(this);
+}
+
+@immutable
+final class _MonitorWorkspaceSlice {
+  const _MonitorWorkspaceSlice({required this.active, required this.occupied});
+
+  final int active;
+  final Set<int> occupied;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is _MonitorWorkspaceSlice &&
+          other.active == active &&
+          setEquals(other.occupied, occupied);
+
+  @override
+  int get hashCode => Object.hash(active, Object.hashAllUnordered(occupied));
+}
+
+String _normalizeDesktopAppId(String value) {
+  final lower = value.toLowerCase();
+  return lower.endsWith('.desktop')
+      ? lower.substring(0, lower.length - 8)
+      : lower;
+}
+
+final _applicationIconPaths = Provider<Map<String, String?>>((ref) {
+  final slots = ref.watch(
+    homeGridControllerProvider.select((value) => value.value?.slots),
+  );
+  if (slots == null) return const <String, String?>{};
+  final apps =
+      ref.read(homeGridControllerProvider).value?.apps ??
+      const <HomeGridItem>[];
+  final icons = <String, String?>{};
+  for (final item in apps) {
+    final app = item.app;
+    if (app == null) continue;
+    final normalizedId = _normalizeDesktopAppId(app.id);
+    if (!icons.containsKey(normalizedId)) {
+      icons[normalizedId] = app.iconPath;
+    }
+    final wmClass = app.startupWmClass?.toLowerCase();
+    if (wmClass != null && !icons.containsKey(wmClass)) {
+      icons[wmClass] = app.iconPath;
+    }
+  }
+  return Map<String, String?>.unmodifiable(icons);
+});
+
 final _trayItemIds = Provider.autoDispose<List<String>>(
-  (ref) =>
-      List.unmodifiable(ref.watch(systemTrayProvider).map((item) => item.id)),
+  (ref) => ref.watch(
+    systemTrayProvider.select(
+      (items) => _EqualList<String>([for (final item in items) item.id]),
+    ),
+  ),
 );
 final _workspace = Provider.autoDispose.family<WorkspaceStatus, int>((
   ref,
   monitorId,
 ) {
-  final desktop = ref.watch(desktopWorkspaceProvider);
-  return WorkspaceStatus(
-    count: ref.watch(
-      shellSettingsProvider.select(
-        (settings) => settings.layout.workspaceCount,
+  final count = ref.watch(
+    shellSettingsProvider.select((settings) => settings.layout.workspaceCount),
+  );
+  final slice = ref.watch(
+    desktopWorkspaceProvider.select(
+      (desktop) => _MonitorWorkspaceSlice(
+        active: desktop.activeWorkspaceFor(monitorId),
+        occupied: {
+          for (final placement in desktop.placements.values)
+            if (!placement.minimized && placement.monitorId == monitorId)
+              placement.workspaceId,
+        },
       ),
     ),
-    active: desktop.activeWorkspaceFor(monitorId),
-    occupied: desktop.placements.values
-        .where(
-          (placement) =>
-              !placement.minimized && placement.monitorId == monitorId,
-        )
-        .map((placement) => placement.workspaceId)
-        .toSet(),
+  );
+  return WorkspaceStatus(
+    count: count,
+    active: slice.active,
+    occupied: slice.occupied,
   );
 });
 final _mediaCommands = Provider<MediaCommands>(
@@ -119,8 +192,11 @@ final _windows = Provider.autoDispose.family<List<ApplicationWindow>, int>((
   ref,
   monitorId,
 ) {
-  final shell = ref.watch(referenceShellProvider);
-  final desktop = ref.watch(desktopWorkspaceProvider);
+  final activeWorkspace = ref.watch(
+    desktopWorkspaceProvider.select(
+      (desktop) => desktop.activeWorkspaceFor(monitorId),
+    ),
+  );
   final desktopVisible = ref.watch(desktopVisibleProvider);
   final tiled = ref.watch(
     shellSettingsProvider.select(
@@ -128,26 +204,30 @@ final _windows = Provider.autoDispose.family<List<ApplicationWindow>, int>((
           settings.layout.windowLayout != DesktopWindowLayout.stacking,
     ),
   );
-  return List.unmodifiable([
-    for (final window in shell.desk.openAppWindows)
-      if (window.monitorId == monitorId &&
-          (window.minimized ||
-              window.pinned ||
-              window.workspaceId == desktop.activeWorkspaceFor(monitorId)))
-        ApplicationWindow(
-          id: window.objectId,
-          appId: window.appId,
-          title: window.title.isEmpty ? window.appId : window.title,
-          active:
-              !desktopVisible &&
-              shell.deskForegroundObjectId == window.objectId &&
-              !window.minimized,
-          minimized: window.minimized,
-          tiled: tiled,
-          previewSize: window.presentationCoordinateRect.size,
-          wantsAttention: window.wantsAttention,
-        ),
-  ]);
+  return ref.watch(
+    referenceShellProvider.select(
+      (shell) => _EqualList<ApplicationWindow>([
+        for (final window in shell.desk.openAppWindows)
+          if (window.monitorId == monitorId &&
+              (window.minimized ||
+                  window.pinned ||
+                  window.workspaceId == activeWorkspace))
+            ApplicationWindow(
+              id: window.objectId,
+              appId: window.appId,
+              title: window.title.isEmpty ? window.appId : window.title,
+              active:
+                  !desktopVisible &&
+                  shell.deskForegroundObjectId == window.objectId &&
+                  !window.minimized,
+              minimized: window.minimized,
+              tiled: tiled,
+              previewSize: window.presentationCoordinateRect.size,
+              wantsAttention: window.wantsAttention,
+            ),
+      ]),
+    ),
+  );
 });
 
 /// Adapts native-owned shell services to the public plugin boundary.
@@ -369,9 +449,15 @@ class _WindowPreview extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    final shell = ref.watch(referenceShellProvider);
-    final window = shell.openAppWindowsByObjectId[windowId];
-    if (shell.locked || window == null) return const SizedBox.shrink();
+    final (:locked, :window) = ref.watch(
+      referenceShellProvider.select(
+        (state) => (
+          locked: state.locked,
+          window: state.openAppWindowsByObjectId[windowId],
+        ),
+      ),
+    );
+    if (locked || window == null) return const SizedBox.shrink();
     final size = window.presentationCoordinateRect.size;
     if (window.isLocalFlutter ||
         size.isEmpty ||
@@ -414,20 +500,9 @@ class _ApplicationIcon extends ConsumerWidget {
   Widget build(BuildContext context, WidgetRef ref) {
     final local = ref.watch(localFlutterApplicationRegistryProvider)[appId];
     if (local != null) return Icon(local.icon, size: 28);
+    final normalizedId = _normalizeDesktopAppId(appId);
     final path = ref.watch(
-      homeGridControllerProvider.select((value) {
-        final id = appId.toLowerCase().replaceFirst(RegExp(r'\.desktop$'), '');
-        for (final item in value.value?.apps ?? const <HomeGridItem>[]) {
-          final app = item.app;
-          if (app == null) continue;
-          if (app.id.toLowerCase().replaceFirst(RegExp(r'\.desktop$'), '') ==
-                  id ||
-              app.startupWmClass?.toLowerCase() == id) {
-            return app.iconPath;
-          }
-        }
-        return null;
-      }),
+      _applicationIconPaths.select((icons) => icons[normalizedId]),
     );
     return AppIconImage(iconPath: path);
   }

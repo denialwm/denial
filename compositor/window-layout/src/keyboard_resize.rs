@@ -1,6 +1,5 @@
 //! Keyboard resizing uses logical pixels, independently of output scale.
 
-#[cfg(feature = "flutter")]
 use smithay::utils::{Logical, Rectangle, Size};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -55,7 +54,6 @@ impl ResizeStep {
         })
     }
 
-    #[cfg(feature = "flutter")]
     fn pixels(self, extent: i32) -> i32 {
         let pixels = match self {
             Self::Pixels(amount) => amount,
@@ -65,7 +63,6 @@ impl ResizeStep {
     }
 }
 
-#[cfg(feature = "flutter")]
 impl KeyboardResize {
     pub fn layout_change(
         self,
@@ -159,7 +156,6 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "flutter")]
     #[test]
     fn resizing_preserves_position_and_other_axis_and_obeys_client_limits() {
         let current = Rectangle::new((1200, 90).into(), (500, 400).into());
@@ -178,7 +174,6 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "flutter")]
     #[test]
     fn percentages_use_work_area_and_reset_is_idempotent() {
         let current = Rectangle::new((-1500, 90).into(), (500, 400).into());
@@ -211,7 +206,6 @@ mod tests {
         );
         assert_eq!(ResizeStep::Percent(0.01).pixels(100), 1);
     }
-    #[cfg(feature = "flutter")]
     #[test]
     fn floating_preset_cycling_wraps_and_stays_in_the_work_area() {
         let work = Rectangle::new((0, 0).into(), (1200, 800).into());
@@ -230,7 +224,6 @@ mod tests {
         assert_eq!(window.size.h, 400);
     }
 
-    #[cfg(feature = "flutter")]
     #[test]
     fn width_reset_is_physical_constrained_and_idempotent() {
         use crate::{LayoutAxis, LayoutSizeChange};

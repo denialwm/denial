@@ -29,6 +29,7 @@ class MobileNotificationHistory extends ConsumerStatefulWidget {
     required this.progress,
     required this.closed,
     this.active = true,
+    this.live,
     super.key,
   });
 
@@ -38,6 +39,11 @@ class MobileNotificationHistory extends ConsumerStatefulWidget {
   /// The animation must also reach zero before the next entrance is armed.
   final bool closed;
   final bool active;
+
+  /// True while the notification page is visible or animating. When false,
+  /// the widget avoids watching live notification and media providers.
+  /// Defaults to `active || !closed`.
+  final bool? live;
 
   @override
   ConsumerState<MobileNotificationHistory> createState() =>
@@ -87,8 +93,11 @@ class _MobileNotificationHistoryState
     _observeProgress();
   }
 
+  bool get _isLive => widget.live ?? (widget.active || !widget.closed);
+
   void _observeProgress() {
     if (widget.closed && widget.progress.value <= 0) _armed = true;
+    if (!_isLive) return;
     if (_armed && widget.progress.value > 0) {
       _armed = false;
       if (_reducedMotion) {
@@ -137,6 +146,9 @@ class _MobileNotificationHistoryState
 
   @override
   Widget build(BuildContext context) {
+    if (!_isLive) {
+      return const SizedBox.shrink();
+    }
     final state = ref.watch(desktopNotificationsProvider);
     final cachedGlass =
         context.shellTheme.effectivePanelOpacity < 1 &&

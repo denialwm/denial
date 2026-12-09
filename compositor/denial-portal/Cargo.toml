@@ -7,10 +7,10 @@ publish = false
 
 [dependencies]
 async-channel = "=2.5.0"
-denial-core = { path = "../core" }
+denial-core = { path = "../core", features = ["log-filter"] }
 libc = "0.2"
 serde_json = "=1.0.151"
 tempfile = "=3.27.0"
-tracing = "0.1.37"
-tracing-subscriber = { version = "0.3.16", features = ["env-filter"] }
+tracing = { version = "0.1.37", features = ["max_level_trace", "release_max_level_info"] }
+tracing-subscriber = "0.3.16"
 zbus = "=5.18.0"

@@ -48,6 +48,11 @@ before initializing GBM, EGL, or Flutter. The installed session launcher uses
 this compatibility path automatically for VMware
 .BR vmwgfx .
 .TP
+.B \-\-no-sim-pin
+Suppress the mobile shell's SIM PIN prompt and SIM-triggered session lock
+(equivalent to setting
+.BR DENIAL_NO_SIM_PIN=1 ).
+.TP
 .B \-\-start-locked
 Initialize the native authentication gate and Flutter lock screen as locked.
 .TP

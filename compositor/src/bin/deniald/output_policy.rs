@@ -32,7 +32,6 @@ pub(super) enum OutputPolicy {
     Covered,
 }
 
-#[cfg(feature = "flutter")]
 impl OutputPolicy {
     /// Whether this policy, rather than the connector and the saved
     /// preferences, decides if `output` is lit.
@@ -125,7 +124,6 @@ pub(super) fn select_outputs<'a>(
 /// The comparison repeats because one change can end a fallback or a
 /// clamshell. A panel under the closed lid stays unlit whatever its
 /// preference.
-#[cfg(feature = "flutter")]
 pub(super) fn reconcile_disabled_outputs(
     connected: &[&str],
     disabled: &BTreeSet<String>,
@@ -275,7 +273,6 @@ mod tests {
         assert_eq!(external_disabled.lit, names(&["eDP-1"]));
     }
 
-    #[cfg(feature = "flutter")]
     #[test]
     fn only_the_fallback_and_covered_panels_are_decided_by_policy() {
         let docked = select_outputs(["DP-1", "eDP-1"], &names(&[]), true);
@@ -289,7 +286,6 @@ mod tests {
         assert!(!preferred.policy.overrides("DSI-1"));
     }
 
-    #[cfg(feature = "flutter")]
     #[test]
     fn settings_changes_during_a_fallback_keep_the_saved_preference() {
         let saved = names(&["DSI-1"]);
@@ -297,7 +293,6 @@ mod tests {
         assert_eq!(reconciled, saved);
     }
 
-    #[cfg(feature = "flutter")]
     #[test]
     fn settings_changes_in_clamshell_mode_keep_the_panel_enabled() {
         let reconciled =
@@ -307,7 +302,6 @@ mod tests {
         assert!(reconciled.is_empty());
     }
 
-    #[cfg(feature = "flutter")]
     #[test]
     fn enabling_another_display_during_a_fallback_keeps_the_fallback_lit() {
         let reconciled = reconcile_disabled_outputs(
@@ -319,7 +313,6 @@ mod tests {
         assert!(reconciled.is_empty());
     }
 
-    #[cfg(feature = "flutter")]
     #[test]
     fn explicit_toggles_become_saved_preferences() {
         let reconciled =

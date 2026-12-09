@@ -19,11 +19,8 @@ use smithay::utils::{Logical, Point, Rectangle, Serial, Size};
 use smithay::xwayland::xwm::ResizeEdge as X11ResizeEdge;
 
 use super::RuntimeState;
-#[cfg(feature = "flutter")]
 use super::wayland_frontend::LayoutDropTarget;
-#[cfg(feature = "flutter")]
 use super::window_layout::LayoutResizeEdges;
-#[cfg(feature = "flutter")]
 use super::wire::{WindowGeometry, WindowPlacementChange, WindowPlacementPhase};
 
 type PointerFocus = <RuntimeState as smithay::input::SeatHandler>::PointerFocus;
@@ -266,7 +263,6 @@ impl MoveSurfaceGrab {
     /// Build a compositor-owned grab. Pointer button transitions still pass
     /// through Smithay so its physical pressed-button bookkeeping remains
     /// correct, but are not leaked to the client below the SUPER binding.
-    #[cfg(feature = "flutter")]
     pub(super) fn new_compositor(
         start_data: GrabStartData<RuntimeState>,
         window: Window,
@@ -311,7 +307,6 @@ impl PointerGrab<RuntimeState> for MoveSurfaceGrab {
         };
         data.frontend_mut()
             .set_window_geometry_target(&self.window, geometry);
-        #[cfg(feature = "flutter")]
         {
             super::wayland_frontend::queue_window_placement(
                 data,
@@ -349,12 +344,10 @@ impl PointerGrab<RuntimeState> for MoveSurfaceGrab {
     }
 
     fn unset(&mut self, data: &mut RuntimeState) {
-        #[cfg(feature = "flutter")]
         if !self.forward_buttons {
             data.frontend_mut()
                 .set_compositor_pointer_grab_active(false);
         }
-        #[cfg(feature = "flutter")]
         if window_accepts_grab_updates(data, &self.window) {
             let current = data.frontend().window_geometry_target(&self.window);
             let initial = Rectangle::new(self.initial_location, current.size);
@@ -384,7 +377,6 @@ impl PointerGrab<RuntimeState> for MoveSurfaceGrab {
 /// Denial moves the layer itself while the shell names what would hold it;
 /// the pet gets no pointer events until it is let go, and then hears only
 /// where.
-#[cfg(feature = "flutter")]
 pub(super) struct PetMoveGrab {
     start_data: GrabStartData<RuntimeState>,
     surface: WlSurface,
@@ -392,7 +384,6 @@ pub(super) struct PetMoveGrab {
     hold: Point<f64, Logical>,
 }
 
-#[cfg(feature = "flutter")]
 impl PetMoveGrab {
     pub(super) fn new(
         start_data: GrabStartData<RuntimeState>,
@@ -407,7 +398,6 @@ impl PetMoveGrab {
     }
 }
 
-#[cfg(feature = "flutter")]
 impl PointerGrab<RuntimeState> for PetMoveGrab {
     fn motion(
         &mut self,
@@ -465,7 +455,6 @@ impl PointerGrab<RuntimeState> for PetMoveGrab {
 /// window at a translated presentation rectangle. Drop previews keep the
 /// authoritative layout untouched while speculatively configuring affected
 /// clients to the exact sizes planned by a cloned layout.
-#[cfg(feature = "flutter")]
 pub(super) struct TileMoveGrab {
     start_data: GrabStartData<RuntimeState>,
     window: Window,
@@ -476,7 +465,6 @@ pub(super) struct TileMoveGrab {
     preview: LayoutPreviewSet,
 }
 
-#[cfg(feature = "flutter")]
 impl TileMoveGrab {
     pub(super) fn new(
         start_data: GrabStartData<RuntimeState>,
@@ -621,13 +609,11 @@ impl TileMoveGrab {
 /// SUPER+drag and overview drops publish the same transient transaction:
 /// affected tiles begin or update toward their planned rectangles, and tiles
 /// that are no longer affected end at their authoritative layout geometry.
-#[cfg(feature = "flutter")]
 #[derive(Default)]
 pub(super) struct LayoutPreviewSet {
     windows: Vec<Window>,
 }
 
-#[cfg(feature = "flutter")]
 impl LayoutPreviewSet {
     /// `dragged` is reported without a speculative configure. Its drag
     /// presents it; the planned rectangle only marks where it will land.
@@ -676,7 +662,6 @@ impl LayoutPreviewSet {
     }
 }
 
-#[cfg(feature = "flutter")]
 fn end_layout_preview(data: &mut RuntimeState, window: &Window) {
     let geometry = data.frontend().window_geometry_target(window);
     data.frontend_mut().finish_window_layout_preview(window);
@@ -689,7 +674,6 @@ fn end_layout_preview(data: &mut RuntimeState, window: &Window) {
     );
 }
 
-#[cfg(feature = "flutter")]
 impl PointerGrab<RuntimeState> for TileMoveGrab {
     fn motion(
         &mut self,
@@ -733,7 +717,6 @@ impl PointerGrab<RuntimeState> for TileMoveGrab {
 /// The grab publishes every geometry changed by the layout, not only the
 /// window under the pointer. This keeps sibling tiles and client configures in
 /// one interactive transaction when a shared split boundary moves.
-#[cfg(feature = "flutter")]
 pub(super) struct TileResizeGrab {
     start_data: GrabStartData<RuntimeState>,
     window: Window,
@@ -742,7 +725,6 @@ pub(super) struct TileResizeGrab {
     affected_windows: Vec<Window>,
 }
 
-#[cfg(feature = "flutter")]
 impl TileResizeGrab {
     pub(super) fn new(
         start_data: GrabStartData<RuntimeState>,
@@ -760,7 +742,6 @@ impl TileResizeGrab {
     }
 }
 
-#[cfg(feature = "flutter")]
 impl PointerGrab<RuntimeState> for TileResizeGrab {
     fn motion(
         &mut self,
@@ -900,7 +881,6 @@ impl ResizeEdges {
 /// Compositor-owned SUPER+pointer grab for a window whose content and native
 /// identity are local to the embedded Flutter shell. It publishes the same
 /// placement phases as XDG/X11 grabs, without inventing a Wayland surface.
-#[cfg(feature = "flutter")]
 pub(super) struct LocalFlutterWindowGrab {
     start_data: GrabStartData<RuntimeState>,
     window_id: u64,
@@ -910,7 +890,6 @@ pub(super) struct LocalFlutterWindowGrab {
     resize_edges: Option<ResizeEdges>,
 }
 
-#[cfg(feature = "flutter")]
 impl LocalFlutterWindowGrab {
     pub(super) fn new_move(
         start_data: GrabStartData<RuntimeState>,
@@ -991,7 +970,6 @@ impl LocalFlutterWindowGrab {
     }
 }
 
-#[cfg(feature = "flutter")]
 fn constrain_local_dimension(requested: f64, fallback: f64) -> f64 {
     if requested.is_finite() {
         requested
@@ -1002,7 +980,6 @@ fn constrain_local_dimension(requested: f64, fallback: f64) -> f64 {
     }
 }
 
-#[cfg(feature = "flutter")]
 impl PointerGrab<RuntimeState> for LocalFlutterWindowGrab {
     fn motion(
         &mut self,
@@ -1106,7 +1083,6 @@ impl ResizeSurfaceGrab {
 
     /// Equivalent to [`Self::new`], but consumes the initiating pointer button
     /// as a compositor binding instead of forwarding it to the client.
-    #[cfg(feature = "flutter")]
     pub(super) fn new_compositor(
         start_data: GrabStartData<RuntimeState>,
         window: Window,
@@ -1124,7 +1100,6 @@ impl ResizeSurfaceGrab {
             return;
         }
         self.finished = true;
-        #[cfg(feature = "flutter")]
         if !self.forward_buttons {
             data.frontend_mut()
                 .set_compositor_pointer_grab_active(false);
@@ -1143,7 +1118,6 @@ impl ResizeSurfaceGrab {
         let target = Rectangle::new(self.last_location, self.last_size);
         data.frontend_mut()
             .set_window_geometry_target(&self.window, target);
-        #[cfg(feature = "flutter")]
         super::wayland_frontend::queue_window_placement(
             data,
             &self.window,
@@ -1221,7 +1195,6 @@ impl PointerGrab<RuntimeState> for ResizeSurfaceGrab {
         let target = Rectangle::new(self.last_location, self.last_size);
         data.frontend_mut()
             .set_window_geometry_target(&self.window, target);
-        #[cfg(feature = "flutter")]
         super::wayland_frontend::queue_window_placement(
             data,
             &self.window,

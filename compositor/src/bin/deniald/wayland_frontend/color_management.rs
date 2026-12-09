@@ -29,7 +29,7 @@ use smithay::reexports::wayland_protocols::wp::color_representation::v1::server:
 use smithay::reexports::wayland_server::protocol::{wl_output::WlOutput, wl_surface::WlSurface};
 use smithay::reexports::wayland_server::{
     Client, DataInit, Dispatch, DisplayHandle, GlobalDispatch, New, Resource, Weak,
-    backend::GlobalId,
+    backend::{ClientId, GlobalId},
 };
 use smithay::wayland::compositor::{Cacheable, with_states};
 use tracing::info;
@@ -133,6 +133,9 @@ impl Cacheable for SurfaceColorState {
 pub(crate) fn surface_color(
     states: &smithay::wayland::compositor::SurfaceData,
 ) -> Option<Arc<SurfaceColor>> {
+    if states.data_map.get::<Mutex<SurfaceExtensions>>().is_none() {
+        return None;
+    }
     let mut cached = states.cached_state.get::<SurfaceColorState>();
     cached.current().color.clone()
 }
@@ -248,7 +251,12 @@ impl WaylandFrontend {
                 .insert(id, DescriptionRecord::new(description, true));
             changed.push(id);
         }
-        color.output_objects.retain(Resource::is_alive);
+        color.output_objects.retain(|object| {
+            object.is_alive()
+                && object
+                    .data::<OutputObject>()
+                    .is_some_and(|data| data.wl_output.is_alive())
+        });
         for object in &color.output_objects {
             let Some(data) = object.data::<OutputObject>() else {
                 continue;
@@ -265,7 +273,12 @@ impl WaylandFrontend {
 
     /// Announce a new preferred description to surfaces whose output changed.
     pub(super) fn refresh_color_feedback(&mut self) {
-        self.color_management.feedbacks.retain(Resource::is_alive);
+        self.color_management.feedbacks.retain(|feedback| {
+            feedback.is_alive()
+                && feedback
+                    .data::<FeedbackObject>()
+                    .is_some_and(|data| data.surface.upgrade().is_ok())
+        });
         for feedback in &self.color_management.feedbacks {
             let Some(data) = feedback.data::<FeedbackObject>() else {
                 continue;
@@ -497,6 +510,20 @@ impl Dispatch<WpColorManagementOutputV1, OutputObject> for RuntimeState {
             _ => unreachable!(),
         }
     }
+
+    fn destroyed(
+        state: &mut Self,
+        _client: ClientId,
+        resource: &WpColorManagementOutputV1,
+        _data: &OutputObject,
+    ) {
+        if let Some(frontend) = state.wayland.as_mut() {
+            frontend
+                .color_management
+                .output_objects
+                .retain(|object| object != resource && object.is_alive());
+        }
+    }
 }
 
 impl Dispatch<WpColorManagementSurfaceV1, SurfaceObject> for RuntimeState {
@@ -588,6 +615,20 @@ impl Dispatch<WpColorManagementSurfaceFeedbackV1, FeedbackObject> for RuntimeSta
             }
             Request::Destroy => {}
             _ => unreachable!(),
+        }
+    }
+
+    fn destroyed(
+        state: &mut Self,
+        _client: ClientId,
+        resource: &WpColorManagementSurfaceFeedbackV1,
+        _data: &FeedbackObject,
+    ) {
+        if let Some(frontend) = state.wayland.as_mut() {
+            frontend
+                .color_management
+                .feedbacks
+                .retain(|feedback| feedback != resource && feedback.is_alive());
         }
     }
 }
@@ -1139,6 +1180,9 @@ fn supported_matrix(coefficients: u32, range: u32) -> bool {
 /// surface whose toplevel names the app.
 pub(super) fn note_committed_color(surface: &WlSurface, root: &WlSurface) {
     let changed = with_states(surface, |states| {
+        if states.data_map.get::<Mutex<SurfaceExtensions>>().is_none() {
+            return None;
+        }
         let color = surface_color(states);
         states
             .data_map

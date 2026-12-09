@@ -87,18 +87,23 @@ typedef _TileLook = ({
   bool hidden,
   bool iconHidden,
   bool merging,
+  bool dragging,
   Offset preview,
 });
 
 class _HomeSlidingTileState extends State<HomeSlidingTile>
     with SingleTickerProviderStateMixin {
   final _offset = ValueNotifier(Offset.zero);
-  late final _slide = AnimationController(
-    vsync: this,
-    duration: const Duration(milliseconds: 260),
-  )..addListener(_glide);
+  late final _slide =
+      AnimationController(
+          vsync: this,
+          duration: const Duration(milliseconds: 260),
+        )
+        ..addListener(_glide)
+        ..addStatusListener(_slideStatus);
   Offset _from = Offset.zero;
   Offset _to = Offset.zero;
+  bool _gliding = false;
   HomeInteractions? _interactions;
   SelectedListenable<_TileLook>? _look;
 
@@ -159,6 +164,7 @@ class _HomeSlidingTileState extends State<HomeSlidingTile>
           drag != null &&
           drag.landing == null &&
           drag.target == (kind: HomeDropKind.merge, index: widget.index),
+      dragging: drag != null,
       preview: !widget.inFolder && drag?.displacedId == id
           ? drag!.displacement
           : Offset.zero,
@@ -174,7 +180,17 @@ class _HomeSlidingTileState extends State<HomeSlidingTile>
     _from = _offset.value;
     _to = target;
     if (_from == _to) return;
+    if (!_gliding && mounted) setState(() => _gliding = true);
     _slide.forward(from: 0);
+  }
+
+  void _slideStatus(AnimationStatus status) {
+    if (status == AnimationStatus.completed &&
+        _gliding &&
+        _offset.value == Offset.zero &&
+        mounted) {
+      setState(() => _gliding = false);
+    }
   }
 
   void _glide() {
@@ -237,21 +253,24 @@ class _HomeSlidingTileState extends State<HomeSlidingTile>
                 (recognizer) => recognizer.onLongPressStart = _hold,
               ),
         },
-        child: CompositedTranslation(
-          translation: _offset,
-          devicePixelRatio: MediaQuery.devicePixelRatioOf(context),
-          child: ValueListenableBuilder<_TileLook>(
-            valueListenable: _look!,
-            builder: (context, look, _) => look.hidden
-                ? const SizedBox.expand()
-                : RepaintBoundary(
-                    child: HomeGridItemCard(
-                      item: item,
-                      merging: look.merging,
-                      iconHidden: look.iconHidden,
-                    ),
-                  ),
-          ),
+        child: ValueListenableBuilder<_TileLook>(
+          valueListenable: _look!,
+          builder: (context, look, _) {
+            if (look.hidden) return const SizedBox.expand();
+            final card = HomeGridItemCard(
+              item: item,
+              merging: look.merging,
+              iconHidden: look.iconHidden,
+            );
+            // Stationary tiles share their page's single RepaintBoundary so
+            // horizontal page swipes place each page as one cached slice.
+            if (!look.dragging && !_gliding) return card;
+            return CompositedTranslation(
+              translation: _offset,
+              devicePixelRatio: MediaQuery.devicePixelRatioOf(context),
+              child: RepaintBoundary(child: card),
+            );
+          },
         ),
       ),
     );

@@ -27,7 +27,7 @@
 //! key follows the cover too, and only an overlay under half the output
 //! goes direct.
 
-use std::hash::{DefaultHasher, Hasher};
+use std::hash::Hasher;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -450,9 +450,7 @@ static TRANSPARENT: Mutex<Vec<i64>> = Mutex::new(Vec::new());
 /// Whether `view_id`'s output buffers each have a transparent overlay
 /// buffer the composer can draw into.
 pub fn transparent(view_id: i64, has: bool) {
-    let mut views = TRANSPARENT
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut views = crate::lock(&TRANSPARENT);
     views.retain(|&view| view != view_id);
     if has {
         views.push(view_id);
@@ -461,10 +459,7 @@ pub fn transparent(view_id: i64, has: bool) {
 }
 
 pub fn is_transparent(view_id: i64) -> bool {
-    TRANSPARENT
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .contains(&view_id)
+    crate::lock(&TRANSPARENT).contains(&view_id)
 }
 
 /// What a buffer shape refused on a plane is known by: its format, size and
@@ -488,9 +483,7 @@ fn refused_shape(buffer: &PlaneBuffer) -> RefusedShape {
 /// the session.
 pub fn refuse(buffer: &PlaneBuffer, why: &str) {
     let shape = refused_shape(buffer);
-    let mut refused = REFUSED
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut refused = crate::lock(&REFUSED);
     if !refused.contains(&shape) {
         tracing::warn!(why, "planes: {buffer} composes for this session");
         refused.push(shape);
@@ -499,10 +492,7 @@ pub fn refuse(buffer: &PlaneBuffer, why: &str) {
 
 fn is_refused(buffer: &PlaneBuffer) -> bool {
     let shape = refused_shape(buffer);
-    REFUSED
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .contains(&shape)
+    crate::lock(&REFUSED).contains(&shape)
 }
 
 /// Composes every frame for the rest of the session.
@@ -515,9 +505,7 @@ pub fn disable(why: &str) {
 static VIEWS: Mutex<Vec<View>> = Mutex::new(Vec::new());
 
 fn views() -> std::sync::MutexGuard<'static, Vec<View>> {
-    VIEWS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+    crate::lock(&VIEWS)
 }
 
 /// What `view_id`'s composed frame showed. The serial moves on, and the
@@ -527,8 +515,8 @@ fn views() -> std::sync::MutexGuard<'static, Vec<View>> {
 fn publish(
     view_id: i64,
     observed: Observed,
-    key: Option<u64>,
-    held: Option<(u64, [i32; 4])>,
+    glass_drawn: Option<[i32; 4]>,
+    compute_key: impl FnOnce() -> Option<u64>,
     cover: u32,
     transparent: bool,
     output: (u32, u32),
@@ -559,19 +547,34 @@ fn publish(
             views.last_mut().expect("pushed")
         }
     };
-    (direct_mode()
+    let candidate = (direct_mode()
         && view.accepted == view.serial
         && now.saturating_duration_since(view.since) >= SETTLE
         && BLOCKED.load(Ordering::Relaxed) == 0
         && !DISABLED.load(Ordering::Relaxed))
     .then(|| view.observed.cover.direct(output, transparent))
-    .flatten()
-    .filter(|direct| !is_refused(&direct.buffer))
-    .map(|direct| Direct {
+    .flatten();
+    let last_overlay = view.overlay;
+    drop(views);
+    let direct = candidate.filter(|direct| !is_refused(&direct.buffer))?;
+    let (key, held) = if direct.overlay.is_some() {
+        match glass_drawn {
+            None => (compute_key(), None),
+            Some(drawn) => (
+                None,
+                transparent
+                    .then(|| on_grid(drawn, output).and_then(|grid| compute_key().map(|k| (k, grid))))
+                    .flatten(),
+            ),
+        }
+    } else {
+        (None, None)
+    };
+    Some(Direct {
         cover,
         key,
-        kept: direct.overlay.is_some() && key.is_some() && view.overlay == key,
-        held: held.filter(|_| transparent),
+        kept: direct.overlay.is_some() && key.is_some() && last_overlay == key,
+        held,
         ..direct
     })
 }
@@ -983,28 +986,49 @@ impl Observer {
     /// Publishes the frame's candidates once culling settled which draws
     /// show, and returns the direct frame they allow.
     pub(crate) fn finish(self, staged: &Staged, size: (u32, u32)) -> Option<Direct> {
-        let cursor = staged
-            .client_draws
-            .iter()
-            .find(|(texture, _)| *texture == crate::cursor::WINDOW as i64)
-            .map(|&(_, index)| index)
-            .filter(|&index| !staged.draws[index as usize].hidden());
+        let cursor = cursor_index(staged).filter(|&index| !staged.draws[index as usize].hidden());
         let above = |index: u32| {
-            let count = staged.draws[index as usize + 1..]
+            let mut count = staged.draws[index as usize + 1..]
                 .iter()
                 .filter(|draw| !draw.hidden())
                 .count() as u32;
+            let mut past = false;
+            for step in &staged.steps {
+                match step {
+                    Step::Draws(batch) => {
+                        if batch.first + batch.count > index {
+                            past = true;
+                        }
+                    }
+                    Step::Shapes { first, count: n } if past => {
+                        count += staged.shapes[*first as usize..(*first + *n) as usize]
+                            .iter()
+                            .filter(|s| s.quad != [0.0; 4])
+                            .count() as u32;
+                    }
+                    Step::TexQuads {
+                        first, count: n, ..
+                    } if past => {
+                        count += staged.tex_quads[*first as usize..(*first + *n) as usize]
+                            .iter()
+                            .filter(|q| q.quad != [0.0; 4])
+                            .count() as u32;
+                    }
+                    _ => {}
+                }
+            }
             let cursor = cursor.is_some_and(|cursor| cursor > index);
             (count - u32::from(cursor), cursor)
         };
-        let (mut key, mut held) = (None, None);
+        let mut glass_drawn = None;
+        let mut key_args = None;
         let transparent = is_transparent(staged.view_id);
         let cover_index = self.cover.as_ref().map_or(0, |&(index, _, _)| index);
         let cover = match self.cover {
             None => Cover::Absent,
             Some((_, _, Err(why))) => Cover::Refused(why),
             Some((index, glasses, Ok(buffer))) => {
-                let (above, cursor) = above(index);
+                let (above, has_cursor) = above(index);
                 // The materials above the cover: where they draw, and where
                 // their frosts read.
                 let output = [0, 0, size.0 as i32, size.1 as i32];
@@ -1027,23 +1051,20 @@ impl Observer {
                     }
                 }
                 let reads = crate::record::pixels_intersect(reads, output);
-                let overlay = overlay(staged, index, cursor_index(staged), drawn, size);
+                let overlay = overlay(staged, index, cursor, drawn, size);
                 // A transparent overlay holds the draws above the cover
                 // alone; an opaque one the cover's pixels too. Under glass
                 // it changes with the cover: drawn every frame.
                 let from = index + u32::from(transparent);
-                let whole = overlay.and_then(|overlay| overlay_key(staged, from, overlay));
-                match drawn.filter(|_| glass > 0) {
-                    None => key = whole,
-                    Some(drawn) => held = whole.zip(on_grid(drawn, size)),
-                }
+                glass_drawn = drawn.filter(|_| glass > 0);
+                key_args = overlay.map(|ov| (from, ov));
                 Cover::Buffer {
                     buffer,
                     above,
                     overlay,
                     glass,
                     reads,
-                    cursor,
+                    cursor: has_cursor,
                 }
             }
         };
@@ -1059,8 +1080,8 @@ impl Observer {
         publish(
             staged.view_id,
             Observed { cover, videos },
-            key,
-            held,
+            glass_drawn,
+            || key_args.and_then(|(from, ov)| overlay_key(staged, from, ov)),
             cover_index,
             transparent,
             size,
@@ -1077,7 +1098,8 @@ impl Observer {
 /// keys, equal pixels but where live glass draws. None when a draw samples
 /// a layered window or glass draws one, which the key does not follow.
 fn overlay_key(staged: &Staged, from: u32, region: [i32; 4]) -> Option<u64> {
-    let mut key = DefaultHasher::new();
+    let mut key = crate::record::FastHasher::new();
+    let mut clip_cache = crate::record::ClipHashCache::default();
     region.iter().for_each(|&value| key.write_i32(value));
     let mut reached = from == 0;
     for step in &staged.steps {
@@ -1098,7 +1120,41 @@ fn overlay_key(staged: &Staged, from: u32, region: [i32; 4]) -> Option<u64> {
                 );
                 continue;
             }
-            Step::Material(_) => continue,
+            Step::Shapes { first, count } if reached => {
+                key.write_u8(0x53);
+                for sh in &staged.shapes[*first as usize..(*first + *count) as usize] {
+                    if sh.quad == [0.0; 4] {
+                        continue;
+                    }
+                    sh.hash_into_cached(
+                        &staged.clips,
+                        &staged.grad_stops,
+                        &staged.edges,
+                        &mut key,
+                        &mut clip_cache,
+                    );
+                }
+                continue;
+            }
+            Step::TexQuads {
+                nearest,
+                first,
+                count,
+                content,
+                ..
+            } if reached => {
+                key.write_u8(0x54);
+                key.write_u64(*content);
+                key.write_u8(u8::from(*nearest));
+                for tq in &staged.tex_quads[*first as usize..(*first + *count) as usize] {
+                    if tq.quad == [0.0; 4] {
+                        continue;
+                    }
+                    tq.hash_into_cached(&staged.clips, &staged.edges, &mut key, &mut clip_cache);
+                }
+                continue;
+            }
+            Step::Material(_) | Step::Shapes { .. } | Step::TexQuads { .. } => continue,
         };
         let end = batch.first + batch.count;
         reached |= end >= from;
@@ -1112,7 +1168,10 @@ fn overlay_key(staged: &Staged, from: u32, region: [i32; 4]) -> Option<u64> {
         key.write_usize(Arc::as_ptr(&batch.look) as usize);
         key.write_u8(u8::from(batch.nearest));
         for draw in &staged.draws[batch.first.max(from) as usize..end as usize] {
-            draw.hash_into(&staged.clips, &staged.edges, &mut key);
+            if draw.hidden() {
+                continue;
+            }
+            draw.hash_into_cached(&staged.clips, &staged.edges, &mut key, &mut clip_cache);
         }
     }
     Some(key.finish())
@@ -1137,18 +1196,41 @@ fn overlay(
     size: (u32, u32),
 ) -> Option<[i32; 4]> {
     let output = [0, 0, size.0 as i32, size.1 as i32];
-    let mut region = glass
-        .map(|glass| crate::record::pixels_intersect(glass, output))
-        .filter(|glass| !crate::record::pixels_empty(*glass));
+    let mut region = None;
+    let mut include = |rect: [i32; 4]| {
+        let bounds = crate::record::pixels_intersect(rect, output);
+        if !crate::record::pixels_empty(bounds) {
+            region = Some(region.map_or(bounds, |r| crate::record::pixels_union(r, bounds)));
+        }
+    };
+    if let Some(glass) = glass {
+        include(glass);
+    }
     for (at, draw) in staged.draws.iter().enumerate().skip(index as usize + 1) {
-        if draw.hidden() || Some(at as u32) == cursor {
-            continue;
+        if !draw.hidden() && Some(at as u32) != cursor {
+            include(draw.bounds(size));
         }
-        let bounds = crate::record::pixels_intersect(draw.bounds(size), output);
-        if crate::record::pixels_empty(bounds) {
-            continue;
+    }
+    let mut above_index = false;
+    for step in &staged.steps {
+        match step {
+            Step::Draws(batch) => {
+                if batch.first + batch.count > index {
+                    above_index = true;
+                }
+            }
+            Step::Shapes { first, count } if above_index => {
+                for sh in &staged.shapes[*first as usize..(*first + *count) as usize] {
+                    include(crate::scene_quad_to_target(&staged.output_from_scene, sh.quad).1);
+                }
+            }
+            Step::TexQuads { first, count, .. } if above_index => {
+                for tq in &staged.tex_quads[*first as usize..(*first + *count) as usize] {
+                    include(crate::scene_quad_to_target(&staged.output_from_scene, tq.quad).1);
+                }
+            }
+            _ => {}
         }
-        region = Some(region.map_or(bounds, |region| crate::record::pixels_union(region, bounds)));
     }
     on_grid(region?, size)
 }

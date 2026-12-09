@@ -11,10 +11,8 @@
 //! used up the memory is the one that goes.
 
 use std::fs;
-#[cfg(feature = "flutter")]
 use std::io;
 use std::path::Path;
-#[cfg(feature = "flutter")]
 use std::time::Duration;
 
 use tracing::{info, warn};
@@ -30,23 +28,40 @@ pub(super) fn protect_session() {
     if !Path::new("/run/systemd/system").is_dir() {
         return;
     }
-    let spawned = std::thread::Builder::new()
-        .name("denial-oom-protect".into())
-        .spawn(|| match start_protection() {
+    match denial_platform::services::spawn(async {
+        match start_protection().await {
             Ok(()) => info!("asked systemd to protect the session from running out of memory"),
             Err(error) => warn!(%error, "the session is not protected from running out of memory"),
-        });
-    if let Err(error) = spawned {
-        warn!(%error, "could not ask systemd to protect the session");
+        }
+    }) {
+        Ok(task) => task.detach(),
+        Err(error) => warn!(%error, "could not ask systemd to protect the session"),
     }
 }
 
-fn start_protection() -> zbus::Result<()> {
+fn systemd_manager(
+    connection: &zbus::blocking::Connection,
+) -> zbus::Result<zbus::blocking::Proxy<'_>> {
+    zbus::blocking::proxy::Builder::<zbus::blocking::Proxy<'_>>::new(connection)
+        .destination(SYSTEMD)?
+        .path(SYSTEMD_PATH)?
+        .interface(SYSTEMD_MANAGER)?
+        .cache_properties(zbus::proxy::CacheProperties::No)
+        .build()
+}
+
+async fn start_protection() -> zbus::Result<()> {
     mark_own_control_group();
-    let connection = zbus::blocking::Connection::system()?;
-    let manager = zbus::blocking::Proxy::new(&connection, SYSTEMD, SYSTEMD_PATH, SYSTEMD_MANAGER)?;
+    let connection = crate::bus::system().await?;
+    let manager = zbus::proxy::Builder::<zbus::Proxy<'_>>::new(&connection)
+        .destination(SYSTEMD)?
+        .path(SYSTEMD_PATH)?
+        .interface(SYSTEMD_MANAGER)?
+        .cache_properties(zbus::proxy::CacheProperties::No)
+        .build()
+        .await?;
     let unit = format!("denial-protect@{}.service", std::process::id());
-    let _: zbus::zvariant::OwnedObjectPath = manager.call("StartUnit", &(unit, "replace"))?;
+    let _: zbus::zvariant::OwnedObjectPath = manager.call("StartUnit", &(unit, "replace")).await?;
     Ok(())
 }
 
@@ -75,7 +90,6 @@ fn mark_own_control_group() {
 
 /// Takes the inherited exemption away from a launched application. Runs in
 /// its child between fork and exec: syscalls only, no allocation.
-#[cfg(feature = "flutter")]
 pub(super) fn drop_in_child() {
     // What systemd gives the user's own services. Raising it is always
     // allowed, and a launch never fails over it.
@@ -99,27 +113,22 @@ pub(super) fn drop_in_child() {
 }
 
 /// Moves launched applications out of Denial's exempt login scope.
-#[cfg(feature = "flutter")]
 pub(super) struct ApplicationScopes {
     /// The user's systemd manager, where there is one.
     manager: Option<zbus::blocking::Connection>,
 }
 
-#[cfg(feature = "flutter")]
 impl ApplicationScopes {
     pub(super) fn connect() -> Self {
         let available = std::env::var_os("XDG_RUNTIME_DIR")
             .is_some_and(|runtime| Path::new(&runtime).join("systemd").is_dir());
-        let connect = || -> zbus::Result<_> {
-            zbus::blocking::connection::Builder::session()?
-                .method_timeout(Duration::from_secs(5))
-                .build()
-        };
-        let manager = available.then(connect).and_then(|connection| {
-            connection
-                .inspect_err(|error| warn!(%error, "applications stay in Denial's login scope"))
-                .ok()
-        });
+        let manager = available
+            .then(crate::bus::blocking_session)
+            .and_then(|connection| {
+                connection
+                    .inspect_err(|error| warn!(%error, "applications stay in Denial's login scope"))
+                    .ok()
+            });
         Self { manager }
     }
 
@@ -144,28 +153,31 @@ impl ApplicationScopes {
 /// Programs an application started before its scope existed are still in
 /// Denial's group. Whatever it starts once it has moved is born in the scope.
 /// systemd adds no process to a running scope, so the early ones get another.
-#[cfg(feature = "flutter")]
 fn move_early_descendants(
     connection: &zbus::blocking::Connection,
     pid: u32,
     name: &str,
     unit: &str,
 ) -> zbus::Result<()> {
-    const MOVE_CHECKS: u32 = 100;
+    // Exponential backoff capped at ~63 ms total instead of stalling the child
+    // reaper for 200 ms with 100 fixed 2 ms sleeps.
+    const MOVE_WAIT_MS: &[u64] = &[1, 2, 4, 8, 16, 16, 16];
     const ATTEMPTS: u32 = 3;
-    let own = control_group("self");
-    for _ in 0..MOVE_CHECKS {
-        if control_group(pid) != own {
+    let Some(own) = control_group("self") else {
+        return Ok(());
+    };
+    for &delay_ms in MOVE_WAIT_MS {
+        if control_group(pid).as_deref() != Some(own.as_str()) {
             break;
         }
-        std::thread::sleep(Duration::from_millis(2));
+        std::thread::sleep(Duration::from_millis(delay_ms));
     }
     // One that ended before systemd looked fails the request: look again.
     let mut result = Ok(());
     for attempt in 1..=ATTEMPTS {
         let mut pids = Vec::new();
         collect_descendants(pid, &mut pids);
-        pids.retain(|pid| control_group(pid) == own);
+        pids.retain(|pid| control_group(pid).as_deref() == Some(own.as_str()));
         if pids.is_empty() {
             return Ok(());
         }
@@ -185,7 +197,6 @@ fn control_group(process: impl std::fmt::Display) -> Option<String> {
         .map(str::to_owned)
 }
 
-#[cfg(feature = "flutter")]
 fn start_scope(
     connection: &zbus::blocking::Connection,
     unit: &str,
@@ -194,7 +205,7 @@ fn start_scope(
 ) -> zbus::Result<()> {
     use zbus::zvariant::{OwnedObjectPath, Value};
 
-    let manager = zbus::blocking::Proxy::new(connection, SYSTEMD, SYSTEMD_PATH, SYSTEMD_MANAGER)?;
+    let manager = systemd_manager(connection)?;
     let properties = [
         ("Description", Value::from(name)),
         ("Slice", Value::from("app.slice")),
@@ -214,7 +225,6 @@ fn start_scope(
 
 /// The scope's name without its suffix. Portals read an application's identity from names that start with `app-`;
 /// Denial's launches keep the one they have.
-#[cfg(feature = "flutter")]
 fn scope_name(pid: u32, name: &str) -> String {
     let name = name.strip_suffix(".desktop").unwrap_or(name);
     let name: String = name
@@ -231,7 +241,6 @@ fn scope_name(pid: u32, name: &str) -> String {
     format!("denial-{name}-{pid}")
 }
 
-#[cfg(feature = "flutter")]
 fn collect_descendants(pid: u32, pids: &mut Vec<u32>) {
     const LIMIT: usize = 256;
     for child in children(pid).unwrap_or_default() {
@@ -245,7 +254,6 @@ fn collect_descendants(pid: u32, pids: &mut Vec<u32>) {
     }
 }
 
-#[cfg(feature = "flutter")]
 fn children(pid: u32) -> io::Result<Vec<u32>> {
     let mut children = Vec::new();
     for task in fs::read_dir(format!("/proc/{pid}/task"))? {
@@ -258,7 +266,7 @@ fn children(pid: u32) -> io::Result<Vec<u32>> {
     Ok(children)
 }
 
-#[cfg(all(test, feature = "flutter"))]
+#[cfg(test)]
 mod tests {
     use std::os::unix::process::CommandExt;
     use std::process::{Command, Stdio};

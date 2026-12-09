@@ -138,7 +138,6 @@ where
     }
 }
 
-#[cfg(feature = "flutter")]
 fn tablet_focus(
     state: &mut RuntimeState,
     position: Point<f64, Logical>,
@@ -146,36 +145,18 @@ fn tablet_focus(
     Option<(WlSurface, Point<f64, Logical>)>,
     Option<ClientInputRoute>,
 ) {
-    if state.flutter_active {
-        let route = state.frontend_mut().input_route(position).cloned();
-        let focus = route
-            .as_ref()
-            .map(|route| route.focus_at(position))
-            .map(|(surface, location)| (surface.0, location));
-        return (focus, route);
+    match state.frontend_mut().input_route_with_focus(position) {
+        Some((route, focus)) => {
+            let (surface, location) = focus.unwrap_or_else(|| route.focus_at(position));
+            (Some((surface.0, location)), Some(route.clone()))
+        }
+        None => (None, None),
     }
-    let focus = state
-        .frontend()
-        .surface_under(position)
-        .map(|(surface, location)| (surface.0, location));
-    (focus, None)
 }
 
-#[cfg(not(feature = "flutter"))]
-fn tablet_focus(
-    state: &mut RuntimeState,
-    position: Point<f64, Logical>,
-) -> (Option<(WlSurface, Point<f64, Logical>)>, Option<()>) {
-    let focus = state
-        .frontend()
-        .surface_under(position)
-        .map(|(surface, location)| (surface.0, location));
-    (focus, None)
-}
 
 /// The pen's position in Flutter's physical pixels. `route_tool_motion` has
 /// just moved the pointer there.
-#[cfg(feature = "flutter")]
 fn shell_pen_position(state: &RuntimeState) -> (f64, f64) {
     let frontend = state.frontend();
     let scene = frontend.pointer_location - frontend.atlas_origin;
@@ -185,9 +166,6 @@ fn shell_pen_position(state: &RuntimeState) -> (f64, f64) {
 
 struct RoutedToolMotion {
     tool: TabletToolHandle<RuntimeState>,
-    #[cfg(not(feature = "flutter"))]
-    position: Point<f64, Logical>,
-    #[cfg(feature = "flutter")]
     route: Option<ClientInputRoute>,
 }
 
@@ -241,18 +219,13 @@ where
     {
         let frontend = state.frontend_mut();
         frontend.pointer_location = position;
-        #[cfg(feature = "flutter")]
         if _route.is_some() {
             frontend.set_pointer_cursor_visible(true);
             frontend.queue_cursor_position();
         }
     }
-    state.scene_sync.mark_dirty();
     Some(RoutedToolMotion {
         tool,
-        #[cfg(not(feature = "flutter"))]
-        position,
-        #[cfg(feature = "flutter")]
         route: _route,
     })
 }
@@ -300,7 +273,6 @@ pub(super) fn process_event(
     state: &mut RuntimeState,
     event: &InputEvent<LibinputInputBackend>,
 ) -> bool {
-    #[cfg(feature = "flutter")]
     if state.secure_session_locked() {
         let tool = match event {
             InputEvent::TabletToolAxis { event, .. } => Some((event.tool(), event.time())),
@@ -329,7 +301,6 @@ pub(super) fn process_event(
             if let Some(result) = route_tool_motion(state, event) {
                 // A pen that went down on the shell drags the shell until it
                 // lifts, also across windows, as a finger does.
-                #[cfg(feature = "flutter")]
                 if state.flutter_input.stylus_active() {
                     let (x, y) = shell_pen_position(state);
                     state.flutter_input.stylus_move(x, y, event.time().micros());
@@ -348,7 +319,6 @@ pub(super) fn process_event(
                 false
             }
             ProximityState::Out => {
-                #[cfg(feature = "flutter")]
                 state.flutter_input.stylus_up(event.time().micros());
                 let frontend = state.frontend_mut();
                 let tool = frontend.seat.tablet_seat().get_tool(&event.tool());
@@ -384,34 +354,19 @@ pub(super) fn process_event(
                             time: event.time(),
                         },
                     );
-                    #[cfg(feature = "flutter")]
                     if let Some(route) = result.route.as_ref() {
                         if super::flutter_route::activate_client_route(state, route, serial) {
                             state.scene_sync.mark_dirty();
                         }
-                    } else if state.flutter_active {
+                    } else {
                         // No window under the tip: the shell takes it as a
                         // finger, a stylus contact Flutter's taps and scrolls
                         // accept. The tablet-v2 tool keeps its own events.
                         let (x, y) = shell_pen_position(state);
                         state.flutter_input.stylus_down(x, y, event.time().micros());
                     }
-                    #[cfg(not(feature = "flutter"))]
-                    {
-                        let window = state
-                            .frontend()
-                            .space
-                            .element_under(result.position)
-                            .map(|(window, _)| window.clone());
-                        if let Some(window) = window {
-                            super::super::window_management::activate_window(
-                                state, &window, serial,
-                            );
-                        }
-                    }
                 }
                 TabletToolTipState::Up => {
-                    #[cfg(feature = "flutter")]
                     state.flutter_input.stylus_up(event.time().micros());
                     tool.up(
                         state,

@@ -140,6 +140,21 @@ class PillLiquid extends ChangeNotifier {
     _start();
   }
 
+  /// Stops any residual wobble immediately when the pill is covered by an
+  /// opaque layer such as the open shade.
+  void settleNow() {
+    if (!_ticker.isActive) return;
+    _touching = false;
+    _fingerSpeed = 0;
+    _armed = false;
+    _ripples.clear();
+    for (final spring in _springs) {
+      spring.set(0);
+    }
+    _ticker.stop();
+    notifyListeners();
+  }
+
   List<LiquidSpring> get _springs => [_swell, _tilt, _bendX, _bendY, _accent];
 
   void _start() {
@@ -186,11 +201,11 @@ class PillLiquid extends ChangeNotifier {
     final resting =
         !_touching &&
         _ripples.isEmpty &&
-        _swell.resting(0.001) &&
-        _tilt.resting(0.02) &&
+        _swell.resting(0.015) &&
+        _tilt.resting(0.05) &&
         _bendX.resting(0.05) &&
         _bendY.resting(0.05) &&
-        _accent.resting(0.001);
+        _accent.resting(0.005);
     if (resting) {
       for (final spring in _springs) {
         spring.settle();

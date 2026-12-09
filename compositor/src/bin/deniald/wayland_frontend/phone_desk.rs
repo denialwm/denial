@@ -83,9 +83,9 @@ impl WaylandFrontend {
         if !self.phone_with_desk() {
             return true;
         }
-        self.surface_ids
-            .get(root)
-            .and_then(|id| self.window_for_id(*id))
+        self.surfaces
+            .stable_id(root)
+            .and_then(|id| self.window_for_id(id))
             .is_none_or(|window| !self.window_on_desk(&window))
     }
 
@@ -275,7 +275,7 @@ impl WaylandFrontend {
                 let desk = desks.iter().find(|desk| {
                     placement.return_on_replug && desk.connector == placement.connector
                 })?;
-                Some((*self.surface_ids.get(&root.id())?, desk.id))
+                Some((self.surfaces.stable_id(&root.id())?, desk.id))
             })
             .collect()
     }

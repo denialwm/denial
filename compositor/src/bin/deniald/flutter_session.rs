@@ -36,7 +36,6 @@ pub(super) fn install_sampled_buffer_releases(
     Ok(())
 }
 
-#[cfg(feature = "flutter")]
 pub(super) fn install_ready_fence_watch(
     event_loop: &mut EventLoop<'_, RuntimeState>,
     watch: output_scheduler::ReadyFenceWatch,
@@ -54,25 +53,23 @@ pub(super) fn install_ready_fence_watch(
     Ok(())
 }
 
-#[cfg(feature = "flutter")]
 pub(super) fn submit_ready_frames(
     runtime: &flutter_runtime::FlutterRuntime,
     scheduler: &mut output_scheduler::OutputScheduler,
-    swapchain: &RenderSwapchains,
+    swapchain: &mut RenderSwapchains,
+    scanout_allocator: &mut kms_state::ScanoutAllocator,
     scanouts: &[Scanout],
     events: &mut RuntimeState,
 ) -> Result<(), Box<dyn Error>> {
     scheduler.submit_ready(
         runtime,
-        swapchain
-            .outputs()
-            .ok_or("ready submission has no physical output pools")?,
+        swapchain.outputs_mut(),
+        scanout_allocator,
         scanouts,
         events,
     )
 }
 
-#[cfg(feature = "flutter")]
 #[derive(Debug)]
 pub(super) struct ActiveOutputConfirmation {
     pub(super) state: output_control::OutputControlConfirmation,
@@ -91,7 +88,6 @@ pub(super) fn confirmation_deadline_unix_milliseconds(timeout: Duration) -> u64 
         .unwrap_or(u64::MAX)
 }
 
-#[cfg(feature = "flutter")]
 pub(super) fn begin_output_confirmation(
     serial: u64,
     timeout: Duration,
@@ -111,7 +107,6 @@ pub(super) fn begin_output_confirmation(
     }
 }
 
-#[cfg(feature = "flutter")]
 pub(super) fn cancel_active_screenshot(
     manager: &mut Option<screenshot::ScreenshotManager>,
     runtime: &mut flutter_runtime::FlutterRuntime,
@@ -131,7 +126,6 @@ pub(super) fn cancel_active_screenshot(
     Ok(())
 }
 
-#[cfg(feature = "flutter")]
 pub(super) fn screenshot_buffer_modifier(
     scheduler: &output_scheduler::OutputScheduler,
     swapchains: &OutputSwapchains,
@@ -147,7 +141,6 @@ pub(super) fn screenshot_buffer_modifier(
         .ok_or_else(|| "screenshot output buffer exceeds its native pool".into())
 }
 
-#[cfg(feature = "flutter")]
 pub(super) fn screenshot_composite_sources(
     scheduler: &output_scheduler::OutputScheduler,
     swapchains: &OutputSwapchains,

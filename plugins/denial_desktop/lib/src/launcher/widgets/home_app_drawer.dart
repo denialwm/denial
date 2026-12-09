@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:denial_flutter_sdk/applications.dart';
 import 'package:denial_flutter_sdk/effects.dart';
 import 'package:denial_flutter_sdk/localization.dart';
+import 'package:denial_flutter_sdk/rendering.dart' show CompositedTranslation;
 import 'package:denial_flutter_sdk/shell_theme.dart';
 import 'package:denial_flutter_sdk/tokens.dart';
 
@@ -20,7 +21,7 @@ class HomeAppDrawer extends StatefulWidget {
   const HomeAppDrawer({
     super.key,
     required this.openness,
-    required this.apps,
+    required this.slots,
     required this.columns,
     required this.onLaunch,
     required this.onDrag,
@@ -28,7 +29,7 @@ class HomeAppDrawer extends StatefulWidget {
   });
 
   final Animation<double> openness;
-  final Iterable<HomeGridItem> apps;
+  final List<HomeGridItem?> slots;
   final int columns;
 
   /// Opens an app from its icon, in global coordinates.
@@ -46,6 +47,9 @@ class HomeAppDrawer extends StatefulWidget {
 
 class _HomeAppDrawerState extends State<HomeAppDrawer> {
   final _scroll = ScrollController();
+  final _translation = ValueNotifier(Offset.zero);
+  double _height = 0;
+  late bool _offstage;
 
   /// The finger that moves the list, or the sheet once it pulls.
   int? _pointer;
@@ -57,8 +61,61 @@ class _HomeAppDrawerState extends State<HomeAppDrawer> {
 
   late final _physics = _SheetPullPhysics(pulling: () => _pulling);
 
+  List<HomeGridItem?>? _sortedSlots;
+  Locale? _sortedLocale;
+  List<HomeGridItem> _sortedApps = const [];
+
+  @override
+  void initState() {
+    super.initState();
+    _offstage = widget.openness.value == 0;
+    widget.openness.addListener(_syncOpenness);
+    _syncTranslation();
+  }
+
+  @override
+  void didUpdateWidget(covariant HomeAppDrawer oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.openness != widget.openness) {
+      oldWidget.openness.removeListener(_syncOpenness);
+      widget.openness.addListener(_syncOpenness);
+      _offstage = widget.openness.value == 0;
+      _syncTranslation();
+    }
+  }
+
+  void _syncTranslation() {
+    _translation.value = Offset(0, (1 - widget.openness.value) * _height);
+  }
+
+  void _syncOpenness() {
+    _syncTranslation();
+    final offstage = widget.openness.value == 0;
+    if (offstage != _offstage && mounted) {
+      setState(() => _offstage = offstage);
+    }
+  }
+
+  List<HomeGridItem> _appsFor(BuildContext context) {
+    final locale = Localizations.maybeLocaleOf(context);
+    if (identical(_sortedSlots, widget.slots) && _sortedLocale == locale) {
+      return _sortedApps;
+    }
+    _sortedSlots = widget.slots;
+    _sortedLocale = locale;
+    final names = {
+      for (final app in HomeGridLayout.appsIn(widget.slots))
+        app: HomeAppTile.nameOf(context, app).toLowerCase(),
+    };
+    _sortedApps = names.keys.toList()
+      ..sort((a, b) => names[a]!.compareTo(names[b]!));
+    return _sortedApps;
+  }
+
   @override
   void dispose() {
+    widget.openness.removeListener(_syncOpenness);
+    _translation.dispose();
     _scroll.dispose();
     super.dispose();
   }
@@ -96,69 +153,98 @@ class _HomeAppDrawerState extends State<HomeAppDrawer> {
   Widget build(BuildContext context) {
     final theme = ShellTheme.of(context);
     final padding = MediaQuery.viewPaddingOf(context);
-    final names = {
-      for (final app in widget.apps)
-        app: HomeAppTile.nameOf(context, app).toLowerCase(),
-    };
-    final apps = names.keys.toList()
-      ..sort((a, b) => names[a]!.compareTo(names[b]!));
-    return AnimatedBuilder(
-      animation: widget.openness,
-      builder: (context, sheet) {
-        final openness = widget.openness.value;
-        // No fade: glass under an opacity layer has nothing to blur. Closed,
-        // it paints nothing, yet a finger that pulled it down holds it.
+    final dpr = MediaQuery.devicePixelRatioOf(context);
+    final apps = _appsFor(context);
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final height = constraints.maxHeight;
+        if (_height != height) {
+          _height = height;
+          _syncTranslation();
+        }
+        // No fade: glass under an opacity layer has nothing to blur.
+        // Closed, it paints nothing, yet a finger that pulled it down
+        // holds it. Snap vertical offset to physical pixels so placed
+        // GPU blits stay 1:1 exact without bilinear softening or settle
+        // re-rasterization.
         return Offstage(
-          offstage: openness == 0,
-          child: FractionalTranslation(
-            translation: Offset(0, 1 - openness),
-            child: sheet,
-          ),
-        );
-      },
-      child: Semantics(
-        container: true,
-        label: context.l10n.homeDrawerSemantics,
-        child: ShellBackdropBlur(
-          separateChild: true,
-          blur: theme.effectivePanelOpacity < 1.0,
-          borderRadius: BorderRadius.zero,
-          // Dark like the wallpaper under home: the labels are white.
-          child: ColoredBox(
-            color: ShellMediaColors.darkness.withValues(
-              alpha: MobileUiMetrics.sheetDarkness,
-            ),
-            child: Listener(
-              onPointerDown: _down,
-              onPointerMove: _move,
-              onPointerUp: _up,
-              onPointerCancel: _up,
-              child: GridView.builder(
-                controller: _scroll,
-                physics: _physics,
-                padding: EdgeInsets.fromLTRB(
-                  20,
-                  padding.top + 72,
-                  20,
-                  padding.bottom + 72,
-                ),
-                gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
-                  crossAxisCount: widget.columns,
-                  mainAxisExtent: HomeGridLayout.minTileHeight,
-                  mainAxisSpacing: 18,
-                  crossAxisSpacing: HomeGridLayout.gridGap,
-                ),
-                itemCount: apps.length,
-                itemBuilder: (context, index) => _DrawerTile(
-                  key: ValueKey(apps[index].id),
-                  app: apps[index],
-                  onLaunch: widget.onLaunch,
+          offstage: _offstage,
+          child: CompositedTranslation(
+            translation: _translation,
+            devicePixelRatio: dpr,
+            child: Semantics(
+              container: true,
+              label: context.l10n.homeDrawerSemantics,
+              child: ShellBackdropBlur(
+                separateChild: true,
+                blur: theme.effectivePanelOpacity < 1.0,
+                borderRadius: BorderRadius.zero,
+                // Paint the dark backing inside the scroll viewport via
+                // DecoratedSliver so the entire drawer foreground (backing +
+                // icons + labels) lands in RenderViewport's single full-screen
+                // PictureLayer. The engine then automatically isolates it from
+                // the status bar and places it on the GPU once for the whole
+                // slide.
+                child: Listener(
+                  onPointerDown: _down,
+                  onPointerMove: _move,
+                  onPointerUp: _up,
+                  onPointerCancel: _up,
+                  child: CustomScrollView(
+                    controller: _scroll,
+                    physics: _physics,
+                    slivers: [
+                      DecoratedSliver(
+                        decoration: BoxDecoration(
+                          // Dark like the wallpaper under home: the labels are white.
+                          color: ShellMediaColors.darkness.withValues(
+                            alpha: MobileUiMetrics.sheetDarkness,
+                          ),
+                        ),
+                        sliver: SliverMainAxisGroup(
+                          slivers: [
+                            SliverPadding(
+                              padding: EdgeInsets.fromLTRB(
+                                20,
+                                padding.top + 72,
+                                20,
+                                padding.bottom + 72,
+                              ),
+                              sliver: SliverGrid(
+                                gridDelegate:
+                                    SliverGridDelegateWithFixedCrossAxisCount(
+                                      crossAxisCount: widget.columns,
+                                      mainAxisExtent:
+                                          HomeGridLayout.minTileHeight,
+                                      mainAxisSpacing: 18,
+                                      crossAxisSpacing: HomeGridLayout.gridGap,
+                                    ),
+                                delegate: SliverChildBuilderDelegate(
+                                  (context, index) => _DrawerTile(
+                                    key: ValueKey(apps[index].id),
+                                    app: apps[index],
+                                    onLaunch: widget.onLaunch,
+                                  ),
+                                  childCount: apps.length,
+                                  addRepaintBoundaries: false,
+                                ),
+                              ),
+                            ),
+                            const SliverFillRemaining(
+                              hasScrollBody: false,
+                              child: SizedBox.shrink(),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ],
+                  ),
                 ),
               ),
             ),
           ),
-        ),
-      ),
+        );
+      },
     );
   }
 }
@@ -207,7 +293,7 @@ class _DrawerTile extends StatelessWidget {
         );
         onLaunch(app, HomeTileMetrics.iconRectIn(rect));
       },
-      child: RepaintBoundary(child: HomeGridItemCard(item: app)),
+      child: HomeGridItemCard(item: app, allowMerge: false),
     );
   }
 }

@@ -16,11 +16,13 @@ class HomeGridItemCard extends ConsumerWidget {
     required this.item,
     this.merging = false,
     this.iconHidden = false,
+    this.allowMerge = true,
   });
 
   final HomeGridItem item;
   final bool merging;
   final bool iconHidden;
+  final bool allowMerge;
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
@@ -32,6 +34,7 @@ class HomeGridItemCard extends ConsumerWidget {
         item: item,
         merging: merging,
         iconHidden: iconHidden,
+        allowMerge: allowMerge,
         labelSize: ref.watch(
           shellSettingsProvider.select(
             (settings) => settings.appearance.homeLabelSize,

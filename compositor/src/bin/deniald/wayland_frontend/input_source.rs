@@ -15,7 +15,6 @@
 //! as Smithay would. Every other event stays Smithay's.
 
 use std::io;
-#[cfg(feature = "flutter")]
 use std::{
     cell::RefCell,
     collections::HashSet,
@@ -24,30 +23,35 @@ use std::{
     rc::Rc,
 };
 
-use smithay::backend::input::InputEvent;
+use smithay::backend::input::{
+    Event as InputEventTrait, InputEvent, InputTime, PointerMotionEvent, TouchEvent,
+};
 use smithay::backend::libinput::LibinputInputBackend;
-#[cfg(feature = "flutter")]
 use smithay::backend::session::Session;
-#[cfg(feature = "flutter")]
 use smithay::backend::session::libseat::LibSeatSession;
 use smithay::reexports::calloop::{
     self, EventSource, Poll, PostAction, Readiness, Token, TokenFactory,
 };
-#[cfg(feature = "flutter")]
 use smithay::reexports::calloop::{Interest, LoopHandle, Mode, generic::Generic};
 use smithay::reexports::input::{
     self as libinput, AsRaw as _, Libinput, event::DeviceEvent, event::EventTrait as _,
 };
-#[cfg(feature = "flutter")]
 use smithay::reexports::rustix::{fs::OFlags, io as rustix_io};
-#[cfg(feature = "flutter")]
+use smithay::utils::{Logical, Point};
 use tracing::{debug, warn};
 
-#[cfg(feature = "flutter")]
 use super::super::RuntimeState;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct CoalescedPointerMotion {
+    pub(super) delta: Point<f64, Logical>,
+    pub(super) delta_unaccel: Point<f64, Logical>,
+    pub(super) time: InputTime,
+}
 
 pub(super) enum InputBatchEvent {
     Input(InputEvent<LibinputInputBackend>),
+    PointerMotion(CoalescedPointerMotion),
     Complete,
 }
 
@@ -56,11 +60,94 @@ pub(super) struct InputBatchMetadata {
     pub(super) flush_clients: bool,
 }
 
+enum BatchCoalesced<T> {
+    Pointer(CoalescedPointerMotion),
+    Input(T),
+}
+
+struct MotionBatchCoalescer<D, T> {
+    pending_pointer: Option<(D, CoalescedPointerMotion)>,
+    pending_touch: Vec<(D, i32, T)>,
+}
+
+impl<D, T> Default for MotionBatchCoalescer<D, T> {
+    fn default() -> Self {
+        Self {
+            pending_pointer: None,
+            pending_touch: Vec::new(),
+        }
+    }
+}
+
+impl<D: PartialEq, T> MotionBatchCoalescer<D, T> {
+    fn push_pointer(
+        &mut self,
+        device: D,
+        motion: CoalescedPointerMotion,
+        emit: &mut impl FnMut(BatchCoalesced<T>),
+    ) {
+        self.flush_touch(emit);
+        match self.pending_pointer.as_mut() {
+            Some((pending_device, pending_motion)) if *pending_device == device => {
+                pending_motion.delta.x += motion.delta.x;
+                pending_motion.delta.y += motion.delta.y;
+                pending_motion.delta_unaccel.x += motion.delta_unaccel.x;
+                pending_motion.delta_unaccel.y += motion.delta_unaccel.y;
+                pending_motion.time = motion.time;
+            }
+            _ => {
+                if let Some((_, previous)) = self.pending_pointer.replace((device, motion)) {
+                    emit(BatchCoalesced::Pointer(previous));
+                }
+            }
+        }
+    }
+
+    fn push_touch(
+        &mut self,
+        device: D,
+        slot: i32,
+        event: T,
+        emit: &mut impl FnMut(BatchCoalesced<T>),
+    ) {
+        self.flush_pointer(emit);
+        if let Some((_, _, existing)) = self
+            .pending_touch
+            .iter_mut()
+            .find(|(existing_device, existing_slot, _)| {
+                *existing_device == device && *existing_slot == slot
+            })
+        {
+            *existing = event;
+        } else {
+            self.pending_touch.push((device, slot, event));
+        }
+    }
+
+    fn flush_pointer(&mut self, emit: &mut impl FnMut(BatchCoalesced<T>)) {
+        if let Some((_, motion)) = self.pending_pointer.take() {
+            emit(BatchCoalesced::Pointer(motion));
+        }
+    }
+
+    fn flush_touch(&mut self, emit: &mut impl FnMut(BatchCoalesced<T>)) {
+        for (_, _, event) in self.pending_touch.drain(..) {
+            emit(BatchCoalesced::Input(event));
+        }
+    }
+
+    fn flush(&mut self, emit: &mut impl FnMut(BatchCoalesced<T>)) {
+        self.flush_pointer(emit);
+        self.flush_touch(emit);
+    }
+}
+
 pub(super) struct LibinputBatchSource {
     inner: LibinputInputBackend,
     context: Libinput,
     /// The turn for device events queued with nothing to read.
     backlog: Option<Token>,
+    coalescer: MotionBatchCoalescer<libinput::Device, InputEvent<LibinputInputBackend>>,
 }
 
 impl LibinputBatchSource {
@@ -69,6 +156,7 @@ impl LibinputBatchSource {
             inner: LibinputInputBackend::new(context.clone()),
             context,
             backlog: None,
+            coalescer: MotionBatchCoalescer::default(),
         }
     }
 
@@ -123,10 +211,45 @@ impl EventSource for LibinputBatchSource {
             });
             PostAction::Continue
         } else {
-            self.inner.process_events(readiness, token, |event, _| {
+            let coalescer = &mut self.coalescer;
+            let mut deliver = |coalesced: BatchCoalesced<InputEvent<LibinputInputBackend>>| match coalesced {
+                BatchCoalesced::Pointer(motion) => {
+                    callback(InputBatchEvent::PointerMotion(motion), &mut metadata);
+                }
+                BatchCoalesced::Input(event) => {
+                    callback(InputBatchEvent::Input(event), &mut metadata);
+                }
+            };
+            let action = self.inner.process_events(readiness, token, |event, _| {
                 dispatched = true;
-                callback(InputBatchEvent::Input(event), &mut metadata);
-            })?
+                match event {
+                    InputEvent::PointerMotion { event } => {
+                        let device = InputEventTrait::device(&event);
+                        let motion = CoalescedPointerMotion {
+                            delta: event.delta(),
+                            delta_unaccel: event.delta_unaccel(),
+                            time: InputEventTrait::time(&event),
+                        };
+                        coalescer.push_pointer(device, motion, &mut deliver);
+                    }
+                    InputEvent::TouchMotion { event } => {
+                        let device = InputEventTrait::device(&event);
+                        let slot = i32::from(event.slot());
+                        coalescer.push_touch(
+                            device,
+                            slot,
+                            InputEvent::TouchMotion { event },
+                            &mut deliver,
+                        );
+                    }
+                    other => {
+                        coalescer.flush(&mut deliver);
+                        deliver(BatchCoalesced::Input(other));
+                    }
+                }
+            })?;
+            coalescer.flush(&mut deliver);
+            action
         };
         if dispatched {
             callback(InputBatchEvent::Complete, &mut metadata);
@@ -167,22 +290,16 @@ impl EventSource for LibinputBatchSource {
     }
 }
 
-#[cfg(feature = "flutter")]
 const JOYSTICK_EVENT_BYTES: usize = 8;
-#[cfg(feature = "flutter")]
 const JOYSTICK_AXIS_ACTIVITY_THRESHOLD: i32 = 512;
-#[cfg(feature = "flutter")]
 const JS_EVENT_BUTTON: u8 = 0x01;
-#[cfg(feature = "flutter")]
 const JS_EVENT_AXIS: u8 = 0x02;
-#[cfg(feature = "flutter")]
 const JS_EVENT_INIT: u8 = 0x80;
 
 /// libinput deliberately excludes gamepads. Keep a read-only watch on Linux's
 /// joystick character devices so gamepad buttons and meaningful axis motion
 /// participate in the same compositor-owned idle clock. `input_hotplug` runs
 /// the returned scan.
-#[cfg(feature = "flutter")]
 pub(super) fn joystick_scan(
     handle: &LoopHandle<'static, RuntimeState>,
     session: LibSeatSession,
@@ -192,7 +309,6 @@ pub(super) fn joystick_scan(
     Box::new(move || scan_joysticks(&handle, &session, &watched))
 }
 
-#[cfg(feature = "flutter")]
 fn scan_joysticks(
     handle: &LoopHandle<'static, RuntimeState>,
     session: &LibSeatSession,
@@ -219,7 +335,6 @@ fn scan_joysticks(
     }
 }
 
-#[cfg(feature = "flutter")]
 fn watch_joystick(
     handle: &LoopHandle<'static, RuntimeState>,
     mut session: LibSeatSession,
@@ -268,7 +383,6 @@ fn watch_joystick(
     Ok(())
 }
 
-#[cfg(feature = "flutter")]
 struct SeatJoystickFd {
     fd: Option<OwnedFd>,
     session: LibSeatSession,
@@ -277,7 +391,6 @@ struct SeatJoystickFd {
     axes: RefCell<JoystickAxes>,
 }
 
-#[cfg(feature = "flutter")]
 impl AsFd for SeatJoystickFd {
     fn as_fd(&self) -> BorrowedFd<'_> {
         self.fd
@@ -287,7 +400,6 @@ impl AsFd for SeatJoystickFd {
     }
 }
 
-#[cfg(feature = "flutter")]
 impl Drop for SeatJoystickFd {
     fn drop(&mut self) {
         self.watched.borrow_mut().remove(&self.path);
@@ -299,13 +411,11 @@ impl Drop for SeatJoystickFd {
     }
 }
 
-#[cfg(feature = "flutter")]
 struct JoystickAxes {
     values: [i16; 256],
     known: [bool; 256],
 }
 
-#[cfg(feature = "flutter")]
 impl Default for JoystickAxes {
     fn default() -> Self {
         Self {
@@ -315,7 +425,6 @@ impl Default for JoystickAxes {
     }
 }
 
-#[cfg(feature = "flutter")]
 fn joystick_events_have_activity(bytes: &[u8], axes: &mut JoystickAxes) -> bool {
     let mut activity = false;
     for event in bytes.as_chunks::<JOYSTICK_EVENT_BYTES>().0 {
@@ -344,4 +453,88 @@ fn joystick_events_have_activity(bytes: &[u8], axes: &mut JoystickAxes) -> bool 
         }
     }
     activity
+}
+
+#[cfg(test)]
+mod batch_coalescer_tests {
+    use super::*;
+
+    fn motion(dx: f64, dy: f64, ux: f64, uy: f64, micros: u64) -> CoalescedPointerMotion {
+        CoalescedPointerMotion {
+            delta: Point::from((dx, dy)),
+            delta_unaccel: Point::from((ux, uy)),
+            time: InputTime::from_micros(micros),
+        }
+    }
+
+    #[derive(Debug, PartialEq)]
+    enum Emitted {
+        Pointer(CoalescedPointerMotion),
+        Touch(&'static str),
+        Marker(&'static str),
+    }
+
+    #[test]
+    fn adjacent_same_device_pointer_motion_coalesces_deltas_and_latest_time() {
+        let mut coalescer = MotionBatchCoalescer::<u32, &'static str>::default();
+        let mut out = Vec::new();
+        let mut emit = |ev| match ev {
+            BatchCoalesced::Pointer(m) => out.push(Emitted::Pointer(m)),
+            BatchCoalesced::Input(t) => out.push(Emitted::Touch(t)),
+        };
+
+        coalescer.push_pointer(1, motion(1.5, -2.0, 2.0, -3.0, 100), &mut emit);
+        coalescer.push_pointer(1, motion(2.5, 5.0, 3.0, 7.0, 250), &mut emit);
+        coalescer.push_pointer(2, motion(-1.0, 4.0, -1.0, 4.0, 300), &mut emit);
+        coalescer.flush(&mut emit);
+
+        assert_eq!(
+            out,
+            vec![
+                Emitted::Pointer(motion(4.0, 3.0, 5.0, 4.0, 250)),
+                Emitted::Pointer(motion(-1.0, 4.0, -1.0, 4.0, 300)),
+            ]
+        );
+    }
+
+    #[test]
+    fn non_motion_events_flush_pointer_and_touch_without_reordering() {
+        let mut coalescer = MotionBatchCoalescer::<u32, &'static str>::default();
+        let mut out = Vec::new();
+        fn emit(out: &mut Vec<Emitted>, ev: BatchCoalesced<&'static str>) {
+            match ev {
+                BatchCoalesced::Pointer(m) => out.push(Emitted::Pointer(m)),
+                BatchCoalesced::Input(t) => out.push(Emitted::Touch(t)),
+            }
+        }
+
+        coalescer.push_pointer(1, motion(3.0, 1.0, 3.0, 1.0, 10), &mut |ev| {
+            emit(&mut out, ev)
+        });
+        coalescer.flush(&mut |ev| emit(&mut out, ev));
+        out.push(Emitted::Marker("button_down"));
+        coalescer.push_pointer(1, motion(2.0, 4.0, 2.0, 4.0, 20), &mut |ev| {
+            emit(&mut out, ev)
+        });
+        coalescer.push_touch(9, 0, "s0_a", &mut |ev| emit(&mut out, ev));
+        coalescer.push_touch(9, 1, "s1_a", &mut |ev| emit(&mut out, ev));
+        coalescer.push_touch(9, 0, "s0_b", &mut |ev| emit(&mut out, ev));
+        coalescer.flush(&mut |ev| emit(&mut out, ev));
+        out.push(Emitted::Marker("touch_frame"));
+        coalescer.push_touch(9, 0, "s0_c", &mut |ev| emit(&mut out, ev));
+        coalescer.flush(&mut |ev| emit(&mut out, ev));
+
+        assert_eq!(
+            out,
+            vec![
+                Emitted::Pointer(motion(3.0, 1.0, 3.0, 1.0, 10)),
+                Emitted::Marker("button_down"),
+                Emitted::Pointer(motion(2.0, 4.0, 2.0, 4.0, 20)),
+                Emitted::Touch("s0_b"),
+                Emitted::Touch("s1_a"),
+                Emitted::Marker("touch_frame"),
+                Emitted::Touch("s0_c"),
+            ]
+        );
+    }
 }

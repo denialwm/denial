@@ -597,11 +597,29 @@ impl ExternalTextureSlot {
         true
     }
 
+    pub(in crate::flutter_runtime) fn waiting_for_sample(&self) -> bool {
+        self.current.is_some() && !self.current_sampled && self.expects_sample
+    }
+
+    /// Marks `current` as sampled when its generation matches. Returns `true`
+    /// when an unsampled slot transitions to sampled while a queued successor
+    /// is waiting to advance on the next tick.
+    pub(in crate::flutter_runtime) fn mark_sampled(&mut self, generation: u64) -> bool {
+        if self
+            .current
+            .as_ref()
+            .is_some_and(|source| source.generation() == generation)
+        {
+            let was_unsampled = !self.current_sampled;
+            self.current_sampled = true;
+            return was_unsampled && self.queued.is_some();
+        }
+        false
+    }
+
     pub(in crate::flutter_runtime) fn advance(&mut self, output_interval: Duration) -> bool {
         self.output_interval = output_interval;
-        if self.queued.is_none()
-            || (self.current.is_some() && !self.current_sampled && self.expects_sample)
-        {
+        if self.queued.is_none() || self.waiting_for_sample() {
             return false;
         }
         self.promote();
@@ -715,6 +733,148 @@ impl ExternalTextureSlot {
     pub(in crate::flutter_runtime) fn has_queued(&self) -> bool {
         self.queued.is_some()
     }
+
+    /// Returns the matching source, presentation, and layer if this slot holds
+    /// the client surface behind a `Direct` frame (matched by `ScanoutLatch`
+    /// identity when present, otherwise by exact `Dmabuf` identity).
+    pub(in crate::flutter_runtime) fn match_direct_source(
+        &self,
+        dmabuf: &Dmabuf,
+        latch: Option<&Arc<denial_kms::client_release::ScanoutLatch>>,
+    ) -> Option<(
+        &ExternalTextureSource,
+        denial_flutter_engine::ExternalTexturePresentation,
+        Option<LayerPlacement>,
+    )> {
+        let candidates = [
+            (self.current.as_ref(), self.presentation, self.layer),
+            (
+                self.queued.as_ref(),
+                self.queued_presentation,
+                self.queued_layer,
+            ),
+            (
+                self.lookahead.as_ref(),
+                self.lookahead_presentation,
+                self.lookahead_layer,
+            ),
+        ];
+        for (source, presentation, layer) in candidates {
+            let Some(source) = source else {
+                continue;
+            };
+            let ExternalTextureSource::Dmabuf {
+                dmabuf: slot_dmabuf,
+                buffer_guard,
+                ..
+            } = source
+            else {
+                continue;
+            };
+            let matched = match latch {
+                Some(latch) => buffer_guard
+                    .as_ref()
+                    .and_then(ExternalBufferGuard::latch)
+                    .is_some_and(|slot_latch| Arc::ptr_eq(slot_latch, latch)),
+                None => slot_dmabuf == dmabuf,
+            };
+            if matched {
+                return Some((source, presentation, layer));
+            }
+        }
+        None
+    }
+
+    /// Peeks the next unsampled source that would become active on this tick
+    /// without mutating slot state.
+    pub(in crate::flutter_runtime) fn peek_bypass_source(
+        &self,
+    ) -> Option<(
+        &ExternalTextureSource,
+        denial_flutter_engine::ExternalTexturePresentation,
+        Option<LayerPlacement>,
+        bool,
+    )> {
+        if self.queued.is_some() && !self.waiting_for_sample() {
+            Some((
+                self.queued.as_ref().expect("checked queued source"),
+                self.queued_presentation,
+                self.queued_layer,
+                true,
+            ))
+        } else if self.current.is_some() && !self.current_sampled {
+            Some((
+                self.current.as_ref().expect("checked current source"),
+                self.presentation,
+                self.layer,
+                false,
+            ))
+        } else {
+            None
+        }
+    }
+
+    /// Validates the next pending frame against `baseline`, advances the slot
+    /// if needed, marks it sampled, and returns the candidate plus whether a
+    /// further queued successor still waits for the following output tick.
+    /// Leaves the slot completely untouched if any check fails.
+    pub(in crate::flutter_runtime) fn try_consume_bypass(
+        &mut self,
+        baseline: &DirectBypassBaseline,
+        output_interval: Duration,
+    ) -> Option<(DirectBypassCandidate, bool)> {
+        let (expected_revision, needs_advance) = {
+            let (source, presentation, layer, needs_advance) = self.peek_bypass_source()?;
+            let ExternalTextureSource::Dmabuf {
+                dmabuf,
+                buffer_guard: Some(guard),
+                revision,
+                color,
+                opaque,
+                ..
+            } = source
+            else {
+                return None;
+            };
+            if guard.owned_native().is_some()
+                || dmabuf.y_inverted()
+                || AllocatorBuffer::format(dmabuf) != baseline.format
+                || (dmabuf.width(), dmabuf.height()) != baseline.size
+                || presentation != baseline.presentation
+                || layer != baseline.layer
+                || *color != baseline.color
+                || *opaque != baseline.opaque
+            {
+                return None;
+            }
+            (*revision, needs_advance)
+        };
+        if needs_advance {
+            let advanced = self.advance(output_interval);
+            debug_assert!(advanced, "peeked queued bypass source failed to advance");
+        }
+        let Some(ExternalTextureSource::Dmabuf {
+            dmabuf,
+            buffer_guard: Some(guard),
+            revision,
+            feedback,
+            ..
+        }) = self.current.as_ref()
+        else {
+            return None;
+        };
+        if *revision != expected_revision {
+            return None;
+        }
+        let candidate = DirectBypassCandidate {
+            dmabuf: dmabuf.clone(),
+            guard: guard.clone(),
+            feedback: feedback.clone(),
+        };
+        let woke_queued = self.mark_sampled(expected_revision);
+        let more_queued = woke_queued || (self.has_queued() && !self.waiting_for_sample());
+        Some((candidate, more_queued))
+    }
 }
 
 pub(in crate::flutter_runtime) struct SampledBufferHold {
@@ -814,38 +974,29 @@ impl FlutterProducerState {
 /// will enqueue the real raster task.
 pub(in crate::flutter_runtime) struct ProducerArbiter {
     state: AtomicU8,
-    requested_at: Mutex<Option<Instant>>,
 }
 
 impl ProducerArbiter {
     pub(in crate::flutter_runtime) fn new() -> Self {
         Self {
             state: AtomicU8::new(FlutterProducerState::Idle.as_u8()),
-            requested_at: Mutex::new(None),
         }
     }
 
-    pub(in crate::flutter_runtime) fn try_request(&self, now: Instant) -> bool {
-        if self
-            .state
+    pub(in crate::flutter_runtime) fn try_request(&self) -> bool {
+        self.state
             .compare_exchange(
                 FlutterProducerState::Idle.as_u8(),
                 FlutterProducerState::Requested.as_u8(),
                 Ordering::AcqRel,
                 Ordering::Acquire,
             )
-            .is_err()
-        {
-            return false;
-        }
-        *lock(&self.requested_at) = Some(now);
-        true
+            .is_ok()
     }
 
     pub(in crate::flutter_runtime) fn cancel_request(&self) {
         self.state
             .store(FlutterProducerState::Idle.as_u8(), Ordering::Release);
-        lock(&self.requested_at).take();
     }
 
     pub(in crate::flutter_runtime) fn begin_raster(&self) -> bool {
@@ -870,7 +1021,6 @@ impl ProducerArbiter {
                 )
                 .is_ok()
             {
-                lock(&self.requested_at).take();
                 return true;
             }
         }
@@ -879,16 +1029,13 @@ impl ProducerArbiter {
     pub(in crate::flutter_runtime) fn begin_present(&self) {
         self.state
             .store(FlutterProducerState::Preparing.as_u8(), Ordering::Release);
-        lock(&self.requested_at).take();
     }
 
     pub(in crate::flutter_runtime) fn finish(&self) -> FlutterProducerState {
-        let previous = FlutterProducerState::from_u8(
+        FlutterProducerState::from_u8(
             self.state
                 .swap(FlutterProducerState::Idle.as_u8(), Ordering::AcqRel),
-        );
-        lock(&self.requested_at).take();
-        previous
+        )
     }
 }
 
@@ -1294,6 +1441,44 @@ mod cache_retirement_tests {
     }
 
     #[test]
+    fn unsampled_slot_waits_for_sample_and_wakes_when_sampled_with_queued_frame() {
+        let interval = Duration::from_millis(16);
+        let start = Instant::now();
+        let source = |revision| {
+            ExternalTextureSource::Shm(
+                ShmTextureFrame::new_owned(1, 1, revision, vec![0, 0, 0, 255]).unwrap(),
+            )
+        };
+        let mut slot = ExternalTextureSlot::default();
+        slot.queue(source(1), true, None, None, None, start);
+        slot.queue(source(2), true, None, None, None, start + interval);
+
+        // Current frame 1 has not been sampled yet: advance refuses to promote
+        // and reports waiting_for_sample so hidden textures do not re-dirty
+        // outputs on every tick.
+        assert!(!slot.advance(interval));
+        assert!(slot.has_queued());
+        assert!(slot.waiting_for_sample());
+
+        // Stale generation does not wake or unlock promotion.
+        assert!(!slot.mark_sampled(99));
+        assert!(slot.waiting_for_sample());
+
+        // Sampling the current generation unlocks the queued successor once.
+        assert!(slot.mark_sampled(1));
+        assert!(!slot.waiting_for_sample());
+        assert!(!slot.mark_sampled(1));
+
+        // The next tick promotes generation 2 and empties the queue.
+        assert!(slot.advance(interval));
+        assert_eq!(
+            slot.current.as_ref().map(ExternalTextureSource::generation),
+            Some(2)
+        );
+        assert!(!slot.has_queued());
+    }
+
+    #[test]
     fn owned_snapshot_survives_cache_eviction_retirement_and_reader_fence() {
         let frame = ShmTextureFrame::new_owned(1, 1, 9, vec![1, 2, 3, 4]).unwrap();
         let storage = Arc::downgrade(&frame.rgba);
@@ -1462,5 +1647,187 @@ mod cache_retirement_tests {
         cache.insert((3, 1), 10);
         assert_eq!(cache.insert((4, 1), 11), Some(3));
         assert_eq!(cache.entries.len(), 5);
+    }
+
+    #[test]
+    fn direct_bypass_consumes_compatible_dmabuf_and_tracks_sampled_and_guards() {
+        use smithay::backend::allocator::dmabuf::DmabufFlags;
+
+        let make_dmabuf = |w: u32, h: u32, fourcc: Fourcc, modifier: Modifier, flags: DmabufFlags| {
+            let mut builder = Dmabuf::builder((w as i32, h as i32), fourcc, modifier, flags);
+            let fd: OwnedFd = std::fs::File::open("/dev/null").unwrap().into();
+            assert!(builder.add_plane(fd, 0, w * 4));
+            builder.build().unwrap()
+        };
+        let make_source = |dmabuf: Dmabuf,
+                           revision: u64,
+                           color: Option<Arc<crate::color_space::SurfaceColor>>,
+                           opaque: bool| {
+            let shm = ShmTextureFrame::new_owned(1, 1, revision, vec![0, 0, 0, 255]).unwrap();
+            let guard_ref = Arc::downgrade(&shm.rgba);
+            let source = ExternalTextureSource::Dmabuf {
+                dmabuf,
+                buffer_guard: Some(ExternalBufferGuard::OwnedShm { frame: shm }),
+                revision,
+                feedback: None,
+                color,
+                opaque,
+            };
+            (source, guard_ref)
+        };
+
+        let now = Instant::now();
+        let interval = Duration::from_millis(16);
+        let mut slot = ExternalTextureSlot::default();
+        let dmabuf1 = make_dmabuf(64, 64, Fourcc::Argb8888, Modifier::Linear, DmabufFlags::empty());
+        let (src1, guard1_weak) = make_source(dmabuf1.clone(), 1, None, true);
+        assert!(slot.queue(src1, true, None, None, None, now));
+        assert!(!slot.current_sampled);
+        assert!(slot.match_direct_source(&dmabuf1, None).is_some());
+        // Mark initial Flutter-rendered direct frame as sampled.
+        assert!(!slot.mark_sampled(1));
+        assert!(slot.current_sampled);
+
+        let baseline = DirectBypassBaseline {
+            texture_id: 7,
+            merged_texture_id: None,
+            metadata_revision: 3,
+            format: AllocatorBuffer::format(&dmabuf1),
+            size: (64, 64),
+            presentation: denial_flutter_engine::ExternalTexturePresentation::default(),
+            layer: None,
+            color: None,
+            opaque: true,
+            desktop_lut_generation: crate::output_color::desktop_lut_generation(),
+            desktop_look_present: crate::output_color::desktop_look_present(),
+            correction_enabled: crate::output_color::correction_enabled(),
+            hdr_generation: crate::output_color::hdr_generation(),
+            scene_encoding: crate::output_color::scene_encoding(),
+        };
+
+        // Nothing queued and current already sampled -> not eligible.
+        assert!(slot.try_consume_bypass(&baseline, interval).is_none());
+
+        // Queue a compatible successor DMA-BUF and a lookahead successor.
+        let dmabuf2 = make_dmabuf(64, 64, Fourcc::Argb8888, Modifier::Linear, DmabufFlags::empty());
+        let dmabuf3 = make_dmabuf(64, 64, Fourcc::Argb8888, Modifier::Linear, DmabufFlags::empty());
+        let (src2, guard2_weak) = make_source(dmabuf2.clone(), 2, None, true);
+        let (src3, _guard3_weak) = make_source(dmabuf3.clone(), 3, None, true);
+        assert!(slot.queue(src2, true, None, None, None, now + interval));
+        assert!(slot.queue(src3, true, None, None, None, now + interval * 2));
+
+        // First bypass advances src2 -> current, releases src1's slot ref,
+        // marks current_sampled = true, and reports more_queued = true for src3.
+        let (candidate2, more_queued) = slot
+            .try_consume_bypass(&baseline, interval)
+            .expect("compatible dmabuf must bypass");
+        assert_eq!(candidate2.dmabuf, dmabuf2);
+        assert!(slot.current_sampled);
+        assert!(more_queued);
+        // src1 was replaced by src2 in slot.current and had no external hold.
+        assert!(guard1_weak.upgrade().is_none());
+        // src2's guard stays alive while both slot.current and candidate2 hold it.
+        assert!(guard2_weak.upgrade().is_some());
+
+        // Second bypass advances src3 -> current; src2 stays alive ONLY via
+        // candidate2 (mirroring KMS scanning_direct holding the buffer until flip).
+        let (candidate3, more_queued) = slot
+            .try_consume_bypass(&baseline, interval)
+            .expect("lookahead dmabuf must bypass");
+        assert_eq!(candidate3.dmabuf, dmabuf3);
+        assert!(slot.current_sampled);
+        assert!(!more_queued);
+        assert!(guard2_weak.upgrade().is_some());
+        // Dropping candidate2 (as handle_completions replaces scanning_direct)
+        // releases src2's buffer guard cleanly without leaking.
+        drop(candidate2);
+        assert!(guard2_weak.upgrade().is_none());
+        drop(candidate3);
+
+        // Format mismatch -> fallback without mutating queued state.
+        let wrong_fourcc = make_dmabuf(64, 64, Fourcc::Xrgb8888, Modifier::Linear, DmabufFlags::empty());
+        let (bad_fmt, _) = make_source(wrong_fourcc, 4, None, true);
+        assert!(slot.queue(bad_fmt, true, None, None, None, now + interval * 3));
+        assert!(slot.try_consume_bypass(&baseline, interval).is_none());
+        assert!(slot.has_queued());
+        assert!(slot.current_sampled);
+
+        // Size mismatch -> fallback.
+        let mut slot_size = ExternalTextureSlot::default();
+        let (s1, _) = make_source(dmabuf1.clone(), 1, None, true);
+        assert!(slot_size.queue(s1, true, None, None, None, now));
+        slot_size.mark_sampled(1);
+        let wrong_size = make_dmabuf(128, 64, Fourcc::Argb8888, Modifier::Linear, DmabufFlags::empty());
+        let (s2, _) = make_source(wrong_size, 2, None, true);
+        assert!(slot_size.queue(s2, true, None, None, None, now + interval));
+        assert!(slot_size.try_consume_bypass(&baseline, interval).is_none());
+
+        // Modifier mismatch -> fallback.
+        let mut slot_mod = ExternalTextureSlot::default();
+        let (m1, _) = make_source(dmabuf1.clone(), 1, None, true);
+        assert!(slot_mod.queue(m1, true, None, None, None, now));
+        slot_mod.mark_sampled(1);
+        let wrong_mod = make_dmabuf(64, 64, Fourcc::Argb8888, Modifier::Invalid, DmabufFlags::empty());
+        let (m2, _) = make_source(wrong_mod, 2, None, true);
+        assert!(slot_mod.queue(m2, true, None, None, None, now + interval));
+        assert!(slot_mod.try_consume_bypass(&baseline, interval).is_none());
+
+        // Y-inverted buffer -> fallback.
+        let mut slot_inv = ExternalTextureSlot::default();
+        let (i1, _) = make_source(dmabuf1.clone(), 1, None, true);
+        assert!(slot_inv.queue(i1, true, None, None, None, now));
+        slot_inv.mark_sampled(1);
+        let inverted = make_dmabuf(64, 64, Fourcc::Argb8888, Modifier::Linear, DmabufFlags::Y_INVERT);
+        let (i2, _) = make_source(inverted, 2, None, true);
+        assert!(slot_inv.queue(i2, true, None, None, None, now + interval));
+        assert!(slot_inv.try_consume_bypass(&baseline, interval).is_none());
+
+        // Color space change -> fallback.
+        let mut slot_color = ExternalTextureSlot::default();
+        let (c1, _) = make_source(dmabuf1.clone(), 1, None, true);
+        assert!(slot_color.queue(c1, true, None, None, None, now));
+        slot_color.mark_sampled(1);
+        let ycbcr_color = Some(Arc::new(crate::color_space::SurfaceColor {
+            description: None,
+            alpha: Default::default(),
+            ycbcr: Some((2, 2)),
+        }));
+        let (c2, _) = make_source(dmabuf2.clone(), 2, ycbcr_color, true);
+        assert!(slot_color.queue(c2, true, None, None, None, now + interval));
+        assert!(slot_color.try_consume_bypass(&baseline, interval).is_none());
+
+        // Opaque flag change -> fallback.
+        let mut slot_opaque = ExternalTextureSlot::default();
+        let (o1, _) = make_source(dmabuf1.clone(), 1, None, true);
+        assert!(slot_opaque.queue(o1, true, None, None, None, now));
+        slot_opaque.mark_sampled(1);
+        let (o2, _) = make_source(dmabuf2.clone(), 2, None, false);
+        assert!(slot_opaque.queue(o2, true, None, None, None, now + interval));
+        assert!(slot_opaque.try_consume_bypass(&baseline, interval).is_none());
+
+        // Presentation/transform/crop change -> fallback.
+        let mut slot_pres = ExternalTextureSlot::default();
+        let (p1, _) = make_source(dmabuf1.clone(), 1, None, true);
+        assert!(slot_pres.queue(p1, true, None, None, None, now));
+        slot_pres.mark_sampled(1);
+        let (p2, _) = make_source(dmabuf2, 2, None, true);
+        let changed_presentation = denial_flutter_engine::ExternalTexturePresentation {
+            width: 64.0,
+            height: 64.0,
+            source: [0.0, 0.0, 32.0, 32.0],
+            destination: [0.0, 0.0, 64.0, 64.0],
+            ..Default::default()
+        };
+        assert!(slot_pres.queue(p2, true, Some(changed_presentation), None, None, now + interval));
+        assert!(slot_pres.try_consume_bypass(&baseline, interval).is_none());
+
+        // SHM buffer -> fallback.
+        let mut slot_shm = ExternalTextureSlot::default();
+        let (h1, _) = make_source(dmabuf1, 1, None, true);
+        assert!(slot_shm.queue(h1, true, None, None, None, now));
+        slot_shm.mark_sampled(1);
+        let shm2 = ShmTextureFrame::new_owned(64, 64, 2, vec![0; 64 * 64 * 4]).unwrap();
+        assert!(slot_shm.queue(ExternalTextureSource::Shm(shm2), true, None, None, None, now + interval));
+        assert!(slot_shm.try_consume_bypass(&baseline, interval).is_none());
     }
 }

@@ -42,6 +42,9 @@ class _AmbientHidden extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    if (opacity == kAlwaysCompleteAnimation) {
+      return child;
+    }
     return FadeSnapshot(
       opacity: opacity,
       child: Stack(fit: StackFit.expand, children: [child]),
@@ -150,7 +153,12 @@ class _LockScreenPaneState extends ConsumerState<_LockScreenPane>
   bool? _fingerprintOffered;
 
   /// The opacity of everything the always-on picture leaves out.
-  late Animation<double> _ambientHidden = ReverseAnimation(widget.ambient);
+  late Animation<double> _ambientHidden = _resolveAmbientHidden(widget.ambient);
+
+  static Animation<double> _resolveAmbientHidden(Animation<double> ambient) =>
+      ambient == kAlwaysDismissedAnimation
+      ? kAlwaysCompleteAnimation
+      : ReverseAnimation(ambient);
 
   @override
   void initState() {
@@ -165,7 +173,7 @@ class _LockScreenPaneState extends ConsumerState<_LockScreenPane>
     if (oldWidget.ambient != widget.ambient) {
       oldWidget.ambient.removeStatusListener(_ambientStatusChanged);
       widget.ambient.addStatusListener(_ambientStatusChanged);
-      _ambientHidden = ReverseAnimation(widget.ambient);
+      _ambientHidden = _resolveAmbientHidden(widget.ambient);
     }
   }
 
@@ -347,19 +355,6 @@ class _LockScreenPaneState extends ConsumerState<_LockScreenPane>
         });
       }
     }
-    final now = ref.watch(clockProvider).value ?? DateTime.now();
-    final power = ref.watch(effectivePowerStatusProvider);
-    final cpu = widget.desktop && lockSettings.showSystemStatus
-        ? ref.watch(cpuUsageProvider)
-        : LoadSeries.empty;
-    final gpus = widget.desktop && lockSettings.showSystemStatus
-        ? ref.watch(gpuUsageProvider)
-        : const <GpuLoad>[];
-    final clock = HomeClockInfo.fromShell(
-      now: now,
-      locale: ref.watch(clockLocaleProvider),
-      power: power,
-    );
 
     return LayoutBuilder(
       builder: (context, constraints) {
@@ -425,8 +420,7 @@ class _LockScreenPaneState extends ConsumerState<_LockScreenPane>
                   children: [
                     _AmbientHidden(
                       opacity: clockAmbient,
-                      child: _LockClockBlock(
-                        clock: clock,
+                      child: _LiveLockClockBlock(
                         desktop: widget.desktop,
                         scale: widget.desktop
                             ? lockSettings.clockScale
@@ -469,12 +463,7 @@ class _LockScreenPaneState extends ConsumerState<_LockScreenPane>
               if (lockSettings.showSystemStatus)
                 _AmbientHidden(
                   opacity: _ambientHidden,
-                  child: _LockStatusIcons(
-                    power: power,
-                    cpu: cpu,
-                    gpus: gpus,
-                    desktop: widget.desktop,
-                  ),
+                  child: _LiveLockStatusIcons(desktop: widget.desktop),
                 ),
               // The swipe pill stays put and fades as the face moves away.
               // The shell draws the fingerprint mark (FingerprintMark).
@@ -499,8 +488,7 @@ class _LockScreenPaneState extends ConsumerState<_LockScreenPane>
                     if (!widget.desktop) ...[
                       _AmbientHidden(
                         opacity: clockAmbient,
-                        child: _LockClockBlock(
-                          clock: clock,
+                        child: _LiveLockClockBlock(
                           desktop: false,
                           scale: face.scale,
                           showSystemStatus: lockSettings.showSystemStatus,
@@ -514,8 +502,7 @@ class _LockScreenPaneState extends ConsumerState<_LockScreenPane>
                       ),
                       _AmbientHidden(
                         opacity: _ambientHidden,
-                        child: _LockClockBlock(
-                          clock: clock,
+                        child: _LiveLockClockBlock(
                           desktop: false,
                           scale: face.scale,
                           showSystemStatus: lockSettings.showSystemStatus,
@@ -781,6 +768,111 @@ class _LockScreenPaneState extends ConsumerState<_LockScreenPane>
     if (progress >= 1.0) {
       _motion.stop();
     }
+  }
+}
+
+class _LiveLockClockBlock extends ConsumerWidget {
+  const _LiveLockClockBlock({
+    required this.desktop,
+    required this.scale,
+    required this.showSystemStatus,
+    this.caption,
+    this.block,
+    this.parts = const {
+      HomeClockPart.time,
+      HomeClockPart.date,
+      HomeClockPart.status,
+    },
+  });
+
+  static final DateTime _unusedTime = DateTime(2000);
+
+  final bool desktop;
+  final double scale;
+  final bool showSystemStatus;
+  final String? caption;
+  final Rect? block;
+  final Set<HomeClockPart> parts;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final needsClock =
+        parts.contains(HomeClockPart.time) ||
+        parts.contains(HomeClockPart.date);
+    final needsStatus =
+        showSystemStatus && parts.contains(HomeClockPart.status);
+    final now = needsClock
+        ? (ref.watch(clockProvider).value ?? DateTime.now())
+        : _unusedTime;
+    final locale = needsClock ? ref.watch(clockLocaleProvider) : '';
+    final power = needsStatus
+        ? ref.watch(
+            effectivePowerStatusProvider.select(HomePowerStatus.fromShell),
+          )
+        : HomePowerStatus.unknown;
+    return _LockClockBlock(
+      clock: HomeClockInfo(now: now, locale: locale, power: power),
+      desktop: desktop,
+      scale: scale,
+      showSystemStatus: showSystemStatus,
+      caption: caption,
+      block: block,
+      parts: parts,
+    );
+  }
+}
+
+class _LiveLockStatusIcons extends ConsumerWidget {
+  const _LiveLockStatusIcons({required this.desktop});
+
+  final bool desktop;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    if (desktop) {
+      final topPadding = MediaQuery.paddingOf(context).top;
+      return Positioned(
+        top: math.max(24.0, topPadding + 18.0),
+        right: 34,
+        child: const RepaintBoundary(child: _LiveDesktopLockStatusBar()),
+      );
+    }
+    final battery = ref.watch(batteryProvider);
+    return _LockStatusIcons(
+      power: ShellPowerStatus(
+        state: battery.charging
+            ? 'charging'
+            : battery.held
+            ? 'not charging'
+            : 'discharging',
+        capacity: battery.capacity,
+        fastCharge: false,
+        voocCharging: false,
+        ppsCharging: false,
+        pdCharging: false,
+        ppsPower: 0,
+        usbPower: 0,
+        thermalCpuDeciC: null,
+        thermalSvoocDeciC: null,
+        thermalPmicDeciC: null,
+        thermalExp2DeciC: null,
+      ),
+      cpu: LoadSeries.empty,
+      gpus: const <GpuLoad>[],
+      desktop: false,
+    );
+  }
+}
+
+class _LiveDesktopLockStatusBar extends ConsumerWidget {
+  const _LiveDesktopLockStatusBar();
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    return _DesktopLockStatusBar(
+      cpu: ref.watch(cpuUsageProvider),
+      gpus: ref.watch(gpuUsageProvider),
+    );
   }
 }
 

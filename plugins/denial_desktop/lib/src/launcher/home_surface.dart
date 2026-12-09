@@ -734,7 +734,6 @@ class _HomeSurfaceState extends ConsumerState<HomeSurface>
       onVerticalDragCancel: _verticalDragCancel,
       child: shown,
     );
-    final apps = contents.drawer ? this.grid?.apps : null;
     return Offstage(
       offstage: !widget.active,
       child: TickerMode(
@@ -756,10 +755,12 @@ class _HomeSurfaceState extends ConsumerState<HomeSurface>
                   content
                 else
                   FadeSnapshot(opacity: opacity, child: content),
-                if (apps != null && _geometry != null)
+                if (contents.drawer &&
+                    contents.slots != null &&
+                    _geometry != null)
                   HomeAppDrawer(
                     openness: _drawer,
-                    apps: apps,
+                    slots: contents.slots!,
                     columns: _geometry!.columns,
                     onLaunch: _launchFromDrawer,
                     onDrag: _moveDrawer,

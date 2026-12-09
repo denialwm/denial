@@ -9,8 +9,8 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TrySendError};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::Duration;
 
@@ -367,19 +367,7 @@ impl SystemCommandHandler {
         launch: PendingApplicationLaunch,
         activation_token: Option<&str>,
     ) -> Result<(), DispatchError> {
-        let session = self.session_environment()?;
-        let executable = launch.arguments[0].clone();
-        let pid = launch_application(
-            ApplicationLaunch {
-                arguments: &launch.arguments,
-                desktop_file_id: launch.desktop_file_id.as_deref(),
-                launch_request_id: launch.launch_request_id,
-                activation_token,
-            },
-            &session,
-        )?;
-        info!(pid, executable, "launched application from Flutter shell");
-        Ok(())
+        self.dispatch_launch(launch, false, activation_token, "Flutter shell")
     }
 
     pub(super) fn start_startup_application(
@@ -389,15 +377,14 @@ impl SystemCommandHandler {
     ) -> io::Result<()> {
         // Only copy launch context. The worker must not borrow Flutter or its
         // event loop while Xwayland is waiting for that loop to dispatch.
-        let launcher = Self::new(
-            self.wayland_display.clone(),
-            self.x11_display.clone(),
-            self.output_control_socket.clone(),
-        );
+        let launcher = self.clone_launch_context();
+        let launch = PendingApplicationLaunch {
+            arguments,
+            desktop_file_id: Some(desktop_file_id.to_owned()),
+            launch_request_id: None,
+        };
         dispatch_startup_launch(move || {
-            if let Err(error) =
-                launcher.start_shortcut_application(arguments, false, Some(desktop_file_id), None)
-            {
+            if let Err(error) = launcher.run_launch(launch, true, None, "startup") {
                 warn!(%error, desktop_file_id, "could not launch startup application");
             }
         })
@@ -405,30 +392,76 @@ impl SystemCommandHandler {
 
     pub(super) fn start_shortcut_application(
         &self,
-        mut arguments: Vec<String>,
+        arguments: Vec<String>,
         shell: bool,
         desktop_file_id: Option<&str>,
         activation_token: Option<&str>,
     ) -> Result<(), DispatchError> {
-        let session = self.session_environment()?;
-        if !shell {
-            expand_shortcut_program_home(&mut arguments[0]);
+        let launch = PendingApplicationLaunch {
+            arguments,
+            desktop_file_id: desktop_file_id.map(str::to_owned),
+            launch_request_id: None,
+        };
+        self.dispatch_launch(launch, !shell, activation_token, "shortcut")
+    }
+
+    fn dispatch_launch(
+        &self,
+        launch: PendingApplicationLaunch,
+        expand_home: bool,
+        activation_token: Option<&str>,
+        source: &'static str,
+    ) -> Result<(), DispatchError> {
+        if self.wayland_display.is_none() {
+            return Err(DispatchError::WaylandUnavailable);
         }
-        let executable = arguments[0].clone();
+        let launcher = self.clone_launch_context();
+        let activation_token = activation_token.map(str::to_owned);
+        dispatch_application_launch(move || {
+            if let Err(error) =
+                launcher.run_launch(launch, expand_home, activation_token.as_deref(), source)
+            {
+                warn!(%error, source, "could not launch application");
+            }
+        })
+    }
+
+    fn run_launch(
+        &self,
+        mut launch: PendingApplicationLaunch,
+        expand_home: bool,
+        activation_token: Option<&str>,
+        source: &'static str,
+    ) -> Result<(), DispatchError> {
+        let session = self.session_environment()?;
+        if expand_home {
+            expand_shortcut_program_home(&mut launch.arguments[0]);
+        }
         let pid = launch_application(
             ApplicationLaunch {
-                arguments: &arguments,
-                desktop_file_id,
-                launch_request_id: None,
+                arguments: &launch.arguments,
+                desktop_file_id: launch.desktop_file_id.as_deref(),
+                launch_request_id: launch.launch_request_id,
                 activation_token,
             },
             &session,
         )?;
         info!(
             pid,
-            executable, shell, desktop_file_id, "launched command from shortcut"
+            executable = launch.arguments[0].as_str(),
+            desktop_file_id = launch.desktop_file_id.as_deref(),
+            source,
+            "launched application"
         );
         Ok(())
+    }
+
+    fn clone_launch_context(&self) -> Self {
+        Self::new(
+            self.wayland_display.clone(),
+            self.x11_display.clone(),
+            self.output_control_socket.clone(),
+        )
     }
 
     fn session_environment(&self) -> Result<SessionEnvironment<'_>, DispatchError> {
@@ -639,6 +672,39 @@ fn decode(packet: &[u8]) -> Result<Request, DecodeError> {
             })
         }
         command => Err(DecodeError::UnsupportedCommand(command)),
+    }
+}
+
+/// Offloads interactive app launches (settings I/O, Xwayland XIM query, and
+/// `fork`/`exec`) off the realtime compositor thread so launching an app never
+/// stalls the first frames of its open animation.
+fn dispatch_application_launch(
+    launch: impl FnOnce() + Send + 'static,
+) -> Result<(), DispatchError> {
+    static LAUNCHER: OnceLock<SyncSender<Box<dyn FnOnce() + Send + 'static>>> = OnceLock::new();
+    let sender = if let Some(sender) = LAUNCHER.get() {
+        sender
+    } else {
+        let (tx, rx) =
+            mpsc::sync_channel::<Box<dyn FnOnce() + Send + 'static>>(MAX_PENDING_APPLICATION_LAUNCHES);
+        thread::Builder::new()
+            .name("denial-app-launcher".into())
+            .spawn(move || {
+                crate::cpu_scheduling::normalize_current_worker("application launcher");
+                while let Ok(job) = rx.recv() {
+                    job();
+                }
+            })
+            .map_err(DispatchError::Spawn)?;
+        LAUNCHER.get_or_init(|| tx)
+    };
+    match sender.try_send(Box::new(launch)) {
+        Ok(()) => Ok(()),
+        Err(TrySendError::Full(_)) => Err(DispatchError::ApplicationQueueFull),
+        Err(TrySendError::Disconnected(_)) => Err(DispatchError::Spawn(io::Error::new(
+            io::ErrorKind::BrokenPipe,
+            "application launcher thread exited unexpectedly",
+        ))),
     }
 }
 

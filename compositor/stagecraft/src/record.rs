@@ -19,6 +19,176 @@ pub(super) const KIND_SLICE: u32 = 0;
 pub(super) const KIND_TEXTURE: u32 = 1;
 pub(super) const KIND_WINDOW: u32 = 2;
 
+/// Exact ray-crossing point-in-polygon test matching `clip_coverage.glsl`'s
+/// `pathCoverage` (half-open vertical span, nonzero or even-odd fill rule).
+fn point_in_path(edges: &[[f32; 4]], even_odd: bool, px: f32, py: f32) -> bool {
+    let mut winding = 0i32;
+    for &[x0, y0, x1, y1] in edges {
+        if (y0 <= py) != (y1 <= py) {
+            let up = y1 > y0;
+            let lhs = (py - y0) * (x1 - x0);
+            let rhs = (px - x0) * (y1 - y0);
+            if if up { lhs > rhs } else { lhs < rhs } {
+                winding += if up { 1 } else { -1 };
+            }
+        }
+    }
+    if even_odd {
+        (winding & 1) != 0
+    } else {
+        winding != 0
+    }
+}
+
+/// Exact Liang-Barsky test: true if closed segment `(x0, y0)-(x1, y1)` touches
+/// or intersects closed axis-aligned rectangle `[rx0, ry0, rx1, ry1]`.
+fn segment_intersects_aabb([x0, y0, x1, y1]: [f32; 4], [rx0, ry0, rx1, ry1]: [f32; 4]) -> bool {
+    if x0.max(x1) < rx0 || x0.min(x1) > rx1 || y0.max(y1) < ry0 || y0.min(y1) > ry1 {
+        return false;
+    }
+    let dx = x1 - x0;
+    let dy = y1 - y0;
+    let mut t0 = 0.0f32;
+    let mut t1 = 1.0f32;
+    for (p, q) in [
+        (-dx, x0 - rx0),
+        (dx, rx1 - x0),
+        (-dy, y0 - ry0),
+        (dy, ry1 - y0),
+    ] {
+        if p.abs() <= 1e-12 {
+            if q < 0.0 {
+                return false;
+            }
+        } else {
+            let r = q / p;
+            if p < 0.0 {
+                if r > t1 {
+                    return false;
+                }
+                if r > t0 {
+                    t0 = r;
+                }
+            } else {
+                if r < t0 {
+                    return false;
+                }
+                if r < t1 {
+                    t1 = r;
+                }
+            }
+        }
+    }
+    t0 <= t1
+}
+
+/// Computes a provably sound axis-aligned rectangle strictly inside a polygon
+/// (`edges`) with at least `pad` clearance from every polygon edge, using the
+/// Jordan Curve Theorem: no edge intersects the padded box and its center is
+/// inside the polygon, so every pixel inside the returned rectangle has
+/// `pathCoverage == 1.0` and `evalPathCoverage(aa=true) == 1.0`.
+///
+/// Requires `edges.len() >= 5` so trivial 4-edge box paths used by reference
+/// tests are left untouched while wavy reveal/liquid polygons (15-64 edges)
+/// expose their large flat interiors to zero-SSBO fast paths.
+pub(super) fn path_inscribed_interior(
+    bounds: [f32; 4],
+    edges: &[[f32; 4]],
+    even_odd: bool,
+    pad: f32,
+) -> Option<[f32; 4]> {
+    if edges.len() < 5 || edges.len() > 256 {
+        return None;
+    }
+    let [bx0, by0, bx1, by1] = bounds;
+    if bx1 - bx0 <= 2.0 * pad + 2.0 || by1 - by0 <= 2.0 * pad + 2.0 {
+        return None;
+    }
+
+    // Collect Y-intervals of all non-vertical edges; any gap between merged
+    // intervals is free of horizontal/wavy boundary segments.
+    // `edges.len() <= 256` is enforced above, so stack buffers avoid all heap
+    // allocation on every path clip.
+    let mut y_spans = [(0.0f32, 0.0f32); 256];
+    let mut y_len = 0usize;
+    for &[x0, y0, x1, y1] in edges {
+        if (x1 - x0).abs() > 1e-3 {
+            y_spans[y_len] = (y0.min(y1), y0.max(y1));
+            y_len += 1;
+        }
+    }
+    let y_spans = &mut y_spans[..y_len];
+    y_spans.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+
+    let mut best_y = (0.0f32, 0.0f32);
+    let mut cur_max = by0;
+    for &(s0, s1) in y_spans.iter() {
+        if s0 > cur_max && (s0 - cur_max) > (best_y.1 - best_y.0) {
+            best_y = (cur_max, s0);
+        }
+        cur_max = cur_max.max(s1);
+    }
+    if by1 > cur_max && (by1 - cur_max) > (best_y.1 - best_y.0) {
+        best_y = (cur_max, by1);
+    }
+    let (gy0, gy1) = best_y;
+    if gy1 - gy0 <= 2.0 * pad + 2.0 {
+        return None;
+    }
+
+    // Intersect all edges with the midpoint scanline of the widest Y-gap and
+    // pick the widest interior X-span.
+    let y_mid = 0.5 * (gy0 + gy1);
+    let mut xs = [0.0f32; 256];
+    let mut x_len = 0usize;
+    for &[x0, y0, x1, y1] in edges {
+        if (y0 <= y_mid) != (y1 <= y_mid) {
+            let x = x0 + (y_mid - y0) * (x1 - x0) / (y1 - y0);
+            xs[x_len] = x;
+            x_len += 1;
+        }
+    }
+    if x_len < 2 {
+        return None;
+    }
+    let xs = &mut xs[..x_len];
+    xs.sort_unstable_by(|a, b| a.total_cmp(b));
+
+    let mut best_x = (0.0f32, 0.0f32);
+    for pair in xs.windows(2) {
+        let (xa, xb) = (pair[0], pair[1]);
+        if xb - xa > best_x.1 - best_x.0 && point_in_path(edges, even_odd, 0.5 * (xa + xb), y_mid) {
+            best_x = (xa, xb);
+        }
+    }
+    let rx0 = best_x.0 + pad;
+    let ry0 = gy0 + pad;
+    let rx1 = best_x.1 - pad;
+    let ry1 = gy1 - pad;
+    if rx1 <= rx0 + 1.0 || ry1 <= ry0 + 1.0 {
+        return None;
+    }
+
+    // Soundness proof: verify no edge intersects the AA-expanded box and the
+    // center point is strictly inside the polygon.
+    let verify_margin = 0.6f32;
+    let verify = [
+        rx0 - verify_margin,
+        ry0 - verify_margin,
+        rx1 + verify_margin,
+        ry1 + verify_margin,
+    ];
+    for &e in edges {
+        if segment_intersects_aabb(e, verify) {
+            return None;
+        }
+    }
+    if !point_in_path(edges, even_odd, 0.5 * (rx0 + rx1), 0.5 * (ry0 + ry1)) {
+        return None;
+    }
+    Some([rx0, ry0, rx1, ry1])
+}
+
 /// One clip; std430 layout of `Clip` in `shaders/clip.glsl`. A frame's
 /// clips live in their own buffer, and each draw or glass record names its
 /// run of them with a `ClipSpan`.
@@ -34,6 +204,425 @@ pub(super) struct ClipRecord {
     /// A path clip: its first edge, edge count, 1 for even-odd, 1 for a
     /// path. Zeros for a rectangle.
     path: [u32; 4],
+}
+
+/// Inverts an axis-aligned upright or quarter-turn 2x3 affine transform
+/// (`[r0, r1]`) over `rect`, returning the preimage rectangle.
+pub(super) fn invert_axis_aligned_rect(
+    r0: [f32; 3],
+    r1: [f32; 3],
+    rect: [f32; 4],
+) -> Option<[f32; 4]> {
+    let (x0, x1, y0, y1) = if r0[1] == 0.0 && r1[0] == 0.0 {
+        if r0[0] == 0.0 || r1[1] == 0.0 {
+            return None;
+        }
+        (
+            (rect[0] - r0[2]) / r0[0],
+            (rect[2] - r0[2]) / r0[0],
+            (rect[1] - r1[2]) / r1[1],
+            (rect[3] - r1[2]) / r1[1],
+        )
+    } else if r0[0] == 0.0 && r1[1] == 0.0 {
+        if r0[1] == 0.0 || r1[0] == 0.0 {
+            return None;
+        }
+        (
+            (rect[1] - r1[2]) / r1[0],
+            (rect[3] - r1[2]) / r1[0],
+            (rect[0] - r0[2]) / r0[1],
+            (rect[2] - r0[2]) / r0[1],
+        )
+    } else {
+        return None;
+    };
+    Some([x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1)])
+}
+
+/// Linearly remaps `uv` from `quad` onto `sub`, leaving `uv` unchanged if
+/// `quad` is degenerate.
+pub(super) fn remap_uv(quad: [f32; 4], uv: [f32; 4], sub: [f32; 4]) -> [f32; 4] {
+    let qw = quad[2] - quad[0];
+    let qh = quad[3] - quad[1];
+    if qw > 0.0 && qh > 0.0 {
+        let du = (uv[2] - uv[0]) / qw;
+        let dv = (uv[3] - uv[1]) / qh;
+        [
+            uv[0] + (sub[0] - quad[0]) * du,
+            uv[1] + (sub[1] - quad[1]) * dv,
+            uv[0] + (sub[2] - quad[0]) * du,
+            uv[1] + (sub[3] - quad[1]) * dv,
+        ]
+    } else {
+        uv
+    }
+}
+
+/// Target-pixel to clip-space transform for an affine upright or quarter-turn
+/// clip (`ClipRecord::target_transform`).
+struct TargetClipTransform {
+    r0: [f32; 3],
+    r1: [f32; 3],
+}
+
+impl TargetClipTransform {
+    /// Maps clip-space rectangle `rect` to target-pixel bounds.
+    fn to_target(&self, rect: [f32; 4]) -> Option<[f32; 4]> {
+        if rect[2] <= rect[0] || rect[3] <= rect[1] {
+            return None;
+        }
+        invert_axis_aligned_rect(self.r0, self.r1, rect)
+    }
+
+    fn scale(&self) -> (f32, f32) {
+        (
+            self.r0[0].abs() + self.r0[1].abs(),
+            self.r1[0].abs() + self.r1[1].abs(),
+        )
+    }
+}
+
+impl ClipRecord {
+    pub(super) fn rect(rect: [f32; 4]) -> Self {
+        Self {
+            m0: [1.0, 0.0, 0.0, 0.0],
+            m1: [0.0, 1.0, 0.0, 0.0],
+            m2: [0.0, 0.0, 1.0, 0.0],
+            rect,
+            radii_top: [0.0; 4],
+            radii_bottom: [0.0; 4],
+            path: [0; 4],
+        }
+    }
+
+    pub(super) fn rrect(rect: [f32; 4], radii_top: [f32; 4], radii_bottom: [f32; 4]) -> Self {
+        let r = Rect {
+            left: rect[0],
+            top: rect[1],
+            right: rect[2],
+            bottom: rect[3],
+        };
+        let [ul, ur, lr, ll] = fitted_radii(
+            &r,
+            [
+                [radii_top[0], radii_top[1]],
+                [radii_top[2], radii_top[3]],
+                [radii_bottom[0], radii_bottom[1]],
+                [radii_bottom[2], radii_bottom[3]],
+            ],
+        );
+        Self {
+            radii_top: [ul[0], ul[1], ur[0], ur[1]],
+            radii_bottom: [lr[0], lr[1], ll[0], ll[1]],
+            ..Self::rect(rect)
+        }
+    }
+
+    pub(super) fn oval(rect: [f32; 4]) -> Self {
+        let rx = (rect[2] - rect[0]).abs() * 0.5;
+        let ry = (rect[3] - rect[1]).abs() * 0.5;
+        Self::rrect(rect, [rx, ry, rx, ry], [rx, ry, rx, ry])
+    }
+
+    #[cfg(test)]
+    pub(super) fn path_clip(bounds: [f32; 4], first: u32, count: u32) -> Self {
+        Self {
+            path: [first, count, 0, 1],
+            ..Self::rect(bounds)
+        }
+    }
+
+    pub(super) fn path_clip_fill(
+        bounds: [f32; 4],
+        first: u32,
+        count: u32,
+        even_odd: bool,
+    ) -> Self {
+        Self {
+            path: [first, count, u32::from(even_odd), 1],
+            ..Self::rect(bounds)
+        }
+    }
+
+    /// Returns a copy with buffer-offset indices zeroed for stable frost
+    /// fingerprinting.
+    pub(super) fn normalized_for_hash(&self) -> Self {
+        let mut copy = *self;
+        copy.path[0] = 0;
+        copy
+    }
+
+    /// When this clip's transform is axis-aligned with positive scale, returns
+    /// `(scene_rect, inv_sx, inv_sy)` mapping clip-space bounds to scene space.
+    fn axis_aligned_scene_space(&self) -> Option<([f32; 4], f32, f32)> {
+        if self.m2 != [0.0, 0.0, 1.0, 0.0]
+            || self.m0[1] != 0.0
+            || self.m1[0] != 0.0
+            || self.m0[0] <= 0.0
+            || self.m1[1] <= 0.0
+        {
+            return None;
+        }
+        let inv_sx = 1.0 / self.m0[0];
+        let inv_sy = 1.0 / self.m1[1];
+        let sr = [
+            (self.rect[0] - self.m0[2]) * inv_sx,
+            (self.rect[1] - self.m1[2]) * inv_sy,
+            (self.rect[2] - self.m0[2]) * inv_sx,
+            (self.rect[3] - self.m1[2]) * inv_sy,
+        ];
+        Some((sr, inv_sx, inv_sy))
+    }
+
+    /// Composes `self` with `scene_from_target` when the result is an affine
+    /// upright or quarter-turn transform from target pixels to clip space.
+    fn target_transform(&self, scene_from_target: &[[f32; 4]; 3]) -> Option<TargetClipTransform> {
+        let m = [self.m0, self.m1, self.m2];
+        let mul = |row: usize, col: usize| {
+            m[row][0] * scene_from_target[0][col]
+                + m[row][1] * scene_from_target[1][col]
+                + m[row][2] * scene_from_target[2][col]
+        };
+        let (t20, t21, t22) = (mul(2, 0), mul(2, 1), mul(2, 2));
+        if t20.abs() > 1e-6 || t21.abs() > 1e-6 || t22 <= 1e-6 {
+            return None;
+        }
+        let inv_w = 1.0 / t22;
+        let (t00, t01, t02) = (mul(0, 0) * inv_w, mul(0, 1) * inv_w, mul(0, 2) * inv_w);
+        let (t10, t11, t12) = (mul(1, 0) * inv_w, mul(1, 1) * inv_w, mul(1, 2) * inv_w);
+        let upright =
+            t01.abs() <= 1e-6 && t10.abs() <= 1e-6 && t00.abs() > 1e-6 && t11.abs() > 1e-6;
+        let turned =
+            t00.abs() <= 1e-6 && t11.abs() <= 1e-6 && t01.abs() > 1e-6 && t10.abs() > 1e-6;
+        let (r0, r1) = if upright {
+            ([t00, 0.0, t02], [0.0, t11, t12])
+        } else if turned {
+            ([0.0, t01, t02], [t10, 0.0, t12])
+        } else {
+            return None;
+        };
+        Some(TargetClipTransform { r0, r1 })
+    }
+
+    fn is_hard(&self) -> bool {
+        self.radii_top == [0.0; 4] && self.radii_bottom == [0.0; 4]
+    }
+
+    /// Maximum corner radius along each side: `[left, top, right, bottom]`.
+    fn side_radii(&self) -> [f32; 4] {
+        [
+            self.radii_top[0].max(self.radii_bottom[2]),
+            self.radii_top[1].max(self.radii_top[3]),
+            self.radii_top[2].max(self.radii_bottom[0]),
+            self.radii_bottom[1].max(self.radii_bottom[3]),
+        ]
+    }
+
+    /// The two corner-free interior cross bars (horizontal, vertical) of `r`,
+    /// inset by `margin` and side radii scaled by `(sx, sy)`.
+    fn cross_bars(&self, r: [f32; 4], sx: f32, sy: f32, margin: f32) -> [[f32; 4]; 2] {
+        let [left_r, top_r, right_r, bot_r] = self.side_radii();
+        [
+            [
+                r[0] + margin,
+                r[1] + top_r * sy + margin,
+                r[2] - margin,
+                r[3] - bot_r * sy - margin,
+            ],
+            [
+                r[0] + left_r * sx + margin,
+                r[1] + margin,
+                r[2] - right_r * sx - margin,
+                r[3] - margin,
+            ],
+        ]
+    }
+
+    /// Whether this clip is an axis-aligned positive-scale rect or rrect (not
+    /// a path) that `shape_simple_clipped.vert` can pass in flat varyings.
+    pub(super) fn is_axis_aligned_rrect(&self) -> bool {
+        self.path[3] == 0 && self.axis_aligned_scene_space().is_some()
+    }
+
+    /// True when this axis-aligned rect or rounded-rect clip strictly contains
+    /// `scene_quad` (with a 2-unit AA/derivative margin), making the clip a
+    /// guaranteed no-op (`clipCoverage == 1.0`) across the entire quad.
+    pub(super) fn contains_scene_quad(&self, scene_quad: [f32; 4]) -> bool {
+        if self.path[3] != 0 {
+            return false;
+        }
+        let Some((sr, inv_sx, inv_sy)) = self.axis_aligned_scene_space() else {
+            return false;
+        };
+        let [ql, qt, qr, qb] = scene_quad;
+        let pad = 2.0 * inv_sx.max(inv_sy).max(1.0);
+        self.cross_bars(sr, inv_sx, inv_sy, pad)
+            .into_iter()
+            .any(|bar| ql >= bar[0] && qt >= bar[1] && qr <= bar[2] && qb <= bar[3])
+    }
+
+    /// Splits a large unrotated zero-radii solid `rect` clipped by this single
+    /// axis-aligned `ClipRRect` into an unclipped corner-free interior rect
+    /// (eligible for `ShapeRect` and `cull_after_frosts` splitting) plus up to
+    /// two thin rounded corner strips that keep the clip.
+    pub(super) fn split_rect_rrect(
+        &self,
+        rect: [f32; 4],
+    ) -> Option<([f32; 4], [Option<[f32; 4]>; 2])> {
+        if self.path[3] != 0 || self.is_hard() {
+            return None;
+        }
+        let (sr, inv_sx, inv_sy) = self.axis_aligned_scene_space()?;
+        let [cl, ct, cr, cb] = intersect(rect, sr)?;
+        let int_edge = |v: f32| (v - v.round()).abs() <= 1e-3;
+        let pad = 2.0 * inv_sx.max(inv_sy).max(1.0);
+        // Safe horizontal band: left/right must either be strictly inside the
+        // clip (with AA margin) or land on integer-aligned clip edges where
+        // the straight edge coverage is 1.0 across all interior pixels.
+        let lr_safe = (cl >= sr[0] + pad || int_edge(sr[0]))
+            && (cr <= sr[2] - pad || int_edge(sr[2]));
+        if !lr_safe {
+            return None;
+        }
+        let [_, top_r, _, bot_r] = self.side_radii();
+        let (top_r, bot_r) = (top_r * inv_sy, bot_r * inv_sy);
+        let inner_t = if top_r > 0.0 {
+            (sr[1] + top_r + pad).ceil().max(ct)
+        } else {
+            ct
+        };
+        let inner_b = if bot_r > 0.0 {
+            (sr[3] - bot_r - pad).floor().min(cb)
+        } else {
+            cb
+        };
+        if inner_b <= inner_t {
+            return None;
+        }
+        let body = [cl, inner_t, cr, inner_b];
+        let body_area = (cr - cl) * (inner_b - inner_t);
+        let full_area = (cr - cl) * (cb - ct);
+        if body_area < 65536.0 || body_area < full_area * 0.5 {
+            return None;
+        }
+        let strips = [
+            (inner_t > ct).then_some([cl, ct, cr, inner_t]),
+            (inner_b < cb).then_some([cl, inner_b, cr, cb]),
+        ];
+        Some((body, strips))
+    }
+
+    pub(super) fn path_inscribed_scene_rect(
+        &self,
+        edges: &[[f32; 4]],
+        pad_scale: f32,
+    ) -> Option<[f32; 4]> {
+        if self.path[3] == 0 {
+            return None;
+        }
+        let (_, inv_sx, inv_sy) = self.axis_aligned_scene_space()?;
+        let first = self.path[0] as usize;
+        let count = self.path[1] as usize;
+        let slice = edges.get(first..first.checked_add(count)?)?;
+        let pad = pad_scale * self.m0[0].max(self.m1[1]).max(1.0);
+        let inner = path_inscribed_interior(self.rect, slice, self.path[2] != 0, pad)?;
+        Some([
+            (inner[0] - self.m0[2]) * inv_sx,
+            (inner[1] - self.m1[2]) * inv_sy,
+            (inner[2] - self.m0[2]) * inv_sx,
+            (inner[3] - self.m1[2]) * inv_sy,
+        ])
+    }
+
+    /// Evaluates whether an axis-aligned clip can be folded into `quad` (and
+    /// optional linear `uv_rect`) on the CPU, culls `quad` completely, or must
+    /// stay on the GPU.
+    pub(super) fn fold_quad_with_edges(
+        &self,
+        quad: &mut [f32; 4],
+        uv_rect: Option<&mut [f32; 4]>,
+        edges: &[[f32; 4]],
+    ) -> ClipFold {
+        self.fold_quad_with_inscribed(quad, uv_rect, edges, None)
+    }
+
+    /// Like `fold_quad_with_edges`, reusing a precomputed
+    /// `path_inscribed_scene_rect(edges, 1.5)` result when provided.
+    pub(super) fn fold_quad_with_inscribed(
+        &self,
+        quad: &mut [f32; 4],
+        mut uv_rect: Option<&mut [f32; 4]>,
+        edges: &[[f32; 4]],
+        precomputed_inscribed: Option<Option<[f32; 4]>>,
+    ) -> ClipFold {
+        // Only handle axis-aligned positive-scale affine clip transforms.
+        let Some((sr, inv_sx, inv_sy)) = self.axis_aligned_scene_space() else {
+            return ClipFold::Keep;
+        };
+        let clamp_to = |quad: &mut [f32; 4], uv: Option<&mut [f32; 4]>, box_r: [f32; 4]| -> bool {
+            let Some(next) = intersect(*quad, box_r) else {
+                return false;
+            };
+            if let Some(uv) = uv {
+                *uv = remap_uv(*quad, *uv, next);
+            }
+            *quad = next;
+            true
+        };
+        if self.path[3] != 0 {
+            let pad = inv_sx.max(inv_sy);
+            let padded = [sr[0] - pad, sr[1] - pad, sr[2] + pad, sr[3] + pad];
+            if !clamp_to(quad, uv_rect, padded) {
+                return ClipFold::Culled;
+            }
+            let inner = match precomputed_inscribed {
+                Some(cached) => cached,
+                None => self.path_inscribed_scene_rect(edges, 1.5),
+            };
+            if let Some(inner) = inner
+                && quad[0] >= inner[0]
+                && quad[1] >= inner[1]
+                && quad[2] <= inner[2]
+                && quad[3] <= inner[3]
+            {
+                return ClipFold::Drop;
+            }
+            return ClipFold::Keep;
+        }
+        if self.is_hard() {
+            if !clamp_to(quad, uv_rect, sr) {
+                return ClipFold::Culled;
+            }
+            return ClipFold::Drop;
+        }
+        // Rounded rectangle clip: cull if disjoint, drop if strictly inside
+        // either corner-free cross bar, else tighten quad bounds and keep.
+        let eps = 2.0 * inv_sx.max(inv_sy);
+        let padded = [sr[0] - eps, sr[1] - eps, sr[2] + eps, sr[3] + eps];
+        if intersect(*quad, padded).is_none() {
+            return ClipFold::Culled;
+        }
+        if self
+            .cross_bars(sr, inv_sx, inv_sy, eps)
+            .into_iter()
+            .any(|bar| {
+                quad[0] >= bar[0] && quad[1] >= bar[1] && quad[2] <= bar[2] && quad[3] <= bar[3]
+            })
+        {
+            return ClipFold::Drop;
+        }
+        if !clamp_to(quad, uv_rect.as_deref_mut(), padded) {
+            return ClipFold::Culled;
+        }
+        ClipFold::Keep
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ClipFold {
+    Culled,
+    Drop,
+    Keep,
 }
 
 /// One draw; std430 layout of `Draw` in `shaders/draw.glsl`.
@@ -79,6 +668,28 @@ impl ClipSpan {
     }
 }
 
+/// Appends `clips` to `records`, or reuses `last` when it already holds the
+/// exact same run.
+pub(super) fn intern_clip_records(
+    clips: &[ClipRecord],
+    last: ClipSpan,
+    records: &mut Vec<ClipRecord>,
+) -> ClipSpan {
+    if clips.is_empty() {
+        return ClipSpan::default();
+    }
+    let previous = last.first as usize..(last.first + last.count) as usize;
+    if last.count as usize == clips.len() && records.get(previous) == Some(clips) {
+        return last;
+    }
+    let first = records.len() as u32;
+    records.extend_from_slice(clips);
+    ClipSpan {
+        first,
+        count: clips.len() as u32,
+    }
+}
+
 /// Appends `clips` to a frame's clip records, or reuses the run `last`
 /// names when it holds the same records (consecutive draws of one subtree
 /// share their clips).
@@ -103,18 +714,207 @@ pub(super) fn intern_clips(
     }
 }
 
+pub(super) const GRADE_NONE: f32 = 0.0;
+pub(super) const GRADE_STRAIGHT: f32 = -1.0;
+pub(super) const GRADE_LOOK: f32 = -2.0;
+
+/// One client color grade; std430 layout of `ColorGrade` in `shaders/window.glsl`.
+/// Reproduces `SCANOUT_FRAGMENT_SHADER` (alpha unpremultiplication, transfer
+/// decode, gamut/scale matrix, tone map, gamma 2.2 re-encode, and app 3D look).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(super) struct ColorGrade {
+    /// Transfer function decode parameters (`decode_params`).
+    pub(super) params: [f32; 4],
+    /// Column 0 of `to_scene` in `.xyz`, `luma.x` in `.w`.
+    pub(super) col0: [f32; 4],
+    /// Column 1 of `to_scene` in `.xyz`, `luma.y` in `.w`.
+    pub(super) col1: [f32; 4],
+    /// Column 2 of `to_scene` in `.xyz`, `luma.z` in `.w`.
+    pub(super) col2: [f32; 4],
+    /// Content peak, knee, headroom, extended flag.
+    pub(super) tone: [f32; 4],
+    /// x: alpha_mode (1 premul electrical, 2 premul optical, 3 straight),
+    /// y: convert (0 or 1),
+    /// z: decode code (0..=8),
+    /// w: has_look (0 or 1).
+    pub(super) meta: [u32; 4],
+}
+
+const _: () = assert!(std::mem::size_of::<ColorGrade>() == 96);
+
+/// Native Vulkan client color grade attached to a draw.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(super) enum ClientGrade {
+    #[default]
+    None,
+    /// `AlphaMode::Straight` only (no transform, no look): zero SSBO reads.
+    Straight,
+    /// App 3D look LUT only (`AlphaMode::PremultipliedElectrical`, no transform):
+    /// zero SSBO reads.
+    LookOnly,
+    /// Full `ColorGrade` record in the frame's binding-7 storage buffer.
+    Full(ColorGrade),
+}
+
+impl ClientGrade {
+    pub(super) fn from_parts(
+        transform: Option<denial_color::color_space::SurfaceTransform>,
+        alpha: denial_color::color_space::AlphaMode,
+        has_look: bool,
+    ) -> Self {
+        use denial_color::color_space::AlphaMode;
+        match (transform, alpha, has_look) {
+            (None, AlphaMode::PremultipliedElectrical, false) => Self::None,
+            (None, AlphaMode::Straight, false) => Self::Straight,
+            (None, AlphaMode::PremultipliedElectrical, true) => Self::LookOnly,
+            (transform, alpha, has_look) => {
+                let alpha_mode = alpha as u32 + 1;
+                let conv = match transform {
+                    Some(t) => Some((t.decode as u32, t.params, t.matrix, t.luma, t.tone)),
+                    // Alpha premultiplied in linear light needs the gamma 2.2
+                    // decode even when the pixels already match the scene.
+                    None if alpha == AlphaMode::PremultipliedOptical => Some((
+                        0,
+                        [2.2, 0.0, 0.0, 0.0],
+                        [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
+                        [0.2126, 0.7152, 0.0722],
+                        [1.0, 1.0, 1.0, 0.0],
+                    )),
+                    None => None,
+                };
+                let grade = match conv {
+                    Some((decode, params, m, luma, tone)) => ColorGrade {
+                        params,
+                        col0: [m[0], m[1], m[2], luma[0]],
+                        col1: [m[3], m[4], m[5], luma[1]],
+                        col2: [m[6], m[7], m[8], luma[2]],
+                        tone,
+                        meta: [alpha_mode, 1, decode, u32::from(has_look)],
+                    },
+                    None => ColorGrade {
+                        params: [0.0; 4],
+                        col0: [1.0, 0.0, 0.0, 0.0],
+                        col1: [0.0, 1.0, 0.0, 0.0],
+                        col2: [0.0, 0.0, 1.0, 0.0],
+                        tone: [0.0; 4],
+                        meta: [alpha_mode, 0, 0, u32::from(has_look)],
+                    },
+                };
+                Self::Full(grade)
+            }
+        }
+    }
+
+    pub(super) fn is_none(self) -> bool {
+        matches!(self, Self::None)
+    }
+
+    pub(super) fn hash_into(self, state: &mut impl std::hash::Hasher) {
+        match self {
+            Self::None => state.write_u8(0),
+            Self::Straight => state.write_u8(1),
+            Self::LookOnly => state.write_u8(2),
+            Self::Full(grade) => {
+                state.write_u8(3);
+                hash_words(&grade, state);
+            }
+        }
+    }
+}
+
 impl Draw {
-    /// A window drawn over its material: `glass` indexes the material's
-    /// record (window_glass.frag).
-    /// Its client is graded through an app look (window.glsl).
-    pub(super) fn with_look(mut self, look: bool) -> Self {
-        self.params[3] = if look { 1.0 } else { 0.0 };
+    /// Applies a native Vulkan color grade (`window.glsl`), interning any
+    /// `ColorGrade` record into `grades`.
+    pub(super) fn with_grade(mut self, grade: ClientGrade, grades: &mut Vec<ColorGrade>) -> Self {
+        self.params[3] = match grade {
+            ClientGrade::None => GRADE_NONE,
+            ClientGrade::Straight => GRADE_STRAIGHT,
+            ClientGrade::LookOnly => GRADE_LOOK,
+            ClientGrade::Full(record) => {
+                let index = match grades.iter().position(|existing| existing == &record) {
+                    Some(index) => index,
+                    None => {
+                        let index = grades.len();
+                        grades.push(record);
+                        index
+                    }
+                };
+                (index + 1) as f32
+            }
+        };
         self
     }
 
+    pub(super) fn is_graded(&self) -> bool {
+        self.params[3] != GRADE_NONE
+    }
+
+    /// Its client is graded through an app look (window.glsl), without surface
+    /// color-space conversion or straight alpha.
+    #[cfg(test)]
+    pub(super) fn with_look(mut self, look: bool) -> Self {
+        self.params[3] = if look { GRADE_LOOK } else { GRADE_NONE };
+        self
+    }
+
+    /// A window drawn over its material: `glass` indexes the material's
+    /// record (window_glass.frag).
     pub(super) fn with_glass(mut self, glass: u32) -> Self {
         self.flags[3] = glass;
         self
+    }
+
+    /// Marks a standalone (`Step::Draws`) draw whose client buffer is opaque
+    /// (`alpha == 1.0` inside its sampled source rect), allowing hardware
+    /// blending to be disabled when drawn at full opacity.
+    pub(super) fn with_opaque_client(mut self, opaque: bool) -> Self {
+        self.flags[3] = u32::from(opaque);
+        self
+    }
+
+    pub(super) fn is_opaque_client(&self) -> bool {
+        self.flags[3] != 0
+    }
+
+    pub(super) fn opacity(&self) -> f32 {
+        self.params[1]
+    }
+
+    /// True when this window's opaque client surface covers every pixel of
+    /// `target_rect` at full `surface_opacity`, so `window_glass_flat` never
+    /// samples `frost_texture` and reduces to `SliceSimple` / `SliceSimpleOpaque`.
+    pub(super) fn opaque_surface_covers(
+        &self,
+        surface: [f32; 4],
+        target_rect: [i32; 4],
+        target: (u32, u32),
+    ) -> bool {
+        self.params[2] >= 1.0 - 1e-4
+            && self
+                .covered(surface, target)
+                .is_some_and(|cov| pixels_contain(cov, target_rect))
+    }
+
+    /// True when this window's opaque client surface covers its entire content
+    /// rectangle (`window ∩ content`) at full `surface_opacity`, so
+    /// `window_glass.frag` can never enter its backdrop-frost branch at any
+    /// pixel (`surface.a >= 1 - 1/1024` wherever `inner > 0`).
+    pub(super) fn opaque_covers_window_content(&self, surface: [f32; 4]) -> bool {
+        if self.flags[0] != KIND_WINDOW
+            || self.flags[2] == 0
+            || self.params[2] < 1.0 - 1.0 / 1024.0
+        {
+            return false;
+        }
+        let Some(cw) = intersect(self.window, self.content) else {
+            return true;
+        };
+        const EPS: f32 = 1e-3;
+        surface[0] <= cw[0] + EPS
+            && surface[1] <= cw[1] + EPS
+            && surface[2] >= cw[2] - EPS
+            && surface[3] >= cw[3] - EPS
     }
 
     /// Target pixels of `rect` (the draw's local frame), as the corners
@@ -181,6 +981,28 @@ impl Draw {
         (!pixels_empty(covered)).then_some(covered)
     }
 
+    /// Whole target pixels inside local `rect` after clearing the window's
+    /// rounded corners (`self.params[0]`): one rectangle when square, or the
+    /// horizontal and vertical cross bars when rounded.
+    fn covered_rounded(&self, [l, t, r, b]: [f32; 4], size: (u32, u32)) -> [Option<[i32; 4]>; 2] {
+        if r <= l || b <= t {
+            return [None, None];
+        }
+        let radius = self.params[0].max(0.0);
+        if radius == 0.0 {
+            return [self.covered([l, t, r, b], size), None];
+        }
+        let bar = |x0: f32, y0: f32, x1: f32, y1: f32| {
+            (x1 > x0 && y1 > y0)
+                .then(|| self.covered([x0, y0, x1, y1], size))
+                .flatten()
+        };
+        [
+            bar(l + radius, t, r - radius, b),
+            bar(l, t + radius, r, b - radius),
+        ]
+    }
+
     /// Target pixels this draw paints opaque, for a client image whose
     /// alpha is one: a texture or window drawn whole, without clips.
     /// `surface` is where a window's client lies in its local frame. A
@@ -199,28 +1021,13 @@ impl Draw {
                 [self.covered(self.quad, size), None]
             }
             KIND_WINDOW if whole && self.params[2] == 1.0 && self.flags[2] == 1 => {
-                let Some(surface) = surface else {
+                let Some(rect) = surface
+                    .and_then(|s| intersect(self.window, s))
+                    .and_then(|r| intersect(r, self.content))
+                else {
                     return [None, None];
                 };
-                let [l, t, r, b] = [self.window, self.content, surface].into_iter().fold(
-                    [f32::MIN, f32::MIN, f32::MAX, f32::MAX],
-                    |a, b| {
-                        [
-                            a[0].max(b[0]),
-                            a[1].max(b[1]),
-                            a[2].min(b[2]),
-                            a[3].min(b[3]),
-                        ]
-                    },
-                );
-                let radius = self.params[0].max(0.0);
-                if radius == 0.0 {
-                    return [self.covered([l, t, r, b], size), None];
-                }
-                [
-                    self.covered([l + radius, t, r - radius, b], size),
-                    self.covered([l, t + radius, r, b - radius], size),
-                ]
+                self.covered_rounded(rect, size)
             }
             _ => [None, None],
         }
@@ -242,6 +1049,9 @@ impl Draw {
         }
         if self.params[1] != 1.0 {
             return Some("drawn with opacity");
+        }
+        if self.is_graded() {
+            return Some("client is color graded");
         }
         match self.flags[0] {
             KIND_TEXTURE if self.flags[2] != 0 => return Some("merged layer"),
@@ -269,6 +1079,316 @@ impl Draw {
     /// What the draw shows: `KIND_SLICE`, `KIND_TEXTURE` or `KIND_WINDOW`.
     pub(super) fn kind(&self) -> u32 {
         self.flags[0]
+    }
+
+    /// True when this draw is an unclipped, ungraded slice or texture without
+    /// a backing strip or merged-window bounds test, eligible for `SliceSimple`.
+    pub(super) fn is_simple_slice(&self) -> bool {
+        (self.flags[0] == KIND_SLICE || self.flags[0] == KIND_TEXTURE)
+            && self.flags[1] == 0
+            && self.flags[2] == 0
+            && self.params[3] == 0.0
+            && self.strip[2] <= self.strip[0]
+    }
+
+    /// Push constants for `slice_simple.frag` (zero SSBO traffic in fragment).
+    pub(super) fn slice_simple_pass(&self) -> SliceSimplePass {
+        SliceSimplePass {
+            limits: self.limits,
+            opacity: self.params[1],
+        }
+    }
+
+    /// Window content bounds clamped to the local-space region where `v_uv`
+    /// lies inside `self.coverage` (excluding any status-bar / resize backing
+    /// strip, which stays on the border-strip path).
+    fn window_coverage_local_rect(&self) -> Option<[f32; 4]> {
+        let cov = invert_axis_aligned_rect(
+            [self.uv_x[0], self.uv_x[1], self.uv_x[2]],
+            [self.uv_y[0], self.uv_y[1], self.uv_y[2]],
+            self.coverage,
+        )?;
+        intersect(intersect(self.window, self.content)?, cov)
+    }
+
+    /// Largest target-pixel rectangle inscribed inside local `rect` after
+    /// clearing rounded corners of `self.params[0]`, inset by 2 target pixels
+    /// so 1-pixel AA bands never touch the interior scissor rectangle.
+    fn inset_window_target_rect(
+        &self,
+        rect: [f32; 4],
+        target: (u32, u32),
+    ) -> Option<[f32; 4]> {
+        let area = |[x0, y0, x1, y1]: [i32; 4]| (x1 - x0) as i64 * (y1 - y0) as i64;
+        let win_rect = self
+            .covered_rounded(rect, target)
+            .into_iter()
+            .flatten()
+            .max_by_key(|&r| area(r))?;
+        let l = (win_rect[0] + 2).max(0) as f32;
+        let t = (win_rect[1] + 2).max(0) as f32;
+        let r = (win_rect[2] - 2).min(target.0 as i32) as f32;
+        let b = (win_rect[3] - 2).min(target.1 as i32) as f32;
+        (r > l && b > t).then_some([l, t, r, b])
+    }
+
+    /// Verifies that all four pixel-center corners of target rectangle
+    /// `[left, top, right, bottom]` sample inside `self.coverage`, so flat
+    /// interior shaders can omit per-pixel coverage and backing-strip branches.
+    fn corners_inside_coverage(&self, [left, top, right, bottom]: [i32; 4], target: (u32, u32)) -> bool {
+        let (tw, th) = (target.0 as f32, target.1 as f32);
+        let [nx, ny, nw] = self.ndc;
+        let to_local = |tx: f32, ty: f32| -> Option<(f32, f32)> {
+            let ndc_x = (2.0 * tx / tw - 1.0) * nw[2];
+            let ndc_y = (1.0 - 2.0 * ty / th) * nw[2];
+            if nx[1] == 0.0 && ny[0] == 0.0 {
+                if nx[0] == 0.0 || ny[1] == 0.0 {
+                    return None;
+                }
+                Some(((ndc_x - nx[2]) / nx[0], (ndc_y - ny[2]) / ny[1]))
+            } else if nx[0] == 0.0 && ny[1] == 0.0 {
+                if nx[1] == 0.0 || ny[0] == 0.0 {
+                    return None;
+                }
+                Some(((ndc_y - ny[2]) / ny[0], (ndc_x - nx[2]) / nx[1]))
+            } else {
+                None
+            }
+        };
+        let corners = [
+            (left as f32 + 0.5, top as f32 + 0.5),
+            (right as f32 - 0.5, top as f32 + 0.5),
+            (left as f32 + 0.5, bottom as f32 - 0.5),
+            (right as f32 - 0.5, bottom as f32 - 0.5),
+        ];
+        corners.into_iter().all(|(tx, ty)| {
+            let Some((lx, ly)) = to_local(tx, ty) else {
+                return false;
+            };
+            let u = self.uv_x[0] * lx + self.uv_x[1] * ly + self.uv_x[2];
+            let v = self.uv_y[0] * lx + self.uv_y[1] * ly + self.uv_y[2];
+            u >= self.coverage[0]
+                && u <= self.coverage[2]
+                && v >= self.coverage[1]
+                && v <= self.coverage[3]
+        })
+    }
+
+    /// Integer target-pixel rectangle strictly inside an ungraded, axis-aligned
+    /// standalone `KIND_WINDOW` (e.g. Recents app cards, rounded windows) or
+    /// clipped `KIND_TEXTURE` / `KIND_SLICE` draw, where `compose_single.frag`
+    /// reduces identically to `slice_simple.frag` (one textureLod, zero SSBO,
+    /// zero SDF, zero clip loops, and blending disabled when opaque). Returns
+    /// `(interior_target_rect, pass)` so up to four thin border strips can run
+    /// `compose_single`.
+    pub(super) fn simple_interior_rect(
+        &self,
+        clips: &[ClipRecord],
+        scene_from_target: Option<&[[f32; 4]; 3]>,
+        target: (u32, u32),
+    ) -> Option<([i32; 4], SliceSimplePass)> {
+        if self.params[3] != 0.0
+            || self.ndc[2][0] != 0.0
+            || self.ndc[2][1] != 0.0
+            || self.ndc[2][2] <= 0.0
+        {
+            return None;
+        }
+        let (mut rect, pass, check_coverage) = match self.flags[0] {
+            KIND_WINDOW => {
+                if self.flags[2] != 1 {
+                    return None;
+                }
+                let local = intersect(self.window_coverage_local_rect()?, self.quad)?;
+                let target_rect = self.inset_window_target_rect(local, target)?;
+                (
+                    target_rect,
+                    SliceSimplePass {
+                        limits: self.limits,
+                        opacity: self.params[2] * self.params[1],
+                    },
+                    true,
+                )
+            }
+            KIND_TEXTURE | KIND_SLICE => {
+                if self.flags[1] == 0 || self.flags[2] != 0 || self.strip[2] > self.strip[0] {
+                    return None;
+                }
+                let cov = self.covered(self.quad, target)?;
+                let l = cov[0].max(0) as f32;
+                let t = cov[1].max(0) as f32;
+                let r = cov[2].min(target.0 as i32) as f32;
+                let b = cov[3].min(target.1 as i32) as f32;
+                if r <= l || b <= t {
+                    return None;
+                }
+                ([l, t, r, b], self.slice_simple_pass(), false)
+            }
+            _ => return None,
+        };
+        if self.flags[1] > 0 {
+            let sft = scene_from_target?;
+            rect = shrink_rect_by_clips(
+                rect,
+                sft,
+                ClipSpan {
+                    first: self.clip_first,
+                    count: self.flags[1],
+                },
+                clips,
+                &[],
+            )?;
+        }
+        let interior = inscribed_pixels(rect, 32 * 32)?;
+        if check_coverage && !self.corners_inside_coverage(interior, target) {
+            return None;
+        }
+        Some((interior, pass))
+    }
+
+    /// Target-pixel rectangle strictly inside an axis-aligned simple slice that
+    /// clamps every sample to a single texel (a solid fill from
+    /// `DenialSolidCapture`). Inside this rectangle, every pixel has the exact
+    /// same color regardless of the quad's moving outer edges.
+    pub(super) fn constant_sample_interior(&self, size: (u32, u32)) -> Option<[i32; 4]> {
+        if !self.is_simple_slice()
+            || (self.limits[0] - self.limits[2]).abs() > 1e-6
+            || (self.limits[1] - self.limits[3]).abs() > 1e-6
+            || self.ndc[0][1] != 0.0
+            || self.ndc[1][0] != 0.0
+        {
+            return None;
+        }
+        let rect = pixels_intersect(
+            inscribed_pixels(self.target_rect(self.quad, size)?, 1)?,
+            [0, 0, size.0 as i32, size.1 as i32],
+        );
+        (!pixels_empty(rect)).then_some(rect)
+    }
+
+    /// Feeds everything that decides a constant-sample slice's interior color
+    /// into `state` (independent of its outer quad bounds).
+    pub(super) fn hash_constant_sample(&self, state: &mut impl std::hash::Hasher) {
+        state.write_u32(self.flags[0]);
+        state.write_u32(self.flags[2]);
+        state.write_u32(self.limits[0].to_bits());
+        state.write_u32(self.limits[1].to_bits());
+        state.write_u32(self.params[1].to_bits());
+    }
+
+    /// Push constants for `window_glass_flat.vert` / `window_glass_flat.frag`
+    /// (zero SSBO traffic in fragment).
+    pub(super) fn window_glass_flat_pass(
+        &self,
+        glass: &Glass,
+        target: (u32, u32),
+    ) -> WindowGlassFlatPass {
+        let apply_color = u32::from(glass.mode == MODE_GLASS && glass.color_identity == 0);
+        WindowGlassFlatPass {
+            limits: self.limits,
+            frost_limits: glass.frost_limits,
+            color_r: glass.color_r,
+            color_g: glass.color_g,
+            color_b: glass.color_b,
+            frost: glass.frost,
+            target_size: [target.0 as f32, target.1 as f32],
+            surface_opacity: self.params[2],
+            layer_opacity: self.params[1],
+            alpha_threshold: glass.alpha_threshold,
+            apply_color,
+        }
+    }
+
+    /// Integer target-pixel rectangle strictly inside an ungraded, axis-aligned
+    /// translucent window's flat interior (inside its rounded content bounds,
+    /// optional material bounds, axis-aligned clips, and backdrop glass's flat
+    /// interior), eligible for `WindowGlassFlat` while up to four disjoint
+    /// border strips use full `WindowGlass`.
+    pub(super) fn window_glass_flat_interior(
+        &self,
+        glass: &Glass,
+        clips: &[ClipRecord],
+        target: (u32, u32),
+    ) -> Option<[i32; 4]> {
+        if self.flags[0] != KIND_WINDOW
+            || self.flags[2] != 1
+            || self.params[3] != 0.0
+            || self.ndc[2][0] != 0.0
+            || self.ndc[2][1] != 0.0
+            || self.ndc[2][2] <= 0.0
+            || glass.shaped_blur != 0
+            || !glass.is_opaque_flat()
+        {
+            return None;
+        }
+        let mut local = self.window_coverage_local_rect()?;
+        if glass.has_material_bounds != 0 {
+            local = intersect(local, glass.quad)?;
+        }
+        let mut rect = self.inset_window_target_rect(local, target)?;
+        if glass.mode == MODE_GLASS {
+            rect = intersect(rect, glass.glass_shape_flat_interior()?)?;
+        }
+        if self.flags[1] > 0 {
+            // Draw clips operate in scene space; glass.scene maps target pixels
+            // to scene coordinates identically for this output.
+            rect = shrink_rect_by_clips(
+                rect,
+                &glass.scene,
+                ClipSpan {
+                    first: self.clip_first,
+                    count: self.flags[1],
+                },
+                clips,
+                &[],
+            )?;
+        }
+        let interior = inscribed_pixels(rect, 64 * 64)?;
+        self.corners_inside_coverage(interior, target)
+            .then_some(interior)
+    }
+
+    /// Integer target-pixel rectangles where this window-over-material draw
+    /// writes opaque pixels (`frag_color.a == 1.0`) when composited onto an
+    /// opaque target (`from == 0`, so the frost's alpha is 1.0).
+    ///
+    /// True inside the unclipped window content rectangle when either:
+    /// - `glass.alpha_threshold < 0.0` (mobile stage: frosts every pixel inside
+    ///   the window regardless of client alpha), or
+    /// - `opaque_surface` is `Some(rect)` (the client surface is opaque inside
+    ///   `rect`) and `surface_opacity > glass.alpha_threshold.max(0.0)`.
+    pub(super) fn window_glass_opaque_covers(
+        &self,
+        glass: &Glass,
+        opaque_surface: Option<[f32; 4]>,
+        size: (u32, u32),
+    ) -> [Option<[i32; 4]>; 2] {
+        if self.flags[0] != KIND_WINDOW
+            || self.flags[1] != 0
+            || self.flags[2] != 1
+            || self.params[1] != 1.0
+            || glass.shaped_blur != 0
+            || glass.has_material_bounds != 0
+            || !glass.is_opaque_flat()
+        {
+            return [None, None];
+        }
+        let Some(mut rect) = intersect(self.window, self.content) else {
+            return [None, None];
+        };
+        if glass.alpha_threshold >= 0.0 {
+            let Some(surface) = opaque_surface else {
+                return [None, None];
+            };
+            if !(self.params[2] > 0.0 && self.params[2] > glass.alpha_threshold) {
+                return [None, None];
+            }
+            let Some(clipped) = intersect(rect, surface) else {
+                return [None, None];
+            };
+            rect = clipped;
+        }
+        self.covered_rounded(rect, size)
     }
 
     /// Whether `hide` left it out.
@@ -361,7 +1481,31 @@ pub(super) fn pixels_contain(outer: [i32; 4], inner: [i32; 4]) -> bool {
     outer[0] <= inner[0] && outer[1] <= inner[1] && outer[2] >= inner[2] && outer[3] >= inner[3]
 }
 
-fn rows(m: &Matrix3) -> [[f32; 4]; 3] {
+/// Whole pixels strictly inside `rect` (`ceil` left/top, `floor` right/bottom)
+/// when its area is at least `min_area` pixels.
+fn inscribed_pixels(rect: [f32; 4], min_area: i64) -> Option<[i32; 4]> {
+    let r = [
+        rect[0].ceil() as i32,
+        rect[1].ceil() as i32,
+        rect[2].floor() as i32,
+        rect[3].floor() as i32,
+    ];
+    let w = r[2] - r[0];
+    let h = r[3] - r[1];
+    (w > 0 && h > 0 && i64::from(w) * i64::from(h) >= min_area).then_some(r)
+}
+
+/// Target pixels `rect` touches, expanded by `pad` px and clamped to `target`.
+fn target_bounds_padded(rect: [f32; 4], pad: i32, target: (u32, u32)) -> [i32; 4] {
+    [
+        (rect[0].floor() as i32 - pad).max(0),
+        (rect[1].floor() as i32 - pad).max(0),
+        (rect[2].ceil() as i32 + pad).min(target.0 as i32),
+        (rect[3].ceil() as i32 + pad).min(target.1 as i32),
+    ]
+}
+
+pub(super) fn rows(m: &Matrix3) -> [[f32; 4]; 3] {
     let m = &m.0;
     [
         [m[0], m[1], m[2], 0.0],
@@ -678,26 +1822,15 @@ pub(super) fn reduce_clips(
         let m = &clip.scene_to_clip.0;
         let hard = clip.path.is_none() && clip.radii.iter().all(|[x, y]| *x <= 0.0 || *y <= 0.0);
         let affine = m[6] == 0.0 && m[7] == 0.0 && m[8] == 1.0;
-        let upright = m[1] == 0.0 && m[3] == 0.0 && m[0] != 0.0 && m[4] != 0.0;
-        // A quarter turn (a rotated window's clips): x' follows y, y' follows x.
-        let turned = m[0] == 0.0 && m[4] == 0.0 && m[1] != 0.0 && m[3] != 0.0;
-        if !(hard && affine && (upright || turned)) {
+        let Some(rect) = (hard && affine)
+            .then(|| {
+                invert_axis_aligned_rect([m[0], m[1], m[2]], [m[3], m[4], m[5]], ltrb(&clip.rect))
+            })
+            .flatten()
+        else {
             out.push(*clip);
             continue;
-        }
-        // Clip space to scene: x = (x' - m[2]) / m[0] upright,
-        // y = (x' - m[2]) / m[1] and x = (y' - m[5]) / m[3] turned.
-        let across = |a: f32, b: f32, offset: f32, factor: f32| {
-            ((a - offset) / factor, (b - offset) / factor)
         };
-        let horizontal = across(clip.rect.left, clip.rect.right, m[2], m[0] + m[1]);
-        let vertical = across(clip.rect.top, clip.rect.bottom, m[5], m[3] + m[4]);
-        let ((x0, x1), (y0, y1)) = if upright {
-            (horizontal, vertical)
-        } else {
-            (vertical, horizontal)
-        };
-        let rect = [x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1)];
         merged = Some(match merged {
             None => rect,
             Some(m) => [
@@ -1177,6 +2310,9 @@ pub(super) fn window(
 
 pub(super) const MODE_BLUR: u32 = 0;
 pub(super) const MODE_GLASS: u32 = 1;
+/// Frost-only `BackdropGroup` anchor (`BLEND_DST`): captures and shares the
+/// group's frost at its paint position without drawing any glass quad.
+pub(super) const MODE_ANCHOR: u32 = 2;
 
 /// One material; std430 layout of `Glass` in `shaders/glass.glsl`. Lengths
 /// are target pixels; `shape` and `radii` are in the material's own frame
@@ -1234,7 +2370,10 @@ pub(super) struct Glass {
     material_opacity: f32,
     /// Non-zero when tint, saturation and brightness leave interior pixels unchanged.
     color_identity: u32,
-    _pad_end: [u32; 2],
+    /// Linear brightness multiplier applied to sampled frost RGB when reusing a
+    /// cached frost across an animating uniform black dim scrim (1.0 otherwise).
+    frost_scale: f32,
+    _pad_end: u32,
     /// Flat-interior half-extents: xy = half_size - max(bevel, 2),
     /// zw = half_size - max_clamped_radius.
     interior: [f32; 4],
@@ -1249,23 +2388,295 @@ pub(super) struct Glass {
 
 const _: () = assert!(std::mem::size_of::<Glass>() == 448);
 
+/// Push constants for `slice_simple.frag` (20 bytes).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(super) struct SliceSimplePass {
+    limits: [f32; 4],
+    pub(super) opacity: f32,
+}
+
+const _: () = assert!(std::mem::size_of::<SliceSimplePass>() == 20);
+
+/// Push constants for `glass_flat.frag` (96 bytes).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(super) struct GlassFlatPass {
+    frost_limits: [f32; 4],
+    color_r: [f32; 4],
+    color_g: [f32; 4],
+    color_b: [f32; 4],
+    pub(super) overlay: [f32; 4],
+    mat_op: f32,
+    op: f32,
+    apply_color: u32,
+    _pad: u32,
+}
+
+const _: () = assert!(std::mem::size_of::<GlassFlatPass>() == 96);
+
+/// Push constants for `window_glass_flat.vert` / `window_glass_flat.frag` (120 bytes).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(super) struct WindowGlassFlatPass {
+    limits: [f32; 4],
+    frost_limits: [f32; 4],
+    color_r: [f32; 4],
+    color_g: [f32; 4],
+    color_b: [f32; 4],
+    frost: [f32; 4],
+    target_size: [f32; 2],
+    surface_opacity: f32,
+    layer_opacity: f32,
+    alpha_threshold: f32,
+    apply_color: u32,
+}
+
+const _: () = assert!(std::mem::size_of::<WindowGlassFlatPass>() == 120);
+
+impl Glass {
+    /// Push constants for `glass_flat.frag` (zero SSBO traffic in fragment).
+    pub(super) fn flat_pass(&self) -> GlassFlatPass {
+        let is_glass = self.mode == MODE_GLASS;
+        let s = self.frost_scale;
+        let scaled = (s - 1.0).abs() > 1e-6;
+        let mut color_r = if is_glass {
+            self.color_r
+        } else {
+            [1.0, 0.0, 0.0, 0.0]
+        };
+        let mut color_g = if is_glass {
+            self.color_g
+        } else {
+            [0.0, 1.0, 0.0, 0.0]
+        };
+        let mut color_b = if is_glass {
+            self.color_b
+        } else {
+            [0.0, 0.0, 1.0, 0.0]
+        };
+        if scaled {
+            for i in 0..3 {
+                color_r[i] *= s;
+                color_g[i] *= s;
+                color_b[i] *= s;
+            }
+        }
+        GlassFlatPass {
+            frost_limits: self.frost_limits,
+            color_r,
+            color_g,
+            color_b,
+            overlay: if is_glass { self.overlay } else { [0.0; 4] },
+            mat_op: self.material_opacity,
+            op: self.opacity,
+            apply_color: u32::from((is_glass && self.color_identity == 0) || scaled),
+            _pad: 0,
+        }
+    }
+
+    pub(super) fn set_frost_scale(&mut self, scale: f32) {
+        self.frost_scale = scale;
+    }
+
+    pub(super) fn has_overlay(&self) -> bool {
+        self.overlay[3] > 0.0
+    }
+    /// Feeds everything that decides a flat glass interior's pixels at any
+    /// target coordinate (independent of outer shape, radii, bevels, or clips).
+    pub(super) fn hash_flat_interior(&self, made: u64, state: &mut impl std::hash::Hasher) {
+        state.write_u64(made);
+        for value in self.frost {
+            state.write_u32(value.to_bits());
+        }
+        hash_words(&self.flat_pass(), state);
+    }
+}
+
+/// Fast, zero-dependency 64-bit non-cryptographic hasher (wyhash-style 128-bit
+/// multiply-fold mixing) for internal frost and overlay fingerprinting.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct FastHasher {
+    seed: u64,
+    len: u64,
+}
+
+const WY0: u64 = 0xa076_1d64_78bd_642f;
+const WY1: u64 = 0xe703_7ed1_a0b4_28db;
+const WY2: u64 = 0x8ebc_6af0_9c88_c6e3;
+const WY3: u64 = 0x5899_65cc_7537_4cc3;
+
+#[inline(always)]
+fn wymix(a: u64, b: u64) -> u64 {
+    let r = u128::from(a).wrapping_mul(u128::from(b));
+    (r as u64) ^ ((r >> 64) as u64)
+}
+
+impl FastHasher {
+    #[inline(always)]
+    pub(super) fn new() -> Self {
+        Self { seed: WY0, len: 0 }
+    }
+}
+
+impl Default for FastHasher {
+    #[inline(always)]
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl std::hash::Hasher for FastHasher {
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        self.len = self.len.wrapping_add(bytes.len() as u64);
+        let mut seed = self.seed;
+        let mut chunks = bytes.chunks_exact(16);
+        for chunk in &mut chunks {
+            let a = u64::from_ne_bytes(chunk[0..8].try_into().unwrap());
+            let b = u64::from_ne_bytes(chunk[8..16].try_into().unwrap());
+            seed = wymix(a ^ WY1, b ^ seed);
+        }
+        let rem = chunks.remainder();
+        if rem.len() >= 8 {
+            let a = u64::from_ne_bytes(rem[0..8].try_into().unwrap());
+            let mut tail = [0u8; 8];
+            tail[..rem.len() - 8].copy_from_slice(&rem[8..]);
+            let b = u64::from_ne_bytes(tail);
+            seed = wymix(a ^ WY1, b ^ seed ^ (rem.len() as u64));
+        } else if !rem.is_empty() {
+            let mut tail = [0u8; 8];
+            tail[..rem.len()].copy_from_slice(rem);
+            let a = u64::from_ne_bytes(tail);
+            seed = wymix(a ^ WY2, seed ^ (rem.len() as u64));
+        }
+        self.seed = seed;
+    }
+
+    #[inline(always)]
+    fn write_u8(&mut self, i: u8) {
+        self.len = self.len.wrapping_add(1);
+        self.seed = wymix(u64::from(i) ^ WY2, self.seed ^ WY1);
+    }
+
+    #[inline(always)]
+    fn write_u32(&mut self, i: u32) {
+        self.len = self.len.wrapping_add(4);
+        self.seed = wymix(u64::from(i) ^ WY2, self.seed ^ WY1);
+    }
+
+    #[inline(always)]
+    fn write_i32(&mut self, i: i32) {
+        self.write_u32(i as u32);
+    }
+
+    #[inline(always)]
+    fn write_u64(&mut self, i: u64) {
+        self.len = self.len.wrapping_add(8);
+        self.seed = wymix(i ^ WY1, self.seed ^ WY2);
+    }
+
+    #[inline(always)]
+    fn write_i64(&mut self, i: i64) {
+        self.write_u64(i as u64);
+    }
+
+    #[inline(always)]
+    fn write_usize(&mut self, i: usize) {
+        self.write_u64(i as u64);
+    }
+
+    #[inline(always)]
+    fn finish(&self) -> u64 {
+        wymix(self.seed ^ WY3, self.len ^ WY1)
+    }
+}
+
+/// 1-entry cache mapping an interned `ClipSpan` to its content hash across
+/// consecutive draws, shapes, or text quads within a single frame.
+#[derive(Clone, Copy, Default)]
+pub(super) struct ClipHashCache {
+    last: Option<(ClipSpan, u64)>,
+}
+
+impl ClipHashCache {
+    #[inline]
+    pub(super) fn hash_span(
+        &mut self,
+        span: ClipSpan,
+        clips: &[ClipRecord],
+        edges: &[[f32; 4]],
+        state: &mut impl std::hash::Hasher,
+    ) {
+        if span.is_empty() {
+            return;
+        }
+        let digest = match self.last {
+            Some((prev, cached)) if prev == span => cached,
+            _ => {
+                let mut ch = FastHasher::new();
+                hash_clips(span, clips, edges, &mut ch);
+                let h = std::hash::Hasher::finish(&ch);
+                self.last = Some((span, h));
+                h
+            }
+        };
+        state.write_u64(digest);
+    }
+}
+
 /// A record the composer fingerprints whole: `repr(C)` and only 4-byte
 /// fields, so every byte is a field and none is padding.
 trait Words: Copy {}
 impl Words for ClipRecord {}
 impl Words for Draw {}
 impl Words for Glass {}
+impl Words for GlassFlatPass {}
+impl Words for Shape {}
+impl Words for GradStop {}
+impl Words for TexQuad {}
+impl Words for ColorGrade {}
 
 const _: () = assert!(std::mem::size_of::<ClipRecord>() == 112);
 
-fn words<T: Words>(record: &T) -> &[u32] {
+fn as_bytes<T: Words>(record: &T) -> &[u8] {
     // SAFETY: `Words` records are `repr(C)` structs of `f32` and `u32`
-    // fields: 4-byte aligned, sized in whole words and without padding.
+    // fields: sized in whole 4-byte words with no uninitialized padding.
     unsafe {
         std::slice::from_raw_parts(
-            (record as *const T).cast::<u32>(),
-            std::mem::size_of::<T>() / 4,
+            (record as *const T).cast::<u8>(),
+            std::mem::size_of::<T>(),
         )
+    }
+}
+
+fn hash_words<T: Words>(record: &T, state: &mut impl std::hash::Hasher) {
+    state.write(as_bytes(record));
+}
+
+fn hash_words_slice<T: Words>(slice: &[T], state: &mut impl std::hash::Hasher) {
+    if slice.is_empty() {
+        return;
+    }
+    // SAFETY: `Words` records are `repr(C)` structs of `f32` and `u32`
+    // fields with no uninitialized padding, and `u8` has alignment 1.
+    let bytes = unsafe {
+        std::slice::from_raw_parts(slice.as_ptr().cast::<u8>(), std::mem::size_of_val(slice))
+    };
+    state.write(bytes);
+}
+
+fn hash_edges(edges: &[[f32; 4]], first: u32, count: u32, state: &mut impl std::hash::Hasher) {
+    let start = first as usize;
+    if let Some(slice) = edges.get(start..start.saturating_add(count as usize))
+        && !slice.is_empty()
+    {
+        // SAFETY: `[f32; 4]` has no uninitialized padding bytes and `u8`
+        // has alignment 1.
+        let bytes = unsafe {
+            std::slice::from_raw_parts(slice.as_ptr().cast::<u8>(), std::mem::size_of_val(slice))
+        };
+        state.write(bytes);
     }
 }
 
@@ -1280,17 +2691,9 @@ fn hash_clips(
     for clip in clips.get(start..start + span.count as usize).unwrap_or(&[]) {
         // Where the edges sit in the frame's buffer is not what they are.
         let [first, count, _, path] = clip.path;
-        let mut record = *clip;
-        record.path[0] = 0;
-        words(&record)
-            .iter()
-            .for_each(|&word| state.write_u32(word));
+        hash_words(&clip.normalized_for_hash(), state);
         if path != 0 {
-            let start = first as usize;
-            for edge in edges.get(start..start + count as usize).unwrap_or(&[]) {
-                edge.iter()
-                    .for_each(|value| state.write_u32(value.to_bits()));
-            }
+            hash_edges(edges, first, count, state);
         }
     }
 }
@@ -1304,21 +2707,82 @@ impl Draw {
         edges: &[[f32; 4]],
         state: &mut impl std::hash::Hasher,
     ) {
+        self.hash_into_cached(clips, edges, state, &mut ClipHashCache::default());
+    }
+
+    /// Like `hash_into`, reusing `clip_cache` across consecutive records
+    /// sharing the same interned `ClipSpan`.
+    pub(super) fn hash_into_cached(
+        &self,
+        clips: &[ClipRecord],
+        edges: &[[f32; 4]],
+        state: &mut impl std::hash::Hasher,
+        clip_cache: &mut ClipHashCache,
+    ) {
         // Where its clips sit in the frame's buffer is not what they are,
         // nor where the records of its further layers do: what those hold
         // follows from the draw and its client's content.
         let mut record = *self;
         record.clip_first = 0;
         record.layers_first = 0;
-        words(&record)
-            .iter()
-            .for_each(|&word| state.write_u32(word));
+        // Where a ColorGrade sits in the frame's grade buffer is not what it
+        // is: its actual parameters are hashed into the client's content hash.
+        if record.params[3] >= 1.0 {
+            record.params[3] = 1.0;
+        }
+        hash_words(&record, state);
         let span = ClipSpan {
             first: self.clip_first,
             count: self.flags[1],
         };
-        hash_clips(span, clips, edges, state);
+        clip_cache.hash_span(span, clips, edges, state);
     }
+}
+
+/// Shrinks a target-pixel rectangle `rect` to lie strictly inside every
+/// axis-aligned rectangle or rounded-rectangle clip in `span` (where
+/// `clipCoverage` is guaranteed 1.0 across all 2x2 pixel quads). Returns
+/// `None` if any clip is a path, rotated/projective, or leaves an empty box.
+pub(super) fn shrink_rect_by_clips(
+    mut rect: [f32; 4],
+    scene_from_target: &[[f32; 4]; 3],
+    span: ClipSpan,
+    clips: &[ClipRecord],
+    edges: &[[f32; 4]],
+) -> Option<[f32; 4]> {
+    let start = span.first as usize;
+    let end = start.checked_add(span.count as usize)?;
+    let run = clips.get(start..end)?;
+    for clip in run {
+        let xform = clip.target_transform(scene_from_target)?;
+        let intersect_clip = |q: [f32; 4]| intersect(rect, xform.to_target(q)?);
+        let (sx, sy) = xform.scale();
+        if clip.path[3] != 0 {
+            let first = clip.path[0] as usize;
+            let count = clip.path[1] as usize;
+            let slice = edges.get(first..first.checked_add(count)?)?;
+            let pad = 1.5 * sx.max(sy).max(1.0);
+            let inner = path_inscribed_interior(clip.rect, slice, clip.path[2] != 0, pad)?;
+            rect = intersect_clip(inner)?;
+            continue;
+        }
+        let [cl, ct, cr, cb] = clip.rect;
+        rect = if clip.is_hard() {
+            intersect_clip([cl + sx, ct + sy, cr - sx, cb - sy])?
+        } else {
+            let [horiz, vert] = clip
+                .cross_bars(clip.rect, 1.0, 1.0, 2.0 * (sx + sy))
+                .map(intersect_clip);
+            let area = |[x0, y0, x1, y1]: [f32; 4]| (x1 - x0) * (y1 - y0);
+            match (horiz, vert) {
+                (Some(h), Some(v)) if area(v) > area(h) => v,
+                (Some(h), _) => h,
+                (None, Some(v)) => v,
+                (None, None) => return None,
+            }
+        };
+    }
+    Some(rect)
 }
 
 impl Glass {
@@ -1360,12 +2824,181 @@ impl Glass {
     /// Target pixel bounds this standalone material can write (left, top,
     /// right, bottom, rounded out by 1 px for antialiasing).
     pub(super) fn output_bounds(&self, target: (u32, u32)) -> [i32; 4] {
-        [
-            (self.quad[0].floor() as i32 - 1).max(0),
-            (self.quad[1].floor() as i32 - 1).max(0),
-            (self.quad[2].ceil() as i32 + 1).min(target.0 as i32),
-            (self.quad[3].ceil() as i32 + 1).min(target.1 as i32),
-        ]
+        target_bounds_padded(self.quad, 1, target)
+    }
+
+    /// `output_bounds` further intersected with the conservative target-pixel
+    /// bounding boxes of all axis-aligned clips (including path clips' outer
+    /// rects, padded by 2 px so 2x2 derivative quads near clip edges remain
+    /// intact).
+    pub(super) fn clipped_output_bounds(
+        &self,
+        clips: &[ClipRecord],
+        target: (u32, u32),
+    ) -> [i32; 4] {
+        let mut bounds = self.output_bounds(target);
+        if self.clip_count == 0 {
+            return bounds;
+        }
+        let start = self.clip_first as usize;
+        let Some(end) = start.checked_add(self.clip_count as usize) else {
+            return bounds;
+        };
+        let Some(run) = clips.get(start..end) else {
+            return bounds;
+        };
+        for clip in run {
+            let Some(xform) = clip.target_transform(&self.scene) else {
+                continue;
+            };
+            let Some(clip_rect) = xform.to_target(clip.rect) else {
+                return [0, 0, 0, 0];
+            };
+            bounds = pixels_intersect(bounds, target_bounds_padded(clip_rect, 2, target));
+            if pixels_empty(bounds) {
+                return [0, 0, 0, 0];
+            }
+        }
+        bounds
+    }
+
+    /// True when this material is an unclipped, unshaped plain blur eligible
+    /// for a single `GlassFlat` draw.
+    pub(super) fn is_anchor(&self) -> bool {
+        self.mode == MODE_ANCHOR
+    }
+
+    pub(super) fn set_anchor(&mut self) {
+        self.mode = MODE_ANCHOR;
+    }
+
+    pub(super) fn is_plain_flat(&self) -> bool {
+        self.mode == MODE_BLUR && self.clip_count == 0 && self.shaped_blur == 0
+    }
+
+    /// Target-pixel rectangle guaranteed to be wholly covered by a plain flat
+    /// blur's quad (`ceil` inside left/top, `floor` inside right/bottom).
+    pub(super) fn plain_flat_cover(&self, target: (u32, u32)) -> Option<[i32; 4]> {
+        let rect = pixels_intersect(
+            inscribed_pixels(self.quad, 1)?,
+            [0, 0, target.0 as i32, target.1 as i32],
+        );
+        (!pixels_empty(rect)).then_some(rect)
+    }
+
+    /// Target-pixel rectangle covered by this material's flat fast path
+    /// (`GlassFlat`): `plain_flat_cover` for an unclipped plain blur, else
+    /// `flat_interior_rect_with_edges`.
+    pub(super) fn flat_cover(
+        &self,
+        clips: &[ClipRecord],
+        edges: &[[f32; 4]],
+        size: (u32, u32),
+    ) -> Option<[i32; 4]> {
+        if self.is_plain_flat() {
+            self.plain_flat_cover(size)
+        } else {
+            self.flat_interior_rect_with_edges(clips, edges)
+        }
+    }
+
+    /// True when `GlassFlat` writes full opacity (`alpha == 1.0`) for an
+    /// opaque frost, so hardware blending can be disabled on the main target.
+    pub(super) fn is_opaque_flat(&self) -> bool {
+        !self.is_anchor()
+            && self.opacity >= 1.0
+            && (self.mode != MODE_GLASS || self.material_opacity >= 1.0)
+    }
+
+    /// Unclipped target-pixel flat interior of a glass surface's own shape
+    /// (without clamping to `self.quad`, which window materials leave empty).
+    fn glass_shape_flat_interior(&self) -> Option<[f32; 4]> {
+        let ax = self.to_material0[0];
+        let ay = self.to_material1[1];
+        if self.to_material0[1].abs() > 1e-6
+            || self.to_material1[0].abs() > 1e-6
+            || ax.abs() <= 1e-6
+            || ay.abs() <= 1e-6
+        {
+            return None;
+        }
+        let [ix, iy, rx, ry] = self.interior;
+        if ix <= 0.0 || iy <= 0.0 {
+            return None;
+        }
+        // The cross-shaped flat interior satisfies |dx| <= ix, |dy| <= iy,
+        // and (|dx| <= rx || |dy| <= ry). Pick whichever axis-aligned
+        // rectangle inscribed in that cross has larger area.
+        let (hx_a, hy_a) = (ix.min(rx), iy);
+        let (hx_b, hy_b) = (ix, iy.min(ry));
+        let area_a = if hx_a > 0.0 && hy_a > 0.0 {
+            hx_a * hy_a
+        } else {
+            0.0
+        };
+        let area_b = if hx_b > 0.0 && hy_b > 0.0 {
+            hx_b * hy_b
+        } else {
+            0.0
+        };
+        let (hw, hh) = if area_b > area_a {
+            (hx_b, hy_b)
+        } else {
+            (hx_a, hy_a)
+        };
+        if hw <= 0.0 || hh <= 0.0 {
+            return None;
+        }
+        let cx = self.half_size_light[0];
+        let cy = self.half_size_light[1];
+        let bx = self.to_material0[2];
+        let by = self.to_material1[2];
+        let tx0 = (cx - hw - bx) / ax;
+        let tx1 = (cx + hw - bx) / ax;
+        let ty0 = (cy - hh - by) / ay;
+        let ty1 = (cy + hh - by) / ay;
+        Some([tx0.min(tx1), ty0.min(ty1), tx0.max(tx1), ty0.max(ty1)])
+    }
+
+    /// Integer target-pixel rectangle strictly inside an axis-aligned material's
+    /// flat interior (no refraction, rim light, edge AA, or partial clip
+    /// coverage), eligible for `GlassFlat` while up to four disjoint border
+    /// strips use full `Glass`. Supports unclipped glass as well as glass or
+    /// plain blurs clipped by axis-aligned rectangles or rounded rectangles
+    /// (such as rounded bottom shade panels). Returns `None` when the safe
+    /// interior is too small to amortize the extra border draws or any clip is
+    /// a path/rotated/projective transform.
+    #[cfg(test)]
+    pub(super) fn flat_interior_rect(&self, clips: &[ClipRecord]) -> Option<[i32; 4]> {
+        self.flat_interior_rect_with_edges(clips, &[])
+    }
+
+    pub(super) fn flat_interior_rect_with_edges(
+        &self,
+        clips: &[ClipRecord],
+        edges: &[[f32; 4]],
+    ) -> Option<[i32; 4]> {
+        if self.shaped_blur != 0 {
+            return None;
+        }
+        let mut rect = if self.mode == MODE_GLASS {
+            intersect(self.glass_shape_flat_interior()?, self.quad)?
+        } else {
+            self.quad
+        };
+        if self.clip_count > 0 {
+            rect = shrink_rect_by_clips(
+                rect,
+                &self.scene,
+                ClipSpan {
+                    first: self.clip_first,
+                    count: self.clip_count,
+                },
+                clips,
+                edges,
+            )?;
+        }
+        inscribed_pixels(rect, 32 * 32)
     }
 
     /// Feeds everything that decides the glass's pixels but its frost into
@@ -1379,9 +3012,7 @@ impl Glass {
         // Where its clips sit in the frame's buffer is not what they are.
         let mut record = *self;
         record.clip_first = 0;
-        words(&record)
-            .iter()
-            .for_each(|&word| state.write_u32(word));
+        hash_words(&record, state);
         let span = ClipSpan {
             first: self.clip_first,
             count: self.clip_count,
@@ -1405,6 +3036,9 @@ pub(super) struct FrostPlan {
     pub(super) halvings: u32,
     pub(super) sigma: [f32; 2],
     pub(super) radius: [f32; 2],
+    /// Pre-downscale target-pixel blur sigma, used for `BackdropGroup`
+    /// compatibility even when a sliver near a screen edge clamps `levels()`.
+    pub(super) raw_sigma: [f32; 2],
 }
 
 impl FrostPlan {
@@ -1414,6 +3048,7 @@ impl FrostPlan {
         halvings: 0,
         sigma: [0.0; 2],
         radius: [0.0; 2],
+        raw_sigma: [0.0; 2],
     };
 }
 
@@ -1461,12 +3096,13 @@ impl FrostPlan {
         source: [f32; 4],
         sigma: [f32; 2],
         reach: [f32; 2],
-        exact: bool,
+        exact_grid: bool,
+        add_margin: bool,
         target: (u32, u32),
     ) -> Option<Self> {
         let halvings = frost_halvings(sigma[0].max(sigma[1]));
         let kernel = sigma.map(blur_radius);
-        let cell = if exact { 1 } else { 1i32 << halvings };
+        let cell = if exact_grid { 1 } else { 1i32 << halvings };
         // What the blurred texel nearest the edge reads: the kernel's taps
         // on the last level, one more texel the glass's linear read reaches,
         // and half a texel to its centre, in target pixels; then two pixels
@@ -1474,7 +3110,7 @@ impl FrostPlan {
         // region starts on the halvings' grid, so a moving material samples
         // the same texels and does not shimmer.
         let margin = |axis: usize| {
-            if exact {
+            if !add_margin {
                 return 0.0;
             }
             let taps = (kernel[axis] / cell as f32).round();
@@ -1496,6 +3132,7 @@ impl FrostPlan {
             halvings,
             sigma: [0.0; 2],
             radius: [0.0; 2],
+            raw_sigma: sigma,
         };
         let [left, top, right, bottom] = plan.covered();
         let (last_width, last_height) = plan.level_size(plan.levels() - 1);
@@ -1568,6 +3205,88 @@ impl FrostPlan {
         }
         let [left, top, ..] = self.region.map(|value| value as f32);
         [left, top, left + extent.0 as f32, top + extent.1 as f32]
+    }
+
+    /// Whether `self` and `other` share the same blur kernel so their frosts
+    /// can be computed once over the union of their regions or reused across
+    /// subtle scale animations. Full-res blurs (`halvings == 0`) stay exact;
+    /// downscaled blurs (`halvings >= 1`, 1/2..1/16 scale) tolerate up to 0.15
+    /// downscaled texels of sigma drift (< 1 LSB in 8-bit frosts) so scaled
+    /// cards do not re-blur full-screen backdrops every frame.
+    pub(super) fn same_blur(&self, other: &Self) -> bool {
+        if self.halvings != other.halvings {
+            return false;
+        }
+        if self.halvings == 0 {
+            return (self.sigma[0] - other.sigma[0]).abs() < 1e-4
+                && (self.sigma[1] - other.sigma[1]).abs() < 1e-4
+                && self.radius == other.radius;
+        }
+        (self.sigma[0] - other.sigma[0]).abs() <= 0.15
+            && (self.sigma[1] - other.sigma[1]).abs() <= 0.15
+            && (self.radius[0] - other.radius[0]).abs() <= 1.0
+            && (self.radius[1] - other.radius[1]).abs() <= 1.0
+    }
+
+    /// Whether `self` and `other` requested the same target-pixel blur
+    /// strength, independent of edge-clamped tile dimensions.
+    pub(super) fn same_raw_blur(&self, other: &Self) -> bool {
+        if self.halvings != other.halvings {
+            return false;
+        }
+        let tol = if self.halvings == 0 { 1e-3 } else { 1.0 };
+        (self.raw_sigma[0] - other.raw_sigma[0]).abs() <= tol
+            && (self.raw_sigma[1] - other.raw_sigma[1]).abs() <= tol
+    }
+
+    /// Whether a non-exact frost rendered for `self` produces identical blurred
+    /// texels across every pixel `needed` samples, so `self` can serve `needed`
+    /// without re-rendering when nothing under `self.region` changed.
+    pub(super) fn covers(&self, needed: &Self) -> bool {
+        if *self == *needed {
+            return true;
+        }
+        if !self.same_blur(needed)
+            || self.levels() != needed.levels()
+            || !pixels_contain(self.region, needed.region)
+        {
+            return false;
+        }
+        let cell = 1i32 << self.halvings;
+        if (self.region[0] - needed.region[0]).rem_euclid(cell) != 0
+            || (self.region[1] - needed.region[1]).rem_euclid(cell) != 0
+        {
+            return false;
+        }
+        let a = self.covered();
+        let b = needed.covered();
+        a[0] <= b[0] && a[1] <= b[1] && a[2] >= b[2] && a[3] >= b[3]
+    }
+
+    /// A plan covering `region` (clamped to `target`) with `self`'s blur
+    /// strength, when `region` keeps the same halving level count and scale.
+    pub(super) fn with_region(&self, region: [i32; 4], target: (u32, u32)) -> Option<Self> {
+        let cell = 1i32 << self.halvings;
+        let region = [
+            region[0].div_euclid(cell).max(0) * cell,
+            region[1].div_euclid(cell).max(0) * cell,
+            (-(-region[2]).div_euclid(cell) * cell).min(target.0 as i32),
+            (-(-region[3]).div_euclid(cell) * cell).min(target.1 as i32),
+        ];
+        if region[2] <= region[0] || region[3] <= region[1] {
+            return None;
+        }
+        let plan = Self {
+            region,
+            halvings: self.halvings,
+            sigma: self.sigma,
+            radius: self.radius,
+            raw_sigma: self.raw_sigma,
+        };
+        if plan.levels() != self.levels() {
+            return None;
+        }
+        Some(plan)
     }
 }
 
@@ -1652,7 +3371,7 @@ fn glass_color_matrix(
     (row(0), row(1), row(2), false)
 }
 
-fn intersect(a: [f32; 4], b: [f32; 4]) -> Option<[f32; 4]> {
+pub(super) fn intersect(a: [f32; 4], b: [f32; 4]) -> Option<[f32; 4]> {
     let rect = [
         a[0].max(b[0]),
         a[1].max(b[1]),
@@ -1883,6 +3602,8 @@ fn material_over(
         normal_transform: affine.normal_transform(),
         shaped_blur: u32::from(!window && !axis_aligned),
         material_opacity: 1.0,
+        color_identity: 1,
+        frost_scale: 1.0,
         ..Glass::default()
     };
     // Refraction looks inward across the whole surface, so glass frosts its
@@ -1972,22 +3693,23 @@ fn material_over(
     }
     // Only an exact window frost reads no more than the engine's input
     // (its content bounds): a blur's region adds padding and rounds out to
-    // its halving grid.
-    let tracked = window && clips.is_empty() && bounds == whole;
+    // its halving grid. Allow 0.05 target px slack for fractional scale
+    // rounding (e.g. 1.75x on 1080x2400) without accepting real crops.
+    let tracked = window
+        && clips.is_empty()
+        && (bounds[0] - whole[0]).abs() <= 0.05
+        && (bounds[1] - whole[1]).abs() <= 0.05
+        && (bounds[2] - whole[2]).abs() <= 0.05
+        && (bounds[3] - whole[3]).abs() <= 0.05;
     let sigma = affine.target_sigma(material.sigma.map(scale_sigma));
-    let Some(plan) = FrostPlan::new(source, sigma, reach, window, target) else {
+    let Some(plan) = FrostPlan::new(source, sigma, reach, tracked, !window, target) else {
         return Ok(None);
     };
     record.place_frost(&plan, plan.level_size(plan.levels() - 1));
     // A window draws over its bounds (its quad may be window-local material
     // bounds); a blur or glass within its quad, antialiased.
     let drawn = if window { bounds } else { quad };
-    let output = [
-        (drawn[0].floor() as i32 - 1).max(0),
-        (drawn[1].floor() as i32 - 1).max(0),
-        (drawn[2].ceil() as i32 + 1).min(target.0 as i32),
-        (drawn[3].ceil() as i32 + 1).min(target.1 as i32),
-    ];
+    let output = target_bounds_padded(drawn, 1, target);
     Ok(Some(MaterialDraw {
         glass: record,
         plan,
@@ -2041,18 +3763,496 @@ fn frozen_material(
     ];
     record.overlay = frozen.overlay;
     record.material_opacity = frozen.opacity;
-    let output = [
-        (quad[0].floor() as i32 - 1).max(0),
-        (quad[1].floor() as i32 - 1).max(0),
-        (quad[2].ceil() as i32 + 1).min(target.0 as i32),
-        (quad[3].ceil() as i32 + 1).min(target.1 as i32),
-    ];
     Ok(MaterialDraw {
         glass: record,
         plan: FrostPlan::NONE,
         tracked: false,
-        output,
+        output: target_bounds_padded(quad, 1, target),
     })
+}
+
+/// Direct-draw shape record; std430 layout of `Shape` in `shaders/shape.vert`
+/// and `shaders/shape.frag`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(super) struct Shape {
+    pub(super) quad: [f32; 4],
+    pub(super) rect: [f32; 4],
+    pub(super) radii_top: [f32; 4],
+    pub(super) radii_bottom: [f32; 4],
+    pub(super) color: [f32; 4],
+    pub(super) params0: [f32; 4],
+    pub(super) params1: [f32; 4],
+    pub(super) params2: [f32; 4],
+    pub(super) flags: [u32; 4],
+    pub(super) aux: [u32; 4],
+}
+
+const _: () = assert!(std::mem::size_of::<Shape>() == 160);
+
+/// Linear gradient color stop; std430 layout of `GradStop` in `shaders/shape.frag`.
+/// Color is stored straight (unpremultiplied) RGBA to match Impeller's gradient
+/// interpolation.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(super) struct GradStop {
+    pub(super) color: [f32; 4],
+    pub(super) stop: f32,
+    pub(super) inv_delta: f32,
+    pub(super) _pad: [f32; 2],
+}
+
+const _: () = assert!(std::mem::size_of::<GradStop>() == 32);
+
+pub(super) const SHAPE_KIND_RRECT: u32 = 0;
+pub(super) const SHAPE_KIND_RRECT_BLUR: u32 = 1;
+pub(super) const SHAPE_KIND_PATH: u32 = 2;
+
+fn premultiply_rgba(rgba: [f32; 4]) -> [f32; 4] {
+    [rgba[0] * rgba[3], rgba[1] * rgba[3], rgba[2] * rgba[3], rgba[3]]
+}
+
+fn compute_erf7(mut x: f32) -> f32 {
+    const TWO_OVER_SQRT_PI: f32 = 1.1283791670955126;
+    x *= TWO_OVER_SQRT_PI;
+    let xx = x * x;
+    x += (0.24295 + (0.03395 + 0.0104 * xx) * xx) * (x * xx);
+    x / (1.0 + x * x).sqrt()
+}
+
+impl Shape {
+    /// Axis-aligned solid filled rectangle. `rgba` is straight (unpremultiplied).
+    pub(super) fn rect(rect: [f32; 4], rgba: [f32; 4], aa: bool) -> Self {
+        Self::rrect(rect, [[0.0; 2]; 4], rgba, 0.0, aa)
+    }
+
+    /// Rounded rectangle (fill or centered stroke when `stroke_width > 0`).
+    /// `radii` is `[ul, ur, lr, ll]` where each corner is `[rx, ry]`.
+    pub(super) fn rrect(
+        rect: [f32; 4],
+        radii: [[f32; 2]; 4],
+        rgba: [f32; 4],
+        stroke_width: f32,
+        aa: bool,
+    ) -> Self {
+        let r = Rect {
+            left: rect[0],
+            top: rect[1],
+            right: rect[2],
+            bottom: rect[3],
+        };
+        let [ul, ur, lr, ll] = fitted_radii(&r, radii);
+        let pad = (stroke_width * 0.5).max(0.0) + if aa { 1.0 } else { 0.0 };
+        Self {
+            quad: [rect[0] - pad, rect[1] - pad, rect[2] + pad, rect[3] + pad],
+            rect,
+            radii_top: [ul[0], ul[1], ur[0], ur[1]],
+            radii_bottom: [lr[0], lr[1], ll[0], ll[1]],
+            color: premultiply_rgba(rgba),
+            params0: [stroke_width.max(0.0), if aa { 1.0 } else { 0.0 }, 0.0, 1.0],
+            flags: [SHAPE_KIND_RRECT, 0, 0, 0],
+            ..Self::default()
+        }
+    }
+
+    /// Circle (fill or stroke).
+    pub(super) fn circle(
+        cx: f32,
+        cy: f32,
+        radius: f32,
+        rgba: [f32; 4],
+        stroke_width: f32,
+        aa: bool,
+    ) -> Self {
+        let rect = [cx - radius, cy - radius, cx + radius, cy + radius];
+        Self::rrect(rect, [[radius, radius]; 4], rgba, stroke_width, aa)
+    }
+
+    /// Oval (fill or stroke).
+    pub(super) fn oval(rect: [f32; 4], rgba: [f32; 4], stroke_width: f32, aa: bool) -> Self {
+        let rx = (rect[2] - rect[0]).abs() * 0.5;
+        let ry = (rect[3] - rect[1]).abs() * 0.5;
+        Self::rrect(rect, [[rx, ry]; 4], rgba, stroke_width, aa)
+    }
+
+    /// Rounded rectangle filled (or stroked) with a linear gradient whose stops
+    /// live in `grad_stops[stop_first..stop_first + stop_count]`.
+    /// `tile_mode`: 0=clamp, 1=repeat, 2=mirror, 3=decal.
+    pub(super) fn with_linear_gradient(
+        mut self,
+        start: [f32; 2],
+        end: [f32; 2],
+        tile_mode: u32,
+        paint_alpha: f32,
+        stop_first: u32,
+        stop_count: u32,
+    ) -> Self {
+        let dx = end[0] - start[0];
+        let dy = end[1] - start[1];
+        let denom = dx * dx + dy * dy;
+        let (dir_x, dir_y) = if denom > 1e-12 {
+            (dx / denom, dy / denom)
+        } else {
+            (0.0, 0.0)
+        };
+        self.color = [0.0, 0.0, 0.0, paint_alpha];
+        self.params0[2] = tile_mode as f32;
+        self.params1 = [start[0], start[1], dir_x, dir_y];
+        self.flags[2] = stop_count;
+        self.aux[1] = stop_first;
+        self
+    }
+
+    /// Analytical blurred rounded rectangle shadow (`drawRoundRect[blur_mask]`),
+    /// matching Impeller's `SolidRRectLikeBlurContents::PopulateFragContext`.
+    pub(super) fn rrect_blur(rect: [f32; 4], radius: f32, blur_sigma: f32, rgba: [f32; 4]) -> Self {
+        let w = (rect[2] - rect[0]).abs();
+        let h = (rect[3] - rect[1]).abs();
+        let sigma_clamped = blur_sigma.max(1e-4);
+        let pad_scalar = ((1.0 / 47.6) * sigma_clamped + 2.5).min(3.5);
+        let pad = sigma_clamped * pad_scalar;
+        let rad = radius.clamp(1e-4, (w * 0.5).min(h * 0.5).max(1e-4));
+
+        let sigma = (sigma_clamped * std::f32::consts::SQRT_2).max(1.0);
+        let center = [w * 0.5, h * 0.5];
+        let min_edge = w.min(h);
+        let r_max = 0.5 * f64::from(min_edge);
+        let r0 = f64::from(rad).hypot(f64::from(sigma) * 1.15).min(r_max);
+        let r1 = f64::from(rad).hypot(f64::from(sigma) * 2.0).min(r_max);
+        let exponent = (2.0 * r1 / r0) as f32;
+        let s_inv = 1.0 / sigma;
+
+        let vx = f64::from(w) * f64::from(s_inv) * 0.5;
+        let vy = f64::from(h) * f64::from(s_inv) * 0.5;
+        let ecc_x = (-(vx * vx)).exp();
+        let ecc_y = (-(vy * vy)).exp();
+        let delta = 1.25 * f64::from(sigma) * (ecc_x - ecc_y);
+        let adj_w = w + (delta.min(0.0) as f32);
+        let adj_h = h + (delta.max(0.0) as f32);
+        let adjust = [adj_w * 0.5 - r1 as f32, adj_h * 0.5 - r1 as f32];
+        let exponent_inv = 1.0 / exponent;
+        let scale = 0.5 * compute_erf7(s_inv * 0.5 * (adj_w.max(adj_h) - 0.5 * rad));
+
+        Self {
+            quad: [rect[0] - pad, rect[1] - pad, rect[2] + pad, rect[3] + pad],
+            rect,
+            color: premultiply_rgba(rgba),
+            params0: [center[0], center[1], adjust[0], adjust[1]],
+            params1: [r1 as f32, exponent, exponent_inv, 0.0],
+            params2: [s_inv, min_edge, scale, 1.0],
+            flags: [SHAPE_KIND_RRECT_BLUR, 0, 0, 0],
+            ..Self::default()
+        }
+    }
+
+    /// Solid filled polygon path backed by `edges[edge_first..edge_first + edge_count]`.
+    pub(super) fn path(
+        bounds: [f32; 4],
+        edge_first: u32,
+        edge_count: u32,
+        even_odd: bool,
+        rgba: [f32; 4],
+        aa: bool,
+    ) -> Self {
+        let pad = if aa { 1.0 } else { 0.0 };
+        Self {
+            quad: [bounds[0] - pad, bounds[1] - pad, bounds[2] + pad, bounds[3] + pad],
+            rect: bounds,
+            color: premultiply_rgba(rgba),
+            params0: [if aa { 1.0 } else { 0.0 }, 0.0, 0.0, 1.0],
+            flags: [SHAPE_KIND_PATH, 0, edge_count, u32::from(even_odd)],
+            aux: [0, edge_first, 0, 0],
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn with_clips(mut self, clips: ClipSpan) -> Self {
+        self.flags[1] = clips.count;
+        self.aux[0] = clips.first;
+        self
+    }
+
+    pub(super) fn with_opacity(mut self, opacity: f32) -> Self {
+        if self.flags[0] == SHAPE_KIND_RRECT_BLUR {
+            self.params2[3] = opacity;
+        } else {
+            self.params0[3] = opacity;
+        }
+        self
+    }
+
+    /// Maximum `(rx, ry)` corner radius across all four corners.
+    pub(super) fn max_radii(&self) -> (f32, f32) {
+        (
+            self.radii_top[0]
+                .max(self.radii_top[2])
+                .max(self.radii_bottom[0])
+                .max(self.radii_bottom[2]),
+            self.radii_top[1]
+                .max(self.radii_top[3])
+                .max(self.radii_bottom[1])
+                .max(self.radii_bottom[3]),
+        )
+    }
+
+    /// Premultiplied color alpha scaled by this shape's layer opacity.
+    pub(super) fn effective_alpha(&self) -> f32 {
+        let opacity = if self.flags[0] == SHAPE_KIND_RRECT_BLUR {
+            self.params2[3]
+        } else {
+            self.params0[3]
+        };
+        self.color[3] * opacity
+    }
+
+    /// True when this shape is an unclipped, zero-radii, solid filled rectangle
+    /// (not stroked, not gradient-filled, not blurred, not a path).
+    pub(super) fn is_flat_solid_rect(&self) -> bool {
+        self.flags[0] == SHAPE_KIND_RRECT
+            && self.flags[1] == 0
+            && self.flags[2] == 0
+            && self.params0[0] <= 0.0
+            && self.radii_top == [0.0; 4]
+            && self.radii_bottom == [0.0; 4]
+    }
+
+    /// Feeds everything that decides the shape's pixels into `state`: the
+    /// record (with buffer-offset indices zeroed), its clips (including path
+    /// clip edges, reused via `clip_cache`), and its gradient stops or polygon
+    /// edges.
+    pub(super) fn hash_into_cached(
+        &self,
+        clips: &[ClipRecord],
+        grad_stops: &[GradStop],
+        edges: &[[f32; 4]],
+        state: &mut impl std::hash::Hasher,
+        clip_cache: &mut ClipHashCache,
+    ) {
+        let mut record = *self;
+        record.aux[0] = 0;
+        record.aux[1] = 0;
+        hash_words(&record, state);
+        if self.flags[1] > 0 {
+            clip_cache.hash_span(
+                ClipSpan {
+                    first: self.aux[0],
+                    count: self.flags[1],
+                },
+                clips,
+                edges,
+                state,
+            );
+        }
+        if self.flags[0] == SHAPE_KIND_RRECT && self.flags[2] > 0 {
+            let g0 = self.aux[1] as usize;
+            let g1 = (g0 + self.flags[2] as usize).min(grad_stops.len());
+            if let Some(slice) = grad_stops.get(g0..g1) {
+                hash_words_slice(slice, state);
+            }
+        } else if self.flags[0] == SHAPE_KIND_PATH && self.flags[2] > 0 {
+            hash_edges(edges, self.aux[1], self.flags[2], state);
+        }
+    }
+}
+
+/// Builds `GradStop` entries from `(stop_t, straight_rgba)` pairs, computing
+/// `inv_delta` to match Impeller's linear gradient SSBO shader.
+pub(super) fn push_grad_stops(
+    stops: impl ExactSizeIterator<Item = (f32, [f32; 4])>,
+    out: &mut Vec<GradStop>,
+) -> (u32, u32) {
+    let first = out.len() as u32;
+    let count = stops.len() as u32;
+    out.reserve(stops.len());
+    let mut prev_t = 0.0f32;
+    for (i, (t, color)) in stops.enumerate() {
+        let delta = if i == 0 { 1.0 } else { t - prev_t };
+        let inv_delta = if delta.abs() < 1e-4 {
+            2000.0
+        } else {
+            1.0 / delta
+        };
+        out.push(GradStop {
+            color,
+            stop: t,
+            inv_delta,
+            _pad: [0.0; 2],
+        });
+        prev_t = t;
+    }
+    (first, count)
+}
+
+/// Direct-draw textured quad record (96 bytes, std430 layout matching
+/// `shaders/direct_tex.vert` and `shaders/direct_tex.frag`).
+/// Covers `drawImageRect`, `drawText` (alpha & color glyphs), and
+/// `drawText[blur_mask]`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(super) struct TexQuad {
+    pub(super) quad: [f32; 4],
+    pub(super) uv_rect: [f32; 4],
+    pub(super) uv_limits: [f32; 4],
+    pub(super) color: [f32; 4],
+    pub(super) params: [f32; 4],
+    pub(super) flags: [u32; 4],
+}
+
+const _: () = assert!(std::mem::size_of::<TexQuad>() == 96);
+
+pub(super) const TEX_MODE_IMAGE: u32 = 0;
+pub(super) const TEX_MODE_GLYPH_MASK: u32 = 1;
+pub(super) const TEX_MODE_GLYPH_COLOR: u32 = 2;
+pub(super) const TEX_MODE_GLYPH_BLUR: u32 = 3;
+
+impl TexQuad {
+    /// `drawImageRect`: draws `src` (texel coords) of a `tex_size` RGBA image
+    /// into `dst` (scene coords) with `opacity` and strict half-texel clamping.
+    pub(super) fn image(
+        dst: [f32; 4],
+        src: [f32; 4],
+        tex_size: (u32, u32),
+        opacity: f32,
+        strict: bool,
+    ) -> Self {
+        let tw = (tex_size.0.max(1)) as f32;
+        let th = (tex_size.1.max(1)) as f32;
+        let uv_rect = [src[0] / tw, src[1] / th, src[2] / tw, src[3] / th];
+        let uv_limits = texel_limits(src, (tw, th), strict);
+        Self {
+            quad: dst,
+            uv_rect,
+            uv_limits,
+            color: [1.0, 1.0, 1.0, opacity],
+            params: [1.0, 0.0, 1.0 / tw, 1.0 / th],
+            flags: [TEX_MODE_IMAGE, 0, 0, 0],
+        }
+    }
+
+    /// `drawText` alpha-mask or color glyph from Impeller's glyph atlas.
+    /// `rgba` is straight (unpremultiplied) text color.
+    pub(super) fn glyph(
+        dst: [f32; 4],
+        atlas_bounds: [f32; 4],
+        atlas_size: (u32, u32),
+        rgba: [f32; 4],
+        is_color: bool,
+        use_alpha_channel: bool,
+        gamma_correct: bool,
+    ) -> Self {
+        let tw = (atlas_size.0.max(1)) as f32;
+        let th = (atlas_size.1.max(1)) as f32;
+        let uv_rect = [
+            atlas_bounds[0] / tw,
+            atlas_bounds[1] / th,
+            atlas_bounds[2] / tw,
+            atlas_bounds[3] / th,
+        ];
+        let uv_limits = texel_limits(atlas_bounds, (tw, th), true);
+        let contrast = if !is_color && gamma_correct {
+            let luma = rgba[0] * 0.2126 + rgba[1] * 0.7152 + rgba[2] * 0.0722;
+            1.0 + luma * 1.2
+        } else {
+            1.0
+        };
+        Self {
+            quad: dst,
+            uv_rect,
+            uv_limits,
+            color: premultiply_rgba(rgba),
+            params: [contrast, 0.0, 1.0 / tw, 1.0 / th],
+            flags: [
+                if is_color {
+                    TEX_MODE_GLYPH_COLOR
+                } else {
+                    TEX_MODE_GLYPH_MASK
+                },
+                0,
+                0,
+                u32::from(use_alpha_channel),
+            ],
+        }
+    }
+
+    /// `drawText[blur_mask]`: expands destination quad and UV mapping to the
+    /// exact kernel reach of `direct_tex_blur.vert` (`3 * clamp(sigma * 0.62,
+    /// 0.75, 3.0) + 0.5` atlas texels, capped at `3 * sigma`), while clamping
+    /// atlas sampling to `atlas_bounds` so neighboring glyphs never bleed.
+    pub(super) fn glyph_blur(
+        dst: [f32; 4],
+        atlas_bounds: [f32; 4],
+        atlas_size: (u32, u32),
+        rgba: [f32; 4],
+        blur_sigma: f32,
+        use_alpha_channel: bool,
+    ) -> Self {
+        let tw = (atlas_size.0.max(1)) as f32;
+        let th = (atlas_size.1.max(1)) as f32;
+        let step_px = (blur_sigma.max(0.25) * 0.62).clamp(0.75, 3.0);
+        let reach_texels = (3.0 * step_px + 0.5).min((blur_sigma * 3.0).max(1.0));
+        let dw = (dst[2] - dst[0]).max(1e-4);
+        let dh = (dst[3] - dst[1]).max(1e-4);
+        let sw = (atlas_bounds[2] - atlas_bounds[0]).max(1e-4);
+        let sh = (atlas_bounds[3] - atlas_bounds[1]).max(1e-4);
+        let pad_x = (reach_texels * (dw / sw)).ceil().max(1.0);
+        let pad_y = (reach_texels * (dh / sh)).ceil().max(1.0);
+        let pad_u = pad_x * (sw / dw) / tw;
+        let pad_v = pad_y * (sh / dh) / th;
+        let uv_rect = [
+            atlas_bounds[0] / tw - pad_u,
+            atlas_bounds[1] / th - pad_v,
+            atlas_bounds[2] / tw + pad_u,
+            atlas_bounds[3] / th + pad_v,
+        ];
+        // Tight cell boundaries (not half-texel inset) so outer blur samples
+        // drop cleanly to 0 outside the glyph cell.
+        let uv_limits = [
+            atlas_bounds[0] / tw,
+            atlas_bounds[1] / th,
+            atlas_bounds[2] / tw,
+            atlas_bounds[3] / th,
+        ];
+        Self {
+            quad: [dst[0] - pad_x, dst[1] - pad_y, dst[2] + pad_x, dst[3] + pad_y],
+            uv_rect,
+            uv_limits,
+            color: premultiply_rgba(rgba),
+            params: [1.0, blur_sigma, 1.0 / tw, 1.0 / th],
+            flags: [TEX_MODE_GLYPH_BLUR, 0, 0, u32::from(use_alpha_channel)],
+        }
+    }
+
+    pub(super) fn with_clips(mut self, clips: ClipSpan) -> Self {
+        self.flags[1] = clips.count;
+        self.flags[2] = clips.first;
+        self
+    }
+
+    /// Feeds everything that decides the quad's pixels (aside from its texture
+    /// content and sampler) into `state`: the record (with clip offset zeroed)
+    /// and its clips (including path clip edges, reused via `clip_cache`).
+    pub(super) fn hash_into_cached(
+        &self,
+        clips: &[ClipRecord],
+        edges: &[[f32; 4]],
+        state: &mut impl std::hash::Hasher,
+        clip_cache: &mut ClipHashCache,
+    ) {
+        let mut record = *self;
+        record.flags[2] = 0;
+        hash_words(&record, state);
+        if self.flags[1] > 0 {
+            clip_cache.hash_span(
+                ClipSpan {
+                    first: self.flags[2],
+                    count: self.flags[1],
+                },
+                clips,
+                edges,
+                state,
+            );
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2578,6 +4778,7 @@ pub(super) mod tests {
             bounds: rect,
             content_clip: None,
             backdrop_token: Some(1),
+            backdrop_group: None,
             alpha_threshold: 0.0,
             frozen: None,
         }
@@ -2879,6 +5080,44 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn fractional_scale_window_glass_remains_tracked() {
+        // 1080x2400 at 1.75x logical scale produces tiny rounding overshoot
+        // past the target bounds; the window frost must remain token-tracked.
+        let scale = 1.75f32;
+        let logical_w = (1080.0f64 / 1.75) as f32;
+        let logical_h = (2400.0f64 / 1.75) as f32;
+        let material = glass_material([0.0, 0.0, logical_w + 0.01, logical_h + 0.01], [[0.0; 2]; 4]);
+        let local = EntryLocal {
+            scene_from_local: Matrix3([scale, 0.0, 0.0, 0.0, scale, 0.0, 0.0, 0.0, 1.0]),
+            ..plain_local()
+        };
+        let draw = super::window_material(
+            &material,
+            None,
+            &local,
+            ClipSpan::default(),
+            &Matrix3::IDENTITY,
+            (1080, 2400),
+        )
+        .unwrap()
+        .unwrap();
+        assert!(draw.tracked);
+        // A real crop past the edge (1+ target px) remains untracked.
+        let cropped = glass_material([0.0, 0.0, logical_w + 2.0, logical_h], [[0.0; 2]; 4]);
+        let draw = super::window_material(
+            &cropped,
+            None,
+            &local,
+            ClipSpan::default(),
+            &Matrix3::IDENTITY,
+            (1080, 2400),
+        )
+        .unwrap()
+        .unwrap();
+        assert!(!draw.tracked);
+    }
+
+    #[test]
     fn frost_strength_is_the_engines() {
         // The shell's glass: sigma 18 blurs as 16.92, at 1/8 with a
         // four-texel kernel; sigma 10 as 9.66 at 1/4.
@@ -2889,6 +5128,7 @@ pub(super) mod tests {
                 [sigma; 2],
                 [0.0; 2],
                 false,
+                true,
                 (1920, 1200),
             )
             .unwrap()
@@ -2914,6 +5154,7 @@ pub(super) mod tests {
             halvings: 3,
             sigma: [0.0; 2],
             radius: [0.0; 2],
+            raw_sigma: [0.0; 2],
         };
         assert_eq!(plan.levels(), 3);
         assert_eq!(plan.level_size(0), (683, 4));
@@ -2927,6 +5168,7 @@ pub(super) mod tests {
             halvings: 3,
             sigma: [0.0; 2],
             radius: [0.0; 2],
+            raw_sigma: [0.0; 2],
         };
         assert_eq!(tiny.levels(), 2);
         assert_eq!(tiny.level_size(1), (1, 1));
@@ -2935,6 +5177,7 @@ pub(super) mod tests {
             halvings: 0,
             sigma: [0.0; 2],
             radius: [0.0; 2],
+            raw_sigma: [0.0; 2],
         };
         assert_eq!((plain.levels(), plain.level_size(0)), (1, (7, 3)));
     }
@@ -3172,5 +5415,172 @@ pub(super) mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn path_inscribed_interior_finds_safe_band_for_wavy_polygons() {
+        // Wavy WaterReveal-style opening polygon: flat top at y=0, wavy bottom
+        // oscillating between y=110 and y=130 across x in [0, 300].
+        let mut water_edges = vec![[0.0, 0.0, 300.0, 0.0], [300.0, 0.0, 300.0, 120.0]];
+        let steps = 12;
+        let mut prev = (300.0f32, 120.0f32);
+        for i in (0..steps).rev() {
+            let t = i as f32 / steps as f32;
+            let x = 300.0 * t;
+            let y = 120.0 + 10.0 * (t * std::f32::consts::TAU).sin();
+            water_edges.push([prev.0, prev.1, x, y]);
+            prev = (x, y);
+        }
+        water_edges.push([0.0, prev.1, 0.0, 0.0]);
+        let inner = path_inscribed_interior([0.0, 0.0, 300.0, 130.0], &water_edges, false, 1.5)
+            .expect("water reveal interior");
+        assert!(inner[0] >= 1.5 && inner[1] >= 1.5);
+        assert!(inner[2] <= 298.5 && inner[3] <= 109.0);
+        assert!((inner[2] - inner[0]) > 290.0 && (inner[3] - inner[1]) > 100.0);
+        for y in (inner[1].ceil() as i32)..(inner[3].floor() as i32) {
+            for x in (inner[0].ceil() as i32)..(inner[2].floor() as i32) {
+                assert!(point_in_path(&water_edges, false, x as f32 + 0.5, y as f32 + 0.5));
+            }
+        }
+
+        // LiquidRangeBar-style polygon: wavy top in [50, 70], flat bottom at y=300.
+        let mut bar_edges = Vec::new();
+        let mut prev = (0.0f32, 60.0f32);
+        for i in 1..=steps {
+            let t = i as f32 / steps as f32;
+            let x = 120.0 * t;
+            let y = 60.0 - 10.0 * (t * std::f32::consts::PI).sin();
+            bar_edges.push([prev.0, prev.1, x, y]);
+            prev = (x, y);
+        }
+        bar_edges.push([120.0, prev.1, 120.0, 300.0]);
+        bar_edges.push([120.0, 300.0, 0.0, 300.0]);
+        bar_edges.push([0.0, 300.0, 0.0, 60.0]);
+        let bar_inner = path_inscribed_interior([0.0, 50.0, 120.0, 300.0], &bar_edges, false, 1.5)
+            .expect("liquid bar interior");
+        assert!(bar_inner[1] >= 61.0 && bar_inner[3] <= 298.5);
+        assert!((bar_inner[3] - bar_inner[1]) > 220.0);
+
+        // 4-edge box path stays untouched (returns None).
+        let box_edges = [
+            [0.0, 0.0, 200.0, 0.0],
+            [200.0, 0.0, 200.0, 200.0],
+            [200.0, 200.0, 0.0, 200.0],
+            [0.0, 200.0, 0.0, 0.0],
+        ];
+        assert!(path_inscribed_interior([0.0, 0.0, 200.0, 200.0], &box_edges, false, 1.5).is_none());
+    }
+
+    #[test]
+    fn split_rect_rrect_partitions_interior_and_corner_strips() {
+        let clip = ClipRecord {
+            m0: [1.0, 0.0, 0.0, 0.0],
+            m1: [0.0, 1.0, 0.0, 0.0],
+            m2: [0.0, 0.0, 1.0, 0.0],
+            rect: [0.0, 0.0, 400.0, 400.0],
+            radii_top: [24.0, 24.0, 24.0, 24.0],
+            radii_bottom: [16.0, 16.0, 16.0, 16.0],
+            path: [0; 4],
+        };
+        let (body, strips) = clip
+            .split_rect_rrect([0.0, 0.0, 400.0, 400.0])
+            .expect("large rounded clip splits");
+        assert_eq!(body, [0.0, 26.0, 400.0, 382.0]);
+        assert_eq!(
+            strips,
+            [
+                Some([0.0, 0.0, 400.0, 26.0]),
+                Some([0.0, 382.0, 400.0, 400.0]),
+            ]
+        );
+
+        // Top-only rounded clip produces a single top strip and None for bottom.
+        let top_only = ClipRecord {
+            radii_bottom: [0.0; 4],
+            ..clip
+        };
+        let (body, strips) = top_only
+            .split_rect_rrect([0.0, 0.0, 400.0, 400.0])
+            .expect("top-only rounded clip splits");
+        assert_eq!(body, [0.0, 26.0, 400.0, 400.0]);
+        assert_eq!(strips, [Some([0.0, 0.0, 400.0, 26.0]), None]);
+
+        // Hard rect clip returns None.
+        let hard = ClipRecord {
+            radii_top: [0.0; 4],
+            radii_bottom: [0.0; 4],
+            ..clip
+        };
+        assert!(hard.split_rect_rrect([0.0, 0.0, 400.0, 400.0]).is_none());
+    }
+
+    #[test]
+    fn client_grade_fast_paths_and_full_record_deduplication() {
+        use denial_color::color_space::{AlphaMode, ImageDescription, RenderIntent, SceneEncoding};
+
+        assert_eq!(
+            ClientGrade::from_parts(None, AlphaMode::PremultipliedElectrical, false),
+            ClientGrade::None
+        );
+        assert_eq!(
+            ClientGrade::from_parts(None, AlphaMode::Straight, false),
+            ClientGrade::Straight
+        );
+        assert_eq!(
+            ClientGrade::from_parts(None, AlphaMode::PremultipliedElectrical, true),
+            ClientGrade::LookOnly
+        );
+
+        let optical = ClientGrade::from_parts(None, AlphaMode::PremultipliedOptical, false);
+        let ClientGrade::Full(optical_rec) = optical else {
+            panic!("PremultipliedOptical needs full ColorGrade decode");
+        };
+        assert_eq!(optical_rec.meta, [2, 1, 0, 0]);
+        assert_eq!(optical_rec.params[0], 2.2);
+
+        let pq = ImageDescription::windows_bt2100()
+            .transform(RenderIntent::Perceptual, SceneEncoding::SDR)
+            .expect("BT.2100 PQ transform");
+        let combined = ClientGrade::from_parts(Some(pq), AlphaMode::Straight, true);
+        let ClientGrade::Full(pq_rec) = combined else {
+            panic!("PQ + Straight + look needs full ColorGrade");
+        };
+        assert_eq!(pq_rec.meta, [3, 1, pq.decode as u32, 1]);
+        assert_eq!(pq_rec.col0, [pq.matrix[0], pq.matrix[1], pq.matrix[2], pq.luma[0]]);
+        assert_eq!(pq_rec.col1, [pq.matrix[3], pq.matrix[4], pq.matrix[5], pq.luma[1]]);
+        assert_eq!(pq_rec.col2, [pq.matrix[6], pq.matrix[7], pq.matrix[8], pq.luma[2]]);
+        assert_eq!(pq_rec.tone, pq.tone);
+
+        let mut grades = Vec::new();
+        let base = Draw {
+            flags: [KIND_TEXTURE, 0, 0, 0],
+            params: [0.0, 1.0, 1.0, 0.0],
+            ..Draw::default()
+        };
+        assert!(base.is_simple_slice());
+        assert!(!base.is_graded());
+
+        let straight_draw = base.with_grade(ClientGrade::Straight, &mut grades);
+        assert!(grades.is_empty());
+        assert_eq!(straight_draw.params[3], GRADE_STRAIGHT);
+        assert!(straight_draw.is_graded());
+        assert!(!straight_draw.is_simple_slice());
+        assert_eq!(
+            straight_draw.why_no_cover(true, None, (256, 256)),
+            Some("client is color graded")
+        );
+
+        let look_draw = base.with_grade(ClientGrade::LookOnly, &mut grades);
+        assert!(grades.is_empty());
+        assert_eq!(look_draw.params[3], GRADE_LOOK);
+        assert!(!look_draw.is_simple_slice());
+
+        let pq_draw_a = base.with_grade(combined, &mut grades);
+        let pq_draw_b = base.with_grade(combined, &mut grades);
+        let optical_draw = base.with_grade(optical, &mut grades);
+        assert_eq!(grades.len(), 2);
+        assert_eq!(pq_draw_a.params[3], 1.0);
+        assert_eq!(pq_draw_b.params[3], 1.0);
+        assert_eq!(optical_draw.params[3], 2.0);
     }
 }

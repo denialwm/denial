@@ -36,16 +36,20 @@ fn node() -> OwnedFd {
         .into()
 }
 
-fn allocate(gbm: &GbmDevice<DrmDeviceFd>) -> GbmBuffer {
+fn allocate_sized(gbm: &GbmDevice<DrmDeviceFd>, w: u32, h: u32) -> GbmBuffer {
     let bo = gbm
         .create_buffer_object_with_modifiers::<()>(
-            W,
-            H,
+            w,
+            h,
             Fourcc::Abgr8888,
             [Modifier::Linear].into_iter(),
         )
         .expect("linear ABGR8888 buffer");
     GbmBuffer::from_bo(bo, false)
+}
+
+fn allocate(gbm: &GbmDevice<DrmDeviceFd>) -> GbmBuffer {
+    allocate_sized(gbm, W, H)
 }
 
 /// Opaque, distinct per pixel; RGBA bytes.
@@ -215,38 +219,8 @@ fn composer_with_target() -> (super::SceneComposer, GbmBuffer) {
 fn empty_staged(view_id: i64) -> super::Staged {
     super::Staged {
         view_id,
-        output_from_scene: Matrix3::IDENTITY,
         scene_revision: 1,
-        draws: Vec::new(),
-        glasses: Vec::new(),
-        clips: Vec::new(),
-        edges: Vec::new(),
-        steps: Vec::new(),
-        backdrop_tokens: Vec::new(),
-        engine_tokens: Vec::new(),
-        outputs: Vec::new(),
-        remade_why: [0; 6],
-        frosts_allocated: 0,
-        slices: Vec::new(),
-        slices_rewritten: 0,
-        clients: Vec::new(),
-        credits: Vec::new(),
-        omitted: Vec::new(),
-        uploads: Vec::new(),
-        merges: Vec::new(),
-        merged_windows: Vec::new(),
-        merges_reused: 0,
-        layered: 0,
-        converted: 0,
-        covers: Vec::new(),
-        culled_draws: 0,
-        culled_materials: 0,
-        split_draws: 0,
-        client_draws: Vec::new(),
-        shown_textures: Vec::new(),
-        hidden_textures: Vec::new(),
-        full_cover: None,
-        direct: None,
+        ..super::Staged::default()
     }
 }
 
@@ -618,6 +592,7 @@ fn blur_material(rig: &Rig, rect: [f32; 4], sigma: f32) -> record::MaterialDraw 
         },
         content_clip: None,
         backdrop_token: Some(1),
+        backdrop_group: None,
         alpha_threshold: 0.0,
         frozen: None,
     };
@@ -639,6 +614,67 @@ fn blur_material(rig: &Rig, rect: [f32; 4], sigma: f32) -> record::MaterialDraw 
     .expect("visible material")
 }
 
+fn material_step(
+    record: u32,
+    plan: record::FrostPlan,
+    frost: Option<Arc<Frost>>,
+    fresh: bool,
+    window: Option<WindowDraw>,
+) -> Step {
+    Step::Material(MaterialStep {
+        record,
+        plan,
+        frost,
+        fresh,
+        below: 0,
+        made: 0,
+        frozen: None,
+        shared_with_leader: None,
+        visible: Vec::new(),
+        window,
+    })
+}
+
+fn window_draw(
+    rig: &Rig,
+    draw: u32,
+    image: &Arc<Image>,
+    opaque_surface: Option<[f32; 4]>,
+) -> WindowDraw {
+    WindowDraw {
+        draw,
+        image: Arc::clone(image),
+        look: Arc::clone(&rig.no_look),
+        nearest: true,
+        content: 0,
+        layers: None,
+        opaque_surface,
+    }
+}
+
+/// One backdrop slice plus a window draw over its material.
+fn window_glass_scene(
+    rig: &Rig,
+    draw: record::Draw,
+    plan: record::FrostPlan,
+    frost: &Arc<Frost>,
+    fresh: bool,
+    client: &Arc<Image>,
+    opaque_surface: Option<[f32; 4]>,
+) -> (Vec<record::Draw>, Vec<Step>) {
+    let (mut draws, mut steps) = scene(rig, 1, false);
+    let index = draws.len() as u32;
+    draws.push(draw);
+    steps.push(material_step(
+        0,
+        plan,
+        Some(Arc::clone(frost)),
+        fresh,
+        Some(window_draw(rig, index, client, opaque_surface)),
+    ));
+    (draws, steps)
+}
+
 /// One slice drawn whole, then a material over `rect`.
 fn material_scene(
     rig: &Rig,
@@ -650,16 +686,7 @@ fn material_scene(
     let (draws, mut steps) = scene(rig, 1, false);
     let record::MaterialDraw { glass, plan, .. } = blur_material(rig, rect, sigma);
     let frost = frost.get_or_insert_with(|| Arc::new(Frost::new(&rig.gpu, plan).expect("frost")));
-    steps.push(Step::Material(MaterialStep {
-        record: 0,
-        plan,
-        frost: Some(Arc::clone(frost)),
-        fresh,
-        below: 0,
-        made: 0,
-        frozen: None,
-        window: None,
-    }));
+    steps.push(material_step(0, plan, Some(Arc::clone(frost)), fresh, None));
     (draws, vec![glass], steps)
 }
 
@@ -683,14 +710,32 @@ fn submit_area_and_wait(
     steps: &[Step],
     area: [i32; 4],
 ) {
+    submit_with_clips(rig, frame, 1, draws, glasses, &[], &[], steps, area);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn submit_with_clips(
+    rig: &Rig,
+    frame: &mut Frame,
+    serial: u64,
+    draws: &[record::Draw],
+    glasses: &[record::Glass],
+    clips: &[record::ClipRecord],
+    edges: &[[f32; 4]],
+    steps: &[Step],
+    area: [i32; 4],
+) {
+    while !frame.idle() {
+        std::thread::yield_now();
+    }
     let done = frame
         .submit(
-            1,
+            serial,
             &rig.target,
             draws,
             glasses,
-            &[],
-            &[],
+            clips,
+            edges,
             &[],
             steps,
             &[],
@@ -705,6 +750,23 @@ fn submit_area_and_wait(
         assert!(wait_fd(done.as_fd(), 5000), "submission did not complete");
     }
     assert!(frame.idle());
+}
+
+fn read_target(rig: &Rig) -> Vec<[u8; 4]> {
+    snapshot(&rig.target_buffer)
+}
+
+/// Full-screen 4-edge path clip (coverage 1.0 everywhere) used to disable
+/// flat-interior fast paths for bit-exact reference renders.
+fn fullscreen_path_clip() -> ([record::ClipRecord; 1], [[f32; 4]; 4]) {
+    let edges = [
+        [0.0, 0.0, W as f32, 0.0],
+        [W as f32, 0.0, W as f32, H as f32],
+        [W as f32, H as f32, 0.0, H as f32],
+        [0.0, H as f32, 0.0, 0.0],
+    ];
+    let clip = record::ClipRecord::path_clip([0.0, 0.0, W as f32, H as f32], 0, 4);
+    ([clip], edges)
 }
 
 /// A material without blur shows exactly the pixels under it: the copy
@@ -901,16 +963,13 @@ fn steps_with(
     fresh: bool,
 ) -> (Vec<record::Draw>, Vec<Step>) {
     let (draws, mut steps) = scene(rig, 1, false);
-    steps.push(Step::Material(MaterialStep {
-        record: 0,
-        plan: draw.plan,
-        frost: Some(Arc::clone(frost)),
+    steps.push(material_step(
+        0,
+        draw.plan,
+        Some(Arc::clone(frost)),
         fresh,
-        below: 0,
-        made: 0,
-        frozen: None,
-        window: None,
-    }));
+        None,
+    ));
     (draws, steps)
 }
 
@@ -1245,26 +1304,8 @@ fn window_shows_its_material_above_the_threshold() {
         .expect("supported material")
         .expect("visible material");
         let frost = Arc::new(Frost::new(&rig.gpu, behind.plan).expect("frost"));
-        let (mut draws, mut steps) = scene(&rig, 1, false);
-        let index = draws.len() as u32;
-        draws.push(draw.with_glass(0));
-        steps.push(Step::Material(MaterialStep {
-            record: 0,
-            plan: behind.plan,
-            frost: Some(frost),
-            fresh: true,
-            below: 0,
-            made: 0,
-            frozen: None,
-            window: Some(WindowDraw {
-                draw: index,
-                image: Arc::clone(&client),
-                look: Arc::clone(&rig.no_look),
-                nearest: true,
-                content: 0,
-                layers: None,
-            }),
-        }));
+        let (draws, steps) =
+            window_glass_scene(&rig, draw.with_glass(0), behind.plan, &frost, true, &client, None);
         submit_and_wait(&rig, &mut frame, &draws, &[behind.glass], &steps);
         // Target row 64 is memory row H - 1 - 64.
         (
@@ -1398,27 +1439,7 @@ fn a_draw_reads_any_number_of_clips_from_its_own_run() {
     assert_eq!((span.first, span.count, clips.len()), (3, 12, 15));
     record::inside_material(&mut draws[0], span, 1.0, &Matrix3::IDENTITY);
     let mut frame = Frame::new(&rig.gpu).expect("frame");
-    let done = frame
-        .submit(
-            1,
-            &rig.target,
-            &draws,
-            &[],
-            &clips,
-            &[],
-            &[],
-            &batches,
-            &[],
-            WHOLE,
-            0,
-            None,
-            None,
-            None,
-        )
-        .expect("submit");
-    if let Some(done) = done {
-        assert!(wait_fd(done.as_fd(), 5000), "submission did not complete");
-    }
+    submit_with_clips(&rig, &mut frame, 1, &draws, &[], &clips, &[], &batches, WHOLE);
     let inside = |x: u32, row: u32| (11..W - 11).contains(&x) && (11..H - 11).contains(&row);
     let mut wrong = None;
     rig.target_buffer
@@ -1850,23 +1871,17 @@ fn native_window_layers_draw_without_a_merge() {
     let first = draws.len() as u32;
     draws.extend(records(window.with_glass(0)));
     draws[first as usize + 3].set_layers(first);
-    steps.push(Step::Material(MaterialStep {
-        record: 0,
-        plan: behind.plan,
-        frost: Some(frost),
-        fresh: true,
-        below: 0,
-        made: 0,
-        frozen: None,
-        window: Some(WindowDraw {
-            draw: first + 3,
-            image: Arc::clone(&below),
-            look: Arc::clone(&rig.no_look),
+    steps.push(material_step(
+        0,
+        behind.plan,
+        Some(frost),
+        true,
+        Some(WindowDraw {
             nearest: false,
-            content: 0,
             layers: Some(Arc::clone(&further)),
+            ..window_draw(&rig, first + 3, &below, None)
         }),
-    }));
+    ));
     submit(&draws, &[behind.glass], &steps, &[]);
     assert_eq!(
         first_wrong(),
@@ -1959,28 +1974,7 @@ fn a_path_clip_fills_by_its_rule_at_pixel_centres() {
         let mut clips = Vec::new();
         let span = record::intern_clips(&[clip], ClipSpan::default(), &mut clips);
         record::inside_material(&mut draws[0], span, 1.0, &Matrix3::IDENTITY);
-        let done = frame
-            .submit(
-                1,
-                &rig.target,
-                &draws,
-                &[],
-                &clips,
-                &edges,
-                &[],
-                &batches,
-                &[],
-                WHOLE,
-                0,
-                None,
-                None,
-                None,
-            )
-            .expect("submit");
-        if let Some(done) = done {
-            assert!(wait_fd(done.as_fd(), 5000), "submission did not complete");
-        }
-        assert!(frame.idle());
+        submit_with_clips(&rig, &mut frame, 1, &draws, &[], &clips, &edges, &batches, WHOLE);
         let mut wrong = None;
         let mut shown_count = 0;
         rig.target_buffer
@@ -2072,7 +2066,16 @@ fn a_partial_redraw_keeps_the_pixels_outside_it() {
 #[test]
 #[ignore = "needs a GPU"]
 fn a_frost_remade_in_a_partial_frame_matches_a_full_redraw() {
-    let rig = rig(1, false);
+    let mut rig = rig(1, false);
+    // A high-contrast non-linear pattern so blurring visibly changes the
+    // pixels (a pure linear ramp is mathematically invariant under blur).
+    fill_with(&mut rig.slices[0].0, |x, y| {
+        if ((x / 8) + (y / 8)) % 2 == 0 {
+            [240, 20, 40, 255]
+        } else {
+            [20, 220, 180, 255]
+        }
+    });
     let mut frame = Frame::new(&rig.gpu).expect("frame");
     let mut frost = None;
     // Low in the target, so its region is far from symmetric in rows.
@@ -2223,8 +2226,9 @@ fn a_native_window_is_staged_from_its_layers() {
         calls: 0,
     };
     let mut staged = empty_staged(1);
+    let mut merge_keys = Vec::new();
     let mut client = composer
-        .resolved_image(&mut state, &mut staged, window(4), &mut copy)
+        .resolved_image(&mut state, &mut staged, &mut merge_keys, window(4), &mut copy)
         .expect("not declined")
         .expect("a client");
     assert!(staged.merges.is_empty(), "nothing is merged");
@@ -2253,7 +2257,7 @@ fn a_native_window_is_staged_from_its_layers() {
 
     let mut staged = empty_staged(1);
     let client = composer
-        .resolved_image(&mut state, &mut staged, window(5), &mut copy)
+        .resolved_image(&mut state, &mut staged, &mut merge_keys, window(5), &mut copy)
         .expect("not declined")
         .expect("a client");
     assert!(client.layers.is_none());
@@ -2271,7 +2275,9 @@ fn conversions_are_waited_for_until_a_submission_succeeds() {
         super::ProducerWait::None
     ));
     // GLES converted a client.
-    super::lock(&composer.converts).unwaited = true;
+    composer
+        .has_unwaited_conversions
+        .store(true, std::sync::atomic::Ordering::Release);
     assert!(matches!(
         composer.producer_wait(),
         super::ProducerWait::Fresh
@@ -2282,14 +2288,22 @@ fn conversions_are_waited_for_until_a_submission_succeeds() {
             .submit(&mut empty_staged(-1), 2, NO_DAMAGE, None)
             .is_err()
     );
-    assert!(super::lock(&composer.converts).unwaited);
+    assert!(
+        composer
+            .has_unwaited_conversions
+            .load(std::sync::atomic::Ordering::Acquire)
+    );
     let submitted = composer
         .submit(&mut empty_staged(-1), 1, NO_DAMAGE, None)
         .expect("frame");
     if let Some(completion) = submitted.completion {
         assert!(wait_fd(completion.as_fd(), 5000));
     }
-    assert!(!super::lock(&composer.converts).unwaited);
+    assert!(
+        !composer
+            .has_unwaited_conversions
+            .load(std::sync::atomic::Ordering::Acquire)
+    );
     assert!(matches!(
         composer.producer_wait(),
         super::ProducerWait::None
@@ -2348,16 +2362,8 @@ fn what_an_opaque_draw_hides_is_left_out() {
         staged.outputs.push(material.output);
         staged.backdrop_tokens.push(Some(1));
         staged.engine_tokens.push(Some(1));
-        steps.push(Step::Material(MaterialStep {
-            record: 0,
-            plan: material.plan,
-            frost: None,
-            fresh: false,
-            below: 0,
-            made: 0,
-            frozen: None,
-            window: None,
-        }));
+        staged.backdrop_groups.push(None);
+        steps.push(material_step(0, material.plan, None, false, None));
         // The cover: the slice again, over everything.
         draws.push(draws[0]);
         steps.push(Step::Draws(Batch {
@@ -2458,7 +2464,7 @@ fn a_draw_split_around_a_cover_draws_the_same_pixels() {
         .iter()
         .map(|step| match step {
             Step::Draws(batch) => batch.count,
-            Step::Material(_) => 0,
+            Step::Material(_) | Step::Shapes { .. } | Step::TexQuads { .. } => 0,
         })
         .sum();
     assert_eq!(drawn, 5);
@@ -2744,6 +2750,147 @@ fn slice_steps_are_multiples_of_64_about_a_fifth_apart() {
 }
 
 #[test]
+fn slice_extent_caps_full_viewport_slices_without_breaking_growth_ladder() {
+    // RedMagic 1216x2688 is already a 64px multiple: avoid jumping to 1408x3072.
+    assert_eq!(super::slice_extent(1216, 1216), 1216);
+    assert_eq!(super::slice_extent(2688, 2688), 2688);
+    // Smaller growing slices still step smoothly along the 20% ladder.
+    assert_eq!(super::slice_extent(600, 1216), 640);
+    assert_eq!(super::slice_extent(1150, 1216), 1152);
+    // Growing slice approaching the viewport caps cleanly at the target extent.
+    assert_eq!(super::slice_extent(1160, 1216), 1216);
+    // Non-64-aligned display rounds its cap up to 64px.
+    assert_eq!(super::slice_extent(1080, 1080), 1088);
+    assert_eq!(super::slice_extent(1920, 1920), 1920);
+    // No imported target or slice larger than target falls back to slice_step.
+    assert_eq!(super::slice_extent(1216, 0), 1408);
+    assert_eq!(super::slice_extent(1400, 1216), 1408);
+    assert_eq!(super::slice_extent(16384, 16384), 16384);
+
+    // Rotated landscape slice on a portrait panel caps cleanly too.
+    assert_eq!(
+        super::slice_target_cap(1216, 2688, (1216, 2688)),
+        (1216, 2688)
+    );
+    assert_eq!(
+        super::slice_target_cap(2688, 1216, (1216, 2688)),
+        (2688, 1216)
+    );
+    assert_eq!(
+        super::slice_target_cap(3000, 3000, (1216, 2688)),
+        (1216, 2688)
+    );
+}
+
+#[test]
+fn retire_slices_reclaims_dropped_finished_slices_and_respects_lock_order() {
+    use denial_flutter_engine::scene::SliceKey;
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+
+    let key = |allocation| SliceKey {
+        allocation,
+        generation: 1,
+    };
+
+    let state = Mutex::new(HashMap::from([
+        // Acquired and dropped without ever being submitted (last_serial == 0).
+        (
+            1u64,
+            super::Slice {
+                image: Arc::new(101u32),
+                engine_ref: true,
+                last_serial: 0,
+            },
+        ),
+        // Submitted in serial 5, dropped, GPU completed serial 5.
+        (
+            2u64,
+            super::Slice {
+                image: Arc::new(102u32),
+                engine_ref: true,
+                last_serial: 5,
+            },
+        ),
+        // Submitted in serial 6, dropped, GPU still only at serial 5.
+        (
+            3u64,
+            super::Slice {
+                image: Arc::new(103u32),
+                engine_ref: true,
+                last_serial: 6,
+            },
+        ),
+        // Dropped, serial 4 <= 5, but referenced by a staged frame.
+        (
+            4u64,
+            super::Slice {
+                image: Arc::new(104u32),
+                engine_ref: true,
+                last_serial: 4,
+            },
+        ),
+        // Dropped, serial 4 <= 5, but held by an extra Arc (e.g. taken Staged).
+        (
+            5u64,
+            super::Slice {
+                image: Arc::new(105u32),
+                engine_ref: true,
+                last_serial: 4,
+            },
+        ),
+        // Still owned by the engine.
+        (
+            6u64,
+            super::Slice {
+                image: Arc::new(106u32),
+                engine_ref: true,
+                last_serial: 1,
+            },
+        ),
+    ]));
+
+    let held_arc = Arc::clone(&state.lock().unwrap().get(&5).unwrap().image);
+    let dropped_queue = Mutex::new(vec![key(1), key(2), key(3), key(4), key(5)]);
+    let mut scratch = Vec::new();
+    let mut pooled = Vec::new();
+
+    // First reap at completed = 5 with slice 4 staged and slice 5 held by held_arc.
+    let dropped = std::mem::take(&mut *dropped_queue.lock().unwrap());
+    let retired = {
+        let mut slices = state.lock().unwrap();
+        super::retire_slices(&mut slices, dropped, &[key(4)], 5, &mut scratch)
+    };
+    // Verify lock ordering: `state` is unlocked before pooling retired images.
+    for image in retired {
+        assert!(
+            state.try_lock().is_ok(),
+            "state mutex must be released before slice_pool.put"
+        );
+        pooled.push(Arc::try_unwrap(image).expect("retired slice has unique Arc"));
+    }
+    pooled.sort_unstable();
+    assert_eq!(pooled, vec![101, 102]);
+    assert_eq!(state.lock().unwrap().len(), 4);
+
+    // Abandoning the staged frame, dropping held_arc, and completing serial 6
+    // reclaims slices 3, 4, and 5 while keeping engine-owned slice 6.
+    drop(held_arc);
+    let retired = {
+        let mut slices = state.lock().unwrap();
+        super::retire_slices(&mut slices, Vec::new(), &[], 6, &mut scratch)
+    };
+    for image in retired {
+        assert!(state.try_lock().is_ok());
+        pooled.push(Arc::try_unwrap(image).expect("retired slice has unique Arc"));
+    }
+    pooled.sort_unstable();
+    assert_eq!(pooled, vec![101, 102, 103, 104, 105]);
+    assert!(state.lock().unwrap().contains_key(&6));
+    assert_eq!(state.lock().unwrap().len(), 1);
+}
+
+#[test]
 #[ignore = "needs a GPU"]
 fn the_slice_pool_serves_a_larger_image_and_gives_idle_ones_back() {
     let fd = node();
@@ -2767,6 +2914,45 @@ fn the_slice_pool_serves_a_larger_image_and_gives_idle_ones_back() {
     std::thread::sleep(std::time::Duration::from_millis(1300));
     assert_eq!(pool.len(), 0);
     assert_eq!(gpu.memory_report().own, (0, 0));
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn reap_vulkan_and_acquire_writer_vk_reuse_pooled_slices_without_gl() {
+    let device = DrmDeviceFd::new(smithay::utils::DeviceFd::from(node()));
+    let composer = super::SceneComposer::new(device, &[Modifier::Linear], &[])
+        .expect("Stagecraft composer");
+
+    // First acquisition allocates a fresh slice.
+    let first = composer
+        .acquire_writer_vk(600, 800)
+        .expect("first slice writer");
+    assert_eq!((first.width, first.height), (640, 960));
+    assert_eq!(composer.slice_pool.len(), 0);
+
+    // Dropping the engine ref and calling reap_vulkan (no GL context) moves it
+    // straight into SlicePool.
+    composer.drop_engine_ref(first.key);
+    composer.reap_vulkan();
+    assert_eq!(composer.slice_pool.len(), 1);
+
+    // Next acquisition reuses the pooled image.
+    let second = composer
+        .acquire_writer_vk(600, 800)
+        .expect("second slice writer");
+    assert_eq!((second.width, second.height), (640, 960));
+    assert_eq!(composer.slice_pool.len(), 0);
+
+    // Dropping without an explicit reap_vulkan still hits the pool on the next
+    // acquire_writer_vk because acquire_writer_vk calls reap_vulkan first.
+    composer.drop_engine_ref(second.key);
+    let third = composer
+        .acquire_writer_vk(600, 800)
+        .expect("third slice writer");
+    assert_eq!((third.width, third.height), (640, 960));
+    let state = super::lock(&composer.state);
+    assert_eq!(state.tally.slices_allocated, 1);
+    assert_eq!(state.tally.slices_pooled, 2);
 }
 
 #[test]
@@ -2881,4 +3067,2777 @@ fn pipeline_build_times() {
         }
     }
     println!("all pipelines: {:.1} ms", total.as_secs_f64() * 1e3);
+}
+
+/// Sibling materials in the same `BackdropGroup` with matching blur parameters
+/// share one frost built over the union of their read regions: only the leader
+/// is fresh, and followers reuse its `Arc<Frost>` without extra frost passes.
+#[test]
+#[ignore = "needs a GPU"]
+fn grouped_materials_share_one_frost() {
+    let mut rig = rig(1, false);
+    fill_with(&mut rig.slices[0].0, |x, y| {
+        if ((x / 8) + (y / 8)) % 2 == 0 {
+            [220, 40, 60, 255]
+        } else {
+            [30, 180, 220, 255]
+        }
+    });
+    let (draws, mut steps) = scene(&rig, 1, false);
+    let m0 = blur_material(&rig, [20.0, 20.0, 90.0, 60.0], 6.0);
+    let m1 = blur_material(&rig, [96.0, 20.0, 166.0, 60.0], 6.0);
+    let m2 = blur_material(&rig, [172.0, 20.0, 236.0, 60.0], 6.0);
+    let mut staged = empty_staged(1);
+    staged.draws = draws;
+    for (record, m) in [m0, m1, m2].into_iter().enumerate() {
+        staged.glasses.push(m.glass);
+        staged.outputs.push(m.output);
+        staged.backdrop_tokens.push(None);
+        staged.engine_tokens.push(None);
+        staged.backdrop_groups.push(Some(77));
+        steps.push(material_step(record as u32, m.plan, None, false, None));
+    }
+    staged.steps = steps;
+    let state = super::State::default();
+    super::SceneComposer::resolve_frosts(&state, &rig.gpu, &mut staged, (W, H), 0, &[])
+        .expect("resolve grouped frosts");
+    let materials: Vec<&MaterialStep> = staged
+        .steps
+        .iter()
+        .filter_map(|step| match step {
+            Step::Material(m) => Some(m),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(materials.len(), 3);
+    assert!(materials[0].fresh, "leader should build the shared frost");
+    assert!(!materials[1].fresh, "follower 1 must reuse the shared frost");
+    assert!(!materials[2].fresh, "follower 2 must reuse the shared frost");
+    assert_eq!(materials[1].shared_with_leader, Some(0));
+    assert_eq!(materials[2].shared_with_leader, Some(0));
+    assert!(Arc::ptr_eq(
+        materials[0].frost.as_ref().unwrap(),
+        materials[1].frost.as_ref().unwrap(),
+    ));
+    assert!(Arc::ptr_eq(
+        materials[0].frost.as_ref().unwrap(),
+        materials[2].frost.as_ref().unwrap(),
+    ));
+    assert_eq!(staged.frosts_allocated, 1);
+    let mut frame = Frame::new(&rig.gpu).expect("frame");
+    submit_and_wait(&rig, &mut frame, &staged.draws, &staged.glasses, &staged.steps);
+}
+
+/// Verifies that splitting a standalone glass surface into its flat interior
+/// (`GlassFlat`) plus disjoint border strips (`Glass`) produces bit-identical
+/// pixels to forcing unsplit `Glass` via a full-screen path clip.
+fn assert_glass_matches_unsplit(
+    rig: &Rig,
+    material: &Material,
+    clips_split: &[record::ClipRecord],
+    overlay_slice: Option<usize>,
+    min_interior_area: u64,
+    label: &str,
+) {
+    let draw_split = record::material(
+        material,
+        &record::tests::plain_local(),
+        ClipSpan {
+            first: 0,
+            count: clips_split.len() as u32,
+        },
+        &Matrix3::IDENTITY,
+        rig.target.size,
+    )
+    .expect("supported material")
+    .expect("visible material");
+    let interior = draw_split
+        .glass
+        .flat_interior_rect(clips_split)
+        .unwrap_or_else(|| panic!("{label}: glass must use the GlassFlat interior fast path"));
+    assert!(
+        (interior[2] - interior[0]) as u64 * (interior[3] - interior[1]) as u64
+            >= min_interior_area,
+        "{label}: interior {interior:?} smaller than {min_interior_area}"
+    );
+    let frost = Arc::new(Frost::new(&rig.gpu, draw_split.plan).expect("frost"));
+    let ndc = record::ndc_from_target(W, H);
+    let full = [0.0, 0.0, f64::from(W), f64::from(H)];
+    let build_scene = |draw: &record::MaterialDraw, fresh: bool| {
+        let (mut draws, mut steps) = steps_with(rig, draw, &frost, fresh);
+        if let Some(slice_idx) = overlay_slice {
+            let idx = draws.len() as u32;
+            draws.push(record::slice_blit(
+                &SliceBlit {
+                    source: full,
+                    destination: full,
+                },
+                rig.slices[slice_idx].1.size,
+                false,
+                &ndc,
+            ));
+            steps.push(Step::Draws(Batch {
+                first: idx,
+                count: 1,
+                image: Arc::clone(&rig.slices[slice_idx].1),
+                look: Arc::clone(&rig.no_look),
+                nearest: true,
+                content: 1,
+                damage_tracked: false,
+                layers: None,
+            }));
+        }
+        (draws, steps)
+    };
+    let mut frame = Frame::new(&rig.gpu).expect("frame");
+    let (draws_split, steps_split) = build_scene(&draw_split, true);
+    submit_with_clips(
+        rig,
+        &mut frame,
+        1,
+        &draws_split,
+        &[draw_split.glass],
+        clips_split,
+        &[],
+        &steps_split,
+        WHOLE,
+    );
+    let split_pixels = read_target(rig);
+
+    // Force unsplit `Glass` by appending a full-screen 4-edge path clip
+    // (coverage 1.0 everywhere, never eligible for flat-interior split).
+    let ([path_clip], edges) = fullscreen_path_clip();
+    let mut clips_ref = clips_split.to_vec();
+    clips_ref.push(path_clip);
+    let draw_ref = record::material(
+        material,
+        &record::tests::plain_local(),
+        ClipSpan {
+            first: 0,
+            count: clips_ref.len() as u32,
+        },
+        &Matrix3::IDENTITY,
+        rig.target.size,
+    )
+    .expect("supported ref material")
+    .expect("visible ref material");
+    assert!(draw_ref.glass.flat_interior_rect(&clips_ref).is_none());
+    let (draws_ref, steps_ref) = build_scene(&draw_ref, false);
+    submit_with_clips(
+        rig,
+        &mut frame,
+        2,
+        &draws_ref,
+        &[draw_ref.glass],
+        &clips_ref,
+        &edges,
+        &steps_ref,
+        WHOLE,
+    );
+    let ref_pixels = read_target(rig);
+    let diffs: Vec<_> = (0..H)
+        .flat_map(|y| (0..W).map(move |x| (x, y)))
+        .filter_map(|(x, y)| {
+            let idx = (y * W + x) as usize;
+            (split_pixels[idx] != ref_pixels[idx])
+                .then_some((x, y, split_pixels[idx], ref_pixels[idx]))
+        })
+        .collect();
+    assert!(
+        diffs.is_empty(),
+        "{label}: {} pixels differ (first 10: {:?}, last 10: {:?})",
+        diffs.len(),
+        &diffs[..diffs.len().min(10)],
+        &diffs[diffs.len().saturating_sub(10)..],
+    );
+}
+
+/// Verifies that splitting a translucent glass window into its flat interior
+/// (`WindowGlassFlat`) plus border strips (`WindowGlass`) matches unsplit
+/// `WindowGlass` bit-for-bit, optionally also verifying a partial-area
+/// cached-frost redraw. Returns the split flat interior rectangle.
+#[allow(clippy::too_many_arguments)]
+fn assert_window_glass_matches_unsplit(
+    rig: &Rig,
+    rect: Rect,
+    radius: f32,
+    sigma: f32,
+    alpha_threshold: f32,
+    placement: &record::Placement,
+    partial_area: Option<[i32; 4]>,
+    label: &str,
+) -> [i32; 4] {
+    let style = denial_flutter_engine::scene::WindowStyle {
+        bounds: rect,
+        content_bounds: rect,
+        material_bounds: None,
+        radius,
+        frame_color: 0,
+        direct_texture: true,
+    };
+    let local = record::tests::plain_local();
+    let client = Arc::clone(&rig.slices[1].1);
+    let mut material = record::tests::glass_material(
+        [rect.left, rect.top, rect.right, rect.bottom],
+        [[radius; 2]; 4],
+    );
+    material.sigma = [sigma; 2];
+    material.alpha_threshold = alpha_threshold;
+    let behind = record::window_material(
+        &material,
+        None,
+        &local,
+        ClipSpan::default(),
+        &Matrix3::IDENTITY,
+        rig.target.size,
+    )
+    .expect("supported window material")
+    .expect("visible window material");
+    let make_window = |clips| {
+        record::window(
+            &local,
+            clips,
+            &record::ndc_from_target(W, H),
+            &style,
+            &Matrix3::IDENTITY,
+            1.0,
+            Some((placement, client.size)),
+        )
+        .expect("window draw")
+        .with_glass(0)
+    };
+    let draw_split = make_window(ClipSpan::default());
+    let interior = draw_split
+        .window_glass_flat_interior(&behind.glass, &[], rig.target.size)
+        .unwrap_or_else(|| panic!("{label}: window must use WindowGlassFlat"));
+    let frost = Arc::new(Frost::new(&rig.gpu, behind.plan).expect("frost"));
+    let (draws_split, steps_split) =
+        window_glass_scene(rig, draw_split, behind.plan, &frost, true, &client, None);
+    let mut frame = Frame::new(&rig.gpu).expect("frame");
+    submit_and_wait(rig, &mut frame, &draws_split, &[behind.glass], &steps_split);
+    let split_pixels = read_target(rig);
+
+    // Reference: full-screen path clip forces unsplit blended `WindowGlass`.
+    let (clips_ref, edges) = fullscreen_path_clip();
+    let draw_ref = make_window(ClipSpan { first: 0, count: 1 });
+    assert!(
+        draw_ref
+            .window_glass_flat_interior(&behind.glass, &clips_ref, rig.target.size)
+            .is_none()
+    );
+    let (draws_ref, steps_ref) =
+        window_glass_scene(rig, draw_ref, behind.plan, &frost, false, &client, None);
+    submit_with_clips(
+        rig,
+        &mut frame,
+        2,
+        &draws_ref,
+        &[behind.glass],
+        &clips_ref,
+        &edges,
+        &steps_ref,
+        WHOLE,
+    );
+    let ref_pixels = read_target(rig);
+    assert_eq!(
+        split_pixels, ref_pixels,
+        "{label}: WindowGlassFlat split must match unsplit WindowGlass bit-for-bit"
+    );
+
+    if let Some(area) = partial_area {
+        let steps_partial = vec![material_step(
+            0,
+            behind.plan,
+            Some(Arc::clone(&frost)),
+            false,
+            Some(window_draw(rig, 0, &client, None)),
+        )];
+        submit_with_clips(
+            rig,
+            &mut frame,
+            3,
+            &[draw_split],
+            &[behind.glass],
+            &[],
+            &[],
+            &steps_partial,
+            area,
+        );
+        let partial_pixels = read_target(rig);
+        assert_eq!(
+            partial_pixels, ref_pixels,
+            "{label}: partial-area cached-frost redraw must match reference bit-for-bit"
+        );
+    }
+    interior
+}
+
+/// Splitting an unclipped axis-aligned glass surface into its flat interior
+/// (`GlassFlat`) plus four disjoint border strips (`Glass`) produces the exact
+/// same pixels as drawing the whole glass with `Glass`.
+#[test]
+#[ignore = "needs a GPU"]
+fn split_glass_flat_interior_matches_unsplit_glass() {
+    let mut rig = rig(1, false);
+    fill_with(&mut rig.slices[0].0, |x, y| {
+        if ((x / 8) + (y / 8)) % 2 == 0 {
+            [210, 80, 140, 255]
+        } else {
+            [50, 160, 230, 255]
+        }
+    });
+    let material = record::tests::glass_material([16.0, 12.0, 240.0, 116.0], [[14.0; 2]; 4]);
+    assert_glass_matches_unsplit(&rig, &material, &[], None, 0, "GlassFlat split vs Glass");
+}
+
+/// Splitting a glass surface clipped by a rounded rectangle (such as the
+/// bottom-rounded full-screen Quick Settings shade) produces bit-identical
+/// pixels to running the unsplit `Glass` shader over the entire surface.
+#[test]
+#[ignore = "needs a GPU"]
+fn split_clipped_glass_flat_interior_matches_unsplit_glass() {
+    let mut rig = rig(1, false);
+    fill_with(&mut rig.slices[0].0, |x, y| {
+        if ((x / 8) + (y / 8)) % 2 == 0 {
+            [180, 95, 220, 255]
+        } else {
+            [40, 190, 140, 255]
+        }
+    });
+    let material = record::tests::glass_material([0.0, 0.0, W as f32, H as f32], [[0.0; 2]; 4]);
+    let rrect_clip = record::ClipRecord::rrect(
+        [0.0, 0.0, W as f32, H as f32],
+        [0.0, 0.0, 0.0, 0.0],
+        [20.0, 20.0, 20.0, 20.0],
+    );
+    assert_glass_matches_unsplit(
+        &rig,
+        &material,
+        &[rrect_clip],
+        None,
+        0,
+        "clipped GlassFlat split vs Glass",
+    );
+}
+
+/// Splitting an unclipped translucent glass window into its flat interior
+/// (`WindowGlassFlat`) plus four disjoint border strips (`WindowGlass`)
+/// produces bit-identical pixels to running unsplit `WindowGlass`.
+#[test]
+#[ignore = "needs a GPU"]
+fn split_window_glass_flat_interior_matches_unsplit_window_glass() {
+    let mut rig = rig(2, false);
+    fill_with(&mut rig.slices[0].0, |x, y| {
+        if ((x / 8) + (y / 8)) % 2 == 0 {
+            [200, 75, 165, 255]
+        } else {
+            [45, 175, 225, 255]
+        }
+    });
+    // Mix translucent and opaque client pixels across the window.
+    fill_with(&mut rig.slices[1].0, |x, y| {
+        if (x + y) % 3 == 0 {
+            [40, 60, 80, 128]
+        } else if (x + y) % 3 == 1 {
+            [180, 190, 200, 255]
+        } else {
+            [10, 20, 30, 80]
+        }
+    });
+    let rect = Rect {
+        left: 8.0,
+        top: 6.0,
+        right: 248.0,
+        bottom: 122.0,
+    };
+    let placement = record::Placement::new(rect, rig.slices[1].1.size, None).expect("placement");
+    assert_window_glass_matches_unsplit(
+        &rig,
+        rect,
+        10.0,
+        6.0,
+        0.05,
+        &placement,
+        None,
+        "split window glass",
+    );
+}
+
+/// A full-screen mobile glass window (`alpha_threshold < 0.0`) with a cached
+/// frost overwrites every pixel of the target, so `cull_after_frosts` drops
+/// covered draws below it and `WindowGlassFlatOpaque` / `WindowGlassOpaque`
+/// draw with `LOAD_OP_DONT_CARE` bit-identically to the unculled blended path.
+/// Desktop windows with `alpha_threshold >= 0.0` only cull when the client
+/// surface is opaque and `surface_opacity > alpha_threshold`.
+#[test]
+#[ignore = "needs a GPU"]
+fn cached_window_glass_culls_covered_draws_and_matches_blended_reference() {
+    use denial_flutter_engine::scene::WindowStyle;
+    let mut rig = rig(2, false);
+    fill_with(&mut rig.slices[0].0, |x, y| {
+        [
+            ((x * 7 + y * 3) & 0xff) as u8,
+            ((x * 5 + y * 11) & 0xff) as u8,
+            ((x * 13 + y * 2) & 0xff) as u8,
+            255,
+        ]
+    });
+    // Include fully transparent, semi-transparent, and opaque client pixels.
+    fill_with(&mut rig.slices[1].0, |x, y| {
+        let a: u8 = if x < 24 && y < 24 {
+            0
+        } else if ((x / 20) + (y / 20)) % 2 == 0 {
+            128
+        } else {
+            255
+        };
+        [
+            ((x * 3) as u8).min(a),
+            ((y * 5) as u8).min(a),
+            180u8.min(a),
+            a,
+        ]
+    });
+    let full_rect = Rect {
+        left: 0.0,
+        top: 0.0,
+        right: W as f32,
+        bottom: H as f32,
+    };
+    let style = WindowStyle {
+        bounds: full_rect,
+        content_bounds: full_rect,
+        material_bounds: None,
+        radius: 0.0,
+        frame_color: 0,
+        direct_texture: true,
+    };
+    let local = record::tests::plain_local();
+    let client = Arc::clone(&rig.slices[1].1);
+    let placement = record::Placement::new(full_rect, client.size, None).expect("placement");
+    let win_draw = record::window(
+        &local,
+        ClipSpan::default(),
+        &record::ndc_from_target(W, H),
+        &style,
+        &Matrix3::IDENTITY,
+        1.0,
+        Some((&placement, client.size)),
+    )
+    .expect("window draw")
+    .with_glass(0);
+
+    let mut material = record::tests::glass_material([0.0, 0.0, W as f32, H as f32], [[0.0; 2]; 4]);
+    material.alpha_threshold = -1.0;
+    let behind = record::window_material(
+        &material,
+        None,
+        &local,
+        ClipSpan::default(),
+        &Matrix3::IDENTITY,
+        rig.target.size,
+    )
+    .expect("window material")
+    .expect("in bounds");
+
+    // 1) Produce the cached frost with a fresh frame first.
+    let frost = Arc::new(Frost::with_room(&rig.gpu, behind.plan).expect("frost"));
+    let mut glass = behind.glass;
+    glass.place_frost(&behind.plan, frost.last_storage());
+    let (draws, steps) = window_glass_scene(&rig, win_draw, behind.plan, &frost, true, &client, None);
+    let mut frame = Frame::new(&rig.gpu).expect("frame");
+    submit_and_wait(&rig, &mut frame, &draws, &[glass], &steps);
+    let fresh_ref = read_target(&rig);
+
+    // 2) Stage a cached-frost frame (`fresh: false`) and run `cull_after_frosts`.
+    // The full-screen background slice must be culled, leaving only the window step.
+    let mut staged = empty_staged(1);
+    staged.draws = draws;
+    staged.glasses = vec![glass];
+    staged.outputs = vec![behind.output];
+    let mut cached_steps = steps;
+    if let Step::Material(m) = cached_steps.last_mut().unwrap() {
+        m.fresh = false;
+    }
+    staged.steps = cached_steps;
+    super::cull_after_frosts(&mut staged, rig.target.size);
+    assert_eq!(
+        staged.culled_draws, 1,
+        "wallpaper below cached mobile glass must be culled"
+    );
+    assert_eq!(
+        staged.steps.len(),
+        1,
+        "only the cached window glass step should remain"
+    );
+    submit_and_wait(&rig, &mut frame, &staged.draws, &staged.glasses, &staged.steps);
+    let culled_pixels = read_target(&rig);
+    assert_eq!(
+        culled_pixels, fresh_ref,
+        "culled DONT_CARE WindowGlassFlatOpaque must be bit-identical to unculled blended WindowGlass"
+    );
+
+    // 3) Desktop AR24 window (`alpha_threshold >= 0.0`) without `opaque_surface` must NOT cull below.
+    let mut desktop_material = material;
+    desktop_material.alpha_threshold = 0.05;
+    let desktop_behind = record::window_material(
+        &desktop_material,
+        None,
+        &local,
+        ClipSpan::default(),
+        &Matrix3::IDENTITY,
+        rig.target.size,
+    )
+    .expect("desktop window material")
+    .expect("in bounds");
+    let (d_draws, d_steps) = window_glass_scene(
+        &rig,
+        win_draw,
+        desktop_behind.plan,
+        &frost,
+        false,
+        &client,
+        None,
+    );
+    let mut desktop_staged = empty_staged(1);
+    desktop_staged.draws = d_draws;
+    desktop_staged.glasses = vec![desktop_behind.glass];
+    desktop_staged.outputs = vec![desktop_behind.output];
+    desktop_staged.steps = d_steps;
+    super::cull_after_frosts(&mut desktop_staged, rig.target.size);
+    assert_eq!(
+        desktop_staged.culled_draws, 0,
+        "AR24 desktop window with positive alpha_threshold must not cull draws below"
+    );
+
+    // 4) Desktop opaque window (`opaque_surface = Some(...)`, surface_opacity 0.5 > 0.05) DOES cull below.
+    let opaque_draw = record::window(
+        &local,
+        ClipSpan::default(),
+        &record::ndc_from_target(W, H),
+        &style,
+        &Matrix3::IDENTITY,
+        0.5,
+        Some((&placement, client.size)),
+    )
+    .expect("opaque window draw")
+    .with_glass(0);
+    let (o_draws, o_steps) = window_glass_scene(
+        &rig,
+        opaque_draw,
+        desktop_behind.plan,
+        &frost,
+        false,
+        &client,
+        Some([0.0, 0.0, W as f32, H as f32]),
+    );
+    let mut opaque_staged = empty_staged(1);
+    opaque_staged.draws = o_draws;
+    opaque_staged.glasses = vec![desktop_behind.glass];
+    opaque_staged.outputs = vec![desktop_behind.output];
+    opaque_staged.steps = o_steps;
+    super::cull_after_frosts(&mut opaque_staged, rig.target.size);
+    assert_eq!(
+        opaque_staged.culled_draws, 1,
+        "opaque desktop window with windowOpacity > alpha_threshold and cached frost must cull below"
+    );
+}
+
+/// An asymmetric standalone glass panel occupying only the upper part of the
+/// target (like a partially opened notification shade or top sheet), with a
+/// draw over it that triggers the tiled DONT_CARE interior / LOAD border split
+/// and draw_standalone_glass border strips, must match an unsplit `Glass`
+/// reference bit-for-bit across every pixel.
+#[test]
+#[ignore = "needs a GPU"]
+fn asymmetric_standalone_glass_and_tiled_dont_care_match_unsplit_reference() {
+    let mut rig = rig(2, false);
+    // Asymmetric colorful background so any vertical mirroring shows up
+    // immediately at top vs bottom rows.
+    fill_with(&mut rig.slices[0].0, |x, y| {
+        if y < H / 2 {
+            [230, 50, 40, 255]
+        } else if ((x / 8) + (y / 8)) % 2 == 0 {
+            [30, 190, 220, 255]
+        } else {
+            [40, 80, 230, 255]
+        }
+    });
+    // Overlay slice drawn over the panel (translucent badge spanning border + interior).
+    fill_with(&mut rig.slices[1].0, |x, y| {
+        if (20..236).contains(&x) && (12..116).contains(&y) {
+            [240, 220, 60, 160]
+        } else {
+            [0, 0, 0, 0]
+        }
+    });
+    // Target space is bottom-up: [0, 20, 256, 128] sits in the top 108 rows,
+    // leaving the bottom 20 rows uncovered (asymmetric: mirrored would be 0..108).
+    // With radius=8 and thickness=2, the flat interior is large enough (>= 128x128
+    // after 32x16 tile snapping) to exercise the tiled DONT_CARE split AND all
+    // disjoint LOAD border passes.
+    let mut material = record::tests::glass_material(
+        [0.0, 20.0, W as f32, H as f32],
+        [[0.0; 2], [0.0; 2], [8.0; 2], [8.0; 2]],
+    );
+    material.glass.as_mut().unwrap().thickness = 2.0;
+    assert_glass_matches_unsplit(
+        &rig,
+        &material,
+        &[],
+        Some(1),
+        128 * 128,
+        "asymmetric standalone glass + tiled DONT_CARE",
+    );
+}
+
+/// An asymmetric translucent rounded window placed near the bottom of the
+/// target (like a vertically shifted recents card or app above an OSK) must
+/// match unsplit blended `WindowGlass` bit-for-bit, both across the whole
+/// target (testing border strips and `covers_vk`) and on a partial `area`
+/// inside its opaque cover (testing `first_overwrites` DONT_CARE).
+#[test]
+#[ignore = "needs a GPU"]
+fn asymmetric_window_glass_and_opaque_covers_match_unsplit_reference() {
+    let mut rig = rig(2, false);
+    fill_with(&mut rig.slices[0].0, |x, y| {
+        if y < H / 2 {
+            [220, 60, 140, 255]
+        } else if ((x / 8) + (y / 8)) % 2 == 0 {
+            [40, 180, 90, 255]
+        } else {
+            [35, 95, 225, 255]
+        }
+    });
+    // Translucent client with transparent pixels too (mobile alpha_threshold < 0).
+    fill_with(&mut rig.slices[1].0, |x, y| {
+        if (x + y) % 4 == 0 {
+            [0, 0, 0, 0]
+        } else if (x + y) % 4 == 1 {
+            [30, 50, 90, 128]
+        } else {
+            [180, 195, 210, 220]
+        }
+    });
+    // Bottom-aligned asymmetric window in target space: y in [2, 92] (H = 128).
+    // Mirroring vertically would shift it to [36, 126], 34 rows off.
+    let rect = Rect {
+        left: 8.0,
+        top: 2.0,
+        right: 248.0,
+        bottom: 92.0,
+    };
+    let placement = record::Placement::new(rect, rig.slices[1].1.size, None).expect("placement");
+    assert_window_glass_matches_unsplit(
+        &rig,
+        rect,
+        10.0,
+        6.0,
+        -1.0,
+        &placement,
+        Some([32, 16, 224, 76]),
+        "asymmetric window glass",
+    );
+}
+
+/// Moving or resizing a non-window glass sheet over a static backdrop expands
+/// its frost once to the full target and reuses that superset frost on later
+/// positions (top vs bottom, shrunk or shifted) with bit-identical pixels.
+#[test]
+#[ignore = "needs a GPU"]
+fn moving_sheet_expands_and_reuses_superset_frost_bit_identically() {
+    let mut rig = rig(1, false);
+    fill_with(&mut rig.slices[0].0, |x, y| {
+        let top_half = y < H / 2;
+        if ((x / 8) + (y / 8)) % 2 == 0 {
+            if top_half {
+                [230, 50, 60, 255]
+            } else {
+                [40, 200, 90, 255]
+            }
+        } else if top_half {
+            [35, 110, 235, 255]
+        } else {
+            [235, 175, 45, 255]
+        }
+    });
+    let build_staged = |rect: [f32; 4]| {
+        let mut material = record::tests::glass_material(rect, [[10.0; 2]; 4]);
+        material.sigma = [16.0, 16.0];
+        let draw = record::material(
+            &material,
+            &record::tests::plain_local(),
+            ClipSpan::default(),
+            &Matrix3::IDENTITY,
+            rig.target.size,
+        )
+        .expect("supported material")
+        .expect("visible material");
+        assert!(draw.plan.halvings >= 2);
+        let (draws, mut steps) = scene(&rig, 1, false);
+        let mut staged = empty_staged(1);
+        staged.draws = draws;
+        staged.glasses.push(draw.glass);
+        staged.outputs.push(draw.output);
+        staged.backdrop_tokens.push(None);
+        staged.engine_tokens.push(None);
+        staged.backdrop_groups.push(None);
+        steps.push(material_step(0, draw.plan, None, false, None));
+        staged.steps = steps;
+        staged
+    };
+    let cache_from = |state: &mut super::State, staged: &super::Staged| {
+        if let Some(Step::Material(m)) = staged.steps.last() {
+            let meta = staged
+                .frost_meta
+                .get(m.record as usize)
+                .and_then(Option::as_ref);
+            state.frosts.insert(
+                (staged.view_id, super::FrostKey::Record(m.record)),
+                super::CachedFrost {
+                    frost: Arc::clone(m.frost.as_ref().unwrap()),
+                    plan: m.plan,
+                    backdrop_token: None,
+                    engine_token: None,
+                    below: m.below,
+                    below_snapshot: meta.map(|f| f.below_snapshot.clone()).unwrap_or_default(),
+                    dim_scale: meta.map(|f| f.dim_scale).unwrap_or(1.0),
+                    glass_hash: meta.map(|f| f.glass_hash).unwrap_or(0),
+                    made: m.made,
+                    stale: false,
+                    idle_frames: 0,
+                },
+            );
+        }
+    };
+
+    let mut state = super::State::default();
+    let mut frame = Frame::new(&rig.gpu).expect("frame");
+
+    // Frame 1: sheet near the top.
+    let mut s1 = build_staged([16.0, 4.0, 200.0, 48.0]);
+    super::SceneComposer::resolve_frosts(&state, &rig.gpu, &mut s1, (W, H), 0, &[])
+        .expect("resolve frame 1");
+    let m1 = match s1.steps.last().unwrap() {
+        Step::Material(m) => m,
+        _ => unreachable!(),
+    };
+    assert!(m1.fresh, "frame 1 builds initial frost");
+    submit_and_wait(&rig, &mut frame, &s1.draws, &s1.glasses, &s1.steps);
+    state.serial = 1;
+    cache_from(&mut state, &s1);
+
+    // Frame 2: sheet grows vertically -> expands once to full target.
+    let mut s2 = build_staged([16.0, 4.0, 200.0, 76.0]);
+    super::SceneComposer::resolve_frosts(&state, &rig.gpu, &mut s2, (W, H), 0, &[])
+        .expect("resolve frame 2");
+    let m2 = match s2.steps.last().unwrap() {
+        Step::Material(m) => m,
+        _ => unreachable!(),
+    };
+    assert!(m2.fresh, "frame 2 expands to full-target frost");
+    assert_eq!(m2.plan.region, [0, 0, W as i32, H as i32]);
+    submit_and_wait(&rig, &mut frame, &s2.draws, &s2.glasses, &s2.steps);
+    state.serial = 2;
+    cache_from(&mut state, &s2);
+
+    // Frame 3: sheet moves asymmetrically to the bottom -> reuses superset frost!
+    let bottom_rect = [36.0, 68.0, 228.0, 120.0];
+    let mut s3 = build_staged(bottom_rect);
+    super::SceneComposer::resolve_frosts(&state, &rig.gpu, &mut s3, (W, H), 0, &[])
+        .expect("resolve frame 3");
+    let m3 = match s3.steps.last().unwrap() {
+        Step::Material(m) => m,
+        _ => unreachable!(),
+    };
+    assert!(!m3.fresh, "frame 3 must reuse expanded superset frost");
+    assert_eq!(m3.plan.region, [0, 0, W as i32, H as i32]);
+    assert_eq!(s3.remade_why[4], 1, "counted as frost cache reuse");
+    submit_and_wait(&rig, &mut frame, &s3.draws, &s3.glasses, &s3.steps);
+    let cached_pixels = read_target(&rig);
+
+    // Reference: render Frame 3 cold with no cached frost.
+    let mut s_ref = build_staged(bottom_rect);
+    super::SceneComposer::resolve_frosts(
+        &super::State::default(),
+        &rig.gpu,
+        &mut s_ref,
+        (W, H),
+        0,
+        &[],
+    )
+    .expect("resolve reference");
+    submit_and_wait(
+        &rig,
+        &mut frame,
+        &s_ref.draws,
+        &s_ref.glasses,
+        &s_ref.steps,
+    );
+    let ref_pixels = read_target(&rig);
+    assert_eq!(
+        cached_pixels, ref_pixels,
+        "superset cached frost at asymmetric bottom rect must match cold render bit-for-bit"
+    );
+}
+
+/// A fullscreen phone window with a top status-bar backing strip still takes
+/// `WindowGlassFlat` across its main body while the status-bar strip renders
+/// through the top border `WindowGlass` pass, matching unsplit `WindowGlass`
+/// bit-for-bit.
+#[test]
+#[ignore = "needs a GPU"]
+fn strip_window_glass_flat_body_matches_unsplit_reference() {
+    let mut rig = rig(2, false);
+    fill_with(&mut rig.slices[0].0, |x, y| {
+        if ((x / 8) + (y / 8)) % 2 == 0 {
+            [230, 70, 50, 255]
+        } else {
+            [40, 150, 225, 255]
+        }
+    });
+    fill_with(&mut rig.slices[1].0, |x, y| {
+        if y < 12 {
+            // Distinct top edge texels sampled by the status-bar strip.
+            [40, 20, 120, 140]
+        } else {
+            [((x * 3) % 180) as u8, ((y * 5) % 180) as u8, 100, 128]
+        }
+    });
+    let full_rect = Rect {
+        left: 0.0,
+        top: 0.0,
+        right: W as f32,
+        bottom: H as f32,
+    };
+    let presentation = denial_flutter_engine::ExternalTexturePresentation {
+        struct_size: std::mem::size_of::<denial_flutter_engine::ExternalTexturePresentation>(),
+        width: W as f64,
+        height: H as f64,
+        source: [0.0, 0.0, W as f64, (H - 16) as f64],
+        destination: [0.0, 16.0, W as f64, (H - 16) as f64],
+        background: [0.0, 0.0, W as f64, 16.0],
+        background_argb: 0,
+    };
+    let placement =
+        record::Placement::new(full_rect, rig.slices[1].1.size, Some(&presentation))
+            .expect("strip placement");
+    assert!(placement.strip.is_some());
+    let interior = assert_window_glass_matches_unsplit(
+        &rig,
+        full_rect,
+        12.0,
+        8.0,
+        -1.0,
+        &placement,
+        None,
+        "strip window glass",
+    );
+    assert!(
+        interior[1] >= 16,
+        "flat interior must stay below the 16px status-bar strip, got {interior:?}"
+    );
+}
+
+/// A partially-covered background draw beneath an asymmetric cached-frost
+/// opaque glass sheet is split by `cull_after_frosts` into its visible pieces
+/// (and drawn through `SliceSimpleBatch` when multi-rect), matching the
+/// unsplit render bit-for-bit.
+#[test]
+#[ignore = "needs a GPU"]
+fn cull_after_frosts_splits_draw_behind_asymmetric_cached_glass_bit_identically() {
+    let mut rig = rig(1, false);
+    fill_with(&mut rig.slices[0].0, |x, y| {
+        [
+            ((x * 3 + y) % 256) as u8,
+            ((y * 5 + 40) % 256) as u8,
+            ((x + y * 2) % 256) as u8,
+            255,
+        ]
+    });
+    // Asymmetric glass sheet covering the top ~84% of the target (flat interior > MIN_SPARED).
+    let mut mat = record::tests::glass_material([0.0, 0.0, W as f32, 108.0], [[4.0; 2]; 4]);
+    mat.sigma = [8.0, 8.0];
+    if let Some(glass) = mat.glass.as_mut() {
+        glass.thickness = 4.0;
+    }
+    let draw = record::material(
+        &mat,
+        &record::tests::plain_local(),
+        ClipSpan::default(),
+        &Matrix3::IDENTITY,
+        rig.target.size,
+    )
+    .expect("supported material")
+    .expect("visible material");
+    let frost = Arc::new(Frost::new(&rig.gpu, draw.plan).expect("frost"));
+
+    // First frame builds the frost cleanly.
+    let (draws_init, steps_init) = steps_with(&rig, &draw, &frost, true);
+    let mut frame = Frame::new(&rig.gpu).expect("frame");
+    submit_and_wait(&rig, &mut frame, &draws_init, &[draw.glass], &steps_init);
+    let ref_pixels = read_target(&rig);
+
+    // Second frame reuses the cached frost (fresh = false) and runs
+    // `cull_after_frosts`, which must split the background draw around the
+    // asymmetric top glass sheet's flat interior.
+    let (draws_cached, steps_cached) = steps_with(&rig, &draw, &frost, false);
+    let mut staged = empty_staged(1);
+    staged.draws = draws_cached;
+    staged.glasses.push(draw.glass);
+    staged.outputs.push(draw.output);
+    staged.steps = steps_cached;
+    super::cull_after_frosts(&mut staged, rig.target.size);
+    assert!(
+        staged.split_draws >= 1,
+        "cull_after_frosts must split the full-screen background draw around the asymmetric top glass cover"
+    );
+    submit_and_wait(
+        &rig,
+        &mut frame,
+        &staged.draws,
+        &staged.glasses,
+        &staged.steps,
+    );
+    let split_pixels = read_target(&rig);
+    assert_eq!(
+        split_pixels, ref_pixels,
+        "cull_after_frosts split background draw + SliceSimpleBatch must match unsplit render bit-for-bit"
+    );
+}
+
+/// A cached-frost translucent `window_glass` underneath an asymmetric cached
+/// opaque glass sheet is scissor-clipped (`visible = Some(...)`) when partially
+/// covered (both top-covered and bottom-covered) and completely culled when
+/// fully covered, matching the unculled render bit-for-bit in every case.
+#[test]
+#[ignore = "needs a GPU"]
+fn cull_after_frosts_culls_and_clips_material_under_asymmetric_cached_glass() {
+    let mut rig = rig(2, false);
+    // Asymmetric colorful background (top red/green, bottom blue/yellow) so any
+    // vertical flip between target and memory coordinates fails immediately.
+    fill_with(&mut rig.slices[0].0, |x, y| {
+        if y < H / 2 {
+            [((x * 3) % 256) as u8, (200 - y) as u8, 20, 255]
+        } else {
+            [30, ((x + y) % 256) as u8, (120 + y) as u8, 255]
+        }
+    });
+    // Semi-transparent window texture with asymmetric top/bottom bands.
+    fill_with(&mut rig.slices[1].0, |x, y| {
+        if y < H / 2 {
+            [110, 40, ((x * 2) % 128) as u8, 128]
+        } else {
+            [30, 110, ((y * 2) % 128) as u8, 128]
+        }
+    });
+    let full_rect = Rect {
+        left: 0.0,
+        top: 0.0,
+        right: W as f32,
+        bottom: H as f32,
+    };
+    let style = denial_flutter_engine::scene::WindowStyle {
+        bounds: full_rect,
+        content_bounds: full_rect,
+        material_bounds: None,
+        radius: 0.0,
+        frame_color: 0,
+        direct_texture: true,
+    };
+    let local = record::tests::plain_local();
+    let mut win_mat = record::tests::glass_material([0.0, 0.0, W as f32, H as f32], [[0.0; 2]; 4]);
+    win_mat.sigma = [8.0, 8.0];
+    win_mat.alpha_threshold = -1.0;
+    let win_behind = record::window_material(
+        &win_mat,
+        None,
+        &local,
+        ClipSpan::default(),
+        &Matrix3::IDENTITY,
+        rig.target.size,
+    )
+    .expect("supported window material")
+    .expect("visible window material");
+    let client = Arc::clone(&rig.slices[1].1);
+    let placement = record::Placement::new(full_rect, client.size, None).expect("placement");
+    let win_draw = record::window(
+        &local,
+        ClipSpan::default(),
+        &record::ndc_from_target(W, H),
+        &style,
+        &Matrix3::IDENTITY,
+        1.0,
+        Some((&placement, client.size)),
+    )
+    .expect("window draw")
+    .with_glass(0);
+    let win_frost = Arc::new(Frost::new(&rig.gpu, win_behind.plan).expect("win frost"));
+    let mut frame = Frame::new(&rig.gpu).expect("frame");
+
+    for (label, sheet_rect, expect_culled, expect_pieces) in [
+        ("top_cover", [0.0, 0.0, W as f32, 80.0], false, 1usize),
+        ("bottom_cover", [0.0, 48.0, W as f32, H as f32], false, 1usize),
+        ("bevel_inset_cover", [16.0, 12.0, 240.0, 108.0], false, 4usize),
+        ("full_cover", [0.0, 0.0, W as f32, H as f32], true, 0usize),
+    ] {
+        let sheet = blur_material(&rig, sheet_rect, 8.0);
+        let sheet_frost = Arc::new(Frost::new(&rig.gpu, sheet.plan).expect("sheet frost"));
+
+        let build = |fresh: bool| -> super::Staged {
+            let mut staged = empty_staged(2);
+            let (draws, mut steps) = window_glass_scene(
+                &rig,
+                win_draw,
+                win_behind.plan,
+                &win_frost,
+                fresh,
+                &client,
+                None,
+            );
+            steps.push(material_step(
+                1,
+                sheet.plan,
+                Some(Arc::clone(&sheet_frost)),
+                fresh,
+                None,
+            ));
+            staged.draws = draws;
+            staged.glasses = vec![win_behind.glass, sheet.glass];
+            staged.outputs = vec![win_behind.output, sheet.output];
+            staged.steps = steps;
+            staged
+        };
+
+        // Frame 1: build both frosts and capture unculled reference.
+        let ref_staged = build(true);
+        submit_and_wait(
+            &rig,
+            &mut frame,
+            &ref_staged.draws,
+            &ref_staged.glasses,
+            &ref_staged.steps,
+        );
+        let ref_pixels = read_target(&rig);
+
+        // Frame 2: cached frosts + cull_after_frosts.
+        let mut opt_staged = build(false);
+        super::cull_after_frosts(&mut opt_staged, rig.target.size);
+        if expect_culled {
+            assert_eq!(
+                opt_staged.culled_materials, 1,
+                "{label}: full opaque sheet must cull window_glass completely"
+            );
+        } else {
+            assert_eq!(opt_staged.culled_materials, 0, "{label}: partial cover must keep material");
+            let win_step = opt_staged.steps.iter().find_map(|s| match s {
+                Step::Material(m) if m.record == 0 => Some(m),
+                _ => None,
+            });
+            assert_eq!(
+                win_step.map(|m| m.visible.len()),
+                Some(expect_pieces),
+                "{label}: window_glass visible scissor count must match exposed strips"
+            );
+        }
+        submit_and_wait(
+            &rig,
+            &mut frame,
+            &opt_staged.draws,
+            &opt_staged.glasses,
+            &opt_staged.steps,
+        );
+        let opt_pixels = read_target(&rig);
+        assert_eq!(
+            opt_pixels, ref_pixels,
+            "{label}: culled/clipped window_glass must match unculled reference bit-for-bit"
+        );
+    }
+}
+
+/// Full-resolution (`halvings == 0`) direct horizontal blur from the bottom-up
+/// target into `frost.scratch` must produce the exact orientation and Gaussian
+/// blur for both asymmetric top-of-target and bottom-of-target glass regions.
+#[test]
+#[ignore = "needs a GPU"]
+fn halvings_zero_direct_blur_matches_asymmetric_top_and_bottom() {
+    let mut rig = rig(1, false);
+    // Strong top-vs-bottom color contrast: red top half, blue bottom half,
+    // with vertical green stripe on the left half so both axes are verified.
+    fill_with(&mut rig.slices[0].0, |x, y| {
+        let r = if y < H / 2 { 220 } else { 20 };
+        let g = if x < W / 2 { 180 } else { 40 };
+        let b = if y < H / 2 { 30 } else { 230 };
+        [r, g, b, 255]
+    });
+    let mut frame = Frame::new(&rig.gpu).expect("frame");
+    for (label, rect, expect_r_gt_b) in [
+        ("top_band", [16.0, 8.0, 240.0, 52.0], true),
+        ("bottom_band", [16.0, 76.0, 240.0, 120.0], false),
+    ] {
+        let draw = blur_material(&rig, rect, 2.5);
+        assert_eq!(
+            draw.plan.halvings, 0,
+            "{label}: sigma=2.5 must exercise the halvings == 0 direct blur path"
+        );
+        let frost = Arc::new(Frost::new(&rig.gpu, draw.plan).expect("frost"));
+        let (draws, steps) = steps_with(&rig, &draw, &frost, true);
+        submit_and_wait(&rig, &mut frame, &draws, &[draw.glass], &steps);
+
+        // Sample interior pixels on both left (high green) and right (low green)
+        // of the blurred band. `pixel()` indexes target memory rows (bottom-up:
+        // target y -> memory row H - 1 - y). Any y-flip would swap red and blue;
+        // any x error would break left vs right green.
+        let cy = ((rect[1] + rect[3]) * 0.5) as u32;
+        let mem_y = H - 1 - cy;
+        let left_px = pixel(&rig.target_buffer, 48, mem_y);
+        let right_px = pixel(&rig.target_buffer, 208, mem_y);
+        if expect_r_gt_b {
+            assert!(
+                left_px[0] > 180 && left_px[2] < 60 && left_px[1] > 140,
+                "{label} left pixel wrong (expected red+green): {left_px:?}"
+            );
+            assert!(
+                right_px[0] > 180 && right_px[2] < 60 && right_px[1] < 80,
+                "{label} right pixel wrong (expected red, low green): {right_px:?}"
+            );
+        } else {
+            assert!(
+                left_px[2] > 190 && left_px[0] < 60 && left_px[1] > 140,
+                "{label} left pixel wrong (expected blue+green): {left_px:?}"
+            );
+            assert!(
+                right_px[2] > 190 && right_px[0] < 60 && right_px[1] < 80,
+                "{label} right pixel wrong (expected blue, low green): {right_px:?}"
+            );
+        }
+        // Check the horizontal blur actually smoothed the x = W/2 transition
+        // (middle pixel green must sit midway between 180 and 40).
+        let mid_px = pixel(&rig.target_buffer, W / 2, mem_y);
+        assert!(
+            (85..=135).contains(&mid_px[1]),
+            "{label} horizontal blur did not smooth x=W/2 edge: {mid_px:?}"
+        );
+    }
+}
+
+/// Sliding a flat glass sheet and a constant-sample solid slice (1x1 clamped
+/// texel) vertically keeps their interior fingerprints invariant across target
+/// regions wholly inside them.
+#[test]
+fn sliding_flat_glass_and_solid_backdrop_keeps_interior_fingerprint() {
+    use std::hash::{DefaultHasher, Hasher};
+    let size = (W, H);
+    let region = [20, 20, 236, 70];
+    let ndc = record::ndc_from_target(W, H);
+    let solid_a = record::slice_blit(
+        &SliceBlit {
+            source: [31.5, 31.5, 32.5, 32.5],
+            destination: [0.0, 0.0, W as f64, 96.0],
+        },
+        (64, 64),
+        false,
+        &ndc,
+    );
+    let solid_b = record::slice_blit(
+        &SliceBlit {
+            source: [31.5, 31.5, 32.5, 32.5],
+            destination: [0.0, -10.0, W as f64, 110.0],
+        },
+        (64, 64),
+        false,
+        &ndc,
+    );
+    let ia = solid_a.constant_sample_interior(size).expect("solid_a interior");
+    let ib = solid_b.constant_sample_interior(size).expect("solid_b interior");
+    assert!(record::pixels_contain(ia, region));
+    assert!(record::pixels_contain(ib, region));
+    let mut ha = DefaultHasher::new();
+    let mut hb = DefaultHasher::new();
+    solid_a.hash_constant_sample(&mut ha);
+    solid_b.hash_constant_sample(&mut hb);
+    assert_eq!(ha.finish(), hb.finish(), "sliding solid slice must keep interior hash");
+
+    let mut mat_a = record::tests::glass_material([0.0, -20.0, W as f32, 108.0], [[8.0; 2]; 4]);
+    let mut mat_b = record::tests::glass_material([0.0, 0.0, W as f32, 128.0], [[8.0; 2]; 4]);
+    mat_a.sigma = [8.0, 8.0];
+    mat_b.sigma = [8.0, 8.0];
+    let mut ga = record::material(&mat_a, &record::tests::plain_local(), ClipSpan::default(), &Matrix3::IDENTITY, size)
+        .unwrap()
+        .unwrap();
+    let mut gb = record::material(&mat_b, &record::tests::plain_local(), ClipSpan::default(), &Matrix3::IDENTITY, size)
+        .unwrap()
+        .unwrap();
+    let whole_plan = ga.plan.with_region([0, 0, W as i32, H as i32], size).unwrap();
+    ga.glass.place_frost(&whole_plan, (64, 32));
+    gb.glass.place_frost(&whole_plan, (64, 32));
+    let fa = ga.glass.flat_interior_rect(&[]).expect("ga flat interior");
+    let fb = gb.glass.flat_interior_rect(&[]).expect("gb flat interior");
+    assert!(record::pixels_contain(fa, region));
+    assert!(record::pixels_contain(fb, region));
+    let mut hga = DefaultHasher::new();
+    let mut hgb = DefaultHasher::new();
+    ga.glass.hash_flat_interior(42, &mut hga);
+    gb.glass.hash_flat_interior(42, &mut hgb);
+    assert_eq!(hga.finish(), hgb.finish(), "sliding flat glass must keep interior hash");
+}
+
+/// Impeller Vulkan vs Stagecraft Vulkan differential pixel & GPU timing
+/// validation for direct-draw ops.
+///
+/// Generate the golden bundle with `denial_dl_golden_bench` (from the Flutter
+/// engine build), then run with `DENIAL_OP_GOLDEN_BIN=<path>` (defaults to
+/// `/tmp/denial_op_golden.bin`), `DENIAL_COMPOSER_TEST_NODE=/dev/dri/renderD...`,
+/// and `DENIAL_COMPOSER_GPU_TIMING=1`:
+/// `cargo test -p denial-stagecraft op_golden_differential_and_timing -- --ignored --nocapture`
+#[test]
+#[ignore]
+fn op_golden_differential_and_timing() {
+    let path = std::env::var("DENIAL_OP_GOLDEN_BIN")
+        .unwrap_or_else(|_| "/tmp/denial_op_golden.bin".to_string());
+    let data = std::fs::read(&path).unwrap_or_else(|e| {
+        panic!("Cannot read Impeller golden bundle at {path}: {e}");
+    });
+
+    struct Reader<'a> {
+        buf: &'a [u8],
+        pos: usize,
+    }
+    impl<'a> Reader<'a> {
+        fn u32(&mut self) -> u32 {
+            let v = u32::from_le_bytes(self.buf[self.pos..self.pos + 4].try_into().unwrap());
+            self.pos += 4;
+            v
+        }
+        fn bool(&mut self) -> bool {
+            self.u32() != 0
+        }
+        fn f32(&mut self) -> f32 {
+            let v = f32::from_le_bytes(self.buf[self.pos..self.pos + 4].try_into().unwrap());
+            self.pos += 4;
+            v
+        }
+        fn f32x4(&mut self) -> [f32; 4] {
+            [self.f32(), self.f32(), self.f32(), self.f32()]
+        }
+        fn f64(&mut self) -> f64 {
+            let v = f64::from_le_bytes(self.buf[self.pos..self.pos + 8].try_into().unwrap());
+            self.pos += 8;
+            v
+        }
+        fn bytes(&mut self, n: usize) -> &'a [u8] {
+            let s = &self.buf[self.pos..self.pos + n];
+            self.pos += n;
+            s
+        }
+    }
+
+    let mut r = Reader { buf: &data, pos: 0 };
+    assert_eq!(r.u32(), 0x444C_4732u32, "unexpected golden bundle magic (DLG2)");
+    let num_cases = r.u32() as usize;
+
+    let fd = node();
+    let gpu = Gpu::new(fd.as_fd()).expect("Stagecraft device");
+    let gbm = GbmDevice::new(DrmDeviceFd::new(smithay::utils::DeviceFd::from(fd))).expect("GBM");
+    let mut frame = Frame::new(&gpu).expect("Stagecraft frame");
+
+    println!();
+    println!(
+        "{:<34} | {:>5} | {:>7} {:>6} {:>6} {:>6} | {:>8} {:>8} {:>7} | {:>8} {:>8} {:>6}",
+        "Case",
+        "Ops",
+        "IntMax",
+        "MaxDf",
+        ">2px%",
+        "RMSE",
+        "ImpCPU",
+        "ScCPU",
+        "CPUx",
+        "ImpSync",
+        "ScSync",
+        "ScGPU"
+    );
+    println!("{}", "-".repeat(126));
+
+    let mut failures: Vec<String> = Vec::new();
+    let mut total_imp_cpu = 0.0f64;
+    let mut total_sc_cpu = 0.0f64;
+    let mut total_imp_sync = 0.0f64;
+    let mut total_sc_sync = 0.0f64;
+    let mut total_sc_gpu = 0.0f64;
+
+    for _ in 0..num_cases {
+        let name_len = r.u32() as usize;
+        let name = std::str::from_utf8(r.bytes(name_len)).unwrap().to_string();
+        let width = r.u32();
+        let height = r.u32();
+        let imp_cpu_us = r.f64();
+        let imp_sync_us = r.f64();
+
+        let n_shapes = r.u32() as usize;
+        let mut shapes = Vec::with_capacity(n_shapes);
+        let mut pending_grads = Vec::new();
+        for shape_idx in 0..n_shapes {
+            let kind = r.u32();
+            let aa = r.bool();
+            let even_odd = r.bool();
+            let tile_mode = r.u32();
+            let clip_first = r.u32();
+            let clip_count = r.u32();
+            let grad_first = r.u32();
+            let grad_count = r.u32();
+            let edge_first = r.u32();
+            let edge_count = r.u32();
+            let rect = r.f32x4();
+            let [rt0, rt1, rt2, rt3] = r.f32x4();
+            let [rb0, rb1, rb2, rb3] = r.f32x4();
+            let radii = [[rt0, rt1], [rt2, rt3], [rb0, rb1], [rb2, rb3]];
+            let rgba = r.f32x4();
+            let stroke_width = r.f32();
+            let blur_sigma = r.f32();
+            let opacity = r.f32();
+            let grad_pts = r.f32x4();
+            let mut sh = match kind {
+                0 => record::Shape::rect(rect, rgba, aa),
+                1 => record::Shape::rrect(rect, radii, rgba, stroke_width, aa),
+                2 => {
+                    let cx = 0.5 * (rect[0] + rect[2]);
+                    let cy = 0.5 * (rect[1] + rect[3]);
+                    let rad = 0.5 * (rect[2] - rect[0]);
+                    record::Shape::circle(cx, cy, rad, rgba, stroke_width, aa)
+                }
+                3 => record::Shape::oval(rect, rgba, stroke_width, aa),
+                4 => record::Shape::rrect_blur(rect, radii[0][0], blur_sigma, rgba),
+                _ => record::Shape::path(rect, edge_first, edge_count, even_odd, rgba, aa),
+            };
+            if clip_count > 0 {
+                sh = sh.with_clips(ClipSpan {
+                    first: clip_first,
+                    count: clip_count,
+                });
+            }
+            if (opacity - 1.0).abs() > 1e-6 {
+                sh = sh.with_opacity(opacity);
+            }
+            shapes.push(sh);
+            if grad_count > 0 {
+                pending_grads.push((
+                    shape_idx,
+                    grad_first,
+                    grad_count,
+                    grad_pts,
+                    tile_mode,
+                    rgba[3],
+                ));
+            }
+        }
+
+        let n_stops = r.u32() as usize;
+        let mut raw_stops = Vec::with_capacity(n_stops);
+        for _ in 0..n_stops {
+            let rgba = r.f32x4();
+            let stop = r.f32();
+            raw_stops.push((stop, rgba));
+        }
+        let mut grad_stops = Vec::new();
+        for (shape_idx, grad_first, grad_count, grad_pts, tile_mode, paint_alpha) in pending_grads {
+            let slice = &raw_stops[grad_first as usize..(grad_first + grad_count) as usize];
+            let (first, count) = record::push_grad_stops(slice.iter().copied(), &mut grad_stops);
+            shapes[shape_idx] = shapes[shape_idx].with_linear_gradient(
+                [grad_pts[0], grad_pts[1]],
+                [grad_pts[2], grad_pts[3]],
+                tile_mode,
+                paint_alpha,
+                first,
+                count,
+            );
+        }
+
+        let n_clips = r.u32() as usize;
+        let mut clips = Vec::with_capacity(n_clips);
+        for _ in 0..n_clips {
+            let kind = r.u32();
+            let even_odd = r.bool();
+            let edge_first = r.u32();
+            let edge_count = r.u32();
+            let rect = r.f32x4();
+            let rt = r.f32x4();
+            let rb = r.f32x4();
+            clips.push(match kind {
+                0 => record::ClipRecord::rect(rect),
+                1 => record::ClipRecord::rrect(rect, rt, rb),
+                2 => record::ClipRecord::oval(rect),
+                _ => record::ClipRecord::path_clip_fill(rect, edge_first, edge_count, even_odd),
+            });
+        }
+
+        let n_edges = r.u32() as usize;
+        let mut edges = Vec::with_capacity(n_edges);
+        for _ in 0..n_edges {
+            edges.push(r.f32x4());
+        }
+
+        let n_textures = r.u32() as usize;
+        let mut tex_images: Vec<(GbmBuffer, Arc<Image>)> = Vec::with_capacity(n_textures);
+        for _ in 0..n_textures {
+            let tw = r.u32();
+            let th = r.u32();
+            let rgba = r.bytes((tw as usize) * (th as usize) * 4);
+            let mut buf = allocate_sized(&gbm, tw, th);
+            buf.map_mut(0, 0, tw, th, |mapping| {
+                let stride = mapping.stride() as usize;
+                let dst = mapping.buffer_mut();
+                let row_bytes = (tw as usize) * 4;
+                for y in 0..th as usize {
+                    dst[y * stride..y * stride + row_bytes]
+                        .copy_from_slice(&rgba[y * row_bytes..(y + 1) * row_bytes]);
+                }
+            })
+            .expect("upload texture");
+            let img = gpu
+                .import(&buf.export().unwrap(), Usage::Sampled, None)
+                .expect("import texture");
+            tex_images.push((buf, img));
+        }
+
+        let n_tex_quads = r.u32() as usize;
+        let mut tex_quads = Vec::with_capacity(n_tex_quads);
+        for _ in 0..n_tex_quads {
+            let mode = r.u32();
+            let tex_idx = r.u32();
+            let _nearest = r.u32();
+            let strict = r.bool();
+            let clip_first = r.u32();
+            let clip_count = r.u32();
+            let use_alpha = r.bool();
+            let gamma = r.bool();
+            let dst = r.f32x4();
+            let src = r.f32x4();
+            let rgba = r.f32x4();
+            let blur_sigma = r.f32();
+            let tex_size = tex_images[tex_idx as usize].1.size;
+            let mut q = match mode {
+                0 => record::TexQuad::image(dst, src, tex_size, rgba[3], strict),
+                1 => record::TexQuad::glyph(dst, src, tex_size, rgba, false, use_alpha, gamma),
+                2 => record::TexQuad::glyph(dst, src, tex_size, rgba, true, use_alpha, false),
+                _ => record::TexQuad::glyph_blur(dst, src, tex_size, rgba, blur_sigma, use_alpha),
+            };
+            if clip_count > 0 {
+                q = q.with_clips(ClipSpan {
+                    first: clip_first,
+                    count: clip_count,
+                });
+            }
+            tex_quads.push(q);
+        }
+
+        let n_steps = r.u32() as usize;
+        let mut steps: Vec<Step> = Vec::with_capacity(n_steps);
+        for _ in 0..n_steps {
+            let is_tex = r.bool();
+            let tex_idx = r.u32();
+            let nearest = r.bool();
+            let first = r.u32();
+            let count = r.u32();
+            if count == 0 {
+                continue;
+            }
+            if is_tex {
+                steps.push(Step::TexQuads {
+                    image: Arc::clone(&tex_images[tex_idx as usize].1),
+                    nearest,
+                    first,
+                    count,
+                    content: u64::from(tex_idx),
+                });
+            } else {
+                steps.push(Step::Shapes { first, count });
+            }
+        }
+
+        let golden = r.bytes((width as usize) * (height as usize) * 4);
+
+        // Allocate GBM linear target of (width, height).
+        let target_buffer = allocate_sized(&gbm, width, height);
+        let target = gpu
+            .import(&target_buffer.export().unwrap(), Usage::Target, None)
+            .expect("import target");
+
+        let mut run_once = |serial: u64| -> (f64, f64, Option<f64>) {
+            let t0 = Instant::now();
+            let done = frame
+                .submit_with_shapes(
+                    serial,
+                    &target,
+                    &[],
+                    &[],
+                    &[],
+                    None,
+                    &clips,
+                    &edges,
+                    &shapes,
+                    &grad_stops,
+                    &tex_quads,
+                    &[],
+                    [[0.0; 4]; 2],
+                    &[],
+                    &steps,
+                    &[],
+                    &[],
+                    WHOLE,
+                    0,
+                    None,
+                    None,
+                    None,
+                )
+                .expect("Stagecraft submit_with_shapes");
+            let t1 = Instant::now();
+            if let Some(done) = done {
+                assert!(wait_fd(done.as_fd(), 5000), "Stagecraft fence timeout");
+            }
+            let gpu_us = frame.wait_and_take_gpu_us();
+            let t2 = Instant::now();
+            (
+                t1.duration_since(t0).as_secs_f64() * 1e6,
+                t2.duration_since(t0).as_secs_f64() * 1e6,
+                gpu_us,
+            )
+        };
+
+        let mut serial = 1u64;
+        for _ in 0..5 {
+            run_once(serial);
+            serial += 1;
+        }
+        let iters = if width > 512 { 30 } else { 40 };
+        let mut sum_cpu = 0.0;
+        let mut sum_sync = 0.0;
+        let mut sum_gpu = 0.0;
+        let mut gpu_samples = 0u32;
+        for _ in 0..iters {
+            let (c, s, g) = run_once(serial);
+            serial += 1;
+            sum_cpu += c;
+            sum_sync += s;
+            if let Some(gu) = g {
+                sum_gpu += gu;
+                gpu_samples += 1;
+            }
+        }
+        let sc_cpu_us = sum_cpu / f64::from(iters);
+        let sc_sync_us = sum_sync / f64::from(iters);
+        let sc_gpu_us = if gpu_samples > 0 {
+            sum_gpu / f64::from(gpu_samples)
+        } else {
+            0.0
+        };
+
+        // Readback Stagecraft pixels (bottom-up memory row H - 1 - y corresponds
+        // to top-down Impeller row y).
+        let (max_diff, interior_max_diff, gt2_count, rmse, worst) = target_buffer
+            .map(0, 0, width, height, |mapping| {
+                let stride = mapping.stride() as usize;
+                let bytes = mapping.buffer();
+                let w = width as usize;
+                let h = height as usize;
+                let mut max_diff = 0u8;
+                let mut interior_max = 0u8;
+                let mut gt2 = 0usize;
+                let mut sq_sum = 0u64;
+                let mut worst: (usize, usize, [u8; 4], [u8; 4]) = (0, 0, [0; 4], [0; 4]);
+
+                let gold_px = |x: usize, y: usize| -> [u8; 4] {
+                    let i = (y * w + x) * 4;
+                    [golden[i], golden[i + 1], golden[i + 2], golden[i + 3]]
+                };
+
+                for y in 0..h {
+                    let mem_y = h - 1 - y;
+                    for x in 0..w {
+                        let at = mem_y * stride + x * 4;
+                        let got = [bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]];
+                        let exp = gold_px(x, y);
+                        let mut px_max = 0u8;
+                        for c in 0..4 {
+                            let d = got[c].abs_diff(exp[c]);
+                            px_max = px_max.max(d);
+                            sq_sum += u64::from(d) * u64::from(d);
+                        }
+                        if px_max > max_diff {
+                            max_diff = px_max;
+                            worst = (x, y, exp, got);
+                        }
+                        if px_max > 2 {
+                            gt2 += 1;
+                        }
+                        if x > 0 && x + 1 < w && y > 0 && y + 1 < h {
+                            let mut uniform = true;
+                            'nbr: for dy in [-1isize, 0, 1] {
+                                for dx in [-1isize, 0, 1] {
+                                    let nb = gold_px((x as isize + dx) as usize, (y as isize + dy) as usize);
+                                    for c in 0..4 {
+                                        if nb[c].abs_diff(exp[c]) > 2 {
+                                            uniform = false;
+                                            break 'nbr;
+                                        }
+                                    }
+                                }
+                            }
+                            if uniform {
+                                interior_max = interior_max.max(px_max);
+                            }
+                        }
+                    }
+                }
+                let rmse = (sq_sum as f64 / (w * h * 4) as f64).sqrt();
+                (max_diff, interior_max, gt2, rmse, worst)
+            })
+            .expect("map Stagecraft target");
+
+        let pct_gt2 = 100.0 * gt2_count as f64 / (width as f64 * height as f64);
+        let cpu_x = if sc_cpu_us > 0.0 {
+            imp_cpu_us / sc_cpu_us
+        } else {
+            0.0
+        };
+
+        println!(
+            "{:<34} | {:>5} | {:>7} {:>6} {:>5.2}% {:>6.2} | {:>6.1}us {:>6.1}us {:>6.1}x | {:>6.1}us {:>6.1}us {:>5.1}us",
+            name,
+            shapes.len() + tex_quads.len(),
+            interior_max_diff,
+            max_diff,
+            pct_gt2,
+            rmse,
+            imp_cpu_us,
+            sc_cpu_us,
+            cpu_x,
+            imp_sync_us,
+            sc_sync_us,
+            sc_gpu_us,
+        );
+
+        total_imp_cpu += imp_cpu_us;
+        total_sc_cpu += sc_cpu_us;
+        total_imp_sync += imp_sync_us;
+        total_sc_sync += sc_sync_us;
+        total_sc_gpu += sc_gpu_us;
+
+        let has_glyph_blur = tex_quads
+            .iter()
+            .any(|q| q.flags[0] == record::TEX_MODE_GLYPH_BLUR);
+        let max_interior = if has_glyph_blur { 8 } else { 2 };
+        if interior_max_diff > max_interior || rmse > 3.5 || pct_gt2 > 2.5 {
+            failures.push(format!(
+                "{name}: interior_max={interior_max_diff} max={max_diff} gt2={pct_gt2:.2}% rmse={rmse:.2} worst=@({},{}) exp={:?} got={:?}",
+                worst.0, worst.1, worst.2, worst.3
+            ));
+        }
+    }
+
+    println!("{}", "-".repeat(126));
+    println!(
+        "{:<34} | {:>5} | {:>28} | {:>6.1}us {:>6.1}us {:>6.1}x | {:>6.1}us {:>6.1}us {:>5.1}us",
+        "TOTAL ACROSS ALL CASES",
+        "",
+        "",
+        total_imp_cpu,
+        total_sc_cpu,
+        total_imp_cpu / total_sc_cpu.max(1e-6),
+        total_imp_sync,
+        total_sc_sync,
+        total_sc_gpu,
+    );
+    println!();
+
+    assert!(
+        failures.is_empty(),
+        "Differential validation failures:\n{}",
+        failures.join("\n")
+    );
+}
+
+/// Poisoning a cached superset frost snapshot for damage outside the sampled
+/// subregion leaves subregion hashes identical while invalidating any region
+/// that later overlaps the damaged area (and deduplicates repeated damage).
+#[test]
+fn poison_damaged_snapshot_isolates_and_invalidates_damaged_subregions() {
+    let base: Arc<[super::DrawnSnap]> = Arc::from([super::DrawnSnap {
+        bounds: [0, 0, 256, 128],
+        fingerprint: 42,
+        interior: None,
+        dim: None,
+    }]);
+    let mut scratch = Vec::new();
+    let outside_region = [0, 72, 256, 128];
+    let damaged_region = [0, 0, 64, 48];
+    let (h_before, _) =
+        super::hash_below_region(&base, |s| s, outside_region, false, &mut scratch, |_, _| {});
+    let (h_hit_before, _) =
+        super::hash_below_region(&base, |s| s, damaged_region, false, &mut scratch, |_, _| {});
+
+    let poisoned = super::poison_damaged_snapshot(&base, &[[8, 8, 40, 32]], [0, 0, 256, 128]);
+    assert_eq!(poisoned.len(), 2);
+    // Repeated damage inside the same poisoned box must not grow the snapshot.
+    let poisoned_again =
+        super::poison_damaged_snapshot(&poisoned, &[[12, 12, 36, 28]], [0, 0, 256, 128]);
+    assert_eq!(poisoned_again.len(), 2);
+
+    let (h_after, _) =
+        super::hash_below_region(&poisoned, |s| s, outside_region, false, &mut scratch, |_, _| {});
+    let (h_hit_after, _) =
+        super::hash_below_region(&poisoned, |s| s, damaged_region, false, &mut scratch, |_, _| {});
+    assert_eq!(
+        h_before, h_after,
+        "damage outside subregion must keep subregion snapshot hash unchanged"
+    );
+    assert_ne!(
+        h_hit_before, h_hit_after,
+        "subregion overlapping earlier damage must invalidate against poisoned snapshot"
+    );
+}
+
+/// Fused single-dispatch shared-memory compute frost matches the multi-pass
+/// graphics fallback (Downsample -> H-Blur -> V-Blur) within 1 LSB across
+/// scales (sx = 1, 2, 4, 8) and edge-clamped regions, without allocating
+/// `frost.scratch` on the compute path.
+#[test]
+#[ignore = "needs a GPU"]
+fn fused_compute_frost_matches_graphics_fallback_across_scales_and_edges() {
+    let mut rig = rig(1, false);
+    fill_with(&mut rig.slices[0].0, |x, y| {
+        let r = ((x.wrapping_mul(37) ^ y.wrapping_mul(17)) & 0xff) as u8;
+        let g = if y < H / 2 { 210 } else { 45 };
+        let b = if ((x / 12) + (y / 12)) % 2 == 0 {
+            235
+        } else {
+            30
+        };
+        [r, g, b, 255]
+    });
+    let mut frame = Frame::new(&rig.gpu).expect("frame");
+    let cases = [
+        ("sx1_center", [40.0, 20.0, 216.0, 108.0], 2.5f32, 0u32),
+        ("sx1_top_left_edge", [0.0, 0.0, 96.0, 52.0], 3.0f32, 0u32),
+        ("sx2_bottom_right_edge", [120.0, 56.0, W as f32, H as f32], 4.5f32, 1u32),
+        ("sx4_full_edges", [0.0, 0.0, W as f32, H as f32], 10.0f32, 2u32),
+        ("sx8_asymmetric_top", [16.0, 4.0, 240.0, 64.0], 24.0f32, 3u32),
+    ];
+    for (label, rect, sigma, expected_halvings) in cases {
+        let draw = blur_material(&rig, rect, sigma);
+        assert_eq!(
+            draw.plan.halvings, expected_halvings,
+            "{label}: unexpected halvings for sigma={sigma}"
+        );
+        assert!(
+            super::material::uses_fused_compute(&draw.plan),
+            "{label}: expected fused compute path for radius={:?}",
+            draw.plan.radius
+        );
+
+        let compute_frost = Arc::new(Frost::new(&rig.gpu, draw.plan).expect("compute frost"));
+        assert!(
+            compute_frost.scratch.is_none(),
+            "{label}: compute frost must not allocate scratch"
+        );
+        let (draws_c, steps_c) = steps_with(&rig, &draw, &compute_frost, true);
+        submit_and_wait(&rig, &mut frame, &draws_c, &[draw.glass], &steps_c);
+        let compute_pixels = read_target(&rig);
+
+        let graphics_pixels = super::material::with_graphics_frost_fallback(|| {
+            let gfx_frost = Arc::new(Frost::new(&rig.gpu, draw.plan).expect("graphics frost"));
+            assert!(
+                gfx_frost.scratch.is_some(),
+                "{label}: graphics fallback frost must allocate scratch"
+            );
+            let (draws_g, steps_g) = steps_with(&rig, &draw, &gfx_frost, true);
+            submit_and_wait(&rig, &mut frame, &draws_g, &[draw.glass], &steps_g);
+            read_target(&rig)
+        });
+
+        let mut max_diff = 0i32;
+        let mut worst = None;
+        for (idx, (c, g)) in compute_pixels.iter().zip(graphics_pixels.iter()).enumerate() {
+            for ch in 0..4 {
+                let d = (i32::from(c[ch]) - i32::from(g[ch])).abs();
+                if d > max_diff {
+                    max_diff = d;
+                    worst = Some((idx as u32 % W, idx as u32 / W, *c, *g));
+                }
+            }
+        }
+        // The 3-pass graphics fallback quantizes to 8-bit UNORM after
+        // downsample and again after horizontal blur (plus 8-bit hardware
+        // bilinear tap interpolation), whereas the fused compute shader keeps
+        // intermediate values in f16 LDS and quantizes once on store; allow up
+        // to 2 LSB on high-frequency patterns.
+        assert!(
+            max_diff <= 2,
+            "{label}: compute vs graphics frost differed by {max_diff} LSB (worst={worst:?})"
+        );
+    }
+}
+
+/// Full-screen superset frost reuse succeeds when tracked client damage lands
+/// strictly outside the current material's read region, and rebuilds if the
+/// material later moves into that damaged area even after damage clears.
+#[test]
+#[ignore = "needs a GPU"]
+fn superset_frost_reuses_under_outside_tracked_damage_and_invalidates_on_overlap() {
+    let mut rig = rig(1, false);
+    fill_with(&mut rig.slices[0].0, |_x, y| {
+        if y < H / 2 {
+            [220, 60, 40, 255]
+        } else {
+            [40, 120, 230, 255]
+        }
+    });
+    let build_staged = |rect: [f32; 4]| {
+        let mut material = record::tests::glass_material(rect, [[8.0; 2]; 4]);
+        material.sigma = [8.0, 8.0];
+        let draw = record::material(
+            &material,
+            &record::tests::plain_local(),
+            ClipSpan::default(),
+            &Matrix3::IDENTITY,
+            rig.target.size,
+        )
+        .expect("supported material")
+        .expect("visible material");
+        let (draws, mut steps) = scene(&rig, 1, false);
+        if let Step::Draws(batch) = &mut steps[0] {
+            batch.damage_tracked = true;
+        }
+        let mut staged = empty_staged(1);
+        staged.draws = draws;
+        staged.glasses.push(draw.glass);
+        staged.outputs.push(draw.output);
+        staged.backdrop_tokens.push(None);
+        staged.engine_tokens.push(None);
+        staged.backdrop_groups.push(None);
+        steps.push(material_step(0, draw.plan, None, false, None));
+        staged.steps = steps;
+        staged
+    };
+    let cache_from = |state: &mut super::State, staged: &super::Staged| {
+        if let Some(Step::Material(m)) = staged.steps.last() {
+            let meta = staged
+                .frost_meta
+                .get(m.record as usize)
+                .and_then(Option::as_ref);
+            state.frosts.insert(
+                (staged.view_id, super::FrostKey::Record(m.record)),
+                super::CachedFrost {
+                    frost: Arc::clone(m.frost.as_ref().unwrap()),
+                    plan: m.plan,
+                    backdrop_token: None,
+                    engine_token: None,
+                    below: m.below,
+                    below_snapshot: meta.map(|f| f.below_snapshot.clone()).unwrap_or_default(),
+                    dim_scale: meta.map(|f| f.dim_scale).unwrap_or(1.0),
+                    glass_hash: meta.map(|f| f.glass_hash).unwrap_or(0),
+                    made: m.made,
+                    stale: false,
+                    idle_frames: 0,
+                },
+            );
+        }
+    };
+
+    let mut state = super::State::default();
+    let mut frame = Frame::new(&rig.gpu).expect("frame");
+
+    // Frame 1: initial sheet at bottom.
+    let bottom_rect = [32.0, 92.0, 224.0, 124.0];
+    let mut s1 = build_staged(bottom_rect);
+    super::SceneComposer::resolve_frosts(&state, &rig.gpu, &mut s1, (W, H), 0, &[])
+        .expect("frame 1");
+    submit_and_wait(&rig, &mut frame, &s1.draws, &s1.glasses, &s1.steps);
+    state.serial = 1;
+    cache_from(&mut state, &s1);
+
+    // Frame 2: grow/shift outside Frame 1's region to trigger full-output superset expansion.
+    let mut s2 = build_staged([16.0, 76.0, 232.0, 124.0]);
+    super::SceneComposer::resolve_frosts(&state, &rig.gpu, &mut s2, (W, H), 0, &[])
+        .expect("frame 2");
+    let m2 = match s2.steps.last().unwrap() {
+        Step::Material(m) => m,
+        _ => unreachable!(),
+    };
+    assert_eq!(m2.plan.region, [0, 0, W as i32, H as i32]);
+    submit_and_wait(&rig, &mut frame, &s2.draws, &s2.glasses, &s2.steps);
+    state.serial = 2;
+    cache_from(&mut state, &s2);
+
+    // Frame 3: tracked client damage at the very top (outside bottom sheet's
+    // read region). Subregion superset reuse must still hit!
+    let top_damage = [[0, 0, 64, 16]];
+    let mut s3 = build_staged(bottom_rect);
+    super::SceneComposer::resolve_frosts(&state, &rig.gpu, &mut s3, (W, H), 0, &top_damage)
+        .expect("frame 3");
+    let m3 = match s3.steps.last().unwrap() {
+        Step::Material(m) => m,
+        _ => unreachable!(),
+    };
+    assert!(
+        !m3.fresh,
+        "damage strictly outside material.plan.region must reuse superset frost"
+    );
+    state.serial = 3;
+    cache_from(&mut state, &s3);
+
+    // Frame 4: damage is now empty, and the sheet moves into the previously
+    // damaged top area. Poisoned snapshot must force a rebuild!
+    let mut s4 = build_staged([0.0, 0.0, 96.0, 32.0]);
+    super::SceneComposer::resolve_frosts(&state, &rig.gpu, &mut s4, (W, H), 0, &[])
+        .expect("frame 4");
+    let m4 = match s4.steps.last().unwrap() {
+        Step::Material(m) => m,
+        _ => unreachable!(),
+    };
+    assert!(
+        m4.fresh,
+        "moving into an earlier damaged region after damage clears must rebuild frost"
+    );
+}
+
+fn shm_solid_client(
+    texture_id: i64,
+    revision: u64,
+    rgba: [u8; 4],
+    color: Option<Arc<denial_color::color_space::SurfaceColor>>,
+    look: Option<Arc<denial_color::output_color::Lut>>,
+) -> super::Client {
+    let mut pixels = Vec::with_capacity((W * H * 4) as usize);
+    for _ in 0..(W * H) {
+        pixels.extend_from_slice(&rgba);
+    }
+    let mut frame = crate::ShmTextureFrame::new_owned(W, H, revision, pixels).expect("shm frame");
+    frame.color = color;
+    let whole = Rect {
+        left: 0.0,
+        top: 0.0,
+        right: W as f32,
+        bottom: H as f32,
+    };
+    super::Client::Image {
+        placement: record::Placement::new(whole, (W, H), None).expect("placement"),
+        sampled: super::SampledClient {
+            texture_id,
+            generation: revision,
+            source: crate::ExternalTextureSource::Shm(frame),
+        },
+        look,
+    }
+}
+
+fn render_graded_client(
+    composer: &super::SceneComposer,
+    target: &GbmBuffer,
+    background: [u8; 4],
+    client: super::Client,
+) -> ([u8; 4], u32, u32) {
+    let mut copy = CopyAs {
+        image: None,
+        calls: 0,
+    };
+    let mut staged = empty_staged(-1);
+    staged.output_from_scene = Matrix3::IDENTITY;
+    let mut merge_keys = Vec::new();
+    let ndc_from_scene = record::ndc_from_target(W, H);
+    {
+        let mut state = super::lock(&composer.state);
+        // Background layer (opaque premultiplied).
+        let bg_client = shm_solid_client(1, 1, background, None, None);
+        let bg_resolved = composer
+            .resolved_image(&mut state, &mut staged, &mut merge_keys, bg_client, &mut copy)
+            .expect("bg resolve")
+            .expect("bg client");
+        let bg_draw = record::texture(
+            &record::tests::plain_local(),
+            ClipSpan::default(),
+            &ndc_from_scene,
+            &bg_resolved.placement,
+            bg_resolved.size,
+        )
+        .expect("bg draw");
+        let bg_idx = staged.draws.len() as u32;
+        staged.draws.push(bg_draw);
+        staged.steps.push(Step::Draws(Batch {
+            image: bg_resolved.image,
+            look: Arc::clone(&composer.no_look),
+            nearest: true,
+            first: bg_idx,
+            count: 1,
+            content: 0,
+            damage_tracked: false,
+            layers: None,
+        }));
+
+        // Foreground graded client.
+        let fg_resolved = composer
+            .resolved_image(&mut state, &mut staged, &mut merge_keys, client, &mut copy)
+            .expect("fg resolve")
+            .expect("fg client");
+        let look_image = composer
+            .look_image(&state, &mut staged, fg_resolved.look.as_ref())
+            .expect("look image");
+        let fg_draw = record::texture(
+            &record::tests::plain_local(),
+            ClipSpan::default(),
+            &ndc_from_scene,
+            &fg_resolved.placement,
+            fg_resolved.size,
+        )
+        .expect("fg draw")
+        .with_grade(fg_resolved.grade, &mut staged.grades);
+        let fg_idx = staged.draws.len() as u32;
+        staged.draws.push(fg_draw);
+        staged.steps.push(Step::Draws(Batch {
+            image: fg_resolved.image,
+            look: look_image,
+            nearest: true,
+            first: fg_idx,
+            count: 1,
+            content: 0,
+            damage_tracked: false,
+            layers: None,
+        }));
+    }
+    let converted = staged.converted;
+    let whole_damage = [denial_flutter_engine::sys::FlutterRect {
+        left: 0.0,
+        top: 0.0,
+        right: f64::from(W),
+        bottom: f64::from(H),
+    }];
+    let damage = super::FrameDamage {
+        frame: &whole_damage,
+        buffer: &whole_damage,
+    };
+    let submitted = composer
+        .submit(&mut staged, 1, damage, None)
+        .expect("submit graded client");
+    if let Some(done) = submitted.completion {
+        assert!(wait_fd(done.as_fd(), 5000), "graded submit timeout");
+    }
+    (pixel(target, W / 2, H / 2), converted, copy.calls)
+}
+
+/// A straight-alpha client renders identically to a premultiplied reference
+/// natively in Stagecraft Vulkan with zero GLES conversions.
+#[test]
+#[ignore = "needs a GPU"]
+fn straight_alpha_client_matches_premultiplied_reference_without_conversion() {
+    use denial_color::color_space::{AlphaMode, SurfaceColor};
+
+    let (composer, target) = composer_with_target();
+    let bg = [20, 40, 80, 255];
+    let straight_color = Arc::new(SurfaceColor {
+        description: None,
+        alpha: AlphaMode::Straight,
+        ycbcr: None,
+    });
+    let (straight_px, converted, copy_calls) = render_graded_client(
+        &composer,
+        &target,
+        bg,
+        shm_solid_client(2, 1, [200, 100, 40, 128], Some(straight_color), None),
+    );
+    assert_eq!(converted, 0, "straight alpha must not use GLES conversion");
+    assert_eq!(copy_calls, 0, "straight alpha must not invoke Resolve::copy");
+
+    // Premultiplied equivalent of straight [200, 100, 40] at alpha 128/255:
+    // round(200 * 128 / 255) = 100, round(100 * 128 / 255) = 50, round(40 * 128 / 255) = 20.
+    let (premul_px, ref_converted, _) = render_graded_client(
+        &composer,
+        &target,
+        bg,
+        shm_solid_client(3, 1, [100, 50, 20, 128], None, None),
+    );
+    assert_eq!(ref_converted, 0);
+    // Over bg [20, 40, 80, 255] with alpha 128/255 (~0.502):
+    // R = 100 + 20 * (1 - 0.502) ~= 110, G = 50 + 40 * 0.498 ~= 70, B = 20 + 80 * 0.498 ~= 60, A = 255.
+    assert!(
+        straight_px[0].abs_diff(110) <= 2
+            && straight_px[1].abs_diff(70) <= 2
+            && straight_px[2].abs_diff(60) <= 2
+            && straight_px[3] == 255,
+        "straight alpha pixel should match expected blend ~[110, 70, 60, 255], got {straight_px:?}"
+    );
+    for c in 0..4 {
+        assert!(
+            straight_px[c].abs_diff(premul_px[c]) <= 1,
+            "channel {c}: straight={straight_px:?} vs premul={premul_px:?}"
+        );
+    }
+}
+
+/// Native Vulkan evaluation of `SurfaceTransform` (Linear -> gamma 2.2,
+/// BT.2020 PQ -> sRGB gamma 2.2, and `PremultipliedOptical` alpha) with zero
+/// GLES conversions.
+#[test]
+#[ignore = "needs a GPU"]
+fn surface_transform_renders_accurately_without_conversion() {
+    use denial_color::color_space::{
+        AlphaMode, DescriptionRecord, ImageDescription, RenderIntent, SurfaceColor,
+        TransferFunction, tf,
+    };
+
+    let (composer, target) = composer_with_target();
+    let black = [0, 0, 0, 255];
+
+    // 1. Extended Linear sRGB -> scene gamma 2.2:
+    // linear (64/255, 128/255, 0) -> (0.251^(1/2.2)*255 ~= 136, 0.502^(1/2.2)*255 ~= 186, 0).
+    let mut linear_desc = ImageDescription::srgb();
+    linear_desc.tf = TransferFunction::Named(tf::EXT_LINEAR);
+    let linear_color = Arc::new(SurfaceColor {
+        description: Some((
+            DescriptionRecord::new(linear_desc, false),
+            RenderIntent::Relative,
+        )),
+        alpha: AlphaMode::PremultipliedElectrical,
+        ycbcr: None,
+    });
+    let (lin_px, converted, copy_calls) = render_graded_client(
+        &composer,
+        &target,
+        black,
+        shm_solid_client(10, 1, [64, 128, 0, 255], Some(linear_color), None),
+    );
+    assert_eq!(converted, 0, "linear SurfaceTransform must not convert via GLES");
+    assert_eq!(copy_calls, 0);
+    let exp_r = ((64.0f32 / 255.0).powf(1.0 / 2.2) * 255.0).round() as u8;
+    let exp_g = ((128.0f32 / 255.0).powf(1.0 / 2.2) * 255.0).round() as u8;
+    assert!(
+        lin_px[0].abs_diff(exp_r) <= 2 && lin_px[1].abs_diff(exp_g) <= 2 && lin_px[2] <= 1,
+        "linear->sRGB got {lin_px:?}, expected ~[{exp_r}, {exp_g}, 0, 255]"
+    );
+
+    // 2. BT.2020 PQ -> sRGB SDR (reference white 203 cd/m^2, PQ code 148/255 ~= 0.5804 -> ~1.0).
+    let pq_color = Arc::new(SurfaceColor {
+        description: Some((
+            DescriptionRecord::new(ImageDescription::windows_bt2100(), false),
+            RenderIntent::Relative,
+        )),
+        alpha: AlphaMode::PremultipliedElectrical,
+        ycbcr: None,
+    });
+    let (pq_white, converted, copy_calls) = render_graded_client(
+        &composer,
+        &target,
+        black,
+        shm_solid_client(11, 1, [148, 148, 148, 255], Some(Arc::clone(&pq_color)), None),
+    );
+    assert_eq!(converted, 0, "PQ BT.2020 SurfaceTransform must not convert via GLES");
+    assert_eq!(copy_calls, 0);
+    assert!(
+        pq_white[0] >= 250 && pq_white[1] >= 250 && pq_white[2] >= 250,
+        "PQ 203-nit white should map to ~255, got {pq_white:?}"
+    );
+
+    // Mid-gray PQ (code 115/255): compare directly against ST 2084 EOTF ->
+    // 10000 / 203 reference white -> gamma 2.2 encode.
+    let (pq_mid, converted, _) = render_graded_client(
+        &composer,
+        &target,
+        black,
+        shm_solid_client(11, 2, [115, 115, 115, 255], Some(pq_color), None),
+    );
+    assert_eq!(converted, 0);
+    let v = 115.0f64 / 255.0;
+    let e = v.powf(1.0 / 78.84375);
+    let pq_nits = ((e - 0.8359375).max(0.0) / (18.8515625 - 18.6875 * e))
+        .powf(1.0 / 0.1593017578125)
+        * 10_000.0;
+    let exp_pq_mid = ((pq_nits / 203.0).clamp(0.0, 1.0).powf(1.0 / 2.2) * 255.0).round() as u8;
+    assert!(
+        pq_mid[0].abs_diff(exp_pq_mid) <= 2
+            && pq_mid[0].abs_diff(pq_mid[1]) <= 1
+            && pq_mid[1].abs_diff(pq_mid[2]) <= 1,
+        "PQ mid-gray got {pq_mid:?}, expected ~[{exp_pq_mid}, {exp_pq_mid}, {exp_pq_mid}, 255]"
+    );
+
+    // 3. PremultipliedOptical (no explicit description, alpha premultiplied in linear light):
+    // input [64, 0, 0, 128] -> linear 0.251^2.2 / 0.502 -> gamma 2.2 -> premul * 0.502 ~= 44.
+    let optical_color = Arc::new(SurfaceColor {
+        description: None,
+        alpha: AlphaMode::PremultipliedOptical,
+        ycbcr: None,
+    });
+    let (opt_px, converted, copy_calls) = render_graded_client(
+        &composer,
+        &target,
+        black,
+        shm_solid_client(12, 1, [64, 0, 0, 128], Some(optical_color), None),
+    );
+    assert_eq!(converted, 0, "PremultipliedOptical must not convert via GLES");
+    assert_eq!(copy_calls, 0);
+    let a = 128.0f32 / 255.0;
+    let linear = (64.0f32 / 255.0).powf(2.2) / a;
+    let exp_opt = (linear.powf(1.0 / 2.2) * a * 255.0).round() as u8;
+    assert!(
+        opt_px[0].abs_diff(exp_opt) <= 2 && opt_px[1] <= 1 && opt_px[2] <= 1,
+        "PremultipliedOptical got {opt_px:?}, expected ~[{exp_opt}, 0, 0, 255]"
+    );
+}
+
+/// App 3D look LUT combined with `SurfaceTransform` and `AlphaMode::Straight`
+/// evaluates natively in Stagecraft Vulkan with zero GLES conversions.
+#[test]
+#[ignore = "needs a GPU"]
+fn combined_surface_transform_straight_alpha_and_look_without_conversion() {
+    use denial_color::color_space::{
+        AlphaMode, DescriptionRecord, ImageDescription, RenderIntent, SurfaceColor,
+        TransferFunction, tf,
+    };
+    use denial_color::output_color::Lut;
+
+    let (composer, target) = composer_with_target();
+    let black = [0, 0, 0, 255];
+
+    // 2x2x2 inverting look LUT (red fastest).
+    let mut texels = Vec::new();
+    for b in 0..2 {
+        for g in 0..2 {
+            for r in 0..2 {
+                texels.extend([1.0 - r as f32, 1.0 - g as f32, 1.0 - b as f32, 1.0]);
+            }
+        }
+    }
+    let look = Arc::new(Lut {
+        title: Some("invert".to_owned()),
+        size: 2,
+        texels,
+    });
+
+    let mut linear_desc = ImageDescription::srgb();
+    linear_desc.tf = TransferFunction::Named(tf::EXT_LINEAR);
+    let color = Arc::new(SurfaceColor {
+        description: Some((
+            DescriptionRecord::new(linear_desc, false),
+            RenderIntent::Relative,
+        )),
+        alpha: AlphaMode::Straight,
+        ycbcr: None,
+    });
+
+    // Straight linear red 64/255 at half alpha 128/255:
+    // 1. Straight RGB = (0.251, 0, 0) (not divided by alpha)
+    // 2. Linear -> gamma 2.2 = (0.251^(1/2.2), 0, 0) ~= (0.533, 0, 0)
+    // 3. Invert look LUT = (1 - 0.533, 1, 1) ~= (0.467, 1, 1)
+    // 4. Premultiply by alpha 128/255 ~= 0.502 -> (~60, ~128, ~128) over black.
+    let (px, converted, copy_calls) = render_graded_client(
+        &composer,
+        &target,
+        black,
+        shm_solid_client(20, 1, [64, 0, 0, 128], Some(color), Some(look)),
+    );
+    assert_eq!(converted, 0, "combined transform+straight+look must not convert via GLES");
+    assert_eq!(copy_calls, 0);
+
+    let a = 128.0f32 / 255.0;
+    let encoded_r = (64.0f32 / 255.0).powf(1.0 / 2.2);
+    let exp_r = ((1.0 - encoded_r) * a * 255.0).round() as u8;
+    let exp_gb = (a * 255.0).round() as u8;
+    assert!(
+        px[0].abs_diff(exp_r) <= 2 && px[1].abs_diff(exp_gb) <= 2 && px[2].abs_diff(exp_gb) <= 2,
+        "combined grade got {px:?}, expected ~[{exp_r}, {exp_gb}, {exp_gb}, 255]"
+    );
+}
+
+fn read_all_pixels(buffer: &GbmBuffer) -> Vec<[u8; 4]> {
+    buffer
+        .map(0, 0, W, H, |mapping| {
+            let stride = mapping.stride() as usize;
+            let bytes = mapping.buffer();
+            let mut out = Vec::with_capacity((W * H) as usize);
+            for y in 0..H {
+                for x in 0..W {
+                    let at = y as usize * stride + x as usize * 4;
+                    out.push(bytes[at..at + 4].try_into().unwrap());
+                }
+            }
+            out
+        })
+        .expect("map target")
+}
+
+/// Renders 12 distinct textures via `Step::TexQuads` in one contiguous run
+/// (mixing nearest and linear sampling) and verifies Vulkan 1.2 bindless
+/// collapses the entire run into 1 instanced draw call with 0 push descriptors,
+/// producing bit-exact pixels vs the push-descriptor fallback. Also exercises
+/// bindless glyph, clipped direct-tex, and blurred text shadow variants.
+#[test]
+#[ignore = "needs a GPU"]
+fn bindless_tex_quads_batch_many_textures_bit_exact() {
+    let fd = node();
+    let gpu = Gpu::new(fd.as_fd()).expect("Stagecraft device");
+    let gbm = GbmDevice::new(DrmDeviceFd::new(smithay::utils::DeviceFd::from(fd))).expect("GBM");
+    let target_buffer = allocate(&gbm);
+    let target = gpu
+        .import(&target_buffer.export().unwrap(), Usage::Target, None)
+        .expect("target import");
+
+    const COUNT: usize = 12;
+    let mut tile_buffers = Vec::with_capacity(COUNT);
+    let mut tile_images = Vec::with_capacity(COUNT);
+    let mut tile_colors = Vec::with_capacity(COUNT);
+    for i in 0..COUNT {
+        let mut buf = allocate_sized(&gbm, 16, 16);
+        let rgba = [
+            ((i * 21 + 17) & 0xff) as u8,
+            ((i * 37 + 63) & 0xff) as u8,
+            ((255 - i * 19) & 0xff) as u8,
+            255u8,
+        ];
+        buf.map_mut(0, 0, 16, 16, |mapping| {
+            let stride = mapping.stride() as usize;
+            let bytes = mapping.buffer_mut();
+            for y in 0..16 {
+                for x in 0..16 {
+                    let at = y * stride + x * 4;
+                    // Distinct solid interior with a subtle border check.
+                    bytes[at..at + 4].copy_from_slice(&rgba);
+                }
+            }
+        })
+        .expect("fill tile");
+        let img = gpu
+            .import(&buf.export().unwrap(), Usage::Sampled, None)
+            .expect("import tile");
+        tile_buffers.push(buf);
+        tile_images.push(img);
+        tile_colors.push(rgba);
+    }
+
+    // Part A: 12 contiguous pixel-aligned RGBA image TexQuads from 12 distinct
+    // images with alternating nearest/linear filtering.
+    let mut tex_quads = Vec::with_capacity(COUNT);
+    let mut steps = Vec::with_capacity(COUNT);
+    for i in 0..COUNT {
+        let col = (i % 6) as f32;
+        let row = (i / 6) as f32;
+        let dst = [
+            col * 32.0 + 8.0,
+            row * 48.0 + 8.0,
+            col * 32.0 + 24.0,
+            row * 48.0 + 24.0,
+        ];
+        tex_quads.push(record::TexQuad::image(dst, [0.0, 0.0, 16.0, 16.0], (16, 16), 1.0, false));
+        steps.push(Step::TexQuads {
+            image: Arc::clone(&tile_images[i]),
+            nearest: (i & 1) == 0,
+            first: i as u32,
+            count: 1,
+            content: i as u64 + 1,
+        });
+    }
+
+    let mut frame = Frame::new(&gpu).expect("frame");
+    let submit_once = |frame: &mut Frame,
+                       serial: u64,
+                       quads: &[record::TexQuad],
+                       clips: &[record::ClipRecord],
+                       steps: &[Step]| {
+        let done = frame
+            .submit_with_shapes(
+                serial,
+                &target,
+                &[],
+                &[],
+                &[],
+                None,
+                clips,
+                &[],
+                &[],
+                &[],
+                quads,
+                &[],
+                [[0.0; 4]; 2],
+                &[],
+                steps,
+                &[],
+                &[],
+                WHOLE,
+                0,
+                None,
+                None,
+                None,
+            )
+            .expect("submit tex quads");
+        if let Some(done) = done {
+            assert!(wait_fd(done.as_fd(), 5000), "tex quad submit timeout");
+        }
+        frame.wait_idle();
+        read_all_pixels(&target_buffer)
+    };
+
+    let bindless_pixels = submit_once(&mut frame, 1, &tex_quads, &[], &steps);
+    let bindless_draws = frame.last_draw_calls();
+    let bindless_pushes = frame.last_push_descriptors();
+    let fallback_pixels = device::with_bindless_disabled(|| {
+        submit_once(&mut frame, 2, &tex_quads, &[], &steps)
+    });
+    let fallback_draws = frame.last_draw_calls();
+    let fallback_pushes = frame.last_push_descriptors();
+
+    assert_eq!(
+        bindless_pixels, fallback_pixels,
+        "bindless 12-texture TexQuad output must be bit-exact vs push-descriptor fallback"
+    );
+    if gpu.bindless_slots() > 0 {
+        assert_eq!(
+            bindless_draws, 1,
+            "12 contiguous distinct-texture DirectTexImage steps must collapse into 1 instanced draw"
+        );
+        assert_eq!(
+            bindless_pushes, 0,
+            "bindless DirectTexImage batch must emit 0 push descriptors"
+        );
+        assert_eq!(fallback_draws, COUNT as u32);
+        assert_eq!(fallback_pushes, COUNT as u32);
+    }
+
+    // Verify every tile center landed with its exact expected color (bottom-up target).
+    for (i, expected) in tile_colors.iter().enumerate() {
+        let col = (i % 6) as u32;
+        let row = (i / 6) as u32;
+        let tx = col * 32 + 16;
+        let ty = row * 48 + 16;
+        let mem_row = H - 1 - ty;
+        let got = bindless_pixels[(mem_row * W + tx) as usize];
+        assert_eq!(got, *expected, "tile {i} center mismatch");
+    }
+
+    // Part B: mixed variants across 8 distinct textures: DirectTexImage,
+    // DirectTexGlyph (mask + color), clipped DirectTex, and DirectTexBlur.
+    let clips = [record::ClipRecord::rect([4.0, 4.0, 250.0, 124.0])];
+    let mut mixed_quads = Vec::new();
+    let mut mixed_steps = Vec::new();
+    for i in 0..8 {
+        let x0 = (i as f32) * 30.0 + 6.0;
+        let dst = [x0, 20.0, x0 + 20.0, 40.0];
+        let mut q = match i % 4 {
+            0 => record::TexQuad::image(dst, [0.0, 0.0, 16.0, 16.0], (16, 16), 0.9, false),
+            1 => record::TexQuad::glyph(
+                dst,
+                [0.0, 0.0, 16.0, 16.0],
+                (16, 16),
+                [0.8, 0.4, 0.2, 1.0],
+                false,
+                false,
+                true,
+            ),
+            2 => record::TexQuad::image(
+                [x0 + 0.25, 20.25, x0 + 20.25, 40.25],
+                [0.0, 0.0, 16.0, 16.0],
+                (16, 16),
+                0.85,
+                false,
+            )
+            .with_clips(ClipSpan { first: 0, count: 1 }),
+            _ => record::TexQuad::glyph_blur(
+                dst,
+                [0.0, 0.0, 16.0, 16.0],
+                (16, 16),
+                [0.2, 0.6, 0.9, 0.8],
+                1.5,
+                false,
+            ),
+        };
+        if i == 7 {
+            q = q.with_clips(ClipSpan { first: 0, count: 1 });
+        }
+        mixed_quads.push(q);
+        mixed_steps.push(Step::TexQuads {
+            image: Arc::clone(&tile_images[i]),
+            nearest: (i & 1) == 1,
+            first: i as u32,
+            count: 1,
+            content: 100 + i as u64,
+        });
+    }
+    let mixed_bindless = submit_once(&mut frame, 3, &mixed_quads, &clips, &mixed_steps);
+    let mixed_bindless_pushes = frame.last_push_descriptors();
+    let mixed_fallback = device::with_bindless_disabled(|| {
+        submit_once(&mut frame, 4, &mixed_quads, &clips, &mixed_steps)
+    });
+    assert_eq!(
+        mixed_bindless, mixed_fallback,
+        "mixed bindless DirectTex variants must be bit-exact vs push-descriptor fallback"
+    );
+    if gpu.bindless_slots() > 0 {
+        assert_eq!(mixed_bindless_pushes, 0);
+    }
+    drop(tile_buffers);
+}
+
+/// Consecutive simple-slice `Step::Draws` batches from 8 distinct slice images
+/// collapse into 1 instanced bindless draw call with 0 push descriptors and
+/// match the push-descriptor fallback bit-for-bit.
+#[test]
+#[ignore = "needs a GPU"]
+fn bindless_simple_slice_batches_collapse_multi_slice_draws_bit_exact() {
+    let rig = rig(8, false);
+    let (draws, steps) = scene(&rig, 8, false);
+    let mut frame = Frame::new(&rig.gpu).expect("frame");
+
+    let run = |frame: &mut Frame, serial: u64| {
+        let done = frame
+            .submit(
+                serial,
+                &rig.target,
+                &draws,
+                &[],
+                &[],
+                &[],
+                &[],
+                &steps,
+                &[],
+                WHOLE,
+                0,
+                None,
+                None,
+                None,
+            )
+            .expect("submit multi-slice");
+        if let Some(done) = done {
+            assert!(wait_fd(done.as_fd(), 5000), "multi-slice timeout");
+        }
+        frame.wait_idle();
+        read_all_pixels(&rig.target_buffer)
+    };
+
+    let bindless_pixels = run(&mut frame, 1);
+    let bindless_draws = frame.last_draw_calls();
+    let bindless_pushes = frame.last_push_descriptors();
+    let fallback_pixels = device::with_bindless_disabled(|| run(&mut frame, 2));
+    let fallback_draws = frame.last_draw_calls();
+    let fallback_pushes = frame.last_push_descriptors();
+
+    assert_eq!(bindless_pixels, fallback_pixels);
+    let (mismatch_count, first) = mismatches(&rig.target_buffer);
+    assert_eq!(mismatch_count, 0, "first mismatch {first:?}");
+    if rig.gpu.bindless_slots() > 0 {
+        assert_eq!(
+            bindless_draws, 1,
+            "8 contiguous simple-slice Step::Draws must collapse into 1 instanced draw"
+        );
+        assert_eq!(bindless_pushes, 0);
+        assert_eq!(fallback_draws, 8);
+        assert_eq!(fallback_pushes, 8);
+    }
+}
+
+/// Verifies the optional async upload queue + Vulkan 1.2 timeline semaphores
+/// across:
+/// 1) Fresh SHM upload + newly staged 3D inverting look LUT in the same frame,
+/// 2) Full overwrite of a previously sampled SHM image (testing graphics ->
+///    upload timeline dependency), and
+/// 3) Partial dirty-rect SHM upload preserving untouched pixels.
+#[test]
+#[ignore = "needs a GPU"]
+fn async_upload_queue_shm_and_look_lut_correctness() {
+    use super::client_buffer::{ShmPixelFormat, ShmSnapshotPool};
+
+    let fd = node();
+    let gpu = Gpu::new(fd.as_fd()).expect("Stagecraft device");
+    let gbm = GbmDevice::new(DrmDeviceFd::new(smithay::utils::DeviceFd::from(fd))).expect("GBM");
+    let target_buffer = allocate(&gbm);
+    let target = gpu
+        .import(&target_buffer.export().unwrap(), Usage::Target, None)
+        .expect("target import");
+    let ndc = record::ndc_from_target(W, H);
+    let rect = [0.0, 0.0, f64::from(W), f64::from(H)];
+    let blit = SliceBlit {
+        source: rect,
+        destination: rect,
+    };
+    let draw = record::slice_blit(&blit, (W, H), false, &ndc).with_look(true);
+    let draws = [draw];
+
+    // 2x2x2 inverting 3D LUT (red fastest).
+    let mut lut_texels = Vec::with_capacity(2 * 2 * 2 * 4);
+    for b in 0..2 {
+        for g in 0..2 {
+            for r in 0..2 {
+                lut_texels.extend([1.0 - r as f32, 1.0 - g as f32, 1.0 - b as f32, 1.0]);
+            }
+        }
+    }
+
+    let make_solid = |rgba: [u8; 4]| -> Vec<u8> {
+        let mut px = Vec::with_capacity((W * H * 4) as usize);
+        for _ in 0..(W * H) {
+            px.extend_from_slice(&rgba);
+        }
+        px
+    };
+
+    let pool = Arc::new(ShmSnapshotPool::new());
+    let run_sequence = |use_async: bool| -> (Vec<[u8; 4]>, Vec<[u8; 4]>, Vec<[u8; 4]>, bool) {
+        let mut frame = Frame::new(&gpu).expect("frame");
+        let shm_image = gpu
+            .upload_image_with_format((W, H), ShmPixelFormat::Rgba8)
+            .expect("upload image");
+        let (look_image, look_upload) = gpu
+            .look_image_staged(2, &lut_texels)
+            .expect("staged 3D LUT");
+        let steps = [Step::Draws(Batch {
+            image: Arc::clone(&shm_image),
+            look: Arc::clone(&look_image),
+            nearest: true,
+            first: 0,
+            count: 1,
+            content: 1,
+            damage_tracked: false,
+            layers: None,
+        })];
+
+        let submit_step = |frame: &mut Frame,
+                           serial: u64,
+                           uploads: &[Upload],
+                           looks: &[device::LookUpload]| {
+            let call = || {
+                let done = frame
+                    .submit_with_shapes(
+                        serial,
+                        &target,
+                        &draws,
+                        &[],
+                        &[],
+                        None,
+                        &[],
+                        &[],
+                        &[],
+                        &[],
+                        &[],
+                        &[],
+                        [[0.0; 4]; 2],
+                        &[],
+                        &steps,
+                        uploads,
+                        looks,
+                        WHOLE,
+                        0,
+                        None,
+                        None,
+                        None,
+                    )
+                    .expect("submit async upload");
+                if let Some(done) = done {
+                    assert!(wait_fd(done.as_fd(), 5000), "upload submit timeout");
+                }
+                frame.wait_idle();
+                read_all_pixels(&target_buffer)
+            };
+            if use_async {
+                let mut call = call;
+                call()
+            } else {
+                device::with_async_upload_disabled(call)
+            }
+        };
+
+        // Frame 1: fresh SHM [60, 120, 200, 255] + staged inverting 3D LUT
+        // -> expected output [195, 135, 55, 255].
+        let f1 = crate::ShmTextureFrame::new_owned(W, H, 1, make_solid([60, 120, 200, 255]))
+            .expect("f1");
+        let p1 = submit_step(
+            &mut frame,
+            1,
+            &[Upload {
+                image: Arc::clone(&shm_image),
+                frame: f1,
+                fresh: true,
+            }],
+            &[look_upload],
+        );
+        let used_async_1 = frame.last_used_async_upload();
+
+        // Frame 2: full overwrite of same SHM image -> [20, 240, 100, 255]
+        // inverted by LUT -> [235, 15, 155, 255].
+        let f2 = crate::ShmTextureFrame::new_owned(W, H, 2, make_solid([20, 240, 100, 255]))
+            .expect("f2");
+        let p2 = submit_step(
+            &mut frame,
+            2,
+            &[Upload {
+                image: Arc::clone(&shm_image),
+                frame: f2,
+                fresh: false,
+            }],
+            &[],
+        );
+
+        // Frame 3: partial dirty-rect [16, 16, 32, 32] overwritten to
+        // [255, 0, 0, 255] (inverted -> [0, 255, 255, 255]); pixels outside
+        // must remain [235, 15, 155, 255].
+        let mut raw3 = make_solid([20, 240, 100, 255]);
+        for y in 16..48 {
+            for x in 16..48 {
+                let at = ((y * W + x) * 4) as usize;
+                raw3[at..at + 4].copy_from_slice(&[255, 0, 0, 255]);
+            }
+        }
+        let f3 = crate::ShmTextureFrame::new_pooled_with_format(
+            W,
+            H,
+            3,
+            raw3,
+            ShmPixelFormat::Rgba8,
+            &pool,
+            false,
+            Some(2),
+            Some(vec![[16, 16, 32, 32]]),
+        )
+        .expect("f3");
+        let p3 = submit_step(
+            &mut frame,
+            3,
+            &[Upload {
+                image: Arc::clone(&shm_image),
+                frame: f3,
+                fresh: false,
+            }],
+            &[],
+        );
+
+        (p1, p2, p3, used_async_1)
+    };
+
+    let (a1, a2, a3, used_async) = run_sequence(true);
+    let (i1, i2, i3, used_inline) = run_sequence(false);
+
+    assert_eq!(used_async, gpu.has_async_upload_queue());
+    assert!(!used_inline);
+    assert_eq!(a1, i1, "frame 1 async vs inline mismatch");
+    assert_eq!(a2, i2, "frame 2 async vs inline mismatch");
+    assert_eq!(a3, i3, "frame 3 async vs inline mismatch");
+
+    // Verify exact expected colors in frame 1, 2, and frame 3 dirty vs clean regions.
+    let c1 = a1[(H / 2 * W + W / 2) as usize];
+    assert!(
+        c1[0].abs_diff(195) <= 2 && c1[1].abs_diff(135) <= 2 && c1[2].abs_diff(55) <= 2,
+        "frame 1 inverted SHM got {c1:?}, expected ~[195, 135, 55, 255]"
+    );
+    let c2 = a2[(H / 2 * W + W / 2) as usize];
+    assert!(
+        c2[0].abs_diff(235) <= 2 && c2[1].abs_diff(15) <= 2 && c2[2].abs_diff(155) <= 2,
+        "frame 2 inverted SHM got {c2:?}, expected ~[235, 15, 155, 255]"
+    );
+    // Target is bottom-up, client texture is top-down: scene y=32 -> memory row H - 1 - 32.
+    let dirty_px = a3[((H - 1 - 32) * W + 32) as usize];
+    assert!(
+        dirty_px[0] <= 2 && dirty_px[1] >= 253 && dirty_px[2] >= 253,
+        "frame 3 dirty rect got {dirty_px:?}, expected ~[0, 255, 255, 255]"
+    );
+    let clean_px = a3[((H - 1 - 96) * W + 192) as usize];
+    assert!(
+        clean_px[0].abs_diff(235) <= 2
+            && clean_px[1].abs_diff(15) <= 2
+            && clean_px[2].abs_diff(155) <= 2,
+        "frame 3 clean region got {clean_px:?}, expected ~[235, 15, 155, 255]"
+    );
 }

@@ -1,4 +1,5 @@
 import 'dart:typed_data' show ByteData;
+import 'dart:ui' as ui;
 
 import 'package:flutter/gestures.dart' show GestureBinding;
 import 'package:flutter/scheduler.dart' show SchedulerBinding;
@@ -16,12 +17,157 @@ import 'package:denial_flutter_sdk/motion.dart';
 import '../wallpaper/state/wallpaper_controller.dart';
 import '../wallpaper/wallpaper.dart';
 
-/// Where each frame samples touch, relative to its start. deniald stamps
-/// touch with the panel's own sample time, so the newest sample is one panel
-/// interval plus its delivery old when a frame starts. Sampling earlier than
-/// that always interpolates between two real samples; sampling later falls
-/// back to the newest one, which moves the content in uneven steps.
-const Duration _touchSamplingOffset = Duration(microseconds: -6000);
+/// Initial touch-panel lag margin before enough touch move intervals are
+/// observed. deniald stamps touch with the panel's own sample time, so at
+/// frame start the newest sample is one panel interval plus its delivery old.
+const int _initialTouchLagUs = 6000;
+
+/// Fallback frame period when [ui.PlatformDispatcher.displays] has no valid
+/// refresh rate (matches 120 Hz).
+const int _fallbackFrameIntervalUs = 8333;
+
+/// Adapts [GestureBinding.samplingOffset] to the active display's refresh
+/// period and touch panel's real report interval.
+///
+/// Flutter's [SchedulerBinding.currentSystemFrameTimeStamp] is the frame's
+/// presentation target (`frame_start + frame_interval`), not `frame_start`.
+/// [GestureBinding.samplingOffset] is added to that presentation timestamp, so
+/// it must subtract one display frame interval plus the touch panel's median
+/// (p50) interval and delivery headroom; otherwise `sampleTime` lands in the
+/// future past all arrived touch samples and resampling breaks down into raw
+/// 1/2/3-sample aliasing steps.
+@visibleForTesting
+class AdaptiveTouchSamplingOffset {
+  AdaptiveTouchSamplingOffset({
+    required this.onOffsetChanged,
+    int Function()? frameIntervalUsProvider,
+  }) : _frameIntervalUsProvider =
+           frameIntervalUsProvider ?? displayFrameIntervalUs {
+    _lastFrameIntervalUs = _frameIntervalUsProvider();
+    _appliedUs = -(_lastFrameIntervalUs + _initialTouchLagUs);
+  }
+
+  static const int _windowCapacity = 48;
+  static const int _minSamples = 16;
+  static const int _updateStride = 16;
+  static const int _minIntervalUs = 1000;
+  static const int _maxIntervalUs = 15000;
+  static const int _deliveryHeadroomUs = 600;
+  static const int _minTouchLagUs = 4000;
+  static const int _maxTouchLagUs = 9000;
+  static const int _hysteresisUs = 500;
+
+  static int displayFrameIntervalUs() {
+    var bestHz = 0.0;
+    for (final display in ui.PlatformDispatcher.instance.displays) {
+      final hz = display.refreshRate;
+      if (hz.isFinite && hz >= 30.0 && hz <= 480.0 && hz > bestHz) {
+        bestHz = hz;
+      }
+    }
+    if (bestHz > 0.0) {
+      return (1000000.0 / bestHz).round();
+    }
+    return _fallbackFrameIntervalUs;
+  }
+
+  final void Function(Duration offset) onOffsetChanged;
+  final int Function() _frameIntervalUsProvider;
+  final Map<int, int> _lastTimestampUs = <int, int>{};
+  final List<int> _intervalsUs = List<int>.filled(_windowCapacity, 0);
+  final List<int> _scratch = <int>[];
+  int _writeIndex = 0;
+  int _sampleCount = 0;
+  int _samplesSinceUpdate = 0;
+  int _lastFrameIntervalUs = 0;
+  int _appliedUs = 0;
+
+  Duration get currentOffset => Duration(microseconds: _appliedUs);
+
+  void observePacket(ui.PointerDataPacket packet) {
+    final frameIntervalUs = _frameIntervalUsProvider();
+    if (frameIntervalUs != _lastFrameIntervalUs) {
+      _recompute(frameIntervalUs);
+    }
+    for (final data in packet.data) {
+      if (data.kind != ui.PointerDeviceKind.touch) continue;
+      observeSample(
+        device: data.device,
+        change: data.change,
+        timestampUs: data.timeStamp.inMicroseconds,
+      );
+    }
+  }
+
+  void observeSample({
+    required int device,
+    required ui.PointerChange change,
+    required int timestampUs,
+  }) {
+    switch (change) {
+      case ui.PointerChange.down:
+        _lastTimestampUs[device] = timestampUs;
+      case ui.PointerChange.move:
+        final previous = _lastTimestampUs[device];
+        _lastTimestampUs[device] = timestampUs;
+        if (previous == null) return;
+        final delta = timestampUs - previous;
+        if (delta < _minIntervalUs || delta > _maxIntervalUs) return;
+        _intervalsUs[_writeIndex] = delta;
+        _writeIndex = (_writeIndex + 1) % _windowCapacity;
+        if (_sampleCount < _windowCapacity) _sampleCount++;
+        _samplesSinceUpdate++;
+        if (_sampleCount >= _minSamples &&
+            _samplesSinceUpdate >= _updateStride) {
+          _samplesSinceUpdate = 0;
+          _recompute(_frameIntervalUsProvider());
+        }
+      case ui.PointerChange.up:
+      case ui.PointerChange.cancel:
+      case ui.PointerChange.remove:
+        _lastTimestampUs.remove(device);
+      default:
+        break;
+    }
+  }
+
+  void _recompute(int frameIntervalUs) {
+    _lastFrameIntervalUs = frameIntervalUs;
+    final int touchLagUs;
+    if (_sampleCount >= _minSamples) {
+      _scratch
+        ..clear()
+        ..addAll(_intervalsUs.getRange(0, _sampleCount))
+        ..sort();
+      final p50 = _scratch[_scratch.length ~/ 2];
+      touchLagUs = (p50 + _deliveryHeadroomUs).clamp(
+        _minTouchLagUs,
+        _maxTouchLagUs,
+      );
+    } else {
+      touchLagUs = _initialTouchLagUs;
+    }
+    final targetUs = -(frameIntervalUs + touchLagUs);
+    if ((targetUs - _appliedUs).abs() >= _hysteresisUs) {
+      _appliedUs = targetUs;
+      onOffsetChanged(Duration(microseconds: targetUs));
+    }
+  }
+
+  static void install() {
+    final tracker = AdaptiveTouchSamplingOffset(
+      onOffsetChanged: (offset) =>
+          GestureBinding.instance.samplingOffset = offset,
+    );
+    GestureBinding.instance.samplingOffset = tracker.currentOffset;
+    final dispatcher = ui.PlatformDispatcher.instance;
+    final next = dispatcher.onPointerDataPacket;
+    dispatcher.onPointerDataPacket = (ui.PointerDataPacket packet) {
+      tracker.observePacket(packet);
+      next?.call(packet);
+    };
+  }
+}
 
 /// Tells deniald while the shell animates, so a platform that lets Denial
 /// raise its GPU clock holds it for motion that no input drives, such as an
@@ -71,7 +217,7 @@ Future<void> runDenialShell({
 }) async {
   final environment = StartupEnvironment.capture();
   WidgetsFlutterBinding.ensureInitialized();
-  GestureBinding.instance.samplingOffset = _touchSamplingOffset;
+  AdaptiveTouchSamplingOffset.install();
   _AnimationActivity.install();
   MotionTelemetry.install(enabled: environment.flag('DENIAL_DART_FRAME_TRACE'));
   DesktopWindowRenderTelemetry.install(

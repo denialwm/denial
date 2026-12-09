@@ -9,34 +9,34 @@
     "architecture": "x86_64"
   },
   "compatibility": {
-    "flutter_engine_abi": "3.47.5.denial3"
+    "flutter_engine_abi": "3.47.5.denial4"
   },
   "sources": {
     "flutter_version": "3.47.5",
     "flutter_revision": "6a19cca56475dbfba1478ee68d7bd0c2ef891da1",
     "engine_artifact_revision": "af7e796e161ae0bb1ff0758c71a7105418bd9ded",
-    "engine_content_hash": "6436cfb69aaf7c7b88d33bab20caa46a6b83119c",
+    "engine_content_hash": "63e3a4ccdcaaba80d69090afacc06d5d2d34a371",
     "dart_version": "3.13.4",
     "dart_revision": "b530c21f7de367b94fb04787bfed9d8e989d75e8",
     "skia_revision": "8df24be66531469e576a806749a0202ae26b8d08",
     "flutter_repository": "https://github.com/denialwm/flutter.git",
-    "flutter_fork_revision": "43820dd6744d93065e49d8f96b954186a7173bab",
+    "flutter_fork_revision": "38025451cced1d2be9ce77424caba9db19a6979c",
     "skia_repository": "https://github.com/denialwm/skia.git",
     "skia_fork_revision": "5b495e3e15a59ee76af882d83316d351654c1e88"
   },
   "source_lock": {
     "path": "prebuilt/flutter-engine/SOURCE_LOCK.json",
-    "sha256": "c5a5a82ce4aa5b686d640f500a46c61a1477379cbd71771f10e469306d93753f"
+    "sha256": "18c79982591554789bce3b3053bbe1be998138c3f1d1bb01993df970f407611d"
   },
   "abi": {
     "official_embedder_header_sha256": "94122469b254a932394bb5bb5c625317426eefd6e23d4366e32372c70ac5be37",
-    "denial_embedder_header_sha256": "ec19de2d897cf5d20686711ed70da91a4b3a95192c22cb80f66426bad7f2ff53",
+    "denial_embedder_header_sha256": "df9e8bf896c929741f1d60c5c5ec4cc6aaf5512e7c5847c1694f002cfb05fc20",
     "generated_rust_bindings_sha256": "526a05b0ad7eba363b00fbaea36d9aa0aa9c4a1d05f9435f75652b89f5907ac1"
   },
   "artifacts": {
-    "gn_args_sha256": "4823bd6e5e7c8a4dddbe82f1a67c63f35b3f973b7d4460eab2b1129ff90c0d9f",
-    "libflutter_engine_sha256": "8969110b101b9b40ceb1dfc5eb156518460dab17eda5e14a2d28e4cefce6e95e",
-    "libflutter_engine_build_id": "979326234a9df1b13bc8698a2b8769157ee8e503",
+    "gn_args_sha256": "2a92919814635f0e8bca2ee123864daafa37e3a30fc50b28b0be22ddf07a306b",
+    "libflutter_engine_sha256": "5464743d9a91281c2ef136bcb6c6437cbe4c6fe5c25987e554115e93d596ac54",
+    "libflutter_engine_build_id": "40ab513ccc1d92a3b155c15ddc07bcc33b456c1f",
     "icudtl_sha256": "325a86063d26334c2eabe1743cea073b612540fbf3d8fc2ef0b5708e3763a8c7"
   },
   "assurances": {

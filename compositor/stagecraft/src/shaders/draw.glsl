@@ -25,8 +25,9 @@ struct Draw {
   vec4 content;
   // Window frame color, premultiplied.
   vec4 frame;
-  // x radius, y opacity, z surface opacity, w 1 when the client has an
-  // app look (window.glsl).
+  // x radius, y opacity, z surface opacity, w color grade mode:
+  // 0.0 ungraded, -1.0 straight alpha only, -2.0 premultiplied app look only,
+  // >= 1.0 full ColorGrade at color_grades[uint(w) - 1u] (window.glsl).
   vec4 params;
   // x kind (0 slice, 1 texture, 2 window), y clip count, z a window's
   // surface or a merged layer's edge (compose.frag), w a window's material
@@ -52,3 +53,21 @@ struct Draw {
 layout(std430, set = 0, binding = 0) restrict readonly buffer Draws {
   Draw draws[];
 };
+
+#ifdef DRAW_VERT
+// Computes the vertex's local corner (homogeneous z=1 in `p`), projected NDC
+// coordinates (assigning `gl_Position`), and primary texture coordinates.
+uint drawVertex(out vec3 p, out vec3 ndc, out vec2 uv) {
+  const uint index = gl_InstanceIndex;
+  const vec4 quad = draws[index].quad;
+  const vec2 corner = vec2((gl_VertexIndex & 1) != 0 ? quad.z : quad.x,
+                           (gl_VertexIndex & 2) != 0 ? quad.w : quad.y);
+  p = vec3(corner, 1.0);
+  ndc = vec3(dot(draws[index].ndc0.xyz, p),
+             dot(draws[index].ndc1.xyz, p),
+             dot(draws[index].ndc2.xyz, p));
+  gl_Position = vec4(ndc.xy, 0.0, ndc.z);
+  uv = vec2(dot(draws[index].uv_x.xyz, p), dot(draws[index].uv_y.xyz, p));
+  return index;
+}
+#endif

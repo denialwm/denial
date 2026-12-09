@@ -241,3 +241,44 @@ fn protocol_rejects_trailing_bytes_invalid_ids_and_unknown_versions() {
         (RESPONSE_ERROR, STATUS_BAD_REQUEST)
     );
 }
+
+#[test]
+fn password_manager_selections_are_never_captured() {
+    let manager = ClipboardManager::default();
+    let pending = manager
+        .observe_external_selection(
+            ClipboardOrigin::Wayland,
+            &["text/plain;charset=utf-8".to_owned()],
+            None,
+        )
+        .unwrap();
+    assert!(manager.has_pending_capture());
+
+    for hint in [
+        "x-kde-passwordManagerHint",
+        "x-kde-passwordmanagerhint",
+        "X-KDE-PASSWORDMANAGERHINT",
+        "application/x-password",
+        "org.freedesktop.portal.secret",
+    ] {
+        let offered = vec![
+            "text/plain;charset=utf-8".to_owned(),
+            hint.to_owned(),
+        ];
+        assert!(
+            manager
+                .observe_external_selection(ClipboardOrigin::Wayland, &offered, None)
+                .is_none(),
+            "sensitive selection with {hint} must not be captured"
+        );
+        assert!(!manager.has_pending_capture());
+    }
+
+    // Late completion for the superseded capture must also be ignored.
+    manager.finish_capture(
+        pending.epoch,
+        &pending.representations[0].mime_type,
+        Some(b"stale".to_vec()),
+    );
+    assert!(manager.lock().history.is_empty());
+}

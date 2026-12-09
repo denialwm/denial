@@ -1196,18 +1196,21 @@ class _PinPad extends StatelessWidget {
     return Stack(
       alignment: Alignment.center,
       children: [
-        _grid(
-          (slot) => SizedBox.square(
-            dimension: keySize,
-            child: _slots[slot] == null
-                ? null
-                : ShellBackdropBlur(
-                    borderRadius: radius,
-                    opacity: reveal,
-                    separateChild: true,
-                    clipUnfiltered: false,
-                    child: const SizedBox.expand(),
-                  ),
+        BackdropGroup(
+          child: _grid(
+            (slot) => SizedBox.square(
+              dimension: keySize,
+              child: _slots[slot] == null
+                  ? null
+                  : ShellBackdropBlur(
+                      grouped: true,
+                      borderRadius: radius,
+                      opacity: reveal,
+                      separateChild: true,
+                      clipUnfiltered: false,
+                      child: const SizedBox.expand(),
+                    ),
+            ),
           ),
         ),
         FadeSnapshot(opacity: reveal, child: keys),

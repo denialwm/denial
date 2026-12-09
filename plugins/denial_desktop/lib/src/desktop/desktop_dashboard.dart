@@ -36,11 +36,16 @@ enum _DashboardDetail { power, notifications }
 class DesktopDashboard extends ConsumerStatefulWidget {
   const DesktopDashboard({
     super.key,
+    this.active = true,
     required this.onEnter,
     required this.onExit,
     required this.onOpenSettings,
   });
 
+  /// True while the dashboard is open or animating. When false (completely
+  /// closed and offstage), the dashboard avoids subscribing to live system
+  /// providers or rebuilding hidden cards.
+  final bool active;
   final VoidCallback onEnter;
   final VoidCallback onExit;
   final VoidCallback onOpenSettings;
@@ -73,6 +78,18 @@ class _DesktopDashboardState extends ConsumerState<DesktopDashboard>
   };
   Rect _origin = Rect.zero;
   double _originRight = 0;
+
+  @override
+  void didUpdateWidget(covariant DesktopDashboard oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.active && !widget.active && _detailOpen) {
+      if (_detail == _DashboardDetail.power) {
+        ref.read(sessionPowerProvider.notifier).cancelConfirmation();
+      }
+      _detail = null;
+      _expansion.value = 0;
+    }
+  }
 
   @override
   void dispose() {
@@ -151,6 +168,9 @@ class _DesktopDashboardState extends ConsumerState<DesktopDashboard>
 
   @override
   Widget build(BuildContext context) {
+    if (!widget.active) {
+      return const SizedBox.shrink();
+    }
     final theme = ShellTheme.of(context);
     final scale = ref.watch(
       shellSettingsProvider.select((s) => s.animations.durationScale),

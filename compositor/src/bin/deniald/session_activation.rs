@@ -58,7 +58,6 @@ fn session_activation_environment(
                 .to_owned(),
         );
     }
-    #[cfg(feature = "flutter")]
     if let Some(cursor_environment) = crate::xcursor_sentinel::environment() {
         environment.extend(
             cursor_environment
@@ -102,11 +101,29 @@ fn systemd_environment_restore(
     SystemdEnvironmentRestore { names, assignments }
 }
 
+fn uncached_proxy<'a, P>(
+    connection: &zbus::blocking::Connection,
+    destination: &'static str,
+    path: P,
+    interface: &'static str,
+) -> Result<zbus::blocking::Proxy<'a>, zbus::Error>
+where
+    P: TryInto<zbus::zvariant::ObjectPath<'a>>,
+    P::Error: Into<zbus::Error>,
+{
+    zbus::blocking::proxy::Builder::<zbus::blocking::Proxy<'a>>::new(connection)
+        .destination(destination)?
+        .path(path)?
+        .interface(interface)?
+        .cache_properties(zbus::proxy::CacheProperties::No)
+        .build()
+}
+
 fn update_dbus_activation_environment(
     connection: &zbus::blocking::Connection,
     environment: &BTreeMap<&'static str, String>,
 ) -> Result<(), zbus::Error> {
-    let proxy = zbus::blocking::Proxy::new(
+    let proxy = uncached_proxy(
         connection,
         "org.freedesktop.DBus",
         "/org/freedesktop/DBus",
@@ -142,7 +159,7 @@ fn update_systemd_activation_environment(
     connection: &zbus::blocking::Connection,
     environment: &BTreeMap<&'static str, String>,
 ) -> Result<(), zbus::Error> {
-    let proxy = zbus::blocking::Proxy::new(
+    let proxy = uncached_proxy(
         connection,
         SYSTEMD_DBUS_NAME,
         "/org/freedesktop/systemd1",
@@ -157,7 +174,7 @@ fn update_systemd_activation_environment(
 fn current_systemd_activation_environment(
     connection: &zbus::blocking::Connection,
 ) -> Result<Vec<String>, zbus::Error> {
-    let proxy = zbus::blocking::Proxy::new(
+    let proxy = uncached_proxy(
         connection,
         SYSTEMD_DBUS_NAME,
         "/org/freedesktop/systemd1",
@@ -170,7 +187,7 @@ fn restore_systemd_activation_environment(
     connection: &zbus::blocking::Connection,
     restore: &SystemdEnvironmentRestore,
 ) -> Result<(), zbus::Error> {
-    let proxy = zbus::blocking::Proxy::new(
+    let proxy = uncached_proxy(
         connection,
         SYSTEMD_DBUS_NAME,
         "/org/freedesktop/systemd1",
@@ -187,7 +204,7 @@ fn change_systemd_graphical_session(
     method: &'static str,
     target: &'static str,
 ) -> Result<zbus::zvariant::OwnedObjectPath, zbus::Error> {
-    let proxy = zbus::blocking::Proxy::new(
+    let proxy = uncached_proxy(
         connection,
         SYSTEMD_DBUS_NAME,
         "/org/freedesktop/systemd1",
@@ -205,7 +222,7 @@ fn start_systemd_graphical_session(
 pub(super) fn stop_systemd_graphical_session(
     restore: &SystemdEnvironmentRestore,
 ) -> Result<(), Box<dyn Error>> {
-    let connection = zbus::blocking::Connection::session()?;
+    let connection = crate::bus::blocking_session()?;
     let stop = change_systemd_graphical_session(&connection, "StopUnit", GRAPHICAL_SESSION_TARGET);
     let restore = restore_systemd_activation_environment(&connection, restore);
     match (stop, restore) {
@@ -258,8 +275,8 @@ pub(super) fn finish_previous_graphical_session() -> Result<(), Box<dyn Error>> 
     if !systemd_user_manager_runtime_available(std::env::var_os("XDG_RUNTIME_DIR").as_deref()) {
         return Ok(());
     }
-    let connection = zbus::blocking::Connection::session()?;
-    let manager = zbus::blocking::Proxy::new(
+    let connection = crate::bus::blocking_session()?;
+    let manager = uncached_proxy(
         &connection,
         SYSTEMD_DBUS_NAME,
         "/org/freedesktop/systemd1",
@@ -267,7 +284,7 @@ pub(super) fn finish_previous_graphical_session() -> Result<(), Box<dyn Error>> 
     )?;
     let target: zbus::zvariant::OwnedObjectPath =
         manager.call("LoadUnit", &(DENIAL_SESSION_TARGET,))?;
-    let target = zbus::blocking::Proxy::new(
+    let target = uncached_proxy(
         &connection,
         SYSTEMD_DBUS_NAME,
         target,
@@ -337,7 +354,7 @@ pub(super) fn publish_session_activation_environment(
         denial_core::environment::var("DENIAL_SHELL_PROFILE")
             .unwrap_or_else(|_| String::from("desktop")),
     );
-    let connection = zbus::blocking::Connection::session()?;
+    let connection = crate::bus::blocking_session()?;
     update_dbus_activation_environment(&connection, &environment)?;
 
     if !systemd_user_manager_runtime_available(std::env::var_os("XDG_RUNTIME_DIR").as_deref()) {

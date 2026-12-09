@@ -10,7 +10,7 @@
     "denial_ui_development_api": 1,
     "denial_minimum_version": "0.2.1",
     "denial_version_before": "0.3.0",
-    "flutter_engine_abi": "3.47.5.denial3"
+    "flutter_engine_abi": "3.47.5.denial4"
   },
   "sources": {
     "flutter_version": "3.47.5",
@@ -19,13 +19,13 @@
     "dart_version": "3.13.4",
     "dart_revision": "b530c21f7de367b94fb04787bfed9d8e989d75e8",
     "flutter_repository": "https://github.com/denialwm/flutter.git",
-    "flutter_fork_revision": "43820dd6744d93065e49d8f96b954186a7173bab",
+    "flutter_fork_revision": "38025451cced1d2be9ce77424caba9db19a6979c",
     "skia_repository": "https://github.com/denialwm/skia.git",
     "skia_fork_revision": "5b495e3e15a59ee76af882d83316d351654c1e88"
   },
   "source_lock": {
     "path": "prebuilt/flutter-engine/SOURCE_LOCK.json",
-    "sha256": "c5a5a82ce4aa5b686d640f500a46c61a1477379cbd71771f10e469306d93753f"
+    "sha256": "18c79982591554789bce3b3053bbe1be998138c3f1d1bb01993df970f407611d"
   },
   "artifacts": {
     "debug_engine_sha256": "0103c4b53ddb75538a20008914ae442d66aa688fd0db10435c1aa918bf17024b",

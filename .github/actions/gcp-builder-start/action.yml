@@ -1,0 +1,245 @@
+name: Start GCP Denial builder
+description: Resize, arm, and start the ephemeral GCP Denial builder VM via WIF.
+
+inputs:
+  app_id:
+    description: GitHub App ID with repository administration write permission
+    required: true
+  app_private_key:
+    description: GitHub App PEM private key
+    required: true
+  wif_provider:
+    description: GCP Workload Identity Provider resource name
+    required: true
+  service_account:
+    description: GCP service account email for starting the builder
+    required: true
+  project:
+    description: GCP project ID
+    required: true
+  zone:
+    description: GCP Compute Engine zone
+    required: true
+  instance:
+    description: GCP Compute Engine instance name
+    required: true
+  machine_type:
+    description: Desired GCE machine type, or comma-separated fallback list (for example c4d-standard-16,c3-highcpu-22,c3d-standard-16)
+    required: true
+  sysroot_packages_file:
+    description: Optional path to packaging/aarch64-sysroot.packages to pass to boot-arm
+    required: false
+    default: packaging/aarch64-sysroot.packages
+
+runs:
+  using: composite
+  steps:
+    - name: Mint short-lived GitHub App token
+      id: app_token
+      uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+      with:
+        app-id: ${{ inputs.app_id }}
+        private-key: ${{ inputs.app_private_key }}
+        owner: ${{ github.repository_owner }}
+        repositories: ${{ github.event.repository.name }}
+        permission-administration: write
+
+    - name: Authenticate to GCP via Workload Identity Federation
+      uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3
+      with:
+        workload_identity_provider: ${{ inputs.wif_provider }}
+        service_account: ${{ inputs.service_account }}
+
+    - name: Resize, arm, and boot GCP builder VM
+      shell: bash
+      env:
+        GH_TOKEN: ${{ steps.app_token.outputs.token }}
+        GCP_PROJECT: ${{ inputs.project }}
+        GCP_ZONE: ${{ inputs.zone }}
+        GCP_INSTANCE: ${{ inputs.instance }}
+        GCP_MACHINE_TYPE: ${{ inputs.machine_type }}
+        SYSROOT_PACKAGES_FILE: ${{ inputs.sysroot_packages_file }}
+        REPOSITORY_NAME: ${{ github.repository }}
+      run: |
+        set -euo pipefail
+
+        vm_status() {
+          gcloud compute instances describe "$GCP_INSTANCE" \
+            --project="$GCP_PROJECT" \
+            --zone="$GCP_ZONE" \
+            --format='value(status)'
+        }
+
+        wait_terminated() {
+          local st
+          for _ in $(seq 1 45); do
+            st="$(vm_status)"
+            if [[ "$st" == TERMINATED ]]; then
+              return 0
+            fi
+            sleep 3
+          done
+          printf 'Builder VM did not reach TERMINATED (status=%s)\n' "$st" >&2
+          return 1
+        }
+
+        clear_metadata() {
+          gcloud compute instances remove-metadata "$GCP_INSTANCE" \
+            --project="$GCP_PROJECT" \
+            --zone="$GCP_ZONE" \
+            --keys=denial-runner-token,denial-sysroot-packages-b64 \
+            --format='none' \
+            --quiet >/dev/null 2>&1 || true
+        }
+
+        status="$(vm_status)"
+        printf 'Current VM status: %s\n' "$status"
+        if [[ "$status" == RUNNING || "$status" == STAGING || "$status" == PROVISIONING ]]; then
+          printf 'Stopping running builder VM before clean re-arm...\n'
+          gcloud compute instances stop "$GCP_INSTANCE" \
+            --project="$GCP_PROJECT" \
+            --zone="$GCP_ZONE" \
+            --format='none' \
+            --quiet
+          wait_terminated
+        elif [[ "$status" == STOPPING ]]; then
+          wait_terminated
+        elif [[ "$status" != TERMINATED ]]; then
+          printf 'Unexpected builder VM status: %s\n' "$status" >&2
+          exit 1
+        fi
+
+        current_type="$(
+          gcloud compute instances describe "$GCP_INSTANCE" \
+            --project="$GCP_PROJECT" \
+            --zone="$GCP_ZONE" \
+            --format='value(machineType.basename())'
+        )"
+
+        # Clean up any stale runner registration left behind by a cancelled run.
+        while IFS= read -r stale_id; do
+          [[ -n "$stale_id" ]] || continue
+          gh api --method DELETE \
+            "repos/${REPOSITORY_NAME}/actions/runners/${stale_id}" \
+            --silent || true
+          printf 'Removed stale GitHub runner registration %s.\n' "$stale_id"
+        done < <(
+          gh api "repos/${REPOSITORY_NAME}/actions/runners" \
+            --jq '.runners[]? | select((.name | startswith("denial-x64-")) and (.busy == false)) | .id'
+        )
+
+        reg_token="$(
+          gh api --method POST \
+            "repos/${REPOSITORY_NAME}/actions/runners/registration-token" \
+            --jq '.token'
+        )"
+        [[ -n "$reg_token" ]] || {
+          printf 'GitHub returned an empty runner registration token\n' >&2
+          exit 1
+        }
+        printf '::add-mask::%s\n' "$reg_token"
+
+        meta_file="$(mktemp)"
+        trap 'rm -f -- "$meta_file"' EXIT
+        printf '%s' "$reg_token" >"$meta_file"
+        meta_args=("denial-runner-token=${meta_file}")
+
+        pkg_b64_file=''
+        if [[ -n "$SYSROOT_PACKAGES_FILE" && -f "$SYSROOT_PACKAGES_FILE" ]]; then
+          pkg_b64_file="$(mktemp)"
+          trap 'rm -f -- "$meta_file" "$pkg_b64_file"' EXIT
+          base64 --wrap=0 "$SYSROOT_PACKAGES_FILE" >"$pkg_b64_file"
+          meta_args+=("denial-sysroot-packages-b64=${pkg_b64_file}")
+        fi
+
+        metadata_csv="$(IFS=,; printf '%s' "${meta_args[*]}")"
+        gcloud compute instances add-metadata "$GCP_INSTANCE" \
+          --project="$GCP_PROJECT" \
+          --zone="$GCP_ZONE" \
+          --metadata-from-file="$metadata_csv" \
+          --format='none' \
+          --quiet
+
+        rm -f -- "$meta_file" ${pkg_b64_file:+"$pkg_b64_file"}
+        unset reg_token
+
+        cleanup_on_failure() {
+          clear_metadata
+          gcloud compute instances stop "$GCP_INSTANCE" \
+            --project="$GCP_PROJECT" \
+            --zone="$GCP_ZONE" \
+            --format='none' \
+            --quiet >/dev/null 2>&1 || true
+        }
+        trap cleanup_on_failure ERR
+
+        IFS=',' read -r -a machine_candidates <<<"$GCP_MACHINE_TYPE"
+        started_type=''
+        for candidate in "${machine_candidates[@]}"; do
+          candidate="${candidate//[[:space:]]/}"
+          [[ -n "$candidate" ]] || continue
+
+          if [[ "$current_type" != "$candidate" ]]; then
+            printf 'Resizing builder VM from %s to %s...\n' "$current_type" "$candidate"
+            gcloud compute instances set-machine-type "$GCP_INSTANCE" \
+              --project="$GCP_PROJECT" \
+              --zone="$GCP_ZONE" \
+              --machine-type="$candidate" \
+              --format='none' \
+              --quiet
+            current_type="$candidate"
+          fi
+
+          printf 'Starting builder VM %s (%s)...\n' "$GCP_INSTANCE" "$candidate"
+          start_log="$(mktemp)"
+          if gcloud compute instances start "$GCP_INSTANCE" \
+            --project="$GCP_PROJECT" \
+            --zone="$GCP_ZONE" \
+            --format='none' \
+            --quiet >"$start_log" 2>&1; then
+            rm -f -- "$start_log"
+            started_type="$candidate"
+            printf 'Builder VM %s started on %s.\n' "$GCP_INSTANCE" "$started_type"
+            break
+          fi
+
+          if grep -Eq 'ZONE_RESOURCE_POOL_EXHAUSTED|stockout|QUOTA_EXCEEDED' "$start_log"; then
+            printf 'Machine type %s unavailable in %s; trying next fallback...\n' "$candidate" "$GCP_ZONE"
+            rm -f -- "$start_log"
+            continue
+          fi
+
+          grep -Ev 'Instance (internal|external) IP is ' "$start_log" >&2 || true
+          rm -f -- "$start_log"
+          exit 1
+        done
+
+        if [[ -z "$started_type" ]]; then
+          printf 'All configured machine types were unavailable in %s: %s\n' "$GCP_ZONE" "$GCP_MACHINE_TYPE" >&2
+          exit 1
+        fi
+
+        printf 'Waiting for ephemeral runner to boot, refresh sysroot, and come online...\n'
+        runner_online=0
+        for _ in $(seq 1 80); do
+          online_name="$(
+            gh api "repos/${REPOSITORY_NAME}/actions/runners" \
+              --jq '.runners[]? | select((.name | startswith("denial-x64-")) and .status == "online") | .name' \
+              | head -n 1
+          )"
+          if [[ -n "$online_name" ]]; then
+            printf 'Runner %s is online.\n' "$online_name"
+            runner_online=1
+            break
+          fi
+          sleep 3
+        done
+
+        if ((runner_online == 0)); then
+          printf 'Timed out waiting for GCP builder runner to register online.\n' >&2
+          exit 1
+        fi
+
+        trap - ERR EXIT
+        clear_metadata
+        printf 'Cleared one-shot token metadata from builder VM.\n'

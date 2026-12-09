@@ -2,8 +2,6 @@ import 'package:flutter/widgets.dart';
 import 'package:denial_flutter_sdk/models.dart';
 import 'package:denial_flutter_sdk/state.dart' show ShellState;
 
-import 'reference_shell_metrics.dart';
-
 /// Which way the bottom gesture drags the shell's visuals, if at all.
 ///
 /// The drag itself changes on every frame of a swipe. It lives in
@@ -35,7 +33,7 @@ enum MobileBackTarget { none, keyboard, shade, overview, app }
 /// Reference UI state over the shared SDK snapshot. Gesture updates reuse its
 /// native indexes; presentation focus may differ while home or recents is shown.
 class ReferenceShellState {
-  const ReferenceShellState._({
+  ReferenceShellState._({
     required this.platform,
     required this.desk,
     required this.overviewVisible,
@@ -44,9 +42,9 @@ class ReferenceShellState {
     required this.quickSettingsDragged,
     required this.quickSettingsDragActive,
     required this.edgePanelVisible,
-    required this.edgePanelDrag,
+    required this.edgePanelDragged,
     required this.edgePanelDragActive,
-    required this.edgePanelViewportScroll,
+    required this.edgePanelScrollActive,
     required this.oskShortcuts,
     required this.lockLayerVisible,
     required this.foregroundObjectId,
@@ -54,6 +52,8 @@ class ReferenceShellState {
     required this.launchRequest,
     required this.homeTransitionActive,
     required this.appSwitchOrder,
+    required this._deckCache,
+    required this._behindPrimaryCache,
   });
 
   factory ReferenceShellState.initial(ShellState platform) {
@@ -66,9 +66,9 @@ class ReferenceShellState {
       quickSettingsDragged: false,
       quickSettingsDragActive: false,
       edgePanelVisible: false,
-      edgePanelDrag: Offset.zero,
+      edgePanelDragged: false,
       edgePanelDragActive: false,
-      edgePanelViewportScroll: 0.0,
+      edgePanelScrollActive: false,
       oskShortcuts: false,
       lockLayerVisible: platform.locked,
       foregroundObjectId: platform.foregroundObjectId,
@@ -76,8 +76,13 @@ class ReferenceShellState {
       launchRequest: null,
       homeTransitionActive: false,
       appSwitchOrder: const <int>[],
+      deckCache: _DeckCache(),
+      behindPrimaryCache: _BehindPrimaryCache(),
     );
   }
+
+  final _DeckCache _deckCache;
+  final _BehindPrimaryCache _behindPrimaryCache;
 
   /// The windows the mobile shell shows: all of them, or those on the phone
   /// while a desk shares the session.
@@ -131,9 +136,16 @@ class ReferenceShellState {
   final bool quickSettingsDragged;
   final bool quickSettingsDragActive;
   final bool edgePanelVisible;
-  final Offset edgePanelDrag;
+
+  /// A keyboard drag holds the panel past closed. The finger's position,
+  /// which changes on every frame, is `ReferenceShellController.edgePanelDrag`.
+  final bool edgePanelDragged;
   final bool edgePanelDragActive;
-  final double edgePanelViewportScroll;
+
+  /// True while the user is dragging the keyboard's right-edge scroll strip.
+  /// The scroll offset itself lives in
+  /// `ReferenceShellController.edgePanelViewportScroll`.
+  final bool edgePanelScrollActive;
 
   /// A portrait keyboard shows its shortcut keys in a row above the others;
   /// a landscape one always has them at its sides.
@@ -155,15 +167,8 @@ class ReferenceShellState {
   /// The shade is open or held partly open.
   bool get quickSettingsEngaged => quickSettingsVisible || quickSettingsDragged;
 
-  double get edgePanelDragProgress {
-    if (edgePanelVisible) {
-      return 1.0;
-    }
-
-    return (edgePanelDrag.dy / ReferenceShellMetrics.edgePanelDragDistance)
-        .clamp(0.0, 1.0)
-        .toDouble();
-  }
+  /// The keyboard panel is open or held partly open.
+  bool get edgePanelEngaged => edgePanelVisible || edgePanelDragged;
 
   ReferenceShellState copyWith({
     ShellState? platform,
@@ -174,9 +179,9 @@ class ReferenceShellState {
     bool? quickSettingsDragged,
     bool? quickSettingsDragActive,
     bool? edgePanelVisible,
-    Offset? edgePanelDrag,
+    bool? edgePanelDragged,
     bool? edgePanelDragActive,
-    double? edgePanelViewportScroll,
+    bool? edgePanelScrollActive,
     bool? oskShortcuts,
     bool? lockLayerVisible,
     int? foregroundObjectId,
@@ -188,8 +193,23 @@ class ReferenceShellState {
     bool? homeTransitionActive,
     List<int>? appSwitchOrder,
   }) {
+    final nextPlatform = platform ?? this.platform;
+    final nextForegroundObjectId = clearForegroundObjectId
+        ? null
+        : foregroundObjectId ?? this.foregroundObjectId;
+    final nextLaunchRequest = clearLaunchRequest
+        ? null
+        : launchRequest ?? this.launchRequest;
+    final sameOpenApps = identical(
+      nextPlatform.openAppWindows,
+      this.platform.openAppWindows,
+    );
+    final sameBehindPrimary =
+        identical(nextPlatform.windows, this.platform.windows) &&
+        nextForegroundObjectId == this.foregroundObjectId &&
+        (nextLaunchRequest != null) == (this.launchRequest != null);
     return ReferenceShellState._(
-      platform: platform ?? this.platform,
+      platform: nextPlatform,
       desk: desk ?? this.desk,
       overviewVisible: overviewVisible ?? this.overviewVisible,
       gesture: gesture ?? this.gesture,
@@ -198,23 +218,23 @@ class ReferenceShellState {
       quickSettingsDragActive:
           quickSettingsDragActive ?? this.quickSettingsDragActive,
       edgePanelVisible: edgePanelVisible ?? this.edgePanelVisible,
-      edgePanelDrag: edgePanelDrag ?? this.edgePanelDrag,
+      edgePanelDragged: edgePanelDragged ?? this.edgePanelDragged,
       edgePanelDragActive: edgePanelDragActive ?? this.edgePanelDragActive,
-      edgePanelViewportScroll:
-          edgePanelViewportScroll ?? this.edgePanelViewportScroll,
+      edgePanelScrollActive:
+          edgePanelScrollActive ?? this.edgePanelScrollActive,
       oskShortcuts: oskShortcuts ?? this.oskShortcuts,
       lockLayerVisible: lockLayerVisible ?? this.lockLayerVisible,
-      foregroundObjectId: clearForegroundObjectId
-          ? null
-          : foregroundObjectId ?? this.foregroundObjectId,
+      foregroundObjectId: nextForegroundObjectId,
       launchingObjectId: clearLaunchingObjectId
           ? null
           : launchingObjectId ?? this.launchingObjectId,
-      launchRequest: clearLaunchRequest
-          ? null
-          : launchRequest ?? this.launchRequest,
+      launchRequest: nextLaunchRequest,
       homeTransitionActive: homeTransitionActive ?? this.homeTransitionActive,
       appSwitchOrder: appSwitchOrder ?? this.appSwitchOrder,
+      deckCache: sameOpenApps ? _deckCache : _DeckCache(),
+      behindPrimaryCache: sameBehindPrimary
+          ? _behindPrimaryCache
+          : _BehindPrimaryCache(),
     );
   }
 
@@ -241,17 +261,23 @@ class ReferenceShellState {
   /// The open apps the primary window opened over, the farthest first. A
   /// dialog Android runs in a task of its own shows them through its gaps.
   List<DenialWindow> get windowsBehindPrimary {
+    final cached = _behindPrimaryCache.value;
+    if (cached != null) return cached;
     var parent = primaryWindow?.transientParentObjectId;
-    if (parent == null) return const <DenialWindow>[];
+    if (parent == null) {
+      return _behindPrimaryCache.value = const <DenialWindow>[];
+    }
     final behind = <DenialWindow>[];
     // Parents form a tree; the bound only guards a broken one.
     for (var depth = 0; parent != null && depth < 16; depth++) {
       final window = windowByObjectId(parent);
       if (window == null) break;
-      if (window.isUserApp && !window.minimized) behind.insert(0, window);
+      if (window.isUserApp && !window.minimized) behind.add(window);
       parent = window.transientParentObjectId;
     }
-    return behind;
+    return _behindPrimaryCache.value = behind.isEmpty
+        ? const <DenialWindow>[]
+        : List<DenialWindow>.unmodifiable(behind.reversed);
   }
 
   /// The foreground app lays itself out around the on-screen keyboard
@@ -294,53 +320,24 @@ class ReferenceShellState {
   /// The phone's apps as the deck shows them, one card each: a window opened
   /// over an open app, such as a dialog Android runs in a task of its own,
   /// rides on that app's card.
-  List<DenialWindow> get deckApps {
-    final open = openAppWindowsByObjectId;
-    bool rides(DenialWindow window) =>
-        open.containsKey(window.transientParentObjectId);
-    if (!openAppWindows.any(rides)) return openAppWindows;
-    return [
-      for (final window in openAppWindows)
-        if (!rides(window)) window,
-    ];
-  }
+  List<DenialWindow> get deckApps =>
+      _deckCache.deckApps(openAppWindows, openAppWindowsByObjectId);
 
-  Map<int, DenialWindow> get deckAppsByObjectId => {
-    for (final window in deckApps) window.objectId: window,
-  };
+  Map<int, DenialWindow> get deckAppsByObjectId =>
+      _deckCache.deckAppsByObjectId(openAppWindows, openAppWindowsByObjectId);
 
   /// The app whose card shows window [objectId]: its farthest open parent,
   /// or itself.
-  int? deckAppOf(int? objectId) {
-    final open = openAppWindowsByObjectId;
-    if (objectId == null || !open.containsKey(objectId)) return null;
-    var id = objectId;
-    // Parents form a tree; the bound only guards a broken one.
-    for (var depth = 0; depth < 16; depth++) {
-      final parent = open[id]?.transientParentObjectId;
-      if (parent == null || !open.containsKey(parent)) break;
-      id = parent;
-    }
-    return id;
-  }
+  int? deckAppOf(int? objectId) =>
+      _DeckCache.deckAppOf(openAppWindowsByObjectId, objectId);
 
   /// The windows riding on app [objectId]'s card, in stacking order.
-  List<DenialWindow> deckWindowsOver(int objectId) => [
-    for (final window in openAppWindows)
-      if (window.objectId != objectId && deckAppOf(window.objectId) == objectId)
-        window,
-  ];
+  List<DenialWindow> deckWindowsOver(int objectId) =>
+      deckWindowsByApp[objectId] ?? const <DenialWindow>[];
 
   /// The windows riding on each app's card, by app; empty while none does.
-  Map<int, List<DenialWindow>> get deckWindowsByApp {
-    final apps = deckApps;
-    if (identical(apps, openAppWindows)) return const {};
-    return {
-      for (final app in apps)
-        if (deckWindowsOver(app.objectId) case final over when over.isNotEmpty)
-          app.objectId: over,
-    };
-  }
+  Map<int, List<DenialWindow>> get deckWindowsByApp =>
+      _deckCache.deckWindowsByApp(openAppWindows, openAppWindowsByObjectId);
 
   /// The window a card brings to the front: the newest one riding on it, so
   /// an app comes back with its dialog, or the app.
@@ -355,7 +352,7 @@ class ReferenceShellState {
         launchTransitionActive ||
         overviewVisible ||
         quickSettingsEngaged ||
-        edgePanelDragProgress > 0.0) {
+        edgePanelEngaged) {
       return false;
     }
     return deckApps.length > (foregroundWindow == null ? 0 : 1);
@@ -384,4 +381,96 @@ class ReferenceShellState {
       platform.windowByObjectId(objectId);
   DenialWindow? windowByWindowId(int windowId) =>
       platform.windowByWindowId(windowId);
+}
+
+class _DeckCache {
+  List<DenialWindow>? _deckApps;
+  Map<int, DenialWindow>? _deckAppsByObjectId;
+  Map<int, List<DenialWindow>>? _deckWindowsByApp;
+
+  List<DenialWindow> deckApps(
+    List<DenialWindow> openAppWindows,
+    Map<int, DenialWindow> open,
+  ) {
+    final cached = _deckApps;
+    if (cached != null) return cached;
+    var hasRider = false;
+    for (final window in openAppWindows) {
+      if (open.containsKey(window.transientParentObjectId)) {
+        hasRider = true;
+        break;
+      }
+    }
+    if (!hasRider) {
+      return _deckApps = openAppWindows;
+    }
+    final apps = <DenialWindow>[];
+    for (final window in openAppWindows) {
+      if (!open.containsKey(window.transientParentObjectId)) {
+        apps.add(window);
+      }
+    }
+    return _deckApps = List<DenialWindow>.unmodifiable(apps);
+  }
+
+  Map<int, DenialWindow> deckAppsByObjectId(
+    List<DenialWindow> openAppWindows,
+    Map<int, DenialWindow> open,
+  ) {
+    final cached = _deckAppsByObjectId;
+    if (cached != null) return cached;
+    final apps = deckApps(openAppWindows, open);
+    if (identical(apps, openAppWindows)) {
+      return _deckAppsByObjectId = open;
+    }
+    return _deckAppsByObjectId = Map<int, DenialWindow>.unmodifiable({
+      for (final window in apps) window.objectId: window,
+    });
+  }
+
+  Map<int, List<DenialWindow>> deckWindowsByApp(
+    List<DenialWindow> openAppWindows,
+    Map<int, DenialWindow> open,
+  ) {
+    final cached = _deckWindowsByApp;
+    if (cached != null) return cached;
+    final apps = deckApps(openAppWindows, open);
+    if (identical(apps, openAppWindows)) {
+      return _deckWindowsByApp = const <int, List<DenialWindow>>{};
+    }
+    final appsById = deckAppsByObjectId(openAppWindows, open);
+    final byApp = <int, List<DenialWindow>>{};
+    for (final window in openAppWindows) {
+      if (!open.containsKey(window.transientParentObjectId)) continue;
+      final rootId = deckAppOf(open, window.objectId);
+      if (rootId != null &&
+          rootId != window.objectId &&
+          appsById.containsKey(rootId)) {
+        (byApp[rootId] ??= <DenialWindow>[]).add(window);
+      }
+    }
+    if (byApp.isEmpty) {
+      return _deckWindowsByApp = const <int, List<DenialWindow>>{};
+    }
+    return _deckWindowsByApp = Map<int, List<DenialWindow>>.unmodifiable({
+      for (final entry in byApp.entries)
+        entry.key: List<DenialWindow>.unmodifiable(entry.value),
+    });
+  }
+
+  static int? deckAppOf(Map<int, DenialWindow> open, int? objectId) {
+    if (objectId == null || !open.containsKey(objectId)) return null;
+    var id = objectId;
+    // Parents form a tree; the bound only guards a broken one.
+    for (var depth = 0; depth < 16; depth++) {
+      final parent = open[id]?.transientParentObjectId;
+      if (parent == null || !open.containsKey(parent)) break;
+      id = parent;
+    }
+    return id;
+  }
+}
+
+class _BehindPrimaryCache {
+  List<DenialWindow>? value;
 }

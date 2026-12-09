@@ -41,9 +41,13 @@
 
 use std::collections::BTreeSet;
 use std::ffi::CStr;
+use std::fmt;
 use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use denial_core::topology::OutputId;
@@ -68,6 +72,10 @@ const SHELL_FADE: Duration = Duration::from_millis(420);
 
 /// Past this the output turns off anyway.
 const FADE_LIMIT: Duration = Duration::from_millis(1200);
+
+/// Past this the output turns off even if the off-thread panel switch write
+/// has not completed yet.
+const SWITCH_LIMIT: Duration = Duration::from_millis(250);
 
 /// The shell's clock turns over on the minute; its frame follows.
 const REFRESH_LAG: Duration = Duration::from_millis(250);
@@ -149,6 +157,108 @@ struct Refresh {
     shown: bool,
 }
 
+struct SwitchJob {
+    path: PathBuf,
+    on: bool,
+    done: Arc<AtomicBool>,
+}
+
+#[derive(Default)]
+struct SwitchWriterState {
+    pending: Option<SwitchJob>,
+    closing: bool,
+}
+
+/// Lazily-started `SCHED_OTHER` worker that writes the panel's ambient sysfs
+/// switch off the `SCHED_RR` main thread, preserving strict ordering between
+/// enter (`"Y"`) and leave (`"N"`) transitions.
+struct SwitchWriter {
+    shared: Arc<(Mutex<SwitchWriterState>, Condvar)>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl fmt::Debug for SwitchWriter {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("SwitchWriter")
+    }
+}
+
+impl SwitchWriter {
+    fn start() -> std::io::Result<Self> {
+        let shared = Arc::new((Mutex::new(SwitchWriterState::default()), Condvar::new()));
+        let worker_shared = Arc::clone(&shared);
+        let handle = thread::Builder::new()
+            .name("denial-ambient-io".into())
+            .spawn(move || {
+                crate::cpu_scheduling::normalize_current_worker("ambient-io");
+                run_switch_writer(&worker_shared);
+            })?;
+        Ok(Self {
+            shared,
+            handle: Some(handle),
+        })
+    }
+
+    fn submit(&self, path: PathBuf, on: bool) -> Arc<AtomicBool> {
+        let done = Arc::new(AtomicBool::new(false));
+        let (state, changed) = &*self.shared;
+        {
+            let mut guard = state.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(previous) = guard.pending.replace(SwitchJob {
+                path,
+                on,
+                done: Arc::clone(&done),
+            }) {
+                // Superseded before it ran; unblock any waiter on the stale job.
+                previous.done.store(true, Ordering::Release);
+            }
+        }
+        changed.notify_all();
+        done
+    }
+}
+
+impl Drop for SwitchWriter {
+    fn drop(&mut self) {
+        let (state, changed) = &*self.shared;
+        {
+            let mut guard = state.lock().unwrap_or_else(PoisonError::into_inner);
+            guard.closing = true;
+        }
+        changed.notify_all();
+        if let Some(handle) = self.handle.take()
+            && handle.join().is_err()
+        {
+            warn!("ambient display sysfs worker panicked during shutdown");
+        }
+    }
+}
+
+fn run_switch_writer(shared: &(Mutex<SwitchWriterState>, Condvar)) {
+    let (state, changed) = shared;
+    let mut guard = state.lock().unwrap_or_else(PoisonError::into_inner);
+    loop {
+        let Some(job) = guard.pending.take() else {
+            if guard.closing {
+                return;
+            }
+            guard = changed.wait(guard).unwrap_or_else(PoisonError::into_inner);
+            continue;
+        };
+        drop(guard);
+        if let Err(error) = fs::write(&job.path, if job.on { "Y" } else { "N" }) {
+            warn!(
+                %error,
+                path = %job.path.display(),
+                "could not set the always-on display switch"
+            );
+        }
+        job.done.store(true, Ordering::Release);
+        denial_platform::loop_wake::wake();
+        guard = state.lock().unwrap_or_else(PoisonError::into_inner);
+    }
+}
+
 #[derive(Debug, Default)]
 pub(super) struct AmbientDisplay {
     /// Loaded on use and again whenever the file changes, keyed by its
@@ -156,8 +266,13 @@ pub(super) struct AmbientDisplay {
     profile: Option<(Option<SystemTime>, Option<Profile>)>,
     /// What the switch was last set to.
     switched: Option<bool>,
+    /// Lazily started off-thread writer for the panel's ambient sysfs switch.
+    switch_writer: Option<SwitchWriter>,
     /// A power-off held while the shell fades, with its deadline.
     held: Option<(OutputId, Instant)>,
+    /// A power-off waiting for the off-thread `"Y"` switch write to complete
+    /// before DRM DPMS disables the panel.
+    switching: Option<(OutputId, Instant, Arc<AtomicBool>)>,
     /// A held power-off the shell let through, until the output is off.
     released: Option<OutputId>,
     /// Outputs whose shell shows the always-on picture.
@@ -197,30 +312,41 @@ impl AmbientDisplay {
             if self.entered.is_empty() {
                 // A switch left set would keep an unlocked blank lit.
                 self.switched = None;
-                self.set_switch(false);
+                let _ = self.set_switch(false);
             }
         }
         self.profile.as_ref()?.1.as_ref()
     }
 
-    fn set_switch(&mut self, on: bool) {
+    /// Requests an off-thread write to the panel's ambient switch. Returns a
+    /// completion flag when submitted asynchronously, or `None` if already set,
+    /// unconfigured, or completed synchronously as a fallback.
+    fn set_switch(&mut self, on: bool) -> Option<Arc<AtomicBool>> {
         if self.switched == Some(on) {
-            return;
+            return None;
         }
-        let Some(path) = self
+        let path = self
             .profile
             .as_ref()
             .and_then(|(_, profile)| profile.as_ref())
-            .map(|profile| profile.switch.clone())
-        else {
-            return;
-        };
-        match fs::write(&path, if on { "Y" } else { "N" }) {
-            Ok(()) => self.switched = Some(on),
-            Err(error) => {
-                warn!(%error, path = %path.display(), "could not set the always-on display switch");
+            .map(|profile| profile.switch.clone())?;
+        self.switched = Some(on);
+        if self.switch_writer.is_none() {
+            match SwitchWriter::start() {
+                Ok(writer) => self.switch_writer = Some(writer),
+                Err(error) => {
+                    warn!(%error, "could not start ambient switch writer; writing synchronously");
+                }
             }
         }
+        if let Some(writer) = &self.switch_writer {
+            return Some(writer.submit(path, on));
+        }
+        if let Err(error) = fs::write(&path, if on { "Y" } else { "N" }) {
+            warn!(%error, path = %path.display(), "could not set the always-on display switch");
+            self.switched = None;
+        }
+        None
     }
 
     /// Lit only to draw the next minute: still dark to everything else.
@@ -240,6 +366,7 @@ impl AmbientDisplay {
     pub(super) fn limit_dispatch_timeout(&self, now: Instant, timeout: Duration) -> Duration {
         [
             self.held.map(|(_, deadline)| deadline),
+            self.switching.as_ref().map(|(_, deadline, _)| *deadline),
             self.refresh_due,
             self.refresh.map(|refresh| refresh.started + REFRESH_LIMIT),
         ]
@@ -265,6 +392,31 @@ pub(super) fn hold_power_off(
     if refresh(runtime, scheduler, scanouts, events, now) {
         return;
     }
+    if let Some((output, deadline, done)) = events.ambient_display.switching.as_ref() {
+        let output = *output;
+        let deadline = *deadline;
+        let finished = done.load(Ordering::Acquire);
+        match events.output_power_requests.get(&output) {
+            Some(true) => {
+                events.ambient_display.switching = None;
+                events.ambient_display.entered.remove(&output);
+                leave(runtime, events);
+                info!("always-on display cancelled by a wake");
+            }
+            _ if finished || now >= deadline => {
+                if !finished {
+                    warn!("ambient display switch write did not finish in time");
+                }
+                events.ambient_display.switching = None;
+                events.ambient_display.released = Some(output);
+                events.output_power_requests.insert(output, false);
+            }
+            _ => {
+                events.output_power_requests.remove(&output);
+            }
+        }
+        return;
+    }
     if let Some((output, deadline)) = events.ambient_display.held {
         match events.output_power_requests.get(&output) {
             Some(true) => {
@@ -279,9 +431,13 @@ pub(super) fn hold_power_off(
                     warn!("shell did not show the always-on picture in time");
                 }
                 events.ambient_display.held = None;
-                events.ambient_display.released = Some(output);
-                events.ambient_display.set_switch(true);
-                events.output_power_requests.insert(output, false);
+                if let Some(done) = events.ambient_display.set_switch(true) {
+                    events.ambient_display.switching = Some((output, now + SWITCH_LIMIT, done));
+                    events.output_power_requests.remove(&output);
+                } else {
+                    events.ambient_display.released = Some(output);
+                    events.output_power_requests.insert(output, false);
+                }
             }
             _ => {
                 events.output_power_requests.remove(&output);
@@ -414,16 +570,31 @@ fn power_off_to_hold(
     scanouts: &[Scanout],
     events: &mut RuntimeState,
 ) -> Option<(OutputId, bool)> {
+    // Load the profile once at startup so a panel switch left set by a
+    // previous session (such as a restart during AOD) is cleared immediately.
+    if events.ambient_display.profile.is_none() {
+        let _ = events.ambient_display.profile();
+    }
+    if !events
+        .output_power_requests
+        .values()
+        .any(|&powered| !powered)
+    {
+        return None;
+    }
     let frontend = events.wayland.as_ref()?;
     if !frontend.mobile_shell() {
         return None;
     }
     let beside_desk = frontend.phone_with_desk();
-    let name = events.ambient_display.profile()?.output.clone();
-    let scanout = scanouts
-        .iter()
-        .find(|scanout| scanout.output.name == name && scanout.powered)?;
-    let output = scanout.output.id;
+    let output = {
+        let name = events.ambient_display.profile()?.output.as_str();
+        scanouts
+            .iter()
+            .find(|scanout| scanout.output.name == name && scanout.powered)?
+            .output
+            .id
+    };
     if events.call_proximity.keeps_dark(output) {
         return None;
     }
@@ -437,6 +608,7 @@ pub(super) fn synchronize_wake(
     runtime: &mut FlutterRuntime,
     scanouts: &[Scanout],
     events: &mut RuntimeState,
+    now: Instant,
 ) {
     let state = &mut events.ambient_display;
     let mut woke = false;
@@ -448,7 +620,7 @@ pub(super) fn synchronize_wake(
         if !scanout.powered {
             // Only the clock changes: the fingerprint's mark stays as it is.
             if state.dark.insert(output) && state.look == Look::Clock {
-                state.refresh_due = Some(next_minute(Instant::now()));
+                state.refresh_due = Some(next_minute(now));
             }
             if state.released == Some(output) {
                 state.released = None;
@@ -471,7 +643,7 @@ fn leave(runtime: &mut FlutterRuntime, events: &mut RuntimeState) {
     let state = &mut events.ambient_display;
     state.refresh_due = None;
     state.refresh = None;
-    state.set_switch(false);
+    let _ = state.set_switch(false);
     send(runtime, LEAVE);
     fade_backlight(events, false);
 }

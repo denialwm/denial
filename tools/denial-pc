@@ -1223,12 +1223,6 @@ test_compositor() {
         --locked \
         --jobs "$BUILD_JOBS" \
         --no-default-features \
-        --features kms \
-        --bin deniald
-    run_pinned_cargo check \
-        --locked \
-        --jobs "$BUILD_JOBS" \
-        --no-default-features \
         --features flutter \
         --bin deniald
     command -v dbus-run-session >/dev/null 2>&1 \

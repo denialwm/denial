@@ -14,6 +14,9 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -770,10 +773,240 @@ struct TypedSettings {
     allow_client_cursor_surfaces: bool,
     /// `layout.focusFollowsCursor`, read on every pointer motion.
     focus_follows_cursor: bool,
+    window_layout_kind: WindowLayoutKind,
+    scrolling_layout_default_column_width: f64,
+    workspace_settings: WorkspaceSettings,
+    locked_sensor_rotation: Option<OutputTransform>,
+}
+
+const DEFAULT_PERSIST_DEBOUNCE: Duration = Duration::from_millis(150);
+
+struct PendingSettingsWrite {
+    bytes: Vec<u8>,
+    expected_disk_bytes: Option<Vec<u8>>,
+}
+
+struct SettingsPersistState {
+    pending_write: Option<PendingSettingsWrite>,
+    pending_theme: Option<super::application_theming::Theme>,
+    debounce_until: Option<Instant>,
+    in_flight: bool,
+    closing: bool,
+    last_disk_bytes: Option<Vec<u8>>,
+    #[cfg(test)]
+    write_count: usize,
+}
+
+/// Coalesces rapid `settings.json` commits (and Kitty theme syncs) onto a
+/// single `SCHED_OTHER` background thread so the `SCHED_RR` compositor loop
+/// never blocks in `fsync()` / `sync_all()`. Flushes synchronously on `Drop`.
+struct SettingsPersistWorker {
+    shared: Arc<(Mutex<SettingsPersistState>, Condvar)>,
+    debounce: Duration,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl SettingsPersistWorker {
+    fn start(
+        path: PathBuf,
+        initial_disk_bytes: Option<Vec<u8>>,
+        debounce: Duration,
+        theme_syncer: Option<super::application_theming::ThemeSyncer>,
+        initial_theme: Option<super::application_theming::Theme>,
+    ) -> Result<Self, std::io::Error> {
+        let shared = Arc::new((
+            Mutex::new(SettingsPersistState {
+                pending_write: None,
+                pending_theme: initial_theme,
+                debounce_until: None,
+                in_flight: false,
+                closing: false,
+                last_disk_bytes: initial_disk_bytes,
+                #[cfg(test)]
+                write_count: 0,
+            }),
+            Condvar::new(),
+        ));
+        let worker_shared = Arc::clone(&shared);
+        let handle = thread::Builder::new()
+            .name("denial-settings-io".into())
+            .spawn(move || {
+                crate::cpu_scheduling::normalize_current_worker("settings-io");
+                run_settings_persist_worker(path, theme_syncer, &worker_shared);
+            })?;
+        Ok(Self {
+            shared,
+            debounce,
+            handle: Some(handle),
+        })
+    }
+
+    fn schedule(
+        &self,
+        bytes: Vec<u8>,
+        expected_disk_bytes: Option<Vec<u8>>,
+        theme: Option<super::application_theming::Theme>,
+    ) {
+        let (state, changed) = &*self.shared;
+        {
+            let mut guard = state.lock().unwrap_or_else(PoisonError::into_inner);
+            match &mut guard.pending_write {
+                Some(existing) => {
+                    // Keep the earliest pre-batch disk expectation so conflict
+                    // checking compares against what was actually on disk before
+                    // this coalesced batch started.
+                    existing.bytes = bytes;
+                }
+                None => {
+                    guard.pending_write = Some(PendingSettingsWrite {
+                        bytes,
+                        expected_disk_bytes,
+                    });
+                }
+            }
+            if let Some(theme) = theme {
+                guard.pending_theme = Some(theme);
+            }
+            guard.debounce_until = Instant::now().checked_add(self.debounce);
+        }
+        changed.notify_all();
+    }
+
+    fn has_pending_or_in_flight(&self) -> bool {
+        let guard = self.shared.0.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.pending_write.is_some() || guard.in_flight
+    }
+
+    #[cfg(test)]
+    fn write_count(&self) -> usize {
+        self.shared
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .write_count
+    }
+}
+
+impl Drop for SettingsPersistWorker {
+    fn drop(&mut self) {
+        let (state, changed) = &*self.shared;
+        {
+            let mut guard = state.lock().unwrap_or_else(PoisonError::into_inner);
+            guard.closing = true;
+            guard.debounce_until = None;
+        }
+        changed.notify_all();
+        if let Some(handle) = self.handle.take()
+            && handle.join().is_err()
+        {
+            warn!("settings persistence worker panicked during shutdown");
+        }
+    }
+}
+
+fn run_settings_persist_worker(
+    path: PathBuf,
+    theme_syncer: Option<super::application_theming::ThemeSyncer>,
+    shared: &(Mutex<SettingsPersistState>, Condvar),
+) {
+    let (state, changed) = shared;
+    let mut guard = state.lock().unwrap_or_else(PoisonError::into_inner);
+    loop {
+        let has_work = guard.pending_write.is_some() || guard.pending_theme.is_some();
+        if !has_work {
+            if guard.closing {
+                return;
+            }
+            guard = changed.wait(guard).unwrap_or_else(PoisonError::into_inner);
+            continue;
+        }
+        if !guard.closing
+            && let Some(deadline) = guard.debounce_until
+        {
+            let now = Instant::now();
+            if now < deadline {
+                let (next_guard, _) = changed
+                    .wait_timeout(guard, deadline.saturating_duration_since(now))
+                    .unwrap_or_else(PoisonError::into_inner);
+                guard = next_guard;
+                continue;
+            }
+        }
+        let pending_write = guard.pending_write.take();
+        let pending_theme = guard.pending_theme.take();
+        let known_disk = guard.last_disk_bytes.clone();
+        guard.debounce_until = None;
+        if pending_write.is_some() {
+            guard.in_flight = true;
+        }
+        drop(guard);
+
+        let mut written_bytes = None;
+        if let Some(pending) = pending_write {
+            let expected = known_disk.or(pending.expected_disk_bytes);
+            match commit_bytes_to_disk(&path, &pending.bytes, expected.as_deref()) {
+                Ok(()) => written_bytes = Some(pending.bytes),
+                Err(SettingsError::Conflict) => {
+                    warn!(
+                        path = %path.display(),
+                        "skipped background settings write because the file changed externally"
+                    );
+                }
+                Err(error) => {
+                    warn!(
+                        %error,
+                        path = %path.display(),
+                        "could not persist Denial settings in background"
+                    );
+                }
+            }
+        }
+        if let (Some(syncer), Some(theme)) = (&theme_syncer, pending_theme) {
+            syncer.apply(theme);
+        }
+
+        guard = state.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.in_flight = false;
+        if let Some(bytes) = written_bytes {
+            guard.last_disk_bytes = Some(bytes);
+            #[cfg(test)]
+            {
+                guard.write_count = guard.write_count.saturating_add(1);
+            }
+        }
+        changed.notify_all();
+    }
+}
+
+fn commit_bytes_to_disk(
+    path: &Path,
+    bytes: &[u8],
+    expected_disk_bytes: Option<&[u8]>,
+) -> Result<(), SettingsError> {
+    let temporary = write_temporary(path, bytes)?;
+    let observed = match read_settings_file(path) {
+        Ok(observed) => observed,
+        Err(error) => {
+            let _ = fs::remove_file(&temporary);
+            return Err(error);
+        }
+    };
+    if observed.as_deref() != expected_disk_bytes {
+        let _ = fs::remove_file(&temporary);
+        return Err(SettingsError::Conflict);
+    }
+    if let Err(error) = fs::rename(&temporary, path) {
+        let _ = fs::remove_file(&temporary);
+        return Err(error.into());
+    }
+    if let Err(error) = sync_parent(path) {
+        warn!(%error, path = %path.display(), "settings were committed but directory fsync failed");
+    }
+    Ok(())
 }
 
 pub(super) struct SettingsManager {
-    application_theming: Option<super::application_theming::ApplicationTheming>,
+    persist_worker: Option<SettingsPersistWorker>,
     pub(super) rotation_lock_supported: bool,
     pub(super) current_sensor_rotation: OutputTransform,
     path: PathBuf,
@@ -789,9 +1022,37 @@ pub(super) struct SettingsManager {
 impl SettingsManager {
     pub(super) fn load() -> Result<Self, SettingsError> {
         let mut manager = Self::load_path(settings_path()?)?;
-        manager.application_theming =
-            super::application_theming::ApplicationTheming::start(&manager.document);
+        let theme_syncer = super::application_theming::ThemeSyncer::new();
+        let initial_theme = theme_syncer
+            .as_ref()
+            .map(|_| super::application_theming::Theme::from_document(&manager.document));
+        match SettingsPersistWorker::start(
+            manager.path.clone(),
+            manager.persisted_bytes.clone(),
+            DEFAULT_PERSIST_DEBOUNCE,
+            theme_syncer,
+            initial_theme,
+        ) {
+            Ok(worker) => manager.persist_worker = Some(worker),
+            Err(error) => {
+                warn!(%error, "could not start background settings persistence worker; falling back to synchronous commits");
+            }
+        }
         Ok(manager)
+    }
+
+    #[cfg(test)]
+    fn enable_background_persist(&mut self, debounce: Duration) {
+        self.persist_worker = Some(
+            SettingsPersistWorker::start(
+                self.path.clone(),
+                self.persisted_bytes.clone(),
+                debounce,
+                None,
+                None,
+            )
+            .expect("background settings worker should start"),
+        );
     }
 
     fn load_path(path: PathBuf) -> Result<Self, SettingsError> {
@@ -800,7 +1061,7 @@ impl SettingsManager {
             match parse_document(bytes) {
                 Ok(parsed) => {
                     let mut manager = Self {
-                        application_theming: None,
+                        persist_worker: None,
                         rotation_lock_supported: false,
                         current_sensor_rotation: OutputTransform::Normal,
                         path,
@@ -825,7 +1086,7 @@ impl SettingsManager {
         let (document, revision, typed) =
             default_document(denial_core::environment::mobile_shell_profile());
         let mut manager = Self {
-            application_theming: None,
+            persist_worker: None,
             rotation_lock_supported: false,
             current_sensor_rotation: OutputTransform::Normal,
             path,
@@ -897,15 +1158,11 @@ impl SettingsManager {
     /// The width of a new scrolling-layout column, as a fraction of the work
     /// area.
     pub(super) fn scrolling_layout_default_column_width(&self) -> f64 {
-        parse_scrolling_layout_default_column_width(&self.document)
-            .unwrap_or(DEFAULT_SCROLLING_COLUMN_FRACTION)
+        self.typed.scrolling_layout_default_column_width
     }
 
     pub(super) fn window_layout_kind(&self) -> WindowLayoutKind {
-        // Authoritative documents are validated before load/commit. Keep the
-        // fallback defensive for the safe in-memory defaults used after an
-        // invalid file is deliberately left untouched.
-        parse_window_layout_kind(&self.document).unwrap_or_default()
+        self.typed.window_layout_kind
     }
 
     pub(super) fn scrolling_layout_preserve_swap_sizes(&self) -> bool {
@@ -998,7 +1255,6 @@ impl SettingsManager {
 
     /// The user's lights: which are on, in which colour, and whether they go
     /// dark with the screen (by default they do).
-    #[cfg(feature = "flutter")]
     pub(super) fn lights(&self) -> super::lights::LightSettings {
         let Some(section) = self.document.get("lights").and_then(Value::as_object) else {
             return super::lights::LightSettings::default();
@@ -1033,7 +1289,6 @@ impl SettingsManager {
     /// (`charging.bypassForApps`) with its apps (`charging.bypassApps`) and
     /// other sessions (`charging.bypassOtherSessions`), and the floor
     /// (`charging.bypassFloor`, `charging.bypassMargin`). Off by default.
-    #[cfg(feature = "flutter")]
     pub(super) fn charging(&self) -> super::charge_hold::ChargingSettings {
         use super::charge_hold::{DEFAULT_FLOOR, DEFAULT_MARGIN};
         let section = self.document.get("charging").and_then(Value::as_object);
@@ -1062,7 +1317,6 @@ impl SettingsManager {
     }
 
     /// Turns bypass charging on or off, keeping its apps.
-    #[cfg(feature = "flutter")]
     pub(super) fn prepare_charging_bypass(
         &self,
         expected_revision: u64,
@@ -1084,7 +1338,7 @@ impl SettingsManager {
     }
 
     pub(super) fn workspace_settings(&self) -> WorkspaceSettings {
-        parse_workspace_settings(&self.document).unwrap_or_default()
+        self.typed.workspace_settings
     }
 
     pub(super) fn document_json(&self) -> Result<String, SettingsError> {
@@ -1100,7 +1354,7 @@ impl SettingsManager {
 
     /// The saved device rotation is independent of each panel's manual baseline.
     pub(super) fn locked_sensor_rotation(&self) -> Option<OutputTransform> {
-        parse_rotation_lock(&self.document).ok().flatten()
+        self.typed.locked_sensor_rotation
     }
 
     pub(super) fn replace_invalid_keyboard_with_default(&mut self) {
@@ -1148,7 +1402,7 @@ impl SettingsManager {
         {
             incoming.insert("rotationLock".to_owned(), policy.clone());
         }
-        self.capture_rotation_lock(&mut incoming)?;
+        let locked_sensor_rotation = self.capture_rotation_lock(&mut incoming)?;
 
         // Native-owned fields can be echoed by Flutter but can never be
         // replaced through the shell-document request.
@@ -1181,12 +1435,13 @@ impl SettingsManager {
         let allow_client_cursor_surfaces = parse_allow_client_cursor_surfaces(&incoming)?;
         parse_cursor_size(&incoming)?;
         parse_apps_scale(&incoming)?;
-        parse_window_layout_kind(&incoming)?;
+        let window_layout_kind = parse_window_layout_kind(&incoming)?;
         parse_keyboard_resize_step(&incoming)?;
-        parse_scrolling_layout_default_column_width(&incoming)?;
+        let scrolling_layout_default_column_width =
+            parse_scrolling_layout_default_column_width(&incoming)?;
         parse_scrolling_layout_wheel_settings(&incoming)?;
         parse_scrolling_layout_preserve_swap_sizes(&incoming)?;
-        parse_workspace_settings(&incoming)?;
+        let workspace_settings = parse_workspace_settings(&incoming)?;
         let focus_follows_cursor = parse_focus_follows_cursor(&incoming)?;
         self.prepare(
             incoming,
@@ -1194,6 +1449,10 @@ impl SettingsManager {
                 color_scheme_preference,
                 allow_client_cursor_surfaces,
                 focus_follows_cursor,
+                window_layout_kind,
+                scrolling_layout_default_column_width,
+                workspace_settings,
+                locked_sensor_rotation,
                 ..self.typed.clone()
             },
         )
@@ -1202,11 +1461,18 @@ impl SettingsManager {
     fn capture_rotation_lock(
         &self,
         document: &mut Map<String, Value>,
-    ) -> Result<(), SettingsError> {
+    ) -> Result<Option<OutputTransform>, SettingsError> {
         let enabled = rotation_lock_enabled(document)?;
         let rotation = if enabled {
-            self.locked_sensor_rotation()
+            match self
+                .locked_sensor_rotation()
                 .unwrap_or(self.current_sensor_rotation)
+            {
+                OutputTransform::Rotate90 => OutputTransform::Rotate90,
+                OutputTransform::Rotate180 => OutputTransform::Rotate180,
+                OutputTransform::Rotate270 => OutputTransform::Rotate270,
+                _ => OutputTransform::Normal,
+            }
         } else {
             OutputTransform::Normal
         };
@@ -1218,7 +1484,7 @@ impl SettingsManager {
             }),
         );
 
-        Ok(())
+        Ok(enabled.then_some(rotation))
     }
 
     pub(super) fn prepare_keyboard_update(
@@ -1319,12 +1585,19 @@ impl SettingsManager {
     pub(super) fn prepare_external_reload(
         &self,
     ) -> Result<Option<PreparedSettingsUpdate>, SettingsError> {
+        if self
+            .persist_worker
+            .as_ref()
+            .is_some_and(SettingsPersistWorker::has_pending_or_in_flight)
+        {
+            return Ok(None);
+        }
         let observed = read_settings_file(&self.path)?;
         if observed == self.persisted_bytes {
             return Ok(None);
         }
 
-        let (mut document, typed) = match observed.as_deref() {
+        let (mut document, mut typed) = match observed.as_deref() {
             Some(bytes) => {
                 let parsed = parse_document(bytes)?;
                 (parsed.document, parsed.typed)
@@ -1338,7 +1611,7 @@ impl SettingsManager {
         // Live editor changes have the same freeze-current semantics as a
         // shell toggle. Only startup restores the persisted native orientation.
         document.remove("rotationLockSupported");
-        self.capture_rotation_lock(&mut document)?;
+        typed.locked_sensor_rotation = self.capture_rotation_lock(&mut document)?;
         // Grammar validation is not enough for an external keymap edit. Do
         // the installed-XKB preflight before any live input state is changed.
         typed.keyboard.compiled_layout_names()?;
@@ -1356,10 +1629,27 @@ impl SettingsManager {
                 "prepared settings target does not match the active store".to_owned(),
             ));
         }
+        if let Some(worker) = &self.persist_worker {
+            prepared.committed = true;
+            self.document = std::mem::take(&mut prepared.document);
+            self.revision = prepared.revision;
+            std::mem::swap(&mut self.typed, &mut prepared.typed);
+            let bytes = std::mem::take(&mut prepared.bytes);
+            self.persisted_bytes = Some(bytes.clone());
+            let theme = Some(super::application_theming::Theme::from_document(
+                &self.document,
+            ));
+            worker.schedule(bytes, prepared.expected_disk_bytes.take(), theme);
+            return Ok(());
+        }
         if read_settings_file(&self.path)? != prepared.expected_disk_bytes {
             return Err(SettingsError::Conflict);
         }
-        fs::rename(&prepared.temporary, &self.path)?;
+        let temporary = prepared
+            .temporary
+            .as_ref()
+            .ok_or_else(|| SettingsError::Path("missing prepared settings temporary file".into()))?;
+        fs::rename(temporary, &self.path)?;
         prepared.committed = true;
         self.document = std::mem::take(&mut prepared.document);
         self.revision = prepared.revision;
@@ -1371,9 +1661,6 @@ impl SettingsManager {
         // cause the caller to roll back a configuration that is on disk.
         if let Err(error) = sync_parent(&self.path) {
             warn!(%error, path = %self.path.display(), "settings were committed but directory fsync failed");
-        }
-        if let Some(theming) = &self.application_theming {
-            theming.apply(&self.document);
         }
         Ok(())
     }
@@ -1415,7 +1702,11 @@ impl SettingsManager {
             .and_then(Value::as_u64)
             .ok_or_else(|| SettingsError::Document("settings revision is missing".to_owned()))?;
         let bytes = render_document(&document)?;
-        let temporary = write_temporary(&self.path, &bytes)?;
+        let temporary = if self.persist_worker.is_some() {
+            None
+        } else {
+            Some(write_temporary(&self.path, &bytes)?)
+        };
         Ok(PreparedSettingsUpdate {
             target: self.path.clone(),
             temporary,
@@ -1446,7 +1737,7 @@ impl SettingsManager {
 
 pub(super) struct PreparedSettingsUpdate {
     target: PathBuf,
-    temporary: PathBuf,
+    temporary: Option<PathBuf>,
     document: Map<String, Value>,
     revision: u64,
     typed: TypedSettings,
@@ -1471,8 +1762,10 @@ impl PreparedSettingsUpdate {
 
 impl Drop for PreparedSettingsUpdate {
     fn drop(&mut self) {
-        if !self.committed {
-            let _ = fs::remove_file(&self.temporary);
+        if !self.committed
+            && let Some(temporary) = &self.temporary
+        {
+            let _ = fs::remove_file(temporary);
         }
     }
 }
@@ -1704,7 +1997,8 @@ fn parse_document(bytes: &[u8]) -> Result<ParsedSettingsDocument, SettingsError>
     };
     set_window_layout_kind(&mut document, window_layout)?;
     parse_keyboard_resize_step(&document)?;
-    parse_scrolling_layout_default_column_width(&document)?;
+    let scrolling_layout_default_column_width =
+        parse_scrolling_layout_default_column_width(&document)?;
     let had_scrolling_layout_preserve_swap_sizes = document
         .get("layout")
         .and_then(Value::as_object)
@@ -1775,7 +2069,7 @@ fn parse_document(bytes: &[u8]) -> Result<ParsedSettingsDocument, SettingsError>
         "color".to_owned(),
         serde_json::to_value(&color).expect("validated color settings serialize"),
     );
-    parse_rotation_lock(&document)?;
+    let locked_sensor_rotation = parse_rotation_lock(&document)?;
     Ok(ParsedSettingsDocument {
         document,
         revision,
@@ -1787,6 +2081,10 @@ fn parse_document(bytes: &[u8]) -> Result<ParsedSettingsDocument, SettingsError>
             color_scheme_preference,
             allow_client_cursor_surfaces,
             focus_follows_cursor,
+            window_layout_kind: window_layout,
+            scrolling_layout_default_column_width,
+            workspace_settings,
+            locked_sensor_rotation,
         },
         application_environment,
         migrated,
@@ -1853,6 +2151,10 @@ fn default_document(mobile: bool) -> (Map<String, Value>, u64, TypedSettings) {
         color_scheme_preference,
         allow_client_cursor_surfaces,
         focus_follows_cursor: false,
+        window_layout_kind: WindowLayoutKind::Stacking,
+        scrolling_layout_default_column_width: DEFAULT_SCROLLING_COLUMN_FRACTION,
+        workspace_settings: WorkspaceSettings::default(),
+        locked_sensor_rotation: Some(OutputTransform::Normal),
     };
     (document, revision, typed)
 }

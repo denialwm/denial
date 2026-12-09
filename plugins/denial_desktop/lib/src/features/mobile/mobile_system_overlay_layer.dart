@@ -30,11 +30,14 @@ class MobileSystemOverlayLayer extends ConsumerWidget {
     final overlay = ref.watch(
       referenceShellProvider.select((state) => state.systemOverlay),
     );
-    final (keyboard, shortcuts) = ref.watch(
+    final (edgePanelVisible, shortcuts) = ref.watch(
       referenceShellProvider.select(
-        (state) => (state.edgePanelDragProgress, state.oskShortcuts),
+        (state) => (state.edgePanelVisible, state.oskShortcuts),
       ),
     );
+    final edgePanelDrag = ref
+        .read(referenceShellProvider.notifier)
+        .edgePanelDrag;
     final displayLayout = ref.watch(
       sceneDisplayLayoutProvider(ShellPart.of(context)),
     );
@@ -44,14 +47,6 @@ class MobileSystemOverlayLayer extends ConsumerWidget {
         theme.backdropBlurEnabled &&
         (theme.transparencyMode == ShellTransparencyMode.glass ||
             theme.backdropBlurSigma > 0);
-    final rect = overlay == null
-        ? null
-        : ReferenceShellMetrics.systemOverlayRect(
-            viewSize,
-            overlay.geometry!.size,
-            keyboard,
-            shortcuts: shortcuts,
-          );
     return IgnorePointer(
       child: ValueListenableBuilder<FrostedBackdrop?>(
         valueListenable: ref.watch(mobileWallpaperGlassProvider),
@@ -68,44 +63,62 @@ class MobileSystemOverlayLayer extends ConsumerWidget {
               duration: _fade,
               child: const ColoredBox(color: _dim),
             ),
-            if (overlay != null && rect != null)
-              TweenAnimationBuilder<double>(
-                key: ValueKey<String>('system-overlay-${overlay.surfaceId}'),
-                tween: Tween(begin: 0, end: 1),
-                duration: _fade,
-                // The card settles its size in its first frames; it fades in
-                // meanwhile.
-                builder: (context, shown, layer) =>
-                    Opacity(opacity: shown, child: layer),
-                child: Stack(
-                  fit: StackFit.expand,
-                  children: [
-                    if (glass)
-                      Positioned.fromRect(
-                        rect: rect,
-                        child: Builder(
-                          builder: (context) {
-                            final cache = WindowBackdropCache.maybeOf(context);
-                            if (cache == null) return const SizedBox.shrink();
-                            return WindowBackdropSlice(
-                              cache: cache,
-                              // The prompt rounds its card the same way.
-                              borderRadius: BorderRadius.circular(
-                                theme.panelRadius.clamp(8.0, 44.0),
-                              ),
-                              glass: theme.windowGlassShading,
-                            );
-                          },
-                        ),
-                      ),
-                    DesktopLayerShellSurface(
-                      surface: overlay,
-                      displayLayout: displayLayout,
-                      rect: rect,
-                      material: false,
+            if (overlay != null)
+              ValueListenableBuilder<double>(
+                valueListenable: edgePanelDrag,
+                builder: (context, drag, _) {
+                  final keyboard = edgePanelVisible ? 1.0 : drag;
+                  final rect = ReferenceShellMetrics.systemOverlayRect(
+                    viewSize,
+                    overlay.geometry!.size,
+                    keyboard,
+                    shortcuts: shortcuts,
+                  );
+                  return TweenAnimationBuilder<double>(
+                    key: ValueKey<String>(
+                      'system-overlay-${overlay.surfaceId}',
                     ),
-                  ],
-                ),
+                    tween: Tween(begin: 0, end: 1),
+                    duration: _fade,
+                    // The card settles its size in its first frames; it fades in
+                    // meanwhile.
+                    builder: (context, shown, layer) =>
+                        Opacity(opacity: shown, child: layer),
+                    child: Stack(
+                      fit: StackFit.expand,
+                      children: [
+                        if (glass)
+                          Positioned.fromRect(
+                            rect: rect,
+                            child: Builder(
+                              builder: (context) {
+                                final cache = WindowBackdropCache.maybeOf(
+                                  context,
+                                );
+                                if (cache == null) {
+                                  return const SizedBox.shrink();
+                                }
+                                return WindowBackdropSlice(
+                                  cache: cache,
+                                  // The prompt rounds its card the same way.
+                                  borderRadius: BorderRadius.circular(
+                                    theme.panelRadius.clamp(8.0, 44.0),
+                                  ),
+                                  glass: theme.windowGlassShading,
+                                );
+                              },
+                            ),
+                          ),
+                        DesktopLayerShellSurface(
+                          surface: overlay,
+                          displayLayout: displayLayout,
+                          rect: rect,
+                          material: false,
+                        ),
+                      ],
+                    ),
+                  );
+                },
               ),
           ],
         ),

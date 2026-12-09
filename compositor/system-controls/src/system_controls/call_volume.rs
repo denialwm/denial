@@ -1,7 +1,6 @@
 //! On the audio worker, route a volume key to the modem while its voice path
 //! is active. The hardware control has its own discrete scale.
 use super::{SystemControlEvent, SystemControlEventSender};
-use std::time::Duration;
 use zbus::blocking::{Connection, fdo::DBusProxy};
 use zbus::proxy::CacheProperties;
 
@@ -36,9 +35,7 @@ impl CallVolume {
     /// False allows an ordinary volume key through to the media mixer.
     pub(super) fn handle(&mut self, change: Change, events: &SystemControlEventSender) -> bool {
         if self.bus.as_ref().is_none_or(Connection::is_closed) {
-            self.bus = zbus::blocking::connection::Builder::session()
-                .and_then(|builder| builder.method_timeout(Duration::from_millis(500)).build())
-                .ok();
+            self.bus = denial_platform::bus::blocking_session().ok();
         }
         let Some(bus) = &self.bus else { return false };
         match Self::change(bus, change) {

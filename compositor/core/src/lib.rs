@@ -6,6 +6,8 @@ pub mod composer;
 #[cfg(any(feature = "kms", feature = "control"))]
 pub mod cpu_affinity;
 pub mod environment;
+#[cfg(feature = "log-filter")]
+pub mod log_filter;
 pub mod portal_protocol;
 pub mod topology;
 #[cfg(feature = "kms")]
@@ -24,7 +26,7 @@ pub const BUILD_IDENTITY: &str = match option_env!("DENIAL_BUILD_VERSION") {
 };
 
 /// Flutter Engine generation accepted by this compositor build.
-pub const FLUTTER_ENGINE_ABI: &str = "3.47.5.denial3";
+pub const FLUTTER_ENGINE_ABI: &str = "3.47.5.denial4";
 
 static RUNTIME_VERSION: OnceLock<String> = OnceLock::new();
 

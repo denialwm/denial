@@ -48,6 +48,11 @@ class _DesktopInputLayoutPublisherState
   _DesktopInputLayoutSource? _lastSource;
   DesktopInputSurfaceIndex? _surfaceIndex;
   Map<int, DenialWindow>? _configuredAppWindows;
+  List<DenialWindow>? _lastSyncedWindows;
+  Size? _lastSyncedViewSize;
+  double? _lastSyncedDevicePixelRatio;
+  DesktopWindowLayout? _lastSyncedWindowLayout;
+  int _lastSyncedWorkspaceRevision = -1;
 
   @override
   Widget build(BuildContext context) {
@@ -58,7 +63,8 @@ class _DesktopInputLayoutPublisherState
           state.desk.layerSurfaces,
           state.windowSnapshotSequence,
           state.edgePanelVisible,
-          state.edgePanelDragProgress,
+          state.edgePanelEngaged,
+          state.edgePanelDragActive,
           state.oskShortcuts,
           state.launchTransitionActive,
         ),
@@ -127,15 +133,35 @@ class _DesktopInputLayoutPublisherState
                     .where((window) => window.monitorId >= 0)
                     .map((window) => window.monitorId),
           );
-      ref
-          .read(desktopWorkspaceProvider.notifier)
-          .syncWindows(
-            windows,
-            viewSize,
-            devicePixelRatio,
-            snapshotSequence: shell.windowSnapshotSequence,
-            windowLayout: settings.windowLayout,
-          );
+      final desktopBeforeSync = ref.read(desktopWorkspaceProvider);
+      final needsWindowSync =
+          _lastSyncedWindows == null ||
+          desktopBeforeSync.inputLayoutRevision !=
+              _lastSyncedWorkspaceRevision ||
+          _lastSyncedViewSize != viewSize ||
+          _lastSyncedDevicePixelRatio != devicePixelRatio ||
+          _lastSyncedWindowLayout != settings.windowLayout ||
+          !_windowListsHaveSameRouting(_lastSyncedWindows!, windows);
+      if (needsWindowSync) {
+        ref
+            .read(desktopWorkspaceProvider.notifier)
+            .syncWindows(
+              windows,
+              viewSize,
+              devicePixelRatio,
+              snapshotSequence: shell.windowSnapshotSequence,
+              windowLayout: settings.windowLayout,
+            );
+        _lastSyncedWindows = windows;
+        _lastSyncedViewSize = viewSize;
+        _lastSyncedDevicePixelRatio = devicePixelRatio;
+        _lastSyncedWindowLayout = settings.windowLayout;
+        _lastSyncedWorkspaceRevision = ref
+            .read(desktopWorkspaceProvider)
+            .inputLayoutRevision;
+      } else {
+        _lastSyncedWindows = windows;
+      }
       final deckActive =
           !shell.locked && ref.read(inputDeckProvider).activeOutput != null;
       final desktop = ref.read(desktopWorkspaceProvider);
@@ -155,7 +181,6 @@ class _DesktopInputLayoutPublisherState
         windowsById: shell.desk.openAppWindowsByObjectId,
         popupSurfaces: shell.desk.positionedPopupSurfaces,
         layerSurfaces: shell.desk.layerSurfaces,
-        windowSnapshotSequence: shell.windowSnapshotSequence,
         desktop: desktop,
         switcher: ref.read(desktopWindowSwitcherProvider),
         interactions: ref.read(shellInteractionRegistryProvider),
@@ -168,12 +193,15 @@ class _DesktopInputLayoutPublisherState
               !shell.launchTransitionActive &&
               !deckActive,
           visible: !deckActive && shell.edgePanelVisible,
-          progress: deckActive ? 0 : shell.edgePanelDragProgress,
+          progress: deckActive
+              ? 0.0
+              : ref.read(referenceShellProvider.notifier).edgePanelProgress,
           shortcuts: shell.oskShortcuts,
         ),
         panelSwipes: panelSwipes,
       );
       if (_lastSource?.hasSameInputsAs(source) ?? false) {
+        _lastSource = source;
         return;
       }
       if (_publish(source)) {
@@ -728,7 +756,6 @@ class _DesktopInputLayoutSource {
     required this.windowsById,
     required this.popupSurfaces,
     required this.layerSurfaces,
-    required this.windowSnapshotSequence,
     required this.desktop,
     required this.switcher,
     required this.interactions,
@@ -746,7 +773,6 @@ class _DesktopInputLayoutSource {
   final Map<int, DenialWindow> windowsById;
   final List<DenialWindow> popupSurfaces;
   final List<DenialWindow> layerSurfaces;
-  final int windowSnapshotSequence;
   final DesktopWorkspaceState desktop;
   final DesktopWindowSwitcherState? switcher;
   final ShellInteractionSnapshot interactions;
@@ -762,9 +788,6 @@ class _DesktopInputLayoutSource {
     return desktopVisible == other.desktopVisible &&
         viewSize == other.viewSize &&
         devicePixelRatio == other.devicePixelRatio &&
-        identical(windows, other.windows) &&
-        identical(layerSurfaces, other.layerSurfaces) &&
-        windowSnapshotSequence == other.windowSnapshotSequence &&
         desktop.inputLayoutRevision == other.desktop.inputLayoutRevision &&
         identical(switcher, other.switcher) &&
         identical(interactions, other.interactions) &&
@@ -772,8 +795,104 @@ class _DesktopInputLayoutSource {
         phoneRect == other.phoneRect &&
         windowLayout == other.windowLayout &&
         softwareKeyboard == other.softwareKeyboard &&
-        panelSwipes == other.panelSwipes;
+        panelSwipes == other.panelSwipes &&
+        _windowListsHaveSameRouting(windows, other.windows) &&
+        _windowListsHaveSameRouting(layerSurfaces, other.layerSurfaces);
   }
+}
+
+/// Compares only window and surface-layer fields that affect workspace
+/// placement sync or native input routing, ignoring title-only and other
+/// non-routing metadata updates.
+bool _windowListsHaveSameRouting(
+  List<DenialWindow> left,
+  List<DenialWindow> right,
+) {
+  if (identical(left, right)) {
+    return true;
+  }
+  if (left.length != right.length) {
+    return false;
+  }
+  for (var index = 0; index < left.length; index += 1) {
+    if (!_windowHasSameRouting(left[index], right[index])) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool _windowHasSameRouting(DenialWindow a, DenialWindow b) {
+  if (identical(a, b)) {
+    return true;
+  }
+  if (a.objectId != b.objectId ||
+      a.windowId != b.windowId ||
+      a.surfaceId != b.surfaceId ||
+      a.contentKind != b.contentKind ||
+      a.isUserApp != b.isUserApp ||
+      (a.textureId > 0) != (b.textureId > 0) ||
+      a.width != b.width ||
+      a.height != b.height ||
+      a.surfaceX != b.surfaceX ||
+      a.surfaceY != b.surfaceY ||
+      a.surfaceWidth != b.surfaceWidth ||
+      a.surfaceHeight != b.surfaceHeight ||
+      a.geometryX != b.geometryX ||
+      a.geometryY != b.geometryY ||
+      a.geometryWidth != b.geometryWidth ||
+      a.geometryHeight != b.geometryHeight ||
+      a.contentX != b.contentX ||
+      a.contentY != b.contentY ||
+      a.contentWidth != b.contentWidth ||
+      a.contentHeight != b.contentHeight ||
+      a.monitorId != b.monitorId ||
+      a.workspaceId != b.workspaceId ||
+      a.transientParentObjectId != b.transientParentObjectId ||
+      a.minimized != b.minimized ||
+      a.maximized != b.maximized ||
+      a.fullscreen != b.fullscreen ||
+      a.pinned != b.pinned ||
+      a.serverSideDecorated != b.serverSideDecorated ||
+      a.clientTitleBar != b.clientTitleBar ||
+      a.pet != b.pet) {
+    return false;
+  }
+  return _surfaceLayersHaveSameRouting(a.surfaceLayers, b.surfaceLayers);
+}
+
+bool _surfaceLayersHaveSameRouting(
+  List<DenialSurfaceLayer> left,
+  List<DenialSurfaceLayer> right,
+) {
+  if (identical(left, right)) {
+    return true;
+  }
+  if (left.length != right.length) {
+    return false;
+  }
+  for (var index = 0; index < left.length; index += 1) {
+    final a = left[index];
+    final b = right[index];
+    if (identical(a, b)) {
+      continue;
+    }
+    if (a.surfaceId != b.surfaceId ||
+        a.popupRootSurfaceId != b.popupRootSurfaceId ||
+        a.role != b.role ||
+        (a.textureId > 0) != (b.textureId > 0) ||
+        a.surfaceX != b.surfaceX ||
+        a.surfaceY != b.surfaceY ||
+        a.surfaceWidth != b.surfaceWidth ||
+        a.surfaceHeight != b.surfaceHeight ||
+        a.compositionOrder != b.compositionOrder ||
+        (a.opacity > 0) != (b.opacity > 0) ||
+        (a.opacity == 1) != (b.opacity == 1) ||
+        a.opaque != b.opaque) {
+      return false;
+    }
+  }
+  return true;
 }
 
 ({Rect rect, Rect sourceRect})? desktopClipInputGeometryToRect({

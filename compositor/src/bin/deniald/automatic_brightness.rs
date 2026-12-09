@@ -78,18 +78,23 @@ pub(super) fn synchronize(sensor: &SystemSensor, scanouts: &[Scanout], events: &
             panel.powered && !events.ambient_display.refreshing(panel.output.id)
         }),
     );
+    let target = if turned_off {
+        Some(None)
+    } else if let Some(Light(Some(lux))) = reading {
+        Some(Some(lux))
+    } else {
+        None
+    };
+    let Some(lux) = target else {
+        return;
+    };
     let Some(((panel, monitor_id), controls)) = panel
         .and_then(|panel| Some((panel, i64::try_from(panel.output.id.0).ok()?)))
         .zip(events.system_controls.as_ref())
     else {
         return;
     };
-    let connector = panel.output.name.clone();
-    if turned_off {
-        controls.follow_light(connector, monitor_id, None);
-    } else if let Some(Light(Some(lux))) = reading {
-        controls.follow_light(connector, monitor_id, Some(lux));
-    }
+    controls.follow_light(panel.output.name.clone(), monitor_id, lux);
 }
 
 #[cfg(test)]

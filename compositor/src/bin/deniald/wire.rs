@@ -4,7 +4,7 @@
 //! bounded and verified before it is inspected; generated unchecked accessors
 //! never see bytes supplied directly by Flutter.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::error::Error;
 use std::ffi::CStr;
 use std::fmt;
@@ -438,6 +438,7 @@ pub enum WindowAction {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ShellAction {
+    #[allow(dead_code)]
     Applications,
     Dashboard,
     #[allow(dead_code)]
@@ -963,6 +964,14 @@ pub struct WireBridge {
     pending_input_layout: Option<InputLayoutSnapshot>,
     input_layout_scratch: InputLayoutSnapshot,
     input_layout_identities_scratch: HashSet<u64>,
+    window_surface_ids_scratch: HashSet<u64>,
+    snapshot_surface_ids_scratch: HashSet<u64>,
+    previous_window_index_scratch: HashMap<u64, usize>,
+    changed_window_indices_scratch: Vec<usize>,
+    window_order_scratch: Vec<u64>,
+    restored_window_ids_scratch: Vec<u64>,
+    snapshot_windows_scratch: Vec<WIPOffset<fb::Window<'static>>>,
+    snapshot_surface_layers_scratch: Vec<WIPOffset<fb::SurfaceLayer<'static>>>,
     pending_window_commands: VecDeque<WindowCommand>,
     pending_keyboard_commands: VecDeque<KeyboardCommand>,
     pending_text_prediction: Option<TextPredictionRequest>,
@@ -1007,6 +1016,14 @@ impl WireBridge {
             pending_input_layout: None,
             input_layout_scratch: InputLayoutSnapshot::default(),
             input_layout_identities_scratch: HashSet::new(),
+            window_surface_ids_scratch: HashSet::new(),
+            snapshot_surface_ids_scratch: HashSet::new(),
+            previous_window_index_scratch: HashMap::new(),
+            changed_window_indices_scratch: Vec::new(),
+            window_order_scratch: Vec::new(),
+            restored_window_ids_scratch: Vec::new(),
+            snapshot_windows_scratch: Vec::new(),
+            snapshot_surface_layers_scratch: Vec::new(),
             pending_window_commands: VecDeque::new(),
             pending_keyboard_commands: VecDeque::new(),
             pending_text_prediction: None,
@@ -1130,6 +1147,7 @@ fn validate_topology(snapshot: &TopologySnapshot, atlas: &AtlasPlan) -> Result<(
     Ok(())
 }
 
+#[cfg(test)]
 fn validate_windows(windows: &[WindowDescription]) -> Result<(), WireError> {
     if windows.len() > MAX_WINDOWS {
         return Err(WireError::Count);

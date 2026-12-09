@@ -33,7 +33,6 @@ use smithay::desktop::Window;
 use smithay::reexports::wayland_server::Resource;
 use smithay::reexports::wayland_server::backend::ObjectId;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
-#[cfg(feature = "flutter")]
 use smithay::wayland::compositor::{TraversalAction, with_surface_tree_upward};
 
 use tracing::{info, warn};
@@ -187,7 +186,6 @@ impl WaylandFrontend {
     /// while it was minimized, which the kept frame held back. Returns
     /// whether there were any: the window then shows them at once, and the
     /// buffers under its kept frame go back to the client.
-    #[cfg(feature = "flutter")]
     fn publish_held_frames(&mut self, root: &ObjectId) -> bool {
         let Some(surface) = self
             .space
@@ -202,7 +200,7 @@ impl WaylandFrontend {
             (),
             |_, _, _| TraversalAction::DoChildren(()),
             |surface, _, _| {
-                held += u32::from(self.pending_surface_commits.contains_key(&surface.id()))
+                held += u32::from(self.surfaces.has_pending_commit(&surface.id()))
             },
             |_, _, _| true,
         );
@@ -219,10 +217,6 @@ impl WaylandFrontend {
         true
     }
 
-    #[cfg(not(feature = "flutter"))]
-    fn publish_held_frames(&mut self, _root: &ObjectId) -> bool {
-        false
-    }
 
     /// Whether the lock screen covers every window: they stay suspended.
     pub(super) fn windows_covered(&self) -> bool {
@@ -247,7 +241,6 @@ impl WaylandFrontend {
 
     /// Shows the window of `app_id` over the lock screen and lets it run, or
     /// none with `None`. Returns the window when it newly shows there.
-    #[cfg(feature = "flutter")]
     pub(crate) fn set_over_lock_app(&mut self, app_id: Option<&str>) -> Option<Window> {
         let window = app_id
             .filter(|_| self.mobile_shell && self.minimized_windows.covered)
@@ -310,9 +303,15 @@ impl WaylandFrontend {
         }
     }
 
-    #[cfg(feature = "flutter")]
     pub(crate) fn mobile_shell(&self) -> bool {
         self.mobile_shell
+    }
+
+    /// Whether any window is currently minimized or thawing and could therefore
+    /// be frozen on mobile.
+    pub(super) fn has_potentially_frozen_windows(&self) -> bool {
+        !self.minimized_windows.thawing.is_empty()
+            || self.window_registry.iter().any(|(_, record)| record.minimized)
     }
 
     /// Whether the window rooted at `root` shows its kept frame instead of
@@ -435,7 +434,7 @@ impl WaylandFrontend {
             "restored window after the restore"
         );
         for (surface, tally) in &watch.surfaces {
-            let stable_id = self.surface_ids.get(surface).copied();
+            let stable_id = self.surfaces.stable_id(surface);
             info!(
                 root = ?watch.root,
                 surface_id = ?surface,

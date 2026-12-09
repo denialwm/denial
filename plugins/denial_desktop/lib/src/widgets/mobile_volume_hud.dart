@@ -243,28 +243,19 @@ class _MobileVolumeHudState extends ConsumerState<MobileVolumeHud>
             ),
           ),
         ),
-        AnimatedBuilder(
-          animation: _motion,
-          builder: (context, _) {
-            final capsule = _motion.capsule(rest, view.width);
-            return Positioned.fromRect(
-              rect: capsule,
-              child: IgnorePointer(
-                child: ShellBackdropBlur(
-                  separateChild: true,
-                  borderRadius: BorderRadius.circular(capsule.shortestSide / 2),
-                  child: CustomPaint(
-                    size: capsule.size,
-                    painter: _VolumeCapsulePainter(
-                      motion: _motion,
-                      colors: colors,
-                      textDirection: Directionality.of(context),
-                    ),
-                  ),
-                ),
+        _VolumeCapsuleOuter(
+          motion: _motion,
+          rest: rest,
+          screenRight: view.width,
+          child: RepaintBoundary(
+            child: CustomPaint(
+              painter: _VolumeCapsulePainter(
+                motion: _motion,
+                colors: colors,
+                textDirection: Directionality.of(context),
               ),
-            );
-          },
+            ),
+          ),
         ),
         Positioned.fromRect(
           rect: touch,
@@ -306,6 +297,74 @@ class _MobileVolumeHudState extends ConsumerState<MobileVolumeHud>
   }
 }
 
+class _VolumeCapsuleOuter extends StatefulWidget {
+  const _VolumeCapsuleOuter({
+    required this.motion,
+    required this.rest,
+    required this.screenRight,
+    required this.child,
+  });
+
+  final _VolumeMotion motion;
+  final Rect rest;
+  final double screenRight;
+  final Widget child;
+
+  @override
+  State<_VolumeCapsuleOuter> createState() => _VolumeCapsuleOuterState();
+}
+
+class _VolumeCapsuleOuterState extends State<_VolumeCapsuleOuter> {
+  late Rect _capsule = widget.motion.capsule(widget.rest, widget.screenRight);
+
+  @override
+  void initState() {
+    super.initState();
+    widget.motion.addListener(_onMotion);
+  }
+
+  @override
+  void didUpdateWidget(covariant _VolumeCapsuleOuter oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.motion != widget.motion) {
+      oldWidget.motion.removeListener(_onMotion);
+      widget.motion.addListener(_onMotion);
+    }
+    if (oldWidget.motion != widget.motion ||
+        oldWidget.rest != widget.rest ||
+        oldWidget.screenRight != widget.screenRight) {
+      _capsule = widget.motion.capsule(widget.rest, widget.screenRight);
+    }
+  }
+
+  @override
+  void dispose() {
+    widget.motion.removeListener(_onMotion);
+    super.dispose();
+  }
+
+  void _onMotion() {
+    final next = widget.motion.capsule(widget.rest, widget.screenRight);
+    if (next != _capsule) {
+      setState(() => _capsule = next);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Positioned.fromRect(
+      rect: _capsule,
+      child: IgnorePointer(
+        child: ShellBackdropBlur(
+          separateChild: true,
+          borderRadius: BorderRadius.circular(_capsule.shortestSide / 2),
+          child: widget.child,
+        ),
+      ),
+    );
+  }
+}
+
 @immutable
 class _VolumeColors {
   const _VolumeColors({
@@ -323,6 +382,19 @@ class _VolumeColors {
   final Color ink;
   final Color inkOnFill;
   final Color shadow;
+
+  @override
+  bool operator ==(Object other) =>
+      other is _VolumeColors &&
+      other.smoke == smoke &&
+      other.rim == rim &&
+      other.fill == fill &&
+      other.ink == ink &&
+      other.inkOnFill == inkOnFill &&
+      other.shadow == shadow;
+
+  @override
+  int get hashCode => Object.hash(smoke, rim, fill, ink, inkOnFill, shadow);
 }
 
 /// Every moving part of the indicator, stepped together by one ticker and
@@ -635,14 +707,14 @@ class _VolumeCapsulePainter extends CustomPainter {
     required this.motion,
     required this.colors,
     required this.textDirection,
-  });
+  }) : super(repaint: motion);
 
   final _VolumeMotion motion;
   final _VolumeColors colors;
   final TextDirection textDirection;
 
-  /// Laid-out numbers by value and colour; the fade and the two inks
-  /// would otherwise lay text out on every frame.
+  /// Laid-out numbers by value and base ink; fades modulate opacity at paint
+  /// time so they do not thrash this cache.
   static final Map<(int, int), TextPainter> _labels = {};
 
   @override
@@ -707,15 +779,29 @@ class _VolumeCapsulePainter extends CustomPainter {
         canvas.clipPath(fill);
       } else {
         canvas.clipPath(
-          Path.combine(PathOperation.difference, Path()..addRect(rect), fill),
+          Path()
+            ..fillType = PathFillType.evenOdd
+            ..addRect(rect)
+            ..addPath(fill, Offset.zero),
         );
       }
-      final ink = (onFill ? colors.inkOnFill : colors.ink).withValues(
-        alpha: contents,
-      );
+      final baseInk = onFill ? colors.inkOnFill : colors.ink;
+      final ink = contents >= 1
+          ? baseInk
+          : baseInk.withValues(alpha: baseInk.a * contents);
       _paintSpeaker(canvas, iconCentre, size.width * 0.42, ink, level, mute);
-      final label = _label(percent, ink);
-      label.paint(canvas, labelCentre - Offset(label.width, label.height) / 2);
+      final label = _label(percent, baseInk);
+      final labelOffset = labelCentre - Offset(label.width, label.height) / 2;
+      if (contents >= 1) {
+        label.paint(canvas, labelOffset);
+      } else {
+        canvas.saveLayer(
+          (labelOffset & label.size).inflate(2),
+          Paint()..color = Color.fromRGBO(0, 0, 0, contents),
+        );
+        label.paint(canvas, labelOffset);
+        canvas.restore();
+      }
       canvas.restore();
     }
   }
@@ -807,5 +893,8 @@ class _VolumeCapsulePainter extends CustomPainter {
   }
 
   @override
-  bool shouldRepaint(_VolumeCapsulePainter oldDelegate) => true;
+  bool shouldRepaint(_VolumeCapsulePainter oldDelegate) =>
+      oldDelegate.motion != motion ||
+      oldDelegate.colors != colors ||
+      oldDelegate.textDirection != textDirection;
 }

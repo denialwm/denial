@@ -75,24 +75,25 @@ class _WaterRevealState extends State<WaterReveal> {
   @override
   Widget build(BuildContext context) {
     _shape.plain = liquidMotionReducedOf(context);
-    return AnimatedBuilder(
-      animation: _shape,
+    return ValueListenableBuilder<int>(
+      valueListenable: _shape.phase,
       child: LiquidRevealScope(reveal: _shape, child: widget.child),
-      builder: (context, child) {
+      builder: (context, phase, child) {
         // The tree keeps one shape in every phase, so the node's state
-        // survives the reveal.
+        // survives the reveal. _WaterClipper listens to _shape directly, so
+        // only the three phase transitions rebuild this subtree.
         return Visibility(
-          visible: _shape.value > 0,
+          visible: phase > 0,
           maintainState: true,
           maintainAnimation: true,
           maintainSize: true,
           child: IgnorePointer(
-            ignoring: _shape.value < 0.5,
+            ignoring: phase < 2,
             child: ExcludeSemantics(
-              excluding: _shape.value <= 0,
+              excluding: phase == 0,
               child: ClipPath(
                 clipper: _WaterClipper(_shape),
-                clipBehavior: _shape.full ? Clip.none : Clip.antiAlias,
+                clipBehavior: phase == 3 ? Clip.none : Clip.antiAlias,
                 child: child,
               ),
             ),
@@ -106,10 +107,23 @@ class _WaterRevealState extends State<WaterReveal> {
 /// The wet band of a node, from its top to its bottom as fractions of its
 /// height. Its value is how full the node is.
 class _WaterShape extends ChangeNotifier implements ValueListenable<double> {
-  _WaterShape(double amount) : _amount = amount, _bottom = amount;
+  _WaterShape(double amount)
+    : _amount = amount,
+      _bottom = amount,
+      phase = ValueNotifier(_phaseOf(amount));
 
   /// The width of the stream where it lands.
   static const double _landingWidth = 12;
+
+  static int _phaseOf(double amount) {
+    if (amount <= 0) return 0;
+    if (amount < 0.5) return 1;
+    if (amount < 1) return 2;
+    return 3;
+  }
+
+  /// Discrete visibility/clip phase: 0 hidden, 1 <0.5, 2 <1, 3 full.
+  final ValueNotifier<int> phase;
 
   double _amount;
 
@@ -127,7 +141,11 @@ class _WaterShape extends ChangeNotifier implements ValueListenable<double> {
   @override
   double get value => _amount;
 
-  bool get full => _amount >= 1;
+  @override
+  void dispose() {
+    phase.dispose();
+    super.dispose();
+  }
 
   void update(double amount, double progress) {
     _phase = progress;
@@ -162,6 +180,7 @@ class _WaterShape extends ChangeNotifier implements ValueListenable<double> {
       _top = _anchorBottom - r * (_anchorBottom - _anchorTop);
       _bottom = _anchorBottom;
     }
+    phase.value = _phaseOf(amount);
     notifyListeners();
   }
 
@@ -209,14 +228,23 @@ class _WaterShape extends ChangeNotifier implements ValueListenable<double> {
     }
 
     final path = Path();
-    for (var i = 0; i <= steps; i += 1) {
-      final t = i / steps;
-      final x = left + spread * t;
-      final y = surfaceAt(t);
-      if (i == 0) {
-        path.moveTo(x, y);
-      } else {
-        path.lineTo(x, y);
+    if (_top <= 0) {
+      // Opening frames have a flat horizontal top edge at y = 0; emit one
+      // segment instead of 12 collinear edges so path clip shaders do half
+      // the per-pixel edge tests.
+      path
+        ..moveTo(left, 0)
+        ..lineTo(left + spread, 0);
+    } else {
+      for (var i = 0; i <= steps; i += 1) {
+        final t = i / steps;
+        final x = left + spread * t;
+        final y = surfaceAt(t);
+        if (i == 0) {
+          path.moveTo(x, y);
+        } else {
+          path.lineTo(x, y);
+        }
       }
     }
     for (var i = steps; i >= 0; i -= 1) {

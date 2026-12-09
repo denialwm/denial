@@ -1,5 +1,7 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
+precision highp float;
+precision highp int;
 #ifdef SINGLE_DRAW
 #include "draw.glsl"
 #else
@@ -18,21 +20,16 @@ layout(push_constant) uniform SingleDrawPass {
 layout(location = 0) in vec2 v_local;
 layout(location = 1) in vec3 v_scene;
 layout(location = 2) in vec2 v_uv;
+#ifdef LAYERED
+layout(location = 3) in vec2 v_layer_uv[3];
+#endif
 #define DRAW draws[pass.draw]
-#define WIN_PARAMS DRAW.params
-#define WIN_FLAGS DRAW.flags
-#define WIN_LIMITS DRAW.limits
-#define WIN_COVERAGE DRAW.coverage
-#define WIN_WINDOW DRAW.window
-#define WIN_CONTENT DRAW.content
-#define WIN_FRAME DRAW.frame
-#define WIN_STRIP DRAW.strip
-#define WIN_STRIP_TEXEL vec2(DRAW.strip_u, DRAW.strip_v)
+#define DRAW_RECORD DRAW
 #else
 #define DRAW_VARYING in
 #include "draw_varyings.glsl"
 #endif
-layout(location = 0) out vec4 frag_color;
+layout(location = 0) out mediump vec4 frag_color;
 
 const uint kSlice = 0u;
 const uint kTexture = 1u;
@@ -70,7 +67,7 @@ void main() {
     // past its buffer, as the GLES merge pass discards there.
     const bool past = flags.z != 0u &&
                       (any(lessThan(uv, vec2(0.0))) || any(greaterThan(uv, vec2(1.0))));
-    const float alpha = past ? 0.0 : params.y * clip;
+    const mediump float alpha = past ? 0.0 : params.y * clip;
     // A texture beside its backing strip covers only its destination; the
     // strip takes its texel, the rest of the quad stays clear.
     if (WIN_STRIP.z > WIN_STRIP.x && !inCoverage(uv)) {
@@ -84,7 +81,11 @@ void main() {
   float outer;
   float inner;
   windowCoverage(v_local, outer, inner);
-  const vec4 surface = windowSurface(uv, inner);
+  const mediump vec4 surface = windowSurface(uv, inner);
+  const mediump vec4 frame_color = WIN_FRAME;
+  const mediump float in_cov = inner;
+  const mediump float frame_cov = outer - inner;
+  const mediump float total_op = params.y * clip;
   // Disjoint coverages avoid double blending at the inner AA edge.
-  frag_color = (surface * inner + WIN_FRAME * (outer - inner)) * params.y * clip;
+  frag_color = (surface * in_cov + frame_color * frame_cov) * total_op;
 }

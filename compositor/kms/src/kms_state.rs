@@ -3,12 +3,10 @@
 use std::cell::{Cell, OnceCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
-#[cfg(feature = "flutter")]
 use std::os::fd::AsRawFd;
-#[cfg(feature = "flutter")]
 use std::sync::Arc;
 
-use denial_core::topology::{LogicalPoint, OutputId, OutputTransform, PixelRect, PixelSize};
+use denial_core::topology::{OutputId, OutputTransform, PixelRect, PixelSize};
 use denial_core::volition::CursorPlane;
 use smithay::backend::allocator::dmabuf::{AsDmabuf, Dmabuf};
 use smithay::backend::allocator::format::FormatSet;
@@ -17,9 +15,7 @@ use smithay::backend::allocator::{Allocator, Buffer as AllocatorBuffer, Format, 
 use smithay::backend::drm::{
     DrmDevice, DrmDeviceFd, DrmError, DrmSurface, PlaneClaim, PlaneConfig, PlaneState,
 };
-#[cfg(feature = "flutter")]
 use smithay::backend::renderer::Bind;
-#[cfg(feature = "flutter")]
 use smithay::backend::renderer::gles::GlesRenderer;
 use smithay::output::Mode as OutputMode;
 use smithay::reexports::drm::buffer::{DrmFourcc, DrmModifier, Handle as BufferHandle, PlanarBuffer};
@@ -33,20 +29,17 @@ use tracing::{error, info, warn};
 
 use crate::hotplug_transaction::{append_quarantined, install_candidate};
 
-#[cfg(feature = "flutter")]
-use super::kms_render::output_plane_state;
-use super::kms_render::{plane_state, plane_state_for_mode};
-#[cfg(feature = "flutter")]
+use super::kms_render::{output_plane_state, plane_state_for_mode};
 use denial_core::topology::{RenderOutputPlan, RenderViewId};
 use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use smithay::reexports::rustix::{io, ioctl};
 
-/// An output renders its next frame while the previous one is still on the
-/// GPU, once frames take longer than a refresh allows. Frames that fit a
-/// refresh and VRR outputs are unaffected. DENIAL_RENDER_AHEAD=0 turns it
-/// off: a frame then starts only after the previous one has left for KMS.
+/// An output renders its next frame while the previous one still waits in its
+/// ready slot. Off by default (3 scanout buffers, lowest latency; composed
+/// frames already overlap CPU/GPU via `IN_FENCE_FD`); `DENIAL_RENDER_AHEAD=1`
+/// enables it unconditionally on non-VRR outputs (4 scanout buffers).
 pub fn render_ahead() -> bool {
     static RENDER_AHEAD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *RENDER_AHEAD
@@ -55,8 +48,7 @@ pub fn render_ahead() -> bool {
 
 fn render_ahead_enabled(value: Result<&str, &std::env::VarError>) -> bool {
     match value {
-        Err(std::env::VarError::NotPresent) => true,
-        Ok("0") => false,
+        Err(std::env::VarError::NotPresent) | Ok("0") => false,
         Ok("1") => true,
         _ => {
             warn!("DENIAL_RENDER_AHEAD must be 0 or 1; rendering ahead disabled");
@@ -76,7 +68,6 @@ const MAX_SCANOUT_BUFFERS: usize = 49;
 /// Scanout, a commit in KMS, a frame awaiting its GPU work, and the frame
 /// Flutter renders: an output that renders ahead needs a fourth buffer, or
 /// the frame it starts early leaves no free buffer for the next tick.
-#[cfg(feature = "flutter")]
 fn output_pool_length() -> usize {
     if render_ahead() {
         4
@@ -178,24 +169,15 @@ pub struct PreviousScanoutState {
     pub pending_vrr: bool,
 }
 
-pub enum ScanoutRollbackFramebuffers {
-    Atlas(framebuffer::Handle),
-    #[cfg(feature = "flutter")]
-    Outputs(BTreeMap<OutputId, (framebuffer::Handle, PixelSize)>),
-}
+pub struct ScanoutRollbackFramebuffers(pub BTreeMap<OutputId, (framebuffer::Handle, PixelSize)>);
 
 impl ScanoutRollbackFramebuffers {
     fn plane_state(&self, scanout: &Scanout) -> Result<PlaneState<'static>, Box<dyn Error>> {
-        match self {
-            Self::Atlas(framebuffer) => Ok(plane_state(scanout, *framebuffer)),
-            #[cfg(feature = "flutter")]
-            Self::Outputs(outputs) => {
-                let (framebuffer, size) = outputs
-                    .get(&scanout.output.id)
-                    .ok_or("rollback scanout has no retained physical framebuffer")?;
-                Ok(output_plane_state(scanout, *framebuffer, *size))
-            }
-        }
+        let (framebuffer, size) = self
+            .0
+            .get(&scanout.output.id)
+            .ok_or("rollback scanout has no retained physical framebuffer")?;
+        Ok(output_plane_state(scanout, *framebuffer, *size))
     }
 }
 
@@ -594,16 +576,25 @@ pub struct ScanoutAllocator {
     allocator: GbmAllocator<DrmDeviceFd>,
     drm_fd: DrmDeviceFd,
     cross_device: bool,
-    #[cfg(feature = "flutter")]
     transfer: Option<SceneTransferAllocator>,
 }
 
-#[cfg(feature = "flutter")]
 struct SceneTransferAllocator {
     source_gbm: GbmDevice<DrmDeviceFd>,
+    scene_display: smithay::backend::egl::EGLDisplay,
     scene_formats: FormatSet,
-    source_probe: GlesRenderer,
+    /// Created lazily during output pool allocation and dropped immediately
+    /// when allocation finishes so no extra EGL/GLES context stays resident.
+    source_probe: Option<GlesRenderer>,
     device: Arc<crate::gpu_transfer::TransferDevice>,
+}
+
+struct SourceProbeGuard<'a>(&'a mut ScanoutAllocator);
+
+impl Drop for SourceProbeGuard<'_> {
+    fn drop(&mut self) {
+        self.0.release_source_probe();
+    }
 }
 
 impl ScanoutAllocator {
@@ -616,30 +607,35 @@ impl ScanoutAllocator {
             allocator,
             drm_fd,
             cross_device,
-            #[cfg(feature = "flutter")]
             transfer: None,
         }
     }
 
-    #[cfg(feature = "flutter")]
     pub fn enable_scene_transfer(
         &mut self,
         source_gbm: GbmDevice<DrmDeviceFd>,
         source_fd: DrmDeviceFd,
         scene_display: &smithay::backend::egl::EGLDisplay,
     ) -> Result<(), Box<dyn Error>> {
-        let context = crate::egl_context::create_render_context(scene_display)?;
-        // SAFETY: this context belongs exclusively to this allocation probe.
-        let source_probe = unsafe { GlesRenderer::new(context)? };
         let scene_formats = scene_display.dmabuf_render_formats().clone();
         let device = crate::gpu_transfer::TransferDevice::new(source_fd, self.drm_fd.clone())?;
         self.transfer = Some(SceneTransferAllocator {
             source_gbm,
+            scene_display: scene_display.clone(),
             scene_formats,
-            source_probe,
+            source_probe: None,
             device,
         });
         Ok(())
+    }
+
+    fn release_source_probe(&mut self) {
+        if let Some(transfer) = &mut self.transfer
+            && let Some(probe) = transfer.source_probe.take()
+        {
+            let _ = probe.egl_context().unbind();
+            drop(probe);
+        }
     }
 
     fn allocate(
@@ -658,12 +654,12 @@ impl ScanoutAllocator {
             code,
             modifiers,
         )?;
-        #[cfg(feature = "flutter")]
         if let Some(transfer) = &mut self.transfer {
             // Probe actual output-local storage, not physical-device identity.
             // A successful scene FBO import retains the existing direct pool.
             let mut direct = buffer.dmabuf.clone();
-            if let Err(error) = transfer.source_probe.bind(&mut direct) {
+            let bind_result = transfer.source_probe()?.bind(&mut direct).map(drop);
+            if let Err(error) = bind_result {
                 match scene_target {
                     SceneTarget::Required => {
                         return Err(format!(
@@ -707,8 +703,20 @@ impl ScanoutAllocator {
     }
 }
 
-#[cfg(feature = "flutter")]
 impl SceneTransferAllocator {
+    fn source_probe(&mut self) -> Result<&mut GlesRenderer, Box<dyn Error>> {
+        if self.source_probe.is_none() {
+            let context = crate::egl_context::create_render_context(&self.scene_display)?;
+            // SAFETY: this context belongs exclusively to this allocation probe
+            // and is unbound and dropped when output pool allocation completes.
+            self.source_probe = Some(unsafe { GlesRenderer::new(context)? });
+        }
+        Ok(self
+            .source_probe
+            .as_mut()
+            .expect("source probe initialized above"))
+    }
+
     fn allocate(
         &mut self,
         destination_gbm: &GbmDevice<DrmDeviceFd>,
@@ -821,7 +829,7 @@ impl SceneTransferAllocator {
                             continue;
                         }
                         let mut source = source_buffer.export()?;
-                        if let Err(error) = self.source_probe.bind(&mut source) {
+                        if let Err(error) = self.source_probe()?.bind(&mut source).map(drop) {
                             failures.push(format!("{actual:?} source EGL FBO import: {error}"));
                             continue;
                         }
@@ -947,11 +955,9 @@ pub struct ScanoutBuffer {
     render_target: Option<SceneRenderBuffer>,
     overlay: Option<OverlayBuffer>,
     _buffer: GbmBuffer,
-    #[cfg(feature = "flutter")]
     scene_transfer: Option<SceneTransferBuffers>,
 }
 
-#[cfg(feature = "flutter")]
 struct SceneTransferBuffers {
     source: Dmabuf,
     bridge: Option<Dmabuf>,
@@ -984,7 +990,6 @@ impl ScanoutBuffer {
             render_target: None,
             overlay: None,
             _buffer: buffer,
-            #[cfg(feature = "flutter")]
             scene_transfer: None,
         })
     }
@@ -1004,20 +1009,17 @@ impl ScanoutBuffer {
             .map(|overlay| overlay.framebuffer.handle)
     }
 
-    #[cfg(feature = "flutter")]
     pub fn overlay_dmabuf(&self) -> Option<&Dmabuf> {
         self.overlay.as_ref().map(|overlay| &overlay.dmabuf)
     }
 
     /// The composed scene before any output correction: what captures read.
-    #[cfg(feature = "flutter")]
     pub fn scene_dmabuf(&self) -> &Dmabuf {
         self.render_target
             .as_ref()
             .map_or(&self.dmabuf, |target| &target.dmabuf)
     }
 
-    #[cfg(feature = "flutter")]
     pub fn flutter_target_dmabufs(&self) -> (&Dmabuf, Option<&Dmabuf>) {
         (
             self.scene_transfer
@@ -1026,7 +1028,6 @@ impl ScanoutBuffer {
             self.render_target.as_ref().map(|target| &target.dmabuf),
         )
     }
-    #[cfg(feature = "flutter")]
     fn allocation_bytes(&self) -> Result<u64, Box<dyn Error>> {
         let mut buffers = vec![&self.dmabuf];
         if let Some(render) = &self.render_target {
@@ -1043,28 +1044,35 @@ impl ScanoutBuffer {
         }
         let mut bytes = 0u64;
         for buffer in buffers {
-            for fd in buffer.handles() {
-                // SAFETY: DMA-BUF descriptors support seeking to their backing
-                // extent. No CPU mapping or pixel access is performed here.
-                let extent = unsafe { libc::lseek(fd.as_raw_fd(), 0, libc::SEEK_END) };
-                if extent <= 0 {
-                    return Err("cannot determine DMA-BUF backing extent".into());
-                }
-                bytes = bytes
-                    .checked_add(extent as u64)
-                    .ok_or("DMA-BUF backing byte count overflow")?;
-            }
+            bytes = bytes
+                .checked_add(dmabuf_backing_bytes(buffer)?)
+                .ok_or("DMA-BUF backing byte count overflow")?;
         }
         // Shared aux-plane FDs may be counted twice, a conservative reservation.
         Ok(bytes)
     }
 
-    #[cfg(feature = "flutter")]
     pub fn transfer_target(&self) -> Option<Arc<crate::gpu_transfer::TransferTarget>> {
         self.scene_transfer
             .as_ref()
             .map(|transfer| Arc::clone(&transfer.target))
     }
+}
+
+fn dmabuf_backing_bytes(buffer: &Dmabuf) -> Result<u64, Box<dyn Error>> {
+    let mut bytes = 0u64;
+    for fd in buffer.handles() {
+        // SAFETY: DMA-BUF descriptors support seeking to their backing
+        // extent. No CPU mapping or pixel access is performed here.
+        let extent = unsafe { libc::lseek(fd.as_raw_fd(), 0, libc::SEEK_END) };
+        if extent <= 0 {
+            return Err("cannot determine DMA-BUF backing extent".into());
+        }
+        bytes = bytes
+            .checked_add(extent as u64)
+            .ok_or("DMA-BUF backing byte count overflow")?;
+    }
+    Ok(bytes)
 }
 
 fn framebuffer_from_scanout_bo(
@@ -1255,15 +1263,12 @@ fn close_prime_handles(drm: &DrmDeviceFd, handles: &mut Vec<BufferHandle>) {
     }
 }
 
-pub struct AtlasSwapchain {
-    pub size: PixelSize,
-    pub buffers: Vec<ScanoutBuffer>,
-    pub current: usize,
+struct OverlayAllocationPlan {
+    modifiers: Vec<Modifier>,
 }
 
 /// Native scanout storage for one physical Flutter raster target. Buffer
 /// indices are local to the output; Volition's stream ID disambiguates them.
-#[cfg(feature = "flutter")]
 pub struct OutputSwapchain {
     pub output_id: OutputId,
     pub render_view_id: RenderViewId,
@@ -1279,14 +1284,16 @@ pub struct OutputSwapchain {
     /// Whether a desktop look was loaded when the pool was made, when only
     /// the look decided whether it has a scene target to copy.
     pub copies_for_look: Option<bool>,
+    /// Deferred AR24 overlay allocation parameters; consumed on first demand
+    /// when direct+overlay composition is actually needed on this output.
+    overlay_plan: Option<OverlayAllocationPlan>,
 }
 
-#[cfg(feature = "flutter")]
 pub struct OutputSwapchains {
     pub outputs: Vec<OutputSwapchain>,
+    allocated_bytes: u64,
 }
 
-#[cfg(feature = "flutter")]
 impl OutputSwapchains {
     pub fn allocate(
         allocator: &mut ScanoutAllocator,
@@ -1299,6 +1306,7 @@ impl OutputSwapchains {
             return Err("physical output pools do not match the active scanouts".into());
         }
 
+        let allocator_guard = SourceProbeGuard(allocator);
         let mut outputs = Vec::with_capacity(plans.len());
         let mut allocated_bytes = 0u64;
         let egl_render_formats = render_formats;
@@ -1309,14 +1317,36 @@ impl OutputSwapchains {
                 .iter()
                 .find(|scanout| scanout.output.id == plan.output_id)
                 .ok_or("physical output pool has no matching scanout")?;
-            #[cfg(feature = "flutter")]
-            let render_formats = allocator
+            // Prefer the scene EGL render formats unless a cross-GPU transfer
+            // worker is already active; only query destination transfer formats
+            // if direct format negotiation yields nothing usable.
+            let (mut formats, mut used_destination_formats) = match allocator_guard
+                .0
                 .transfer
                 .as_ref()
-                .map_or(render_formats, |transfer| transfer.device.render_formats());
+                .and_then(|transfer| transfer.device.started_render_formats())
+            {
+                Some(started) => (
+                    compatible_scanout_formats(
+                        &SCANOUT_FOURCCS,
+                        &[&scanout.surface.plane_info().formats],
+                        started,
+                    ),
+                    true,
+                ),
+                None => (
+                    compatible_scanout_formats(
+                        &SCANOUT_FOURCCS,
+                        &[&scanout.surface.plane_info().formats],
+                        egl_render_formats,
+                    ),
+                    false,
+                ),
+            };
             // A corrected, graded or HDR output renders off-screen; the copy
             // to scanout converts it, and captures read the untouched scene.
-            let display_color = denial_color::output_color::read(&allocator.drm_fd, scanout.output.id);
+            let display_color =
+                denial_color::output_color::read(&allocator_guard.0.drm_fd, scanout.output.id);
             displays.push(denial_color::output_color::ProfiledDisplay {
                 id: scanout.output.id,
                 name: scanout.output.name.clone(),
@@ -1328,11 +1358,17 @@ impl OutputSwapchains {
                 .hdr
                 .zip(denial_color::output_color::hdr_request(&scanout.output.name))
                 .map(|(display, mode)| denial_color::output_color::HdrOutput::new(display, mode));
-            let formats = compatible_scanout_formats(
-                &SCANOUT_FOURCCS,
-                &[&scanout.surface.plane_info().formats],
-                render_formats,
-            );
+            if formats.is_empty()
+                && !used_destination_formats
+                && let Some(transfer) = allocator_guard.0.transfer.as_ref()
+            {
+                formats = compatible_scanout_formats(
+                    &SCANOUT_FOURCCS,
+                    &[&scanout.surface.plane_info().formats],
+                    transfer.device.render_formats(),
+                );
+                used_destination_formats = true;
+            }
             if formats.is_empty() {
                 return Err(format!(
                     "no XR30 or XR24 modifier is common to EGL rendering and {}'s primary plane",
@@ -1361,7 +1397,7 @@ impl OutputSwapchains {
             // Any other output keeps the pipeline off: the copy does the
             // work. The frame loop commits it once these pools are installed.
             let mut plane_color = denial_color::plane_color::PlaneColor::probe(
-                &allocator.drm_fd,
+                &allocator_guard.0.drm_fd,
                 scanout.surface.plane(),
                 display_color.correction.map(|correction| correction.matrix),
             )
@@ -1379,7 +1415,9 @@ impl OutputSwapchains {
             // Take the first format whose whole pool allocates, imports and
             // registers: a driver may advertise XR30 and still refuse it. HDR
             // scenes are half float; a display that cannot have one shows SDR.
-            let mut allocate_pool = |hdr: Option<denial_color::output_color::HdrOutput>| {
+            let allocate_pool = |allocator: &mut ScanoutAllocator,
+                                 hdr: Option<denial_color::output_color::HdrOutput>,
+                                 formats: &[AtlasFormat]| {
                 let color = hdr
                     .map(|hdr| hdr.output_color())
                     .or(display_color.correction.filter(|_| !plane_colored));
@@ -1424,13 +1462,41 @@ impl OutputSwapchains {
                 }
                 Err::<_, Box<dyn Error>>("no output pool format allocated".into())
             };
-            let (mut buffers, mut color, scene_target) = match allocate_pool(hdr) {
+            let allocated = match allocate_pool(&mut *allocator_guard.0, hdr, &formats) {
                 Err(error) if hdr.is_some() => {
                     warn!(output = %scanout.output.name, %error, "could not allocate a half-float scene; showing SDR");
                     hdr = None;
-                    allocate_pool(None)?
+                    allocate_pool(&mut *allocator_guard.0, None, &formats)
                 }
-                result => result?,
+                result => result,
+            };
+            let (buffers, mut color, scene_target) = match allocated {
+                Ok(result) => result,
+                Err(error) if !used_destination_formats && allocator_guard.0.transfer.is_some() => {
+                    let dest_formats = compatible_scanout_formats(
+                        &SCANOUT_FOURCCS,
+                        &[&scanout.surface.plane_info().formats],
+                        allocator_guard
+                            .0
+                            .transfer
+                            .as_ref()
+                            .expect("transfer checked above")
+                            .device
+                            .render_formats(),
+                    );
+                    if !dest_formats.is_empty() && dest_formats != formats {
+                        warn!(
+                            output = %scanout.output.name,
+                            %error,
+                            "direct scanout pool allocation failed; retrying with destination transfer formats"
+                        );
+                        hdr = None;
+                        allocate_pool(&mut *allocator_guard.0, None, &dest_formats)?
+                    } else {
+                        return Err(error);
+                    }
+                }
+                Err(error) => return Err(error),
             };
             // Only the look decided this pool's scene target: gaining or
             // losing one rebuilds it (`synchronize_plane_color`).
@@ -1447,7 +1513,7 @@ impl OutputSwapchains {
                 hdr = None;
             }
             if let Err(error) =
-                apply_connector_hdr(&allocator.drm_fd, scanout.output.connector, hdr)
+                apply_connector_hdr(&allocator_guard.0.drm_fd, scanout.output.connector, hdr)
             {
                 warn!(output = %scanout.output.name, %error, "the display did not take the HDR signal; showing SDR");
                 if hdr.take().is_some() {
@@ -1467,60 +1533,38 @@ impl OutputSwapchains {
             // plane shows: the client below shows through it.
             // Only where the scene renders straight into the output buffers,
             // as the overlay buffers are rendered the same way.
+            // Defer DMA-BUF allocation until the output actually sees a
+            // direct+overlay candidate so outputs that never use direct+overlay
+            // save tens of MiB of DMA-BUF memory.
+            let mut overlay_plan = None;
             if denial_core::environment::planes() == denial_core::environment::Planes::On
                 && buffers.iter().all(|buffer| buffer.scene_transfer.is_none())
             {
-                let render_formats = allocator
-                    .transfer
-                    .as_ref()
-                    .map_or(egl_render_formats, |transfer| {
-                        transfer.device.render_formats()
-                    });
                 // An overlay plane shows them: an output without one that
-                // takes AR24 gets none.
+                // takes AR24 gets none. Direct outputs render overlays on the
+                // scene GPU directly, so use `egl_render_formats`.
                 let modifiers = scanout
                     .surface
                     .planes()
                     .overlay
                     .iter()
                     .map(|info| {
-                        compatible_modifiers(Fourcc::Argb8888, &[&info.formats], render_formats)
+                        compatible_modifiers(
+                            Fourcc::Argb8888,
+                            &[&info.formats],
+                            egl_render_formats,
+                        )
                     })
                     .find(|modifiers| !modifiers.is_empty())
                     .unwrap_or_default();
-                let overlays = (!modifiers.is_empty())
-                    .then(|| {
-                        buffers
-                            .iter()
-                            .map(|_| {
-                                OverlayBuffer::allocate(
-                                    &mut allocator.allocator,
-                                    &allocator.drm_fd,
-                                    allocator.cross_device,
-                                    plan.target_size,
-                                    &modifiers,
-                                )
-                            })
-                            .collect::<Result<Vec<_>, _>>()
-                    })
-                    .transpose();
-                match overlays {
-                    Ok(Some(overlays)) => {
-                        info!(
-                            output = %scanout.output.name,
-                            modifier = ?overlays.first().map(|overlay| overlay.dmabuf.format().modifier),
-                            "allocated transparent overlay buffers"
-                        );
-                        for (buffer, overlay) in buffers.iter_mut().zip(overlays) {
-                            buffer.overlay = Some(overlay);
-                        }
-                    }
-                    Ok(None) => {
-                        info!(output = %scanout.output.name, "no overlay plane takes AR24: no overlay buffers")
-                    }
-                    Err(error) => {
-                        warn!(output = %scanout.output.name, %error, "could not allocate overlay buffers")
-                    }
+                if modifiers.is_empty() {
+                    info!(output = %scanout.output.name, "no overlay plane takes AR24: no overlay buffers");
+                } else {
+                    tracing::debug!(
+                        output = %scanout.output.name,
+                        "deferred transparent overlay buffer allocation until first direct+overlay frame"
+                    );
+                    overlay_plan = Some(OverlayAllocationPlan { modifiers });
                 }
             }
             let actual_bytes = buffers.iter().try_fold(0u64, |bytes, buffer| {
@@ -1546,11 +1590,92 @@ impl OutputSwapchains {
                 copies_for_look,
                 color,
                 plane_color,
+                overlay_plan,
             });
         }
         denial_color::output_color::set_hdr_displays(hdr_displays);
         denial_color::output_color::set_displays(displays);
-        Ok(Self { outputs })
+        Ok(Self {
+            outputs,
+            allocated_bytes,
+        })
+    }
+
+    /// Lazily allocates the transparent overlay buffers for `output` on first
+    /// demand. Returns the overlay DMA-BUFs (aligned 1:1 with `buffers`) when
+    /// freshly allocated, or `None` when unsupported, already attempted, or
+    /// allocation failed.
+    pub fn ensure_overlays(
+        &mut self,
+        output: OutputId,
+        allocator: &mut ScanoutAllocator,
+        output_name: &str,
+    ) -> Option<Vec<&Dmabuf>> {
+        let pool_index = self.outputs.iter().position(|pool| pool.output_id == output)?;
+        let plan = self.outputs[pool_index].overlay_plan.take()?;
+        let size = self.outputs[pool_index].size;
+        let count = self.outputs[pool_index].buffers.len();
+        let overlays = (0..count)
+            .map(|_| {
+                OverlayBuffer::allocate(
+                    &mut allocator.allocator,
+                    &allocator.drm_fd,
+                    allocator.cross_device,
+                    size,
+                    &plan.modifiers,
+                )
+            })
+            .collect::<Result<Vec<_>, _>>();
+        let overlays = match overlays {
+            Ok(overlays) => overlays,
+            Err(error) => {
+                warn!(output = output_name, %error, "could not lazily allocate overlay buffers");
+                return None;
+            }
+        };
+        let overlay_bytes = overlays.iter().try_fold(0u64, |bytes, overlay| {
+            let extent = dmabuf_backing_bytes(&overlay.dmabuf)?;
+            bytes
+                .checked_add(extent)
+                .ok_or_else(|| -> Box<dyn Error> { "overlay backing byte count overflow".into() })
+        });
+        let overlay_bytes = match overlay_bytes {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                warn!(output = output_name, %error, "could not measure lazy overlay buffers");
+                return None;
+            }
+        };
+        let Some(total_bytes) = self.allocated_bytes.checked_add(overlay_bytes) else {
+            warn!(output = output_name, "lazy overlay allocation overflowed scanout byte budget");
+            return None;
+        };
+        if total_bytes > MAX_SCANOUT_POOL_BYTES {
+            warn!(
+                output = output_name,
+                total_bytes,
+                limit = MAX_SCANOUT_POOL_BYTES,
+                "lazy overlay allocation exceeds scanout pool memory budget"
+            );
+            return None;
+        }
+        self.allocated_bytes = total_bytes;
+        info!(
+            output = output_name,
+            modifier = ?overlays.first().map(|overlay| overlay.dmabuf.format().modifier),
+            overlay_bytes,
+            "lazily allocated transparent overlay buffers"
+        );
+        let pool = &mut self.outputs[pool_index];
+        for (buffer, overlay) in pool.buffers.iter_mut().zip(overlays) {
+            buffer.overlay = Some(overlay);
+        }
+        Some(
+            pool.buffers
+                .iter()
+                .filter_map(ScanoutBuffer::overlay_dmabuf)
+                .collect(),
+        )
     }
 
     pub fn for_output(&self, output: OutputId) -> Option<&OutputSwapchain> {
@@ -1597,82 +1722,36 @@ impl OutputSwapchains {
     }
 }
 
-/// The active presentation storage has exactly one representation. Diagnostic
-/// rendering uses a virtual desktop atlas; Flutter renders directly into one
-/// native pool per physical output. Keeping the alternatives disjoint makes
-/// it impossible for the Flutter path to silently fall back to atlas scanout.
-pub enum RenderSwapchains {
-    Atlas(AtlasSwapchain),
-    #[cfg(feature = "flutter")]
-    Outputs {
-        desktop_size: PixelSize,
-        swapchains: OutputSwapchains,
-    },
+/// Native per-output presentation storage and the aggregate desktop size.
+pub struct RenderSwapchains {
+    pub desktop_size: PixelSize,
+    pub swapchains: OutputSwapchains,
 }
 
 impl RenderSwapchains {
     pub fn desktop_size(&self) -> PixelSize {
-        match self {
-            Self::Atlas(atlas) => atlas.size,
-            #[cfg(feature = "flutter")]
-            Self::Outputs { desktop_size, .. } => *desktop_size,
-        }
+        self.desktop_size
     }
 
-    #[cfg(feature = "flutter")]
-    pub fn set_desktop_size(&mut self, size: PixelSize) -> Result<(), &'static str> {
-        match self {
-            Self::Outputs { desktop_size, .. } => {
-                *desktop_size = size;
-                Ok(())
-            }
-            Self::Atlas(_) => Err("diagnostic atlas has no Flutter desktop size"),
-        }
+    pub fn set_desktop_size(&mut self, size: PixelSize) {
+        self.desktop_size = size;
     }
 
-    pub fn atlas(&self) -> Option<&AtlasSwapchain> {
-        match self {
-            Self::Atlas(atlas) => Some(atlas),
-            #[cfg(feature = "flutter")]
-            Self::Outputs { .. } => None,
-        }
+    pub fn outputs(&self) -> &OutputSwapchains {
+        &self.swapchains
     }
 
-    pub fn atlas_mut(&mut self) -> Option<&mut AtlasSwapchain> {
-        match self {
-            Self::Atlas(atlas) => Some(atlas),
-            #[cfg(feature = "flutter")]
-            Self::Outputs { .. } => None,
-        }
-    }
-
-    #[cfg(feature = "flutter")]
-    pub fn outputs(&self) -> Option<&OutputSwapchains> {
-        match self {
-            Self::Atlas(_) => None,
-            Self::Outputs { swapchains, .. } => Some(swapchains),
-        }
-    }
-
-    #[cfg(feature = "flutter")]
-    pub fn outputs_mut(&mut self) -> Option<&mut OutputSwapchains> {
-        match self {
-            Self::Atlas(_) => None,
-            Self::Outputs { swapchains, .. } => Some(swapchains),
-        }
+    pub fn outputs_mut(&mut self) -> &mut OutputSwapchains {
+        &mut self.swapchains
     }
 
     pub fn representative_framebuffer(&self) -> framebuffer::Handle {
-        match self {
-            Self::Atlas(atlas) => atlas.current_framebuffer(),
-            #[cfg(feature = "flutter")]
-            Self::Outputs { swapchains, .. } => swapchains
-                .outputs
-                .first()
-                .and_then(|pool| pool.buffers.get(pool.current))
-                .expect("validated physical output storage is non-empty")
-                .framebuffer(),
-        }
+        self.swapchains
+            .outputs
+            .first()
+            .and_then(|pool| pool.buffers.get(pool.current))
+            .expect("validated physical output storage is non-empty")
+            .framebuffer()
     }
 }
 
@@ -1695,11 +1774,6 @@ impl ScreenshotBuffer {
             _buffer: buffer,
         })
     }
-}
-
-pub struct LayoutTransition {
-    pub at_frame: u64,
-    pub positions: BTreeMap<String, LogicalPoint>,
 }
 
 /// An atlas pixel format and the modifiers every consumer can use with it.
@@ -1777,92 +1851,6 @@ fn compatible_modifiers(
     modifiers
 }
 
-/// Return the atlas format every primary plane can scan out and EGL can
-/// render into: XR30 when all of them support it, otherwise XR24. Plane order
-/// is retained: DRM exposes the driver's preferred tiled/compressed layouts
-/// first and LINEAR last on hardware that supports both. If there is no
-/// explicit intersection but every consumer advertises the legacy implicit
-/// format, fall back to a LINEAR allocation request rather than guessing that
-/// a vendor modifier is renderable.
-pub fn shared_atlas_format(
-    scanouts: &[Scanout],
-    render_formats: &FormatSet,
-) -> Result<AtlasFormat, Box<dyn Error>> {
-    if scanouts.is_empty() {
-        return Err("shared atlas format selection needs at least one primary plane".into());
-    }
-
-    let plane_formats = scanouts
-        .iter()
-        .map(|scanout| &scanout.surface.plane_info().formats)
-        .collect::<Vec<_>>();
-    compatible_scanout_formats(&SCANOUT_FOURCCS, &plane_formats, render_formats)
-        .into_iter()
-        .next()
-        .ok_or_else(|| {
-        let outputs = scanouts
-            .iter()
-            .map(|scanout| scanout.output.name.as_str())
-            .collect::<Vec<_>>()
-            .join(", ");
-        format!(
-            "no XR30 or XR24 modifier is common to EGL rendering and the primary planes for {outputs}"
-        )
-        .into()
-    })
-}
-
-impl AtlasSwapchain {
-    pub fn allocate(
-        allocator: &mut ScanoutAllocator,
-        size: PixelSize,
-        format: &AtlasFormat,
-    ) -> Result<Self, Box<dyn Error>> {
-        Self::allocate_pool(allocator, size, 2, format, false)
-    }
-
-    pub fn allocate_pool(
-        allocator: &mut ScanoutAllocator,
-        size: PixelSize,
-        length: usize,
-        format: &AtlasFormat,
-        linear_render_targets: bool,
-    ) -> Result<Self, Box<dyn Error>> {
-        let scene_target = if linear_render_targets {
-            SceneTarget::Required
-        } else {
-            SceneTarget::None
-        };
-        let buffers = allocate_scanout_pool(
-            allocator,
-            size,
-            length,
-            format,
-            scene_target,
-            None,
-            MAX_SCANOUT_POOL_BYTES,
-        )?;
-        Ok(Self {
-            size,
-            buffers,
-            current: 0,
-        })
-    }
-
-    pub fn current_framebuffer(&self) -> framebuffer::Handle {
-        self.buffers[self.current].framebuffer()
-    }
-
-    pub fn next_index(&self) -> usize {
-        (self.current + 1) % self.buffers.len()
-    }
-
-    pub fn present(&mut self, index: usize) {
-        debug_assert!(index < self.buffers.len());
-        self.current = index;
-    }
-}
-
 fn allocate_scanout_pool(
     allocator: &mut ScanoutAllocator,
     size: PixelSize,
@@ -1886,12 +1874,10 @@ fn allocate_scanout_pool(
 
     let allocate = |allocator: &mut ScanoutAllocator, modifiers: &[Modifier]| {
         let mut buffers = Vec::with_capacity(length);
-        #[cfg(feature = "flutter")]
         let mut bytes = 0u64;
         for _ in 0..length {
             let buffer =
                 allocator.allocate(size, format.code, modifiers, scene_target, scene_code)?;
-            #[cfg(feature = "flutter")]
             {
                 bytes = bytes
                     .checked_add(buffer.allocation_bytes()?)

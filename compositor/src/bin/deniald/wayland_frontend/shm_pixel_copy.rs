@@ -1,7 +1,48 @@
-//! Copy native-endian Wayland ARGB/XRGB8888 into owned RGBA storage.
+//! Copy native-endian Wayland ARGB/XRGB/ABGR/XBGR8888 into owned RGBA storage.
 //!
 //! Read SHM through raw pointers: another process may write it concurrently,
 //! so it must never be borrowed as a Rust slice. No reads exceed one row.
+
+/// Copy 4-byte-per-pixel native Wayland 8888 pixels without CPU channel
+/// swizzling or alpha rewriting.
+///
+/// On little-endian hosts (x86_64, aarch64), Wayland `ARGB8888`/`XRGB8888`
+/// pixels are already laid out as `[B, G, R, A/X]` (`VK_FORMAT_B8G8R8A8_UNORM`)
+/// and `ABGR8888`/`XBGR8888` as `[R, G, B, A/X]` (`VK_FORMAT_R8G8B8A8_UNORM`),
+/// so this reduces to a single raw-pointer `copy_nonoverlapping`.
+///
+/// # Safety
+/// `source` must be readable and `destination` writable for `pixels * 4`
+/// bytes, with no overlap. The destination may be uninitialized. Callers
+/// remain responsible for the wl_shm access/SIGBUS guard and range checks.
+pub(super) unsafe fn copy_shm_native_8888(
+    source: *const u8,
+    destination: *mut u8,
+    pixels: usize,
+) {
+    if pixels == 0 {
+        return;
+    }
+    #[cfg(target_endian = "little")]
+    {
+        // SAFETY: raw pointer copy avoids borrowing concurrently writable SHM
+        // as a Rust slice; caller validated non-overlapping `pixels * 4` bytes.
+        unsafe {
+            std::ptr::copy_nonoverlapping(source, destination, pixels * 4);
+        }
+    }
+    #[cfg(target_endian = "big")]
+    {
+        for index in 0..pixels {
+            // SAFETY: one complete 32-bit pixel remains in both buffers.
+            unsafe {
+                let value = source.add(index * 4).cast::<u32>().read_unaligned();
+                let bytes = value.to_le_bytes();
+                std::ptr::copy_nonoverlapping(bytes.as_ptr(), destination.add(index * 4), 4);
+            }
+        }
+    }
+}
 
 /// # Safety
 /// `source` must be readable and `destination` writable for `pixels * 4`
@@ -12,7 +53,10 @@ pub(super) unsafe fn copy_shm_8888(
     mut destination: *mut u8,
     pixels: usize,
     force_opaque: bool,
+    track_transparency: bool,
 ) -> bool {
+    let empty = pixels == 0;
+    let track_alpha = track_transparency && !force_opaque;
     let mut alpha_or = 0u8;
     #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
     let pixels = {
@@ -20,38 +64,68 @@ pub(super) unsafe fn copy_shm_8888(
         use std::arch::aarch64::{
             vdupq_n_u8, vgetq_lane_u8, vld1q_u8, vorrq_u8, vqtbl1q_u8, vst1q_u8,
         };
-        // SAFETY: AArch64 guarantees baseline NEON for this target.
-        let mut all_channels = unsafe { vdupq_n_u8(0) };
         // AArch64's baseline SIMD handles four pixels without alignment
         // requirements. XRGB's undefined alpha byte must become 0xff.
         let shuffle = [2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15];
         let opaque = [0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255];
         // SAFETY: both local arrays contain sixteen initialized bytes.
         let (shuffle, opaque) = unsafe { (vld1q_u8(shuffle.as_ptr()), vld1q_u8(opaque.as_ptr())) };
-        while remaining >= 4 {
-            // SAFETY: four complete pixels remain inside the caller's row.
-            // Unaligned vector accesses are supported; no padding is read.
-            unsafe {
-                let converted = vqtbl1q_u8(vld1q_u8(source), shuffle);
-                let converted = if force_opaque {
-                    vorrq_u8(converted, opaque)
-                } else {
-                    converted
-                };
-                all_channels = vorrq_u8(all_channels, converted);
-                vst1q_u8(destination, converted);
-                source = source.add(16);
-                destination = destination.add(16);
+        if track_alpha {
+            // SAFETY: AArch64 guarantees baseline NEON for this target.
+            let mut all_channels = unsafe { vdupq_n_u8(0) };
+            while remaining >= 4 {
+                // SAFETY: four complete pixels remain inside the caller's row.
+                // Unaligned vector accesses are supported; no padding is read.
+                unsafe {
+                    let converted = vqtbl1q_u8(vld1q_u8(source), shuffle);
+                    all_channels = vorrq_u8(all_channels, converted);
+                    vst1q_u8(destination, converted);
+                    source = source.add(16);
+                    destination = destination.add(16);
+                }
+                remaining -= 4;
             }
-            remaining -= 4;
+            // SAFETY: baseline NEON and compile-time lane indices within 0..16.
+            alpha_or |= unsafe {
+                vgetq_lane_u8::<3>(all_channels)
+                    | vgetq_lane_u8::<7>(all_channels)
+                    | vgetq_lane_u8::<11>(all_channels)
+                    | vgetq_lane_u8::<15>(all_channels)
+            };
+        } else {
+            while remaining >= 8 {
+                // SAFETY: eight complete pixels remain inside the caller's row.
+                unsafe {
+                    let first = vqtbl1q_u8(vld1q_u8(source), shuffle);
+                    let second = vqtbl1q_u8(vld1q_u8(source.add(16)), shuffle);
+                    let (first, second) = if force_opaque {
+                        (vorrq_u8(first, opaque), vorrq_u8(second, opaque))
+                    } else {
+                        (first, second)
+                    };
+                    vst1q_u8(destination, first);
+                    vst1q_u8(destination.add(16), second);
+                    source = source.add(32);
+                    destination = destination.add(32);
+                }
+                remaining -= 8;
+            }
+            while remaining >= 4 {
+                // SAFETY: four complete pixels remain inside the caller's row.
+                unsafe {
+                    let converted = vqtbl1q_u8(vld1q_u8(source), shuffle);
+                    let converted = if force_opaque {
+                        vorrq_u8(converted, opaque)
+                    } else {
+                        converted
+                    };
+                    vst1q_u8(destination, converted);
+                    source = source.add(16);
+                    destination = destination.add(16);
+                }
+                remaining -= 4;
+            }
         }
-        // SAFETY: baseline NEON and compile-time lane indices within 0..16.
-        alpha_or |= unsafe {
-            vgetq_lane_u8::<3>(all_channels)
-                | vgetq_lane_u8::<7>(all_channels)
-                | vgetq_lane_u8::<11>(all_channels)
-                | vgetq_lane_u8::<15>(all_channels)
-        };
         remaining
     };
     #[cfg(target_arch = "x86_64")]
@@ -83,70 +157,191 @@ pub(super) unsafe fn copy_shm_8888(
             let blue = _mm_slli_epi32::<16>(_mm_and_si128(value, low_byte));
             _mm_or_si128(_mm_or_si128(kept, opaque), _mm_or_si128(red, blue))
         };
-        // SAFETY: SSE2 is always available on x86_64.
-        let mut all_channels = unsafe { _mm_setzero_si128() };
-        while remaining >= 8 {
-            // SAFETY: eight complete pixels remain inside the caller's row.
-            // Unaligned loads and stores; no padding is read.
-            unsafe {
-                let first = convert(_mm_loadu_si128(source.cast()));
-                let second = convert(_mm_loadu_si128(source.add(16).cast()));
-                _mm_storeu_si128(destination.cast(), first);
-                _mm_storeu_si128(destination.add(16).cast(), second);
-                all_channels = _mm_or_si128(all_channels, _mm_or_si128(first, second));
-                source = source.add(32);
-                destination = destination.add(32);
+        if track_alpha {
+            // SAFETY: SSE2 is always available on x86_64.
+            let mut all_channels = unsafe { _mm_setzero_si128() };
+            while remaining >= 8 {
+                // SAFETY: eight complete pixels remain inside the caller's row.
+                // Unaligned loads and stores; no padding is read.
+                unsafe {
+                    let first = convert(_mm_loadu_si128(source.cast()));
+                    let second = convert(_mm_loadu_si128(source.add(16).cast()));
+                    _mm_storeu_si128(destination.cast(), first);
+                    _mm_storeu_si128(destination.add(16).cast(), second);
+                    all_channels = _mm_or_si128(all_channels, _mm_or_si128(first, second));
+                    source = source.add(32);
+                    destination = destination.add(32);
+                }
+                remaining -= 8;
             }
-            remaining -= 8;
-        }
-        while remaining >= 4 {
-            // SAFETY: four complete pixels remain inside the caller's row.
-            unsafe {
-                let converted = convert(_mm_loadu_si128(source.cast()));
-                _mm_storeu_si128(destination.cast(), converted);
-                all_channels = _mm_or_si128(all_channels, converted);
-                source = source.add(16);
-                destination = destination.add(16);
+            while remaining >= 4 {
+                // SAFETY: four complete pixels remain inside the caller's row.
+                unsafe {
+                    let converted = convert(_mm_loadu_si128(source.cast()));
+                    _mm_storeu_si128(destination.cast(), converted);
+                    all_channels = _mm_or_si128(all_channels, converted);
+                    source = source.add(16);
+                    destination = destination.add(16);
+                }
+                remaining -= 4;
             }
-            remaining -= 4;
+            // SAFETY: SSE2 is always available on x86_64.
+            let lanes = unsafe {
+                let folded = _mm_or_si128(
+                    all_channels,
+                    _mm_shuffle_epi32::<0b01_00_11_10>(all_channels),
+                );
+                let folded = _mm_or_si128(folded, _mm_shuffle_epi32::<0b10_11_00_01>(folded));
+                _mm_cvtsi128_si32(folded) as u32
+            };
+            alpha_or |= (lanes >> 24) as u8;
+        } else {
+            while remaining >= 8 {
+                // SAFETY: eight complete pixels remain inside the caller's row.
+                // Unaligned loads and stores; no padding is read.
+                unsafe {
+                    let first = convert(_mm_loadu_si128(source.cast()));
+                    let second = convert(_mm_loadu_si128(source.add(16).cast()));
+                    _mm_storeu_si128(destination.cast(), first);
+                    _mm_storeu_si128(destination.add(16).cast(), second);
+                    source = source.add(32);
+                    destination = destination.add(32);
+                }
+                remaining -= 8;
+            }
+            while remaining >= 4 {
+                // SAFETY: four complete pixels remain inside the caller's row.
+                unsafe {
+                    let converted = convert(_mm_loadu_si128(source.cast()));
+                    _mm_storeu_si128(destination.cast(), converted);
+                    source = source.add(16);
+                    destination = destination.add(16);
+                }
+                remaining -= 4;
+            }
         }
-        // SAFETY: SSE2 is always available on x86_64.
-        let lanes = unsafe {
-            let folded = _mm_or_si128(
-                all_channels,
-                _mm_shuffle_epi32::<0b01_00_11_10>(all_channels),
-            );
-            let folded = _mm_or_si128(folded, _mm_shuffle_epi32::<0b10_11_00_01>(folded));
-            _mm_cvtsi128_si32(folded) as u32
-        };
-        alpha_or |= (lanes >> 24) as u8;
         remaining
     };
-    for _ in 0..pixels {
-        // SAFETY: one complete pixel remains. Native-endian loading matches
-        // Wayland's numeric ARGB format on both little- and big-endian hosts.
-        unsafe {
-            let value = source.cast::<u32>().read_unaligned();
-            destination.add(0).write(((value >> 16) & 0xff) as u8);
-            destination.add(1).write(((value >> 8) & 0xff) as u8);
-            destination.add(2).write((value & 0xff) as u8);
-            let alpha = if force_opaque {
-                255
-            } else {
-                (value >> 24) as u8
-            };
-            destination.add(3).write(alpha);
-            alpha_or |= alpha;
-            source = source.add(4);
-            destination = destination.add(4);
+    if track_alpha {
+        for _ in 0..pixels {
+            // SAFETY: one complete pixel remains. Native-endian loading matches
+            // Wayland's numeric ARGB format on both little- and big-endian hosts.
+            unsafe {
+                let value = source.cast::<u32>().read_unaligned();
+                destination.add(0).write(((value >> 16) & 0xff) as u8);
+                destination.add(1).write(((value >> 8) & 0xff) as u8);
+                destination.add(2).write((value & 0xff) as u8);
+                let alpha = (value >> 24) as u8;
+                destination.add(3).write(alpha);
+                alpha_or |= alpha;
+                source = source.add(4);
+                destination = destination.add(4);
+            }
+        }
+    } else {
+        for _ in 0..pixels {
+            // SAFETY: one complete pixel remains. Native-endian loading matches
+            // Wayland's numeric ARGB format on both little- and big-endian hosts.
+            unsafe {
+                let value = source.cast::<u32>().read_unaligned();
+                destination.add(0).write(((value >> 16) & 0xff) as u8);
+                destination.add(1).write(((value >> 8) & 0xff) as u8);
+                destination.add(2).write((value & 0xff) as u8);
+                let alpha = if force_opaque {
+                    255
+                } else {
+                    (value >> 24) as u8
+                };
+                destination.add(3).write(alpha);
+                source = source.add(4);
+                destination = destination.add(4);
+            }
         }
     }
-    alpha_or == 0
+    if !track_transparency {
+        false
+    } else if force_opaque {
+        empty
+    } else {
+        alpha_or == 0
+    }
+}
+
+/// Copy native-endian Wayland ABGR/XBGR8888 into owned RGBA storage.
+///
+/// # Safety
+/// `source` must be readable and `destination` writable for `pixels * 4`
+/// bytes, with no overlap. The destination may be uninitialized. Callers
+/// remain responsible for the wl_shm access/SIGBUS guard and range checks.
+pub(super) unsafe fn copy_shm_rgba8888(
+    mut source: *const u8,
+    mut destination: *mut u8,
+    pixels: usize,
+    force_opaque: bool,
+    track_transparency: bool,
+) -> bool {
+    let empty = pixels == 0;
+    #[cfg(target_endian = "little")]
+    {
+        if !force_opaque && !track_transparency {
+            // SAFETY: on little-endian hosts, ABGR8888 is already RGBA8 in
+            // memory; raw pointer copy avoids borrowing concurrently writable
+            // SHM as a Rust slice.
+            unsafe {
+                std::ptr::copy_nonoverlapping(source, destination, pixels * 4);
+            }
+            return false;
+        }
+    }
+    let track_alpha = track_transparency && !force_opaque;
+    let mut alpha_or = 0u8;
+    if track_alpha {
+        for _ in 0..pixels {
+            // SAFETY: one complete pixel remains. Wayland ABGR8888 stores R in
+            // the low byte and A in the high byte of the native-endian u32.
+            unsafe {
+                let value = source.cast::<u32>().read_unaligned();
+                destination.add(0).write((value & 0xff) as u8);
+                destination.add(1).write(((value >> 8) & 0xff) as u8);
+                destination.add(2).write(((value >> 16) & 0xff) as u8);
+                let alpha = (value >> 24) as u8;
+                destination.add(3).write(alpha);
+                alpha_or |= alpha;
+                source = source.add(4);
+                destination = destination.add(4);
+            }
+        }
+    } else {
+        for _ in 0..pixels {
+            // SAFETY: one complete pixel remains.
+            unsafe {
+                let value = source.cast::<u32>().read_unaligned();
+                destination.add(0).write((value & 0xff) as u8);
+                destination.add(1).write(((value >> 8) & 0xff) as u8);
+                destination.add(2).write(((value >> 16) & 0xff) as u8);
+                let alpha = if force_opaque {
+                    255
+                } else {
+                    (value >> 24) as u8
+                };
+                destination.add(3).write(alpha);
+                source = source.add(4);
+                destination = destination.add(4);
+            }
+        }
+    }
+    if !track_transparency {
+        false
+    } else if force_opaque {
+        empty
+    } else {
+        alpha_or == 0
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::copy_shm_8888;
+    use super::{copy_shm_8888, copy_shm_rgba8888};
 
     #[test]
     fn transparency_summary_uses_alpha_only_and_includes_every_vector_tail() {
@@ -157,15 +352,42 @@ mod tests {
                 rgba[..3].copy_from_slice(&[71, 83, 29]);
             }
             assert!(unsafe {
-                copy_shm_8888(source.as_ptr(), destination.as_mut_ptr(), pixels, false)
+                copy_shm_8888(
+                    source.as_ptr(),
+                    destination.as_mut_ptr(),
+                    pixels,
+                    false,
+                    true,
+                )
             });
             assert!(!unsafe {
-                copy_shm_8888(source.as_ptr(), destination.as_mut_ptr(), pixels, true)
+                copy_shm_8888(
+                    source.as_ptr(),
+                    destination.as_mut_ptr(),
+                    pixels,
+                    false,
+                    false,
+                )
+            });
+            assert!(!unsafe {
+                copy_shm_8888(
+                    source.as_ptr(),
+                    destination.as_mut_ptr(),
+                    pixels,
+                    true,
+                    true,
+                )
             });
             for index in 0..pixels {
                 source[index * 4 + 3] = 1;
                 assert!(!unsafe {
-                    copy_shm_8888(source.as_ptr(), destination.as_mut_ptr(), pixels, false)
+                    copy_shm_8888(
+                        source.as_ptr(),
+                        destination.as_mut_ptr(),
+                        pixels,
+                        false,
+                        true,
+                    )
                 });
                 source[index * 4 + 3] = 0;
             }
@@ -204,12 +426,14 @@ mod tests {
                 let destination_row = destination.add(REGION - pixels * 4);
                 source_row.write_bytes(0xba, pixels * 4);
                 for opaque in [false, true] {
-                    copy_shm_8888(source_row, destination_row, pixels, opaque);
-                    for index in 0..pixels * 4 {
-                        assert_eq!(
-                            destination_row.add(index).read(),
-                            if opaque && index % 4 == 3 { 255 } else { 0xba }
-                        );
+                    for track in [false, true] {
+                        copy_shm_8888(source_row, destination_row, pixels, opaque, track);
+                        for index in 0..pixels * 4 {
+                            assert_eq!(
+                                destination_row.add(index).read(),
+                                if opaque && index % 4 == 3 { 255 } else { 0xba }
+                            );
+                        }
                     }
                 }
             }
@@ -237,37 +461,82 @@ mod tests {
                         ]);
                     }
                     for opaque in [false, true] {
-                        let mut destination = vec![0x5a; destination_alignment + pixels * 4 + 16];
-                        // SAFETY: both row ranges are allocated and do not overlap.
-                        unsafe {
-                            copy_shm_8888(
-                                source.as_ptr().add(source_alignment),
-                                destination.as_mut_ptr().add(destination_alignment),
-                                pixels,
-                                opaque,
-                            );
-                        }
-                        for (index, actual) in destination.iter().enumerate() {
-                            let expected = if index >= destination_alignment
-                                && index < destination_alignment + pixels * 4
-                            {
-                                let offset = index - destination_alignment;
-                                if opaque && offset % 4 == 3 {
-                                    255
+                        for track in [false, true] {
+                            let mut destination =
+                                vec![0x5a; destination_alignment + pixels * 4 + 16];
+                            // SAFETY: both row ranges are allocated and do not overlap.
+                            unsafe {
+                                copy_shm_8888(
+                                    source.as_ptr().add(source_alignment),
+                                    destination.as_mut_ptr().add(destination_alignment),
+                                    pixels,
+                                    opaque,
+                                    track,
+                                );
+                            }
+                            for (index, actual) in destination.iter().enumerate() {
+                                let expected = if index >= destination_alignment
+                                    && index < destination_alignment + pixels * 4
+                                {
+                                    let offset = index - destination_alignment;
+                                    if opaque && offset % 4 == 3 {
+                                        255
+                                    } else {
+                                        expected[offset]
+                                    }
                                 } else {
-                                    expected[offset]
-                                }
-                            } else {
-                                0x5a
-                            };
-                            assert_eq!(
-                                *actual, expected,
-                                "pixels={pixels} src={source_alignment} dst={destination_alignment} opaque={opaque} byte={index}"
-                            );
+                                    0x5a
+                                };
+                                assert_eq!(
+                                    *actual, expected,
+                                    "pixels={pixels} src={source_alignment} dst={destination_alignment} opaque={opaque} track={track} byte={index}"
+                                );
+                            }
                         }
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn rgba8888_copy_preserves_channels_and_tracks_transparency_only_when_requested() {
+        let pixels = 19;
+        let mut source = vec![0u8; pixels * 4];
+        for (index, px) in source.chunks_exact_mut(4).enumerate() {
+            px.copy_from_slice(&[index as u8, (index * 3) as u8, (index * 7) as u8, 0]);
+        }
+        let mut destination = vec![0xffu8; pixels * 4];
+        assert!(!unsafe {
+            copy_shm_rgba8888(
+                source.as_ptr(),
+                destination.as_mut_ptr(),
+                pixels,
+                false,
+                false,
+            )
+        });
+        assert_eq!(destination, source);
+        assert!(unsafe {
+            copy_shm_rgba8888(
+                source.as_ptr(),
+                destination.as_mut_ptr(),
+                pixels,
+                false,
+                true,
+            )
+        });
+        assert!(!unsafe {
+            copy_shm_rgba8888(
+                source.as_ptr(),
+                destination.as_mut_ptr(),
+                pixels,
+                true,
+                true,
+            )
+        });
+        for (index, px) in destination.chunks_exact(4).enumerate() {
+            assert_eq!(px, &[index as u8, (index * 3) as u8, (index * 7) as u8, 255]);
         }
     }
 
@@ -286,6 +555,7 @@ mod tests {
                     source.as_ptr().add(row * stride),
                     destination.as_mut_ptr().add(row * width * 4),
                     width,
+                    false,
                     false,
                 );
             }

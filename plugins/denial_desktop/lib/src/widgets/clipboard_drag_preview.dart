@@ -4,48 +4,34 @@ part of 'clipboard_tray_layer.dart';
 class _ClipboardEntryDragState {
   const _ClipboardEntryDragState({
     required this.entry,
-    required this.position,
     required this.size,
-    required this.anchor,
+    required this.anchorOffset,
   });
 
   final ClipboardHistoryEntry entry;
-  final Offset position;
   final Size size;
-  final Offset anchor;
-
-  _ClipboardEntryDragState copyWith({Offset? position}) {
-    return _ClipboardEntryDragState(
-      entry: entry,
-      position: position ?? this.position,
-      size: size,
-      anchor: anchor,
-    );
-  }
+  final Offset anchorOffset;
 }
 
 class _DraggedClipboardEntry extends StatelessWidget {
-  const _DraggedClipboardEntry({required this.state});
+  const _DraggedClipboardEntry({required this.state, required this.origin});
 
   final _ClipboardEntryDragState state;
+  final ValueListenable<Offset> origin;
 
   @override
   Widget build(BuildContext context) {
-    final origin =
-        state.position -
-        Offset(
-          state.size.width * state.anchor.dx,
-          state.size.height * state.anchor.dy,
-        );
     return Positioned(
       key: const ValueKey<String>('clipboard-drag-preview'),
-      left: origin.dx,
-      top: origin.dy,
+      left: 0,
+      top: 0,
       width: state.size.width,
       height: state.size.height,
-      child: IgnorePointer(
-        child: ExcludeSemantics(
-          child: RepaintBoundary(
+      child: CompositedTranslation(
+        translation: origin,
+        devicePixelRatio: MediaQuery.devicePixelRatioOf(context),
+        child: IgnorePointer(
+          child: ExcludeSemantics(
             child: _ClipboardEntryItem(
               onDelete: () {},
               pinned: state.entry.pinned,

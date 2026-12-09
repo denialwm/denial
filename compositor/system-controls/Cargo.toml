@@ -6,10 +6,8 @@ license = "GPL-3.0-or-later"
 publish = false
 description = "Denial's audio, brightness, session power and idle policy"
 
-[features]
-flutter = ["denial-platform/flutter"]
-
 [dependencies]
+async-channel = "=2.5.0"
 async-io = "=2.6.0"
 denial-core = { path = "../core" }
 denial-platform = { path = "../platform" }

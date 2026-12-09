@@ -122,6 +122,7 @@ impl FlutterRuntime {
             .expect("active runtime")
             .engine()
             .send_platform_message(wire::TO_FLUTTER_CHANNEL, response)?;
+        self.note_shell_hint_monitor(monitor);
         Ok(())
     }
 
@@ -313,6 +314,7 @@ impl FlutterRuntime {
             .wire
             .encode_shell_action(action, monitor_id, workspace_id)?;
         engine.send_platform_message(wire::TO_FLUTTER_CHANNEL, event)?;
+        self.note_shell_hint_monitor(monitor_id);
         Ok(())
     }
 

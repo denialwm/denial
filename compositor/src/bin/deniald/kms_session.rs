@@ -1,4 +1,4 @@
-//! KMS activation, pause/resume recovery, shutdown, and finite scanout holds.
+//! KMS activation, pause/resume recovery, and shutdown.
 
 use super::*;
 
@@ -17,26 +17,10 @@ impl std::fmt::Display for KmsResumeError {
 
 impl Error for KmsResumeError {}
 
-pub(super) trait ScanoutFramebufferSource {
-    fn plane_state(&self, scanout: &Scanout) -> Result<PlaneState<'static>, Box<dyn Error>>;
-}
-
-impl ScanoutFramebufferSource for framebuffer::Handle {
-    fn plane_state(&self, scanout: &Scanout) -> Result<PlaneState<'static>, Box<dyn Error>> {
-        Ok(plane_state(scanout, *self))
-    }
-}
-
-impl ScanoutFramebufferSource for RenderSwapchains {
-    fn plane_state(&self, scanout: &Scanout) -> Result<PlaneState<'static>, Box<dyn Error>> {
-        current_scanout_state(scanout, self).map(|(_, state)| state)
-    }
-}
-
 pub(super) fn service_session_lifecycle(
     drm: &mut DrmDevice,
     scanouts: &[Scanout],
-    framebuffers: &dyn ScanoutFramebufferSource,
+    swapchain: &RenderSwapchains,
     event_loop: &mut EventLoop<'_, RuntimeState>,
     events: &mut RuntimeState,
     inactive_deadline: Option<Instant>,
@@ -86,7 +70,7 @@ pub(super) fn service_session_lifecycle(
         rebase_kms_scanouts(
             drm,
             scanouts,
-            framebuffers,
+            swapchain,
             events,
             "libseat reactivated the KMS session",
         )
@@ -100,7 +84,7 @@ pub(super) fn service_session_lifecycle(
 pub(super) fn rebase_kms_scanouts(
     drm: &mut DrmDevice,
     scanouts: &[Scanout],
-    framebuffers: &dyn ScanoutFramebufferSource,
+    swapchain: &RenderSwapchains,
     events: &mut RuntimeState,
     reason: &'static str,
 ) -> Result<(), Box<dyn Error>> {
@@ -108,9 +92,10 @@ pub(super) fn rebase_kms_scanouts(
         return Err("cannot rebase scanouts while the DRM device is inactive".into());
     }
     for scanout in scanouts.iter().filter(|scanout| scanout.powered) {
+        let (_, state) = current_scanout_state(scanout, swapchain)?;
         scanout
             .surface
-            .test_state([framebuffers.plane_state(scanout)?], true)
+            .test_state([state], true)
             .map_err(|error| format!("{} resume TEST_ONLY failed: {error}", scanout.output.name))?;
     }
     for scanout in scanouts.iter().filter(|scanout| scanout.powered) {
@@ -118,9 +103,8 @@ pub(super) fn rebase_kms_scanouts(
         // vblank event: it would be indistinguishable from the next real
         // page-flip event after `pending` is repopulated and could make that
         // later frame appear complete before KMS actually scans it out.
-        scanout
-            .surface
-            .commit([framebuffers.plane_state(scanout)?], false)?;
+        let (_, state) = current_scanout_state(scanout, swapchain)?;
+        scanout.surface.commit([state], false)?;
     }
     events.pending.clear();
     events.completed_page_flips.clear();
@@ -129,7 +113,6 @@ pub(super) fn rebase_kms_scanouts(
     // interprets any later page-flip event using its pre-pause ownership.
     events.scanout_rebased = true;
     // Another DRM master may have changed the planes' color pipelines.
-    #[cfg(feature = "flutter")]
     plane_color::invalidate();
     events.topology_dirty = true;
     info!(
@@ -140,7 +123,6 @@ pub(super) fn rebase_kms_scanouts(
     Ok(())
 }
 
-#[cfg(feature = "flutter")]
 pub(super) fn recover_stalled_kms_presentation(
     drm: &mut DrmDevice,
     event_loop: &mut EventLoop<'_, RuntimeState>,
@@ -216,43 +198,4 @@ pub(super) fn log_shutdown(reason: ShutdownReason) {
         reason = reason.description(),
         "graceful compositor shutdown requested"
     );
-}
-
-pub(super) fn hold_static_scanout(
-    drm: &mut DrmDevice,
-    scanouts: &[Scanout],
-    framebuffer: framebuffer::Handle,
-    duration: Duration,
-    event_loop: &mut EventLoop<'_, RuntimeState>,
-) -> Result<framebuffer::Handle, Box<dyn Error>> {
-    let deadline = Instant::now()
-        .checked_add(duration)
-        .ok_or("KMS hold duration exceeds the monotonic clock range")?;
-    let mut events = RuntimeState::default();
-
-    loop {
-        service_session_lifecycle(
-            drm,
-            scanouts,
-            &framebuffer,
-            event_loop,
-            &mut events,
-            Some(deadline),
-        )?;
-        if let Some(reason) = events.lifecycle.shutdown_reason() {
-            log_shutdown(reason);
-            break;
-        }
-        if events.device_removed {
-            return Err("the active DRM device was removed during the KMS hold".into());
-        }
-
-        let now = Instant::now();
-        if now >= deadline {
-            break;
-        }
-        event_loop.dispatch(deadline.saturating_duration_since(now), &mut events)?;
-    }
-
-    Ok(framebuffer)
 }

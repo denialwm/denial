@@ -254,11 +254,10 @@ impl Session<'_, '_> {
             topology: self.topology,
             outputs,
             configuration: &self.output_configuration,
-            frame_number: self.raster_frames,
             event_loop: self.event_loop,
             events: &mut self.events,
-            flutter: Some(&mut *self.flutter),
-            flutter_launcher: Some(&mut *self.flutter_launcher),
+            flutter: &mut *self.flutter,
+            flutter_launcher: &mut *self.flutter_launcher,
         });
         if let Err(error) = topology_apply {
             if kms_reconfigure_requested
@@ -267,6 +266,7 @@ impl Session<'_, '_> {
             {
                 // The rollback kept the old pools; build them again in SDR.
                 warn!(%error, "could not show HDR; returning every display to SDR");
+                self.replace_frame_schedulers()?;
                 self.events.kms_reconfigure_requested = true;
                 self.events.topology_dirty = true;
                 return Ok(());
@@ -285,9 +285,21 @@ impl Session<'_, '_> {
                     .dispatch(KMS_PRESENTATION_RECOVERY_RETRY, &mut self.events)?;
                 return Ok(());
             }
+            if self.flutter.is_running() {
+                // Rollback retained or restarted Flutter on the previous pools;
+                // rebuild the schedulers for that retained topology and keep
+                // the session alive instead of aborting on a rejected hotplug.
+                error!(
+                    %error,
+                    "DRM topology reconfiguration failed and rolled back; retaining the previous display state"
+                );
+                self.events.output_control_dirty = true;
+                self.replace_frame_schedulers()?;
+                return Ok(());
+            }
             return Err(error);
         }
-        self.replace_frame_schedulers("output scheduler has no physical output pools")?;
+        self.replace_frame_schedulers()?;
         if self.events.flutter_reload_requested {
             self.events.flutter_reload_requested = false;
             info!(
@@ -329,7 +341,7 @@ impl Session<'_, '_> {
         self.events.flutter_reload_requested = false;
         match reload {
             FlutterReloadOutcome::Replaced | FlutterReloadOutcome::RolledBack => {
-                self.replace_frame_schedulers("output scheduler has no physical output pools")?;
+                self.replace_frame_schedulers()?;
                 info!(
                     generation = self.flutter_launcher.generation,
                     "refreshed Flutter bundle without restarting the compositor session"
@@ -363,9 +375,7 @@ impl Session<'_, '_> {
         let snapshot = topology.snapshot();
         let atlas = AtlasPlan::for_snapshot(&snapshot)
             .ok_or("current topology produced no atlas during Flutter bundle refresh")?;
-        let output_swapchains = swapchain
-            .outputs()
-            .ok_or("Flutter bundle refresh has no physical output pools")?;
+        let output_swapchains = swapchain.outputs();
         // Validate every replacement context and FBO while the active runtime and
         // its imports remain alive. Some EGL drivers cannot reliably tear down an
         // engine and then immediately reimport the same DMA-BUF pool; a failed
@@ -427,6 +437,9 @@ impl Session<'_, '_> {
                 Some(prepared),
             )?;
             events.install_workspace_snapshot(&mut runtime)?;
+            if events.secure_session_locked() {
+                runtime.prepare_locked_wake()?;
+            }
             Ok(runtime)
         };
         // A shell that cannot start leaves Denial with nothing to show. Start

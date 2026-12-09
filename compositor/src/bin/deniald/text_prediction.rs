@@ -1,7 +1,9 @@
 //! Word suggestions for the software keyboard.
 //!
 //! A helper thread owns the predictor, so loading the word lists and walking
-//! the trie never delay a frame. The keyboard asks again on every key; only
+//! the trie never delay a frame. The thread starts lazily on the first
+//! request so boot and desktop sessions that never open the software keyboard
+//! keep no idle predictor thread. The keyboard asks again on every key; only
 //! the newest question waits, older ones are dropped unanswered.
 //!
 //! English is built in. Another language is on when its word list is
@@ -38,39 +40,79 @@ struct Inbox {
 
 type Shared = Arc<(Mutex<Inbox>, Condvar)>;
 
+enum WorkerState {
+    NotStarted(Sender<TextPrediction>),
+    Running(JoinHandle<()>),
+    Stopped,
+}
+
 pub(super) struct TextPredictionService {
     inbox: Shared,
-    worker: Option<JoinHandle<()>>,
+    worker: Mutex<WorkerState>,
 }
 
 impl TextPredictionService {
     pub(super) fn start() -> Result<(Self, Channel<TextPrediction>), std::io::Error> {
         let (answers, source) = channel();
         let inbox = Shared::default();
-        let worker_inbox = inbox.clone();
-        let worker = thread::Builder::new()
-            .name("denial-predict".to_owned())
-            .spawn(move || {
-                crate::cpu_scheduling::normalize_current_worker("text-prediction");
-                serve(&worker_inbox, &answers);
-            })?;
         Ok((
             Self {
                 inbox,
-                worker: Some(worker),
+                worker: Mutex::new(WorkerState::NotStarted(answers)),
             },
             source,
         ))
     }
 
-    /// Replaces any question still waiting.
+    /// Replaces any question still waiting and starts the worker on first use.
     pub(super) fn ask(&self, request: TextPredictionRequest) {
         let (inbox, wake) = &*self.inbox;
         inbox
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .request = Some(request);
+        self.ensure_worker_started();
         wake.notify_one();
+    }
+
+    fn ensure_worker_started(&self) {
+        let mut worker = self
+            .worker
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if !matches!(*worker, WorkerState::NotStarted(_)) {
+            return;
+        }
+        let WorkerState::NotStarted(answers) =
+            std::mem::replace(&mut *worker, WorkerState::Stopped)
+        else {
+            return;
+        };
+        let worker_inbox = self.inbox.clone();
+        match thread::Builder::new()
+            .name("denial-predict".to_owned())
+            .spawn(move || {
+                crate::cpu_scheduling::normalize_current_worker("text-prediction");
+                serve(&worker_inbox, &answers);
+            }) {
+            Ok(handle) => {
+                *worker = WorkerState::Running(handle);
+            }
+            Err(error) => {
+                warn!(%error, "could not start the keyboard word suggestions");
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn is_worker_running(&self) -> bool {
+        matches!(
+            *self
+                .worker
+                .lock()
+                .unwrap_or_else(|error| error.into_inner()),
+            WorkerState::Running(_)
+        )
     }
 }
 
@@ -82,30 +124,26 @@ impl Drop for TextPredictionService {
             .unwrap_or_else(|error| error.into_inner())
             .closed = true;
         wake.notify_one();
-        if let Some(worker) = self.worker.take() {
+        let worker = match std::mem::replace(
+            self.worker
+                .get_mut()
+                .unwrap_or_else(|error| error.into_inner()),
+            WorkerState::Stopped,
+        ) {
+            WorkerState::Running(handle) => Some(handle),
+            WorkerState::NotStarted(_) | WorkerState::Stopped => None,
+        };
+        if let Some(worker) = worker {
             let _ = worker.join();
         }
     }
 }
 
 fn serve(inbox: &Shared, answers: &Sender<TextPrediction>) {
-    let started = Instant::now();
-    let (predictor, languages) = match load() {
-        Ok(loaded) => loaded,
-        Err(error) => {
-            warn!(%error, "the keyboard has no word suggestions");
-            return;
-        }
-    };
-    info!(
-        languages = ?languages,
-        words = predictor.lexicon.len(),
-        elapsed_ms = started.elapsed().as_millis() as u64,
-        "keyboard word suggestions ready"
-    );
     let (inbox, wake) = &**inbox;
+    let mut loaded: Option<(Predictor, Vec<String>)> = None;
     loop {
-        let request = {
+        let mut request = {
             let mut guard = inbox.lock().unwrap_or_else(|error| error.into_inner());
             loop {
                 if guard.closed {
@@ -117,8 +155,36 @@ fn serve(inbox: &Shared, answers: &Sender<TextPrediction>) {
                 guard = wake.wait(guard).unwrap_or_else(|error| error.into_inner());
             }
         };
+        let (predictor, languages) = match loaded.as_ref() {
+            Some(ready) => ready,
+            None => {
+                let started = Instant::now();
+                let ready = match load() {
+                    Ok(ready) => ready,
+                    Err(error) => {
+                        warn!(%error, "the keyboard has no word suggestions");
+                        return;
+                    }
+                };
+                info!(
+                    languages = ?ready.1,
+                    words = ready.0.lexicon.len(),
+                    elapsed_ms = started.elapsed().as_millis() as u64,
+                    "keyboard word suggestions ready"
+                );
+                let mut guard = inbox.lock().unwrap_or_else(|error| error.into_inner());
+                if guard.closed {
+                    return;
+                }
+                if let Some(newer) = guard.request.take() {
+                    request = newer;
+                }
+                drop(guard);
+                loaded.insert(ready)
+            }
+        };
         if answers
-            .send(answer(&predictor, &languages, request))
+            .send(answer(predictor, languages, request))
             .is_err()
         {
             return;
@@ -286,5 +352,53 @@ mod tests {
         assert_eq!(prediction.serial, 3);
         assert_eq!(prediction.correction.as_deref(), Some("because"));
         assert_eq!(prediction.languages, ["en"]);
+    }
+
+    #[test]
+    fn shutdown_before_first_request_exits_cleanly() {
+        let (service, _source) = TextPredictionService::start().unwrap();
+        assert!(!service.is_worker_running());
+        drop(service);
+    }
+
+    #[test]
+    fn first_request_spawns_worker_lazily_and_answers() {
+        use std::time::Duration;
+
+        use smithay::reexports::calloop::EventLoop;
+        use smithay::reexports::calloop::channel::Event as ChannelEvent;
+
+        let (service, source) = TextPredictionService::start().unwrap();
+        assert!(!service.is_worker_running());
+
+        let mut event_loop: EventLoop<'_, Option<TextPrediction>> = EventLoop::try_new().unwrap();
+        event_loop
+            .handle()
+            .insert_source(source, |event, _, received| {
+                if let ChannelEvent::Msg(prediction) = event {
+                    *received = Some(prediction);
+                }
+            })
+            .unwrap();
+
+        service.ask(TextPredictionRequest {
+            serial: 7,
+            word: "becuase".into(),
+            touches: Vec::new(),
+            manual_capital: false,
+        });
+        assert!(service.is_worker_running());
+
+        let mut received = None;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while received.is_none() && Instant::now() < deadline {
+            event_loop
+                .dispatch(Duration::from_millis(50), &mut received)
+                .unwrap();
+        }
+        let prediction = received.expect("lazy text prediction worker should answer first request");
+        assert_eq!(prediction.serial, 7);
+        assert_eq!(prediction.correction.as_deref(), Some("because"));
+        drop(service);
     }
 }

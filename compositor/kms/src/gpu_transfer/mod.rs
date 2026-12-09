@@ -19,7 +19,7 @@ use std::{
     panic::{AssertUnwindSafe, catch_unwind},
     rc::Rc,
     sync::{
-        Arc, Weak,
+        Arc, Mutex, OnceLock, Weak,
         atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::{self, Receiver, SyncSender},
     },
@@ -59,10 +59,21 @@ fn micros(start: Instant) -> f64 {
 
 type Completion = Box<dyn FnOnce(Result<OwnedFd>) + Send>;
 
-pub struct TransferDevice {
+struct ActiveWorker {
     jobs: SyncSender<Command>,
     render_formats: FormatSet,
     texture_formats: FormatSet,
+}
+
+struct LazyWorkerConfig {
+    source_fd: DrmDeviceFd,
+    destination_fd: DrmDeviceFd,
+    reject_direct: bool,
+}
+
+pub struct TransferDevice {
+    config: Mutex<Option<LazyWorkerConfig>>,
+    worker: OnceLock<Result<ActiveWorker>>,
     healthy: Arc<AtomicBool>,
     next_id: AtomicU64,
 }
@@ -104,15 +115,60 @@ impl TransferDevice {
     }
 
     // Fault injection is private to the offscreen harness; normal sessions always probe.
+    // The destination worker thread and its GBM/EGL/Vulkan contexts start lazily on the
+    // first transfer query or preparation so direct-scanout sessions pay zero startup cost.
     fn new_with_direct_rejection(
         source_fd: DrmDeviceFd,
         destination_fd: DrmDeviceFd,
         reject_direct: bool,
     ) -> Result<Arc<Self>> {
+        Ok(Arc::new(Self {
+            config: Mutex::new(Some(LazyWorkerConfig {
+                source_fd,
+                destination_fd,
+                reject_direct,
+            })),
+            worker: OnceLock::new(),
+            healthy: Arc::new(AtomicBool::new(true)),
+            next_id: AtomicU64::new(1),
+        }))
+    }
+
+    fn ensure_worker(&self) -> Result<&ActiveWorker> {
+        let result = self.worker.get_or_init(|| {
+            let Some(config) = self
+                .config
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .take()
+            else {
+                return Err("GPU transfer worker configuration missing".into());
+            };
+            let spawned = Self::spawn_worker(
+                config.source_fd,
+                config.destination_fd,
+                config.reject_direct,
+                self.healthy.clone(),
+            );
+            if spawned.is_err() {
+                self.healthy.store(false, Ordering::Release);
+            }
+            spawned
+        });
+        match result {
+            Ok(worker) => Ok(worker),
+            Err(error) => Err(error.clone()),
+        }
+    }
+
+    fn spawn_worker(
+        source_fd: DrmDeviceFd,
+        destination_fd: DrmDeviceFd,
+        reject_direct: bool,
+        worker_health: Arc<AtomicBool>,
+    ) -> Result<ActiveWorker> {
         let (jobs, receiver) = mpsc::sync_channel(QUEUE_DEPTH);
         let (ready, initialized) = mpsc::sync_channel(1);
-        let healthy = Arc::new(AtomicBool::new(true));
-        let worker_health = healthy.clone();
         // All device/context state is constructed, used and destroyed on this thread.
         // Dropping the last sender lets it drain accepted jobs; no event/raster
         // thread joins it or waits for GPU work during plan destruction.
@@ -180,21 +236,39 @@ impl TransferDevice {
         let (render_formats, texture_formats) = initialized
             .recv_timeout(CONTROL_TIMEOUT)
             .map_err(|error| format!("initialize destination transfer worker: {error}"))??;
-        Ok(Arc::new(Self {
+        Ok(ActiveWorker {
             jobs,
             render_formats,
             texture_formats,
-            healthy,
-            next_id: AtomicU64::new(1),
-        }))
+        })
+    }
+
+    /// Returns destination render formats only if the transfer worker has already
+    /// been initialized, without spawning it.
+    pub fn started_render_formats(&self) -> Option<&FormatSet> {
+        self.worker
+            .get()
+            .and_then(|result| result.as_ref().ok())
+            .map(|worker| &worker.render_formats)
     }
 
     pub fn render_formats(&self) -> &FormatSet {
-        &self.render_formats
+        static EMPTY: OnceLock<FormatSet> = OnceLock::new();
+        match self.ensure_worker() {
+            Ok(worker) => &worker.render_formats,
+            Err(error) => {
+                tracing::warn!(%error, "GPU transfer destination formats unavailable");
+                EMPTY.get_or_init(FormatSet::default)
+            }
+        }
     }
 
     pub fn direct_source_modifiers(&self, fourcc: Fourcc) -> Vec<Modifier> {
-        self.texture_formats
+        let Ok(worker) = self.ensure_worker() else {
+            return Vec::new();
+        };
+        worker
+            .texture_formats
             .iter()
             .filter(|format| format.code == fourcc)
             .map(|format| format.modifier)
@@ -206,8 +280,11 @@ impl TransferDevice {
         if !self.healthy.load(Ordering::Acquire) {
             return Vec::new();
         }
+        let Ok(worker) = self.ensure_worker() else {
+            return Vec::new();
+        };
         let (reply, result) = mpsc::sync_channel(1);
-        if self
+        if worker
             .jobs
             .try_send(Command::Modifiers(fourcc, width, height, reply))
             .is_err()
@@ -228,6 +305,7 @@ impl TransferDevice {
             return Err("GPU transfer route is poisoned".into());
         }
         validate_layouts(&source, bridge.as_ref(), &scanout)?;
+        let worker = self.ensure_worker()?;
         let lease = Arc::new(Lease {
             source,
             bridge,
@@ -237,7 +315,8 @@ impl TransferDevice {
         let alive = Arc::new(());
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (reply, result) = mpsc::sync_channel(1);
-        self.jobs
+        worker
+            .jobs
             .try_send(Command::Prepare(
                 id,
                 lease.clone(),
@@ -292,7 +371,12 @@ impl TransferTarget {
             area,
             callback,
         };
-        if let Err(error) = self.device.jobs.try_send(job) {
+        let Some(Ok(worker)) = self.device.worker.get() else {
+            self.lease.pending.store(false, Ordering::Release);
+            self.retain_rejected_producer();
+            return Err("GPU transfer worker is unavailable".into());
+        };
+        if let Err(error) = worker.jobs.try_send(job) {
             self.lease.pending.store(false, Ordering::Release);
             self.retain_rejected_producer();
             return Err(format!("queue GPU transfer: {error}"));
@@ -967,6 +1051,7 @@ impl GpuTarget {
         if let Some(timer) = timer {
             timer.end();
         }
+        #[cfg(debug_assertions)]
         check_gl(gl, "destination bridge sampling draw")?;
         let fence = EGLFence::create(&destination.display)
             .map_err(|error| format!("destination draw fence: {error}"))?;
@@ -981,6 +1066,12 @@ impl GpuTarget {
             timing.gl_draw_us = micros(start);
         }
         let wait_start = timing.as_ref().map(|_| Instant::now());
+        // Keep the worker-side completion wait: destination GLES still samples
+        // `source`/`bridge` until this fence signals, while `Worker::prepare`
+        // drops `native` immediately, `Worker::run` releases `retained` and can
+        // retire `GpuTarget`/`ImageTexture` on the next command, `VulkanTransfer`
+        // requires prior destination reads to finish before re-acquiring `bridge`,
+        // and `GlTimer::read` requires draw completion.
         if !fence
             .client_wait(Some(COMPLETION_TIMEOUT), false)
             .map_err(|error| format!("destination draw completion: {error}"))?
@@ -1239,12 +1330,26 @@ mod tests {
     }
 
     #[test]
+    fn lazy_device_does_not_spawn_worker_on_creation() {
+        let (src_read, _src_write) = pipe();
+        let (dst_read, _dst_write) = pipe();
+        let source_fd = DrmDeviceFd::new(smithay::utils::DeviceFd::from(src_read));
+        let destination_fd = DrmDeviceFd::new(smithay::utils::DeviceFd::from(dst_read));
+        let device = TransferDevice::new(source_fd, destination_fd).unwrap();
+        assert!(device.started_render_formats().is_none());
+        assert!(device.worker.get().is_none());
+    }
+
+    #[test]
     fn queued_job_pins_plan_until_consumed() {
         let (jobs, receiver) = mpsc::sync_channel(1);
         let device = Arc::new(TransferDevice {
-            jobs,
-            render_formats: FormatSet::default(),
-            texture_formats: FormatSet::default(),
+            config: Mutex::new(None),
+            worker: OnceLock::from(Ok(ActiveWorker {
+                jobs,
+                render_formats: FormatSet::default(),
+                texture_formats: FormatSet::default(),
+            })),
             healthy: Arc::new(AtomicBool::new(true)),
             next_id: AtomicU64::new(1),
         });
@@ -1275,9 +1380,12 @@ mod tests {
                 .is_ok()
         );
         let device = Arc::new(TransferDevice {
-            jobs,
-            render_formats: FormatSet::default(),
-            texture_formats: FormatSet::default(),
+            config: Mutex::new(None),
+            worker: OnceLock::from(Ok(ActiveWorker {
+                jobs,
+                render_formats: FormatSet::default(),
+                texture_formats: FormatSet::default(),
+            })),
             healthy: Arc::new(AtomicBool::new(true)),
             next_id: AtomicU64::new(1),
         });
