@@ -300,6 +300,227 @@ pub enum SubmitOutcome {
     Unchanged,
 }
 
+/// Outcome of [`SceneComposer::replay_retained`].
+pub enum ReplayOutcome {
+    /// The retained scene was re-resolved with fresh client buffer(s) and
+    /// submitted natively in Vulkan without waking Flutter.
+    Submitted {
+        submitted: Submitted,
+        clients: Vec<SampledClient>,
+        frame_damage: Vec<sys::FlutterRect>,
+        buffer_damage: Vec<sys::FlutterRect>,
+        shows_cursor: bool,
+    },
+    /// Every tracked client buffer matched the previously presented scene and
+    /// no fresh frosts were required (`must_present` was false).
+    Unchanged { clients: Vec<SampledClient> },
+    /// No compatible retained scene exists (missing, invalidated, client
+    /// geometry/grade/type changed, or a GLES wait is owed). Caller falls back
+    /// to Flutter.
+    Fallback,
+}
+
+/// Per-client-draw metadata captured during `stage` so eligible composed
+/// frames can be retained and replayed without waking Flutter when only client
+/// buffers update.
+#[derive(Clone)]
+struct TrackedClientSpec {
+    scene_texture_id: i64,
+    sampled_texture_id: i64,
+    bounds: Rect,
+    target_bounds: [i32; 4],
+    draw_index: u32,
+    image_ptr: usize,
+    size: (u32, u32),
+    placement: Placement,
+    opaque: bool,
+    ycbcr: bool,
+    grade: record::ClientGrade,
+    look: Option<Weak<Lut>>,
+    generation: u64,
+    backing: Backing,
+}
+
+#[derive(Clone)]
+struct RetainedClient {
+    scene_texture_id: i64,
+    sampled_texture_id: i64,
+    bounds: Rect,
+    target_bounds: [i32; 4],
+    visible: bool,
+    size: (u32, u32),
+    placement: Placement,
+    opaque: bool,
+    ycbcr: bool,
+    grade: record::ClientGrade,
+    look: Option<Weak<Lut>>,
+    last_generation: u64,
+    last_backing: Backing,
+}
+
+impl RetainedClient {
+    fn tracks_texture(&self, texture_id: i64) -> bool {
+        self.scene_texture_id == texture_id
+            || self.sampled_texture_id == texture_id
+            || crate::native_window::surface_texture(self.scene_texture_id) == texture_id
+    }
+}
+
+#[derive(Clone, Copy)]
+enum RetainedStepBinding {
+    Batch { step_idx: usize, client_idx: usize },
+    Window { step_idx: usize, client_idx: usize },
+}
+
+/// Snapshot of a pure-Vulkan composed `Staged` scene taken before per-submit
+/// frost resolution and post-frost culling mutate it.
+///
+/// Holds Stagecraft-owned slice `Arc<Image>`s (immutable once rendered by
+/// Impeller) and zero client buffers, zero client `Arc<Image>`s, zero app LUT
+/// `Arc<Image>`s, and zero borrowed Impeller `DirectImage`s.
+struct RetainedScene {
+    id: u64,
+    view_id: i64,
+    size: (u32, u32),
+    output_from_scene: Matrix3,
+    scene_revision: u64,
+    draws: Vec<Draw>,
+    glasses: Vec<Glass>,
+    clips: Vec<ClipRecord>,
+    edges: Vec<[f32; 4]>,
+    shapes: Vec<record::Shape>,
+    grad_stops: Vec<record::GradStop>,
+    grades: Vec<record::ColorGrade>,
+    direct_ndc: [[f32; 4]; 2],
+    steps: Vec<Step>,
+    engine_tokens: Vec<Option<i64>>,
+    backdrop_groups: Vec<Option<i64>>,
+    outputs: Vec<[i32; 4]>,
+    slices: Vec<SliceKey>,
+    shown_textures: Vec<i64>,
+    hidden_textures: Vec<i64>,
+    clients: Vec<RetainedClient>,
+    step_bindings: Vec<RetainedStepBinding>,
+}
+
+impl RetainedScene {
+    /// Checks whether `staged` satisfies the structural invariants required
+    /// for safe zero-Flutter scene retention.
+    fn is_eligible(staged: &Staged) -> bool {
+        staged.direct.is_none()
+            && staged.scene_revision & ENGINE_COMPOSED == 0
+            && staged.converted == 0
+            && staged.merges.is_empty()
+            && staged.merged_windows.is_empty()
+            && staged.layered == 0
+            && staged.omitted.is_empty()
+            && staged.credits.is_empty()
+            && !staged.has_missing_client
+            && staged.tex_quads.is_empty()
+            && !staged
+                .steps
+                .iter()
+                .any(|step| matches!(step, Step::TexQuads { .. }))
+            && !staged.clients.is_empty()
+            && !staged.tracked_clients.is_empty()
+    }
+
+    fn tracks_texture(&self, texture_id: i64) -> bool {
+        self.clients
+            .iter()
+            .any(|client| client.tracks_texture(texture_id))
+    }
+
+    fn tracks_all_textures(&self, dirty_textures: &[i64]) -> bool {
+        !dirty_textures.is_empty()
+            && dirty_textures
+                .iter()
+                .all(|&texture_id| self.tracks_texture(texture_id))
+    }
+
+    /// Populates `out` with a fresh mutable copy of this retained scene ready
+    /// for client image injection, frost resolution, and submission.
+    fn populate_staged(&self, out: &mut Staged) {
+        out.clear();
+        out.view_id = self.view_id;
+        out.output_from_scene = self.output_from_scene;
+        out.scene_revision = self.scene_revision;
+        out.draws.extend_from_slice(&self.draws);
+        out.glasses.extend_from_slice(&self.glasses);
+        out.clips.extend_from_slice(&self.clips);
+        out.edges.extend_from_slice(&self.edges);
+        out.shapes.extend_from_slice(&self.shapes);
+        out.grad_stops.extend_from_slice(&self.grad_stops);
+        out.grades.extend_from_slice(&self.grades);
+        out.direct_ndc = self.direct_ndc;
+        out.steps.extend(self.steps.iter().map(clone_step));
+        // Clear engine backdrop tokens on replay so `resolve_frosts` hashes
+        // steps below each material and reacts to updated client damage.
+        out.backdrop_tokens.resize(self.glasses.len(), None);
+        out.engine_tokens.extend_from_slice(&self.engine_tokens);
+        out.backdrop_groups.extend_from_slice(&self.backdrop_groups);
+        out.outputs.extend_from_slice(&self.outputs);
+        out.slices.extend_from_slice(&self.slices);
+        out.shown_textures.extend_from_slice(&self.shown_textures);
+        out.hidden_textures.extend_from_slice(&self.hidden_textures);
+    }
+}
+
+fn clone_step(step: &Step) -> Step {
+    match step {
+        Step::Draws(batch) => Step::Draws(Batch {
+            image: Arc::clone(&batch.image),
+            look: Arc::clone(&batch.look),
+            nearest: batch.nearest,
+            first: batch.first,
+            count: batch.count,
+            content: batch.content,
+            damage_tracked: batch.damage_tracked,
+            layers: batch.layers.clone(),
+        }),
+        Step::Material(material) => Step::Material(MaterialStep {
+            record: material.record,
+            plan: material.plan,
+            frost: None,
+            fresh: false,
+            below: 0,
+            made: 0,
+            window: material.window.as_ref().map(|window| WindowDraw {
+                draw: window.draw,
+                image: Arc::clone(&window.image),
+                look: Arc::clone(&window.look),
+                nearest: window.nearest,
+                content: window.content,
+                layers: window.layers.clone(),
+                opaque_surface: window.opaque_surface,
+            }),
+            frozen: material
+                .frozen
+                .as_ref()
+                .map(|(image, content)| (Arc::clone(image), *content)),
+            shared_with_leader: None,
+            visible: Vec::new(),
+        }),
+        Step::Shapes { first, count } => Step::Shapes {
+            first: *first,
+            count: *count,
+        },
+        Step::TexQuads {
+            image,
+            nearest,
+            first,
+            count,
+            content,
+        } => Step::TexQuads {
+            image: Arc::clone(image),
+            nearest: *nearest,
+            first: *first,
+            count: *count,
+            content: *content,
+        },
+    }
+}
+
 /// The scene rectangle holding target pixels `rect`.
 fn scene_rect(output_from_scene: &Matrix3, rect: [i32; 4]) -> Option<sys::FlutterRect> {
     let [left, top, right, bottom] =
@@ -421,6 +642,11 @@ pub struct Staged {
     /// The frame goes direct (`plane_candidates`): the composer draws only
     /// its overlay region.
     direct: Option<plane_candidates::Direct>,
+    /// True if any `SceneEntry::Texture` or `SceneEntry::Window` resolved to
+    /// `Client::Missing`, which disqualifies scene retention.
+    has_missing_client: bool,
+    /// Per-client-draw specs recorded during `stage` for scene retention.
+    tracked_clients: Vec<TrackedClientSpec>,
 }
 
 impl Staged {
@@ -472,6 +698,8 @@ impl Staged {
             hidden_textures,
             full_cover,
             direct,
+            has_missing_client,
+            tracked_clients,
         } = self;
         *view_id = 0;
         *output_from_scene = Matrix3::default();
@@ -517,6 +745,8 @@ impl Staged {
         hidden_textures.clear();
         *full_cover = None;
         *direct = None;
+        *has_missing_client = false;
+        tracked_clients.clear();
     }
 
     /// Populates `flat_covers` once per glass record if not already computed.
@@ -788,9 +1018,18 @@ struct State {
     tally: Tally,
     /// Diagnostic: the last `Staged::full_cover` logged, by view.
     full_covers: HashMap<i64, Option<Option<&'static str>>>,
+    /// Retained pure-Vulkan composed scenes by view, replayed directly when
+    /// only client buffers update and the shell UI is unchanged.
+    retained: HashMap<i64, RetainedScene>,
+    next_retained_id: u64,
 }
 
 impl State {
+    fn next_retained_id(&mut self) -> u64 {
+        self.next_retained_id = self.next_retained_id.wrapping_add(1).max(1);
+        self.next_retained_id
+    }
+
     /// `view_id` showed a frame the composer did not draw.
     fn unaccount(&mut self, view_id: i64) {
         crate::client_visibility::forget(view_id);
@@ -805,6 +1044,7 @@ impl State {
     /// in the images they have: a direct frame with glass above its video
     /// makes them every frame.
     fn partly_drawn(&mut self, view_id: i64) {
+        self.retained.remove(&view_id);
         for (_, cached) in self
             .frosts
             .iter_mut()
@@ -951,6 +1191,9 @@ struct Tally {
     /// freshly allocated.
     slices_pooled: u64,
     slices_allocated: u64,
+    /// Composed frames replayed directly from a retained Stagecraft scene
+    /// without waking Flutter.
+    retained_replays: u64,
 }
 
 impl Tally {
@@ -1077,6 +1320,7 @@ impl Tally {
             slices_rewritten = self.slices_rewritten,
             slices_pooled = self.slices_pooled,
             slices_allocated = self.slices_allocated,
+            retained_replays = self.retained_replays,
             redrawn_percent = format_args!(
                 "{:.1}",
                 self.redrawn * 100.0 / self.vulkan_frames.max(1) as f64
@@ -1465,13 +1709,65 @@ impl SceneComposer {
     /// still sample it hold it until they complete.
     pub fn forget_texture(&self, texture_id: i64) {
         self.forget_conversions(texture_id);
-        let mut state = lock(&self.state);
-        let retired = (
-            state.uploads.remove(&texture_id),
-            state.merged.remove(&texture_id),
-        );
-        drop(state);
+        let mut dropped_retained = Vec::new();
+        let retired = {
+            let mut state = lock(&self.state);
+            state.retained.retain(|_, retained| {
+                let keep = !retained.tracks_texture(texture_id);
+                if !keep {
+                    // Collect outside the lock so SlicePool reaping can happen cleanly.
+                    dropped_retained.push(retained.view_id);
+                }
+                keep
+            });
+            (
+                state.uploads.remove(&texture_id),
+                state.merged.remove(&texture_id),
+            )
+        };
         drop(retired);
+        if !dropped_retained.is_empty() {
+            self.reap_vulkan();
+        }
+    }
+
+    /// Invalidates retained scene(s) for `view_id` (or all views when `None`)
+    /// and immediately reaps any released slices back to `SlicePool`.
+    pub fn invalidate_retained(&self, view_id: Option<i64>) {
+        let removed = {
+            let mut state = lock(&self.state);
+            match view_id {
+                Some(view_id) => state.retained.remove(&view_id).is_some(),
+                None => {
+                    let had = !state.retained.is_empty();
+                    state.retained.clear();
+                    had
+                }
+            }
+        };
+        if removed {
+            self.reap_vulkan();
+        }
+    }
+
+    /// Returns whether `view_id` holds a retained scene that tracks every
+    /// texture in `dirty_textures` and can attempt a pure-Vulkan replay.
+    pub fn has_retained_for_textures(&self, view_id: i64, dirty_textures: &[i64]) -> bool {
+        if dirty_textures.is_empty() || self.has_unwaited_conversions.load(Ordering::Acquire) {
+            return false;
+        }
+        let state = lock(&self.state);
+        if state.broken
+            || state.gles_read
+            || state.unaccounted.contains(&view_id)
+            || !state.shown.contains_key(&view_id)
+        {
+            return false;
+        }
+        state
+            .retained
+            .get(&view_id)
+            .is_some_and(|retained| retained.tracks_all_textures(dirty_textures))
     }
 
     /// None unless every buffer in `framebuffers` (at least one) was
@@ -1855,6 +2151,527 @@ impl SceneComposer {
         }
     }
 
+    /// Captures a pure-Vulkan `RetainedScene` snapshot from `staged` prior to
+    /// `resolve_frosts` / `cull_after_frosts` mutation. Returns `None` if any
+    /// safety invariant is violated (e.g. borrowed Impeller images, GLES
+    /// conversions, merged windows, aliased client images, or unknown step
+    /// images).
+    fn capture_retained(
+        &self,
+        state: &mut State,
+        staged: &Staged,
+        size: (u32, u32),
+    ) -> Option<RetainedScene> {
+        if !RetainedScene::is_eligible(staged) {
+            return None;
+        }
+        // Reject aliasing where two distinct scene texture IDs happened to
+        // share the same underlying VkImage pointer.
+        for (i, a) in staged.tracked_clients.iter().enumerate() {
+            for b in &staged.tracked_clients[i + 1..] {
+                if a.image_ptr == b.image_ptr && a.scene_texture_id != b.scene_texture_id {
+                    return None;
+                }
+            }
+        }
+        let mut clients = Vec::with_capacity(staged.tracked_clients.len());
+        let mut any_visible = false;
+        for spec in &staged.tracked_clients {
+            let draw = staged.draws.get(spec.draw_index as usize)?;
+            let visible = !draw.hidden();
+            any_visible |= visible;
+            clients.push(RetainedClient {
+                scene_texture_id: spec.scene_texture_id,
+                sampled_texture_id: spec.sampled_texture_id,
+                bounds: spec.bounds,
+                target_bounds: spec.target_bounds,
+                visible,
+                size: spec.size,
+                placement: spec.placement,
+                opaque: spec.opaque,
+                ycbcr: spec.ycbcr,
+                grade: spec.grade,
+                look: spec.look.clone(),
+                last_generation: spec.generation,
+                last_backing: spec.backing.clone(),
+            });
+        }
+        if !any_visible {
+            return None;
+        }
+        let mut steps = Vec::with_capacity(staged.steps.len());
+        let mut step_bindings = Vec::new();
+        for (step_idx, step) in staged.steps.iter().enumerate() {
+            match step {
+                Step::Draws(batch) => {
+                    if batch.layers.is_some() {
+                        return None;
+                    }
+                    let ptr = Arc::as_ptr(&batch.image) as usize;
+                    if let Some(client_idx) = staged
+                        .tracked_clients
+                        .iter()
+                        .position(|spec| spec.image_ptr == ptr)
+                    {
+                        steps.push(Step::Draws(Batch {
+                            image: Arc::clone(&self.placeholder),
+                            look: Arc::clone(&self.no_look),
+                            nearest: batch.nearest,
+                            first: batch.first,
+                            count: batch.count,
+                            content: batch.content,
+                            damage_tracked: batch.damage_tracked,
+                            layers: None,
+                        }));
+                        step_bindings.push(RetainedStepBinding::Batch {
+                            step_idx,
+                            client_idx,
+                        });
+                    } else {
+                        // Every non-client draw batch must reference either
+                        // Stagecraft's placeholder or an immutable slice owned
+                        // by `state.slices`.
+                        let is_owned_slice = Arc::ptr_eq(&batch.image, &self.placeholder)
+                            || staged.slices.iter().any(|key| {
+                                state
+                                    .slices
+                                    .get(&key.allocation)
+                                    .is_some_and(|slice| Arc::ptr_eq(&slice.image, &batch.image))
+                            });
+                        if !is_owned_slice {
+                            return None;
+                        }
+                        steps.push(clone_step(step));
+                    }
+                }
+                Step::Material(material) => {
+                    let cloned = match &material.window {
+                        Some(window) => {
+                            if window.layers.is_some() {
+                                return None;
+                            }
+                            let client_idx = staged
+                                .tracked_clients
+                                .iter()
+                                .position(|spec| spec.draw_index == window.draw)?;
+                            step_bindings.push(RetainedStepBinding::Window {
+                                step_idx,
+                                client_idx,
+                            });
+                            Step::Material(MaterialStep {
+                                record: material.record,
+                                plan: material.plan,
+                                frost: None,
+                                fresh: false,
+                                below: 0,
+                                made: 0,
+                                window: Some(WindowDraw {
+                                    draw: window.draw,
+                                    image: Arc::clone(&self.placeholder),
+                                    look: Arc::clone(&self.no_look),
+                                    nearest: window.nearest,
+                                    content: window.content,
+                                    layers: None,
+                                    opaque_surface: window.opaque_surface,
+                                }),
+                                frozen: material
+                                    .frozen
+                                    .as_ref()
+                                    .map(|(image, content)| (Arc::clone(image), *content)),
+                                shared_with_leader: None,
+                                visible: Vec::new(),
+                            })
+                        }
+                        None => clone_step(step),
+                    };
+                    steps.push(cloned);
+                }
+                Step::Shapes { .. } => {
+                    steps.push(clone_step(step));
+                }
+                Step::TexQuads { .. } => {
+                    // Never retain borrowed Impeller DirectImages.
+                    return None;
+                }
+            }
+        }
+        let id = state.next_retained_id();
+        Some(RetainedScene {
+            id,
+            view_id: staged.view_id,
+            size,
+            output_from_scene: staged.output_from_scene,
+            scene_revision: staged.scene_revision,
+            draws: staged.draws.clone(),
+            glasses: staged.glasses.clone(),
+            clips: staged.clips.clone(),
+            edges: staged.edges.clone(),
+            shapes: staged.shapes.clone(),
+            grad_stops: staged.grad_stops.clone(),
+            grades: staged.grades.clone(),
+            direct_ndc: staged.direct_ndc,
+            steps,
+            engine_tokens: staged.engine_tokens.clone(),
+            backdrop_groups: staged.backdrop_groups.clone(),
+            outputs: staged.outputs.clone(),
+            slices: staged.slices.clone(),
+            shown_textures: staged.shown_textures.clone(),
+            hidden_textures: staged.hidden_textures.clone(),
+            clients,
+            step_bindings,
+        })
+    }
+
+    /// Replays `view_id`'s retained composed scene directly into `framebuffer`
+    /// with freshly resolved client buffer(s), recomputing damage and frosts
+    /// natively in Vulkan without waking Flutter or touching EGL/GLES.
+    pub fn replay_retained(
+        &self,
+        view_id: i64,
+        framebuffer: u32,
+        existing_damage: &[sys::FlutterRect],
+        must_present: bool,
+        resolve: &mut dyn Resolve,
+        make_acquire_wait: impl FnOnce(Option<OwnedFd>, &[SampledClient]) -> Option<OwnedFd>,
+    ) -> Result<ReplayOutcome, String> {
+        if self.has_unwaited_conversions.load(Ordering::Acquire) {
+            return Ok(ReplayOutcome::Fallback);
+        }
+        // Snapshot client specs outside `self.state` so `resolve.client` never
+        // nests locks with `self.state`.
+        let (retained_id, target_size, specs) = {
+            let state = lock(&self.state);
+            if state.broken
+                || state.gles_read
+                || state.unaccounted.contains(&view_id)
+                || !state.shown.contains_key(&view_id)
+            {
+                return Ok(ReplayOutcome::Fallback);
+            }
+            let Some(target) = state.targets.get(&framebuffer) else {
+                return Ok(ReplayOutcome::Fallback);
+            };
+            let Some(retained) = state.retained.get(&view_id) else {
+                return Ok(ReplayOutcome::Fallback);
+            };
+            if retained.size != target.size {
+                return Ok(ReplayOutcome::Fallback);
+            }
+            (retained.id, target.size, retained.clients.clone())
+        };
+
+        struct ResolvedReplayClient {
+            sampled: SampledClient,
+            look: Option<Arc<Lut>>,
+            content: u64,
+            declared_opaque: bool,
+            backing: Backing,
+            changed: bool,
+        }
+
+        let mut resolved = Vec::with_capacity(specs.len());
+        for spec in &specs {
+            let Ok(client) = resolve.client(spec.scene_texture_id, spec.bounds) else {
+                return Ok(ReplayOutcome::Fallback);
+            };
+            let content = client.content();
+            let declared_opaque = client.declared_opaque();
+            let grade = client.color_grade();
+            let Client::Image {
+                placement,
+                sampled,
+                look,
+            } = client
+            else {
+                return Ok(ReplayOutcome::Fallback);
+            };
+            if placement != spec.placement
+                || sampled.source.pixel_size() != spec.size
+                || grade != spec.grade
+            {
+                return Ok(ReplayOutcome::Fallback);
+            }
+            let same_look = match (&spec.look, &look) {
+                (None, None) => true,
+                (Some(prev), Some(curr)) => {
+                    prev.as_ptr() == Arc::as_ptr(curr) && prev.strong_count() > 0
+                }
+                _ => false,
+            };
+            if !same_look {
+                return Ok(ReplayOutcome::Fallback);
+            }
+            let backing = Backing::of(&sampled.source);
+            let changed = sampled.texture_id != spec.sampled_texture_id
+                || sampled.generation != spec.last_generation
+                || backing != spec.last_backing;
+            resolved.push(ResolvedReplayClient {
+                sampled,
+                look,
+                content,
+                declared_opaque,
+                backing,
+                changed,
+            });
+        }
+
+        let mut state = match self.lock_free_frame() {
+            Ok(state) => state,
+            Err(error) => {
+                let mut state = lock(&self.state);
+                if device::device_lost() {
+                    state.broken = true;
+                }
+                state.unaccount(view_id);
+                return Err(error);
+            }
+        };
+        if state.broken
+            || state.gles_read
+            || self.has_unwaited_conversions.load(Ordering::Acquire)
+            || state.unaccounted.contains(&view_id)
+            || !state.shown.contains_key(&view_id)
+            || state
+                .targets
+                .get(&framebuffer)
+                .is_none_or(|t| t.size != target_size)
+            || state
+                .retained
+                .get(&view_id)
+                .is_none_or(|retained| retained.id != retained_id)
+        {
+            return Ok(ReplayOutcome::Fallback);
+        }
+
+        let mut staged = state.staged_scratch.take().unwrap_or_default();
+        let (step_bindings, client_meta) = {
+            let retained = state.retained.get(&view_id).expect("checked retained");
+            retained.populate_staged(&mut staged);
+            let meta = retained
+                .clients
+                .iter()
+                .map(|c| (c.visible, c.target_bounds, c.size, c.opaque, c.ycbcr))
+                .collect::<Vec<_>>();
+            (retained.step_bindings.clone(), meta)
+        };
+
+        let mut frame_damage = Vec::new();
+        let mut client_images = Vec::with_capacity(resolved.len());
+        let mut updates = Vec::with_capacity(resolved.len());
+        let mut fallback = false;
+        for (entry, &(visible, target_bounds, expected_size, expected_opaque, expected_ycbcr)) in
+            resolved.into_iter().zip(&client_meta)
+        {
+            if resolved_once(&staged, &entry.sampled).is_err() {
+                fallback = true;
+                break;
+            }
+            let imported = match &entry.sampled.source {
+                crate::ExternalTextureSource::Dmabuf { dmabuf, .. } => {
+                    let weak = dmabuf.weak();
+                    if let Some(import) = state.clients.get(&weak) {
+                        Ok(Arc::clone(&import.image))
+                    } else {
+                        let matrix = entry.sampled.source.color().and_then(|color| color.ycbcr);
+                        match self.gpu.import(dmabuf, Usage::Sampled, matrix) {
+                            Ok(image) => {
+                                let last_serial = state.serial;
+                                state.clients.insert(
+                                    weak,
+                                    ClientImport {
+                                        image: Arc::clone(&image),
+                                        last_serial,
+                                    },
+                                );
+                                Ok(image)
+                            }
+                            Err(_) => Err(()),
+                        }
+                    }
+                }
+                crate::ExternalTextureSource::Shm(frame) => self
+                    .shm_image(&mut state, &mut staged.uploads, entry.sampled.texture_id, frame)
+                    .map_err(|_| ()),
+            };
+            let Ok(image) = imported else {
+                fallback = true;
+                break;
+            };
+            if image.size != expected_size
+                || (image.opaque || entry.declared_opaque) != expected_opaque
+                || image.ycbcr.is_some() != expected_ycbcr
+            {
+                fallback = true;
+                break;
+            }
+            let Ok(look_image) = self.look_image(&state, &mut staged, entry.look.as_ref()) else {
+                fallback = true;
+                break;
+            };
+            if entry.changed && visible {
+                let Some(rect) = scene_rect(&staged.output_from_scene, target_bounds) else {
+                    fallback = true;
+                    break;
+                };
+                frame_damage.push(rect);
+            }
+            updates.push((
+                entry.sampled.texture_id,
+                entry.sampled.generation,
+                entry.backing,
+            ));
+            client_images.push((image, look_image, entry.content));
+            staged.clients.push(entry.sampled);
+        }
+
+        if fallback {
+            staged.clear();
+            state.staged_scratch = Some(staged);
+            return Ok(ReplayOutcome::Fallback);
+        }
+
+        for binding in step_bindings {
+            match binding {
+                RetainedStepBinding::Batch {
+                    step_idx,
+                    client_idx,
+                } => {
+                    let (image, look_image, content) = &client_images[client_idx];
+                    if let Some(Step::Draws(batch)) = staged.steps.get_mut(step_idx) {
+                        batch.image = Arc::clone(image);
+                        batch.look = Arc::clone(look_image);
+                        batch.content = *content;
+                    }
+                }
+                RetainedStepBinding::Window {
+                    step_idx,
+                    client_idx,
+                } => {
+                    let (image, look_image, content) = &client_images[client_idx];
+                    if let Some(Step::Material(material)) = staged.steps.get_mut(step_idx)
+                        && let Some(window) = material.window.as_mut()
+                    {
+                        window.image = Arc::clone(image);
+                        window.look = Arc::clone(look_image);
+                        window.content = *content;
+                    }
+                }
+            }
+        }
+
+        let mut frosts_resolved = false;
+        if !must_present && frame_damage.is_empty() && staged.uploads.is_empty() {
+            let mut scratch = std::mem::take(&mut state.submit_scratch);
+            let res = Self::resolve_frosts_with_scratch(
+                &state,
+                &self.gpu,
+                &mut staged,
+                target_size,
+                0,
+                &[],
+                &mut scratch,
+            );
+            scratch.clear_handles();
+            state.submit_scratch = scratch;
+            if let Err(error) = res {
+                if device::device_lost() {
+                    state.broken = true;
+                }
+                state.unaccount(view_id);
+                staged.clear();
+                state.staged_scratch = Some(staged);
+                return Err(error);
+            }
+            frosts_resolved = true;
+            let any_fresh_frost = staged
+                .steps
+                .iter()
+                .any(|step| matches!(step, Step::Material(material) if material.fresh));
+            if !any_fresh_frost {
+                if let Some(retained) = state.retained.get_mut(&view_id) {
+                    for (client, (sampled_id, generation, backing)) in
+                        retained.clients.iter_mut().zip(updates)
+                    {
+                        client.sampled_texture_id = sampled_id;
+                        client.last_generation = generation;
+                        client.last_backing = backing;
+                    }
+                }
+                let clients = std::mem::take(&mut staged.clients);
+                staged.clear();
+                state.staged_scratch = Some(staged);
+                drop(state);
+                self.reap_vulkan();
+                return Ok(ReplayOutcome::Unchanged { clients });
+            }
+        }
+
+        let mut buffer_damage = Vec::with_capacity(existing_damage.len() + frame_damage.len());
+        buffer_damage.extend_from_slice(existing_damage);
+        buffer_damage.extend_from_slice(&frame_damage);
+
+        let existing_gles_wait = match state.last_gles_fence.as_ref().and_then(share) {
+            Some(fence) => Some(fence),
+            None => {
+                state.last_gles_fence = None;
+                None
+            }
+        };
+        let wait = make_acquire_wait(existing_gles_wait, &staged.clients);
+        let result = Self::submit_locked(
+            &mut state,
+            &self.gpu,
+            &self.slice_pool,
+            &mut staged,
+            framebuffer,
+            FrameDamage {
+                frame: &frame_damage,
+                buffer: &buffer_damage,
+            },
+            wait,
+            frosts_resolved,
+        );
+        let outcome = match result {
+            Ok(submitted) => {
+                if let Some(retained) = state.retained.get_mut(&view_id) {
+                    for (client, (sampled_id, generation, backing)) in
+                        retained.clients.iter_mut().zip(updates)
+                    {
+                        client.sampled_texture_id = sampled_id;
+                        client.last_generation = generation;
+                        client.last_backing = backing;
+                    }
+                }
+                state.tally.retained_replays = state.tally.retained_replays.saturating_add(1);
+                if let Some(added) = submitted.added {
+                    frame_damage.push(added);
+                    buffer_damage.push(added);
+                }
+                let shows_cursor = staged.shows_cursor();
+                let clients = std::mem::take(&mut staged.clients);
+                Ok(ReplayOutcome::Submitted {
+                    submitted,
+                    clients,
+                    frame_damage,
+                    buffer_damage,
+                    shows_cursor,
+                })
+            }
+            Err(error) => {
+                if device::device_lost() {
+                    state.broken = true;
+                }
+                state.unaccount(view_id);
+                Err(error)
+            }
+        };
+        staged.clear();
+        state.staged_scratch = Some(staged);
+        drop(state);
+        self.reap_vulkan();
+        outcome
+    }
+
     /// Like [`Self::submit`], but when `must_present` is false and the staged
     /// frame changes nothing on a view Stagecraft already shows (empty frame
     /// damage, no fresh frosts, no uploads, merges, or direct scanout), skips
@@ -1869,6 +2686,8 @@ impl SceneComposer {
         make_wait: impl FnOnce(&Staged) -> Result<Option<OwnedFd>, String>,
     ) -> Result<SubmitOutcome, String> {
         let mut frosts_resolved = false;
+        let mut candidate_retained = None;
+        let mut captured_retained = false;
         if !must_present
             && staged.direct.is_none()
             && staged.uploads.is_empty()
@@ -1882,6 +2701,8 @@ impl SceneComposer {
                 && let Some(target) = state.targets.get(&framebuffer)
             {
                 let size = target.size;
+                candidate_retained = self.capture_retained(&mut state, staged, size);
+                captured_retained = true;
                 let mut scratch = std::mem::take(&mut state.submit_scratch);
                 let resolved = Self::resolve_frosts_with_scratch(
                     &state,
@@ -1907,6 +2728,11 @@ impl SceneComposer {
                     .iter()
                     .any(|step| matches!(step, Step::Material(material) if material.fresh));
                 if !any_fresh_frost {
+                    if let Some(retained) = candidate_retained {
+                        state.retained.insert(view_id, retained);
+                    } else {
+                        state.retained.remove(&view_id);
+                    }
                     crate::client_visibility::composed(
                         view_id,
                         &staged.shown_textures,
@@ -1927,6 +2753,11 @@ impl SceneComposer {
         };
         let (mut state, result) = match self.lock_free_frame() {
             Ok(mut state) => {
+                if !captured_retained
+                    && let Some(target_size) = state.targets.get(&framebuffer).map(|t| t.size)
+                {
+                    candidate_retained = self.capture_retained(&mut state, staged, target_size);
+                }
                 let result = Self::submit_locked(
                     &mut state,
                     &self.gpu,
@@ -1947,6 +2778,11 @@ impl SceneComposer {
             }
             state.unaccount(staged.view_id);
         } else {
+            if let Some(retained) = candidate_retained {
+                state.retained.insert(staged.view_id, retained);
+            } else {
+                state.retained.remove(&staged.view_id);
+            }
             // `producer_wait` gave a fresh fence while conversions were
             // unwaited: this submission followed them.
             self.conversions_waited();
@@ -2918,11 +3754,13 @@ impl SceneComposer {
         Ok(())
     }
 
-    /// Destroys every GL object. Render-thread shutdown, context current.
-    pub fn shutdown(&self, gl: &crate::GlApi, display: &crate::EGLDisplayHandle) {
+    /// Releases all Vulkan composer resources without touching GL/EGL. Used
+    /// during teardown when the raster EGL context was never realized.
+    pub fn shutdown_vulkan(&self) {
         let mut state = lock(&self.state);
         state.staged = None;
         state.staged_scratch = None;
+        state.retained.clear();
         state.stage_scratch.clear_handles();
         state.submit_scratch.clear_handles();
         // Frames wait for their submissions as they drop.
@@ -2930,12 +3768,19 @@ impl SceneComposer {
         state.slices.clear();
         state.clients.clear();
         state.uploads.clear();
+        state.merged.clear();
         state.frosts.clear();
         state.shown.clear();
         state.targets.clear();
         state.overlays.clear();
         state.overlay_held.clear();
-        drop(state);
+        state.looks.clear();
+        state.last_gles_fence = None;
+    }
+
+    /// Destroys every Vulkan and GL object. Render-thread shutdown, context current.
+    pub fn shutdown(&self, gl: &crate::GlApi, display: &crate::EGLDisplayHandle) {
+        self.shutdown_vulkan();
         self.shutdown_conversions(gl, display);
     }
 }
@@ -4580,12 +5425,25 @@ impl SceneComposer {
                     } => {
                         let clips = reduce(local.clips.clone(), &mut staged.clips);
                         let client = resolve.client(*texture_id, *bounds)?;
+                        if matches!(client, Client::Missing) {
+                            staged.has_missing_client = true;
+                        }
+                        let image_spec = match &client {
+                            Client::Image { sampled, look, .. } => Some((
+                                sampled.texture_id,
+                                sampled.generation,
+                                Backing::of(&sampled.source),
+                                look.as_ref().map(Arc::downgrade),
+                            )),
+                            _ => None,
+                        };
                         let content = client.content();
                         let tracked = client.damage_tracked();
                         let has_grade = !client.color_grade().is_none();
                         let plane = (observing && !has_grade)
                             .then(|| plane_candidates::source(&client))
                             .flatten();
+                        let prev_converted = staged.converted;
                         let Some(mut client) = self.resolved_image(
                             &mut state,
                             &mut staged,
@@ -4597,6 +5455,9 @@ impl SceneComposer {
                             continue;
                         };
                         let opaque = client.opaque;
+                        let client_size = client.size;
+                        let client_placement = client.placement;
+                        let client_grade = client.grade;
                         let look_image =
                             self.look_image(&state, &mut staged, client.look.as_ref())?;
                         let mut draw = record::texture(
@@ -4650,6 +5511,28 @@ impl SceneComposer {
                                 draw = draw.with_opaque_client(true);
                             }
                         }
+                        if layers.is_none()
+                            && staged.converted == prev_converted
+                            && let Some((sampled_texture_id, generation, backing, look)) =
+                                image_spec
+                        {
+                            staged.tracked_clients.push(TrackedClientSpec {
+                                scene_texture_id: *texture_id,
+                                sampled_texture_id,
+                                bounds: *bounds,
+                                target_bounds: draw.bounds((width, height)),
+                                draw_index: index,
+                                image_ptr: Arc::as_ptr(&image) as usize,
+                                size: client_size,
+                                placement: client_placement,
+                                opaque,
+                                ycbcr: image.ycbcr.is_some(),
+                                grade: client_grade,
+                                look,
+                                generation,
+                                backing,
+                            });
+                        }
                         let tracked = tracked && layers.is_none();
                         push(
                             &mut staged,
@@ -4673,12 +5556,25 @@ impl SceneComposer {
                     } => {
                         let clips = reduce(local.clips.clone(), &mut staged.clips);
                         let client = resolve.client(*texture_id, *texture_bounds)?;
+                        if matches!(client, Client::Missing) {
+                            staged.has_missing_client = true;
+                        }
+                        let image_spec = match &client {
+                            Client::Image { sampled, look, .. } => Some((
+                                sampled.texture_id,
+                                sampled.generation,
+                                Backing::of(&sampled.source),
+                                look.as_ref().map(Arc::downgrade),
+                            )),
+                            _ => None,
+                        };
                         let content = client.content();
                         let tracked = client.damage_tracked();
                         let has_grade = !client.color_grade().is_none();
                         let plane = (observing && !has_grade)
                             .then(|| plane_candidates::source(&client))
                             .flatten();
+                        let prev_converted = staged.converted;
                         let mut client = self.resolved_image(
                             &mut state,
                             &mut staged,
@@ -4690,6 +5586,7 @@ impl SceneComposer {
                         let grade = client
                             .as_ref()
                             .map_or(record::ClientGrade::None, |client| client.grade);
+                        let client_size = client.as_ref().map(|client| client.size);
                         let look_image = self.look_image(&state, &mut staged, look.as_ref())?;
                         let mut draw = record::window(
                             local,
@@ -4790,11 +5687,35 @@ impl SceneComposer {
                                 &style.bounds,
                             );
                         }
-                        if image.is_some() {
+                        let draw_index = staged.draws.len() as u32;
+                        if let Some((img, placement)) = &image {
                             staged.client_draws.push((
                                 crate::native_window::surface_texture(*texture_id),
-                                staged.draws.len() as u32,
+                                draw_index,
                             ));
+                            if layers.is_none()
+                                && staged.converted == prev_converted
+                                && let Some(size) = client_size
+                                && let Some((sampled_texture_id, generation, backing, look_weak)) =
+                                    image_spec
+                            {
+                                staged.tracked_clients.push(TrackedClientSpec {
+                                    scene_texture_id: *texture_id,
+                                    sampled_texture_id,
+                                    bounds: *texture_bounds,
+                                    target_bounds: draw.bounds((width, height)),
+                                    draw_index,
+                                    image_ptr: Arc::as_ptr(img) as usize,
+                                    size,
+                                    placement: *placement,
+                                    opaque,
+                                    ycbcr: img.ycbcr.is_some(),
+                                    grade,
+                                    look: look_weak,
+                                    generation,
+                                    backing,
+                                });
+                            }
                         }
                         let Some((material, behind)) = behind else {
                             if surface.is_some() {
@@ -4954,6 +5875,7 @@ impl SceneComposer {
                         None => info!(view = staged.view_id, "no client over the whole output"),
                     }
                 }
+                state.retained.remove(&staged.view_id);
                 let ticket = state.scratch.ticket;
                 if let Some((_, mut displaced)) = state.staged.replace((ticket, staged)) {
                     displaced.clear();
@@ -6547,6 +7469,204 @@ fn fold_glass_flat_overlays_with_scratch(
     }
     drop(iter);
     staged.steps = std::mem::replace(new_steps, old_steps);
+}
+
+#[cfg(test)]
+mod retained_scene_tests {
+    use super::*;
+
+    fn sample_shm_client(texture_id: i64, revision: u64) -> SampledClient {
+        let frame =
+            crate::ShmTextureFrame::new_owned(2, 2, revision, vec![0u8; 16]).expect("shm frame");
+        SampledClient {
+            texture_id,
+            generation: revision,
+            source: crate::ExternalTextureSource::Shm(frame),
+        }
+    }
+
+    fn eligible_staged_scene() -> Staged {
+        let mut staged = Staged::default();
+        staged.view_id = -1;
+        staged.scene_revision = 7;
+        let sampled = sample_shm_client(42, 1);
+        let backing = Backing::of(&sampled.source);
+        let bounds = Rect {
+            left: 0.0,
+            top: 0.0,
+            right: 400.0,
+            bottom: 300.0,
+        };
+        let placement = Placement::new(bounds, (2, 2), None).expect("valid placement");
+        staged.clients.push(sampled);
+        staged.tracked_clients.push(TrackedClientSpec {
+            scene_texture_id: 42,
+            sampled_texture_id: 42,
+            bounds,
+            target_bounds: [0, 0, 400, 300],
+            draw_index: 0,
+            image_ptr: 0x1000,
+            size: (2, 2),
+            placement,
+            opaque: true,
+            ycbcr: false,
+            grade: record::ClientGrade::None,
+            look: None,
+            generation: 1,
+            backing,
+        });
+        staged
+    }
+
+    #[test]
+    fn eligibility_accepts_pure_composed_and_rejects_unsafe_scenes() {
+        let base = eligible_staged_scene();
+        assert!(RetainedScene::is_eligible(&base));
+
+        // Direct-scanout frames belong to Track 3A, not retained composition.
+        let mut direct_staged = eligible_staged_scene();
+        direct_staged.scene_revision = ENGINE_COMPOSED | 1;
+        assert!(!RetainedScene::is_eligible(&direct_staged));
+
+        // GLES-converted clients cannot replay without GLES.
+        let mut converted = eligible_staged_scene();
+        converted.converted = 1;
+        assert!(!RetainedScene::is_eligible(&converted));
+
+        // Layered multi-surface native windows are disqualified.
+        let mut layered = eligible_staged_scene();
+        layered.layered = 1;
+        assert!(!RetainedScene::is_eligible(&layered));
+
+        // Borrowed Impeller DirectImages (TexQuads) must never be retained.
+        let mut with_tex_quad = eligible_staged_scene();
+        with_tex_quad.tex_quads.push(record::TexQuad::image(
+            [0.0, 0.0, 10.0, 10.0],
+            [0.0, 0.0, 10.0, 10.0],
+            (10, 10),
+            1.0,
+            false,
+        ));
+        assert!(!RetainedScene::is_eligible(&with_tex_quad));
+
+        // Missing or omitted/credited clients disqualify retention.
+        let mut missing = eligible_staged_scene();
+        missing.has_missing_client = true;
+        assert!(!RetainedScene::is_eligible(&missing));
+
+        let mut omitted = eligible_staged_scene();
+        omitted.omitted.push(sample_shm_client(99, 1));
+        assert!(!RetainedScene::is_eligible(&omitted));
+
+        let mut credited = eligible_staged_scene();
+        credited.credits.push(sample_shm_client(99, 1));
+        assert!(!RetainedScene::is_eligible(&credited));
+
+        // Scenes with no client textures have nothing to replay.
+        let mut no_clients = eligible_staged_scene();
+        no_clients.clients.clear();
+        assert!(!RetainedScene::is_eligible(&no_clients));
+
+        // Direct shapes (pure POD, no borrowed VkImage) remain eligible.
+        let mut with_shapes = eligible_staged_scene();
+        with_shapes
+            .shapes
+            .push(record::Shape::rect([0.0, 0.0, 100.0, 50.0], [1.0; 4], false));
+        with_shapes.steps.push(Step::Shapes { first: 0, count: 1 });
+        assert!(RetainedScene::is_eligible(&with_shapes));
+    }
+
+    #[test]
+    fn retained_client_tracks_direct_and_native_window_textures() {
+        let sampled = sample_shm_client(55, 2);
+        let bounds = Rect {
+            left: 10.0,
+            top: 20.0,
+            right: 210.0,
+            bottom: 120.0,
+        };
+        let merged_id = (1_i64 << 62) | 55;
+        let client = RetainedClient {
+            scene_texture_id: merged_id,
+            sampled_texture_id: 55,
+            bounds,
+            target_bounds: [10, 20, 210, 120],
+            visible: true,
+            size: (2, 2),
+            placement: Placement::new(bounds, (2, 2), None).expect("placement"),
+            opaque: true,
+            ycbcr: false,
+            grade: record::ClientGrade::None,
+            look: None,
+            last_generation: 2,
+            last_backing: Backing::of(&sampled.source),
+        };
+        let retained = RetainedScene {
+            id: 1,
+            view_id: -1,
+            size: (1920, 1080),
+            output_from_scene: Matrix3::default(),
+            scene_revision: 1,
+            draws: Vec::new(),
+            glasses: Vec::new(),
+            clips: Vec::new(),
+            edges: Vec::new(),
+            shapes: Vec::new(),
+            grad_stops: Vec::new(),
+            grades: Vec::new(),
+            direct_ndc: Default::default(),
+            steps: Vec::new(),
+            engine_tokens: Vec::new(),
+            backdrop_groups: Vec::new(),
+            outputs: Vec::new(),
+            slices: Vec::new(),
+            shown_textures: vec![55],
+            hidden_textures: Vec::new(),
+            clients: vec![client],
+            step_bindings: Vec::new(),
+        };
+
+        assert!(retained.tracks_all_textures(&[55]));
+        assert!(retained.tracks_all_textures(&[merged_id]));
+        assert!(retained.tracks_all_textures(&[55, merged_id]));
+        assert!(!retained.tracks_all_textures(&[]));
+        assert!(!retained.tracks_all_textures(&[55, 999]));
+    }
+
+    #[test]
+    fn invalidation_releases_retained_slice_arcs_for_reclamation() {
+        let key = SliceKey {
+            allocation: 7,
+            generation: 1,
+        };
+        let slice_image = Arc::new(123u32);
+        let retained_ref = Arc::clone(&slice_image);
+        let mut slices = HashMap::new();
+        slices.insert(
+            key.allocation,
+            Slice {
+                image: slice_image,
+                engine_ref: true,
+                last_serial: 4,
+            },
+        );
+        let mut scratch = Vec::new();
+
+        // Engine drops its reference and submission 4 finishes, but the
+        // retained scene still holds an Arc reference so the slice must not
+        // be recycled yet.
+        let retired = retire_slices(&mut slices, vec![key], &[], 4, &mut scratch);
+        assert!(retired.is_empty());
+        assert!(slices.contains_key(&key.allocation));
+
+        // Dropping the retained scene releases its Arc; the next reap reclaims
+        // the slice uniquely so SlicePool can reuse it.
+        drop(retained_ref);
+        let retired = retire_slices(&mut slices, Vec::new(), &[], 4, &mut scratch);
+        assert_eq!(retired.len(), 1);
+        assert!(!slices.contains_key(&key.allocation));
+        assert_eq!(Arc::try_unwrap(retired.into_iter().next().unwrap()), Ok(123u32));
+    }
 }
 
 #[cfg(test)]

@@ -1,5 +1,8 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
+#ifdef BINDLESS
+#extension GL_EXT_nonuniform_qualifier : require
+#endif
 precision highp float;
 precision highp int;
 
@@ -13,7 +16,11 @@ precision highp int;
 #include "clip_coverage.glsl"
 #endif
 
+#ifdef BINDLESS
+#include "bindless_sample.glsl"
+#else
 layout(set = 1, binding = 0) uniform sampler2D tex_sampler;
+#endif
 
 layout(location = 0) in vec2 v_scene;
 layout(location = 1) in vec2 v_uv;
@@ -28,7 +35,13 @@ mediump float sampleMaskX(float x, float y, vec2 lim_x, bool use_alpha) {
   if (x < lim_x.x || x > lim_x.y) {
     return 0.0;
   }
+#ifdef BINDLESS
+  const mediump vec4 s = textureLod(
+      sampler2D(bindless_textures[nonuniformEXT(v_clip_flags.w)], bindless_sampler_linear),
+      vec2(x, y), 0.0);
+#else
   const mediump vec4 s = textureLod(tex_sampler, vec2(x, y), 0.0);
+#endif
   return use_alpha ? s.a : s.r;
 }
 

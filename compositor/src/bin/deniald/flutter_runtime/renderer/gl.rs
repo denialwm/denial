@@ -3,16 +3,28 @@
 use super::*;
 
 pub(super) struct ContextBinding {
-    pub(super) context: egl_context::SharedEglContext,
+    pub(super) context: egl_context::LazySharedEglContext,
     pub(super) owner: Option<ThreadId>,
 }
 
 impl ContextBinding {
-    pub(super) fn new(context: egl_context::SharedEglContext) -> Self {
+    pub(super) fn new(context: egl_context::LazySharedEglContext) -> Self {
         Self {
             context,
             owner: None,
         }
+    }
+
+    pub(super) fn is_created(&self) -> bool {
+        self.context.is_created()
+    }
+
+    pub(super) fn is_current(&self) -> bool {
+        self.context.is_current()
+    }
+
+    pub(super) fn display(&self) -> &smithay::backend::egl::EGLDisplay {
+        self.context.display()
     }
 
     pub(super) fn make_current(&mut self) -> bool {
@@ -26,9 +38,16 @@ impl ContextBinding {
         if self.owner == Some(thread) && self.context.is_current() {
             return true;
         }
+        let context = match self.context.get_or_create() {
+            Ok(context) => context,
+            Err(error) => {
+                error!(%error, "could not create lazy Flutter EGL context");
+                return false;
+            }
+        };
         // SAFETY: ownership above prevents the context from becoming current
         // on two threads. Flutter later releases it through clear_current().
-        match unsafe { self.context.make_current() } {
+        match unsafe { context.make_current() } {
             Ok(()) => {
                 self.owner = Some(thread);
                 true
@@ -46,7 +65,11 @@ impl ContextBinding {
             error!("refusing to unbind a Flutter EGL context from the wrong thread");
             return false;
         }
-        match self.context.unbind() {
+        let Some(context) = self.context.get() else {
+            self.owner = None;
+            return true;
+        };
+        match context.unbind() {
             Ok(()) => {
                 self.owner = None;
                 true
@@ -68,6 +91,9 @@ pub(super) struct GlTarget {
     pub(super) configuration_generation: u64,
     pub(super) size: PixelSize,
     pub(super) buffer_index: usize,
+    /// True when the target owns imported EGLImage/GL texture/FBO handles;
+    /// false for pure-Vulkan synthetic target IDs under Stagecraft.
+    pub(super) gl_backed: bool,
     pub(super) scanout_image: usize,
     pub(super) render_image: usize,
     pub(super) scanout_texture: u32,
@@ -97,7 +123,7 @@ pub(super) struct CopyState {
 
 impl GlTarget {
     pub(super) fn needs_blit(self) -> bool {
-        self.render_framebuffer != self.scanout_framebuffer
+        self.gl_backed && self.render_framebuffer != self.scanout_framebuffer
     }
 }
 
@@ -864,6 +890,9 @@ pub(super) fn delete_look_texture(gl: GlApi, texture: u32) {
 
 pub(super) fn destroy_targets(gl: GlApi, display: &EGLDisplayHandle, targets: &mut Vec<GlTarget>) {
     for target in targets.drain(..).rev() {
+        if !target.gl_backed {
+            continue;
+        }
         // SAFETY: cleanup runs with the owning shared EGL context current;
         // every object/image was created exactly once by this handler.
         unsafe {
@@ -912,4 +941,50 @@ pub(super) fn destroy_depth_stencils(gl: GlApi, renderbuffers: &mut Vec<u32>) {
         destroy_depth_stencil(gl, renderbuffer);
     }
     renderbuffers.clear();
+}
+
+#[cfg(test)]
+mod lazy_egl_target_tests {
+    use super::*;
+
+    #[test]
+    fn pure_vulkan_synthetic_targets_never_require_gles_blit() {
+        let output = OutputId(1);
+        let view = RenderViewId::for_output(output).unwrap();
+        let synthetic = GlTarget {
+            output_id: output,
+            render_view_id: view,
+            configuration_generation: 1,
+            size: PixelSize::new(1920, 1080),
+            buffer_index: 0,
+            gl_backed: false,
+            scanout_image: 0,
+            render_image: 0,
+            scanout_texture: 0,
+            scanout_framebuffer: 0,
+            render_texture: 0,
+            render_framebuffer: 1,
+            gl_format: gl::RGBA8,
+            gamut: None,
+            pq_white: 0.0,
+            copied: None,
+        };
+        assert!(!synthetic.needs_blit());
+
+        let offscreen_gl = GlTarget {
+            gl_backed: true,
+            scanout_framebuffer: 10,
+            render_framebuffer: 11,
+            ..synthetic
+        };
+        assert!(offscreen_gl.needs_blit());
+
+        let direct_gl = GlTarget {
+            gl_backed: true,
+            scanout_framebuffer: 10,
+            render_framebuffer: 10,
+            ..synthetic
+        };
+        assert!(!direct_gl.needs_blit());
+    }
 }

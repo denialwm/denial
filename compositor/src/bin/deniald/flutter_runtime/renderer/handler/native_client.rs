@@ -902,19 +902,24 @@ impl FlutterGlHandler {
                 generation: source.generation(),
                 source,
             };
-            let color = sampled.source.color();
-            let needs_conversion = color
-                .as_deref()
-                .is_some_and(|c| c.needs_pass(crate::output_color::scene_encoding()));
-            if !needs_conversion
-                && !matches!(&sampled.source, ExternalTextureSource::Dmabuf {buffer_guard:Some(guard),..} if guard.owned_native().is_some())
-            {
+            let owned_native = matches!(
+                &sampled.source,
+                ExternalTextureSource::Dmabuf {
+                    buffer_guard: Some(guard),
+                    ..
+                } if guard.owned_native().is_some()
+            );
+            // Stagecraft evaluates SurfaceTransform and AlphaMode natively in
+            // Vulkan; only GLES-written compositor buffers (`owned_native`)
+            // need the GLES conversion pass.
+            if !owned_native {
                 return Ok(Client::Image {
                     placement,
                     sampled,
                     look: None,
                 });
             }
+            let color = sampled.source.color();
             let grade = color.as_deref().map(|c| Grade {
                 transform: c.transform(crate::output_color::scene_encoding()),
                 alpha: c.alpha,
@@ -940,6 +945,128 @@ impl FlutterGlHandler {
             .native_snapshot(texture_id, true)
             .ok_or("native window plan")?;
         self.composer_merged_from_snapshot(texture_id, bounds, placement, snapshot)
+    }
+
+    /// Pure-Vulkan, zero-GLES client resolution for retained scene replay on
+    /// the compositor thread. Accepts direct single-layer native windows and
+    /// direct cursors without mutating raster-thread feedback/sample queues.
+    pub(super) fn composer_merged_client_for_replay(
+        &self,
+        texture_id: i64,
+        bounds: denial_flutter_engine::scene::Rect,
+    ) -> Result<super::stagecraft::Client, super::stagecraft::Decline> {
+        use super::stagecraft::{Client, Placement, SampledClient};
+        if texture_id == crate::flutter_runtime::cursor_scene::TEXTURE {
+            let Some((id, source, presentation)) = self.direct_cursor() else {
+                return Err("replay cursor unavailable");
+            };
+            let size = source.pixel_size();
+            let placement =
+                Placement::new(bounds, size, Some(&presentation)).ok_or("replay cursor placement")?;
+            let owned_native = matches!(
+                &source,
+                ExternalTextureSource::Dmabuf {
+                    buffer_guard: Some(guard),
+                    ..
+                } if guard.owned_native().is_some()
+            );
+            if owned_native {
+                return Err("replay cursor requires GLES conversion");
+            }
+            let sampled = SampledClient {
+                texture_id: id,
+                generation: source.generation(),
+                source,
+            };
+            return Ok(Client::Image {
+                placement,
+                sampled,
+                look: None,
+            });
+        }
+        let plan = lock(&self.native_clients)
+            .registry
+            .get(texture_id)
+            .ok_or("replay native window plan")?;
+        let count = plan.plan.layers.len();
+        if count > MAX_STACK_LAYERS {
+            return Err("replay native window layer count");
+        }
+        let sources = lock(&self.external_texture_sources);
+        let mut slots: [Option<&ExternalTextureSlot>; MAX_STACK_LAYERS] = [None; MAX_STACK_LAYERS];
+        let mut placed = None;
+        let mut current = [false; MAX_STACK_LAYERS];
+        for (index, layer) in plan.plan.layers.iter().enumerate() {
+            let slot = sources
+                .get(&layer.texture_id)
+                .filter(|slot| slot.current.is_some());
+            slots[index] = slot;
+            current[index] = match slot {
+                None => false,
+                Some(slot)
+                    if slot
+                        .current
+                        .as_ref()
+                        .is_some_and(ExternalTextureSource::shows_nothing) =>
+                {
+                    false
+                }
+                Some(slot) => match slot
+                    .layer
+                    .filter(|placement| *placement != layer.placement())
+                {
+                    None => true,
+                    Some(placement) => placed
+                        .get_or_insert_with(|| plan.plan.clone())
+                        .place(index, placement),
+                },
+            };
+        }
+        let shown = placed.as_ref().unwrap_or(&plan.plan);
+        let mut drawn = [false; MAX_STACK_LAYERS];
+        let (drawn_count, drawn_index) =
+            compute_drawn_stack(&shown.layers, &current[..count], &mut drawn[..count]);
+        if drawn_count != 1 {
+            return Err("replay native window requires multiple layers");
+        }
+        // If any covered subsurface also holds a current buffer, fall back to
+        // Flutter so its sample/feedback credit stays exact.
+        for index in 0..count {
+            if !drawn[index] && slots[index].is_some() {
+                return Err("replay native window has covered subsurface");
+            }
+        }
+        let slot = slots[drawn_index].ok_or("replay native window missing slot")?;
+        let source = slot.current.as_ref().ok_or("replay native window missing source")?;
+        let (width, height) = source.pixel_size();
+        if !shown.fills_window(drawn_index, &slot.presentation, [width, height]) {
+            return Err("replay native window does not fill window");
+        }
+        let owned_native = matches!(
+            source,
+            ExternalTextureSource::Dmabuf {
+                buffer_guard: Some(guard),
+                ..
+            } if guard.owned_native().is_some()
+        );
+        if owned_native {
+            return Err("replay native window requires GLES conversion");
+        }
+        let input = shown.layers[drawn_index].texture_id;
+        let source = source.clone();
+        drop(sources);
+        let placement = Placement::new(bounds, (width, height), None)
+            .ok_or("replay native window placement")?;
+        let grade = self.composer_grade(texture_id, &source);
+        Ok(Client::Image {
+            look: grade.and_then(|grade| grade.look),
+            placement,
+            sampled: SampledClient {
+                texture_id: input,
+                generation: source.generation(),
+                source,
+            },
+        })
     }
 
     fn composer_merged_window(
@@ -1320,12 +1447,15 @@ impl FlutterGlHandler {
         }
         let egl_display = {
             let context = lock(&self.render_context);
-            if !context.context.is_current() {
+            if !context.is_current() {
                 return Err("native GLES pass requires the raster context".into());
             }
-            context.context.display().clone()
+            context.display().clone()
         };
-        let initialized = init_native_gles_pass(&egl_display, self.gl, &self.display);
+        let gl = self
+            .ensure_gl()
+            .map_err(|error| format!("native GLES pass procs unavailable: {error}"))?;
+        let initialized = init_native_gles_pass(&egl_display, gl, &self.display);
         let mut state = lock(&self.native_clients);
         match initialized {
             Ok((pool, mut pass, probe_modifier)) => {

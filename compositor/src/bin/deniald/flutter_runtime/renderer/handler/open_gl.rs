@@ -104,7 +104,6 @@ impl FlutterGlHandler {
                     // As smithay's GlesRenderer: a layout EGL cannot render
                     // to is sampled only as an external texture.
                     let external = !context
-                        .context
                         .display()
                         .dmabuf_render_formats()
                         .contains(&dmabuf.format());
@@ -115,7 +114,7 @@ impl FlutterGlHandler {
                     };
                     // A YCbCr surface that names its matrix samples with it.
                     let matrix = color.as_deref().and_then(|color| color.ycbcr);
-                    let display = context.context.display();
+                    let display = context.display();
                     let image = match matrix.map_or_else(
                         || display.create_image_from_dmabuf(&dmabuf),
                         |matrix| create_ycbcr_image(display, &dmabuf, matrix),
@@ -136,6 +135,14 @@ impl FlutterGlHandler {
                         }
                     };
                     drop(context);
+                    let Ok(gl) = self.ensure_gl() else {
+                        // SAFETY: `image` was created on `self.display` and has
+                        // not escaped this call.
+                        unsafe {
+                            egl_ffi::egl::DestroyImageKHR(self.display.handle, image);
+                        }
+                        return None;
+                    };
                     let mut name = 0;
                     if let Some(error) = self.take_gl_error() {
                         warn!(
@@ -145,29 +152,29 @@ impl FlutterGlHandler {
                     }
                     // SAFETY: the Flutter render context is current on this callback thread.
                     unsafe {
-                        (self.gl.gen_textures)(1, &mut name);
-                        (self.gl.bind_texture)(target, name);
-                        (self.gl.tex_parameter_i)(
+                        (gl.gen_textures)(1, &mut name);
+                        (gl.bind_texture)(target, name);
+                        (gl.tex_parameter_i)(
                             target,
                             gl::TEXTURE_MIN_FILTER,
                             gl::LINEAR as i32,
                         );
-                        (self.gl.tex_parameter_i)(
+                        (gl.tex_parameter_i)(
                             target,
                             gl::TEXTURE_MAG_FILTER,
                             gl::LINEAR as i32,
                         );
-                        (self.gl.tex_parameter_i)(
+                        (gl.tex_parameter_i)(
                             target,
                             gl::TEXTURE_WRAP_S,
                             gl::CLAMP_TO_EDGE as i32,
                         );
-                        (self.gl.tex_parameter_i)(
+                        (gl.tex_parameter_i)(
                             target,
                             gl::TEXTURE_WRAP_T,
                             gl::CLAMP_TO_EDGE as i32,
                         );
-                        (self.gl.image_target_texture)(target, image.cast());
+                        (gl.image_target_texture)(target, image.cast());
                     }
                     let gl_error = self.take_gl_error();
                     if name == 0 || gl_error.is_some() {
@@ -175,7 +182,7 @@ impl FlutterGlHandler {
                         // current render context and has not escaped this call.
                         unsafe {
                             if name != 0 {
-                                (self.gl.delete_textures)(1, &name);
+                                (gl.delete_textures)(1, &name);
                             }
                         }
                         // SAFETY: the image was created on this EGL display and
@@ -282,6 +289,9 @@ impl FlutterGlHandler {
                         );
                         return None;
                     };
+                    let Ok(gl) = self.ensure_gl() else {
+                        return None;
+                    };
                     let mut name = 0;
                     if let Some(error) = self.take_gl_error() {
                         warn!(
@@ -295,29 +305,29 @@ impl FlutterGlHandler {
                     // context current; `frame.pixels()` contains the complete
                     // validated width-by-height RGBA payload.
                     unsafe {
-                        (self.gl.gen_textures)(1, &mut name);
-                        (self.gl.bind_texture)(gl::TEXTURE_2D, name);
-                        (self.gl.tex_parameter_i)(
+                        (gl.gen_textures)(1, &mut name);
+                        (gl.bind_texture)(gl::TEXTURE_2D, name);
+                        (gl.tex_parameter_i)(
                             gl::TEXTURE_2D,
                             gl::TEXTURE_MIN_FILTER,
                             gl::LINEAR as i32,
                         );
-                        (self.gl.tex_parameter_i)(
+                        (gl.tex_parameter_i)(
                             gl::TEXTURE_2D,
                             gl::TEXTURE_MAG_FILTER,
                             gl::LINEAR as i32,
                         );
-                        (self.gl.tex_parameter_i)(
+                        (gl.tex_parameter_i)(
                             gl::TEXTURE_2D,
                             gl::TEXTURE_WRAP_S,
                             gl::CLAMP_TO_EDGE as i32,
                         );
-                        (self.gl.tex_parameter_i)(
+                        (gl.tex_parameter_i)(
                             gl::TEXTURE_2D,
                             gl::TEXTURE_WRAP_T,
                             gl::CLAMP_TO_EDGE as i32,
                         );
-                        (self.gl.tex_image_2d)(
+                        (gl.tex_image_2d)(
                             gl::TEXTURE_2D,
                             0,
                             gl::RGBA as i32,
@@ -335,7 +345,7 @@ impl FlutterGlHandler {
                         // current render context and has not escaped this call.
                         unsafe {
                             if name != 0 {
-                                (self.gl.delete_textures)(1, &name);
+                                (gl.delete_textures)(1, &name);
                             }
                         }
                         if let Some(error) = gl_error {
@@ -404,7 +414,7 @@ impl FlutterGlHandler {
     /// fallback path (client conversion, scanout blit, retired GL binding
     /// cleanup, or GLES fencing) actually needs it.
     pub(super) fn ensure_render_context_current(&self) -> bool {
-        lock(&self.render_context).make_current()
+        lock(&self.render_context).make_current() && self.ensure_gl().is_ok()
     }
 
     /// Fences the raster context's work for this present. On failure the
@@ -424,14 +434,30 @@ impl FlutterGlHandler {
             });
             return None;
         }
+        let gl = match self.ensure_gl() {
+            Ok(gl) => gl,
+            Err(error) => {
+                drop(context);
+                let reason = format!("could not load GLES procs for Flutter native fence: {error}");
+                error!("{reason}");
+                self.gles_finish();
+                let sampled = self.seal_sampled_buffers();
+                let _ = self.publish_sampled_buffer_release(None, sampled);
+                let _ = self.events.send(RuntimeEvent::FatalRender {
+                    generation: self.generation,
+                    reason,
+                });
+                return None;
+            }
+        };
         // The fence also follows the composer's submissions.
-        self.gles_catch_up_on(context.context.display());
+        self.gles_catch_up_on(context.display());
         let created_fence = {
             let _stage = RenderAuditCallbackTimer::new(
                 self.render_audit.as_ref(),
                 RenderAuditStage::PresentFenceCreate,
             );
-            EGLFence::create(context.context.display())
+            EGLFence::create(context.display())
         };
         let fence = match created_fence {
             Ok(fence) => {
@@ -445,7 +471,7 @@ impl FlutterGlHandler {
                         RenderAuditStage::PresentFlush,
                     );
                     // SAFETY: present owns the current raster GLES context.
-                    unsafe { (self.gl.flush)() };
+                    unsafe { (gl.flush)() };
                 }
                 let exported_fence = {
                     let _stage = RenderAuditCallbackTimer::new(
@@ -529,13 +555,13 @@ impl OpenGlHandler for FlutterGlHandler {
 
     fn clear_current(&self) -> bool {
         let mut render_context = lock(&self.render_context);
-        if render_context.context.is_current() {
+        if render_context.is_current() {
             return render_context.clear_current();
         }
         drop(render_context);
 
         let mut resource_context = lock(&self.resource_context);
-        if resource_context.context.is_current() {
+        if resource_context.is_current() {
             return resource_context.clear_current();
         }
 
@@ -707,7 +733,7 @@ impl OpenGlHandler for FlutterGlHandler {
         // Retired composer storage goes back even when no frame presented.
         // Pure-Vulkan slice and frame reaping needs no EGL context; GLES
         // conversion cleanup runs only when the raster context is current.
-        let context_current = lock(&self.render_context).context.is_current();
+        let context_current = lock(&self.render_context).is_current();
         if context_current {
             self.composer_reap();
         } else {
@@ -827,10 +853,13 @@ impl OpenGlHandler for FlutterGlHandler {
             // stencil and dynamic-MSAA resources used to render into it. Under
             // Vulkan (`scene_composer.is_some()`), Flutter renders via
             // `DenialDescribedRenderTarget` and never touches the GLES FBO.
+            let gl = self
+                .loaded_gl()
+                .expect("pure-GLES mode loaded GlApi at startup");
             // SAFETY: Flutter calls this with the render context current.
             unsafe {
-                (self.gl.bind_framebuffer)(gl::FRAMEBUFFER, framebuffer);
-                (self.gl.viewport)(0, 0, size.width as i32, size.height as i32);
+                (gl.bind_framebuffer)(gl::FRAMEBUFFER, framebuffer);
+                (gl.viewport)(0, 0, size.width as i32, size.height as i32);
             }
             if let Some(gpu_timing) = &self.gpu_timing {
                 lock(gpu_timing).begin(framebuffer);
@@ -919,7 +948,7 @@ impl OpenGlHandler for FlutterGlHandler {
                 // otherwise unused root SurfaceFrame. A frame the composer
                 // did not draw ends here too: what earlier attempts left to
                 // the composer is released, or retries would pile it up.
-                if lock(&self.render_context).context.is_current() {
+                if lock(&self.render_context).is_current() {
                     self.composer_reap();
                 } else {
                     self.composer_reap_vulkan();
@@ -968,7 +997,7 @@ impl OpenGlHandler for FlutterGlHandler {
                 {
                     self.destroy_retired_external_bindings();
                 }
-                if lock(&self.render_context).context.is_current() {
+                if lock(&self.render_context).is_current() {
                     self.composer_reap();
                 } else {
                     self.composer_reap_vulkan();
@@ -1557,7 +1586,7 @@ impl FlutterGlHandler {
         let Some(gpu_timing) = &self.gpu_timing else {
             return;
         };
-        if !lock(&self.render_context).context.is_current() {
+        if !lock(&self.render_context).is_current() {
             return;
         }
         let update = lock(gpu_timing).poll();

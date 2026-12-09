@@ -24,3 +24,13 @@ for shader in window_glass.vert window_glass.frag; do
 done
 # Fused single-dispatch shared-memory compute frost shader.
 glslc -O --target-env=vulkan1.3 frost_fused.comp -o frost_fused.comp.spv
+# Vulkan 1.2 bindless sampled-image variants (multi-texture instanced batches).
+glslc -O --target-env=vulkan1.2 -DBATCH -DBINDLESS slice_simple.vert -o slice_simple_batch_bindless.vert.spv
+glslc -O --target-env=vulkan1.2 -DBATCH -DBINDLESS slice_simple.frag -o slice_simple_batch_bindless.frag.spv
+glslc -O --target-env=vulkan1.2 -DBINDLESS direct_tex.frag -o direct_tex_bindless.frag.spv
+glslc -O --target-env=vulkan1.2 -DBINDLESS direct_tex_image.vert -o direct_tex_image_bindless.vert.spv
+glslc -O --target-env=vulkan1.2 -DBINDLESS direct_tex_glyph.vert -o direct_tex_glyph_bindless.vert.spv
+glslc -O --target-env=vulkan1.2 -DBINDLESS direct_tex_glyph.frag -o direct_tex_glyph_bindless.frag.spv
+glslc -O --target-env=vulkan1.2 -DBINDLESS direct_tex_blur.vert -o direct_tex_blur_bindless.vert.spv
+glslc -O --target-env=vulkan1.2 -DBINDLESS direct_tex_blur.frag -o direct_tex_blur_bindless.frag.spv
+glslc -O --target-env=vulkan1.2 -DWITH_CLIPS -DBINDLESS direct_tex_blur.frag -o direct_tex_blur_clipped_bindless.frag.spv

@@ -19,7 +19,8 @@ layout(location = 5) flat out mediump vec3 v_weights;
 layout(location = 6) flat out uvec4 v_clip_flags;
 
 void main() {
-  const TexQuad q = tex_quads[uint(gl_InstanceIndex)];
+  const uint idx = uint(gl_InstanceIndex);
+  const TexQuad q = tex_quads[idx];
   const vec2 p = texQuadCorner(q, v_uv);
   v_scene = p;
   v_limits = q.uv_limits;
@@ -54,7 +55,11 @@ void main() {
   v_color = q.color * (1.0 / total);
   v_offsets = vec4(off1 * q.params.z, off2 * q.params.z, off1 * q.params.w, off2 * q.params.w);
   v_weights = vec3(w0, wp1, active_wp2);
+#ifdef BINDLESS
+  v_clip_flags = uvec4(q.flags.y, q.flags.z, q.flags.w, tex_indices[idx] & 0x7fffffffu);
+#else
   v_clip_flags = uvec4(q.flags.y, q.flags.z, q.flags.w, 0u);
+#endif
 
   gl_Position = texQuadToNdc(p);
 }

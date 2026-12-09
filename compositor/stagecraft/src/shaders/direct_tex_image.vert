@@ -10,11 +10,18 @@ precision highp int;
 layout(location = 0) out vec2 v_uv;
 layout(location = 1) flat out vec4 v_limits;
 layout(location = 2) flat out mediump float v_alpha;
+#ifdef BINDLESS
+layout(location = 3) flat out uint v_tex_slot;
+#endif
 
 void main() {
-  const TexQuad q = tex_quads[uint(gl_InstanceIndex)];
+  const uint idx = uint(gl_InstanceIndex);
+  const TexQuad q = tex_quads[idx];
   const vec2 p = texQuadCorner(q, v_uv);
   v_limits = q.uv_limits;
   v_alpha = q.color.a;
+#ifdef BINDLESS
+  v_tex_slot = tex_indices[idx];
+#endif
   gl_Position = texQuadToNdc(p);
 }

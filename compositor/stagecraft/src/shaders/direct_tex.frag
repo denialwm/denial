@@ -1,5 +1,8 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
+#ifdef BINDLESS
+#extension GL_EXT_nonuniform_qualifier : require
+#endif
 precision highp float;
 precision highp int;
 
@@ -12,8 +15,11 @@ precision highp int;
 #include "clip.glsl"
 #include "clip_coverage.glsl"
 #include "tex_quad.glsl"
-
+#ifdef BINDLESS
+#include "bindless_sample.glsl"
+#else
 layout(set = 1, binding = 0) uniform sampler2D tex_sampler;
+#endif
 
 layout(location = 0) in vec2 v_scene;
 layout(location = 1) in vec2 v_uv;
@@ -32,7 +38,11 @@ void main() {
   }
 
   const vec2 uv = clamp(v_uv, q.uv_limits.xy, q.uv_limits.zw);
+#ifdef BINDLESS
+  const mediump vec4 texel = sampleBindless(tex_indices[v_index], uv);
+#else
   const mediump vec4 texel = textureLod(tex_sampler, uv, 0.0);
+#endif
   const uint mode = q.flags.x;
   if (mode == kModeImage) {
     const float ox = max(0.0, min(v_scene.x + 0.5, q.quad.z) - max(v_scene.x - 0.5, q.quad.x));

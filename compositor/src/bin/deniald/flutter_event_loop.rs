@@ -327,6 +327,8 @@ struct Session<'a, 'event_loop> {
     retired_output_flips: u64,
     /// Zero-engine direct-scanout bypass frames published by replaced schedulers.
     retired_direct_bypass_frames: u64,
+    /// Zero-engine Stagecraft retained scene replay frames published by replaced schedulers.
+    retired_retained_replay_frames: u64,
 }
 
 impl Session<'_, '_> {
@@ -339,6 +341,10 @@ impl Session<'_, '_> {
         self.retired_direct_bypass_frames = self
             .retired_direct_bypass_frames
             .saturating_add(self.scheduler.direct_bypass_frames());
+        self.retired_retained_replay_frames = self
+            .retired_retained_replay_frames
+            .saturating_add(self.scheduler.retained_replay_frames());
+        self.flutter.invalidate_retained_scenes();
         (self.scheduler, self.frame_scheduler) = create_frame_schedulers(
             self.drm,
             &self.volition_events,
@@ -1217,6 +1223,7 @@ pub(super) fn run_flutter_event_loop(
         delivered_vsyncs: 0,
         retired_output_flips: 0,
         retired_direct_bypass_frames: 0,
+        retired_retained_replay_frames: 0,
     };
     session.run()?;
     // A real login session hands KMS ownership back to its display manager.
@@ -1233,9 +1240,13 @@ pub(super) fn run_flutter_event_loop(
     let direct_bypass_frames = session
         .retired_direct_bypass_frames
         .saturating_add(session.scheduler.direct_bypass_frames());
+    let retained_replay_frames = session
+        .retired_retained_replay_frames
+        .saturating_add(session.scheduler.retained_replay_frames());
     info!(
         raster_frames = session.raster_frames,
         direct_bypass_frames,
+        retained_replay_frames,
         output_page_flips,
         delivered_vsyncs = session.delivered_vsyncs,
         elapsed_ms = elapsed.as_secs_f64() * 1_000.0,

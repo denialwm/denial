@@ -31,6 +31,12 @@ layout(std430, set = 0, binding = 6) restrict readonly buffer TexQuads {
   TexQuad tex_quads[];
 };
 
+#ifdef BINDLESS
+layout(std430, set = 0, binding = 8) restrict readonly buffer TexIndices {
+  uint tex_indices[];
+};
+#endif
+
 #ifdef TEX_QUAD_VERT
 layout(push_constant) uniform DirectTexPass {
   vec4 ndc0;

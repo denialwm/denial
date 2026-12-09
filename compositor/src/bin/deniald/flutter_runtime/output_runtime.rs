@@ -93,6 +93,7 @@ impl FlutterRuntime {
             })
             .flatten();
         if let Some(animation) = rotation_animation.as_mut() {
+            self.invalidate_retained_scenes();
             let (initial_outputs, sample) = animation.sample(animation.started_at);
             debug_assert!(!sample.complete);
             debug_assert!(!sample.geometry_resize_due);
@@ -144,6 +145,7 @@ impl FlutterRuntime {
 
         self.render_output_configuration = ffi_outputs;
         self.render_outputs = runtime_outputs;
+        self.invalidate_retained_scenes();
         self.cursor_scene.bump_sync_revision();
         self.texture_output_membership.clear();
         self.reinstall_cursor_texture_membership();

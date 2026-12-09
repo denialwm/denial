@@ -2,17 +2,47 @@
 //! shows, and the composed present.
 
 use super::stagecraft::{
-    Client, ConvertKey, Decline, FrameDamage, Image, Placement, ProducerWait, Resolve,
-    SampledClient, SceneComposer, Staged, SubmitOutcome, Submitted,
+    Client, ConvertKey, Decline, FrameDamage, Image, Placement, ProducerWait, ReplayOutcome,
+    Resolve, SampledClient, SceneComposer, Staged, SubmitOutcome, Submitted,
 };
 use super::*;
 use denial_flutter_engine::scene::{Rect, SceneSource, SliceKey};
 use denial_stagecraft::plane_candidates::Direct;
 
-/// The composer when Vulkan opens the raster context's GPU: the shell then
+/// Snapshot of global color-management state captured when a Stagecraft scene
+/// is retained. Any change invalidates the retained scene so Flutter re-stages
+/// with updated transforms or LUTs.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct RetainedColorState {
+    desktop_lut_generation: u64,
+    desktop_look_present: bool,
+    correction_enabled: bool,
+    hdr_generation: u64,
+    scene_encoding: crate::color_space::SceneEncoding,
+    app_luts_active: bool,
+}
+
+impl RetainedColorState {
+    pub(super) fn capture() -> Self {
+        Self {
+            desktop_lut_generation: crate::output_color::desktop_lut_generation(),
+            desktop_look_present: crate::output_color::desktop_look_present(),
+            correction_enabled: crate::output_color::correction_enabled(),
+            hdr_generation: crate::output_color::hdr_generation(),
+            scene_encoding: crate::output_color::scene_encoding(),
+            app_luts_active: crate::output_color::app_luts_active(),
+        }
+    }
+
+    pub(super) fn unchanged(&self) -> bool {
+        *self == Self::capture()
+    }
+}
+
+/// The composer when Vulkan opens the raster display's GPU: the shell then
 /// renders with Vulkan too. Otherwise everything renders with GLES.
 pub(super) fn create_scene_composer(
-    context: &egl_context::SharedEglContext,
+    egl_display: &smithay::backend::egl::EGLDisplay,
 ) -> Option<SceneComposer> {
     if !super::stagecraft::requested() {
         if denial_core::environment::flag("DENIAL_NO_VULKAN") {
@@ -21,7 +51,7 @@ pub(super) fn create_scene_composer(
         return None;
     }
     let created = (|| -> Result<SceneComposer, Box<dyn Error>> {
-        let device = smithay::backend::egl::EGLDevice::device_for_display(context.display())?;
+        let device = smithay::backend::egl::EGLDevice::device_for_display(egl_display)?;
         let node = device
             .try_get_render_node()?
             .ok_or("the raster EGL device has no render node")?;
@@ -34,8 +64,7 @@ pub(super) fn create_scene_composer(
             OwnedFd::from(file),
         ));
         let modifiers = |code| {
-            context
-                .display()
+            egl_display
                 .dmabuf_render_formats()
                 .iter()
                 .filter(|format| format.code == code)
@@ -119,7 +148,7 @@ impl FlutterGlHandler {
             return;
         }
         let context = lock(&self.render_context);
-        self.gles_catch_up_on(context.context.display());
+        self.gles_catch_up_on(context.display());
     }
 
     /// `gles_catch_up` with the render context's lock already held.
@@ -142,9 +171,11 @@ impl FlutterGlHandler {
         // SAFETY: `eglGetCurrentContext` is thread-local and lock-free (safe
         // even when a caller holds `self.render_context` locked); `glFinish`
         // runs only when a GLES context is current on this thread.
-        if unsafe { egl_ffi::egl::GetCurrentContext() != egl_ffi::egl::NO_CONTEXT } {
+        if unsafe { egl_ffi::egl::GetCurrentContext() != egl_ffi::egl::NO_CONTEXT }
+            && let Some(gl) = self.loaded_gl()
+        {
             // SAFETY: an EGL context is current on this thread.
-            unsafe { (self.gl.finish)() };
+            unsafe { (gl.finish)() };
         }
     }
 
@@ -312,8 +343,9 @@ impl FlutterGlHandler {
             if !context.make_current() {
                 return Err("client conversion without the raster context");
             }
-            context.context.display().clone()
+            context.display().clone()
         };
+        let gl = self.ensure_gl().map_err(|_| "client conversion GLES procs")?;
         // GLES draws into images the composer may still read.
         self.gles_catch_up();
         let shader_blit = self
@@ -330,7 +362,7 @@ impl FlutterGlHandler {
         );
         let look = match grade.as_ref().and_then(|grade| grade.look.as_ref()) {
             Some(look) => lock(&self.window_grades)
-                .look_texture(self.gl, look)
+                .look_texture(gl, look)
                 .map_err(|_| "app look texture")?,
             None => 0,
         };
@@ -341,7 +373,7 @@ impl FlutterGlHandler {
         let key = cached_key
             .filter(|key| key.size == size)
             .unwrap_or_else(|| ConvertKey::new(sampled, size, float, grade));
-        let image = composer.converted(sampled, key, &self.gl, &display, |target| {
+        let image = composer.converted(sampled, key, &gl, &display, |target| {
             self.draw_graded(
                 prepared.name,
                 prepared.external,
@@ -357,7 +389,7 @@ impl FlutterGlHandler {
         // The lease may go: GL keeps what its queued commands read. Looks
         // no grade holds any more go too.
         drop(prepared);
-        lock(&self.window_grades).prune_looks(self.gl);
+        lock(&self.window_grades).prune_looks(gl);
         Ok(Some(image))
     }
 
@@ -371,11 +403,12 @@ impl FlutterGlHandler {
             return;
         }
         let mut render_context = lock(&self.render_context);
-        let bound = !render_context.context.is_current();
+        let bound = !render_context.is_current();
         if bound && !render_context.make_current() {
             // Kept until a later raster task can fence them.
             return;
         }
+        let gl = self.ensure_gl().ok();
         let holds = composer
             .take_converted_reads()
             .into_iter()
@@ -393,16 +426,22 @@ impl FlutterGlHandler {
             })
             .collect::<Vec<_>>();
         if !holds.is_empty() {
-            self.gles_catch_up_on(render_context.context.display());
-            let fence = EGLFence::create(render_context.context.display()).and_then(|fence| {
-                // SAFETY: the render context is current on this thread.
-                unsafe { (self.gl.flush)() };
-                fence.export()
-            });
-            let fence = match fence {
-                Ok(fence) => Some(fence),
-                Err(error) => {
-                    warn!(%error, "converted client fence failed; finishing GLES instead");
+            self.gles_catch_up_on(render_context.display());
+            let fence = match gl {
+                Some(gl) => match EGLFence::create(render_context.display()).and_then(|fence| {
+                    // SAFETY: the render context is current on this thread.
+                    unsafe { (gl.flush)() };
+                    fence.export()
+                }) {
+                    Ok(fence) => Some(fence),
+                    Err(error) => {
+                        warn!(%error, "converted client fence failed; finishing GLES instead");
+                        self.gles_finish();
+                        None
+                    }
+                },
+                None => {
+                    warn!("converted client fence skipped: GLES procs unavailable; finishing GLES instead");
                     self.gles_finish();
                     None
                 }
@@ -423,9 +462,13 @@ impl FlutterGlHandler {
     /// Releases what finished composer work held. Raster context current.
     pub(super) fn composer_reap(&self) {
         if let Some(composer) = &self.scene_composer {
-            composer.reap(&self.gl, &self.display);
-            // Looks only expired conversions held.
-            lock(&self.window_grades).prune_looks(self.gl);
+            if let Ok(gl) = self.ensure_gl() {
+                composer.reap(&gl, &self.display);
+                // Looks only expired conversions held.
+                lock(&self.window_grades).prune_looks(gl);
+            } else {
+                composer.reap_vulkan();
+            }
         }
     }
 
@@ -496,6 +539,8 @@ impl FlutterGlHandler {
                 .chain(&staged.credits)
                 .any(|client| client.source.feedback().is_some_and(|token| token.pending()))
             || self.composer_has_unsampled_client(&staged);
+        let view_id = staged.view_id();
+        let color_state = RetainedColorState::capture();
         let outcome = composer.submit_or_skip(
             &mut staged,
             framebuffer,
@@ -511,13 +556,15 @@ impl FlutterGlHandler {
                             return Err("could not bind raster EGL context for Stagecraft fence"
                                 .to_owned());
                         }
-                        self.gles_catch_up_on(context.context.display());
-                        let exported =
-                            EGLFence::create(context.context.display()).and_then(|fence| {
-                                // SAFETY: the raster context was just made current above.
-                                unsafe { (self.gl.flush)() };
-                                fence.export()
-                            });
+                        let gl = self.ensure_gl().map_err(|error| {
+                            format!("could not load GLES procs for Stagecraft fence: {error}")
+                        })?;
+                        self.gles_catch_up_on(context.display());
+                        let exported = EGLFence::create(context.display()).and_then(|fence| {
+                            // SAFETY: the raster context was just made current above.
+                            unsafe { (gl.flush)() };
+                            fence.export()
+                        });
                         match exported {
                             Ok(fence) => Some(fence),
                             Err(error) => {
@@ -532,8 +579,20 @@ impl FlutterGlHandler {
             },
         );
         let result = match outcome {
-            Ok(SubmitOutcome::Unchanged) => Ok(ComposerSubmit::Unchanged),
+            Ok(SubmitOutcome::Unchanged) => {
+                if direct.is_none() {
+                    lock(&self.retained_color_states).insert(view_id, color_state);
+                } else {
+                    lock(&self.retained_color_states).remove(&view_id);
+                }
+                Ok(ComposerSubmit::Unchanged)
+            }
             Ok(SubmitOutcome::Submitted(submitted)) => {
+                if direct.is_none() {
+                    lock(&self.retained_color_states).insert(view_id, color_state);
+                } else {
+                    lock(&self.retained_color_states).remove(&view_id);
+                }
                 // Every later GLES command, whatever it samples (cached
                 // client images included) and whichever output it renders,
                 // runs after this submission: one GPU-side wait.
@@ -544,6 +603,7 @@ impl FlutterGlHandler {
                 Ok(ComposerSubmit::Submitted(submitted, direct))
             }
             Err(error) => {
+                lock(&self.retained_color_states).remove(&view_id);
                 if composer.broken() {
                     error!(%error, "Stagecraft device lost; it draws no more frames");
                 } else {
@@ -684,8 +744,9 @@ impl FlutterGlHandler {
             if !context.make_current() {
                 return None;
             }
-            context.context.display().clone()
+            context.display().clone()
         };
+        let gl = self.ensure_gl().ok()?;
         // GLES copies into images the composer may still read.
         self.gles_catch_up();
         let shader_blit = self.ensure_shader_blit().ok()?;
@@ -720,7 +781,7 @@ impl FlutterGlHandler {
                     ticket,
                     (width, height),
                     float,
-                    &self.gl,
+                    &gl,
                     &display,
                     |target| {
                         self.draw_graded(
@@ -781,10 +842,13 @@ impl FlutterGlHandler {
         if !context.make_current() {
             return false;
         }
-        self.gles_catch_up_on(context.context.display());
-        let fence = EGLFence::create(context.context.display()).and_then(|fence| {
+        let Ok(gl) = self.ensure_gl() else {
+            return false;
+        };
+        self.gles_catch_up_on(context.display());
+        let fence = EGLFence::create(context.display()).and_then(|fence| {
             // SAFETY: the raster context is current on this thread.
-            unsafe { (self.gl.flush)() };
+            unsafe { (gl.flush)() };
             fence.export()
         });
         drop(context);
@@ -811,12 +875,323 @@ impl FlutterGlHandler {
         self.scene_composer.is_some()
     }
 
-    /// Render-thread shutdown, raster context current.
-    pub(super) fn composer_shutdown(&self) {
+    /// Vulkan-only teardown without touching GL/EGL.
+    pub(super) fn composer_shutdown_vulkan(&self) {
+        lock(&self.retained_color_states).clear();
         if let Some(composer) = &self.scene_composer {
-            composer.shutdown(&self.gl, &self.display);
+            composer.shutdown_vulkan();
         }
     }
+
+    /// Render-thread shutdown, raster context current.
+    pub(super) fn composer_shutdown(&self) {
+        lock(&self.retained_color_states).clear();
+        if let Some(composer) = &self.scene_composer {
+            if let Ok(gl) = self.ensure_gl() {
+                composer.shutdown(&gl, &self.display);
+            } else {
+                composer.shutdown_vulkan();
+            }
+        }
+    }
+
+    /// Returns true if `output` (`view_id`) holds a pure-Vulkan retained scene
+    /// covering every texture in `dirty_textures`, with unchanged global color
+    /// state and no GLES blit or cross-GPU transfer required.
+    pub(in crate::flutter_runtime) fn can_replay_retained(
+        &self,
+        output: OutputId,
+        view_id: i64,
+        dirty_textures: &[i64],
+    ) -> bool {
+        let Some(composer) = &self.scene_composer else {
+            return false;
+        };
+        let mut saw_target = false;
+        for target in self
+            .target_info
+            .iter()
+            .filter(|target| target.output_id == output && target.render_view_id.get() == view_id)
+        {
+            saw_target = true;
+            if target.needs_blit || target.has_transfer {
+                return false;
+            }
+        }
+        if !saw_target {
+            return false;
+        }
+        let color_ok = {
+            let states = lock(&self.retained_color_states);
+            states
+                .get(&view_id)
+                .is_some_and(RetainedColorState::unchanged)
+        };
+        if !color_ok {
+            self.invalidate_retained_scenes(Some(view_id));
+            return false;
+        }
+        composer.has_retained_for_textures(view_id, dirty_textures)
+    }
+
+    /// Pure-Vulkan, zero-GLES client resolution used by `ReplayResolver` on
+    /// the compositor event loop thread.
+    fn composer_client_for_replay(
+        &self,
+        texture_id: i64,
+        bounds: Rect,
+        slots: &mut HashMap<i64, Option<SlotView>>,
+    ) -> Result<Client, Decline> {
+        if self.uses_native_window_texture(texture_id) {
+            return self.composer_merged_client_for_replay(texture_id, bounds);
+        }
+        let slot = slots.entry(texture_id).or_insert_with(|| {
+            let (source, presentation) = {
+                let sources = lock(&self.external_texture_sources);
+                let slot = sources.get(&texture_id)?;
+                (
+                    slot.current.clone()?,
+                    (slot.presentation.width > 0.0).then_some(slot.presentation),
+                )
+            };
+            let grade = self.composer_grade(texture_id, &source);
+            Some((source, presentation, grade))
+        });
+        let Some((source, presentation, grade)) = slot.clone() else {
+            return Err("replay client missing");
+        };
+        let owned_native = matches!(
+            &source,
+            ExternalTextureSource::Dmabuf {
+                buffer_guard: Some(guard),
+                ..
+            } if guard.owned_native().is_some()
+        );
+        if owned_native {
+            return Err("replay client requires GLES conversion");
+        }
+        let size = source.pixel_size();
+        let placement = Placement::new(bounds, size, presentation.as_ref())
+            .ok_or("replay presentation with background strip")?;
+        let sampled = SampledClient {
+            texture_id,
+            generation: source.generation(),
+            source,
+        };
+        Ok(Client::Image {
+            look: grade.and_then(|grade| grade.look),
+            placement,
+            sampled,
+        })
+    }
+
+    /// Replays `output`'s retained Stagecraft scene natively in Vulkan on the
+    /// compositor thread, bypassing Flutter completely. Returns `None` on any
+    /// decline/fallback after cleanly releasing the acquired broker slot.
+    pub(in crate::flutter_runtime) fn try_replay_retained(
+        &self,
+        output: OutputId,
+        request: OutputFrameRequest,
+    ) -> Option<crate::flutter_runtime::RetainedReplayResult> {
+        let composer = self.scene_composer.as_ref()?;
+        let (view_id, framebuffer, existing_damage) =
+            lock(&self.broker).acquire_for_replay(output, request)?;
+        let Some(info) = self.target_info(framebuffer) else {
+            lock(&self.broker).cancel_replay(view_id, framebuffer);
+            return None;
+        };
+        if info.needs_blit || info.has_transfer {
+            lock(&self.broker).cancel_replay(view_id, framebuffer);
+            return None;
+        }
+        let mut resolver = ReplayResolver {
+            handler: self,
+            slots: HashMap::new(),
+        };
+        let outcome = composer.replay_retained(
+            view_id,
+            framebuffer,
+            &existing_damage,
+            request.must_present,
+            &mut resolver,
+            with_pending_acquires_for_clients,
+        );
+        match outcome {
+            Ok(ReplayOutcome::Submitted {
+                submitted,
+                clients,
+                frame_damage,
+                buffer_damage,
+                shows_cursor,
+            }) => {
+                if shows_cursor {
+                    self.record_cursor_submit();
+                }
+                if let Some(completion) = &submitted.completion {
+                    self.composer_gles_owe(completion);
+                }
+                let mut holds = Vec::new();
+                let mut feedback = Vec::new();
+                let mut sampled_queued = Vec::new();
+                {
+                    let mut sources = lock(&self.external_texture_sources);
+                    for client in &clients {
+                        if let ExternalTextureSource::Dmabuf {
+                            buffer_guard: Some(guard),
+                            ..
+                        } = &client.source
+                            && !holds.iter().any(|hold: &SampledBufferHold| {
+                                hold.texture_id == client.texture_id
+                                    && hold.generation == client.generation
+                            })
+                        {
+                            holds.push(SampledBufferHold {
+                                texture_id: client.texture_id,
+                                generation: client.generation,
+                                _buffer_guard: guard.clone(),
+                            });
+                        }
+                        if let Some(token) =
+                            client.source.feedback().filter(|token| token.pending())
+                            && !feedback.iter().any(|seen: &crate::surface_feedback::SurfaceFeedback| {
+                                seen.same(&token)
+                            })
+                        {
+                            feedback.push(token);
+                        }
+                        if let Some(slot) = sources.get_mut(&client.texture_id)
+                            && slot.mark_sampled(client.generation)
+                        {
+                            sampled_queued.push(client.texture_id);
+                        }
+                    }
+                }
+                if !sampled_queued.is_empty() {
+                    self.note_sampled_queued_textures(sampled_queued);
+                }
+                if !holds.is_empty() {
+                    let release_fence = match submitted.completion.as_ref() {
+                        Some(fence) => match fence.as_fd().try_clone_to_owned() {
+                            Ok(cloned) => Some(cloned),
+                            Err(error) => {
+                                warn!(%error, "could not duplicate retained replay fence; waiting on CPU for sampled buffers");
+                                super::stagecraft::wait_completion(fence);
+                                None
+                            }
+                        },
+                        None => None,
+                    };
+                    let batch = SampledBufferHoldBatch {
+                        holds: Some(holds),
+                        pool: Arc::downgrade(&self.sampled_buffer_batch_pool),
+                    };
+                    self.publish_sampled_buffer_release(release_fence, Some(batch));
+                }
+                let rendered_at = self.render_audit.as_ref().map(|_| Instant::now());
+                let Some(ready) = lock(&self.broker).complete_replay(
+                    view_id,
+                    framebuffer,
+                    &frame_damage,
+                    &buffer_damage,
+                    FrameCompletion {
+                        fence: submitted.completion,
+                        rendered_at,
+                        feedback,
+                        direct: None,
+                    },
+                ) else {
+                    error!(
+                        view_id,
+                        framebuffer, "retained replay could not finalize its broker slot"
+                    );
+                    lock(&self.broker).cancel_replay(view_id, framebuffer);
+                    self.invalidate_retained_scenes(Some(view_id));
+                    return None;
+                };
+                Some(crate::flutter_runtime::RetainedReplayResult::Ready(ready))
+            }
+            Ok(ReplayOutcome::Unchanged { clients }) => {
+                let mut sampled_queued = Vec::new();
+                {
+                    let mut sources = lock(&self.external_texture_sources);
+                    for client in &clients {
+                        if let Some(slot) = sources.get_mut(&client.texture_id)
+                            && slot.mark_sampled(client.generation)
+                        {
+                            sampled_queued.push(client.texture_id);
+                        }
+                    }
+                }
+                if !sampled_queued.is_empty() {
+                    self.note_sampled_queued_textures(sampled_queued);
+                }
+                lock(&self.broker).cancel_replay(view_id, framebuffer);
+                Some(crate::flutter_runtime::RetainedReplayResult::Unchanged)
+            }
+            Ok(ReplayOutcome::Fallback) => {
+                lock(&self.broker).cancel_replay(view_id, framebuffer);
+                None
+            }
+            Err(error) => {
+                lock(&self.retained_color_states).remove(&view_id);
+                lock(&self.broker).cancel_replay(view_id, framebuffer);
+                if composer.broken() {
+                    error!(%error, "Stagecraft device lost during retained scene replay");
+                } else {
+                    warn!(%error, "Stagecraft retained scene replay failed; falling back to Flutter");
+                }
+                None
+            }
+        }
+    }
+}
+
+/// Pure-Vulkan resolver for `SceneComposer::replay_retained`; forbids GLES
+/// fallback copies so the compositor event loop thread never touches EGL/GLES.
+struct ReplayResolver<'a> {
+    handler: &'a FlutterGlHandler,
+    slots: HashMap<i64, Option<SlotView>>,
+}
+
+impl Resolve for ReplayResolver<'_> {
+    fn client(&mut self, texture_id: i64, bounds: Rect) -> Result<Client, Decline> {
+        self.handler
+            .composer_client_for_replay(texture_id, bounds, &mut self.slots)
+    }
+
+    fn copy(&mut self, _sampled: &SampledClient) -> Result<Option<Arc<Image>>, Decline> {
+        Err("retained scene replay forbids GLES copy")
+    }
+}
+
+fn with_pending_acquires_for_clients(
+    mut wait: Option<OwnedFd>,
+    clients: &[SampledClient],
+) -> Option<OwnedFd> {
+    for client in clients {
+        let ExternalTextureSource::Dmabuf {
+            buffer_guard: Some(guard),
+            ..
+        } = &client.source
+        else {
+            continue;
+        };
+        let Some(fence) = guard.pending_acquire() else {
+            continue;
+        };
+        let merged = match &wait {
+            Some(earlier) => crate::client_release::merge(earlier, fence),
+            None => fence.try_clone(),
+        };
+        match merged {
+            Ok(merged) => wait = Some(merged),
+            Err(error) => {
+                warn!(%error, "could not wait for a client on the GPU during replay; waiting here");
+                guard.wait_acquire();
+            }
+        }
+    }
+    wait
 }
 
 /// A texture's buffer, presentation and grade as a stage first saw them.

@@ -30,6 +30,10 @@ fn next_capture_revision() -> u64 {
 pub(super) enum BufferState {
     Free,
     Rendering,
+    /// Claimed synchronously on the compositor thread for a zero-Flutter
+    /// Stagecraft retained scene replay (never touched by Flutter's raster
+    /// abandonment reaper).
+    Replaying,
     /// The source writer has submitted; an asynchronous transfer still owns it.
     Transferring,
     Ready,
@@ -483,6 +487,89 @@ impl OutputBufferBroker {
         ready
     }
 
+    /// Acquires a free output target slot synchronously on the compositor
+    /// thread for a zero-Flutter retained scene replay, returning its view ID,
+    /// framebuffer handle, and existing repair damage.
+    pub(super) fn acquire_for_replay(
+        &mut self,
+        output: OutputId,
+        request: OutputFrameRequest,
+    ) -> Option<(i64, u32, Vec<sys::FlutterRect>)> {
+        if request.dirty_serial == 0 || !self.target_available(output) {
+            return None;
+        }
+        let pool = self
+            .pools
+            .iter_mut()
+            .find(|pool| pool.output_id == output)?;
+        let slot_index = pool
+            .slots
+            .iter()
+            .position(|slot| slot.state == BufferState::Free && slot.output_refs == 0)?;
+        let view_id = pool.render_view_id.get();
+        let slot = &mut pool.slots[slot_index];
+        slot.state = BufferState::Replaying;
+        slot.fence = None;
+        slot.ready_damage = None;
+        slot.rendered_at = None;
+        slot.ready_transaction = 0;
+        slot.feedback.clear();
+        slot.direct = None;
+        slot.request = Some(request);
+        let mut existing_damage = Vec::new();
+        slot.damage.write_flutter(&mut existing_damage);
+        Some((view_id, slot.framebuffer, existing_damage))
+    }
+
+    /// Cancels an in-progress retained scene replay slot without losing its
+    /// repair damage so Flutter can immediately acquire it cleanly.
+    pub(super) fn cancel_replay(&mut self, render_view_id: i64, framebuffer: u32) {
+        let Some(pool) = self
+            .pools
+            .iter_mut()
+            .find(|pool| pool.render_view_id.get() == render_view_id)
+        else {
+            return;
+        };
+        let Some(slot) = pool
+            .slots
+            .iter_mut()
+            .find(|slot| slot.framebuffer == framebuffer && slot.state == BufferState::Replaying)
+        else {
+            return;
+        };
+        slot.state = BufferState::Free;
+        slot.fence = None;
+        slot.ready_damage = None;
+        slot.rendered_at = None;
+        slot.ready_transaction = 0;
+        slot.feedback.clear();
+        slot.direct = None;
+        slot.request = None;
+    }
+
+    /// Finalizes a retained scene replay slot, updating sibling repair damage
+    /// and returning the `ReadyOutputFrame` directly to the compositor thread.
+    pub(super) fn complete_replay(
+        &mut self,
+        render_view_id: i64,
+        framebuffer: u32,
+        frame_damage: &[sys::FlutterRect],
+        buffer_damage: &[sys::FlutterRect],
+        completion: FrameCompletion,
+    ) -> Option<ReadyOutputFrame> {
+        if !self.mark_ready_with_feedback(
+            render_view_id,
+            framebuffer,
+            frame_damage,
+            buffer_damage,
+            completion,
+        ) {
+            return None;
+        }
+        self.take_ready_frames(Some(framebuffer)).into_iter().next()
+    }
+
     pub(super) fn mark_ready_with_feedback(
         &mut self,
         render_view_id: i64,
@@ -507,7 +594,7 @@ impl OutputBufferBroker {
         };
         if !matches!(
             pool.slots[index].state,
-            BufferState::Rendering | BufferState::Transferring
+            BufferState::Rendering | BufferState::Replaying | BufferState::Transferring
         ) || pool
             .slots
             .iter()
@@ -1159,6 +1246,82 @@ mod capture_tests {
         assert_eq!(broker.expire_authorizations(now + Duration::from_secs(2)), 1);
         assert!(broker.target_available(output));
         assert!(!broker.active_completion_ids.contains(&77));
+    }
+
+    #[test]
+    fn replay_slot_lifecycle_preserves_damage_on_cancel_and_survives_abandoned_render_reap() {
+        let output = OutputId(1);
+        let view_id = RenderViewId::for_output(output).unwrap();
+        let size = PixelSize::new(1920, 1080);
+        let mut broker = OutputBufferBroker::new([OutputPoolDescriptor {
+            output_id: output,
+            render_view_id: view_id,
+            configuration_generation: 1,
+            size,
+            initial_scanout: 0,
+            framebuffers: &[11, 12, 13],
+        }])
+        .expect("broker");
+        let now = Instant::now();
+        let interval = Duration::from_millis(16);
+        let request = OutputFrameRequest {
+            tick: crate::frame_scheduler::FrameTick {
+                output,
+                sequence: 1,
+                nominal_interval: interval,
+                interval,
+                render_deadline: now,
+                presentation_target: now + interval,
+            },
+            dirty_serial: 1,
+            cursor: crate::frame_scheduler::FrameCursor::Absent,
+            must_present: false,
+            lock_frame_token: 0,
+            fingerprint_epoch: 0,
+        };
+
+        // Acquire for replay -> target becomes busy and is immune to Flutter's
+        // abandoned-render reaper running concurrently on another output.
+        let (rv, fbo, existing) = broker.acquire_for_replay(output, request).expect("replay slot");
+        assert_eq!(rv, view_id.get());
+        assert_eq!(fbo, 12);
+        assert!(!existing.is_empty());
+        assert!(!broker.target_available(output));
+        assert_eq!(broker.retire_abandoned_renders(), 0);
+
+        // Cancel replay -> slot returns Free with its damage intact so Flutter
+        // can immediately acquire it cleanly.
+        broker.cancel_replay(rv, fbo);
+        assert!(broker.target_available(output));
+
+        // Re-acquire and complete replay -> sibling slots accumulate frame damage
+        // and the returned ReadyOutputFrame transitions through publish cleanly.
+        let (rv, fbo, _) = broker.acquire_for_replay(output, request).expect("replay slot 2");
+        let rect = [sys::FlutterRect {
+            left: 10.0,
+            top: 20.0,
+            right: 210.0,
+            bottom: 120.0,
+        }];
+        let ready = broker
+            .complete_replay(
+                rv,
+                fbo,
+                &rect,
+                &rect,
+                FrameCompletion {
+                    fence: None,
+                    rendered_at: None,
+                    feedback: Vec::new(),
+                    direct: None,
+                },
+            )
+            .expect("completed replay");
+        assert_eq!(ready.output_id, output);
+        assert_eq!(ready.index, 1);
+        broker.publish(&ready).expect("publish replay output");
+        assert!(broker.target_available(output));
+        broker.release_output(output, ready.index).expect("release");
     }
 }
 

@@ -944,6 +944,7 @@ struct OutputSchedulerAudit {
     submitted_at: Vec<Option<Instant>>,
     ready_published: u64,
     direct_bypass_frames: u64,
+    retained_replay_frames: u64,
     ready_with_fence: u64,
     fence_signals: u64,
     real_submissions: u64,
@@ -1102,6 +1103,7 @@ impl OutputSchedulerAudit {
             submitted_at: vec![None; output_count],
             ready_published: 0,
             direct_bypass_frames: 0,
+            retained_replay_frames: 0,
             ready_with_fence: 0,
             fence_signals: 0,
             real_submissions: 0,
@@ -1148,6 +1150,10 @@ impl OutputSchedulerAudit {
     fn record_direct_bypass(&mut self, index: usize, token: u64, render_deadline: Instant) {
         self.direct_bypass_frames = self.direct_bypass_frames.saturating_add(1);
         self.record_ready(index, token, false, Some(Instant::now()), render_deadline);
+    }
+
+    fn record_retained_replay(&mut self) {
+        self.retained_replay_frames = self.retained_replay_frames.saturating_add(1);
     }
 
     fn record_ready(
@@ -1489,6 +1495,7 @@ impl OutputSchedulerAudit {
             interval_ms = elapsed.as_secs_f64() * 1_000.0,
             ready_published = self.ready_published,
             direct_bypass_frames = self.direct_bypass_frames,
+            retained_replay_frames = self.retained_replay_frames,
             ready_with_fence = self.ready_with_fence,
             fence_signals = self.fence_signals,
             real_submissions = self.real_submissions,
@@ -1578,6 +1585,7 @@ impl OutputSchedulerAudit {
         self.interval_started = Instant::now();
         self.ready_published = 0;
         self.direct_bypass_frames = 0;
+        self.retained_replay_frames = 0;
         self.ready_with_fence = 0;
         self.fence_signals = 0;
         self.real_submissions = 0;
@@ -1661,6 +1669,11 @@ pub(super) struct OutputScheduler {
     /// Periodic low-noise info log state for live bypass verification.
     direct_bypass_report_at: Instant,
     direct_bypass_reported: u64,
+    /// Zero-engine Stagecraft retained scene replay frames published without
+    /// waking Flutter.
+    retained_replay_frames: u64,
+    retained_replay_report_at: Instant,
+    retained_replay_reported: u64,
     delivery_trace: Option<DeliveryTrace>,
     render_ahead: bool,
     /// Seamless refresh switching, per output that has rates to switch
@@ -2090,6 +2103,9 @@ impl OutputScheduler {
             direct_bypass_frames: 0,
             direct_bypass_report_at: Instant::now(),
             direct_bypass_reported: 0,
+            retained_replay_frames: 0,
+            retained_replay_report_at: Instant::now(),
+            retained_replay_reported: 0,
             delivery_trace: DeliveryTrace::from_environment(),
             render_ahead,
             refresh,
@@ -2379,6 +2395,84 @@ impl OutputScheduler {
         for pipeline in &mut self.pipelines {
             pipeline.direct_bypass = None;
         }
+    }
+
+    /// Returns true when `output`'s pipeline is currently scanning out a
+    /// composed frame with a free Ready slot, unchanged cursor placement mode,
+    /// and no pending wake modeset or refresh switch.
+    pub(super) fn retained_replay_eligible(&self, output: OutputId, cursor: FrameCursor) -> bool {
+        if self
+            .pipelines
+            .iter()
+            .any(|pipeline| pipeline.wake_modeset.is_some() || pipeline.wake_frame_pending)
+        {
+            return false;
+        }
+        if self
+            .refresh
+            .iter()
+            .any(|(id, switch)| *id == output && switch.pending())
+        {
+            return false;
+        }
+        self.pipelines
+            .iter()
+            .find(|pipeline| pipeline.output_id == output)
+            .is_some_and(|pipeline| {
+                !pipeline.powering_off
+                    && pipeline.frames.render_available()
+                    && pipeline.scanning_direct.is_none()
+                    && pipeline
+                        .frames
+                        .in_flight_since()
+                        .is_none_or(|(frame, _)| frame.direct.is_none())
+                    && pipeline.scanning_cursor == cursor
+            })
+    }
+
+    /// Publishes a composed frame produced by Stagecraft's zero-Flutter
+    /// retained scene replay path into `output`'s Ready slot (`owns_output_slot = true`).
+    pub(super) fn publish_retained_replay(
+        &mut self,
+        runtime: &FlutterRuntime,
+        output: ReadyOutputFrame,
+        metadata_revision: Option<u64>,
+    ) -> Result<Option<ReadyFenceWatch>, Box<dyn Error>> {
+        let output_id = output.output_id;
+        let watch = self.publish_ready(runtime, output, metadata_revision)?;
+        if let Some(audit) = self.audit.as_mut() {
+            audit.record_retained_replay();
+        }
+        self.retained_replay_frames = self.retained_replay_frames.saturating_add(1);
+        if self.retained_replay_frames == 1 {
+            info!(
+                output = ?output_id,
+                "stagecraft: zero-engine retained scene replay active"
+            );
+            self.retained_replay_report_at = Instant::now();
+            self.retained_replay_reported = self.retained_replay_frames;
+        } else {
+            const RETAINED_REPLAY_REPORT_INTERVAL: Duration = Duration::from_secs(60);
+            let now = Instant::now();
+            if now.saturating_duration_since(self.retained_replay_report_at)
+                >= RETAINED_REPLAY_REPORT_INTERVAL
+            {
+                let delta = self
+                    .retained_replay_frames
+                    .saturating_sub(self.retained_replay_reported);
+                if delta > 0 {
+                    info!(
+                        output = ?output_id,
+                        interval_retained_replay_frames = delta,
+                        total_retained_replay_frames = self.retained_replay_frames,
+                        "stagecraft: zero-engine retained scene replay summary"
+                    );
+                }
+                self.retained_replay_report_at = now;
+                self.retained_replay_reported = self.retained_replay_frames;
+            }
+        }
+        Ok(watch)
     }
 
     /// Publishes a client DMA-BUF directly into `output`'s Ready slot without
@@ -3916,6 +4010,10 @@ impl OutputScheduler {
         self.direct_bypass_frames
     }
 
+    pub(super) fn retained_replay_frames(&self) -> u64 {
+        self.retained_replay_frames
+    }
+
     pub(super) fn presented_outputs(&self) -> &[PresentedOutput] {
         &self.presented_outputs
     }
@@ -4474,5 +4572,16 @@ mod direct_bypass_tests {
         };
         assert!(!retired.owns_output_slot);
         assert!(fence_slot.is_available());
+    }
+
+    #[test]
+    fn retained_replay_audit_tracks_counter_independently_of_direct_bypass() {
+        let mut audit = OutputSchedulerAudit::new(3, vec![OutputId(1)]);
+        assert_eq!(audit.retained_replay_frames, 0);
+        assert_eq!(audit.direct_bypass_frames, 0);
+        audit.record_retained_replay();
+        audit.record_retained_replay();
+        assert_eq!(audit.retained_replay_frames, 2);
+        assert_eq!(audit.direct_bypass_frames, 0);
     }
 }

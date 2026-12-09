@@ -95,9 +95,10 @@ impl PreparedFlutterRenderer {
         let output_pools = output_pools.into_iter().collect::<Vec<_>>();
         let configuration =
             PreparedRendererConfiguration::new(&output_pools, desktop_size, offscreen_blit);
-        let render_context = egl_context::create_shared_context("Flutter raster", shared_context)?;
+        let render_context =
+            egl_context::LazySharedEglContext::new_deferred("Flutter raster", shared_context);
         let resource_context =
-            egl_context::create_shared_context("Flutter resource", shared_context)?;
+            egl_context::LazySharedEglContext::new_deferred("Flutter resource", shared_context);
         let handler = FlutterGlHandler::new(
             render_context,
             resource_context,

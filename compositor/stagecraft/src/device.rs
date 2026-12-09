@@ -129,6 +129,10 @@ define_programs! {
     SliceSimpleBatch => ("slice_simple_batch.vert", "slice_simple_batch.frag", TRIANGLE_STRIP, true),
     /// `SliceSimpleBatch` with blending disabled for full-opacity opaque clients.
     SliceSimpleBatchOpaque => ("slice_simple_batch.vert", "slice_simple_batch.frag", TRIANGLE_STRIP, false),
+    /// Vulkan 1.2 bindless multi-texture variant of `SliceSimpleBatch`.
+    SliceSimpleBatchBindless => ("slice_simple_batch_bindless.vert", "slice_simple_batch_bindless.frag", TRIANGLE_STRIP, true),
+    /// Vulkan 1.2 bindless multi-texture variant of `SliceSimpleBatchOpaque`.
+    SliceSimpleBatchBindlessOpaque => ("slice_simple_batch_bindless.vert", "slice_simple_batch_bindless.frag", TRIANGLE_STRIP, false),
     /// A material's frost, plain or as glass.
     Glass => ("glass.vert", "glass.frag", TRIANGLE_STRIP, true),
     /// Unclipped plain blur or flat interior of an axis-aligned glass surface.
@@ -176,6 +180,31 @@ define_programs! {
     DirectTexBlur => ("direct_tex_blur.vert", "direct_tex_blur.frag", TRIANGLE_STRIP, true),
     /// Dedicated 5x5 bilinearly-paired Gaussian shader for clipped blurred text shadows.
     DirectTexBlurClipped => ("direct_tex_blur.vert", "direct_tex_blur_clipped.frag", TRIANGLE_STRIP, true),
+    /// Vulkan 1.2 bindless multi-texture variant of `DirectTex`.
+    DirectTexBindless => ("direct_tex.vert", "direct_tex_bindless.frag", TRIANGLE_STRIP, true),
+    /// Vulkan 1.2 bindless multi-texture variant of `DirectTexImage`.
+    DirectTexImageBindless => ("direct_tex_image_bindless.vert", "slice_simple_batch_bindless.frag", TRIANGLE_STRIP, true),
+    /// Vulkan 1.2 bindless multi-texture variant of `DirectTexGlyph`.
+    DirectTexGlyphBindless => ("direct_tex_glyph_bindless.vert", "direct_tex_glyph_bindless.frag", TRIANGLE_STRIP, true),
+    /// Vulkan 1.2 bindless multi-texture variant of `DirectTexBlur`.
+    DirectTexBlurBindless => ("direct_tex_blur_bindless.vert", "direct_tex_blur_bindless.frag", TRIANGLE_STRIP, true),
+    /// Vulkan 1.2 bindless multi-texture variant of `DirectTexBlurClipped`.
+    DirectTexBlurClippedBindless => ("direct_tex_blur_bindless.vert", "direct_tex_blur_clipped_bindless.frag", TRIANGLE_STRIP, true),
+}
+
+impl Program {
+    fn is_bindless(self) -> bool {
+        matches!(
+            self,
+            Self::SliceSimpleBatchBindless
+                | Self::SliceSimpleBatchBindlessOpaque
+                | Self::DirectTexBindless
+                | Self::DirectTexImageBindless
+                | Self::DirectTexGlyphBindless
+                | Self::DirectTexBlurBindless
+                | Self::DirectTexBlurClippedBindless
+        )
+    }
 }
 
 const _: () = {
@@ -630,6 +659,248 @@ struct ModifierSupport {
     features: vk::FormatFeatureFlags,
 }
 
+/// Per-frame bindless sampled-image table capacity (one descriptor set per
+/// in-flight `Frame`, so frames never race on descriptor updates).
+const BINDLESS_SLOTS: u32 = 256;
+/// High bit of a packed bindless slot index: 1 = nearest sampler, 0 = linear.
+const BINDLESS_NEAREST_BIT: u32 = 1 << 31;
+/// Sentinel indicating a quad/draw falls back to the push-descriptor path.
+const BINDLESS_NONE: u32 = u32::MAX;
+
+#[cfg(test)]
+thread_local! {
+    static FORCE_BINDLESS_DISABLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static FORCE_ASYNC_UPLOAD_DISABLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn bindless_disabled() -> bool {
+    #[cfg(test)]
+    if FORCE_BINDLESS_DISABLED.with(std::cell::Cell::get) {
+        return true;
+    }
+    false
+}
+
+fn async_upload_disabled() -> bool {
+    #[cfg(test)]
+    if FORCE_ASYNC_UPLOAD_DISABLED.with(std::cell::Cell::get) {
+        return true;
+    }
+    false
+}
+
+/// Runs `f` with the Vulkan 1.2 bindless sampled-image path disabled on this
+/// thread so GPU tests can compare bindless output bit-for-bit against the
+/// push-descriptor fallback.
+#[cfg(test)]
+pub(super) fn with_bindless_disabled<R>(f: impl FnOnce() -> R) -> R {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            FORCE_BINDLESS_DISABLED.with(|flag| flag.set(self.0));
+        }
+    }
+    let prev = FORCE_BINDLESS_DISABLED.with(|flag| flag.replace(true));
+    let _reset = Reset(prev);
+    f()
+}
+
+/// Runs `f` with the async upload queue disabled on this thread so GPU tests
+/// can compare async timeline-semaphore uploads against inline uploads.
+#[cfg(test)]
+pub(super) fn with_async_upload_disabled<R>(f: impl FnOnce() -> R) -> R {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            FORCE_ASYNC_UPLOAD_DISABLED.with(|flag| flag.set(self.0));
+        }
+    }
+    let prev = FORCE_ASYNC_UPLOAD_DISABLED.with(|flag| flag.replace(true));
+    let _reset = Reset(prev);
+    f()
+}
+
+/// Flat per-frame table deduplicating `(ImageView, ImageLayout)` pairs into
+/// dense bindless slot indices (`0..capacity`).
+struct BindlessTable {
+    entries: Vec<(vk::ImageView, vk::ImageLayout)>,
+    capacity: usize,
+}
+
+impl Default for BindlessTable {
+    fn default() -> Self {
+        Self::new(BINDLESS_SLOTS as usize)
+    }
+}
+
+impl BindlessTable {
+    fn new(capacity: usize) -> Self {
+        Self {
+            entries: Vec::new(),
+            capacity,
+        }
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Registers `(view, layout)` and returns its slot index, deduplicating
+    /// within the frame. Returns `None` if the table is at capacity.
+    fn register(&mut self, view: vk::ImageView, layout: vk::ImageLayout) -> Option<u32> {
+        if let Some(pos) = self
+            .entries
+            .iter()
+            .position(|&(v, l)| v == view && l == layout)
+        {
+            return Some(pos as u32);
+        }
+        if self.entries.len() >= self.capacity {
+            return None;
+        }
+        let slot = self.entries.len() as u32;
+        self.entries.push((view, layout));
+        Some(slot)
+    }
+
+    fn pack_slot(slot: u32, nearest: bool) -> u32 {
+        debug_assert!(slot < BINDLESS_NEAREST_BIT);
+        slot | if nearest { BINDLESS_NEAREST_BIT } else { 0 }
+    }
+}
+
+/// Selected queue topology for asynchronous SHM and 3D LUT uploads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UploadQueueChoice {
+    /// Second queue (`queue_index = 1`) in the graphics queue family: zero
+    /// queue-family ownership transfer needed.
+    SameFamily { family: u32 },
+    /// Non-graphics queue family supporting `TRANSFER` with `(1, 1, 1)` image
+    /// transfer granularity: uses release/acquire ownership barriers.
+    DedicatedFamily { family: u32 },
+}
+
+fn select_upload_queue_family(
+    graphics_family: u32,
+    families: &[vk::QueueFamilyProperties],
+    timeline_semaphores: bool,
+) -> Option<UploadQueueChoice> {
+    if !timeline_semaphores {
+        return None;
+    }
+    if families
+        .get(graphics_family as usize)
+        .is_some_and(|f| f.queue_count >= 2)
+    {
+        return Some(UploadQueueChoice::SameFamily {
+            family: graphics_family,
+        });
+    }
+    let eligible = |index: usize, f: &vk::QueueFamilyProperties| -> bool {
+        let g = f.min_image_transfer_granularity;
+        index as u32 != graphics_family
+            && f.queue_count > 0
+            && f.queue_flags.contains(vk::QueueFlags::TRANSFER)
+            && !f.queue_flags.contains(vk::QueueFlags::GRAPHICS)
+            && g.width == 1
+            && g.height == 1
+            && g.depth == 1
+    };
+    // Prefer a pure TRANSFER-only DMA engine when present; otherwise accept a
+    // non-graphics COMPUTE|TRANSFER family (as exposed by RADV).
+    if let Some(index) = families
+        .iter()
+        .enumerate()
+        .find_map(|(i, f)| (eligible(i, f) && !f.queue_flags.contains(vk::QueueFlags::COMPUTE)).then_some(i))
+    {
+        return Some(UploadQueueChoice::DedicatedFamily {
+            family: index as u32,
+        });
+    }
+    families
+        .iter()
+        .enumerate()
+        .find_map(|(i, f)| eligible(i, f).then_some(i))
+        .map(|index| UploadQueueChoice::DedicatedFamily {
+            family: index as u32,
+        })
+}
+
+/// Monotonic timeline semaphore counter (values `1, 2, 3, ...`).
+struct TimelineCounter(AtomicU64);
+
+impl TimelineCounter {
+    fn new() -> Self {
+        Self(AtomicU64::new(0))
+    }
+
+    fn next(&self) -> u64 {
+        self.0.fetch_add(1, Ordering::Relaxed) + 1
+    }
+}
+
+/// Dedicated async upload queue synchronized with the main graphics queue via
+/// Vulkan 1.2 timeline semaphores (never acquires `shell_queue::lock()`).
+struct UploadQueue {
+    queue: vk::Queue,
+    family: u32,
+    /// True when `family != graphics_family` (requires release/acquire QFOT).
+    cross_family: bool,
+    /// Pool for per-`Frame` upload command buffers (guarded for allocate/free).
+    command_pool: Mutex<vk::CommandPool>,
+    /// Signaled by `self.queue` after upload copies complete; waited on by the
+    /// graphics queue at `FRAGMENT_SHADER`.
+    upload_timeline: vk::Semaphore,
+    upload_counter: TimelineCounter,
+    /// Signaled by the graphics queue after each submission; waited on by
+    /// `self.queue` at `COPY` before overwriting a previously sampled SHM image.
+    graphics_timeline: vk::Semaphore,
+    graphics_counter: TimelineCounter,
+    /// Serializes `vkQueueSubmit2` calls on `self.queue` so timeline signal
+    /// values are submitted in strictly monotonic order.
+    submit_lock: Mutex<()>,
+}
+
+impl UploadQueue {
+    fn upload_done(&self, d: &ash::Device, value: u64) -> bool {
+        if value == 0 {
+            return true;
+        }
+        // SAFETY: `upload_timeline` is a live timeline semaphore on `d`.
+        match unsafe { d.get_semaphore_counter_value(self.upload_timeline) } {
+            Ok(current) => current >= value,
+            Err(error) => {
+                vk_error("upload timeline query", error);
+                true
+            }
+        }
+    }
+
+    fn wait_upload(&self, d: &ash::Device, value: u64) {
+        if value == 0 {
+            return;
+        }
+        let semaphores = [self.upload_timeline];
+        let values = [value];
+        let wait = vk::SemaphoreWaitInfo::default()
+            .semaphores(&semaphores)
+            .values(&values);
+        // SAFETY: `upload_timeline` is a live timeline semaphore on `d`.
+        if let Err(error) = unsafe { d.wait_semaphores(&wait, u64::MAX) } {
+            vk_error("upload timeline wait", error);
+        }
+    }
+}
+
 pub(super) struct GpuInner {
     vulkan: DrmInstance,
     physical: vk::PhysicalDevice,
@@ -666,6 +937,17 @@ pub(super) struct GpuInner {
     /// set 0 draws and glass records, set 1 the sampled image (pushed),
     /// blur push constants.
     pub(super) layout: vk::PipelineLayout,
+    /// Per-frame bindless sampled-image table capacity (0 when unsupported).
+    bindless_slots: u32,
+    /// Descriptor set layout for set 1 bindless sampled images + immutable samplers.
+    bindless_set_layout: vk::DescriptorSetLayout,
+    /// Pipeline layout sharing set 0 (`draws_layout`) and push constants with
+    /// `self.layout`, with set 1 = `bindless_set_layout`.
+    bindless_layout: vk::PipelineLayout,
+    /// `UPDATE_AFTER_BIND` descriptor pool allocating one bindless set per `Frame`.
+    bindless_descriptor_pool: vk::DescriptorPool,
+    /// Optional async upload queue + Vulkan 1.2 timeline semaphores.
+    upload_queue: Option<UploadQueue>,
     /// Push-descriptor set layout and pipeline layout for the fused compute
     /// frost shader (`frost_fused.comp`): binding 0 sampled target, binding 1
     /// storage frost tile, 64-byte compute push constants.
@@ -737,6 +1019,12 @@ impl Drop for GpuInner {
                 self.device.destroy_fence(slot.fence, None);
                 self.device.destroy_command_pool(slot.pool, None);
             }
+            if let Some(uq) = self.upload_queue.take() {
+                self.device.destroy_semaphore(uq.upload_timeline, None);
+                self.device.destroy_semaphore(uq.graphics_timeline, None);
+                self.device
+                    .destroy_command_pool(*lock(&uq.command_pool), None);
+            }
             // Its blocks go before the device; every image holding one of
             // its allocations is gone with its Arc to this owner.
             drop(lock(&self.allocator).take());
@@ -758,8 +1046,14 @@ impl Drop for GpuInner {
                     .destroy_sampler_ycbcr_conversion(ycbcr.conversion, None);
             }
             self.device
+                .destroy_descriptor_pool(self.bindless_descriptor_pool, None);
+            self.device
                 .destroy_descriptor_pool(self.descriptor_pool, None);
             self.device.destroy_command_pool(self.command_pool, None);
+            self.device
+                .destroy_pipeline_layout(self.bindless_layout, None);
+            self.device
+                .destroy_descriptor_set_layout(self.bindless_set_layout, None);
             for sampler in self.samplers {
                 self.device.destroy_sampler(sampler, None);
             }
@@ -957,10 +1251,10 @@ impl Gpu {
             else {
                 return Err("Stagecraft GPU has no graphics queue".into());
             };
-            matched = Some((physical, family as u32, extensions));
+            matched = Some((physical, family as u32, families, extensions));
             break;
         }
-        let Some((physical, family, extensions)) = matched else {
+        let Some((physical, family, families, extensions)) = matched else {
             return Err("Stagecraft found no Vulkan device for the render node".into());
         };
         let mut features13 = vk::PhysicalDeviceVulkan13Features::default()
@@ -975,20 +1269,37 @@ impl Gpu {
         device_extensions.push(ash::khr::swapchain::NAME);
         let reports = has_extension(&extensions, ash::ext::device_memory_report::NAME);
         let mut supported11 = vk::PhysicalDeviceVulkan11Features::default();
+        let mut supported12 = vk::PhysicalDeviceVulkan12Features::default();
         let mut supported_reports = vk::PhysicalDeviceDeviceMemoryReportFeaturesEXT::default();
-        let mut supported = vk::PhysicalDeviceFeatures2::default().push_next(&mut supported11);
+        let mut supported = vk::PhysicalDeviceFeatures2::default()
+            .push_next(&mut supported11)
+            .push_next(&mut supported12);
         if reports {
             supported = supported.push_next(&mut supported_reports);
         }
+        let mut props12 = vk::PhysicalDeviceVulkan12Properties::default();
         // SAFETY: queries on a Vulkan 1.3 device of this instance.
         let (memory, properties) = unsafe {
             instance.get_physical_device_features2(physical, &mut supported);
+            let mut props2 = vk::PhysicalDeviceProperties2::default().push_next(&mut props12);
+            instance.get_physical_device_properties2(physical, &mut props2);
             (
                 instance.get_physical_device_memory_properties(physical),
-                instance.get_physical_device_properties(physical),
+                props2.properties,
             )
         };
         let base = supported.features;
+        let bindless_supported = supported12.descriptor_binding_sampled_image_update_after_bind
+            == vk::TRUE
+            && supported12.descriptor_binding_partially_bound == vk::TRUE
+            && supported12.runtime_descriptor_array == vk::TRUE
+            && supported12.shader_sampled_image_array_non_uniform_indexing == vk::TRUE
+            && props12.max_per_stage_descriptor_update_after_bind_sampled_images >= BINDLESS_SLOTS
+            && props12.max_descriptor_set_update_after_bind_sampled_images >= BINDLESS_SLOTS
+            && props12.max_per_stage_descriptor_update_after_bind_samplers >= 2;
+        let bindless_slots = if bindless_supported { BINDLESS_SLOTS } else { 0 };
+        let timeline_semaphores = supported12.timeline_semaphore == vk::TRUE;
+        let upload_choice = select_upload_queue_family(family, &families, timeline_semaphores);
         // The driver reports every memory object to the ledger, for the
         // log's memory breakdown (memory_ledger.rs).
         let ledger = (reports && supported_reports.device_memory_report == vk::TRUE)
@@ -1006,7 +1317,10 @@ impl Gpu {
         let mut features = vk::PhysicalDeviceFeatures2::default().features(
             vk::PhysicalDeviceFeatures::default()
                 .fill_mode_non_solid(base.fill_mode_non_solid == vk::TRUE)
-                .sampler_anisotropy(base.sampler_anisotropy == vk::TRUE),
+                .sampler_anisotropy(base.sampler_anisotropy == vk::TRUE)
+                .shader_sampled_image_array_dynamic_indexing(
+                    base.shader_sampled_image_array_dynamic_indexing == vk::TRUE,
+                ),
         );
         let ycbcr_conversion = supported11.sampler_ycbcr_conversion == vk::TRUE;
         let mut features11 = vk::PhysicalDeviceVulkan11Features::default()
@@ -1014,15 +1328,47 @@ impl Gpu {
                 supported11.uniform_and_storage_buffer16_bit_access == vk::TRUE,
             )
             .sampler_ycbcr_conversion(ycbcr_conversion);
-        let priorities = [1.0];
-        let queues = [vk::DeviceQueueCreateInfo::default()
-            .queue_family_index(family)
-            .queue_priorities(&priorities)];
+        let mut features12 = vk::PhysicalDeviceVulkan12Features::default()
+            .descriptor_binding_sampled_image_update_after_bind(bindless_supported)
+            .descriptor_binding_partially_bound(bindless_supported)
+            .runtime_descriptor_array(bindless_supported)
+            .shader_sampled_image_array_non_uniform_indexing(bindless_supported)
+            .timeline_semaphore(timeline_semaphores);
+        let one_priority = [1.0f32];
+        let two_priorities = [1.0f32, 0.5f32];
+        let upload_priority = [0.5f32];
+        let mut queue_infos = [vk::DeviceQueueCreateInfo::default(); 2];
+        let queue_info_count = match upload_choice {
+            Some(UploadQueueChoice::SameFamily { .. }) => {
+                queue_infos[0] = vk::DeviceQueueCreateInfo::default()
+                    .queue_family_index(family)
+                    .queue_priorities(&two_priorities);
+                1
+            }
+            Some(UploadQueueChoice::DedicatedFamily {
+                family: upload_family,
+            }) => {
+                queue_infos[0] = vk::DeviceQueueCreateInfo::default()
+                    .queue_family_index(family)
+                    .queue_priorities(&one_priority);
+                queue_infos[1] = vk::DeviceQueueCreateInfo::default()
+                    .queue_family_index(upload_family)
+                    .queue_priorities(&upload_priority);
+                2
+            }
+            None => {
+                queue_infos[0] = vk::DeviceQueueCreateInfo::default()
+                    .queue_family_index(family)
+                    .queue_priorities(&one_priority);
+                1
+            }
+        };
         let names: Vec<_> = device_extensions.iter().map(|name| name.as_ptr()).collect();
         let mut create = vk::DeviceCreateInfo::default()
-            .queue_create_infos(&queues)
+            .queue_create_infos(&queue_infos[..queue_info_count])
             .enabled_extension_names(&names)
             .push_next(&mut features13)
+            .push_next(&mut features12)
             .push_next(&mut features11)
             .push_next(&mut features);
         if ledger.is_some() {
@@ -1033,8 +1379,17 @@ impl Gpu {
         // SAFETY: extensions and features were checked above.
         let device = unsafe { instance.create_device(physical, &create, None) }
             .map_err(|e| vk_error("create device", e))?;
-        // SAFETY: query with a validated family.
+        // SAFETY: queries with validated families and queue indices.
         let queue = unsafe { device.get_device_queue(family, 0) };
+        let upload_queue_init = upload_choice.map(|choice| {
+            let (upload_family, queue_index, cross_family) = match choice {
+                UploadQueueChoice::SameFamily { family: f } => (f, 1u32, false),
+                UploadQueueChoice::DedicatedFamily { family: f } => (f, 0u32, true),
+            };
+            // SAFETY: validated above when constructing `queue_infos`.
+            let vk_queue = unsafe { device.get_device_queue(upload_family, queue_index) };
+            (vk_queue, upload_family, cross_family)
+        });
         let limits = properties.limits;
         if let Err(error) = shell_queue::install(&owner.entry, instance.handle()) {
             // SAFETY: nothing was created from the device yet.
@@ -1067,6 +1422,11 @@ impl Gpu {
             draws_layout: vk::DescriptorSetLayout::null(),
             image_layout: vk::DescriptorSetLayout::null(),
             layout: vk::PipelineLayout::null(),
+            bindless_slots,
+            bindless_set_layout: vk::DescriptorSetLayout::null(),
+            bindless_layout: vk::PipelineLayout::null(),
+            bindless_descriptor_pool: vk::DescriptorPool::null(),
+            upload_queue: None,
             frost_compute_set_layout: vk::DescriptorSetLayout::null(),
             frost_compute_layout: vk::PipelineLayout::null(),
             frost_compute_module: vk::ShaderModule::null(),
@@ -1090,7 +1450,7 @@ impl Gpu {
         };
         // From here on, Drop destroys whatever was created (null handles are
         // ignored by vkDestroy*).
-        inner.create_objects()?;
+        inner.create_objects(upload_queue_init)?;
         // Slices use dedicated allocations, so shared blocks hold only small
         // private images (frost tiles, placeholders, SHM uploads): start at
         // 4 MiB and double up to 32 MiB when needed.
@@ -1111,9 +1471,24 @@ impl Gpu {
             drm_major = libc::major(device_number),
             drm_minor = libc::minor(device_number),
             family,
+            bindless_slots = inner.bindless_slots,
+            async_upload_queue = inner.upload_queue.is_some(),
+            upload_family = inner.upload_queue.as_ref().map(|u| u.family),
+            upload_cross_family = inner.upload_queue.as_ref().is_some_and(|u| u.cross_family),
+            timeline_semaphores,
             "Stagecraft initialized; the shell renders with Vulkan"
         );
         Ok(Self(Arc::new(inner)))
+    }
+
+    #[cfg(test)]
+    pub(super) fn bindless_slots(&self) -> u32 {
+        self.0.bindless_slots
+    }
+
+    #[cfg(test)]
+    pub(super) fn has_async_upload_queue(&self) -> bool {
+        self.0.upload_queue.is_some()
     }
 
     /// Blocks until the shared queue is idle. Failure paths only.
@@ -1238,11 +1613,15 @@ impl GpuInner {
             .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS))
     }
 
-    fn create_objects(&mut self) -> Result<()> {
+    fn create_objects(
+        &mut self,
+        upload_queue_init: Option<(vk::Queue, u32, bool)>,
+    ) -> Result<()> {
         let stages = vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT;
         // Draws, glass records, clips, path clip edges, direct-draw shapes,
-        // gradient stops, direct-draw textured quads, client color grades.
-        let draws: [_; 8] = std::array::from_fn(|binding| {
+        // gradient stops, direct-draw textured quads, client color grades,
+        // per-instance bindless texture slot indices.
+        let draws: [_; 9] = std::array::from_fn(|binding| {
             vk::DescriptorSetLayoutBinding::default()
                 .binding(binding as u32)
                 .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
@@ -1305,6 +1684,83 @@ impl GpuInner {
                 )
                 .map_err(|e| vk_error("frost compute pipeline layout", e))?;
             let d = &self.device;
+            for (index, filter) in [vk::Filter::NEAREST, vk::Filter::LINEAR]
+                .into_iter()
+                .enumerate()
+            {
+                self.samplers[index] = d
+                    .create_sampler(&sampler_info(filter), None)
+                    .map_err(|e| vk_error("sampler", e))?;
+            }
+            if self.bindless_slots > 0 {
+                let nearest_sampler = [self.samplers[0]];
+                let linear_sampler = [self.samplers[1]];
+                let bindless_bindings = [
+                    vk::DescriptorSetLayoutBinding::default()
+                        .binding(0)
+                        .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                        .descriptor_count(self.bindless_slots)
+                        .stage_flags(vk::ShaderStageFlags::FRAGMENT),
+                    vk::DescriptorSetLayoutBinding::default()
+                        .binding(1)
+                        .descriptor_type(vk::DescriptorType::SAMPLER)
+                        .descriptor_count(1)
+                        .stage_flags(vk::ShaderStageFlags::FRAGMENT)
+                        .immutable_samplers(&nearest_sampler),
+                    vk::DescriptorSetLayoutBinding::default()
+                        .binding(2)
+                        .descriptor_type(vk::DescriptorType::SAMPLER)
+                        .descriptor_count(1)
+                        .stage_flags(vk::ShaderStageFlags::FRAGMENT)
+                        .immutable_samplers(&linear_sampler),
+                ];
+                let binding_flags = [
+                    vk::DescriptorBindingFlags::PARTIALLY_BOUND
+                        | vk::DescriptorBindingFlags::UPDATE_AFTER_BIND,
+                    vk::DescriptorBindingFlags::empty(),
+                    vk::DescriptorBindingFlags::empty(),
+                ];
+                let mut flags_info = vk::DescriptorSetLayoutBindingFlagsCreateInfo::default()
+                    .binding_flags(&binding_flags);
+                self.bindless_set_layout = d
+                    .create_descriptor_set_layout(
+                        &vk::DescriptorSetLayoutCreateInfo::default()
+                            .flags(vk::DescriptorSetLayoutCreateFlags::UPDATE_AFTER_BIND_POOL)
+                            .bindings(&bindless_bindings)
+                            .push_next(&mut flags_info),
+                        None,
+                    )
+                    .map_err(|e| vk_error("bindless set layout", e))?;
+                let bindless_sets = [self.draws_layout, self.bindless_set_layout];
+                let constants = [vk::PushConstantRange::default()
+                    .stage_flags(vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT)
+                    .size(std::mem::size_of::<BlurPass>() as u32)];
+                self.bindless_layout = d
+                    .create_pipeline_layout(
+                        &vk::PipelineLayoutCreateInfo::default()
+                            .set_layouts(&bindless_sets)
+                            .push_constant_ranges(&constants),
+                        None,
+                    )
+                    .map_err(|e| vk_error("bindless pipeline layout", e))?;
+                let bindless_pool_sizes = [
+                    vk::DescriptorPoolSize::default()
+                        .ty(vk::DescriptorType::SAMPLED_IMAGE)
+                        .descriptor_count(self.bindless_slots * MAX_FRAMES as u32),
+                    vk::DescriptorPoolSize::default()
+                        .ty(vk::DescriptorType::SAMPLER)
+                        .descriptor_count(2 * MAX_FRAMES as u32),
+                ];
+                self.bindless_descriptor_pool = d
+                    .create_descriptor_pool(
+                        &vk::DescriptorPoolCreateInfo::default()
+                            .flags(vk::DescriptorPoolCreateFlags::UPDATE_AFTER_BIND)
+                            .max_sets(MAX_FRAMES as u32)
+                            .pool_sizes(&bindless_pool_sizes),
+                        None,
+                    )
+                    .map_err(|e| vk_error("bindless descriptor pool", e))?;
+            }
             let unique = &mut self.unique_modules;
             let mut by_name: HashMap<&'static str, vk::ShaderModule> = HashMap::new();
             let mut module = |name: &'static str, bytes: &'static [u8]| -> Result<vk::ShaderModule> {
@@ -1322,20 +1778,15 @@ impl GpuInner {
                 Ok(created)
             };
             for program in Program::ALL {
+                if program.is_bindless() && self.bindless_slots == 0 {
+                    continue;
+                }
                 let spec = program.spec();
                 let v = module(spec.vert_name, spec.vert_spv)?;
                 let f = module(spec.frag_name, spec.frag_spv)?;
                 self.modules[program as usize] = (v, f);
             }
             self.frost_compute_module = module("frost_fused.comp", FROST_FUSED_SPV)?;
-            for (index, filter) in [vk::Filter::NEAREST, vk::Filter::LINEAR]
-                .into_iter()
-                .enumerate()
-            {
-                self.samplers[index] = d
-                    .create_sampler(&sampler_info(filter), None)
-                    .map_err(|e| vk_error("sampler", e))?;
-            }
             self.command_pool = d
                 .create_command_pool(
                     &vk::CommandPoolCreateInfo::default()
@@ -1346,7 +1797,7 @@ impl GpuInner {
                 .map_err(|e| vk_error("command pool", e))?;
             let sizes = [vk::DescriptorPoolSize::default()
                 .ty(vk::DescriptorType::STORAGE_BUFFER)
-                .descriptor_count(8 * MAX_FRAMES as u32)];
+                .descriptor_count(9 * MAX_FRAMES as u32)];
             self.descriptor_pool = d
                 .create_descriptor_pool(
                     &vk::DescriptorPoolCreateInfo::default()
@@ -1355,6 +1806,46 @@ impl GpuInner {
                     None,
                 )
                 .map_err(|e| vk_error("descriptor pool", e))?;
+            if let Some((upload_vk_queue, upload_family, cross_family)) = upload_queue_init {
+                let upload_pool = d
+                    .create_command_pool(
+                        &vk::CommandPoolCreateInfo::default()
+                            .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER)
+                            .queue_family_index(upload_family),
+                        None,
+                    )
+                    .map_err(|e| vk_error("upload command pool", e))?;
+                let mut timeline_type = vk::SemaphoreTypeCreateInfo::default()
+                    .semaphore_type(vk::SemaphoreType::TIMELINE)
+                    .initial_value(0);
+                let timeline_info = vk::SemaphoreCreateInfo::default().push_next(&mut timeline_type);
+                let upload_timeline = match d.create_semaphore(&timeline_info, None) {
+                    Ok(sem) => sem,
+                    Err(e) => {
+                        d.destroy_command_pool(upload_pool, None);
+                        return Err(vk_error("upload timeline semaphore", e));
+                    }
+                };
+                let graphics_timeline = match d.create_semaphore(&timeline_info, None) {
+                    Ok(sem) => sem,
+                    Err(e) => {
+                        d.destroy_semaphore(upload_timeline, None);
+                        d.destroy_command_pool(upload_pool, None);
+                        return Err(vk_error("graphics timeline semaphore", e));
+                    }
+                };
+                self.upload_queue = Some(UploadQueue {
+                    queue: upload_vk_queue,
+                    family: upload_family,
+                    cross_family,
+                    command_pool: Mutex::new(upload_pool),
+                    upload_timeline,
+                    upload_counter: TimelineCounter::new(),
+                    graphics_timeline,
+                    graphics_counter: TimelineCounter::new(),
+                    submit_lock: Mutex::new(()),
+                });
+            }
             let initial_cache = self
                 .pipeline_cache_path
                 .as_deref()
@@ -1377,7 +1868,12 @@ impl GpuInner {
     }
 
     pub(super) fn pipeline(&self, program: Program, format: vk::Format) -> Result<vk::Pipeline> {
-        self.pipeline_in(program, format, self.layout)
+        let layout = if program.is_bindless() {
+            self.bindless_layout
+        } else {
+            self.layout
+        };
+        self.pipeline_in(program, format, layout)
     }
 
     /// Lazily created compute pipeline for the single-dispatch fused frost
@@ -1714,6 +2210,9 @@ pub struct Image {
     /// Last `ShmTextureFrame::revision` submitted into this upload image; used
     /// to verify continuity before recording partial-rect `cmd_copy_buffer_to_image`.
     pub(super) last_shm_revision: AtomicU64,
+    /// Latest graphics timeline semaphore value referencing this image so the
+    /// async upload queue waits for prior fragment reads before overwriting it.
+    last_graphics_timeline: AtomicU64,
 }
 
 impl Image {
@@ -1740,6 +2239,7 @@ impl Image {
             ycbcr: None,
             borrowed_release: None,
             last_shm_revision: AtomicU64::new(0),
+            last_graphics_timeline: AtomicU64::new(0),
         }
     }
 
@@ -1847,6 +2347,7 @@ impl Gpu {
                 grad_stops,
                 tex_quads,
                 grades,
+                tex_indices: tex_quads.saturating_add(draws),
             })
             .ranges()
             .iter()
@@ -3093,6 +3594,7 @@ struct Records {
     grad_stops: usize,
     tex_quads: usize,
     grades: usize,
+    tex_indices: usize,
 }
 
 /// A path clip edge: x0, y0, x1, y1 in its clip's space.
@@ -3107,7 +3609,7 @@ const _: () = {
 };
 
 impl Records {
-    const SIZES: [usize; 8] = [
+    const SIZES: [usize; 9] = [
         std::mem::size_of::<Draw>(),
         std::mem::size_of::<Glass>(),
         std::mem::size_of::<ClipRecord>(),
@@ -3116,9 +3618,10 @@ impl Records {
         std::mem::size_of::<GradStop>(),
         std::mem::size_of::<TexQuad>(),
         std::mem::size_of::<ColorGrade>(),
+        std::mem::size_of::<u32>(),
     ];
 
-    fn counts(self) -> [usize; 8] {
+    fn counts(self) -> [usize; 9] {
         [
             self.draws,
             self.glasses,
@@ -3128,11 +3631,22 @@ impl Records {
             self.grad_stops,
             self.tex_quads,
             self.grades,
+            self.tex_indices,
         ]
     }
 
     fn from_counts(
-        [draws, glasses, clips, edges, shapes, grad_stops, tex_quads, grades]: [usize; 8],
+        [
+            draws,
+            glasses,
+            clips,
+            edges,
+            shapes,
+            grad_stops,
+            tex_quads,
+            grades,
+            tex_indices,
+        ]: [usize; 9],
     ) -> Self {
         Self {
             draws,
@@ -3143,6 +3657,7 @@ impl Records {
             grad_stops,
             tex_quads,
             grades,
+            tex_indices,
         }
     }
 
@@ -3164,8 +3679,8 @@ impl Records {
 
     /// Each region's byte offset and length: draws, glass records, clips,
     /// edges, direct-draw shapes, gradient stops, direct-draw textured quads,
-    /// client color grades.
-    fn ranges(self) -> [(u64, u64); 8] {
+    /// client color grades, per-instance bindless texture slot indices.
+    fn ranges(self) -> [(u64, u64); 9] {
         let counts = self.counts();
         let mut offset = 0u64;
         std::array::from_fn(|i| {
@@ -3304,6 +3819,11 @@ struct RecordScratch {
     upload_plans: Vec<UploadPlan>,
     upload_regions: Vec<vk::BufferImageCopy>,
     look_copies: Vec<u64>,
+    async_upload_mask: Vec<bool>,
+    async_to_copy: Vec<vk::ImageMemoryBarrier2<'static>>,
+    async_release: Vec<vk::ImageMemoryBarrier2<'static>>,
+    bindless_table: BindlessTable,
+    bindless_infos: Vec<vk::DescriptorImageInfo>,
     frost_done: Vec<bool>,
     written: Vec<[i32; 4]>,
     batch_materials: Vec<usize>,
@@ -3316,10 +3836,19 @@ struct RecordScratch {
 pub(super) struct Frame {
     gpu: Arc<GpuInner>,
     command: vk::CommandBuffer,
+    /// Command buffer on `GpuInner::upload_queue` when async uploads are enabled.
+    upload_command: vk::CommandBuffer,
+    /// Timeline semaphore value of this frame's pending async upload (0 if none).
+    upload_timeline_value: u64,
     /// Draw records, glass records, clips, then edges (`Records`).
     draws: MappedBuffer,
     records: Records,
     draws_set: vk::DescriptorSet,
+    /// Per-frame bindless sampled-image descriptor set (null if unsupported).
+    bindless_set: vk::DescriptorSet,
+    /// Per-instance packed bindless texture slot indices (`tex_quads` then `draws`),
+    /// kept outside `scratch` so `PassRecorder` can read it while mutating `scratch`.
+    tex_slots: Vec<u32>,
     wait: vk::Semaphore,
     signal: vk::Semaphore,
     /// Signalled by every submission: completion stays known when its
@@ -3351,6 +3880,12 @@ pub(super) struct Frame {
     /// Last completed submission's GPU duration in microseconds (when timing is enabled).
     #[cfg(test)]
     last_gpu_us: Option<f64>,
+    #[cfg(test)]
+    last_draw_calls: u32,
+    #[cfg(test)]
+    last_push_descriptors: u32,
+    #[cfg(test)]
+    last_used_async_upload: bool,
 }
 
 /// Copies `src` into `dst` at byte offset `offset`.
@@ -3477,9 +4012,15 @@ impl Drop for Frame {
         if self.in_flight {
             self.wait_fence();
         }
+        if self.upload_timeline_value != 0 {
+            if let Some(uq) = &self.gpu.upload_queue {
+                uq.wait_upload(&self.gpu.device, self.upload_timeline_value);
+            }
+            self.upload_timeline_value = 0;
+        }
         let d = &self.gpu.device;
         // SAFETY: the submission completed (above); the objects belong to
-        // this frame. The descriptor set returns with the pool, which is
+        // this frame. The descriptor sets return with their pools, which are
         // created without FREE_DESCRIPTOR_SET.
         unsafe {
             d.destroy_semaphore(self.wait, None);
@@ -3489,6 +4030,12 @@ impl Drop for Frame {
             self.staging.destroy(d);
             d.destroy_query_pool(self.queries, None);
             d.free_command_buffers(self.gpu.command_pool, &[self.command]);
+            if self.upload_command != vk::CommandBuffer::null()
+                && let Some(uq) = &self.gpu.upload_queue
+            {
+                let pool = lock(&uq.command_pool);
+                d.free_command_buffers(*pool, &[self.upload_command]);
+            }
         }
     }
 }
@@ -3548,9 +4095,13 @@ impl Frame {
         let mut frame = Self {
             gpu: Arc::clone(&gpu),
             command,
+            upload_command: vk::CommandBuffer::null(),
+            upload_timeline_value: 0,
             draws: MappedBuffer::EMPTY,
             records: Records::default(),
             draws_set: vk::DescriptorSet::null(),
+            bindless_set: vk::DescriptorSet::null(),
+            tex_slots: Vec::new(),
             wait: vk::Semaphore::null(),
             signal: vk::Semaphore::null(),
             fence: vk::Fence::null(),
@@ -3567,6 +4118,12 @@ impl Frame {
             query_instances: 0,
             #[cfg(test)]
             last_gpu_us: None,
+            #[cfg(test)]
+            last_draw_calls: 0,
+            #[cfg(test)]
+            last_push_descriptors: 0,
+            #[cfg(test)]
+            last_used_async_upload: false,
         };
         // SAFETY: as above.
         unsafe {
@@ -3585,8 +4142,29 @@ impl Frame {
                         .set_layouts(&layouts),
                 )
                 .map_err(|e| vk_error("draw descriptor set", e))?[0];
+            if gpu.bindless_slots > 0 {
+                let bindless_layouts = [gpu.bindless_set_layout];
+                frame.bindless_set = d
+                    .allocate_descriptor_sets(
+                        &vk::DescriptorSetAllocateInfo::default()
+                            .descriptor_pool(gpu.bindless_descriptor_pool)
+                            .set_layouts(&bindless_layouts),
+                    )
+                    .map_err(|e| vk_error("bindless descriptor set", e))?[0];
+            }
+            if let Some(uq) = &gpu.upload_queue {
+                let pool = lock(&uq.command_pool);
+                frame.upload_command = d
+                    .allocate_command_buffers(
+                        &vk::CommandBufferAllocateInfo::default()
+                            .command_pool(*pool)
+                            .level(vk::CommandBufferLevel::PRIMARY)
+                            .command_buffer_count(1),
+                    )
+                    .map_err(|e| vk_error("upload command buffer", e))?[0];
+            }
         }
-        frame.reserve(Records::from_counts([1; 8]))?;
+        frame.reserve(Records::from_counts([1; 9]))?;
         if gpu.timing.is_some() {
             // SAFETY: a query pool on the live device; Drop destroys it.
             frame.queries = unsafe {
@@ -3657,6 +4235,14 @@ impl Frame {
                 }
             }
         }
+        if self.upload_timeline_value != 0 {
+            if let Some(uq) = &self.gpu.upload_queue {
+                if !uq.upload_done(&self.gpu.device, self.upload_timeline_value) {
+                    return false;
+                }
+            }
+            self.upload_timeline_value = 0;
+        }
         self.keep.clear();
         true
     }
@@ -3665,6 +4251,12 @@ impl Frame {
     pub(super) fn wait_idle(&mut self) {
         if self.in_flight {
             self.wait_fence();
+        }
+        if self.upload_timeline_value != 0 {
+            if let Some(uq) = &self.gpu.upload_queue {
+                uq.wait_upload(&self.gpu.device, self.upload_timeline_value);
+            }
+            self.upload_timeline_value = 0;
         }
     }
 
@@ -3715,6 +4307,7 @@ impl Frame {
     fn completed(&mut self) {
         self.in_flight = false;
         self.pending = None;
+        self.upload_timeline_value = 0;
         {
             if let Some(period) = self.gpu.timing
                 && !self.query_kinds.is_empty()
@@ -3754,6 +4347,21 @@ impl Frame {
         self.last_gpu_us.take()
     }
 
+    #[cfg(test)]
+    pub(super) fn last_draw_calls(&self) -> u32 {
+        self.last_draw_calls
+    }
+
+    #[cfg(test)]
+    pub(super) fn last_push_descriptors(&self) -> u32 {
+        self.last_push_descriptors
+    }
+
+    #[cfg(test)]
+    pub(super) fn last_used_async_upload(&self) -> bool {
+        self.last_used_async_upload
+    }
+
     fn reserve(&mut self, wanted: Records) -> Result<()> {
         if self.records.holds(wanted) {
             return Ok(());
@@ -3775,7 +4383,7 @@ impl Frame {
                 .offset(offset)
                 .range(range)]
         });
-        let writes: [_; 8] = std::array::from_fn(|binding| {
+        let writes: [_; 9] = std::array::from_fn(|binding| {
             vk::WriteDescriptorSet::default()
                 .dst_set(self.draws_set)
                 .dst_binding(binding as u32)
@@ -3902,6 +4510,12 @@ impl Frame {
         wait: Option<OwnedFd>,
     ) -> Result<Option<OwnedFd>> {
         debug_assert!(!self.in_flight);
+        if self.upload_timeline_value != 0 {
+            if let Some(uq) = &self.gpu.upload_queue {
+                uq.wait_upload(&self.gpu.device, self.upload_timeline_value);
+            }
+            self.upload_timeline_value = 0;
+        }
         let d = &self.gpu.device;
         if self.signal_spent {
             // SAFETY: the frame is idle: nothing waits on the old semaphore.
@@ -4036,6 +4650,109 @@ impl Frame {
             // and no pending work reads it (the frame is idle).
             unsafe { copy_records(self.staging.mapped, offset, &look.texels_f16) };
         }
+        // Populate the per-frame Vulkan 1.2 bindless sampled-image table and
+        // per-instance slot indices (TexQuads first, then multi-batch simple
+        // slice Draws). Any YCbCr image or overflow beyond BINDLESS_SLOTS stays
+        // `BINDLESS_NONE` and automatically falls back to push descriptors.
+        let use_bindless = self.bindless_set != vk::DescriptorSet::null() && !bindless_disabled();
+        self.scratch.bindless_table.clear();
+        self.tex_slots.clear();
+        self.tex_slots
+            .resize(scene.tex_quads.len() + scene.draws.len(), BINDLESS_NONE);
+        if use_bindless {
+            for step in steps {
+                if let Step::TexQuads {
+                    image,
+                    nearest,
+                    first,
+                    count,
+                    ..
+                } = step
+                {
+                    if *count == 0 || image.ycbcr.is_some() {
+                        continue;
+                    }
+                    if let Some(slot) = self
+                        .scratch
+                        .bindless_table
+                        .register(image.view, image.sampled_layout)
+                    {
+                        let packed = BindlessTable::pack_slot(slot, *nearest);
+                        let start = *first as usize;
+                        let end = start + *count as usize;
+                        self.tex_slots[start..end].fill(packed);
+                    }
+                }
+            }
+            // Register consecutive simple-slice `Step::Draws` runs (>= 2 steps)
+            // so multi-slice frames collapse into one instanced bindless draw
+            // while single slices keep using the zero-SSBO push-constant path.
+            let is_simple_draw_step = |idx: usize| -> bool {
+                let Some(Step::Draws(batch)) = steps.get(idx) else {
+                    return false;
+                };
+                batch.count > 0
+                    && batch.layers.is_none()
+                    && batch.image.ycbcr.is_none()
+                    && (batch.first..batch.first + batch.count)
+                        .all(|i| scene.draws[i as usize].is_simple_slice())
+            };
+            let draw_base = scene.tex_quads.len();
+            for (idx, step) in steps.iter().enumerate() {
+                let Step::Draws(batch) = step else {
+                    continue;
+                };
+                if !is_simple_draw_step(idx) {
+                    continue;
+                }
+                let prev_contiguous = idx > 0
+                    && is_simple_draw_step(idx - 1)
+                    && matches!(
+                        &steps[idx - 1],
+                        Step::Draws(prev) if prev.first + prev.count == batch.first
+                    );
+                let next_contiguous = idx + 1 < steps.len()
+                    && is_simple_draw_step(idx + 1)
+                    && matches!(
+                        &steps[idx + 1],
+                        Step::Draws(next) if batch.first + batch.count == next.first
+                    );
+                if !prev_contiguous && !next_contiguous {
+                    continue;
+                }
+                if let Some(slot) = self
+                    .scratch
+                    .bindless_table
+                    .register(batch.image.view, batch.image.sampled_layout)
+                {
+                    let packed = BindlessTable::pack_slot(slot, batch.nearest);
+                    let start = draw_base + batch.first as usize;
+                    let end = start + batch.count as usize;
+                    self.tex_slots[start..end].fill(packed);
+                }
+            }
+            if !self.scratch.bindless_table.is_empty() {
+                self.scratch.bindless_infos.clear();
+                self.scratch.bindless_infos.extend(
+                    self.scratch.bindless_table.entries.iter().map(
+                        |&(image_view, image_layout)| {
+                            vk::DescriptorImageInfo::default()
+                                .image_view(image_view)
+                                .image_layout(image_layout)
+                        },
+                    ),
+                );
+                let write = vk::WriteDescriptorSet::default()
+                    .dst_set(self.bindless_set)
+                    .dst_binding(0)
+                    .dst_array_element(0)
+                    .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                    .image_info(&self.scratch.bindless_infos);
+                // SAFETY: `self.bindless_set` belongs to this idle frame and
+                // every referenced `ImageView` is retained in `self.keep`.
+                unsafe { self.gpu.device.update_descriptor_sets(&[write], &[]) };
+            }
+        }
         // SAFETY: each region of the mapping starts on a 256-byte boundary,
         // holds at least these records (reserve), and no pending work reads it.
         unsafe {
@@ -4048,6 +4765,7 @@ impl Frame {
                 grad_at,
                 tex_at,
                 grade_at,
+                tex_idx_at,
             ] = self.records.ranges().map(|(offset, _)| offset);
             copy_records(self.draws.mapped, draw_at, scene.draws);
             copy_records(self.draws.mapped, glass_at, scene.glasses);
@@ -4057,6 +4775,7 @@ impl Frame {
             copy_records(self.draws.mapped, grad_at, scene.grad_stops);
             copy_records(self.draws.mapped, tex_at, scene.tex_quads);
             copy_records(self.draws.mapped, grade_at, scene.grades);
+            copy_records(self.draws.mapped, tex_idx_at, &self.tex_slots);
         }
         let gpu = Arc::clone(&self.gpu);
         let d = &gpu.device;
@@ -4270,6 +4989,69 @@ impl Frame {
         let shell_gen = shell_queue::generation();
         let emit_shell_barrier = samples_impeller
             && shell_gen != gpu.last_shell_queue_gen.load(Ordering::Acquire);
+        // Partition SHM uploads and 3D LUT uploads between the optional async
+        // upload queue (synchronized with Vulkan 1.2 timeline semaphores) and
+        // the inline graphics queue path.
+        self.scratch.async_upload_mask.clear();
+        let mut any_async_uploads = false;
+        let mut any_inline_uploads = false;
+        let use_async_upload = gpu.upload_queue.is_some()
+            && self.upload_command != vk::CommandBuffer::null()
+            && !async_upload_disabled();
+        if let Some(uq) = gpu.upload_queue.as_ref().filter(|_| use_async_upload) {
+            for plan in &self.scratch.upload_plans {
+                // On a dedicated non-graphics queue family, partial SHM updates
+                // preserve pixels owned by the graphics family so they stay
+                // inline; full SHM uploads (UNDEFINED) and all 3D LUT uploads
+                // run asynchronously on `uq`.
+                let async_ok = !plan.regions.is_empty() && (!uq.cross_family || !plan.partial);
+                self.scratch.async_upload_mask.push(async_ok);
+                any_async_uploads |= async_ok;
+                any_inline_uploads |= !async_ok && !plan.regions.is_empty();
+            }
+            if !look_uploads.is_empty() {
+                any_async_uploads = true;
+            }
+        } else {
+            self.scratch.async_upload_mask.resize(uploads.len(), false);
+            any_inline_uploads = self
+                .scratch
+                .upload_plans
+                .iter()
+                .any(|p| !p.regions.is_empty())
+                || !look_uploads.is_empty();
+        }
+        let async_looks = use_async_upload && !look_uploads.is_empty();
+        let mut async_timeline_wait: Option<u64> = None;
+        if any_async_uploads
+            && let Some(uq) = &gpu.upload_queue
+        {
+            // SAFETY: `self.keep` already retains every upload/look destination
+            // image and `self.staging` holds all staged payloads while idle.
+            let timeline_val = unsafe {
+                submit_async_uploads(
+                    &gpu,
+                    uq,
+                    self.upload_command,
+                    self.staging.buffer,
+                    uploads,
+                    &self.scratch.upload_plans,
+                    &self.scratch.upload_regions,
+                    &self.scratch.async_upload_mask,
+                    if async_looks { look_uploads } else { &[] },
+                    &self.scratch.look_copies,
+                    &mut self.scratch.async_to_copy,
+                    &mut self.scratch.async_release,
+                    &mut self.scratch.acquire,
+                )?
+            };
+            self.upload_timeline_value = timeline_val;
+            async_timeline_wait = Some(timeline_val);
+        }
+        #[cfg(test)]
+        {
+            self.last_used_async_upload = async_timeline_wait.is_some();
+        }
         // SAFETY: the frame is idle, every handle is live and retained by
         // `keep` until the submission completes.
         unsafe {
@@ -4295,7 +5077,7 @@ impl Frame {
                 );
                 stamps.stamp(Some(gpu_timing::REPAIR));
             }
-            if !uploads.is_empty() || !look_uploads.is_empty() {
+            if any_inline_uploads {
                 record_uploads(
                     d,
                     command,
@@ -4303,7 +5085,8 @@ impl Frame {
                     uploads,
                     &self.scratch.upload_plans,
                     &self.scratch.upload_regions,
-                    look_uploads,
+                    &self.scratch.async_upload_mask,
+                    if async_looks { &[] } else { look_uploads },
                     &self.scratch.look_copies,
                     &mut self.scratch.upload_barriers,
                     &mut self.scratch.acquire,
@@ -4357,8 +5140,21 @@ impl Frame {
             stamps.stamp(Some(gpu_timing::MERGES));
             stamps.stamp(Some(gpu_timing::CLEAR));
             // Nothing changed: the target already shows the frame.
+            let frame_bindless_set = if use_bindless && !self.scratch.bindless_table.is_empty() {
+                self.bindless_set
+            } else {
+                vk::DescriptorSet::null()
+            };
             let (query_kinds, query_instances) = if draws_target {
-                let mut recorder = PassRecorder::new(&gpu, command, target, scene, stamps);
+                let mut recorder = PassRecorder::new(
+                    &gpu,
+                    command,
+                    target,
+                    scene,
+                    stamps,
+                    frame_bindless_set,
+                    &self.tex_slots,
+                );
                 if let Some((image, reads)) = backdrop {
                     recorder.record_into(
                         image,
@@ -4379,8 +5175,18 @@ impl Frame {
                     true,
                     &mut self.scratch,
                 )?;
+                #[cfg(test)]
+                {
+                    self.last_draw_calls = recorder.draw_calls;
+                    self.last_push_descriptors = recorder.push_descriptors;
+                }
                 (recorder.stamps.kinds, recorder.instances)
             } else {
+                #[cfg(test)]
+                {
+                    self.last_draw_calls = 0;
+                    self.last_push_descriptors = 0;
+                }
                 (stamps.kinds, 0)
             };
             self.query_kinds = query_kinds;
@@ -4389,31 +5195,62 @@ impl Frame {
             d.end_command_buffer(command)
                 .map_err(|e| vk_error("end commands", e))?;
         }
-        let mut wait_storage = [vk::SemaphoreSubmitInfo::default(); 1];
-        let waits: &[vk::SemaphoreSubmitInfo] = if let Some(fd) = wait {
+        let mut wait_storage = [vk::SemaphoreSubmitInfo::default(); 2];
+        let mut wait_count = 0usize;
+        if let Some(fd) = wait {
             // Ownership acquires run first, so the wait covers all commands.
             // SAFETY: `self.wait` is idle.
-            wait_storage[0] =
+            wait_storage[wait_count] =
                 unsafe { gpu.import_wait_semaphore(self.wait, fd, "import producer fence")? };
-            &wait_storage
-        } else {
-            &[]
-        };
+            wait_count += 1;
+        }
+        if let Some(timeline_val) = async_timeline_wait
+            && let Some(uq) = &gpu.upload_queue
+        {
+            wait_storage[wait_count] = vk::SemaphoreSubmitInfo::default()
+                .semaphore(uq.upload_timeline)
+                .value(timeline_val)
+                .stage_mask(vk::PipelineStageFlags2::FRAGMENT_SHADER);
+            wait_count += 1;
+        }
         let commands = [vk::CommandBufferSubmitInfo::default().command_buffer(command)];
-        let signals = [vk::SemaphoreSubmitInfo::default()
+        let mut signal_storage = [vk::SemaphoreSubmitInfo::default(); 2];
+        signal_storage[0] = vk::SemaphoreSubmitInfo::default()
             .semaphore(self.signal)
-            .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)];
-        let submit = vk::SubmitInfo2::default()
-            .wait_semaphore_infos(waits)
-            .command_buffer_infos(&commands)
-            .signal_semaphore_infos(&signals);
+            .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS);
+        let mut signal_count = 1usize;
+        let graphics_timeline_val: u64;
         // SAFETY: recorded above; the queue is used only behind the
-        // composer's lock and the shared queue lock.
+        // composer's lock and the shared queue lock. Allocating the graphics
+        // timeline value inside `shell_queue::lock()` guarantees strictly
+        // monotonic signal order on `gpu.queue`.
         unsafe {
             let _queue = shell_queue::lock();
+            graphics_timeline_val = if let Some(uq) = &gpu.upload_queue {
+                let val = uq.graphics_counter.next();
+                signal_storage[signal_count] = vk::SemaphoreSubmitInfo::default()
+                    .semaphore(uq.graphics_timeline)
+                    .value(val)
+                    .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS);
+                signal_count += 1;
+                val
+            } else {
+                0
+            };
+            let submit = vk::SubmitInfo2::default()
+                .wait_semaphore_infos(&wait_storage[..wait_count])
+                .command_buffer_infos(&commands)
+                .signal_semaphore_infos(&signal_storage[..signal_count]);
             d.queue_submit2(gpu.queue, &[submit], self.fence)
         }
         .map_err(|e| vk_error("submit", e))?;
+        if graphics_timeline_val != 0 {
+            for image in &self.keep[1..] {
+                image
+                    .last_graphics_timeline
+                    .fetch_max(graphics_timeline_val, Ordering::Release);
+            }
+        }
         if emit_shell_barrier {
             gpu.last_shell_queue_gen
                 .fetch_max(shell_gen, Ordering::Release);
@@ -4647,6 +5484,196 @@ unsafe fn stage_shm_regions(
     }
 }
 
+/// Records and submits staged SHM and 3D look LUT copies on `uq` without
+/// touching `shell_queue::lock()`, signaling `uq.upload_timeline` at a new
+/// monotonic value. On cross-family upload queues, records queue-family
+/// ownership release barriers on `upload_cmd` and appends matching acquire
+/// barriers to `graphics_acquire`.
+///
+/// # Safety
+/// `upload_cmd` is idle and belongs to `uq.command_pool`; `staging` holds the
+/// bytes at each `plans`/`regions` and `look_copies` offset; every destination
+/// image is retained in `Frame::keep`.
+#[allow(clippy::too_many_arguments)]
+unsafe fn submit_async_uploads(
+    gpu: &GpuInner,
+    uq: &UploadQueue,
+    upload_cmd: vk::CommandBuffer,
+    staging: vk::Buffer,
+    uploads: &[Upload],
+    plans: &[UploadPlan],
+    regions: &[vk::BufferImageCopy],
+    async_mask: &[bool],
+    look_uploads: &[LookUpload],
+    look_copies: &[u64],
+    to_copy: &mut Vec<vk::ImageMemoryBarrier2<'static>>,
+    release: &mut Vec<vk::ImageMemoryBarrier2<'static>>,
+    graphics_acquire: &mut Vec<vk::ImageMemoryBarrier2<'static>>,
+) -> Result<u64> {
+    let d = &gpu.device;
+    to_copy.clear();
+    release.clear();
+    let mut max_graphics_wait = 0u64;
+    for ((upload, plan), &is_async) in uploads.iter().zip(plans).zip(async_mask) {
+        if !is_async || plan.regions.is_empty() {
+            continue;
+        }
+        if !upload.fresh {
+            max_graphics_wait =
+                max_graphics_wait.max(upload.image.last_graphics_timeline.load(Ordering::Acquire));
+        }
+        let old_layout = if plan.partial {
+            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+        } else {
+            vk::ImageLayout::UNDEFINED
+        };
+        let barrier = image_barrier(
+            upload.image.image,
+            old_layout,
+            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+        )
+        .dst_stage_mask(vk::PipelineStageFlags2::COPY)
+        .dst_access_mask(vk::AccessFlags2::TRANSFER_WRITE);
+        let barrier = if upload.fresh {
+            barrier
+        } else {
+            barrier
+                .src_stage_mask(vk::PipelineStageFlags2::COPY)
+                .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+        };
+        to_copy.push(barrier);
+    }
+    for look in look_uploads {
+        to_copy.push(
+            image_barrier(
+                look.image.image,
+                vk::ImageLayout::UNDEFINED,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+            )
+            .dst_stage_mask(vk::PipelineStageFlags2::COPY)
+            .dst_access_mask(vk::AccessFlags2::TRANSFER_WRITE),
+        );
+    }
+    let mut push_post = |img: vk::Image| {
+        if uq.cross_family {
+            release.push(
+                image_barrier(
+                    img,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                )
+                .src_queue_family_index(uq.family)
+                .dst_queue_family_index(gpu.family)
+                .src_stage_mask(vk::PipelineStageFlags2::COPY)
+                .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE),
+            );
+            graphics_acquire.push(
+                image_barrier(
+                    img,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                )
+                .src_queue_family_index(uq.family)
+                .dst_queue_family_index(gpu.family)
+                .dst_stage_mask(vk::PipelineStageFlags2::FRAGMENT_SHADER)
+                .dst_access_mask(vk::AccessFlags2::SHADER_SAMPLED_READ),
+            );
+        } else {
+            release.push(
+                image_barrier(
+                    img,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                )
+                .src_stage_mask(vk::PipelineStageFlags2::COPY)
+                .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE),
+            );
+        }
+    };
+    for ((upload, plan), &is_async) in uploads.iter().zip(plans).zip(async_mask) {
+        if is_async && !plan.regions.is_empty() {
+            push_post(upload.image.image);
+        }
+    }
+    for look in look_uploads {
+        push_post(look.image.image);
+    }
+    // SAFETY: upheld by caller.
+    unsafe {
+        d.begin_command_buffer(
+            upload_cmd,
+            &vk::CommandBufferBeginInfo::default()
+                .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+        )
+        .map_err(|e| vk_error("begin async upload", e))?;
+        image_barriers(d, upload_cmd, to_copy.as_slice());
+        for ((upload, plan), &is_async) in uploads.iter().zip(plans).zip(async_mask) {
+            if !is_async {
+                continue;
+            }
+            let copy_regions = &regions[plan.regions.clone()];
+            if copy_regions.is_empty() {
+                continue;
+            }
+            d.cmd_copy_buffer_to_image(
+                upload_cmd,
+                staging,
+                upload.image.image,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                copy_regions,
+            );
+        }
+        for (look, &offset) in look_uploads.iter().zip(look_copies) {
+            d.cmd_copy_buffer_to_image(
+                upload_cmd,
+                staging,
+                look.image.image,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                &[vk::BufferImageCopy::default()
+                    .buffer_offset(offset)
+                    .image_subresource(color_layers())
+                    .image_extent(vk::Extent3D {
+                        width: look.size,
+                        height: look.size,
+                        depth: look.size,
+                    })],
+            );
+        }
+        image_barriers(d, upload_cmd, release.as_slice());
+        d.end_command_buffer(upload_cmd)
+            .map_err(|e| vk_error("end async upload", e))?;
+    }
+    let mut waits = [vk::SemaphoreSubmitInfo::default(); 1];
+    let wait_slice: &[vk::SemaphoreSubmitInfo] = if max_graphics_wait > 0 {
+        waits[0] = vk::SemaphoreSubmitInfo::default()
+            .semaphore(uq.graphics_timeline)
+            .value(max_graphics_wait)
+            .stage_mask(vk::PipelineStageFlags2::COPY);
+        &waits
+    } else {
+        &[]
+    };
+    let commands = [vk::CommandBufferSubmitInfo::default().command_buffer(upload_cmd)];
+    // SAFETY: `uq.submit_lock` serializes queue submission so timeline signal
+    // values are strictly monotonic on `uq.queue`.
+    let timeline_val = {
+        let _guard = lock(&uq.submit_lock);
+        let val = uq.upload_counter.next();
+        let signals = [vk::SemaphoreSubmitInfo::default()
+            .semaphore(uq.upload_timeline)
+            .value(val)
+            .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)];
+        let submit = vk::SubmitInfo2::default()
+            .wait_semaphore_infos(wait_slice)
+            .command_buffer_infos(&commands)
+            .signal_semaphore_infos(&signals);
+        unsafe { d.queue_submit2(uq.queue, &[submit], vk::Fence::null()) }
+            .map_err(|e| vk_error("submit async upload", e))?;
+        val
+    };
+    Ok(timeline_val)
+}
+
 /// Copies staged SHM pixel buffers and newly allocated 3D look LUTs into their
 /// destination images and appends the `TRANSFER_DST_OPTIMAL ->
 /// SHADER_READ_ONLY_OPTIMAL` barriers to `post_copy` so the caller can merge
@@ -4664,6 +5691,7 @@ unsafe fn record_uploads(
     uploads: &[Upload],
     plans: &[UploadPlan],
     regions: &[vk::BufferImageCopy],
+    skip_mask: &[bool],
     look_uploads: &[LookUpload],
     look_copies: &[u64],
     to_copy: &mut Vec<vk::ImageMemoryBarrier2<'static>>,
@@ -4674,8 +5702,8 @@ unsafe fn record_uploads(
     // to discard old contents; partial-rect uploads preserve undamaged texels
     // by transitioning from SHADER_READ_ONLY_OPTIMAL.
     to_copy.clear();
-    for (upload, plan) in uploads.iter().zip(plans) {
-        if plan.regions.is_empty() {
+    for ((upload, plan), &skip) in uploads.iter().zip(plans).zip(skip_mask) {
+        if skip || plan.regions.is_empty() {
             continue;
         }
         let old_layout = if plan.partial {
@@ -4715,7 +5743,10 @@ unsafe fn record_uploads(
     // SAFETY: upheld by caller.
     unsafe {
         image_barriers(d, command, to_copy.as_slice());
-        for (upload, plan) in uploads.iter().zip(plans) {
+        for ((upload, plan), &skip) in uploads.iter().zip(plans).zip(skip_mask) {
+            if skip {
+                continue;
+            }
             let copy_regions = &regions[plan.regions.clone()];
             if copy_regions.is_empty() {
                 continue;
@@ -4745,8 +5776,8 @@ unsafe fn record_uploads(
             );
         }
     }
-    for (upload, plan) in uploads.iter().zip(plans) {
-        if plan.regions.is_empty() {
+    for ((upload, plan), &skip) in uploads.iter().zip(plans).zip(skip_mask) {
+        if skip || plan.regions.is_empty() {
             continue;
         }
         post_copy.push(
@@ -4803,6 +5834,7 @@ impl SubmitScene<'_> {
             grad_stops: self.grad_stops.len(),
             tex_quads: self.tex_quads.len(),
             grades: self.grades.len(),
+            tex_indices: self.tex_quads.len() + self.draws.len(),
         }
     }
 }
@@ -4937,6 +5969,9 @@ struct PassRecorder<'a> {
     frosts: bool,
     stamps: GpuStamps<'a>,
     instances: u32,
+    bindless_set: vk::DescriptorSet,
+    tex_slots: &'a [u32],
+    bound_bindless_set: bool,
     bound_pipeline: vk::Pipeline,
     bound_layout: vk::PipelineLayout,
     bound_binding0: Option<(vk::ImageView, bool, vk::PipelineLayout)>,
@@ -4946,6 +5981,10 @@ struct PassRecorder<'a> {
     direct_ndc_pushed: bool,
     current_scissor: vk::Rect2D,
     skip_shapes_before: Option<u32>,
+    #[cfg(test)]
+    draw_calls: u32,
+    #[cfg(test)]
+    push_descriptors: u32,
 }
 
 impl<'a> PassRecorder<'a> {
@@ -4955,6 +5994,8 @@ impl<'a> PassRecorder<'a> {
         target: &'a Image,
         scene: SubmitScene<'a>,
         stamps: GpuStamps<'a>,
+        bindless_set: vk::DescriptorSet,
+        tex_slots: &'a [u32],
     ) -> Self {
         let size = target.size;
         let (width, height) = size;
@@ -5007,6 +6048,9 @@ impl<'a> PassRecorder<'a> {
             frosts: false,
             stamps,
             instances: 0,
+            bindless_set,
+            tex_slots,
+            bound_bindless_set: false,
             bound_pipeline: vk::Pipeline::null(),
             bound_layout: vk::PipelineLayout::null(),
             bound_binding0: None,
@@ -5016,6 +6060,10 @@ impl<'a> PassRecorder<'a> {
             direct_ndc_pushed: false,
             current_scissor: vk::Rect2D::default(),
             skip_shapes_before: None,
+            #[cfg(test)]
+            draw_calls: 0,
+            #[cfg(test)]
+            push_descriptors: 0,
         }
     }
 
@@ -5462,6 +6510,30 @@ impl<'a> PassRecorder<'a> {
         }
     }
 
+    fn tex_program_bindless(&self, tq: &TexQuad) -> Program {
+        match (tq.flags[0], tq.flags[1] > 0) {
+            (3, false) => Program::DirectTexBlurBindless,
+            (3, true) => Program::DirectTexBlurClippedBindless,
+            (0, false) if self.is_pixel_aligned_rect(tq.quad) => Program::DirectTexImageBindless,
+            (1 | 2, false) => Program::DirectTexGlyphBindless,
+            _ => Program::DirectTexBindless,
+        }
+    }
+
+    fn tex_slot(&self, quad_index: u32) -> u32 {
+        self.tex_slots
+            .get(quad_index as usize)
+            .copied()
+            .unwrap_or(BINDLESS_NONE)
+    }
+
+    fn draw_slot(&self, draw_index: u32) -> u32 {
+        self.tex_slots
+            .get(self.scene.tex_quads.len() + draw_index as usize)
+            .copied()
+            .unwrap_or(BINDLESS_NONE)
+    }
+
     /// Computes a 32x16 tile-aligned `DONT_CARE` interior sub-rect of `load_area`
     /// when an opaque flat glass covers at least half of `load_area` and all
     /// following steps in the segment can be cleanly replayed across disjoint tiles.
@@ -5520,11 +6592,34 @@ impl<'a> PassRecorder<'a> {
     }
 
     fn invalidate_descriptors(&mut self) {
+        self.bound_bindless_set = false;
         self.bound_binding0 = None;
         self.bound_look = None;
         self.bound_frost = None;
         self.bound_layers = None;
         self.direct_ndc_pushed = false;
+    }
+
+    unsafe fn ensure_bindless_set(&mut self) {
+        debug_assert!(self.bindless_set != vk::DescriptorSet::null());
+        if self.bound_layout != self.gpu.bindless_layout {
+            self.invalidate_descriptors();
+            self.bound_layout = self.gpu.bindless_layout;
+        }
+        if !self.bound_bindless_set {
+            // SAFETY: recording into a command buffer with a live bindless set.
+            unsafe {
+                self.gpu.device.cmd_bind_descriptor_sets(
+                    self.command,
+                    vk::PipelineBindPoint::GRAPHICS,
+                    self.gpu.bindless_layout,
+                    1,
+                    &[self.bindless_set],
+                    &[],
+                );
+            }
+            self.bound_bindless_set = true;
+        }
     }
 
     unsafe fn push<T: Copy>(&mut self, value: &T) {
@@ -5625,6 +6720,10 @@ impl<'a> PassRecorder<'a> {
                 &writes[..count],
             );
         }
+        #[cfg(test)]
+        {
+            self.push_descriptors += 1;
+        }
         if need_b0 {
             self.bound_binding0 = Some(b0_key);
         }
@@ -5671,9 +6770,14 @@ impl<'a> PassRecorder<'a> {
     }
 
     unsafe fn use_program(&mut self, program: Program) -> Result<()> {
+        let layout = if program.is_bindless() {
+            self.gpu.bindless_layout
+        } else {
+            self.gpu.layout
+        };
         let wanted = self.pipelines.get(program)?;
         // SAFETY: upheld by caller.
-        unsafe { self.use_pipeline(wanted, self.gpu.layout) };
+        unsafe { self.use_pipeline(wanted, layout) };
         Ok(())
     }
 
@@ -5897,6 +7001,10 @@ impl<'a> PassRecorder<'a> {
                 self.ensure_bound_image(batch, need_look);
             }
             d.cmd_draw(command, 4, count, 0, first);
+            #[cfg(test)]
+            {
+                self.draw_calls += 1;
+            }
             self.instances += count;
             self.stamps.stamp(Some(draw_timing_kind(
                 &scene.draws[first as usize],
@@ -5904,6 +7012,96 @@ impl<'a> PassRecorder<'a> {
             )));
         }
         Ok(())
+    }
+
+    /// Merges 2+ consecutive contiguous simple-slice `Step::Draws` batches
+    /// (with matching opaque blend state and valid bindless slots) into a
+    /// single instanced bindless `vkCmdDraw` with zero push descriptors.
+    /// Returns `Some(next_step_index)` when merged, else `None`.
+    unsafe fn try_draw_simple_slices_bindless(
+        &mut self,
+        steps: &[Step],
+        step_index: usize,
+    ) -> Result<Option<usize>> {
+        if self.bindless_set == vk::DescriptorSet::null() {
+            return Ok(None);
+        }
+        let Step::Draws(first_batch) = &steps[step_index] else {
+            return Ok(None);
+        };
+        if first_batch.layers.is_some() || first_batch.image.ycbcr.is_some() {
+            return Ok(None);
+        }
+        let run_first = first_batch.first.max(self.from);
+        let mut run_end = first_batch.first + first_batch.count;
+        if run_end <= run_first || self.draw_slot(run_first) == BINDLESS_NONE {
+            return Ok(None);
+        }
+        let scene = self.scene;
+        let batch_is_simple = |first: u32, end: u32| -> Option<bool> {
+            let mut all_opaque = true;
+            for i in first..end {
+                let d = &scene.draws[i as usize];
+                if !d.is_simple_slice() {
+                    return None;
+                }
+                all_opaque &= d.is_opaque_client() && is_full_opacity(d.opacity());
+            }
+            Some(all_opaque)
+        };
+        let Some(run_opaque) = batch_is_simple(run_first, run_end) else {
+            return Ok(None);
+        };
+        let mut next_step = step_index + 1;
+        let mut merged_steps = 1usize;
+        while let Some(Step::Draws(nb)) = steps.get(next_step) {
+            if nb.count == 0 {
+                next_step += 1;
+                continue;
+            }
+            if nb.layers.is_some()
+                || nb.image.ycbcr.is_some()
+                || nb.first != run_end
+                || self.draw_slot(nb.first) == BINDLESS_NONE
+            {
+                break;
+            }
+            let nb_end = nb.first + nb.count;
+            if batch_is_simple(nb.first, nb_end) != Some(run_opaque) {
+                break;
+            }
+            run_end = nb_end;
+            merged_steps += 1;
+            next_step += 1;
+        }
+        if merged_steps < 2 {
+            return Ok(None);
+        }
+        let total_count = run_end - run_first;
+        let slot_base = scene.tex_quads.len() as u32;
+        // SAFETY: recording inside an active render pass; handles are retained.
+        unsafe {
+            self.ensure_bindless_set();
+            self.use_program(if run_opaque {
+                Program::SliceSimpleBatchBindlessOpaque
+            } else {
+                Program::SliceSimpleBatchBindless
+            })?;
+            self.push(&slot_base);
+            self.gpu
+                .device
+                .cmd_draw(self.command, 4, total_count, 0, run_first);
+            #[cfg(test)]
+            {
+                self.draw_calls += 1;
+            }
+            self.instances += total_count;
+            self.stamps.stamp(Some(draw_timing_kind(
+                &scene.draws[run_first as usize],
+                first_batch.nearest,
+            )));
+        }
+        Ok(Some(next_step))
     }
 
     unsafe fn draw_direct_runs(
@@ -5943,6 +7141,10 @@ impl<'a> PassRecorder<'a> {
                 self.ensure_direct_ndc();
                 let run_count = run_end - cur;
                 self.gpu.device.cmd_draw(self.command, 4, run_count, 0, cur);
+                #[cfg(test)]
+                {
+                    self.draw_calls += 1;
+                }
                 self.instances += run_count;
                 cur = run_end;
             }
@@ -6006,6 +7208,33 @@ impl<'a> PassRecorder<'a> {
         }
     }
 
+    /// Draws a contiguous range of `TexQuad`s referencing arbitrary registered
+    /// textures via the per-frame Vulkan 1.2 bindless sampled-image table with
+    /// zero `vkCmdPushDescriptorSetKHR` calls.
+    unsafe fn draw_tex_quads_bindless(&mut self, first: u32, count: u32) -> Result<()> {
+        if count == 0 {
+            return Ok(());
+        }
+        // SAFETY: upheld by caller.
+        unsafe {
+            self.draw_direct_runs(
+                first,
+                count,
+                |this, idx| {
+                    let tq = &this.scene.tex_quads[idx as usize];
+                    if tq.quad == [0.0; 4] {
+                        None
+                    } else {
+                        Some(this.tex_program_bindless(tq))
+                    }
+                },
+                |this, _| {
+                    this.ensure_bindless_set();
+                },
+            )
+        }
+    }
+
     /// Replays draws, shapes, and textured quads in `steps` that overlap `region`
     /// (target space corresponding to `cur_area` in memory space).
     unsafe fn replay_overlapping_steps(
@@ -6029,7 +7258,16 @@ impl<'a> PassRecorder<'a> {
                         first,
                         count,
                         ..
-                    } => self.draw_tex_quads_step(image, *nearest, *first, *count)?,
+                    } => {
+                        if *count > 0
+                            && self.bindless_set != vk::DescriptorSet::null()
+                            && self.tex_slot(*first) != BINDLESS_NONE
+                        {
+                            self.draw_tex_quads_bindless(*first, *count)?;
+                        } else {
+                            self.draw_tex_quads_step(image, *nearest, *first, *count)?;
+                        }
+                    }
                     Step::Material(_) => {}
                 }
             }
@@ -6283,7 +7521,15 @@ impl<'a> PassRecorder<'a> {
                     continue;
                 }
                 match step {
-                    Step::Draws(batch) => self.draw_batch(batch, pass_area)?,
+                    Step::Draws(batch) => {
+                        if let Some(next_step) =
+                            self.try_draw_simple_slices_bindless(steps, step_index)?
+                        {
+                            skip_until = next_step;
+                        } else {
+                            self.draw_batch(batch, pass_area)?;
+                        }
+                    }
                     Step::Shapes { first, count } => self.draw_shapes_step(*first, *count)?,
                     Step::TexQuads {
                         image,
@@ -6291,7 +7537,37 @@ impl<'a> PassRecorder<'a> {
                         first,
                         count,
                         ..
-                    } => self.draw_tex_quads_step(image, *nearest, *first, *count)?,
+                    } => {
+                        if *count > 0
+                            && self.bindless_set != vk::DescriptorSet::null()
+                            && self.tex_slot(*first) != BINDLESS_NONE
+                        {
+                            let run_first = *first;
+                            let mut run_end = *first + *count;
+                            let mut next_step = step_index + 1;
+                            while let Some(Step::TexQuads {
+                                first: nf,
+                                count: nc,
+                                ..
+                            }) = steps.get(next_step)
+                            {
+                                if *nc == 0 {
+                                    next_step += 1;
+                                    continue;
+                                }
+                                if *nf == run_end && self.tex_slot(*nf) != BINDLESS_NONE {
+                                    run_end += *nc;
+                                    next_step += 1;
+                                } else {
+                                    break;
+                                }
+                            }
+                            skip_until = next_step;
+                            self.draw_tex_quads_bindless(run_first, run_end - run_first)?;
+                        } else {
+                            self.draw_tex_quads_step(image, *nearest, *first, *count)?;
+                        }
+                    }
                     Step::Material(MaterialStep {
                         frozen: Some((image, _)),
                         record,
@@ -6982,5 +8258,122 @@ mod ycbcr_tests {
         );
         assert!(!gap.partial);
         assert_eq!(staged_bytes, 4 * 4 * 4);
+    }
+
+    #[test]
+    fn bindless_table_deduplicates_packs_nearest_and_falls_back_on_overflow() {
+        use ash::vk::Handle;
+
+        let mut table = BindlessTable::new(3);
+        let v1 = vk::ImageView::from_raw(101);
+        let v2 = vk::ImageView::from_raw(202);
+        let v3 = vk::ImageView::from_raw(303);
+        let v4 = vk::ImageView::from_raw(404);
+        let ro = vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL;
+        let general = vk::ImageLayout::GENERAL;
+
+        // First registration assigns dense slots 0, 1, 2.
+        assert_eq!(table.register(v1, ro), Some(0));
+        assert_eq!(table.register(v2, ro), Some(1));
+        // Duplicate (same view + layout) reuses existing slot.
+        assert_eq!(table.register(v1, ro), Some(0));
+        // Same view in a different layout gets its own slot.
+        assert_eq!(table.register(v1, general), Some(2));
+        assert_eq!(table.len(), 3);
+
+        // Overflow returns None for unseen entries while existing entries still resolve.
+        assert_eq!(table.register(v3, ro), None);
+        assert_eq!(table.register(v4, general), None);
+        assert_eq!(table.register(v2, ro), Some(1));
+
+        // Packing preserves slot index in bits 0..30 and nearest flag in bit 31.
+        let linear = BindlessTable::pack_slot(2, false);
+        let nearest = BindlessTable::pack_slot(2, true);
+        assert_eq!(linear & 0x7fff_ffff, 2);
+        assert_eq!(linear & BINDLESS_NEAREST_BIT, 0);
+        assert_eq!(nearest & 0x7fff_ffff, 2);
+        assert_eq!(nearest & BINDLESS_NEAREST_BIT, BINDLESS_NEAREST_BIT);
+        assert_ne!(linear, BINDLESS_NONE);
+        assert_ne!(nearest, BINDLESS_NONE);
+
+        // Clearing resets capacity for the next frame.
+        table.clear();
+        assert!(table.is_empty());
+        assert_eq!(table.register(v3, ro), Some(0));
+    }
+
+    #[test]
+    fn timeline_counter_is_strictly_monotonic() {
+        let counter = TimelineCounter::new();
+        let mut prev = 0u64;
+        for _ in 0..1024 {
+            let next = counter.next();
+            assert!(next > prev, "expected {next} > {prev}");
+            assert_eq!(next, prev + 1);
+            prev = next;
+        }
+    }
+
+    #[test]
+    fn select_upload_queue_family_prefers_same_family_then_dedicated_transfer() {
+        let fine = vk::Extent3D {
+            width: 1,
+            height: 1,
+            depth: 1,
+        };
+        let coarse = vk::Extent3D {
+            width: 0,
+            height: 0,
+            depth: 0,
+        };
+        let family = |flags: vk::QueueFlags, count: u32, gran: vk::Extent3D| {
+            vk::QueueFamilyProperties::default()
+                .queue_flags(flags)
+                .queue_count(count)
+                .min_image_transfer_granularity(gran)
+        };
+        let gfx = vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE | vk::QueueFlags::TRANSFER;
+        let compute_xfer = vk::QueueFlags::COMPUTE | vk::QueueFlags::TRANSFER;
+        let pure_xfer = vk::QueueFlags::TRANSFER;
+
+        // Without timeline semaphores, always stays inline.
+        let nvidia = [
+            family(gfx, 16, fine),
+            family(pure_xfer, 2, fine),
+            family(compute_xfer, 8, fine),
+        ];
+        assert_eq!(select_upload_queue_family(0, &nvidia, false), None);
+
+        // Multi-queue graphics family (NVIDIA): uses second queue in same family.
+        assert_eq!(
+            select_upload_queue_family(0, &nvidia, true),
+            Some(UploadQueueChoice::SameFamily { family: 0 })
+        );
+
+        // Single graphics queue + dedicated pure TRANSFER + COMPUTE|TRANSFER: prefers pure TRANSFER.
+        let hybrid = [
+            family(gfx, 1, fine),
+            family(compute_xfer, 4, fine),
+            family(pure_xfer, 1, fine),
+        ];
+        assert_eq!(
+            select_upload_queue_family(0, &hybrid, true),
+            Some(UploadQueueChoice::DedicatedFamily { family: 2 })
+        );
+
+        // Single graphics queue + COMPUTE|TRANSFER (RADV): uses family 1.
+        let radv = [family(gfx, 1, fine), family(compute_xfer, 4, fine)];
+        assert_eq!(
+            select_upload_queue_family(0, &radv, true),
+            Some(UploadQueueChoice::DedicatedFamily { family: 1 })
+        );
+
+        // Coarse transfer granularity is rejected so partial SHM copies stay legal.
+        let coarse_xfer = [family(gfx, 1, fine), family(pure_xfer, 1, coarse)];
+        assert_eq!(select_upload_queue_family(0, &coarse_xfer, true), None);
+
+        // Single graphics queue only (e.g. mobile Turnip): stays inline.
+        let single = [family(gfx, 1, fine)];
+        assert_eq!(select_upload_queue_family(0, &single, true), None);
     }
 }

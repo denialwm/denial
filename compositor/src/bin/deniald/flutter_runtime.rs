@@ -725,6 +725,14 @@ pub(crate) struct DirectBypassCandidate {
     pub(crate) feedback: Option<crate::surface_feedback::SurfaceFeedback>,
 }
 
+/// Outcome of a zero-Flutter Stagecraft retained scene replay attempt.
+pub(super) enum RetainedReplayResult {
+    /// A new output frame was composed natively in Vulkan and is ready for KMS.
+    Ready(ReadyOutputFrame),
+    /// All tracked client buffers were unchanged and no KMS flip was required.
+    Unchanged,
+}
+
 impl FlutterRuntime {
     pub(super) fn has_produced_frame(&self) -> bool {
         self.first_frame_received
@@ -832,6 +840,74 @@ impl FlutterRuntime {
         }
         self.handler
             .try_consume_direct_bypass(baseline, output_interval)
+    }
+
+    /// Drops retained Stagecraft composed scenes so idle/asleep/reconfigured
+    /// outputs immediately return slice storage to `SlicePool`.
+    pub(super) fn invalidate_retained_scenes(&self) {
+        self.handler.invalidate_retained_scenes(None);
+    }
+
+    /// Attempts to replay `output`'s retained Stagecraft composed scene
+    /// directly in Vulkan when only client textures updated and the shell UI
+    /// is clean. Returns `None` on any decline so the caller falls back to
+    /// normal Flutter rendering on the same tick.
+    pub(super) fn try_replay_retained_scene(
+        &mut self,
+        output: OutputId,
+        request: OutputFrameRequest,
+        dirty_textures: &[i64],
+    ) -> Option<RetainedReplayResult> {
+        if dirty_textures.is_empty()
+            || !self.kms_frame_clock_enabled
+            || self.output_rotation_animation_active()
+            || self.handler.has_pending_vsync()
+            || self
+                .lock_frame_gate
+                .render_token(self.authentication.locked_epoch())
+                != 0
+            || self.fingerprint_scene.render_epoch(output) != 0
+            || !self.handler.output_target_available(output)
+            || self.handler.has_ready_frame_for(output)
+        {
+            return None;
+        }
+        let view_id = self
+            .render_outputs
+            .iter()
+            .find(|candidate| candidate.output_id == output)?
+            .render_view_id
+            .get();
+        // Every dirty texture must belong exclusively to `output` (and must
+        // not be a cursor scene texture) so advancing slots on this output
+        // never steals an unsampled frame from another output.
+        for &texture_id in dirty_textures {
+            if texture_id == cursor_scene::TEXTURE
+                || texture_id == cursor_scene::ARTWORK
+                || self.cursor_texture_ids.contains(&texture_id)
+                || !self.registered_external_textures.contains(&texture_id)
+                || !self.texture_exclusive_to_output(texture_id, output)
+            {
+                return None;
+            }
+        }
+        if !self
+            .handler
+            .can_replay_retained(output, view_id, dirty_textures)
+        {
+            return None;
+        }
+        // Advance dirty texture slots to their newest queued buffer (same as
+        // `render_authorized_outputs`). If replay declines below, `current`
+        // remains unsampled so the immediate Flutter fallback samples it.
+        self.changed_texture_scratch.clear();
+        self.handler.advance_external_texture_sources(
+            dirty_textures,
+            request.tick.nominal_interval,
+            &mut self.changed_texture_scratch,
+        );
+        self.stage_changed_textures();
+        self.handler.try_replay_retained(output, request)
     }
 }
 

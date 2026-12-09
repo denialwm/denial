@@ -5345,3 +5345,499 @@ fn combined_surface_transform_straight_alpha_and_look_without_conversion() {
         "combined grade got {px:?}, expected ~[{exp_r}, {exp_gb}, {exp_gb}, 255]"
     );
 }
+
+fn read_all_pixels(buffer: &GbmBuffer) -> Vec<[u8; 4]> {
+    buffer
+        .map(0, 0, W, H, |mapping| {
+            let stride = mapping.stride() as usize;
+            let bytes = mapping.buffer();
+            let mut out = Vec::with_capacity((W * H) as usize);
+            for y in 0..H {
+                for x in 0..W {
+                    let at = y as usize * stride + x as usize * 4;
+                    out.push(bytes[at..at + 4].try_into().unwrap());
+                }
+            }
+            out
+        })
+        .expect("map target")
+}
+
+/// Renders 12 distinct textures via `Step::TexQuads` in one contiguous run
+/// (mixing nearest and linear sampling) and verifies Vulkan 1.2 bindless
+/// collapses the entire run into 1 instanced draw call with 0 push descriptors,
+/// producing bit-exact pixels vs the push-descriptor fallback. Also exercises
+/// bindless glyph, clipped direct-tex, and blurred text shadow variants.
+#[test]
+#[ignore = "needs a GPU"]
+fn bindless_tex_quads_batch_many_textures_bit_exact() {
+    let fd = node();
+    let gpu = Gpu::new(fd.as_fd()).expect("Stagecraft device");
+    let gbm = GbmDevice::new(DrmDeviceFd::new(smithay::utils::DeviceFd::from(fd))).expect("GBM");
+    let target_buffer = allocate(&gbm);
+    let target = gpu
+        .import(&target_buffer.export().unwrap(), Usage::Target, None)
+        .expect("target import");
+
+    const COUNT: usize = 12;
+    let mut tile_buffers = Vec::with_capacity(COUNT);
+    let mut tile_images = Vec::with_capacity(COUNT);
+    let mut tile_colors = Vec::with_capacity(COUNT);
+    for i in 0..COUNT {
+        let mut buf = allocate_sized(&gbm, 16, 16);
+        let rgba = [
+            ((i * 21 + 17) & 0xff) as u8,
+            ((i * 37 + 63) & 0xff) as u8,
+            ((255 - i * 19) & 0xff) as u8,
+            255u8,
+        ];
+        buf.map_mut(0, 0, 16, 16, |mapping| {
+            let stride = mapping.stride() as usize;
+            let bytes = mapping.buffer_mut();
+            for y in 0..16 {
+                for x in 0..16 {
+                    let at = y * stride + x * 4;
+                    // Distinct solid interior with a subtle border check.
+                    bytes[at..at + 4].copy_from_slice(&rgba);
+                }
+            }
+        })
+        .expect("fill tile");
+        let img = gpu
+            .import(&buf.export().unwrap(), Usage::Sampled, None)
+            .expect("import tile");
+        tile_buffers.push(buf);
+        tile_images.push(img);
+        tile_colors.push(rgba);
+    }
+
+    // Part A: 12 contiguous pixel-aligned RGBA image TexQuads from 12 distinct
+    // images with alternating nearest/linear filtering.
+    let mut tex_quads = Vec::with_capacity(COUNT);
+    let mut steps = Vec::with_capacity(COUNT);
+    for i in 0..COUNT {
+        let col = (i % 6) as f32;
+        let row = (i / 6) as f32;
+        let dst = [
+            col * 32.0 + 8.0,
+            row * 48.0 + 8.0,
+            col * 32.0 + 24.0,
+            row * 48.0 + 24.0,
+        ];
+        tex_quads.push(record::TexQuad::image(dst, [0.0, 0.0, 16.0, 16.0], (16, 16), 1.0, false));
+        steps.push(Step::TexQuads {
+            image: Arc::clone(&tile_images[i]),
+            nearest: (i & 1) == 0,
+            first: i as u32,
+            count: 1,
+            content: i as u64 + 1,
+        });
+    }
+
+    let mut frame = Frame::new(&gpu).expect("frame");
+    let submit_once = |frame: &mut Frame,
+                       serial: u64,
+                       quads: &[record::TexQuad],
+                       clips: &[record::ClipRecord],
+                       steps: &[Step]| {
+        let done = frame
+            .submit_with_shapes(
+                serial,
+                &target,
+                &[],
+                &[],
+                &[],
+                None,
+                clips,
+                &[],
+                &[],
+                &[],
+                quads,
+                &[],
+                [[0.0; 4]; 2],
+                &[],
+                steps,
+                &[],
+                &[],
+                WHOLE,
+                0,
+                None,
+                None,
+                None,
+            )
+            .expect("submit tex quads");
+        if let Some(done) = done {
+            assert!(wait_fd(done.as_fd(), 5000), "tex quad submit timeout");
+        }
+        frame.wait_idle();
+        read_all_pixels(&target_buffer)
+    };
+
+    let bindless_pixels = submit_once(&mut frame, 1, &tex_quads, &[], &steps);
+    let bindless_draws = frame.last_draw_calls();
+    let bindless_pushes = frame.last_push_descriptors();
+    let fallback_pixels = device::with_bindless_disabled(|| {
+        submit_once(&mut frame, 2, &tex_quads, &[], &steps)
+    });
+    let fallback_draws = frame.last_draw_calls();
+    let fallback_pushes = frame.last_push_descriptors();
+
+    assert_eq!(
+        bindless_pixels, fallback_pixels,
+        "bindless 12-texture TexQuad output must be bit-exact vs push-descriptor fallback"
+    );
+    if gpu.bindless_slots() > 0 {
+        assert_eq!(
+            bindless_draws, 1,
+            "12 contiguous distinct-texture DirectTexImage steps must collapse into 1 instanced draw"
+        );
+        assert_eq!(
+            bindless_pushes, 0,
+            "bindless DirectTexImage batch must emit 0 push descriptors"
+        );
+        assert_eq!(fallback_draws, COUNT as u32);
+        assert_eq!(fallback_pushes, COUNT as u32);
+    }
+
+    // Verify every tile center landed with its exact expected color (bottom-up target).
+    for (i, expected) in tile_colors.iter().enumerate() {
+        let col = (i % 6) as u32;
+        let row = (i / 6) as u32;
+        let tx = col * 32 + 16;
+        let ty = row * 48 + 16;
+        let mem_row = H - 1 - ty;
+        let got = bindless_pixels[(mem_row * W + tx) as usize];
+        assert_eq!(got, *expected, "tile {i} center mismatch");
+    }
+
+    // Part B: mixed variants across 8 distinct textures: DirectTexImage,
+    // DirectTexGlyph (mask + color), clipped DirectTex, and DirectTexBlur.
+    let clips = [record::ClipRecord::rect([4.0, 4.0, 250.0, 124.0])];
+    let mut mixed_quads = Vec::new();
+    let mut mixed_steps = Vec::new();
+    for i in 0..8 {
+        let x0 = (i as f32) * 30.0 + 6.0;
+        let dst = [x0, 20.0, x0 + 20.0, 40.0];
+        let mut q = match i % 4 {
+            0 => record::TexQuad::image(dst, [0.0, 0.0, 16.0, 16.0], (16, 16), 0.9, false),
+            1 => record::TexQuad::glyph(
+                dst,
+                [0.0, 0.0, 16.0, 16.0],
+                (16, 16),
+                [0.8, 0.4, 0.2, 1.0],
+                false,
+                false,
+                true,
+            ),
+            2 => record::TexQuad::image(
+                [x0 + 0.25, 20.25, x0 + 20.25, 40.25],
+                [0.0, 0.0, 16.0, 16.0],
+                (16, 16),
+                0.85,
+                false,
+            )
+            .with_clips(ClipSpan { first: 0, count: 1 }),
+            _ => record::TexQuad::glyph_blur(
+                dst,
+                [0.0, 0.0, 16.0, 16.0],
+                (16, 16),
+                [0.2, 0.6, 0.9, 0.8],
+                1.5,
+                false,
+            ),
+        };
+        if i == 7 {
+            q = q.with_clips(ClipSpan { first: 0, count: 1 });
+        }
+        mixed_quads.push(q);
+        mixed_steps.push(Step::TexQuads {
+            image: Arc::clone(&tile_images[i]),
+            nearest: (i & 1) == 1,
+            first: i as u32,
+            count: 1,
+            content: 100 + i as u64,
+        });
+    }
+    let mixed_bindless = submit_once(&mut frame, 3, &mixed_quads, &clips, &mixed_steps);
+    let mixed_bindless_pushes = frame.last_push_descriptors();
+    let mixed_fallback = device::with_bindless_disabled(|| {
+        submit_once(&mut frame, 4, &mixed_quads, &clips, &mixed_steps)
+    });
+    assert_eq!(
+        mixed_bindless, mixed_fallback,
+        "mixed bindless DirectTex variants must be bit-exact vs push-descriptor fallback"
+    );
+    if gpu.bindless_slots() > 0 {
+        assert_eq!(mixed_bindless_pushes, 0);
+    }
+    drop(tile_buffers);
+}
+
+/// Consecutive simple-slice `Step::Draws` batches from 8 distinct slice images
+/// collapse into 1 instanced bindless draw call with 0 push descriptors and
+/// match the push-descriptor fallback bit-for-bit.
+#[test]
+#[ignore = "needs a GPU"]
+fn bindless_simple_slice_batches_collapse_multi_slice_draws_bit_exact() {
+    let rig = rig(8, false);
+    let (draws, steps) = scene(&rig, 8, false);
+    let mut frame = Frame::new(&rig.gpu).expect("frame");
+
+    let run = |frame: &mut Frame, serial: u64| {
+        let done = frame
+            .submit(
+                serial,
+                &rig.target,
+                &draws,
+                &[],
+                &[],
+                &[],
+                &[],
+                &steps,
+                &[],
+                WHOLE,
+                0,
+                None,
+                None,
+                None,
+            )
+            .expect("submit multi-slice");
+        if let Some(done) = done {
+            assert!(wait_fd(done.as_fd(), 5000), "multi-slice timeout");
+        }
+        frame.wait_idle();
+        read_all_pixels(&rig.target_buffer)
+    };
+
+    let bindless_pixels = run(&mut frame, 1);
+    let bindless_draws = frame.last_draw_calls();
+    let bindless_pushes = frame.last_push_descriptors();
+    let fallback_pixels = device::with_bindless_disabled(|| run(&mut frame, 2));
+    let fallback_draws = frame.last_draw_calls();
+    let fallback_pushes = frame.last_push_descriptors();
+
+    assert_eq!(bindless_pixels, fallback_pixels);
+    let (mismatch_count, first) = mismatches(&rig.target_buffer);
+    assert_eq!(mismatch_count, 0, "first mismatch {first:?}");
+    if rig.gpu.bindless_slots() > 0 {
+        assert_eq!(
+            bindless_draws, 1,
+            "8 contiguous simple-slice Step::Draws must collapse into 1 instanced draw"
+        );
+        assert_eq!(bindless_pushes, 0);
+        assert_eq!(fallback_draws, 8);
+        assert_eq!(fallback_pushes, 8);
+    }
+}
+
+/// Verifies the optional async upload queue + Vulkan 1.2 timeline semaphores
+/// across:
+/// 1) Fresh SHM upload + newly staged 3D inverting look LUT in the same frame,
+/// 2) Full overwrite of a previously sampled SHM image (testing graphics ->
+///    upload timeline dependency), and
+/// 3) Partial dirty-rect SHM upload preserving untouched pixels.
+#[test]
+#[ignore = "needs a GPU"]
+fn async_upload_queue_shm_and_look_lut_correctness() {
+    use super::client_buffer::{ShmPixelFormat, ShmSnapshotPool};
+
+    let fd = node();
+    let gpu = Gpu::new(fd.as_fd()).expect("Stagecraft device");
+    let gbm = GbmDevice::new(DrmDeviceFd::new(smithay::utils::DeviceFd::from(fd))).expect("GBM");
+    let target_buffer = allocate(&gbm);
+    let target = gpu
+        .import(&target_buffer.export().unwrap(), Usage::Target, None)
+        .expect("target import");
+    let ndc = record::ndc_from_target(W, H);
+    let rect = [0.0, 0.0, f64::from(W), f64::from(H)];
+    let blit = SliceBlit {
+        source: rect,
+        destination: rect,
+    };
+    let draw = record::slice_blit(&blit, (W, H), false, &ndc).with_look(true);
+    let draws = [draw];
+
+    // 2x2x2 inverting 3D LUT (red fastest).
+    let mut lut_texels = Vec::with_capacity(2 * 2 * 2 * 4);
+    for b in 0..2 {
+        for g in 0..2 {
+            for r in 0..2 {
+                lut_texels.extend([1.0 - r as f32, 1.0 - g as f32, 1.0 - b as f32, 1.0]);
+            }
+        }
+    }
+
+    let make_solid = |rgba: [u8; 4]| -> Vec<u8> {
+        let mut px = Vec::with_capacity((W * H * 4) as usize);
+        for _ in 0..(W * H) {
+            px.extend_from_slice(&rgba);
+        }
+        px
+    };
+
+    let pool = Arc::new(ShmSnapshotPool::new());
+    let run_sequence = |use_async: bool| -> (Vec<[u8; 4]>, Vec<[u8; 4]>, Vec<[u8; 4]>, bool) {
+        let mut frame = Frame::new(&gpu).expect("frame");
+        let shm_image = gpu
+            .upload_image_with_format((W, H), ShmPixelFormat::Rgba8)
+            .expect("upload image");
+        let (look_image, look_upload) = gpu
+            .look_image_staged(2, &lut_texels)
+            .expect("staged 3D LUT");
+        let steps = [Step::Draws(Batch {
+            image: Arc::clone(&shm_image),
+            look: Arc::clone(&look_image),
+            nearest: true,
+            first: 0,
+            count: 1,
+            content: 1,
+            damage_tracked: false,
+            layers: None,
+        })];
+
+        let submit_step = |frame: &mut Frame,
+                           serial: u64,
+                           uploads: &[Upload],
+                           looks: &[device::LookUpload]| {
+            let call = || {
+                let done = frame
+                    .submit_with_shapes(
+                        serial,
+                        &target,
+                        &draws,
+                        &[],
+                        &[],
+                        None,
+                        &[],
+                        &[],
+                        &[],
+                        &[],
+                        &[],
+                        &[],
+                        [[0.0; 4]; 2],
+                        &[],
+                        &steps,
+                        uploads,
+                        looks,
+                        WHOLE,
+                        0,
+                        None,
+                        None,
+                        None,
+                    )
+                    .expect("submit async upload");
+                if let Some(done) = done {
+                    assert!(wait_fd(done.as_fd(), 5000), "upload submit timeout");
+                }
+                frame.wait_idle();
+                read_all_pixels(&target_buffer)
+            };
+            if use_async {
+                let mut call = call;
+                call()
+            } else {
+                device::with_async_upload_disabled(call)
+            }
+        };
+
+        // Frame 1: fresh SHM [60, 120, 200, 255] + staged inverting 3D LUT
+        // -> expected output [195, 135, 55, 255].
+        let f1 = crate::ShmTextureFrame::new_owned(W, H, 1, make_solid([60, 120, 200, 255]))
+            .expect("f1");
+        let p1 = submit_step(
+            &mut frame,
+            1,
+            &[Upload {
+                image: Arc::clone(&shm_image),
+                frame: f1,
+                fresh: true,
+            }],
+            &[look_upload],
+        );
+        let used_async_1 = frame.last_used_async_upload();
+
+        // Frame 2: full overwrite of same SHM image -> [20, 240, 100, 255]
+        // inverted by LUT -> [235, 15, 155, 255].
+        let f2 = crate::ShmTextureFrame::new_owned(W, H, 2, make_solid([20, 240, 100, 255]))
+            .expect("f2");
+        let p2 = submit_step(
+            &mut frame,
+            2,
+            &[Upload {
+                image: Arc::clone(&shm_image),
+                frame: f2,
+                fresh: false,
+            }],
+            &[],
+        );
+
+        // Frame 3: partial dirty-rect [16, 16, 32, 32] overwritten to
+        // [255, 0, 0, 255] (inverted -> [0, 255, 255, 255]); pixels outside
+        // must remain [235, 15, 155, 255].
+        let mut raw3 = make_solid([20, 240, 100, 255]);
+        for y in 16..48 {
+            for x in 16..48 {
+                let at = ((y * W + x) * 4) as usize;
+                raw3[at..at + 4].copy_from_slice(&[255, 0, 0, 255]);
+            }
+        }
+        let f3 = crate::ShmTextureFrame::new_pooled_with_format(
+            W,
+            H,
+            3,
+            raw3,
+            ShmPixelFormat::Rgba8,
+            &pool,
+            false,
+            Some(2),
+            Some(vec![[16, 16, 32, 32]]),
+        )
+        .expect("f3");
+        let p3 = submit_step(
+            &mut frame,
+            3,
+            &[Upload {
+                image: Arc::clone(&shm_image),
+                frame: f3,
+                fresh: false,
+            }],
+            &[],
+        );
+
+        (p1, p2, p3, used_async_1)
+    };
+
+    let (a1, a2, a3, used_async) = run_sequence(true);
+    let (i1, i2, i3, used_inline) = run_sequence(false);
+
+    assert_eq!(used_async, gpu.has_async_upload_queue());
+    assert!(!used_inline);
+    assert_eq!(a1, i1, "frame 1 async vs inline mismatch");
+    assert_eq!(a2, i2, "frame 2 async vs inline mismatch");
+    assert_eq!(a3, i3, "frame 3 async vs inline mismatch");
+
+    // Verify exact expected colors in frame 1, 2, and frame 3 dirty vs clean regions.
+    let c1 = a1[(H / 2 * W + W / 2) as usize];
+    assert!(
+        c1[0].abs_diff(195) <= 2 && c1[1].abs_diff(135) <= 2 && c1[2].abs_diff(55) <= 2,
+        "frame 1 inverted SHM got {c1:?}, expected ~[195, 135, 55, 255]"
+    );
+    let c2 = a2[(H / 2 * W + W / 2) as usize];
+    assert!(
+        c2[0].abs_diff(235) <= 2 && c2[1].abs_diff(15) <= 2 && c2[2].abs_diff(155) <= 2,
+        "frame 2 inverted SHM got {c2:?}, expected ~[235, 15, 155, 255]"
+    );
+    // Target is bottom-up, client texture is top-down: scene y=32 -> memory row H - 1 - 32.
+    let dirty_px = a3[((H - 1 - 32) * W + 32) as usize];
+    assert!(
+        dirty_px[0] <= 2 && dirty_px[1] >= 253 && dirty_px[2] >= 253,
+        "frame 3 dirty rect got {dirty_px:?}, expected ~[0, 255, 255, 255]"
+    );
+    let clean_px = a3[((H - 1 - 96) * W + 192) as usize];
+    assert!(
+        clean_px[0].abs_diff(235) <= 2
+            && clean_px[1].abs_diff(15) <= 2
+            && clean_px[2].abs_diff(155) <= 2,
+        "frame 3 clean region got {clean_px:?}, expected ~[235, 15, 155, 255]"
+    );
+}
