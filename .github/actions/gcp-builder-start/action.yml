@@ -24,7 +24,7 @@ inputs:
     description: GCP Compute Engine instance name
     required: true
   machine_type:
-    description: Desired GCE machine type (for example c4d-standard-16 or c4d-highcpu-32)
+    description: Desired GCE machine type, or comma-separated fallback list (for example c4d-standard-16,c3-highcpu-22,c3d-standard-16)
     required: true
   sysroot_packages_file:
     description: Optional path to packaging/aarch64-sysroot.packages to pass to boot-arm
@@ -115,17 +115,6 @@ runs:
             --zone="$GCP_ZONE" \
             --format='value(machineType.basename())'
         )"
-        if [[ -n "$GCP_MACHINE_TYPE" && "$current_type" != "$GCP_MACHINE_TYPE" ]]; then
-          printf 'Resizing builder VM from %s to %s...\n' "$current_type" "$GCP_MACHINE_TYPE"
-          gcloud compute instances set-machine-type "$GCP_INSTANCE" \
-            --project="$GCP_PROJECT" \
-            --zone="$GCP_ZONE" \
-            --machine-type="$GCP_MACHINE_TYPE" \
-            --format='none' \
-            --quiet
-        else
-          printf 'Builder VM machine type is %s.\n' "$current_type"
-        fi
 
         # Clean up any stale runner registration left behind by a cancelled run.
         while IFS= read -r stale_id; do
@@ -184,19 +173,51 @@ runs:
         }
         trap cleanup_on_failure ERR
 
-        printf 'Starting builder VM %s...\n' "$GCP_INSTANCE"
-        start_log="$(mktemp)"
-        if ! gcloud compute instances start "$GCP_INSTANCE" \
-          --project="$GCP_PROJECT" \
-          --zone="$GCP_ZONE" \
-          --format='none' \
-          --quiet >"$start_log" 2>&1; then
+        IFS=',' read -r -a machine_candidates <<<"$GCP_MACHINE_TYPE"
+        started_type=''
+        for candidate in "${machine_candidates[@]}"; do
+          candidate="${candidate//[[:space:]]/}"
+          [[ -n "$candidate" ]] || continue
+
+          if [[ "$current_type" != "$candidate" ]]; then
+            printf 'Resizing builder VM from %s to %s...\n' "$current_type" "$candidate"
+            gcloud compute instances set-machine-type "$GCP_INSTANCE" \
+              --project="$GCP_PROJECT" \
+              --zone="$GCP_ZONE" \
+              --machine-type="$candidate" \
+              --format='none' \
+              --quiet
+            current_type="$candidate"
+          fi
+
+          printf 'Starting builder VM %s (%s)...\n' "$GCP_INSTANCE" "$candidate"
+          start_log="$(mktemp)"
+          if gcloud compute instances start "$GCP_INSTANCE" \
+            --project="$GCP_PROJECT" \
+            --zone="$GCP_ZONE" \
+            --format='none' \
+            --quiet >"$start_log" 2>&1; then
+            rm -f -- "$start_log"
+            started_type="$candidate"
+            printf 'Builder VM %s started on %s.\n' "$GCP_INSTANCE" "$started_type"
+            break
+          fi
+
+          if grep -Eq 'ZONE_RESOURCE_POOL_EXHAUSTED|stockout|QUOTA_EXCEEDED' "$start_log"; then
+            printf 'Machine type %s unavailable in %s; trying next fallback...\n' "$candidate" "$GCP_ZONE"
+            rm -f -- "$start_log"
+            continue
+          fi
+
           grep -Ev 'Instance (internal|external) IP is ' "$start_log" >&2 || true
           rm -f -- "$start_log"
           exit 1
+        done
+
+        if [[ -z "$started_type" ]]; then
+          printf 'All configured machine types were unavailable in %s: %s\n' "$GCP_ZONE" "$GCP_MACHINE_TYPE" >&2
+          exit 1
         fi
-        rm -f -- "$start_log"
-        printf 'Builder VM %s started.\n' "$GCP_INSTANCE"
 
         printf 'Waiting for ephemeral runner to boot, refresh sysroot, and come online...\n'
         runner_online=0
