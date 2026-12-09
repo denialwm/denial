@@ -9,19 +9,24 @@ system; it is a design contract, not authorization to implement or deploy it.
 
 ## Repository workflow
 
-- Development lands on `dev`. Arm the ephemeral builder before pushing so
-  `.github/workflows/branch-validation.yml` builds, packages and verifies that
-  exact commit (Arch packages, fast Rust profile, about ten minutes; a push
-  that changes no build input reuses the last validation and needs no
-  runner). Fix pipeline failures on `dev`, never on `main`, and promote the
-  green commit through a merge-commit pull request whose tree is exactly the
-  validated `dev` tree; never squash or alter it. The merge builds nothing.
+- Development lands on `dev`. Push directly (`git push origin dev`): do not
+  manually run `tools/denial-builder arm`. When build inputs changed,
+  `.github/workflows/branch-validation.yml` automatically starts, resizes,
+  arms, and stops the ephemeral GCP builder VM (`denial-builder` in project
+  `denialos`, zone `us-central1-a`) via Workload Identity Federation to build,
+  package and verify that exact commit (Arch packages, fast Rust profile, about
+  seven minutes; a push that changes no build input reuses the last validation
+  and never boots the VM). Fix pipeline failures on `dev`, never on `main`, and
+  promote the green commit through a merge-commit pull request whose tree is
+  exactly the validated `dev` tree; never squash or alter it. The merge builds
+  nothing.
 - Every aarch64 build links against an Arch Linux ARM root that pacman keeps
   at the live repositories: `tools/alarm-sysroot update ROOT` installs
   `packaging/aarch64-sysroot.packages` with their dependencies and upgrades
-  it (seconds when nothing changed). `tools/denial-builder` runs it as root on
-  `.18` (`/srv/denial-builder/sysroot/aarch64`, read-only for the runner)
-  before it arms any runner; the workstation's `tools/build`, Phonewave's
+  it (seconds when nothing changed). On the GCP builder VM, the root boot
+  service (`denial-gcp-boot-arm.service`) updates
+  `/srv/denial-builder/sysroot/aarch64` (read-only for the runner) before
+  arming the one-shot runner; the workstation's `tools/build`, Phonewave's
   `image/pack` and Droidloom's `runner start` run it on theirs first. A
   failed update stops the build. A library the builds need goes into the list,
   never by hand into a root.
