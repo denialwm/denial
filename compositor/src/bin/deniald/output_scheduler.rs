@@ -15,7 +15,7 @@ use tracing::{debug, info, warn};
 use super::flutter_runtime::{FlutterRuntime, ReadyOutputFrame};
 use super::frame_scheduler::{CaptureCursorDemand, FrameCursor, FrameTick, OutputFrameRequest};
 use super::kms_render::output_plane_state;
-use super::kms_state::{OutputSwapchains, Scanout};
+use super::kms_state::{OutputSwapchains, Scanout, ScanoutAllocator};
 use super::{
     DPMS_WAKE_TOPOLOGY_GRACE, PresentedOutput, RuntimeState, cpu_scheduling, render_audit_enabled,
 };
@@ -2361,7 +2361,8 @@ impl OutputScheduler {
     pub(super) fn submit_ready(
         &mut self,
         runtime: &FlutterRuntime,
-        swapchains: &OutputSwapchains,
+        swapchains: &mut OutputSwapchains,
+        scanout_allocator: &mut ScanoutAllocator,
         scanouts: &[Scanout],
         events: &mut RuntimeState,
     ) -> Result<(), Box<dyn Error>> {
@@ -2533,10 +2534,11 @@ impl OutputScheduler {
                 )?;
                 continue;
             }
-            if let (Some(scanout), Some(pool)) = (
-                scanouts.get(pipeline.scanout_index),
-                swapchains.for_output(pipeline.output_id),
-            ) {
+            if let Some(scanout) = scanouts.get(pipeline.scanout_index)
+                && let Some(pool_size) = swapchains
+                    .for_output(pipeline.output_id)
+                    .map(|pool| (pool.size.width, pool.size.height))
+            {
                 // The overlay's stand-in: the buffer it would show.
                 let view = ready_fences[fence_pool_index].render_view_id;
                 let shown = if plane_candidates::is_transparent(view.get()) {
@@ -2544,9 +2546,21 @@ impl OutputScheduler {
                 } else {
                     swapchains.framebuffer(pipeline.output_id, pipeline.scanning)
                 };
-                pipeline
-                    .planes
-                    .check(scanout, view, (pool.size.width, pool.size.height), shown);
+                let output_id = pipeline.output_id;
+                let scanning = pipeline.scanning;
+                pipeline.planes.check(scanout, view, pool_size, shown, || {
+                    let registered = {
+                        let overlays = swapchains.ensure_overlays(
+                            output_id,
+                            scanout_allocator,
+                            &scanout.output.name,
+                        )?;
+                        runtime.register_output_overlays(output_id, view, &overlays)
+                    };
+                    registered
+                        .then(|| swapchains.overlay_framebuffer(output_id, scanning))
+                        .flatten()
+                });
                 if !pipeline.overlay_takes_in_fence {
                     pipeline.overlay_takes_in_fence = scanout
                         .overlay

@@ -6,6 +6,8 @@ pub mod composer;
 #[cfg(any(feature = "kms", feature = "control"))]
 pub mod cpu_affinity;
 pub mod environment;
+#[cfg(feature = "log-filter")]
+pub mod log_filter;
 pub mod portal_protocol;
 pub mod topology;
 #[cfg(feature = "kms")]

@@ -445,17 +445,23 @@ fn denial_main() -> Result<(), Box<dyn Error>> {
     // Colors only on a terminal: in the journal or a file they are escape
     // bytes that make journald store each record as binary. The journal also
     // stamps each record itself.
-    let log_builder = tracing_subscriber::fmt()
-        .with_writer(std::io::stderr)
-        .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stderr()))
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "denial=info,smithay=info".into()),
-        );
-    if std::env::var_os("JOURNAL_STREAM").is_some() {
-        log_builder.without_time().init();
-    } else {
-        log_builder.init();
+    {
+        use tracing_subscriber::prelude::*;
+
+        let filter =
+            denial_core::log_filter::LogFilter::from_default_env_or("denial=info,smithay=info");
+        let fmt_layer = tracing_subscriber::fmt::layer()
+            .with_writer(std::io::stderr)
+            .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stderr()));
+        if std::env::var_os("JOURNAL_STREAM").is_some() {
+            tracing_subscriber::registry()
+                .with(fmt_layer.without_time().with_filter(filter))
+                .init();
+        } else {
+            tracing_subscriber::registry()
+                .with(fmt_layer.with_filter(filter))
+                .init();
+        }
     }
 
     if options.software_rendering {

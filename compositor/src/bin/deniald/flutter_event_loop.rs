@@ -356,6 +356,7 @@ impl Session<'_, '_> {
             flutter,
             scheduler,
             swapchain,
+            scanout_allocator,
             scanouts,
             events,
             event_loop,
@@ -363,7 +364,14 @@ impl Session<'_, '_> {
             ..
         } = self;
         let deadline = *deadline;
-        submit_ready_frames(flutter, scheduler, swapchain, scanouts, events)?;
+        submit_ready_frames(
+            flutter,
+            scheduler,
+            swapchain,
+            scanout_allocator,
+            scanouts,
+            events,
+        )?;
         for watch in scheduler.drain_ready_fence_watches() {
             install_ready_fence_watch(event_loop, watch)?;
         }

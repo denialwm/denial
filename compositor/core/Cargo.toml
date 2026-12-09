@@ -17,9 +17,15 @@ kms = [
     "dep:smithay",
 ]
 control = ["dep:rustix"]
+log-filter = [
+    "dep:tracing",
+    "dep:tracing-subscriber",
+]
 
 [dependencies]
 drm-ffi = { version = "=0.9.1", optional = true }
 libc = { version = "0.2", optional = true }
 rustix = { version = "=1.1.4", features = ["thread"], optional = true }
 smithay = { git = "https://github.com/Smithay/smithay.git", rev = "24647fc8d00131eb7f388efed26e35ea316b0018", default-features = false, features = ["backend_drm", "wayland_frontend"], optional = true }
+tracing = { version = "0.1.37", features = ["max_level_trace", "release_max_level_info"], optional = true }
+tracing-subscriber = { version = "0.3.16", default-features = false, features = ["registry"], optional = true }

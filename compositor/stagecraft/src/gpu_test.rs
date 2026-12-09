@@ -2750,6 +2750,147 @@ fn slice_steps_are_multiples_of_64_about_a_fifth_apart() {
 }
 
 #[test]
+fn slice_extent_caps_full_viewport_slices_without_breaking_growth_ladder() {
+    // RedMagic 1216x2688 is already a 64px multiple: avoid jumping to 1408x3072.
+    assert_eq!(super::slice_extent(1216, 1216), 1216);
+    assert_eq!(super::slice_extent(2688, 2688), 2688);
+    // Smaller growing slices still step smoothly along the 20% ladder.
+    assert_eq!(super::slice_extent(600, 1216), 640);
+    assert_eq!(super::slice_extent(1150, 1216), 1152);
+    // Growing slice approaching the viewport caps cleanly at the target extent.
+    assert_eq!(super::slice_extent(1160, 1216), 1216);
+    // Non-64-aligned display rounds its cap up to 64px.
+    assert_eq!(super::slice_extent(1080, 1080), 1088);
+    assert_eq!(super::slice_extent(1920, 1920), 1920);
+    // No imported target or slice larger than target falls back to slice_step.
+    assert_eq!(super::slice_extent(1216, 0), 1408);
+    assert_eq!(super::slice_extent(1400, 1216), 1408);
+    assert_eq!(super::slice_extent(16384, 16384), 16384);
+
+    // Rotated landscape slice on a portrait panel caps cleanly too.
+    assert_eq!(
+        super::slice_target_cap(1216, 2688, (1216, 2688)),
+        (1216, 2688)
+    );
+    assert_eq!(
+        super::slice_target_cap(2688, 1216, (1216, 2688)),
+        (2688, 1216)
+    );
+    assert_eq!(
+        super::slice_target_cap(3000, 3000, (1216, 2688)),
+        (1216, 2688)
+    );
+}
+
+#[test]
+fn retire_slices_reclaims_dropped_finished_slices_and_respects_lock_order() {
+    use denial_flutter_engine::scene::SliceKey;
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+
+    let key = |allocation| SliceKey {
+        allocation,
+        generation: 1,
+    };
+
+    let state = Mutex::new(HashMap::from([
+        // Acquired and dropped without ever being submitted (last_serial == 0).
+        (
+            1u64,
+            super::Slice {
+                image: Arc::new(101u32),
+                engine_ref: true,
+                last_serial: 0,
+            },
+        ),
+        // Submitted in serial 5, dropped, GPU completed serial 5.
+        (
+            2u64,
+            super::Slice {
+                image: Arc::new(102u32),
+                engine_ref: true,
+                last_serial: 5,
+            },
+        ),
+        // Submitted in serial 6, dropped, GPU still only at serial 5.
+        (
+            3u64,
+            super::Slice {
+                image: Arc::new(103u32),
+                engine_ref: true,
+                last_serial: 6,
+            },
+        ),
+        // Dropped, serial 4 <= 5, but referenced by a staged frame.
+        (
+            4u64,
+            super::Slice {
+                image: Arc::new(104u32),
+                engine_ref: true,
+                last_serial: 4,
+            },
+        ),
+        // Dropped, serial 4 <= 5, but held by an extra Arc (e.g. taken Staged).
+        (
+            5u64,
+            super::Slice {
+                image: Arc::new(105u32),
+                engine_ref: true,
+                last_serial: 4,
+            },
+        ),
+        // Still owned by the engine.
+        (
+            6u64,
+            super::Slice {
+                image: Arc::new(106u32),
+                engine_ref: true,
+                last_serial: 1,
+            },
+        ),
+    ]));
+
+    let held_arc = Arc::clone(&state.lock().unwrap().get(&5).unwrap().image);
+    let dropped_queue = Mutex::new(vec![key(1), key(2), key(3), key(4), key(5)]);
+    let mut scratch = Vec::new();
+    let mut pooled = Vec::new();
+
+    // First reap at completed = 5 with slice 4 staged and slice 5 held by held_arc.
+    let dropped = std::mem::take(&mut *dropped_queue.lock().unwrap());
+    let retired = {
+        let mut slices = state.lock().unwrap();
+        super::retire_slices(&mut slices, dropped, &[key(4)], 5, &mut scratch)
+    };
+    // Verify lock ordering: `state` is unlocked before pooling retired images.
+    for image in retired {
+        assert!(
+            state.try_lock().is_ok(),
+            "state mutex must be released before slice_pool.put"
+        );
+        pooled.push(Arc::try_unwrap(image).expect("retired slice has unique Arc"));
+    }
+    pooled.sort_unstable();
+    assert_eq!(pooled, vec![101, 102]);
+    assert_eq!(state.lock().unwrap().len(), 4);
+
+    // Abandoning the staged frame, dropping held_arc, and completing serial 6
+    // reclaims slices 3, 4, and 5 while keeping engine-owned slice 6.
+    drop(held_arc);
+    let retired = {
+        let mut slices = state.lock().unwrap();
+        super::retire_slices(&mut slices, Vec::new(), &[], 6, &mut scratch)
+    };
+    for image in retired {
+        assert!(state.try_lock().is_ok());
+        pooled.push(Arc::try_unwrap(image).expect("retired slice has unique Arc"));
+    }
+    pooled.sort_unstable();
+    assert_eq!(pooled, vec![101, 102, 103, 104, 105]);
+    assert!(state.lock().unwrap().contains_key(&6));
+    assert_eq!(state.lock().unwrap().len(), 1);
+}
+
+#[test]
 #[ignore = "needs a GPU"]
 fn the_slice_pool_serves_a_larger_image_and_gives_idle_ones_back() {
     let fd = node();
@@ -2773,6 +2914,45 @@ fn the_slice_pool_serves_a_larger_image_and_gives_idle_ones_back() {
     std::thread::sleep(std::time::Duration::from_millis(1300));
     assert_eq!(pool.len(), 0);
     assert_eq!(gpu.memory_report().own, (0, 0));
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn reap_vulkan_and_acquire_writer_vk_reuse_pooled_slices_without_gl() {
+    let device = DrmDeviceFd::new(smithay::utils::DeviceFd::from(node()));
+    let composer = super::SceneComposer::new(device, &[Modifier::Linear], &[])
+        .expect("Stagecraft composer");
+
+    // First acquisition allocates a fresh slice.
+    let first = composer
+        .acquire_writer_vk(600, 800)
+        .expect("first slice writer");
+    assert_eq!((first.width, first.height), (640, 960));
+    assert_eq!(composer.slice_pool.len(), 0);
+
+    // Dropping the engine ref and calling reap_vulkan (no GL context) moves it
+    // straight into SlicePool.
+    composer.drop_engine_ref(first.key);
+    composer.reap_vulkan();
+    assert_eq!(composer.slice_pool.len(), 1);
+
+    // Next acquisition reuses the pooled image.
+    let second = composer
+        .acquire_writer_vk(600, 800)
+        .expect("second slice writer");
+    assert_eq!((second.width, second.height), (640, 960));
+    assert_eq!(composer.slice_pool.len(), 0);
+
+    // Dropping without an explicit reap_vulkan still hits the pool on the next
+    // acquire_writer_vk because acquire_writer_vk calls reap_vulkan first.
+    composer.drop_engine_ref(second.key);
+    let third = composer
+        .acquire_writer_vk(600, 800)
+        .expect("third slice writer");
+    assert_eq!((third.width, third.height), (640, 960));
+    let state = super::lock(&composer.state);
+    assert_eq!(state.tally.slices_allocated, 1);
+    assert_eq!(state.tally.slices_pooled, 2);
 }
 
 #[test]

@@ -21,25 +21,23 @@ async fn stopped(shared: &SharedAuthentication) {
     }
 }
 
-pub(super) fn run_worker(shared: &Arc<SharedAuthentication>) {
-    future::block_on(async {
-        while !stopping(shared) {
-            let result = async {
-                let connection = denial_platform::bus::system().await?;
-                monitor(&connection, shared).await
-            }
-            .await;
-            if let Err(error) = result
-                && !stopping(shared)
-            {
-                warn!(%error, "logind session lock monitoring is unavailable; retrying");
-            }
-            future::race(stopped(shared), async {
-                async_io::Timer::after(RETRY_INTERVAL).await;
-            })
-            .await;
+pub(super) async fn run_worker(shared: Arc<SharedAuthentication>) {
+    while !stopping(&shared) {
+        let result = async {
+            let connection = denial_platform::bus::system().await?;
+            monitor(&connection, &shared).await
         }
-    });
+        .await;
+        if let Err(error) = result
+            && !stopping(&shared)
+        {
+            warn!(%error, "logind session lock monitoring is unavailable; retrying");
+        }
+        future::race(stopped(&shared), async {
+            async_io::Timer::after(RETRY_INTERVAL).await;
+        })
+        .await;
+    }
 }
 
 async fn monitor(connection: &zbus::Connection, shared: &SharedAuthentication) -> zbus::Result<()> {

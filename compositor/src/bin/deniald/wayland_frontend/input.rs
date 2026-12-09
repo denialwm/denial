@@ -31,6 +31,7 @@ use smithay::reexports::wayland_server::Resource;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::utils::Serial;
 use smithay::utils::{Logical, Point, Rectangle, SERIAL_COUNTER};
+use smithay::wayland::compositor::get_parent;
 use smithay::wayland::pointer_constraints::{PointerConstraint, with_pointer_constraint};
 use tracing::{info, warn};
 
@@ -51,6 +52,7 @@ use super::super::wire::{
 };
 use super::super::{RuntimeState, logical_axis_scroll_delta};
 use super::ClientSurface;
+use super::FastRectHit;
 use super::FlutterPointerPress;
 use super::FlutterTouchPress;
 use super::WaylandFrontend;
@@ -694,6 +696,9 @@ pub(super) struct ClientInputRoute {
     region: InputWindowRegion,
     layout_index: usize,
     scene_origin: Point<f64, Logical>,
+    /// Flat single-surface hit-test cache (`None` when the surface has
+    /// subsurfaces, a custom multi-rect input region, or no view yet).
+    fast_rect_hit: Option<FastRectHit>,
 }
 
 /// A pointer press serial that was actually delivered to a Wayland client.
@@ -746,6 +751,23 @@ impl PointerConstraintEscape {
     }
 }
 
+/// Fast-path hit resolution for flat surfaces without subsurfaces or complex
+/// input regions.
+///
+/// Returns:
+/// - `Some(Some(origin))`: fast path hit at `origin` (O(1), no tree walk)
+/// - `Some(None)`: fast path definitively missed (O(1), no tree walk)
+/// - `None`: ineligible for fast path; caller must fall back to
+///   `under_from_surface_tree`.
+#[inline]
+fn resolve_fast_rect_hit(
+    fast_rect_hit: Option<FastRectHit>,
+    local_point: Point<f64, Logical>,
+) -> Option<Option<Point<i32, Logical>>> {
+    let hit = fast_rect_hit?;
+    Some(hit.contains(local_point).then_some(hit.origin))
+}
+
 impl ClientInputRoute {
     fn mapped_position(&self, position: Point<f64, Logical>) -> Point<f64, Logical> {
         let scene_position = position - self.scene_origin;
@@ -761,6 +783,13 @@ impl ClientInputRoute {
         position: Point<f64, Logical>,
     ) -> Option<(ClientSurface, Point<f64, Logical>)> {
         let local_point = self.mapped_position(position);
+        if let Some(fast_origin) = resolve_fast_rect_hit(self.fast_rect_hit, local_point) {
+            let local_origin = fast_origin?;
+            return Some((
+                self.surface.clone().into(),
+                position - local_point + local_origin.to_f64(),
+            ));
+        }
         let (surface, local_origin) =
             under_from_surface_tree(&self.surface, local_point, (0, 0), WindowSurfaceType::ALL)?;
         Some((
@@ -771,6 +800,13 @@ impl ClientInputRoute {
 
     fn focus_at(&self, position: Point<f64, Logical>) -> (ClientSurface, Point<f64, Logical>) {
         let local_point = self.mapped_position(position);
+        if let Some(fast_origin) = resolve_fast_rect_hit(self.fast_rect_hit, local_point) {
+            let local_origin = fast_origin.unwrap_or_else(|| (0, 0).into());
+            return (
+                self.surface.clone().into(),
+                position - local_point + local_origin.to_f64(),
+            );
+        }
         let (surface, local_origin) =
             under_from_surface_tree(&self.surface, local_point, (0, 0), WindowSurfaceType::ALL)
                 .unwrap_or_else(|| (self.surface.clone(), (0, 0).into()));
@@ -791,6 +827,13 @@ impl ClientInputRoute {
             position,
         );
         let local_point = location - origin;
+        if let Some(fast_origin) = resolve_fast_rect_hit(self.fast_rect_hit, local_point) {
+            let local_origin = fast_origin.unwrap_or_else(|| (0, 0).into());
+            return (
+                (self.surface.clone().into(), origin + local_origin.to_f64()),
+                location,
+            );
+        }
         let (surface, local_origin) =
             under_from_surface_tree(&self.surface, local_point, (0, 0), WindowSurfaceType::ALL)
                 .unwrap_or_else(|| (self.surface.clone(), (0, 0).into()));
@@ -921,9 +964,74 @@ mod touch_projection_tests {
         assert_eq!(second_origin, captured_origin);
         assert_eq!(second - captured_origin, Point::from((512.0, 288.0)));
     }
+
+    #[test]
+    fn fast_rect_hit_resolves_flat_hits_misses_and_signals_fallback() {
+        let hit = FastRectHit {
+            origin: Point::from((5, 10)),
+            rect: Rectangle::from_size((200, 100).into()),
+        };
+        assert_eq!(
+            resolve_fast_rect_hit(Some(hit), Point::from((5.0, 10.0))),
+            Some(Some(Point::from((5, 10))))
+        );
+        assert_eq!(
+            resolve_fast_rect_hit(Some(hit), Point::from((204.5, 109.5))),
+            Some(Some(Point::from((5, 10))))
+        );
+        assert_eq!(
+            resolve_fast_rect_hit(Some(hit), Point::from((205.0, 10.0))),
+            Some(None)
+        );
+        assert_eq!(
+            resolve_fast_rect_hit(Some(hit), Point::from((4.9, 10.0))),
+            Some(None)
+        );
+        // Subsurface / custom non-rect input region sets fast_rect_hit = None -> fallback.
+        assert_eq!(resolve_fast_rect_hit(None, Point::from((50.0, 50.0))), None);
+    }
 }
 
 impl WaylandFrontend {
+    fn sync_cached_route_fast_rect_hit(&mut self, surface: &WlSurface, hit: Option<FastRectHit>) {
+        if let Some(route) = self.client_input_route_cache.as_mut()
+            && &route.surface == surface
+        {
+            route.fast_rect_hit = hit;
+        }
+        if let Some(route) = self.client_pointer_capture.as_mut()
+            && &route.surface == surface
+        {
+            route.fast_rect_hit = hit;
+        }
+        for route in self.client_touch_routes.values_mut() {
+            if &route.surface == surface {
+                route.fast_rect_hit = hit;
+            }
+        }
+    }
+
+    /// Invalidates cached flat hit rects on `ancestor` and any higher parents
+    /// when a subsurface child commits or is detached.
+    pub(super) fn invalidate_ancestor_fast_rect_hits(&mut self, ancestor: &WlSurface) {
+        let mut current = Some(ancestor.clone());
+        while let Some(surface) = current {
+            self.surfaces.set_fast_rect_hit(surface.id(), None);
+            self.sync_cached_route_fast_rect_hit(&surface, None);
+            current = get_parent(&surface);
+        }
+    }
+
+    /// Recomputes the flat rect hit-test cache after `surface` commits and
+    /// clears any cached fast rect on parent surfaces that now hold children.
+    pub(super) fn refresh_surface_fast_rect_hit(&mut self, surface: &WlSurface) {
+        let hit = FastRectHit::compute_for_surface(surface);
+        self.surfaces.set_fast_rect_hit(surface.id(), hit);
+        self.sync_cached_route_fast_rect_hit(surface, hit);
+        if let Some(parent) = get_parent(surface) {
+            self.invalidate_ancestor_fast_rect_hits(&parent);
+        }
+    }
     #[cfg(feature = "xwayland")]
     pub(super) fn invalidate_window_input_routes(&mut self, window: &smithay::desktop::Window) {
         if self
@@ -1252,6 +1360,7 @@ impl WaylandFrontend {
             let Some(surface) = self.surfaces_by_id.get(&region.surface_id).cloned() else {
                 continue;
             };
+            let fast_rect_hit = self.surfaces.fast_rect_hit(&surface.id());
             if self.input_method.owns_popup_surface(&surface) {
                 resolved = Some((
                     ClientInputRoute {
@@ -1261,6 +1370,7 @@ impl WaylandFrontend {
                         region: *region,
                         layout_index,
                         scene_origin: self.atlas_origin,
+                        fast_rect_hit,
                     },
                     None,
                 ));
@@ -1277,6 +1387,7 @@ impl WaylandFrontend {
                     region: *region,
                     layout_index,
                     scene_origin: self.atlas_origin,
+                    fast_rect_hit,
                 };
                 let Some(focus) = route.focus_at_if_hit(position) else {
                     continue;
@@ -1300,6 +1411,7 @@ impl WaylandFrontend {
                 region: *region,
                 layout_index,
                 scene_origin: self.atlas_origin,
+                fast_rect_hit,
             };
             let Some(focus) = route.focus_at_if_hit(position) else {
                 continue;
@@ -1427,6 +1539,7 @@ impl WaylandFrontend {
             let Some(surface) = self.surfaces_by_id.get(&region.surface_id).cloned() else {
                 continue;
             };
+            let fast_rect_hit = self.surfaces.fast_rect_hit(&surface.id());
             if self.input_method.owns_popup_surface(&surface) {
                 resolved = Some(ClientInputRoute {
                     window: None,
@@ -1435,6 +1548,7 @@ impl WaylandFrontend {
                     region: *region,
                     layout_index,
                     scene_origin: self.atlas_origin,
+                    fast_rect_hit,
                 });
                 break;
             }
@@ -1449,6 +1563,7 @@ impl WaylandFrontend {
                     region: *region,
                     layout_index,
                     scene_origin: self.atlas_origin,
+                    fast_rect_hit,
                 };
                 if route.focus_at_if_hit(position).is_none() {
                     continue;
@@ -1472,6 +1587,7 @@ impl WaylandFrontend {
                 region: *region,
                 layout_index,
                 scene_origin: self.atlas_origin,
+                fast_rect_hit,
             };
             if route.focus_at_if_hit(position).is_none() {
                 continue;

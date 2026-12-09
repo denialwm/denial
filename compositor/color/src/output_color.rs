@@ -278,8 +278,12 @@ pub fn desktop_look_present() -> bool {
 }
 
 pub fn set_desktop_lut(lut: Option<Lut>) {
+    set_desktop_lut_arc(lut.map(Arc::new));
+}
+
+pub fn set_desktop_lut_arc(lut: Option<Arc<Lut>>) {
     let present = lut.is_some();
-    *DESKTOP_LUT.lock().unwrap_or_else(PoisonError::into_inner) = lut.map(Arc::new);
+    *DESKTOP_LUT.lock().unwrap_or_else(PoisonError::into_inner) = lut;
     DESKTOP_LOOK.store(present, Ordering::Release);
     DESKTOP_LUT_GENERATION.fetch_add(1, Ordering::AcqRel);
 }
@@ -310,10 +314,14 @@ pub fn app_luts() -> Vec<(String, Arc<Lut>)> {
 }
 
 pub fn set_app_lut(app_id: &str, lut: Option<Lut>) {
+    set_app_lut_arc(app_id, lut.map(Arc::new));
+}
+
+pub fn set_app_lut_arc(app_id: &str, lut: Option<Arc<Lut>>) {
     let mut luts = APP_LUTS.lock().unwrap_or_else(PoisonError::into_inner);
     match lut {
         Some(lut) => {
-            luts.insert(app_id.to_owned(), Arc::new(lut));
+            luts.insert(app_id.to_owned(), lut);
         }
         None => {
             luts.remove(app_id);

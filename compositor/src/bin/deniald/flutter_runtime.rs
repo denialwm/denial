@@ -662,6 +662,16 @@ impl FlutterRuntime {
         self.first_frame_received
     }
 
+    pub(super) fn register_output_overlays(
+        &self,
+        output_id: OutputId,
+        render_view_id: RenderViewId,
+        overlays: &[&Dmabuf],
+    ) -> bool {
+        self.handler
+            .register_output_overlays(output_id, render_view_id, overlays)
+    }
+
     pub(super) fn screens_off(&self) -> bool {
         self.outputs_visible == Some(false)
     }

@@ -14,6 +14,9 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -776,8 +779,234 @@ struct TypedSettings {
     locked_sensor_rotation: Option<OutputTransform>,
 }
 
+const DEFAULT_PERSIST_DEBOUNCE: Duration = Duration::from_millis(150);
+
+struct PendingSettingsWrite {
+    bytes: Vec<u8>,
+    expected_disk_bytes: Option<Vec<u8>>,
+}
+
+struct SettingsPersistState {
+    pending_write: Option<PendingSettingsWrite>,
+    pending_theme: Option<super::application_theming::Theme>,
+    debounce_until: Option<Instant>,
+    in_flight: bool,
+    closing: bool,
+    last_disk_bytes: Option<Vec<u8>>,
+    #[cfg(test)]
+    write_count: usize,
+}
+
+/// Coalesces rapid `settings.json` commits (and Kitty theme syncs) onto a
+/// single `SCHED_OTHER` background thread so the `SCHED_RR` compositor loop
+/// never blocks in `fsync()` / `sync_all()`. Flushes synchronously on `Drop`.
+struct SettingsPersistWorker {
+    shared: Arc<(Mutex<SettingsPersistState>, Condvar)>,
+    debounce: Duration,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl SettingsPersistWorker {
+    fn start(
+        path: PathBuf,
+        initial_disk_bytes: Option<Vec<u8>>,
+        debounce: Duration,
+        theme_syncer: Option<super::application_theming::ThemeSyncer>,
+        initial_theme: Option<super::application_theming::Theme>,
+    ) -> Result<Self, std::io::Error> {
+        let shared = Arc::new((
+            Mutex::new(SettingsPersistState {
+                pending_write: None,
+                pending_theme: initial_theme,
+                debounce_until: None,
+                in_flight: false,
+                closing: false,
+                last_disk_bytes: initial_disk_bytes,
+                #[cfg(test)]
+                write_count: 0,
+            }),
+            Condvar::new(),
+        ));
+        let worker_shared = Arc::clone(&shared);
+        let handle = thread::Builder::new()
+            .name("denial-settings-io".into())
+            .spawn(move || {
+                crate::cpu_scheduling::normalize_current_worker("settings-io");
+                run_settings_persist_worker(path, theme_syncer, &worker_shared);
+            })?;
+        Ok(Self {
+            shared,
+            debounce,
+            handle: Some(handle),
+        })
+    }
+
+    fn schedule(
+        &self,
+        bytes: Vec<u8>,
+        expected_disk_bytes: Option<Vec<u8>>,
+        theme: Option<super::application_theming::Theme>,
+    ) {
+        let (state, changed) = &*self.shared;
+        {
+            let mut guard = state.lock().unwrap_or_else(PoisonError::into_inner);
+            match &mut guard.pending_write {
+                Some(existing) => {
+                    // Keep the earliest pre-batch disk expectation so conflict
+                    // checking compares against what was actually on disk before
+                    // this coalesced batch started.
+                    existing.bytes = bytes;
+                }
+                None => {
+                    guard.pending_write = Some(PendingSettingsWrite {
+                        bytes,
+                        expected_disk_bytes,
+                    });
+                }
+            }
+            if let Some(theme) = theme {
+                guard.pending_theme = Some(theme);
+            }
+            guard.debounce_until = Instant::now().checked_add(self.debounce);
+        }
+        changed.notify_all();
+    }
+
+    fn has_pending_or_in_flight(&self) -> bool {
+        let guard = self.shared.0.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.pending_write.is_some() || guard.in_flight
+    }
+
+    #[cfg(test)]
+    fn write_count(&self) -> usize {
+        self.shared
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .write_count
+    }
+}
+
+impl Drop for SettingsPersistWorker {
+    fn drop(&mut self) {
+        let (state, changed) = &*self.shared;
+        {
+            let mut guard = state.lock().unwrap_or_else(PoisonError::into_inner);
+            guard.closing = true;
+            guard.debounce_until = None;
+        }
+        changed.notify_all();
+        if let Some(handle) = self.handle.take()
+            && handle.join().is_err()
+        {
+            warn!("settings persistence worker panicked during shutdown");
+        }
+    }
+}
+
+fn run_settings_persist_worker(
+    path: PathBuf,
+    theme_syncer: Option<super::application_theming::ThemeSyncer>,
+    shared: &(Mutex<SettingsPersistState>, Condvar),
+) {
+    let (state, changed) = shared;
+    let mut guard = state.lock().unwrap_or_else(PoisonError::into_inner);
+    loop {
+        let has_work = guard.pending_write.is_some() || guard.pending_theme.is_some();
+        if !has_work {
+            if guard.closing {
+                return;
+            }
+            guard = changed.wait(guard).unwrap_or_else(PoisonError::into_inner);
+            continue;
+        }
+        if !guard.closing
+            && let Some(deadline) = guard.debounce_until
+        {
+            let now = Instant::now();
+            if now < deadline {
+                let (next_guard, _) = changed
+                    .wait_timeout(guard, deadline.saturating_duration_since(now))
+                    .unwrap_or_else(PoisonError::into_inner);
+                guard = next_guard;
+                continue;
+            }
+        }
+        let pending_write = guard.pending_write.take();
+        let pending_theme = guard.pending_theme.take();
+        let known_disk = guard.last_disk_bytes.clone();
+        guard.debounce_until = None;
+        if pending_write.is_some() {
+            guard.in_flight = true;
+        }
+        drop(guard);
+
+        let mut written_bytes = None;
+        if let Some(pending) = pending_write {
+            let expected = known_disk.or(pending.expected_disk_bytes);
+            match commit_bytes_to_disk(&path, &pending.bytes, expected.as_deref()) {
+                Ok(()) => written_bytes = Some(pending.bytes),
+                Err(SettingsError::Conflict) => {
+                    warn!(
+                        path = %path.display(),
+                        "skipped background settings write because the file changed externally"
+                    );
+                }
+                Err(error) => {
+                    warn!(
+                        %error,
+                        path = %path.display(),
+                        "could not persist Denial settings in background"
+                    );
+                }
+            }
+        }
+        if let (Some(syncer), Some(theme)) = (&theme_syncer, pending_theme) {
+            syncer.apply(theme);
+        }
+
+        guard = state.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.in_flight = false;
+        if let Some(bytes) = written_bytes {
+            guard.last_disk_bytes = Some(bytes);
+            #[cfg(test)]
+            {
+                guard.write_count = guard.write_count.saturating_add(1);
+            }
+        }
+        changed.notify_all();
+    }
+}
+
+fn commit_bytes_to_disk(
+    path: &Path,
+    bytes: &[u8],
+    expected_disk_bytes: Option<&[u8]>,
+) -> Result<(), SettingsError> {
+    let temporary = write_temporary(path, bytes)?;
+    let observed = match read_settings_file(path) {
+        Ok(observed) => observed,
+        Err(error) => {
+            let _ = fs::remove_file(&temporary);
+            return Err(error);
+        }
+    };
+    if observed.as_deref() != expected_disk_bytes {
+        let _ = fs::remove_file(&temporary);
+        return Err(SettingsError::Conflict);
+    }
+    if let Err(error) = fs::rename(&temporary, path) {
+        let _ = fs::remove_file(&temporary);
+        return Err(error.into());
+    }
+    if let Err(error) = sync_parent(path) {
+        warn!(%error, path = %path.display(), "settings were committed but directory fsync failed");
+    }
+    Ok(())
+}
+
 pub(super) struct SettingsManager {
-    application_theming: Option<super::application_theming::ApplicationTheming>,
+    persist_worker: Option<SettingsPersistWorker>,
     pub(super) rotation_lock_supported: bool,
     pub(super) current_sensor_rotation: OutputTransform,
     path: PathBuf,
@@ -793,9 +1022,37 @@ pub(super) struct SettingsManager {
 impl SettingsManager {
     pub(super) fn load() -> Result<Self, SettingsError> {
         let mut manager = Self::load_path(settings_path()?)?;
-        manager.application_theming =
-            super::application_theming::ApplicationTheming::start(&manager.document);
+        let theme_syncer = super::application_theming::ThemeSyncer::new();
+        let initial_theme = theme_syncer
+            .as_ref()
+            .map(|_| super::application_theming::Theme::from_document(&manager.document));
+        match SettingsPersistWorker::start(
+            manager.path.clone(),
+            manager.persisted_bytes.clone(),
+            DEFAULT_PERSIST_DEBOUNCE,
+            theme_syncer,
+            initial_theme,
+        ) {
+            Ok(worker) => manager.persist_worker = Some(worker),
+            Err(error) => {
+                warn!(%error, "could not start background settings persistence worker; falling back to synchronous commits");
+            }
+        }
         Ok(manager)
+    }
+
+    #[cfg(test)]
+    fn enable_background_persist(&mut self, debounce: Duration) {
+        self.persist_worker = Some(
+            SettingsPersistWorker::start(
+                self.path.clone(),
+                self.persisted_bytes.clone(),
+                debounce,
+                None,
+                None,
+            )
+            .expect("background settings worker should start"),
+        );
     }
 
     fn load_path(path: PathBuf) -> Result<Self, SettingsError> {
@@ -804,7 +1061,7 @@ impl SettingsManager {
             match parse_document(bytes) {
                 Ok(parsed) => {
                     let mut manager = Self {
-                        application_theming: None,
+                        persist_worker: None,
                         rotation_lock_supported: false,
                         current_sensor_rotation: OutputTransform::Normal,
                         path,
@@ -829,7 +1086,7 @@ impl SettingsManager {
         let (document, revision, typed) =
             default_document(denial_core::environment::mobile_shell_profile());
         let mut manager = Self {
-            application_theming: None,
+            persist_worker: None,
             rotation_lock_supported: false,
             current_sensor_rotation: OutputTransform::Normal,
             path,
@@ -1328,6 +1585,13 @@ impl SettingsManager {
     pub(super) fn prepare_external_reload(
         &self,
     ) -> Result<Option<PreparedSettingsUpdate>, SettingsError> {
+        if self
+            .persist_worker
+            .as_ref()
+            .is_some_and(SettingsPersistWorker::has_pending_or_in_flight)
+        {
+            return Ok(None);
+        }
         let observed = read_settings_file(&self.path)?;
         if observed == self.persisted_bytes {
             return Ok(None);
@@ -1365,10 +1629,27 @@ impl SettingsManager {
                 "prepared settings target does not match the active store".to_owned(),
             ));
         }
+        if let Some(worker) = &self.persist_worker {
+            prepared.committed = true;
+            self.document = std::mem::take(&mut prepared.document);
+            self.revision = prepared.revision;
+            std::mem::swap(&mut self.typed, &mut prepared.typed);
+            let bytes = std::mem::take(&mut prepared.bytes);
+            self.persisted_bytes = Some(bytes.clone());
+            let theme = Some(super::application_theming::Theme::from_document(
+                &self.document,
+            ));
+            worker.schedule(bytes, prepared.expected_disk_bytes.take(), theme);
+            return Ok(());
+        }
         if read_settings_file(&self.path)? != prepared.expected_disk_bytes {
             return Err(SettingsError::Conflict);
         }
-        fs::rename(&prepared.temporary, &self.path)?;
+        let temporary = prepared
+            .temporary
+            .as_ref()
+            .ok_or_else(|| SettingsError::Path("missing prepared settings temporary file".into()))?;
+        fs::rename(temporary, &self.path)?;
         prepared.committed = true;
         self.document = std::mem::take(&mut prepared.document);
         self.revision = prepared.revision;
@@ -1380,9 +1661,6 @@ impl SettingsManager {
         // cause the caller to roll back a configuration that is on disk.
         if let Err(error) = sync_parent(&self.path) {
             warn!(%error, path = %self.path.display(), "settings were committed but directory fsync failed");
-        }
-        if let Some(theming) = &self.application_theming {
-            theming.apply(&self.document);
         }
         Ok(())
     }
@@ -1424,7 +1702,11 @@ impl SettingsManager {
             .and_then(Value::as_u64)
             .ok_or_else(|| SettingsError::Document("settings revision is missing".to_owned()))?;
         let bytes = render_document(&document)?;
-        let temporary = write_temporary(&self.path, &bytes)?;
+        let temporary = if self.persist_worker.is_some() {
+            None
+        } else {
+            Some(write_temporary(&self.path, &bytes)?)
+        };
         Ok(PreparedSettingsUpdate {
             target: self.path.clone(),
             temporary,
@@ -1455,7 +1737,7 @@ impl SettingsManager {
 
 pub(super) struct PreparedSettingsUpdate {
     target: PathBuf,
-    temporary: PathBuf,
+    temporary: Option<PathBuf>,
     document: Map<String, Value>,
     revision: u64,
     typed: TypedSettings,
@@ -1480,8 +1762,10 @@ impl PreparedSettingsUpdate {
 
 impl Drop for PreparedSettingsUpdate {
     fn drop(&mut self) {
-        if !self.committed {
-            let _ = fs::remove_file(&self.temporary);
+        if !self.committed
+            && let Some(temporary) = &self.temporary
+        {
+            let _ = fs::remove_file(temporary);
         }
     }
 }

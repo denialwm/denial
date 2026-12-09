@@ -88,7 +88,7 @@ impl WindowRegistry {
 
 impl WaylandFrontend {
     pub(super) fn window_id_for_surface(&self, surface: &ObjectId) -> Option<WindowId> {
-        self.surface_ids.get(surface).copied().map(WindowId::new)
+        self.surfaces.stable_id(surface).map(WindowId::new)
     }
 
     pub(super) fn window_record(&self, id: u64) -> Option<&WindowRecord> {

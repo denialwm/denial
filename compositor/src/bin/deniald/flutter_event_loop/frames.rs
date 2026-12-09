@@ -239,6 +239,7 @@ impl Session<'_, '_> {
             flutter: runtime,
             scheduler,
             swapchain,
+            scanout_allocator,
             scanouts,
             events,
             event_loop,
@@ -252,7 +253,14 @@ impl Session<'_, '_> {
         runtime.take_noop_renders(|output, dirty_serial| {
             frame_scheduler.complete_render(output, dirty_serial);
         });
-        submit_ready_frames(runtime, scheduler, swapchain, scanouts, events)?;
+        submit_ready_frames(
+            runtime,
+            scheduler,
+            swapchain,
+            scanout_allocator,
+            scanouts,
+            events,
+        )?;
         for watch in scheduler.drain_ready_fence_watches() {
             install_ready_fence_watch(event_loop, watch)?;
         }
@@ -275,7 +283,14 @@ impl Session<'_, '_> {
         // A freshly published frame may be ready for handoff immediately. Keep
         // that submission on this wake even when no output timeline tick is due.
         if published {
-            submit_ready_frames(runtime, scheduler, swapchain, scanouts, events)?;
+            submit_ready_frames(
+                runtime,
+                scheduler,
+                swapchain,
+                scanout_allocator,
+                scanouts,
+                events,
+            )?;
             for watch in scheduler.drain_ready_fence_watches() {
                 install_ready_fence_watch(event_loop, watch)?;
             }

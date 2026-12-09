@@ -238,8 +238,8 @@ impl WlrLayerShellHandler for RuntimeState {
                 .parked_wallpaper_frame_roots
                 .remove(&surface.wl_surface().id());
             frontend
-                .hidden_surface_frames
-                .remove(&surface.wl_surface().id());
+                .surfaces
+                .clear_hidden_frame(&surface.wl_surface().id());
         }
         frontend.remove_surface_state(surface.wl_surface(), false);
         if held_keyboard && !super::window_management::activate_topmost_window(self) {

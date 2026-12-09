@@ -395,7 +395,7 @@ impl WaylandFrontend {
     pub(super) fn transient_parent_stable_id(&self, window: &Window) -> Option<u64> {
         self.transient_parent_window(window)
             .and_then(|parent| self.window_root_surface(&parent))
-            .and_then(|root| self.surface_ids.get(&root.id()).copied())
+            .and_then(|root| self.surfaces.stable_id(&root.id()))
     }
 
     /// Places a parented XDG toplevel once its client-selected size exists and
@@ -1030,9 +1030,9 @@ impl WaylandFrontend {
         let mut output_changed = false;
         if let Some(root_surface) = self.window_root_surface(window) {
             if let Some(window_id) = self.surface_id(&root_surface) {
-                self.input_root_ids.insert(root_surface.id(), window_id);
+                self.surfaces.set_input_root_id(root_surface.id(), window_id);
             } else {
-                self.input_root_ids.remove(&root_surface.id());
+                self.surfaces.remove_input_root_id(&root_surface.id());
             }
             output_changed = self
                 .output_window_membership
@@ -1045,7 +1045,7 @@ impl WaylandFrontend {
 
     pub(super) fn remove_window_output_membership(&mut self, surface: &WlSurface) {
         use smithay::desktop::space::SpaceElement;
-        self.input_root_ids.remove(&surface.id());
+        self.surfaces.remove_input_root_id(&surface.id());
         if let Some(window) = self.output_window_membership.remove(&surface.id()) {
             for entry in &self.outputs {
                 window.output_leave(&entry.output);
@@ -1055,7 +1055,7 @@ impl WaylandFrontend {
 
     pub(super) fn rebuild_window_output_membership(&mut self) {
         {
-            self.input_root_ids.clear();
+            self.surfaces.clear_input_root_ids();
             self.output_window_membership.clear();
         }
         let mut windows = std::mem::take(&mut self.window_membership_scratch);
@@ -1398,7 +1398,7 @@ impl WaylandFrontend {
     }
 
     pub(super) fn register_surface(&mut self, surface: &WlSurface) -> u64 {
-        if let Some(surface_id) = self.surface_ids.get(&surface.id()).copied() {
+        if let Some(surface_id) = self.surfaces.stable_id(&surface.id()) {
             return surface_id;
         }
 
@@ -1425,7 +1425,7 @@ impl WaylandFrontend {
         } else {
             surface_id + 1
         };
-        self.surface_ids.insert(surface.id(), surface_id);
+        self.surfaces.set_stable_id(surface.id(), surface_id);
         self.surfaces_by_id.insert(surface_id, surface.clone());
         surface_id
     }
@@ -1578,7 +1578,7 @@ impl WaylandFrontend {
     }
 
     pub(super) fn set_surface_minimized(&mut self, surface: ObjectId, minimized: bool) -> bool {
-        let Some(window_id) = self.surface_ids.get(&surface).copied() else {
+        let Some(window_id) = self.surfaces.stable_id(&surface) else {
             return false;
         };
         let record = self.window_registry.ensure(WindowId::new(window_id));
@@ -1621,9 +1621,8 @@ impl WaylandFrontend {
         self.remove_window_output_membership(surface);
         self.idle_inhibitors.remove_surface(surface);
         self.invalidate_idle_inhibition();
-        let stable_id = self.surface_ids.get(&object_id).copied();
-
-        self.buffered_surfaces.remove(&object_id);
+        let stable_id = self.surfaces.stable_id(&object_id);
+        let parent_surface = get_parent(surface);
         let layout_changed = self.window_layout.remove(&object_id);
         for record in self.window_registry.values_mut() {
             if record.placed_transient_parent.as_ref() == Some(&object_id) {
@@ -1668,21 +1667,12 @@ impl WaylandFrontend {
                 })
                 .collect::<Vec<_>>();
 
-            self.remove_surface_shm_frame(&object_id);
-            self.pending_surface_commits.remove(&object_id);
             self.pending_frame_callback_windows.remove(&object_id);
-            self.hidden_surface_frames.remove(&object_id);
             self.forget_minimized_window(&object_id);
             self.pending_layer_frame_callback_roots.remove(&object_id);
             self.parked_wallpaper_frame_roots.remove(&object_id);
             self.pending_input_method_frame_callbacks.remove(&object_id);
             self.pending_cursor_frame_callback_roots.remove(&object_id);
-            self.pending_shm_snapshots.remove(&object_id);
-            self.surface_buffer_revisions.remove(&object_id);
-            self.surface_damage_commits
-                .get_mut()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .remove(&object_id);
             if let Some(stable_id) = stable_id {
                 self.pointer_constraint_escape.forget_window(stable_id);
                 self.pending_cursor_buffer_surface_ids.remove(&stable_id);
@@ -1712,13 +1702,27 @@ impl WaylandFrontend {
                 .retain(|_, focused| *focused != stable_id);
         }
 
-        if remove_identity && let Some(stable_id) = self.surface_ids.remove(&object_id) {
-            let removed = self.surfaces_by_id.remove(&stable_id);
-            debug_assert!(
-                removed
-                    .as_ref()
-                    .is_none_or(|candidate| candidate == surface)
-            );
+        let detached_shm = if remove_identity {
+            let removed = self.surfaces.remove(&object_id);
+            if let Some(stable_id) = removed.as_ref().and_then(|record| record.stable_id) {
+                let removed_surface = self.surfaces_by_id.remove(&stable_id);
+                debug_assert!(
+                    removed_surface
+                        .as_ref()
+                        .is_none_or(|candidate| candidate == surface)
+                );
+            }
+            removed.and_then(|record| record.shm)
+        } else {
+            self.surfaces.clear_transient(&object_id)
+        };
+        if let Some(shm) = detached_shm {
+            let bytes = shm.tracked_bytes();
+            debug_assert!(bytes <= self.shm_snapshot_bytes);
+            self.shm_snapshot_bytes = self.shm_snapshot_bytes.saturating_sub(bytes);
+        }
+        if let Some(parent) = parent_surface {
+            self.invalidate_ancestor_fast_rect_hits(&parent);
         }
         if layout_changed {
             // Role-destruction normally removes the window first, but a client

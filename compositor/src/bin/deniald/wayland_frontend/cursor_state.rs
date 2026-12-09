@@ -506,7 +506,7 @@ impl WaylandFrontend {
         &self,
         surface: &WlSurface,
     ) -> Option<crate::xcursor_sentinel::CursorOverride> {
-        let frame = self.surface_shm_frames.get(&surface.id())?;
+        let frame = self.surfaces.shm_frame(&surface.id())?;
         if frame.is_fully_transparent() {
             return Some(crate::xcursor_sentinel::CursorOverride::Hidden);
         }

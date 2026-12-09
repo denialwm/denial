@@ -56,11 +56,18 @@ pub(super) fn install_ready_fence_watch(
 pub(super) fn submit_ready_frames(
     runtime: &flutter_runtime::FlutterRuntime,
     scheduler: &mut output_scheduler::OutputScheduler,
-    swapchain: &RenderSwapchains,
+    swapchain: &mut RenderSwapchains,
+    scanout_allocator: &mut kms_state::ScanoutAllocator,
     scanouts: &[Scanout],
     events: &mut RuntimeState,
 ) -> Result<(), Box<dyn Error>> {
-    scheduler.submit_ready(runtime, swapchain.outputs(), scanouts, events)
+    scheduler.submit_ready(
+        runtime,
+        swapchain.outputs_mut(),
+        scanout_allocator,
+        scanouts,
+        events,
+    )
 }
 
 #[derive(Debug)]

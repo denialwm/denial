@@ -1,10 +1,10 @@
 //! Native `org.freedesktop.Notifications` ownership.
 //!
-//! D-Bus dispatch runs on zbus's internal executor, but all mutable
+//! D-Bus dispatch runs on zbus's internal executor, and all mutable
 //! notification state, expiry scheduling, and signal ordering live on one
-//! dedicated worker. Interface methods enqueue bounded requests and await a
-//! small in-process reply future, so neither the compositor nor the zbus
-//! executor blocks on notification work.
+//! async task running on the shared `denial-services` executor. Interface
+//! methods enqueue bounded requests and await a small in-process reply future,
+//! so neither the compositor nor the zbus executor blocks on notification work.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::error::Error;
@@ -12,15 +12,16 @@ use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
+use std::sync::mpsc;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::{Context, Poll, Waker};
-use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use async_channel::{Receiver, Sender, TrySendError};
+use futures_lite::future;
 use tracing::{info, warn};
-use zbus::blocking::Connection;
-use zbus::blocking::connection::Builder as ConnectionBuilder;
+use zbus::Connection;
+use zbus::connection::Builder as ConnectionBuilder;
 use zbus::message::Header;
 use zbus::object_server::SignalEmitter;
 use zbus::zvariant::OwnedValue;
@@ -157,32 +158,29 @@ impl Error for NotificationServerError {}
 
 /// Process-lifetime handle used by the compositor event loop.
 pub(super) struct NotificationServer {
-    commands: SyncSender<Command>,
+    commands: Sender<Command>,
     stopping: Arc<AtomicBool>,
-    worker: Option<JoinHandle<()>>,
+    worker: Option<denial_platform::services::Task<()>>,
 }
 
 impl NotificationServer {
     pub(super) fn start(
         publish: impl Fn(NotificationEvent, &AtomicBool) + Send + Sync + 'static,
     ) -> Result<Self, NotificationServerError> {
-        let (commands, command_rx) = mpsc::sync_channel(COMMAND_QUEUE_CAPACITY);
+        let (commands, command_rx) = async_channel::bounded(COMMAND_QUEUE_CAPACITY);
         let (ready_tx, ready_rx) = mpsc::sync_channel(1);
         let publish: EventCallback = Arc::new(publish);
         let stopping = Arc::new(AtomicBool::new(false));
-        let worker = thread::Builder::new()
-            .name("denial-notifications".into())
-            .spawn({
-                let commands = commands.clone();
-                let stopping = Arc::clone(&stopping);
-                move || {
-                    crate::cpu_scheduling::normalize_current_worker("notifications");
-                    run_worker(command_rx, commands, publish, stopping, ready_tx);
-                }
-            })
-            .map_err(|error| {
-                NotificationServerError(format!("could not spawn the notification worker: {error}"))
-            })?;
+        let worker = denial_platform::services::spawn({
+            let commands = commands.clone();
+            let stopping = Arc::clone(&stopping);
+            async move {
+                run_worker(command_rx, commands, publish, stopping, ready_tx).await;
+            }
+        })
+        .map_err(|error| {
+            NotificationServerError(format!("could not spawn the notification worker: {error}"))
+        })?;
 
         match ready_rx.recv() {
             Ok(Ok(())) => Ok(Self {
@@ -191,11 +189,11 @@ impl NotificationServer {
                 worker: Some(worker),
             }),
             Ok(Err(error)) => {
-                let _ = worker.join();
+                async_io::block_on(worker.cancel());
                 Err(NotificationServerError(error))
             }
             Err(_) => {
-                let _ = worker.join();
+                async_io::block_on(worker.cancel());
                 Err(NotificationServerError(
                     "notification worker stopped during startup".into(),
                 ))
@@ -247,9 +245,10 @@ impl NotificationServer {
 impl Drop for NotificationServer {
     fn drop(&mut self) {
         self.stopping.store(true, Ordering::Release);
-        let _ = self.commands.send(Command::Stop);
+        let _ = self.commands.try_send(Command::Stop);
+        self.commands.close();
         if let Some(worker) = self.worker.take() {
-            let _ = worker.join();
+            async_io::block_on(worker.cancel());
         }
     }
 }
@@ -262,7 +261,7 @@ enum NotificationMethodError {
 }
 
 struct NotificationsInterface {
-    commands: SyncSender<Command>,
+    commands: Sender<Command>,
     stopping: Arc<AtomicBool>,
 }
 
@@ -377,7 +376,7 @@ impl NotificationsInterface {
 fn queue_method_error<T>(error: TrySendError<T>) -> NotificationMethodError {
     let detail = match error {
         TrySendError::Full(_) => "notification command queue is full",
-        TrySendError::Disconnected(_) => "notification worker is unavailable",
+        TrySendError::Closed(_) => "notification worker is unavailable",
     };
     NotificationMethodError::Failed(detail.into())
 }
@@ -406,23 +405,30 @@ enum Command {
     Stop,
 }
 
-fn run_worker(
+async fn run_worker(
     commands: Receiver<Command>,
-    interface_commands: SyncSender<Command>,
+    interface_commands: Sender<Command>,
     publish: EventCallback,
     stopping: Arc<AtomicBool>,
-    ready: SyncSender<Result<(), String>>,
+    ready: mpsc::SyncSender<Result<(), String>>,
 ) {
     let interface = NotificationsInterface {
         commands: interface_commands,
         stopping: Arc::clone(&stopping),
     };
-    let connection = match ConnectionBuilder::session()
+    let builder = ConnectionBuilder::session()
         .and_then(|builder| builder.name(SERVICE_NAME))
-        .and_then(|builder| builder.serve_at(OBJECT_PATH, interface))
-        .and_then(ConnectionBuilder::build)
-    {
-        Ok(connection) => connection,
+        .and_then(|builder| builder.serve_at(OBJECT_PATH, interface));
+    let connection = match builder {
+        Ok(builder) => match builder.build().await {
+            Ok(connection) => connection,
+            Err(error) => {
+                let _ = ready.send(Err(format!(
+                    "could not own {SERVICE_NAME} on the session bus: {error}"
+                )));
+                return;
+            }
+        },
         Err(error) => {
             let _ = ready.send(Err(format!(
                 "could not own {SERVICE_NAME} on the session bus: {error}"
@@ -440,28 +446,35 @@ fn run_worker(
     loop {
         let received = match store.next_deadline() {
             Some(deadline) => {
-                commands.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                future::race(
+                    async { Some(commands.recv().await) },
+                    async {
+                        async_io::Timer::at(deadline).await;
+                        None
+                    },
+                )
+                .await
             }
-            None => commands.recv().map_err(|_| RecvTimeoutError::Disconnected),
+            None => Some(commands.recv().await),
         };
 
         match received {
-            Ok(Command::Notify {
+            Some(Ok(Command::Notify {
                 replaces_id,
                 notification,
                 alert,
                 reply,
-            }) => {
+            })) => {
                 let (id, events) = store.notify(replaces_id, *notification, alert, Instant::now());
-                publish_events(&connection, &publish, &stopping, events);
+                publish_events(&connection, &publish, &stopping, events).await;
                 reply.send(id);
             }
-            Ok(Command::Close {
+            Some(Ok(Command::Close {
                 notification_id,
                 reply,
-            }) => {
+            })) => {
                 if let Some(event) = store.close(notification_id, 3) {
-                    publish_event(&connection, &publish, &stopping, event);
+                    publish_event(&connection, &publish, &stopping, event).await;
                     reply.send(Ok(()));
                 } else {
                     reply.send(Err(NotificationMethodError::UnknownNotification(
@@ -469,9 +482,9 @@ fn run_worker(
                     )));
                 }
             }
-            Ok(Command::Dismiss { notification_id }) => {
+            Some(Ok(Command::Dismiss { notification_id })) => {
                 if let Some(event) = store.close(notification_id, 2) {
-                    publish_event(&connection, &publish, &stopping, event);
+                    publish_event(&connection, &publish, &stopping, event).await;
                 } else {
                     warn!(
                         notification_id,
@@ -479,30 +492,35 @@ fn run_worker(
                     );
                 }
             }
-            Ok(Command::InvokeAction {
+            Some(Ok(Command::InvokeAction {
                 notification_id,
                 action_key,
                 activation_token,
-            }) => invoke_action(
-                &connection,
-                &publish,
-                &stopping,
-                &mut store,
-                notification_id,
-                action_key,
-                activation_token.as_deref(),
-            ),
-            Ok(Command::Replay) => publish_events(&connection, &publish, &stopping, store.replay()),
-            Ok(Command::Stop) | Err(RecvTimeoutError::Disconnected) => break,
-            Err(RecvTimeoutError::Timeout) => {}
+            })) => {
+                invoke_action(
+                    &connection,
+                    &publish,
+                    &stopping,
+                    &mut store,
+                    notification_id,
+                    action_key,
+                    activation_token.as_deref(),
+                )
+                .await;
+            }
+            Some(Ok(Command::Replay)) => {
+                publish_events(&connection, &publish, &stopping, store.replay()).await;
+            }
+            Some(Ok(Command::Stop)) | Some(Err(_)) => break,
+            None => {}
         }
 
         let expired = store.expire_due(Instant::now());
-        publish_events(&connection, &publish, &stopping, expired);
+        publish_events(&connection, &publish, &stopping, expired).await;
     }
 }
 
-fn invoke_action(
+async fn invoke_action(
     connection: &Connection,
     publish: &EventCallback,
     stopping: &AtomicBool,
@@ -531,46 +549,51 @@ fn invoke_action(
     };
 
     if let Some(activation_token) = activation_token
-        && let Err(error) = connection.emit_signal(
-            None::<&str>,
-            OBJECT_PATH,
-            INTERFACE_NAME,
-            "ActivationToken",
-            &(notification_id, activation_token),
-        )
+        && let Err(error) = connection
+            .emit_signal(
+                None::<&str>,
+                OBJECT_PATH,
+                INTERFACE_NAME,
+                "ActivationToken",
+                &(notification_id, activation_token),
+            )
+            .await
     {
         warn!(notification_id, %error, "failed to emit notification activation token");
     }
 
-    if let Err(error) = connection.emit_signal(
-        None::<&str>,
-        OBJECT_PATH,
-        INTERFACE_NAME,
-        "ActionInvoked",
-        &(notification_id, action_key.as_str()),
-    ) {
+    if let Err(error) = connection
+        .emit_signal(
+            None::<&str>,
+            OBJECT_PATH,
+            INTERFACE_NAME,
+            "ActionInvoked",
+            &(notification_id, action_key.as_str()),
+        )
+        .await
+    {
         store.rollback_action(notification_id, &action_key);
         warn!(notification_id, %error, "failed to emit notification action signal");
         return;
     }
 
     if !resident && let Some(event) = store.close(notification_id, 2) {
-        publish_event(connection, publish, stopping, event);
+        publish_event(connection, publish, stopping, event).await;
     }
 }
 
-fn publish_events(
+async fn publish_events(
     connection: &Connection,
     publish: &EventCallback,
     stopping: &AtomicBool,
     events: impl IntoIterator<Item = NotificationEvent>,
 ) {
     for event in events {
-        publish_event(connection, publish, stopping, event);
+        publish_event(connection, publish, stopping, event).await;
     }
 }
 
-fn publish_event(
+async fn publish_event(
     connection: &Connection,
     publish: &EventCallback,
     stopping: &AtomicBool,
@@ -582,13 +605,16 @@ fn publish_event(
     let Some((notification_id, reason)) = closed else {
         return;
     };
-    if let Err(error) = connection.emit_signal(
-        None::<&str>,
-        OBJECT_PATH,
-        INTERFACE_NAME,
-        "NotificationClosed",
-        &(notification_id, reason),
-    ) {
+    if let Err(error) = connection
+        .emit_signal(
+            None::<&str>,
+            OBJECT_PATH,
+            INTERFACE_NAME,
+            "NotificationClosed",
+            &(notification_id, reason),
+        )
+        .await
+    {
         warn!(notification_id, reason, %error, "failed to emit notification close signal");
     }
 }

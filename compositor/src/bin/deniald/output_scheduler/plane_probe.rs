@@ -199,12 +199,16 @@ impl PlaneProbe {
     /// Tries the arrangement `view` last observed, when it is new: on its
     /// own while observing, as a direct frame with planes on. `size` is the
     /// output's, `shown` the framebuffer on screen (the overlay's stand-in).
+    /// When a direct+overlay candidate appears before transparent overlay
+    /// buffers have been allocated, `ensure_transparent` lazily allocates and
+    /// registers them and returns the overlay stand-in framebuffer.
     pub(super) fn check(
         &mut self,
         scanout: &Scanout,
         view: RenderViewId,
         size: (u32, u32),
         shown: Option<framebuffer::Handle>,
+        ensure_transparent: impl FnOnce() -> Option<framebuffer::Handle>,
     ) {
         let mode = planes();
         if mode == Planes::Off {
@@ -215,7 +219,18 @@ impl PlaneProbe {
         };
         self.seen = serial;
         if mode == Planes::On {
-            let transparent = plane_candidates::is_transparent(view.get());
+            let mut transparent = plane_candidates::is_transparent(view.get());
+            let mut shown = shown;
+            if !transparent
+                && observed
+                    .cover
+                    .direct(size, true)
+                    .is_some_and(|direct| direct.overlay.is_some())
+                && let Some(overlay_fb) = ensure_transparent()
+            {
+                transparent = true;
+                shown = Some(overlay_fb);
+            }
             if let (Some(direct), Some(shown)) = (observed.cover.direct(size, transparent), shown) {
                 self.try_direct(scanout, view, serial, &direct, size, shown);
             }

@@ -28,14 +28,14 @@ pub(super) fn protect_session() {
     if !Path::new("/run/systemd/system").is_dir() {
         return;
     }
-    let spawned = std::thread::Builder::new()
-        .name("denial-oom-protect".into())
-        .spawn(|| match start_protection() {
+    match denial_platform::services::spawn(async {
+        match start_protection().await {
             Ok(()) => info!("asked systemd to protect the session from running out of memory"),
             Err(error) => warn!(%error, "the session is not protected from running out of memory"),
-        });
-    if let Err(error) = spawned {
-        warn!(%error, "could not ask systemd to protect the session");
+        }
+    }) {
+        Ok(task) => task.detach(),
+        Err(error) => warn!(%error, "could not ask systemd to protect the session"),
     }
 }
 
@@ -50,12 +50,18 @@ fn systemd_manager(
         .build()
 }
 
-fn start_protection() -> zbus::Result<()> {
+async fn start_protection() -> zbus::Result<()> {
     mark_own_control_group();
-    let connection = crate::bus::blocking_system()?;
-    let manager = systemd_manager(&connection)?;
+    let connection = crate::bus::system().await?;
+    let manager = zbus::proxy::Builder::<zbus::Proxy<'_>>::new(&connection)
+        .destination(SYSTEMD)?
+        .path(SYSTEMD_PATH)?
+        .interface(SYSTEMD_MANAGER)?
+        .cache_properties(zbus::proxy::CacheProperties::No)
+        .build()
+        .await?;
     let unit = format!("denial-protect@{}.service", std::process::id());
-    let _: zbus::zvariant::OwnedObjectPath = manager.call("StartUnit", &(unit, "replace"))?;
+    let _: zbus::zvariant::OwnedObjectPath = manager.call("StartUnit", &(unit, "replace")).await?;
     Ok(())
 }
 

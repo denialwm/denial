@@ -990,8 +990,8 @@ pub struct AuthenticationController {
     shared: Arc<SharedAuthentication>,
     worker: Mutex<Option<JoinHandle<()>>>,
     fingerprint_worker: Mutex<Option<JoinHandle<()>>>,
-    session_worker: Mutex<Option<JoinHandle<()>>>,
-    capability_worker: Mutex<Option<JoinHandle<()>>>,
+    session_worker: Mutex<Option<denial_platform::services::Task<()>>>,
+    capability_worker: Mutex<Option<denial_platform::services::Task<()>>>,
 }
 
 impl AuthenticationController {
@@ -1018,20 +1018,10 @@ impl AuthenticationController {
         lock_unpoisoned(&controller.shared.state).account_credential =
             lock_capability::Capability::Pending;
         let shared = Arc::clone(&controller.shared);
-        let worker = thread::Builder::new()
-            .name("denial-lock-capability".into())
-            .spawn(move || {
-                denial_platform::cpu_scheduling::normalize_current_worker("lock capability");
-                lock_capability::run_worker(&shared);
-            })?;
+        let worker = denial_platform::services::spawn(lock_capability::run_worker(shared))?;
         *lock_unpoisoned(&controller.capability_worker) = Some(worker);
         let shared = Arc::clone(&controller.shared);
-        let worker = thread::Builder::new()
-            .name("denial-logind-lock".into())
-            .spawn(move || {
-                denial_platform::cpu_scheduling::normalize_current_worker("logind lock");
-                session_lock::run_worker(&shared);
-            })?;
+        let worker = denial_platform::services::spawn(session_lock::run_worker(shared))?;
         *lock_unpoisoned(&controller.session_worker) = Some(worker);
         Ok(controller)
     }
@@ -1422,11 +1412,8 @@ impl Drop for AuthenticationController {
         self.shared.notify();
         self.shared.capability_stop.wake();
         for worker in [&self.session_worker, &self.capability_worker] {
-            if lock_unpoisoned(worker)
-                .take()
-                .is_some_and(|worker| worker.join().is_err())
-            {
-                warn!("session lock worker panicked during shutdown");
+            if let Some(task) = lock_unpoisoned(worker).take() {
+                async_io::block_on(task.cancel());
             }
         }
         if lock_unpoisoned(&self.fingerprint_worker)

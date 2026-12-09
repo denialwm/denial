@@ -968,7 +968,7 @@ impl WaylandFrontend {
         else {
             return false;
         };
-        if let Some(stable_id) = self.surface_ids.get(&window_id).copied() {
+        if let Some(stable_id) = self.surfaces.stable_id(&window_id) {
             self.reconcile_workspace_assignment(stable_id, physical_output, false);
         }
         let space = self.layout_space_for_window(window, physical_output);
@@ -1522,7 +1522,7 @@ impl WaylandFrontend {
         {
             let location = self
                 .window_root_surface(window)
-                .and_then(|root| self.surface_ids.get(&root.id()).copied())
+                .and_then(|root| self.surfaces.stable_id(&root.id()))
                 .and_then(|stable_id| self.workspace_location(stable_id));
             return location.map_or_else(
                 || LayoutSpace::new(physical_output, self.active_workspace(physical_output)),
@@ -1571,7 +1571,7 @@ impl WaylandFrontend {
                 .elements()
                 .filter_map(|window| {
                     let root = self.window_root_surface(window)?;
-                    let stable_id = self.surface_ids.get(&root.id()).copied()?;
+                    let stable_id = self.surfaces.stable_id(&root.id())?;
                     let space = self.window_layout.space_for(&root.id())?;
                     Some((stable_id, space))
                 })

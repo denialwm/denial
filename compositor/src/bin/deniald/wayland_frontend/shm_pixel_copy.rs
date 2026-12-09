@@ -3,6 +3,47 @@
 //! Read SHM through raw pointers: another process may write it concurrently,
 //! so it must never be borrowed as a Rust slice. No reads exceed one row.
 
+/// Copy 4-byte-per-pixel native Wayland 8888 pixels without CPU channel
+/// swizzling or alpha rewriting.
+///
+/// On little-endian hosts (x86_64, aarch64), Wayland `ARGB8888`/`XRGB8888`
+/// pixels are already laid out as `[B, G, R, A/X]` (`VK_FORMAT_B8G8R8A8_UNORM`)
+/// and `ABGR8888`/`XBGR8888` as `[R, G, B, A/X]` (`VK_FORMAT_R8G8B8A8_UNORM`),
+/// so this reduces to a single raw-pointer `copy_nonoverlapping`.
+///
+/// # Safety
+/// `source` must be readable and `destination` writable for `pixels * 4`
+/// bytes, with no overlap. The destination may be uninitialized. Callers
+/// remain responsible for the wl_shm access/SIGBUS guard and range checks.
+pub(super) unsafe fn copy_shm_native_8888(
+    source: *const u8,
+    destination: *mut u8,
+    pixels: usize,
+) {
+    if pixels == 0 {
+        return;
+    }
+    #[cfg(target_endian = "little")]
+    {
+        // SAFETY: raw pointer copy avoids borrowing concurrently writable SHM
+        // as a Rust slice; caller validated non-overlapping `pixels * 4` bytes.
+        unsafe {
+            std::ptr::copy_nonoverlapping(source, destination, pixels * 4);
+        }
+    }
+    #[cfg(target_endian = "big")]
+    {
+        for index in 0..pixels {
+            // SAFETY: one complete 32-bit pixel remains in both buffers.
+            unsafe {
+                let value = source.add(index * 4).cast::<u32>().read_unaligned();
+                let bytes = value.to_le_bytes();
+                std::ptr::copy_nonoverlapping(bytes.as_ptr(), destination.add(index * 4), 4);
+            }
+        }
+    }
+}
+
 /// # Safety
 /// `source` must be readable and `destination` writable for `pixels * 4`
 /// bytes, with no overlap. The destination may be uninitialized. Callers

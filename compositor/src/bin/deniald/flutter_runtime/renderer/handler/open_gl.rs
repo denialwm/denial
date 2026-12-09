@@ -669,14 +669,20 @@ impl OpenGlHandler for FlutterGlHandler {
             self.notify_frame_ready();
         }
         lock(&self.raster_sampled_feedback).clear();
+        // A view's root present takes its staged frame in this task. Abandon
+        // any unpresented staged frame before reaping so its retired slices
+        // and conversion targets can be reclaimed immediately.
+        if let Some(composer) = &self.scene_composer {
+            composer.abandon_staged();
+        }
         // Retired composer storage goes back even when no frame presented.
+        // Pure-Vulkan slice and frame reaping needs no EGL context; GLES
+        // conversion cleanup runs only when the raster context is current.
         let context_current = lock(&self.render_context).context.is_current();
         if context_current {
             self.composer_reap();
-        }
-        // A view's root present takes its staged frame in this task.
-        if let Some(composer) = &self.scene_composer {
-            composer.abandon_staged();
+        } else {
+            self.composer_reap_vulkan();
         }
         // Client buffers GLES read for the composer go back behind a fence
         // of their own, whether or not a frame presented.
@@ -922,6 +928,7 @@ impl OpenGlHandler for FlutterGlHandler {
                     RenderAuditStage::PresentRetire,
                 );
                 self.destroy_retired_external_bindings();
+                self.composer_reap();
             }
             // A staged scene is drawn by Vulkan; the engine rendered nothing
             // into this buffer.

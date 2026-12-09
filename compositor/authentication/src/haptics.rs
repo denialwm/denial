@@ -1,13 +1,11 @@
 //! Optional hapticd client. No hardware access or D-Bus waits on the UI thread.
 use std::{
     io,
-    sync::mpsc::{self, Receiver, SyncSender},
-    thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
 use tracing::{debug, info};
-use zbus::blocking::{Connection, Proxy, proxy::Builder as ProxyBuilder};
 use zbus::proxy::CacheProperties;
+use zbus::{Connection, Proxy, proxy::Builder as ProxyBuilder};
 
 const SERVICE: &str = "org.hapticd";
 const PATH: &str = "/org/hapticd/Haptics";
@@ -28,19 +26,14 @@ pub struct Request {
 }
 
 pub struct HapticsClient {
-    sender: Option<SyncSender<Request>>,
-    worker: Option<JoinHandle<()>>,
+    sender: Option<async_channel::Sender<Request>>,
+    worker: Option<denial_platform::services::Task<()>>,
 }
 
 impl HapticsClient {
     pub fn new() -> io::Result<Self> {
-        let (sender, receiver) = mpsc::sync_channel(4);
-        let worker = thread::Builder::new()
-            .name("denial-haptics".into())
-            .spawn(move || {
-                denial_platform::cpu_scheduling::normalize_current_worker("haptics");
-                run(receiver);
-            })?;
+        let (sender, receiver) = async_channel::bounded(4);
+        let worker = denial_platform::services::spawn(run(receiver))?;
         let client = Self {
             sender: Some(sender),
             worker: Some(worker),
@@ -69,8 +62,8 @@ impl HapticsClient {
     }
 
     #[cfg(test)]
-    pub fn recording() -> (Self, Receiver<Request>) {
-        let (sender, receiver) = mpsc::sync_channel(4);
+    pub fn recording() -> (Self, async_channel::Receiver<Request>) {
+        let (sender, receiver) = async_channel::bounded(4);
         (
             Self {
                 sender: Some(sender),
@@ -85,7 +78,7 @@ impl Drop for HapticsClient {
     fn drop(&mut self) {
         self.sender.take();
         if let Some(worker) = self.worker.take() {
-            let _ = worker.join();
+            async_io::block_on(worker.cancel());
         }
     }
 }
@@ -106,13 +99,13 @@ fn pattern(kind: Kind) -> &'static [(u32, f64)] {
     }
 }
 
-fn run(receiver: Receiver<Request>) {
+async fn run(receiver: async_channel::Receiver<Request>) {
     let mut connection: Option<Connection> = None;
     let mut proxy: Option<Proxy<'static>> = None;
     let mut retry_after = Instant::now();
     let mut last_tap = None;
     let mut rejection_until = None;
-    while let Ok(request) = receiver.recv() {
+    while let Ok(request) = receiver.recv().await {
         let now = Instant::now();
         if now < retry_after
             || (request.kind != Kind::Prewarm && now.duration_since(request.created) > MAX_AGE)
@@ -125,10 +118,10 @@ fn run(receiver: Receiver<Request>) {
         {
             continue;
         }
-        let result = (|| -> zbus::Result<()> {
+        let result = async {
             if connection.as_ref().is_none_or(Connection::is_closed) {
                 proxy = None;
-                connection = Some(denial_platform::bus::blocking_system()?);
+                connection = Some(denial_platform::bus::system().await?);
             }
             let active_proxy = match proxy.as_ref() {
                 Some(active) => active,
@@ -139,15 +132,18 @@ fn run(receiver: Receiver<Request>) {
                             .path(PATH)?
                             .interface(INTERFACE)?
                             .cache_properties(CacheProperties::No)
-                            .build()?;
+                            .build()
+                            .await?;
                     proxy.insert(created)
                 }
             };
             if request.kind == Kind::Prewarm {
                 // A harmless property read also activates the optional daemon.
-                let _: u32 = active_proxy.get_property("MaxDurationMs")?;
+                let _: u32 = active_proxy.get_property("MaxDurationMs").await?;
             } else if request.created.elapsed() <= MAX_AGE {
-                let id: u64 = active_proxy.call("PlayPattern", &("", pattern(request.kind)))?;
+                let id: u64 = active_proxy
+                    .call("PlayPattern", &("", pattern(request.kind)))
+                    .await?;
                 if request.kind == Kind::FingerprintRejected {
                     rejection_until = Some(Instant::now() + Duration::from_millis(130));
                     info!(effect_id = id, "fingerprint rejection haptic accepted");
@@ -155,8 +151,9 @@ fn run(receiver: Receiver<Request>) {
                     last_tap = Some(Instant::now());
                 }
             }
-            Ok(())
-        })();
+            zbus::Result::Ok(())
+        }
+        .await;
         if let Err(error) = result {
             debug!(%error, "optional hapticd service unavailable");
             proxy = None;
@@ -179,8 +176,8 @@ mod tests {
         assert!(receiver.try_recv().is_err());
         client.handle_packet(&[0]).unwrap();
         client.handle_packet(&[1]).unwrap();
-        assert_eq!(receiver.recv().unwrap().kind, Kind::Prewarm);
-        assert_eq!(receiver.recv().unwrap().kind, Kind::Tap);
+        assert_eq!(receiver.recv_blocking().unwrap().kind, Kind::Prewarm);
+        assert_eq!(receiver.recv_blocking().unwrap().kind, Kind::Tap);
     }
     #[test]
     fn feedback_is_bounded_and_rejection_has_two_pulses() {
@@ -188,7 +185,10 @@ mod tests {
         for _ in 0..1000 {
             client.fingerprint_rejected();
         }
-        assert_eq!(receiver.try_iter().count(), 4);
+        assert_eq!(
+            std::iter::from_fn(|| receiver.try_recv().ok()).count(),
+            4
+        );
         assert_eq!(
             pattern(Kind::FingerprintRejected),
             &[(35, 0.7), (60, 0.0), (35, 0.7)]

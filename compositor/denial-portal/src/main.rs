@@ -188,13 +188,18 @@ fn trim_allocator_heap() {}
 
 fn main() -> Result<(), Box<dyn Error>> {
     configure_allocator();
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-        )
-        .with_target(false)
-        .init();
+    {
+        use tracing_subscriber::prelude::*;
+
+        let filter = denial_core::log_filter::LogFilter::from_default_env_or("info");
+        tracing_subscriber::registry()
+            .with(
+                tracing_subscriber::fmt::layer()
+                    .with_target(false)
+                    .with_filter(filter),
+            )
+            .init();
+    }
 
     let dialog = dialog_argument()?;
     let (socket, initial) = connect_to_compositor(CONNECT_TIMEOUT)?;

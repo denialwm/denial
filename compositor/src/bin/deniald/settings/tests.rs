@@ -1174,3 +1174,37 @@ fn always_on_display_settings_default_on_and_follow_the_document() {
     assert!(!manager.always_on_display());
     assert!(!manager.fingerprint_while_dark());
 }
+
+#[test]
+fn background_persist_coalesces_rapid_commits_and_flushes_on_drop() {
+    let temporary = TemporaryDirectory::new("settings-bg-persist");
+    let path = temporary.settings_path();
+    let mut manager = SettingsManager::load_path(path.clone()).unwrap();
+    // Long debounce ensures all three rapid commits coalesce into a single
+    // disk write flushed synchronously when the manager drops.
+    manager.enable_background_persist(Duration::from_secs(10));
+
+    for size in [24, 32, 48] {
+        let update = shell_document(serde_json::json!({
+            "appearance": {
+                "colorSchemePreference": "preferDark",
+                "cursorSize": size
+            }
+        }));
+        let prepared = manager
+            .prepare_shell_update(manager.revision(), &update)
+            .unwrap();
+        manager.commit(prepared).unwrap();
+    }
+
+    assert_eq!(manager.cursor_size(), 48);
+    // While debounced writes are pending, external reload ignores our stale disk image.
+    assert!(manager.prepare_external_reload().unwrap().is_none());
+    let worker_writes_before_drop = manager.persist_worker.as_ref().unwrap().write_count();
+    assert_eq!(worker_writes_before_drop, 0);
+
+    drop(manager);
+
+    let reloaded = SettingsManager::load_path(path).unwrap();
+    assert_eq!(reloaded.cursor_size(), 48);
+}

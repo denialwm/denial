@@ -387,4 +387,40 @@ mod tests {
         handle.join().expect("janitor exits cleanly when idle");
         assert!(!lock(&shared).janitor_running);
     }
+
+    #[test]
+    fn capped_fullscreen_slices_reuse_cleanly_within_pool_budget() {
+        let mut entries: Entries<DummyImage> = Entries::default();
+        let t0 = Instant::now();
+        // 1216x2688 RGBA8 = 13,074,432 bytes (~12.47 MiB): 7 fit inside 96 MiB.
+        let full_bytes = 1216u64 * 2688 * 4;
+        for i in 0..7 {
+            let (_, evicted) = entries.put_item(
+                t0 + Duration::from_millis(i * 10),
+                DummyImage {
+                    size: (1216, 2688),
+                    bytes: full_bytes,
+                },
+                BYTES,
+            );
+            assert!(evicted.is_empty());
+        }
+        assert_eq!(entries.images.len(), 7);
+        assert_eq!(entries.total_bytes, full_bytes * 7);
+
+        // Exact full-screen match hits the pool.
+        let exact = entries
+            .take_item(1216, 2688)
+            .expect("exact 1216x2688 hits pool");
+        assert_eq!(exact.size, (1216, 2688));
+
+        // Slightly smaller growing slice reuses the capped full-screen slice.
+        let growing = entries
+            .take_item(1160, 2600)
+            .expect("1160x2600 reuses 1216x2688");
+        assert_eq!(growing.size, (1216, 2688));
+
+        // Much smaller slice does not waste a full-screen image.
+        assert!(entries.take_item(600, 600).is_none());
+    }
 }

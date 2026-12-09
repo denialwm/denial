@@ -200,7 +200,7 @@ impl WaylandFrontend {
             (),
             |_, _, _| TraversalAction::DoChildren(()),
             |surface, _, _| {
-                held += u32::from(self.pending_surface_commits.contains_key(&surface.id()))
+                held += u32::from(self.surfaces.has_pending_commit(&surface.id()))
             },
             |_, _, _| true,
         );
@@ -434,7 +434,7 @@ impl WaylandFrontend {
             "restored window after the restore"
         );
         for (surface, tally) in &watch.surfaces {
-            let stable_id = self.surface_ids.get(surface).copied();
+            let stable_id = self.surfaces.stable_id(surface);
             info!(
                 root = ?watch.root,
                 surface_id = ?surface,

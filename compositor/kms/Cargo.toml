@@ -6,9 +6,6 @@ license = "GPL-3.0-or-later"
 publish = false
 description = "Denial's display hardware: KMS state and scanout, EGL contexts, DRM Vulkan, GPU transfers and client buffer release"
 
-[features]
-flutter = []
-
 [dependencies]
 ash = { version = "=0.38.0", default-features = false, features = ["loaded", "std"] }
 denial-color = { path = "../color" }

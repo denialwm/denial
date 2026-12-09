@@ -224,7 +224,7 @@ impl WaylandFrontend {
                 &views,
                 &self.outputs,
                 &self.parked_wallpaper_frame_roots,
-                &self.surface_ids,
+                &self.surfaces,
                 self.settings.pause_wallpaper_under_apps(),
                 &self.output_window_membership,
             )
@@ -256,7 +256,7 @@ impl WaylandFrontend {
             views,
             &self.outputs,
             &self.parked_wallpaper_frame_roots,
-            &self.surface_ids,
+            &self.surfaces,
             pause_wallpaper_under_apps,
             &self.output_window_membership,
         );
@@ -289,12 +289,12 @@ impl WaylandFrontend {
                         }
                         // A window the composer hides whole draws frames nobody sees:
                         // it gets one a second, as long as it stays hidden.
-                        if surfaces_hidden_in(&views, &self.surface_ids, |each| {
+                        if surfaces_hidden_in(&views, &self.surfaces, |each| {
                             window.with_surfaces(|surface, _| each(surface))
-                        }) && hidden_frame_waits(
-                            &mut self.hidden_surface_frames,
+                        }) && self.surfaces.hidden_frame_waits(
                             root.id(),
                             tick.render_deadline,
+                            HIDDEN_FRAME_INTERVAL,
                         ) {
                             continue;
                         }
@@ -319,7 +319,7 @@ impl WaylandFrontend {
                         &views,
                         pause_wallpaper_under_apps,
                         &self.output_window_membership,
-                        &self.surface_ids,
+                        &self.surfaces,
                         tick.output,
                     );
                     let map = layer_map_for_output(&output.output);
@@ -333,7 +333,7 @@ impl WaylandFrontend {
                         // pauses.
                         if layer.layer() == WlrLayer::Background
                             && (paused
-                                || surfaces_unseen_in(&views, &self.surface_ids, |each| {
+                                || surfaces_unseen_in(&views, &self.surfaces, |each| {
                                     layer.with_surfaces(|surface, _| each(surface))
                                 }))
                         {
@@ -342,12 +342,12 @@ impl WaylandFrontend {
                             continue;
                         }
                         // A wallpaper under a fullscreen window, say.
-                        if surfaces_hidden_in(&views, &self.surface_ids, |each| {
+                        if surfaces_hidden_in(&views, &self.surfaces, |each| {
                             layer.with_surfaces(|surface, _| each(surface))
-                        }) && hidden_frame_waits(
-                            &mut self.hidden_surface_frames,
+                        }) && self.surfaces.hidden_frame_waits(
                             root.id(),
                             tick.render_deadline,
+                            HIDDEN_FRAME_INTERVAL,
                         ) {
                             continue;
                         }
@@ -372,9 +372,9 @@ impl WaylandFrontend {
             let pending = std::mem::take(&mut self.pending_cursor_frame_callback_roots);
             for root_id in pending {
                 let Some(surface) = self
-                    .surface_ids
-                    .get(&root_id)
-                    .and_then(|surface_id| self.surfaces_by_id.get(surface_id))
+                    .surfaces
+                    .stable_id(&root_id)
+                    .and_then(|surface_id| self.surfaces_by_id.get(&surface_id))
                 else {
                     continue;
                 };
@@ -388,9 +388,9 @@ impl WaylandFrontend {
             let pending = std::mem::take(&mut self.pending_drag_frame_callback_roots);
             for root_id in pending {
                 if let Some(surface) = self
-                    .surface_ids
-                    .get(&root_id)
-                    .and_then(|id| self.surfaces_by_id.get(id))
+                    .surfaces
+                    .stable_id(&root_id)
+                    .and_then(|id| self.surfaces_by_id.get(&id))
                 {
                     sent = sent.saturating_add(presentation::send_surface_frame_callbacks(
                         surface,
@@ -492,12 +492,12 @@ impl WaylandFrontend {
 
 fn surfaces_unseen_in(
     views: &crate::client_visibility::Views<'_>,
-    surface_ids: &HashMap<ObjectId, u64>,
+    surfaces_table: &SurfaceTable,
     surfaces: impl FnOnce(&mut dyn FnMut(&WlSurface)),
 ) -> bool {
     views.unseen_by(|each| {
         surfaces(&mut |surface| {
-            if let Some(id) = surface_ids.get(&surface.id()).copied() {
+            if let Some(id) = surfaces_table.stable_id(&surface.id()) {
                 each(id as i64);
             }
         });
@@ -506,12 +506,12 @@ fn surfaces_unseen_in(
 
 fn surfaces_seen_in(
     views: &crate::client_visibility::Views<'_>,
-    surface_ids: &HashMap<ObjectId, u64>,
+    surfaces_table: &SurfaceTable,
     surfaces: impl FnOnce(&mut dyn FnMut(&WlSurface)),
 ) -> bool {
     views.seen_by(|each| {
         surfaces(&mut |surface| {
-            if let Some(id) = surface_ids.get(&surface.id()).copied() {
+            if let Some(id) = surfaces_table.stable_id(&surface.id()) {
                 each(id as i64);
             }
         });
@@ -520,12 +520,12 @@ fn surfaces_seen_in(
 
 fn surfaces_hidden_in(
     views: &crate::client_visibility::Views<'_>,
-    surface_ids: &HashMap<ObjectId, u64>,
+    surfaces_table: &SurfaceTable,
     surfaces: impl FnOnce(&mut dyn FnMut(&WlSurface)),
 ) -> bool {
     views.all_hidden_by(|each| {
         surfaces(&mut |surface| {
-            if let Some(id) = surface_ids.get(&surface.id()).copied() {
+            if let Some(id) = surfaces_table.stable_id(&surface.id()) {
                 each(id as i64);
             }
         });
@@ -539,13 +539,13 @@ fn wallpaper_paused_on_in(
     views: &crate::client_visibility::Views<'_>,
     pause_wallpaper_under_apps: bool,
     output_window_membership: &OutputWindowMembership<ObjectId, Window>,
-    surface_ids: &HashMap<ObjectId, u64>,
+    surfaces_table: &SurfaceTable,
     output: OutputId,
 ) -> bool {
     pause_wallpaper_under_apps
         && views.has_shown()
         && output_window_membership.windows(output).any(|window| {
-            surfaces_seen_in(views, surface_ids, |each| {
+            surfaces_seen_in(views, surfaces_table, |each| {
                 window.with_surfaces(|surface, _| each(surface))
             })
         })
@@ -556,7 +556,7 @@ fn parked_wallpaper_shown_in(
     views: &crate::client_visibility::Views<'_>,
     outputs: &[WaylandOutput],
     parked_wallpaper_frame_roots: &ParkedWallpaperRoots,
-    surface_ids: &HashMap<ObjectId, u64>,
+    surfaces_table: &SurfaceTable,
     pause_wallpaper_under_apps: bool,
     output_window_membership: &OutputWindowMembership<ObjectId, Window>,
 ) -> bool {
@@ -566,7 +566,7 @@ fn parked_wallpaper_shown_in(
         map.layers().any(|layer| {
             let root = layer.wl_surface();
             parked_wallpaper_frame_roots.contains(&root.id())
-                && !surfaces_unseen_in(views, surface_ids, |each| {
+                && !surfaces_unseen_in(views, surfaces_table, |each| {
                     with_surface_tree_downward(
                         root,
                         (),
@@ -580,28 +580,10 @@ fn parked_wallpaper_shown_in(
                         views,
                         pause_wallpaper_under_apps,
                         output_window_membership,
-                        surface_ids,
+                        surfaces_table,
                         entry.id,
                     )
                 })
         })
     })
-}
-
-/// Whether a hidden surface tree rooted at `root` waits for its frame
-/// callbacks: it got them less than `HIDDEN_FRAME_INTERVAL` before `now`.
-/// Notes the delivery when it does not wait.
-fn hidden_frame_waits(
-    frames: &mut HashMap<ObjectId, Instant>,
-    root: ObjectId,
-    now: Instant,
-) -> bool {
-    if frames
-        .get(&root)
-        .is_some_and(|last| now.saturating_duration_since(*last) < HIDDEN_FRAME_INTERVAL)
-    {
-        return true;
-    }
-    frames.insert(root, now);
-    false
 }

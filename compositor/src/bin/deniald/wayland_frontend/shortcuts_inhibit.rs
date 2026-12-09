@@ -345,25 +345,26 @@ impl WaylandFrontend {
         }
         let handle = request.handle.clone();
         inhibit.request = None;
-        let closer = std::thread::Builder::new()
-            .name("denial-shortcuts".to_owned())
-            .spawn(move || {
-                let result = crate::bus::blocking_session().and_then(|bus| {
-                    bus.call_method(
-                        Some(ACCESS_SERVICE),
-                        handle.as_str(),
-                        Some(REQUEST_INTERFACE),
-                        "Close",
-                        &(),
-                    )
-                    .map(drop)
-                });
-                if let Err(error) = result {
-                    debug!(%error, "could not close the keyboard shortcuts prompt");
-                }
-            });
-        if let Err(error) = closer {
-            warn!(%error, "could not close the keyboard shortcuts prompt");
+        match denial_platform::services::spawn(async move {
+            let result = async {
+                let bus = crate::bus::session().await?;
+                bus.call_method(
+                    Some(ACCESS_SERVICE),
+                    handle.as_str(),
+                    Some(REQUEST_INTERFACE),
+                    "Close",
+                    &(),
+                )
+                .await
+                .map(drop)
+            }
+            .await;
+            if let Err(error) = result {
+                debug!(%error, "could not close the keyboard shortcuts prompt");
+            }
+        }) {
+            Ok(task) => task.detach(),
+            Err(error) => warn!(%error, "could not close the keyboard shortcuts prompt"),
         }
     }
 }
@@ -548,25 +549,29 @@ fn store_answer(app_id: &str, value: &str) -> zbus::Result<()> {
     Ok(())
 }
 
-/// Follows changes to the stored answers on a worker for the rest of the
-/// session. False when the worker could not start.
+/// Follows changes to the stored answers on the shared async service
+/// executor for the rest of the session. False when the task could not start.
 fn watch_stored_answers(events: Sender<Event>) -> bool {
-    let worker = std::thread::Builder::new()
-        .name("denial-shortcuts-store".to_owned())
-        .spawn(move || {
-            crate::cpu_scheduling::normalize_current_worker("shortcuts");
-            if let Err(error) = follow_stored_answers(&events) {
-                warn!(%error, "could not follow stored keyboard shortcuts answers");
-            }
-        });
-    if let Err(error) = &worker {
-        warn!(%error, "could not follow stored keyboard shortcuts answers");
+    match denial_platform::services::spawn(async move {
+        if let Err(error) = follow_stored_answers(&events).await {
+            warn!(%error, "could not follow stored keyboard shortcuts answers");
+        }
+    }) {
+        Ok(task) => {
+            task.detach();
+            true
+        }
+        Err(error) => {
+            warn!(%error, "could not follow stored keyboard shortcuts answers");
+            false
+        }
     }
-    worker.is_ok()
 }
 
-fn follow_stored_answers(events: &Sender<Event>) -> zbus::Result<()> {
-    let bus = crate::bus::blocking_session()?;
+async fn follow_stored_answers(events: &Sender<Event>) -> zbus::Result<()> {
+    use futures_lite::StreamExt;
+
+    let bus = crate::bus::session().await?;
     // No sender: the store starts on demand. A forged signal only makes
     // Denial read the store again.
     let rule = zbus::MatchRule::builder()
@@ -577,7 +582,8 @@ fn follow_stored_answers(events: &Sender<Event>) -> zbus::Result<()> {
         .arg(0, PERMISSION_TABLE)?
         .arg(1, PERMISSION_ID)?
         .build();
-    for message in zbus::blocking::MessageIterator::for_match_rule(rule, &bus, None)? {
+    let mut stream = zbus::MessageStream::for_match_rule(rule, &bus, None).await?;
+    while let Some(message) = stream.next().await {
         let message = message?;
         let Ok((table, id, _deleted, _data, permissions)) = message.body().deserialize::<(
             String,

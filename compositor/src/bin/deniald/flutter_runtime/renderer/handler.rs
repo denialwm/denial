@@ -806,6 +806,34 @@ impl FlutterGlHandler {
             .find(|target| target.render_framebuffer == render_framebuffer)
     }
 
+    /// Imports lazily allocated transparent overlay buffers for one output
+    /// into Stagecraft's `SceneComposer` and publishes transparency readiness.
+    pub(in crate::flutter_runtime) fn register_output_overlays(
+        &self,
+        output_id: OutputId,
+        render_view_id: RenderViewId,
+        overlays: &[&Dmabuf],
+    ) -> bool {
+        let Some(composer) = &self.scene_composer else {
+            return false;
+        };
+        let mut matched = 0usize;
+        let mut all_ok = true;
+        for target in self
+            .target_info
+            .iter()
+            .filter(|target| target.output_id == output_id && target.render_view_id == render_view_id)
+        {
+            matched += 1;
+            all_ok &= overlays
+                .get(target.buffer_index)
+                .is_some_and(|dmabuf| composer.add_overlay(target.render_framebuffer, dmabuf));
+        }
+        let transparent = matched > 0 && all_ok;
+        denial_stagecraft::plane_candidates::transparent(render_view_id.get(), transparent);
+        transparent
+    }
+
     /// Raster thread, after an output view's draw.
     pub(in crate::flutter_runtime) fn record_scene_change(&self, view_id: i64, changed: bool) {
         lock(&self.scene_changes).push((view_id, changed, Instant::now()));

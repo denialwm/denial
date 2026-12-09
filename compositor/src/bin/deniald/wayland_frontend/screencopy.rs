@@ -1431,7 +1431,7 @@ impl WaylandFrontend {
         {
             self.charge_hold_dirty = true;
         }
-        let stable_id = self.surface_ids.get(&surface.id()).copied();
+        let stable_id = self.surfaces.stable_id(&surface.id());
         let Some(handle) = self.screencopy.foreign_toplevels.remove(&surface.id()) else {
             return;
         };
@@ -1498,7 +1498,7 @@ impl WaylandFrontend {
             .upgrade()
             .ok()?;
         let window = self.window_for_root_surface(&surface)?;
-        let stable_id = *self.surface_ids.get(&surface.id())?;
+        let stable_id = self.surfaces.stable_id(&surface.id())?;
         let output = self.output_for_geometry(self.window_geometry_target(&window))?;
         let scale = output.output.current_scale().fractional_scale();
         let physical_bbox: Rectangle<i32, Physical> =

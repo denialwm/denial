@@ -584,7 +584,7 @@ pub(super) enum SurfaceTreeRoot {
 
 impl WaylandFrontend {
     pub(super) fn surface_id(&self, surface: &WlSurface) -> Option<u64> {
-        self.surface_ids.get(&surface.id()).copied()
+        self.surfaces.stable_id(&surface.id())
     }
 
     pub(crate) fn live_toplevel_ids(&self) -> HashSet<u64> {
@@ -665,11 +665,10 @@ impl WaylandFrontend {
     }
 
     pub(super) fn remove_surface_shm_frame(&mut self, surface_id: &ObjectId) {
-        let Some(frame) = self.surface_shm_frames.remove(surface_id) else {
+        let Some(shm) = self.surfaces.take_shm_state(surface_id) else {
             return;
         };
-        let bytes = rgba_payload_len(frame.width(), frame.height())
-            .expect("validated SHM frame dimensions must fit usize");
+        let bytes = shm.tracked_bytes();
         debug_assert!(bytes <= self.shm_snapshot_bytes);
         self.shm_snapshot_bytes = self.shm_snapshot_bytes.saturating_sub(bytes);
     }
@@ -683,22 +682,32 @@ impl WaylandFrontend {
         track_transparency: bool,
     ) -> bool {
         let surface_id = surface.id();
-        // The new snapshot replaces the previous one, so the previous one's
-        // bytes count as available. It stays until its replacement exists: a
-        // buffer the snapshot rejects (too large, unsupported) leaves the
-        // last good frame on screen instead of a surface with no size. The
-        // cache grows by at most one frame while both exist.
-        let previous_bytes = self
-            .surface_shm_frames
-            .get(&surface_id)
-            .map(|frame| {
-                rgba_payload_len(frame.width(), frame.height())
-                    .expect("validated SHM frame dimensions must fit usize")
-            })
-            .unwrap_or(0);
+        // Detach the previous SHM state while snapshotting so damage-only
+        // updates can reclaim its backing Vec<u8> directly when unique, and
+        // keep `shm_snapshot_bytes` exact across both success and failure.
+        let mut previous = self.surfaces.take_shm_state(&surface_id);
+        let previous_bytes = previous.as_ref().map_or(0, |shm| shm.tracked_bytes());
+        debug_assert!(previous_bytes <= self.shm_snapshot_bytes);
+        self.shm_snapshot_bytes = self.shm_snapshot_bytes.saturating_sub(previous_bytes);
         let available_cache_bytes = self
             .shm_snapshot_budget_bytes
-            .saturating_sub(self.shm_snapshot_bytes.saturating_sub(previous_bytes));
+            .saturating_sub(self.shm_snapshot_bytes);
+        let previous_commit = previous.as_ref().and_then(|shm| shm.snapshot_commit);
+        let (snapshot_commit, damage_rects) = with_renderer_surface_state(surface, |state| {
+            let commit = state.current_commit();
+            let rects = (state.buffer_transform() == Transform::Normal)
+                .then_some(previous_commit)
+                .flatten()
+                .map(|since| {
+                    state
+                        .damage_since(Some(since))
+                        .into_iter()
+                        .map(|rect| [rect.loc.x, rect.loc.y, rect.size.w, rect.size.h])
+                        .collect::<Vec<_>>()
+                });
+            (Some(commit), rects)
+        })
+        .unwrap_or((None, None));
         let revision = self.next_shm_revision;
         match snapshot_shm_buffer(
             buffer,
@@ -706,25 +715,33 @@ impl WaylandFrontend {
             available_cache_bytes,
             &self.shm_snapshot_pool,
             track_transparency,
+            damage_rects.as_deref(),
+            snapshot_commit,
+            &mut previous,
         ) {
-            Ok(Some(frame)) => {
-                let frame_bytes = rgba_payload_len(frame.width(), frame.height())
-                    .expect("validated SHM frame dimensions must fit usize");
+            Ok(Some(outcome)) => {
+                let frame_bytes = outcome.state.tracked_bytes();
                 debug_assert!(frame_bytes <= available_cache_bytes);
-                self.remove_surface_shm_frame(&surface_id);
                 self.shm_snapshot_bytes = self
                     .shm_snapshot_bytes
                     .checked_add(frame_bytes)
                     .expect("bounded SHM snapshot accounting must not overflow");
-                self.next_shm_revision = revision.wrapping_add(1).max(1);
-                self.surface_shm_frames.insert(surface_id, frame);
+                if outcome.revision_advanced {
+                    self.next_shm_revision = revision.wrapping_add(1).max(1);
+                }
+                self.surfaces.set_shm_state(surface_id, outcome.state);
                 true
             }
-            Ok(None) => {
-                self.remove_surface_shm_frame(&surface_id);
-                false
-            }
+            Ok(None) => false,
             Err(error) => {
+                if let Some(retained) = previous {
+                    let retained_bytes = retained.tracked_bytes();
+                    self.shm_snapshot_bytes = self
+                        .shm_snapshot_bytes
+                        .checked_add(retained_bytes)
+                        .expect("bounded SHM snapshot accounting must not overflow");
+                    self.surfaces.set_shm_state(surface_id.clone(), retained);
+                }
                 warn!(
                     %error,
                     surface_id = ?surface_id,
@@ -739,10 +756,7 @@ impl WaylandFrontend {
     }
 
     pub(super) fn queue_surface_commit(&mut self, surface: &WlSurface, kind: SurfaceCommitKind) {
-        self.pending_surface_commits
-            .entry(surface.id())
-            .and_modify(|pending| *pending = pending.merge(kind))
-            .or_insert(kind);
+        self.surfaces.queue_commit(surface.id(), kind);
     }
 
     pub(super) fn publish_surface_commits(&mut self, root: &WlSurface) -> PublishedSurfaceCommits {
@@ -803,8 +817,8 @@ impl WaylandFrontend {
             if cursor_fast_path {
                 false
             } else {
-                let single_surface_unchanged = self.pending_surface_commits.get(&root.id())
-                    != Some(&SurfaceCommitKind::Metadata)
+                let single_surface_unchanged = self.surfaces.pending_commit(&root.id())
+                    != Some(SurfaceCommitKind::Metadata)
                     && with_states(root, |states| {
                         states
                             .data_map
@@ -860,7 +874,7 @@ impl WaylandFrontend {
                     changed
                 });
             }
-            let Some(kind) = self.pending_surface_commits.remove(&surface.id()) else {
+            let Some(kind) = self.surfaces.take_pending_commit(&surface.id()) else {
                 continue;
             };
             self.note_published(&surface);
@@ -875,18 +889,18 @@ impl WaylandFrontend {
             {
                 let revision = self.next_buffer_revision.max(1);
                 self.next_buffer_revision = revision.wrapping_add(1).max(1);
-                self.surface_buffer_revisions.insert(surface.id(), revision);
-                self.pending_shm_snapshots.remove(&surface.id());
+                self.surfaces.set_buffer_revision(surface.id(), revision);
+                self.surfaces.clear_pending_shm_snapshot(&surface.id());
                 self.remove_surface_shm_frame(&surface.id());
             } else if let Some(buffer) = current_buffer {
-                self.surface_buffer_revisions.remove(&surface.id());
+                self.surfaces.clear_buffer_revision(&surface.id());
                 let track_transparency = cursor_fast_path
                     || (!has_toplevel
                         && (self.cursor_root_for(&surface).is_some()
                             || smithay::wayland::compositor::get_role(&surface)
                                 .is_none_or(|role| role == "cursor")));
-                if (self.pending_shm_snapshots.remove(&surface.id())
-                    || !self.surface_shm_frames.contains_key(&surface.id()))
+                if (self.surfaces.take_pending_shm_snapshot(&surface.id())
+                    || !self.surfaces.has_shm_frame(&surface.id()))
                     && self.update_surface_shm_frame(&surface, &buffer, track_transparency)
                 {
                     // Flutter composes the snapshot, so release the buffer
@@ -900,8 +914,8 @@ impl WaylandFrontend {
                     buffer.release();
                 }
             } else {
-                self.surface_buffer_revisions.remove(&surface.id());
-                self.pending_shm_snapshots.remove(&surface.id());
+                self.surfaces.clear_buffer_revision(&surface.id());
+                self.surfaces.clear_pending_shm_snapshot(&surface.id());
                 self.remove_surface_shm_frame(&surface.id());
             }
 
@@ -956,7 +970,6 @@ impl WaylandFrontend {
         }
 
         self.init_screencopy_worker(renderer)?;
-        self.shm_snapshot_pool.enable_mapped(renderer);
 
         let render_node = match EGLDevice::device_for_display(renderer.egl_context().display())
             .and_then(|device| device.try_get_render_node())
@@ -1269,9 +1282,8 @@ impl WaylandFrontend {
                         return;
                     };
                     let revision = self
-                        .surface_buffer_revisions
-                        .get(&surface.id())
-                        .copied()
+                        .surfaces
+                        .buffer_revision(&surface.id())
                         .unwrap_or_default();
                     let mut frame = ExternalTextureFrame::from_dmabuf(
                         texture_id,
@@ -1287,7 +1299,7 @@ impl WaylandFrontend {
                     }
                     textures.push(frame);
                     (surface_id, width, height)
-                } else if let Some(frame) = self.surface_shm_frames.get(&surface.id()).cloned() {
+                } else if let Some(frame) = self.surfaces.shm_frame(&surface.id()).cloned() {
                     let width = frame.width();
                     let height = frame.height();
                     let Ok(texture_id) = i64::try_from(surface_id) else {
@@ -1379,11 +1391,7 @@ impl WaylandFrontend {
         state: &smithay::backend::renderer::utils::RendererSurfaceState,
     ) -> Option<BufferDamage> {
         let commit = state.current_commit();
-        let since = self
-            .surface_damage_commits
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .insert(surface.id(), commit);
+        let since = self.surfaces.replace_damage_commit(&surface.id(), commit);
         // Transformed buffers keep the whole-texture damage.
         let transform = state.buffer_transform();
         if transform != Transform::Normal {
@@ -1461,9 +1469,8 @@ impl WaylandFrontend {
                 let feedback = super::presentation::surface_feedback(states);
                 let color = super::color_management::surface_color(states);
                 let revision = self
-                    .surface_buffer_revisions
-                    .get(&surface_object_id)
-                    .copied()
+                    .surfaces
+                    .buffer_revision(&surface_object_id)
                     .unwrap_or_default();
                 let mut frame = ExternalTextureFrame::from_dmabuf(
                     texture_id,
@@ -1482,7 +1489,7 @@ impl WaylandFrontend {
                 }
                 return Some(frame);
             }
-            let shm_frame = self.surface_shm_frames.get(&surface_object_id).cloned()?;
+            let shm_frame = self.surfaces.shm_frame(&surface_object_id).cloned()?;
             let feedback = super::presentation::surface_feedback(states);
             let color = super::color_management::surface_color(states);
             Some(
@@ -2513,7 +2520,7 @@ impl WaylandFrontend {
                     continue;
                 };
                 let root = self.toplevel_candidate_surface(surface);
-                if let Some(window_id) = self.input_root_ids.get(&root.id()).copied() {
+                if let Some(window_id) = self.surfaces.input_root_id(&root.id()) {
                     self.window_registry
                         .ensure(WindowId::new(window_id))
                         .visible = true;

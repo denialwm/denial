@@ -9,8 +9,8 @@ const SUSPEND_MODE_DIRECTORY: &str = "denial";
 const SLEEP_MONITOR_RECONNECT_DELAY: Duration = Duration::from_secs(2);
 static SUSPEND_MODE_TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
-pub(super) fn run_session_worker(commands: Receiver<SessionCommand>) {
-    while let Ok(command) = commands.recv() {
+pub(super) async fn run_session_worker(commands: async_channel::Receiver<SessionCommand>) {
+    while let Ok(command) = commands.recv().await {
         match command {
             SessionCommand::SetSuspendMode(mode) => {
                 if let Err(error) = synchronize_suspend_mode(mode) {
@@ -21,37 +21,42 @@ pub(super) fn run_session_worker(commands: Receiver<SessionCommand>) {
                 action,
                 interactive,
             } => {
-                if let Err(error) = perform_power_action(action, interactive) {
-                    warn!(%error, ?action, "system power action failed");
+                // Spawn power requests independently on the shared async
+                // executor so an interactive polkit wait never delays suspend
+                // mode updates or shutdown cleanup.
+                let spawned = denial_platform::services::spawn(async move {
+                    if let Err(error) = perform_power_action(action, interactive).await {
+                        warn!(%error, ?action, "system power action failed");
+                    }
+                });
+                match spawned {
+                    Ok(task) => task.detach(),
+                    Err(error) => warn!(%error, ?action, "could not schedule system power action"),
                 }
             }
-            SessionCommand::Stop => {
-                if let Err(error) = remove_suspend_mode_marker() {
-                    warn!(%error, "could not remove the suspend mode marker");
-                }
-                return;
-            }
+            SessionCommand::Stop => break,
         }
+    }
+    if let Err(error) = remove_suspend_mode_marker() {
+        warn!(%error, "could not remove the suspend mode marker");
     }
 }
 
-pub(super) fn run_sleep_monitor(shared: Arc<SleepMonitorShared>) {
-    future::block_on(async {
-        while !shared.stopping() {
-            if let Err(error) = monitor_sleep_transitions(&shared).await
-                && !shared.stopping()
-            {
-                warn!(%error, "logind sleep monitoring is unavailable; retrying");
-            }
-            shared.release_delay_inhibitor();
-            shared.release_shutdown_delay_inhibitor();
-            shared.release_power_key_inhibitor();
-            future::race(shared.stopped(), async {
-                async_io::Timer::after(SLEEP_MONITOR_RECONNECT_DELAY).await;
-            })
-            .await;
+pub(super) async fn run_sleep_monitor(shared: Arc<SleepMonitorShared>) {
+    while !shared.stopping() {
+        if let Err(error) = monitor_sleep_transitions(&shared).await
+            && !shared.stopping()
+        {
+            warn!(%error, "logind sleep monitoring is unavailable; retrying");
         }
-    });
+        shared.release_delay_inhibitor();
+        shared.release_shutdown_delay_inhibitor();
+        shared.release_power_key_inhibitor();
+        future::race(shared.stopped(), async {
+            async_io::Timer::after(SLEEP_MONITOR_RECONNECT_DELAY).await;
+        })
+        .await;
+    }
 }
 
 async fn monitor_sleep_transitions(shared: &Arc<SleepMonitorShared>) -> Result<(), String> {
@@ -334,14 +339,15 @@ fn remove_suspend_mode_marker_at(path: &Path) -> Result<(), String> {
     }
 }
 
-fn perform_power_action(
+async fn perform_power_action(
     action: crate::idle_policy::PowerButtonAction,
     interactive: bool,
 ) -> Result<(), String> {
     let method = action
         .logind_method()
         .ok_or_else(|| "DPMS is not a logind power action".to_owned())?;
-    let connection = denial_platform::bus::blocking_system()
+    let connection = denial_platform::bus::system()
+        .await
         .map_err(|error| format!("could not connect to the system bus: {error}"))?;
     if interactive {
         // An interactive logind action may wait for a polkit prompt longer than
@@ -360,13 +366,15 @@ fn perform_power_action(
             .build(&interactive)
             .map_err(|error| format!("could not build logind {method} call: {error}"))?;
         let serial = request.primary_header().serial_num();
-        let mut replies = zbus::blocking::MessageIterator::from(&connection);
+        let mut replies = zbus::MessageStream::from(&connection);
         connection
             .send(&request)
+            .await
             .map_err(|error| format!("logind {method} failed: {error}"))?;
         loop {
             let message = replies
                 .next()
+                .await
                 .ok_or_else(|| format!("logind {method} failed: system bus closed"))?
                 .map_err(|error| format!("logind {method} failed: {error}"))?;
             if message.header().reply_serial() != Some(serial) {
@@ -382,18 +390,18 @@ fn perform_power_action(
             }
         }
     }
-    let manager = zbus::blocking::proxy::Builder::<zbus::blocking::Proxy<'_>>::new(&connection)
+    let manager = zbus::proxy::Builder::<zbus::Proxy<'_>>::new(&connection)
         .destination("org.freedesktop.login1")
         .and_then(|builder| builder.path("/org/freedesktop/login1"))
         .and_then(|builder| builder.interface("org.freedesktop.login1.Manager"))
-        .and_then(|builder| {
-            builder
-                .cache_properties(zbus::proxy::CacheProperties::No)
-                .build()
-        })
+        .map_err(|error| format!("could not open the logind manager: {error}"))?
+        .cache_properties(zbus::proxy::CacheProperties::No)
+        .build()
+        .await
         .map_err(|error| format!("could not open the logind manager: {error}"))?;
     let _: () = manager
         .call(method, &interactive)
+        .await
         .map_err(|error| format!("logind {method} failed: {error}"))?;
     Ok(())
 }

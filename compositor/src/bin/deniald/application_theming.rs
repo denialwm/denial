@@ -1,12 +1,10 @@
 //! Small, best-effort adapters for application configuration files.
 
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{self, Sender};
-use std::time::Duration;
 
 use serde_json::{Map, Value};
 use tracing::warn;
@@ -14,10 +12,15 @@ use tracing::warn;
 const BEGIN: &str = "# BEGIN Denial managed appearance";
 const END: &str = "# END Denial managed appearance";
 
-pub(super) struct ApplicationTheming(Sender<Theme>);
+/// Runs application theme synchronization on the caller's background I/O thread
+/// (shared with `settings.json` persistence so no dedicated idle thread is needed).
+pub(super) struct ThemeSyncer {
+    config: PathBuf,
+    search_path: OsString,
+}
 
-impl ApplicationTheming {
-    pub(super) fn start(document: &Map<String, Value>) -> Option<Self> {
+impl ThemeSyncer {
+    pub(super) fn new() -> Option<Self> {
         let config = std::env::var_os("XDG_CONFIG_HOME")
             .filter(|path| Path::new(path).is_absolute())
             .map(PathBuf::from)
@@ -26,45 +29,29 @@ impl ApplicationTheming {
             warn!("application theming has no user configuration directory");
             return None;
         };
-        let path = std::env::var_os("PATH").unwrap_or_default();
-        let (sender, receiver) = mpsc::channel::<Theme>();
-        let worker = std::thread::Builder::new()
-            .name("application-theming".into())
-            .spawn(move || {
-                while let Ok(mut theme) = receiver.recv() {
-                    // Coalesce slider commits; never perform file IO on the compositor loop.
-                    while let Ok(next) = receiver.recv_timeout(Duration::from_millis(150)) {
-                        theme = next;
-                    }
-                    if let Err(error) = sync_kitty(&config.join("kitty/kitty.conf"), &path, theme) {
-                        warn!(%error, "could not synchronize Kitty appearance");
-                    }
-                }
-            });
-        if let Err(error) = worker {
-            warn!(%error, "could not start application theming");
-            return None;
-        }
-        let service = Self(sender);
-        service.apply(document);
-        Some(service)
+        let search_path = std::env::var_os("PATH").unwrap_or_default();
+        Some(Self {
+            config,
+            search_path,
+        })
     }
 
-    pub(super) fn apply(&self, document: &Map<String, Value>) {
-        if let Err(error) = self.0.send(Theme::from_document(document)) {
-            warn!(%error, "application theming worker is unavailable");
+    pub(super) fn apply(&self, theme: Theme) {
+        if let Err(error) = sync_kitty(&self.config.join("kitty/kitty.conf"), &self.search_path, theme)
+        {
+            warn!(%error, "could not synchronize Kitty appearance");
         }
     }
 }
 
 #[derive(Clone, Copy)]
-struct Theme {
+pub(super) struct Theme {
     enabled: bool,
     opacity: f64,
 }
 
 impl Theme {
-    fn from_document(document: &Map<String, Value>) -> Self {
+    pub(super) fn from_document(document: &Map<String, Value>) -> Self {
         let appearance = document.get("appearance").unwrap_or(&Value::Null);
         Self {
             enabled: appearance["applicationThemingEnabled"]

@@ -16,7 +16,7 @@ use smithay::backend::renderer::Bind;
 use smithay::backend::renderer::gles::GlesRenderer;
 use smithay::backend::renderer::utils::on_commit_buffer_handler;
 use smithay::backend::renderer::utils::{
-    CommitCounter, RendererSurfaceStateUserData, with_renderer_surface_state,
+    RendererSurfaceStateUserData, with_renderer_surface_state,
 };
 use smithay::backend::renderer::{ImportDma, Renderer};
 use smithay::backend::session::libseat::LibSeatSession;
@@ -108,7 +108,7 @@ use tracing::{error, info, warn};
 use super::PendingWindowEvent;
 use super::RuntimeState;
 use super::flutter_runtime::{
-    BufferDamage, ExternalTextureFrame, ShmSnapshotPool, ShmTextureFrame,
+    BufferDamage, ExternalTextureFrame, ShmSnapshotPool,
 };
 use super::frame_scheduler::FrameTick;
 use super::local_windows::{LocalFlutterWindows, LocalWindowError};
@@ -221,6 +221,8 @@ mod session_apps;
 mod shortcuts_inhibit;
 #[path = "wayland_frontend/window_management.rs"]
 mod window_management;
+#[path = "wayland_frontend/surface_table.rs"]
+mod surface_table;
 #[path = "wayland_frontend/window_outputs.rs"]
 mod window_outputs;
 #[path = "wayland_frontend/window_place.rs"]
@@ -258,7 +260,8 @@ use input_method::EditorEndpoint;
 use input_method::InputMethodManager;
 use managed_window::toplevel_has_state;
 use output_power::OutputPowerManager;
-use surface_snapshot::{rgba_payload_len, shm_cache_budget_for_atlas, snapshot_shm_buffer};
+use surface_snapshot::{shm_cache_budget_for_atlas, snapshot_shm_buffer};
+use surface_table::{FastRectHit, SurfaceTable};
 pub(crate) use text_input::SoftwareKeyboardState;
 use text_input::{SeatFocusKind, TextInputManager};
 pub(crate) use shell_drop::{
@@ -524,16 +527,14 @@ pub(super) struct WaylandFrontend {
     /// A client destroyed a dma-buf since the Flutter renderer last dropped
     /// bindings of gone dma-bufs.
     dmabuf_bindings_dirty: bool,
-    /// Surfaces with an attached buffer. Destroying a released buffer
-    /// keeps its contents (wl_surface.attach), so only a null attach or
-    /// the surface's destruction removes an entry.
-    buffered_surfaces: HashSet<ObjectId>,
-    surface_shm_frames: HashMap<ObjectId, ShmTextureFrame>,
+    /// Unified per-surface metadata table (buffer presence, SHM snapshots,
+    /// pending commits, revisions, damage commits, stable IDs, input root IDs,
+    /// hidden frame throttling, and flat hit-test cache).
+    surfaces: SurfaceTable,
     shm_snapshot_pool: Arc<ShmSnapshotPool>,
     shm_snapshot_bytes: usize,
     shm_snapshot_budget_bytes: usize,
     next_shm_revision: u64,
-    pending_surface_commits: HashMap<ObjectId, SurfaceCommitKind>,
     committed_surfaces_scratch: Vec<WlSurface>,
     published_surface_ids_scratch: Vec<u64>,
     scene_windows_scratch: Vec<WindowDescription>,
@@ -548,10 +549,6 @@ pub(super) struct WaylandFrontend {
     window_membership_scratch: Vec<Window>,
     output_window_membership: OutputWindowMembership<ObjectId, Window>,
     pending_frame_callback_windows: HashSet<ObjectId>,
-    /// When each window or layer surface the composer hides was last given
-    /// its frame callbacks, by root surface: it gets them once per
-    /// `HIDDEN_FRAME_INTERVAL`.
-    hidden_surface_frames: HashMap<ObjectId, Instant>,
     minimized_windows: minimized::MinimizedWindows,
     pending_layer_frame_callback_roots: HashSet<ObjectId>,
     /// Wallpapers (background layer surfaces) that asked for a frame while
@@ -561,13 +558,7 @@ pub(super) struct WaylandFrontend {
     parked_wallpaper_shown_cache: std::cell::Cell<Option<((u64, u64, u64, u64), bool)>>,
     pending_input_method_frame_callbacks: HashSet<ObjectId>,
     local_windows: LocalFlutterWindows,
-    pending_shm_snapshots: HashSet<ObjectId>,
-    surface_buffer_revisions: HashMap<ObjectId, u64>,
-    /// The commit of each surface's last built texture frame: the next
-    /// frame's buffer damage is counted from it.
-    surface_damage_commits: std::sync::Mutex<HashMap<ObjectId, CommitCounter>>,
     next_buffer_revision: u64,
-    surface_ids: HashMap<ObjectId, u64>,
     surfaces_by_id: HashMap<u64, WlSurface>,
     next_surface_id: u64,
     window_registry: WindowRegistry,
@@ -575,7 +566,6 @@ pub(super) struct WaylandFrontend {
     workspace_drop_preview: Option<window_management::WorkspaceDropPreview>,
     input_layout: Option<InputLayoutSnapshot>,
     shell_keyboard_focus: Option<KeyboardFocusTarget>,
-    input_root_ids: HashMap<ObjectId, u64>,
     input_visibility_known: bool,
     sampled_surface_ids: HashSet<u64>,
     client_input_route_cache: Option<ClientInputRoute>,

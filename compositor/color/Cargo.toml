@@ -6,9 +6,6 @@ license = "GPL-3.0-or-later"
 publish = false
 description = "Denial's output colour: colour spaces, HDR, lookup tables, gamma and plane colour"
 
-[features]
-flutter = []
-
 [dependencies]
 denial-core = { path = "../core" }
 drm-ffi = "=0.9.1"

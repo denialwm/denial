@@ -1044,17 +1044,9 @@ impl ScanoutBuffer {
         }
         let mut bytes = 0u64;
         for buffer in buffers {
-            for fd in buffer.handles() {
-                // SAFETY: DMA-BUF descriptors support seeking to their backing
-                // extent. No CPU mapping or pixel access is performed here.
-                let extent = unsafe { libc::lseek(fd.as_raw_fd(), 0, libc::SEEK_END) };
-                if extent <= 0 {
-                    return Err("cannot determine DMA-BUF backing extent".into());
-                }
-                bytes = bytes
-                    .checked_add(extent as u64)
-                    .ok_or("DMA-BUF backing byte count overflow")?;
-            }
+            bytes = bytes
+                .checked_add(dmabuf_backing_bytes(buffer)?)
+                .ok_or("DMA-BUF backing byte count overflow")?;
         }
         // Shared aux-plane FDs may be counted twice, a conservative reservation.
         Ok(bytes)
@@ -1065,6 +1057,22 @@ impl ScanoutBuffer {
             .as_ref()
             .map(|transfer| Arc::clone(&transfer.target))
     }
+}
+
+fn dmabuf_backing_bytes(buffer: &Dmabuf) -> Result<u64, Box<dyn Error>> {
+    let mut bytes = 0u64;
+    for fd in buffer.handles() {
+        // SAFETY: DMA-BUF descriptors support seeking to their backing
+        // extent. No CPU mapping or pixel access is performed here.
+        let extent = unsafe { libc::lseek(fd.as_raw_fd(), 0, libc::SEEK_END) };
+        if extent <= 0 {
+            return Err("cannot determine DMA-BUF backing extent".into());
+        }
+        bytes = bytes
+            .checked_add(extent as u64)
+            .ok_or("DMA-BUF backing byte count overflow")?;
+    }
+    Ok(bytes)
 }
 
 fn framebuffer_from_scanout_bo(
@@ -1255,6 +1263,10 @@ fn close_prime_handles(drm: &DrmDeviceFd, handles: &mut Vec<BufferHandle>) {
     }
 }
 
+struct OverlayAllocationPlan {
+    modifiers: Vec<Modifier>,
+}
+
 /// Native scanout storage for one physical Flutter raster target. Buffer
 /// indices are local to the output; Volition's stream ID disambiguates them.
 pub struct OutputSwapchain {
@@ -1272,10 +1284,14 @@ pub struct OutputSwapchain {
     /// Whether a desktop look was loaded when the pool was made, when only
     /// the look decided whether it has a scene target to copy.
     pub copies_for_look: Option<bool>,
+    /// Deferred AR24 overlay allocation parameters; consumed on first demand
+    /// when direct+overlay composition is actually needed on this output.
+    overlay_plan: Option<OverlayAllocationPlan>,
 }
 
 pub struct OutputSwapchains {
     pub outputs: Vec<OutputSwapchain>,
+    allocated_bytes: u64,
 }
 
 impl OutputSwapchains {
@@ -1454,7 +1470,7 @@ impl OutputSwapchains {
                 }
                 result => result,
             };
-            let (mut buffers, mut color, scene_target) = match allocated {
+            let (buffers, mut color, scene_target) = match allocated {
                 Ok(result) => result,
                 Err(error) if !used_destination_formats && allocator_guard.0.transfer.is_some() => {
                     let dest_formats = compatible_scanout_formats(
@@ -1517,6 +1533,10 @@ impl OutputSwapchains {
             // plane shows: the client below shows through it.
             // Only where the scene renders straight into the output buffers,
             // as the overlay buffers are rendered the same way.
+            // Defer DMA-BUF allocation until the output actually sees a
+            // direct+overlay candidate so outputs that never use direct+overlay
+            // save tens of MiB of DMA-BUF memory.
+            let mut overlay_plan = None;
             if denial_core::environment::planes() == denial_core::environment::Planes::On
                 && buffers.iter().all(|buffer| buffer.scene_transfer.is_none())
             {
@@ -1537,39 +1557,14 @@ impl OutputSwapchains {
                     })
                     .find(|modifiers| !modifiers.is_empty())
                     .unwrap_or_default();
-                let overlays = (!modifiers.is_empty())
-                    .then(|| {
-                        buffers
-                            .iter()
-                            .map(|_| {
-                                OverlayBuffer::allocate(
-                                    &mut allocator_guard.0.allocator,
-                                    &allocator_guard.0.drm_fd,
-                                    allocator_guard.0.cross_device,
-                                    plan.target_size,
-                                    &modifiers,
-                                )
-                            })
-                            .collect::<Result<Vec<_>, _>>()
-                    })
-                    .transpose();
-                match overlays {
-                    Ok(Some(overlays)) => {
-                        info!(
-                            output = %scanout.output.name,
-                            modifier = ?overlays.first().map(|overlay| overlay.dmabuf.format().modifier),
-                            "allocated transparent overlay buffers"
-                        );
-                        for (buffer, overlay) in buffers.iter_mut().zip(overlays) {
-                            buffer.overlay = Some(overlay);
-                        }
-                    }
-                    Ok(None) => {
-                        info!(output = %scanout.output.name, "no overlay plane takes AR24: no overlay buffers")
-                    }
-                    Err(error) => {
-                        warn!(output = %scanout.output.name, %error, "could not allocate overlay buffers")
-                    }
+                if modifiers.is_empty() {
+                    info!(output = %scanout.output.name, "no overlay plane takes AR24: no overlay buffers");
+                } else {
+                    tracing::debug!(
+                        output = %scanout.output.name,
+                        "deferred transparent overlay buffer allocation until first direct+overlay frame"
+                    );
+                    overlay_plan = Some(OverlayAllocationPlan { modifiers });
                 }
             }
             let actual_bytes = buffers.iter().try_fold(0u64, |bytes, buffer| {
@@ -1595,11 +1590,92 @@ impl OutputSwapchains {
                 copies_for_look,
                 color,
                 plane_color,
+                overlay_plan,
             });
         }
         denial_color::output_color::set_hdr_displays(hdr_displays);
         denial_color::output_color::set_displays(displays);
-        Ok(Self { outputs })
+        Ok(Self {
+            outputs,
+            allocated_bytes,
+        })
+    }
+
+    /// Lazily allocates the transparent overlay buffers for `output` on first
+    /// demand. Returns the overlay DMA-BUFs (aligned 1:1 with `buffers`) when
+    /// freshly allocated, or `None` when unsupported, already attempted, or
+    /// allocation failed.
+    pub fn ensure_overlays(
+        &mut self,
+        output: OutputId,
+        allocator: &mut ScanoutAllocator,
+        output_name: &str,
+    ) -> Option<Vec<&Dmabuf>> {
+        let pool_index = self.outputs.iter().position(|pool| pool.output_id == output)?;
+        let plan = self.outputs[pool_index].overlay_plan.take()?;
+        let size = self.outputs[pool_index].size;
+        let count = self.outputs[pool_index].buffers.len();
+        let overlays = (0..count)
+            .map(|_| {
+                OverlayBuffer::allocate(
+                    &mut allocator.allocator,
+                    &allocator.drm_fd,
+                    allocator.cross_device,
+                    size,
+                    &plan.modifiers,
+                )
+            })
+            .collect::<Result<Vec<_>, _>>();
+        let overlays = match overlays {
+            Ok(overlays) => overlays,
+            Err(error) => {
+                warn!(output = output_name, %error, "could not lazily allocate overlay buffers");
+                return None;
+            }
+        };
+        let overlay_bytes = overlays.iter().try_fold(0u64, |bytes, overlay| {
+            let extent = dmabuf_backing_bytes(&overlay.dmabuf)?;
+            bytes
+                .checked_add(extent)
+                .ok_or_else(|| -> Box<dyn Error> { "overlay backing byte count overflow".into() })
+        });
+        let overlay_bytes = match overlay_bytes {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                warn!(output = output_name, %error, "could not measure lazy overlay buffers");
+                return None;
+            }
+        };
+        let Some(total_bytes) = self.allocated_bytes.checked_add(overlay_bytes) else {
+            warn!(output = output_name, "lazy overlay allocation overflowed scanout byte budget");
+            return None;
+        };
+        if total_bytes > MAX_SCANOUT_POOL_BYTES {
+            warn!(
+                output = output_name,
+                total_bytes,
+                limit = MAX_SCANOUT_POOL_BYTES,
+                "lazy overlay allocation exceeds scanout pool memory budget"
+            );
+            return None;
+        }
+        self.allocated_bytes = total_bytes;
+        info!(
+            output = output_name,
+            modifier = ?overlays.first().map(|overlay| overlay.dmabuf.format().modifier),
+            overlay_bytes,
+            "lazily allocated transparent overlay buffers"
+        );
+        let pool = &mut self.outputs[pool_index];
+        for (buffer, overlay) in pool.buffers.iter_mut().zip(overlays) {
+            buffer.overlay = Some(overlay);
+        }
+        Some(
+            pool.buffers
+                .iter()
+                .filter_map(ScanoutBuffer::overlay_dmabuf)
+                .collect(),
+        )
     }
 
     pub fn for_output(&self, output: OutputId) -> Option<&OutputSwapchain> {

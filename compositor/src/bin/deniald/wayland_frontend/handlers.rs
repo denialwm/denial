@@ -1299,7 +1299,7 @@ impl CompositorHandler for RuntimeState {
             let frontend = self.frontend();
             (
                 buffer_update.as_ref().is_some_and(Option::is_some)
-                    && !frontend.buffered_surfaces.contains(&surface.id()),
+                    && !frontend.surfaces.has_buffer(&surface.id()),
                 buffer_update.as_ref().is_some_and(Option::is_some),
                 buffer_update.as_ref().is_some_and(Option::is_none),
             )
@@ -1311,14 +1311,14 @@ impl CompositorHandler for RuntimeState {
             let frontend = self.frontend_mut();
             if let Some(buffer) = buffer {
                 if get_dmabuf(&buffer).is_ok() {
-                    frontend.pending_shm_snapshots.remove(&surface.id());
+                    frontend.surfaces.clear_pending_shm_snapshot(&surface.id());
                 } else {
-                    frontend.pending_shm_snapshots.insert(surface.id());
+                    frontend.surfaces.mark_pending_shm_snapshot(surface.id());
                 }
-                frontend.buffered_surfaces.insert(surface.id());
+                frontend.surfaces.set_has_buffer(surface.id(), true);
             } else {
-                frontend.buffered_surfaces.remove(&surface.id());
-                frontend.pending_shm_snapshots.remove(&surface.id());
+                frontend.surfaces.set_has_buffer(surface.id(), false);
+                frontend.surfaces.clear_pending_shm_snapshot(&surface.id());
             }
         }
         let attached_release = crate::client_release::take_attached(surface);
@@ -1327,6 +1327,7 @@ impl CompositorHandler for RuntimeState {
             crate::client_release::replace_acquire(surface);
         }
         on_commit_buffer_handler::<Self>(surface);
+        self.frontend_mut().refresh_surface_fast_rect_hit(surface);
         if buffer_attached || buffer_removed {
             crate::client_release::replace(surface, attached_release);
         }
@@ -1463,7 +1464,7 @@ impl CompositorHandler for RuntimeState {
                     // After reconciliation: hints sent with the first buffer
                     // still decide whether the window tiles.
                     let shown =
-                        !buffer_removed && frontend.buffered_surfaces.contains(&tree_root.id());
+                        !buffer_removed && frontend.surfaces.has_buffer(&tree_root.id());
                     if let Some(record) =
                         frontend.ensure_window_record_for_surface(&tree_root.id())
                     {

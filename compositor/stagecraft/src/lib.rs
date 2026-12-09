@@ -232,8 +232,8 @@ const FRAME_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 const CLIENT_IMPORT_IDLE_SUBMITS: u64 = 64;
 
 /// One version of a slice's storage.
-struct Slice {
-    image: Arc<Image>,
+struct Slice<I = Image> {
+    image: Arc<I>,
     /// The engine still references this version.
     engine_ref: bool,
     /// The last submission that sampled it.
@@ -1389,12 +1389,19 @@ impl SceneComposer {
         }
     }
 
-    /// Releases what finished submissions held and destroys slice versions
-    /// nothing uses any more. Raster thread, raster context current.
-    pub fn reap(&self, gl: &crate::GlApi, display: &crate::EGLDisplayHandle) {
-        self.reap_conversions(gl, display);
+    /// Releases finished Vulkan submissions, returns unused slice versions to
+    /// the slice pool, and prunes idle client and SHM imports. Needs no GL/EGL
+    /// context and may be called on any frame path.
+    pub fn reap_vulkan(&self) {
         let dropped = std::mem::take(&mut *lock(&self.dropped));
-        let mut state = lock(&self.state);
+        let retired = {
+            let mut state = lock(&self.state);
+            Self::reap_vulkan_locked(&mut state, dropped)
+        };
+        self.pool_retired_slices(retired);
+    }
+
+    fn reap_vulkan_locked(state: &mut State, dropped: Vec<SliceKey>) -> Vec<Arc<Image>> {
         let mut completed = state.completed;
         for frame in &mut state.frames {
             if frame.idle() {
@@ -1402,47 +1409,52 @@ impl SceneComposer {
             }
         }
         state.completed = completed;
-        for key in dropped {
-            if let Some(slice) = state.slices.get_mut(&key.allocation) {
-                slice.engine_ref = false;
-            }
-        }
-        let mut retired = std::mem::take(&mut state.reap_retired);
-        retired.clear();
-        {
-            let s = &*state;
-            let staged_slices = s
-                .staged
-                .as_ref()
-                .map_or(&[][..], |(_, staged)| staged.slices.as_slice());
-            retired.extend(
-                s.slices
-                    .iter()
-                    .filter(|(allocation, slice)| {
-                        !slice.engine_ref
-                            && slice.last_serial <= completed
-                            && !staged_slices.iter().any(|key| key.allocation == **allocation)
-                    })
-                    .map(|(allocation, _)| *allocation),
-            );
-        }
+        let mut scratch = std::mem::take(&mut state.reap_retired);
+        let staged_slices = state
+            .staged
+            .as_ref()
+            .map_or(&[][..], |(_, staged)| staged.slices.as_slice());
+        let retired = retire_slices(
+            &mut state.slices,
+            dropped,
+            staged_slices,
+            completed,
+            &mut scratch,
+        );
+        state.reap_retired = scratch;
         let serial = state.serial;
-        for allocation in retired.drain(..) {
-            let Some(slice) = state.slices.remove(&allocation) else {
-                continue;
-            };
+        state.clients.retain(|weak, import| {
+            !weak.is_gone() && serial.saturating_sub(import.last_serial) < CLIENT_IMPORT_IDLE_SUBMITS
+        });
+        state.uploads.retain(|_, import| {
+            serial.saturating_sub(import.last_serial) < CLIENT_IMPORT_IDLE_SUBMITS
+        });
+        retired
+    }
+
+    fn pool_retired_slices(&self, retired: Vec<Arc<Image>>) {
+        // Runs outside `self.state`: `slice_pool` must never be acquired while
+        // holding `self.state` (it may spawn/join its janitor or destroy
+        // evicted Vulkan images).
+        for image in retired {
             // A Vulkan-written version nothing else holds goes to the pool.
-            if let Ok(image) = Arc::try_unwrap(slice.image) {
+            if let Ok(image) = Arc::try_unwrap(image) {
                 self.slice_pool.put(image);
             }
         }
-        state.reap_retired = retired;
-        state.clients.retain(|weak, import| {
-            !weak.is_gone() && serial - import.last_serial < CLIENT_IMPORT_IDLE_SUBMITS
-        });
-        state
-            .uploads
-            .retain(|_, import| serial - import.last_serial < CLIENT_IMPORT_IDLE_SUBMITS);
+    }
+
+    /// Destroys retired GLES client-conversion targets whose Vulkan images are
+    /// no longer held by any frame. Raster thread, raster context current.
+    pub fn reap_gles(&self, gl: &crate::GlApi, display: &crate::EGLDisplayHandle) {
+        self.reap_conversions(gl, display);
+    }
+
+    /// Releases what finished submissions held and destroys slice versions
+    /// nothing uses any more. Raster thread, raster context current.
+    pub fn reap(&self, gl: &crate::GlApi, display: &crate::EGLDisplayHandle) {
+        self.reap_vulkan();
+        self.reap_gles(gl, display);
     }
 
     /// Drops a texture's SHM image once its source is gone; frames that
@@ -1696,25 +1708,41 @@ impl SceneComposer {
         if width == 0 || height == 0 || width > 16384 || height > 16384 {
             return None;
         }
+        // Reclaim slices the engine dropped and the GPU finished before
+        // checking the pool so rewrites immediately reuse them.
+        self.reap_vulkan();
         // The engine renders into storage at least its size. A pooled image
         // a little larger serves: slices change size as the shell moves
         // (recents cards, the overview).
         let pooled = self.slice_pool.take(width, height);
-        {
+        let max_target = {
             let mut state = lock(&self.state);
             state.tally.slices_pooled += u64::from(pooled.is_some());
             state.tally.slices_allocated += u64::from(pooled.is_none());
-        }
+            if pooled.is_none() {
+                state
+                    .targets
+                    .values()
+                    .fold((0u32, 0u32), |(max_w, max_h), target| {
+                        (max_w.max(target.size.0), max_h.max(target.size.1))
+                    })
+            } else {
+                (0, 0)
+            }
+        };
         // A pooled image's contents are discarded: the engine clears every
         // slice it renders, from UNDEFINED.
         let image = if let Some(image) = pooled {
             image
         } else {
             // A miss gets storage a step larger, so a growing slice reuses
-            // it for the next frames instead of allocating each one.
+            // it for the next frames instead of allocating each one, capped at
+            // the output target's 64-pixel-aligned extent so full-viewport
+            // slices do not overshoot into the next ladder rung.
+            let (cap_w, cap_h) = slice_target_cap(width, height, max_target);
             self.gpu
                 .slice_image(
-                    (slice_step(width), slice_step(height)),
+                    (slice_extent(width, cap_w), slice_extent(height, cap_h)),
                     ash::vk::ImageUsageFlags::COLOR_ATTACHMENT
                         | ash::vk::ImageUsageFlags::INPUT_ATTACHMENT
                         | ash::vk::ImageUsageFlags::SAMPLED
@@ -1880,6 +1908,8 @@ impl SceneComposer {
                         &staged.shown_textures,
                         &staged.hidden_textures,
                     );
+                    drop(state);
+                    self.reap_vulkan();
                     return Ok(SubmitOutcome::Unchanged);
                 }
             }
@@ -1917,6 +1947,8 @@ impl SceneComposer {
             // unwaited: this submission followed them.
             self.conversions_waited();
         }
+        drop(state);
+        self.reap_vulkan();
         result.map(SubmitOutcome::Submitted)
     }
 
@@ -3390,14 +3422,79 @@ fn isolated_dirty_box(
 }
 
 /// Storage for a slice extent the pool cannot serve: the next step of a
-/// ladder of multiples of 64 about a fifth apart (…, 1408, 1728, 2112, 2560,
-/// 3072, …), at most 16384.
+/// ladder of multiples of 64 about a fifth apart (..., 1408, 1728, 2112, 2560,
+/// 3072, ...), at most 16384.
 fn slice_step(extent: u32) -> u32 {
     let mut step: u32 = 64;
     while step < extent {
         step = (step + step / 5).div_ceil(64) * 64;
     }
     step.min(16384)
+}
+
+/// Output target cap `(cap_w, cap_h)` for a fresh slice of `(width, height)`
+/// given the largest imported target `(max_w, max_h)`. Matches rotated
+/// full-viewport slices `(max_h, max_w)` as well as upright `(max_w, max_h)`.
+fn slice_target_cap(width: u32, height: u32, max_target: (u32, u32)) -> (u32, u32) {
+    if width <= max_target.0 && height <= max_target.1 {
+        max_target
+    } else if width <= max_target.1 && height <= max_target.0 {
+        (max_target.1, max_target.0)
+    } else {
+        max_target
+    }
+}
+
+/// Storage for a slice extent the pool cannot serve: steps up the `slice_step`
+/// ladder for growing slices, capped at `target_extent.next_multiple_of(64)`
+/// when `extent <= target_extent` so full-viewport slices do not overshoot the
+/// display into the next ladder rung.
+fn slice_extent(extent: u32, target_extent: u32) -> u32 {
+    let stepped = slice_step(extent);
+    if target_extent > 0 && extent <= target_extent {
+        let cap = target_extent.min(16384).next_multiple_of(64);
+        stepped.min(cap)
+    } else {
+        stepped
+    }
+}
+
+/// Marks `dropped` slices as no longer referenced by the engine and removes
+/// every finished, unreferenced, unstaged slice with no external `Arc` holders
+/// so the caller can return its storage to `SlicePool` after dropping `state`.
+fn retire_slices<I>(
+    slices: &mut HashMap<u64, Slice<I>>,
+    dropped: Vec<SliceKey>,
+    staged_slices: &[SliceKey],
+    completed: u64,
+    scratch: &mut Vec<u64>,
+) -> Vec<Arc<I>> {
+    for key in dropped {
+        if let Some(slice) = slices.get_mut(&key.allocation) {
+            slice.engine_ref = false;
+        }
+    }
+    scratch.clear();
+    scratch.extend(
+        slices
+            .iter()
+            .filter(|(allocation, slice)| {
+                !slice.engine_ref
+                    && slice.last_serial <= completed
+                    && !staged_slices
+                        .iter()
+                        .any(|key| key.allocation == **allocation)
+                    && Arc::strong_count(&slice.image) == 1
+            })
+            .map(|(allocation, _)| *allocation),
+    );
+    let mut retired = Vec::with_capacity(scratch.len());
+    for allocation in scratch.drain(..) {
+        if let Some(slice) = slices.remove(&allocation) {
+            retired.push(slice.image);
+        }
+    }
+    retired
 }
 
 /// Sentinel fingerprint marking a damaged sub-region of a cached superset frost
@@ -3906,15 +4003,21 @@ impl SceneComposer {
         frame: &crate::ShmTextureFrame,
     ) -> Result<Arc<Image>, Decline> {
         let size = (frame.width(), frame.height());
+        let format = frame.format();
         if state
             .uploads
             .get(&texture_id)
-            .is_none_or(|import| import.image.size != size)
+            .is_none_or(|import| {
+                import.image.size != size || !import.image.matches_shm_format(format)
+            })
         {
-            let image = self.gpu.upload_image(size).map_err(|error| {
-                tracing::warn!(%error, "SHM client stays on GLES composition");
-                "SHM image"
-            })?;
+            let image = self
+                .gpu
+                .upload_image_with_format(size, format)
+                .map_err(|error| {
+                    tracing::warn!(%error, "SHM client stays on GLES composition");
+                    "SHM image"
+                })?;
             state.uploads.insert(
                 texture_id,
                 ShmImport {

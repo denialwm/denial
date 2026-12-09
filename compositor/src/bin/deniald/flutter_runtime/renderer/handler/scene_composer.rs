@@ -416,6 +416,14 @@ impl FlutterGlHandler {
         }
     }
 
+    /// Releases finished Vulkan composer work and returns unused slice storage
+    /// to the pool. Needs no GL/EGL context.
+    pub(super) fn composer_reap_vulkan(&self) {
+        if let Some(composer) = &self.scene_composer {
+            composer.reap_vulkan();
+        }
+    }
+
     /// The staged scene for this view's root present, if the composer
     /// draws it.
     pub(super) fn composer_take_staged(&self, view_id: i64) -> Option<Staged> {

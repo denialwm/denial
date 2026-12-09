@@ -7,10 +7,11 @@ publish = false
 description = "Denial's process plumbing: D-Bus connections, CPU scheduling and event-loop wakes"
 
 [features]
-flutter = []
 xwayland = []
 
 [dependencies]
+async-channel = "=2.5.0"
+async-executor = "=1.14.0"
 async-io = "=2.6.0"
 calloop = "0.14"
 denial-core = { path = "../core", features = ["control"] }

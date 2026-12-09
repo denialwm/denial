@@ -550,15 +550,15 @@ impl SystemControlEventSender {
 pub struct SystemControls {
     audio_commands: SyncSender<AudioCommand>,
     brightness_commands: SyncSender<BrightnessCommand>,
-    session_commands: SyncSender<SessionCommand>,
+    session_commands: async_channel::Sender<SessionCommand>,
     suspend_mode: Mutex<Option<crate::idle_policy::SuspendMode>>,
     events: Receiver<SystemControlEvent>,
     events_pending: Arc<AtomicBool>,
     audio_worker: Option<JoinHandle<()>>,
     brightness_worker: Option<JoinHandle<()>>,
-    session_worker: Option<JoinHandle<()>>,
+    session_worker: Option<denial_platform::services::Task<()>>,
     sleep_monitor: Arc<SleepMonitorShared>,
-    sleep_monitor_worker: Option<JoinHandle<()>>,
+    sleep_monitor_worker: Option<denial_platform::services::Task<()>>,
 }
 
 impl SystemControls {
@@ -592,13 +592,9 @@ impl SystemControls {
             }
         };
 
-        let (session_commands, session_rx) = mpsc::sync_channel(4);
-        let session_worker = match thread::Builder::new()
-            .name("denial-session-power".into())
-            .spawn(move || {
-                denial_platform::cpu_scheduling::normalize_current_worker("session power");
-                run_session_worker(session_rx);
-            }) {
+        let (session_commands, session_rx) = async_channel::bounded(4);
+        let session_worker = match denial_platform::services::spawn(run_session_worker(session_rx))
+        {
             Ok(worker) => worker,
             Err(error) => {
                 let _ = audio_commands.send(AudioCommand::Stop);
@@ -611,20 +607,16 @@ impl SystemControls {
 
         let sleep_monitor_worker = {
             let monitor = Arc::clone(&sleep_monitor);
-            match thread::Builder::new()
-                .name("denial-sleep-monitor".into())
-                .spawn(move || {
-                    denial_platform::cpu_scheduling::normalize_current_worker("sleep monitor");
-                    run_sleep_monitor(monitor);
-                }) {
+            match denial_platform::services::spawn(run_sleep_monitor(monitor)) {
                 Ok(worker) => worker,
                 Err(error) => {
                     let _ = audio_commands.send(AudioCommand::Stop);
                     let _ = brightness_commands.send(BrightnessCommand::Stop);
-                    let _ = session_commands.send(SessionCommand::Stop);
+                    let _ = session_commands.try_send(SessionCommand::Stop);
+                    session_commands.close();
                     let _ = audio_worker.join();
                     let _ = brightness_worker.join();
-                    let _ = session_worker.join();
+                    async_io::block_on(session_worker.cancel());
                     return Err(error);
                 }
             }
@@ -815,7 +807,8 @@ impl Drop for SystemControls {
         self.sleep_monitor.request_stop();
         let _ = self.audio_commands.send(AudioCommand::Stop);
         let _ = self.brightness_commands.send(BrightnessCommand::Stop);
-        let _ = self.session_commands.send(SessionCommand::Stop);
+        let _ = self.session_commands.try_send(SessionCommand::Stop);
+        self.session_commands.close();
         if self
             .audio_worker
             .take()
@@ -830,21 +823,11 @@ impl Drop for SystemControls {
         {
             warn!("native brightness worker panicked during shutdown");
         }
-        {
-            if self
-                .session_worker
-                .take()
-                .is_some_and(|worker| worker.join().is_err())
-            {
-                warn!("native session power worker panicked during shutdown");
-            }
-            if self
-                .sleep_monitor_worker
-                .take()
-                .is_some_and(|worker| worker.join().is_err())
-            {
-                warn!("native sleep monitor worker panicked during shutdown");
-            }
+        if let Some(worker) = self.session_worker.take() {
+            async_io::block_on(worker);
+        }
+        if let Some(worker) = self.sleep_monitor_worker.take() {
+            async_io::block_on(worker.cancel());
         }
     }
 }

@@ -1711,6 +1711,9 @@ pub struct Image {
     /// Present when this image is borrowed zero-copy from Impeller's Vulkan
     /// context on the same device.
     borrowed_release: Option<BorrowedRelease>,
+    /// Last `ShmTextureFrame::revision` submitted into this upload image; used
+    /// to verify continuity before recording partial-rect `cmd_copy_buffer_to_image`.
+    pub(super) last_shm_revision: AtomicU64,
 }
 
 impl Image {
@@ -1736,7 +1739,15 @@ impl Image {
             opaque: false,
             ycbcr: None,
             borrowed_release: None,
+            last_shm_revision: AtomicU64::new(0),
         }
+    }
+
+    /// Whether this upload image's Vulkan format and alpha swizzle match
+    /// `format` for a direct zero-swizzle SHM upload.
+    pub(super) fn matches_shm_format(&self, format: crate::client_buffer::ShmPixelFormat) -> bool {
+        let (vk_format, opaque) = shm_vk_format(format);
+        self.format == vk_format && self.opaque == opaque
     }
 
     /// The bytes its allocation takes in the allocator's blocks; zero for
@@ -2176,11 +2187,25 @@ impl Gpu {
         usage: vk::ImageUsageFlags,
         own_memory: bool,
     ) -> Result<Image> {
+        self.allocate_private_with_format(kind, size, levels, usage, own_memory, FROST_FORMAT, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn allocate_private_with_format(
+        &self,
+        kind: &'static str,
+        size: (u32, u32),
+        levels: u32,
+        usage: vk::ImageUsageFlags,
+        own_memory: bool,
+        format: vk::Format,
+        opaque_alpha: bool,
+    ) -> Result<Image> {
         let gpu = &self.0;
         let d = &gpu.device;
         let create = vk::ImageCreateInfo::default()
             .image_type(vk::ImageType::TYPE_2D)
-            .format(FROST_FORMAT)
+            .format(format)
             .extent(vk::Extent3D {
                 width: size.0,
                 height: size.1,
@@ -2199,10 +2224,16 @@ impl Gpu {
         let mut private = Image::new_blank(
             gpu,
             image,
-            FROST_FORMAT,
+            format,
             size,
             vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
         );
+        private.opaque = opaque_alpha;
+        let alpha_swizzle = if opaque_alpha {
+            vk::ComponentSwizzle::ONE
+        } else {
+            vk::ComponentSwizzle::IDENTITY
+        };
         // SAFETY: queries and allocation on the live device.
         unsafe {
             let requirements = d.get_image_memory_requirements(image);
@@ -2231,7 +2262,13 @@ impl Gpu {
                     &vk::ImageViewCreateInfo::default()
                         .image(image)
                         .view_type(vk::ImageViewType::TYPE_2D)
-                        .format(FROST_FORMAT)
+                        .format(format)
+                        .components(vk::ComponentMapping {
+                            r: vk::ComponentSwizzle::IDENTITY,
+                            g: vk::ComponentSwizzle::IDENTITY,
+                            b: vk::ComponentSwizzle::IDENTITY,
+                            a: alpha_swizzle,
+                        })
                         .subresource_range(level_range(levels - 1, 1)),
                     None,
                 )
@@ -2291,16 +2328,34 @@ impl Gpu {
     /// A private RGBA8 image SHM client pixels are copied into, sampled in
     /// `SHADER_READ_ONLY_OPTIMAL`. Its contents are undefined until the first
     /// upload.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn upload_image(&self, size: (u32, u32)) -> Result<Arc<Image>> {
+        self.upload_image_with_format(size, crate::client_buffer::ShmPixelFormat::Rgba8)
+    }
+
+    /// A private SHM upload image matching `format`'s native Vulkan format
+    /// (`VK_FORMAT_B8G8R8A8_UNORM` for `Bgra8`/`Bgrx8`, `VK_FORMAT_R8G8B8A8_UNORM`
+    /// for `Rgba8`/`Rgbx8`) and alpha swizzle (`ComponentSwizzle::ONE` for
+    /// opaque `Bgrx8`/`Rgbx8`), so SHM uploads require no CPU swizzle or
+    /// alpha-fill loop.
+    pub(super) fn upload_image_with_format(
+        &self,
+        size: (u32, u32),
+        format: crate::client_buffer::ShmPixelFormat,
+    ) -> Result<Arc<Image>> {
         let largest = self.0.max_image_2d;
         if size.0 > largest || size.1 > largest {
             return Err(format!("Stagecraft: SHM image above {largest} pixels").into());
         }
-        let mut image = self.private_image(
+        let (vk_format, opaque_alpha) = shm_vk_format(format);
+        let mut image = self.allocate_private_with_format(
             "wl_shm copy",
             size,
             1,
             vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST,
+            false,
+            vk_format,
+            opaque_alpha,
         )?;
         image.sampled_layout = vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL;
         Ok(Arc::new(image))
@@ -3212,6 +3267,25 @@ impl MappedBuffer {
     }
 }
 
+/// Maps a CPU-backed SHM format to its native Vulkan image format and whether
+/// the sampled image view forces alpha to 1.0 (`ComponentSwizzle::ONE`).
+fn shm_vk_format(format: crate::client_buffer::ShmPixelFormat) -> (vk::Format, bool) {
+    match format {
+        crate::client_buffer::ShmPixelFormat::Rgba8 => (vk::Format::R8G8B8A8_UNORM, false),
+        crate::client_buffer::ShmPixelFormat::Rgbx8 => (vk::Format::R8G8B8A8_UNORM, true),
+        crate::client_buffer::ShmPixelFormat::Bgra8 => (vk::Format::B8G8R8A8_UNORM, false),
+        crate::client_buffer::ShmPixelFormat::Bgrx8 => (vk::Format::B8G8R8A8_UNORM, true),
+    }
+}
+
+/// Planned copy regions inside `RecordScratch::upload_regions` for one SHM upload.
+struct UploadPlan {
+    regions: std::ops::Range<usize>,
+    /// True when the destination image preserves pixels outside `regions`
+    /// (`SHADER_READ_ONLY_OPTIMAL` -> `TRANSFER_DST_OPTIMAL`).
+    partial: bool,
+}
+
 /// Reusable per-frame scratch buffers for command recording, avoiding
 /// per-submission heap allocations.
 #[derive(Default)]
@@ -3219,7 +3293,8 @@ struct RecordScratch {
     acquire: Vec<vk::ImageMemoryBarrier2<'static>>,
     release: Vec<vk::ImageMemoryBarrier2<'static>>,
     repair_regions: Vec<vk::ImageCopy>,
-    copies: Vec<u64>,
+    upload_plans: Vec<UploadPlan>,
+    upload_regions: Vec<vk::BufferImageCopy>,
     look_copies: Vec<u64>,
     frost_done: Vec<bool>,
     written: Vec<[i32; 4]>,
@@ -3902,16 +3977,26 @@ impl Frame {
         };
         self.reserve(scene.records())?;
         // Each SHM upload and staged 3D look LUT, packed into staging in order.
-        self.scratch.copies.clear();
+        self.scratch.upload_plans.clear();
+        self.scratch.upload_regions.clear();
         self.scratch.look_copies.clear();
         let mut staged_bytes = 0u64;
         for upload in uploads {
-            let pixels = upload.frame.pixels();
-            if upload.image.size != (upload.frame.width(), upload.frame.height()) {
+            let (width, height) = upload.image.size;
+            if (width, height) != (upload.frame.width(), upload.frame.height()) {
                 return Err("Stagecraft: upload into an image of another size".into());
             }
-            self.scratch.copies.push(staged_bytes);
-            staged_bytes += pixels.len() as u64;
+            let plan = plan_shm_upload(
+                width,
+                height,
+                upload.fresh,
+                upload.image.last_shm_revision.load(Ordering::Acquire),
+                upload.frame.previous_revision(),
+                upload.frame.dirty_rects(),
+                &mut self.scratch.upload_regions,
+                &mut staged_bytes,
+            );
+            self.scratch.upload_plans.push(plan);
         }
         for look in look_uploads {
             // R16G16B16A16_SFLOAT texel block size is 8 bytes.
@@ -3920,10 +4005,20 @@ impl Frame {
             staged_bytes += (look.texels_f16.len() * 2) as u64;
         }
         self.reserve_staging(staged_bytes)?;
-        for (upload, &offset) in uploads.iter().zip(&self.scratch.copies) {
+        for (upload, plan) in uploads.iter().zip(&self.scratch.upload_plans) {
+            let direct = upload.image.matches_shm_format(upload.frame.format());
             // SAFETY: staging holds `staged_bytes`, and no pending work
             // reads it (the frame is idle).
-            unsafe { copy_records(self.staging.mapped, offset, upload.frame.pixels()) };
+            unsafe {
+                stage_shm_regions(
+                    self.staging.mapped,
+                    upload.frame.raw_pixels(),
+                    upload.frame.width(),
+                    upload.frame.format(),
+                    direct,
+                    &self.scratch.upload_regions[plan.regions.clone()],
+                );
+            }
         }
         for (look, &offset) in look_uploads.iter().zip(&self.scratch.look_copies) {
             // SAFETY: staging holds `staged_bytes`, `offset` is 8-byte aligned,
@@ -4186,7 +4281,8 @@ impl Frame {
                     command,
                     self.staging.buffer,
                     uploads,
-                    &self.scratch.copies,
+                    &self.scratch.upload_plans,
+                    &self.scratch.upload_regions,
                     look_uploads,
                     &self.scratch.look_copies,
                     &mut self.scratch.upload_barriers,
@@ -4302,6 +4398,12 @@ impl Frame {
             gpu.last_shell_queue_gen
                 .fetch_max(shell_gen, Ordering::Release);
         }
+        for upload in uploads {
+            upload
+                .image
+                .last_shm_revision
+                .store(upload.frame.revision, Ordering::Release);
+        }
         self.serial = serial;
         self.in_flight = true;
         // SAFETY: the signal operation was just submitted.
@@ -4384,6 +4486,147 @@ unsafe fn record_repair(
     }
 }
 
+/// Plan either partial-rect or full-image `vk::BufferImageCopy` entries for an
+/// SHM upload and advance `staged_bytes` by the exact packed staging payload.
+#[allow(clippy::too_many_arguments)]
+fn plan_shm_upload(
+    width: u32,
+    height: u32,
+    fresh: bool,
+    last_uploaded_revision: u64,
+    previous_revision: Option<u64>,
+    dirty_rects: Option<&[[u32; 4]]>,
+    regions: &mut Vec<vk::BufferImageCopy>,
+    staged_bytes: &mut u64,
+) -> UploadPlan {
+    let start = regions.len();
+    let can_partial = !fresh
+        && previous_revision.is_some_and(|prev| prev != 0 && prev == last_uploaded_revision);
+    if can_partial && let Some(rects) = dirty_rects {
+        for &[rx, ry, rw, rh] in rects {
+            let x0 = rx.min(width);
+            let y0 = ry.min(height);
+            let x1 = rx.saturating_add(rw).min(width);
+            let y1 = ry.saturating_add(rh).min(height);
+            let cw = x1 - x0;
+            let ch = y1 - y0;
+            if cw == 0 || ch == 0 {
+                continue;
+            }
+            *staged_bytes = staged_bytes.next_multiple_of(4);
+            regions.push(
+                vk::BufferImageCopy::default()
+                    .buffer_offset(*staged_bytes)
+                    .image_subresource(color_layers())
+                    .image_offset(vk::Offset3D {
+                        x: x0 as i32,
+                        y: y0 as i32,
+                        z: 0,
+                    })
+                    .image_extent(vk::Extent3D {
+                        width: cw,
+                        height: ch,
+                        depth: 1,
+                    }),
+            );
+            *staged_bytes += u64::from(cw) * u64::from(ch) * 4;
+        }
+        return UploadPlan {
+            regions: start..regions.len(),
+            partial: true,
+        };
+    }
+    *staged_bytes = staged_bytes.next_multiple_of(4);
+    regions.push(
+        vk::BufferImageCopy::default()
+            .buffer_offset(*staged_bytes)
+            .image_subresource(color_layers())
+            .image_extent(vk::Extent3D {
+                width,
+                height,
+                depth: 1,
+            }),
+    );
+    *staged_bytes += u64::from(width) * u64::from(height) * 4;
+    UploadPlan {
+        regions: start..regions.len(),
+        partial: false,
+    }
+}
+
+/// Copies the planned SHM regions into the mapped staging buffer.
+///
+/// When `direct` is true (the Vulkan image's format and alpha swizzle match
+/// `format`), pixels are copied directly without CPU swizzling or alpha fill.
+/// Otherwise (legacy `R8G8B8A8_UNORM` image), pixels are converted to RGBA8 on
+/// the fly into staging memory.
+///
+/// # Safety
+/// `staging` must be writable across every `region.buffer_offset..` extent in
+/// `regions`, and `raw` must hold tightly packed `frame_width * height * 4`
+/// bytes covering all `regions`.
+unsafe fn stage_shm_regions(
+    staging: *mut u8,
+    raw: &[u8],
+    frame_width: u32,
+    format: crate::client_buffer::ShmPixelFormat,
+    direct: bool,
+    regions: &[vk::BufferImageCopy],
+) {
+    let src_stride = frame_width as usize * 4;
+    for region in regions {
+        let rx = region.image_offset.x as usize;
+        let ry = region.image_offset.y as usize;
+        let rw = region.image_extent.width as usize;
+        let rh = region.image_extent.height as usize;
+        let row_bytes = rw * 4;
+        let dst_base = region.buffer_offset as usize;
+        if rx == 0 && rw == frame_width as usize {
+            let src_start = ry * src_stride;
+            let src_slice = &raw[src_start..src_start + rh * src_stride];
+            if direct {
+                // SAFETY: caller guarantees staging covers this range.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        src_slice.as_ptr(),
+                        staging.add(dst_base),
+                        src_slice.len(),
+                    );
+                }
+            } else {
+                // SAFETY: staging is exclusively owned by this idle frame and
+                // covers `src_slice.len()` bytes starting at `dst_base`.
+                let dst_slice = unsafe {
+                    std::slice::from_raw_parts_mut(staging.add(dst_base), src_slice.len())
+                };
+                crate::client_buffer::copy_shm_as_rgba8(src_slice, dst_slice, format);
+            }
+        } else {
+            for row in 0..rh {
+                let src_start = (ry + row) * src_stride + rx * 4;
+                let src_row = &raw[src_start..src_start + row_bytes];
+                let dst_offset = dst_base + row * row_bytes;
+                if direct {
+                    // SAFETY: caller guarantees staging covers this range.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            src_row.as_ptr(),
+                            staging.add(dst_offset),
+                            row_bytes,
+                        );
+                    }
+                } else {
+                    // SAFETY: staging is exclusively owned by this idle frame.
+                    let dst_row = unsafe {
+                        std::slice::from_raw_parts_mut(staging.add(dst_offset), row_bytes)
+                    };
+                    crate::client_buffer::copy_shm_as_rgba8(src_row, dst_row, format);
+                }
+            }
+        }
+    }
+}
+
 /// Copies staged SHM pixel buffers and newly allocated 3D look LUTs into their
 /// destination images and appends the `TRANSFER_DST_OPTIMAL ->
 /// SHADER_READ_ONLY_OPTIMAL` barriers to `post_copy` so the caller can merge
@@ -4391,29 +4634,38 @@ unsafe fn record_repair(
 ///
 /// # Safety
 /// Recording into `command` outside rendering; `staging` holds the bytes at
-/// each `copies` and `look_copies` offset and every destination image is
-/// retained.
+/// each `plans`/`regions` and `look_copies` offset and every destination image
+/// is retained.
 #[allow(clippy::too_many_arguments)]
 unsafe fn record_uploads(
     d: &ash::Device,
     command: vk::CommandBuffer,
     staging: vk::Buffer,
     uploads: &[Upload],
-    copies: &[u64],
+    plans: &[UploadPlan],
+    regions: &[vk::BufferImageCopy],
     look_uploads: &[LookUpload],
     look_copies: &[u64],
     to_copy: &mut Vec<vk::ImageMemoryBarrier2<'static>>,
     post_copy: &mut Vec<vk::ImageMemoryBarrier2<'static>>,
 ) {
     // Earlier submissions on this queue may still sample or write an SHM
-    // image: the copy waits for both. Every upload overwrites the whole image,
-    // so UNDEFINED discards old contents and transitions directly to
-    // TRANSFER_DST_OPTIMAL.
+    // image: the copy waits for both. Full uploads transition from UNDEFINED
+    // to discard old contents; partial-rect uploads preserve undamaged texels
+    // by transitioning from SHADER_READ_ONLY_OPTIMAL.
     to_copy.clear();
-    for upload in uploads {
+    for (upload, plan) in uploads.iter().zip(plans) {
+        if plan.regions.is_empty() {
+            continue;
+        }
+        let old_layout = if plan.partial {
+            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+        } else {
+            vk::ImageLayout::UNDEFINED
+        };
         let barrier = image_barrier(
             upload.image.image,
-            vk::ImageLayout::UNDEFINED,
+            old_layout,
             vk::ImageLayout::TRANSFER_DST_OPTIMAL,
         )
         .dst_stage_mask(vk::PipelineStageFlags2::COPY)
@@ -4443,21 +4695,17 @@ unsafe fn record_uploads(
     // SAFETY: upheld by caller.
     unsafe {
         image_barriers(d, command, to_copy.as_slice());
-        for (upload, &offset) in uploads.iter().zip(copies) {
-            let (width, height) = upload.image.size;
+        for (upload, plan) in uploads.iter().zip(plans) {
+            let copy_regions = &regions[plan.regions.clone()];
+            if copy_regions.is_empty() {
+                continue;
+            }
             d.cmd_copy_buffer_to_image(
                 command,
                 staging,
                 upload.image.image,
                 vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                &[vk::BufferImageCopy::default()
-                    .buffer_offset(offset)
-                    .image_subresource(color_layers())
-                    .image_extent(vk::Extent3D {
-                        width,
-                        height,
-                        depth: 1,
-                    })],
+                copy_regions,
             );
         }
         for (look, &offset) in look_uploads.iter().zip(look_copies) {
@@ -4477,7 +4725,10 @@ unsafe fn record_uploads(
             );
         }
     }
-    for upload in uploads {
+    for (upload, plan) in uploads.iter().zip(plans) {
+        if plan.regions.is_empty() {
+            continue;
+        }
         post_copy.push(
             image_barrier(
                 upload.image.image,
@@ -6590,5 +6841,124 @@ mod ycbcr_tests {
 
         assert_eq!(ycbcr_format(Fourcc::Argb8888), None);
         assert_ne!(shaders_spv_hash(), 0);
+    }
+
+    #[test]
+    fn shm_vk_format_preserves_native_bgra_and_opaque_alpha_swizzle() {
+        use crate::client_buffer::ShmPixelFormat;
+        assert_eq!(
+            shm_vk_format(ShmPixelFormat::Rgba8),
+            (vk::Format::R8G8B8A8_UNORM, false)
+        );
+        assert_eq!(
+            shm_vk_format(ShmPixelFormat::Rgbx8),
+            (vk::Format::R8G8B8A8_UNORM, true)
+        );
+        assert_eq!(
+            shm_vk_format(ShmPixelFormat::Bgra8),
+            (vk::Format::B8G8R8A8_UNORM, false)
+        );
+        assert_eq!(
+            shm_vk_format(ShmPixelFormat::Bgrx8),
+            (vk::Format::B8G8R8A8_UNORM, true)
+        );
+    }
+
+    #[test]
+    fn plan_and_stage_shm_partial_upload_packs_only_dirty_rects_and_falls_back_on_gap() {
+        use crate::client_buffer::ShmPixelFormat;
+
+        let mut regions = Vec::new();
+        let mut staged_bytes = 0u64;
+        // Fresh image always stages the entire 4x4 frame even with dirty_rects.
+        let full = plan_shm_upload(
+            4,
+            4,
+            true,
+            0,
+            Some(1),
+            Some(&[[1, 1, 2, 2]]),
+            &mut regions,
+            &mut staged_bytes,
+        );
+        assert!(!full.partial);
+        assert_eq!(full.regions, 0..1);
+        assert_eq!(staged_bytes, 4 * 4 * 4);
+
+        // Non-fresh with matching previous_revision packs only the 2x1 dirty rect.
+        regions.clear();
+        staged_bytes = 0;
+        let partial = plan_shm_upload(
+            4,
+            4,
+            false,
+            7,
+            Some(7),
+            Some(&[[1, 2, 2, 1]]),
+            &mut regions,
+            &mut staged_bytes,
+        );
+        assert!(partial.partial);
+        assert_eq!(partial.regions, 0..1);
+        assert_eq!(staged_bytes, 2 * 1 * 4);
+        assert_eq!(regions[0].image_offset, vk::Offset3D { x: 1, y: 2, z: 0 });
+        assert_eq!(
+            regions[0].image_extent,
+            vk::Extent3D {
+                width: 2,
+                height: 1,
+                depth: 1
+            }
+        );
+
+        // Verify direct zero-swizzle staging vs legacy RGBA8 conversion staging.
+        let mut raw = vec![0u8; 4 * 4 * 4];
+        // Pixel (1, 2) = BGRA [10, 20, 30, 0], Pixel (2, 2) = BGRA [40, 50, 60, 0]
+        raw[(2 * 4 + 1) * 4..(2 * 4 + 2) * 4].copy_from_slice(&[10, 20, 30, 0]);
+        raw[(2 * 4 + 2) * 4..(2 * 4 + 3) * 4].copy_from_slice(&[40, 50, 60, 0]);
+
+        let mut direct_staging = vec![0u8; staged_bytes as usize];
+        // SAFETY: `direct_staging` has exact length `staged_bytes`.
+        unsafe {
+            stage_shm_regions(
+                direct_staging.as_mut_ptr(),
+                &raw,
+                4,
+                ShmPixelFormat::Bgrx8,
+                true,
+                &regions,
+            );
+        }
+        assert_eq!(direct_staging, vec![10, 20, 30, 0, 40, 50, 60, 0]);
+
+        let mut fallback_staging = vec![0u8; staged_bytes as usize];
+        // SAFETY: `fallback_staging` has exact length `staged_bytes`.
+        unsafe {
+            stage_shm_regions(
+                fallback_staging.as_mut_ptr(),
+                &raw,
+                4,
+                ShmPixelFormat::Bgrx8,
+                false,
+                &regions,
+            );
+        }
+        assert_eq!(fallback_staging, vec![30, 20, 10, 255, 60, 50, 40, 255]);
+
+        // Missed intermediate revision forces full upload.
+        regions.clear();
+        staged_bytes = 0;
+        let gap = plan_shm_upload(
+            4,
+            4,
+            false,
+            6,
+            Some(7),
+            Some(&[[1, 2, 2, 1]]),
+            &mut regions,
+            &mut staged_bytes,
+        );
+        assert!(!gap.partial);
+        assert_eq!(staged_bytes, 4 * 4 * 4);
     }
 }
