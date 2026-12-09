@@ -18,15 +18,19 @@ class ReferenceShellMetrics {
   /// the keyboard's pill shares.
   static const double gesturePillCentre = 12.0;
 
-  /// The keyboard's suggestion strip, on top of the keys.
-  static const double oskSuggestionStripHeight = 64.0;
+  /// The keyboard's handle, its top edge: dragging it down closes the
+  /// keyboard. Nothing else on the keyboard moves it.
+  static const double oskHandleHeight = 20.0;
+
+  /// The keyboard's suggestion strip, under the handle, on top of the keys.
+  static const double oskSuggestionStripHeight = 52.0;
   static const double edgePanelKeysMaxHeight = 338.0;
 
   /// The row of shortcut keys a portrait keyboard can show above its keys,
   /// with the gap under it.
   static const double oskShortcutRowExtent = 52.0;
   static const double edgePanelMaxHeight =
-      edgePanelKeysMaxHeight + oskSuggestionStripHeight;
+      edgePanelKeysMaxHeight + oskHandleHeight + oskSuggestionStripHeight;
   static const double edgePanelOpenDistance = 86.0;
   static const double edgePanelDragDistance = edgePanelMaxHeight;
   static const double edgePanelScrollStripWidth = 32.0;
@@ -83,12 +87,12 @@ class ReferenceShellMetrics {
       return 0.0;
     }
     // The keys take 30% of the view, 40% of a landscape one; the shortcut
-    // row and the suggestion strip add to that.
+    // row, the suggestion strip and the handle add to that.
     final landscape = oskShortcutsAtSides(viewSize);
     final share = landscape ? 0.40 : 0.30;
     final keys = (viewSize.height * share).clamp(0.0, edgePanelKeysMaxHeight);
     final row = shortcuts && !landscape ? oskShortcutRowExtent : 0.0;
-    return (keys + row + oskSuggestionStripHeight)
+    return (keys + row + oskSuggestionStripHeight + oskHandleHeight)
         .clamp(0.0, viewSize.height)
         .toDouble();
   }

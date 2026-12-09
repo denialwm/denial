@@ -1096,8 +1096,8 @@ class _ShellOskPanelState extends State<ShellOskPanel> {
 }
 
 /// Takes the panel's touches in the gesture arena. A key types only once
-/// this recognizer owns its touch, so a sheet drag that wins first cancels
-/// the key instead of typing it.
+/// this recognizer owns its touch, so a gesture above the panel that wins
+/// first cancels the key instead of typing it.
 class _OskTouchRecognizer extends OneSequenceGestureRecognizer {
   _OskTouchRecognizer(this._panel) : super(debugOwner: _panel);
 

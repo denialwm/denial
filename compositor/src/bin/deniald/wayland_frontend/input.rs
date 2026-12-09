@@ -641,6 +641,15 @@ pub(crate) fn dispatch_shell_keyboard(
             }
         }
         super::super::wire::KeyboardCommand::Key { key, ctrl, phase } => {
+            if matches!(key.as_str(), "Return" | "Enter")
+                && !*ctrl
+                && matches!(phase, super::super::wire::KeyboardKeyPhase::Tap)
+                && !keyboard.modifier_state().alt
+                && state.frontend().shell_keyboard_editor_multiline()
+                && let Some(delivered) = state.frontend_mut().commit_shell_keyboard_text(None, "\n")
+            {
+                return delivered;
+            }
             let Some(stroke) = shell_named_key_stroke(state, &keyboard, key) else {
                 warn!(%key, "ignored unsupported shell keyboard key");
                 return false;

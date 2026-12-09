@@ -1189,6 +1189,18 @@ impl WaylandFrontend {
         })
     }
 
+    /// Whether the focused editor takes several lines. The shell keyboard's
+    /// Enter types a line break there, as an input method's does; elsewhere
+    /// it is the Enter key, which may submit.
+    pub(crate) fn shell_keyboard_editor_multiline(&self) -> bool {
+        self.text_input
+            .input_method_snapshot()
+            .is_some_and(|editor| {
+                zwp_text_input_v3::ContentHint::from_bits_truncate(editor.content_hint)
+                    .contains(zwp_text_input_v3::ContentHint::Multiline)
+            })
+    }
+
     pub(crate) fn software_keyboard_state(&self) -> SoftwareKeyboardState {
         SoftwareKeyboardState {
             input_method: self.input_method.serves_editor(),
