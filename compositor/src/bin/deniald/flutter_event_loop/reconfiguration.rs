@@ -266,6 +266,7 @@ impl Session<'_, '_> {
             {
                 // The rollback kept the old pools; build them again in SDR.
                 warn!(%error, "could not show HDR; returning every display to SDR");
+                self.replace_frame_schedulers()?;
                 self.events.kms_reconfigure_requested = true;
                 self.events.topology_dirty = true;
                 return Ok(());
@@ -282,6 +283,18 @@ impl Session<'_, '_> {
                 self.events.topology_dirty = true;
                 self.event_loop
                     .dispatch(KMS_PRESENTATION_RECOVERY_RETRY, &mut self.events)?;
+                return Ok(());
+            }
+            if self.flutter.is_running() {
+                // Rollback retained or restarted Flutter on the previous pools;
+                // rebuild the schedulers for that retained topology and keep
+                // the session alive instead of aborting on a rejected hotplug.
+                error!(
+                    %error,
+                    "DRM topology reconfiguration failed and rolled back; retaining the previous display state"
+                );
+                self.events.output_control_dirty = true;
+                self.replace_frame_schedulers()?;
                 return Ok(());
             }
             return Err(error);
@@ -424,6 +437,9 @@ impl Session<'_, '_> {
                 Some(prepared),
             )?;
             events.install_workspace_snapshot(&mut runtime)?;
+            if events.secure_session_locked() {
+                runtime.prepare_locked_wake()?;
+            }
             Ok(runtime)
         };
         // A shell that cannot start leaves Denial with nothing to show. Start

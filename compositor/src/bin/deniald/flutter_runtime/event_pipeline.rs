@@ -47,13 +47,15 @@ pub(super) struct CoalescedWakeup {
 
 impl CoalescedWakeup {
     pub(super) fn begin(&self) -> bool {
-        // The flag carries edge ownership only; payloads are synchronized by
-        // their broker mutex or channel send.
-        !self.pending.swap(true, Ordering::Relaxed)
+        // SeqCst forms the Dekker pair with `acknowledge()` on weakly ordered
+        // architectures (AArch64): producers store work and then swap `pending`
+        // to true, while the consumer stores false and then drains the queue,
+        // preventing a lost wakeup across threads.
+        !self.pending.swap(true, Ordering::SeqCst)
     }
 
     pub(super) fn acknowledge(&self) {
-        self.pending.store(false, Ordering::Relaxed);
+        self.pending.store(false, Ordering::SeqCst);
     }
 }
 

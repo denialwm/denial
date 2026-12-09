@@ -6,7 +6,8 @@ use std::{
     time::{Duration, Instant},
 };
 use tracing::{debug, info};
-use zbus::blocking::{Connection, Proxy, connection::Builder};
+use zbus::blocking::{Connection, Proxy, connection::Builder, proxy::Builder as ProxyBuilder};
+use zbus::proxy::CacheProperties;
 
 const SERVICE: &str = "org.hapticd";
 const PATH: &str = "/org/hapticd/Haptics";
@@ -108,6 +109,7 @@ fn pattern(kind: Kind) -> &'static [(u32, f64)] {
 
 fn run(receiver: Receiver<Request>) {
     let mut connection: Option<Connection> = None;
+    let mut proxy: Option<Proxy<'static>> = None;
     let mut retry_after = Instant::now();
     let mut last_tap = None;
     let mut rejection_until = None;
@@ -125,15 +127,28 @@ fn run(receiver: Receiver<Request>) {
             continue;
         }
         let result = (|| -> zbus::Result<()> {
-            if connection.is_none() {
+            if connection.as_ref().is_none_or(Connection::is_closed) {
+                proxy = None;
                 connection = Some(Builder::system()?.method_timeout(CALL_TIMEOUT).build()?);
             }
-            let proxy = Proxy::new(connection.as_ref().unwrap(), SERVICE, PATH, INTERFACE)?;
+            let active_proxy = match proxy.as_ref() {
+                Some(active) => active,
+                None => {
+                    let created =
+                        ProxyBuilder::<Proxy<'static>>::new(connection.as_ref().unwrap())
+                            .destination(SERVICE)?
+                            .path(PATH)?
+                            .interface(INTERFACE)?
+                            .cache_properties(CacheProperties::No)
+                            .build()?;
+                    proxy.insert(created)
+                }
+            };
             if request.kind == Kind::Prewarm {
                 // A harmless property read also activates the optional daemon.
-                let _: u32 = proxy.get_property("MaxDurationMs")?;
+                let _: u32 = active_proxy.get_property("MaxDurationMs")?;
             } else if request.created.elapsed() <= MAX_AGE {
-                let id: u64 = proxy.call("PlayPattern", &("", pattern(request.kind)))?;
+                let id: u64 = active_proxy.call("PlayPattern", &("", pattern(request.kind)))?;
                 if request.kind == Kind::FingerprintRejected {
                     rejection_until = Some(Instant::now() + Duration::from_millis(130));
                     info!(effect_id = id, "fingerprint rejection haptic accepted");
@@ -145,6 +160,7 @@ fn run(receiver: Receiver<Request>) {
         })();
         if let Err(error) = result {
             debug!(%error, "optional hapticd service unavailable");
+            proxy = None;
             connection = None;
             retry_after = Instant::now() + Duration::from_secs(1);
         }

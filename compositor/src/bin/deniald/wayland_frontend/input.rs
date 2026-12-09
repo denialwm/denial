@@ -108,6 +108,7 @@ pub(super) fn cancel_touch_for_surface(state: &mut RuntimeState, surface: &WlSur
         {
             let frontend = state.frontend_mut();
             frontend.client_touch_routes.clear();
+            frontend.edge_swipe_candidates.clear();
             frontend.client_touch_frame_pending = false;
         }
     }
@@ -313,7 +314,10 @@ fn shell_text_key_strokes(
     text: &str,
 ) -> Vec<Option<ShellKeyStroke>> {
     keyboard.with_xkb_state(state, |context| {
-        let xkb = context.xkb().lock().unwrap();
+        let xkb = context
+            .xkb()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let layout = xkb.active_layout().0;
         // SAFETY: the keymap and the states made from it end with this call.
         let mut keys = ShellLayoutKeys::new(unsafe { xkb.keymap() }, layout);
@@ -2244,6 +2248,7 @@ fn reset_input_devices(state: &mut RuntimeState, reset: InputDeviceReset) {
         {
             frontend.flutter_touch_slots.clear();
             frontend.client_touch_routes.clear();
+            frontend.edge_swipe_candidates.clear();
             frontend.client_touch_frame_pending = false;
         }
     }
@@ -2353,7 +2358,10 @@ fn single_unicode_scalar(value: &str) -> Option<u32> {
 }
 
 fn flutter_key_repeats(key: &smithay::input::keyboard::KeysymHandle<'_>) -> bool {
-    let xkb = key.xkb().lock().unwrap();
+    let xkb = key
+        .xkb()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     // SAFETY: the keymap reference is used only while the owning XKB mutex is
     // held and is not retained beyond this call.
     unsafe { xkb.keymap() }.key_repeats(key.raw_code())
@@ -2362,7 +2370,10 @@ fn flutter_key_repeats(key: &smithay::input::keyboard::KeysymHandle<'_>) -> bool
 fn flutter_modifiers_for_key(
     key: &smithay::input::keyboard::KeysymHandle<'_>,
 ) -> smithay::input::keyboard::ModifiersState {
-    let xkb = key.xkb().lock().unwrap();
+    let xkb = key
+        .xkb()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let mut modifiers = smithay::input::keyboard::ModifiersState::default();
     // SAFETY: the state reference remains inside the XKB mutex guard.
     modifiers.update_with(unsafe { xkb.state() });

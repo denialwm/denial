@@ -850,12 +850,22 @@ const fn should_restore_layer_surface_client_state(
 ///
 /// Initial invalid commits, invalid changes to mapped surfaces, and remaps that
 /// attach a new buffer still go through Smithay's normal strict validation.
-fn install_layer_surface_unmap_compatibility_hooks(surface: &WlSurface) {
-    with_states(surface, |states| {
-        states
+pub(super) fn install_layer_surface_unmap_compatibility_hooks(surface: &WlSurface) {
+    let already_installed = with_states(surface, |states| {
+        let installed = states
             .data_map
-            .insert_if_missing_threadsafe(LayerSurfaceUnmapCompatibilityState::default);
+            .get::<LayerSurfaceUnmapCompatibilityState>()
+            .is_some();
+        if !installed {
+            states
+                .data_map
+                .insert_if_missing_threadsafe(LayerSurfaceUnmapCompatibilityState::default);
+        }
+        installed
     });
+    if already_installed {
+        return;
+    }
 
     add_pre_commit_hook::<RuntimeState, _>(surface, |_state, _display, surface| {
         let is_layer_surface =
@@ -1207,7 +1217,6 @@ impl CompositorHandler for RuntimeState {
             return;
         }
         install_surface_readiness_hook(surface);
-        install_layer_surface_unmap_compatibility_hooks(surface);
         if xwayland::is_client(&client) {
             xwayland::pass_each_serial_once(surface);
         }

@@ -464,94 +464,114 @@ struct PamConversationContext<'a> {
     cancelled: &'a dyn Fn() -> bool,
 }
 
+struct PamResponsesGuard {
+    ptr: *mut PamResponse,
+    count: usize,
+}
+
+impl PamResponsesGuard {
+    fn into_raw(mut self) -> *mut PamResponse {
+        let ptr = self.ptr;
+        self.ptr = ptr::null_mut();
+        ptr
+    }
+}
+
+impl Drop for PamResponsesGuard {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() {
+            // SAFETY: ptr holds count initialized PamResponse entries allocated
+            // by calloc and has not been handed over to PAM.
+            unsafe { clear_pam_responses(self.ptr, self.count) };
+            self.ptr = ptr::null_mut();
+        }
+    }
+}
+
 unsafe extern "C" fn pam_conversation(
     count: c_int,
     messages: *mut *const PamMessage,
     output: *mut *mut PamResponse,
     userdata: *mut c_void,
 ) -> c_int {
-    if userdata.is_null()
-        || output.is_null()
-        || messages.is_null()
-        || count <= 0
-        || count > PAM_MAX_NUM_MSG
-    {
-        return PAM_CONV_ERR;
-    }
-    // SAFETY: PamBackend keeps the stack context alive for the full PAM call.
-    let context = unsafe { &mut *userdata.cast::<PamConversationContext<'_>>() };
-    if (context.cancelled)() {
-        return PAM_CONV_ERR;
-    }
-    let count = count as usize;
-    // SAFETY: calloc receives a checked small count and the complete response size.
-    let responses = unsafe { libc::calloc(count, size_of::<PamResponse>()) }.cast::<PamResponse>();
-    if responses.is_null() {
-        return PAM_BUF_ERR;
-    }
-
-    for index in 0..count {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if userdata.is_null()
+            || output.is_null()
+            || messages.is_null()
+            || count <= 0
+            || count > PAM_MAX_NUM_MSG
+        {
+            return PAM_CONV_ERR;
+        }
+        // SAFETY: PamBackend keeps the stack context alive for the full PAM call.
+        let context = unsafe { &mut *userdata.cast::<PamConversationContext<'_>>() };
         if (context.cancelled)() {
-            // SAFETY: responses contains exactly count initialized zeroed entries.
-            unsafe { clear_pam_responses(responses, count) };
             return PAM_CONV_ERR;
         }
-        // SAFETY: PAM supplied count message pointers for callback life.
-        let message = unsafe { *messages.add(index) };
-        if message.is_null() {
-            // SAFETY: responses contains exactly count initialized zeroed entries.
-            unsafe { clear_pam_responses(responses, count) };
-            return PAM_CONV_ERR;
-        }
-        // SAFETY: message is non-null and points to the active PAM record.
-        let message = unsafe { &*message };
-        let style = match message.msg_style {
-            PAM_PROMPT_ECHO_OFF => PromptStyle::EchoOff,
-            PAM_PROMPT_ECHO_ON => PromptStyle::EchoOn,
-            PAM_TEXT_INFO => PromptStyle::Info,
-            PAM_ERROR_MSG => PromptStyle::Error,
-            _ => {
-                // SAFETY: responses contains exactly count initialized entries.
-                unsafe { clear_pam_responses(responses, count) };
-                return PAM_CONV_ERR;
-            }
-        };
-        let text = if message.msg.is_null() {
-            String::new()
-        } else {
-            // SAFETY: PAM messages are NUL-terminated for callback life.
-            unsafe { CStr::from_ptr(message.msg) }
-                .to_string_lossy()
-                .into_owned()
-        };
-        let Some(mut response) = (context.conversation)(style, &text) else {
-            // SAFETY: responses contains exactly count initialized entries.
-            unsafe { clear_pam_responses(responses, count) };
-            return PAM_CONV_ERR;
-        };
-        if !style.requires_response() {
-            continue;
-        }
-        let length = response.as_bytes().len();
-        // SAFETY: the extra terminator byte is checked by the protocol's 4 KiB bound.
-        let destination = unsafe { libc::calloc(length + 1, 1) }.cast::<u8>();
-        if destination.is_null() {
-            response.clear();
-            // SAFETY: responses contains exactly count initialized entries.
-            unsafe { clear_pam_responses(responses, count) };
+        let count = count as usize;
+        // SAFETY: calloc receives a checked small count and the complete response size.
+        let raw_responses =
+            unsafe { libc::calloc(count, size_of::<PamResponse>()) }.cast::<PamResponse>();
+        if raw_responses.is_null() {
             return PAM_BUF_ERR;
         }
-        // SAFETY: destination has length + 1 bytes and response has length bytes.
-        unsafe {
-            ptr::copy_nonoverlapping(response.as_bytes().as_ptr(), destination, length);
-            (*responses.add(index)).resp = destination.cast();
-        }
-        response.clear();
-    }
+        let responses = PamResponsesGuard {
+            ptr: raw_responses,
+            count,
+        };
 
-    // SAFETY: output is a valid PAM-owned out pointer for this callback.
-    unsafe { *output = responses };
-    PAM_SUCCESS
+        for index in 0..count {
+            if (context.cancelled)() {
+                return PAM_CONV_ERR;
+            }
+            // SAFETY: PAM supplied count message pointers for callback life.
+            let message = unsafe { *messages.add(index) };
+            if message.is_null() {
+                return PAM_CONV_ERR;
+            }
+            // SAFETY: message is non-null and points to the active PAM record.
+            let message = unsafe { &*message };
+            let style = match message.msg_style {
+                PAM_PROMPT_ECHO_OFF => PromptStyle::EchoOff,
+                PAM_PROMPT_ECHO_ON => PromptStyle::EchoOn,
+                PAM_TEXT_INFO => PromptStyle::Info,
+                PAM_ERROR_MSG => PromptStyle::Error,
+                _ => return PAM_CONV_ERR,
+            };
+            let text = if message.msg.is_null() {
+                String::new()
+            } else {
+                // SAFETY: PAM messages are NUL-terminated for callback life.
+                unsafe { CStr::from_ptr(message.msg) }
+                    .to_string_lossy()
+                    .into_owned()
+            };
+            let Some(mut response) = (context.conversation)(style, &text) else {
+                return PAM_CONV_ERR;
+            };
+            if !style.requires_response() {
+                continue;
+            }
+            let length = response.as_bytes().len();
+            // SAFETY: the extra terminator byte is checked by the protocol's 4 KiB bound.
+            let destination = unsafe { libc::calloc(length + 1, 1) }.cast::<u8>();
+            if destination.is_null() {
+                response.clear();
+                return PAM_BUF_ERR;
+            }
+            // SAFETY: destination has length + 1 bytes and response has length bytes.
+            unsafe {
+                ptr::copy_nonoverlapping(response.as_bytes().as_ptr(), destination, length);
+                (*responses.ptr.add(index)).resp = destination.cast();
+            }
+            response.clear();
+        }
+
+        // SAFETY: output is a valid PAM-owned out pointer for this callback.
+        unsafe { *output = responses.into_raw() };
+        PAM_SUCCESS
+    }))
+    .unwrap_or(PAM_CONV_ERR)
 }
 
 unsafe fn clear_pam_responses(responses: *mut PamResponse, count: usize) {
@@ -598,7 +618,10 @@ impl AuthenticationBackend for PamBackend {
     /// policy.
     fn validate_account(&self) -> Result<(), String> {
         let username = CString::new(current_username()).map_err(|error| error.to_string())?;
-        let mut conversation = |_style: PromptStyle, _message: &str| None;
+        let mut conversation = |style: PromptStyle, _message: &str| match style {
+            PromptStyle::Info => Some(SecureString::new(&[])),
+            _ => None,
+        };
         let cancelled = || false;
         let mut context = PamConversationContext {
             conversation: &mut conversation,

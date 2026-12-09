@@ -1184,11 +1184,24 @@ impl WaylandFrontend {
                     layout_maximized,
                 );
             }
-            self.set_window_geometry_target_with_authority(
-                &window,
-                target,
-                WindowGeometryAuthority::Layout,
-            );
+            let layout_authority_matches = self
+                .window_root_surface(&window)
+                .and_then(|root| self.window_record_for_surface(&root.id()))
+                .is_some_and(|record| {
+                    record.geometry_intent.is_some_and(|intent| {
+                        intent.authority == WindowGeometryAuthority::Layout
+                            && intent.target == target
+                    }) && record.vertical_restore_geometry.is_none()
+                        && record.pending_client_sized_placement.is_none()
+                        && record.pending_auxiliary_toplevel_placement.is_none()
+                });
+            if previous != target || !layout_authority_matches {
+                self.set_window_geometry_target_with_authority(
+                    &window,
+                    target,
+                    WindowGeometryAuthority::Layout,
+                );
+            }
             if previous != target {
                 changed = true;
                 changed_parents.push(window);

@@ -705,15 +705,60 @@ impl ScreencopyManager {
 
 impl Drop for ScreencopyManager {
     fn drop(&mut self) {
+        const DROP_FENCE_WAIT_BUDGET: Duration = Duration::from_secs(2);
         // Drain worker GPU work before releasing client resources. A snapshot
         // rejected by the worker queue can still own an outstanding source
         // read, so retire that fence as well before dropping its owner.
         if let Some(mut worker) = self.worker.take() {
             worker.shutdown();
         }
+        let deadline = Instant::now() + DROP_FENCE_WAIT_BUDGET;
         for read in self.source_reads.values() {
-            while !read.ready.is_reached() {
-                let _ = read.ready.wait();
+            if read.ready.is_reached() {
+                continue;
+            }
+            if let Some(fence) = read.ready.export() {
+                loop {
+                    if read.ready.is_reached() {
+                        break;
+                    }
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        warn!("timed out waiting for screencopy source fence during shutdown");
+                        break;
+                    }
+                    let timeout_ms = i32::try_from(remaining.as_millis())
+                        .unwrap_or(i32::MAX)
+                        .max(1);
+                    let mut pollfd = libc::pollfd {
+                        fd: fence.as_raw_fd(),
+                        events: libc::POLLIN,
+                        revents: 0,
+                    };
+                    // SAFETY: `pollfd` references the live `fence` descriptor
+                    // for the duration of this call.
+                    let ready = unsafe { libc::poll(&mut pollfd, 1, timeout_ms) };
+                    if ready > 0 {
+                        break;
+                    }
+                    if ready == 0 {
+                        warn!("timed out waiting for screencopy source fence during shutdown");
+                        break;
+                    }
+                    let error = io::Error::last_os_error();
+                    if error.kind() != io::ErrorKind::Interrupted {
+                        warn!(
+                            %error,
+                            "failed polling screencopy source fence during shutdown"
+                        );
+                        break;
+                    }
+                }
+            } else if let Err(error) = read.ready.wait() {
+                warn!(
+                    ?error,
+                    "screencopy source fence wait failed during shutdown"
+                );
             }
         }
     }

@@ -157,7 +157,7 @@ impl FlutterRuntime {
             // Authentication responses can contain credentials. The
             // controller has moved them into its scrub-on-drop buffer, so
             // erase the engine-owned copy before releasing this message.
-            message.data.fill(0);
+            crate::authentication::erase_bytes(&mut message.data);
             if let Err(error) = result {
                 warn!(%error, "rejected Denial authentication request from Flutter");
             }

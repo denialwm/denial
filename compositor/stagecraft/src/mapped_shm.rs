@@ -339,23 +339,27 @@ impl PendingMappedShm {
         }
         let _mapping = Mapping { bo, data };
         let stride = stride as usize;
+        let row_bytes = buffer.width as usize * 4;
         let bytes = stride
             .checked_mul(buffer.height as usize)
             .ok_or_else(|| io::Error::other("mapped SHM stride overflow"))?;
-        if stride < buffer.width as usize * 4 || bytes > buffer.extent {
+        if stride < row_bytes || bytes > buffer.extent {
             return Err(io::Error::other(
                 "mapped SHM range exceeds its exported backing",
             ));
         }
         // Clear row padding before publication; client texels are written by
         // the guarded SHM copy below. No stale pool padding is exposed.
-        for row in 0..buffer.height as usize {
-            unsafe {
-                address
-                    .cast::<u8>()
-                    .add(row * stride + buffer.width as usize * 4)
-                    .write_bytes(0, stride - buffer.width as usize * 4)
-            };
+        let pad = stride - row_bytes;
+        if pad > 0 {
+            for row in 0..buffer.height as usize {
+                unsafe {
+                    address
+                        .cast::<u8>()
+                        .add(row * stride + row_bytes)
+                        .write_bytes(0, pad)
+                };
+            }
         }
         Ok(copy(address.cast(), stride))
     }

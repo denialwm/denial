@@ -363,14 +363,18 @@ fn denial_main() -> Result<(), Box<dyn Error>> {
     if options.wayland && options.flutter_bundle.is_some() {
         xcursor_sentinel::install()?;
     }
-    if options.start_locked {
-        // SAFETY: option parsing happens on the process's only thread, before
-        // libseat, authentication, Flutter, or any other worker is started.
-        // Dart reads this once to make its very first visual state match the
-        // already-locked native security gate.
-        unsafe {
+    // SAFETY: option parsing happens on the process's only thread, before
+    // libseat, authentication, Flutter, or any other worker is started.
+    // Dart reads this once to make its very first visual state match the
+    // already-locked native security gate; clear any inherited value when
+    // starting unlocked so it cannot contradict the native gate.
+    unsafe {
+        if options.start_locked {
             std::env::set_var("DENIAL_START_LOCKED", "1");
             std::env::set_var("DENIA_START_LOCKED", "1");
+        } else {
+            std::env::remove_var("DENIAL_START_LOCKED");
+            std::env::remove_var("DENIA_START_LOCKED");
         }
     }
 

@@ -655,6 +655,15 @@ struct ResizedAxes {
     changed: bool,
 }
 
+#[derive(Clone, Copy)]
+struct DwindleMinimumEntry {
+    geometry_size: Size<i32, Logical>,
+    has_auto_axis: bool,
+    minimum: Size<i32, Logical>,
+    first_child: usize,
+    second_child: usize,
+}
+
 impl<WindowId> DwindleNode<WindowId>
 where
     WindowId: Clone + Eq,
@@ -858,11 +867,100 @@ where
         }
     }
 
+    fn cache_minimum_sizes(
+        &self,
+        geometry: Rectangle<i32, Logical>,
+        gap: i32,
+        minimum_sizes: &[(WindowId, Size<i32, Logical>)],
+        cache: &mut Vec<DwindleMinimumEntry>,
+    ) -> usize {
+        match self {
+            Self::Window(window) => {
+                let minimum = layout_minimum_size(minimum_sizes, window);
+                let index = cache.len();
+                cache.push(DwindleMinimumEntry {
+                    geometry_size: geometry.size,
+                    has_auto_axis: false,
+                    minimum,
+                    first_child: 0,
+                    second_child: 0,
+                });
+                index
+            }
+            Self::Split {
+                axis,
+                ratio,
+                first,
+                second,
+            } => {
+                let resolved = resolved_split_axis(*axis, geometry);
+                let (first_geometry, second_geometry) =
+                    split_geometry_on_axis(geometry, gap, *ratio, resolved);
+                let first_child =
+                    first.cache_minimum_sizes(first_geometry, gap, minimum_sizes, cache);
+                let second_child =
+                    second.cache_minimum_sizes(second_geometry, gap, minimum_sizes, cache);
+                let first_entry = cache[first_child];
+                let second_entry = cache[second_child];
+                let minimum = match resolved {
+                    LayoutAxis::Horizontal => Size::from((
+                        first_entry
+                            .minimum
+                            .w
+                            .saturating_add(gap.max(0))
+                            .saturating_add(second_entry.minimum.w),
+                        first_entry.minimum.h.max(second_entry.minimum.h),
+                    )),
+                    LayoutAxis::Vertical => Size::from((
+                        first_entry.minimum.w.max(second_entry.minimum.w),
+                        first_entry
+                            .minimum
+                            .h
+                            .saturating_add(gap.max(0))
+                            .saturating_add(second_entry.minimum.h),
+                    )),
+                };
+                let has_auto_axis =
+                    axis.is_none() || first_entry.has_auto_axis || second_entry.has_auto_axis;
+                let index = cache.len();
+                cache.push(DwindleMinimumEntry {
+                    geometry_size: geometry.size,
+                    has_auto_axis,
+                    minimum,
+                    first_child,
+                    second_child,
+                });
+                index
+            }
+        }
+    }
+
     fn arrange(
         &self,
         geometry: Rectangle<i32, Logical>,
         gap: i32,
         minimum_sizes: &[(WindowId, Size<i32, Logical>)],
+        placements: &mut Vec<LayoutPlacement<WindowId>>,
+    ) {
+        if let Self::Window(window) = self {
+            placements.push(LayoutPlacement {
+                window: window.clone(),
+                geometry,
+            });
+            return;
+        }
+        let mut cache = Vec::new();
+        let root = self.cache_minimum_sizes(geometry, gap, minimum_sizes, &mut cache);
+        self.arrange_cached(geometry, gap, minimum_sizes, &mut cache, root, placements);
+    }
+
+    fn arrange_cached(
+        &self,
+        geometry: Rectangle<i32, Logical>,
+        gap: i32,
+        minimum_sizes: &[(WindowId, Size<i32, Logical>)],
+        cache: &mut Vec<DwindleMinimumEntry>,
+        mut node_index: usize,
         placements: &mut Vec<LayoutPlacement<WindowId>>,
     ) {
         match self {
@@ -876,21 +974,38 @@ where
                 first,
                 second,
             } => {
-                let axis = resolved_split_axis(*axis, geometry);
-                let (unconstrained_first, unconstrained_second) =
-                    split_geometry_on_axis(geometry, gap, *ratio, axis);
-                let first_minimum = first.minimum_size(unconstrained_first, gap, minimum_sizes);
-                let second_minimum = second.minimum_size(unconstrained_second, gap, minimum_sizes);
+                let mut entry = cache[node_index];
+                if entry.has_auto_axis && entry.geometry_size != geometry.size {
+                    node_index = self.cache_minimum_sizes(geometry, gap, minimum_sizes, cache);
+                    entry = cache[node_index];
+                }
+                let first_minimum = cache[entry.first_child].minimum;
+                let second_minimum = cache[entry.second_child].minimum;
+                let resolved = resolved_split_axis(*axis, geometry);
                 let (first_geometry, second_geometry) = split_geometry_on_axis_with_minimums(
                     geometry,
                     gap,
                     *ratio,
                     first_minimum,
                     second_minimum,
-                    axis,
+                    resolved,
                 );
-                first.arrange(first_geometry, gap, minimum_sizes, placements);
-                second.arrange(second_geometry, gap, minimum_sizes, placements);
+                first.arrange_cached(
+                    first_geometry,
+                    gap,
+                    minimum_sizes,
+                    cache,
+                    entry.first_child,
+                    placements,
+                );
+                second.arrange_cached(
+                    second_geometry,
+                    gap,
+                    minimum_sizes,
+                    cache,
+                    entry.second_child,
+                    placements,
+                );
             }
         }
     }

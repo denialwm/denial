@@ -597,11 +597,29 @@ impl ExternalTextureSlot {
         true
     }
 
+    pub(in crate::flutter_runtime) fn waiting_for_sample(&self) -> bool {
+        self.current.is_some() && !self.current_sampled && self.expects_sample
+    }
+
+    /// Marks `current` as sampled when its generation matches. Returns `true`
+    /// when an unsampled slot transitions to sampled while a queued successor
+    /// is waiting to advance on the next tick.
+    pub(in crate::flutter_runtime) fn mark_sampled(&mut self, generation: u64) -> bool {
+        if self
+            .current
+            .as_ref()
+            .is_some_and(|source| source.generation() == generation)
+        {
+            let was_unsampled = !self.current_sampled;
+            self.current_sampled = true;
+            return was_unsampled && self.queued.is_some();
+        }
+        false
+    }
+
     pub(in crate::flutter_runtime) fn advance(&mut self, output_interval: Duration) -> bool {
         self.output_interval = output_interval;
-        if self.queued.is_none()
-            || (self.current.is_some() && !self.current_sampled && self.expects_sample)
-        {
+        if self.queued.is_none() || self.waiting_for_sample() {
             return false;
         }
         self.promote();
@@ -814,38 +832,29 @@ impl FlutterProducerState {
 /// will enqueue the real raster task.
 pub(in crate::flutter_runtime) struct ProducerArbiter {
     state: AtomicU8,
-    requested_at: Mutex<Option<Instant>>,
 }
 
 impl ProducerArbiter {
     pub(in crate::flutter_runtime) fn new() -> Self {
         Self {
             state: AtomicU8::new(FlutterProducerState::Idle.as_u8()),
-            requested_at: Mutex::new(None),
         }
     }
 
-    pub(in crate::flutter_runtime) fn try_request(&self, now: Instant) -> bool {
-        if self
-            .state
+    pub(in crate::flutter_runtime) fn try_request(&self) -> bool {
+        self.state
             .compare_exchange(
                 FlutterProducerState::Idle.as_u8(),
                 FlutterProducerState::Requested.as_u8(),
                 Ordering::AcqRel,
                 Ordering::Acquire,
             )
-            .is_err()
-        {
-            return false;
-        }
-        *lock(&self.requested_at) = Some(now);
-        true
+            .is_ok()
     }
 
     pub(in crate::flutter_runtime) fn cancel_request(&self) {
         self.state
             .store(FlutterProducerState::Idle.as_u8(), Ordering::Release);
-        lock(&self.requested_at).take();
     }
 
     pub(in crate::flutter_runtime) fn begin_raster(&self) -> bool {
@@ -870,7 +879,6 @@ impl ProducerArbiter {
                 )
                 .is_ok()
             {
-                lock(&self.requested_at).take();
                 return true;
             }
         }
@@ -879,16 +887,13 @@ impl ProducerArbiter {
     pub(in crate::flutter_runtime) fn begin_present(&self) {
         self.state
             .store(FlutterProducerState::Preparing.as_u8(), Ordering::Release);
-        lock(&self.requested_at).take();
     }
 
     pub(in crate::flutter_runtime) fn finish(&self) -> FlutterProducerState {
-        let previous = FlutterProducerState::from_u8(
+        FlutterProducerState::from_u8(
             self.state
                 .swap(FlutterProducerState::Idle.as_u8(), Ordering::AcqRel),
-        );
-        lock(&self.requested_at).take();
-        previous
+        )
     }
 }
 
@@ -1291,6 +1296,44 @@ mod cache_retirement_tests {
         slot.queue(source(10), true, None, None, None, at(40_000));
         assert!(!slot.latest_only);
         assert_eq!(generations(&slot), [Some(8), Some(9), Some(10)]);
+    }
+
+    #[test]
+    fn unsampled_slot_waits_for_sample_and_wakes_when_sampled_with_queued_frame() {
+        let interval = Duration::from_millis(16);
+        let start = Instant::now();
+        let source = |revision| {
+            ExternalTextureSource::Shm(
+                ShmTextureFrame::new_owned(1, 1, revision, vec![0, 0, 0, 255]).unwrap(),
+            )
+        };
+        let mut slot = ExternalTextureSlot::default();
+        slot.queue(source(1), true, None, None, None, start);
+        slot.queue(source(2), true, None, None, None, start + interval);
+
+        // Current frame 1 has not been sampled yet: advance refuses to promote
+        // and reports waiting_for_sample so hidden textures do not re-dirty
+        // outputs on every tick.
+        assert!(!slot.advance(interval));
+        assert!(slot.has_queued());
+        assert!(slot.waiting_for_sample());
+
+        // Stale generation does not wake or unlock promotion.
+        assert!(!slot.mark_sampled(99));
+        assert!(slot.waiting_for_sample());
+
+        // Sampling the current generation unlocks the queued successor once.
+        assert!(slot.mark_sampled(1));
+        assert!(!slot.waiting_for_sample());
+        assert!(!slot.mark_sampled(1));
+
+        // The next tick promotes generation 2 and empties the queue.
+        assert!(slot.advance(interval));
+        assert_eq!(
+            slot.current.as_ref().map(ExternalTextureSource::generation),
+            Some(2)
+        );
+        assert!(!slot.has_queued());
     }
 
     #[test]

@@ -614,6 +614,7 @@ pub struct FlutterRuntime {
     published_text_input_state: Option<crate::wayland_frontend::SoftwareKeyboardState>,
     frame_ready_observed: bool,
     first_frame_received: bool,
+    last_vsync_target_nanos: u64,
     last_pointer_timestamp_micros: usize,
     touch_timing: input::TouchTimingAudit,
 }

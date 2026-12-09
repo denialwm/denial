@@ -39,10 +39,21 @@ pub(super) fn protect_session() {
     }
 }
 
+fn systemd_manager(
+    connection: &zbus::blocking::Connection,
+) -> zbus::Result<zbus::blocking::Proxy<'_>> {
+    zbus::blocking::proxy::Builder::<zbus::blocking::Proxy<'_>>::new(connection)
+        .destination(SYSTEMD)?
+        .path(SYSTEMD_PATH)?
+        .interface(SYSTEMD_MANAGER)?
+        .cache_properties(zbus::proxy::CacheProperties::No)
+        .build()
+}
+
 fn start_protection() -> zbus::Result<()> {
     mark_own_control_group();
-    let connection = zbus::blocking::Connection::system()?;
-    let manager = zbus::blocking::Proxy::new(&connection, SYSTEMD, SYSTEMD_PATH, SYSTEMD_MANAGER)?;
+    let connection = crate::bus::blocking_system()?;
+    let manager = systemd_manager(&connection)?;
     let unit = format!("denial-protect@{}.service", std::process::id());
     let _: zbus::zvariant::OwnedObjectPath = manager.call("StartUnit", &(unit, "replace"))?;
     Ok(())
@@ -187,7 +198,7 @@ fn start_scope(
 ) -> zbus::Result<()> {
     use zbus::zvariant::{OwnedObjectPath, Value};
 
-    let manager = zbus::blocking::Proxy::new(connection, SYSTEMD, SYSTEMD_PATH, SYSTEMD_MANAGER)?;
+    let manager = systemd_manager(connection)?;
     let properties = [
         ("Description", Value::from(name)),
         ("Slice", Value::from("app.slice")),

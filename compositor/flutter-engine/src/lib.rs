@@ -1286,6 +1286,7 @@ impl Drop for RunningEngine {
             if let Some(aot_data) = self.aot_data.take() {
                 mem::forget(aot_data);
             }
+            mem::forget(Arc::clone(&self.library));
         }
     }
 }

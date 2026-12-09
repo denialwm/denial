@@ -58,14 +58,15 @@ async fn monitor_sleep_transitions(shared: &Arc<SleepMonitorShared>) -> Result<(
     let connection = denial_platform::bus::system()
         .await
         .map_err(|error| format!("could not connect to the system bus: {error}"))?;
-    let manager = zbus::Proxy::new(
-        &connection,
-        "org.freedesktop.login1",
-        "/org/freedesktop/login1",
-        "org.freedesktop.login1.Manager",
-    )
-    .await
-    .map_err(|error| format!("could not open the logind manager: {error}"))?;
+    let manager = zbus::proxy::Builder::<zbus::Proxy<'_>>::new(&connection)
+        .destination("org.freedesktop.login1")
+        .and_then(|builder| builder.path("/org/freedesktop/login1"))
+        .and_then(|builder| builder.interface("org.freedesktop.login1.Manager"))
+        .map_err(|error| format!("could not open the logind manager: {error}"))?
+        .cache_properties(zbus::proxy::CacheProperties::No)
+        .build()
+        .await
+        .map_err(|error| format!("could not open the logind manager: {error}"))?;
     if let Err(error) = acquire_power_key_inhibitor(&manager, shared).await {
         warn!(%error, "could not acquire the logind power-key inhibitor");
     }
@@ -342,13 +343,16 @@ fn perform_power_action(
         .ok_or_else(|| "DPMS is not a logind power action".to_owned())?;
     let connection = zbus::blocking::Connection::system()
         .map_err(|error| format!("could not connect to the system bus: {error}"))?;
-    let manager = zbus::blocking::Proxy::new(
-        &connection,
-        "org.freedesktop.login1",
-        "/org/freedesktop/login1",
-        "org.freedesktop.login1.Manager",
-    )
-    .map_err(|error| format!("could not open the logind manager: {error}"))?;
+    let manager = zbus::blocking::proxy::Builder::<zbus::blocking::Proxy<'_>>::new(&connection)
+        .destination("org.freedesktop.login1")
+        .and_then(|builder| builder.path("/org/freedesktop/login1"))
+        .and_then(|builder| builder.interface("org.freedesktop.login1.Manager"))
+        .and_then(|builder| {
+            builder
+                .cache_properties(zbus::proxy::CacheProperties::No)
+                .build()
+        })
+        .map_err(|error| format!("could not open the logind manager: {error}"))?;
     let _: () = manager
         .call(method, &interactive)
         .map_err(|error| format!("logind {method} failed: {error}"))?;

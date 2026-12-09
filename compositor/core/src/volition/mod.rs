@@ -126,6 +126,10 @@ pub struct PlaneCommit {
     /// commit carries something the compositor can show without (a direct
     /// frame's buffers).
     optional: bool,
+    /// True when the commit includes a cursor or overlay plane with a non-zero
+    /// framebuffer (`with_cursor`), distinguishing active plane updates from a
+    /// CRTC-only `MODE_ID` refresh switch (`with_mode`).
+    has_cursor_or_overlay: bool,
 }
 
 impl PlaneCommit {
@@ -140,6 +144,7 @@ impl PlaneCommit {
             fence_index: None,
             in_fence: None,
             optional: false,
+            has_cursor_or_overlay: false,
         };
         request.push(properties.framebuffer, 0);
         request.push(properties.source_x, u64::from(source.x) << 16);
@@ -209,6 +214,7 @@ impl PlaneCommit {
             .copy_from_slice(&cursor.plane.properties.map(u32::from));
         request.values[request.property_count..end].copy_from_slice(&cursor.values);
         request.property_count = end;
+        request.has_cursor_or_overlay |= cursor.values[0] != 0;
         request
     }
 
@@ -254,6 +260,13 @@ impl PlaneCommit {
     pub fn optional(mut self) -> Self {
         self.optional = true;
         self
+    }
+
+    /// Whether a non-retryable KMS rejection should be reported as
+    /// `Event::CursorRejected` (optional direct-scanout or active cursor or
+    /// overlay plane) rather than a primary/mode KMS failure.
+    const fn is_optional_or_cursor_rejection(&self) -> bool {
+        self.optional || self.has_cursor_or_overlay
     }
 
     /// Shows `framebuffer` again outside the lookahead, with a cursor
@@ -665,11 +678,7 @@ fn run_scheduler(
                 },
             ),
             Err(source)
-                if (scheduled.job.request.optional
-                    || scheduled.job.request.property_counts[1] != 0
-                        && scheduled.job.request.values
-                            [scheduled.job.request.property_counts[0] as usize]
-                            != 0)
+                if scheduled.job.request.is_optional_or_cursor_rejection()
                     && !is_retryable_lookahead_error(&source) =>
             {
                 finish_job(
@@ -1002,5 +1011,59 @@ mod submit_lead_tests {
             now
         );
         assert_eq!(lookahead_not_before(now, now, Duration::MAX), now);
+    }
+
+    #[test]
+    fn mode_only_commit_is_not_classified_as_cursor_or_optional_rejection() {
+        use smithay::reexports::drm::control::from_u32;
+        let property = |n| from_u32(n).unwrap();
+        let primary = PlaneCommit::new(
+            from_u32(1).unwrap(),
+            PlaneProperties {
+                framebuffer: property(2),
+                source_x: property(3),
+                source_y: property(4),
+                source_width: property(5),
+                source_height: property(6),
+                rotation: None,
+                in_fence_fd: None,
+            },
+            PixelRect {
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+            },
+        );
+        assert!(!primary.is_optional_or_cursor_rejection());
+
+        // Seamless refresh switch without a cursor or overlay places CRTC
+        // MODE_ID at slot 1 (property_counts[1] == 1) with a non-zero blob id.
+        let crtc = from_u32(30).unwrap();
+        let mode_only = primary.with_mode(crtc, property(31), 42);
+        assert_eq!(mode_only.property_counts[1], 1);
+        assert!(!mode_only.is_optional_or_cursor_rejection());
+
+        let cursor_plane = CursorPlane {
+            object: from_u32(9).unwrap(),
+            properties: std::array::from_fn(|i| property(10 + i as u32)),
+        };
+        let cursor_off = primary.with_cursor(CursorCommit {
+            plane: cursor_plane,
+            values: [0; 10],
+        });
+        assert!(!cursor_off.is_optional_or_cursor_rejection());
+
+        let cursor_on = primary.with_cursor(CursorCommit {
+            plane: cursor_plane,
+            values: [88, 77, 0, 0, 64 << 16, 64 << 16, 0, 0, 64, 64],
+        });
+        assert!(cursor_on.is_optional_or_cursor_rejection());
+        assert!(
+            cursor_on
+                .with_mode(crtc, property(31), 42)
+                .is_optional_or_cursor_rejection()
+        );
+        assert!(primary.clone().optional().is_optional_or_cursor_rejection());
     }
 }

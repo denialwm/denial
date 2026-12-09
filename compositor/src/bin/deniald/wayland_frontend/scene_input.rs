@@ -233,6 +233,37 @@ impl WaylandFrontend {
         shown
     }
 
+    fn parked_wallpaper_shown_with_views(
+        &self,
+        views: &crate::client_visibility::Views<'_>,
+        pause_wallpaper_under_apps: bool,
+    ) -> bool {
+        if self.parked_wallpaper_frame_roots.is_empty() {
+            return false;
+        }
+        let key = (
+            crate::client_visibility::generation(),
+            self.settings.revision(),
+            self.output_window_membership.generation(),
+            self.parked_wallpaper_frame_roots.generation(),
+        );
+        if let Some((cached_key, shown)) = self.parked_wallpaper_shown_cache.get()
+            && cached_key == key
+        {
+            return shown;
+        }
+        let shown = parked_wallpaper_shown_in(
+            views,
+            &self.outputs,
+            &self.parked_wallpaper_frame_roots,
+            &self.surface_ids,
+            pause_wallpaper_under_apps,
+            &self.output_window_membership,
+        );
+        self.parked_wallpaper_shown_cache.set(Some((key, shown)));
+        shown
+    }
+
     pub fn frame_tick(
         &mut self,
         tick: FrameTick,
@@ -275,14 +306,7 @@ impl WaylandFrontend {
                     }
                 }
                 if !self.parked_wallpaper_frame_roots.is_empty()
-                    && parked_wallpaper_shown_in(
-                        &views,
-                        &self.outputs,
-                        &self.parked_wallpaper_frame_roots,
-                        &self.surface_ids,
-                        pause_wallpaper_under_apps,
-                        &self.output_window_membership,
-                    )
+                    && self.parked_wallpaper_shown_with_views(&views, pause_wallpaper_under_apps)
                 {
                     // Checked again below, layer by layer.
                     let parked = self.parked_wallpaper_frame_roots.take();

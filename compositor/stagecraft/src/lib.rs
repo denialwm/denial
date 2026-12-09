@@ -232,10 +232,6 @@ const CLIENT_IMPORT_IDLE_SUBMITS: u64 = 64;
 
 /// One version of a slice's storage.
 struct Slice {
-    /// GLES-written slices only; zero GL names for Vulkan-written ones.
-    _bo: Option<GbmBuffer>,
-    egl_image: usize,
-    gl_texture: u32,
     image: Arc<Image>,
     /// The engine still references this version.
     engine_ref: bool,
@@ -356,8 +352,8 @@ pub struct Staged {
     /// Each material's shared `BackdropGroup` identifier, by record.
     backdrop_groups: Vec<Option<i64>>,
     /// Per-record frost cache metadata (below snapshot, baked dim scale, glass
-    /// hash) retained when a frost is created or reused.
-    frost_meta: HashMap<u32, FrostMeta>,
+    /// hash) retained when a frost is created or reused, indexed by glass index.
+    frost_meta: Vec<Option<FrostMeta>>,
     /// Per-record solid premultiplied overlay folded into `glass_flat.frag`
     /// inside a standalone glass's flat interior (`[0; 4]` when unused).
     flat_overlays: Vec<[f32; 4]>,
@@ -1412,11 +1408,8 @@ impl SceneComposer {
             let Some(slice) = state.slices.remove(&allocation) else {
                 continue;
             };
-            destroy_gl(gl, display, &slice);
             // A Vulkan-written version nothing else holds goes to the pool.
-            if slice.egl_image == 0
-                && let Ok(image) = Arc::try_unwrap(slice.image)
-            {
+            if let Ok(image) = Arc::try_unwrap(slice.image) {
                 self.slice_pool.put(image);
             }
         }
@@ -1722,9 +1715,6 @@ impl SceneComposer {
             height: image.size.1,
         };
         let slice = Slice {
-            _bo: None,
-            egl_image: 0,
-            gl_texture: 0,
             image: Arc::new(image),
             engine_ref: true,
             last_serial: 0,
@@ -2259,7 +2249,8 @@ impl SceneComposer {
             {
                 let meta = staged
                     .frost_meta
-                    .remove(&material.record)
+                    .get_mut(material.record as usize)
+                    .and_then(Option::take)
                     .unwrap_or_default();
                 let entry = CachedFrost {
                     frost: Arc::clone(frost),
@@ -2397,6 +2388,8 @@ impl SceneComposer {
             shared_groups,
         );
         shared_resolved.clear();
+        frost_meta.clear();
+        frost_meta.resize_with(glasses.len(), || None);
         let axis_aligned = is_axis_aligned(output_from_scene);
         let scene_from_target = output_from_scene.inverse().map(|inv| record::rows(&inv));
         drawn.clear();
@@ -2537,16 +2530,21 @@ impl SceneComposer {
                     c_dim,
                 ));
                 if !c_below_changed && is_unchanged(cached, c_below, c_damaged) {
-                    return Some((cached, cached.below, c_dim / cached.dim_scale));
+                    return Some((
+                        cached,
+                        cached.below,
+                        Arc::clone(&cached.below_snapshot),
+                        c_dim / cached.dim_scale,
+                    ));
                 }
-                // Subregion-exact superset reuse: if unrelated animations moved
-                // outside `material.plan.region` (which already includes full
-                // blur kernel margin + refraction reach), every texel this
-                // material reads is still bit-identical to `cached.frost`.
+                // Subregion-exact superset reuse: if unrelated animations or
+                // damage occurred strictly outside `material.plan.region`
+                // (which already includes full blur kernel margin + refraction
+                // reach), every texel this material reads is still
+                // bit-identical to `cached.frost`.
                 if superset_ok
                     && token.is_none()
                     && !cached.stale
-                    && !c_damaged
                     && !cached.below_snapshot.is_empty()
                 {
                     let (sub_below, sub_damaged, sub_changed, sub_dim) =
@@ -2569,21 +2567,33 @@ impl SceneComposer {
                     if !sub_changed && !sub_damaged && sub_below == snap_hash {
                         let baked = cached.dim_scale * snap_dim;
                         if baked >= 0.5 {
-                            return Some((cached, cached.below, sub_dim / baked));
+                            let (stored_below, stored_snap) = if c_damaged {
+                                (
+                                    c_below ^ 1,
+                                    poison_damaged_snapshot(
+                                        &cached.below_snapshot,
+                                        damage,
+                                        cached.plan.region,
+                                    ),
+                                )
+                            } else {
+                                (cached.below, Arc::clone(&cached.below_snapshot))
+                            };
+                            return Some((cached, stored_below, stored_snap, sub_dim / baked));
                         }
                     }
                 }
                 None
             });
             let (frost, kept, below, snapshot, stored_dim_scale, frost_scale, dirty_why) =
-                if let Some((cached, c_below, f_scale)) = superset_hit {
+                if let Some((cached, c_below, c_snapshot, f_scale)) = superset_hit {
                     remade_why[4] += 1;
                     material.plan = cached.plan;
                     (
                         Arc::clone(&cached.frost),
                         Some(cached.made),
                         c_below,
-                        Arc::clone(&cached.below_snapshot),
+                        c_snapshot,
                         cached.dim_scale,
                         f_scale,
                         4usize,
@@ -2703,14 +2713,11 @@ impl SceneComposer {
             } else {
                 None
             };
-            frost_meta.insert(
-                material.record,
-                FrostMeta {
-                    below_snapshot: snapshot,
-                    dim_scale: stored_dim_scale,
-                    glass_hash: cur_glass_hash,
-                },
-            );
+            frost_meta[record] = Some(FrostMeta {
+                below_snapshot: snapshot,
+                dim_scale: stored_dim_scale,
+                glass_hash: cur_glass_hash,
+            });
             if let Some((key, _)) = is_group_leader {
                 shared_resolved.insert(
                     key,
@@ -2792,9 +2799,7 @@ impl SceneComposer {
         state.submit_scratch.clear_handles();
         // Frames wait for their submissions as they drop.
         state.frames.clear();
-        for (_, slice) in state.slices.drain() {
-            destroy_gl(gl, display, &slice);
-        }
+        state.slices.clear();
         state.clients.clear();
         state.uploads.clear();
         state.frosts.clear();
@@ -3304,21 +3309,44 @@ fn slice_step(extent: u32) -> u32 {
     step.min(16384)
 }
 
-fn destroy_gl(gl: &crate::GlApi, display: &crate::EGLDisplayHandle, slice: &Slice) {
-    if slice.egl_image == 0 {
-        return;
-    }
-    // SAFETY: the raster context is current; the engine no longer uses the
-    // texture (drop_engine_ref) and GL keeps storage alive for its own queued
-    // commands.
-    unsafe {
-        if slice.gl_texture != 0 {
-            (gl.delete_textures)(1, &slice.gl_texture);
+/// Sentinel fingerprint marking a damaged sub-region of a cached superset frost
+/// whose texels outside the currently sampled subregion are no longer valid.
+const DAMAGED_SNAPSHOT_FINGERPRINT: u64 = u64::MAX;
+
+/// Appends poison entries for each `damage` rect overlapping `cached_region`
+/// so a subsequent frame cannot reuse stale texels if the material later
+/// moves into the damaged area after damage clears.
+fn poison_damaged_snapshot(
+    snapshot: &Arc<[DrawnSnap]>,
+    damage: &[[i32; 4]],
+    cached_region: [i32; 4],
+) -> Arc<[DrawnSnap]> {
+    let mut next: Option<Vec<DrawnSnap>> = None;
+    for &rect in damage {
+        let clipped = record::pixels_intersect(rect, cached_region);
+        if record::pixels_empty(clipped) {
+            continue;
         }
-        smithay::backend::egl::ffi::egl::DestroyImageKHR(
-            display.handle,
-            slice.egl_image as *const std::ffi::c_void,
-        );
+        let current = next.as_deref().unwrap_or(snapshot);
+        if current.iter().any(|entry| {
+            entry.fingerprint == DAMAGED_SNAPSHOT_FINGERPRINT
+                && entry.interior.is_none()
+                && entry.dim.is_none()
+                && record::pixels_contain(entry.bounds, clipped)
+        }) {
+            continue;
+        }
+        next.get_or_insert_with(|| snapshot.to_vec())
+            .push(DrawnSnap {
+                bounds: clipped,
+                fingerprint: DAMAGED_SNAPSHOT_FINGERPRINT,
+                interior: None,
+                dim: None,
+            });
+    }
+    match next {
+        Some(vec) => Arc::from(vec),
+        None => Arc::clone(snapshot),
     }
 }
 
@@ -4619,6 +4647,9 @@ impl SceneComposer {
                 staged.glasses.len(),
                 staged.clips.len(),
                 staged.edges.len(),
+                staged.shapes.len(),
+                staged.grad_stops.len(),
+                staged.tex_quads.len(),
             ) {
                 return Err("records exceed a storage buffer");
             }

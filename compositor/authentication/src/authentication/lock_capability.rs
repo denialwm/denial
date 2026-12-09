@@ -7,8 +7,10 @@ use super::*;
 use futures_lite::future;
 use std::io::Read;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
-use zbus::blocking::{Connection, Proxy};
+use zbus::blocking::{Connection, Proxy, proxy::Builder as ProxyBuilder};
+use zbus::proxy::CacheProperties;
 use zbus::zvariant::OwnedObjectPath;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -245,6 +247,26 @@ fn parse_password_status(output: &str, username: &str) -> Option<Account> {
     }
 }
 
+/// Avoids leaking a raised compositor RLIMIT_NOFILE soft limit into passwd.
+/// Runs in the child between fork and exec: syscalls only, no allocation.
+fn cap_child_nofile_limit() -> io::Result<()> {
+    const CHILD_SOFT_NOFILE: libc::rlim_t = 1024;
+    const HIGH_NOFILE_THRESHOLD: libc::rlim_t = 4096;
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: getrlimit writes one rlimit into the valid stack pointer.
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } == 0
+        && limit.rlim_cur > HIGH_NOFILE_THRESHOLD
+    {
+        limit.rlim_cur = CHILD_SOFT_NOFILE.min(limit.rlim_max);
+        // SAFETY: setrlimit reads one rlimit from the valid stack pointer.
+        let _ = unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) };
+    }
+    Ok(())
+}
+
 fn password_status() -> Option<Account> {
     let username = current_username();
     if username.starts_with('-') || username.is_empty() {
@@ -254,14 +276,18 @@ fn password_status() -> Option<Account> {
     // Fixed paths avoid selecting an executable from the shell's PATH. -S is
     // read-only; never invoke passwd without it or provide password input.
     for path in ["/usr/bin/passwd", "/bin/passwd"] {
-        let Ok(mut child) = Command::new(path)
+        let mut command = Command::new(path);
+        command
             .args(["-S", &username])
             .env("LC_ALL", "C")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-        else {
+            .stderr(Stdio::null());
+        // SAFETY: the hook makes async-signal-safe syscalls only, with no allocation.
+        unsafe {
+            command.pre_exec(cap_child_nofile_limit);
+        }
+        let Ok(mut child) = command.spawn() else {
             continue;
         };
         let deadline = Instant::now() + Duration::from_secs(3);
@@ -294,21 +320,22 @@ fn password_status() -> Option<Account> {
 }
 
 fn account(connection: &Connection) -> zbus::Result<Account> {
-    let manager = Proxy::new(
-        connection,
-        "org.freedesktop.Accounts",
-        "/org/freedesktop/Accounts",
-        "org.freedesktop.Accounts",
-    )?;
+    let manager = ProxyBuilder::<Proxy<'_>>::new(connection)
+        .destination("org.freedesktop.Accounts")?
+        .path("/org/freedesktop/Accounts")?
+        .interface("org.freedesktop.Accounts")?
+        .cache_properties(CacheProperties::No)
+        .build()?;
+    // SAFETY: getuid has no preconditions or pointer arguments.
     // Use the native UID, never USER or another shell-supplied identity.
     let uid = unsafe { libc::getuid() };
     let path: OwnedObjectPath = manager.call("FindUserById", &(i64::from(uid),))?;
-    let user = Proxy::new(
-        connection,
-        "org.freedesktop.Accounts",
-        path,
-        "org.freedesktop.Accounts.User",
-    )?;
+    let user = ProxyBuilder::<Proxy<'_>>::new(connection)
+        .destination("org.freedesktop.Accounts")?
+        .path(path)?
+        .interface("org.freedesktop.Accounts.User")?
+        .cache_properties(CacheProperties::No)
+        .build()?;
     Ok(Account {
         locked: user.get_property("Locked")?,
         password_mode: user.get_property("PasswordMode")?,
@@ -328,20 +355,20 @@ fn fingerprint_enrolled(connection: &Connection) -> zbus::Result<bool> {
             return Ok(false);
         }
     }
-    let manager = Proxy::new(
-        connection,
-        "net.reactivated.Fprint",
-        "/net/reactivated/Fprint/Manager",
-        "net.reactivated.Fprint.Manager",
-    )?;
+    let manager = ProxyBuilder::<Proxy<'_>>::new(connection)
+        .destination("net.reactivated.Fprint")?
+        .path("/net/reactivated/Fprint/Manager")?
+        .interface("net.reactivated.Fprint.Manager")?
+        .cache_properties(CacheProperties::No)
+        .build()?;
     let devices: Vec<OwnedObjectPath> = manager.call("GetDevices", &())?;
     for path in devices {
-        let device = Proxy::new(
-            connection,
-            "net.reactivated.Fprint",
-            path,
-            "net.reactivated.Fprint.Device",
-        )?;
+        let device = ProxyBuilder::<Proxy<'_>>::new(connection)
+            .destination("net.reactivated.Fprint")?
+            .path(path)?
+            .interface("net.reactivated.Fprint.Device")?
+            .cache_properties(CacheProperties::No)
+            .build()?;
         let fingers: Vec<String> = device.call("ListEnrolledFingers", &("",))?;
         if !fingers.is_empty() {
             return Ok(true);

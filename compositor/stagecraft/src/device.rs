@@ -148,7 +148,7 @@ define_programs! {
     /// `WindowGlassFlat` with blending disabled when output alpha is guaranteed 1.
     WindowGlassFlatOpaque => ("window_glass_flat.vert", "window_glass_flat.frag", TRIANGLE_STRIP, false),
     /// `Compose` for a native window drawn from its layers (`Layers`).
-    ComposeLayered => ("compose_layered.vert", "compose_layered.frag", TRIANGLE_STRIP, true),
+    ComposeLayered => ("window_glass_layered.vert", "compose_single_layered.frag", TRIANGLE_STRIP, true),
     /// `WindowGlass` for a native window drawn from its layers.
     WindowGlassLayered => ("window_glass_layered.vert", "window_glass_layered.frag", TRIANGLE_STRIP, true),
     /// Direct-draw analytical SDF shapes, gradients, and blurred RRect shadows.
@@ -190,11 +190,10 @@ const _: () = {
 pub(super) const LAYERS: usize = 3;
 
 /// Components the layered programs pass between their stages
-/// (draw_varyings.glsl with LAYERED): 30 locations, the 20 every draw has
-/// and a coordinate pair, limits and coverage per further layer and the
-/// opacities, counted as four components each, as drivers that count
-/// locations do.
-const LAYERED_COMPONENTS: u32 = (20 + LAYERS as u32 * 3 + 1) * 4;
+/// (`window_glass.vert` with LAYERED): 6 locations (`v_local`, `v_scene`,
+/// `v_uv`, and `v_layer_uv[LAYERS]`), counted as four components each, as
+/// drivers that count locations do.
+const LAYERED_COMPONENTS: u32 = (3 + LAYERS as u32) * 4;
 
 /// Frost images are always this format; a blit converts from the target's.
 pub(super) const FROST_FORMAT: vk::Format = vk::Format::R8G8B8A8_UNORM;
@@ -229,6 +228,26 @@ pub(super) struct DownsamplePass {
 }
 
 const _: () = assert!(std::mem::size_of::<DownsamplePass>() == 40);
+
+/// The fused compute frost pass's push constants (`FrostFusedPass` in
+/// `frost_fused.comp`): 64 bytes.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub(super) struct FrostFusedPass {
+    pub(super) origin: [f32; 2],
+    pub(super) pixel_step: [f32; 2],
+    pub(super) tap_step: [f32; 2],
+    pub(super) out_size: [u32; 2],
+    pub(super) taps: [u32; 2],
+    pub(super) inv_count: f32,
+    pub(super) sigma_x: f32,
+    pub(super) sigma_y: f32,
+    pub(super) rx: u32,
+    pub(super) ry: u32,
+    pub(super) _pad: u32,
+}
+
+const _: () = assert!(std::mem::size_of::<FrostFusedPass>() == 64);
 const DMA_BUF: vk::ExternalMemoryHandleTypeFlags = vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT;
 
 /// How an imported image is used.
@@ -558,6 +577,11 @@ pub(super) struct GpuInner {
     /// The layered programs fit the GPU: it passes their varyings from
     /// the vertex to the fragment shader (`LAYERED_COMPONENTS`).
     layered: bool,
+    /// Tile-based deferred renderer (mobile GPU: Adreno, Mali, PowerVR, Apple,
+    /// VideoCore), where splitting a resumed pass into a `DONT_CARE` interior
+    /// plus `LOAD` border strips saves tile-load bandwidth. Disabled on
+    /// immediate-mode desktop GPUs where 5 render passes add overhead.
+    tbdr: bool,
     /// Nanoseconds per timestamp tick, when `DENIAL_COMPOSER_GPU_TIMING`
     /// asks for GPU timing (a diagnostic; `gpu_timing`).
     timing: Option<f32>,
@@ -570,6 +594,15 @@ pub(super) struct GpuInner {
     /// set 0 draws and glass records, set 1 the sampled image (pushed),
     /// blur push constants.
     pub(super) layout: vk::PipelineLayout,
+    /// Push-descriptor set layout and pipeline layout for the fused compute
+    /// frost shader (`frost_fused.comp`): binding 0 sampled target, binding 1
+    /// storage frost tile, 64-byte compute push constants.
+    frost_compute_set_layout: vk::DescriptorSetLayout,
+    pub(super) frost_compute_layout: vk::PipelineLayout,
+    /// Shader module for `frost_fused.comp` (also stored in `unique_modules`).
+    frost_compute_module: vk::ShaderModule,
+    /// Lazily created compute pipeline for `frost_fused.comp`.
+    frost_compute_pipeline: Mutex<vk::Pipeline>,
     /// Vertex and fragment module per program, indexed by `Program as usize`.
     modules: [(vk::ShaderModule, vk::ShaderModule); Program::ALL.len()],
     /// Unique shader modules owned by this device, destroyed in `Drop`.
@@ -619,6 +652,11 @@ impl Drop for GpuInner {
             for (_, pipeline) in lock(&self.pipelines).drain() {
                 self.device.destroy_pipeline(pipeline, None);
             }
+            let compute_pipeline = std::mem::replace(
+                &mut *lock(&self.frost_compute_pipeline),
+                vk::Pipeline::null(),
+            );
+            self.device.destroy_pipeline(compute_pipeline, None);
             self.device.destroy_pipeline_cache(self.pipeline_cache, None);
             for (_, ycbcr) in lock(&self.ycbcr).drain(..) {
                 self.device.destroy_pipeline_layout(ycbcr.layout, None);
@@ -637,6 +675,10 @@ impl Drop for GpuInner {
             for module in self.unique_modules.drain(..) {
                 self.device.destroy_shader_module(module, None);
             }
+            self.device
+                .destroy_pipeline_layout(self.frost_compute_layout, None);
+            self.device
+                .destroy_descriptor_set_layout(self.frost_compute_set_layout, None);
             self.device.destroy_pipeline_layout(self.layout, None);
             self.device
                 .destroy_descriptor_set_layout(self.draws_layout, None);
@@ -645,6 +687,17 @@ impl Drop for GpuInner {
             self.device.destroy_device(None);
         }
     }
+}
+
+fn is_tbdr_vendor(vendor_id: u32) -> bool {
+    matches!(
+        vendor_id,
+        0x5143 // Qualcomm Adreno
+        | 0x13B5 // ARM Mali
+        | 0x1010 // Imagination PowerVR
+        | 0x106B // Apple
+        | 0x14E4 // Broadcom VideoCore
+    )
 }
 
 fn fstat(fd: RawFd, what: &str) -> Result<libc::stat> {
@@ -916,12 +969,17 @@ impl Gpu {
                 .max_vertex_output_components
                 .min(limits.max_fragment_input_components)
                 >= LAYERED_COMPONENTS,
+            tbdr: is_tbdr_vendor(properties.vendor_id),
             timing: (std::env::var_os("DENIAL_COMPOSER_GPU_TIMING").is_some()
                 && limits.timestamp_compute_and_graphics == vk::TRUE)
                 .then_some(limits.timestamp_period),
             draws_layout: vk::DescriptorSetLayout::null(),
             image_layout: vk::DescriptorSetLayout::null(),
             layout: vk::PipelineLayout::null(),
+            frost_compute_set_layout: vk::DescriptorSetLayout::null(),
+            frost_compute_layout: vk::PipelineLayout::null(),
+            frost_compute_module: vk::ShaderModule::null(),
+            frost_compute_pipeline: Mutex::new(vk::Pipeline::null()),
             modules: [(vk::ShaderModule::null(), vk::ShaderModule::null()); Program::ALL.len()],
             unique_modules: Vec::new(),
             samplers: [vk::Sampler::null(); 2],
@@ -1117,6 +1175,40 @@ impl GpuInner {
                 .map_err(|e| vk_error("pipeline layout", e))?;
             self.image_layout = image_layout;
             self.layout = layout;
+            let compute_bindings = [
+                vk::DescriptorSetLayoutBinding::default()
+                    .binding(0)
+                    .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                    .descriptor_count(1)
+                    .stage_flags(vk::ShaderStageFlags::COMPUTE),
+                vk::DescriptorSetLayoutBinding::default()
+                    .binding(1)
+                    .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
+                    .descriptor_count(1)
+                    .stage_flags(vk::ShaderStageFlags::COMPUTE),
+            ];
+            self.frost_compute_set_layout = self
+                .device
+                .create_descriptor_set_layout(
+                    &vk::DescriptorSetLayoutCreateInfo::default()
+                        .flags(vk::DescriptorSetLayoutCreateFlags::PUSH_DESCRIPTOR_KHR)
+                        .bindings(&compute_bindings),
+                    None,
+                )
+                .map_err(|e| vk_error("frost compute set layout", e))?;
+            let compute_sets = [self.frost_compute_set_layout];
+            let compute_constants = [vk::PushConstantRange::default()
+                .stage_flags(vk::ShaderStageFlags::COMPUTE)
+                .size(std::mem::size_of::<FrostFusedPass>() as u32)];
+            self.frost_compute_layout = self
+                .device
+                .create_pipeline_layout(
+                    &vk::PipelineLayoutCreateInfo::default()
+                        .set_layouts(&compute_sets)
+                        .push_constant_ranges(&compute_constants),
+                    None,
+                )
+                .map_err(|e| vk_error("frost compute pipeline layout", e))?;
             let d = &self.device;
             let unique = &mut self.unique_modules;
             let mut by_name: HashMap<&'static str, vk::ShaderModule> = HashMap::new();
@@ -1140,6 +1232,10 @@ impl GpuInner {
                 let f = module(spec.frag_name, spec.frag_spv)?;
                 self.modules[program as usize] = (v, f);
             }
+            self.frost_compute_module = module(
+                "frost_fused.comp",
+                include_bytes!("shaders/frost_fused.comp.spv"),
+            )?;
             for (index, filter) in [vk::Filter::NEAREST, vk::Filter::LINEAR]
                 .into_iter()
                 .enumerate()
@@ -1176,6 +1272,30 @@ impl GpuInner {
 
     pub(super) fn pipeline(&self, program: Program, format: vk::Format) -> Result<vk::Pipeline> {
         self.pipeline_in(program, format, self.layout)
+    }
+
+    /// Lazily created compute pipeline for the single-dispatch fused frost
+    /// shader (`frost_fused.comp`).
+    pub(super) fn frost_compute_pipeline(&self) -> Result<vk::Pipeline> {
+        let mut slot = lock(&self.frost_compute_pipeline);
+        if *slot != vk::Pipeline::null() {
+            return Ok(*slot);
+        }
+        let stage = vk::PipelineShaderStageCreateInfo::default()
+            .stage(vk::ShaderStageFlags::COMPUTE)
+            .module(self.frost_compute_module)
+            .name(c"main");
+        let create = vk::ComputePipelineCreateInfo::default()
+            .stage(stage)
+            .layout(self.frost_compute_layout);
+        // SAFETY: valid create info on the live device; stored and destroyed in Drop.
+        let pipeline = unsafe {
+            self.device
+                .create_compute_pipelines(self.pipeline_cache, &[create], None)
+        }
+        .map_err(|(_, e)| vk_error("frost compute pipeline", e))?[0];
+        *slot = pipeline;
+        Ok(pipeline)
     }
 
     /// The pipeline of `program` that samples `image` at binding 0: through
@@ -1582,6 +1702,9 @@ impl Gpu {
         glasses: usize,
         clips: usize,
         edges: usize,
+        shapes: usize,
+        grad_stops: usize,
+        tex_quads: usize,
     ) -> bool {
         Records::default()
             .grown(Records {
@@ -1589,9 +1712,9 @@ impl Gpu {
                 glasses,
                 clips,
                 edges,
-                shapes: 1,
-                grad_stops: 1,
-                tex_quads: 1,
+                shapes,
+                grad_stops,
+                tex_quads,
             })
             .ranges()
             .iter()
@@ -2424,6 +2547,29 @@ pub(super) unsafe fn push_constants<T: Copy>(
             0,
             bytes,
         );
+    }
+}
+
+/// Pushes a POD `#[repr(C)]` constant value into the `COMPUTE` push-constant
+/// range at offset 0.
+///
+/// # Safety
+/// `command` is in the recording state; `value` has no uninitialized padding
+/// bytes.
+pub(super) unsafe fn push_compute_constants<T: Copy>(
+    d: &ash::Device,
+    command: vk::CommandBuffer,
+    layout: vk::PipelineLayout,
+    value: &T,
+) {
+    debug_assert!(std::mem::size_of::<T>() <= std::mem::size_of::<FrostFusedPass>());
+    // SAFETY: upheld by caller; `value` is a live reference of size `size_of::<T>()`.
+    unsafe {
+        let bytes = std::slice::from_raw_parts(
+            std::ptr::from_ref(value).cast::<u8>(),
+            std::mem::size_of::<T>(),
+        );
+        d.cmd_push_constants(command, layout, vk::ShaderStageFlags::COMPUTE, 0, bytes);
     }
 }
 
@@ -3559,7 +3705,10 @@ impl Frame {
                         .frost
                         .as_ref()
                         .ok_or("Stagecraft: material without frost images")?;
-                    [Some(&frost.tile), Some(&frost.scratch)]
+                    [
+                        Some(&frost.tile),
+                        material.fresh.then_some(frost.scratch.as_ref()).flatten(),
+                    ]
                 }
             };
             let window = match step {
@@ -4713,6 +4862,9 @@ impl<'a> PassRecorder<'a> {
         load_area: vk::Rect2D,
         later_steps: &[Step],
     ) -> Option<vk::Rect2D> {
+        if !self.gpu.tbdr {
+            return None;
+        }
         if !later_steps.iter().all(|s| {
             matches!(
                 s,
@@ -4917,8 +5069,6 @@ impl<'a> PassRecorder<'a> {
                 clear_rgba,
             );
         }
-        self.bound_pipeline = vk::Pipeline::null();
-        self.direct_ndc_pushed = false;
         self.current_scissor = area;
     }
 
@@ -5015,6 +5165,16 @@ impl<'a> PassRecorder<'a> {
                 self.use_program(Program::ComposeLayered)?;
                 self.ensure_bound_image(batch);
                 push_layers(gpu, command, layers, batch.nearest);
+                for draw_index in first..first + count {
+                    self.push(&draw_index);
+                    d.cmd_draw(command, 4, 1, 0, draw_index);
+                }
+                self.instances += count;
+                self.stamps.stamp(Some(draw_timing_kind(
+                    &scene.draws[first as usize],
+                    batch.nearest,
+                )));
+                return Ok(());
             } else {
                 if count == 1 {
                     let d0 = &scene.draws[first as usize];
@@ -5949,16 +6109,7 @@ mod ycbcr_tests {
                 height: 700,
             },
         };
-        assert_eq!(
-            intersect_rect(full, sub),
-            vk::Rect2D {
-                offset: vk::Offset2D { x: 100, y: 300 },
-                extent: vk::Extent2D {
-                    width: 150,
-                    height: 500,
-                },
-            }
-        );
+        assert_eq!(rect_edges(intersect_rect(full, sub)), [100, 300, 250, 800]);
         let disjoint = vk::Rect2D {
             offset: vk::Offset2D { x: 700, y: 200 },
             extent: vk::Extent2D {

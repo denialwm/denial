@@ -143,6 +143,7 @@ impl WlrLayerShellHandler for RuntimeState {
         _layer: WlrLayer,
         namespace: String,
     ) {
+        super::handlers::install_layer_surface_unmap_compatibility_hooks(surface.wl_surface());
         let frontend = self.frontend_mut();
         if super::app_scale::leave_apps(surface.wl_surface()) {
             for entry in &frontend.outputs {

@@ -3,11 +3,11 @@
 precision highp float;
 precision highp int;
 
-// 37-tap circular 7x7 Gaussian blur for alpha-mask text shadows
-// (drawText[blur_mask]): drops the 12 negligible outer corners of 7x7
-// (2.2x fewer texture reads than 9x9), with zero exp() calls and zero SSBO
-// reads in the fragment stage. Compiled without clips (default fast path)
-// and with -DWITH_CLIPS for clipped blurred text.
+// Bilinearly-paired 5x5 circular 9x9 Gaussian blur for alpha-mask text shadows
+// (drawText[blur_mask]): 21 bilinear texture reads (or 9 for small sigma) vs
+// 37 scalar reads, with zero exp() calls and zero SSBO reads in the fragment
+// stage. Compiled without clips (default fast path) and with -DWITH_CLIPS for
+// clipped blurred text.
 #ifdef WITH_CLIPS
 #include "clip.glsl"
 #include "clip_coverage.glsl"
@@ -19,8 +19,8 @@ layout(location = 0) in vec2 v_scene;
 layout(location = 1) in vec2 v_uv;
 layout(location = 2) flat in vec4 v_limits;
 layout(location = 3) flat in mediump vec4 v_color;
-layout(location = 4) flat in vec2 v_step_uv;
-layout(location = 5) flat in mediump vec4 v_weights;
+layout(location = 4) flat in vec4 v_offsets;
+layout(location = 5) flat in mediump vec3 v_weights;
 layout(location = 6) flat in uvec4 v_clip_flags;
 layout(location = 0) out mediump vec4 frag_color;
 
@@ -32,40 +32,30 @@ mediump float sampleMaskX(float x, float y, vec2 lim_x, bool use_alpha) {
   return use_alpha ? s.a : s.r;
 }
 
-mediump float row7(float y, float sx, mediump vec4 w, vec4 lim, bool use_alpha) {
+mediump float row5(float y, vec2 ox, mediump vec3 w, vec4 lim, bool use_alpha) {
   if (y < lim.y || y > lim.w) {
     return 0.0;
   }
   const vec2 lx = lim.xz;
-  return w.w * (sampleMaskX(v_uv.x - 3.0 * sx, y, lx, use_alpha) +
-                sampleMaskX(v_uv.x + 3.0 * sx, y, lx, use_alpha)) +
-         w.z * (sampleMaskX(v_uv.x - 2.0 * sx, y, lx, use_alpha) +
-                sampleMaskX(v_uv.x + 2.0 * sx, y, lx, use_alpha)) +
-         w.y * (sampleMaskX(v_uv.x - sx, y, lx, use_alpha) +
-                sampleMaskX(v_uv.x + sx, y, lx, use_alpha)) +
-         w.x * sampleMaskX(v_uv.x, y, lx, use_alpha);
+  mediump float sum =
+      w.x * sampleMaskX(v_uv.x, y, lx, use_alpha) +
+      w.y * (sampleMaskX(v_uv.x - ox.x, y, lx, use_alpha) +
+             sampleMaskX(v_uv.x + ox.x, y, lx, use_alpha));
+  if (w.z > 0.0) {
+    sum += w.z * (sampleMaskX(v_uv.x - ox.y, y, lx, use_alpha) +
+                  sampleMaskX(v_uv.x + ox.y, y, lx, use_alpha));
+  }
+  return sum;
 }
 
-mediump float row5(float y, float sx, mediump vec4 w, vec4 lim, bool use_alpha) {
+mediump float row3(float y, float ox1, mediump vec3 w, vec4 lim, bool use_alpha) {
   if (y < lim.y || y > lim.w) {
     return 0.0;
   }
   const vec2 lx = lim.xz;
-  return w.z * (sampleMaskX(v_uv.x - 2.0 * sx, y, lx, use_alpha) +
-                sampleMaskX(v_uv.x + 2.0 * sx, y, lx, use_alpha)) +
-         w.y * (sampleMaskX(v_uv.x - sx, y, lx, use_alpha) +
-                sampleMaskX(v_uv.x + sx, y, lx, use_alpha)) +
-         w.x * sampleMaskX(v_uv.x, y, lx, use_alpha);
-}
-
-mediump float row3(float y, float sx, mediump vec4 w, vec4 lim, bool use_alpha) {
-  if (y < lim.y || y > lim.w) {
-    return 0.0;
-  }
-  const vec2 lx = lim.xz;
-  return w.y * (sampleMaskX(v_uv.x - sx, y, lx, use_alpha) +
-                sampleMaskX(v_uv.x + sx, y, lx, use_alpha)) +
-         w.x * sampleMaskX(v_uv.x, y, lx, use_alpha);
+  return w.x * sampleMaskX(v_uv.x, y, lx, use_alpha) +
+         w.y * (sampleMaskX(v_uv.x - ox1, y, lx, use_alpha) +
+                sampleMaskX(v_uv.x + ox1, y, lx, use_alpha));
 }
 
 void main() {
@@ -78,23 +68,25 @@ void main() {
 #endif
 
   const vec4 lim = v_limits;
-  const float sx = v_step_uv.x;
-  const float sy = v_step_uv.y;
-  if (v_uv.x + 3.0 * sx < lim.x || v_uv.x - 3.0 * sx > lim.z ||
-      v_uv.y + 3.0 * sy < lim.y || v_uv.y - 3.0 * sy > lim.w) {
+  const vec2 ox = v_offsets.xy;
+  const vec2 oy = v_offsets.zw;
+  const mediump vec3 w = v_weights;
+  const float max_x = w.z > 0.0 ? ox.y : ox.x;
+  const float max_y = w.z > 0.0 ? oy.y : oy.x;
+  if (v_uv.x + max_x < lim.x || v_uv.x - max_x > lim.z ||
+      v_uv.y + max_y < lim.y || v_uv.y - max_y > lim.w) {
     discard;
   }
   const bool use_alpha = v_clip_flags.z != 0u;
-  const mediump vec4 w = v_weights;
 
-  const mediump float acc =
-      w.w * (row3(v_uv.y - 3.0 * sy, sx, w, lim, use_alpha) +
-             row3(v_uv.y + 3.0 * sy, sx, w, lim, use_alpha)) +
-      w.z * (row5(v_uv.y - 2.0 * sy, sx, w, lim, use_alpha) +
-             row5(v_uv.y + 2.0 * sy, sx, w, lim, use_alpha)) +
-      w.y * (row7(v_uv.y - sy, sx, w, lim, use_alpha) +
-             row7(v_uv.y + sy, sx, w, lim, use_alpha)) +
-      w.x * row7(v_uv.y, sx, w, lim, use_alpha);
+  mediump float acc =
+      w.x * row5(v_uv.y, ox, w, lim, use_alpha) +
+      w.y * (row5(v_uv.y - oy.x, ox, w, lim, use_alpha) +
+             row5(v_uv.y + oy.x, ox, w, lim, use_alpha));
+  if (w.z > 0.0) {
+    acc += w.z * (row3(v_uv.y - oy.y, ox.x, w, lim, use_alpha) +
+                  row3(v_uv.y + oy.y, ox.x, w, lim, use_alpha));
+  }
 
   if (acc <= 0.0) {
     discard;

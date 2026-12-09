@@ -471,12 +471,17 @@ impl BrightnessProvider for BacklightWorker {
             Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {}
             Err(error) => return Err(format!("kernel backlight write failed: {error}")),
         }
-        let proxy = zbus::blocking::Proxy::new(
+        let proxy = zbus::blocking::proxy::Builder::<zbus::blocking::Proxy<'_>>::new(
             &self.connection,
-            "org.freedesktop.login1",
-            "/org/freedesktop/login1/session/auto",
-            "org.freedesktop.login1.Session",
         )
+        .destination("org.freedesktop.login1")
+        .and_then(|builder| builder.path("/org/freedesktop/login1/session/auto"))
+        .and_then(|builder| builder.interface("org.freedesktop.login1.Session"))
+        .and_then(|builder| {
+            builder
+                .cache_properties(zbus::proxy::CacheProperties::No)
+                .build()
+        })
         .map_err(|error| format!("could not open the logind session: {error}"))?;
         let _: () = proxy
             .call("SetBrightness", &("backlight", name.as_str(), value))

@@ -20,6 +20,9 @@ layout(push_constant) uniform SingleDrawPass {
 layout(location = 0) in vec2 v_local;
 layout(location = 1) in vec3 v_scene;
 layout(location = 2) in vec2 v_uv;
+#ifdef LAYERED
+layout(location = 3) in vec2 v_layer_uv[3];
+#endif
 #define DRAW draws[pass.draw]
 #define DRAW_RECORD DRAW
 #else

@@ -573,23 +573,25 @@ impl FlutterGlHandler {
             }
         }
         if !staged.clients.is_empty() || !staged.credits.is_empty() || !staged.omitted.is_empty() {
-            let mut sources = lock(&self.external_texture_sources);
-            for client in staged
-                .clients
-                .iter()
-                .chain(&staged.credits)
-                .chain(&staged.omitted)
+            let mut sampled_queued = Vec::new();
             {
-                let Some(slot) = sources.get_mut(&client.texture_id) else {
-                    continue;
-                };
-                if slot
-                    .current
-                    .as_ref()
-                    .is_some_and(|source| source.generation() == client.generation)
+                let mut sources = lock(&self.external_texture_sources);
+                for client in staged
+                    .clients
+                    .iter()
+                    .chain(&staged.credits)
+                    .chain(&staged.omitted)
                 {
-                    slot.current_sampled = true;
+                    let Some(slot) = sources.get_mut(&client.texture_id) else {
+                        continue;
+                    };
+                    if slot.mark_sampled(client.generation) {
+                        sampled_queued.push(client.texture_id);
+                    }
                 }
+            }
+            if !sampled_queued.is_empty() {
+                self.note_sampled_queued_textures(sampled_queued);
             }
         }
     }

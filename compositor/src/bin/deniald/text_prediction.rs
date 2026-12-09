@@ -89,23 +89,10 @@ impl Drop for TextPredictionService {
 }
 
 fn serve(inbox: &Shared, answers: &Sender<TextPrediction>) {
-    let started = Instant::now();
-    let (predictor, languages) = match load() {
-        Ok(loaded) => loaded,
-        Err(error) => {
-            warn!(%error, "the keyboard has no word suggestions");
-            return;
-        }
-    };
-    info!(
-        languages = ?languages,
-        words = predictor.lexicon.len(),
-        elapsed_ms = started.elapsed().as_millis() as u64,
-        "keyboard word suggestions ready"
-    );
     let (inbox, wake) = &**inbox;
+    let mut loaded: Option<(Predictor, Vec<String>)> = None;
     loop {
-        let request = {
+        let mut request = {
             let mut guard = inbox.lock().unwrap_or_else(|error| error.into_inner());
             loop {
                 if guard.closed {
@@ -117,8 +104,36 @@ fn serve(inbox: &Shared, answers: &Sender<TextPrediction>) {
                 guard = wake.wait(guard).unwrap_or_else(|error| error.into_inner());
             }
         };
+        let (predictor, languages) = match loaded.as_ref() {
+            Some(ready) => ready,
+            None => {
+                let started = Instant::now();
+                let ready = match load() {
+                    Ok(ready) => ready,
+                    Err(error) => {
+                        warn!(%error, "the keyboard has no word suggestions");
+                        return;
+                    }
+                };
+                info!(
+                    languages = ?ready.1,
+                    words = ready.0.lexicon.len(),
+                    elapsed_ms = started.elapsed().as_millis() as u64,
+                    "keyboard word suggestions ready"
+                );
+                let mut guard = inbox.lock().unwrap_or_else(|error| error.into_inner());
+                if guard.closed {
+                    return;
+                }
+                if let Some(newer) = guard.request.take() {
+                    request = newer;
+                }
+                drop(guard);
+                loaded.insert(ready)
+            }
+        };
         if answers
-            .send(answer(&predictor, &languages, request))
+            .send(answer(predictor, languages, request))
             .is_err()
         {
             return;
@@ -286,5 +301,11 @@ mod tests {
         assert_eq!(prediction.serial, 3);
         assert_eq!(prediction.correction.as_deref(), Some("because"));
         assert_eq!(prediction.languages, ["en"]);
+    }
+
+    #[test]
+    fn shutdown_before_first_request_exits_cleanly() {
+        let (service, _source) = TextPredictionService::start().unwrap();
+        drop(service);
     }
 }

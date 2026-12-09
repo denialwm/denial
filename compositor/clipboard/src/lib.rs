@@ -422,7 +422,7 @@ impl ClipboardManager {
             history_item_id: None,
         };
         state.bump_revision();
-        if state.locked || state.paused {
+        if state.locked || state.paused || is_sensitive_selection(offered_mime_types) {
             return None;
         }
 
@@ -942,6 +942,15 @@ fn item_from_representations(
         height,
         pinned,
     }
+}
+
+fn is_sensitive_selection(mime_types: &[String]) -> bool {
+    mime_types.iter().any(|mime_type| {
+        let base = mime_type.split(';').next().unwrap_or(mime_type).trim();
+        base.eq_ignore_ascii_case("x-kde-passwordmanagerhint")
+            || base.eq_ignore_ascii_case("application/x-password")
+            || base.eq_ignore_ascii_case("org.freedesktop.portal.secret")
+    })
 }
 
 fn select_capture_representations(offered: &[String]) -> Vec<CaptureRepresentation> {

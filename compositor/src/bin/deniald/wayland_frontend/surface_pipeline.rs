@@ -1533,8 +1533,11 @@ impl WaylandFrontend {
                 window_count += 1;
                 continue;
             }
-            if !self.mobile_shell
-                && dirty_windows.is_some_and(|dirty| !dirty.contains(&stable_id))
+            // Frozen mobile windows were handled above. Every global mobile
+            // state change (insets, lock cover, output geometry) marks the full
+            // scene dirty (`dirty_windows == None`), and buffer-only updates
+            // retain each root texture's projected mobile presentation.
+            if dirty_windows.is_some_and(|dirty| !dirty.contains(&stable_id))
                 && let Some(previous) = previous_index
                     .get(&stable_id)
                     .map(|&index| &previous_windows[index])

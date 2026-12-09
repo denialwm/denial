@@ -419,10 +419,15 @@ impl FlutterGlHandler {
         snapshot: Option<Arc<NativeSnapshot>>,
         update: Option<Instant>,
     ) {
+        let has_cursor = placement.is_some() || snapshot.is_some() || update.is_some();
+        if !has_cursor && !self.cursor_placed.load(Ordering::Acquire) {
+            return;
+        }
         let mut state = lock(&self.native_clients);
         state.cursor_placement = placement;
         state.cursor_snapshot = snapshot;
         state.cursor_update = update;
+        self.cursor_placed.store(has_cursor, Ordering::Release);
     }
 
     pub(super) fn record_cursor_submit(&self) {
@@ -1443,16 +1448,19 @@ impl FlutterGlHandler {
                 }
             }
         }
-        let mut sources = lock(&self.external_texture_sources);
-        for sample in samples {
-            if let Some(slot) = sources.get_mut(&sample.texture_id)
-                && slot
-                    .current
-                    .as_ref()
-                    .is_some_and(|source| source.generation() == sample.generation)
-            {
-                slot.current_sampled = true;
+        let mut sampled_queued = Vec::new();
+        {
+            let mut sources = lock(&self.external_texture_sources);
+            for sample in samples {
+                if let Some(slot) = sources.get_mut(&sample.texture_id)
+                    && slot.mark_sampled(sample.generation)
+                {
+                    sampled_queued.push(sample.texture_id);
+                }
             }
+        }
+        if !sampled_queued.is_empty() {
+            self.note_sampled_queued_textures(sampled_queued);
         }
     }
 }

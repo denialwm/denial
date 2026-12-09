@@ -117,13 +117,15 @@ impl PreparedFlutterRenderer {
         mut self,
         expected: &PreparedRendererConfiguration,
         generation: u64,
+        scan_vm_service_uri: bool,
     ) -> Result<Arc<FlutterGlHandler>, Box<dyn Error>> {
         self.configuration.validate(expected)?;
         // No engine or callback can own this handler yet. Assign the generation
         // only at handoff, before it becomes visible to Flutter's threads.
-        Arc::get_mut(&mut self.handler)
-            .ok_or("prepared Flutter renderer is already shared")?
-            .assign_generation(generation);
+        let handler = Arc::get_mut(&mut self.handler)
+            .ok_or("prepared Flutter renderer is already shared")?;
+        handler.assign_generation(generation);
+        handler.assign_scan_vm_service_uri(scan_vm_service_uri);
         *lock(&self.handler.completion_owner) = Arc::downgrade(&self.handler);
         info!(
             generation,
@@ -213,7 +215,11 @@ impl FlutterRuntime {
                 events,
             )?,
         };
-        let handler = prepared.into_handler(&expected, generation)?;
+        let handler = prepared.into_handler(
+            &expected,
+            generation,
+            factory.project.runtime != DartRuntimeMode::Aot,
+        )?;
         // The output pools are already built: an HDR output among them makes
         // the scene extended, and Impeller must keep its range.
         let project = EngineProject {
@@ -361,6 +367,7 @@ impl FlutterRuntime {
             published_text_input_state: None,
             frame_ready_observed: false,
             first_frame_received: false,
+            last_vsync_target_nanos: 0,
             last_pointer_timestamp_micros: 0,
             touch_timing: input::TouchTimingAudit::default(),
         })

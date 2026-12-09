@@ -70,7 +70,11 @@ impl Session<'_, '_> {
         if events.volition_events.is_empty() {
             events.volition_events = pending_volition;
         }
-        let Some(stall) = result? else {
+        let stall = result?;
+        for watch in scheduler.drain_ready_fence_watches() {
+            install_ready_fence_watch(event_loop, watch)?;
+        }
+        let Some(stall) = stall else {
             return Ok(false);
         };
         let commit = stall.commit();
@@ -186,6 +190,9 @@ impl Session<'_, '_> {
         scheduler.handle_completions(runtime, pools, scanouts, events, |output| {
             frame_scheduler.next_tick(output)
         })?;
+        for watch in scheduler.drain_ready_fence_watches() {
+            install_ready_fence_watch(event_loop, watch)?;
+        }
         follow_refresh_switches(scheduler, scanouts, frame_scheduler, events);
         // After completions, so a color commit waits for as few flips as
         // possible.
@@ -246,6 +253,9 @@ impl Session<'_, '_> {
             frame_scheduler.complete_render(output, dirty_serial);
         });
         submit_ready_frames(runtime, scheduler, swapchain, scanouts, events)?;
+        for watch in scheduler.drain_ready_fence_watches() {
+            install_ready_fence_watch(event_loop, watch)?;
+        }
         let mut published = false;
         loop {
             let Some(ready) =
@@ -266,6 +276,9 @@ impl Session<'_, '_> {
         // that submission on this wake even when no output timeline tick is due.
         if published {
             submit_ready_frames(runtime, scheduler, swapchain, scanouts, events)?;
+            for watch in scheduler.drain_ready_fence_watches() {
+                install_ready_fence_watch(event_loop, watch)?;
+            }
         }
         Ok(())
     }
@@ -458,6 +471,7 @@ impl Session<'_, '_> {
             scheduler,
             frame_scheduler,
             flutter,
+            event_loop,
             events,
             ..
         } = self;
@@ -478,6 +492,9 @@ impl Session<'_, '_> {
         if !scanout_rebased && !events.output_power_requests.is_empty() {
             let power_changed =
                 apply_output_power_requests(flutter, scheduler, swapchain, scanouts, events)?;
+            for watch in scheduler.drain_ready_fence_watches() {
+                install_ready_fence_watch(event_loop, watch)?;
+            }
             if power_changed {
                 frame_scheduler.reconfigure(scanouts, Instant::now());
             }

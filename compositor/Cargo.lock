@@ -444,7 +444,6 @@ checksum = "f27ae1dd37df86211c42e150270f82743308803d90a6f6e6651cd730d5e1732f"
 name = "denial"
 version = "0.0.0"
 dependencies = [
- "argon2",
  "ash",
  "async-io",
  "calloop",

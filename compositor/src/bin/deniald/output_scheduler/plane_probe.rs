@@ -8,6 +8,8 @@
 //! it also holds the framebuffers of client buffers and the overlay plane.
 //! A YCbCr cover (block 8) has the primary plane convert it with
 //! `COLOR_ENCODING` and `COLOR_RANGE`, as Stagecraft would.
+use std::collections::HashMap;
+
 use super::*;
 use crate::kms_state::{
     Overlay, ScanoutFramebuffer, framebuffer_from_client_dmabuf, opaque_fourcc,
@@ -63,6 +65,12 @@ struct Colour {
     ranges: [Option<u64>; 2],
 }
 
+/// Cached property handles for one KMS plane, queried once in a single pass.
+struct CachedPlaneProperties {
+    standard: Result<[property::Handle; 10], String>,
+    colour: Option<Colour>,
+}
+
 #[derive(Default)]
 pub(super) struct PlaneProbe {
     /// The last arrangement serial tried.
@@ -72,8 +80,8 @@ pub(super) struct PlaneProbe {
     framebuffers: Vec<(WeakDmabuf, Arc<ScanoutFramebuffer>)>,
     /// Imports them (`framebuffer_from_client_dmabuf`), made on first use.
     gbm: Option<GbmDevice<DrmDeviceFd>>,
-    /// The primary plane's colour properties, read on first use.
-    colour: Option<Option<Colour>>,
+    /// Per-plane property handles and colour enums, populated once per plane.
+    plane_properties: HashMap<plane::Handle, CachedPlaneProperties>,
     /// Direct arrangements refused in a row.
     refusals: u32,
 }
@@ -119,6 +127,38 @@ impl PlaneProbe {
         Ok(framebuffer)
     }
 
+    fn cached_plane(
+        &mut self,
+        fd: &DrmDeviceFd,
+        plane: plane::Handle,
+    ) -> &CachedPlaneProperties {
+        self.plane_properties
+            .entry(plane)
+            .or_insert_with(|| query_plane_properties(fd, plane))
+    }
+
+    fn plane_properties_for(
+        &mut self,
+        fd: &DrmDeviceFd,
+        plane: plane::Handle,
+    ) -> Result<[property::Handle; 10], String> {
+        self.cached_plane(fd, plane).standard.clone()
+    }
+
+    fn add_plane(
+        &mut self,
+        request: &mut AtomicModeReq,
+        fd: &DrmDeviceFd,
+        plane: plane::Handle,
+        values: [u64; 10],
+    ) -> Result<(), String> {
+        let object: RawResourceHandle = plane.into();
+        for (property, value) in self.plane_properties_for(fd, plane)?.into_iter().zip(values) {
+            request.add_raw_property(object, property, value);
+        }
+        Ok(())
+    }
+
     /// The primary plane's properties that convert `buffer` as Stagecraft
     /// would: none for RGB, and none for BT.601 limited range, the
     /// display's own default, on a plane without them.
@@ -130,9 +170,9 @@ impl PlaneProbe {
         let Some(ycbcr) = buffer.ycbcr else {
             return Ok(Vec::new());
         };
-        let colour = *self.colour.get_or_insert_with(|| {
-            colour_properties(scanout.surface.device_fd(), scanout.surface.plane())
-        });
+        let colour = self
+            .cached_plane(scanout.surface.device_fd(), scanout.surface.plane())
+            .colour;
         let default = Ycbcr {
             encoding: Encoding::Bt601,
             full_range: false,
@@ -264,7 +304,7 @@ impl PlaneProbe {
         let colour = self.primary_colour(scanout, buffer)?;
         let fd = scanout.surface.device_fd();
         let mut request = AtomicModeReq::new();
-        add_plane(
+        self.add_plane(
             &mut request,
             fd,
             primary,
@@ -275,7 +315,7 @@ impl PlaneProbe {
         }
         let Some(rect) = direct.overlay else {
             if let Some(overlay) = scanout.overlay.get() {
-                add_plane(&mut request, fd, overlay.plane.object, [0; 10])?;
+                self.add_plane(&mut request, fd, overlay.plane.object, [0; 10])?;
             }
             fd.atomic_commit(AtomicCommitFlags::TEST_ONLY, request)
                 .map_err(|error| error.to_string())?;
@@ -285,7 +325,7 @@ impl PlaneProbe {
         let values = plane_values(scanout, shown, rect.map(|v| v as f32), rect);
         if let Some(overlay) = scanout.overlay.get() {
             let mut request = request;
-            add_plane(&mut request, fd, overlay.plane.object, values)?;
+            self.add_plane(&mut request, fd, overlay.plane.object, values)?;
             fd.atomic_commit(AtomicCommitFlags::TEST_ONLY, request)
                 .map_err(|error| error.to_string())?;
             return Ok(Some(u32::from(overlay.plane.object)));
@@ -293,7 +333,7 @@ impl PlaneProbe {
         let mut error = "no overlay plane".to_owned();
         for info in &scanout.surface.planes().overlay {
             let mut attempt = request.clone();
-            add_plane(&mut attempt, fd, info.handle, values)?;
+            self.add_plane(&mut attempt, fd, info.handle, values)?;
             match fd.atomic_commit(AtomicCommitFlags::TEST_ONLY, attempt) {
                 Ok(()) => {
                     let Some(claim) = scanout.surface.claim_plane(info.handle) else {
@@ -302,7 +342,7 @@ impl PlaneProbe {
                     };
                     let plane = volition::CursorPlane {
                         object: info.handle,
-                        properties: plane_properties(fd, info.handle)?,
+                        properties: self.plane_properties_for(fd, info.handle)?,
                     };
                     scanout.overlay.get_or_init(|| Overlay::new(plane, claim));
                     return Ok(Some(u32::from(info.handle)));
@@ -411,7 +451,7 @@ fn try_on(
     let framebuffer = probe.framebuffer(scanout, &buffer.dmabuf)?;
     let fd = scanout.surface.device_fd();
     let mut request = AtomicModeReq::new();
-    add_plane(
+    probe.add_plane(
         &mut request,
         fd,
         info.handle,
@@ -454,70 +494,91 @@ fn plane_values(
     ]
 }
 
-/// `plane`'s colour properties, when it has both.
-fn colour_properties(fd: &DrmDeviceFd, plane: plane::Handle) -> Option<Colour> {
-    let named = |name| {
-        crate::kms_state::optional_named_property(fd, plane, name)
-            .ok()
-            .flatten()
+fn enum_values<const N: usize>(
+    info: &property::Info,
+    names: [&str; N],
+) -> [Option<u64>; N] {
+    let entries = match info.value_type() {
+        property::ValueType::Enum(values) => values.values().1.to_vec(),
+        _ => Vec::new(),
     };
-    let (encoding, range) = (named("COLOR_ENCODING")?, named("COLOR_RANGE")?);
-    let values = |property: property::Handle, names: &[&str]| -> Vec<Option<u64>> {
-        let entries = match fd.get_property(property).map(|info| info.value_type()) {
-            Ok(property::ValueType::Enum(values)) => values.values().1.to_vec(),
-            _ => Vec::new(),
-        };
-        names
+    names.map(|name| {
+        entries
             .iter()
-            .map(|name| {
-                entries
-                    .iter()
-                    .find(|entry| entry.name().to_str() == Ok(*name))
-                    .map(|entry| entry.value())
-            })
-            .collect()
-    };
-    let encodings = values(
-        encoding,
-        &[
-            "ITU-R BT.601 YCbCr",
-            "ITU-R BT.709 YCbCr",
-            "ITU-R BT.2020 YCbCr",
-        ],
-    );
-    let ranges = values(range, &["YCbCr limited range", "YCbCr full range"]);
-    Some(Colour {
-        encoding,
-        range,
-        encodings: [encodings[0], encodings[1], encodings[2]],
-        ranges: [ranges[0], ranges[1]],
+            .find(|entry| entry.name().to_str() == Ok(name))
+            .map(|entry| entry.value())
     })
 }
 
-fn plane_properties(
-    fd: &DrmDeviceFd,
-    plane: plane::Handle,
-) -> Result<[property::Handle; 10], String> {
-    let mut properties = Vec::with_capacity(PLANE_PROPERTIES.len());
-    for name in PLANE_PROPERTIES {
-        properties.push(
-            crate::kms_state::named_property(fd, plane, name).map_err(|error| error.to_string())?,
-        );
+/// Reads all standard plane properties and optional YCbCr colour properties in
+/// a single DRM property scan per plane.
+fn query_plane_properties(fd: &DrmDeviceFd, plane: plane::Handle) -> CachedPlaneProperties {
+    let properties = match fd.get_properties(plane) {
+        Ok(properties) => properties,
+        Err(error) => {
+            return CachedPlaneProperties {
+                standard: Err(error.to_string()),
+                colour: None,
+            };
+        }
+    };
+    let (handles, _) = properties.as_props_and_values();
+    let mut standard_handles: [Option<property::Handle>; 10] = [None; 10];
+    let mut encoding: Option<(property::Handle, [Option<u64>; 3])> = None;
+    let mut range: Option<(property::Handle, [Option<u64>; 2])> = None;
+    for &handle in handles {
+        let Ok(info) = fd.get_property(handle) else {
+            continue;
+        };
+        let Ok(name) = info.name().to_str() else {
+            continue;
+        };
+        if let Some(index) = PLANE_PROPERTIES.iter().position(|&target| target == name) {
+            standard_handles[index] = Some(handle);
+        } else if name == "COLOR_ENCODING" {
+            encoding = Some((
+                handle,
+                enum_values(
+                    &info,
+                    [
+                        "ITU-R BT.601 YCbCr",
+                        "ITU-R BT.709 YCbCr",
+                        "ITU-R BT.2020 YCbCr",
+                    ],
+                ),
+            ));
+        } else if name == "COLOR_RANGE" {
+            range = Some((
+                handle,
+                enum_values(&info, ["YCbCr limited range", "YCbCr full range"]),
+            ));
+        }
     }
-    Ok(properties.try_into().expect("ten plane properties"))
-}
-
-fn add_plane(
-    request: &mut AtomicModeReq,
-    fd: &DrmDeviceFd,
-    plane: plane::Handle,
-    values: [u64; 10],
-) -> Result<(), String> {
-    let object: RawResourceHandle = plane.into();
-    for (property, value) in plane_properties(fd, plane)?.into_iter().zip(values) {
-        request.add_raw_property(object, property, value);
+    let mut resolved = [None; 10];
+    let mut missing = None;
+    for (index, handle) in standard_handles.into_iter().enumerate() {
+        match handle {
+            Some(handle) => resolved[index] = Some(handle),
+            None => {
+                missing = Some(PLANE_PROPERTIES[index]);
+                break;
+            }
+        }
     }
-    Ok(())
+    let standard = match missing {
+        Some(name) => Err(format!(
+            "plane {} has no {name} property",
+            u32::from(plane)
+        )),
+        None => Ok(resolved.map(|handle| handle.expect("checked all ten plane properties"))),
+    };
+    let colour = encoding.zip(range).map(|((encoding, encodings), (range, ranges))| Colour {
+        encoding,
+        range,
+        encodings,
+        ranges,
+    });
+    CachedPlaneProperties { standard, colour }
 }
 
 /// Logs the planes `scanout`'s CRTC can use, once per output name.

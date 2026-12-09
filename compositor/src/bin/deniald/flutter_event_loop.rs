@@ -303,6 +303,13 @@ impl Session<'_, '_> {
         Ok(())
     }
 
+    fn install_pending_ready_fence_watches(&mut self) -> Result<(), Box<dyn Error>> {
+        for watch in self.scheduler.drain_ready_fence_watches() {
+            install_ready_fence_watch(self.event_loop, watch)?;
+        }
+        Ok(())
+    }
+
     fn drain_frames_before_reconfiguration(&mut self) -> Result<(), Box<dyn Error>> {
         let Self {
             flutter,
@@ -316,6 +323,9 @@ impl Session<'_, '_> {
         } = self;
         let deadline = *deadline;
         submit_ready_frames(flutter, scheduler, swapchain, scanouts, events)?;
+        for watch in scheduler.drain_ready_fence_watches() {
+            install_ready_fence_watch(event_loop, watch)?;
+        }
         let now = Instant::now();
         let timeout = deadline.map_or(Duration::from_millis(50), |deadline| {
             Duration::from_millis(50).min(deadline.saturating_duration_since(now))
@@ -435,7 +445,11 @@ impl Session<'_, '_> {
             timeout = scheduler.limit_presentation_watchdog_timeout(now, timeout);
             timeout = scheduler.limit_vrr_refresh_timeout(now, timeout);
         }
-        if events.flutter_input.has_pending() || !events.flutter_events.is_empty() {
+        if events.flutter_input.has_pending()
+            || !events.flutter_events.is_empty()
+            || !events.volition_events.is_empty()
+            || (!events.completed_page_flips.is_empty() && self.volition_events.has_pending())
+        {
             timeout = Duration::ZERO;
         }
         match deadline {
@@ -770,6 +784,7 @@ impl Session<'_, '_> {
             {
                 dispatch_timeout = dispatch_timeout.min(deadline.saturating_duration_since(now));
             }
+            self.install_pending_ready_fence_watches()?;
             // Events queued outside a client dispatch, such as a buffer
             // release on its GPU fence, wait in each client's buffer until a
             // flush. Send them before sleeping, as libwayland's loop does; an
@@ -901,6 +916,13 @@ impl Session<'_, '_> {
                 drm.pause();
                 return;
             }
+            for watch in scheduler.drain_ready_fence_watches() {
+                if let Err(error) = install_ready_fence_watch(event_loop, watch) {
+                    warn!(%error, "could not install ready-fence watch during shutdown");
+                    drm.pause();
+                    return;
+                }
+            }
         }
 
         if drm.is_active() {
@@ -1016,6 +1038,10 @@ pub(super) fn run_flutter_event_loop(
         output_control: Some(output_control.clone()),
         ..RuntimeState::default()
     };
+    // Apply the startup lock boundary immediately when launched with
+    // --start-locked so windows_covered and input_method_blocked are enforced
+    // before the first event-loop iteration runs.
+    synchronize_authentication_boundary(&mut events);
     synchronize_fingerprint_unlock(&events);
     if let Err(error) = settings_watch::install(&event_loop.handle(), &settings_path) {
         warn!(%error, path = %settings_path.display(), "could not watch Denial settings for external edits");
@@ -1076,6 +1102,10 @@ pub(super) fn run_flutter_event_loop(
     // is normalized before the compositor itself becomes realtime.
     cpu_scheduling::contain_unregistered_priority_threads();
     cpu_scheduling::promote_compositor_thread();
+    // Tighten Linux timer slack to 1 ns (matching Volition) so calloop
+    // frame-clock wakes do not absorb timer-coalescing jitter.
+    #[cfg(target_os = "linux")]
+    let _ = rustix::thread::set_current_timer_slack(std::num::NonZeroU64::new(1));
 
     let mut session = Session {
         renderer,

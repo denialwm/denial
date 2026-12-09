@@ -165,7 +165,12 @@ pub(in crate::flutter_runtime) struct FlutterGlHandler {
     pending_output_presentation: Mutex<Option<PendingOutputPresentation>>,
     gpu_deadline_hints: gpu_deadline::GpuDeadlineHints,
     external_texture_sources: Mutex<HashMap<i64, ExternalTextureSlot>>,
+    /// Textures whose `current` buffer was sampled while a queued successor
+    /// waits to advance on the next output tick.
+    sampled_queued_textures: Mutex<Vec<i64>>,
+    has_sampled_queued_textures: AtomicBool,
     native_clients: Mutex<NativeClientState>,
+    cursor_placed: AtomicBool,
     native_fallback_pending: AtomicBool,
     raster_sampled_buffers: Mutex<Vec<SampledBufferHold>>,
     raster_sampled_feedback: Mutex<Vec<crate::surface_feedback::SurfaceFeedback>>,
@@ -197,6 +202,7 @@ pub(in crate::flutter_runtime) struct FlutterGlHandler {
     gpu_timing: Option<Mutex<GpuTimingState>>,
     events: Sender<RuntimeEvent>,
     generation: u64,
+    scan_vm_service_uri: bool,
     desktop_size: PixelSize,
     producer: ProducerArbiter,
     shutdown_started: AtomicBool,
@@ -223,6 +229,10 @@ pub(in crate::flutter_runtime) struct FlutterGlHandler {
 impl FlutterGlHandler {
     pub(in crate::flutter_runtime) fn assign_generation(&mut self, generation: u64) {
         self.generation = generation;
+    }
+
+    pub(in crate::flutter_runtime) fn assign_scan_vm_service_uri(&mut self, enabled: bool) {
+        self.scan_vm_service_uri = enabled;
     }
 
     pub(in crate::flutter_runtime) fn new<'a>(
@@ -729,7 +739,10 @@ impl FlutterGlHandler {
             pending_output_presentation: Mutex::new(None),
             gpu_deadline_hints: gpu_deadline::GpuDeadlineHints::default(),
             external_texture_sources: Mutex::new(HashMap::new()),
+            sampled_queued_textures: Mutex::new(Vec::new()),
+            has_sampled_queued_textures: AtomicBool::new(false),
             native_clients: Mutex::new(native_clients),
+            cursor_placed: AtomicBool::new(false),
             native_fallback_pending: AtomicBool::new(false),
             raster_sampled_buffers: Mutex::new(Vec::new()),
             raster_sampled_feedback: Mutex::new(Vec::new()),
@@ -762,6 +775,7 @@ impl FlutterGlHandler {
             gpu_timing: gpu_timing.map(Mutex::new),
             events,
             generation,
+            scan_vm_service_uri: false,
             desktop_size,
             producer: ProducerArbiter::new(),
             shutdown_started: AtomicBool::new(false),
@@ -960,7 +974,10 @@ impl FlutterGlHandler {
         for texture_id in texture_ids {
             if let Some(slot) = sources.get_mut(texture_id) {
                 slot.advance(output_interval);
-                if slot.has_queued() {
+                // Sample-gated slots are staged when the raster thread actually
+                // samples `current`, preventing hidden textures from re-dirtying
+                // outputs on every tick.
+                if slot.has_queued() && !slot.waiting_for_sample() {
                     deferred.push(*texture_id);
                 }
             }
@@ -1054,17 +1071,47 @@ impl FlutterGlHandler {
         texture_id: i64,
         generation: u64,
     ) {
-        let mut sources = lock(&self.external_texture_sources);
-        let Some(slot) = sources.get_mut(&texture_id) else {
-            return;
+        let woke = {
+            let mut sources = lock(&self.external_texture_sources);
+            sources
+                .get_mut(&texture_id)
+                .is_some_and(|slot| slot.mark_sampled(generation))
         };
-        if slot
-            .current
-            .as_ref()
-            .is_some_and(|source| source.generation() == generation)
-        {
-            slot.current_sampled = true;
+        if woke {
+            self.note_sampled_queued_textures([texture_id]);
         }
+    }
+
+    pub(super) fn note_sampled_queued_textures(
+        &self,
+        texture_ids: impl IntoIterator<Item = i64>,
+    ) {
+        let mut iter = texture_ids.into_iter().peekable();
+        if iter.peek().is_none() {
+            return;
+        }
+        let mut queued = lock(&self.sampled_queued_textures);
+        for texture_id in iter {
+            if !queued.contains(&texture_id) {
+                queued.push(texture_id);
+            }
+        }
+        self.has_sampled_queued_textures
+            .store(true, Ordering::Release);
+    }
+
+    pub(in crate::flutter_runtime) fn has_sampled_queued_textures(&self) -> bool {
+        self.has_sampled_queued_textures.load(Ordering::Acquire)
+    }
+
+    pub(in crate::flutter_runtime) fn take_sampled_queued_textures(&self, out: &mut Vec<i64>) {
+        if !self.has_sampled_queued_textures.load(Ordering::Acquire) {
+            return;
+        }
+        let mut queued = lock(&self.sampled_queued_textures);
+        out.append(&mut *queued);
+        self.has_sampled_queued_textures
+            .store(false, Ordering::Release);
     }
 
     fn record_sampled_feedback(&self, feedback: Option<crate::surface_feedback::SurfaceFeedback>) {
@@ -1173,6 +1220,14 @@ impl FlutterGlHandler {
     pub(in crate::flutter_runtime) fn remove_external_texture_source(&self, texture_id: i64) {
         self.remove_native_window(texture_id);
         lock(&self.external_texture_sources).remove(&texture_id);
+        if self.has_sampled_queued_textures.load(Ordering::Acquire) {
+            let mut queued = lock(&self.sampled_queued_textures);
+            queued.retain(|&id| id != texture_id);
+            if queued.is_empty() {
+                self.has_sampled_queued_textures
+                    .store(false, Ordering::Release);
+            }
+        }
         let retired_dmabufs = lock(&self.dmabuf_texture_cache).remove(&texture_id);
         let retired_shm =
             lock(&self.shm_texture_cache).remove_where(|(owner, _)| *owner == texture_id);
@@ -1391,7 +1446,7 @@ impl FlutterGlHandler {
     }
 
     pub(in crate::flutter_runtime) fn try_request_frame(&self) -> bool {
-        self.producer.try_request(Instant::now())
+        self.producer.try_request()
     }
 
     pub(in crate::flutter_runtime) fn cancel_requested_frame(&self) {
@@ -1957,6 +2012,9 @@ impl FlutterGlHandler {
         {
             let mut pending = lock(&self.retired_external_bindings.bindings);
             mem::swap(&mut *retired, &mut *pending);
+        }
+        if retired.is_empty() {
+            return;
         }
         let shutting_down = self.shutdown_started.load(Ordering::Acquire);
         if shutting_down

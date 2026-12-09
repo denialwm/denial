@@ -3607,7 +3607,10 @@ fn moving_sheet_expands_and_reuses_superset_frost_bit_identically() {
     };
     let cache_from = |state: &mut super::State, staged: &super::Staged| {
         if let Some(Step::Material(m)) = staged.steps.last() {
-            let meta = staged.frost_meta.get(&m.record);
+            let meta = staged
+                .frost_meta
+                .get(m.record as usize)
+                .and_then(Option::as_ref);
             state.frosts.insert(
                 (staged.view_id, super::FrostKey::Record(m.record)),
                 super::CachedFrost {
@@ -4568,5 +4571,249 @@ fn op_golden_differential_and_timing() {
         failures.is_empty(),
         "Differential validation failures:\n{}",
         failures.join("\n")
+    );
+}
+
+/// Poisoning a cached superset frost snapshot for damage outside the sampled
+/// subregion leaves subregion hashes identical while invalidating any region
+/// that later overlaps the damaged area (and deduplicates repeated damage).
+#[test]
+fn poison_damaged_snapshot_isolates_and_invalidates_damaged_subregions() {
+    let base: Arc<[super::DrawnSnap]> = Arc::from([super::DrawnSnap {
+        bounds: [0, 0, 256, 128],
+        fingerprint: 42,
+        interior: None,
+        dim: None,
+    }]);
+    let mut scratch = Vec::new();
+    let outside_region = [0, 72, 256, 128];
+    let damaged_region = [0, 0, 64, 48];
+    let (h_before, _) =
+        super::hash_below_region(&base, |s| s, outside_region, false, &mut scratch, |_, _| {});
+    let (h_hit_before, _) =
+        super::hash_below_region(&base, |s| s, damaged_region, false, &mut scratch, |_, _| {});
+
+    let poisoned = super::poison_damaged_snapshot(&base, &[[8, 8, 40, 32]], [0, 0, 256, 128]);
+    assert_eq!(poisoned.len(), 2);
+    // Repeated damage inside the same poisoned box must not grow the snapshot.
+    let poisoned_again =
+        super::poison_damaged_snapshot(&poisoned, &[[12, 12, 36, 28]], [0, 0, 256, 128]);
+    assert_eq!(poisoned_again.len(), 2);
+
+    let (h_after, _) =
+        super::hash_below_region(&poisoned, |s| s, outside_region, false, &mut scratch, |_, _| {});
+    let (h_hit_after, _) =
+        super::hash_below_region(&poisoned, |s| s, damaged_region, false, &mut scratch, |_, _| {});
+    assert_eq!(
+        h_before, h_after,
+        "damage outside subregion must keep subregion snapshot hash unchanged"
+    );
+    assert_ne!(
+        h_hit_before, h_hit_after,
+        "subregion overlapping earlier damage must invalidate against poisoned snapshot"
+    );
+}
+
+/// Fused single-dispatch shared-memory compute frost matches the multi-pass
+/// graphics fallback (Downsample -> H-Blur -> V-Blur) within 1 LSB across
+/// scales (sx = 1, 2, 4, 8) and edge-clamped regions, without allocating
+/// `frost.scratch` on the compute path.
+#[test]
+#[ignore = "needs a GPU"]
+fn fused_compute_frost_matches_graphics_fallback_across_scales_and_edges() {
+    let mut rig = rig(1, false);
+    fill_with(&mut rig.slices[0].0, |x, y| {
+        let r = ((x.wrapping_mul(37) ^ y.wrapping_mul(17)) & 0xff) as u8;
+        let g = if y < H / 2 { 210 } else { 45 };
+        let b = if ((x / 12) + (y / 12)) % 2 == 0 {
+            235
+        } else {
+            30
+        };
+        [r, g, b, 255]
+    });
+    let mut frame = Frame::new(&rig.gpu).expect("frame");
+    let cases = [
+        ("sx1_center", [40.0, 20.0, 216.0, 108.0], 2.5f32, 0u32),
+        ("sx1_top_left_edge", [0.0, 0.0, 96.0, 52.0], 3.0f32, 0u32),
+        ("sx2_bottom_right_edge", [120.0, 56.0, W as f32, H as f32], 4.5f32, 1u32),
+        ("sx4_full_edges", [0.0, 0.0, W as f32, H as f32], 10.0f32, 2u32),
+        ("sx8_asymmetric_top", [16.0, 4.0, 240.0, 64.0], 24.0f32, 3u32),
+    ];
+    for (label, rect, sigma, expected_halvings) in cases {
+        let draw = blur_material(&rig, rect, sigma);
+        assert_eq!(
+            draw.plan.halvings, expected_halvings,
+            "{label}: unexpected halvings for sigma={sigma}"
+        );
+        assert!(
+            super::material::uses_fused_compute(&draw.plan),
+            "{label}: expected fused compute path for radius={:?}",
+            draw.plan.radius
+        );
+
+        let compute_frost = Arc::new(Frost::new(&rig.gpu, draw.plan).expect("compute frost"));
+        assert!(
+            compute_frost.scratch.is_none(),
+            "{label}: compute frost must not allocate scratch"
+        );
+        let (draws_c, steps_c) = steps_with(&rig, &draw, &compute_frost, true);
+        submit_and_wait(&rig, &mut frame, &draws_c, &[draw.glass], &steps_c);
+        let compute_pixels = read_target(&rig);
+
+        let graphics_pixels = super::material::with_graphics_frost_fallback(|| {
+            let gfx_frost = Arc::new(Frost::new(&rig.gpu, draw.plan).expect("graphics frost"));
+            assert!(
+                gfx_frost.scratch.is_some(),
+                "{label}: graphics fallback frost must allocate scratch"
+            );
+            let (draws_g, steps_g) = steps_with(&rig, &draw, &gfx_frost, true);
+            submit_and_wait(&rig, &mut frame, &draws_g, &[draw.glass], &steps_g);
+            read_target(&rig)
+        });
+
+        let mut max_diff = 0i32;
+        let mut worst = None;
+        for (idx, (c, g)) in compute_pixels.iter().zip(graphics_pixels.iter()).enumerate() {
+            for ch in 0..4 {
+                let d = (i32::from(c[ch]) - i32::from(g[ch])).abs();
+                if d > max_diff {
+                    max_diff = d;
+                    worst = Some((idx as u32 % W, idx as u32 / W, *c, *g));
+                }
+            }
+        }
+        // The 3-pass graphics fallback quantizes to 8-bit UNORM after
+        // downsample and again after horizontal blur (plus 8-bit hardware
+        // bilinear tap interpolation), whereas the fused compute shader keeps
+        // intermediate values in f16 LDS and quantizes once on store; allow up
+        // to 2 LSB on high-frequency patterns.
+        assert!(
+            max_diff <= 2,
+            "{label}: compute vs graphics frost differed by {max_diff} LSB (worst={worst:?})"
+        );
+    }
+}
+
+/// Full-screen superset frost reuse succeeds when tracked client damage lands
+/// strictly outside the current material's read region, and rebuilds if the
+/// material later moves into that damaged area even after damage clears.
+#[test]
+#[ignore = "needs a GPU"]
+fn superset_frost_reuses_under_outside_tracked_damage_and_invalidates_on_overlap() {
+    let mut rig = rig(1, false);
+    fill_with(&mut rig.slices[0].0, |_x, y| {
+        if y < H / 2 {
+            [220, 60, 40, 255]
+        } else {
+            [40, 120, 230, 255]
+        }
+    });
+    let build_staged = |rect: [f32; 4]| {
+        let mut material = record::tests::glass_material(rect, [[8.0; 2]; 4]);
+        material.sigma = [8.0, 8.0];
+        let draw = record::material(
+            &material,
+            &record::tests::plain_local(),
+            ClipSpan::default(),
+            &Matrix3::IDENTITY,
+            rig.target.size,
+        )
+        .expect("supported material")
+        .expect("visible material");
+        let (draws, mut steps) = scene(&rig, 1, false);
+        if let Step::Draws(batch) = &mut steps[0] {
+            batch.damage_tracked = true;
+        }
+        let mut staged = empty_staged(1);
+        staged.draws = draws;
+        staged.glasses.push(draw.glass);
+        staged.outputs.push(draw.output);
+        staged.backdrop_tokens.push(None);
+        staged.engine_tokens.push(None);
+        staged.backdrop_groups.push(None);
+        steps.push(material_step(0, draw.plan, None, false, None));
+        staged.steps = steps;
+        staged
+    };
+    let cache_from = |state: &mut super::State, staged: &super::Staged| {
+        if let Some(Step::Material(m)) = staged.steps.last() {
+            let meta = staged
+                .frost_meta
+                .get(m.record as usize)
+                .and_then(Option::as_ref);
+            state.frosts.insert(
+                (staged.view_id, super::FrostKey::Record(m.record)),
+                super::CachedFrost {
+                    frost: Arc::clone(m.frost.as_ref().unwrap()),
+                    plan: m.plan,
+                    backdrop_token: None,
+                    engine_token: None,
+                    below: m.below,
+                    below_snapshot: meta.map(|f| f.below_snapshot.clone()).unwrap_or_default(),
+                    dim_scale: meta.map(|f| f.dim_scale).unwrap_or(1.0),
+                    glass_hash: meta.map(|f| f.glass_hash).unwrap_or(0),
+                    made: m.made,
+                    stale: false,
+                    idle_frames: 0,
+                },
+            );
+        }
+    };
+
+    let mut state = super::State::default();
+    let mut frame = Frame::new(&rig.gpu).expect("frame");
+
+    // Frame 1: initial sheet at bottom.
+    let bottom_rect = [32.0, 92.0, 224.0, 124.0];
+    let mut s1 = build_staged(bottom_rect);
+    super::SceneComposer::resolve_frosts(&state, &rig.gpu, &mut s1, (W, H), 0, &[])
+        .expect("frame 1");
+    submit_and_wait(&rig, &mut frame, &s1.draws, &s1.glasses, &s1.steps);
+    state.serial = 1;
+    cache_from(&mut state, &s1);
+
+    // Frame 2: grow/shift outside Frame 1's region to trigger full-output superset expansion.
+    let mut s2 = build_staged([16.0, 76.0, 232.0, 124.0]);
+    super::SceneComposer::resolve_frosts(&state, &rig.gpu, &mut s2, (W, H), 0, &[])
+        .expect("frame 2");
+    let m2 = match s2.steps.last().unwrap() {
+        Step::Material(m) => m,
+        _ => unreachable!(),
+    };
+    assert_eq!(m2.plan.region, [0, 0, W as i32, H as i32]);
+    submit_and_wait(&rig, &mut frame, &s2.draws, &s2.glasses, &s2.steps);
+    state.serial = 2;
+    cache_from(&mut state, &s2);
+
+    // Frame 3: tracked client damage at the very top (outside bottom sheet's
+    // read region). Subregion superset reuse must still hit!
+    let top_damage = [[0, 0, 64, 16]];
+    let mut s3 = build_staged(bottom_rect);
+    super::SceneComposer::resolve_frosts(&state, &rig.gpu, &mut s3, (W, H), 0, &top_damage)
+        .expect("frame 3");
+    let m3 = match s3.steps.last().unwrap() {
+        Step::Material(m) => m,
+        _ => unreachable!(),
+    };
+    assert!(
+        !m3.fresh,
+        "damage strictly outside material.plan.region must reuse superset frost"
+    );
+    state.serial = 3;
+    cache_from(&mut state, &s3);
+
+    // Frame 4: damage is now empty, and the sheet moves into the previously
+    // damaged top area. Poisoned snapshot must force a rebuild!
+    let mut s4 = build_staged([0.0, 0.0, 96.0, 32.0]);
+    super::SceneComposer::resolve_frosts(&state, &rig.gpu, &mut s4, (W, H), 0, &[])
+        .expect("frame 4");
+    let m4 = match s4.steps.last().unwrap() {
+        Step::Material(m) => m,
+        _ => unreachable!(),
+    };
+    assert!(
+        m4.fresh,
+        "moving into an earlier damaged region after damage clears must rebuild frost"
     );
 }

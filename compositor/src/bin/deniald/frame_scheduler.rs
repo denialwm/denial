@@ -180,7 +180,7 @@ pub(super) struct FrameScheduler {
     flutter_request_latched: bool,
     flutter_outputs_dirty: bool,
     flutter_tick: Option<FrameTick>,
-    last_flutter_target: Option<Instant>,
+    last_flutter_target_by_output: BTreeMap<OutputId, Instant>,
     /// Dart frame times are render deadlines; they must only advance.
     last_flutter_deadline: Option<Instant>,
     /// Render deadline of the most recently dispatched Dart frame.
@@ -410,7 +410,7 @@ impl FrameScheduler {
             flutter_request_latched: false,
             flutter_outputs_dirty: false,
             flutter_tick: None,
-            last_flutter_target: None,
+            last_flutter_target_by_output: BTreeMap::new(),
             last_flutter_deadline: None,
             last_flutter_dispatch_at: None,
             clock_by_motion: false,
@@ -541,8 +541,9 @@ impl FrameScheduler {
                     .last_flutter_deadline
                     .is_none_or(|deadline| tick.render_deadline > deadline)
                 && self
-                    .last_flutter_target
-                    .is_none_or(|target| tick.presentation_target > target)
+                    .last_flutter_target_by_output
+                    .get(&tick.output)
+                    .is_none_or(|target| tick.presentation_target > *target)
         };
         if !self.clock_by_motion {
             return self.outputs.flutter_tick().filter(advances);
@@ -614,6 +615,18 @@ impl FrameScheduler {
             .map(|source| source.output)
             .collect::<Vec<_>>();
         self.configured_outputs = configured_outputs;
+        // Preserve per-output last target only for outputs whose timeline is
+        // untouched; a refresh-rate change or power cycle resets its timeline.
+        self.last_flutter_target_by_output.retain(|output, _| {
+            powered_sources.iter().any(|source| {
+                source.output == *output
+                    && self
+                        .outputs
+                        .timelines
+                        .iter()
+                        .any(|timeline| timeline.source == *source)
+            })
+        });
         self.outputs.reconfigure(&powered_sources, now);
         self.dirty_outputs
             .retain(|output, _| self.configured_outputs.contains(output));
@@ -770,10 +783,11 @@ impl FrameScheduler {
             self.last_flutter_deadline
                 .is_none_or(|deadline| tick.render_deadline > deadline)
         );
-        // Dart's frame time is the tick's presentation target. Ticks of outputs
-        // with different intervals can reach a later deadline with an earlier
-        // target, which would run animation time backwards.
-        self.last_flutter_target = Some(tick.presentation_target);
+        // Track each output's last presentation target independently so an
+        // output never double-targets its own physical refresh, while a slower
+        // output's further-out target cannot starve a faster output's edges.
+        self.last_flutter_target_by_output
+            .insert(tick.output, tick.presentation_target);
         self.last_flutter_deadline = Some(tick.render_deadline);
         self.last_flutter_dispatch_at = Some(tick.render_deadline);
         if let Some(hint) = self.shell_hint.as_mut()
@@ -1039,7 +1053,28 @@ impl OutputTimelines {
         if sources_match {
             return;
         }
-        self.replace(sources, now);
+        // Preserve trained phase-lock and crystal-drift state for every output
+        // whose nominal interval did not change; only reset added or
+        // interval-changed outputs.
+        let mut previous = std::mem::take(&mut self.timelines);
+        self.timelines.reserve(sources.len());
+        for &source in sources {
+            if let Some(index) = previous
+                .iter()
+                .position(|timeline| timeline.source == source)
+            {
+                self.timelines.push(previous.swap_remove(index));
+            } else {
+                self.timelines.push(OutputTimeline::new(source, now));
+            }
+        }
+        self.flutter_output = self
+            .timelines
+            .iter()
+            .map(|timeline| timeline.source)
+            .min_by_key(|source| (source.interval, source.output))
+            .map(|source| source.output);
+        self.ticks.clear();
     }
 
     fn replace(&mut self, sources: &[TimelineSource], now: Instant) {
@@ -1603,15 +1638,156 @@ mod tests {
         let clock = run_shell_clock(&mut scheduler, now, &[FAST, SLOW]);
         let fast = clock.iter().filter(|tick| tick.output == FAST).count();
         let slow = clock.iter().filter(|tick| tick.output == SLOW).count();
-        // A fast tick that would present before the last slow frame skips;
-        // the fast output shows that newer tree instead.
-        assert!(fast >= 16, "fast output clocked {fast} frames");
+        assert!(fast >= 22, "fast output clocked {fast} frames");
         assert!(slow >= 13, "slow output clocked {slow} frames");
-        // Dart's frame time is the presentation target: it never runs back.
+        // Render deadlines strictly advance globally; each output's
+        // presentation targets strictly advance on its own timeline.
         for pair in clock.windows(2) {
             assert!(pair[1].render_deadline > pair[0].render_deadline);
-            assert!(pair[1].presentation_target > pair[0].presentation_target);
         }
+        for output in [FAST, SLOW] {
+            let output_ticks: Vec<_> = clock
+                .iter()
+                .filter(|tick| tick.output == output)
+                .collect();
+            for pair in output_ticks.windows(2) {
+                assert!(pair[1].presentation_target > pair[0].presentation_target);
+            }
+        }
+    }
+
+    #[test]
+    fn mixed_240hz_and_60hz_motion_does_not_starve_240hz() {
+        let now = Instant::now();
+        let mut scheduler = FrameScheduler::new(&[], now);
+        scheduler.configured_outputs.extend([FAST, SLOW]);
+        scheduler.outputs.replace(
+            &[
+                TimelineSource {
+                    output: FAST,
+                    interval: Duration::from_nanos(4_166_667),
+                },
+                TimelineSource {
+                    output: SLOW,
+                    interval: Duration::from_nanos(16_666_667),
+                },
+            ],
+            now,
+        );
+        // Offset SLOW by 1 ms so its 60 Hz edges land between 240 Hz edges and
+        // clock Dart on their own deadline.
+        scheduler.outputs.timelines[1].next_tick = now + Duration::from_millis(1);
+        scheduler.set_clock_by_motion(true);
+
+        let clock = run_shell_clock(&mut scheduler, now, &[FAST, SLOW]);
+        let fast = clock.iter().filter(|tick| tick.output == FAST).count();
+        let slow = clock.iter().filter(|tick| tick.output == SLOW).count();
+        assert!(fast >= 22, "240 Hz output was starved: only {fast} frames");
+        assert!(slow >= 5, "60 Hz output clocked only {slow} frames");
+        for pair in clock.windows(2) {
+            assert!(pair[1].render_deadline > pair[0].render_deadline);
+        }
+        for output in [FAST, SLOW] {
+            let output_ticks: Vec<_> = clock
+                .iter()
+                .filter(|tick| tick.output == output)
+                .collect();
+            for pair in output_ticks.windows(2) {
+                assert!(pair[1].presentation_target > pair[0].presentation_target);
+            }
+        }
+    }
+
+    #[test]
+    fn reconfigure_preserves_phase_lock_on_untouched_outputs() {
+        let now = Instant::now();
+        let fast_120 = Duration::from_nanos(8_333_333);
+        let fast_60 = Duration::from_nanos(16_666_667);
+        let slow_nominal = Duration::from_nanos(11_111_111);
+        let slow_physical = Duration::from_nanos(11_108_000);
+        let mut scheduler = FrameScheduler::new(&[], now);
+        scheduler.configured_outputs.extend([FAST, SLOW]);
+        scheduler.outputs.replace(
+            &[
+                TimelineSource {
+                    output: FAST,
+                    interval: fast_120,
+                },
+                TimelineSource {
+                    output: SLOW,
+                    interval: slow_nominal,
+                },
+            ],
+            now,
+        );
+
+        // Train SLOW's effective interval and phase lock.
+        let mut phys_edge = now;
+        for _ in 0..60 {
+            let slow = scheduler
+                .outputs
+                .timelines
+                .iter_mut()
+                .find(|t| t.source.output == SLOW)
+                .unwrap();
+            let tick = slow.take_tick(slow.next_tick).expect("slow tick");
+            phys_edge += slow_physical;
+            slow.observe_presentation(tick.presentation_target, phys_edge);
+        }
+        let slow_before = scheduler
+            .outputs
+            .timelines
+            .iter()
+            .find(|t| t.source.output == SLOW)
+            .unwrap();
+        let saved_effective = slow_before.effective_interval;
+        let saved_last_presented = slow_before.last_presented_at;
+        let saved_next_tick = slow_before.next_tick;
+        let saved_sequence = slow_before.next_sequence;
+        let saved_snap = slow_before.snap_phase_on_next_presentation;
+        assert_ne!(saved_effective, slow_nominal);
+        assert!(!saved_snap);
+
+        // Switch FAST from 120 Hz to 60 Hz while SLOW stays at 90 Hz.
+        let switch_at = phys_edge + Duration::from_millis(1);
+        scheduler.reconfigure_sources(
+            BTreeSet::from([FAST, SLOW]),
+            vec![
+                TimelineSource {
+                    output: FAST,
+                    interval: fast_60,
+                },
+                TimelineSource {
+                    output: SLOW,
+                    interval: slow_nominal,
+                },
+            ],
+            switch_at,
+        );
+
+        let slow_after = scheduler
+            .outputs
+            .timelines
+            .iter()
+            .find(|t| t.source.output == SLOW)
+            .unwrap();
+        assert_eq!(slow_after.effective_interval, saved_effective);
+        assert_eq!(slow_after.last_presented_at, saved_last_presented);
+        assert_eq!(slow_after.next_tick, saved_next_tick);
+        assert_eq!(slow_after.next_sequence, saved_sequence);
+        assert_eq!(slow_after.snap_phase_on_next_presentation, saved_snap);
+
+        let fast_after = scheduler
+            .outputs
+            .timelines
+            .iter()
+            .find(|t| t.source.output == FAST)
+            .unwrap();
+        assert_eq!(fast_after.source.interval, fast_60);
+        assert_eq!(fast_after.effective_interval, fast_60);
+        assert_eq!(fast_after.next_tick, switch_at);
+        assert_eq!(fast_after.next_sequence, 1);
+        assert!(fast_after.snap_phase_on_next_presentation);
     }
 
     #[test]

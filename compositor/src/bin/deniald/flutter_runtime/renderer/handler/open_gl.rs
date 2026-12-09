@@ -1409,6 +1409,9 @@ impl OpenGlHandler for FlutterGlHandler {
         } else {
             eprintln!("flutter[{tag}]: {message}");
         }
+        if !self.scan_vm_service_uri {
+            return;
+        }
         let Some(uri) = vm_service_uri_from_log(message) else {
             return;
         };

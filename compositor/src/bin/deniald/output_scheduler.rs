@@ -1,7 +1,7 @@
 use std::error::Error;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::os::fd::{AsFd, OwnedFd};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -228,6 +228,7 @@ fn ready_successor_replaceable(
 #[derive(Debug)]
 struct ScheduledFrame {
     commit: CommitId,
+    scheduled_at: Instant,
     frame: OutputFrame,
 }
 
@@ -299,7 +300,12 @@ impl OutputPipelineFrames {
             delivery.queued_at = queued_at;
         }
         frame.render_fence = render_fence;
-        self.in_flight = Some(InFlightFrame::Scheduled(ScheduledFrame { commit, frame }));
+        let scheduled_at = queued_at.unwrap_or_else(Instant::now);
+        self.in_flight = Some(InFlightFrame::Scheduled(ScheduledFrame {
+            commit,
+            scheduled_at,
+            frame,
+        }));
         Ok(())
     }
 
@@ -337,6 +343,16 @@ impl OutputPipelineFrames {
         match self.in_flight.as_ref() {
             Some(InFlightFrame::Submitted(frame)) => Some(frame),
             _ => None,
+        }
+    }
+
+    fn in_flight_since(&self) -> Option<(&OutputFrame, Instant)> {
+        match self.in_flight.as_ref() {
+            Some(InFlightFrame::Scheduled(scheduled)) => {
+                Some((&scheduled.frame, scheduled.scheduled_at))
+            }
+            Some(InFlightFrame::Submitted(frame)) => Some((frame, frame.submitted_at)),
+            None => None,
         }
     }
 
@@ -383,6 +399,7 @@ struct ReadyFenceSlot {
     users: usize,
     token: u64,
     signaled: bool,
+    watched: bool,
     discard_users_on_signal: usize,
 }
 
@@ -401,6 +418,7 @@ impl ReadyFenceSlot {
             && self.fence.is_none()
             && self.token == 0
             && !self.signaled
+            && !self.watched
             && self.discard_users_on_signal == 0
     }
 
@@ -409,6 +427,7 @@ impl ReadyFenceSlot {
         fence: Option<OwnedFd>,
         users: usize,
         token: u64,
+        watched: bool,
     ) -> Result<(), &'static str> {
         if users == 0 || token == 0 || !self.is_available() {
             return Err("Flutter fence slot is already claimed or has no users");
@@ -417,6 +436,22 @@ impl ReadyFenceSlot {
         self.fence = fence;
         self.users = users;
         self.token = token;
+        self.watched = watched;
+        Ok(())
+    }
+
+    /// Reserves an idle slot whose GPU fence is being watched purely so the
+    /// output buffer returns to Flutter asynchronously once the GPU finishes.
+    fn claim_pending_discard(&mut self, token: u64) -> Result<(), &'static str> {
+        if token == 0 || !self.is_available() {
+            return Err("Flutter fence slot is already claimed");
+        }
+        self.fence = None;
+        self.users = 1;
+        self.token = token;
+        self.signaled = false;
+        self.watched = true;
+        self.discard_users_on_signal = 1;
         Ok(())
     }
 
@@ -445,6 +480,7 @@ impl ReadyFenceSlot {
             self.fence = None;
             self.token = 0;
             self.signaled = false;
+            self.watched = false;
             self.discard_users_on_signal = 0;
         }
         Ok(())
@@ -456,6 +492,7 @@ fn discard_ready_frame(
     output: OutputId,
     ready_fences: &mut [ReadyFenceSlot],
     frame: OutputFrame,
+    pending_fence_watches: &mut Vec<ReadyFenceWatch>,
 ) -> Result<(), Box<dyn Error>> {
     let slot = ready_fences
         .get_mut(frame.index)
@@ -467,6 +504,19 @@ fn discard_ready_frame(
         // The output no longer needs this generation, but Flutter must not
         // render into its storage until the GPU has finished producing it.
         slot.discard_user_when_signaled()?;
+        if !slot.watched
+            && let Some(fence) = slot.fence.take()
+        {
+            slot.watched = true;
+            pending_fence_watches.push(ReadyFenceWatch {
+                fence,
+                signal: ReadyFenceSignal {
+                    output,
+                    index: frame.index,
+                    token: slot.token,
+                },
+            });
+        }
     }
     Ok(())
 }
@@ -495,12 +545,15 @@ impl ReadyFenceWatch {
 /// Volition accepts a commit right after the preceding display edge, while
 /// its own page flip is still a full refresh away. `Submitted` only promotes
 /// that frame's bookkeeping, so it is collected on the compositor's next wake
-/// instead of causing one; the event loop's periodic service deadline bounds
-/// that delay. Stalls and failures still wake the loop immediately.
+/// instead of causing one. If a page-flip completion arrives first and is
+/// deferred waiting for `Submitted`, `request_submitted_wake` arms a one-shot
+/// ping so the loop never parks with an unretired completion. Stalls and
+/// failures always wake the loop immediately.
 #[derive(Clone)]
 pub(super) struct VolitionEvents {
     queue: Arc<Mutex<Vec<volition::Event>>>,
     wake: Ping,
+    wake_on_submitted: Arc<AtomicBool>,
 }
 
 impl VolitionEvents {
@@ -508,18 +561,44 @@ impl VolitionEvents {
         Self {
             queue: Arc::default(),
             wake,
+            wake_on_submitted: Arc::new(AtomicBool::new(false)),
         }
     }
 
     fn report(&self, event: volition::Event) {
-        let wake = !matches!(event, volition::Event::Submitted { .. });
-        self.queue
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push(event);
+        let wake = {
+            let mut queue = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
+            let is_submitted = matches!(event, volition::Event::Submitted { .. });
+            queue.push(event);
+            !is_submitted || self.wake_on_submitted.swap(false, Ordering::AcqRel)
+        };
         if wake {
             self.wake.ping();
         }
+    }
+
+    fn request_submitted_wake(&self) {
+        let should_ping = {
+            let queue = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
+            if !queue.is_empty() {
+                self.wake_on_submitted.store(false, Ordering::Release);
+                true
+            } else {
+                self.wake_on_submitted.store(true, Ordering::Release);
+                false
+            }
+        };
+        if should_ping {
+            self.wake.ping();
+        }
+    }
+
+    pub(super) fn has_pending(&self) -> bool {
+        !self
+            .queue
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_empty()
     }
 
     pub(super) fn drain_into(&self, events: &mut Vec<volition::Event>) {
@@ -1359,6 +1438,7 @@ struct CursorSyncSignature {
 
 pub(super) struct OutputScheduler {
     volition: Volition,
+    volition_events: VolitionEvents,
     pipelines: Vec<OutputPipeline>,
     /// Outputs whose KMS commit succeeded in the current submit pass. Keeping
     /// this allocation lets the Wayland frontend route every window once and
@@ -1370,6 +1450,9 @@ pub(super) struct OutputScheduler {
     /// for their synchronous atomic ioctl; no Arc allocation or refcount is
     /// needed to fan a frame out across independently clocked outputs.
     ready_fences: Vec<OutputReadyFences>,
+    /// Lazy fence watches created when an unwatched `IN_FENCE_FD` frame is
+    /// discarded or rejected before KMS can consume its fence.
+    pending_fence_watches: Vec<ReadyFenceWatch>,
     audit_stride: usize,
     audit: Option<OutputSchedulerAudit>,
     /// Buffer ownership retained while every physical output is DPMS-off.
@@ -1664,11 +1747,12 @@ impl OutputScheduler {
         runtime.select_cursor_planes(Vec::new());
         runtime.enable_kms_frame_clock();
         runtime.set_outputs_visible(powered_outputs > 0)?;
+        let report_events = volition_events.clone();
         let presentation = Volition::new(
             drm.as_fd(),
             scanouts.len().max(1),
             cpu_scheduling::promote_volition_thread,
-            move |event| volition_events.report(event),
+            move |event| report_events.report(event),
         )?;
         let pipelines = scanouts
             .iter()
@@ -1774,9 +1858,11 @@ impl OutputScheduler {
             .collect();
         Ok(Self {
             volition: presentation,
+            volition_events,
             pipelines,
             presented_outputs: Vec::with_capacity(scanouts.len()),
             ready_fences,
+            pending_fence_watches: Vec::new(),
             audit_stride,
             audit,
             parked,
@@ -1856,6 +1942,12 @@ impl OutputScheduler {
             .is_some_and(|(_, switch)| switch.request(frame_rate, hold))
     }
 
+    /// Fence watches created lazily when an unwatched `IN_FENCE_FD` frame is
+    /// discarded or rejected before KMS consumes its fence.
+    pub(super) fn drain_ready_fence_watches(&mut self) -> std::vec::Drain<'_, ReadyFenceWatch> {
+        self.pending_fence_watches.drain(..)
+    }
+
     /// The outputs whose shown mode changed since the last call.
     pub(super) fn take_refresh_changes(&mut self) -> Vec<(OutputId, Mode)> {
         std::mem::take(&mut self.refresh_changes)
@@ -1902,19 +1994,35 @@ impl OutputScheduler {
             .iter()
             .position(|pipeline| pipeline.output_id == output.output_id && !pipeline.powering_off);
         let token = next_ready_fence_token();
-        let watch = output
-            .fence
-            .as_ref()
-            .map(|fence| fence.as_fd().try_clone_to_owned())
-            .transpose()?
-            .map(|fence| ReadyFenceWatch {
-                fence,
-                signal: ReadyFenceSignal {
-                    output: output.output_id,
-                    index: output.index,
-                    token,
-                },
+        // Composed frames targeting an active IN_FENCE_FD pipeline pass their
+        // render fence directly to KMS without waiting on the CPU, so skip the
+        // per-frame dup/epoll watch unless audit or delivery trace needs GPU
+        // fence timing. If such a frame is later discarded or rejected, a
+        // watch is installed lazily from the stored fence.
+        let skip_fence_watch = self.audit.is_none()
+            && self.delivery_trace.is_none()
+            && output.direct.is_none()
+            && pipeline_index.is_some_and(|index| {
+                let pipeline = &self.pipelines[index];
+                pipeline.wake_modeset.is_none() && pipeline.request.takes_in_fence()
             });
+        let watch = if skip_fence_watch {
+            None
+        } else {
+            output
+                .fence
+                .as_ref()
+                .map(|fence| fence.as_fd().try_clone_to_owned())
+                .transpose()?
+                .map(|fence| ReadyFenceWatch {
+                    fence,
+                    signal: ReadyFenceSignal {
+                        output: output.output_id,
+                        index: output.index,
+                        token,
+                    },
+                })
+        };
 
         runtime.publish_output(&output)?;
         let delivery = self
@@ -1947,7 +2055,7 @@ impl OutputScheduler {
         }
 
         let slot = &mut self.ready_fences[fence_pool_index].slots[index];
-        slot.claim(fence, 1, token)
+        slot.claim(fence, 1, token, watch.is_some())
             .expect("prevalidated Flutter fence slot changed during publication");
         if let Some(pipeline_index) = pipeline_index {
             let pipeline = &mut self.pipelines[pipeline_index];
@@ -2113,7 +2221,7 @@ impl OutputScheduler {
                         .iter_mut()
                         .find(|p| p.frames.scheduled_commit() == Some(id))
                         .ok_or("rejected cursor commit has no scheduled frame")?;
-                    let Some(InFlightFrame::Scheduled(scheduled)) = p.frames.in_flight.take()
+                    let Some(InFlightFrame::Scheduled(mut scheduled)) = p.frames.in_flight.take()
                     else {
                         unreachable!("checked scheduled frame");
                     };
@@ -2132,18 +2240,45 @@ impl OutputScheduler {
                         }
                         false
                     };
-                    if let Some(fence) = scheduled.frame.render_fence.as_deref() {
-                        denial_kms::client_release::poll_fence(fence, 2_000);
-                    }
+                    let output_id = p.output_id;
+                    let render_fence = scheduled.frame.render_fence.take();
                     drop(scheduled);
                     if let Some((_, switch)) = self
                         .refresh
                         .iter_mut()
-                        .find(|(output, _)| *output == p.output_id)
+                        .find(|(output, _)| *output == output_id)
                     {
                         switch.dropped();
                     }
-                    runtime.release_output(p.output_id, id.frame)?;
+                    if let Some(fence) = render_fence {
+                        // Retire asynchronously on fence readability instead of
+                        // blocking the realtime compositor thread in poll().
+                        let owned = match Arc::try_unwrap(fence) {
+                            Ok(fd) => fd,
+                            Err(arc) => arc.as_fd().try_clone_to_owned()?,
+                        };
+                        let pool_index = self
+                            .ready_fences
+                            .iter()
+                            .position(|pool| pool.output_id == output_id)
+                            .ok_or("rejected cursor commit lost its render-fence pool")?;
+                        let slot = self.ready_fences[pool_index]
+                            .slots
+                            .get_mut(id.frame)
+                            .ok_or("rejected cursor commit exceeds its render-fence pool")?;
+                        let token = next_ready_fence_token();
+                        slot.claim_pending_discard(token)?;
+                        self.pending_fence_watches.push(ReadyFenceWatch {
+                            fence: owned,
+                            signal: ReadyFenceSignal {
+                                output: output_id,
+                                index: id.frame,
+                                token,
+                            },
+                        });
+                    } else {
+                        runtime.release_output(output_id, id.frame)?;
+                    }
                     if !direct {
                         runtime.select_cursor_planes(Vec::new());
                         self.last_cursor_sync = None;
@@ -2174,6 +2309,7 @@ impl OutputScheduler {
         let (
             pipelines,
             ready_fences,
+            pending_fence_watches,
             presentation,
             audit,
             delivery_trace,
@@ -2182,6 +2318,7 @@ impl OutputScheduler {
         ) = (
             &mut self.pipelines,
             &mut self.ready_fences,
+            &mut self.pending_fence_watches,
             &mut self.volition,
             &mut self.audit,
             &mut self.delivery_trace,
@@ -2266,6 +2403,7 @@ impl OutputScheduler {
                             pipeline.output_id,
                             &mut ready_fences[fence_pool_index].slots,
                             stale,
+                            pending_fence_watches,
                         )?;
                         continue;
                     }
@@ -2331,6 +2469,7 @@ impl OutputScheduler {
                     pipeline.output_id,
                     &mut ready_fences[fence_pool_index].slots,
                     stale,
+                    pending_fence_watches,
                 )?;
                 continue;
             }
@@ -2514,6 +2653,7 @@ impl OutputScheduler {
             // A cover latched before its producer finished it, or a composed
             // frame whose GPU fence has not signaled yet: pass the fence on the
             // primary plane's IN_FENCE_FD so KMS waits right up to hardware latch.
+            let mut took_ready_fence = false;
             let mut composed_render_fence = None;
             if let Some(fence) = direct.as_ref().and_then(|direct| direct.acquire.clone()) {
                 if base.takes_in_fence() {
@@ -2527,9 +2667,20 @@ impl OutputScheduler {
                 }
             } else if !ready_fence.signaled
                 && base.takes_in_fence()
-                && let Some(fence) = ready_fence.fence.as_ref()
+                && ready_fence.fence.is_some()
             {
-                let fence = Arc::new(fence.as_fd().try_clone_to_owned()?);
+                let owned = if ready_fence.users == 1 {
+                    took_ready_fence = true;
+                    ready_fence.fence.take().expect("checked ready fence")
+                } else {
+                    ready_fence
+                        .fence
+                        .as_ref()
+                        .expect("checked ready fence")
+                        .as_fd()
+                        .try_clone_to_owned()?
+                };
+                let fence = Arc::new(owned);
                 composed_render_fence = Some(Arc::clone(&fence));
                 request = Some(request.unwrap_or_else(|| base.clone()).with_in_fence(fence));
             }
@@ -2548,7 +2699,19 @@ impl OutputScheduler {
                 direct.as_ref().map_or(framebuffer, |direct| direct.client),
                 submit_target,
                 submit_lead,
-            )?;
+            );
+            drop(request);
+            let submission = match submission {
+                Ok(submission) => submission,
+                Err(error) => {
+                    if took_ready_fence
+                        && let Some(fence) = composed_render_fence.take()
+                    {
+                        ready_fence.fence = Arc::into_inner(fence);
+                    }
+                    return Err(error.into());
+                }
+            };
             if submission == Submission::Queued {
                 if let Some(c) = pipeline.cursor.as_mut() {
                     c.scheduled(hardware);
@@ -2570,6 +2733,10 @@ impl OutputScheduler {
                 if ready_fence.users == 0 {
                     debug_assert!(ready_fence.fence.is_none());
                 }
+            } else if took_ready_fence
+                && let Some(fence) = composed_render_fence.take()
+            {
+                ready_fence.fence = Arc::into_inner(fence);
             }
         }
         if let Some(frontend) = events.wayland.as_mut()
@@ -2692,6 +2859,7 @@ impl OutputScheduler {
             let presented = match pipeline.frames.retire_completion() {
                 CompletionRetirement::Retired(frame) => frame,
                 CompletionRetirement::Deferred => {
+                    self.volition_events.request_submitted_wake();
                     events.completed_page_flips.push_back(completion);
                     continue;
                 }
@@ -2779,7 +2947,13 @@ impl OutputScheduler {
                             None,
                         );
                     }
-                    discard_ready_frame(runtime, pipeline.output_id, &mut fences.slots, stale)?;
+                    discard_ready_frame(
+                        runtime,
+                        pipeline.output_id,
+                        &mut fences.slots,
+                        stale,
+                        &mut self.pending_fence_watches,
+                    )?;
                     if let Some(audit) = self.audit.as_mut() {
                         audit.stale_ready_drops = audit.stale_ready_drops.saturating_add(1);
                     }
@@ -2929,13 +3103,14 @@ impl OutputScheduler {
             .any(|pipeline| pipeline.frames.submitted().is_some())
     }
 
-    /// Reports a commit which entered KMS but produced no page-flip event.
-    /// The compositor can then drop every DRM/render fd and let its supervisor
-    /// start a fresh graphics stack instead of displaying one frozen frame.
+    /// Reports a commit which entered Volition or KMS but produced no
+    /// page-flip event. The compositor can then drop every DRM/render fd and
+    /// let its supervisor start a fresh graphics stack instead of displaying
+    /// one frozen frame.
     pub(super) fn presentation_stall(&self, now: Instant) -> Option<PresentationStall> {
         self.pipelines.iter().find_map(|pipeline| {
-            let frame = pipeline.frames.submitted()?;
-            let elapsed = presentation_stall_age(frame.submitted_at, now)?;
+            let (frame, since) = pipeline.frames.in_flight_since()?;
+            let elapsed = presentation_stall_age(since, now)?;
             Some(PresentationStall {
                 scanout_index: pipeline.scanout_index,
                 framebuffer_index: frame.index,
@@ -2945,8 +3120,9 @@ impl OutputScheduler {
         })
     }
 
-    /// Ensures calloop wakes when the oldest accepted commit reaches the
-    /// watchdog deadline even if the kernel never sends another DRM event.
+    /// Ensures calloop wakes when the oldest scheduled or accepted commit
+    /// reaches the watchdog deadline even if Volition or the kernel never
+    /// reports progress.
     pub(super) fn limit_presentation_watchdog_timeout(
         &self,
         now: Instant,
@@ -2954,8 +3130,8 @@ impl OutputScheduler {
     ) -> Duration {
         self.pipelines
             .iter()
-            .filter_map(|pipeline| pipeline.frames.submitted())
-            .map(|frame| presentation_watchdog_remaining(frame.submitted_at, now))
+            .filter_map(|pipeline| pipeline.frames.in_flight_since())
+            .map(|(_, since)| presentation_watchdog_remaining(since, now))
             .fold(timeout, Duration::min)
     }
 
@@ -2993,7 +3169,13 @@ impl OutputScheduler {
             if let Some(trace) = self.delivery_trace.as_mut() {
                 trace.finish(ready.delivery, DeliveryOutcome::PowerOff, None, None, None);
             }
-            discard_ready_frame(runtime, output, &mut fences.slots, ready)?;
+            discard_ready_frame(
+                runtime,
+                output,
+                &mut fences.slots,
+                ready,
+                &mut self.pending_fence_watches,
+            )?;
         }
         let submitted = pipeline.frames.in_flight.is_some();
         Ok(submitted)
@@ -3050,7 +3232,13 @@ impl OutputScheduler {
             if let Some(trace) = self.delivery_trace.as_mut() {
                 trace.finish(ready.delivery, DeliveryOutcome::PowerOff, None, None, None);
             }
-            discard_ready_frame(runtime, output, &mut fences.slots, ready)?;
+            discard_ready_frame(
+                runtime,
+                output,
+                &mut fences.slots,
+                ready,
+                &mut self.pending_fence_watches,
+            )?;
         }
         self.parked.push((output, pipeline.scanning));
         self.last_cursor_sync = None;
@@ -3423,5 +3611,117 @@ mod submit_lead_tests {
         assert_eq!(next_achievable_submit_target(t0, Some(t1), period), t2);
         // Without a prior edge, target is untouched.
         assert_eq!(next_achievable_submit_target(t0, None, period), t0);
+    }
+
+    #[test]
+    fn scheduled_in_flight_frame_is_tracked_by_presentation_watchdog() {
+        let interval = Duration::from_millis(8);
+        let t0 = Instant::now();
+        let mut frames = OutputPipelineFrames::default();
+        frames
+            .install_ready(sample_frame(t0, interval))
+            .expect("install ready");
+        frames
+            .schedule_ready(CommitId { stream: 0, frame: 0 }, Some(t0), None)
+            .expect("schedule ready");
+
+        let (frame, since) = frames
+            .in_flight_since()
+            .expect("scheduled frame must be visible to watchdog");
+        assert_eq!(frame.index, 0);
+        assert_eq!(since, t0);
+        assert!(presentation_stall_age(since, t0 + Duration::from_secs(1)).is_none());
+        assert_eq!(
+            presentation_watchdog_remaining(since, t0 + Duration::from_millis(500)),
+            Duration::from_millis(1_500)
+        );
+        assert!(presentation_stall_age(since, t0 + PRESENTATION_STALL_TIMEOUT).is_some());
+    }
+
+    #[test]
+    fn deferred_completion_arms_submitted_wake_without_normal_wakeups() {
+        use smithay::reexports::calloop::EventLoop;
+        use smithay::reexports::calloop::ping::make_ping;
+
+        let mut event_loop: EventLoop<'_, usize> = EventLoop::try_new().expect("event loop");
+        let (ping, source) = make_ping().expect("ping");
+        event_loop
+            .handle()
+            .insert_source(source, |(), _, wakes: &mut usize| {
+                *wakes += 1;
+            })
+            .expect("insert ping");
+        let events = VolitionEvents::new(ping);
+        let mut wakes = 0usize;
+        let commit = CommitId { stream: 0, frame: 0 };
+
+        // Normal Submitted does not wake the loop.
+        events.report(volition::Event::Submitted {
+            instance: 1,
+            commit,
+            submitted_at: Instant::now(),
+        });
+        event_loop
+            .dispatch(Duration::ZERO, &mut wakes)
+            .expect("dispatch");
+        assert_eq!(wakes, 0);
+        assert!(events.has_pending());
+        let mut drained = Vec::new();
+        events.drain_into(&mut drained);
+        assert_eq!(drained.len(), 1);
+        assert!(!events.has_pending());
+
+        // Arming while empty wakes on the next Submitted.
+        events.request_submitted_wake();
+        event_loop
+            .dispatch(Duration::ZERO, &mut wakes)
+            .expect("dispatch");
+        assert_eq!(wakes, 0);
+        events.report(volition::Event::Submitted {
+            instance: 1,
+            commit,
+            submitted_at: Instant::now(),
+        });
+        event_loop
+            .dispatch(Duration::ZERO, &mut wakes)
+            .expect("dispatch");
+        assert_eq!(wakes, 1);
+
+        // Arming when Submitted is already queued wakes immediately.
+        events.request_submitted_wake();
+        event_loop
+            .dispatch(Duration::ZERO, &mut wakes)
+            .expect("dispatch");
+        assert_eq!(wakes, 2);
+    }
+
+    #[test]
+    fn ready_fence_slot_supports_unwatched_discard_and_pending_discard_claim() {
+        let fd = OwnedFd::from(std::fs::File::open("/dev/null").expect("open /dev/null"));
+        let mut slot = ReadyFenceSlot::default();
+        assert!(slot.is_available());
+        slot.claim(Some(fd), 1, 77, false)
+            .expect("claim unwatched");
+        assert!(!slot.signaled);
+        assert!(!slot.watched);
+        assert!(slot.fence.is_some());
+
+        slot.discard_user_when_signaled()
+            .expect("discard pending user");
+        assert!(slot.fence.take().is_some());
+        slot.watched = true;
+        assert!(slot.mark_signaled(77));
+        slot.release_user().expect("release user");
+        assert!(slot.is_available());
+
+        // Async CursorRejected retirement claims an idle slot directly for discard.
+        slot.claim_pending_discard(88)
+            .expect("claim pending discard");
+        assert!(!slot.is_available());
+        assert!(slot.watched);
+        assert_eq!(slot.discard_users_on_signal, 1);
+        assert!(slot.mark_signaled(88));
+        slot.release_user().expect("release rejected user");
+        assert!(slot.is_available());
     }
 }

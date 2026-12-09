@@ -277,16 +277,50 @@ impl OutputBufferBroker {
     }
 
     pub(super) fn expire_authorizations(&mut self, now: Instant) -> usize {
+        const COMPLETION_AUTHORIZATION_WATCHDOG: Duration = Duration::from_secs(2);
         let mut expired = 0;
+        let mut expired_completion_ids = Vec::new();
         for pool in &mut self.pools {
-            let should_expire = pool.authorized_request.is_some_and(|authorization| {
-                authorization.completion_id.is_none()
-                    && now.saturating_duration_since(authorization.authorized_at)
-                        >= authorization.request.tick.interval.saturating_mul(2)
+            let Some(authorization) = pool.authorized_request else {
+                continue;
+            };
+            let elapsed = now.saturating_duration_since(authorization.authorized_at);
+            match authorization.completion_id {
+                None => {
+                    if elapsed >= authorization.request.tick.interval.saturating_mul(2) {
+                        pool.authorized_request = None;
+                        expired += 1;
+                    }
+                }
+                Some(completion_id) => {
+                    let watchdog = authorization
+                        .request
+                        .tick
+                        .interval
+                        .saturating_mul(10)
+                        .max(COMPLETION_AUTHORIZATION_WATCHDOG);
+                    if elapsed >= watchdog {
+                        warn!(
+                            output = ?pool.output_id,
+                            completion_id,
+                            elapsed_ms = elapsed.as_millis() as u64,
+                            "expired completion-tagged output authorization after watchdog timeout"
+                        );
+                        pool.authorized_request = None;
+                        expired_completion_ids.push(completion_id);
+                        expired += 1;
+                    }
+                }
+            }
+        }
+        for completion_id in expired_completion_ids {
+            let still_referenced = self.pools.iter().any(|pool| {
+                pool.authorized_request
+                    .is_some_and(|authorization| authorization.completion_id == Some(completion_id))
             });
-            if should_expire {
-                pool.authorized_request = None;
-                expired += 1;
+            if !still_referenced {
+                self.active_completion_ids
+                    .retain(|&active| active != completion_id);
             }
         }
         expired
@@ -1079,6 +1113,52 @@ mod capture_tests {
         );
         // Finishing the transaction does not duplicate view B.
         assert!(broker.finish_transaction().is_empty());
+    }
+
+    #[test]
+    fn completion_tagged_authorization_expires_after_watchdog_timeout() {
+        let output = OutputId(9);
+        let view = RenderViewId::for_output(output).unwrap();
+        let size = PixelSize::new(64, 64);
+        let mut broker = OutputBufferBroker::new([OutputPoolDescriptor {
+            output_id: output,
+            render_view_id: view,
+            configuration_generation: 1,
+            size,
+            initial_scanout: 0,
+            framebuffers: &[31, 32, 33],
+        }])
+        .unwrap();
+        let now = Instant::now();
+        let request = OutputFrameRequest {
+            tick: FrameTick {
+                output,
+                sequence: 1,
+                nominal_interval: Duration::from_millis(16),
+                interval: Duration::from_millis(16),
+                render_deadline: now,
+                presentation_target: now + Duration::from_millis(16),
+            },
+            dirty_serial: 1,
+            lock_frame_token: 0,
+            fingerprint_epoch: 0,
+            cursor: Default::default(),
+            must_present: true,
+        };
+        assert_eq!(broker.authorize(request, now, Some(77)), Some(view.get()));
+        broker.begin_authorization(77);
+        assert!(!broker.target_available(output));
+
+        // Normal legacy expiry (2 * interval) must not drop a completion-tagged
+        // authorization early.
+        assert_eq!(broker.expire_authorizations(now + Duration::from_millis(500)), 0);
+        assert!(!broker.target_available(output));
+
+        // Once the watchdog elapses, the lost completion callback is recovered
+        // so the output can accept work again.
+        assert_eq!(broker.expire_authorizations(now + Duration::from_secs(2)), 1);
+        assert!(broker.target_available(output));
+        assert!(!broker.active_completion_ids.contains(&77));
     }
 }
 

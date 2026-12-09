@@ -10,7 +10,7 @@ description = "Denial's display hardware: KMS state and scanout, EGL contexts, D
 flutter = []
 
 [dependencies]
-ash = { version = "=0.38.0", default-features = false, features = ["loaded", "std", "debug"] }
+ash = { version = "=0.38.0", default-features = false, features = ["loaded", "std"] }
 denial-color = { path = "../color" }
 denial-core = { path = "../core", features = ["kms"] }
 denial-flutter-engine = { path = "../flutter-engine" }

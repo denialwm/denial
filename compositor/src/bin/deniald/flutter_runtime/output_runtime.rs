@@ -301,11 +301,21 @@ impl FlutterRuntime {
     }
 
     pub fn has_output_updates(&self) -> bool {
-        !self.pending_output_updates.is_empty()
+        !self.pending_output_updates.is_empty() || self.handler.has_sampled_queued_textures()
     }
 
     pub fn take_output_updates(&mut self) -> BTreeMap<OutputId, BTreeSet<i64>> {
+        self.stage_sampled_queued_textures();
         mem::take(&mut self.pending_output_updates)
+    }
+
+    fn stage_sampled_queued_textures(&mut self) {
+        self.changed_texture_scratch.clear();
+        self.handler
+            .take_sampled_queued_textures(&mut self.changed_texture_scratch);
+        if !self.changed_texture_scratch.is_empty() {
+            self.stage_changed_textures();
+        }
     }
 
     pub fn recycle_output_updates(&mut self, mut updates: BTreeMap<OutputId, BTreeSet<i64>>) {
@@ -545,8 +555,15 @@ impl FlutterRuntime {
         let target_after_deadline = selected_tick
             .presentation_target
             .saturating_duration_since(selected_tick.render_deadline);
-        let (frame_start_nanos, frame_target_nanos) =
+        let (frame_start_nanos, mut frame_target_nanos) =
             timeline_vsync_timestamps(now_nanos, observation_delay, target_after_deadline);
+        if flutter_tick.is_some() {
+            // Alternating between mixed-refresh outputs (e.g. 60 Hz then 240 Hz)
+            // can produce a nearer physical target than the previous Dart frame.
+            // Keep Dart's vsync target timestamp strictly monotonic.
+            frame_target_nanos =
+                frame_target_nanos.max(self.last_vsync_target_nanos.saturating_add(1));
+        }
 
         // The engine damages a marked texture only where its client did.
         let mut texture_damage = self
@@ -628,13 +645,14 @@ impl FlutterRuntime {
             return Err(error.into());
         }
 
-        if let Some(baton) = baton
-            && let Err(error) = engine.on_vsync(baton, frame_start_nanos, frame_target_nanos)
-        {
-            self.handler.restore_vsync(baton);
-            self.handler
-                .cancel_output_authorizations(&self.render_view_scratch);
-            return Err(error.into());
+        if let Some(baton) = baton {
+            if let Err(error) = engine.on_vsync(baton, frame_start_nanos, frame_target_nanos) {
+                self.handler.restore_vsync(baton);
+                self.handler
+                    .cancel_output_authorizations(&self.render_view_scratch);
+                return Err(error.into());
+            }
+            self.last_vsync_target_nanos = frame_target_nanos;
         }
         Ok(FrameAction::Render {
             flutter_output: flutter_tick.map(|tick| tick.output),
