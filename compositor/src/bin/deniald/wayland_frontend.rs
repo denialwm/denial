@@ -262,7 +262,7 @@ use managed_window::toplevel_has_state;
 use output_power::OutputPowerManager;
 use surface_snapshot::{shm_cache_budget_for_atlas, snapshot_shm_buffer};
 use surface_table::{FastRectHit, SurfaceTable};
-pub(crate) use text_input::SoftwareKeyboardState;
+pub(crate) use text_input::{SoftwareKeyboardState, TextInputEnterAction};
 use text_input::{SeatFocusKind, TextInputManager};
 pub(crate) use shell_drop::{
     REPLY_CHANNEL as SHELL_DROP_REPLY_CHANNEL, ShellDropReply, synchronize_shell_drops,

@@ -182,6 +182,7 @@ final class BridgeEventsClient {
               inputMethod: payload.inputMethod,
               textBeforeCursor: payload.textBeforeCursor,
               textBeforeCursorAtStart: payload.textBeforeCursorAtStart,
+              enterAction: _decodeEnterAction(payload.enterAction),
             ),
           );
         }
@@ -373,4 +374,19 @@ final class BridgeEventsClient {
     unawaited(_textInputStates.close());
     unawaited(_textPredictions.close());
   }
+}
+
+DenialTextInputEnterAction _decodeEnterAction(
+  wire.TextInputEnterAction action,
+) {
+  return switch (action) {
+    wire.TextInputEnterAction.Default => DenialTextInputEnterAction.standard,
+    wire.TextInputEnterAction.Newline => DenialTextInputEnterAction.newline,
+    wire.TextInputEnterAction.Go => DenialTextInputEnterAction.go,
+    wire.TextInputEnterAction.Search => DenialTextInputEnterAction.search,
+    wire.TextInputEnterAction.Send => DenialTextInputEnterAction.send,
+    wire.TextInputEnterAction.Next => DenialTextInputEnterAction.next,
+    wire.TextInputEnterAction.Done => DenialTextInputEnterAction.done,
+    wire.TextInputEnterAction.Previous => DenialTextInputEnterAction.previous,
+  };
 }

@@ -1181,6 +1181,52 @@ class _InputEdgeReader extends fb.Reader<InputEdge> {
       InputEdge.fromValue(const fb.Uint8Reader().read(bc, offset));
 }
 
+enum TextInputEnterAction {
+  Default(0),
+  Newline(1),
+  Go(2),
+  Search(3),
+  Send(4),
+  Next(5),
+  Done(6),
+  Previous(7);
+
+  final int value;
+  const TextInputEnterAction(this.value);
+
+  factory TextInputEnterAction.fromValue(int value) {
+    switch (value) {
+      case 0: return TextInputEnterAction.Default;
+      case 1: return TextInputEnterAction.Newline;
+      case 2: return TextInputEnterAction.Go;
+      case 3: return TextInputEnterAction.Search;
+      case 4: return TextInputEnterAction.Send;
+      case 5: return TextInputEnterAction.Next;
+      case 6: return TextInputEnterAction.Done;
+      case 7: return TextInputEnterAction.Previous;
+      default: throw StateError('Invalid value $value for bit flag enum');
+    }
+  }
+
+  static TextInputEnterAction? _createOrNull(int? value) =>
+      value == null ? null : TextInputEnterAction.fromValue(value);
+
+  static const int minValue = 0;
+  static const int maxValue = 7;
+  static const fb.Reader<TextInputEnterAction> reader = _TextInputEnterActionReader();
+}
+
+class _TextInputEnterActionReader extends fb.Reader<TextInputEnterAction> {
+  const _TextInputEnterActionReader();
+
+  @override
+  int get size => 1;
+
+  @override
+  TextInputEnterAction read(fb.BufferContext bc, int offset) =>
+      TextInputEnterAction.fromValue(const fb.Uint8Reader().read(bc, offset));
+}
+
 enum ShortcutTargetTypeId {
   NONE(0),
   ShortcutDenialActionTarget(1),
@@ -4304,10 +4350,11 @@ class TextInputState {
   bool get inputMethod => const fb.BoolReader().vTableGet(_bc, _bcOffset, 16, false);
   String? get textBeforeCursor => const fb.StringReader().vTableGetNullable(_bc, _bcOffset, 18);
   bool get textBeforeCursorAtStart => const fb.BoolReader().vTableGet(_bc, _bcOffset, 20, false);
+  TextInputEnterAction get enterAction => TextInputEnterAction.fromValue(const fb.Uint8Reader().vTableGet(_bc, _bcOffset, 22, 0));
 
   @override
   String toString() {
-    return 'TextInputState{active: ${active}, inputPanelVisible: ${inputPanelVisible}, legacy: ${legacy}, contentHint: ${contentHint}, contentPurpose: ${contentPurpose}, activationSerial: ${activationSerial}, inputMethod: ${inputMethod}, textBeforeCursor: ${textBeforeCursor}, textBeforeCursorAtStart: ${textBeforeCursorAtStart}}';
+    return 'TextInputState{active: ${active}, inputPanelVisible: ${inputPanelVisible}, legacy: ${legacy}, contentHint: ${contentHint}, contentPurpose: ${contentPurpose}, activationSerial: ${activationSerial}, inputMethod: ${inputMethod}, textBeforeCursor: ${textBeforeCursor}, textBeforeCursorAtStart: ${textBeforeCursorAtStart}, enterAction: ${enterAction}}';
   }
 }
 
@@ -4325,7 +4372,7 @@ class TextInputStateBuilder {
   final fb.Builder fbBuilder;
 
   void begin() {
-    fbBuilder.startTable(9);
+    fbBuilder.startTable(10);
   }
 
   int addActive(bool? active) {
@@ -4364,6 +4411,10 @@ class TextInputStateBuilder {
     fbBuilder.addBool(8, textBeforeCursorAtStart);
     return fbBuilder.offset;
   }
+  int addEnterAction(TextInputEnterAction? enterAction) {
+    fbBuilder.addUint8(9, enterAction?.value);
+    return fbBuilder.offset;
+  }
 
   int finish() {
     return fbBuilder.endTable();
@@ -4380,6 +4431,7 @@ class TextInputStateObjectBuilder extends fb.ObjectBuilder {
   final bool? _inputMethod;
   final String? _textBeforeCursor;
   final bool? _textBeforeCursorAtStart;
+  final TextInputEnterAction? _enterAction;
 
   TextInputStateObjectBuilder({
     bool? active,
@@ -4391,6 +4443,7 @@ class TextInputStateObjectBuilder extends fb.ObjectBuilder {
     bool? inputMethod,
     String? textBeforeCursor,
     bool? textBeforeCursorAtStart,
+    TextInputEnterAction? enterAction,
   })
       : _active = active,
         _inputPanelVisible = inputPanelVisible,
@@ -4400,14 +4453,15 @@ class TextInputStateObjectBuilder extends fb.ObjectBuilder {
         _activationSerial = activationSerial,
         _inputMethod = inputMethod,
         _textBeforeCursor = textBeforeCursor,
-        _textBeforeCursorAtStart = textBeforeCursorAtStart;
+        _textBeforeCursorAtStart = textBeforeCursorAtStart,
+        _enterAction = enterAction;
 
   /// Finish building, and store into the [fbBuilder].
   @override
   int finish(fb.Builder fbBuilder) {
     final int? textBeforeCursorOffset = _textBeforeCursor == null ? null
         : fbBuilder.writeString(_textBeforeCursor!);
-    fbBuilder.startTable(9);
+    fbBuilder.startTable(10);
     fbBuilder.addBool(0, _active);
     fbBuilder.addBool(1, _inputPanelVisible);
     fbBuilder.addBool(2, _legacy);
@@ -4417,6 +4471,7 @@ class TextInputStateObjectBuilder extends fb.ObjectBuilder {
     fbBuilder.addBool(6, _inputMethod);
     fbBuilder.addOffset(7, textBeforeCursorOffset);
     fbBuilder.addBool(8, _textBeforeCursorAtStart);
+    fbBuilder.addUint8(9, _enterAction?.value);
     return fbBuilder.endTable();
   }
 

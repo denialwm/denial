@@ -434,32 +434,39 @@ class _ShellOskPanelState extends State<ShellOskPanel> {
         _strip.value = const _StripSuggestions.empty();
         _updateAutoShift();
       });
-    } else if (input.active &&
-        input.textBeforeCursor != null &&
-        (input.textBeforeCursor != previous?.textBeforeCursor ||
-            input.textBeforeCursorAtStart !=
-                previous?.textBeforeCursorAtStart)) {
-      final before = input.textBeforeCursor!;
-      final cleared = before.isEmpty && _typed.isNotEmpty;
-      final atEmptyStart =
-          before.isEmpty && input.textBeforeCursorAtStart && !_typedFromStart;
-      final settled =
-          !_lastOskEdit.isRunning || _lastOskEdit.elapsed >= _editorSyncGrace;
-      if ((before != _typed && (cleared || settled)) ||
-          (before == _typed && atEmptyStart)) {
-        final beforeShift = _shift;
-        _typed = before;
-        _typedFromStart = input.textBeforeCursorAtStart;
-        if (before.isNotEmpty) _typedSinceBegin = true;
-        _undo = null;
-        _swiped = null;
-        _autoSpace = false;
-        _wordTouches.clear();
-        _wordManualCapital = false;
-        _updateAutoShift();
-        _wordChanged();
-        if (_shift != beforeShift) setState(() {});
+    } else {
+      final enterChanged =
+          input.enterAction != previous?.enterAction ||
+          input.active != previous?.active;
+      var needsRebuild = enterChanged;
+      if (input.active &&
+          input.textBeforeCursor != null &&
+          (input.textBeforeCursor != previous?.textBeforeCursor ||
+              input.textBeforeCursorAtStart !=
+                  previous?.textBeforeCursorAtStart)) {
+        final before = input.textBeforeCursor!;
+        final cleared = before.isEmpty && _typed.isNotEmpty;
+        final atEmptyStart =
+            before.isEmpty && input.textBeforeCursorAtStart && !_typedFromStart;
+        final settled =
+            !_lastOskEdit.isRunning || _lastOskEdit.elapsed >= _editorSyncGrace;
+        if ((before != _typed && (cleared || settled)) ||
+            (before == _typed && atEmptyStart)) {
+          final beforeShift = _shift;
+          _typed = before;
+          _typedFromStart = input.textBeforeCursorAtStart;
+          if (before.isNotEmpty) _typedSinceBegin = true;
+          _undo = null;
+          _swiped = null;
+          _autoSpace = false;
+          _wordTouches.clear();
+          _wordManualCapital = false;
+          _updateAutoShift();
+          _wordChanged();
+          if (_shift != beforeShift) needsRebuild = true;
+        }
       }
+      if (needsRebuild) setState(() {});
     }
   }
 
@@ -474,6 +481,14 @@ class _ShellOskPanelState extends State<ShellOskPanel> {
     return input != null &&
         input.active &&
         _ContentType.numericPurposes.contains(input.contentPurpose);
+  }
+
+  DenialTextInputEnterAction get _enterAction {
+    final input = _input;
+    if (input == null || !input.active || _ctrlArmed || _altArmed) {
+      return DenialTextInputEnterAction.standard;
+    }
+    return input.enterAction;
   }
 
   void _beginEditor() {
@@ -1477,6 +1492,7 @@ class _ShellOskPanelState extends State<ShellOskPanel> {
                                 ctrlArmed: _ctrlArmed,
                                 altArmed: _altArmed,
                                 ctrlOnSymbols: _ctrlOnSymbols,
+                                enterAction: _enterAction,
                                 pressed: _pressed.contains(key.spec),
                                 onActivate: () => _commit(key.spec),
                               ),
@@ -1869,6 +1885,7 @@ class _OskKeyCap extends StatelessWidget {
     required this.ctrlArmed,
     required this.altArmed,
     required this.ctrlOnSymbols,
+    required this.enterAction,
     required this.pressed,
     required this.onActivate,
   });
@@ -1881,6 +1898,7 @@ class _OskKeyCap extends StatelessWidget {
   final bool ctrlArmed;
   final bool altArmed;
   final bool ctrlOnSymbols;
+  final DenialTextInputEnterAction enterAction;
   final bool pressed;
 
   /// Types the key for assistive technology, which has no touch.
@@ -1897,8 +1915,13 @@ class _OskKeyCap extends StatelessWidget {
       altArmed: altArmed,
       ctrlOnSymbols: ctrlOnSymbols,
     );
+    final enterActionAccent =
+        control == _OskControl.enter &&
+        enterAction != DenialTextInputEnterAction.standard &&
+        enterAction != DenialTextInputEnterAction.newline;
+    final highlighted = selected || enterActionAccent;
     final capital = shift != _Shift.off;
-    var background = selected
+    var background = highlighted
         ? theme.accentPalette.container
         : control == _OskControl.space
         ? context.shellColors.surfaceContainerHighest
@@ -1908,18 +1931,30 @@ class _OskKeyCap extends StatelessWidget {
     if (pressed) {
       background = Color.lerp(
         background,
-        selected ? theme.accentPalette.onContainer : accent,
+        highlighted ? theme.accentPalette.onContainer : accent,
         0.4,
       )!;
     }
-    final foreground = selected
+    final foreground = highlighted
         ? theme.accentPalette.onContainer
         : control == null || pressed
         ? context.shellColors.panelText
         : context.shellColors.textSecondary;
-    final icon = control == _OskControl.shift && shift == _Shift.locked
-        ? Icons.keyboard_capslock_rounded
-        : spec.icon;
+    final icon = switch (control) {
+      _OskControl.shift when shift == _Shift.locked =>
+        Icons.keyboard_capslock_rounded,
+      _OskControl.enter => switch (enterAction) {
+        DenialTextInputEnterAction.search => Icons.search_rounded,
+        DenialTextInputEnterAction.go => Icons.arrow_forward_rounded,
+        DenialTextInputEnterAction.send => Icons.send_rounded,
+        DenialTextInputEnterAction.next => Icons.keyboard_tab_rounded,
+        DenialTextInputEnterAction.done => Icons.check_rounded,
+        DenialTextInputEnterAction.previous => Icons.arrow_back_rounded,
+        DenialTextInputEnterAction.standard ||
+        DenialTextInputEnterAction.newline => Icons.keyboard_return_rounded,
+      },
+      _ => spec.icon,
+    };
 
     return Semantics(
       button: true,
@@ -1931,7 +1966,7 @@ class _OskKeyCap extends StatelessWidget {
           color: background,
           borderRadius: theme.borderRadius(12),
           border: Border.all(
-            color: selected || pressed
+            color: highlighted || pressed
                 ? accent
                 : context.shellColors.hairlineSoft,
           ),

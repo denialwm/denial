@@ -319,22 +319,49 @@ impl ShellLayoutKeys {
             }
         }
         let mut strokes = HashMap::with_capacity(128);
+        // Remember which keys hold plain ASCII letters on level 0. XKB layouts
+        // like Italian inherit `latin`'s generic AltGr+Q = `@` alongside their
+        // own AltGr+ò = `@`; preferring non-letter keys on level 3 picks the
+        // layout's real key while keeping German's AltGr+Q where it is unique.
+        let mut ascii_letter_keys = [false; 256];
+        state.update_mask(0, 0, 0, 0, 0, layout);
+        for keys in SHELL_TEXT_KEY_GROUPS {
+            for &evdev in keys {
+                let keycode = Keycode::new(evdev + XKB_KEYCODE_OFFSET);
+                if let Some(character) = char::from_u32(state.key_get_utf32(keycode))
+                    && character.is_ascii_alphabetic()
+                {
+                    ascii_letter_keys[evdev as usize] = true;
+                }
+            }
+        }
         // Plain and Shift before AltGr, and within each the main keys first.
-        for level_group in [&levels[..2], &levels[2..level_count]] {
+        for (group_index, level_group) in [&levels[..2], &levels[2..level_count]].into_iter().enumerate() {
+            let prefer_non_letter = group_index == 1;
             for keys in SHELL_TEXT_KEY_GROUPS {
                 for &(mask, shift, level3) in level_group {
                     state.update_mask(mask, 0, 0, 0, 0, layout);
-                    for &evdev in keys {
-                        let keycode = Keycode::new(evdev + XKB_KEYCODE_OFFSET);
-                        let codepoint = state.key_get_utf32(keycode);
-                        if codepoint != 0
-                            && let Some(character) = char::from_u32(codepoint)
-                        {
-                            strokes.entry(character).or_insert(ShellKeyStroke {
-                                evdev_keycode: evdev,
-                                shift,
-                                level3,
-                            });
+                    let passes: &[bool] = if prefer_non_letter {
+                        &[false, true]
+                    } else {
+                        &[false]
+                    };
+                    for &want_ascii_letter in passes {
+                        for &evdev in keys {
+                            if prefer_non_letter && ascii_letter_keys[evdev as usize] != want_ascii_letter {
+                                continue;
+                            }
+                            let keycode = Keycode::new(evdev + XKB_KEYCODE_OFFSET);
+                            let codepoint = state.key_get_utf32(keycode);
+                            if codepoint != 0
+                                && let Some(character) = char::from_u32(codepoint)
+                            {
+                                strokes.entry(character).or_insert(ShellKeyStroke {
+                                    evdev_keycode: evdev,
+                                    shift,
+                                    level3,
+                                });
+                            }
                         }
                     }
                 }
@@ -646,7 +673,15 @@ pub(crate) fn dispatch_shell_keyboard(
         super::super::wire::KeyboardCommand::Text(text) => {
             let strokes = shell_text_key_strokes(state, &keyboard, text);
             // An editor takes any text, the layout only its own characters.
-            if strokes.contains(&None)
+            // Level-3 (AltGr) symbols also commit as text when no external
+            // input method composes the field, so clients with their own
+            // physical key maps (such as Droidloom/Android) receive the exact
+            // character even where XKB and the client's layout differ.
+            let has_unmapped = strokes.contains(&None);
+            let has_level3 = strokes
+                .iter()
+                .any(|stroke| stroke.is_some_and(|key| key.level3.is_some()));
+            if (has_unmapped || (has_level3 && !state.frontend().serves_external_input_method()))
                 && let Some(delivered) = state.frontend_mut().commit_shell_keyboard_text(None, text)
             {
                 return delivered;
@@ -664,8 +699,8 @@ pub(crate) fn dispatch_shell_keyboard(
                 None => {
                     // No text-input, or a Wayland client without surrounding
                     // text support: erase the word with BackSpace keys and
-                    // retype it, using commit_string only if the active layout
-                    // lacks a character.
+                    // retype it, using commit_string when the active layout
+                    // lacks a character or needs AltGr.
                     let Some(backspace) = shell_named_key_stroke(state, &keyboard, "BackSpace")
                     else {
                         return false;
@@ -677,7 +712,12 @@ pub(crate) fn dispatch_shell_keyboard(
                         true
                     } else {
                         let strokes = shell_text_key_strokes(state, &keyboard, text);
-                        if strokes.contains(&None)
+                        let has_unmapped = strokes.contains(&None);
+                        let has_level3 = strokes
+                            .iter()
+                            .any(|stroke| stroke.is_some_and(|key| key.level3.is_some()));
+                        if (has_unmapped
+                            || (has_level3 && !state.frontend().serves_external_input_method()))
                             && let Some(delivered) =
                                 state.frontend_mut().commit_shell_keyboard_text(None, text)
                         {
@@ -694,8 +734,7 @@ pub(crate) fn dispatch_shell_keyboard(
                 && !*ctrl
                 && matches!(phase, super::super::wire::KeyboardKeyPhase::Tap)
                 && !keyboard.modifier_state().alt
-                && state.frontend().shell_keyboard_editor_multiline()
-                && let Some(delivered) = state.frontend_mut().commit_shell_keyboard_text(None, "\n")
+                && let Some(delivered) = state.frontend_mut().perform_shell_keyboard_enter()
             {
                 return delivered;
             }
@@ -969,7 +1008,14 @@ mod layout_key_tests {
         let italian = keys("it");
         assert_eq!(italian.stroke('-'), stroke(53, false, None));
         assert_eq!(italian.stroke('è'), stroke(26, false, None));
-        assert_eq!(italian.stroke('@'), stroke(16, false, Some(100)));
+        // Real Italian `@` is AltGr + ò (evdev 39), not inherited AltGr + Q (16).
+        assert_eq!(italian.stroke('@'), stroke(39, false, Some(100)));
+
+        let german = keys("de");
+        assert_eq!(german.stroke('@'), stroke(16, false, Some(100)));
+
+        let spanish = keys("es");
+        assert_eq!(spanish.stroke('@'), stroke(3, false, Some(100)));
     }
 }
 

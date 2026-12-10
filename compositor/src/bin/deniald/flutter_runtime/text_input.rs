@@ -5,6 +5,7 @@ use std::io::Write;
 use serde::Deserialize;
 use serde_json::{Value, value::RawValue};
 
+use super::super::wayland_frontend::TextInputEnterAction;
 use super::super::wayland_frontend::input_method::InputMethodTransaction;
 
 pub const CHANNEL: &CStr = c"flutter/textinput";
@@ -121,6 +122,7 @@ pub(crate) struct TextInputSnapshot {
     pub anchor: u32,
     pub content_hint: u32,
     pub content_purpose: u32,
+    pub enter_action: TextInputEnterAction,
     pub cursor_rectangle: Option<TextInputRectangle>,
 }
 
@@ -183,6 +185,7 @@ impl TextInputPlugin {
                 anchor: 0,
                 content_hint: 0,
                 content_purpose: 0,
+                enter_action: TextInputEnterAction::Default,
                 cursor_rectangle: None,
             });
         };
@@ -204,6 +207,7 @@ impl TextInputPlugin {
             anchor,
             content_hint: client.content_hint(),
             content_purpose: client.content_purpose(),
+            enter_action: client.enter_action(),
             cursor_rectangle: client.transformed_cursor_rectangle(),
         })
     }
@@ -611,6 +615,20 @@ impl TextInputClient {
             "TextInputType.visiblePassword" => 8,
             "TextInputType.datetime" => 12,
             _ => 0,
+        }
+    }
+
+    fn enter_action(&self) -> TextInputEnterAction {
+        match self.input_action.as_str() {
+            "TextInputAction.newline" => TextInputEnterAction::Newline,
+            "TextInputAction.go" => TextInputEnterAction::Go,
+            "TextInputAction.search" => TextInputEnterAction::Search,
+            "TextInputAction.send" => TextInputEnterAction::Send,
+            "TextInputAction.next" => TextInputEnterAction::Next,
+            "TextInputAction.done" => TextInputEnterAction::Done,
+            "TextInputAction.previous" => TextInputEnterAction::Previous,
+            _ if self.input_type == MULTILINE => TextInputEnterAction::Newline,
+            _ => TextInputEnterAction::Default,
         }
     }
 

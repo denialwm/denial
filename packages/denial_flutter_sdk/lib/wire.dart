@@ -118,6 +118,7 @@ export 'package:denial_wire_protocol/denial_denial.wire_generated.dart'
         SurfaceLayerObjectBuilder,
         SurfaceRole,
         SystemBarSide,
+        TextInputEnterAction,
         TextInputState,
         TextInputStateBuilder,
         TextInputStateObjectBuilder,
