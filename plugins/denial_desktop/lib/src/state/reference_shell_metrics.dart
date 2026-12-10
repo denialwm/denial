@@ -7,6 +7,11 @@ class ReferenceShellMetrics {
 
   static const double gestureHitWidth = 200.0;
   static const double gestureHitHeight = 60.0;
+
+  /// Hit height of the home pill while the software keyboard is open, stopping
+  /// at the bottom edge of the bottom row of keys so touches on the space bar
+  /// reach the keyboard.
+  static const double gestureKeyboardHitHeight = 30.0;
   static const double gestureBottomInset = -8.0;
 
   /// Upward drag over which the home pill rises to its full lift.
@@ -59,6 +64,13 @@ class ReferenceShellMetrics {
     final left = (viewSize.width - width) / 2.0;
     final top = viewSize.height - gestureHitHeight - gestureBottomInset;
     return Rect.fromLTWH(left, top, width, gestureHitHeight);
+  }
+
+  static Rect gestureKeyboardRect(Size viewSize) {
+    final width = gestureHitWidth.clamp(0.0, viewSize.width);
+    final left = (viewSize.width - width) / 2.0;
+    final top = viewSize.height - gestureKeyboardHitHeight - gestureBottomInset;
+    return Rect.fromLTWH(left, top, width, gestureKeyboardHitHeight);
   }
 
   /// Where the keyboard's swipe starts: along the right of the bottom edge,

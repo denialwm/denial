@@ -169,6 +169,9 @@ class ReferenceInputLayoutCoordinator {
       else if (edgePanelActive) ...[
         if (!statusEdge) ReferenceShellMetrics.statusRect(viewSize),
         if (edgePanelRect.height > 0.0) edgePanelRect,
+        if (edgePanelRect.top >
+            ReferenceShellMetrics.gestureKeyboardRect(viewSize).top)
+          ReferenceShellMetrics.gestureKeyboardRect(viewSize),
         if (scrollStripVisible)
           ReferenceShellMetrics.edgePanelScrollStripRect(
             viewSize,

@@ -926,11 +926,7 @@ class ReferenceShellController extends Notifier<ReferenceShellState>
       case MobileBackTarget.keyboard:
         // A user dismissal, as when the keyboard is dragged closed: the
         // application learns its editor's panel was dismissed.
-        final input = _lastTextInput;
-        if (input != null && input.active) {
-          _bridge.dismissKeyboardPanel(input.activationSerial);
-        }
-        closeEdgePanel();
+        dismissEdgePanel();
       case MobileBackTarget.systemOverlay:
         return dismissSystemOverlay();
       case MobileBackTarget.shade:
@@ -1578,6 +1574,22 @@ class ReferenceShellController extends Notifier<ReferenceShellState>
       quickSettingsDragged: false,
       quickSettingsDragActive: false,
     );
+  }
+
+  /// Dismisses the software keyboard as a user action, informing any active
+  /// editor that its panel was dismissed.
+  void dismissEdgePanel() {
+    if (!state.edgePanelVisible &&
+        !state.edgePanelDragged &&
+        !state.edgePanelDragActive &&
+        !state.edgePanelScrollActive) {
+      return;
+    }
+    final input = _lastTextInput;
+    if (input != null && input.active) {
+      _bridge.dismissKeyboardPanel(input.activationSerial);
+    }
+    closeEdgePanel();
   }
 
   void closeEdgePanel() {

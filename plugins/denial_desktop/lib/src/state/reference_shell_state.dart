@@ -355,8 +355,7 @@ class ReferenceShellState {
     if (lockLayerVisible ||
         launchTransitionActive ||
         overviewVisible ||
-        quickSettingsEngaged ||
-        edgePanelEngaged) {
+        quickSettingsEngaged) {
       return false;
     }
     return deckApps.length > (foregroundWindow == null ? 0 : 1);
