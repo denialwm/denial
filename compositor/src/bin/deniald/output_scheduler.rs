@@ -883,18 +883,36 @@ fn vrr_hold(scanout: &Scanout) -> Option<Duration> {
         return None;
     }
     let edid = crate::output_color::minimum_refresh(scanout.surface.device_fd(), scanout.output.id);
-    let minimum = edid.unwrap_or(VRR_FALLBACK_MINIMUM_HZ).max(1);
+    let minimum = edid.unwrap_or(VRR_FALLBACK_MINIMUM_HZ);
+    let refresh = crate::presentation_clock::mode_timing(&scanout.shown_mode()).refresh;
+    let hold = idle_vrr_hold(minimum, refresh);
+    match hold {
+        Some(hold) => info!(
+            output = scanout.output.name,
+            minimum_hz = minimum,
+            from_edid = edid.is_some(),
+            hold_ms = hold.as_secs_f64() * 1000.,
+            "variable refresh output repeats its frame while idle"
+        ),
+        None => info!(
+            output = scanout.output.name,
+            minimum_hz = minimum,
+            from_edid = edid.is_some(),
+            "variable refresh output keeps no idle repeat: its minimum is its mode's rate"
+        ),
+    }
+    hold
+}
+
+/// How long an idle variable refresh output shows one frame before it is
+/// shown again: just inside `minimum_hz`. None when that is no longer than
+/// one refresh of the shown mode: the panel has no slower rate to fall
+/// below, and a repeat every refresh would only keep KMS busy while idle.
+fn idle_vrr_hold(minimum_hz: u32, refresh: Option<Duration>) -> Option<Duration> {
     let hold = Duration::from_secs(1)
-        .div_f64(f64::from(minimum))
+        .div_f64(f64::from(minimum_hz.max(1)))
         .saturating_sub(VRR_HOLD_MARGIN);
-    info!(
-        output = scanout.output.name,
-        minimum_hz = minimum,
-        from_edid = edid.is_some(),
-        hold_ms = hold.as_secs_f64() * 1000.,
-        "variable refresh output repeats its frame while idle"
-    );
-    Some(hold)
+    (refresh.is_none_or(|refresh| hold > refresh)).then_some(hold)
 }
 
 use super::kms_state::render_ahead;
@@ -4611,5 +4629,29 @@ mod direct_bypass_tests {
         audit.record_retained_replay();
         assert_eq!(audit.retained_replay_frames, 2);
         assert_eq!(audit.direct_bypass_frames, 0);
+    }
+}
+
+#[cfg(test)]
+mod idle_vrr_hold_tests {
+    use super::*;
+
+    const SIXTY_HZ: Duration = Duration::from_nanos(16_666_667);
+
+    #[test]
+    fn a_panel_whose_minimum_is_its_mode_rate_keeps_no_idle_repeat() {
+        // The fallback minimum on a 60 Hz panel: a repeat every 14.7 ms
+        // would land before each refresh (#388).
+        assert_eq!(idle_vrr_hold(60, Some(SIXTY_HZ)), None);
+        assert_eq!(idle_vrr_hold(90, Some(SIXTY_HZ)), None);
+    }
+
+    #[test]
+    fn a_panel_with_room_below_its_mode_repeats_just_inside_its_minimum() {
+        let hold = idle_vrr_hold(48, Some(SIXTY_HZ)).unwrap();
+        assert!(hold > SIXTY_HZ && hold < Duration::from_millis(19));
+        let hold = idle_vrr_hold(60, Some(Duration::from_nanos(6_944_444))).unwrap();
+        assert!(hold > Duration::from_millis(14) && hold < Duration::from_millis(15));
+        assert!(idle_vrr_hold(48, None).is_some());
     }
 }
