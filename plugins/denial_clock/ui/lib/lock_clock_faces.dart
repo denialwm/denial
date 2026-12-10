@@ -1,7 +1,7 @@
 part of 'clock_face.dart';
 
-/// Foreground opacity for secondary lock clock elements (date, weekday,
-/// symbols and location), matching the under-display fingerprint ring.
+/// Foreground opacity for secondary lock clock elements (separators, weekday,
+/// degree symbol and location), matching the under-display fingerprint ring.
 const double lockClockSecondaryAlpha = 0.55;
 
 const String _placeholderWeather = '- °C';
@@ -39,9 +39,10 @@ Widget _clockPart(Set<HomeClockPart> parts, HomeClockPart kind, Widget child) =>
         child: child,
       );
 
-/// Left-aligned editorial clock face: top glance line, thin display time,
-/// semi-transparent DD/MM + top-aligned uppercase weekday, weather with tucked
-/// sun glyph, and location below.
+/// Left-aligned editorial clock face: crisp top glance line, clean display
+/// time, bright DD/MM with semi-transparent slash and top-aligned uppercase
+/// weekday, weather with semi-transparent unit and bright sun glyph, and
+/// semi-transparent location below.
 class _EditorialClockFace extends StatelessWidget {
   const _EditorialClockFace({
     required this.clock,
@@ -64,6 +65,7 @@ class _EditorialClockFace extends StatelessWidget {
     final dd = now.day.toString().padLeft(2, '0');
     final mm = now.month.toString().padLeft(2, '0');
     final bright = ShellMediaColors.lightForeground;
+    final crisp = ShellMediaColors.lightForeground.withValues(alpha: 0.94);
     final semi = ShellMediaColors.lightForeground.withValues(
       alpha: lockClockSecondaryAlpha,
     );
@@ -71,37 +73,52 @@ class _EditorialClockFace extends StatelessWidget {
     return LayoutBuilder(
       builder: (context, constraints) {
         final displaySize = math
-            .min(constraints.maxWidth * 0.24, constraints.maxHeight / 4.25)
+            .min(constraints.maxWidth * 0.24, constraints.maxHeight / 3.95)
             .clamp(36.0, 220.0)
             .toDouble();
-        final detailScale = (displaySize / 76.0).clamp(0.9, 1.9).toDouble();
-        final smallSize = (displaySize * 0.24).clamp(13.0, 46.0).toDouble();
+        final detailScale = (displaySize / 88.0).clamp(0.85, 1.65).toDouble();
+        final smallSize = (displaySize * 0.21).clamp(12.0, 42.0).toDouble();
+        // Keep opticalSize moderate so Roboto Flex retains clean, even strokes
+        // instead of thinning into hairlines at large display sizes.
         final displayStyle = TextStyle(
           fontFamily: ShellText.variableFontFamily,
           fontSize: displaySize,
           height: 0.90,
-          fontWeight: FontWeight.w300,
-          letterSpacing: -0.5,
+          fontWeight: FontWeight.w400,
+          letterSpacing: 0,
           fontFeatures: const [FontFeature.tabularFigures()],
-          fontVariations: [
-            const FontVariation.weight(300),
-            const FontVariation.width(100),
-            FontVariation.opticalSize(displaySize.clamp(8.0, 144.0).toDouble()),
+          fontVariations: const [
+            FontVariation.weight(400),
+            FontVariation.width(104),
+            FontVariation.opticalSize(24),
           ],
         );
-        final smallStyle = TextStyle(
-          color: semi,
+        final glanceStyle = TextStyle(
+          color: crisp,
           fontSize: smallSize,
-          height: 1.15,
+          height: 1.12,
+          fontWeight: FontWeight.w400,
+          letterSpacing: 0,
+        );
+        final locationStyle = TextStyle(
+          color: semi,
+          fontSize: (displaySize * 0.195).clamp(12.0, 38.0).toDouble(),
+          height: 1.12,
           fontWeight: FontWeight.w400,
           letterSpacing: 0,
         );
         final superscriptStyle = TextStyle(
+          fontFamily: ShellText.variableFontFamily,
           color: semi,
-          fontSize: (displaySize * 0.29).clamp(14.0, 56.0).toDouble(),
+          fontSize: (displaySize * 0.27).clamp(14.0, 52.0).toDouble(),
           height: 1.0,
           fontWeight: FontWeight.w400,
-          letterSpacing: 0.6,
+          letterSpacing: 0.5,
+          fontVariations: const [
+            FontVariation.weight(430),
+            FontVariation.width(100),
+            FontVariation.opticalSize(20),
+          ],
         );
 
         final glance = _clockPart(
@@ -117,22 +134,19 @@ class _EditorialClockFace extends StatelessWidget {
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                   softWrap: false,
-                  style: smallStyle.copyWith(
-                    fontSize: (smallSize * 0.9).clamp(11.0, 40.0).toDouble(),
-                    fontWeight: FontWeight.w500,
-                  ),
+                  style: locationStyle.copyWith(fontWeight: FontWeight.w500),
                 ),
-                SizedBox(height: displaySize * 0.08),
+                SizedBox(height: displaySize * 0.06),
               ],
               Row(
                 mainAxisSize: MainAxisSize.min,
                 crossAxisAlignment: CrossAxisAlignment.center,
                 children: [
-                  Text('${now.day} $shortWeekday', style: smallStyle),
-                  SizedBox(width: smallSize * 0.55),
-                  _SunGlyph(size: smallSize * 1.15, color: semi),
-                  SizedBox(width: smallSize * 0.55),
-                  Text(_placeholderWeather, style: smallStyle),
+                  Text('${now.day} $shortWeekday', style: glanceStyle),
+                  SizedBox(width: smallSize * 0.50),
+                  _SunGlyph(size: smallSize * 1.12, color: crisp),
+                  SizedBox(width: smallSize * 0.50),
+                  Text(_placeholderWeather, style: glanceStyle),
                 ],
               ),
             ],
@@ -146,31 +160,16 @@ class _EditorialClockFace extends StatelessWidget {
             mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              Text.rich(
-                TextSpan(
-                  style: displayStyle,
-                  children: [
-                    TextSpan(
-                      text: pieces.hours,
-                      style: TextStyle(color: bright),
-                    ),
-                    TextSpan(
-                      text: ':',
-                      style: TextStyle(color: semi),
-                    ),
-                    TextSpan(
-                      text: pieces.minutes,
-                      style: TextStyle(color: bright),
-                    ),
-                  ],
-                ),
+              Text(
+                '${pieces.hours}:${pieces.minutes}',
                 maxLines: 1,
                 softWrap: false,
+                style: displayStyle.copyWith(color: bright),
               ),
               if (pieces.period != null) ...[
-                SizedBox(width: displaySize * 0.12),
+                SizedBox(width: displaySize * 0.10),
                 Padding(
-                  padding: EdgeInsets.only(top: displaySize * 0.08),
+                  padding: EdgeInsets.only(top: displaySize * 0.10),
                   child: Text(
                     pieces.period!.toUpperCase(),
                     maxLines: 1,
@@ -192,19 +191,28 @@ class _EditorialClockFace extends StatelessWidget {
             children: [
               Text.rich(
                 TextSpan(
-                  style: displayStyle.copyWith(color: semi),
+                  style: displayStyle,
                   children: [
-                    TextSpan(text: dd),
-                    const TextSpan(text: '/'),
-                    TextSpan(text: mm),
+                    TextSpan(
+                      text: dd,
+                      style: TextStyle(color: crisp),
+                    ),
+                    TextSpan(
+                      text: '/',
+                      style: TextStyle(color: semi),
+                    ),
+                    TextSpan(
+                      text: mm,
+                      style: TextStyle(color: crisp),
+                    ),
                   ],
                 ),
                 maxLines: 1,
                 softWrap: false,
               ),
-              SizedBox(width: displaySize * 0.14),
+              SizedBox(width: displaySize * 0.12),
               Padding(
-                padding: EdgeInsets.only(top: displaySize * 0.08),
+                padding: EdgeInsets.only(top: displaySize * 0.10),
                 child: Text(
                   shortWeekday.toUpperCase(),
                   maxLines: 1,
@@ -227,17 +235,17 @@ class _EditorialClockFace extends StatelessWidget {
                 '-',
                 maxLines: 1,
                 softWrap: false,
-                style: displayStyle.copyWith(color: bright),
+                style: displayStyle.copyWith(color: bright, height: 0.82),
               ),
-              SizedBox(width: displaySize * 0.08),
+              SizedBox(width: displaySize * 0.06),
               SizedBox(
-                height: displaySize * 0.86,
+                height: displaySize * 0.80,
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   mainAxisAlignment: MainAxisAlignment.spaceBetween,
                   children: [
                     Padding(
-                      padding: EdgeInsets.only(top: displaySize * 0.04),
+                      padding: EdgeInsets.only(top: displaySize * 0.02),
                       child: Text(
                         '°C',
                         maxLines: 1,
@@ -247,15 +255,20 @@ class _EditorialClockFace extends StatelessWidget {
                           fontSize: displaySize * 0.36,
                           height: 1.0,
                           letterSpacing: 0,
+                          fontVariations: const [
+                            FontVariation.weight(420),
+                            FontVariation.width(100),
+                            FontVariation.opticalSize(20),
+                          ],
                         ),
                       ),
                     ),
                     Padding(
                       padding: EdgeInsets.only(
-                        left: displaySize * 0.12,
+                        left: displaySize * 0.10,
                         bottom: displaySize * 0.02,
                       ),
-                      child: _SunGlyph(size: displaySize * 0.36, color: semi),
+                      child: _SunGlyph(size: displaySize * 0.36, color: crisp),
                     ),
                   ],
                 ),
@@ -272,7 +285,7 @@ class _EditorialClockFace extends StatelessWidget {
             maxLines: 1,
             overflow: TextOverflow.ellipsis,
             softWrap: false,
-            style: smallStyle,
+            style: locationStyle,
           ),
         );
 
@@ -301,16 +314,16 @@ class _EditorialClockFace extends StatelessWidget {
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
                   glance,
-                  SizedBox(height: displaySize * 0.22),
+                  SizedBox(height: displaySize * 0.18),
                   timeRow,
                   SizedBox(height: displaySize * 0.04),
                   dateRow,
                   SizedBox(height: displaySize * 0.04),
                   weatherRow,
-                  SizedBox(height: displaySize * 0.20),
+                  SizedBox(height: displaySize * 0.14),
                   locationRow,
                   if (statusRow != null) ...[
-                    SizedBox(height: displaySize * 0.10),
+                    SizedBox(height: displaySize * 0.08),
                     statusRow,
                   ],
                 ],
@@ -363,10 +376,10 @@ class _StackedClockFace extends StatelessWidget {
           fontWeight: FontWeight.w600,
           letterSpacing: -1.5,
           fontFeatures: const [FontFeature.tabularFigures()],
-          fontVariations: [
-            const FontVariation.weight(620),
-            const FontVariation.width(92),
-            FontVariation.opticalSize(digitSize.clamp(8.0, 144.0).toDouble()),
+          fontVariations: const [
+            FontVariation.weight(620),
+            FontVariation.width(92),
+            FontVariation.opticalSize(36),
           ],
         );
         final dateStyle = TextStyle(
@@ -542,13 +555,13 @@ class _CompactClockFace extends StatelessWidget {
           fontFamily: ShellText.variableFontFamily,
           fontSize: timeSize,
           height: 0.94,
-          fontWeight: FontWeight.w300,
+          fontWeight: FontWeight.w400,
           letterSpacing: -0.5,
           fontFeatures: const [FontFeature.tabularFigures()],
-          fontVariations: [
-            const FontVariation.weight(320),
-            const FontVariation.width(100),
-            FontVariation.opticalSize(timeSize.clamp(8.0, 144.0).toDouble()),
+          fontVariations: const [
+            FontVariation.weight(380),
+            FontVariation.width(100),
+            FontVariation.opticalSize(24),
           ],
         );
         final dateStyle = TextStyle(
@@ -884,8 +897,8 @@ class _MonoClockFace extends StatelessWidget {
   }
 }
 
-/// Crisp geometric sun icon (center disc with eight radial rays) that scales
-/// cleanly at any size without depending on icon font baselines.
+/// Crisp geometric sun icon (full center disc with eight short radial rays)
+/// that scales cleanly at any size without depending on icon font baselines.
 class _SunGlyph extends StatelessWidget {
   const _SunGlyph({required this.size, required this.color});
 
@@ -917,14 +930,14 @@ class _SunGlyphPainter extends CustomPainter {
     final stroke = Paint()
       ..color = color
       ..style = PaintingStyle.stroke
-      ..strokeWidth = (radius * 0.16).clamp(1.1, 3.6).toDouble()
+      ..strokeWidth = (radius * 0.19).clamp(1.3, 4.0).toDouble()
       ..strokeCap = StrokeCap.round
       ..isAntiAlias = true;
 
-    canvas.drawCircle(center, radius * 0.44, fill);
+    canvas.drawCircle(center, radius * 0.50, fill);
 
     const rayCount = 8;
-    final inner = radius * 0.68;
+    final inner = radius * 0.74;
     final outer = radius * 0.94;
     for (var i = 0; i < rayCount; i++) {
       final angle = i * (2 * math.pi / rayCount);
