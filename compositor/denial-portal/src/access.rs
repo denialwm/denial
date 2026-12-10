@@ -135,6 +135,19 @@ pub(crate) async fn ask_user(
     dialog: &std::path::Path,
     request: Json,
 ) -> Outcome {
+    ask_through(server, handle, dialog, "--access", request, None).await
+}
+
+/// Show `request` in the dialog started as `PROGRAM ARGUMENT`, forwarding
+/// each message `updates` brings while it is up.
+pub(crate) async fn ask_through(
+    server: &ObjectServer,
+    handle: &OwnedObjectPath,
+    dialog: &std::path::Path,
+    argument: &'static str,
+    request: Json,
+    updates: Option<async_channel::Receiver<Json>>,
+) -> Outcome {
     let (closed, close_requested) = async_channel::bounded(1);
     let (answered, answer) = async_channel::bounded(1);
     if let Err(error) = server.at(handle, RequestInterface { closed }).await {
@@ -145,7 +158,14 @@ pub(crate) async fn ask_user(
     let worker = std::thread::Builder::new()
         .name("access-dialog".to_owned())
         .spawn(move || {
-            let outcome = ask(&dialog, &request, &close_requested).unwrap_or_else(|error| {
+            let outcome = ask(
+                &dialog,
+                argument,
+                &request,
+                &close_requested,
+                updates.as_ref(),
+            )
+            .unwrap_or_else(|error| {
                 warn!(%error, "access dialog failed");
                 Outcome::Ended
             });
@@ -191,8 +211,10 @@ pub(crate) enum Outcome {
 /// Runs one dialog to its answer. Blocks; called on a worker thread.
 fn ask(
     program: &std::path::Path,
+    argument: &str,
     request: &Json,
     close_requested: &async_channel::Receiver<()>,
+    updates: Option<&async_channel::Receiver<Json>>,
 ) -> io::Result<Outcome> {
     let runtime = std::env::var_os("XDG_RUNTIME_DIR")
         .ok_or_else(|| io::Error::other("XDG_RUNTIME_DIR is required"))?;
@@ -208,9 +230,9 @@ fn ask(
     File::open("/dev/urandom")?.read_exact(&mut random)?;
     let token: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
     // A centered, undecorated overlay with exclusive keyboard focus, named
-    // dev.denial.Access.
+    // dev.denial.Access (or dev.denial.AppChooser).
     let child = Command::new(program)
-        .arg("--access")
+        .arg(argument)
         .env("DENIAL_ACCESS_SOCKET", &path)
         .env("DENIAL_ACCESS_TOKEN", &token)
         .stdin(Stdio::null())
@@ -245,6 +267,12 @@ fn ask(
         }
         if !greeted && Instant::now() >= deadline {
             return Ok(Outcome::Ended);
+        }
+        if greeted && let Some(updates) = updates {
+            while let Ok(update) = updates.try_recv() {
+                serde_json::to_writer(&mut writer, &update)?;
+                writer.write_all(b"\n")?;
+            }
         }
         let message = match reader.next() {
             Ok(Some(message)) => message,

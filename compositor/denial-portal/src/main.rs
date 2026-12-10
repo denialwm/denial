@@ -2,6 +2,7 @@
 #![deny(clippy::undocumented_unsafe_blocks)]
 
 mod access;
+mod app_chooser;
 mod location;
 mod remote_desktop;
 
@@ -222,6 +223,10 @@ fn main() -> Result<(), Box<dyn Error>> {
         )?
         .serve_at(
             OBJECT_PATH,
+            app_chooser::AppChooserInterface::new(dialog.clone()),
+        )?
+        .serve_at(
+            OBJECT_PATH,
             remote_desktop::RemoteDesktopInterface::new(dialog, Arc::clone(&broker)),
         )?
         .build()?;
@@ -239,7 +244,7 @@ fn main() -> Result<(), Box<dyn Error>> {
 }
 
 /// `--dialog PROGRAM`: the program Access requests start as
-/// `PROGRAM --access`.
+/// `PROGRAM --access`, and app choices as `PROGRAM --app-chooser`.
 fn dialog_argument() -> Result<PathBuf, Box<dyn Error>> {
     let mut dialog = PathBuf::from(DEFAULT_DIALOG_PROGRAM);
     let mut arguments = std::env::args_os().skip(1);
