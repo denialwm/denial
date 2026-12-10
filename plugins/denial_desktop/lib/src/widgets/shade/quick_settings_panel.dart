@@ -34,6 +34,7 @@ import 'package:denial_flutter_sdk/glass_configuration.dart'
 import 'package:denial_flutter_sdk/shell_theme.dart';
 import 'package:denial_flutter_sdk/tokens.dart';
 
+import '../../color_tuning/desktop_saturation.dart';
 import '../../desktop/settings_application.dart';
 import '../connectivity/bluetooth_detail_surface.dart';
 import '../connectivity/wifi_detail_surface.dart';
@@ -1251,6 +1252,13 @@ class _QuickSettingsTilesSection extends ConsumerWidget {
     );
     addItem(
       QuickSettingsGridItem(
+        id: MobileQuickTileIds.saturation,
+        span: QuickTileSpan.tall,
+        child: _SaturationRangeBar(active: active),
+      ),
+    );
+    addItem(
+      QuickSettingsGridItem(
         id: MobileQuickTileIds.mobileData,
         span: QuickTileSpan.wide,
         child: MobileDataTile(active: active),
@@ -1623,6 +1631,33 @@ class _VolumeRangeBar extends ConsumerWidget {
       onChangeStart: controller.beginVolumeInteraction,
       onChanged: controller.setDashboardVolume,
       onChangeEnd: controller.commitDashboardVolume,
+    );
+  }
+}
+
+/// The desktop grade's saturation: grey at the bottom, unchanged in the
+/// middle, double at the top. It changes the grade Settings edits.
+class _SaturationRangeBar extends ConsumerWidget {
+  const _SaturationRangeBar({this.active = true});
+
+  final bool active;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    if (!active) {
+      return const SizedBox.shrink();
+    }
+    final grade = ref.watch(desktopSaturationProvider);
+    final controller = ref.read(desktopSaturationProvider.notifier);
+    return LiquidRangeBar(
+      iconScale: ShadeReferenceGeometry.inverseScaleOf(context),
+      icon: Icons.invert_colors_rounded,
+      value: grade == null ? null : saturationBarValue(grade),
+      trackColor: context.shellColors.brightnessTrack,
+      valueText: (value) =>
+          '${((saturationFromBar(value) + 1) * 100).round()}%',
+      onChanged: (value) => controller.set(value, save: false),
+      onChangeEnd: (value) => controller.set(value, save: true),
     );
   }
 }

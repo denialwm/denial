@@ -32,6 +32,7 @@ class LiquidRangeBar extends StatefulWidget {
     required this.onChangeEnd,
     this.onChangeStart,
     this.iconScale = 1,
+    this.valueText,
   });
 
   final IconData icon;
@@ -41,6 +42,9 @@ class LiquidRangeBar extends StatefulWidget {
   final ValueChanged<double> onChangeEnd;
   final VoidCallback? onChangeStart;
   final double iconScale;
+
+  /// What a level reads as to a screen reader; a percentage without it.
+  final String Function(double value)? valueText;
 
   @override
   State<LiquidRangeBar> createState() => _LiquidRangeBarState();
@@ -162,7 +166,9 @@ class _LiquidRangeBarState extends State<LiquidRangeBar>
       ink: colors.panelText,
       inkOnFill: theme.accentPalette.onPrimary,
     );
-    final percent = (_motion.target * 100).round();
+    String read(double value) =>
+        widget.valueText?.call(value) ?? '${(value * 100).round()}%';
+    final level = _motion.target;
     final media = MediaQuery.of(context);
     final available = widget.value != null;
     final bar = LayoutBuilder(
@@ -227,9 +233,9 @@ class _LiquidRangeBarState extends State<LiquidRangeBar>
     }
     return Semantics(
       slider: true,
-      value: '$percent%',
-      increasedValue: '${(percent + 5).clamp(0, 100)}%',
-      decreasedValue: '${(percent - 5).clamp(0, 100)}%',
+      value: read(level),
+      increasedValue: read((level + _step).clamp(0.0, 1.0)),
+      decreasedValue: read((level - _step).clamp(0.0, 1.0)),
       onIncrease: () => _adjust(_step),
       onDecrease: () => _adjust(-_step),
       child: bar,

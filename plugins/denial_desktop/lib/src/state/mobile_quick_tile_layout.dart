@@ -19,6 +19,7 @@ abstract final class MobileQuickTileIds {
   static const String airplaneMode = 'builtin:airplane_mode';
   static const String flashlight = 'builtin:flashlight';
   static const String media = 'builtin:media';
+  static const String saturation = 'builtin:saturation';
 
   static const Set<String> all = <String>{
     wifi,
@@ -35,11 +36,12 @@ abstract final class MobileQuickTileIds {
     airplaneMode,
     flashlight,
     media,
+    saturation,
   };
 
   /// Built-in tiles that start disabled (below the edit divider) until the
   /// user moves them into the visible section.
-  static const Set<String> defaultHidden = <String>{media};
+  static const Set<String> defaultHidden = <String>{media, saturation};
 }
 
 /// Grid footprint of a quick-settings tile in the 4-column mobile shade.
