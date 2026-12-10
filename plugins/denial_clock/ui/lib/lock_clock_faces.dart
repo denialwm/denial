@@ -71,15 +71,15 @@ class _EditorialClockFace extends StatelessWidget {
     return LayoutBuilder(
       builder: (context, constraints) {
         final displaySize = math
-            .min(constraints.maxWidth * 0.20, constraints.maxHeight * 0.225)
-            .clamp(34.0, 82.0)
+            .min(constraints.maxWidth * 0.24, constraints.maxHeight / 4.25)
+            .clamp(36.0, 220.0)
             .toDouble();
-        final detailScale = (displaySize / 64.0).clamp(0.85, 1.25).toDouble();
-        final smallSize = (displaySize * 0.225).clamp(13.0, 20.0).toDouble();
+        final detailScale = (displaySize / 76.0).clamp(0.9, 1.9).toDouble();
+        final smallSize = (displaySize * 0.24).clamp(13.0, 46.0).toDouble();
         final displayStyle = TextStyle(
           fontFamily: ShellText.variableFontFamily,
           fontSize: displaySize,
-          height: 0.96,
+          height: 0.90,
           fontWeight: FontWeight.w300,
           letterSpacing: -0.5,
           fontFeatures: const [FontFeature.tabularFigures()],
@@ -98,7 +98,7 @@ class _EditorialClockFace extends StatelessWidget {
         );
         final superscriptStyle = TextStyle(
           color: semi,
-          fontSize: (displaySize * 0.27).clamp(14.0, 24.0).toDouble(),
+          fontSize: (displaySize * 0.29).clamp(14.0, 56.0).toDouble(),
           height: 1.0,
           fontWeight: FontWeight.w400,
           letterSpacing: 0.6,
@@ -118,11 +118,11 @@ class _EditorialClockFace extends StatelessWidget {
                   overflow: TextOverflow.ellipsis,
                   softWrap: false,
                   style: smallStyle.copyWith(
-                    fontSize: (smallSize * 0.9).clamp(11.0, 17.0).toDouble(),
+                    fontSize: (smallSize * 0.9).clamp(11.0, 40.0).toDouble(),
                     fontWeight: FontWeight.w500,
                   ),
                 ),
-                SizedBox(height: displaySize * 0.10),
+                SizedBox(height: displaySize * 0.08),
               ],
               Row(
                 mainAxisSize: MainAxisSize.min,
@@ -170,7 +170,7 @@ class _EditorialClockFace extends StatelessWidget {
               if (pieces.period != null) ...[
                 SizedBox(width: displaySize * 0.12),
                 Padding(
-                  padding: EdgeInsets.only(top: displaySize * 0.10),
+                  padding: EdgeInsets.only(top: displaySize * 0.08),
                   child: Text(
                     pieces.period!.toUpperCase(),
                     maxLines: 1,
@@ -204,7 +204,7 @@ class _EditorialClockFace extends StatelessWidget {
               ),
               SizedBox(width: displaySize * 0.14),
               Padding(
-                padding: EdgeInsets.only(top: displaySize * 0.10),
+                padding: EdgeInsets.only(top: displaySize * 0.08),
                 child: Text(
                   shortWeekday.toUpperCase(),
                   maxLines: 1,
@@ -221,7 +221,7 @@ class _EditorialClockFace extends StatelessWidget {
           HomeClockPart.date,
           Row(
             mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
+            crossAxisAlignment: CrossAxisAlignment.center,
             children: [
               Text(
                 '-',
@@ -231,13 +231,13 @@ class _EditorialClockFace extends StatelessWidget {
               ),
               SizedBox(width: displaySize * 0.08),
               SizedBox(
-                height: displaySize * 0.92,
+                height: displaySize * 0.86,
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   mainAxisAlignment: MainAxisAlignment.spaceBetween,
                   children: [
                     Padding(
-                      padding: EdgeInsets.only(top: displaySize * 0.06),
+                      padding: EdgeInsets.only(top: displaySize * 0.04),
                       child: Text(
                         '°C',
                         maxLines: 1,
@@ -252,8 +252,8 @@ class _EditorialClockFace extends StatelessWidget {
                     ),
                     Padding(
                       padding: EdgeInsets.only(
-                        left: displaySize * 0.14,
-                        bottom: displaySize * 0.04,
+                        left: displaySize * 0.12,
+                        bottom: displaySize * 0.02,
                       ),
                       child: _SunGlyph(size: displaySize * 0.36, color: semi),
                     ),
@@ -301,15 +301,18 @@ class _EditorialClockFace extends StatelessWidget {
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
                   glance,
-                  SizedBox(height: displaySize * 0.28),
+                  SizedBox(height: displaySize * 0.22),
                   timeRow,
-                  SizedBox(height: displaySize * 0.06),
+                  SizedBox(height: displaySize * 0.04),
                   dateRow,
-                  SizedBox(height: displaySize * 0.06),
+                  SizedBox(height: displaySize * 0.04),
                   weatherRow,
-                  SizedBox(height: displaySize * 0.24),
+                  SizedBox(height: displaySize * 0.20),
                   locationRow,
-                  if (statusRow != null) statusRow,
+                  if (statusRow != null) ...[
+                    SizedBox(height: displaySize * 0.10),
+                    statusRow,
+                  ],
                 ],
               ),
             ),
@@ -347,11 +350,11 @@ class _StackedClockFace extends StatelessWidget {
     return LayoutBuilder(
       builder: (context, constraints) {
         final digitSize = math
-            .min(constraints.maxWidth * 0.34, constraints.maxHeight * 0.38)
-            .clamp(48.0, 118.0)
+            .min(constraints.maxWidth * 0.38, constraints.maxHeight * 0.35)
+            .clamp(50.0, 240.0)
             .toDouble();
-        final detailScale = (digitSize / 72.0).clamp(0.85, 1.25).toDouble();
-        final dateGap = _scaled(8, detailScale, 6, 12);
+        final detailScale = (digitSize / 105.0).clamp(0.9, 1.9).toDouble();
+        final dateGap = (digitSize * 0.08).clamp(6.0, 20.0).toDouble();
         final digitStyle = TextStyle(
           fontFamily: ShellText.variableFontFamily,
           color: bright,
@@ -368,7 +371,7 @@ class _StackedClockFace extends StatelessWidget {
         );
         final dateStyle = TextStyle(
           color: semi,
-          fontSize: _scaled(15, detailScale, 13, 19),
+          fontSize: (digitSize * 0.16).clamp(14.0, 42.0).toDouble(),
           height: 1.15,
           fontWeight: FontWeight.w500,
           letterSpacing: 0,
@@ -388,7 +391,7 @@ class _StackedClockFace extends StatelessWidget {
                   softWrap: false,
                   textAlign: TextAlign.center,
                   style: dateStyle.copyWith(
-                    fontSize: _scaled(13, detailScale, 11, 16),
+                    fontSize: (digitSize * 0.14).clamp(12.0, 34.0).toDouble(),
                   ),
                 ),
                 SizedBox(height: dateGap * 0.6),
@@ -445,7 +448,7 @@ class _StackedClockFace extends StatelessWidget {
                         softWrap: false,
                         style: dateStyle.copyWith(
                           fontSize: (digitSize * 0.18)
-                              .clamp(12.0, 20.0)
+                              .clamp(12.0, 38.0)
                               .toDouble(),
                           letterSpacing: 0.6,
                         ),
@@ -483,7 +486,10 @@ class _StackedClockFace extends StatelessWidget {
                   if (!detailsAbove) ...[
                     SizedBox(height: dateGap * 1.4),
                     date,
-                    if (status != null) status,
+                    if (status != null) ...[
+                      SizedBox(height: dateGap * 0.6),
+                      status,
+                    ],
                   ],
                 ],
               ),
@@ -527,15 +533,15 @@ class _CompactClockFace extends StatelessWidget {
     return LayoutBuilder(
       builder: (context, constraints) {
         final timeSize = math
-            .min(constraints.maxWidth * 0.24, constraints.maxHeight * 0.44)
-            .clamp(44.0, 98.0)
+            .min(constraints.maxWidth * 0.28, constraints.maxHeight * 0.44)
+            .clamp(46.0, 200.0)
             .toDouble();
-        final detailScale = (timeSize / 62.0).clamp(0.85, 1.25).toDouble();
-        final gap = _scaled(8, detailScale, 6, 12);
+        final detailScale = (timeSize / 92.0).clamp(0.9, 1.9).toDouble();
+        final gap = (timeSize * 0.10).clamp(6.0, 22.0).toDouble();
         final timeStyle = TextStyle(
           fontFamily: ShellText.variableFontFamily,
           fontSize: timeSize,
-          height: 0.96,
+          height: 0.94,
           fontWeight: FontWeight.w300,
           letterSpacing: -0.5,
           fontFeatures: const [FontFeature.tabularFigures()],
@@ -547,12 +553,12 @@ class _CompactClockFace extends StatelessWidget {
         );
         final dateStyle = TextStyle(
           color: semi,
-          fontSize: _scaled(15, detailScale, 13, 19),
+          fontSize: (timeSize * 0.17).clamp(14.0, 40.0).toDouble(),
           height: 1.15,
           fontWeight: FontWeight.w400,
           letterSpacing: 0,
         );
-        final subSize = _scaled(13, detailScale, 11, 16);
+        final subSize = (timeSize * 0.145).clamp(12.0, 34.0).toDouble();
 
         final time = _clockPart(
           parts,
@@ -591,7 +597,7 @@ class _CompactClockFace extends StatelessWidget {
                     maxLines: 1,
                     softWrap: false,
                     style: dateStyle.copyWith(
-                      fontSize: (timeSize * 0.24).clamp(13.0, 22.0).toDouble(),
+                      fontSize: (timeSize * 0.24).clamp(13.0, 42.0).toDouble(),
                     ),
                   ),
                 ),
@@ -672,7 +678,7 @@ class _CompactClockFace extends StatelessWidget {
                   time,
                   SizedBox(height: gap),
                   date,
-                  if (status != null) status,
+                  if (status != null) ...[SizedBox(height: gap * 0.6), status],
                 ],
               ),
             ),
@@ -719,19 +725,19 @@ class _MonoClockFace extends StatelessWidget {
     return LayoutBuilder(
       builder: (context, constraints) {
         final timeSize = math
-            .min(constraints.maxWidth * 0.22, constraints.maxHeight * 0.42)
-            .clamp(40.0, 88.0)
+            .min(constraints.maxWidth * 0.24, constraints.maxHeight * 0.42)
+            .clamp(42.0, 185.0)
             .toDouble();
-        final detailScale = (timeSize / 58.0).clamp(0.85, 1.25).toDouble();
-        final gap = _scaled(9, detailScale, 6, 13);
+        final detailScale = (timeSize / 88.0).clamp(0.9, 1.9).toDouble();
+        final gap = (timeSize * 0.12).clamp(6.0, 24.0).toDouble();
         final monoStyle = TextStyle(
           fontFamily: ShellText.systemBarFontFamily,
           fontSize: timeSize,
-          height: 0.96,
+          height: 0.94,
           letterSpacing: -1.5,
           fontFeatures: const [FontFeature.tabularFigures()],
         );
-        final metaSize = _scaled(13, detailScale, 11, 16);
+        final metaSize = (timeSize * 0.145).clamp(12.0, 32.0).toDouble();
         final metaStyle = TextStyle(
           fontFamily: ShellText.systemBarFontFamily,
           color: semi,
@@ -788,7 +794,7 @@ class _MonoClockFace extends StatelessWidget {
                     maxLines: 1,
                     softWrap: false,
                     style: metaStyle.copyWith(
-                      fontSize: (timeSize * 0.22).clamp(12.0, 19.0).toDouble(),
+                      fontSize: (timeSize * 0.22).clamp(12.0, 36.0).toDouble(),
                     ),
                   ),
                 ),
@@ -867,7 +873,7 @@ class _MonoClockFace extends StatelessWidget {
                   time,
                   SizedBox(height: gap),
                   date,
-                  if (status != null) status,
+                  if (status != null) ...[SizedBox(height: gap * 0.6), status],
                 ],
               ),
             ),
@@ -911,7 +917,7 @@ class _SunGlyphPainter extends CustomPainter {
     final stroke = Paint()
       ..color = color
       ..style = PaintingStyle.stroke
-      ..strokeWidth = (radius * 0.16).clamp(1.1, 2.4).toDouble()
+      ..strokeWidth = (radius * 0.16).clamp(1.1, 3.6).toDouble()
       ..strokeCap = StrokeCap.round
       ..isAntiAlias = true;
 

@@ -307,17 +307,17 @@ class _MobileFace {
         ),
         LockClockStyle.editorial => (
           math.max(78.0, size.height * 0.095),
-          math.min(310.0, size.height * 0.35),
+          size.height * 0.34,
           Alignment.topLeft,
         ),
         LockClockStyle.stacked => (
-          math.max(82.0, size.height * 0.105),
-          math.min(280.0, size.height * 0.33),
+          math.max(82.0, size.height * 0.10),
+          size.height * 0.34,
           Alignment.topCenter,
         ),
         LockClockStyle.compact || LockClockStyle.mono => (
-          math.max(92.0, size.height * 0.12),
-          math.min(210.0, size.height * 0.25),
+          math.max(92.0, size.height * 0.115),
+          size.height * 0.25,
           Alignment.topCenter,
         ),
       };
@@ -560,7 +560,9 @@ class _LockClockBlock extends StatelessWidget {
     final horizontalPadding = desktop
         ? EdgeInsets.zero
         : EdgeInsets.symmetric(
-            horizontal: style == LockClockStyle.editorial ? 28 : 24,
+            horizontal: style == LockClockStyle.editorial
+                ? math.max(28.0, size.width * 0.065)
+                : 24.0,
           );
     return Positioned(
       left: block.left,

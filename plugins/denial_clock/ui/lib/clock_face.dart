@@ -247,21 +247,21 @@ class _HomeClockStatus extends StatelessWidget {
       children: [
         _HomeClockBatteryGlyph(power: power, color: accentColor, scale: scale),
         if (power.chargeProtocol != null) ...[
-          SizedBox(width: _scaled(8, scale, 6, 9)),
+          SizedBox(width: _scaled(8, scale, 6, 16)),
           _HomeClockProtocolLabel(
             power: power,
             color: accentColor,
             scale: scale,
           ),
         ],
-        SizedBox(width: _scaled(8, scale, 6, 9)),
+        SizedBox(width: _scaled(8, scale, 6, 16)),
         Text(
           displayLine,
           maxLines: 1,
           softWrap: false,
           style: TextStyle(
             color: accentColor.withValues(alpha: 0.95),
-            fontSize: _scaled(14, scale, 12, 17),
+            fontSize: _scaled(14, scale, 12, 28),
             height: 1,
             fontWeight: FontWeight.w600,
             letterSpacing: 0,
@@ -270,7 +270,7 @@ class _HomeClockStatus extends StatelessWidget {
       ],
     );
     return Padding(
-      padding: EdgeInsets.only(top: _scaled(8, scale, 5, 9)),
+      padding: EdgeInsets.only(top: _scaled(8, scale, 5, 16)),
       child: Column(
         mainAxisSize: MainAxisSize.min,
         crossAxisAlignment: leftAligned
@@ -289,12 +289,12 @@ class _HomeClockStatus extends StatelessWidget {
                   )
                 : statusRow,
           if (thermalReadings.isNotEmpty) ...[
-            SizedBox(height: _scaled(6, scale, 4, 7)),
+            SizedBox(height: _scaled(6, scale, 4, 12)),
             Wrap(
               alignment: leftAligned
                   ? WrapAlignment.start
                   : WrapAlignment.center,
-              spacing: _scaled(7, scale, 5, 8),
+              spacing: _scaled(7, scale, 5, 14),
               runSpacing: 3,
               children: [
                 for (final reading in thermalReadings)
@@ -322,8 +322,8 @@ class _HomeClockBatteryGlyph extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return SizedBox(
-      width: _scaled(42, scale, 36, 50),
-      height: _scaled(20, scale, 17, 24),
+      width: _scaled(42, scale, 36, 76),
+      height: _scaled(20, scale, 17, 36),
       child: CustomPaint(
         painter: _HomeClockBatteryPainter(
           level: power.batteryLevel,

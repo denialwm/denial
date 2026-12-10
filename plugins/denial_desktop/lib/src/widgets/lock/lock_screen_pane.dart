@@ -809,8 +809,12 @@ class _LiveLockClockBlock extends ConsumerWidget {
     final needsClock =
         parts.contains(HomeClockPart.time) ||
         parts.contains(HomeClockPart.date);
+    // Keep the status row's layout height identical across the separate
+    // time, date and status layers so none of them shift relative to another.
     final needsStatus =
-        showSystemStatus && parts.contains(HomeClockPart.status);
+        showSystemStatus &&
+        (parts.contains(HomeClockPart.status) ||
+            style != LockClockStyle.classic);
     final now = needsClock
         ? (ref.watch(clockProvider).value ?? DateTime.now())
         : _unusedTime;
