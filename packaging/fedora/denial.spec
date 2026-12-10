@@ -31,6 +31,7 @@ Requires:       xdg-desktop-portal
 Requires:       xdg-desktop-portal-gtk
 Requires:       xdg-desktop-portal-wlr
 Requires:       zenity
+Recommends:     google-noto-color-emoji-fonts
 Recommends:     google-noto-sans-cjk-vf-fonts
 Recommends:     libddcutil.so.5()(64bit)
 Recommends:     pipewire-pulseaudio

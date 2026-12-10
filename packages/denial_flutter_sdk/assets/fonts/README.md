@@ -17,12 +17,14 @@ Verify the retained files from this directory with:
 sha256sum --check --strict JetBrainsMono.sha256
 ```
 
-Denial's Linux engine scans `/usr/share/fonts` recursively. Its directory font
-manager can match named families but cannot discover a family from a missing
-character, so `ShellText.fallbackFontFamilies` explicitly requests Source Han
-Sans CN and then Noto Sans CJK SC. The Arch package depends on Source Han Sans
-CN so the Simplified Chinese shell catalog has a deterministic fallback even
-on a minimal installation.
+Denial's Linux engine uses Fontconfig for system font lookup and per-character
+fallback (including color emoji via `Noto Color Emoji`).
+`ShellText.fallbackFontFamilies` lists Latin UI sans-serif families before
+Source Han Sans CN and Noto Sans CJK SC so that styles without an explicit
+`fontFamily` keep Latin UI typography and baseline punctuation while still
+falling back deterministically to Simplified Chinese glyphs. The Arch package
+depends on `adobe-source-han-sans-cn-fonts` and `noto-fonts-emoji` so CJK and
+color emoji render even on a minimal installation.
 
 # Roboto Flex font asset
 

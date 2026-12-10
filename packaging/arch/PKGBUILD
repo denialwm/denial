@@ -31,6 +31,7 @@ depends=(
   'libpulse'
   'libxkbcommon'
   'mesa'
+  'noto-fonts-emoji'
   'pam'
   'polkit'
   'wayland'
