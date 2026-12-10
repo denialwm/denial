@@ -1,26 +1,31 @@
+import 'package:flutter/material.dart' show Icons;
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import 'package:denial_flutter_sdk/state.dart';
 import 'package:denial_flutter_sdk/tokens.dart';
 
-const double _markRadius = 13.0;
+const double _markRadius = 65.0;
+const double _scanningScale = 1.35;
+const double _lockIconSize = 26.0;
 
-/// How far the ring reaches from its center, scanning included.
-const double fingerprintMarkReach = _markRadius * 1.35;
+/// How far [FingerprintMark] reaches from its center, scanning included.
+double fingerprintMarkReach(Rect? sensor) =>
+    sensor != null ? _markRadius * _scanningScale : _lockIconSize / 2;
 
-/// Where [FingerprintMark] draws its ring in a layout of [size]. Sensor
-/// fractions follow the output's current rotation, so the ring stays on the
-/// sensor when the screen turns; without one it sits near the bottom edge.
+/// Where [FingerprintMark] draws its mark in a layout of [size]. Sensor
+/// fractions follow the output's current rotation, so an under-display ring
+/// stays on the sensor when the screen turns; without an under-display sensor
+/// the lock icon sits near the bottom edge.
 Offset fingerprintMarkCenter(Rect? sensor, Size size) => sensor != null
     ? Offset(sensor.center.dx * size.width, sensor.center.dy * size.height)
     : Offset(size.width / 2, size.height * 0.88);
 
-/// Marks the fingerprint sensor whenever the reader listens for someone: the
-/// lock screen, the ambient display or an application that asked for a
-/// fingerprint. On an under-display sensor the ring sits on the sensor,
-/// otherwise near the bottom edge. Red while the reader is not listening,
-/// after a rejected scan or while it re-arms, so the user waits for white.
+/// Marks the fingerprint reader whenever it listens for someone: the lock
+/// screen, the ambient display or an application that asked for a fingerprint.
+/// On an under-display sensor a ring sits on the sensor, turning red while the
+/// reader is not listening and scaling up while a scan is in progress. For
+/// external sensors a static lock icon sits near the bottom edge instead.
 class FingerprintMark extends ConsumerStatefulWidget {
   const FingerprintMark({super.key});
 
@@ -90,16 +95,53 @@ class _FingerprintMarkState extends ConsumerState<FingerprintMark>
       if (previous == null || _shown(previous) != _shown(next)) {
         _animate(_present, _shown(next));
       }
-      if (previous?.fingerprintAvailable != next.fingerprintAvailable) {
-        _animate(_ready, next.fingerprintAvailable);
-      }
-      if (previous?.fingerprintScanning != next.fingerprintScanning) {
-        _animate(_scanning, next.fingerprintScanning);
+      if (next.fingerprintSensor == null ||
+          previous?.fingerprintSensor == null) {
+        _ready.value = next.fingerprintAvailable ? 1.0 : 0.0;
+        _scanning.value = next.fingerprintScanning ? 1.0 : 0.0;
+      } else {
+        if (previous?.fingerprintAvailable != next.fingerprintAvailable) {
+          _animate(_ready, next.fingerprintAvailable);
+        }
+        if (previous?.fingerprintScanning != next.fingerprintScanning) {
+          _animate(_scanning, next.fingerprintScanning);
+        }
       }
     });
     final sensor = ref.watch(
       authenticationProvider.select((state) => state.fingerprintSensor),
     );
+    if (sensor == null) {
+      return IgnorePointer(
+        child: LayoutBuilder(
+          builder: (context, constraints) {
+            final center = fingerprintMarkCenter(null, constraints.biggest);
+            return Stack(
+              children: [
+                Positioned(
+                  left: center.dx - _lockIconSize / 2,
+                  top: center.dy - _lockIconSize / 2,
+                  width: _lockIconSize,
+                  height: _lockIconSize,
+                  child: FadeTransition(
+                    opacity: _present,
+                    child: RepaintBoundary(
+                      child: Icon(
+                        Icons.lock_rounded,
+                        size: _lockIconSize,
+                        color: ShellMediaColors.lightForeground.withValues(
+                          alpha: 0.92,
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ],
+            );
+          },
+        ),
+      );
+    }
     return IgnorePointer(
       child: RepaintBoundary(
         child: CustomPaint(
@@ -130,9 +172,9 @@ class _FingerprintMarkPainter extends CustomPainter {
   final Animation<double> scanning;
 
   /// Fractions of the output in its current orientation.
-  final Rect? sensor;
+  final Rect sensor;
 
-  static const double _stroke = 2.0;
+  static const double _stroke = 3.0;
 
   @override
   void paint(Canvas canvas, Size size) {
@@ -148,7 +190,7 @@ class _FingerprintMarkPainter extends CustomPainter {
     )!;
     canvas.drawCircle(
       center,
-      _markRadius * (1.0 + 0.35 * scanning.value),
+      _markRadius * (1.0 + (_scanningScale - 1.0) * scanning.value),
       Paint()
         ..style = PaintingStyle.stroke
         ..strokeWidth = _stroke
