@@ -86,6 +86,9 @@ class MobileAppDeckLayer extends ConsumerWidget {
     final recents = ref.watch(
       referenceShellProvider.select((state) => state.overviewVisible),
     );
+    final locked = ref.watch(
+      referenceShellProvider.select((state) => state.lockLayerVisible),
+    );
     final controller = ref.read(referenceShellProvider.notifier);
     final deskBeside = ref.watch(phoneDeskProvider) != null;
     final deckWindows = ref.watch(
@@ -102,6 +105,8 @@ class MobileAppDeckLayer extends ConsumerWidget {
       windows: deckWindows.windows,
       windowsOver: deckWindows.windowsOver,
       recents: recents,
+      showSystemStats: !locked,
+      statsOccluded: ref.watch(shadeCoversProvider),
       // Real glass: apps in recents filter the live scene, as in front.
       backdrop:
           ref.watch(
