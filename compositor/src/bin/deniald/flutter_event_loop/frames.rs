@@ -426,7 +426,7 @@ impl Session<'_, '_> {
         follow_refresh_switches(scheduler, scanouts, frame_scheduler, bypass_tracker, events);
         // After completions, so a color commit waits for as few flips as
         // possible.
-        synchronize_plane_color(drm, pools, events);
+        synchronize_plane_color(drm, pools, scanouts, events);
         for presented in scheduler
             .presented_outputs()
             .iter()
@@ -997,6 +997,7 @@ impl Session<'_, '_> {
 fn synchronize_plane_color(
     drm: &DrmDevice,
     pools: &mut kms_state::OutputSwapchains,
+    scanouts: &[Scanout],
     events: &mut RuntimeState,
 ) {
     let look = output_color::desktop_look_present();
@@ -1004,7 +1005,15 @@ fn synchronize_plane_color(
     let mut crtc_graded = Vec::new();
     for pool in &mut pools.outputs {
         let copies = look && output_color::look_would_copy(pool.output_id, pool.crtc);
-        rebuild |= pool.copies_for_look.is_some_and(|built| built != copies);
+        // A rebuild restarts the shell and shows a black frame on every
+        // output. A look that needs the copy gets it at once; a copy the
+        // look no longer needs only costs power, so it goes once every
+        // output is off, unseen, instead of at each edit that crosses zero.
+        rebuild |= match pool.copies_for_look {
+            Some(false) => copies,
+            Some(true) => !copies && !scanouts.iter().any(|scanout| scanout.powered),
+            None => false,
+        };
         // The CRTC shows the grade only once the pool stopped copying it.
         if pool.crtc.any() && pool.copies_for_look == Some(false) && !copies {
             crtc_graded.push((pool.output_id, pool.crtc));

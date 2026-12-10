@@ -549,7 +549,9 @@ the dimmer. A CRTC with a `CTM` alone (Snapdragon 8 Elite and newer in Linux
 7.3) shows white balance, exposure and saturation. It then renders straight
 into scanout, and the CRTC grades the cursor and direct-scanout clients too.
 A grade with vibrance or a base look moves the output to the scene copy
-(rebuilding its pools), and so does a CRTC that refuses the grade.
+(rebuilding its pools, which restarts the shell), and so does a CRTC that
+refuses the grade. A copy the grade no longer needs stays until every output
+is off, so an edit that crosses zero rebuilds once, not twice.
 `color.grade.get` takes `{"app_id":…}` or `{}`, and both answer
 `{"app_id":null,"grade":{…},"base":"Warm"}`.
 
