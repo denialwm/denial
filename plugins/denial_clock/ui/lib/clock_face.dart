@@ -22,6 +22,7 @@ class HomeClockWidget extends StatelessWidget {
     this.timeStretch = 1.0,
     this.detailsAbove = false,
     this.leftAligned = false,
+    this.centeredBlock = false,
     this.dateColor = ShellMediaColors.lightForegroundSecondary,
     this.caption,
     this.parts = const {
@@ -45,6 +46,10 @@ class HomeClockWidget extends StatelessWidget {
 
   /// Aligns horizontal clock styles to the start edge (e.g. desktop lock).
   final bool leftAligned;
+
+  /// Centers the whole block inside its container (e.g. draggable tablet lock
+  /// clock) while keeping internal text alignment intact.
+  final bool centeredBlock;
   final Color dateColor;
 
   /// A line over the date, part of the date.
@@ -63,6 +68,7 @@ class HomeClockWidget extends StatelessWidget {
           showStatus: showStatus,
           caption: caption,
           parts: parts,
+          centeredBlock: centeredBlock,
         );
       case LockClockStyle.stacked:
         return _StackedClockFace(

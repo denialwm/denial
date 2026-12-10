@@ -307,17 +307,17 @@ class _MobileFace {
         ),
         LockClockStyle.editorial => (
           math.max(78.0, size.height * 0.095),
-          size.height * 0.27,
+          math.min(365.0, size.height * 0.27),
           Alignment.topLeft,
         ),
         LockClockStyle.stacked => (
           math.max(82.0, size.height * 0.10),
-          size.height * 0.34,
+          math.min(410.0, size.height * 0.34),
           Alignment.topCenter,
         ),
         LockClockStyle.compact || LockClockStyle.mono => (
           math.max(92.0, size.height * 0.115),
-          size.height * 0.25,
+          math.min(340.0, size.height * 0.25),
           Alignment.topCenter,
         ),
       };
@@ -338,6 +338,7 @@ class _MobileFace {
       clockX: settings.tabletClockX,
       clockY: settings.tabletClockY,
       scale: settings.tabletClockScale,
+      clockScale: settings.clockScale,
       style: style,
     );
   }
@@ -349,6 +350,7 @@ class _MobileFace {
     required double clockX,
     required double clockY,
     required double scale,
+    double clockScale = 1.0,
     LockClockStyle style = LockClockStyle.classic,
   }) {
     final third = size.width / 3;
@@ -362,18 +364,39 @@ class _MobileFace {
         : padSide == LockPadSide.left
         ? Rect.fromLTRB(third, 0, size.width, size.height)
         : Rect.fromLTRB(0, 0, size.width - third, size.height);
-    final s = scale
+    final layoutScale = scale
         .clamp(
           ShellLockScreenSettings.minimumTabletClockScale,
           ShellLockScreenSettings.maximumTabletClockScale,
         )
         .toDouble();
-    final block = Size(
-      math.min(area.width, _tabletClockWidth),
-      style == LockClockStyle.editorial
-          ? math.min(300.0, size.height * 0.42)
-          : math.min(250.0, size.height * 0.34),
-    );
+    final userScale = clockScale.clamp(0.65, 1.4).toDouble();
+    final s = layoutScale * userScale;
+    // Classic stretches its time upward above the box (reserve = block.height);
+    // the other faces fit all rows inside their box, so each gets a box sized
+    // to match Classic's visual footprint.
+    final block = switch (style) {
+      LockClockStyle.classic => Size(
+        math.min(area.width, _tabletClockWidth),
+        math.min(250.0, size.height * 0.34),
+      ),
+      LockClockStyle.editorial => Size(
+        math.min(area.width, 520.0),
+        math.min(360.0, size.height * 0.42),
+      ),
+      LockClockStyle.stacked => Size(
+        math.min(area.width, _tabletClockWidth),
+        math.min(370.0, size.height * 0.44),
+      ),
+      LockClockStyle.compact => Size(
+        math.min(area.width, 580.0),
+        math.min(340.0, size.height * 0.40),
+      ),
+      LockClockStyle.mono => Size(
+        math.min(area.width, 620.0),
+        math.min(340.0, size.height * 0.40),
+      ),
+    };
     final detailsAbove = style == LockClockStyle.classic ? _detailsAbove : 0.0;
     final halfWidth = block.width * s / 2;
     final halfHeight = block.height * s / 2;
@@ -491,6 +514,7 @@ class _LockClockBlock extends StatelessWidget {
   const _LockClockBlock({
     required this.clock,
     required this.desktop,
+    this.tablet = false,
     this.style = LockClockStyle.classic,
     required this.scale,
     this.scaleAlignment = Alignment.center,
@@ -506,6 +530,7 @@ class _LockClockBlock extends StatelessWidget {
 
   final HomeClockInfo clock;
   final bool desktop;
+  final bool tablet;
   final LockClockStyle style;
   final double scale;
   final Alignment scaleAlignment;
@@ -560,8 +585,8 @@ class _LockClockBlock extends StatelessWidget {
     final horizontalPadding = desktop
         ? EdgeInsets.zero
         : EdgeInsets.symmetric(
-            horizontal: style == LockClockStyle.editorial
-                ? math.max(28.0, size.width * 0.065)
+            horizontal: !tablet && style == LockClockStyle.editorial
+                ? math.max(28.0, math.min(block.width, 640.0) * 0.065)
                 : 24.0,
           );
     return Positioned(
@@ -582,6 +607,7 @@ class _LockClockBlock extends StatelessWidget {
               timeStretch: desktop ? 1.0 : 2.0,
               detailsAbove: !desktop,
               leftAligned: desktop,
+              centeredBlock: tablet,
               dateColor: desktop
                   ? ShellMediaColors.lightForegroundSecondary
                   : ShellMediaColors.lightForeground,

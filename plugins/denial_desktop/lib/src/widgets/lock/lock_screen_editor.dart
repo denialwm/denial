@@ -63,15 +63,18 @@ class _LockScreenEditorLayerState extends ConsumerState<LockScreenEditorLayer> {
     if (mounted) setState(() => _open = false);
   }
 
-  _MobileFace _face(Size size, {LockClockStyle? style}) => _MobileFace.tablet(
-    size,
-    padSide: _padSide,
-    padReserved: true,
-    clockX: _clockX,
-    clockY: _clockY,
-    scale: _scale,
-    style: style ?? ref.read(shellSettingsProvider).lockScreen.clockStyle,
-  );
+  _MobileFace _face(Size size, {LockClockStyle? style, double? clockScale}) =>
+      _MobileFace.tablet(
+        size,
+        padSide: _padSide,
+        padReserved: true,
+        clockX: _clockX,
+        clockY: _clockY,
+        scale: _scale,
+        clockScale:
+            clockScale ?? ref.read(shellSettingsProvider).lockScreen.clockScale,
+        style: style ?? ref.read(shellSettingsProvider).lockScreen.clockStyle,
+      );
 
   void _save() {
     if (_MobileFace.isTablet(_size)) {
@@ -83,7 +86,7 @@ class _LockScreenEditorLayerState extends ConsumerState<LockScreenEditorLayer> {
             padSide: _padSide,
             clockX: x,
             clockY: y,
-            clockScale: face.scale,
+            clockScale: _scale,
           );
     }
     _close();
@@ -133,6 +136,7 @@ class _LockScreenEditorLayerState extends ConsumerState<LockScreenEditorLayer> {
       clockX: (raw.dx - area.left) / area.width,
       clockY: raw.dy / size.height,
       scale: _scale,
+      clockScale: ref.read(shellSettingsProvider).lockScreen.clockScale,
       style: ref.read(shellSettingsProvider).lockScreen.clockStyle,
     );
     _dragCenter = held.clock.center;
@@ -173,9 +177,12 @@ class _LockScreenEditorLayerState extends ConsumerState<LockScreenEditorLayer> {
           child: LayoutBuilder(
             builder: (context, constraints) {
               _size = constraints.biggest;
-              final clockStyle = ref.watch(
+              final (clockStyle, clockScale) = ref.watch(
                 shellSettingsProvider.select(
-                  (settings) => settings.lockScreen.clockStyle,
+                  (settings) => (
+                    settings.lockScreen.clockStyle,
+                    settings.lockScreen.clockScale,
+                  ),
                 ),
               );
               return Stack(
@@ -185,7 +192,7 @@ class _LockScreenEditorLayerState extends ConsumerState<LockScreenEditorLayer> {
                   if (_MobileFace.isTablet(_size))
                     ..._layout(
                       context,
-                      _face(_size, style: clockStyle),
+                      _face(_size, style: clockStyle, clockScale: clockScale),
                       clockStyle,
                     )
                   else
@@ -234,6 +241,7 @@ class _LockScreenEditorLayerState extends ConsumerState<LockScreenEditorLayer> {
     Widget block(Set<HomeClockPart> parts) => _LockClockBlock(
       clock: clock,
       desktop: false,
+      tablet: true,
       style: clockStyle,
       scale: face.scale,
       scaleAlignment: face.scaleAlignment,

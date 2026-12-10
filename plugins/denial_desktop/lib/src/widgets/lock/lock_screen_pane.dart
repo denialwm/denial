@@ -422,6 +422,7 @@ class _LockScreenPaneState extends ConsumerState<_LockScreenPane>
                       opacity: clockAmbient,
                       child: _LiveLockClockBlock(
                         desktop: widget.desktop,
+                        tablet: !widget.desktop && face.tablet,
                         style: lockSettings.clockStyle,
                         scale: widget.desktop
                             ? lockSettings.clockScale
@@ -492,6 +493,7 @@ class _LockScreenPaneState extends ConsumerState<_LockScreenPane>
                         opacity: clockAmbient,
                         child: _LiveLockClockBlock(
                           desktop: false,
+                          tablet: face.tablet,
                           style: lockSettings.clockStyle,
                           scale: face.scale,
                           scaleAlignment: face.scaleAlignment,
@@ -508,6 +510,7 @@ class _LockScreenPaneState extends ConsumerState<_LockScreenPane>
                         opacity: _ambientHidden,
                         child: _LiveLockClockBlock(
                           desktop: false,
+                          tablet: face.tablet,
                           style: lockSettings.clockStyle,
                           scale: face.scale,
                           scaleAlignment: face.scaleAlignment,
@@ -780,6 +783,7 @@ class _LockScreenPaneState extends ConsumerState<_LockScreenPane>
 class _LiveLockClockBlock extends ConsumerWidget {
   const _LiveLockClockBlock({
     required this.desktop,
+    this.tablet = false,
     required this.style,
     required this.scale,
     this.scaleAlignment = Alignment.center,
@@ -796,6 +800,7 @@ class _LiveLockClockBlock extends ConsumerWidget {
   static final DateTime _unusedTime = DateTime(2000);
 
   final bool desktop;
+  final bool tablet;
   final LockClockStyle style;
   final double scale;
   final Alignment scaleAlignment;
@@ -846,6 +851,7 @@ class _LiveLockClockBlock extends ConsumerWidget {
         weather: weather,
       ),
       desktop: desktop,
+      tablet: tablet,
       style: style,
       scale: scale,
       scaleAlignment: scaleAlignment,

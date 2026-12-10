@@ -50,12 +50,14 @@ class _EditorialClockFace extends StatelessWidget {
     required this.showStatus,
     required this.caption,
     required this.parts,
+    required this.centeredBlock,
   });
 
   final HomeClockInfo clock;
   final bool showStatus;
   final String? caption;
   final Set<HomeClockPart> parts;
+  final bool centeredBlock;
 
   @override
   Widget build(BuildContext context) {
@@ -319,12 +321,16 @@ class _EditorialClockFace extends StatelessWidget {
               )
             : null;
 
+        final blockAlignment = centeredBlock
+            ? Alignment.center
+            : Alignment.topLeft;
+
         return SizedBox.expand(
           child: Align(
-            alignment: Alignment.topLeft,
+            alignment: blockAlignment,
             child: FittedBox(
               fit: BoxFit.scaleDown,
-              alignment: Alignment.topLeft,
+              alignment: blockAlignment,
               child: Column(
                 mainAxisSize: MainAxisSize.min,
                 crossAxisAlignment: CrossAxisAlignment.start,
