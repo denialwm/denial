@@ -145,6 +145,8 @@ class ShellOskPanel extends StatefulWidget {
     this.onNextLayout,
     this.onKey,
     this.onKeyDown,
+    this.autocorrect = true,
+    this.showKeyPopup = true,
     this.textInputStates,
     this.predictions,
     this.onPredict,
@@ -166,6 +168,12 @@ class ShellOskPanel extends StatefulWidget {
 
   /// A finger landed on a key.
   final VoidCallback? onKeyDown;
+
+  /// Replaces a mistyped word with its top correction on space or punctuation.
+  final bool autocorrect;
+
+  /// Shows a key bubble above the finger while a key is pressed.
+  final bool showKeyPopup;
 
   /// The focused editor's state; its content type drives automatic
   /// capitals and the first layer.
@@ -637,7 +645,9 @@ class _ShellOskPanelState extends State<ShellOskPanel> {
   /// states hints without asking for spellchecking or completion.
   bool get _autocorrects {
     final input = _input;
-    if (!_predicts || input!.contentPurpose == _ContentType.purposeName) {
+    if (!widget.autocorrect ||
+        !_predicts ||
+        input!.contentPurpose == _ContentType.purposeName) {
       return false;
     }
     final hint = input.contentHint;
@@ -866,7 +876,9 @@ class _ShellOskPanelState extends State<ShellOskPanel> {
     _touches[pointer] = touch;
     widget.onKeyDown?.call();
     _pressed.press(key.spec);
-    _popup.value = key.spec.showsPopup ? _Bubble(key) : null;
+    _popup.value = widget.showKeyPopup && key.spec.showsPopup
+        ? _Bubble(key)
+        : null;
     if (_accentsFor(key.spec).isNotEmpty) {
       touch.longPress = Timer(_longPress, () => _openAccents(touch));
     }
@@ -949,7 +961,9 @@ class _ShellOskPanelState extends State<ShellOskPanel> {
     _pressed.lift(touch.key.spec, heldFor: _PressedKeys.minimum);
     touch.key = next;
     _pressed.press(next.spec);
-    _popup.value = next.spec.showsPopup ? _Bubble(next) : null;
+    _popup.value = widget.showKeyPopup && next.spec.showsPopup
+        ? _Bubble(next)
+        : null;
     if (_accentsFor(next.spec).isNotEmpty) {
       touch.longPress = Timer(_longPress, () => _openAccents(touch));
     }

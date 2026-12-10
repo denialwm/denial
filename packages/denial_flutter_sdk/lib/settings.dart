@@ -79,6 +79,7 @@ export 'src/settings/shell_settings.dart'
         ShellLocalePreference,
         ShellLocalizationSettings,
         ShellLockScreenSettings,
+        ShellOskSettings,
         ShellOverlaySettings,
         ShellOverlaySurface,
         ShellPhoneTriggerSettings,

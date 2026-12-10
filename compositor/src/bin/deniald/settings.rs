@@ -777,6 +777,7 @@ struct TypedSettings {
     scrolling_layout_default_column_width: f64,
     workspace_settings: WorkspaceSettings,
     locked_sensor_rotation: Option<OutputTransform>,
+    prediction_languages: Vec<String>,
 }
 
 const DEFAULT_PERSIST_DEBOUNCE: Duration = Duration::from_millis(150);
@@ -1135,6 +1136,11 @@ impl SettingsManager {
         self.typed.allow_client_cursor_surfaces
     }
 
+    /// Enabled on-screen keyboard word suggestion languages (ISO 639-1 codes).
+    pub(super) fn prediction_languages(&self) -> &[String] {
+        &self.typed.prediction_languages
+    }
+
     /// The window the cursor enters takes the keyboard focus.
     pub(super) fn focus_follows_cursor(&self) -> bool {
         self.typed.focus_follows_cursor
@@ -1443,6 +1449,7 @@ impl SettingsManager {
         parse_scrolling_layout_preserve_swap_sizes(&incoming)?;
         let workspace_settings = parse_workspace_settings(&incoming)?;
         let focus_follows_cursor = parse_focus_follows_cursor(&incoming)?;
+        let prediction_languages = parse_prediction_languages(&incoming)?;
         self.prepare(
             incoming,
             TypedSettings {
@@ -1453,6 +1460,7 @@ impl SettingsManager {
                 scrolling_layout_default_column_width,
                 workspace_settings,
                 locked_sensor_rotation,
+                prediction_languages,
                 ..self.typed.clone()
             },
         )
@@ -2070,6 +2078,7 @@ fn parse_document(bytes: &[u8]) -> Result<ParsedSettingsDocument, SettingsError>
         serde_json::to_value(&color).expect("validated color settings serialize"),
     );
     let locked_sensor_rotation = parse_rotation_lock(&document)?;
+    let prediction_languages = parse_prediction_languages(&document)?;
     Ok(ParsedSettingsDocument {
         document,
         revision,
@@ -2085,10 +2094,58 @@ fn parse_document(bytes: &[u8]) -> Result<ParsedSettingsDocument, SettingsError>
             scrolling_layout_default_column_width,
             workspace_settings,
             locked_sensor_rotation,
+            prediction_languages,
         },
         application_environment,
         migrated,
     })
+}
+
+fn default_prediction_languages() -> Vec<String> {
+    vec!["en".to_owned()]
+}
+
+fn parse_prediction_languages(document: &Map<String, Value>) -> Result<Vec<String>, SettingsError> {
+    let Some(osk) = document.get("osk") else {
+        return Ok(default_prediction_languages());
+    };
+    let object = osk
+        .as_object()
+        .ok_or_else(|| SettingsError::Document("settings osk must be an object".to_owned()))?;
+    let Some(value) = object.get("predictionLanguages") else {
+        return Ok(default_prediction_languages());
+    };
+    let array = value.as_array().ok_or_else(|| {
+        SettingsError::Document("settings osk.predictionLanguages must be an array".to_owned())
+    })?;
+    if array.len() > 8 {
+        return Err(SettingsError::Document(
+            "settings osk.predictionLanguages may contain at most 8 languages".to_owned(),
+        ));
+    }
+    let mut languages = Vec::with_capacity(array.len());
+    for entry in array {
+        let raw = entry.as_str().ok_or_else(|| {
+            SettingsError::Document(
+                "settings osk.predictionLanguages entries must be strings".to_owned(),
+            )
+        })?;
+        let code = raw.trim().to_ascii_lowercase();
+        let valid = !code.is_empty()
+            && code.len() <= 16
+            && code
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-');
+        if !valid {
+            return Err(SettingsError::Document(format!(
+                "invalid prediction language code {raw:?}"
+            )));
+        }
+        if !languages.contains(&code) {
+            languages.push(code);
+        }
+    }
+    Ok(languages)
 }
 
 fn default_document(mobile: bool) -> (Map<String, Value>, u64, TypedSettings) {
@@ -2155,6 +2212,7 @@ fn default_document(mobile: bool) -> (Map<String, Value>, u64, TypedSettings) {
         scrolling_layout_default_column_width: DEFAULT_SCROLLING_COLUMN_FRACTION,
         workspace_settings: WorkspaceSettings::default(),
         locked_sensor_rotation: Some(OutputTransform::Normal),
+        prediction_languages: default_prediction_languages(),
     };
     (document, revision, typed)
 }

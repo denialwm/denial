@@ -278,6 +278,13 @@ stdenvNoCC.mkDerivation (finalAttrs: {
     for manual in denialctl deniald denial-session denial-portal; do
       install -Dm644 ${packageSrc}/docs/man/$manual.1 $out/share/man/man1/$manual.1
     done
+    install -d $out/share/denial/dictionaries
+    for dict in ${packageSrc}/compositor/text-prediction/data/*.words.gz; do
+      [ "$(basename "$dict")" = "en.words.gz" ] && continue
+      install -Dm644 "$dict" "$out/share/denial/dictionaries/$(basename "$dict")"
+    done
+    install -Dm644 ${packageSrc}/compositor/text-prediction/data/ATTRIBUTION.md \
+      $out/share/doc/denial/DICTIONARIES.md
     install -Dm644 ${packageSrc}/packages/denial_flutter_sdk/assets/wallpapers/ATTRIBUTION.md \
       $out/share/doc/denial/WALLPAPERS.md
     install -Dm644 ${packageSrc}/packages/denial_flutter_sdk/assets/cursors/BIBATA_MODERN_ICE.md \

@@ -256,6 +256,14 @@ install -Dm755 "$BUNDLE/lib/libapp.so" \
 install -Dm644 "$PLUGIN_BUILD_KIT/runtime/.denial-ui-source.json" \
   "$denial_root/usr/lib/denial/flutter/.denial-ui-source.json"
 
+# On-screen keyboard word lists (English is built into deniald).
+for dict in "$ROOT/compositor/text-prediction/data/"*.words.gz; do
+  [[ "$(basename "$dict")" == "en.words.gz" ]] && continue
+  install -Dm644 "$dict" "$denial_root/usr/share/denial/dictionaries/$(basename "$dict")"
+done
+install -Dm644 "$ROOT/compositor/text-prediction/data/ATTRIBUTION.md" \
+  "$denial_root/usr/share/doc/denial/DICTIONARIES.md"
+
 install -Dm644 "$ROOT/packaging/arch/denial.desktop" \
   "$denial_root/usr/share/wayland-sessions/denial.desktop"
 install -Dm644 "$ROOT/packaging/arch/denial-portals.conf" \

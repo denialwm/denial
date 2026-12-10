@@ -1082,6 +1082,49 @@ class ShellSoundSettings {
 }
 
 @immutable
+class ShellOskSettings {
+  const ShellOskSettings({this.autocorrect = true, this.keyPopup = true});
+
+  final bool autocorrect;
+  final bool keyPopup;
+
+  ShellOskSettings copyWith({bool? autocorrect, bool? keyPopup}) {
+    return ShellOskSettings(
+      autocorrect: autocorrect ?? this.autocorrect,
+      keyPopup: keyPopup ?? this.keyPopup,
+    );
+  }
+
+  Map<String, Object> toJson() => <String, Object>{
+    'autocorrect': autocorrect,
+    'keyPopup': keyPopup,
+  };
+
+  factory ShellOskSettings.fromJson(Object? value) {
+    final json = _map(value);
+    const defaults = ShellOskSettings();
+    return ShellOskSettings(
+      autocorrect: json['autocorrect'] is bool
+          ? json['autocorrect'] as bool
+          : defaults.autocorrect,
+      keyPopup: json['keyPopup'] is bool
+          ? json['keyPopup'] as bool
+          : defaults.keyPopup,
+    );
+  }
+
+  @override
+  bool operator ==(Object other) {
+    return other is ShellOskSettings &&
+        other.autocorrect == autocorrect &&
+        other.keyPopup == keyPopup;
+  }
+
+  @override
+  int get hashCode => Object.hash(autocorrect, keyPopup);
+}
+
+@immutable
 class ShellApplicationEnvironmentSettings {
   const ShellApplicationEnvironmentSettings({
     this.variables = const <String, String?>{},
@@ -1311,6 +1354,7 @@ class ShellSettings {
     this.power = const ShellPowerSettings(),
     this.notifications = const ShellNotificationSettings(),
     this.sound = const ShellSoundSettings(),
+    this.osk = const ShellOskSettings(),
     this.applicationEnvironment = const ShellApplicationEnvironmentSettings(),
     this.phoneTriggers = const ShellPhoneTriggerSettings(),
     this.plugins = const ShellPluginSettings(),
@@ -1330,6 +1374,7 @@ class ShellSettings {
   final ShellPowerSettings power;
   final ShellNotificationSettings notifications;
   final ShellSoundSettings sound;
+  final ShellOskSettings osk;
   final ShellApplicationEnvironmentSettings applicationEnvironment;
   final ShellPhoneTriggerSettings phoneTriggers;
   final ShellPluginSettings plugins;
@@ -1345,6 +1390,7 @@ class ShellSettings {
     ShellPowerSettings? power,
     ShellNotificationSettings? notifications,
     ShellSoundSettings? sound,
+    ShellOskSettings? osk,
     ShellApplicationEnvironmentSettings? applicationEnvironment,
     ShellPhoneTriggerSettings? phoneTriggers,
     ShellPluginSettings? plugins,
@@ -1360,6 +1406,7 @@ class ShellSettings {
       power: power ?? this.power,
       notifications: notifications ?? this.notifications,
       sound: sound ?? this.sound,
+      osk: osk ?? this.osk,
       applicationEnvironment:
           applicationEnvironment ?? this.applicationEnvironment,
       phoneTriggers: phoneTriggers ?? this.phoneTriggers,
@@ -1682,6 +1729,17 @@ class ShellSettings {
       patch['sound'] = sound.toJson();
     }
 
+    if (osk != previous.osk) {
+      final section = <String, Object?>{};
+      if (osk.autocorrect != previous.osk.autocorrect) {
+        section['autocorrect'] = osk.autocorrect;
+      }
+      if (osk.keyPopup != previous.osk.keyPopup) {
+        section['keyPopup'] = osk.keyPopup;
+      }
+      patch['osk'] = section;
+    }
+
     if (applicationEnvironment != previous.applicationEnvironment) {
       // This section is a complete desired map: absence means delete the
       // override, so it must never be recursively merged with an older map.
@@ -1801,6 +1859,7 @@ class ShellSettings {
       },
       'notifications': notifications.toJson(),
       'sound': sound.toJson(),
+      'osk': osk.toJson(),
       'inputDeck': inputDeck.toJson(),
       'applicationEnvironment': applicationEnvironment.toJson(),
       'phoneTriggers': phoneTriggers.toJson(),
@@ -2232,6 +2291,7 @@ class ShellSettings {
       ),
       notifications: ShellNotificationSettings.fromJson(json['notifications']),
       sound: ShellSoundSettings.fromJson(json['sound']),
+      osk: ShellOskSettings.fromJson(json['osk']),
       inputDeck: InputDeckSettings.fromJson(json['inputDeck']),
       applicationEnvironment: ShellApplicationEnvironmentSettings.fromJson(
         json['applicationEnvironment'],
@@ -2254,6 +2314,7 @@ class ShellSettings {
         other.power == power &&
         other.notifications == notifications &&
         other.sound == sound &&
+        other.osk == osk &&
         other.applicationEnvironment == applicationEnvironment &&
         other.phoneTriggers == phoneTriggers &&
         other.plugins == plugins;
@@ -2271,6 +2332,7 @@ class ShellSettings {
     power,
     notifications,
     sound,
+    osk,
     applicationEnvironment,
     phoneTriggers,
     plugins,
