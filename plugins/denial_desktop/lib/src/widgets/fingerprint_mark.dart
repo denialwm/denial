@@ -5,7 +5,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:denial_flutter_sdk/state.dart';
 import 'package:denial_flutter_sdk/tokens.dart';
 
-const double _markRadius = 38.0;
+const double _markRadius = 44.0;
 const double _scanningScale = 1.35;
 const double _lockIconSize = 26.0;
 
@@ -174,7 +174,7 @@ class _FingerprintMarkPainter extends CustomPainter {
   /// Fractions of the output in its current orientation.
   final Rect sensor;
 
-  static const double _stroke = 3.5;
+  static const double _stroke = 4.5;
 
   @override
   void paint(Canvas canvas, Size size) {
