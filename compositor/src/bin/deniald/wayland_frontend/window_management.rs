@@ -618,6 +618,16 @@ fn apply_targeted_window_command(state: &mut RuntimeState, command: WindowComman
         apply_local_window_command(state, window_id, command);
         return;
     }
+    // A layer surface, such as a phone's system dialog, takes Back too.
+    if let WindowCommand::NavigateBack { .. } = command
+        && let Some(layer) = state
+            .wayland
+            .as_ref()
+            .and_then(|frontend| frontend.layer_surface_for_id(window_id))
+    {
+        super::input::navigate_back_layer(state, layer);
+        return;
+    }
 
     let window = state
         .wayland

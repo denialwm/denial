@@ -931,6 +931,8 @@ class ReferenceShellController extends Notifier<ReferenceShellState>
           _bridge.dismissKeyboardPanel(input.activationSerial);
         }
         closeEdgePanel();
+      case MobileBackTarget.systemOverlay:
+        return dismissSystemOverlay();
       case MobileBackTarget.shade:
         closeQuickSettings();
       case MobileBackTarget.overview:
@@ -940,6 +942,15 @@ class ReferenceShellController extends Notifier<ReferenceShellState>
         if (window == null) return false;
         _platform.navigateBack(window);
     }
+    return true;
+  }
+
+  /// Sends Back to Denial's own dialog, which cancels it. Returns false when
+  /// none is up.
+  bool dismissSystemOverlay() {
+    final overlay = state.systemOverlay;
+    if (overlay == null || state.lockLayerVisible) return false;
+    _platform.navigateBack(overlay);
     return true;
   }
 

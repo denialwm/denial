@@ -56,6 +56,13 @@ impl WaylandFrontend {
         })
     }
 
+    /// The layer surface the scene names `id`.
+    pub(super) fn layer_surface_for_id(&self, id: u64) -> Option<WlSurface> {
+        let surface = self.surfaces_by_id.get(&id)?;
+        let (root, _) = self.layer_root_surface(surface)?;
+        (root == *surface).then_some(root)
+    }
+
     pub(super) fn layer_root_surface(&self, surface: &WlSurface) -> Option<(WlSurface, OutputId)> {
         let root = self.toplevel_candidate_surface(surface);
         self.layer_root_for_candidate(&root)

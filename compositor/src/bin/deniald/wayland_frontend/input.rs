@@ -570,6 +570,40 @@ pub(super) fn navigate_back(state: &mut RuntimeState, window: &smithay::desktop:
     )
 }
 
+/// Back for a layer surface: it takes the keyboard, as when tapped, and
+/// gets the Back key.
+pub(super) fn navigate_back_layer(state: &mut RuntimeState, surface: WlSurface) -> bool {
+    let keyboard = state
+        .frontend()
+        .seat
+        .get_keyboard()
+        .expect("seat has no keyboard");
+    let target = super::focus::KeyboardFocusTarget::Wayland(surface);
+    if keyboard.current_focus().as_ref() != Some(&target) {
+        super::focus::request_keyboard_focus(
+            state,
+            &keyboard,
+            Some(target.clone()),
+            SERIAL_COUNTER.next_serial(),
+        );
+    }
+    if keyboard.current_focus().as_ref() != Some(&target) {
+        warn!("ignored Back for a layer surface that cannot take keyboard focus");
+        return false;
+    }
+    inject_shell_key_stroke(
+        state,
+        &keyboard,
+        ShellKeyStroke {
+            evdev_keycode: EVDEV_KEY_BACK,
+            shift: false,
+            level3: None,
+        },
+        false,
+        InputTime::now(),
+    )
+}
+
 /// Turn one shell-keyboard intent into complete virtual key lifecycles.
 ///
 /// These transitions enter the same focus, XKB, shortcut, Flutter and Wayland
