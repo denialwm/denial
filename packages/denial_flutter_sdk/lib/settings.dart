@@ -65,6 +65,7 @@ export 'src/settings/shell_settings.dart'
         ClipboardTrayEdge,
         DesktopColorSchemePreference,
         DesktopWindowLayout,
+        LockClockStyle,
         LockPadSide,
         MinimizedWindowPlacement,
         MobileShadeStyle,

@@ -422,9 +422,11 @@ class _LockScreenPaneState extends ConsumerState<_LockScreenPane>
                       opacity: clockAmbient,
                       child: _LiveLockClockBlock(
                         desktop: widget.desktop,
+                        style: lockSettings.clockStyle,
                         scale: widget.desktop
                             ? lockSettings.clockScale
                             : face.scale,
+                        scaleAlignment: face.scaleAlignment,
                         showSystemStatus: lockSettings.showSystemStatus,
                         block: widget.desktop ? null : face.clock,
                         parts: widget.desktop
@@ -490,7 +492,9 @@ class _LockScreenPaneState extends ConsumerState<_LockScreenPane>
                         opacity: clockAmbient,
                         child: _LiveLockClockBlock(
                           desktop: false,
+                          style: lockSettings.clockStyle,
                           scale: face.scale,
+                          scaleAlignment: face.scaleAlignment,
                           showSystemStatus: lockSettings.showSystemStatus,
                           block: face.clock,
                           // The phone is dark but the desk keeps the session.
@@ -504,7 +508,9 @@ class _LockScreenPaneState extends ConsumerState<_LockScreenPane>
                         opacity: _ambientHidden,
                         child: _LiveLockClockBlock(
                           desktop: false,
+                          style: lockSettings.clockStyle,
                           scale: face.scale,
+                          scaleAlignment: face.scaleAlignment,
                           showSystemStatus: lockSettings.showSystemStatus,
                           block: face.clock,
                           parts: const {HomeClockPart.status},
@@ -774,7 +780,9 @@ class _LockScreenPaneState extends ConsumerState<_LockScreenPane>
 class _LiveLockClockBlock extends ConsumerWidget {
   const _LiveLockClockBlock({
     required this.desktop,
+    required this.style,
     required this.scale,
+    this.scaleAlignment = Alignment.center,
     required this.showSystemStatus,
     this.caption,
     this.block,
@@ -788,7 +796,9 @@ class _LiveLockClockBlock extends ConsumerWidget {
   static final DateTime _unusedTime = DateTime(2000);
 
   final bool desktop;
+  final LockClockStyle style;
   final double scale;
+  final Alignment scaleAlignment;
   final bool showSystemStatus;
   final String? caption;
   final Rect? block;
@@ -813,7 +823,9 @@ class _LiveLockClockBlock extends ConsumerWidget {
     return _LockClockBlock(
       clock: HomeClockInfo(now: now, locale: locale, power: power),
       desktop: desktop,
+      style: style,
       scale: scale,
+      scaleAlignment: scaleAlignment,
       showSystemStatus: showSystemStatus,
       caption: caption,
       block: block,

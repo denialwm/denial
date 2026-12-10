@@ -287,6 +287,8 @@ class _MobileFace {
     required this.pad,
     required this.clock,
     required this.scale,
+    required this.scaleAlignment,
+    required this.detailsAbove,
     required this.tablet,
   });
 
@@ -295,14 +297,37 @@ class _MobileFace {
     ShellLockScreenSettings settings, {
     required bool padReserved,
   }) {
+    final style = settings.clockStyle;
     if (!isTablet(size)) {
-      final top = math.max(48.0, size.height * 0.25 - 96.0);
-      final height = math.min(250.0, size.height * 0.34);
+      final (top, height, alignment) = switch (style) {
+        LockClockStyle.classic => (
+          math.max(48.0, size.height * 0.25 - 96.0),
+          math.min(250.0, size.height * 0.34),
+          Alignment.center,
+        ),
+        LockClockStyle.editorial => (
+          math.max(78.0, size.height * 0.095),
+          math.min(310.0, size.height * 0.35),
+          Alignment.topLeft,
+        ),
+        LockClockStyle.stacked => (
+          math.max(82.0, size.height * 0.105),
+          math.min(280.0, size.height * 0.33),
+          Alignment.topCenter,
+        ),
+        LockClockStyle.compact || LockClockStyle.mono => (
+          math.max(92.0, size.height * 0.12),
+          math.min(210.0, size.height * 0.25),
+          Alignment.topCenter,
+        ),
+      };
       return _MobileFace._(
         area: Offset.zero & size,
         pad: null,
         clock: Rect.fromLTWH(0, top, size.width, height),
         scale: settings.clockScale,
+        scaleAlignment: alignment,
+        detailsAbove: style == LockClockStyle.classic ? _detailsAbove : 0.0,
         tablet: false,
       );
     }
@@ -313,6 +338,7 @@ class _MobileFace {
       clockX: settings.tabletClockX,
       clockY: settings.tabletClockY,
       scale: settings.tabletClockScale,
+      style: style,
     );
   }
 
@@ -323,6 +349,7 @@ class _MobileFace {
     required double clockX,
     required double clockY,
     required double scale,
+    LockClockStyle style = LockClockStyle.classic,
   }) {
     final third = size.width / 3;
     final pad = !padReserved
@@ -343,8 +370,11 @@ class _MobileFace {
         .toDouble();
     final block = Size(
       math.min(area.width, _tabletClockWidth),
-      math.min(250.0, size.height * 0.34),
+      style == LockClockStyle.editorial
+          ? math.min(300.0, size.height * 0.42)
+          : math.min(250.0, size.height * 0.34),
     );
+    final detailsAbove = style == LockClockStyle.classic ? _detailsAbove : 0.0;
     final halfWidth = block.width * s / 2;
     final halfHeight = block.height * s / 2;
     final x = _within(
@@ -353,10 +383,10 @@ class _MobileFace {
       area.right - halfWidth,
     );
     // The lock glyph keeps the top; the date and battery row sit above
-    // the time.
+    // the time on the classic clock.
     final y = _within(
       clockY * size.height,
-      size.height / 16 + 30.0 + _detailsAbove * s + halfHeight,
+      size.height / 16 + 30.0 + detailsAbove * s + halfHeight,
       size.height * 0.95 - halfHeight,
     );
     return _MobileFace._(
@@ -368,6 +398,8 @@ class _MobileFace {
         height: block.height,
       ),
       scale: s,
+      scaleAlignment: Alignment.center,
+      detailsAbove: detailsAbove,
       tablet: true,
     );
   }
@@ -393,16 +425,23 @@ class _MobileFace {
   /// The PIN pad's third, when the lock keeps one.
   final Rect? pad;
 
-  /// The time block before [scale], which scales it about its centre.
+  /// The time block before [scale], which scales it about [scaleAlignment].
   final Rect clock;
   final double scale;
+  final Alignment scaleAlignment;
+  final double detailsAbove;
   final bool tablet;
 
-  double get clockBottom => clock.center.dy + clock.height * scale / 2;
+  double get clockBottom {
+    final anchorY = clock.top + clock.height * (scaleAlignment.y + 1.0) / 2.0;
+    return anchorY + (clock.bottom - anchorY) * scale;
+  }
 
   /// The top of the date and battery row above the time.
-  double get clockReach =>
-      clock.center.dy - clock.height * scale / 2 - _detailsAbove * scale;
+  double get clockReach {
+    final anchorY = clock.top + clock.height * (scaleAlignment.y + 1.0) / 2.0;
+    return anchorY - (anchorY - clock.top) * scale - detailsAbove * scale;
+  }
 
   /// Where notifications go, and whether that is above the clock. A
   /// phone's go under the clock, down to the fingerprint ring. A tablet's
@@ -452,7 +491,9 @@ class _LockClockBlock extends StatelessWidget {
   const _LockClockBlock({
     required this.clock,
     required this.desktop,
+    this.style = LockClockStyle.classic,
     required this.scale,
+    this.scaleAlignment = Alignment.center,
     required this.showSystemStatus,
     this.caption,
     this.block,
@@ -465,7 +506,9 @@ class _LockClockBlock extends StatelessWidget {
 
   final HomeClockInfo clock;
   final bool desktop;
+  final LockClockStyle style;
   final double scale;
+  final Alignment scaleAlignment;
   final bool showSystemStatus;
 
   /// A line over the date.
@@ -485,41 +528,63 @@ class _LockClockBlock extends StatelessWidget {
         this.block ??
         Rect.fromLTRB(
           math.max(48.0, size.width * 0.065),
-          math.max(72.0, size.height * 0.22),
+          math.max(
+            72.0,
+            size.height * (style == LockClockStyle.classic ? 0.22 : 0.20),
+          ),
           size.width * 0.52,
-          math.max(72.0, size.height * 0.22) +
-              math.min(280.0, size.height * 0.36),
+          math.max(
+                72.0,
+                size.height * (style == LockClockStyle.classic ? 0.22 : 0.20),
+              ) +
+              (style == LockClockStyle.classic
+                  ? math.min(280.0, size.height * 0.36)
+                  : math.min(340.0, size.height * 0.44)),
         );
 
-    // Mobile stretches the time upward with the date on top, painted above
-    // the block, which reserves room for them.
-    final reserve = desktop ? 0.0 : block.height;
+    final effectiveAlignment = desktop
+        ? switch (style) {
+            LockClockStyle.editorial => Alignment.topLeft,
+            LockClockStyle.compact ||
+            LockClockStyle.mono => Alignment.centerLeft,
+            LockClockStyle.classic ||
+            LockClockStyle.stacked => Alignment.center,
+          }
+        : scaleAlignment;
+
+    // Mobile stretches the classic time upward with the date on top, painted
+    // above the block, which reserves room for them.
+    final reserve = desktop || style != LockClockStyle.classic
+        ? 0.0
+        : block.height;
+    final horizontalPadding = desktop
+        ? EdgeInsets.zero
+        : EdgeInsets.symmetric(
+            horizontal: style == LockClockStyle.editorial ? 28 : 24,
+          );
     return Positioned(
       left: block.left,
       width: block.width,
       top: block.top - reserve,
       height: block.height + reserve,
       child: Padding(
-        padding: EdgeInsets.only(top: reserve),
+        padding: EdgeInsets.only(top: reserve) + horizontalPadding,
         child: Transform.scale(
-          alignment: Alignment.center,
+          alignment: effectiveAlignment,
           scale: scale,
-          child: Padding(
-            padding: desktop
-                ? EdgeInsets.zero
-                : const EdgeInsets.symmetric(horizontal: 24),
-            child: RepaintBoundary(
-              child: HomeClockWidget(
-                clock: clock,
-                showStatus: showSystemStatus,
-                timeStretch: desktop ? 1.0 : 2.0,
-                detailsAbove: !desktop,
-                dateColor: desktop
-                    ? ShellMediaColors.lightForegroundSecondary
-                    : ShellMediaColors.lightForeground,
-                caption: caption,
-                parts: parts,
-              ),
+          child: RepaintBoundary(
+            child: HomeClockWidget(
+              clock: clock,
+              style: style,
+              showStatus: showSystemStatus,
+              timeStretch: desktop ? 1.0 : 2.0,
+              detailsAbove: !desktop,
+              leftAligned: desktop,
+              dateColor: desktop
+                  ? ShellMediaColors.lightForegroundSecondary
+                  : ShellMediaColors.lightForeground,
+              caption: caption,
+              parts: parts,
             ),
           ),
         ),

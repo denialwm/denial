@@ -15,7 +15,9 @@ export 'src/localization/denial_localizations.dart'
         localizedLongDate,
         localizedMonth,
         localizedShortDate,
+        localizedShortWeekday,
         localizedThermalSensor,
         localizedTime,
         localizedWeekday,
-        localizedWindowTitle;
+        localizedWindowTitle,
+        isTwentyFourHourClock;

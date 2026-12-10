@@ -5,13 +5,14 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:denial_flutter_sdk/state.dart';
 import 'package:denial_flutter_sdk/tokens.dart';
 
-const double _markRadius = 44.0;
+const double _markOuterRadius = 46.25;
+const double _markStroke = 8.0;
 const double _scanningScale = 1.35;
 const double _lockIconSize = 26.0;
 
 /// How far [FingerprintMark] reaches from its center, scanning included.
 double fingerprintMarkReach(Rect? sensor) =>
-    sensor != null ? _markRadius * _scanningScale : _lockIconSize / 2;
+    sensor != null ? _markOuterRadius * _scanningScale : _lockIconSize / 2;
 
 /// Where [FingerprintMark] draws its mark in a layout of [size]. Sensor
 /// fractions follow the output's current rotation, so an under-display ring
@@ -174,8 +175,6 @@ class _FingerprintMarkPainter extends CustomPainter {
   /// Fractions of the output in its current orientation.
   final Rect sensor;
 
-  static const double _stroke = 4.5;
-
   @override
   void paint(Canvas canvas, Size size) {
     final alpha = present.value;
@@ -188,12 +187,14 @@ class _FingerprintMarkPainter extends CustomPainter {
       ShellMediaColors.lightForeground,
       ready.value,
     )!;
+    final outerRadius =
+        _markOuterRadius * (1.0 + (_scanningScale - 1.0) * scanning.value);
     canvas.drawCircle(
       center,
-      _markRadius * (1.0 + (_scanningScale - 1.0) * scanning.value),
+      outerRadius - _markStroke / 2,
       Paint()
         ..style = PaintingStyle.stroke
-        ..strokeWidth = _stroke
+        ..strokeWidth = _markStroke
         ..color = ink.withValues(alpha: 0.55 * alpha),
     );
   }

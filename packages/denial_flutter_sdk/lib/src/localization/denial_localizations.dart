@@ -137,13 +137,15 @@ String localizedLongDate(BuildContext context, DateTime value) {
   );
 }
 
+bool isTwentyFourHourClock(BuildContext context) =>
+    context
+        .dependOnInheritedWidgetOfExactType<_ClockFormat>()
+        ?.twentyFourHour ??
+    true;
+
 String localizedTime(BuildContext context, DateTime value) {
   final minute = value.minute.toString().padLeft(2, '0');
-  final twentyFourHour =
-      context
-          .dependOnInheritedWidgetOfExactType<_ClockFormat>()
-          ?.twentyFourHour ??
-      true;
+  final twentyFourHour = isTwentyFourHourClock(context);
   if (twentyFourHour) {
     return context.l10n.timeHoursMinutes(
       value.hour.toString().padLeft(2, '0'),
@@ -169,6 +171,9 @@ String localizedShortDate(BuildContext context, DateTime value) {
     _abbreviateDateName(month),
   );
 }
+
+String localizedShortWeekday(AppLocalizations l10n, int weekday) =>
+    _abbreviateDateName(localizedWeekday(l10n, weekday));
 
 String _abbreviateDateName(String value) =>
     value.length <= 3 ? value : value.substring(0, 3);

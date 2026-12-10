@@ -600,6 +600,9 @@ class ShellOverlaySettings {
 /// Which side of a tablet's landscape lock screen keeps the PIN pad.
 enum LockPadSide { left, right }
 
+/// Visual layout for the lock screen clock.
+enum LockClockStyle { classic, editorial, stacked, compact, mono }
+
 @immutable
 class ShellLockScreenSettings {
   const ShellLockScreenSettings({
@@ -607,6 +610,7 @@ class ShellLockScreenSettings {
     this.wallpaper = '',
     this.dimAmount = 0.24,
     this.blurRadius = 8,
+    this.clockStyle = LockClockStyle.classic,
     this.clockScale = 1,
     this.showSystemStatus = true,
     this.fingerprintUnlock = true,
@@ -632,6 +636,7 @@ class ShellLockScreenSettings {
   final String wallpaper;
   final double dimAmount;
   final double blurRadius;
+  final LockClockStyle clockStyle;
   final double clockScale;
   final bool showSystemStatus;
 
@@ -660,6 +665,7 @@ class ShellLockScreenSettings {
     String? wallpaper,
     double? dimAmount,
     double? blurRadius,
+    LockClockStyle? clockStyle,
     double? clockScale,
     bool? showSystemStatus,
     bool? fingerprintUnlock,
@@ -674,6 +680,7 @@ class ShellLockScreenSettings {
       wallpaper: wallpaper ?? this.wallpaper,
       dimAmount: dimAmount ?? this.dimAmount,
       blurRadius: blurRadius ?? this.blurRadius,
+      clockStyle: clockStyle ?? this.clockStyle,
       clockScale: clockScale ?? this.clockScale,
       showSystemStatus: showSystemStatus ?? this.showSystemStatus,
       fingerprintUnlock: fingerprintUnlock ?? this.fingerprintUnlock,
@@ -692,6 +699,7 @@ class ShellLockScreenSettings {
         other.wallpaper == wallpaper &&
         other.dimAmount == dimAmount &&
         other.blurRadius == blurRadius &&
+        other.clockStyle == clockStyle &&
         other.clockScale == clockScale &&
         other.showSystemStatus == showSystemStatus &&
         other.fingerprintUnlock == fingerprintUnlock &&
@@ -708,6 +716,7 @@ class ShellLockScreenSettings {
     wallpaper,
     dimAmount,
     blurRadius,
+    clockStyle,
     clockScale,
     showSystemStatus,
     fingerprintUnlock,
@@ -1739,6 +1748,9 @@ class ShellSettings {
       if (lockScreen.blurRadius != before.blurRadius) {
         section['blurRadius'] = lockScreen.blurRadius;
       }
+      if (lockScreen.clockStyle != before.clockStyle) {
+        section['clockStyle'] = lockScreen.clockStyle.name;
+      }
       if (lockScreen.clockScale != before.clockScale) {
         section['clockScale'] = lockScreen.clockScale;
       }
@@ -1933,6 +1945,7 @@ class ShellSettings {
         'wallpaper': lockScreen.wallpaper,
         'dimAmount': lockScreen.dimAmount,
         'blurRadius': lockScreen.blurRadius,
+        'clockStyle': lockScreen.clockStyle.name,
         'clockScale': lockScreen.clockScale,
         'showSystemStatus': lockScreen.showSystemStatus,
         'fingerprintUnlock': lockScreen.fingerprintUnlock,
@@ -2305,6 +2318,11 @@ class ShellSettings {
           defaults.lockScreen.blurRadius,
           0,
           32,
+        ),
+        clockStyle: _enumValue(
+          LockClockStyle.values,
+          lockJson['clockStyle'],
+          defaults.lockScreen.clockStyle,
         ),
         clockScale: _number(
           lockJson['clockScale'],
