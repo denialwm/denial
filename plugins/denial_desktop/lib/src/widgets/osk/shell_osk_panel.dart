@@ -318,6 +318,11 @@ class _ShellOskPanelState extends State<ShellOskPanel> {
   String _typed = '';
   bool _typedFromStart = false;
 
+  /// True once [_typed] has held known text in this editor session (typed or
+  /// reported by the editor), so extra Backspaces at empty keep start-of-field
+  /// capitalization instead of treating the box as unknown pre-existing text.
+  bool _typedSinceBegin = false;
+
   StreamSubscription<DenialTextPrediction>? _predictionSubscription;
   final _strip = ValueNotifier<_StripSuggestions>(
     const _StripSuggestions.empty(),
@@ -427,12 +432,16 @@ class _ShellOskPanelState extends State<ShellOskPanel> {
                 previous?.textBeforeCursorAtStart)) {
       final before = input.textBeforeCursor!;
       final cleared = before.isEmpty && _typed.isNotEmpty;
+      final atEmptyStart =
+          before.isEmpty && input.textBeforeCursorAtStart && !_typedFromStart;
       final settled =
           !_lastOskEdit.isRunning || _lastOskEdit.elapsed >= _editorSyncGrace;
-      if (before != _typed && (cleared || settled)) {
+      if ((before != _typed && (cleared || settled)) ||
+          (before == _typed && atEmptyStart)) {
         final beforeShift = _shift;
         _typed = before;
         _typedFromStart = input.textBeforeCursorAtStart;
+        if (before.isNotEmpty) _typedSinceBegin = true;
         _undo = null;
         _swiped = null;
         _autoSpace = false;
@@ -465,9 +474,11 @@ class _ShellOskPanelState extends State<ShellOskPanel> {
     if (before != null) {
       _typed = before;
       _typedFromStart = input!.textBeforeCursorAtStart;
+      _typedSinceBegin = before.isNotEmpty;
     } else {
       _typed = '';
       _typedFromStart = true;
+      _typedSinceBegin = false;
     }
     _ctrlArmed = false;
     _altArmed = false;
@@ -553,6 +564,7 @@ class _ShellOskPanelState extends State<ShellOskPanel> {
   }
 
   void _remember(String text) {
+    if (text.isNotEmpty) _typedSinceBegin = true;
     _typed += text;
     if (_typed.length > 64) {
       _typed = _typed.substring(_typed.length - 32);
@@ -1253,10 +1265,16 @@ class _ShellOskPanelState extends State<ShellOskPanel> {
     _update(() {
       if (_typed.isNotEmpty) {
         _typed = _dropLastCodePoint(_typed);
-      } else {
-        // Deleting pre-existing text before our buffer: we no longer know
-        // whether the cursor sits at the start of a sentence.
-        _typedFromStart = false;
+      } else if (!_typedSinceBegin) {
+        // Backspace before anything was known in this session deletes
+        // pre-existing text before our buffer, unless the editor confirms
+        // the field is already empty at its start.
+        final input = _input;
+        _typedFromStart =
+            input != null &&
+            input.textBeforeCursor != null &&
+            input.textBeforeCursor!.isEmpty &&
+            input.textBeforeCursorAtStart;
       }
     });
   }
