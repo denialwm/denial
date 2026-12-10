@@ -32,10 +32,11 @@ final class BridgeSessionClient {
   static final ByteData _hapticPrewarmData = ByteData.sublistView(
     _hapticPrewarmPayload,
   );
-  // Click (the original tap), tick and heavy click, by their byte.
+  // Click (the original tap), tick, heavy click and texture tick, by their
+  // byte; 4 starts the strength packet.
   static final List<ByteData> _hapticData = List<ByteData>.unmodifiable(
     List<ByteData>.generate(
-      4,
+      6,
       (code) => ByteData.sublistView(Uint8List.fromList(<int>[code])),
     ),
   );
@@ -477,9 +478,9 @@ final class BridgeSessionClient {
     );
   }
 
-  /// [code]: 1 click, 2 tick, 3 heavy click.
+  /// [code]: 1 click, 2 tick, 3 heavy click, 5 texture tick.
   void sendHaptic(int code) {
-    if (code < 1 || code >= _hapticData.length) return;
+    if (code < 1 || code == 4 || code >= _hapticData.length) return;
     _context.platform.send(_hapticsChannel, _hapticData[code]);
   }
 

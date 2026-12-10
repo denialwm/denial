@@ -765,7 +765,7 @@ class DenialBridge {
 
   void sendHapticTap() => _session.sendHapticTap();
 
-  /// [code]: 1 click, 2 tick, 3 heavy click.
+  /// [code]: 1 click, 2 tick, 3 heavy click, 5 texture tick.
   void sendHaptic(int code) => _session.sendHaptic(code);
 
   /// Percent of the calibrated feel, up to 200; zero turns vibration off.

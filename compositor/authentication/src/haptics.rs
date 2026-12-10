@@ -42,13 +42,18 @@ pub enum Kind {
     Click,
     /// A firm confirm: a long press taking hold, a rejected PIN.
     HeavyClick,
+    /// Very faint: a finger sliding across keys.
+    TextureTick,
     FingerprintRejected,
 }
 
 impl Kind {
     /// Feedback for a touch, held back while another just played.
     fn is_tap(self) -> bool {
-        matches!(self, Kind::Tick | Kind::Click | Kind::HeavyClick)
+        matches!(
+            self,
+            Kind::Tick | Kind::Click | Kind::HeavyClick | Kind::TextureTick
+        )
     }
 
     /// The stored effect it plays where the actuator has one.
@@ -57,6 +62,7 @@ impl Kind {
             Kind::Tick => Some("tick"),
             Kind::Click => Some("click"),
             Kind::HeavyClick => Some("heavy-click"),
+            Kind::TextureTick => Some("texture-tick"),
             Kind::Prewarm | Kind::FingerprintRejected => None,
         }
     }
@@ -149,8 +155,9 @@ fn decode(packet: &[u8]) -> Result<Packet, &'static str> {
         [2] => Ok(Packet::Play(Kind::Tick)),
         [3] => Ok(Packet::Play(Kind::HeavyClick)),
         [4, percent] => Ok(Packet::Strength((*percent).min(MAX_STRENGTH))),
+        [5] => Ok(Packet::Play(Kind::TextureTick)),
         _ => Err(
-            "haptics expects prewarm=0, click=1, tick=2, heavy click=3, or 4 and a strength percent",
+            "haptics expects prewarm=0, click=1, tick=2, heavy click=3, texture tick=5, or 4 and a strength percent",
         ),
     }
 }
@@ -161,6 +168,9 @@ fn pattern(kind: Kind) -> &'static [(u32, f64)] {
     match kind {
         Kind::Prewarm => &[],
         Kind::Tick | Kind::Click | Kind::HeavyClick => &[(15, 0.3)],
+        // Shorter and fainter, for a swipe crossing a key every few
+        // tens of milliseconds.
+        Kind::TextureTick => &[(10, 0.15)],
         Kind::FingerprintRejected => &[(35, 0.7), (60, 0.0), (35, 0.7)],
     }
 }
@@ -309,7 +319,7 @@ mod tests {
     #[test]
     fn only_valid_shell_packets_request_taps() {
         let (client, receiver) = HapticsClient::recording();
-        for invalid in [&[][..], &[4][..], &[5][..], &[1, 0][..]] {
+        for invalid in [&[][..], &[4][..], &[6][..], &[1, 0][..]] {
             assert!(client.handle_packet(invalid).is_err());
         }
         assert!(receiver.try_recv().is_err());
@@ -321,6 +331,8 @@ mod tests {
         assert_eq!(receiver.recv_blocking().unwrap().kind, Kind::Click);
         assert_eq!(receiver.recv_blocking().unwrap().kind, Kind::Tick);
         assert_eq!(receiver.recv_blocking().unwrap().kind, Kind::HeavyClick);
+        client.handle_packet(&[5]).unwrap();
+        assert_eq!(receiver.recv_blocking().unwrap().kind, Kind::TextureTick);
         assert!(client.handle_packet(&[4]).is_err());
     }
 
@@ -353,6 +365,10 @@ mod tests {
             .into();
         assert_eq!(stored(Kind::Tick, Some(&pixel)), Some("tick"));
         assert_eq!(stored(Kind::HeavyClick, Some(&pixel)), Some("heavy-click"));
+        assert_eq!(
+            stored(Kind::TextureTick, Some(&pixel)),
+            Some("texture-tick")
+        );
         assert_eq!(stored(Kind::FingerprintRejected, Some(&pixel)), None);
         let only_click: HashSet<String> = ["click".to_owned()].into();
         assert_eq!(stored(Kind::Tick, Some(&only_click)), None);

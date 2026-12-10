@@ -10,7 +10,7 @@ Flutter channels are outside this inventory.
 | `denial/input_deck` | Dart → native | UTF-8 JSON, at most 1 KiB | Embedded-shell input display selection, raw evdev keys, relative motion, buttons, finger axes and touch-cancellation acknowledgements |
 | `denial/input_deck_state` | Native → Dart | UTF-8 JSON | Mapped touch outputs, availability, active reservation and current XKB key legends |
 | `denial/weather_state` | Native → Dart | UTF-8 JSON | Validated weather snapshot from the optional session D-Bus provider `org.denialwm.Weather1` (`weather-v1.md`) |
-| `denial/haptics` | Dart → native | 1 byte | Prewarm, click, tick, heavy click or vibration strength through the optional hapticd system D-Bus service |
+| `denial/haptics` | Dart → native | 1 byte | Prewarm, click, tick, heavy click, texture tick or vibration strength through the optional hapticd system D-Bus service |
 | `denial/audio` | Dart → native | bounded fixed packet | Read/set default output, enumerate/control application streams, or set active call playback (opcode 6 and a little-endian uint32 step) |
 | `denial/audio_state` | Native → Dart | 8 bytes | Media level, request serial, mute, limit reached and hardware key flag |
 | `denial/call_volume_state` | Native → Dart | 3 little-endian uint32 values | Previous, applied and maximum hardware call volume steps for the on-screen slider |
@@ -43,7 +43,7 @@ the settings file.
 
 ## Haptic feedback
 
-The `denial/haptics` packet is one byte: `0` to prewarm, `1` for a click (a press or a confirm), `2` for a tick (keys, detents, limits) or `3` for a heavy click (a long press taking hold, a rejected PIN). Each plays hapticd's stored effect of that name (`click`, `tick`, `heavy-click`) where the actuator has one, and otherwise the same short tap pattern. The list of effects is asked for on each prewarm and again, at most every five seconds, while a touch finds none. Two bytes, `4` and a percent (0 to 200), set the user's vibration strength (`sound.vibration`, `sound.vibrationStrength`): it scales pattern intensities and stored effects (which top out at 100 %), and 0 turns every Denial vibration off, deniald's own fingerprint rejection included.
+The `denial/haptics` packet is one byte: `0` to prewarm, `1` for a click (a press or a confirm), `2` for a tick (keys, detents, limits) `3` for a heavy click (a long press taking hold, a rejected PIN) or `5` for a texture tick (a swiping finger crossing a key). Each plays hapticd's stored effect of that name (`click`, `tick`, `heavy-click`, `texture-tick`) where the actuator has one, and otherwise the same short tap pattern (a shorter, fainter one for the texture tick). The list of effects is asked for on each prewarm and again, at most every five seconds, while a touch finds none. Two bytes, `4` and a percent (0 to 200), set the user's vibration strength (`sound.vibration`, `sound.vibrationStrength`): it scales pattern intensities and stored effects (which top out at 100 %), and 0 turns every Denial vibration off, deniald's own fingerprint rejection included.
 Native uses a persistent system D-Bus connection to `org.hapticd`, object
 `/org/hapticd/Haptics`, interface `org.hapticd.Haptics1`. Install and configure
 hapticd separately; its default actuator handles 15 ms taps at 30% intensity.

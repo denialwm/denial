@@ -146,6 +146,7 @@ class ShellOskPanel extends StatefulWidget {
     this.onNextLayout,
     this.onKey,
     this.onKeyDown,
+    this.onSwipeKey,
     this.autocorrect = true,
     this.showKeyPopup = true,
     this.textInputStates,
@@ -169,6 +170,9 @@ class ShellOskPanel extends StatefulWidget {
 
   /// A finger landed on a key.
   final VoidCallback? onKeyDown;
+
+  /// A swiping finger crossed onto another key.
+  final VoidCallback? onSwipeKey;
 
   /// Replaces a mistyped word with its top correction on space or punctuation.
   final bool autocorrect;
@@ -246,6 +250,9 @@ class _Touch {
 
   /// The finger swipes: it types no key, and its path is the word.
   bool swiping = false;
+
+  /// The key under a swiping finger.
+  _OskKeySpec? swipeKey;
 }
 
 /// A correction the next Backspace takes back.
@@ -951,6 +958,11 @@ class _ShellOskPanelState extends State<ShellOskPanel> {
     }
     if (touch.swiping) {
       _trail.add(position);
+      final under = geometry.keyAt(position)?.spec;
+      if (under != null && under != touch.swipeKey) {
+        touch.swipeKey = under;
+        widget.onSwipeKey?.call();
+      }
       return;
     }
     if (touch.done) return;
@@ -999,6 +1011,7 @@ class _ShellOskPanelState extends State<ShellOskPanel> {
   void _startSwipe(_Touch touch) {
     touch.swiping = true;
     touch.done = true;
+    touch.swipeKey = _geometry?.keyAt(touch.path!.last.position)?.spec;
     touch.longPress?.cancel();
     touch.longPress = null;
     _pressed.lift(touch.key.spec, heldFor: _PressedKeys.minimum);

@@ -31,7 +31,10 @@ enum HapticKind {
   click(1),
 
   /// Firm: a long press taking hold, a rejected PIN.
-  heavyClick(3);
+  heavyClick(3),
+
+  /// Very faint: a finger sliding across keys.
+  textureTick(5);
 
   const HapticKind(this.code);
 
@@ -62,6 +65,9 @@ class HapticsService {
 
   /// Firm: a long press taking hold, a rejected PIN.
   void heavyClick() => play(HapticKind.heavyClick);
+
+  /// Very faint: a finger sliding across keys.
+  void textureTick() => play(HapticKind.textureTick);
 
   void play(HapticKind kind) {
     final nowUs = _clock.elapsedMicroseconds;
