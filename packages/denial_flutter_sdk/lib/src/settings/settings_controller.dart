@@ -588,6 +588,10 @@ class ShellSettingsController extends Notifier<ShellSettings> {
     );
   }
 
+  void setSwipeVibration(bool value) {
+    _update(state.copyWith(sound: state.sound.copyWith(swipeVibration: value)));
+  }
+
   void setVibration(bool value) {
     _update(state.copyWith(sound: state.sound.copyWith(vibration: value)));
   }

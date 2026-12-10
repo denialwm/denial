@@ -682,9 +682,13 @@ class _EdgePanelContent extends ConsumerWidget {
   Widget build(BuildContext context, WidgetRef ref) {
     final bridge = ref.read(denialBridgeProvider);
     final haptics = ref.read(hapticsServiceProvider);
-    final (vibrate, osk) = ref.watch(
+    final (vibrate, swipeVibrate, osk) = ref.watch(
       shellSettingsProvider.select(
-        (settings) => (settings.sound.keyboardVibration, settings.osk),
+        (settings) => (
+          settings.sound.keyboardVibration,
+          settings.sound.swipeVibration,
+          settings.osk,
+        ),
       ),
     );
     final shortcuts = ref.watch(
@@ -736,7 +740,9 @@ class _EdgePanelContent extends ConsumerWidget {
                         ? settingsController.cycleOskPredictionLanguage
                         : null,
                     onKeyDown: vibrate ? haptics.tick : null,
-                    onSwipeKey: vibrate ? haptics.textureTick : null,
+                    onSwipeKey: vibrate && swipeVibrate
+                        ? haptics.textureTick
+                        : null,
                     autocorrect: osk.autocorrect,
                     showKeyPopup: osk.keyPopup,
                     onKey: (intent) => _sendOskIntent(bridge, intent),

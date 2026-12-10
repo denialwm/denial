@@ -1130,12 +1130,17 @@ const double vibrationStrengthDefault = 1;
 class ShellSoundSettings {
   const ShellSoundSettings({
     this.keyboardVibration = true,
+    this.swipeVibration = false,
     this.vibration = true,
     this.vibrationStrength = vibrationStrengthDefault,
   });
 
   /// The on-screen keyboard's keys pulse the vibration motor.
   final bool keyboardVibration;
+
+  /// A swipe across the on-screen keyboard pulses faintly at each key it
+  /// crosses. Off unless the user turns it on.
+  final bool swipeVibration;
 
   /// Denial vibrates at all: touches, keys, long presses and a rejected
   /// fingerprint.
@@ -1146,11 +1151,13 @@ class ShellSoundSettings {
 
   ShellSoundSettings copyWith({
     bool? keyboardVibration,
+    bool? swipeVibration,
     bool? vibration,
     double? vibrationStrength,
   }) {
     return ShellSoundSettings(
       keyboardVibration: keyboardVibration ?? this.keyboardVibration,
+      swipeVibration: swipeVibration ?? this.swipeVibration,
       vibration: vibration ?? this.vibration,
       vibrationStrength: vibrationStrength ?? this.vibrationStrength,
     );
@@ -1158,6 +1165,7 @@ class ShellSoundSettings {
 
   Map<String, Object> toJson() => <String, Object>{
     'keyboardVibration': keyboardVibration,
+    'swipeVibration': swipeVibration,
     'vibration': vibration,
     'vibrationStrength': vibrationStrength,
   };
@@ -1169,6 +1177,9 @@ class ShellSoundSettings {
       keyboardVibration: json['keyboardVibration'] is bool
           ? json['keyboardVibration'] as bool
           : defaults.keyboardVibration,
+      swipeVibration: json['swipeVibration'] is bool
+          ? json['swipeVibration'] as bool
+          : defaults.swipeVibration,
       vibration: json['vibration'] is bool
           ? json['vibration'] as bool
           : defaults.vibration,
@@ -1185,13 +1196,18 @@ class ShellSoundSettings {
   bool operator ==(Object other) {
     return other is ShellSoundSettings &&
         other.keyboardVibration == keyboardVibration &&
+        other.swipeVibration == swipeVibration &&
         other.vibration == vibration &&
         other.vibrationStrength == vibrationStrength;
   }
 
   @override
-  int get hashCode =>
-      Object.hash(keyboardVibration, vibration, vibrationStrength);
+  int get hashCode => Object.hash(
+    keyboardVibration,
+    swipeVibration,
+    vibration,
+    vibrationStrength,
+  );
 }
 
 @immutable
