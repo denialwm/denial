@@ -537,6 +537,11 @@ grey, ±1.5), `saturation`, `vibrance`, `temperature` and `tint` (±1), and
 are zero, the identity. The compositor bakes the grade over the LUT into one
 LUT, so a graded target costs the same to draw. `save` defaults to true; an
 editor sends false while a control moves and true on release.
+
+A grade runs in the order a display's CRTC color stages run: vibrance, then
+one 3×3 matrix on the encoded values (white balance, exposure, saturation),
+each channel clamped to 0..1, then one curve per channel (contrast, lift,
+gamma, gain). Only vibrance and a base look need a 3D table.
 `color.grade.get` takes `{"app_id":…}` or `{}`, and both answer
 `{"app_id":null,"grade":{…},"base":"Warm"}`.
 
