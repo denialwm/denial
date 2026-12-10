@@ -155,7 +155,7 @@ pub(super) fn synchronize_settings(
                     let previous_cursor_size = frontend.settings.cursor_size();
                     let previous_apps_scale = frontend.settings.apps_scale();
                     let previous_prediction_languages =
-                        frontend.settings.prediction_languages().to_vec();
+                        frontend.settings.active_prediction_languages();
                     let result = frontend
                         .settings
                         .prepare_shell_update(expected_revision, &document)
@@ -557,7 +557,7 @@ fn synchronize_external_settings(
             frontend.settings.allow_client_cursor_surfaces(),
             frontend.settings.cursor_size(),
             frontend.settings.apps_scale(),
-            frontend.settings.prediction_languages().to_vec(),
+            frontend.settings.active_prediction_languages(),
         )
     };
     let next_keyboard = prepared.keyboard().clone();
@@ -660,7 +660,7 @@ fn sync_text_prediction_languages(events: &RuntimeState, previous: &[String]) {
         return;
     };
     let frontend = events.frontend();
-    let next = frontend.settings.prediction_languages();
+    let next = frontend.settings.active_prediction_languages();
     if next == previous {
         return;
     }
@@ -671,7 +671,7 @@ fn sync_text_prediction_languages(events: &RuntimeState, previous: &[String]) {
         .get(frontend.active_keyboard_layout)
         .map(|l| (l.layout.clone(), l.variant.clone()))
         .unwrap_or_else(|| ("us".to_owned(), String::new()));
-    service.sync_languages(next.to_vec(), xkb_layout, xkb_variant);
+    service.sync_languages(next, xkb_layout, xkb_variant);
 }
 
 fn rollback_external_native_settings(
@@ -804,8 +804,7 @@ fn synchronize_control_settings(
                 let previous_prediction_languages = events
                     .frontend()
                     .settings
-                    .prediction_languages()
-                    .to_vec();
+                    .active_prediction_languages();
                 let result =
                     write_settings_document(events.frontend_mut(), expected_revision, &document);
                 match result {

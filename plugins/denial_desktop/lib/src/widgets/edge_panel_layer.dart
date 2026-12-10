@@ -697,7 +697,7 @@ class _EdgePanelContent extends ConsumerWidget {
         ) ??
         const DenialKeyboardConfiguration.defaults();
     final layout = keyboard.active;
-    final switches = keyboard.layouts.length > 1;
+    final settingsController = ref.read(shellSettingsProvider.notifier);
     final theme = ShellTheme.of(context);
     // The keys sit beside the clipped glass, not in it: key popups rise
     // above the panel's top edge.
@@ -731,8 +731,10 @@ class _EdgePanelContent extends ConsumerWidget {
                 child: RepaintBoundary(
                   child: ShellOskPanel(
                     layout: oskLetterLayout(layout.layout, layout.variant),
-                    layoutName: layout.label,
-                    onNextLayout: switches ? bridge.nextKeyboardLayout : null,
+                    layoutName: osk.predictionLanguageLabel,
+                    onNextLayout: osk.canCyclePredictionLanguage
+                        ? settingsController.cycleOskPredictionLanguage
+                        : null,
                     onKeyDown: vibrate ? haptics.pulse : null,
                     autocorrect: osk.autocorrect,
                     showKeyPopup: osk.keyPopup,

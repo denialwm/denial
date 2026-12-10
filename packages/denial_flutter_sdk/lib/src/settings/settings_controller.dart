@@ -704,6 +704,10 @@ class ShellSettingsController extends Notifier<ShellSettings> {
     );
   }
 
+  void cycleOskPredictionLanguage() {
+    _update(state.copyWith(osk: state.osk.cyclePredictionLanguage()));
+  }
+
   void resetAppearance() {
     _update(state.copyWith(appearance: const ShellAppearanceSettings()));
   }

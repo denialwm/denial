@@ -240,17 +240,23 @@ fn serve(inbox: &Shared, answers: &Sender<TextPrediction>) {
                 guard = wake.wait(guard).unwrap_or_else(|error| error.into_inner());
             }
         };
+        let mut reused_swipe = None;
         if loaded
             .as_ref()
             .is_some_and(|ready| ready.requested_languages != queued.languages)
         {
-            loaded = None;
+            reused_swipe = loaded.take().and_then(|ready| ready.swipe);
         }
         let engine = match loaded.as_mut() {
             Some(ready) => ready,
             None => {
                 let started = Instant::now();
-                let ready = match load(&queued.languages, &queued.xkb_layout, &queued.xkb_variant) {
+                let ready = match load(
+                    &queued.languages,
+                    &queued.xkb_layout,
+                    &queued.xkb_variant,
+                    reused_swipe.take(),
+                ) {
                     Ok(ready) => ready,
                     Err(error) => {
                         warn!(%error, "the keyboard has no word suggestions");
@@ -275,10 +281,13 @@ fn serve(inbox: &Shared, answers: &Sender<TextPrediction>) {
                     if newer.languages != ready.requested_languages {
                         queued = newer;
                         drop(guard);
-                        let _ = ready;
-                        let Ok(reloaded) =
-                            load(&queued.languages, &queued.xkb_layout, &queued.xkb_variant)
-                        else {
+                        let swipe = ready.swipe;
+                        let Ok(reloaded) = load(
+                            &queued.languages,
+                            &queued.xkb_layout,
+                            &queued.xkb_variant,
+                            swipe,
+                        ) else {
                             return;
                         };
                         loaded.insert(reloaded)
@@ -384,12 +393,13 @@ fn load(
     requested: &[String],
     xkb_layout: &str,
     xkb_variant: &str,
+    reused_swipe: Option<(SwipeDecoder, SwipeWorkspace)>,
 ) -> Result<LoadedEngine, String> {
     let requested_languages = requested.to_vec();
     if requested.is_empty() {
         return Ok(LoadedEngine {
             predictor: None,
-            swipe: None,
+            swipe: reused_swipe,
             languages: Vec::new(),
             requested_languages,
             xkb_layout: xkb_layout.to_owned(),
@@ -426,7 +436,7 @@ fn load(
     if texts.is_empty() {
         return Ok(LoadedEngine {
             predictor: None,
-            swipe: None,
+            swipe: reused_swipe,
             languages: Vec::new(),
             requested_languages,
             xkb_layout: xkb_layout.to_owned(),
@@ -435,15 +445,21 @@ fn load(
     }
     let lexicon = Lexicon::parse_all(&texts).map_err(|error| error.to_string())?;
     let layout = KeyboardLayout::for_xkb(xkb_layout, xkb_variant, LAYOUT_WIDTH, LAYOUT_ROW_HEIGHT);
-    let swipe = match SwipeDecoder::bundled(&layout) {
-        Ok(decoder) => {
-            let ws = decoder.workspace();
+    let swipe = match reused_swipe {
+        Some((mut decoder, ws)) => {
+            decoder.layout = SwipeLayout::from_keyboard(&layout);
             Some((decoder, ws))
         }
-        Err(error) => {
-            warn!(%error, "could not load built-in swipe model");
-            None
-        }
+        None => match SwipeDecoder::bundled(&layout) {
+            Ok(decoder) => {
+                let ws = decoder.workspace();
+                Some((decoder, ws))
+            }
+            Err(error) => {
+                warn!(%error, "could not load built-in swipe model");
+                None
+            }
+        },
     };
     Ok(LoadedEngine {
         predictor: Some(Predictor::new(lexicon, layout, Tuning::default())),
@@ -608,7 +624,7 @@ mod tests {
 
     #[test]
     fn swipe_request_decodes_word_through_bundled_model() {
-        let mut engine = load(&[ENGLISH.to_owned()], "us", "").expect("load engine");
+        let mut engine = load(&[ENGLISH.to_owned()], "us", "", None).expect("load engine");
         let swiper = denial_text_prediction::bench::Swiper {
             noise: 0.12,
             ..Default::default()
@@ -645,7 +661,7 @@ mod tests {
 
     #[test]
     fn empty_language_list_disables_predictions_cleanly() {
-        let engine = load(&[], "us", "").expect("load empty engine");
+        let engine = load(&[], "us", "", None).expect("load empty engine");
         assert!(engine.predictor.is_none());
         assert!(engine.languages.is_empty());
     }

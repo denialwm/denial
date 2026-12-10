@@ -440,7 +440,7 @@ pub(super) fn synchronize_shell_keyboard(
                 (
                     layout,
                     variant,
-                    frontend.settings.prediction_languages().to_vec(),
+                    frontend.settings.active_prediction_languages(),
                 )
             })
             .unwrap_or_else(|| ("us".to_owned(), String::new(), vec!["en".to_owned()]));

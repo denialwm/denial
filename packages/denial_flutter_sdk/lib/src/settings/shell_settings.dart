@@ -1083,26 +1083,106 @@ class ShellSoundSettings {
 
 @immutable
 class ShellOskSettings {
-  const ShellOskSettings({this.autocorrect = true, this.keyPopup = true});
+  const ShellOskSettings({
+    this.autocorrect = true,
+    this.keyPopup = true,
+    this.predictionLanguages = const <String>['en'],
+    this.activePredictionLanguage,
+  });
 
   final bool autocorrect;
   final bool keyPopup;
+  final List<String> predictionLanguages;
+  final String? activePredictionLanguage;
 
-  ShellOskSettings copyWith({bool? autocorrect, bool? keyPopup}) {
+  bool get canCyclePredictionLanguage => predictionLanguages.length > 1;
+
+  String? get resolvedActivePredictionLanguage {
+    if (!canCyclePredictionLanguage) return null;
+    final active = activePredictionLanguage;
+    if (active != null && predictionLanguages.contains(active)) {
+      return active;
+    }
+    return null;
+  }
+
+  /// Spacebar label while cycling prediction languages: `IT + EN` for all
+  /// enabled languages, or `IT` / `EN` when narrowed to one.
+  String? get predictionLanguageLabel {
+    if (!canCyclePredictionLanguage) return null;
+    final active = resolvedActivePredictionLanguage;
+    if (active != null) return active.toUpperCase();
+    return predictionLanguages.map((code) => code.toUpperCase()).join(' + ');
+  }
+
+  /// Cycles from all enabled languages through each single language and back.
+  ShellOskSettings cyclePredictionLanguage() {
+    if (!canCyclePredictionLanguage) {
+      return copyWith(clearActivePredictionLanguage: true);
+    }
+    final current = resolvedActivePredictionLanguage;
+    if (current == null) {
+      return copyWith(activePredictionLanguage: predictionLanguages.first);
+    }
+    final index = predictionLanguages.indexOf(current);
+    if (index >= 0 && index + 1 < predictionLanguages.length) {
+      return copyWith(activePredictionLanguage: predictionLanguages[index + 1]);
+    }
+    return copyWith(clearActivePredictionLanguage: true);
+  }
+
+  ShellOskSettings copyWith({
+    bool? autocorrect,
+    bool? keyPopup,
+    List<String>? predictionLanguages,
+    String? activePredictionLanguage,
+    bool clearActivePredictionLanguage = false,
+  }) {
     return ShellOskSettings(
       autocorrect: autocorrect ?? this.autocorrect,
       keyPopup: keyPopup ?? this.keyPopup,
+      predictionLanguages: predictionLanguages ?? this.predictionLanguages,
+      activePredictionLanguage: clearActivePredictionLanguage
+          ? null
+          : activePredictionLanguage ?? this.activePredictionLanguage,
     );
   }
 
-  Map<String, Object> toJson() => <String, Object>{
+  Map<String, Object?> toJson() => <String, Object?>{
     'autocorrect': autocorrect,
     'keyPopup': keyPopup,
+    'predictionLanguages': predictionLanguages,
+    'activePredictionLanguage': activePredictionLanguage,
   };
 
   factory ShellOskSettings.fromJson(Object? value) {
     final json = _map(value);
     const defaults = ShellOskSettings();
+    final rawLanguages = json['predictionLanguages'];
+    final List<String> predictionLanguages;
+    if (rawLanguages is List) {
+      final parsed = <String>[];
+      for (final entry in rawLanguages) {
+        if (entry is! String) continue;
+        final code = entry.trim().toLowerCase();
+        if (code.isNotEmpty && !parsed.contains(code)) {
+          parsed.add(code);
+          if (parsed.length >= 8) break;
+        }
+      }
+      predictionLanguages = List<String>.unmodifiable(parsed);
+    } else {
+      predictionLanguages = defaults.predictionLanguages;
+    }
+    final rawActive = json['activePredictionLanguage'];
+    String? activePredictionLanguage;
+    if (rawActive is String) {
+      final code = rawActive.trim().toLowerCase();
+      if (predictionLanguages.length > 1 &&
+          predictionLanguages.contains(code)) {
+        activePredictionLanguage = code;
+      }
+    }
     return ShellOskSettings(
       autocorrect: json['autocorrect'] is bool
           ? json['autocorrect'] as bool
@@ -1110,6 +1190,8 @@ class ShellOskSettings {
       keyPopup: json['keyPopup'] is bool
           ? json['keyPopup'] as bool
           : defaults.keyPopup,
+      predictionLanguages: predictionLanguages,
+      activePredictionLanguage: activePredictionLanguage,
     );
   }
 
@@ -1117,11 +1199,18 @@ class ShellOskSettings {
   bool operator ==(Object other) {
     return other is ShellOskSettings &&
         other.autocorrect == autocorrect &&
-        other.keyPopup == keyPopup;
+        other.keyPopup == keyPopup &&
+        listEquals(other.predictionLanguages, predictionLanguages) &&
+        other.activePredictionLanguage == activePredictionLanguage;
   }
 
   @override
-  int get hashCode => Object.hash(autocorrect, keyPopup);
+  int get hashCode => Object.hash(
+    autocorrect,
+    keyPopup,
+    Object.hashAll(predictionLanguages),
+    activePredictionLanguage,
+  );
 }
 
 @immutable
@@ -1736,6 +1825,16 @@ class ShellSettings {
       }
       if (osk.keyPopup != previous.osk.keyPopup) {
         section['keyPopup'] = osk.keyPopup;
+      }
+      if (!listEquals(
+        osk.predictionLanguages,
+        previous.osk.predictionLanguages,
+      )) {
+        section['predictionLanguages'] = osk.predictionLanguages;
+      }
+      if (osk.activePredictionLanguage !=
+          previous.osk.activePredictionLanguage) {
+        section['activePredictionLanguage'] = osk.activePredictionLanguage;
       }
       patch['osk'] = section;
     }

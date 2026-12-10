@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:math' as math;
 
+import 'package:flutter/foundation.dart' show setEquals;
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart' show Icons;
 import 'package:flutter/scheduler.dart' show Ticker;
@@ -707,9 +708,18 @@ class _ShellOskPanelState extends State<ShellOskPanel> {
   }
 
   void _handlePrediction(DenialTextPrediction prediction) {
-    _languages = prediction.languages.toSet();
+    final nextLanguages = prediction.languages.toSet();
+    final languagesChanged = !setEquals(_languages, nextLanguages);
+    _languages = nextLanguages;
     final word = prediction.word;
-    if (prediction.serial != _predictionSerial) return;
+    if (prediction.serial != _predictionSerial) {
+      if (languagesChanged && _word.isNotEmpty && _predicts) {
+        _requestedWord = null;
+        _prediction = null;
+        _wordChanged();
+      }
+      return;
+    }
     if (word.isEmpty) {
       if (prediction.serial != _pendingSwipeSerial) return;
       _pendingSwipeSerial = null;

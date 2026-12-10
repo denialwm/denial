@@ -1261,4 +1261,61 @@ fn prediction_languages_default_normalize_and_validate() {
             Err(SettingsError::Document(_))
         ));
     }
+
+    // Active prediction language narrows multi-language predictions and
+    // falls back to all enabled languages when null or no longer enabled.
+    for (languages, active, expected) in [
+        (
+            serde_json::json!(["it", "en"]),
+            serde_json::json!(null),
+            vec!["it".to_owned(), "en".to_owned()],
+        ),
+        (
+            serde_json::json!(["it", "en"]),
+            serde_json::json!("IT"),
+            vec!["it".to_owned()],
+        ),
+        (
+            serde_json::json!(["it", "en"]),
+            serde_json::json!("en"),
+            vec!["en".to_owned()],
+        ),
+        (
+            serde_json::json!(["it", "en"]),
+            serde_json::json!("de"),
+            vec!["it".to_owned(), "en".to_owned()],
+        ),
+        (
+            serde_json::json!(["it"]),
+            serde_json::json!("it"),
+            vec!["it".to_owned()],
+        ),
+    ] {
+        let document = shell_document(serde_json::json!({
+            "appearance": {"colorSchemePreference": "preferDark"},
+            "osk": {
+                "predictionLanguages": languages,
+                "activePredictionLanguage": active,
+            }
+        }));
+        let prepared = manager
+            .prepare_shell_update(manager.revision(), &document)
+            .unwrap();
+        manager.commit(prepared).unwrap();
+        assert_eq!(manager.active_prediction_languages(), expected);
+    }
+
+    for invalid_active in [serde_json::json!(42), serde_json::json!("bad/code")] {
+        let document = shell_document(serde_json::json!({
+            "appearance": {"colorSchemePreference": "preferDark"},
+            "osk": {
+                "predictionLanguages": ["en", "it"],
+                "activePredictionLanguage": invalid_active,
+            }
+        }));
+        assert!(matches!(
+            manager.prepare_shell_update(manager.revision(), &document),
+            Err(SettingsError::Document(_))
+        ));
+    }
 }
