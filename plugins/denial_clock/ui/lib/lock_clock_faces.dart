@@ -1,8 +1,8 @@
 part of 'clock_face.dart';
 
 /// Foreground opacity for primary editorial clock glyphs so the wallpaper
-/// subtly shows through while remaining clearly brighter than secondary glyphs.
-const double _editorialPrimaryAlpha = 0.82;
+/// shows through while remaining clearly brighter than secondary glyphs.
+const double _editorialPrimaryAlpha = 0.72;
 
 /// Foreground opacity for secondary lock clock elements (separators, weekday,
 /// degree symbol and location), matching the under-display fingerprint ring.
@@ -177,7 +177,7 @@ class _EditorialClockFace extends StatelessWidget {
               if (pieces.period != null) ...[
                 SizedBox(width: displaySize * 0.10),
                 Padding(
-                  padding: EdgeInsets.only(top: displaySize * 0.10),
+                  padding: EdgeInsets.only(top: displaySize * 0.02),
                   child: Text(
                     pieces.period!.toUpperCase(),
                     maxLines: 1,
@@ -220,7 +220,7 @@ class _EditorialClockFace extends StatelessWidget {
               ),
               SizedBox(width: displaySize * 0.12),
               Padding(
-                padding: EdgeInsets.only(top: displaySize * 0.10),
+                padding: EdgeInsets.only(top: displaySize * 0.02),
                 child: Text(
                   shortWeekday.toUpperCase(),
                   maxLines: 1,
