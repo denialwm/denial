@@ -4302,10 +4302,12 @@ class TextInputState {
   int get contentPurpose => const fb.Uint32Reader().vTableGet(_bc, _bcOffset, 12, 0);
   int get activationSerial => const fb.Uint64Reader().vTableGet(_bc, _bcOffset, 14, 0);
   bool get inputMethod => const fb.BoolReader().vTableGet(_bc, _bcOffset, 16, false);
+  String? get textBeforeCursor => const fb.StringReader().vTableGetNullable(_bc, _bcOffset, 18);
+  bool get textBeforeCursorAtStart => const fb.BoolReader().vTableGet(_bc, _bcOffset, 20, false);
 
   @override
   String toString() {
-    return 'TextInputState{active: ${active}, inputPanelVisible: ${inputPanelVisible}, legacy: ${legacy}, contentHint: ${contentHint}, contentPurpose: ${contentPurpose}, activationSerial: ${activationSerial}, inputMethod: ${inputMethod}}';
+    return 'TextInputState{active: ${active}, inputPanelVisible: ${inputPanelVisible}, legacy: ${legacy}, contentHint: ${contentHint}, contentPurpose: ${contentPurpose}, activationSerial: ${activationSerial}, inputMethod: ${inputMethod}, textBeforeCursor: ${textBeforeCursor}, textBeforeCursorAtStart: ${textBeforeCursorAtStart}}';
   }
 }
 
@@ -4323,7 +4325,7 @@ class TextInputStateBuilder {
   final fb.Builder fbBuilder;
 
   void begin() {
-    fbBuilder.startTable(7);
+    fbBuilder.startTable(9);
   }
 
   int addActive(bool? active) {
@@ -4354,6 +4356,14 @@ class TextInputStateBuilder {
     fbBuilder.addBool(6, inputMethod);
     return fbBuilder.offset;
   }
+  int addTextBeforeCursorOffset(int? offset) {
+    fbBuilder.addOffset(7, offset);
+    return fbBuilder.offset;
+  }
+  int addTextBeforeCursorAtStart(bool? textBeforeCursorAtStart) {
+    fbBuilder.addBool(8, textBeforeCursorAtStart);
+    return fbBuilder.offset;
+  }
 
   int finish() {
     return fbBuilder.endTable();
@@ -4368,6 +4378,8 @@ class TextInputStateObjectBuilder extends fb.ObjectBuilder {
   final int? _contentPurpose;
   final int? _activationSerial;
   final bool? _inputMethod;
+  final String? _textBeforeCursor;
+  final bool? _textBeforeCursorAtStart;
 
   TextInputStateObjectBuilder({
     bool? active,
@@ -4377,6 +4389,8 @@ class TextInputStateObjectBuilder extends fb.ObjectBuilder {
     int? contentPurpose,
     int? activationSerial,
     bool? inputMethod,
+    String? textBeforeCursor,
+    bool? textBeforeCursorAtStart,
   })
       : _active = active,
         _inputPanelVisible = inputPanelVisible,
@@ -4384,12 +4398,16 @@ class TextInputStateObjectBuilder extends fb.ObjectBuilder {
         _contentHint = contentHint,
         _contentPurpose = contentPurpose,
         _activationSerial = activationSerial,
-        _inputMethod = inputMethod;
+        _inputMethod = inputMethod,
+        _textBeforeCursor = textBeforeCursor,
+        _textBeforeCursorAtStart = textBeforeCursorAtStart;
 
   /// Finish building, and store into the [fbBuilder].
   @override
   int finish(fb.Builder fbBuilder) {
-    fbBuilder.startTable(7);
+    final int? textBeforeCursorOffset = _textBeforeCursor == null ? null
+        : fbBuilder.writeString(_textBeforeCursor!);
+    fbBuilder.startTable(9);
     fbBuilder.addBool(0, _active);
     fbBuilder.addBool(1, _inputPanelVisible);
     fbBuilder.addBool(2, _legacy);
@@ -4397,6 +4415,8 @@ class TextInputStateObjectBuilder extends fb.ObjectBuilder {
     fbBuilder.addUint32(4, _contentPurpose);
     fbBuilder.addUint64(5, _activationSerial);
     fbBuilder.addBool(6, _inputMethod);
+    fbBuilder.addOffset(7, textBeforeCursorOffset);
+    fbBuilder.addBool(8, _textBeforeCursorAtStart);
     return fbBuilder.endTable();
   }
 

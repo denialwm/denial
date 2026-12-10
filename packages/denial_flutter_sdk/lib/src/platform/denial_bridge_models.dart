@@ -93,6 +93,8 @@ class DenialTextInputState {
     required this.contentPurpose,
     this.activationSerial = 0,
     this.inputMethod = false,
+    this.textBeforeCursor,
+    this.textBeforeCursorAtStart = false,
   });
 
   final bool active;
@@ -105,6 +107,14 @@ class DenialTextInputState {
   /// An input method such as Fcitx composes the field: its candidates,
   /// corrections and capitals replace the software keyboard's own.
   final bool inputMethod;
+
+  /// Up to 64 UTF-8 bytes immediately before the cursor, when the editor
+  /// reports surrounding text and is not hidden or sensitive.
+  final String? textBeforeCursor;
+
+  /// True when [textBeforeCursor] reaches the start of the editor's reported
+  /// surrounding text.
+  final bool textBeforeCursorAtStart;
 }
 
 /// Suggestions for the word the software keyboard is typing.

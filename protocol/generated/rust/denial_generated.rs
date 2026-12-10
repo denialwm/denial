@@ -8186,6 +8186,8 @@ impl<'a> TextInputState<'a> {
   pub const VT_CONTENT_PURPOSE: flatbuffers::VOffsetT = 12;
   pub const VT_ACTIVATION_SERIAL: flatbuffers::VOffsetT = 14;
   pub const VT_INPUT_METHOD: flatbuffers::VOffsetT = 16;
+  pub const VT_TEXT_BEFORE_CURSOR: flatbuffers::VOffsetT = 18;
+  pub const VT_TEXT_BEFORE_CURSOR_AT_START: flatbuffers::VOffsetT = 20;
 
   #[inline]
   pub unsafe fn init_from_table(table: flatbuffers::Table<'a>) -> Self {
@@ -8194,12 +8196,14 @@ impl<'a> TextInputState<'a> {
   #[allow(unused_mut)]
   pub fn create<'bldr: 'args, 'args: 'mut_bldr, 'mut_bldr, A: flatbuffers::Allocator + 'bldr>(
     _fbb: &'mut_bldr mut flatbuffers::FlatBufferBuilder<'bldr, A>,
-    args: &'args TextInputStateArgs
+    args: &'args TextInputStateArgs<'args>
   ) -> flatbuffers::WIPOffset<TextInputState<'bldr>> {
     let mut builder = TextInputStateBuilder::new(_fbb);
     builder.add_activation_serial(args.activation_serial);
+    if let Some(x) = args.text_before_cursor { builder.add_text_before_cursor(x); }
     builder.add_content_purpose(args.content_purpose);
     builder.add_content_hint(args.content_hint);
+    builder.add_text_before_cursor_at_start(args.text_before_cursor_at_start);
     builder.add_input_method(args.input_method);
     builder.add_legacy(args.legacy);
     builder.add_input_panel_visible(args.input_panel_visible);
@@ -8257,6 +8261,20 @@ impl<'a> TextInputState<'a> {
     // which contains a valid value in this slot
     unsafe { self._tab.get::<bool>(TextInputState::VT_INPUT_METHOD, Some(false)).unwrap()}
   }
+  #[inline]
+  pub fn text_before_cursor(&self) -> Option<&'a str> {
+    // Safety:
+    // Created from valid Table for this object
+    // which contains a valid value in this slot
+    unsafe { self._tab.get::<flatbuffers::ForwardsUOffset<&str>>(TextInputState::VT_TEXT_BEFORE_CURSOR, None)}
+  }
+  #[inline]
+  pub fn text_before_cursor_at_start(&self) -> bool {
+    // Safety:
+    // Created from valid Table for this object
+    // which contains a valid value in this slot
+    unsafe { self._tab.get::<bool>(TextInputState::VT_TEXT_BEFORE_CURSOR_AT_START, Some(false)).unwrap()}
+  }
 }
 
 impl flatbuffers::Verifiable for TextInputState<'_> {
@@ -8273,11 +8291,13 @@ impl flatbuffers::Verifiable for TextInputState<'_> {
      .visit_field::<u32>("content_purpose", Self::VT_CONTENT_PURPOSE, false)?
      .visit_field::<u64>("activation_serial", Self::VT_ACTIVATION_SERIAL, false)?
      .visit_field::<bool>("input_method", Self::VT_INPUT_METHOD, false)?
+     .visit_field::<flatbuffers::ForwardsUOffset<&str>>("text_before_cursor", Self::VT_TEXT_BEFORE_CURSOR, false)?
+     .visit_field::<bool>("text_before_cursor_at_start", Self::VT_TEXT_BEFORE_CURSOR_AT_START, false)?
      .finish();
     Ok(())
   }
 }
-pub struct TextInputStateArgs {
+pub struct TextInputStateArgs<'a> {
     pub active: bool,
     pub input_panel_visible: bool,
     pub legacy: bool,
@@ -8285,8 +8305,10 @@ pub struct TextInputStateArgs {
     pub content_purpose: u32,
     pub activation_serial: u64,
     pub input_method: bool,
+    pub text_before_cursor: Option<flatbuffers::WIPOffset<&'a str>>,
+    pub text_before_cursor_at_start: bool,
 }
-impl<'a> Default for TextInputStateArgs {
+impl<'a> Default for TextInputStateArgs<'a> {
   #[inline]
   fn default() -> Self {
     TextInputStateArgs {
@@ -8297,6 +8319,8 @@ impl<'a> Default for TextInputStateArgs {
       content_purpose: 0,
       activation_serial: 0,
       input_method: false,
+      text_before_cursor: None,
+      text_before_cursor_at_start: false,
     }
   }
 }
@@ -8335,6 +8359,14 @@ impl<'a: 'b, 'b, A: flatbuffers::Allocator + 'a> TextInputStateBuilder<'a, 'b, A
     self.fbb_.push_slot::<bool>(TextInputState::VT_INPUT_METHOD, input_method, false);
   }
   #[inline]
+  pub fn add_text_before_cursor(&mut self, text_before_cursor: flatbuffers::WIPOffset<&'b  str>) {
+    self.fbb_.push_slot_always::<flatbuffers::WIPOffset<_>>(TextInputState::VT_TEXT_BEFORE_CURSOR, text_before_cursor);
+  }
+  #[inline]
+  pub fn add_text_before_cursor_at_start(&mut self, text_before_cursor_at_start: bool) {
+    self.fbb_.push_slot::<bool>(TextInputState::VT_TEXT_BEFORE_CURSOR_AT_START, text_before_cursor_at_start, false);
+  }
+  #[inline]
   pub fn new(_fbb: &'b mut flatbuffers::FlatBufferBuilder<'a, A>) -> TextInputStateBuilder<'a, 'b, A> {
     let start = _fbb.start_table();
     TextInputStateBuilder {
@@ -8359,6 +8391,8 @@ impl core::fmt::Debug for TextInputState<'_> {
       ds.field("content_purpose", &self.content_purpose());
       ds.field("activation_serial", &self.activation_serial());
       ds.field("input_method", &self.input_method());
+      ds.field("text_before_cursor", &self.text_before_cursor());
+      ds.field("text_before_cursor_at_start", &self.text_before_cursor_at_start());
       ds.finish()
   }
 }

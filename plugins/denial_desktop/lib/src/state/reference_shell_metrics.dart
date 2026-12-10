@@ -18,9 +18,9 @@ class ReferenceShellMetrics {
   /// the keyboard's pill shares.
   static const double gesturePillCentre = 12.0;
 
-  /// The keyboard's handle, its top edge: dragging it down closes the
-  /// keyboard. Nothing else on the keyboard moves it.
-  static const double oskHandleHeight = 20.0;
+  /// The keyboard's handle, its top edge: dragging it (or the suggestion strip
+  /// directly under it) down closes the keyboard. Keys never move the sheet.
+  static const double oskHandleHeight = 24.0;
 
   /// The keyboard's suggestion strip, under the handle, on top of the keys.
   static const double oskSuggestionStripHeight = 52.0;

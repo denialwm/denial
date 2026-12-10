@@ -534,7 +534,7 @@ impl WireBridge {
 
     pub fn encode_text_input_state(
         &mut self,
-        state: SoftwareKeyboardState,
+        state: &SoftwareKeyboardState,
     ) -> Result<&[u8], WireError> {
         if state.input_panel_visible && !state.active {
             return Err(WireError::Payload);
@@ -1312,7 +1312,7 @@ fn encode_cursor_position(
 fn encode_text_input_state(
     builder: &mut FlatBufferBuilder<'_>,
     sequence: u64,
-    state: SoftwareKeyboardState,
+    state: &SoftwareKeyboardState,
 ) -> Result<(), WireError> {
     let SoftwareKeyboardState {
         active,
@@ -1322,7 +1322,12 @@ fn encode_text_input_state(
         content_purpose,
         activation_serial,
         input_method,
-    } = state;
+        ref text_before_cursor,
+        text_before_cursor_at_start,
+    } = *state;
+    let text_before_cursor = text_before_cursor
+        .as_deref()
+        .map(|text| builder.create_string(text));
     let state = fb::TextInputState::create(
         builder,
         &fb::TextInputStateArgs {
@@ -1333,6 +1338,8 @@ fn encode_text_input_state(
             content_purpose,
             activation_serial,
             input_method,
+            text_before_cursor,
+            text_before_cursor_at_start,
         },
     );
     let envelope = fb::Envelope::create(

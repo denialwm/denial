@@ -637,13 +637,13 @@ class _EdgePanelSheet extends ConsumerWidget {
   }
 }
 
-/// The keyboard's top edge, above the suggestions: dragging it down closes
-/// the keyboard. Keys and suggestions never move the sheet, so a key touch
-/// that wanders still types.
+/// The keyboard's top edge, above the suggestions: dragging it or the
+/// suggestion strip directly below it down closes the keyboard. Keys never
+/// move the sheet, so a key touch that wanders still types.
 class _EdgePanelHandle extends ConsumerWidget {
   const _EdgePanelHandle();
 
-  static const double _pillWidth = 36;
+  static const double _pillWidth = 44;
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
@@ -737,6 +737,11 @@ class _EdgePanelContent extends ConsumerWidget {
                     onKey: (intent) => _sendOskIntent(bridge, intent),
                     shortcuts: shortcuts,
                     onShortcutsChanged: controller.setOskShortcuts,
+                    onStripDragStart: controller.startEdgePanelDrag,
+                    onStripDragUpdate: (dy) =>
+                        controller.updateEdgePanelDrag(Offset(0.0, dy)),
+                    onStripDragEnd: controller.endEdgePanelDrag,
+                    onStripDragCancel: () => controller.endEdgePanelDrag(0.0),
                     textInputStates: bridge.textInputStates,
                     predictions: bridge.textPredictions,
                     onPredict: (word) => bridge.requestTextPrediction(

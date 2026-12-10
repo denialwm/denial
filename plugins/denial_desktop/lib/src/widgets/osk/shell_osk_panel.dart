@@ -151,6 +151,10 @@ class ShellOskPanel extends StatefulWidget {
     this.onSwipe,
     this.shortcuts = false,
     this.onShortcutsChanged,
+    this.onStripDragStart,
+    this.onStripDragUpdate,
+    this.onStripDragEnd,
+    this.onStripDragCancel,
   });
 
   /// The letters to show; US QWERTY without one.
@@ -176,6 +180,13 @@ class ShellOskPanel extends StatefulWidget {
   final bool shortcuts;
   final ValueChanged<bool>? onShortcutsChanged;
 
+  /// Vertical drags on the suggestion strip close the sheet alongside the
+  /// handle directly above it.
+  final VoidCallback? onStripDragStart;
+  final ValueChanged<double>? onStripDragUpdate;
+  final ValueChanged<double>? onStripDragEnd;
+  final VoidCallback? onStripDragCancel;
+
   @override
   State<ShellOskPanel> createState() => _ShellOskPanelState();
 }
@@ -194,6 +205,8 @@ abstract final class _ContentType {
   static const hintTitlecase = 0x20;
   static const hintHidden = 0x40;
   static const hintSensitive = 0x80;
+  static const hintLatin = 0x100;
+  static const hintMultiline = 0x200;
 
   static const purposeNormal = 0;
   static const purposeAlpha = 1;
@@ -210,6 +223,9 @@ class _Touch {
 
   /// The key already acted; lifting the finger only releases it.
   bool done = false;
+
+  /// A repeating key (such as Backspace) has fired at least one repeat while held.
+  bool repeated = false;
   Timer? longPress;
 
   /// Accented letters a long press opened, and the one under the finger.
@@ -240,16 +256,29 @@ class _SwipedWord {
   final List<String> alternatives;
 }
 
+class _StripSuggestions {
+  const _StripSuggestions({required this.words, this.autoCommit = false});
+
+  const _StripSuggestions.empty() : words = const [], autoCommit = false;
+
+  final List<String> words;
+
+  /// True when Space or punctuation automatically commits [words.first].
+  final bool autoCommit;
+}
+
 /// Every row but the bottom one is this much taller than it.
 const _tallRow = 1.067;
 
 const _separators = ' \n.,!?;:';
+const _punctuation = '.,!?;:';
 
 class _ShellOskPanelState extends State<ShellOskPanel> {
   static const _shiftDoubleTap = Duration(milliseconds: 350);
   static const _longPress = Duration(milliseconds: 450);
   static const _repeatDelay = Duration(milliseconds: 400);
   static const _repeatInterval = Duration(milliseconds: 55);
+  static const _editorSyncGrace = Duration(milliseconds: 200);
 
   /// How far a finger travels from where it landed, in key pitches, before
   /// it swipes: past the next key, so a finger that slides onto its
@@ -290,7 +319,9 @@ class _ShellOskPanelState extends State<ShellOskPanel> {
   bool _typedFromStart = false;
 
   StreamSubscription<DenialTextPrediction>? _predictionSubscription;
-  final _strip = ValueNotifier<List<String>>(const []);
+  final _strip = ValueNotifier<_StripSuggestions>(
+    const _StripSuggestions.empty(),
+  );
   int _predictionSerial = 0;
 
   /// The word last asked about, and its answer once it came.
@@ -302,8 +333,11 @@ class _ShellOskPanelState extends State<ShellOskPanel> {
   final _wordTouches = <Offset>[];
   bool _wordManualCapital = false;
   Set<String> _languages = const {};
+  final _rejectedCorrections = <String>{};
   _Autocorrection? _undo;
   _SwipedWord? _swiped;
+  bool _autoSpace = false;
+  final _lastOskEdit = Stopwatch();
   int? _pendingSwipeSerial;
   _Shift _pendingSwipeShift = _Shift.off;
 
@@ -383,31 +417,74 @@ class _ShellOskPanelState extends State<ShellOskPanel> {
       setState(() {
         _requestedWord = null;
         _prediction = null;
-        _strip.value = const [];
+        _strip.value = const _StripSuggestions.empty();
         _updateAutoShift();
       });
+    } else if (input.active &&
+        input.textBeforeCursor != null &&
+        (input.textBeforeCursor != previous?.textBeforeCursor ||
+            input.textBeforeCursorAtStart !=
+                previous?.textBeforeCursorAtStart)) {
+      final before = input.textBeforeCursor!;
+      final cleared = before.isEmpty && _typed.isNotEmpty;
+      final settled =
+          !_lastOskEdit.isRunning || _lastOskEdit.elapsed >= _editorSyncGrace;
+      if (before != _typed && (cleared || settled)) {
+        final beforeShift = _shift;
+        _typed = before;
+        _typedFromStart = input.textBeforeCursorAtStart;
+        _undo = null;
+        _swiped = null;
+        _autoSpace = false;
+        _wordTouches.clear();
+        _wordManualCapital = false;
+        _updateAutoShift();
+        _wordChanged();
+        if (_shift != beforeShift) setState(() {});
+      }
     }
+  }
+
+  void _noteOskEdit() {
+    _lastOskEdit
+      ..reset()
+      ..start();
+  }
+
+  bool get _isNumericEditor {
+    final input = _input;
+    return input != null &&
+        input.active &&
+        _ContentType.numericPurposes.contains(input.contentPurpose);
   }
 
   void _beginEditor() {
     final input = _input;
     final active = input != null && input.active;
-    _typed = '';
-    _typedFromStart = true;
+    final before = active ? input.textBeforeCursor : null;
+    if (before != null) {
+      _typed = before;
+      _typedFromStart = input!.textBeforeCursorAtStart;
+    } else {
+      _typed = '';
+      _typedFromStart = true;
+    }
     _ctrlArmed = false;
     _altArmed = false;
     _undo = null;
     _swiped = null;
+    _autoSpace = false;
+    _rejectedCorrections.clear();
+    _lastOskEdit
+      ..stop()
+      ..reset();
     _pendingSwipeSerial = null;
     _wordTouches.clear();
     _wordManualCapital = false;
     _requestedWord = null;
     _prediction = null;
-    _strip.value = const [];
-    _layer =
-        active && _ContentType.numericPurposes.contains(input.contentPurpose)
-        ? _OskLayer.numbers
-        : _OskLayer.letters;
+    _strip.value = const _StripSuggestions.empty();
+    _layer = _isNumericEditor ? _OskLayer.numbers : _OskLayer.letters;
     _shiftAutomatic = false;
     _shift = active && input.contentHint & _ContentType.hintUppercase != 0
         ? _Shift.locked
@@ -434,8 +511,12 @@ class _ShellOskPanelState extends State<ShellOskPanel> {
     if (hint & _ContentType.hintAutoCapitalization != 0) {
       return _AutoCapitals.sentences;
     }
-    // An editor that states hints without capitals does not want them.
-    if (hint != 0 || input.legacy) return _AutoCapitals.none;
+    // Multiline and Latin are structural/script hints, not a refusal of
+    // automatic capitals.
+    final meaningful =
+        hint & ~(_ContentType.hintMultiline | _ContentType.hintLatin);
+    // An editor that states other hints without capitals does not want them.
+    if (meaningful != 0 || input.legacy) return _AutoCapitals.none;
     return input.contentPurpose == _ContentType.purposeNormal ||
             input.contentPurpose == _ContentType.purposeAlpha
         ? _AutoCapitals.sentences
@@ -548,7 +629,9 @@ class _ShellOskPanelState extends State<ShellOskPanel> {
       return false;
     }
     final hint = input.contentHint;
-    return hint == 0 ||
+    final meaningful =
+        hint & ~(_ContentType.hintMultiline | _ContentType.hintLatin);
+    return meaningful == 0 ||
         hint & (_ContentType.hintSpellcheck | _ContentType.hintCompletion) != 0;
   }
 
@@ -571,7 +654,7 @@ class _ShellOskPanelState extends State<ShellOskPanel> {
     _requestedWord = word;
     _prediction = null;
     if (word.isEmpty || !_predicts) {
-      _strip.value = const [];
+      _strip.value = const _StripSuggestions.empty();
       return;
     }
     widget.onPredict?.call(
@@ -624,15 +707,17 @@ class _ShellOskPanelState extends State<ShellOskPanel> {
       }
       final prefix = _needsSwipeSpace ? ' ' : '';
       final beforeShift = _shift;
+      _noteOskEdit();
       widget.onKey?.call(ShellOskKeyIntent.text(prefix + committed));
       _remember(prefix + committed);
       _undo = null;
+      _autoSpace = false;
       _wordTouches.clear();
       _wordManualCapital = false;
       _requestedWord = null;
       _prediction = null;
       _swiped = _SwipedWord(prefix, committed, uniqueAlts);
-      _strip.value = uniqueAlts;
+      _strip.value = _StripSuggestions(words: uniqueAlts);
       if (_shift == _Shift.once) {
         _shift = _Shift.off;
         _shiftAutomatic = false;
@@ -646,12 +731,16 @@ class _ShellOskPanelState extends State<ShellOskPanel> {
     }
     _prediction = prediction;
     final correction = prediction.correction;
-    final committed = _autocorrects ? correction : null;
-    _strip.value = [
-      committed ?? word,
-      if (committed != null) word else ?correction,
-      ...prediction.suggestions,
-    ].take(3).toList(growable: false);
+    final rejected = _rejectedCorrections.contains(word.toLowerCase());
+    final committed = _autocorrects && !rejected ? correction : null;
+    _strip.value = _StripSuggestions(
+      words: [
+        committed ?? word,
+        if (committed != null) word else ?correction,
+        ...prediction.suggestions,
+      ].take(3).toList(growable: false),
+      autoCommit: committed != null,
+    );
   }
 
   /// A space or punctuation mark that replaces a mistyped word with its
@@ -665,7 +754,8 @@ class _ShellOskPanelState extends State<ShellOskPanel> {
         separator == '\n' ||
         correction == null ||
         word.isEmpty ||
-        word != _requestedWord) {
+        word != _requestedWord ||
+        _rejectedCorrections.contains(word.toLowerCase())) {
       return null;
     }
     widget.onKey?.call(ShellOskKeyIntent.replace(word, correction + separator));
@@ -678,6 +768,7 @@ class _ShellOskPanelState extends State<ShellOskPanel> {
     if (swiped != null) {
       widget.onKeyDown?.call();
       if (choice != swiped.word) {
+        _noteOskEdit();
         widget.onKey?.call(ShellOskKeyIntent.replace(swiped.word, choice));
         _replaceTyped(swiped.word, choice);
         final reordered = [
@@ -686,20 +777,28 @@ class _ShellOskPanelState extends State<ShellOskPanel> {
             if (alt != choice) alt,
         ];
         _swiped = _SwipedWord(swiped.prefix, choice, reordered);
-        _strip.value = reordered;
+        _strip.value = _StripSuggestions(words: reordered);
       }
       return;
     }
     final word = _word;
     if (word.isEmpty) return;
     widget.onKeyDown?.call();
+    _noteOskEdit();
     _update(() {
       if (choice == word) {
+        _rejectedCorrections.add(word.toLowerCase());
         widget.onKey?.call(const ShellOskKeyIntent.space());
       } else {
         widget.onKey?.call(ShellOskKeyIntent.replace(word, '$choice '));
       }
       _replaceTyped(word, '$choice ');
+      _autoSpace = true;
+      if (_layer != _OskLayer.letters && !_isNumericEditor) {
+        _layer = _OskLayer.letters;
+        _shift = _Shift.off;
+        _shiftAutomatic = false;
+      }
     });
   }
 
@@ -768,10 +867,12 @@ class _ShellOskPanelState extends State<ShellOskPanel> {
       if (repeat) {
         _repeat?.cancel();
         _repeat = Timer(_repeatDelay, () {
-          _repeat = Timer.periodic(
-            _repeatInterval,
-            (_) => _handleControl(control),
-          );
+          touch.repeated = true;
+          _handleControl(control);
+          _repeat = Timer.periodic(_repeatInterval, (_) {
+            touch.repeated = true;
+            _handleControl(control);
+          });
         });
       }
       return true;
@@ -873,7 +974,7 @@ class _ShellOskPanelState extends State<ShellOskPanel> {
     _requestedWord = null;
     _prediction = null;
     _swiped = null;
-    _strip.value = const [];
+    _strip.value = const _StripSuggestions.empty();
     final serial = ++_predictionSerial;
     _pendingSwipeSerial = serial;
     _pendingSwipeShift = _shift;
@@ -911,6 +1012,8 @@ class _ShellOskPanelState extends State<ShellOskPanel> {
       _sendSwipe(touch.path!);
     } else if (!touch.done) {
       _commit(touch.key.spec, touch: touch);
+    } else if (touch.repeated) {
+      widget.onKeyDown?.call();
     }
     _release(touch);
   }
@@ -953,9 +1056,11 @@ class _ShellOskPanelState extends State<ShellOskPanel> {
     final before = (_layer, _shift, _ctrlArmed, _altArmed);
     final undo = _undo;
     final swiped = _swiped;
+    final autoSpace = _autoSpace;
     change();
     if (identical(_undo, undo)) _undo = null;
     if (identical(_swiped, swiped)) _swiped = null;
+    if (_autoSpace && autoSpace) _autoSpace = false;
     _pendingSwipeSerial = null;
     _updateAutoShift();
     _wordChanged();
@@ -982,10 +1087,22 @@ class _ShellOskPanelState extends State<ShellOskPanel> {
         : capital
         ? accent.toUpperCase()
         : accent;
+    if (text.isNotEmpty &&
+        _punctuation.contains(text) &&
+        _autoSpace &&
+        _typed.endsWith(' ')) {
+      _noteOskEdit();
+      widget.onKey?.call(ShellOskKeyIntent.replace(' ', text));
+      _update(() {
+        _replaceTyped(' ', text);
+      });
+      return;
+    }
     if (text.isNotEmpty && _separators.contains(text)) {
       _sendSeparator(ShellOskKeyIntent.text(text), text);
       return;
     }
+    _noteOskEdit();
     widget.onKey?.call(ShellOskKeyIntent.text(text));
     _update(() {
       if (_isWordCharacter(text)) {
@@ -1006,7 +1123,12 @@ class _ShellOskPanelState extends State<ShellOskPanel> {
 
   /// A space, newline or punctuation mark, after correcting the word
   /// before it.
-  void _sendSeparator(ShellOskKeyIntent intent, String text) {
+  void _sendSeparator(
+    ShellOskKeyIntent intent,
+    String text, {
+    _OskLayer? nextLayer,
+  }) {
+    _noteOskEdit();
     _update(() {
       final correction = _correctWord(text);
       if (correction == null) {
@@ -1014,6 +1136,11 @@ class _ShellOskPanelState extends State<ShellOskPanel> {
         _remember(text);
       } else {
         _undo = correction;
+      }
+      if (nextLayer != null && nextLayer != _layer) {
+        _layer = nextLayer;
+        _shift = _Shift.off;
+        _shiftAutomatic = false;
       }
     });
   }
@@ -1086,6 +1213,13 @@ class _ShellOskPanelState extends State<ShellOskPanel> {
     });
   }
 
+  static String _dropLastCodePoint(String text) {
+    if (text.isEmpty) return text;
+    final last = text.codeUnitAt(text.length - 1);
+    final drop = text.length >= 2 && last >= 0xDC00 && last <= 0xDFFF ? 2 : 1;
+    return text.substring(0, text.length - drop);
+  }
+
   void _backspace() {
     if (_ctrlArmed || _altArmed) {
       _sendCursorKey(
@@ -1096,10 +1230,11 @@ class _ShellOskPanelState extends State<ShellOskPanel> {
     final swiped = _swiped;
     if (swiped != null) {
       final full = swiped.prefix + swiped.word;
+      _noteOskEdit();
       widget.onKey?.call(ShellOskKeyIntent.replace(full, ''));
       _update(() {
         _replaceTyped(full, '');
-        _strip.value = const [];
+        _strip.value = const _StripSuggestions.empty();
       });
       return;
     }
@@ -1107,13 +1242,22 @@ class _ShellOskPanelState extends State<ShellOskPanel> {
     if (undo != null) {
       final corrected = undo.correction + undo.separator;
       final typed = undo.typed + undo.separator;
+      _rejectedCorrections.add(undo.typed.toLowerCase());
+      _noteOskEdit();
       widget.onKey?.call(ShellOskKeyIntent.replace(corrected, typed));
       _update(() => _replaceTyped(corrected, typed));
       return;
     }
+    _noteOskEdit();
     widget.onKey?.call(const ShellOskKeyIntent.backspace());
     _update(() {
-      if (_typed.isNotEmpty) _typed = _typed.substring(0, _typed.length - 1);
+      if (_typed.isNotEmpty) {
+        _typed = _dropLastCodePoint(_typed);
+      } else {
+        // Deleting pre-existing text before our buffer: we no longer know
+        // whether the cursor sits at the start of a sentence.
+        _typedFromStart = false;
+      }
     });
   }
 
@@ -1147,11 +1291,17 @@ class _ShellOskPanelState extends State<ShellOskPanel> {
       );
       return;
     }
-    _sendSeparator(intent, text);
+    _OskLayer? nextLayer;
+    if (intent.action == ShellOskKeyAction.space &&
+        _layer != _OskLayer.letters) {
+      nextLayer = _isNumericEditor ? _OskLayer.numbers : _OskLayer.letters;
+    }
+    _sendSeparator(intent, text, nextLayer: nextLayer);
   }
 
   /// A key after which the panel no longer knows what precedes the cursor.
   void _sendCursorKey(ShellOskKeyIntent intent) {
+    _noteOskEdit();
     widget.onKey?.call(intent);
     _update(() {
       _ctrlArmed = false;
@@ -1318,23 +1468,34 @@ class _ShellOskPanelState extends State<ShellOskPanel> {
           ),
         );
         if (suggestions == null) return keys;
-        return Column(
-          children: [
-            SizedBox(
-              height: stripHeight,
-              child: ValueListenableBuilder<List<String>>(
-                valueListenable: suggestions,
-                builder: (context, words, _) => _SuggestionStrip(
-                  words: words,
-                  onSelected: _pickSuggestion,
-                  shortcuts: atSides ? null : widget.shortcuts,
-                  onShortcuts: _toggleShortcuts,
-                ),
-              ),
+        Widget strip = SizedBox(
+          height: stripHeight,
+          child: ValueListenableBuilder<_StripSuggestions>(
+            valueListenable: suggestions,
+            builder: (context, stripState, _) => _SuggestionStrip(
+              words: stripState.words,
+              autoCommit: stripState.autoCommit,
+              onSelected: _pickSuggestion,
+              shortcuts: atSides ? null : widget.shortcuts,
+              onShortcuts: _toggleShortcuts,
             ),
-            keys,
-          ],
+          ),
         );
+        if (widget.onStripDragStart != null ||
+            widget.onStripDragUpdate != null ||
+            widget.onStripDragEnd != null) {
+          strip = GestureDetector(
+            behavior: HitTestBehavior.opaque,
+            onVerticalDragStart: (_) => widget.onStripDragStart?.call(),
+            onVerticalDragUpdate: (details) =>
+                widget.onStripDragUpdate?.call(details.delta.dy),
+            onVerticalDragEnd: (details) =>
+                widget.onStripDragEnd?.call(details.primaryVelocity ?? 0.0),
+            onVerticalDragCancel: () => widget.onStripDragCancel?.call(),
+            child: strip,
+          );
+        }
+        return Column(children: [strip, keys]);
       },
     );
   }
@@ -2209,12 +2370,14 @@ class _SwipeTrailPainter extends CustomPainter {
 class _SuggestionStrip extends StatelessWidget {
   const _SuggestionStrip({
     required this.words,
+    required this.autoCommit,
     required this.onSelected,
     required this.shortcuts,
     required this.onShortcuts,
   });
 
   final List<String> words;
+  final bool autoCommit;
   final ValueChanged<String>? onSelected;
   final bool? shortcuts;
   final VoidCallback onShortcuts;
@@ -2255,7 +2418,9 @@ class _SuggestionStrip extends StatelessWidget {
                       color: context.shellColors.panelText,
                       // The letter keys' label size.
                       fontSize: 25,
-                      fontWeight: FontWeight.w400,
+                      fontWeight: index == 1 && autoCommit
+                          ? FontWeight.w600
+                          : FontWeight.w400,
                       height: 1,
                     ),
                   ),
