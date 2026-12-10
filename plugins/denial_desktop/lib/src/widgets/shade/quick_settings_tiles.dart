@@ -1282,7 +1282,7 @@ class _TileDetailsButtonState extends State<_TileDetailsButton> {
 
 /// Compact shade actions. Application-count prose belongs in the overview,
 /// not in quick settings.
-class ShadeActions extends StatelessWidget {
+class ShadeActions extends StatefulWidget {
   const ShadeActions({
     super.key,
     required this.onOpenSettings,
@@ -1299,53 +1299,169 @@ class ShadeActions extends StatelessWidget {
   final bool editing;
 
   @override
+  State<ShadeActions> createState() => _ShadeActionsState();
+}
+
+class _ShadeActionsState extends State<ShadeActions>
+    with SingleTickerProviderStateMixin {
+  static const Duration _transitionDuration = Duration(milliseconds: 340);
+  static const double _exitScale = 0.72;
+
+  late final AnimationController _controller = AnimationController(
+    vsync: this,
+    duration: _transitionDuration,
+    value: widget.editing ? 1.0 : 0.0,
+  );
+
+  @override
+  void didUpdateWidget(covariant ShadeActions oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.editing != widget.editing) {
+      if (MediaQuery.disableAnimationsOf(context)) {
+        _controller.value = widget.editing ? 1.0 : 0.0;
+      } else if (widget.editing) {
+        _controller.forward();
+      } else {
+        _controller.reverse();
+      }
+    }
+  }
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  /// Shapes a button's opacity and scale for [raw] in `0..1` (0 hidden, 1 shown).
+  (double opacity, double scale) _shape(double raw, {required bool entering}) {
+    if (raw <= 0.0) return (0.0, _exitScale);
+    if (raw >= 1.0) return (1.0, 1.0);
+    if (entering) {
+      final opacity = Curves.easeOutCubic.transform(raw);
+      final scale =
+          _exitScale + (1.0 - _exitScale) * Curves.easeOutBack.transform(raw);
+      return (opacity, scale);
+    }
+    final exit = Curves.easeInCubic.transform(1.0 - raw);
+    return (1.0 - exit, 1.0 - (1.0 - _exitScale) * exit);
+  }
+
+  Widget _animatedButton({
+    required double raw,
+    required bool entering,
+    required bool interactive,
+    required Widget child,
+  }) {
+    if (raw <= 0.0) {
+      return const SizedBox.square(dimension: 36);
+    }
+    final (opacity, scale) = _shape(raw, entering: entering);
+    Widget built = child;
+    if (scale != 1.0) {
+      built = Transform.scale(scale: scale, child: built);
+    }
+    if (opacity < 1.0) {
+      built = Opacity(opacity: opacity.clamp(0.0, 1.0), child: built);
+    }
+    if (!interactive) {
+      built = IgnorePointer(child: ExcludeSemantics(child: built));
+    }
+    return built;
+  }
+
+  @override
   Widget build(BuildContext context) {
-    final duration = MediaQuery.disableAnimationsOf(context)
-        ? Duration.zero
-        : Motion.cardSettle;
-    return AnimatedSwitcher(
-      duration: duration,
-      switchInCurve: Curves.easeOutCubic,
-      switchOutCurve: Curves.easeInCubic,
-      child: editing
-          ? _RoundButton(
-              key: const ValueKey('shade-actions-save'),
-              label: context.l10n.lockEditorDone,
-              icon: Icons.check_rounded,
-              primary: true,
-              onPressed: onSave,
-            )
-          : Row(
-              key: const ValueKey('shade-actions-normal'),
-              mainAxisSize: MainAxisSize.min,
-              mainAxisAlignment: MainAxisAlignment.end,
-              children: [
-                _RoundButton(
-                  label: context.l10n.settingsShortcutActionOpenSettings,
-                  icon: Icons.settings_rounded,
-                  onPressed: onOpenSettings,
+    final l10n = context.l10n;
+    final settingsButton = _RoundButton(
+      label: l10n.settingsShortcutActionOpenSettings,
+      icon: Icons.settings_rounded,
+      onPressed: widget.onOpenSettings,
+    );
+    final editButton = _RoundButton(
+      label: l10n.settingsShortcutInputCategoryEditing,
+      icon: Icons.edit_rounded,
+      onPressed: widget.onEdit,
+    );
+    final powerButton = _RoundButton(
+      label: l10n.desktopOpenPowerControls,
+      icon: Icons.power_settings_new_rounded,
+      onPressed: widget.onOpenPower,
+    );
+    final saveButton = _RoundButton(
+      label: l10n.lockEditorDone,
+      icon: Icons.check_rounded,
+      primary: true,
+      onPressed: widget.onSave,
+    );
+
+    return AnimatedBuilder(
+      animation: _controller,
+      builder: (context, _) {
+        final t = _controller.value;
+        final toEdit =
+            _controller.status == AnimationStatus.forward ||
+            _controller.status == AnimationStatus.completed;
+        // Normal buttons cascade out over 0.00..0.44; the save button blooms
+        // in after they are gone over 0.52..1.00 (and symmetrically on exit).
+        final settingsRaw = (1.0 - t / 0.34).clamp(0.0, 1.0);
+        final editRaw = (1.0 - (t - 0.05) / 0.34).clamp(0.0, 1.0);
+        final powerRaw = (1.0 - (t - 0.10) / 0.34).clamp(0.0, 1.0);
+        final saveRaw = ((t - 0.52) / 0.48).clamp(0.0, 1.0);
+
+        final normalInteractive = !widget.editing && t < 0.05;
+        final saveInteractive = widget.editing && t > 0.95;
+
+        return SizedBox(
+          width: 36 * 3 + 12 * 2,
+          height: 36,
+          child: Stack(
+            alignment: AlignmentDirectional.centerEnd,
+            clipBehavior: Clip.none,
+            children: [
+              Row(
+                mainAxisSize: MainAxisSize.min,
+                mainAxisAlignment: MainAxisAlignment.end,
+                children: [
+                  _animatedButton(
+                    raw: settingsRaw,
+                    entering: !toEdit,
+                    interactive: normalInteractive,
+                    child: settingsButton,
+                  ),
+                  const SizedBox(width: 12),
+                  _animatedButton(
+                    raw: editRaw,
+                    entering: !toEdit,
+                    interactive: normalInteractive,
+                    child: editButton,
+                  ),
+                  const SizedBox(width: 12),
+                  _animatedButton(
+                    raw: powerRaw,
+                    entering: !toEdit,
+                    interactive: normalInteractive,
+                    child: powerButton,
+                  ),
+                ],
+              ),
+              if (saveRaw > 0.0)
+                _animatedButton(
+                  raw: saveRaw,
+                  entering: toEdit,
+                  interactive: saveInteractive,
+                  child: saveButton,
                 ),
-                const SizedBox(width: 12),
-                _RoundButton(
-                  label: context.l10n.settingsShortcutInputCategoryEditing,
-                  icon: Icons.edit_rounded,
-                  onPressed: onEdit,
-                ),
-                const SizedBox(width: 12),
-                _RoundButton(
-                  label: context.l10n.desktopOpenPowerControls,
-                  icon: Icons.power_settings_new_rounded,
-                  onPressed: onOpenPower,
-                ),
-              ],
-            ),
+            ],
+          ),
+        );
+      },
     );
   }
 }
 
 class _RoundButton extends StatefulWidget {
   const _RoundButton({
-    super.key,
     required this.label,
     required this.icon,
     this.primary = false,
