@@ -552,6 +552,18 @@ and restarts the shell; the compositor then runs the `denial_desktop.colorTuning
 plugin action once the new shell publishes it. `color.tune.open` runs that
 action now.
 
+`color.outputs.get` says where each output does the desktop look, as its
+pools were last built: `{"outputs":[{"output":"DSI-1","display":"…","look":"gpu",
+"grade":"gpu","reason":"no_color_pipeline","shows_look":true}]}`. `look` is
+where a base look or vibrance is done, `grade` where a grade without them is:
+`display` (the display engine applies it, at no rendering cost), `gpu` (the
+GPU copies the whole scene through it on every frame shown) or `unavailable`
+(the output cannot show it). `reason` says why it is not `display`:
+`no_color_pipeline`, `refused` (the driver refused the plane's table this
+session), `hdr`, `offscreen_blit` or `gpu_transfer` (the scene reaches the
+output through another GPU). `shows_look` is whether a desktop look shows on
+it now.
+
 Every color change is saved in the `color` section of the settings document
 and applies again at the next start.
 

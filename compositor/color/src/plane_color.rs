@@ -112,6 +112,14 @@ pub fn reset_planes(drm: &impl ControlDevice) {
     }
 }
 
+/// Whether the driver refused `plane`'s table this session.
+pub fn refused(plane: plane::Handle) -> bool {
+    REFUSED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .contains(&plane)
+}
+
 /// Whether a desktop look can appear without new pools.
 pub fn look_ready() -> bool {
     LOOK_READY.load(Ordering::Acquire)
@@ -157,11 +165,7 @@ impl PlaneColor {
         plane: plane::Handle,
         gamut: Option<[f32; 9]>,
     ) -> Result<Option<Self>, Box<dyn Error>> {
-        let refused = REFUSED
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .contains(&plane);
-        if !ENABLED.load(Ordering::Acquire) || refused {
+        if !ENABLED.load(Ordering::Acquire) || refused(plane) {
             return Ok(None);
         }
         let Some((_, pipeline_property, _)) = properties(drm, plane)?

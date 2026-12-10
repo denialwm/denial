@@ -1352,6 +1352,7 @@ impl OutputSwapchains {
                 name: scanout.output.name.clone(),
                 identity: display_color.identity.clone(),
                 profile: display_color.profile.clone(),
+                look: denial_color::output_color::LookPlacement::Unavailable,
             });
             let desktop_look = denial_color::output_color::desktop_lut().is_some();
             let mut hdr = display_color
@@ -1579,6 +1580,26 @@ impl OutputSwapchains {
                 .ok_or("physical output backing aggregate overflow")?;
             if allocated_bytes > MAX_SCANOUT_POOL_BYTES {
                 return Err(format!("physical source/bridge/scanout backings reserve {allocated_bytes} bytes, above {MAX_SCANOUT_POOL_BYTES}").into());
+            }
+            // Where a look shows on this output, for Settings to tell.
+            if let Some(display) = displays.last_mut() {
+                use denial_color::output_color::{GpuLookReason, LookPlacement};
+                display.look = if buffers.iter().any(|buffer| buffer.scene_transfer.is_some()) {
+                    LookPlacement::Unavailable
+                } else if plane_color
+                    .as_ref()
+                    .is_some_and(denial_color::plane_color::PlaneColor::shows)
+                {
+                    LookPlacement::Display
+                } else if offscreen_blit {
+                    LookPlacement::Gpu(GpuLookReason::OffscreenBlit)
+                } else if hdr.is_some() || plane_color.is_some() {
+                    LookPlacement::Gpu(GpuLookReason::Hdr)
+                } else if denial_color::plane_color::refused(scanout.surface.plane()) {
+                    LookPlacement::Gpu(GpuLookReason::Refused)
+                } else {
+                    LookPlacement::Gpu(GpuLookReason::NoColorPipeline)
+                };
             }
             outputs.push(OutputSwapchain {
                 output_id: plan.output_id,

@@ -538,6 +538,54 @@ pub struct ProfiledDisplay {
     pub name: String,
     pub identity: Option<String>,
     pub profile: Option<Arc<DisplayProfile>>,
+    /// Where the desktop look is done on this output.
+    pub look: LookPlacement,
+}
+
+/// Where an output's desktop look and grade are done.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LookPlacement {
+    /// The display engine applies it: no copy, no GPU work.
+    Display,
+    /// The GPU copies the whole scene through it on every frame shown.
+    Gpu(GpuLookReason),
+    /// The output cannot show it (`GpuLookReason::GpuTransfer`).
+    #[default]
+    Unavailable,
+}
+
+/// Why an output's look takes the GPU copy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GpuLookReason {
+    /// Its primary plane has no color pipeline with a 3D LUT.
+    NoColorPipeline,
+    /// The driver refused the plane's table this session.
+    Refused,
+    /// It shows HDR, which the copy encodes.
+    Hdr,
+    /// `--flutter-offscreen-blit` copies every output.
+    OffscreenBlit,
+}
+
+impl LookPlacement {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Display => "display",
+            Self::Gpu(_) => "gpu",
+            Self::Unavailable => "unavailable",
+        }
+    }
+
+    pub fn reason(self) -> Option<&'static str> {
+        match self {
+            Self::Display => None,
+            Self::Gpu(GpuLookReason::NoColorPipeline) => Some("no_color_pipeline"),
+            Self::Gpu(GpuLookReason::Refused) => Some("refused"),
+            Self::Gpu(GpuLookReason::Hdr) => Some("hdr"),
+            Self::Gpu(GpuLookReason::OffscreenBlit) => Some("offscreen_blit"),
+            Self::Unavailable => Some("gpu_transfer"),
+        }
+    }
 }
 
 static DISPLAYS: Mutex<Vec<ProfiledDisplay>> = Mutex::new(Vec::new());
@@ -892,6 +940,7 @@ mod tests {
             name: "DP-9".into(),
             identity: Some("AOC/2770".into()),
             profile: Some(Arc::clone(&profile)),
+            look: LookPlacement::Display,
         }]);
         assert!(calibration(output).is_some_and(|found| Arc::ptr_eq(&found, &profile)));
         assert!(calibration(OutputId(92)).is_none());

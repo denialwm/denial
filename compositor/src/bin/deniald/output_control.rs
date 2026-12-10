@@ -916,6 +916,28 @@ fn icc_state() -> Value {
     json!({"outputs": outputs})
 }
 
+/// Where each output does the desktop look, as its pools were last built.
+fn color_outputs_state() -> Value {
+    let look = super::output_color::desktop_lut().is_some();
+    let outputs = super::output_color::displays()
+        .into_iter()
+        .map(|display| {
+            let placement = display.look;
+            let shows = look && placement != super::output_color::LookPlacement::Unavailable;
+            json!({
+                "output": display.name,
+                "display": display.identity,
+                "look": placement.name(),
+                // A grade without a base look or vibrance; today the same.
+                "grade": placement.name(),
+                "reason": placement.reason(),
+                "shows_look": shows,
+            })
+        })
+        .collect::<Vec<_>>();
+    json!({"outputs": outputs})
+}
+
 fn change_icc(
     params: IccParams,
     events: &SyncSender<ControlEvent>,
@@ -1850,6 +1872,7 @@ fn handle_connection(
         "color.lut.get" => success_response(request.id, desktop_lut_state()),
         "color.hdr.get" => success_response(request.id, hdr_state()),
         "color.icc.get" => success_response(request.id, icc_state()),
+        "color.outputs.get" => success_response(request.id, color_outputs_state()),
         "color.icc.set" => match serde_json::from_value::<IccParams>(request.params) {
             Ok(params) => match change_icc(params, events) {
                 Ok(state) => success_response(request.id, state),
