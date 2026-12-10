@@ -147,7 +147,7 @@ class _UserVerificationSheetState extends ConsumerState<UserVerificationSheet>
       });
     }
     if (_usePassword) {
-      ref.read(hapticsServiceProvider).pulse();
+      ref.read(hapticsServiceProvider).heavyClick();
       return;
     }
     _rejectPin(
@@ -194,7 +194,7 @@ class _UserVerificationSheetState extends ConsumerState<UserVerificationSheet>
         _digits.length >= request.pinLength) {
       return;
     }
-    ref.read(hapticsServiceProvider).pulse();
+    ref.read(hapticsServiceProvider).tick();
     setState(() {
       _digits.add(0x30 + digit);
       _filled = _digits.length;
@@ -208,7 +208,7 @@ class _UserVerificationSheetState extends ConsumerState<UserVerificationSheet>
 
   void _delete() {
     if (!_acceptsInput || _digits.isEmpty) return;
-    ref.read(hapticsServiceProvider).pulse();
+    ref.read(hapticsServiceProvider).tick();
     setState(() {
       _digits.last = 0;
       _digits.removeLast();
@@ -218,7 +218,7 @@ class _UserVerificationSheetState extends ConsumerState<UserVerificationSheet>
 
   void _clear() {
     if (!_acceptsInput || _digits.isEmpty) return;
-    ref.read(hapticsServiceProvider).pulse();
+    ref.read(hapticsServiceProvider).tick();
     setState(() {
       _scrub();
       _filled = 0;

@@ -1,8 +1,10 @@
 import 'dart:math' as math;
 
-import 'package:flutter/services.dart';
 import 'package:denial_flutter_sdk/shell_theme.dart' show liquidMotionReducedOf;
 import 'package:flutter/widgets.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:denial_flutter_sdk/system_services.dart'
+    show hapticsServiceProvider;
 
 import '../widgets/liquid/liquid.dart';
 import 'color_grade.dart';
@@ -83,7 +85,7 @@ class _LiquidColorWheelState extends State<LiquidColorWheel>
     final distance = wanted.distance;
     final inside = distance > 1 ? wanted / distance : wanted;
     final pull = math.max(0.0, distance - 1) * _radius * 2;
-    if (pull > 0 && _motion.pull == 0) HapticFeedback.selectionClick();
+    if (pull > 0 && _motion.pull == 0) _tick(context);
     _motion.follow(inside, wanted, pull, event.timeStamp, _reduceMotion);
     final next = _snap(inside);
     if (next != _puck) {
@@ -449,3 +451,9 @@ class _WheelPainter extends CustomPainter {
       oldDelegate.ink != ink ||
       oldDelegate.rim != rim;
 }
+
+/// A detent: the rim or the end of the track reached.
+void _tick(BuildContext context) => ProviderScope.containerOf(
+  context,
+  listen: false,
+).read(hapticsServiceProvider).tick();

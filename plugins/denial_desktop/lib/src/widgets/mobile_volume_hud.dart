@@ -142,7 +142,7 @@ class _MobileVolumeHudState extends ConsumerState<MobileVolumeHud>
     final level = raw.clamp(0.0, 1.0).toDouble();
     _motion.follow(raw < 0 || raw > 1 ? raw : _snap(level));
     final atLimit = raw <= 0 || raw >= 1;
-    if (atLimit && !_atLimit) ref.read(hapticsServiceProvider).pulse();
+    if (atLimit && !_atLimit) ref.read(hapticsServiceProvider).tick();
     _atLimit = atLimit;
     _setLevel(level, commit: false);
   }

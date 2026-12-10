@@ -141,7 +141,7 @@ class _LockScreenEditorLayerState extends ConsumerState<LockScreenEditorLayer> {
     );
     _dragCenter = held.clock.center;
     final snapped = (_dragCenter.dx - area.center.dx).abs() < _snapDistance;
-    if (snapped && !_snapped) ref.read(hapticsServiceProvider).pulse();
+    if (snapped && !_snapped) ref.read(hapticsServiceProvider).tick();
     final (x, y) = held.clockFractions(size);
     setState(() {
       _snapped = snapped;

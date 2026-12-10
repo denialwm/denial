@@ -375,7 +375,7 @@ class _DesktopShellState extends ConsumerState<DesktopShell> {
         _cancelWindowSwitcher();
         return;
       }
-      ref.read(hapticsServiceProvider).pulse();
+      ref.read(hapticsServiceProvider).tick();
       return;
     }
 
@@ -441,7 +441,7 @@ class _DesktopShellState extends ConsumerState<DesktopShell> {
     if (next == null) {
       return;
     }
-    ref.read(hapticsServiceProvider).pulse();
+    ref.read(hapticsServiceProvider).tick();
 
     if (previous?.sessionId == next.sessionId) {
       return;
@@ -572,7 +572,7 @@ class _DesktopShellState extends ConsumerState<DesktopShell> {
         .read(desktopWorkspaceProvider.notifier)
         .moveOverviewSelection(direction);
     if (moved) {
-      ref.read(hapticsServiceProvider).pulse();
+      ref.read(hapticsServiceProvider).tick();
     }
   }
 

@@ -144,7 +144,7 @@ class _QuickSettingsTilesState extends ConsumerState<QuickSettingsTiles>
     final local = box.globalToLocal(details.globalPosition);
     for (final tile in _placed) {
       if (tile.box.contains(local.dx, local.dy)) {
-        ref.read(hapticsServiceProvider).pulse();
+        ref.read(hapticsServiceProvider).heavyClick();
         setState(() {
           _dragId = tile.id;
           _dragSpan = tile.span;

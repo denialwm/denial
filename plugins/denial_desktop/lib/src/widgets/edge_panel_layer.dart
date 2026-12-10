@@ -735,7 +735,7 @@ class _EdgePanelContent extends ConsumerWidget {
                     onNextLayout: osk.canCyclePredictionLanguage
                         ? settingsController.cycleOskPredictionLanguage
                         : null,
-                    onKeyDown: vibrate ? haptics.pulse : null,
+                    onKeyDown: vibrate ? haptics.tick : null,
                     autocorrect: osk.autocorrect,
                     showKeyPopup: osk.keyPopup,
                     onKey: (intent) => _sendOskIntent(bridge, intent),

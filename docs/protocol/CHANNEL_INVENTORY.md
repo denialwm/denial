@@ -10,7 +10,7 @@ Flutter channels are outside this inventory.
 | `denial/input_deck` | Dart → native | UTF-8 JSON, at most 1 KiB | Embedded-shell input display selection, raw evdev keys, relative motion, buttons, finger axes and touch-cancellation acknowledgements |
 | `denial/input_deck_state` | Native → Dart | UTF-8 JSON | Mapped touch outputs, availability, active reservation and current XKB key legends |
 | `denial/weather_state` | Native → Dart | UTF-8 JSON | Validated weather snapshot from the optional session D-Bus provider `org.denialwm.Weather1` (`weather-v1.md`) |
-| `denial/haptics` | Dart → native | 1 byte | Prewarm or tap through the optional hapticd system D-Bus service |
+| `denial/haptics` | Dart → native | 1 byte | Prewarm, click, tick or heavy click through the optional hapticd system D-Bus service |
 | `denial/audio` | Dart → native | bounded fixed packet | Read/set default output, enumerate/control application streams, or set active call playback (opcode 6 and a little-endian uint32 step) |
 | `denial/audio_state` | Native → Dart | 8 bytes | Media level, request serial, mute, limit reached and hardware key flag |
 | `denial/call_volume_state` | Native → Dart | 3 little-endian uint32 values | Previous, applied and maximum hardware call volume steps for the on-screen slider |
@@ -43,7 +43,7 @@ the settings file.
 
 ## Haptic feedback
 
-The `denial/haptics` byte is `0` to prewarm or `1` for a keyboard tap.
+The `denial/haptics` byte is `0` to prewarm, `1` for a click (a press or a confirm), `2` for a tick (keys, detents, limits) or `3` for a heavy click (a long press taking hold, a rejected PIN). Each plays hapticd's stored effect of that name (`click`, `tick`, `heavy-click`) where the actuator has one, asked for again on each prewarm, and otherwise the same short tap pattern.
 Native uses a persistent system D-Bus connection to `org.hapticd`, object
 `/org/hapticd/Haptics`, interface `org.hapticd.Haptics1`. Install and configure
 hapticd separately; its default actuator handles 15 ms taps at 30% intensity.

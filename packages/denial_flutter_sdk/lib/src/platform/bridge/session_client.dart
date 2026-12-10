@@ -29,12 +29,15 @@ final class BridgeSessionClient {
   static final Uint8List _hapticPrewarmPayload = Uint8List.fromList(const <int>[
     0,
   ]);
-  static final Uint8List _hapticTapPayload = Uint8List.fromList(const <int>[1]);
   static final ByteData _hapticPrewarmData = ByteData.sublistView(
     _hapticPrewarmPayload,
   );
-  static final ByteData _hapticTapData = ByteData.sublistView(
-    _hapticTapPayload,
+  // Click (the original tap), tick and heavy click, by their byte.
+  static final List<ByteData> _hapticData = List<ByteData>.unmodifiable(
+    List<ByteData>.generate(
+      4,
+      (code) => ByteData.sublistView(Uint8List.fromList(<int>[code])),
+    ),
   );
   static const int _launchApplicationCommand = 0;
   static const int _launchDesktopApplicationCommand = 1;
@@ -463,8 +466,12 @@ final class BridgeSessionClient {
     _context.platform.send(_hapticsChannel, _hapticPrewarmData);
   }
 
-  void sendHapticTap() {
-    _context.platform.send(_hapticsChannel, _hapticTapData);
+  void sendHapticTap() => sendHaptic(1);
+
+  /// [code]: 1 click, 2 tick, 3 heavy click.
+  void sendHaptic(int code) {
+    if (code < 1 || code >= _hapticData.length) return;
+    _context.platform.send(_hapticsChannel, _hapticData[code]);
   }
 
   Stream<DenialUiDevelopmentState> get uiDevelopmentStates =>

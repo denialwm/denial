@@ -321,7 +321,7 @@ class _HomeSurfaceState extends ConsumerState<HomeSurface>
   void _openEditor() {
     _backgroundHold = null;
     if (!mounted || grid == null || _geometry == null) return;
-    ref.read(hapticsServiceProvider).pulse();
+    ref.read(hapticsServiceProvider).heavyClick();
     _taps.reset();
     setState(() => _editing = true);
   }

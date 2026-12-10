@@ -765,6 +765,9 @@ class DenialBridge {
 
   void sendHapticTap() => _session.sendHapticTap();
 
+  /// [code]: 1 click, 2 tick, 3 heavy click.
+  void sendHaptic(int code) => _session.sendHaptic(code);
+
   Future<double?> readAudioLevel() => _audio.readAudioLevel();
 
   void setCallVolume(int step) => _audio.setCallVolume(step);

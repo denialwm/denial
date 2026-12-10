@@ -105,7 +105,7 @@ class _MobileLockPinStageState extends ConsumerState<_MobileLockPinStage>
     if (!_acceptsInput(state) || _digits.length >= state.pinLength) {
       return;
     }
-    ref.read(hapticsServiceProvider).pulse();
+    ref.read(hapticsServiceProvider).tick();
     setState(() {
       _digits.add(0x30 + digit);
       _filled = _digits.length;
@@ -124,7 +124,7 @@ class _MobileLockPinStageState extends ConsumerState<_MobileLockPinStage>
     if (_submitted || _digits.isEmpty || _shake.isAnimating) {
       return;
     }
-    ref.read(hapticsServiceProvider).pulse();
+    ref.read(hapticsServiceProvider).tick();
     setState(() {
       _digits.last = 0;
       _digits.removeLast();
@@ -136,7 +136,7 @@ class _MobileLockPinStageState extends ConsumerState<_MobileLockPinStage>
     if (_submitted || _digits.isEmpty || _shake.isAnimating) {
       return;
     }
-    ref.read(hapticsServiceProvider).pulse();
+    ref.read(hapticsServiceProvider).tick();
     setState(() {
       _scrub();
       _filled = 0;
@@ -373,7 +373,7 @@ class _MobileSimPinStageState extends ConsumerState<_MobileSimPinStage>
     if (!_acceptsInput(_sim) || _digits.length >= _maxLength) {
       return;
     }
-    ref.read(hapticsServiceProvider).pulse();
+    ref.read(hapticsServiceProvider).tick();
     setState(() {
       _digits.add(0x30 + digit);
       _filled = _digits.length;
@@ -385,7 +385,7 @@ class _MobileSimPinStageState extends ConsumerState<_MobileSimPinStage>
     if (_busy || _digits.isEmpty || _shake.isAnimating) {
       return;
     }
-    ref.read(hapticsServiceProvider).pulse();
+    ref.read(hapticsServiceProvider).tick();
     setState(() {
       _digits.last = 0;
       _digits.removeLast();
@@ -397,7 +397,7 @@ class _MobileSimPinStageState extends ConsumerState<_MobileSimPinStage>
     if (_busy || _digits.isEmpty || _shake.isAnimating) {
       return;
     }
-    ref.read(hapticsServiceProvider).pulse();
+    ref.read(hapticsServiceProvider).tick();
     setState(() {
       _scrub();
       _filled = 0;
@@ -525,8 +525,8 @@ void _rejectPin({
   required AnimationController shake,
   required VoidCallback settle,
 }) {
-  haptics.pulse();
-  Future<void>.delayed(const Duration(milliseconds: 110), haptics.pulse);
+  haptics.heavyClick();
+  Future<void>.delayed(const Duration(milliseconds: 110), haptics.heavyClick);
   if (MediaQuery.disableAnimationsOf(context)) {
     settle();
   } else {
