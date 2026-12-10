@@ -205,10 +205,18 @@ class _LockScreenEditorLayerState extends ConsumerState<LockScreenEditorLayer> {
     LockClockStyle clockStyle,
   ) {
     final l10n = context.l10n;
+    final temperatureUnit = ref.watch(
+      shellSettingsProvider.select(
+        (settings) => settings.localization.temperatureUnit,
+      ),
+    );
     final clock = HomeClockInfo.fromShell(
       now: ref.watch(clockProvider).value ?? DateTime.now(),
       locale: ref.watch(clockLocaleProvider),
       power: ref.watch(effectivePowerStatusProvider),
+      weather:
+          ref.watch(weatherProvider).value ?? ShellWeatherSnapshot.unavailable,
+      temperatureUnit: temperatureUnit,
     );
     final showStatus = ref.watch(
       shellSettingsProvider.select(

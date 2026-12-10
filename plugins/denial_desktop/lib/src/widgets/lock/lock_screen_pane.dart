@@ -809,12 +809,15 @@ class _LiveLockClockBlock extends ConsumerWidget {
     final needsClock =
         parts.contains(HomeClockPart.time) ||
         parts.contains(HomeClockPart.date);
-    // Keep the status row's layout height identical across the separate
-    // time, date and status layers so none of them shift relative to another.
+    // Keep the status and weather rows' layout size identical across the
+    // separate time, date and status layers so none of them shift relative to
+    // another.
     final needsStatus =
         showSystemStatus &&
         (parts.contains(HomeClockPart.status) ||
             style != LockClockStyle.classic);
+    final needsWeather =
+        style != LockClockStyle.classic && style != LockClockStyle.stacked;
     final now = needsClock
         ? (ref.watch(clockProvider).value ?? DateTime.now())
         : _unusedTime;
@@ -824,8 +827,24 @@ class _LiveLockClockBlock extends ConsumerWidget {
             effectivePowerStatusProvider.select(HomePowerStatus.fromShell),
           )
         : HomePowerStatus.unknown;
+    final weather = needsWeather
+        ? HomeWeatherInfo.fromShell(
+            ref.watch(weatherProvider).value ??
+                ShellWeatherSnapshot.unavailable,
+            unit: ref.watch(
+              shellSettingsProvider.select(
+                (settings) => settings.localization.temperatureUnit,
+              ),
+            ),
+          )
+        : HomeWeatherInfo.unavailable;
     return _LockClockBlock(
-      clock: HomeClockInfo(now: now, locale: locale, power: power),
+      clock: HomeClockInfo(
+        now: now,
+        locale: locale,
+        power: power,
+        weather: weather,
+      ),
       desktop: desktop,
       style: style,
       scale: scale,
