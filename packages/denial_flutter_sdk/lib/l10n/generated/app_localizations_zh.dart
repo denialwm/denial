@@ -4851,6 +4851,9 @@ class AppLocalizationsZh extends AppLocalizations {
   String get inputDeckRightClick => '右键单击';
 
   @override
+  String get lockPinAfterRestart => '重启后需输入 PIN 码';
+
+  @override
   String get lockEnterPin => '输入 PIN 码';
 
   @override

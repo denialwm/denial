@@ -590,3 +590,65 @@ fn the_pin_check_confirms_only_the_pin() {
     }
     remove_pin_store(&store);
 }
+
+#[test]
+fn fingerprints_wait_for_the_first_typed_unlock_after_a_locked_start() {
+    let controller = AuthenticationController::with_backend(
+        Box::new(FakeBackend {
+            result: BackendResult::Success,
+            calls: Arc::new(AtomicUsize::new(0)),
+        }),
+        None,
+        true,
+    )
+    .unwrap();
+    {
+        let mut state = lock_unpoisoned(&controller.shared.state);
+        state.fingerprint_enabled = true;
+        state.pin_length = 4;
+        assert!(!state.fingerprint_allowed());
+        assert!(state.fingerprint_after_typed());
+        let event = credential_event(&controller.shared, &state);
+        assert!(event.message.contains("fingerprint_after_typed"));
+    }
+    controller.begin(true);
+    let prompt = wait_for_event(&controller, |event| {
+        matches!(event.kind, AuthenticationEventKind::Prompt { .. })
+    });
+    let AuthenticationEventKind::Prompt { sequence, .. } = prompt.kind else {
+        unreachable!();
+    };
+    assert!(controller.respond(
+        prompt.state.attempt_id,
+        sequence,
+        SecureString::new(b"correct horse")
+    ));
+    wait_for_event(&controller, |event| {
+        matches!(
+            event.kind,
+            AuthenticationEventKind::Result { success: true, .. }
+        )
+    });
+    let mut state = lock_unpoisoned(&controller.shared.state);
+    // The unlock re-read the PIN record, which this test has none of.
+    state.pin_length = 4;
+    assert!(state.fingerprint_allowed());
+    assert!(!state.fingerprint_after_typed());
+}
+
+#[test]
+fn a_session_started_unlocked_allows_fingerprints_at_once() {
+    let controller = AuthenticationController::with_backend(
+        Box::new(FakeBackend {
+            result: BackendResult::Success,
+            calls: Arc::new(AtomicUsize::new(0)),
+        }),
+        None,
+        false,
+    )
+    .unwrap();
+    let mut state = lock_unpoisoned(&controller.shared.state);
+    state.fingerprint_enabled = true;
+    state.pin_length = 4;
+    assert!(state.fingerprint_allowed());
+}

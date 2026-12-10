@@ -918,12 +918,23 @@ struct AuthenticationState {
     /// PIN record, a swipe unlocks.
     account_credential: lock_capability::Capability,
     automatic_lock_warning_shown: bool,
+    /// A PIN or password has unlocked since deniald started, or it started
+    /// unlocked after a login. Until then fingerprints stay off, as phones
+    /// ask for the PIN after a restart: a fingerprint cannot unlock the
+    /// keyring a typed credential does.
+    typed_since_start: bool,
 }
 
 impl AuthenticationState {
-    /// Fingerprints unlock only behind a PIN: the switch alone is not enough.
+    /// Fingerprints unlock only behind a PIN, the switch alone is not
+    /// enough, and only once a PIN or password unlocked since the start.
     fn fingerprint_allowed(&self) -> bool {
-        self.fingerprint_enabled && self.pin_length > 0
+        self.fingerprint_enabled && self.pin_length > 0 && self.typed_since_start
+    }
+
+    /// Fingerprint unlock is on but waits for the first typed unlock.
+    fn fingerprint_after_typed(&self) -> bool {
+        self.fingerprint_enabled && self.pin_length > 0 && !self.typed_since_start
     }
 }
 
@@ -1088,6 +1099,7 @@ impl AuthenticationController {
                 unavailable_reason,
                 account_credential: lock_capability::Capability::Unknown,
                 automatic_lock_warning_shown: false,
+                typed_since_start: !start_locked,
             }),
             condition: Condvar::new(),
             events: Mutex::new(VecDeque::with_capacity(16)),
@@ -1599,6 +1611,10 @@ fn run_authentication_worker(
             state.prompt = None;
             state.response = None;
 
+            let first_typed = success && !state.typed_since_start;
+            if success {
+                state.typed_since_start = true;
+            }
             let message = if success {
                 shared.locked.store(false, Ordering::Release);
                 state.lock_epoch = state.lock_epoch.wrapping_add(1);
@@ -1630,6 +1646,9 @@ fn run_authentication_worker(
                 state: snapshot_locked(shared, &state, Instant::now()),
                 message: String::new(),
             });
+            if first_typed {
+                shared.push_event(credential_event(shared, &state));
+            }
         }
     }
 }
@@ -1675,7 +1694,8 @@ fn load_pin(
 }
 
 /// What can unlock besides the password: the PIN length as the argument, and
-/// fingerprint readiness with the sensor location as a JSON payload.
+/// fingerprint readiness with the sensor location as a JSON payload, or
+/// `fingerprint_after_typed` while fingerprints wait for a typed unlock.
 fn credential_event(
     shared: &SharedAuthentication,
     state: &AuthenticationState,
@@ -1699,6 +1719,9 @@ fn credential_event(
             }
         })
         .to_string()
+    } else if state.fingerprint_after_typed() {
+        // The lock screen says why the fingerprint waits.
+        serde_json::json!({ "fingerprint_after_typed": true }).to_string()
     } else {
         String::new()
     };

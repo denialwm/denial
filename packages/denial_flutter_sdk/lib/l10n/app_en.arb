@@ -6789,6 +6789,10 @@
   "@inputDeckRightClick": {
     "description": "Touch display keyboard and touchpad mode."
   },
+  "lockPinAfterRestart": "PIN required after restart",
+  "@lockPinAfterRestart": {
+    "description": "Hint under the lock screen PIN entry: fingerprint unlock waits for the first PIN or password after Denial starts."
+  },
   "lockEnterPin": "Enter PIN",
   "@lockEnterPin": {
     "description": "Title above the lock screen PIN entry."

@@ -5103,6 +5103,9 @@ class AppLocalizationsEn extends AppLocalizations {
   String get inputDeckRightClick => 'Right click';
 
   @override
+  String get lockPinAfterRestart => 'PIN required after restart';
+
+  @override
   String get lockEnterPin => 'Enter PIN';
 
   @override

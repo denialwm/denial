@@ -9082,6 +9082,12 @@ abstract class AppLocalizations {
   /// **'Right click'**
   String get inputDeckRightClick;
 
+  /// Hint under the lock screen PIN entry: fingerprint unlock waits for the first PIN or password after Denial starts.
+  ///
+  /// In en, this message translates to:
+  /// **'PIN required after restart'**
+  String get lockPinAfterRestart;
+
   /// Title above the lock screen PIN entry.
   ///
   /// In en, this message translates to:
