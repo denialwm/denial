@@ -541,15 +541,15 @@ editor sends false while a control moves and true on release.
 A grade runs in the order a display's CRTC color stages run: vibrance, then
 one 3×3 matrix on the encoded values (white balance, exposure, saturation),
 each channel clamped to 0..1, then one curve per channel (contrast, lift,
-gamma, gain). Only vibrance and a base look need a 3D table. An output that copies its scene for nothing else
-shows such a grade in its CRTC when the CRTC has the stages the grade uses:
-the matrix in the `CTM`, the curves in the `GAMMA_LUT` before a
-`wlr-gamma-control` ramp, the ICC calibration and the dimmer. A CRTC with a
-`CTM` alone (Snapdragon 8 Elite and newer in Linux 7.3) shows white balance,
-exposure and saturation. It then renders straight into scanout, and the CRTC grades the cursor
-and direct-scanout clients too. A grade with vibrance or a base look moves
-the output to the scene copy (rebuilding its pools), and so does a CRTC that
-refuses the grade.
+gamma, gain). Only vibrance and a base look need a 3D table. An output that
+copies its scene for nothing else shows such a grade in its CRTC when the
+CRTC has the stages the grade uses: the matrix in the `CTM`, the curves in
+the `GAMMA_LUT` before a `wlr-gamma-control` ramp, the ICC calibration and
+the dimmer. A CRTC with a `CTM` alone (Snapdragon 8 Elite and newer in Linux
+7.3) shows white balance, exposure and saturation. It then renders straight
+into scanout, and the CRTC grades the cursor and direct-scanout clients too.
+A grade with vibrance or a base look moves the output to the scene copy
+(rebuilding its pools), and so does a CRTC that refuses the grade.
 `color.grade.get` takes `{"app_id":…}` or `{}`, and both answer
 `{"app_id":null,"grade":{…},"base":"Warm"}`.
 
