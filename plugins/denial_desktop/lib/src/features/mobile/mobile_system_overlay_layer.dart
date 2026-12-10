@@ -12,6 +12,7 @@ import '../../state/phone_desk.dart';
 
 /// Denial's own overlay, such as the authentication prompt, above the
 /// phone's shell and apps and below its keyboard, over a dimmed screen.
+/// Never while the lock screen is up.
 ///
 /// It sits where `ReferenceShellMetrics.systemOverlayRect` says, between the
 /// status bar and the keyboard, and the input layout hands it the touches
@@ -27,8 +28,13 @@ class MobileSystemOverlayLayer extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
+    // Never over the lock screen or the ambient display that comes from it:
+    // the overlay waits, unseen, until the phone is unlocked. Its touches
+    // already go to the lock screen meanwhile.
     final overlay = ref.watch(
-      referenceShellProvider.select((state) => state.systemOverlay),
+      referenceShellProvider.select(
+        (state) => state.lockLayerVisible ? null : state.systemOverlay,
+      ),
     );
     final (edgePanelVisible, shortcuts) = ref.watch(
       referenceShellProvider.select(
