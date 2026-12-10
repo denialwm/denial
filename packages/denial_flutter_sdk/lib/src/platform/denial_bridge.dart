@@ -768,6 +768,9 @@ class DenialBridge {
   /// [code]: 1 click, 2 tick, 3 heavy click.
   void sendHaptic(int code) => _session.sendHaptic(code);
 
+  /// Percent of the calibrated feel, up to 200; zero turns vibration off.
+  void sendHapticStrength(int percent) => _session.sendHapticStrength(percent);
+
   Future<double?> readAudioLevel() => _audio.readAudioLevel();
 
   void setCallVolume(int step) => _audio.setCallVolume(step);

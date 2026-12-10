@@ -2,9 +2,21 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../platform/denial_bridge.dart';
 import '../platform/denial_bridge_provider.dart';
+import '../settings/settings_controller.dart';
 
 final hapticsServiceProvider = Provider<HapticsService>((ref) {
-  final service = HapticsService(ref.watch(denialBridgeProvider));
+  final bridge = ref.watch(denialBridgeProvider);
+  final service = HapticsService(bridge);
+  // deniald applies the user's choice to every vibration, its own included.
+  ref.listen<int>(
+    shellSettingsProvider.select(
+      (settings) => settings.sound.vibration
+          ? (settings.sound.vibrationStrength * 100).round()
+          : 0,
+    ),
+    (_, percent) => bridge.sendHapticStrength(percent),
+    fireImmediately: true,
+  );
   ref.onDispose(service.dispose);
   return service;
 });

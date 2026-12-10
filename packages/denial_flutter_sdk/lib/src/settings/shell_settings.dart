@@ -1122,21 +1122,44 @@ class ShellNotificationSettings {
   int get hashCode => Object.hash(doNotDisturb, lockPreview, wakeScreen);
 }
 
+const double vibrationStrengthMinimum = 0.25;
+const double vibrationStrengthMaximum = 2;
+const double vibrationStrengthDefault = 1;
+
 @immutable
 class ShellSoundSettings {
-  const ShellSoundSettings({this.keyboardVibration = true});
+  const ShellSoundSettings({
+    this.keyboardVibration = true,
+    this.vibration = true,
+    this.vibrationStrength = vibrationStrengthDefault,
+  });
 
   /// The on-screen keyboard's keys pulse the vibration motor.
   final bool keyboardVibration;
 
-  ShellSoundSettings copyWith({bool? keyboardVibration}) {
+  /// Denial vibrates at all: touches, keys, long presses and a rejected
+  /// fingerprint.
+  final bool vibration;
+
+  /// How strongly, as a share of the phone's calibrated feel.
+  final double vibrationStrength;
+
+  ShellSoundSettings copyWith({
+    bool? keyboardVibration,
+    bool? vibration,
+    double? vibrationStrength,
+  }) {
     return ShellSoundSettings(
       keyboardVibration: keyboardVibration ?? this.keyboardVibration,
+      vibration: vibration ?? this.vibration,
+      vibrationStrength: vibrationStrength ?? this.vibrationStrength,
     );
   }
 
   Map<String, Object> toJson() => <String, Object>{
     'keyboardVibration': keyboardVibration,
+    'vibration': vibration,
+    'vibrationStrength': vibrationStrength,
   };
 
   factory ShellSoundSettings.fromJson(Object? value) {
@@ -1146,17 +1169,29 @@ class ShellSoundSettings {
       keyboardVibration: json['keyboardVibration'] is bool
           ? json['keyboardVibration'] as bool
           : defaults.keyboardVibration,
+      vibration: json['vibration'] is bool
+          ? json['vibration'] as bool
+          : defaults.vibration,
+      vibrationStrength: _number(
+        json['vibrationStrength'],
+        defaults.vibrationStrength,
+        vibrationStrengthMinimum,
+        vibrationStrengthMaximum,
+      ),
     );
   }
 
   @override
   bool operator ==(Object other) {
     return other is ShellSoundSettings &&
-        other.keyboardVibration == keyboardVibration;
+        other.keyboardVibration == keyboardVibration &&
+        other.vibration == vibration &&
+        other.vibrationStrength == vibrationStrength;
   }
 
   @override
-  int get hashCode => keyboardVibration.hashCode;
+  int get hashCode =>
+      Object.hash(keyboardVibration, vibration, vibrationStrength);
 }
 
 @immutable

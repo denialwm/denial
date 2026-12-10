@@ -468,6 +468,15 @@ final class BridgeSessionClient {
 
   void sendHapticTap() => sendHaptic(1);
 
+  /// How strongly deniald vibrates, in percent of the calibrated feel
+  /// (up to 200); zero is off.
+  void sendHapticStrength(int percent) {
+    _context.platform.send(
+      _hapticsChannel,
+      ByteData.sublistView(Uint8List.fromList(<int>[4, percent.clamp(0, 200)])),
+    );
+  }
+
   /// [code]: 1 click, 2 tick, 3 heavy click.
   void sendHaptic(int code) {
     if (code < 1 || code >= _hapticData.length) return;
