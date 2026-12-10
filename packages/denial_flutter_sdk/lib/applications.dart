@@ -19,12 +19,15 @@ export 'src/launcher/controllers/home_grid_controller.dart'
         desktopAppsRepositoryProvider,
         homeClockProvider,
         homeGridControllerProvider,
-        homeLayoutRepositoryProvider;
+        homeLayoutRepositoryProvider,
+        weatherProvider;
 export 'src/launcher/controllers/home_grid_layout.dart' show HomeGridLayout;
 export 'src/launcher/launcher_providers.dart'
     show homeTitleProvider, runtimePathsProvider, screenPowerServiceProvider;
 export 'src/launcher/models/home_clock_info.dart'
-    show HomeClockInfo, HomePowerStatus, HomeThermalReading;
+    show HomeClockInfo, HomePowerStatus, HomeThermalReading, HomeWeatherInfo;
+export 'src/platform/bridge/weather_client.dart'
+    show ShellWeatherCondition, ShellWeatherSnapshot;
 export 'src/launcher/models/home_grid_item.dart'
     show HomeGridItem, HomeGridItemType, HomeLayoutSlot, HomeOrientation;
 export 'src/launcher/repositories/application_recents_repository.dart'

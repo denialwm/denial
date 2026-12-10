@@ -8,9 +8,6 @@ const double _editorialPrimaryAlpha = 0.72;
 /// degree symbol and location), matching the under-display fingerprint ring.
 const double lockClockSecondaryAlpha = 0.55;
 
-const String _placeholderWeather = '- °C';
-const String _placeholderLocation = 'Nowhere';
-
 ({String hours, String minutes, String? period}) _clockTimePieces(
   BuildContext context,
   DateTime now,
@@ -152,9 +149,16 @@ class _EditorialClockFace extends StatelessWidget {
                 children: [
                   Text('${now.day} $shortWeekday', style: glanceStyle),
                   SizedBox(width: smallSize * 0.50),
-                  _SunGlyph(size: smallSize * 1.12, color: crisp),
-                  SizedBox(width: smallSize * 0.50),
-                  Text(_placeholderWeather, style: glanceStyle),
+                  if (clock.weather.available) ...[
+                    _WeatherGlyph(
+                      condition: clock.weather.condition,
+                      isDay: clock.weather.isDay,
+                      size: smallSize * 1.12,
+                      color: crisp,
+                    ),
+                    SizedBox(width: smallSize * 0.50),
+                  ],
+                  Text(clock.weather.formattedTemperature, style: glanceStyle),
                 ],
               ),
             ],
@@ -240,7 +244,7 @@ class _EditorialClockFace extends StatelessWidget {
             crossAxisAlignment: CrossAxisAlignment.center,
             children: [
               Text(
-                '-',
+                clock.weather.temperatureDigits,
                 maxLines: 1,
                 softWrap: false,
                 style: displayStyle.copyWith(color: bright, height: 0.82),
@@ -255,7 +259,7 @@ class _EditorialClockFace extends StatelessWidget {
                     Padding(
                       padding: EdgeInsets.only(top: displaySize * 0.02),
                       child: Text(
-                        '°C',
+                        clock.weather.unitSymbol,
                         maxLines: 1,
                         softWrap: false,
                         style: displayStyle.copyWith(
@@ -271,13 +275,19 @@ class _EditorialClockFace extends StatelessWidget {
                         ),
                       ),
                     ),
-                    Padding(
-                      padding: EdgeInsets.only(
-                        left: displaySize * 0.10,
-                        bottom: displaySize * 0.02,
+                    if (clock.weather.available)
+                      Padding(
+                        padding: EdgeInsets.only(
+                          left: displaySize * 0.10,
+                          bottom: displaySize * 0.02,
+                        ),
+                        child: _WeatherGlyph(
+                          condition: clock.weather.condition,
+                          isDay: clock.weather.isDay,
+                          size: displaySize * 0.36,
+                          color: crisp,
+                        ),
                       ),
-                      child: _SunGlyph(size: displaySize * 0.36, color: crisp),
-                    ),
                   ],
                 ),
               ),
@@ -642,10 +652,19 @@ class _CompactClockFace extends StatelessWidget {
                 mainAxisSize: MainAxisSize.min,
                 crossAxisAlignment: CrossAxisAlignment.center,
                 children: [
-                  _SunGlyph(size: subSize * 1.1, color: semi),
-                  SizedBox(width: subSize * 0.45),
+                  if (clock.weather.available) ...[
+                    _WeatherGlyph(
+                      condition: clock.weather.condition,
+                      isDay: clock.weather.isDay,
+                      size: subSize * 1.1,
+                      color: semi,
+                    ),
+                    SizedBox(width: subSize * 0.45),
+                  ],
                   Text(
-                    '$_placeholderWeather  ·  $_placeholderLocation',
+                    clock.weather.available && clock.weather.location.isNotEmpty
+                        ? '${clock.weather.formattedTemperature}  ·  ${clock.weather.location}'
+                        : clock.weather.formattedTemperature,
                     maxLines: 1,
                     softWrap: false,
                     style: dateStyle.copyWith(fontSize: subSize),
@@ -837,10 +856,19 @@ class _MonoClockFace extends StatelessWidget {
                     softWrap: false,
                     style: metaStyle,
                   ),
-                  _SunGlyph(size: metaSize * 1.1, color: semi),
-                  SizedBox(width: metaSize * 0.4),
+                  if (clock.weather.available) ...[
+                    _WeatherGlyph(
+                      condition: clock.weather.condition,
+                      isDay: clock.weather.isDay,
+                      size: metaSize * 1.1,
+                      color: semi,
+                    ),
+                    SizedBox(width: metaSize * 0.4),
+                  ],
                   Text(
-                    '$_placeholderWeather · ${_placeholderLocation.toUpperCase()}',
+                    clock.weather.available && clock.weather.location.isNotEmpty
+                        ? '${clock.weather.formattedTemperature} · ${clock.weather.location.toUpperCase()}'
+                        : clock.weather.formattedTemperature,
                     maxLines: 1,
                     softWrap: false,
                     style: metaStyle,
@@ -891,11 +919,18 @@ class _MonoClockFace extends StatelessWidget {
   }
 }
 
-/// Crisp geometric sun icon (full center disc with eight short radial rays)
-/// that scales cleanly at any size without depending on icon font baselines.
-class _SunGlyph extends StatelessWidget {
-  const _SunGlyph({required this.size, required this.color});
+/// Crisp geometric weather icon that scales cleanly at any size without
+/// depending on icon font baselines.
+class _WeatherGlyph extends StatelessWidget {
+  const _WeatherGlyph({
+    required this.condition,
+    required this.isDay,
+    required this.size,
+    required this.color,
+  });
 
+  final ShellWeatherCondition condition;
+  final bool isDay;
   final double size;
   final Color color;
 
@@ -903,33 +938,103 @@ class _SunGlyph extends StatelessWidget {
   Widget build(BuildContext context) {
     return SizedBox.square(
       dimension: size,
-      child: CustomPaint(painter: _SunGlyphPainter(color: color)),
+      child: CustomPaint(
+        painter: _WeatherGlyphPainter(
+          condition: condition,
+          isDay: isDay,
+          color: color,
+        ),
+      ),
     );
   }
 }
 
-class _SunGlyphPainter extends CustomPainter {
-  const _SunGlyphPainter({required this.color});
+class _WeatherGlyphPainter extends CustomPainter {
+  const _WeatherGlyphPainter({
+    required this.condition,
+    required this.isDay,
+    required this.color,
+  });
 
+  final ShellWeatherCondition condition;
+  final bool isDay;
   final Color color;
 
   @override
   void paint(Canvas canvas, Size size) {
-    final center = Offset(size.width / 2, size.height / 2);
-    final radius = math.min(size.width, size.height) / 2;
     final fill = Paint()
       ..color = color
       ..style = PaintingStyle.fill
       ..isAntiAlias = true;
+    final strokeWidth = (math.min(size.width, size.height) * 0.095)
+        .clamp(1.3, 4.0)
+        .toDouble();
     final stroke = Paint()
       ..color = color
       ..style = PaintingStyle.stroke
-      ..strokeWidth = (radius * 0.19).clamp(1.3, 4.0).toDouble()
+      ..strokeWidth = strokeWidth
       ..strokeCap = StrokeCap.round
+      ..strokeJoin = StrokeJoin.round
       ..isAntiAlias = true;
 
-    canvas.drawCircle(center, radius * 0.50, fill);
+    switch (condition) {
+      case ShellWeatherCondition.clear:
+        if (isDay) {
+          _drawSun(
+            canvas,
+            Offset(size.width / 2, size.height / 2),
+            math.min(size.width, size.height) / 2,
+            fill,
+            stroke,
+          );
+        } else {
+          _drawMoon(canvas, size, fill);
+        }
+      case ShellWeatherCondition.partlyCloudy:
+        if (isDay) {
+          _drawSun(
+            canvas,
+            Offset(size.width * 0.68, size.height * 0.34),
+            size.width * 0.28,
+            fill,
+            stroke,
+          );
+        } else {
+          canvas.save();
+          canvas.translate(size.width * 0.36, -size.height * 0.04);
+          canvas.scale(0.62);
+          _drawMoon(canvas, size, fill);
+          canvas.restore();
+        }
+        _drawCloud(canvas, size, yOffset: 0.12, scale: 0.84, fill: fill);
+      case ShellWeatherCondition.cloudy:
+      case ShellWeatherCondition.unknown:
+        _drawCloud(canvas, size, yOffset: 0.04, scale: 0.94, fill: fill);
+      case ShellWeatherCondition.fog:
+        _drawFog(canvas, size, stroke);
+      case ShellWeatherCondition.drizzle:
+        _drawCloud(canvas, size, yOffset: -0.10, scale: 0.84, fill: fill);
+        _drawRain(canvas, size, stroke, count: 2);
+      case ShellWeatherCondition.rain:
+        _drawCloud(canvas, size, yOffset: -0.10, scale: 0.84, fill: fill);
+        _drawRain(canvas, size, stroke, count: 3);
+      case ShellWeatherCondition.snow:
+        _drawCloud(canvas, size, yOffset: -0.10, scale: 0.84, fill: fill);
+        _drawSnow(canvas, size, fill);
+      case ShellWeatherCondition.storm:
+        _drawCloud(canvas, size, yOffset: -0.12, scale: 0.84, fill: fill);
+        _drawBolt(canvas, size, fill);
+    }
+  }
 
+  void _drawSun(
+    Canvas canvas,
+    Offset center,
+    double radius,
+    Paint fill,
+    Paint stroke,
+  ) {
+    canvas.drawCircle(center, radius * 0.50, fill);
     const rayCount = 8;
     final inner = radius * 0.74;
     final outer = radius * 0.94;
@@ -945,7 +1050,114 @@ class _SunGlyphPainter extends CustomPainter {
     }
   }
 
+  void _drawMoon(Canvas canvas, Size size, Paint fill) {
+    final center = Offset(size.width * 0.50, size.height * 0.50);
+    final radius = math.min(size.width, size.height) * 0.38;
+    final full = Path()
+      ..addOval(Rect.fromCircle(center: center, radius: radius));
+    final cutout = Path()
+      ..addOval(
+        Rect.fromCircle(
+          center: Offset(center.dx + radius * 0.45, center.dy - radius * 0.25),
+          radius: radius * 0.88,
+        ),
+      );
+    final crescent = Path.combine(PathOperation.difference, full, cutout);
+    canvas.drawPath(crescent, fill);
+  }
+
+  void _drawCloud(
+    Canvas canvas,
+    Size size, {
+    required double yOffset,
+    required double scale,
+    required Paint fill,
+  }) {
+    final w = size.width * scale;
+    final h = size.height * scale;
+    final dx = (size.width - w) * 0.42;
+    final dy = (size.height - h) * 0.5 + size.height * yOffset;
+    final baseBottom = dy + h * 0.72;
+    final baseHeight = h * 0.30;
+    final cloud = Path()
+      ..addRRect(
+        RRect.fromRectAndRadius(
+          Rect.fromLTWH(
+            dx + w * 0.08,
+            baseBottom - baseHeight,
+            w * 0.84,
+            baseHeight,
+          ),
+          Radius.circular(baseHeight * 0.5),
+        ),
+      )
+      ..addOval(
+        Rect.fromCircle(
+          center: Offset(dx + w * 0.36, baseBottom - baseHeight * 0.88),
+          radius: w * 0.22,
+        ),
+      )
+      ..addOval(
+        Rect.fromCircle(
+          center: Offset(dx + w * 0.62, baseBottom - baseHeight * 0.78),
+          radius: w * 0.17,
+        ),
+      );
+    canvas.drawPath(cloud, fill);
+  }
+
+  void _drawFog(Canvas canvas, Size size, Paint stroke) {
+    final ys = [0.28, 0.50, 0.72];
+    final spans = [(0.14, 0.86), (0.08, 0.78), (0.20, 0.90)];
+    for (var i = 0; i < ys.length; i++) {
+      final y = size.height * ys[i];
+      canvas.drawLine(
+        Offset(size.width * spans[i].$1, y),
+        Offset(size.width * spans[i].$2, y),
+        stroke,
+      );
+    }
+  }
+
+  void _drawRain(Canvas canvas, Size size, Paint stroke, {required int count}) {
+    final xs = count == 2 ? [0.36, 0.62] : [0.28, 0.50, 0.72];
+    for (final x in xs) {
+      canvas.drawLine(
+        Offset(size.width * x, size.height * 0.72),
+        Offset(size.width * (x - 0.07), size.height * 0.90),
+        stroke,
+      );
+    }
+  }
+
+  void _drawSnow(Canvas canvas, Size size, Paint fill) {
+    final r = (math.min(size.width, size.height) * 0.065)
+        .clamp(1.2, 3.2)
+        .toDouble();
+    for (final point in const [(0.30, 0.80), (0.50, 0.86), (0.70, 0.80)]) {
+      canvas.drawCircle(
+        Offset(size.width * point.$1, size.height * point.$2),
+        r,
+        fill,
+      );
+    }
+  }
+
+  void _drawBolt(Canvas canvas, Size size, Paint fill) {
+    final bolt = Path()
+      ..moveTo(size.width * 0.54, size.height * 0.62)
+      ..lineTo(size.width * 0.38, size.height * 0.80)
+      ..lineTo(size.width * 0.51, size.height * 0.80)
+      ..lineTo(size.width * 0.44, size.height * 0.96)
+      ..lineTo(size.width * 0.65, size.height * 0.75)
+      ..lineTo(size.width * 0.52, size.height * 0.75)
+      ..close();
+    canvas.drawPath(bolt, fill);
+  }
+
   @override
-  bool shouldRepaint(covariant _SunGlyphPainter oldDelegate) =>
+  bool shouldRepaint(covariant _WeatherGlyphPainter oldDelegate) =>
+      oldDelegate.condition != condition ||
+      oldDelegate.isDay != isDay ||
       oldDelegate.color != color;
 }

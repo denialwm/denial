@@ -721,6 +721,22 @@ impl FlutterRuntime {
         )?;
         Ok(())
     }
+
+    pub(crate) fn publish_weather(
+        &mut self,
+        revision: u64,
+        snapshot: &crate::weather::WeatherSnapshot,
+    ) -> Result<(), Box<dyn Error>> {
+        if revision == self.published_weather_revision {
+            return Ok(());
+        }
+        let payload = serde_json::to_vec(snapshot)?;
+        self.host()
+            .engine()
+            .send_platform_message(crate::weather::STATE_CHANNEL, &payload)?;
+        self.published_weather_revision = revision;
+        Ok(())
+    }
 }
 
 fn push_audio_count(packet: &mut Vec<u8>, count: usize) -> Result<(), Box<dyn Error>> {

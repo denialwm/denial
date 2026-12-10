@@ -1337,6 +1337,27 @@ impl SettingsManager {
         }
     }
 
+    /// Weather provider configuration (`weather.mode`, `weather.country`,
+    /// `weather.city`). Off by default.
+    pub(super) fn weather(&self) -> super::weather::WeatherSettings {
+        let section = self.document.get("weather").and_then(Value::as_object);
+        let text = |key: &str| {
+            section
+                .and_then(|section| section.get(key))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or_default()
+        };
+        let mode = super::weather::WeatherMode::parse(text("mode"));
+        let country = text("country").to_ascii_uppercase();
+        let city = text("city").to_owned();
+        super::weather::WeatherSettings {
+            mode,
+            country,
+            city,
+        }
+    }
+
     /// Turns bypass charging on or off, keeping its apps.
     pub(super) fn prepare_charging_bypass(
         &self,

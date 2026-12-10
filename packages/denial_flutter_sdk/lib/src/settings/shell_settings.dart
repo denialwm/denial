@@ -72,17 +72,83 @@ const double launcherOverlayMinimumHeight = 200;
 
 enum ShellLocalePreference { system, english, simplifiedChinese }
 
+enum ShellTemperatureUnit { celsius, fahrenheit }
+
+enum ShellWeatherMode { off, auto, manual }
+
+@immutable
+class ShellWeatherSettings {
+  const ShellWeatherSettings({
+    this.mode = ShellWeatherMode.off,
+    this.country = '',
+    this.city = '',
+  });
+
+  final ShellWeatherMode mode;
+  final String country;
+  final String city;
+
+  ShellWeatherSettings copyWith({
+    ShellWeatherMode? mode,
+    String? country,
+    String? city,
+  }) {
+    return ShellWeatherSettings(
+      mode: mode ?? this.mode,
+      country: country ?? this.country,
+      city: city ?? this.city,
+    );
+  }
+
+  Map<String, Object> toJson() {
+    return <String, Object>{
+      'mode': mode.name,
+      'country': country,
+      'city': city,
+    };
+  }
+
+  factory ShellWeatherSettings.fromJson(Object? raw) {
+    const defaults = ShellWeatherSettings();
+    final json = _map(raw);
+    return ShellWeatherSettings(
+      mode: _enumValue(ShellWeatherMode.values, json['mode'], defaults.mode),
+      country: json['country'] is String
+          ? (json['country'] as String).trim().toUpperCase()
+          : defaults.country,
+      city: json['city'] is String
+          ? (json['city'] as String).trim()
+          : defaults.city,
+    );
+  }
+
+  @override
+  bool operator ==(Object other) {
+    return other is ShellWeatherSettings &&
+        other.mode == mode &&
+        other.country == country &&
+        other.city == city;
+  }
+
+  @override
+  int get hashCode => Object.hash(mode, country, city);
+}
+
 @immutable
 class ShellLocalizationSettings {
   const ShellLocalizationSettings({
     this.locale = ShellLocalePreference.system,
     this.twentyFourHourClock = true,
+    this.temperatureUnit = ShellTemperatureUnit.celsius,
   });
 
   final ShellLocalePreference locale;
 
   /// Clocks show 17:45; otherwise 5:45 PM, as the language writes it.
   final bool twentyFourHourClock;
+
+  /// Display unit for weather temperatures (`°C` or `°F`).
+  final ShellTemperatureUnit temperatureUnit;
 
   Locale? get localeOverride => switch (locale) {
     ShellLocalePreference.system => null,
@@ -93,10 +159,12 @@ class ShellLocalizationSettings {
   ShellLocalizationSettings copyWith({
     ShellLocalePreference? locale,
     bool? twentyFourHourClock,
+    ShellTemperatureUnit? temperatureUnit,
   }) {
     return ShellLocalizationSettings(
       locale: locale ?? this.locale,
       twentyFourHourClock: twentyFourHourClock ?? this.twentyFourHourClock,
+      temperatureUnit: temperatureUnit ?? this.temperatureUnit,
     );
   }
 
@@ -104,11 +172,12 @@ class ShellLocalizationSettings {
   bool operator ==(Object other) {
     return other is ShellLocalizationSettings &&
         other.locale == locale &&
-        other.twentyFourHourClock == twentyFourHourClock;
+        other.twentyFourHourClock == twentyFourHourClock &&
+        other.temperatureUnit == temperatureUnit;
   }
 
   @override
-  int get hashCode => Object.hash(locale, twentyFourHourClock);
+  int get hashCode => Object.hash(locale, twentyFourHourClock, temperatureUnit);
 }
 
 @immutable
@@ -1455,6 +1524,7 @@ class ShellSettings {
     this.osk = const ShellOskSettings(),
     this.applicationEnvironment = const ShellApplicationEnvironmentSettings(),
     this.phoneTriggers = const ShellPhoneTriggerSettings(),
+    this.weather = const ShellWeatherSettings(),
     this.plugins = const ShellPluginSettings(),
   });
 
@@ -1475,6 +1545,7 @@ class ShellSettings {
   final ShellOskSettings osk;
   final ShellApplicationEnvironmentSettings applicationEnvironment;
   final ShellPhoneTriggerSettings phoneTriggers;
+  final ShellWeatherSettings weather;
   final ShellPluginSettings plugins;
 
   ShellSettings copyWith({
@@ -1491,6 +1562,7 @@ class ShellSettings {
     ShellOskSettings? osk,
     ShellApplicationEnvironmentSettings? applicationEnvironment,
     ShellPhoneTriggerSettings? phoneTriggers,
+    ShellWeatherSettings? weather,
     ShellPluginSettings? plugins,
   }) {
     return ShellSettings(
@@ -1508,6 +1580,7 @@ class ShellSettings {
       applicationEnvironment:
           applicationEnvironment ?? this.applicationEnvironment,
       phoneTriggers: phoneTriggers ?? this.phoneTriggers,
+      weather: weather ?? this.weather,
       plugins: plugins ?? this.plugins,
     );
   }
@@ -1532,6 +1605,10 @@ class ShellSettings {
       if (localization.twentyFourHourClock !=
           previous.localization.twentyFourHourClock) {
         section['twentyFourHourClock'] = localization.twentyFourHourClock;
+      }
+      if (localization.temperatureUnit !=
+          previous.localization.temperatureUnit) {
+        section['temperatureUnit'] = localization.temperatureUnit.name;
       }
       patch['localization'] = section;
     }
@@ -1861,6 +1938,10 @@ class ShellSettings {
       patch['phoneTriggers'] = phoneTriggers.toJson();
     }
 
+    if (weather != previous.weather) {
+      patch['weather'] = weather.toJson();
+    }
+
     if (plugins != previous.plugins) {
       patch['plugins'] = <String, Object>{
         for (final MapEntry(:key, :value) in plugins.values.entries)
@@ -1877,6 +1958,7 @@ class ShellSettings {
       'localization': <String, Object>{
         'locale': localization.locale.name,
         'twentyFourHourClock': localization.twentyFourHourClock,
+        'temperatureUnit': localization.temperatureUnit.name,
       },
       'appearance': <String, Object>{
         'colorSchemePreference': appearance.colorSchemePreference.name,
@@ -1975,6 +2057,7 @@ class ShellSettings {
       'inputDeck': inputDeck.toJson(),
       'applicationEnvironment': applicationEnvironment.toJson(),
       'phoneTriggers': phoneTriggers.toJson(),
+      'weather': weather.toJson(),
       'plugins': <String, Object>{...plugins.values},
     };
   }
@@ -2054,6 +2137,11 @@ class ShellSettings {
         twentyFourHourClock: localizationJson['twentyFourHourClock'] is bool
             ? localizationJson['twentyFourHourClock'] as bool
             : defaults.localization.twentyFourHourClock,
+        temperatureUnit: _enumValue(
+          ShellTemperatureUnit.values,
+          localizationJson['temperatureUnit'],
+          defaults.localization.temperatureUnit,
+        ),
       ),
       appearance: ShellAppearanceSettings(
         colorSchemePreference: _enumValue(
@@ -2414,6 +2502,7 @@ class ShellSettings {
         json['applicationEnvironment'],
       ),
       phoneTriggers: ShellPhoneTriggerSettings.fromJson(json['phoneTriggers']),
+      weather: ShellWeatherSettings.fromJson(json['weather']),
       plugins: ShellPluginSettings.fromJson(json['plugins']),
     );
   }
@@ -2434,6 +2523,7 @@ class ShellSettings {
         other.osk == osk &&
         other.applicationEnvironment == applicationEnvironment &&
         other.phoneTriggers == phoneTriggers &&
+        other.weather == weather &&
         other.plugins == plugins;
   }
 
@@ -2452,6 +2542,7 @@ class ShellSettings {
     osk,
     applicationEnvironment,
     phoneTriggers,
+    weather,
     plugins,
   );
 }

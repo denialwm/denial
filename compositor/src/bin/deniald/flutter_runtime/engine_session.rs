@@ -311,6 +311,7 @@ impl FlutterRuntime {
             mouse_cursor: mouse_cursor::MouseCursorPlugin::default(),
             clipboard,
             published_clipboard_revision: 0,
+            published_weather_revision: 0,
             system_commands: system_command::SystemCommandHandler::new(
                 wayland_display,
                 x11_display,
