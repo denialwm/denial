@@ -272,31 +272,25 @@ class _EditorialClockFace extends StatelessWidget {
                 clock.weather.temperatureDigits,
                 maxLines: 1,
                 softWrap: false,
-                style: displayStyle.copyWith(color: bright, height: 0.82),
+                style: displayStyle.copyWith(color: bright),
               ),
-              SizedBox(width: displaySize * 0.08),
+              SizedBox(width: displaySize * 0.06),
               SizedBox(
-                height: displaySize * 0.82,
+                height: displaySize * 0.74,
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   mainAxisAlignment: MainAxisAlignment.spaceBetween,
                   children: [
-                    Padding(
-                      padding: EdgeInsets.only(top: displaySize * 0.05),
-                      child: _DegreeCircle(
-                        size: displaySize * 0.28,
-                        strokeWidth: (displaySize * 0.052)
-                            .clamp(2.0, 12.0)
-                            .toDouble(),
-                        color: semi,
-                      ),
+                    _DegreeCircle(
+                      size: displaySize * 0.21,
+                      strokeWidth: (displaySize * 0.044)
+                          .clamp(1.8, 10.0)
+                          .toDouble(),
+                      color: semi,
                     ),
                     if (clock.weather.available)
                       Padding(
-                        padding: EdgeInsets.only(
-                          left: displaySize * 0.04,
-                          bottom: displaySize * 0.02,
-                        ),
+                        padding: EdgeInsets.only(left: displaySize * 0.14),
                         child: _WeatherGlyph(
                           condition: clock.weather.condition,
                           isDay: clock.weather.isDay,
