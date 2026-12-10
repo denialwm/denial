@@ -31,6 +31,7 @@ depends=(
   'libpulse'
   'libxkbcommon'
   'mesa'
+  'noto-fonts-emoji'
   'pam'
   'polkit'
   'wayland'
@@ -196,6 +197,15 @@ package() {
   install -Dm644 \
     "${DENIAL_PACKAGE_PLUGIN_BUILD_KIT:-$cache_root/denial/pc-build/plugin-manager/build-kit}/runtime/.denial-ui-source.json" \
     "$pkgdir/usr/lib/denial/flutter/.denial-ui-source.json"
+
+  # On-screen keyboard word lists (English is built into deniald).
+  for dict in "$repository_root/compositor/text-prediction/data/"*.words.gz; do
+    [[ "$(basename "$dict")" == "en.words.gz" ]] && continue
+    install -Dm644 "$dict" "$pkgdir/usr/share/denial/dictionaries/$(basename "$dict")"
+  done
+  install -Dm644 \
+    "$repository_root/compositor/text-prediction/data/ATTRIBUTION.md" \
+    "$pkgdir/usr/share/doc/denial/DICTIONARIES.md"
 
   install -Dm644 "$srcdir/denial.desktop" \
     "$pkgdir/usr/share/wayland-sessions/denial.desktop"

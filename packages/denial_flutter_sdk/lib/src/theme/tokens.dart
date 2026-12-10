@@ -96,7 +96,17 @@ abstract final class ShellText {
   /// stretched time.
   static const String variableFontFamily =
       'packages/denial_flutter_sdk/RobotoFlex';
+
+  /// Ordered fallback families: Latin UI sans-serif fonts come first so that
+  /// styles without an explicit [TextStyle.fontFamily] do not elevate a CJK
+  /// face (and its vertically centered ellipsis) into the primary font.
   static const List<String> fallbackFontFamilies = <String>[
+    'Ubuntu',
+    'Adwaita Sans',
+    'Cantarell',
+    'Noto Sans',
+    'DejaVu Sans',
+    'Liberation Sans',
     'Source Han Sans CN',
     'Noto Sans CJK SC',
   ];

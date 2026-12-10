@@ -5266,4 +5266,28 @@ class AppLocalizationsZh extends AppLocalizations {
 
   @override
   String get triggerPointsReset => '全部清除';
+
+  @override
+  String get weatherConditionClear => '晴';
+
+  @override
+  String get weatherConditionPartlyCloudy => '多云';
+
+  @override
+  String get weatherConditionCloudy => '阴';
+
+  @override
+  String get weatherConditionFog => '雾';
+
+  @override
+  String get weatherConditionDrizzle => '毛毛雨';
+
+  @override
+  String get weatherConditionRain => '雨';
+
+  @override
+  String get weatherConditionSnow => '雪';
+
+  @override
+  String get weatherConditionStorm => '雷暴';
 }

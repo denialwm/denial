@@ -3,13 +3,12 @@
   "flutter": {
     "repository": "https://github.com/denialwm/flutter.git",
     "branch": "denial/3.47.5",
-    "revision": "38025451cced1d2be9ce77424caba9db19a6979c",
+    "revision": "9ce0c93a1acd6f7faae154837b3a5be8c63a73e1",
     "upstream_revision": "6a19cca56475dbfba1478ee68d7bd0c2ef891da1"
   },
   "skia": {
-    "repository": "https://github.com/denialwm/skia.git",
-    "branch": "denial/3.47.5-r1",
-    "revision": "5b495e3e15a59ee76af882d83316d351654c1e88",
+    "repository": "https://skia.googlesource.com/skia.git",
+    "revision": "8df24be66531469e576a806749a0202ae26b8d08",
     "upstream_revision": "8df24be66531469e576a806749a0202ae26b8d08"
   },
   "depot_tools": {

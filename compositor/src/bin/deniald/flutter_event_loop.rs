@@ -124,6 +124,7 @@ fn interactive_service_work_pending(events: &RuntimeState, now: Instant) -> bool
             .any(|wait| now >= wait.expires_at())
         || events.settings_external_change_pending
         || events.charge_hold.changed
+        || events.weather.has_pending_update()
         || events.pending_text_prediction.is_some()
         || events
             .wayland
@@ -233,14 +234,12 @@ fn dispatch_when_background_slice_expires(
 fn synchronize_periodic_power_configuration(
     runtime: &mut flutter_runtime::FlutterRuntime,
     flutter_launcher: &mut FlutterLauncher,
-    scanouts: &[Scanout],
     events: &mut RuntimeState,
 ) -> Result<(), Box<dyn Error>> {
     if flutter_launcher.synchronize_ui_development(runtime)? {
         events.flutter_reload_requested = true;
     }
     synchronize_idle_dpms_configuration(runtime, events);
-    synchronize_requested_display_power(runtime, scanouts, events);
     Ok(())
 }
 
@@ -254,6 +253,14 @@ fn synchronize_periodic_shell_services(
     synchronize_xembed_tray(runtime, events)?;
     synchronize_shell_keyboard(runtime, events)?;
     synchronize_settings(runtime, events)?;
+    let settings_revision = events.frontend().settings.revision();
+    if events.weather.stale(settings_revision) {
+        let weather_settings = events.frontend().settings.weather();
+        events
+            .weather
+            .synchronize_settings(settings_revision, weather_settings);
+    }
+    events.weather.publish(runtime)?;
     crate::charge_hold::publish(runtime, events)?;
     Ok(())
 }
@@ -574,6 +581,10 @@ impl Session<'_, '_> {
                 continue;
             }
             self.apply_pending_sensor_orientation(iteration_now)?;
+            self.events.fingerprint.synchronize_sensor_transform(
+                self.events.authentication.as_deref(),
+                &self.scanouts,
+            );
             self.synchronize_sensors();
             self.apply_pending_lid_position();
             self.expire_output_confirmation(iteration_now);
@@ -704,6 +715,12 @@ impl Session<'_, '_> {
             // work. Drain them before a spent background slice can defer them;
             // otherwise busy frames can indefinitely postpone an app's close.
             process_flutter_event_batch(self.flutter, &mut self.events)?;
+            // A shell display-power request (such as double-tap to sleep on a
+            // quiet lock screen) is interactive work: drain it immediately and
+            // run the power-policy gate before the loop can sleep idle.
+            if synchronize_requested_display_power(self.flutter, self.scanouts, &mut self.events) {
+                continue;
+            }
             // Apply scene work-area changes before its input layout can switch
             // native presentation and restore desktop window geometry. This is
             // interactive state, so it must not wait for periodic shell services.
@@ -723,7 +740,6 @@ impl Session<'_, '_> {
                 synchronize_periodic_power_configuration(
                     self.flutter,
                     self.flutter_launcher,
-                    self.scanouts,
                     &mut self.events,
                 )?;
             }
@@ -1121,6 +1137,8 @@ pub(super) fn run_flutter_event_loop(
     if let Err(error) = crate::charge_hold::watch(&event_loop.handle()) {
         warn!(%error, "could not watch the power supplies for bypass charging");
     }
+    let initial_weather = events.frontend().settings.weather();
+    events.weather.start(initial_weather);
     let sensors = services::start_sensors(event_loop)?;
     events.text_prediction = services::start_text_prediction(event_loop)?;
     let (volition_wake, volition_wake_source) = make_ping()?;

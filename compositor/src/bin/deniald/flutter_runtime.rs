@@ -559,6 +559,7 @@ pub struct FlutterRuntime {
     mouse_cursor: mouse_cursor::MouseCursorPlugin,
     clipboard: super::clipboard::ClipboardManager,
     published_clipboard_revision: u64,
+    published_weather_revision: u64,
     system_commands: system_command::SystemCommandHandler,
     authentication: Arc<super::authentication::AuthenticationController>,
     pending_audio_requests: VecDeque<super::system_controls::AudioRequest>,

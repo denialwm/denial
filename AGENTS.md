@@ -9,19 +9,24 @@ system; it is a design contract, not authorization to implement or deploy it.
 
 ## Repository workflow
 
-- Development lands on `dev`. Arm the ephemeral builder before pushing so
-  `.github/workflows/branch-validation.yml` builds, packages and verifies that
-  exact commit (Arch packages, fast Rust profile, about ten minutes; a push
-  that changes no build input reuses the last validation and needs no
-  runner). Fix pipeline failures on `dev`, never on `main`, and promote the
-  green commit through a merge-commit pull request whose tree is exactly the
-  validated `dev` tree; never squash or alter it. The merge builds nothing.
+- Development lands on `dev`. Push directly (`git push origin dev`): do not
+  manually run `tools/denial-builder arm`. When build inputs changed,
+  `.github/workflows/branch-validation.yml` automatically starts, resizes,
+  arms, and stops the ephemeral GCP builder VM (`denial-builder` in project
+  `denialos`, zone `us-central1-a`) via Workload Identity Federation to build,
+  package and verify that exact commit (Arch packages, fast Rust profile, about
+  seven minutes; a push that changes no build input reuses the last validation
+  and never boots the VM). Fix pipeline failures on `dev`, never on `main`, and
+  promote the green commit through a merge-commit pull request whose tree is
+  exactly the validated `dev` tree; never squash or alter it. The merge builds
+  nothing.
 - Every aarch64 build links against an Arch Linux ARM root that pacman keeps
   at the live repositories: `tools/alarm-sysroot update ROOT` installs
   `packaging/aarch64-sysroot.packages` with their dependencies and upgrades
-  it (seconds when nothing changed). `tools/denial-builder` runs it as root on
-  `.18` (`/srv/denial-builder/sysroot/aarch64`, read-only for the runner)
-  before it arms any runner; the workstation's `tools/build`, Phonewave's
+  it (seconds when nothing changed). On the GCP builder VM, the root boot
+  service (`denial-gcp-boot-arm.service`) updates
+  `/srv/denial-builder/sysroot/aarch64` (read-only for the runner) before
+  arming the one-shot runner; the workstation's `tools/build`, Phonewave's
   `image/pack` and Droidloom's `runner start` run it on theirs first. A
   failed update stops the build. A library the builds need goes into the list,
   never by hand into a root.
@@ -41,7 +46,7 @@ system; it is a design contract, not authorization to implement or deploy it.
   they say otherwise.
 - Settings and Welcome are not in this repository. They are one GPUI program
   in denial-apps (`apps/settings`), which `tools/denial-settings` builds from
-  the denial-apps and gpui-touch commits `settings/SOURCE_LOCK.json` names
+  the denial-apps and gpui commits `settings/SOURCE_LOCK.json` names
   and every package installs. A Settings change lands in denial-apps and
   reaches Denial when the lock and the matching `flake.nix` inputs move to
   its pushed commit: `settings/README.md` has the steps.
@@ -140,13 +145,12 @@ does not include it.
 [docs/BUILDING.md](docs/BUILDING.md) describes the engine workflow; these are
 its rules.
 
-- During development the engine is built from the forks as they are on disk,
-  uncommitted changes included: Flutter `/mnt/exty/denial-flutter-fork-3.44.7`
-  and Skia `/mnt/exty/denial-skia-fork-3.44.7`, relocated only together with
-  `DENIAL_FLUTTER_SOURCE_ROOT` and `DENIAL_SKIA_SOURCE_ROOT`. Edit, format and
-  commit engine source only there. Never make or use a lock-pinned projection or
-  other copy of the forks on a development machine, and never edit the one an
-  isolated builder keeps.
+- During development the engine is built from the Flutter fork as it is on disk,
+  uncommitted changes included: `/mnt/exty/denial-flutter-fork-3.44.7` (with
+  upstream Skia synced under `engine/src/flutter/third_party/skia`), relocated
+  with `DENIAL_FLUTTER_SOURCE_ROOT`. Edit, format and commit engine source only
+  there. Never make or use a lock-pinned projection or other copy of the fork on
+  a development machine, and never edit the one an isolated builder keeps.
 - A local engine request means only the current machine's native RELEASE
   engine (`denial_host_release` here). Reuse a matching engine after checking
   its architecture, release arguments, source provenance and local checksum;

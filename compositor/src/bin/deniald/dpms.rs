@@ -405,9 +405,9 @@ pub(super) fn synchronize_requested_display_power(
     runtime: &mut flutter_runtime::FlutterRuntime,
     scanouts: &[Scanout],
     events: &mut RuntimeState,
-) {
+) -> bool {
     match runtime.take_display_power_request() {
-        None => {}
+        None => false,
         Some(idle_policy::DisplayPowerRequest::Off) => {
             // A double tap to sleep is the power button pressed on a lit
             // screen: beside a desk it turns off the phone's panel alone.
@@ -416,7 +416,9 @@ pub(super) fn synchronize_requested_display_power(
             if power_button_screen_lit(phone, scanouts, events) {
                 toggle_screen(scanouts, events);
                 info!("shell turned the screen off as the power button does");
+                return !events.output_power_requests.is_empty();
             }
+            false
         }
         Some(idle_policy::DisplayPowerRequest::On) => {
             // The idle timer starts again, so the screen stays on for the
@@ -424,6 +426,7 @@ pub(super) fn synchronize_requested_display_power(
             let requests = events.idle_policy.note_activity(Instant::now());
             events.queue_idle_power_requests(requests);
             info!("requested compositor-owned display power-on");
+            !events.output_power_requests.is_empty()
         }
     }
 }

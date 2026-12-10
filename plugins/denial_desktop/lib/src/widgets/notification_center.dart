@@ -3,6 +3,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import 'package:denial_flutter_sdk/controls.dart' show TrimmedEllipsisText;
 import 'package:denial_flutter_sdk/localization.dart';
 import 'package:denial_flutter_sdk/system_services.dart';
 import 'package:denial_flutter_sdk/settings.dart';
@@ -512,10 +513,9 @@ class _NotificationGroupHeader extends StatelessWidget {
       child: Row(
         children: [
           Expanded(
-            child: Text(
+            child: TrimmedEllipsisText(
               l10n.notificationGroupHeader(appName, group.members.length),
               maxLines: 1,
-              overflow: TextOverflow.ellipsis,
               style: ShellText.base.copyWith(
                 color: context.shellColors.textSecondary,
                 fontSize: 11.5,

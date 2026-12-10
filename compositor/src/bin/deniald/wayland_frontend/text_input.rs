@@ -481,7 +481,7 @@ struct TextSessionBroker {
 }
 
 impl TextSessionBroker {
-    fn take_panel_dismissal(&mut self, current: SoftwareKeyboardState, serial: u64) -> bool {
+    fn take_panel_dismissal(&mut self, current: &SoftwareKeyboardState, serial: u64) -> bool {
         if !current.active
             || current.activation_serial != serial
             || self.shell_capture
@@ -575,7 +575,39 @@ impl TextSessionBroker {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+const MAX_BEFORE_CURSOR_BYTES: usize = 64;
+
+fn before_cursor_tail(
+    surrounding: Option<(&str, u32, u32)>,
+    content_hint: u32,
+    content_purpose: u32,
+) -> (Option<String>, bool) {
+    let hints = zwp_text_input_v3::ContentHint::from_bits_truncate(content_hint);
+    if hints.intersects(
+        zwp_text_input_v3::ContentHint::HiddenText
+            | zwp_text_input_v3::ContentHint::SensitiveData,
+    ) || content_purpose == ContentPurpose::Password as u32
+    {
+        return (None, false);
+    }
+    let Some((text, cursor, anchor)) = surrounding else {
+        return (None, false);
+    };
+    let end = cursor.min(anchor) as usize;
+    if end > text.len() || !text.is_char_boundary(end) {
+        return (None, false);
+    }
+    if end <= MAX_BEFORE_CURSOR_BYTES {
+        return (Some(text[..end].to_owned()), true);
+    }
+    let mut start = end - MAX_BEFORE_CURSOR_BYTES;
+    while start < end && !text.is_char_boundary(start) {
+        start += 1;
+    }
+    (Some(text[start..end].to_owned()), false)
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub(crate) struct SoftwareKeyboardState {
     pub active: bool,
     pub input_panel_visible: bool,
@@ -585,6 +617,12 @@ pub(crate) struct SoftwareKeyboardState {
     pub activation_serial: u64,
     /// An input method client composes the focused editor's text.
     pub input_method: bool,
+    /// Up to 64 UTF-8 bytes immediately before the cursor when the editor
+    /// reports surrounding text and is not hidden or sensitive.
+    pub text_before_cursor: Option<String>,
+    /// True when `text_before_cursor` begins at the start of the editor's
+    /// reported surrounding text.
+    pub text_before_cursor_at_start: bool,
 }
 
 #[derive(Debug)]
@@ -737,7 +775,7 @@ impl TextInputManager {
 
     pub(super) fn dismiss_panel(&mut self, activation_serial: u64) {
         let current = self.software_keyboard_state();
-        if !self.broker.take_panel_dismissal(current, activation_serial) {
+        if !self.broker.take_panel_dismissal(&current, activation_serial) {
             return;
         }
         if let Some((id, serial)) = self.sessions.active_serial() {
@@ -760,6 +798,15 @@ impl TextInputManager {
             return self.legacy_software_keyboard_state();
         };
         let (content_hint, content_purpose) = instance.current.content_type.unwrap_or_default();
+        let (text_before_cursor, text_before_cursor_at_start) = before_cursor_tail(
+            instance
+                .current
+                .surrounding
+                .as_ref()
+                .map(|s| (s.text.as_str(), s.cursor, s.anchor)),
+            content_hint,
+            content_purpose,
+        );
         SoftwareKeyboardState {
             active: true,
             input_panel_visible: instance.input_panel_visible_hint.unwrap_or(true)
@@ -770,6 +817,8 @@ impl TextInputManager {
             activation_serial: self.keyboard_activation_serial(),
             // The frontend, which owns the input method, fills it in.
             input_method: false,
+            text_before_cursor,
+            text_before_cursor_at_start,
         }
     }
 
@@ -790,6 +839,18 @@ impl TextInputManager {
                 ..SoftwareKeyboardState::default()
             };
         };
+        let (text_before_cursor, text_before_cursor_at_start) = if editor.secure {
+            (None, false)
+        } else {
+            before_cursor_tail(
+                editor
+                    .surrounding_text
+                    .as_ref()
+                    .map(|(text, cursor, anchor)| (text.as_str(), *cursor, *anchor)),
+                editor.content_hint,
+                editor.content_purpose,
+            )
+        };
         SoftwareKeyboardState {
             active: true,
             input_panel_visible: editor.input_panel_visible && self.broker.flutter_panel_authorized,
@@ -798,6 +859,8 @@ impl TextInputManager {
             content_purpose: editor.content_purpose,
             activation_serial: self.keyboard_activation_serial(),
             input_method: false,
+            text_before_cursor,
+            text_before_cursor_at_start,
         }
     }
 
@@ -1160,14 +1223,23 @@ impl WaylandFrontend {
         text: &str,
     ) -> Option<bool> {
         let editor = self.text_input.input_method_snapshot()?;
-        if let Some(replaced) = replaced
-            && let Some((surrounding, cursor, anchor)) = &editor.surrounding_text
-            && !replacement_fits(surrounding, *cursor, *anchor, replaced)
-        {
-            return Some(false);
+        if let Some(replaced) = replaced {
+            match (&editor.endpoint, &editor.surrounding_text) {
+                // Wayland clients that never send surrounding text (such as
+                // GPUI or basic text-input-v3 toolkits) often ignore
+                // delete_surrounding_text while still applying commit_string,
+                // duplicating the word. Fall back to BackSpace + retyping.
+                (EditorEndpoint::Wayland { .. }, None) => return None,
+                (_, Some((surrounding, cursor, anchor)))
+                    if !replacement_fits(surrounding, *cursor, *anchor, replaced) =>
+                {
+                    return Some(false);
+                }
+                _ => {}
+            }
         }
         let transaction = InputMethodTransaction {
-            commit_string: Some(text.to_owned()),
+            commit_string: (!text.is_empty()).then(|| text.to_owned()),
             preedit_string: None,
             delete_surrounding: replaced.map(|replaced| (replaced.len() as u32, 0)),
         };
@@ -1189,11 +1261,27 @@ impl WaylandFrontend {
         })
     }
 
+    /// Whether the focused editor takes several lines. The shell keyboard's
+    /// Enter types a line break there, as an input method's does; elsewhere
+    /// it is the Enter key, which may submit.
+    pub(crate) fn shell_keyboard_editor_multiline(&self) -> bool {
+        self.text_input
+            .input_method_snapshot()
+            .is_some_and(|editor| {
+                zwp_text_input_v3::ContentHint::from_bits_truncate(editor.content_hint)
+                    .contains(zwp_text_input_v3::ContentHint::Multiline)
+            })
+    }
+
     pub(crate) fn software_keyboard_state(&self) -> SoftwareKeyboardState {
-        SoftwareKeyboardState {
-            input_method: self.input_method.serves_editor(),
-            ..self.text_input.software_keyboard_state()
+        let input_method = self.input_method.serves_editor();
+        let mut state = self.text_input.software_keyboard_state();
+        state.input_method = input_method;
+        if input_method {
+            state.text_before_cursor = None;
+            state.text_before_cursor_at_start = false;
         }
+        state
     }
 
     pub(crate) fn observe_flutter_text_editor(
@@ -1224,9 +1312,12 @@ fn replacement_fits(surrounding: &str, cursor: u32, anchor: u32, replaced: &str)
         return false;
     };
     let in_word = |character: char| character.is_alphanumeric() || character == '\'';
-    // Only whole words: "lo" typed after an older "hel" is not replaceable.
+    // Only whole words: "lo" typed after an older "hel" is not replaceable,
+    // while replacements that start with a separator (like " world" or " ")
+    // already carry their own boundary.
     if let Some(rest) = before.strip_suffix(replaced) {
-        return !rest.chars().next_back().is_some_and(in_word);
+        return !replaced.chars().next().is_some_and(in_word)
+            || !rest.chars().next_back().is_some_and(in_word);
     }
     let word_start = before
         .char_indices()
@@ -1248,11 +1339,45 @@ mod tests {
         assert!(replacement_fits("è perche", 9, 9, "perche"));
         assert!(replacement_fits("so the ", 7, 7, "the "));
         assert!(replacement_fits("so th", 5, 5, "the "));
+        assert!(replacement_fits("hello world", 11, 11, " world"));
+        assert!(replacement_fits("stain ", 6, 6, " "));
         assert!(!replacement_fits("so ", 3, 3, "teh"));
         assert!(!replacement_fits("hello", 5, 5, "teh"));
         assert!(!replacement_fits("so teh", 6, 3, "teh"));
         assert!(!replacement_fits("è", 1, 1, "e"));
         assert!(!replacement_fits("hello", 5, 5, "lo"));
+    }
+
+    #[test]
+    fn before_cursor_tail_bounds_and_redacts_secrets() {
+        assert_eq!(
+            before_cursor_tail(Some(("starz?", 6, 6)), 0, 0),
+            (Some("starz?".into()), true)
+        );
+        assert_eq!(
+            before_cursor_tail(Some(("hello world", 5, 11)), 0, 0),
+            (Some("hello".into()), true)
+        );
+        assert_eq!(
+            before_cursor_tail(Some(("", 0, 0)), 0, 0),
+            (Some(String::new()), true)
+        );
+        let long = "a".repeat(80);
+        let (tail, at_start) = before_cursor_tail(Some((&long, 80, 80)), 0, 0);
+        assert_eq!(tail.as_deref().map(str::len), Some(MAX_BEFORE_CURSOR_BYTES));
+        assert!(!at_start);
+        assert_eq!(
+            before_cursor_tail(
+                Some(("secret", 6, 6)),
+                zwp_text_input_v3::ContentHint::HiddenText.bits(),
+                0
+            ),
+            (None, false)
+        );
+        assert_eq!(
+            before_cursor_tail(Some(("secret", 6, 6)), 0, ContentPurpose::Password as u32),
+            (None, false)
+        );
     }
 
     type Sessions = SessionState<u32, u32, u32>;
@@ -1288,26 +1413,26 @@ mod tests {
             activation_serial: 7,
             ..SoftwareKeyboardState::default()
         };
-        assert!(!broker.take_panel_dismissal(current, 6));
+        assert!(!broker.take_panel_dismissal(&current, 6));
         // A shell drag revokes automatic showing before it finishes dismissing.
-        assert!(broker.take_panel_dismissal(current, 7));
-        assert!(!broker.take_panel_dismissal(current, 7));
+        assert!(broker.take_panel_dismissal(&current, 7));
+        assert!(!broker.take_panel_dismissal(&current, 7));
         let next = SoftwareKeyboardState {
             activation_serial: 8,
             ..current
         };
-        assert!(!broker.take_panel_dismissal(next, 7));
+        assert!(!broker.take_panel_dismissal(&next, 7));
         assert!(!broker.take_panel_dismissal(
-            SoftwareKeyboardState {
+            &SoftwareKeyboardState {
                 active: false,
-                ..next
+                ..next.clone()
             },
             8
         ));
         broker.shell_capture = true;
-        assert!(!broker.take_panel_dismissal(next, 8));
+        assert!(!broker.take_panel_dismissal(&next, 8));
         broker.shell_capture = false;
-        assert!(broker.take_panel_dismissal(next, 8));
+        assert!(broker.take_panel_dismissal(&next, 8));
     }
 
     #[test]

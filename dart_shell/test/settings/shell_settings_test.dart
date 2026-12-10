@@ -82,6 +82,7 @@ void main() {
       lockScreen: ShellLockScreenSettings(
         dimAmount: 0.42,
         blurRadius: 14,
+        clockStyle: LockClockStyle.editorial,
         clockScale: 1.15,
         showSystemStatus: false,
       ),

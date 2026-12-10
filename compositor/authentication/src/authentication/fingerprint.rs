@@ -306,7 +306,6 @@ pub(super) fn run_worker(
 ) {
     let mut previous_mode = None;
     let mut unavailable_attempts = 0u32;
-    lock_unpoisoned(&shared.state).fingerprint_sensor = sensor_rect();
     loop {
         let mode = {
             let mut state = lock_unpoisoned(&shared.state);
@@ -478,11 +477,15 @@ fn publish_scanning(shared: &SharedAuthentication, scanning: bool) {
     }
 }
 
-/// The under-display sensor as fractions of its panel, from the profile the
-/// fingerprint presentation also reads. Hosts without one get no location.
-fn sensor_rect() -> Option<[f64; 4]> {
+/// The under-display sensor: the output it sits under, when the profile
+/// names one, and where, as fractions of its panel in the panel's native
+/// orientation, from the profile the fingerprint presentation also reads.
+/// Hosts without one get no location.
+pub(crate) fn sensor_profile() -> Option<(Option<String>, [f64; 4])> {
     #[derive(serde::Deserialize)]
     struct Profile {
+        #[serde(default)]
+        output: Option<String>,
         panel_width: u32,
         panel_height: u32,
         x: u32,
@@ -507,12 +510,13 @@ fn sensor_rect() -> Option<[f64; 4]> {
             .checked_add(profile.height)
             .is_some_and(|bottom| bottom <= profile.panel_height))
     .then(|| {
-        [
+        let rect = [
             f64::from(profile.x) / panel_width,
             f64::from(profile.y) / panel_height,
             f64::from(profile.width) / panel_width,
             f64::from(profile.height) / panel_height,
-        ]
+        ];
+        (profile.output, rect)
     })
 }
 

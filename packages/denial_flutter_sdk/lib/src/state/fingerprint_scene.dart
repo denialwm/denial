@@ -19,6 +19,7 @@ class FingerprintScene {
     this.fade = false,
     this.texture,
     this.target = Rect.zero,
+    this.imageTransform = const [1.0, 0.0, 0.0, 1.0],
     this.output = Rect.zero,
   });
   final int epoch;
@@ -29,6 +30,11 @@ class FingerprintScene {
   bool get fading => reveal || fade;
   final int? texture;
   final Rect target;
+
+  /// Where the image's native +x and +y point on screen, as columns of a
+  /// 2x2 matrix: the client draws it for the unrotated panel, so the stage
+  /// turns it with the output and scanout turns it back.
+  final List<double> imageTransform;
   final Rect output;
 }
 
@@ -72,6 +78,15 @@ class FingerprintSceneController extends Notifier<FingerprintScene> {
       fade: data['fade'] as bool? ?? false,
       texture: data['texture'] as int?,
       target: Rect.fromLTWH(n('x'), n('y'), n('width'), n('height')),
+      imageTransform: switch (data['imageTransform']) {
+        [final num a, final num b, final num c, final num d] => [
+          a.toDouble(),
+          b.toDouble(),
+          c.toDouble(),
+          d.toDouble(),
+        ],
+        _ => const [1.0, 0.0, 0.0, 1.0],
+      },
       output: Rect.fromLTWH(
         n('outputX'),
         n('outputY'),

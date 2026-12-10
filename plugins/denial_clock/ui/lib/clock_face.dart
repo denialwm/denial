@@ -3,9 +3,12 @@ import 'dart:math' as math;
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
 import 'package:denial_flutter_sdk/localization.dart';
+import 'package:denial_flutter_sdk/settings.dart' show LockClockStyle;
 import 'package:denial_flutter_sdk/shell_theme.dart';
 import 'package:denial_flutter_sdk/tokens.dart';
 import 'package:denial_flutter_sdk/applications.dart';
+
+part 'lock_clock_faces.dart';
 
 /// The pieces of the clock face, for drawing them on separate layers.
 enum HomeClockPart { time, date, status }
@@ -14,9 +17,12 @@ class HomeClockWidget extends StatelessWidget {
   const HomeClockWidget({
     super.key,
     required this.clock,
+    this.style = LockClockStyle.classic,
     this.showStatus = true,
     this.timeStretch = 1.0,
     this.detailsAbove = false,
+    this.leftAligned = false,
+    this.centeredBlock = false,
     this.dateColor = ShellMediaColors.lightForegroundSecondary,
     this.caption,
     this.parts = const {
@@ -27,6 +33,7 @@ class HomeClockWidget extends StatelessWidget {
   });
 
   final HomeClockInfo clock;
+  final LockClockStyle style;
   final bool showStatus;
 
   /// Sets the time this many times taller, growing upward from its baseline.
@@ -36,6 +43,13 @@ class HomeClockWidget extends StatelessWidget {
   /// Sets the status row and the date above the time, the status row on top,
   /// riding on top of a stretched time.
   final bool detailsAbove;
+
+  /// Aligns horizontal clock styles to the start edge (e.g. desktop lock).
+  final bool leftAligned;
+
+  /// Centers the whole block inside its container (e.g. draggable tablet lock
+  /// clock) while keeping internal text alignment intact.
+  final bool centeredBlock;
   final Color dateColor;
 
   /// A line over the date, part of the date.
@@ -47,6 +61,42 @@ class HomeClockWidget extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    switch (style) {
+      case LockClockStyle.editorial:
+        return _EditorialClockFace(
+          clock: clock,
+          showStatus: showStatus,
+          caption: caption,
+          parts: parts,
+          centeredBlock: centeredBlock,
+        );
+      case LockClockStyle.stacked:
+        return _StackedClockFace(
+          clock: clock,
+          showStatus: showStatus,
+          detailsAbove: detailsAbove,
+          caption: caption,
+          parts: parts,
+        );
+      case LockClockStyle.compact:
+        return _CompactClockFace(
+          clock: clock,
+          showStatus: showStatus,
+          caption: caption,
+          parts: parts,
+          leftAligned: leftAligned,
+        );
+      case LockClockStyle.mono:
+        return _MonoClockFace(
+          clock: clock,
+          showStatus: showStatus,
+          caption: caption,
+          parts: parts,
+          leftAligned: leftAligned,
+        );
+      case LockClockStyle.classic:
+        break;
+    }
     return LayoutBuilder(
       builder: (context, constraints) {
         final timeSize = math
@@ -174,11 +224,15 @@ class _HomeClockStatus extends StatelessWidget {
     required this.power,
     required this.thermalReadings,
     required this.scale,
+    this.alignment = Alignment.center,
+    this.boundedWidth = true,
   });
 
   final HomePowerStatus power;
   final List<HomeThermalReading> thermalReadings;
   final double scale;
+  final AlignmentGeometry alignment;
+  final bool boundedWidth;
 
   @override
   Widget build(BuildContext context) {
@@ -192,55 +246,61 @@ class _HomeClockStatus extends StatelessWidget {
     }
 
     final accentColor = _batteryAccentColor(power);
+    final leftAligned = alignment == Alignment.centerLeft;
+    final statusRow = Row(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.center,
+      children: [
+        _HomeClockBatteryGlyph(power: power, color: accentColor, scale: scale),
+        if (power.chargeProtocol != null) ...[
+          SizedBox(width: _scaled(8, scale, 6, 16)),
+          _HomeClockProtocolLabel(
+            power: power,
+            color: accentColor,
+            scale: scale,
+          ),
+        ],
+        SizedBox(width: _scaled(8, scale, 6, 16)),
+        Text(
+          displayLine,
+          maxLines: 1,
+          softWrap: false,
+          style: TextStyle(
+            color: accentColor.withValues(alpha: 0.95),
+            fontSize: _scaled(14, scale, 12, 28),
+            height: 1,
+            fontWeight: FontWeight.w600,
+            letterSpacing: 0,
+          ),
+        ),
+      ],
+    );
     return Padding(
-      padding: EdgeInsets.only(top: _scaled(8, scale, 5, 9)),
+      padding: EdgeInsets.only(top: _scaled(8, scale, 5, 16)),
       child: Column(
         mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: leftAligned
+            ? CrossAxisAlignment.start
+            : CrossAxisAlignment.center,
         children: [
           if (displayLine.isNotEmpty)
-            SizedBox(
-              width: double.infinity,
-              child: FittedBox(
-                fit: BoxFit.scaleDown,
-                child: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  crossAxisAlignment: CrossAxisAlignment.center,
-                  children: [
-                    _HomeClockBatteryGlyph(
-                      power: power,
-                      color: accentColor,
-                      scale: scale,
+            boundedWidth
+                ? SizedBox(
+                    width: double.infinity,
+                    child: FittedBox(
+                      fit: BoxFit.scaleDown,
+                      alignment: alignment,
+                      child: statusRow,
                     ),
-                    if (power.chargeProtocol != null) ...[
-                      SizedBox(width: _scaled(8, scale, 6, 9)),
-                      _HomeClockProtocolLabel(
-                        power: power,
-                        color: accentColor,
-                        scale: scale,
-                      ),
-                    ],
-                    SizedBox(width: _scaled(8, scale, 6, 9)),
-                    Text(
-                      displayLine,
-                      maxLines: 1,
-                      softWrap: false,
-                      style: TextStyle(
-                        color: accentColor.withValues(alpha: 0.95),
-                        fontSize: _scaled(14, scale, 12, 17),
-                        height: 1,
-                        fontWeight: FontWeight.w600,
-                        letterSpacing: 0,
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-            ),
+                  )
+                : statusRow,
           if (thermalReadings.isNotEmpty) ...[
-            SizedBox(height: _scaled(6, scale, 4, 7)),
+            SizedBox(height: _scaled(6, scale, 4, 12)),
             Wrap(
-              alignment: WrapAlignment.center,
-              spacing: _scaled(7, scale, 5, 8),
+              alignment: leftAligned
+                  ? WrapAlignment.start
+                  : WrapAlignment.center,
+              spacing: _scaled(7, scale, 5, 14),
               runSpacing: 3,
               children: [
                 for (final reading in thermalReadings)
@@ -268,8 +328,8 @@ class _HomeClockBatteryGlyph extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return SizedBox(
-      width: _scaled(42, scale, 36, 50),
-      height: _scaled(20, scale, 17, 24),
+      width: _scaled(42, scale, 36, 76),
+      height: _scaled(20, scale, 17, 36),
       child: CustomPaint(
         painter: _HomeClockBatteryPainter(
           level: power.batteryLevel,

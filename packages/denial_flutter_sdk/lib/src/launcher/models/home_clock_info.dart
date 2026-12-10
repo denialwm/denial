@@ -1,29 +1,115 @@
 import 'dart:io';
 
 import '../../models/shell_power_status.dart';
+import '../../platform/bridge/weather_client.dart';
+import '../../settings/shell_settings.dart';
+
+class HomeWeatherInfo {
+  const HomeWeatherInfo({
+    this.available = false,
+    this.temperatureC,
+    this.condition = ShellWeatherCondition.unknown,
+    this.isDay = true,
+    this.location = '',
+    this.unit = ShellTemperatureUnit.celsius,
+  });
+
+  static const unavailable = HomeWeatherInfo();
+
+  factory HomeWeatherInfo.fromShell(
+    ShellWeatherSnapshot snapshot, {
+    ShellTemperatureUnit unit = ShellTemperatureUnit.celsius,
+  }) {
+    if (!snapshot.available || snapshot.temperatureC == null) {
+      return HomeWeatherInfo(unit: unit);
+    }
+    return HomeWeatherInfo(
+      available: true,
+      temperatureC: snapshot.temperatureC,
+      condition: snapshot.condition,
+      isDay: snapshot.isDay,
+      location: snapshot.location,
+      unit: unit,
+    );
+  }
+
+  final bool available;
+  final double? temperatureC;
+  final ShellWeatherCondition condition;
+  final bool isDay;
+  final String location;
+  final ShellTemperatureUnit unit;
+
+  String get unitSymbol =>
+      unit == ShellTemperatureUnit.fahrenheit ? '°F' : '°C';
+
+  /// Rounded display temperature in the user's chosen unit, or null when
+  /// weather is disabled or unavailable.
+  int? get displayTemperature {
+    final c = temperatureC;
+    if (!available || c == null || !c.isFinite) {
+      return null;
+    }
+    final value = unit == ShellTemperatureUnit.fahrenheit
+        ? (c * 9 / 5) + 32
+        : c;
+    return value.round();
+  }
+
+  String get temperatureDigits => displayTemperature?.toString() ?? '-';
+
+  String get formattedTemperature => '$temperatureDigits $unitSymbol';
+
+  // Equality uses the rounded displayed temperature so tenths-of-a-degree
+  // fluctuations do not trigger invisible clock rebuilds.
+  @override
+  bool operator ==(Object other) =>
+      other is HomeWeatherInfo &&
+      other.available == available &&
+      other.displayTemperature == displayTemperature &&
+      other.condition == condition &&
+      other.isDay == isDay &&
+      other.location == location &&
+      other.unit == unit;
+
+  @override
+  int get hashCode => Object.hash(
+    available,
+    displayTemperature,
+    condition,
+    isDay,
+    location,
+    unit,
+  );
+}
 
 class HomeClockInfo {
   const HomeClockInfo({
     required this.now,
     required this.locale,
     required this.power,
+    this.weather = HomeWeatherInfo.unavailable,
   });
 
   factory HomeClockInfo.fromShell({
     required DateTime now,
     required String locale,
     required ShellPowerStatus power,
+    ShellWeatherSnapshot weather = ShellWeatherSnapshot.unavailable,
+    ShellTemperatureUnit temperatureUnit = ShellTemperatureUnit.celsius,
   }) {
     return HomeClockInfo(
       now: now,
       locale: locale,
       power: HomePowerStatus.fromShell(power),
+      weather: HomeWeatherInfo.fromShell(weather, unit: temperatureUnit),
     );
   }
 
   final DateTime now;
   final String locale;
   final HomePowerStatus power;
+  final HomeWeatherInfo weather;
 
   List<HomeThermalReading> get thermalReadings => power.thermalReadings;
 
@@ -34,10 +120,11 @@ class HomeClockInfo {
       other is HomeClockInfo &&
       other.now == now &&
       other.locale == locale &&
-      other.power == power;
+      other.power == power &&
+      other.weather == weather;
 
   @override
-  int get hashCode => Object.hash(now, locale, power);
+  int get hashCode => Object.hash(now, locale, power, weather);
 
   static String localeFromEnvironment(Map<String, String> environment) {
     final lcTime = _nonEmpty(environment['LC_TIME']);

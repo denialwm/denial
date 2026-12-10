@@ -41,9 +41,9 @@ source tree is needed. Each build says which trees it used; `+…` is a hash of
 their uncommitted changes:
 
 ```text
-Using the local Flutter and Skia trees as they are on disk:
+Using the local Flutter tree as it is on disk:
   Flutter 48e0f675…+40df9477… at /mnt/exty/denial-flutter-fork-3.44.7
-  Skia    5b495e3e… at /mnt/exty/denial-skia-fork-3.44.7
+  Skia    8df24be6… at /mnt/exty/denial-flutter-fork-3.44.7/engine/src/flutter/third_party/skia
 ```
 
 Not for development:
@@ -244,21 +244,19 @@ forks. The repository does not reconstruct them from patches.
 
 ### Engine source workflow
 
-Local engine development has exactly two editable roots:
+Local engine development has one editable root:
 
 ```text
 /mnt/exty/denial-flutter-fork-3.44.7
-/mnt/exty/denial-skia-fork-3.44.7
 ```
 
-The Flutter tree's `engine/src/flutter/third_party/skia` resolves to the
-second root. Edit, format, test, and commit engine source only in those trees.
-Set `DENIAL_FLUTTER_SOURCE_ROOT` and `DENIAL_SKIA_SOURCE_ROOT` together to
-relocate them. Local GN and Ninja output lives below
-`$DENIAL_FLUTTER_ENGINE_CACHE_ROOT/build`; no second local Flutter or Skia
-source tree belongs in that cache. An isolated builder without the canonical
-pair may retain a detached, lock-pinned source projection. Never patch or
-commit such a projection; tooling may replace it.
+Upstream Skia is synced inside it at `engine/src/flutter/third_party/skia`.
+Edit, format, test, and commit engine source only in that tree. Set
+`DENIAL_FLUTTER_SOURCE_ROOT` to relocate it. Local GN and Ninja output lives
+below `$DENIAL_FLUTTER_ENGINE_CACHE_ROOT/build`; no second local Flutter source
+tree belongs in that cache. An isolated builder without the canonical tree may
+retain a detached, lock-pinned source projection. Never patch or commit such a
+projection; tooling may replace it.
 
 During development the canonical trees are used as they are on disk
 ([Building with your local engine](#building-with-your-local-engine)). The

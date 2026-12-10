@@ -129,6 +129,8 @@ mod ui_development;
 use denial_platform::wakeup;
 #[path = "deniald/wayland_frontend.rs"]
 mod wayland_frontend;
+#[path = "deniald/weather.rs"]
+mod weather;
 #[path = "deniald/welcome.rs"]
 mod welcome;
 #[path = "deniald/wifi_power_save.rs"]

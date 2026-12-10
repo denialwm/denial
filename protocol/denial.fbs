@@ -732,6 +732,12 @@ table TextInputState {
   // An input method client such as Fcitx composes the field: its candidates,
   // corrections and capitals replace the software keyboard's own.
   input_method:bool;
+  // Up to 64 UTF-8 bytes immediately before the cursor, when the editor
+  // reports surrounding text and is not hidden or sensitive.
+  text_before_cursor:string;
+  // True when text_before_cursor reaches the start of the editor's reported
+  // surrounding text.
+  text_before_cursor_at_start:bool;
 }
 
 // KeyboardCommand.flags: bit 0 means Ctrl is held; bit 1 is key press; bit 2
@@ -764,6 +770,14 @@ table TextPredictionRequest {
   // The user typed the first capital, not the keyboard's sentence start: a
   // name, which only a name may replace.
   manual_capital:bool;
+  // A finger swiped across the letters instead; word and touches are then
+  // empty. One entry per sample, from touch down to lift: swipe_x in letter
+  // pitches right of the center of the top letter row's first key, swipe_y
+  // in row pitches below it, swipe_ms in milliseconds since the finger
+  // landed, never decreasing.
+  swipe_x:[float];
+  swipe_y:[float];
+  swipe_ms:[uint];
 }
 
 // Suggestions for the newest TextPredictionRequest.

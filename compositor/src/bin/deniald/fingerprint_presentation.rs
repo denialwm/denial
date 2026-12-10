@@ -25,7 +25,8 @@ use tracing::{info, warn};
 
 use super::flutter_runtime::{FlutterRuntime, ShmTextureFrame};
 use super::kms_state::Scanout;
-use super::{OutputId, RuntimeState};
+use super::{OutputId, RuntimeState, authentication};
+use denial_core::topology::OutputTransform;
 
 #[path = "fingerprint_presentation/illumination.rs"]
 mod illumination;
@@ -455,9 +456,40 @@ pub(super) struct Controller {
     visual_until: Option<Instant>,
     retain_after_stop: bool,
     ambient_until: Option<Instant>,
+    /// The sensor output's transform the shell last learned.
+    sensor_transform: Option<OutputTransform>,
 }
 
 impl Controller {
+    /// The shell keeps its fingerprint mark on the sensor: it learns the
+    /// sensor output's transform whenever the output turns. A profile that
+    /// names no output means the built-in panel.
+    pub(super) fn synchronize_sensor_transform(
+        &mut self,
+        authentication: Option<&authentication::AuthenticationController>,
+        scanouts: &[Scanout],
+    ) {
+        let Some(authentication) = authentication else {
+            return;
+        };
+        let Some(output) = authentication.fingerprint_sensor_output() else {
+            return;
+        };
+        let Some(scanout) = scanouts.iter().find(|s| match output {
+            Some(name) => s.output.name == name,
+            None => super::output_topology::orientation_sensor_output(&s.output.name),
+        }) else {
+            return;
+        };
+        let transform = scanout.output.transform;
+        if self.sensor_transform != Some(transform) {
+            self.sensor_transform = Some(transform);
+            authentication.set_fingerprint_sensor_transform(
+                super::options::format_output_transform(transform),
+            );
+        }
+    }
+
     fn new_client(&mut self) -> Result<(), &'static str> {
         self.session.new_client()?;
         // Preparation belongs to a contact and its delegated capability. A
@@ -919,7 +951,7 @@ impl Controller {
             .checked_add(1)
             .ok_or("fingerprint layout epoch exhausted")?;
         let profile = self.profile.as_ref().ok_or("fingerprint profile missing")?;
-        runtime.set_fingerprint_scene(
+        let scene = runtime.set_fingerprint_scene(
             output,
             crate::flutter_runtime::FingerprintLayout {
                 epoch: self.layout_epoch,
@@ -936,8 +968,15 @@ impl Controller {
                 ],
                 panel: [profile.panel_width as f64, profile.panel_height as f64],
             },
-        )?;
+        );
         self.layout_key = Some(key);
+        if let Err(error) = scene {
+            // The touch fails, never the session: the panel is lit only
+            // after Flutter acknowledges a layout, which it never received.
+            warn!(%error, "fingerprint presentation layout failed");
+            self.session.stop(StopReason::Unavailable);
+            self.visual_until = None;
+        }
         Ok(true)
     }
 }

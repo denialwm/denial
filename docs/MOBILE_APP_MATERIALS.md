@@ -126,7 +126,7 @@ light. Apps select roles; they never copy hex values.
 
 Keyboard: a phone app lays itself out around the keyboard. It takes the
 keyboard inset (`denial_keyboard_inset_v1`, `Window::handle_keyboard_inset` in
-gpui-touch, see [MOBILE_APP_INSETS.md](MOBILE_APP_INSETS.md#keyboard-inset))
+`denialwm/gpui`, see [MOBILE_APP_INSETS.md](MOBILE_APP_INSETS.md#keyboard-inset))
 and the shell stops lifting its window. The window keeps its size; the app is
 told the keyboard height and the shell's motion time once per show, change and
 hide. An app without the inset is lifted by min(30% of view height, **368**),

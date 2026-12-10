@@ -469,6 +469,7 @@ class ShellSettingsController extends Notifier<ShellSettings> {
     bool? useSystemWallpaper,
     double? dimAmount,
     double? blurRadius,
+    LockClockStyle? clockStyle,
     double? clockScale,
     bool? showSystemStatus,
   }) {
@@ -478,6 +479,7 @@ class ShellSettingsController extends Notifier<ShellSettings> {
           useSystemWallpaper: useSystemWallpaper,
           dimAmount: dimAmount?.clamp(0, 0.85).toDouble(),
           blurRadius: blurRadius?.clamp(0, 32).toDouble(),
+          clockStyle: clockStyle,
           clockScale: clockScale?.clamp(0.65, 1.4).toDouble(),
           showSystemStatus: showSystemStatus,
         ),
@@ -702,6 +704,10 @@ class ShellSettingsController extends Notifier<ShellSettings> {
         ),
       ),
     );
+  }
+
+  void cycleOskPredictionLanguage() {
+    _update(state.copyWith(osk: state.osk.cyclePredictionLanguage()));
   }
 
   void resetAppearance() {

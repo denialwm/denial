@@ -149,11 +149,13 @@ pub(super) fn synchronize_settings(
                 expected_revision,
                 document,
             } => {
-                let result = {
+                let (result, previous_prediction_languages) = {
                     let frontend = events.frontend_mut();
                     let previous_cursor_policy = frontend.settings.allow_client_cursor_surfaces();
                     let previous_cursor_size = frontend.settings.cursor_size();
                     let previous_apps_scale = frontend.settings.apps_scale();
+                    let previous_prediction_languages =
+                        frontend.settings.active_prediction_languages();
                     let result = frontend
                         .settings
                         .prepare_shell_update(expected_revision, &document)
@@ -172,8 +174,11 @@ pub(super) fn synchronize_settings(
                             warn!(%error, "could not update Xwayland settings");
                         }
                     }
-                    result
+                    (result, previous_prediction_languages)
                 };
+                if result.is_ok() {
+                    sync_text_prediction_languages(events, &previous_prediction_languages);
+                }
                 let (revision, document) = {
                     let frontend = events.frontend_mut();
                     if result.is_ok() {
@@ -542,6 +547,7 @@ fn synchronize_external_settings(
         previous_cursor_policy,
         previous_cursor_size,
         previous_apps_scale,
+        previous_prediction_languages,
     ) = {
         let frontend = events.frontend();
         (
@@ -551,6 +557,7 @@ fn synchronize_external_settings(
             frontend.settings.allow_client_cursor_surfaces(),
             frontend.settings.cursor_size(),
             frontend.settings.apps_scale(),
+            frontend.settings.active_prediction_languages(),
         )
     };
     let next_keyboard = prepared.keyboard().clone();
@@ -645,6 +652,26 @@ fn synchronize_external_settings(
     if let Err(error) = notified {
         warn!(%error, "could not notify the embedded shell of externally edited settings");
     }
+    sync_text_prediction_languages(events, &previous_prediction_languages);
+}
+
+fn sync_text_prediction_languages(events: &RuntimeState, previous: &[String]) {
+    let Some(service) = events.text_prediction.as_ref() else {
+        return;
+    };
+    let frontend = events.frontend();
+    let next = frontend.settings.active_prediction_languages();
+    if next == previous {
+        return;
+    }
+    let (xkb_layout, xkb_variant) = frontend
+        .settings
+        .keyboard()
+        .layouts
+        .get(frontend.active_keyboard_layout)
+        .map(|l| (l.layout.clone(), l.variant.clone()))
+        .unwrap_or_else(|| ("us".to_owned(), String::new()));
+    service.sync_languages(next, xkb_layout, xkb_variant);
 }
 
 fn rollback_external_native_settings(
@@ -774,11 +801,16 @@ fn synchronize_control_settings(
                 expected_revision,
                 document,
             } => {
+                let previous_prediction_languages = events
+                    .frontend()
+                    .settings
+                    .active_prediction_languages();
                 let result =
                     write_settings_document(events.frontend_mut(), expected_revision, &document);
                 match result {
                     Ok((revision, document)) => {
                         events.input_device_capabilities_changed = true;
+                        sync_text_prediction_languages(events, &previous_prediction_languages);
                         if let Err(error) = runtime.send_settings_document_response(
                             0,
                             revision,

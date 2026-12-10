@@ -26,8 +26,9 @@ sudo zypper install \
 
 The openSUSE adapter differs from the Fedora adapter only where RPM dependency
 capabilities are distribution-specific: the D-Bus daemon is `dbus-1`,
-Xwayland is `xwayland`, and the CJK fallback-font recommendation is
-`google-noto-sans-cjk-fonts`.
+Xwayland is `xwayland`, the CJK fallback-font recommendation is
+`google-noto-sans-cjk-fonts`, and the color-emoji recommendation is
+`google-noto-coloremoji-fonts`.
 
 This adapter currently produces local RPMs. It is not yet connected to a
 published Zypper repository or the signed GitHub Release lane.

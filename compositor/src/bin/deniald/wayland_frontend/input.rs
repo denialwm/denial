@@ -628,7 +628,10 @@ pub(crate) fn dispatch_shell_keyboard(
                     false
                 }
                 None => {
-                    // No text-input: erase the word with keys and retype it.
+                    // No text-input, or a Wayland client without surrounding
+                    // text support: erase the word with BackSpace keys and
+                    // retype it, using commit_string only if the active layout
+                    // lacks a character.
                     let Some(backspace) = shell_named_key_stroke(state, &keyboard, "BackSpace")
                     else {
                         return false;
@@ -636,11 +639,32 @@ pub(crate) fn dispatch_shell_keyboard(
                     for _ in replaced.chars() {
                         inject_shell_key_stroke(state, &keyboard, backspace, false, time);
                     }
-                    type_shell_text(state, &keyboard, text, time)
+                    if text.is_empty() {
+                        true
+                    } else {
+                        let strokes = shell_text_key_strokes(state, &keyboard, text);
+                        if strokes.contains(&None)
+                            && let Some(delivered) =
+                                state.frontend_mut().commit_shell_keyboard_text(None, text)
+                        {
+                            delivered
+                        } else {
+                            inject_shell_text_strokes(state, &keyboard, text, &strokes, time)
+                        }
+                    }
                 }
             }
         }
         super::super::wire::KeyboardCommand::Key { key, ctrl, phase } => {
+            if matches!(key.as_str(), "Return" | "Enter")
+                && !*ctrl
+                && matches!(phase, super::super::wire::KeyboardKeyPhase::Tap)
+                && !keyboard.modifier_state().alt
+                && state.frontend().shell_keyboard_editor_multiline()
+                && let Some(delivered) = state.frontend_mut().commit_shell_keyboard_text(None, "\n")
+            {
+                return delivered;
+            }
             let Some(stroke) = shell_named_key_stroke(state, &keyboard, key) else {
                 warn!(%key, "ignored unsupported shell keyboard key");
                 return false;
@@ -658,16 +682,6 @@ pub(crate) fn dispatch_shell_keyboard(
             }
         }
     }
-}
-
-fn type_shell_text(
-    state: &mut RuntimeState,
-    keyboard: &KeyboardHandle<RuntimeState>,
-    text: &str,
-    time: InputTime,
-) -> bool {
-    let strokes = shell_text_key_strokes(state, keyboard, text);
-    inject_shell_text_strokes(state, keyboard, text, &strokes, time)
 }
 
 fn inject_shell_text_strokes(

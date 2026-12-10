@@ -19,7 +19,7 @@
   yq-go,
   taskbarSrc ? null,
   denialAppsSrc ? null,
-  gpuiTouchSrc ? null,
+  gpuiSrc ? null,
   version ? "0.0.0+unknown",
   buildIdentity ? "nix.unknown",
   sourceRevision ? "unknown",
@@ -99,7 +99,7 @@ let
   # Settings, Welcome and the Polkit agent: GPUI programs from denial-apps, at the commits
   # settings/SOURCE_LOCK.json names.
   settingsApp = callPackage ./settings.nix {
-    inherit denialAppsSrc gpuiTouchSrc;
+    inherit denialAppsSrc gpuiSrc;
     version = "0.0.0";
   };
   pluginBuildKit = callPackage ./plugin-build-kit.nix {
@@ -278,6 +278,13 @@ stdenvNoCC.mkDerivation (finalAttrs: {
     for manual in denialctl deniald denial-session denial-portal; do
       install -Dm644 ${packageSrc}/docs/man/$manual.1 $out/share/man/man1/$manual.1
     done
+    install -d $out/share/denial/dictionaries
+    for dict in ${packageSrc}/compositor/text-prediction/data/*.words.gz; do
+      [ "$(basename "$dict")" = "en.words.gz" ] && continue
+      install -Dm644 "$dict" "$out/share/denial/dictionaries/$(basename "$dict")"
+    done
+    install -Dm644 ${packageSrc}/compositor/text-prediction/data/ATTRIBUTION.md \
+      $out/share/doc/denial/DICTIONARIES.md
     install -Dm644 ${packageSrc}/packages/denial_flutter_sdk/assets/wallpapers/ATTRIBUTION.md \
       $out/share/doc/denial/WALLPAPERS.md
     install -Dm644 ${packageSrc}/packages/denial_flutter_sdk/assets/cursors/BIBATA_MODERN_ICE.md \

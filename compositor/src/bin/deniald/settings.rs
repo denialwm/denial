@@ -777,6 +777,8 @@ struct TypedSettings {
     scrolling_layout_default_column_width: f64,
     workspace_settings: WorkspaceSettings,
     locked_sensor_rotation: Option<OutputTransform>,
+    prediction_languages: Vec<String>,
+    active_prediction_language: Option<String>,
 }
 
 const DEFAULT_PERSIST_DEBOUNCE: Duration = Duration::from_millis(150);
@@ -1135,6 +1137,25 @@ impl SettingsManager {
         self.typed.allow_client_cursor_surfaces
     }
 
+    /// Enabled on-screen keyboard word suggestion languages (ISO 639-1 codes).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) fn prediction_languages(&self) -> &[String] {
+        &self.typed.prediction_languages
+    }
+
+    /// Word suggestion languages active right now: either a single focused
+    /// language picked with the OSK globe key, or every enabled language
+    /// together.
+    pub(super) fn active_prediction_languages(&self) -> Vec<String> {
+        if self.typed.prediction_languages.len() > 1
+            && let Some(active) = self.typed.active_prediction_language.as_ref()
+            && self.typed.prediction_languages.contains(active)
+        {
+            return vec![active.clone()];
+        }
+        self.typed.prediction_languages.clone()
+    }
+
     /// The window the cursor enters takes the keyboard focus.
     pub(super) fn focus_follows_cursor(&self) -> bool {
         self.typed.focus_follows_cursor
@@ -1316,6 +1337,27 @@ impl SettingsManager {
         }
     }
 
+    /// Weather provider configuration (`weather.mode`, `weather.country`,
+    /// `weather.city`). Off by default.
+    pub(super) fn weather(&self) -> super::weather::WeatherSettings {
+        let section = self.document.get("weather").and_then(Value::as_object);
+        let text = |key: &str| {
+            section
+                .and_then(|section| section.get(key))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or_default()
+        };
+        let mode = super::weather::WeatherMode::parse(text("mode"));
+        let country = text("country").to_ascii_uppercase();
+        let city = text("city").to_owned();
+        super::weather::WeatherSettings {
+            mode,
+            country,
+            city,
+        }
+    }
+
     /// Turns bypass charging on or off, keeping its apps.
     pub(super) fn prepare_charging_bypass(
         &self,
@@ -1443,6 +1485,8 @@ impl SettingsManager {
         parse_scrolling_layout_preserve_swap_sizes(&incoming)?;
         let workspace_settings = parse_workspace_settings(&incoming)?;
         let focus_follows_cursor = parse_focus_follows_cursor(&incoming)?;
+        let (prediction_languages, active_prediction_language) =
+            parse_prediction_languages(&incoming)?;
         self.prepare(
             incoming,
             TypedSettings {
@@ -1453,6 +1497,8 @@ impl SettingsManager {
                 scrolling_layout_default_column_width,
                 workspace_settings,
                 locked_sensor_rotation,
+                prediction_languages,
+                active_prediction_language,
                 ..self.typed.clone()
             },
         )
@@ -2070,6 +2116,8 @@ fn parse_document(bytes: &[u8]) -> Result<ParsedSettingsDocument, SettingsError>
         serde_json::to_value(&color).expect("validated color settings serialize"),
     );
     let locked_sensor_rotation = parse_rotation_lock(&document)?;
+    let (prediction_languages, active_prediction_language) =
+        parse_prediction_languages(&document)?;
     Ok(ParsedSettingsDocument {
         document,
         revision,
@@ -2085,10 +2133,86 @@ fn parse_document(bytes: &[u8]) -> Result<ParsedSettingsDocument, SettingsError>
             scrolling_layout_default_column_width,
             workspace_settings,
             locked_sensor_rotation,
+            prediction_languages,
+            active_prediction_language,
         },
         application_environment,
         migrated,
     })
+}
+
+fn default_prediction_languages() -> Vec<String> {
+    vec!["en".to_owned()]
+}
+
+fn is_valid_language_code(code: &str) -> bool {
+    !code.is_empty()
+        && code.len() <= 16
+        && code
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
+}
+
+fn parse_prediction_languages(
+    document: &Map<String, Value>,
+) -> Result<(Vec<String>, Option<String>), SettingsError> {
+    let Some(osk) = document.get("osk") else {
+        return Ok((default_prediction_languages(), None));
+    };
+    let object = osk
+        .as_object()
+        .ok_or_else(|| SettingsError::Document("settings osk must be an object".to_owned()))?;
+    let languages = match object.get("predictionLanguages") {
+        None => default_prediction_languages(),
+        Some(value) => {
+            let array = value.as_array().ok_or_else(|| {
+                SettingsError::Document(
+                    "settings osk.predictionLanguages must be an array".to_owned(),
+                )
+            })?;
+            if array.len() > 8 {
+                return Err(SettingsError::Document(
+                    "settings osk.predictionLanguages may contain at most 8 languages".to_owned(),
+                ));
+            }
+            let mut languages = Vec::with_capacity(array.len());
+            for entry in array {
+                let raw = entry.as_str().ok_or_else(|| {
+                    SettingsError::Document(
+                        "settings osk.predictionLanguages entries must be strings".to_owned(),
+                    )
+                })?;
+                let code = raw.trim().to_ascii_lowercase();
+                if !is_valid_language_code(&code) {
+                    return Err(SettingsError::Document(format!(
+                        "invalid prediction language code {raw:?}"
+                    )));
+                }
+                if !languages.contains(&code) {
+                    languages.push(code);
+                }
+            }
+            languages
+        }
+    };
+    let active = match object.get("activePredictionLanguage") {
+        None | Some(Value::Null) => None,
+        Some(value) => {
+            let raw = value.as_str().ok_or_else(|| {
+                SettingsError::Document(
+                    "settings osk.activePredictionLanguage must be a string or null".to_owned(),
+                )
+            })?;
+            let code = raw.trim().to_ascii_lowercase();
+            if !is_valid_language_code(&code) {
+                return Err(SettingsError::Document(format!(
+                    "invalid active prediction language code {raw:?}"
+                )));
+            }
+            (languages.len() > 1 && languages.contains(&code)).then_some(code)
+        }
+    };
+    Ok((languages, active))
 }
 
 fn default_document(mobile: bool) -> (Map<String, Value>, u64, TypedSettings) {
@@ -2155,6 +2279,8 @@ fn default_document(mobile: bool) -> (Map<String, Value>, u64, TypedSettings) {
         scrolling_layout_default_column_width: DEFAULT_SCROLLING_COLUMN_FRACTION,
         workspace_settings: WorkspaceSettings::default(),
         locked_sensor_rotation: Some(OutputTransform::Normal),
+        prediction_languages: default_prediction_languages(),
+        active_prediction_language: None,
     };
     (document, revision, typed)
 }

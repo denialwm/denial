@@ -1208,3 +1208,114 @@ fn background_persist_coalesces_rapid_commits_and_flushes_on_drop() {
     let reloaded = SettingsManager::load_path(path).unwrap();
     assert_eq!(reloaded.cursor_size(), 48);
 }
+
+#[test]
+fn prediction_languages_default_normalize_and_validate() {
+    let temporary = TemporaryDirectory::new("settings-prediction-languages");
+    let path = temporary.settings_path();
+    let mut manager = SettingsManager::load_path(path.clone()).unwrap();
+    assert_eq!(manager.prediction_languages(), &["en".to_owned()]);
+
+    for (input, expected) in [
+        (
+            serde_json::json!(["en", "it", "de"]),
+            vec!["en".to_owned(), "it".to_owned(), "de".to_owned()],
+        ),
+        (
+            serde_json::json!(["IT", "en", "it"]),
+            vec!["it".to_owned(), "en".to_owned()],
+        ),
+        (serde_json::json!([]), Vec::<String>::new()),
+    ] {
+        let document = shell_document(serde_json::json!({
+            "appearance": {"colorSchemePreference": "preferDark"},
+            "osk": {"predictionLanguages": input}
+        }));
+        let prepared = manager
+            .prepare_shell_update(manager.revision(), &document)
+            .unwrap();
+        manager.commit(prepared).unwrap();
+        assert_eq!(manager.prediction_languages(), expected.as_slice());
+        assert_eq!(
+            SettingsManager::load_path(path.clone())
+                .unwrap()
+                .prediction_languages(),
+            expected.as_slice()
+        );
+    }
+
+    for invalid in [
+        serde_json::json!("en"),
+        serde_json::json!([1]),
+        serde_json::json!([""]),
+        serde_json::json!(["en/us"]),
+        serde_json::json!(["aaaaaaaaaaaaaaaaa"]),
+        serde_json::json!(["en", "de", "es", "fr", "it", "nl", "pt", "pl", "sv"]),
+    ] {
+        let document = shell_document(serde_json::json!({
+            "appearance": {"colorSchemePreference": "preferDark"},
+            "osk": {"predictionLanguages": invalid}
+        }));
+        assert!(matches!(
+            manager.prepare_shell_update(manager.revision(), &document),
+            Err(SettingsError::Document(_))
+        ));
+    }
+
+    // Active prediction language narrows multi-language predictions and
+    // falls back to all enabled languages when null or no longer enabled.
+    for (languages, active, expected) in [
+        (
+            serde_json::json!(["it", "en"]),
+            serde_json::json!(null),
+            vec!["it".to_owned(), "en".to_owned()],
+        ),
+        (
+            serde_json::json!(["it", "en"]),
+            serde_json::json!("IT"),
+            vec!["it".to_owned()],
+        ),
+        (
+            serde_json::json!(["it", "en"]),
+            serde_json::json!("en"),
+            vec!["en".to_owned()],
+        ),
+        (
+            serde_json::json!(["it", "en"]),
+            serde_json::json!("de"),
+            vec!["it".to_owned(), "en".to_owned()],
+        ),
+        (
+            serde_json::json!(["it"]),
+            serde_json::json!("it"),
+            vec!["it".to_owned()],
+        ),
+    ] {
+        let document = shell_document(serde_json::json!({
+            "appearance": {"colorSchemePreference": "preferDark"},
+            "osk": {
+                "predictionLanguages": languages,
+                "activePredictionLanguage": active,
+            }
+        }));
+        let prepared = manager
+            .prepare_shell_update(manager.revision(), &document)
+            .unwrap();
+        manager.commit(prepared).unwrap();
+        assert_eq!(manager.active_prediction_languages(), expected);
+    }
+
+    for invalid_active in [serde_json::json!(42), serde_json::json!("bad/code")] {
+        let document = shell_document(serde_json::json!({
+            "appearance": {"colorSchemePreference": "preferDark"},
+            "osk": {
+                "predictionLanguages": ["en", "it"],
+                "activePredictionLanguage": invalid_active,
+            }
+        }));
+        assert!(matches!(
+            manager.prepare_shell_update(manager.revision(), &document),
+            Err(SettingsError::Document(_))
+        ));
+    }
+}

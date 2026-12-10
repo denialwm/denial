@@ -85,16 +85,9 @@ def development_provenance(root, flutter, engine, platform, version):
     """Attest an up-to-date canonical release graph, not arbitrary cached bytes."""
     expected_flutter = Path(os.environ.get(
         'DENIAL_FLUTTER_SOURCE_ROOT', '/mnt/exty/denial-flutter-fork-3.44.7')).resolve()
-    expected_skia = Path(os.environ.get(
-        'DENIAL_SKIA_SOURCE_ROOT', '/mnt/exty/denial-skia-fork-3.44.7')).resolve()
-    if bool(os.environ.get('DENIAL_FLUTTER_SOURCE_ROOT')) != bool(
-            os.environ.get('DENIAL_SKIA_SOURCE_ROOT')):
-        raise ValueError('relocated development forks must be set together')
     if flutter != expected_flutter:
         raise ValueError('development kit must use the canonical Flutter checkout')
     skia = (flutter / 'engine/src/flutter/third_party/skia').resolve()
-    if skia != expected_skia:
-        raise ValueError('development kit must use the canonical Skia checkout')
     sources = {'flutter': checkout_identity(flutter), 'skia': checkout_identity(skia),
                'denial': checkout_identity(root)}
     if version['frameworkRevision'] != sources['flutter']['revision']:

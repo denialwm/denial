@@ -309,7 +309,7 @@ class ReferenceShellController extends Notifier<ReferenceShellState>
   static const double _switchFlickVelocity = 720.0;
   static const double _quickSettingsOpenDistance = 126.0;
   static const double _quickSettingsFlickVelocity = 520.0;
-  static const double _edgePanelFlickVelocity = 520.0;
+  static const double _edgePanelFlickVelocity = 400.0;
   static const Duration _launchRequestTimeout = Duration(seconds: 15);
 
   /// How long a quick-switch order outlives its last switch, as on Android.
@@ -426,7 +426,15 @@ class ReferenceShellController extends Notifier<ReferenceShellState>
   }
 
   void _handleTextInputState(DenialTextInputState input) {
+    final previous = _lastTextInput;
     _lastTextInput = input;
+    if (previous != null &&
+        previous.active == input.active &&
+        previous.inputPanelVisible == input.inputPanelVisible &&
+        previous.legacy == input.legacy &&
+        previous.activationSerial == input.activationSerial) {
+      return;
+    }
     if (!_automaticSoftwareKeyboard) {
       return;
     }
@@ -1679,9 +1687,12 @@ class ReferenceShellController extends Notifier<ReferenceShellState>
     final flickClose = velocity >= _edgePanelFlickVelocity;
     final shouldOpen =
         !flickClose &&
-        ((_edgePanelDragStartedOpen && !_edgePanelDragMoved) ||
-            drag >= ReferenceShellMetrics.edgePanelOpenDistance ||
-            flickOpen);
+        (flickOpen ||
+            (_edgePanelDragStartedOpen
+                ? !_edgePanelDragMoved ||
+                      ReferenceShellMetrics.edgePanelDragDistance - drag <
+                          ReferenceShellMetrics.edgePanelOpenDistance
+                : drag >= ReferenceShellMetrics.edgePanelOpenDistance));
     // Only a completed user dismissal sends feedback. Automatic hides and
     // animation frames must not ask the application to dismiss another editor.
     if (!shouldOpen &&

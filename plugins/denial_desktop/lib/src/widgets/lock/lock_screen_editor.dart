@@ -63,14 +63,18 @@ class _LockScreenEditorLayerState extends ConsumerState<LockScreenEditorLayer> {
     if (mounted) setState(() => _open = false);
   }
 
-  _MobileFace _face(Size size) => _MobileFace.tablet(
-    size,
-    padSide: _padSide,
-    padReserved: true,
-    clockX: _clockX,
-    clockY: _clockY,
-    scale: _scale,
-  );
+  _MobileFace _face(Size size, {LockClockStyle? style, double? clockScale}) =>
+      _MobileFace.tablet(
+        size,
+        padSide: _padSide,
+        padReserved: true,
+        clockX: _clockX,
+        clockY: _clockY,
+        scale: _scale,
+        clockScale:
+            clockScale ?? ref.read(shellSettingsProvider).lockScreen.clockScale,
+        style: style ?? ref.read(shellSettingsProvider).lockScreen.clockStyle,
+      );
 
   void _save() {
     if (_MobileFace.isTablet(_size)) {
@@ -82,7 +86,7 @@ class _LockScreenEditorLayerState extends ConsumerState<LockScreenEditorLayer> {
             padSide: _padSide,
             clockX: x,
             clockY: y,
-            clockScale: face.scale,
+            clockScale: _scale,
           );
     }
     _close();
@@ -132,6 +136,8 @@ class _LockScreenEditorLayerState extends ConsumerState<LockScreenEditorLayer> {
       clockX: (raw.dx - area.left) / area.width,
       clockY: raw.dy / size.height,
       scale: _scale,
+      clockScale: ref.read(shellSettingsProvider).lockScreen.clockScale,
+      style: ref.read(shellSettingsProvider).lockScreen.clockStyle,
     );
     _dragCenter = held.clock.center;
     final snapped = (_dragCenter.dx - area.center.dx).abs() < _snapDistance;
@@ -171,12 +177,24 @@ class _LockScreenEditorLayerState extends ConsumerState<LockScreenEditorLayer> {
           child: LayoutBuilder(
             builder: (context, constraints) {
               _size = constraints.biggest;
+              final (clockStyle, clockScale) = ref.watch(
+                shellSettingsProvider.select(
+                  (settings) => (
+                    settings.lockScreen.clockStyle,
+                    settings.lockScreen.clockScale,
+                  ),
+                ),
+              );
               return Stack(
                 fit: StackFit.expand,
                 children: [
                   const _LockBackdrop(),
                   if (_MobileFace.isTablet(_size))
-                    ..._layout(context, _face(_size))
+                    ..._layout(
+                      context,
+                      _face(_size, style: clockStyle, clockScale: clockScale),
+                      clockStyle,
+                    )
                   else
                     _portrait(context),
                 ],
@@ -188,12 +206,24 @@ class _LockScreenEditorLayerState extends ConsumerState<LockScreenEditorLayer> {
     );
   }
 
-  List<Widget> _layout(BuildContext context, _MobileFace face) {
+  List<Widget> _layout(
+    BuildContext context,
+    _MobileFace face,
+    LockClockStyle clockStyle,
+  ) {
     final l10n = context.l10n;
+    final temperatureUnit = ref.watch(
+      shellSettingsProvider.select(
+        (settings) => settings.localization.temperatureUnit,
+      ),
+    );
     final clock = HomeClockInfo.fromShell(
       now: ref.watch(clockProvider).value ?? DateTime.now(),
       locale: ref.watch(clockLocaleProvider),
       power: ref.watch(effectivePowerStatusProvider),
+      weather:
+          ref.watch(weatherProvider).value ?? ShellWeatherSnapshot.unavailable,
+      temperatureUnit: temperatureUnit,
     );
     final showStatus = ref.watch(
       shellSettingsProvider.select(
@@ -211,7 +241,10 @@ class _LockScreenEditorLayerState extends ConsumerState<LockScreenEditorLayer> {
     Widget block(Set<HomeClockPart> parts) => _LockClockBlock(
       clock: clock,
       desktop: false,
+      tablet: true,
+      style: clockStyle,
       scale: face.scale,
+      scaleAlignment: face.scaleAlignment,
       showSystemStatus: showStatus,
       block: face.clock,
       parts: parts,

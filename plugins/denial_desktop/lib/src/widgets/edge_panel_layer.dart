@@ -1,10 +1,7 @@
-import 'dart:math' as math;
-
 import 'package:denial_desktop/src/state/reference_shell_controller.dart';
 import 'package:denial_desktop/src/state/reference_shell_metrics.dart';
 
 import 'package:flutter/foundation.dart' show ValueListenable;
-import 'package:flutter/gestures.dart' show DeviceGestureSettings;
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
@@ -398,14 +395,10 @@ class _EdgePanelGestureTarget extends ConsumerWidget {
     final controller = ref.read(referenceShellProvider.notifier);
     final size = MediaQuery.sizeOf(context);
     final target = ReferenceShellMetrics.edgePanelGestureRect(size);
-    final free = math.max(
-      target.left,
-      ReferenceShellMetrics.gestureRect(size).right,
-    );
     return Positioned(
       right: 0,
       bottom: ReferenceShellMetrics.gestureBottomInset,
-      width: ReferenceShellMetrics.edgePanelGestureWidth,
+      width: target.width,
       height: ReferenceShellMetrics.edgePanelGestureHeight,
       child: TextFieldTapRegion(
         child: IgnorePointer(
@@ -425,10 +418,7 @@ class _EdgePanelGestureTarget extends ConsumerWidget {
                 : Stack(
                     children: [
                       Positioned(
-                        left:
-                            (free + size.width) / 2 -
-                            _pillWidth / 2 -
-                            target.left,
+                        left: target.width / 2 - _pillWidth / 2,
                         bottom:
                             ReferenceShellMetrics.gesturePillCentre -
                             ReferenceShellMetrics.gestureBottomInset -
@@ -625,14 +615,8 @@ class _ScrollThumbState extends ConsumerState<_ScrollThumb>
 class _EdgePanelSheet extends ConsumerWidget {
   const _EdgePanelSheet();
 
-  /// How far a finger travels before it drags the sheet instead of typing:
-  /// about half a key, twice the default slop, so a key touch that wanders
-  /// still types.
-  static const _dragSlop = 36.0;
-
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    final controller = ref.read(referenceShellProvider.notifier);
     final size = MediaQuery.sizeOf(context);
     final shortcuts = ref.watch(
       referenceShellProvider.select((state) => state.oskShortcuts),
@@ -641,28 +625,49 @@ class _EdgePanelSheet extends ConsumerWidget {
       size,
       shortcuts: shortcuts,
     );
-    final media = MediaQuery.of(context);
 
     return Align(
       alignment: Alignment.bottomCenter,
-      child: MediaQuery(
-        data: media.copyWith(
-          gestureSettings: const DeviceGestureSettings(touchSlop: _dragSlop),
-        ),
-        child: GestureDetector(
-          behavior: HitTestBehavior.opaque,
-          onVerticalDragStart: (_) => controller.startEdgePanelDrag(),
-          onVerticalDragUpdate: (details) {
-            controller.updateEdgePanelDrag(Offset(0.0, details.delta.dy));
-          },
-          onVerticalDragEnd: (details) {
-            controller.endEdgePanelDrag(details.primaryVelocity ?? 0.0);
-          },
-          onVerticalDragCancel: () => controller.endEdgePanelDrag(0.0),
-          child: SizedBox(
-            width: double.infinity,
-            height: panelHeight,
-            child: const _EdgePanelContent(),
+      child: SizedBox(
+        width: double.infinity,
+        height: panelHeight,
+        child: const _EdgePanelContent(),
+      ),
+    );
+  }
+}
+
+/// The keyboard's top edge, above the suggestions: dragging it or the
+/// suggestion strip directly below it down closes the keyboard. Keys never
+/// move the sheet, so a key touch that wanders still types.
+class _EdgePanelHandle extends ConsumerWidget {
+  const _EdgePanelHandle();
+
+  static const double _pillWidth = 44;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final controller = ref.read(referenceShellProvider.notifier);
+    return GestureDetector(
+      behavior: HitTestBehavior.opaque,
+      onVerticalDragStart: (_) => controller.startEdgePanelDrag(),
+      onVerticalDragUpdate: (details) {
+        controller.updateEdgePanelDrag(Offset(0.0, details.delta.dy));
+      },
+      onVerticalDragEnd: (details) {
+        controller.endEdgePanelDrag(details.primaryVelocity ?? 0.0);
+      },
+      onVerticalDragCancel: () => controller.endEdgePanelDrag(0.0),
+      child: SizedBox(
+        height: ReferenceShellMetrics.oskHandleHeight,
+        child: Center(
+          child: Container(
+            width: _pillWidth,
+            height: PillLiquid.restThickness,
+            decoration: BoxDecoration(
+              color: context.shellColors.gesturePill.withValues(alpha: 0.6),
+              borderRadius: BorderRadius.circular(PillLiquid.restThickness / 2),
+            ),
           ),
         ),
       ),
@@ -677,9 +682,9 @@ class _EdgePanelContent extends ConsumerWidget {
   Widget build(BuildContext context, WidgetRef ref) {
     final bridge = ref.read(denialBridgeProvider);
     final haptics = ref.read(hapticsServiceProvider);
-    final vibrate = ref.watch(
+    final (vibrate, osk) = ref.watch(
       shellSettingsProvider.select(
-        (settings) => settings.sound.keyboardVibration,
+        (settings) => (settings.sound.keyboardVibration, settings.osk),
       ),
     );
     final shortcuts = ref.watch(
@@ -692,7 +697,7 @@ class _EdgePanelContent extends ConsumerWidget {
         ) ??
         const DenialKeyboardConfiguration.defaults();
     final layout = keyboard.active;
-    final switches = keyboard.layouts.length > 1;
+    final settingsController = ref.read(shellSettingsProvider.notifier);
     final theme = ShellTheme.of(context);
     // The keys sit beside the clipped glass, not in it: key popups rise
     // above the panel's top edge.
@@ -715,29 +720,51 @@ class _EdgePanelContent extends ConsumerWidget {
             ),
           ),
         ),
-        RepaintBoundary(
-          // Keep OSK presses inside the focused EditableText tap group. A
-          // keyboard key must not look like an outside tap and retire the
-          // editor before its command is delivered.
-          child: TextFieldTapRegion(
-            child: ShellOskPanel(
-              layout: oskLetterLayout(layout.layout, layout.variant),
-              layoutName: layout.label,
-              onNextLayout: switches ? bridge.nextKeyboardLayout : null,
-              onKeyDown: vibrate ? haptics.pulse : null,
-              onKey: (intent) => _sendOskIntent(bridge, intent),
-              shortcuts: shortcuts,
-              onShortcutsChanged: controller.setOskShortcuts,
-              textInputStates: bridge.textInputStates,
-              predictions: bridge.textPredictions,
-              onPredict: (word) => bridge.requestTextPrediction(
-                serial: word.serial,
-                word: word.word,
-                touchX: word.touchX,
-                touchY: word.touchY,
-                manualCapital: word.manualCapital,
+        // Keep OSK presses inside the focused EditableText tap group. A
+        // keyboard key must not look like an outside tap and retire the
+        // editor before its command is delivered.
+        TextFieldTapRegion(
+          child: Column(
+            children: [
+              const _EdgePanelHandle(),
+              Expanded(
+                child: RepaintBoundary(
+                  child: ShellOskPanel(
+                    layout: oskLetterLayout(layout.layout, layout.variant),
+                    layoutName: osk.predictionLanguageLabel,
+                    onNextLayout: osk.canCyclePredictionLanguage
+                        ? settingsController.cycleOskPredictionLanguage
+                        : null,
+                    onKeyDown: vibrate ? haptics.pulse : null,
+                    autocorrect: osk.autocorrect,
+                    showKeyPopup: osk.keyPopup,
+                    onKey: (intent) => _sendOskIntent(bridge, intent),
+                    shortcuts: shortcuts,
+                    onShortcutsChanged: controller.setOskShortcuts,
+                    onStripDragStart: controller.startEdgePanelDrag,
+                    onStripDragUpdate: (dy) =>
+                        controller.updateEdgePanelDrag(Offset(0.0, dy)),
+                    onStripDragEnd: controller.endEdgePanelDrag,
+                    onStripDragCancel: () => controller.endEdgePanelDrag(0.0),
+                    textInputStates: bridge.textInputStates,
+                    predictions: bridge.textPredictions,
+                    onPredict: (word) => bridge.requestTextPrediction(
+                      serial: word.serial,
+                      word: word.word,
+                      touchX: word.touchX,
+                      touchY: word.touchY,
+                      manualCapital: word.manualCapital,
+                    ),
+                    onSwipe: (swipe) => bridge.requestSwipePrediction(
+                      serial: swipe.serial,
+                      x: swipe.x,
+                      y: swipe.y,
+                      milliseconds: swipe.milliseconds,
+                    ),
+                  ),
+                ),
               ),
-            ),
+            ],
           ),
         ),
       ],

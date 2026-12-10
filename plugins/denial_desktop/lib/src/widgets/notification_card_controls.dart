@@ -122,10 +122,9 @@ class _NotificationActionButtonState extends State<_NotificationActionButton> {
             ? null
             : Border.all(color: context.shellColors.hairlineSoft),
       ),
-      child: Text(
+      child: TrimmedEllipsisText(
         widget.label,
         maxLines: 1,
-        overflow: TextOverflow.ellipsis,
         style: ShellText.cardTitle.copyWith(
           fontSize: widget.fontSize,
           color: widget.textColor,

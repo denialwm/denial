@@ -758,7 +758,7 @@ fn parse_output_transform_entry(value: &str) -> Result<(String, OutputTransform)
     Ok((name.to_owned(), transform))
 }
 
-fn format_output_transform(transform: OutputTransform) -> &'static str {
+pub(super) fn format_output_transform(transform: OutputTransform) -> &'static str {
     match transform {
         OutputTransform::Normal => "normal",
         OutputTransform::Rotate90 => "90",

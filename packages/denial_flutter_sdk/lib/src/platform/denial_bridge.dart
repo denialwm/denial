@@ -30,7 +30,10 @@ import 'bridge/events_client.dart';
 import 'bridge/input_client.dart';
 import 'bridge/input_deck_client.dart';
 import 'bridge/shell_drop_client.dart';
+import 'bridge/weather_client.dart';
 export 'bridge/input_deck_client.dart' show InputDeckSnapshot;
+export 'bridge/weather_client.dart'
+    show ShellWeatherCondition, ShellWeatherSnapshot;
 import 'bridge/platform_transport.dart';
 import 'bridge/session_client.dart';
 import 'bridge/settings_document_client.dart';
@@ -69,6 +72,7 @@ class DenialBridge {
     _displays = BridgeDisplaysClient(_context);
     _input = BridgeInputClient(_context);
     _inputDeck = BridgeInputDeckClient(_context);
+    _weather = BridgeWeatherClient();
     shellDrops = BridgeShellDropClient(_context);
     _brightness = BridgeBrightnessClient(_context);
     _audio = BridgeAudioClient(_context);
@@ -84,6 +88,7 @@ class DenialBridge {
 
     platform.bind({
       'denial/input_deck_state': _inputDeck.handleState,
+      'denial/weather_state': _weather.handleState,
       'denial/shell_drop_events': shellDrops.handleEvent,
       wire.denialWireToFlutterChannel: _events.handleMessage,
       'denial/call_volume_state': _audio.handleCallVolume,
@@ -108,6 +113,7 @@ class DenialBridge {
   late final BridgeDisplaysClient _displays;
   late final BridgeInputClient _input;
   late final BridgeInputDeckClient _inputDeck;
+  late final BridgeWeatherClient _weather;
   late final BridgeShellDropClient shellDrops;
   late final BridgeBrightnessClient _brightness;
   late final BridgeAudioClient _audio;
@@ -125,6 +131,9 @@ class DenialBridge {
   Stream<int> get windowActivations => _windows.windowActivations;
 
   Stream<DenialShellActionEvent> get shellActions => _events.shellActions;
+
+  ShellWeatherSnapshot get currentWeather => _weather.current;
+  Stream<ShellWeatherSnapshot> get weatherStates => _weather.states;
 
   Stream<({int generation, String id, int? monitorId})> get pluginActions =>
       _events.pluginActions;
@@ -522,6 +531,21 @@ class DenialBridge {
     manualCapital: manualCapital,
   );
 
+  /// Asks for the words a swipe across the letters may mean, like
+  /// [requestTextPrediction]; see [DenialWireCodec.encodeSwipePredictionRequest]
+  /// for the path's units.
+  void requestSwipePrediction({
+    required int serial,
+    required List<double> x,
+    required List<double> y,
+    required List<int> milliseconds,
+  }) => _input.requestSwipePrediction(
+    serial: serial,
+    x: x,
+    y: y,
+    milliseconds: milliseconds,
+  );
+
   void dismissKeyboardPanel(int activationSerial) =>
       _input.dismissKeyboardPanel(activationSerial);
 
@@ -775,6 +799,7 @@ class DenialBridge {
     if (_context.platform.isDisposed) return;
     releaseInputDeck();
     _inputDeck.dispose();
+    _weather.dispose();
     shellDrops.dispose();
     _context.platform.dispose();
     _settingsDocument.dispose();

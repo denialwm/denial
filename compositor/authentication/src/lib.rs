@@ -895,8 +895,13 @@ struct AuthenticationState {
     fingerprint_offered: bool,
     /// The user's switch in Settings; off keeps the reader unarmed.
     fingerprint_enabled: bool,
-    /// Under-display sensor as panel fractions: x, y, width, height.
+    /// Under-display sensor as panel fractions: x, y, width, height, in the
+    /// panel's native orientation.
     fingerprint_sensor: Option<[f64; 4]>,
+    /// The sensor output's current transform as a wire name ("normal",
+    /// "90", "flipped-270"...): the shell maps the sensor through it, so
+    /// the mark stays on the sensor while the screen turns.
+    fingerprint_transform: &'static str,
     /// The reader serves the lock screen or an application, so the shell
     /// marks the sensor.
     fingerprint_wanted: bool,
@@ -988,6 +993,10 @@ impl SharedAuthentication {
 
 pub struct AuthenticationController {
     shared: Arc<SharedAuthentication>,
+    /// The profile gave the under-display sensor a location.
+    fingerprint_sensor: bool,
+    /// The output it sits under, when the profile names one.
+    fingerprint_output: Option<String>,
     worker: Mutex<Option<JoinHandle<()>>>,
     fingerprint_worker: Mutex<Option<JoinHandle<()>>>,
     session_worker: Mutex<Option<denial_platform::services::Task<()>>>,
@@ -996,11 +1005,16 @@ pub struct AuthenticationController {
 
 impl AuthenticationController {
     pub fn new(start_locked: bool) -> io::Result<Self> {
-        let controller = Self::with_backend(
+        let mut controller = Self::with_backend(
             default_backend(),
             pin::PinStore::for_current_user(),
             start_locked,
         )?;
+        if let Some((output, sensor)) = fingerprint::sensor_profile() {
+            lock_unpoisoned(&controller.shared.state).fingerprint_sensor = Some(sensor);
+            controller.fingerprint_sensor = true;
+            controller.fingerprint_output = output;
+        }
         match crate::haptics::HapticsClient::new() {
             Ok(client) => {
                 let _ = controller.shared.haptics.set(client);
@@ -1065,6 +1079,7 @@ impl AuthenticationController {
                 fingerprint_offered: true,
                 fingerprint_enabled: true,
                 fingerprint_sensor: None,
+                fingerprint_transform: "normal",
                 fingerprint_wanted: false,
                 app_request: None,
                 next_app_request: 1,
@@ -1093,6 +1108,8 @@ impl AuthenticationController {
             })?;
         Ok(Self {
             shared,
+            fingerprint_sensor: false,
+            fingerprint_output: None,
             worker: Mutex::new(Some(worker)),
             fingerprint_worker: Mutex::new(None),
             session_worker: Mutex::new(None),
@@ -1203,6 +1220,27 @@ impl AuthenticationController {
         }
         drop(state);
         self.shared.notify();
+    }
+
+    /// Whether an under-display fingerprint sensor has a location, and the
+    /// output it sits under when its profile names one.
+    pub fn fingerprint_sensor_output(&self) -> Option<Option<&str>> {
+        self.fingerprint_sensor
+            .then(|| self.fingerprint_output.as_deref())
+    }
+
+    /// The sensor output turned: the shell learns its transform (a wire
+    /// name such as "90") so the mark stays on the sensor.
+    pub fn set_fingerprint_sensor_transform(&self, transform: &'static str) {
+        let mut state = lock_unpoisoned(&self.shared.state);
+        if state.fingerprint_transform == transform {
+            return;
+        }
+        state.fingerprint_transform = transform;
+        if state.fingerprint_known {
+            self.shared
+                .push_event(credential_event(&self.shared, &state));
+        }
     }
 
     /// The lock screen marks the fingerprint sensor on the screen: a reader
@@ -1646,7 +1684,10 @@ fn credential_event(
         let sensor = state.fingerprint_sensor.map_or_else(
             || serde_json::json!({}),
             |[x, y, width, height]| {
-                serde_json::json!({"x": x, "y": y, "width": width, "height": height})
+                serde_json::json!({
+                    "x": x, "y": y, "width": width, "height": height,
+                    "transform": state.fingerprint_transform,
+                })
             },
         );
         serde_json::json!({

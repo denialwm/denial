@@ -406,10 +406,9 @@ class _NotificationBody extends StatelessWidget {
       mainAxisSize: MainAxisSize.min,
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        Text(
+        TrimmedEllipsisText(
           summary,
           maxLines: expanded ? null : (mobile ? 1 : 2),
-          overflow: TextOverflow.ellipsis,
           style: ShellText.cardTitle.copyWith(
             color: mobile ? context.shellColors.textPrimary : null,
             fontSize: mobile
@@ -424,10 +423,9 @@ class _NotificationBody extends StatelessWidget {
           SizedBox(
             height: mobile ? visual(MobileNotificationMetrics.copySpacing) : 4,
           ),
-          Text(
+          TrimmedEllipsisText(
             body,
             maxLines: expanded ? null : (mobile || compact ? 2 : 3),
-            overflow: TextOverflow.ellipsis,
             style: ShellText.base.copyWith(
               color: mobile
                   ? context.shellColors.textPrimary
@@ -535,10 +533,9 @@ class _NotificationGroupHeader extends StatelessWidget {
             DateTime.fromMillisecondsSinceEpoch(notification.timeMs),
           )
         : null;
-    return Text(
+    return TrimmedEllipsisText(
       time == null ? header : '$header · $time',
       maxLines: 1,
-      overflow: TextOverflow.ellipsis,
       style: ShellText.base.copyWith(
         color: context.shellColors.textSecondary,
         fontSize: mobile ? MobileNotificationMetrics.groupHeaderFontSize : 11.5,
@@ -581,21 +578,18 @@ class _NotificationGroupLine extends StatelessWidget {
       padding: EdgeInsets.only(
         top: mobile ? visual(MobileNotificationMetrics.copySpacing) : 3,
       ),
-      child: Text.rich(
-        TextSpan(
-          children: [
-            TextSpan(
-              text: notification.summary.isEmpty
-                  ? l10n.notificationGeneric
-                  : notification.summary,
-              style: const TextStyle(fontWeight: FontWeight.w600),
-            ),
-            if (detail.isNotEmpty)
-              TextSpan(text: '  ${detail.split('\n').first}'),
-          ],
-        ),
+      child: TrimmedEllipsisText.spans(
+        [
+          TrimmedEllipsisSpan(
+            notification.summary.isEmpty
+                ? l10n.notificationGeneric
+                : notification.summary,
+            style: const TextStyle(fontWeight: FontWeight.w600),
+          ),
+          if (detail.isNotEmpty)
+            TrimmedEllipsisSpan('  ${detail.split('\n').first}'),
+        ],
         maxLines: 1,
-        overflow: TextOverflow.ellipsis,
         style: ShellText.base.copyWith(
           color: context.shellColors.textSecondary,
           fontSize: fontSize,

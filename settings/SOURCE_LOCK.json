@@ -3,11 +3,11 @@
   "denial_apps": {
     "repository": "https://github.com/denialwm/denial-apps.git",
     "branch": "main",
-    "revision": "8239449fee36432042458e1f82a306ced99994bc"
+    "revision": "a0d2673f253525a69f8446da38bb97dff7d3241c"
   },
-  "gpui_touch": {
-    "repository": "https://github.com/denialwm/gpui-touch.git",
+  "gpui": {
+    "repository": "https://github.com/denialwm/gpui.git",
     "branch": "main",
-    "revision": "a7c2be83b779af7c6213243820df0a3feb78cdaf"
+    "revision": "47e020d4be8b5e015a4564ac9ad4afd7c0ad6929"
   }
 }

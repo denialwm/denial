@@ -3,6 +3,7 @@ import 'package:flutter/widgets.dart';
 import '../../l10n/generated/app_localizations.dart';
 import '../models/denial_window.dart';
 import '../models/shell_power_status.dart';
+import '../platform/bridge/weather_client.dart';
 
 /// Installs Denial's generated localizations without introducing a
 /// [WidgetsApp] or [MaterialApp] above the compositor scene.
@@ -137,13 +138,15 @@ String localizedLongDate(BuildContext context, DateTime value) {
   );
 }
 
+bool isTwentyFourHourClock(BuildContext context) =>
+    context
+        .dependOnInheritedWidgetOfExactType<_ClockFormat>()
+        ?.twentyFourHour ??
+    true;
+
 String localizedTime(BuildContext context, DateTime value) {
   final minute = value.minute.toString().padLeft(2, '0');
-  final twentyFourHour =
-      context
-          .dependOnInheritedWidgetOfExactType<_ClockFormat>()
-          ?.twentyFourHour ??
-      true;
+  final twentyFourHour = isTwentyFourHourClock(context);
   if (twentyFourHour) {
     return context.l10n.timeHoursMinutes(
       value.hour.toString().padLeft(2, '0'),
@@ -169,6 +172,9 @@ String localizedShortDate(BuildContext context, DateTime value) {
     _abbreviateDateName(month),
   );
 }
+
+String localizedShortWeekday(AppLocalizations l10n, int weekday) =>
+    _abbreviateDateName(localizedWeekday(l10n, weekday));
 
 String _abbreviateDateName(String value) =>
     value.length <= 3 ? value : value.substring(0, 3);
@@ -245,4 +251,19 @@ String localizedThermalSensor(
   ShellThermalSensor.svooc => l10n.thermalSensorSvooc,
   ShellThermalSensor.pmic => l10n.thermalSensorPmic,
   ShellThermalSensor.exp2 => l10n.thermalSensorExp2,
+};
+
+String localizedWeatherCondition(
+  AppLocalizations l10n,
+  ShellWeatherCondition condition,
+) => switch (condition) {
+  ShellWeatherCondition.clear => l10n.weatherConditionClear,
+  ShellWeatherCondition.partlyCloudy => l10n.weatherConditionPartlyCloudy,
+  ShellWeatherCondition.cloudy => l10n.weatherConditionCloudy,
+  ShellWeatherCondition.fog => l10n.weatherConditionFog,
+  ShellWeatherCondition.drizzle => l10n.weatherConditionDrizzle,
+  ShellWeatherCondition.rain => l10n.weatherConditionRain,
+  ShellWeatherCondition.snow => l10n.weatherConditionSnow,
+  ShellWeatherCondition.storm => l10n.weatherConditionStorm,
+  ShellWeatherCondition.unknown => '',
 };

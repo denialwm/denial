@@ -96,19 +96,15 @@ impl FlutterRuntime {
             .iter()
             .find(|o| o.output_id == output)
             .ok_or("fingerprint render output disappeared")?;
-        // Rotation needs a corresponding physical-to-logical image transform.
-        // Reject unsupported geometry rather than illuminate the wrong pixels.
-        if geometry.transform != OutputTransform::Normal {
-            return Err("rotated fingerprint output is unsupported".into());
-        }
-        let sx = geometry.logical_width / panel[0];
-        let sy = geometry.logical_height / panel[1];
+        let (target, image_transform) = logical_target(geometry.transform, rectangle, panel);
         let message = serde_json::to_vec(&serde_json::json!({
             "epoch": epoch, "black": black, "dimAlpha": dim_alpha, "reveal": reveal, "fade": fade,
             "texture": if image { self.fingerprint_scene.texture } else { None },
-            "x": geometry.logical_x + rectangle[0] * sx,
-            "y": geometry.logical_y + rectangle[1] * sy,
-            "width": rectangle[2] * sx, "height": rectangle[3] * sy,
+            "x": geometry.logical_x + target[0] * geometry.logical_width,
+            "y": geometry.logical_y + target[1] * geometry.logical_height,
+            "width": target[2] * geometry.logical_width,
+            "height": target[3] * geometry.logical_height,
+            "imageTransform": image_transform,
             "outputX": geometry.logical_x, "outputY": geometry.logical_y,
             "outputWidth": geometry.logical_width, "outputHeight": geometry.logical_height,
         }))?;
@@ -136,9 +132,77 @@ impl FlutterRuntime {
     }
 }
 
+/// The sensor rectangle (panel pixels, native orientation) as fractions of
+/// the output in its current orientation, and the 2x2 matrix that turns the
+/// image's native axes into logical ones: the columns are where native +x and
+/// +y point on screen. The client draws the image for the unrotated panel, so
+/// Flutter turns it with the output and scanout turns it back.
+fn logical_target(
+    transform: OutputTransform,
+    rectangle: [f64; 4],
+    panel: [f64; 2],
+) -> ([f64; 4], [f64; 4]) {
+    let (left, top) = transform.native_to_logical(rectangle[0] / panel[0], rectangle[1] / panel[1]);
+    let (right, bottom) = transform.native_to_logical(
+        (rectangle[0] + rectangle[2]) / panel[0],
+        (rectangle[1] + rectangle[3]) / panel[1],
+    );
+    let (origin_x, origin_y) = transform.native_to_logical(0.0, 0.0);
+    let (x_axis_x, x_axis_y) = transform.native_to_logical(1.0, 0.0);
+    let (y_axis_x, y_axis_y) = transform.native_to_logical(0.0, 1.0);
+    (
+        [
+            left.min(right),
+            top.min(bottom),
+            (right - left).abs(),
+            (bottom - top).abs(),
+        ],
+        [
+            x_axis_x - origin_x,
+            x_axis_y - origin_y,
+            y_axis_x - origin_x,
+            y_axis_y - origin_y,
+        ],
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rotated_target_stays_on_the_physical_sensor() {
+        // Roadstr: a 204 px sensor near the bottom of a 1220x2712 panel.
+        let rectangle = [508.0, 2338.0, 204.0, 204.0];
+        let panel = [1220.0, 2712.0];
+        let (normal, identity) = logical_target(OutputTransform::Normal, rectangle, panel);
+        assert_eq!(identity, [1.0, 0.0, 0.0, 1.0]);
+        assert!((normal[0] - 508.0 / 1220.0).abs() < 1e-12);
+        assert!((normal[1] - 2338.0 / 2712.0).abs() < 1e-12);
+        for transform in [
+            OutputTransform::Rotate90,
+            OutputTransform::Rotate180,
+            OutputTransform::Rotate270,
+            OutputTransform::Flipped,
+            OutputTransform::Flipped90,
+            OutputTransform::Flipped180,
+            OutputTransform::Flipped270,
+        ] {
+            let (target, _) = logical_target(transform, rectangle, panel);
+            // Scanout maps the logical rectangle back onto the sensor.
+            let (x0, y0) = transform.logical_to_native(target[0], target[1]);
+            let (x1, y1) =
+                transform.logical_to_native(target[0] + target[2], target[1] + target[3]);
+            let native = [x0.min(x1) * panel[0], y0.min(y1) * panel[1]];
+            assert!((native[0] - rectangle[0]).abs() < 1e-9, "{transform:?}");
+            assert!((native[1] - rectangle[1]).abs() < 1e-9, "{transform:?}");
+            assert!(((x1 - x0).abs() * panel[0] - rectangle[2]).abs() < 1e-9);
+            assert!(((y1 - y0).abs() * panel[1] - rectangle[3]).abs() < 1e-9);
+        }
+        // Turned a quarter clockwise, native +x points down the screen.
+        let (_, quarter) = logical_target(OutputTransform::Rotate90, rectangle, panel);
+        assert_eq!(quarter, [0.0, 1.0, -1.0, 0.0]);
+    }
     #[test]
     fn stale_layout_acknowledgement_cannot_authorize_capture_or_cleanup() {
         let mut scene = FingerprintScene::default();

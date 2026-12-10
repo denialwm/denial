@@ -21,11 +21,11 @@
   # Settings: the commits settings/SOURCE_LOCK.json names, which the lock
   # consistency check compares with these.
   inputs.denialApps = {
-    url = "github:denialwm/denial-apps/8239449fee36432042458e1f82a306ced99994bc";
+    url = "github:denialwm/denial-apps/a0d2673f253525a69f8446da38bb97dff7d3241c";
     flake = false;
   };
-  inputs.gpuiTouch = {
-    url = "github:denialwm/gpui-touch/a7c2be83b779af7c6213243820df0a3feb78cdaf";
+  inputs.gpui = {
+    url = "github:denialwm/gpui/47e020d4be8b5e015a4564ac9ad4afd7c0ad6929";
     flake = false;
   };
 
@@ -36,7 +36,7 @@
       nixpkgsUnstable,
       denialPlugins,
       denialApps,
-      gpuiTouch,
+      gpui,
     }:
     let
       supportedSystems = [ "x86_64-linux" ];
@@ -60,7 +60,7 @@
         inherit version buildIdentity sourceRevision;
         flutterNixpkgs = nixpkgs;
         pluginCollection = denialPlugins;
-        inherit denialApps gpuiTouch;
+        inherit denialApps gpui;
       };
       mkPkgs =
         system:
@@ -126,7 +126,7 @@
             source = ./.;
             flutterSource = pkgs.denialFlutter.flutterSource;
             pluginCollection = denialPlugins;
-            inherit denialApps gpuiTouch;
+            inherit denialApps gpui;
           };
           module = import ./nix/tests/module.nix {
             inherit pkgs;

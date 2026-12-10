@@ -17,6 +17,7 @@ import 'package:denial_flutter_sdk/shell_theme.dart';
 
 import 'overview_card_label.dart';
 import 'overview_chrome.dart';
+import 'recents_stats_panel.dart';
 
 /// Draws the open apps wherever the [deck] has them, while it presents:
 /// switching, lifting into recents, recents itself, a card opening, and
@@ -40,6 +41,8 @@ class AppDeckLayer extends StatefulWidget {
     required this.onDismissWindow,
     required this.onOpenWindow,
     this.onMoveWindowToDesk,
+    this.showSystemStats = false,
+    this.statsOccluded,
   });
 
   final AppDeck deck;
@@ -71,6 +74,12 @@ class AppDeckLayer extends StatefulWidget {
 
   /// Moves an app to the monitor beside the phone; none without a monitor.
   final ValueChanged<DenialWindow>? onMoveWindowToDesk;
+
+  /// Whether to show live hardware charts once recents is fully open.
+  final bool showSystemStats;
+
+  /// True while another full-screen layer (such as the shade) covers recents.
+  final ValueListenable<bool>? statsOccluded;
 
   @override
   State<AppDeckLayer> createState() => _AppDeckLayerState();
@@ -105,6 +114,7 @@ class _AppDeckLayerState extends State<AppDeckLayer> {
   /// The apps drawn, back to front.
   List<int> _drawn = const <int>[];
   bool _presenting = false;
+  bool _recentsFullyOpen = false;
 
   bool _rowDragging = false;
   double _rowDrag = 0;
@@ -116,6 +126,7 @@ class _AppDeckLayerState extends State<AppDeckLayer> {
   void initState() {
     super.initState();
     _indexWindows();
+    _recentsFullyOpen = _computeRecentsFullyOpen();
     widget.deck.addListener(_update);
   }
 
@@ -145,6 +156,10 @@ class _AppDeckLayerState extends State<AppDeckLayer> {
     }
     if (!identical(widget.windows, oldWidget.windows)) _indexWindows();
     if (!widget.recents) _endRowDrag(null);
+    final fullyOpen = _computeRecentsFullyOpen();
+    if (fullyOpen != _recentsFullyOpen) {
+      _recentsFullyOpen = fullyOpen;
+    }
   }
 
   @override
@@ -166,6 +181,17 @@ class _AppDeckLayerState extends State<AppDeckLayer> {
     });
   }
 
+  bool _computeRecentsFullyOpen() {
+    final deck = widget.deck;
+    return widget.recents &&
+        !deck.geometry.isEmpty &&
+        !deck.open.moving &&
+        !deck.open.held &&
+        !deck.homeward.moving &&
+        !deck.homeward.held &&
+        deck.shown >= 0.999;
+  }
+
   /// Poses every app from the deck's values, and draws those on screen
   /// newer in front of older, in the same order however the row moves.
   void _update() {
@@ -175,6 +201,7 @@ class _AppDeckLayerState extends State<AppDeckLayer> {
     _open.value = shown;
     widget.onProgressChanged?.call(shown);
     final presenting = deck.presenting.value;
+    final fullyOpen = _computeRecentsFullyOpen();
     final geometry = deck.geometry;
     final ids = <int>[];
     if (presenting && !geometry.isEmpty) {
@@ -190,9 +217,12 @@ class _AppDeckLayerState extends State<AppDeckLayer> {
     if (presenting != _presenting) {
       widget.onPresentationChanged(presenting);
     }
-    if (presenting != _presenting || !listEquals(ids, _drawn)) {
+    if (presenting != _presenting ||
+        fullyOpen != _recentsFullyOpen ||
+        !listEquals(ids, _drawn)) {
       setState(() {
         _presenting = presenting;
+        _recentsFullyOpen = fullyOpen;
         _drawn = ids;
       });
     }
@@ -323,6 +353,12 @@ class _AppDeckLayerState extends State<AppDeckLayer> {
                   ),
                   if (deck.length == 0)
                     EmptyOverviewState(progress: _openAnimation),
+                  if (widget.showSystemStats && !geometry.isEmpty)
+                    _RecentsStatsDockSlot(
+                      geometry: geometry,
+                      fullyOpen: _recentsFullyOpen,
+                      occluded: widget.statsOccluded,
+                    ),
                   for (final id in _drawn)
                     if ((_windows[id], _poses[id]) case (
                       final window?,
@@ -715,6 +751,47 @@ class _RenderPoseHitRegion extends RenderProxyBox {
       return false;
     }
     return super.hitTest(result, position: position);
+  }
+}
+
+/// Places [RecentsStatsPanel] in the open band below the recents preview card.
+class _RecentsStatsDockSlot extends StatelessWidget {
+  const _RecentsStatsDockSlot({
+    required this.geometry,
+    required this.fullyOpen,
+    required this.occluded,
+  });
+
+  final DeckGeometry geometry;
+  final bool fullyOpen;
+  final ValueListenable<bool>? occluded;
+
+  @override
+  Widget build(BuildContext context) {
+    final landscape = geometry.size.width > geometry.size.height;
+    final top = geometry.card.bottom + (landscape ? 6.0 : 8.0);
+    final bottomInset = math.max(
+      geometry.padding.bottom,
+      landscape ? 18.0 : 24.0,
+    );
+    final availableHeight = math.max(
+      0.0,
+      geometry.size.height - top - bottomInset,
+    );
+    return Positioned(
+      left: 0,
+      right: 0,
+      top: top,
+      bottom: bottomInset,
+      child: ValueListenableBuilder<bool>(
+        valueListenable: occluded ?? const AlwaysStoppedAnimation<bool>(false),
+        builder: (context, hiddenByShade, _) => RecentsStatsPanel(
+          active: fullyOpen && !hiddenByShade,
+          availableWidth: geometry.size.width,
+          availableHeight: availableHeight,
+        ),
+      ),
+    );
   }
 }
 

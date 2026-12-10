@@ -99,6 +99,8 @@ const MAX_KEYBOARD_PANEL_HEIGHT: u32 = 16_384;
 const MAX_KEYBOARD_PANEL_DURATION_MS: u32 = 10_000;
 /// Longest word the keyboard asks suggestions for, in characters.
 const MAX_PREDICTION_WORD_CHARS: usize = 64;
+/// A swipe of several seconds at a 240 Hz touch rate.
+const MAX_SWIPE_SAMPLES: usize = 4096;
 const MAX_PREDICTION_SUGGESTIONS: usize = 16;
 
 pub const INPUT_LAYOUT_KEYBOARD_CAPTURE: u32 = 1 << 0;
@@ -328,6 +330,19 @@ pub struct TextPredictionRequest {
     /// pitches from the key's center.
     pub touches: Vec<Option<(f32, f32)>>,
     pub manual_capital: bool,
+    /// A swipe across the letters instead of a typed word, which is then
+    /// empty; see [`SwipeSample`].
+    pub swipe: Vec<SwipeSample>,
+}
+
+/// One sample of a swipe's path: `x` in letter pitches right of the center
+/// of the top letter row's first key, `y` in row pitches below it, `ms`
+/// since the finger landed.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SwipeSample {
+    pub x: f32,
+    pub y: f32,
+    pub ms: u32,
 }
 
 /// Suggestions for the newest [`TextPredictionRequest`].

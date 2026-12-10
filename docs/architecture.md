@@ -438,11 +438,10 @@ Project-owned native code lives in `compositor/`; the shell lives in
 changes required by Denial live in the exact fork commits recorded by
 `prebuilt/flutter-engine/SOURCE_LOCK.json`.
 
-The canonical editable local forks are
-`/mnt/exty/denial-flutter-fork-3.44.7` and
-`/mnt/exty/denial-skia-fork-3.44.7`; the Flutter tree's nested Skia path
-resolves to the latter. Cache-managed Flutter or Skia checkouts are build-only
-projections of the immutable source lock and must never receive source edits.
+The canonical editable local fork is `/mnt/exty/denial-flutter-fork-3.44.7`,
+with upstream Skia synced at `engine/src/flutter/third_party/skia`.
+Cache-managed Flutter checkouts are build-only projections of the immutable
+source lock and must never receive source edits.
 CI validates or provisions the exact locked sources without inheriting a
 developer checkout. Build output, verified caches, and fetched toolchains live
 outside the Denial checkout when using `tools/denial-pc`.

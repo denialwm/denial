@@ -5,10 +5,12 @@
 //!   denial-predict [GLOBAL] tune CORPUS... --params NAME[,NAME...] [TUNE]
 //!   denial-predict [GLOBAL] pairs FILE... [--failures N]
 //!   denial-predict [GLOBAL] tuning
+//!   denial-predict [GLOBAL] swipe WORD... [--model PATH] [--layout NAME]
+//!   denial-predict [GLOBAL] swipe-bench CORPUS... [--model PATH] [--layout NAME] [SWIPE]
 //!
 //! GLOBAL: --lang en[,it...] (bundled lists, default en) or --dict PATH
 //!         (repeatable), --set NAME=VALUE (repeatable), --width PX,
-//!         --row-height PX
+//!         --row-height PX, --layout qwerty|qwertz|azerty|dvorak|colemak
 //! BENCH:  --words N, --seed N, --noise SIGMA[,SIGMA...], --bias-y F,
 //!         --omit P, --double P, --transpose P, --threads N,
 //!         --no-completions, --failures N, --sweep NAME=V1,V2,...
@@ -20,8 +22,10 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Instant;
 
-use denial_text_prediction::bench::{self, Options, Sample, Typist};
-use denial_text_prediction::{KeyboardLayout, Lexicon, Predictor, Tuning, Typed};
+use denial_text_prediction::bench::{self, Options, Sample, Swiper, Typist};
+use denial_text_prediction::{
+    KeyboardLayout, Lexicon, Predictor, SwipeDecodeConfig, SwipeDecoder, SwipeModel, Tuning, Typed,
+};
 
 struct Args {
     rest: Vec<String>,
@@ -110,6 +114,11 @@ fn run() -> Result<(), String> {
     }
     let width: f32 = args.parse("--width", 632.0)?;
     let row_height: f32 = args.parse("--row-height", 70.0)?;
+    let layout_name = args
+        .take_value("--layout")?
+        .unwrap_or_else(|| "qwerty".to_owned());
+    let keyboard = KeyboardLayout::named(&layout_name, width, row_height)
+        .ok_or_else(|| format!("unknown layout {layout_name:?}"))?;
     let command = if args.rest.is_empty() {
         String::new()
     } else {
@@ -131,7 +140,7 @@ fn run() -> Result<(), String> {
         dictionaries.len(),
         started.elapsed().as_millis()
     );
-    let mut predictor = Predictor::new(lexicon, KeyboardLayout::phone(width, row_height), tuning);
+    let mut predictor = Predictor::new(lexicon, keyboard, tuning);
 
     match command.as_str() {
         "suggest" => {
@@ -151,6 +160,8 @@ fn run() -> Result<(), String> {
         }
         "bench" => bench_command(&mut predictor, args),
         "tune" => tune_command(&mut predictor, args),
+        "swipe" => swipe_command(&predictor, args),
+        "swipe-bench" => swipe_bench_command(&predictor, args),
         "pairs" => {
             let keep: usize = args.parse("--failures", 20)?;
             let mut text = String::new();
@@ -177,7 +188,7 @@ fn run() -> Result<(), String> {
             }
             Ok(())
         }
-        _ => Err("command: suggest, bench, pairs or tuning".into()),
+        _ => Err("command: suggest, bench, tune, pairs, tuning, swipe or swipe-bench".into()),
     }
 }
 
@@ -391,6 +402,105 @@ fn bench_command(predictor: &mut Predictor, mut args: Args) -> Result<(), String
                     failure.target, failure.committed, failure.typed
                 );
             }
+        }
+    }
+    Ok(())
+}
+
+fn load_swipe_decoder(predictor: &Predictor, args: &mut Args) -> Result<SwipeDecoder, String> {
+    let model_path = args
+        .take_value("--model")?
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("data/swipe.model.gz")
+        });
+    let bytes = std::fs::read(&model_path)
+        .map_err(|e| format!("{}: {e}", model_path.display()))?;
+    let model = SwipeModel::from_bytes(&bytes)?;
+    let mut decoder = SwipeDecoder::new(model, &predictor.layout);
+    decoder.decode = SwipeDecodeConfig {
+        beam_width: args.parse("--beam", decoder.decode.beam_width)?,
+        top_keys: args.parse("--top-keys", decoder.decode.top_keys)?,
+        freq_weight: args.parse("--freq-weight", decoder.decode.freq_weight)?,
+        lookahead_weight: args.parse("--lookahead", decoder.decode.lookahead_weight)?,
+        ..decoder.decode
+    };
+    Ok(decoder)
+}
+
+fn swipe_command(predictor: &Predictor, mut args: Args) -> Result<(), String> {
+    let decoder = load_swipe_decoder(predictor, &mut args)?;
+    let seed: u64 = args.parse("--seed", 1)?;
+    let noise: f32 = args.parse("--noise", Swiper::default().noise)?;
+    let swiper = Swiper {
+        noise,
+        ..Swiper::default()
+    };
+    let mut ws = decoder.workspace();
+    for (idx, word) in args.rest.iter().enumerate() {
+        let path = bench::simulate_swipe(&predictor.layout, &swiper, word, seed, idx as u64);
+        let started = Instant::now();
+        let pred = decoder.predict(&path, &predictor.lexicon, &mut ws);
+        let elapsed = started.elapsed().as_micros();
+        println!(
+            "{word:>16} -> {:<16} strip=[{}] ({} pts, {elapsed}us)",
+            pred.best.as_deref().unwrap_or(""),
+            pred.strip(3).collect::<Vec<_>>().join(", "),
+            path.len(),
+        );
+    }
+    Ok(())
+}
+
+fn swipe_bench_command(predictor: &Predictor, mut args: Args) -> Result<(), String> {
+    let decoder = load_swipe_decoder(predictor, &mut args)?;
+    let words: usize = args.parse("--words", 10_000)?;
+    let options = Options {
+        seed: args.parse("--seed", 1)?,
+        threads: args.parse("--threads", default_threads())?,
+        completions: false,
+        keep_failures: args.parse("--failures", 0)?,
+    };
+    let defaults = Swiper::default();
+    let noises = parse_list("--noise", args.take_value("--noise")?, defaults.noise)?;
+    let base = Swiper {
+        bias_y: args.parse("--bias-y", defaults.bias_y)?,
+        drift: args.parse("--drift", defaults.drift)?,
+        corner_cut: args.parse("--corner-cut", defaults.corner_cut)?,
+        jitter: args.parse("--jitter", defaults.jitter)?,
+        ..defaults
+    };
+    if args.rest.is_empty() {
+        return Err("swipe-bench needs at least one corpus file".into());
+    }
+    let samples = load_samples(predictor, &args.rest, words, 0)?;
+    eprintln!(
+        "{} corpus samples, {} threads, {} params",
+        samples.len(),
+        options.threads,
+        decoder.model.config.param_count()
+    );
+    for &noise in &noises {
+        let swiper = Swiper {
+            noise,
+            ..base.clone()
+        };
+        let started = Instant::now();
+        let report = bench::run_swipe(
+            &decoder,
+            &predictor.lexicon,
+            &predictor.layout,
+            &swiper,
+            &samples,
+            &options,
+        );
+        println!(
+            "noise {noise:.2}  {}  ({:.1}s)",
+            report.summary(),
+            started.elapsed().as_secs_f32()
+        );
+        for f in &report.failures {
+            println!("  miss {:>16} -> {:<16} strip=[{}]", f.target, f.predicted, f.strip);
         }
     }
     Ok(())

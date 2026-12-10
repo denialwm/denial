@@ -10,21 +10,21 @@
   vulkan-loader,
   wayland,
   denialAppsSrc ? null,
-  gpuiTouchSrc ? null,
+  gpuiSrc ? null,
   version ? "0.0.0+unknown",
 }:
 
-assert lib.assertMsg (denialAppsSrc != null && gpuiTouchSrc != null) ''
-  Settings and the Polkit agent are built from the denial-apps and gpui-touch
-  commits that settings/SOURCE_LOCK.json names. Supply denialAppsSrc and gpuiTouchSrc when
+assert lib.assertMsg (denialAppsSrc != null && gpuiSrc != null) ''
+  Settings and the Polkit agent are built from the denial-apps and gpui
+  commits that settings/SOURCE_LOCK.json names. Supply denialAppsSrc and gpuiSrc when
   using this expression directly.
 '';
 let
-  # denial-apps finds gpui-touch beside itself.
+  # denial-apps finds gpui beside itself.
   source = runCommand "source" { } ''
     mkdir $out
     cp -R ${denialAppsSrc} $out/denial-apps
-    cp -R ${gpuiTouchSrc} $out/gpui-touch
+    cp -R ${gpuiSrc} $out/gpui
   '';
   # Loaded with dlopen rather than recorded as ELF dependencies.
   runtimeLibraryPath = lib.makeLibraryPath [

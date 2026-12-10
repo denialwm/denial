@@ -2128,7 +2128,7 @@ fn keyboard_replace(replaced: &str, text: &str) -> Vec<u8> {
 }
 
 #[test]
-fn keyboard_replace_needs_both_texts() {
+fn keyboard_replace_allows_empty_replacement_for_deletion() {
     let mut bridge = bridge();
     bridge
         .handle(&keyboard_replace("perche", "perché"))
@@ -2140,8 +2140,15 @@ fn keyboard_replace_needs_both_texts() {
             text: "perché".into()
         }
     );
+    bridge.handle(&keyboard_replace("hello", "")).unwrap();
+    assert_eq!(
+        bridge.pending_keyboard_commands.pop_front().unwrap(),
+        KeyboardCommand::Replace {
+            replaced: "hello".into(),
+            text: String::new()
+        }
+    );
     assert!(bridge.handle(&keyboard_replace("", "a")).is_err());
-    assert!(bridge.handle(&keyboard_replace("a", "")).is_err());
     assert!(bridge.pending_keyboard_commands.is_empty());
 }
 
@@ -2158,6 +2165,7 @@ fn prediction_request(serial: u64, word: &str, xs: &[f32], ys: &[f32], request_i
             touch_x: Some(xs),
             touch_y: Some(ys),
             manual_capital: true,
+            ..Default::default()
         },
     );
     let envelope = fb::Envelope::create(
@@ -2202,6 +2210,7 @@ fn text_prediction_keeps_only_the_newest_request() {
                 Some((0.0, -0.3))
             ],
             manual_capital: true,
+            swipe: Vec::new(),
         })
     );
     assert_eq!(bridge.take_text_prediction_request(), None);
@@ -2405,4 +2414,86 @@ fn dart_reservation_request_decodes_natively() {
             thickness: 64.0,
         }]
     );
+}
+
+fn swipe_request(word: &str, xs: &[f32], ys: &[f32], times: &[u32]) -> Vec<u8> {
+    let mut builder = FlatBufferBuilder::new();
+    let word = builder.create_string(word);
+    let xs = builder.create_vector(xs);
+    let ys = builder.create_vector(ys);
+    let times = builder.create_vector(times);
+    let request = fb::TextPredictionRequest::create(
+        &mut builder,
+        &fb::TextPredictionRequestArgs {
+            serial: 21,
+            word: Some(word),
+            swipe_x: Some(xs),
+            swipe_y: Some(ys),
+            swipe_ms: Some(times),
+            ..Default::default()
+        },
+    );
+    let envelope = fb::Envelope::create(
+        &mut builder,
+        &fb::EnvelopeArgs {
+            protocol_version: PROTOCOL_VERSION,
+            sequence: 14,
+            request_id: 0,
+            payload_type: fb::Payload::TextPredictionRequest,
+            payload: Some(request.as_union_value()),
+        },
+    );
+    fb::finish_envelope_buffer(&mut builder, envelope);
+    builder.finished_data().to_vec()
+}
+
+#[test]
+fn text_prediction_takes_a_swipe_path() {
+    let mut bridge = bridge();
+    bridge
+        .handle(&swipe_request("", &[0.0, 1.5], &[0.0, 1.0], &[0, 120]))
+        .unwrap();
+    assert_eq!(
+        bridge.take_text_prediction_request(),
+        Some(TextPredictionRequest {
+            serial: 21,
+            word: String::new(),
+            touches: Vec::new(),
+            manual_capital: false,
+            swipe: vec![
+                SwipeSample {
+                    x: 0.0,
+                    y: 0.0,
+                    ms: 0
+                },
+                SwipeSample {
+                    x: 1.5,
+                    y: 1.0,
+                    ms: 120
+                },
+            ],
+        })
+    );
+    // A swipe is no typed word; its three lists match; time never goes back.
+    assert!(
+        bridge
+            .handle(&swipe_request("ab", &[0.0], &[0.0], &[0]))
+            .is_err()
+    );
+    assert!(
+        bridge
+            .handle(&swipe_request("", &[0.0, 1.0], &[0.0], &[0, 1]))
+            .is_err()
+    );
+    assert!(
+        bridge
+            .handle(&swipe_request("", &[0.0, 1.0], &[0.0, 0.0], &[5, 1]))
+            .is_err()
+    );
+    assert!(
+        bridge
+            .handle(&swipe_request("", &[f32::NAN], &[0.0], &[0]))
+            .is_err()
+    );
+    assert_eq!(bridge.take_text_prediction_request(), None);
 }

@@ -31,6 +31,7 @@ Requires:       xdg-desktop-portal
 Requires:       xdg-desktop-portal-gtk
 Requires:       xdg-desktop-portal-wlr
 Requires:       zenity
+Recommends:     google-noto-color-emoji-fonts
 Recommends:     google-noto-sans-cjk-vf-fonts
 Recommends:     libddcutil.so.5()(64bit)
 Recommends:     pipewire-pulseaudio
@@ -131,6 +132,7 @@ fi
 /usr/lib/denial/flutter/data/flutter_assets
 /usr/lib/denial/flutter/lib/libapp.so
 /usr/lib/denial-apps
+/usr/share/denial/dictionaries
 /usr/share/denial/settings
 /usr/bin/denial-polkit-agent
 /usr/lib/systemd/user/denial-polkit-agent.service
