@@ -1,5 +1,9 @@
 part of 'clock_face.dart';
 
+/// Foreground opacity for primary editorial clock glyphs so the wallpaper
+/// subtly shows through while remaining clearly brighter than secondary glyphs.
+const double _editorialPrimaryAlpha = 0.82;
+
 /// Foreground opacity for secondary lock clock elements (separators, weekday,
 /// degree symbol and location), matching the under-display fingerprint ring.
 const double lockClockSecondaryAlpha = 0.55;
@@ -64,8 +68,12 @@ class _EditorialClockFace extends StatelessWidget {
     final shortWeekday = localizedShortWeekday(l10n, now.weekday);
     final dd = now.day.toString().padLeft(2, '0');
     final mm = now.month.toString().padLeft(2, '0');
-    final bright = ShellMediaColors.lightForeground;
-    final crisp = ShellMediaColors.lightForeground.withValues(alpha: 0.94);
+    final bright = ShellMediaColors.lightForeground.withValues(
+      alpha: _editorialPrimaryAlpha,
+    );
+    final crisp = ShellMediaColors.lightForeground.withValues(
+      alpha: _editorialPrimaryAlpha,
+    );
     final semi = ShellMediaColors.lightForeground.withValues(
       alpha: lockClockSecondaryAlpha,
     );
@@ -73,11 +81,11 @@ class _EditorialClockFace extends StatelessWidget {
     return LayoutBuilder(
       builder: (context, constraints) {
         final displaySize = math
-            .min(constraints.maxWidth * 0.24, constraints.maxHeight / 3.95)
-            .clamp(36.0, 220.0)
+            .min(constraints.maxWidth * 0.20, constraints.maxHeight / 3.85)
+            .clamp(34.0, 200.0)
             .toDouble();
-        final detailScale = (displaySize / 88.0).clamp(0.85, 1.65).toDouble();
-        final smallSize = (displaySize * 0.21).clamp(12.0, 42.0).toDouble();
+        final detailScale = (displaySize / 82.0).clamp(0.85, 1.55).toDouble();
+        final smallSize = (displaySize * 0.225).clamp(12.0, 40.0).toDouble();
         // Keep opticalSize moderate so Roboto Flex retains clean, even strokes
         // instead of thinning into hairlines at large display sizes.
         final displayStyle = TextStyle(
@@ -277,18 +285,6 @@ class _EditorialClockFace extends StatelessWidget {
           ),
         );
 
-        final locationRow = _clockPart(
-          parts,
-          HomeClockPart.date,
-          Text(
-            _placeholderLocation,
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-            softWrap: false,
-            style: locationStyle,
-          ),
-        );
-
         final statusRow = showStatus
             ? _clockPart(
                 parts,
@@ -320,10 +316,8 @@ class _EditorialClockFace extends StatelessWidget {
                   dateRow,
                   SizedBox(height: displaySize * 0.04),
                   weatherRow,
-                  SizedBox(height: displaySize * 0.14),
-                  locationRow,
                   if (statusRow != null) ...[
-                    SizedBox(height: displaySize * 0.08),
+                    SizedBox(height: displaySize * 0.14),
                     statusRow,
                   ],
                 ],

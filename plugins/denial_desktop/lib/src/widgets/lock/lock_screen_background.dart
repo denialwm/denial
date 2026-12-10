@@ -307,7 +307,7 @@ class _MobileFace {
         ),
         LockClockStyle.editorial => (
           math.max(78.0, size.height * 0.095),
-          size.height * 0.32,
+          size.height * 0.27,
           Alignment.topLeft,
         ),
         LockClockStyle.stacked => (
