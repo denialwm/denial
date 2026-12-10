@@ -789,3 +789,41 @@ fn touch_move_uses_the_super_grab_restored_size_and_location() {
         }
     );
 }
+
+#[test]
+fn a_third_finger_beside_two_held_ones_goes_to_the_app() {
+    let mut gestures = TouchGestureState::default();
+    let window = target(false, true);
+    gestures.down_at(0, Point::from((200.0, 300.0)), Some(window), 0);
+    gestures.down_at(1, Point::from((300.0, 300.0)), Some(window), 40_000);
+    // A second later, beside a held joystick and fire button.
+    let third = gestures.down_at(2, Point::from((250.0, 450.0)), Some(window), 1_000_000);
+    assert_eq!(third, TouchGestureUpdate::default());
+    let fourth = gestures.down_at(3, Point::from((350.0, 450.0)), Some(window), 1_050_000);
+    assert_eq!(fourth, TouchGestureUpdate::default());
+    for slot in 0..4 {
+        assert!(!gestures.contacts[&slot].captured);
+    }
+}
+
+#[test]
+fn a_third_finger_joining_a_moving_app_finger_goes_to_the_app() {
+    let mut gestures = TouchGestureState::default();
+    let window = target(false, true);
+    gestures.down_at(0, Point::from((200.0, 300.0)), Some(window), 0);
+    gestures.down_at(1, Point::from((300.0, 300.0)), Some(window), 10_000);
+    gestures.motion_at(0, Point::from((240.0, 300.0)), 50_000);
+    let third = gestures.down_at(2, Point::from((250.0, 450.0)), Some(window), 80_000);
+    assert_eq!(third, TouchGestureUpdate::default());
+}
+
+#[test]
+fn three_fingers_landing_together_still_swipe() {
+    let mut gestures = TouchGestureState::default();
+    let window = target(false, true);
+    gestures.down_at(0, Point::from((200.0, 300.0)), Some(window), 0);
+    gestures.down_at(1, Point::from((300.0, 300.0)), Some(window), 60_000);
+    let third = gestures.down_at(2, Point::from((400.0, 300.0)), Some(window), 140_000);
+    assert!(third.consume);
+    assert_eq!(third.captured_slots, [0, 1, 2]);
+}
