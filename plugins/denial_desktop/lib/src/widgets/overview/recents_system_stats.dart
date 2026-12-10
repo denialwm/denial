@@ -6,53 +6,40 @@ import 'dart:math' as math;
 
 import 'package:denial_flutter_sdk/workers.dart';
 
-/// Rolling telemetry snapshot shown in the mobile recents dock.
+/// Live telemetry snapshot shown in the mobile recents view.
 final class RecentsSystemStats {
   const RecentsSystemStats({
     this.hasSample = false,
     this.ramUsedBytes,
     this.ramTotalBytes,
-    this.ramHistory = const <double>[],
     this.cpuTotalUsage,
     this.cpuPerCoreUsage = const <double>[],
     this.cpuCoreCount = 0,
     this.gpuUsage,
-    this.gpuUsageHistory = const <double>[],
     this.gpuFreqHz,
     this.gpuMaxFreqHz,
-    this.gpuFreqHistory = const <double>[],
     this.cpuTempC,
     this.gpuTempC,
     this.batteryTempC,
-    this.cpuTempHistory = const <double>[],
-    this.gpuTempHistory = const <double>[],
   });
 
   static const RecentsSystemStats empty = RecentsSystemStats();
 
-  /// Number of 1-second samples retained for sparklines.
-  static const int historyCapacity = 24;
-
   final bool hasSample;
   final int? ramUsedBytes;
   final int? ramTotalBytes;
-  final List<double> ramHistory;
 
   final double? cpuTotalUsage;
   final List<double> cpuPerCoreUsage;
   final int cpuCoreCount;
 
   final double? gpuUsage;
-  final List<double> gpuUsageHistory;
   final int? gpuFreqHz;
   final int? gpuMaxFreqHz;
-  final List<double> gpuFreqHistory;
 
   final double? cpuTempC;
   final double? gpuTempC;
   final double? batteryTempC;
-  final List<double> cpuTempHistory;
-  final List<double> gpuTempHistory;
 
   double? get ramFraction {
     final used = ramUsedBytes;
@@ -75,14 +62,8 @@ final class RecentsSystemStats {
   RecentsSystemStats append(RecentsStatsSample sample) {
     final ramTotal = sample.ramTotalBytes ?? ramTotalBytes;
     final ramUsed = sample.ramUsedBytes ?? ramUsedBytes;
-    final ramFrac = (ramUsed != null && ramTotal != null && ramTotal > 0)
-        ? (ramUsed / ramTotal).clamp(0.0, 1.0)
-        : null;
     final gpuMax = sample.gpuMaxFreqHz ?? gpuMaxFreqHz;
     final gpuFreq = sample.gpuFreqHz;
-    final gpuFreqFrac = (gpuFreq != null && gpuMax != null && gpuMax > 0)
-        ? (gpuFreq / gpuMax).clamp(0.0, 1.0)
-        : null;
     final nextCoreCount = sample.cpuCoreCount > 0
         ? sample.cpuCoreCount
         : cpuCoreCount;
@@ -93,41 +74,16 @@ final class RecentsSystemStats {
       hasSample: true,
       ramUsedBytes: ramUsed,
       ramTotalBytes: ramTotal,
-      ramHistory: ramFrac != null
-          ? _appendHistory(ramHistory, ramFrac)
-          : ramHistory,
       cpuTotalUsage: sample.cpuTotalUsage ?? cpuTotalUsage,
       cpuPerCoreUsage: nextPerCore,
       cpuCoreCount: nextCoreCount,
       gpuUsage: sample.gpuUsage ?? gpuUsage,
-      gpuUsageHistory: sample.gpuUsage != null
-          ? _appendHistory(gpuUsageHistory, sample.gpuUsage!)
-          : gpuUsageHistory,
       gpuFreqHz: gpuFreq ?? gpuFreqHz,
       gpuMaxFreqHz: gpuMax,
-      gpuFreqHistory: gpuFreqFrac != null
-          ? _appendHistory(gpuFreqHistory, gpuFreqFrac)
-          : gpuFreqHistory,
       cpuTempC: sample.cpuTempC ?? cpuTempC,
       gpuTempC: sample.gpuTempC ?? gpuTempC,
       batteryTempC: sample.batteryTempC ?? batteryTempC,
-      cpuTempHistory: sample.cpuTempC != null
-          ? _appendHistory(cpuTempHistory, sample.cpuTempC!)
-          : cpuTempHistory,
-      gpuTempHistory: sample.gpuTempC != null
-          ? _appendHistory(gpuTempHistory, sample.gpuTempC!)
-          : gpuTempHistory,
     );
-  }
-
-  static List<double> _appendHistory(List<double> history, double value) {
-    final start = history.length >= historyCapacity
-        ? history.length - historyCapacity + 1
-        : 0;
-    return UnmodifiableListView<double>(<double>[
-      ...history.sublist(start),
-      value,
-    ]);
   }
 }
 

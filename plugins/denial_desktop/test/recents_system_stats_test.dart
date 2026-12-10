@@ -307,26 +307,27 @@ drm-engine-gpu: 1400000000 ns
       session.dispose();
     });
 
-    test('caps rolling history at RecentsSystemStats.historyCapacity', () {
+    test('append retains latest live values and computes fractions', () {
       var stats = RecentsSystemStats.empty;
-      for (var i = 0; i < RecentsSystemStats.historyCapacity + 10; i++) {
-        stats = stats.append(
-          RecentsStatsSample(
-            ramUsedBytes: i * 1024,
-            ramTotalBytes: 100 * 1024,
-            gpuUsage: 0.5,
-            gpuFreqHz: 500000000,
-            gpuMaxFreqHz: 1000000000,
-            cpuTempC: 40.0 + i,
-            gpuTempC: 35.0 + i,
-          ),
-        );
-      }
-      expect(stats.ramHistory.length, RecentsSystemStats.historyCapacity);
-      expect(stats.gpuUsageHistory.length, RecentsSystemStats.historyCapacity);
-      expect(stats.gpuFreqHistory.length, RecentsSystemStats.historyCapacity);
-      expect(stats.cpuTempHistory.length, RecentsSystemStats.historyCapacity);
-      expect(stats.gpuTempHistory.length, RecentsSystemStats.historyCapacity);
+      stats = stats.append(
+        const RecentsStatsSample(
+          ramUsedBytes: 50 * 1024,
+          ramTotalBytes: 100 * 1024,
+          gpuUsage: 0.4,
+          gpuFreqHz: 500000000,
+          gpuMaxFreqHz: 1000000000,
+          cpuTempC: 45.0,
+          gpuTempC: 40.0,
+          batteryTempC: 30.0,
+        ),
+      );
+      expect(stats.hasSample, isTrue);
+      expect(stats.ramFraction, closeTo(0.5, 1e-6));
+      expect(stats.gpuFreqFraction, closeTo(0.5, 1e-6));
+      expect(stats.gpuUsage, closeTo(0.4, 1e-6));
+      expect(stats.cpuTempC, closeTo(45.0, 1e-6));
+      expect(stats.gpuTempC, closeTo(40.0, 1e-6));
+      expect(stats.batteryTempC, closeTo(30.0, 1e-6));
     });
   });
 }

@@ -9,12 +9,12 @@ import 'package:denial_flutter_sdk/shell_theme.dart';
 
 import 'recents_system_stats.dart';
 
-/// Compact live hardware telemetry dock shown in the mobile recents view once
-/// recents has fully settled open.
+/// Minimal floating hardware telemetry bars shown in the mobile recents view
+/// once recents has fully settled open.
 ///
-/// Polling runs exclusively inside a background isolate while [active] is true
-/// and the display is visible. When [active] turns false, polling stops and the
-/// worker isolate closes immediately.
+/// Drawn directly over the dimmed recents scrim with no backing card. Polling
+/// runs exclusively inside a background isolate while [active] is true and the
+/// display is visible, stopping immediately on close.
 class RecentsStatsPanel extends StatefulWidget {
   const RecentsStatsPanel({
     super.key,
@@ -43,7 +43,7 @@ class _RecentsStatsPanelState extends State<RecentsStatsPanel>
     with TickerProviderStateMixin {
   static const Duration _entranceDuration = Duration(milliseconds: 220);
   static const Duration _exitDuration = Duration(milliseconds: 120);
-  static const Duration _sampleBlendDuration = Duration(milliseconds: 280);
+  static const Duration _sampleBlendDuration = Duration(milliseconds: 320);
 
   late final AnimationController _entrance;
   late final AnimationController _sampleBlend;
@@ -184,40 +184,16 @@ class _RecentsStatsPanelState extends State<RecentsStatsPanel>
     if (!widget.active && _entrance.isDismissed) {
       return const SizedBox.shrink();
     }
-    if (widget.availableWidth < 220 || widget.availableHeight < 44) {
+    if (widget.availableWidth < 220 || widget.availableHeight < 36) {
       return const SizedBox.shrink();
     }
 
     final compactRow =
-        widget.availableHeight < 104 || widget.availableWidth >= 680;
-    final maxWidth = compactRow ? 680.0 : 460.0;
-    final panelWidth = math.min(
-      math.max(220.0, widget.availableWidth - 32.0),
+        widget.availableHeight < 88 || widget.availableWidth >= 680;
+    final maxWidth = compactRow ? 660.0 : 380.0;
+    final contentWidth = math.min(
+      math.max(220.0, widget.availableWidth - 48.0),
       maxWidth,
-    );
-    final panelHeight = compactRow
-        ? widget.availableHeight.clamp(44.0, 58.0)
-        : widget.availableHeight.clamp(94.0, 112.0);
-
-    final theme = context.shellTheme;
-    final colors = context.shellColors;
-    final dark = colors.brightness == Brightness.dark;
-    final radius = theme.outerBorderRadius(compactRow ? 16 : 20);
-    final topTint = Color.lerp(
-      dark ? const Color(0x9E151821) : const Color(0xC6F7F7FC),
-      theme.accent,
-      dark ? 0.045 : 0.035,
-    )!;
-    final bottomTint = Color.lerp(
-      dark ? const Color(0xB410131A) : const Color(0xD8ECECF4),
-      theme.accent,
-      dark ? 0.02 : 0.015,
-    )!;
-    final borderColor = dark
-        ? const Color(0x26FFFFFF)
-        : const Color(0x22000000);
-    final dividerColor = colors.hairlineSoft.withValues(
-      alpha: dark ? 0.36 : 0.44,
     );
 
     return IgnorePointer(
@@ -226,29 +202,15 @@ class _RecentsStatsPanelState extends State<RecentsStatsPanel>
           animation: _entranceCurve,
           builder: (context, child) {
             final t = _entranceCurve.value.clamp(0.0, 1.0);
-            final dy = (1.0 - t) * 8.0;
+            final dy = (1.0 - t) * 6.0;
             return Opacity(
               opacity: t,
               child: Transform.translate(offset: Offset(0, dy), child: child),
             );
           },
           child: Center(
-            child: Container(
-              width: panelWidth,
-              height: panelHeight,
-              padding: EdgeInsets.symmetric(
-                horizontal: compactRow ? 11 : 12,
-                vertical: compactRow ? 6 : 8,
-              ),
-              decoration: BoxDecoration(
-                borderRadius: radius,
-                gradient: LinearGradient(
-                  begin: Alignment.topCenter,
-                  end: Alignment.bottomCenter,
-                  colors: <Color>[topTint, bottomTint],
-                ),
-                border: Border.all(color: borderColor, width: 1),
-              ),
+            child: SizedBox(
+              width: contentWidth,
               child: AnimatedBuilder(
                 animation: _blendCurve,
                 builder: (context, _) {
@@ -258,13 +220,11 @@ class _RecentsStatsPanelState extends State<RecentsStatsPanel>
                           previous: _previousStats,
                           current: _currentStats,
                           blend: blend,
-                          dividerColor: dividerColor,
                         )
-                      : _BentoStatsGrid(
+                      : _MinimalStatsGrid(
                           previous: _previousStats,
                           current: _currentStats,
                           blend: blend,
-                          dividerColor: dividerColor,
                         );
                 },
               ),
@@ -276,69 +236,62 @@ class _RecentsStatsPanelState extends State<RecentsStatsPanel>
   }
 }
 
-class _BentoStatsGrid extends StatelessWidget {
-  const _BentoStatsGrid({
+class _MinimalStatsGrid extends StatelessWidget {
+  const _MinimalStatsGrid({
     required this.previous,
     required this.current,
     required this.blend,
-    required this.dividerColor,
   });
 
   final RecentsSystemStats previous;
   final RecentsSystemStats current;
   final double blend;
-  final Color dividerColor;
 
   @override
   Widget build(BuildContext context) {
     return Column(
+      mainAxisSize: MainAxisSize.min,
       children: <Widget>[
-        Expanded(
-          child: Row(
-            children: <Widget>[
-              Expanded(
-                child: _CpuCell(
-                  previous: previous,
-                  current: current,
-                  blend: blend,
-                ),
+        Row(
+          crossAxisAlignment: CrossAxisAlignment.end,
+          children: <Widget>[
+            Expanded(
+              child: _CpuStat(
+                previous: previous,
+                current: current,
+                blend: blend,
               ),
-              _VerticalHairline(color: dividerColor),
-              Expanded(
-                child: _GpuCell(
-                  previous: previous,
-                  current: current,
-                  blend: blend,
-                ),
+            ),
+            const SizedBox(width: 24),
+            Expanded(
+              child: _GpuStat(
+                previous: previous,
+                current: current,
+                blend: blend,
               ),
-            ],
-          ),
+            ),
+          ],
         ),
-        Container(
-          height: 1,
-          margin: const EdgeInsets.symmetric(vertical: 5),
-          color: dividerColor,
-        ),
-        Expanded(
-          child: Row(
-            children: <Widget>[
-              Expanded(
-                child: _RamCell(
-                  previous: previous,
-                  current: current,
-                  blend: blend,
-                ),
+        const SizedBox(height: 14),
+        Row(
+          crossAxisAlignment: CrossAxisAlignment.end,
+          children: <Widget>[
+            Expanded(
+              child: _RamStat(
+                previous: previous,
+                current: current,
+                blend: blend,
               ),
-              _VerticalHairline(color: dividerColor),
-              Expanded(
-                child: _ThermalCell(
-                  previous: previous,
-                  current: current,
-                  blend: blend,
-                ),
+            ),
+            const SizedBox(width: 24),
+            Expanded(
+              child: _TempStat(
+                previous: previous,
+                current: current,
+                blend: blend,
               ),
-            ],
-          ),
+            ),
+          ],
         ),
       ],
     );
@@ -350,47 +303,46 @@ class _CompactStatsRow extends StatelessWidget {
     required this.previous,
     required this.current,
     required this.blend,
-    required this.dividerColor,
   });
 
   final RecentsSystemStats previous;
   final RecentsSystemStats current;
   final double blend;
-  final Color dividerColor;
 
   @override
   Widget build(BuildContext context) {
     return Row(
+      crossAxisAlignment: CrossAxisAlignment.end,
       children: <Widget>[
         Expanded(
-          child: _CpuCell(
+          child: _CpuStat(
             previous: previous,
             current: current,
             blend: blend,
             compact: true,
           ),
         ),
-        _VerticalHairline(color: dividerColor, horizontalMargin: 8),
+        const SizedBox(width: 20),
         Expanded(
-          child: _GpuCell(
+          child: _GpuStat(
             previous: previous,
             current: current,
             blend: blend,
             compact: true,
           ),
         ),
-        _VerticalHairline(color: dividerColor, horizontalMargin: 8),
+        const SizedBox(width: 20),
         Expanded(
-          child: _RamCell(
+          child: _RamStat(
             previous: previous,
             current: current,
             blend: blend,
             compact: true,
           ),
         ),
-        _VerticalHairline(color: dividerColor, horizontalMargin: 8),
+        const SizedBox(width: 20),
         Expanded(
-          child: _ThermalCell(
+          child: _TempStat(
             previous: previous,
             current: current,
             blend: blend,
@@ -402,24 +354,8 @@ class _CompactStatsRow extends StatelessWidget {
   }
 }
 
-class _VerticalHairline extends StatelessWidget {
-  const _VerticalHairline({required this.color, this.horizontalMargin = 10});
-
-  final Color color;
-  final double horizontalMargin;
-
-  @override
-  Widget build(BuildContext context) {
-    return Container(
-      width: 1,
-      margin: EdgeInsets.symmetric(horizontal: horizontalMargin, vertical: 2),
-      color: color,
-    );
-  }
-}
-
-class _CpuCell extends StatelessWidget {
-  const _CpuCell({
+class _CpuStat extends StatelessWidget {
+  const _CpuStat({
     required this.previous,
     required this.current,
     required this.blend,
@@ -447,9 +383,10 @@ class _CpuCell extends StatelessWidget {
         : (cores.isNotEmpty ? cores.length : 8);
 
     return Column(
+      mainAxisSize: MainAxisSize.min,
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: <Widget>[
-        _CellHeader(
+        _StatHeader(
           label: 'CPU',
           trailing: Text(
             reading,
@@ -462,16 +399,17 @@ class _CpuCell extends StatelessWidget {
             ),
           ),
         ),
-        SizedBox(height: compact ? 3 : 4),
-        Expanded(
+        const SizedBox(height: 6),
+        SizedBox(
+          height: compact ? 13 : 16,
           child: CustomPaint(
-            painter: _CpuCoresPainter(
+            painter: _CpuCoreBarsPainter(
               cores: cores,
               coreSlots: slots,
               accent: theme.accent,
               warning: colors.performanceWarning,
               hot: colors.performanceBad,
-              track: colors.hairlineSoft.withValues(alpha: 0.28),
+              track: _trackColor(colors),
             ),
           ),
         ),
@@ -480,8 +418,8 @@ class _CpuCell extends StatelessWidget {
   }
 }
 
-class _GpuCell extends StatelessWidget {
-  const _GpuCell({
+class _GpuStat extends StatelessWidget {
+  const _GpuStat({
     required this.previous,
     required this.current,
     required this.blend,
@@ -500,22 +438,22 @@ class _GpuCell extends StatelessWidget {
     final usage = current.gpuUsage;
     final freqText = _formatFreq(current.gpuFreqHz, compact: compact);
     final usageText = usage == null ? null : '${(usage * 100).round()}%';
-    final freqFraction = lerpDouble(
-      previous.gpuFreqFraction ?? current.gpuFreqFraction ?? 0.0,
-      current.gpuFreqFraction ?? 0.0,
-      blend,
-    );
 
-    final secondaryColor = Color.lerp(
-      theme.accent,
-      colors.performanceGood,
-      0.55,
-    )!;
+    final animatedUsage = usage == null
+        ? null
+        : lerpDouble(previous.gpuUsage ?? usage, usage, blend);
+    final freqFrac = current.gpuFreqFraction;
+    final animatedFreq = freqFrac == null
+        ? null
+        : lerpDouble(previous.gpuFreqFraction ?? freqFrac, freqFrac, blend);
+
+    final freqColor = Color.lerp(theme.accent, colors.performanceGood, 0.55)!;
 
     return Column(
+      mainAxisSize: MainAxisSize.min,
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: <Widget>[
-        _CellHeader(
+        _StatHeader(
           label: 'GPU',
           trailing: Row(
             mainAxisSize: MainAxisSize.min,
@@ -523,7 +461,7 @@ class _GpuCell extends StatelessWidget {
               if (freqText != null)
                 Text(freqText, maxLines: 1, style: _subMetricStyle(colors)),
               if (freqText != null && usageText != null)
-                const SizedBox(width: 5),
+                const SizedBox(width: 6),
               Text(
                 usageText ?? (freqText == null ? '--' : ''),
                 maxLines: 1,
@@ -537,18 +475,37 @@ class _GpuCell extends StatelessWidget {
             ],
           ),
         ),
-        SizedBox(height: compact ? 3 : 4),
-        Expanded(
-          child: CustomPaint(
-            painter: _GpuChartPainter(
-              usageHistory: current.gpuUsageHistory,
-              freqHistory: current.gpuFreqHistory,
-              freqFraction: current.gpuFreqFraction != null
-                  ? freqFraction
-                  : null,
-              accent: theme.accent,
-              freqColor: secondaryColor,
-              track: colors.hairlineSoft.withValues(alpha: 0.26),
+        const SizedBox(height: 6),
+        SizedBox(
+          height: compact ? 13 : 16,
+          child: Align(
+            alignment: Alignment.bottomCenter,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: <Widget>[
+                _GrowingLine(
+                  fraction: animatedUsage ?? animatedFreq ?? 0.0,
+                  color: animatedUsage != null
+                      ? _loadBarColor(
+                          theme.accent,
+                          colors,
+                          animatedUsage.clamp(0.0, 1.0),
+                        )
+                      : freqColor,
+                  track: _trackColor(colors),
+                  height: 3.5,
+                ),
+                if (animatedUsage != null && animatedFreq != null) ...<Widget>[
+                  const SizedBox(height: 4),
+                  _GrowingLine(
+                    fraction: animatedFreq,
+                    color: freqColor.withValues(alpha: 0.85),
+                    track: _trackColor(colors),
+                    height: 2.2,
+                  ),
+                ],
+              ],
             ),
           ),
         ),
@@ -557,8 +514,8 @@ class _GpuCell extends StatelessWidget {
   }
 }
 
-class _RamCell extends StatelessWidget {
-  const _RamCell({
+class _RamStat extends StatelessWidget {
+  const _RamStat({
     required this.previous,
     required this.current,
     required this.blend,
@@ -576,22 +533,23 @@ class _RamCell extends StatelessWidget {
     final colors = context.shellColors;
     final fraction = current.ramFraction;
     final animatedFraction = fraction == null
-        ? null
-        : lerpDouble(previous.ramFraction ?? fraction, fraction, blend);
+        ? 0.0
+        : lerpDouble(previous.ramFraction ?? fraction, fraction, blend)!;
     final amountText = _formatRam(
       current.ramUsedBytes,
       current.ramTotalBytes,
       compact: compact,
     );
     final pctText = fraction == null ? null : '${(fraction * 100).round()}%';
-    final tint = fraction == null
+    final barColor = fraction == null
         ? theme.accent
         : _memoryColor(theme.accent, colors, fraction);
 
     return Column(
+      mainAxisSize: MainAxisSize.min,
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: <Widget>[
-        _CellHeader(
+        _StatHeader(
           label: 'RAM',
           trailing: Row(
             mainAxisSize: MainAxisSize.min,
@@ -599,7 +557,7 @@ class _RamCell extends StatelessWidget {
               if (amountText != null)
                 Text(amountText, maxLines: 1, style: _subMetricStyle(colors)),
               if (!compact && amountText != null && pctText != null)
-                const SizedBox(width: 5),
+                const SizedBox(width: 6),
               if (!compact || amountText == null)
                 Text(
                   pctText ?? '--',
@@ -614,68 +572,94 @@ class _RamCell extends StatelessWidget {
             ],
           ),
         ),
-        SizedBox(height: compact ? 3 : 4),
-        Expanded(
-          child: CustomPaint(
-            painter: _RamChartPainter(
-              history: current.ramHistory,
-              fraction: animatedFraction,
-              color: tint,
-              track: colors.hairlineSoft.withValues(alpha: 0.26),
-              guide: colors.hairlineSoft.withValues(alpha: 0.32),
-            ),
-          ),
+        const SizedBox(height: 6),
+        _GrowingLine(
+          fraction: animatedFraction,
+          color: barColor,
+          track: _trackColor(colors),
+          height: 3.5,
         ),
       ],
     );
   }
 }
 
-class _ThermalCell extends StatelessWidget {
-  const _ThermalCell({
+class _TempStat extends StatelessWidget {
+  const _TempStat({
     required this.previous,
     required this.current,
     required this.blend,
     this.compact = false,
   });
 
+  static const double _minC = 20.0;
+  static const double _maxC = 95.0;
+
   final RecentsSystemStats previous;
   final RecentsSystemStats current;
   final double blend;
   final bool compact;
 
+  static double _norm(double tempC) =>
+      ((tempC - _minC) / (_maxC - _minC)).clamp(0.0, 1.0);
+
   @override
   Widget build(BuildContext context) {
     final theme = context.shellTheme;
     final colors = context.shellColors;
-    final cpuColor = _thermalColor(
+    final gpuBaseColor = Color.lerp(
       theme.accent,
-      colors,
-      current.cpuTempC ?? 40.0,
-    );
-    final gpuColor = Color.lerp(theme.accent, colors.performanceGood, 0.62)!;
-    final batColor = colors.textSecondary;
+      colors.performanceGood,
+      0.55,
+    )!;
 
-    final chips = <Widget>[
+    final sensors = <_ThermalBarData>[
       if (current.cpuTempC case final temp?)
-        _TempReadout(tag: 'C', tempC: temp, dotColor: cpuColor, colors: colors),
+        _ThermalBarData(
+          tag: 'C',
+          tempC: temp,
+          fraction: lerpDouble(
+            _norm(previous.cpuTempC ?? temp),
+            _norm(temp),
+            blend,
+          )!,
+          color: _thermalColor(theme.accent, colors, temp),
+        ),
       if (current.gpuTempC case final temp?)
-        _TempReadout(tag: 'G', tempC: temp, dotColor: gpuColor, colors: colors),
+        _ThermalBarData(
+          tag: 'G',
+          tempC: temp,
+          fraction: lerpDouble(
+            _norm(previous.gpuTempC ?? temp),
+            _norm(temp),
+            blend,
+          )!,
+          color: _thermalColor(gpuBaseColor, colors, temp),
+        ),
       if (!compact && current.batteryTempC != null)
-        _TempReadout(
+        _ThermalBarData(
           tag: 'B',
           tempC: current.batteryTempC!,
-          dotColor: batColor,
-          colors: colors,
+          fraction: lerpDouble(
+            _norm(previous.batteryTempC ?? current.batteryTempC!),
+            _norm(current.batteryTempC!),
+            blend,
+          )!,
+          color: _thermalColor(
+            colors.textSecondary,
+            colors,
+            current.batteryTempC!,
+          ),
         ),
     ];
 
     return Column(
+      mainAxisSize: MainAxisSize.min,
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: <Widget>[
-        _CellHeader(
+        _StatHeader(
           label: 'TEMP',
-          trailing: chips.isEmpty
+          trailing: sensors.isEmpty
               ? Text(
                   '--',
                   maxLines: 1,
@@ -684,71 +668,66 @@ class _ThermalCell extends StatelessWidget {
               : Row(
                   mainAxisSize: MainAxisSize.min,
                   children: <Widget>[
-                    for (var i = 0; i < chips.length; i++) ...[
-                      if (i > 0) const SizedBox(width: 5),
-                      chips[i],
+                    for (var i = 0; i < sensors.length; i++) ...<Widget>[
+                      if (i > 0) const SizedBox(width: 6),
+                      Text(
+                        '${sensors[i].tag} ${sensors[i].tempC.round()}°',
+                        maxLines: 1,
+                        style: _metricStyle(
+                          colors,
+                          fontSize: 10.0,
+                          color: _tempTextColor(colors, sensors[i].tempC),
+                        ),
+                      ),
                     ],
                   ],
                 ),
         ),
-        SizedBox(height: compact ? 3 : 4),
-        Expanded(
-          child: CustomPaint(
-            painter: _ThermalChartPainter(
-              cpuHistory: current.cpuTempHistory,
-              gpuHistory: current.gpuTempHistory,
-              cpuColor: cpuColor,
-              gpuColor: gpuColor,
-              warmGuide: colors.performanceWarning.withValues(alpha: 0.34),
-              track: colors.hairlineSoft.withValues(alpha: 0.24),
-            ),
+        const SizedBox(height: 6),
+        if (sensors.isEmpty)
+          _GrowingLine(
+            fraction: 0.0,
+            color: theme.accent,
+            track: _trackColor(colors),
+            height: 3.5,
+          )
+        else
+          Row(
+            children: <Widget>[
+              for (var i = 0; i < sensors.length; i++) ...<Widget>[
+                if (i > 0) const SizedBox(width: 6),
+                Expanded(
+                  child: _GrowingLine(
+                    fraction: sensors[i].fraction,
+                    color: sensors[i].color,
+                    track: _trackColor(colors),
+                    height: 3.5,
+                  ),
+                ),
+              ],
+            ],
           ),
-        ),
       ],
     );
   }
 }
 
-class _TempReadout extends StatelessWidget {
-  const _TempReadout({
+final class _ThermalBarData {
+  const _ThermalBarData({
     required this.tag,
     required this.tempC,
-    required this.dotColor,
-    required this.colors,
+    required this.fraction,
+    required this.color,
   });
 
   final String tag;
   final double tempC;
-  final Color dotColor;
-  final ShellColorScheme colors;
-
-  @override
-  Widget build(BuildContext context) {
-    return Row(
-      mainAxisSize: MainAxisSize.min,
-      children: <Widget>[
-        Container(
-          width: 4.5,
-          height: 4.5,
-          decoration: BoxDecoration(shape: BoxShape.circle, color: dotColor),
-        ),
-        const SizedBox(width: 2.5),
-        Text(
-          '$tag ${tempC.round()}°',
-          maxLines: 1,
-          style: _metricStyle(
-            colors,
-            fontSize: 10.0,
-            color: _tempTextColor(colors, tempC),
-          ),
-        ),
-      ],
-    );
-  }
+  final double fraction;
+  final Color color;
 }
 
-class _CellHeader extends StatelessWidget {
-  const _CellHeader({required this.label, required this.trailing});
+class _StatHeader extends StatelessWidget {
+  const _StatHeader({required this.label, required this.trailing});
 
   final String label;
   final Widget trailing;
@@ -765,15 +744,16 @@ class _CellHeader extends StatelessWidget {
             label,
             maxLines: 1,
             style: TextStyle(
-              color: colors.textTertiary,
-              fontSize: 9.5,
-              fontWeight: FontWeight.w700,
+              color: colors.textSecondary,
+              fontSize: 10,
+              fontWeight: FontWeight.w600,
               letterSpacing: 0.7,
               height: 1,
               decoration: TextDecoration.none,
+              shadows: _subtleTextShadows(colors),
             ),
           ),
-          const SizedBox(width: 4),
+          const SizedBox(width: 6),
           Expanded(
             child: Align(
               alignment: Alignment.centerRight,
@@ -790,9 +770,77 @@ class _CellHeader extends StatelessWidget {
   }
 }
 
-/// Per-core CPU vertical equalizer bars.
-class _CpuCoresPainter extends CustomPainter {
-  const _CpuCoresPainter({
+class _GrowingLine extends StatelessWidget {
+  const _GrowingLine({
+    required this.fraction,
+    required this.color,
+    required this.track,
+    required this.height,
+  });
+
+  final double fraction;
+  final Color color;
+  final Color track;
+  final double height;
+
+  @override
+  Widget build(BuildContext context) {
+    return SizedBox(
+      height: height,
+      child: CustomPaint(
+        painter: _HorizontalBarPainter(
+          fraction: fraction,
+          color: color,
+          track: track,
+        ),
+      ),
+    );
+  }
+}
+
+class _HorizontalBarPainter extends CustomPainter {
+  const _HorizontalBarPainter({
+    required this.fraction,
+    required this.color,
+    required this.track,
+  });
+
+  final double fraction;
+  final Color color;
+  final Color track;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    if (size.isEmpty) return;
+    final radius = Radius.circular(size.height * 0.5);
+    final rect = Offset.zero & size;
+    canvas.drawRRect(
+      RRect.fromRectAndRadius(rect, radius),
+      Paint()..color = track,
+    );
+    final clamped = fraction.clamp(0.0, 1.0);
+    if (clamped <= 0.005) return;
+    final fillWidth = math.max(size.height, size.width * clamped);
+    canvas.drawRRect(
+      RRect.fromRectAndRadius(
+        Rect.fromLTWH(0, 0, fillWidth, size.height),
+        radius,
+      ),
+      Paint()..color = color,
+    );
+  }
+
+  @override
+  bool shouldRepaint(covariant _HorizontalBarPainter oldDelegate) {
+    return oldDelegate.fraction != fraction ||
+        oldDelegate.color != color ||
+        oldDelegate.track != track;
+  }
+}
+
+/// Minimal vertical per-core CPU bars floating on subtle translucent tracks.
+class _CpuCoreBarsPainter extends CustomPainter {
+  const _CpuCoreBarsPainter({
     required this.cores,
     required this.coreSlots,
     required this.accent,
@@ -812,18 +860,23 @@ class _CpuCoresPainter extends CustomPainter {
   void paint(Canvas canvas, Size size) {
     if (size.isEmpty || coreSlots <= 0) return;
 
-    final gap = coreSlots <= 8 ? 3.5 : (coreSlots <= 16 ? 2.2 : 1.4);
+    final gap = coreSlots <= 8 ? 5.0 : (coreSlots <= 16 ? 3.0 : 2.0);
     final totalGap = gap * (coreSlots - 1);
-    final barWidth = ((size.width - totalGap) / coreSlots).clamp(2.0, 20.0);
+    final barWidth = ((size.width - totalGap) / coreSlots).clamp(2.2, 16.0);
     final usedWidth = barWidth * coreSlots + totalGap;
     final startX = (size.width - usedWidth) * 0.5;
-    final radius = Radius.circular(math.min(barWidth * 0.45, 3.0));
+    final radius = Radius.circular(math.min(barWidth * 0.5, 2.5));
 
     final trackPaint = Paint()..color = track;
     for (var i = 0; i < coreSlots; i++) {
       final x = startX + i * (barWidth + gap);
-      final trackRect = Rect.fromLTWH(x, 0, barWidth, size.height);
-      canvas.drawRRect(RRect.fromRectAndRadius(trackRect, radius), trackPaint);
+      canvas.drawRRect(
+        RRect.fromRectAndRadius(
+          Rect.fromLTWH(x, 0, barWidth, size.height),
+          radius,
+        ),
+        trackPaint,
+      );
 
       if (i >= cores.length) continue;
       final value = cores[i].clamp(0.0, 1.0);
@@ -835,14 +888,10 @@ class _CpuCoresPainter extends CustomPainter {
         barWidth,
         fillHeight,
       );
-      final color = _barColor(value);
-      final fillPaint = Paint()
-        ..shader = LinearGradient(
-          begin: Alignment.topCenter,
-          end: Alignment.bottomCenter,
-          colors: <Color>[color, color.withValues(alpha: 0.52)],
-        ).createShader(fillRect);
-      canvas.drawRRect(RRect.fromRectAndRadius(fillRect, radius), fillPaint);
+      canvas.drawRRect(
+        RRect.fromRectAndRadius(fillRect, radius),
+        Paint()..color = _barColor(value),
+      );
     }
   }
 
@@ -850,18 +899,18 @@ class _CpuCoresPainter extends CustomPainter {
     if (load >= 0.88) {
       return Color.lerp(warning, hot, ((load - 0.88) / 0.12).clamp(0.0, 1.0))!;
     }
-    if (load >= 0.65) {
+    if (load >= 0.68) {
       return Color.lerp(
         accent,
         warning,
-        ((load - 0.65) / 0.23).clamp(0.0, 1.0),
+        ((load - 0.68) / 0.20).clamp(0.0, 1.0),
       )!;
     }
     return accent;
   }
 
   @override
-  bool shouldRepaint(covariant _CpuCoresPainter oldDelegate) {
+  bool shouldRepaint(covariant _CpuCoreBarsPainter oldDelegate) {
     return oldDelegate.coreSlots != coreSlots ||
         oldDelegate.accent != accent ||
         oldDelegate.warning != warning ||
@@ -869,323 +918,6 @@ class _CpuCoresPainter extends CustomPainter {
         oldDelegate.track != track ||
         !_doubleListEquals(oldDelegate.cores, cores);
   }
-}
-
-/// GPU utilization sparkline paired with a frequency trace and live gauge bar.
-class _GpuChartPainter extends CustomPainter {
-  const _GpuChartPainter({
-    required this.usageHistory,
-    required this.freqHistory,
-    required this.freqFraction,
-    required this.accent,
-    required this.freqColor,
-    required this.track,
-  });
-
-  final List<double> usageHistory;
-  final List<double> freqHistory;
-  final double? freqFraction;
-  final Color accent;
-  final Color freqColor;
-  final Color track;
-
-  @override
-  void paint(Canvas canvas, Size size) {
-    if (size.isEmpty) return;
-
-    final hasFreqBar = freqFraction != null;
-    final barHeight = hasFreqBar ? 2.5 : 0.0;
-    final chartHeight = math.max(4.0, size.height - (hasFreqBar ? 5.5 : 0.0));
-    final chartRect = Rect.fromLTWH(0, 0, size.width, chartHeight);
-
-    _paintSubtleBaseline(canvas, chartRect, track);
-
-    final primary = usageHistory.isNotEmpty ? usageHistory : freqHistory;
-    final secondary = usageHistory.isNotEmpty ? freqHistory : const <double>[];
-
-    if (secondary.isNotEmpty) {
-      _paintSparkline(
-        canvas,
-        chartRect,
-        secondary,
-        color: freqColor.withValues(alpha: 0.65),
-        fillAlpha: 0.0,
-        strokeWidth: 1.15,
-      );
-    }
-    if (primary.isNotEmpty) {
-      _paintSparkline(
-        canvas,
-        chartRect,
-        primary,
-        color: usageHistory.isNotEmpty ? accent : freqColor,
-        fillAlpha: 0.26,
-        strokeWidth: 1.5,
-      );
-    }
-
-    if (hasFreqBar) {
-      _paintGaugeBar(
-        canvas,
-        Rect.fromLTWH(0, size.height - barHeight, size.width, barHeight),
-        freqFraction!.clamp(0.0, 1.0),
-        freqColor,
-        track,
-      );
-    }
-  }
-
-  @override
-  bool shouldRepaint(covariant _GpuChartPainter oldDelegate) {
-    return oldDelegate.freqFraction != freqFraction ||
-        oldDelegate.accent != accent ||
-        oldDelegate.freqColor != freqColor ||
-        oldDelegate.track != track ||
-        !_doubleListEquals(oldDelegate.usageHistory, usageHistory) ||
-        !_doubleListEquals(oldDelegate.freqHistory, freqHistory);
-  }
-}
-
-/// RAM usage area sparkline paired with an immediate fill bar.
-class _RamChartPainter extends CustomPainter {
-  const _RamChartPainter({
-    required this.history,
-    required this.fraction,
-    required this.color,
-    required this.track,
-    required this.guide,
-  });
-
-  final List<double> history;
-  final double? fraction;
-  final Color color;
-  final Color track;
-  final Color guide;
-
-  @override
-  void paint(Canvas canvas, Size size) {
-    if (size.isEmpty) return;
-
-    const barHeight = 2.5;
-    final chartHeight = math.max(4.0, size.height - 5.5);
-    final chartRect = Rect.fromLTWH(0, 0, size.width, chartHeight);
-
-    // Subtle 50% reference line.
-    final midY = chartRect.top + chartRect.height * 0.5;
-    canvas.drawLine(
-      Offset(chartRect.left, midY),
-      Offset(chartRect.right, midY),
-      Paint()
-        ..color = guide
-        ..strokeWidth = 0.75,
-    );
-
-    if (history.isNotEmpty) {
-      _paintSparkline(
-        canvas,
-        chartRect,
-        history,
-        color: color,
-        fillAlpha: 0.28,
-        strokeWidth: 1.5,
-      );
-    }
-
-    _paintGaugeBar(
-      canvas,
-      Rect.fromLTWH(0, size.height - barHeight, size.width, barHeight),
-      (fraction ?? 0.0).clamp(0.0, 1.0),
-      color,
-      track,
-    );
-  }
-
-  @override
-  bool shouldRepaint(covariant _RamChartPainter oldDelegate) {
-    return oldDelegate.fraction != fraction ||
-        oldDelegate.color != color ||
-        oldDelegate.track != track ||
-        oldDelegate.guide != guide ||
-        !_doubleListEquals(oldDelegate.history, history);
-  }
-}
-
-/// Dual-trace thermal sparkline (CPU + GPU) on a calm fixed 20..95 C scale.
-class _ThermalChartPainter extends CustomPainter {
-  const _ThermalChartPainter({
-    required this.cpuHistory,
-    required this.gpuHistory,
-    required this.cpuColor,
-    required this.gpuColor,
-    required this.warmGuide,
-    required this.track,
-  });
-
-  static const double _minC = 20.0;
-  static const double _maxC = 95.0;
-  static const double _warmC = 70.0;
-
-  final List<double> cpuHistory;
-  final List<double> gpuHistory;
-  final Color cpuColor;
-  final Color gpuColor;
-  final Color warmGuide;
-  final Color track;
-
-  static double _normalize(double tempC) =>
-      ((tempC - _minC) / (_maxC - _minC)).clamp(0.0, 1.0);
-
-  @override
-  void paint(Canvas canvas, Size size) {
-    if (size.isEmpty) return;
-    final rect = Offset.zero & size;
-
-    _paintSubtleBaseline(canvas, rect, track);
-
-    final warmY = rect.bottom - rect.height * _normalize(_warmC);
-    canvas.drawLine(
-      Offset(rect.left, warmY),
-      Offset(rect.right, warmY),
-      Paint()
-        ..color = warmGuide
-        ..strokeWidth = 0.75,
-    );
-
-    if (gpuHistory.isNotEmpty) {
-      _paintSparkline(
-        canvas,
-        rect,
-        <double>[for (final c in gpuHistory) _normalize(c)],
-        color: gpuColor,
-        fillAlpha: cpuHistory.isEmpty ? 0.22 : 0.0,
-        strokeWidth: 1.35,
-      );
-    }
-    if (cpuHistory.isNotEmpty) {
-      _paintSparkline(
-        canvas,
-        rect,
-        <double>[for (final c in cpuHistory) _normalize(c)],
-        color: cpuColor,
-        fillAlpha: 0.24,
-        strokeWidth: 1.5,
-      );
-    }
-  }
-
-  @override
-  bool shouldRepaint(covariant _ThermalChartPainter oldDelegate) {
-    return oldDelegate.cpuColor != cpuColor ||
-        oldDelegate.gpuColor != gpuColor ||
-        oldDelegate.warmGuide != warmGuide ||
-        oldDelegate.track != track ||
-        !_doubleListEquals(oldDelegate.cpuHistory, cpuHistory) ||
-        !_doubleListEquals(oldDelegate.gpuHistory, gpuHistory);
-  }
-}
-
-void _paintSubtleBaseline(Canvas canvas, Rect rect, Color color) {
-  canvas.drawLine(
-    Offset(rect.left, rect.bottom - 0.5),
-    Offset(rect.right, rect.bottom - 0.5),
-    Paint()
-      ..color = color
-      ..strokeWidth = 0.75,
-  );
-}
-
-void _paintGaugeBar(
-  Canvas canvas,
-  Rect rect,
-  double fraction,
-  Color color,
-  Color track,
-) {
-  final radius = Radius.circular(rect.height * 0.5);
-  canvas.drawRRect(
-    RRect.fromRectAndRadius(rect, radius),
-    Paint()..color = track,
-  );
-  if (fraction <= 0.005) return;
-  final fillRect = Rect.fromLTWH(
-    rect.left,
-    rect.top,
-    math.max(rect.height, rect.width * fraction),
-    rect.height,
-  );
-  canvas.drawRRect(
-    RRect.fromRectAndRadius(fillRect, radius),
-    Paint()..color = color,
-  );
-}
-
-/// Paints a right-anchored smooth sparkline (newest sample at [rect.right])
-/// with an optional soft gradient fill beneath it and a crisp end dot.
-void _paintSparkline(
-  Canvas canvas,
-  Rect rect,
-  List<double> history, {
-  required Color color,
-  required double fillAlpha,
-  required double strokeWidth,
-}) {
-  if (history.isEmpty || rect.isEmpty) return;
-
-  final capacity = RecentsSystemStats.historyCapacity;
-  final usableHeight = math.max(1.0, rect.height - 3.0);
-  final step = rect.width / math.max(1, capacity - 1);
-
-  final points = List<Offset>.generate(history.length, (index) {
-    final fromEnd = history.length - 1 - index;
-    final x = rect.right - fromEnd * step;
-    final y =
-        rect.top + 1.5 + (1.0 - history[index].clamp(0.0, 1.0)) * usableHeight;
-    return Offset(x, y);
-  }, growable: false);
-
-  if (points.length == 1) {
-    canvas.drawCircle(points.first, 2.0, Paint()..color = color);
-    return;
-  }
-
-  final line = Path()..moveTo(points.first.dx, points.first.dy);
-  for (var i = 0; i < points.length - 1; i++) {
-    final p0 = points[i];
-    final p1 = points[i + 1];
-    final midX = (p0.dx + p1.dx) * 0.5;
-    line.cubicTo(midX, p0.dy, midX, p1.dy, p1.dx, p1.dy);
-  }
-
-  if (fillAlpha > 0) {
-    final area = Path.from(line)
-      ..lineTo(points.last.dx, rect.bottom)
-      ..lineTo(points.first.dx, rect.bottom)
-      ..close();
-    canvas.drawPath(
-      area,
-      Paint()
-        ..shader = LinearGradient(
-          begin: Alignment.topCenter,
-          end: Alignment.bottomCenter,
-          colors: <Color>[
-            color.withValues(alpha: fillAlpha),
-            color.withValues(alpha: 0.0),
-          ],
-        ).createShader(rect),
-    );
-  }
-
-  canvas.drawPath(
-    line,
-    Paint()
-      ..color = color
-      ..style = PaintingStyle.stroke
-      ..strokeWidth = strokeWidth
-      ..strokeCap = StrokeCap.round
-      ..strokeJoin = StrokeJoin.round,
-  );
-
-  canvas.drawCircle(points.last, 1.9, Paint()..color = color);
 }
 
 List<double> _lerpCoreLists(List<double> from, List<double> to, double t) {
@@ -1207,6 +939,20 @@ bool _doubleListEquals(List<double> a, List<double> b) {
   return true;
 }
 
+Color _trackColor(ShellColorScheme colors) =>
+    colors.brightness == Brightness.dark
+    ? const Color(0x2AFFFFFF)
+    : const Color(0x26000000);
+
+List<Shadow> _subtleTextShadows(ShellColorScheme colors) => <Shadow>[
+  Shadow(
+    color: colors.brightness == Brightness.dark
+        ? const Color(0x55000000)
+        : const Color(0x24000000),
+    blurRadius: 4,
+  ),
+];
+
 TextStyle _metricStyle(
   ShellColorScheme colors, {
   Color? color,
@@ -1219,6 +965,7 @@ TextStyle _metricStyle(
     height: 1,
     decoration: TextDecoration.none,
     fontFeatures: const <FontFeature>[FontFeature.tabularFigures()],
+    shadows: _subtleTextShadows(colors),
   );
 }
 
@@ -1230,6 +977,7 @@ TextStyle _subMetricStyle(ShellColorScheme colors) {
     height: 1,
     decoration: TextDecoration.none,
     fontFeatures: const <FontFeature>[FontFeature.tabularFigures()],
+    shadows: _subtleTextShadows(colors),
   );
 }
 
@@ -1237,6 +985,12 @@ Color _loadTextColor(ShellColorScheme colors, double load) {
   if (load >= 0.90) return colors.performanceBad;
   if (load >= 0.72) return colors.performanceWarning;
   return colors.textPrimary;
+}
+
+Color _loadBarColor(Color accent, ShellColorScheme colors, double load) {
+  if (load >= 0.90) return colors.performanceBad;
+  if (load >= 0.72) return colors.performanceWarning;
+  return accent;
 }
 
 Color _ramTextColor(ShellColorScheme colors, double fraction) {
@@ -1257,10 +1011,10 @@ Color _memoryColor(Color accent, ShellColorScheme colors, double fraction) {
   return accent;
 }
 
-Color _thermalColor(Color accent, ShellColorScheme colors, double tempC) {
+Color _thermalColor(Color base, ShellColorScheme colors, double tempC) {
   if (tempC >= 80.0) return colors.performanceBad;
   if (tempC >= 65.0) return colors.performanceWarning;
-  return accent;
+  return base;
 }
 
 String? _formatFreq(int? freqHz, {required bool compact}) {
