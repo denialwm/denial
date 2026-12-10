@@ -403,7 +403,7 @@ impl GammaController {
             let kept = scanouts
                 .iter()
                 .any(|scanout| scanout.output.id == *output && scanout.output.crtc == matrix.crtc);
-            if !kept && let Err(error) = matrix.set(drm, None) {
+            if !kept && let Err(error) = matrix.clear(drm) {
                 warn!(?output, %error, "could not take the grade off a CRTC");
             }
             kept
@@ -426,13 +426,25 @@ impl GammaController {
             if let Err(error) = matrix.set(drm, wanted) {
                 warn!(?output, %error, "the display refused the grade's matrix; the GPU applies the grade instead");
                 output_color::refuse_crtc_grade(output);
-                if let Err(error) = matrix.set(drm, None) {
+                if let Err(error) = matrix.clear(drm) {
                     warn!(?output, %error, "could not take the grade's matrix off");
                 }
             }
         }
     }
 
+    /// Gives an output's CRTC the identity `CTM` while the output is off, so
+    /// the first grade after it wakes needs no modeset (see [`CrtcMatrix::set`]).
+    pub(super) fn prime_matrix(&mut self, drm: &DrmDevice, output: OutputId) {
+        if let Some(matrix) = self.matrices.get_mut(&output)
+            && let Err(error) = matrix.prime(drm)
+        {
+            debug!(?output, %error, "could not give a dark CRTC the identity matrix");
+        }
+    }
+
+    /// Leaves each CRTC's `CTM` at the identity, not off: that shows the
+    /// same and spares the next Denial a modeset on its first grade.
     pub(super) fn restore_all(&mut self, drm: &DrmDevice) -> Vec<String> {
         let mut failures = Vec::new();
         for (output, mut matrix) in std::mem::take(&mut self.matrices) {
@@ -489,6 +501,9 @@ pub(super) fn synchronize_gamma_control(
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let outcome = controller.apply(drm, external_changes, &requests);
+        for scanout in scanouts.iter().filter(|scanout| !scanout.powered) {
+            controller.prime_matrix(drm, scanout.output.id);
+        }
         let states = requests
             .iter()
             .map(|request| {
@@ -660,16 +675,38 @@ impl CrtcMatrix {
         Some(Self {
             crtc,
             property,
-            // A CTM left set (by a Denial that stopped) is taken off at once.
+            // A CTM left set (by a Denial that stopped) is unknown: the first
+            // grade replaces it, and no grade makes it the identity.
             matrix: (value != 0).then_some([f32::NAN; 9]),
             blob: None,
         })
     }
 
-    /// Holds `wanted`, or nothing for None or the identity.
+    /// Holds `wanted`. Once the CRTC holds a matrix, no grade (None or the
+    /// identity) keeps the identity rather than taking the `CTM` off: in
+    /// msm, putting a `CTM` on or taking it off adds or drops the DSPP, a
+    /// full modeset that turns the panel off and on and blocks this thread
+    /// for about half a second. The identity is exact in every driver.
     fn set(&mut self, drm: &DrmDevice, wanted: Option<[f32; 9]>) -> Result<(), String> {
-        const IDENTITY: [f32; 9] = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
-        let wanted = wanted.filter(|matrix| *matrix != IDENTITY);
+        self.install(drm, held_matrix(self.matrix, wanted))
+    }
+
+    /// The identity for a CRTC that holds nothing, while its output is off
+    /// and a modeset costs nothing to see.
+    fn prime(&mut self, drm: &DrmDevice) -> Result<(), String> {
+        if self.matrix.is_some() {
+            return Ok(());
+        }
+        self.install(drm, Some(IDENTITY))
+    }
+
+    /// Takes the `CTM` off, for a CRTC its output leaves or one that
+    /// refused a matrix.
+    fn clear(&mut self, drm: &DrmDevice) -> Result<(), String> {
+        self.install(drm, None)
+    }
+
+    fn install(&mut self, drm: &DrmDevice, wanted: Option<[f32; 9]>) -> Result<(), String> {
         if wanted == self.matrix {
             return Ok(());
         }
@@ -695,6 +732,17 @@ impl CrtcMatrix {
         }
         self.matrix = wanted;
         Ok(())
+    }
+}
+
+const IDENTITY: [f32; 9] = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
+
+/// What a CRTC holding `current` should hold for `wanted`: nothing stays
+/// nothing, and once it holds a matrix no grade is the identity.
+fn held_matrix(current: Option<[f32; 9]>, wanted: Option<[f32; 9]>) -> Option<[f32; 9]> {
+    match wanted.filter(|matrix| *matrix != IDENTITY) {
+        Some(matrix) => Some(matrix),
+        None => current.map(|_| IDENTITY),
     }
 }
 
@@ -1082,6 +1130,19 @@ mod tests {
         let bytes = output_lut(&state, 1.0).unwrap().unwrap();
         let halved = decode_drm_lut(&bytes, 3).unwrap();
         assert!(halved[1].abs_diff(lut[1] / 2) <= 2, "{halved:?} {lut:?}");
+    }
+
+    #[test]
+    fn a_crtc_that_held_a_matrix_keeps_the_identity() {
+        let half = [0.5, 0.0, 0.0, 0.0, 0.5, 0.0, 0.0, 0.0, 0.5];
+        assert_eq!(held_matrix(None, None), None);
+        assert_eq!(held_matrix(None, Some(IDENTITY)), None);
+        assert_eq!(held_matrix(None, Some(half)), Some(half));
+        assert_eq!(held_matrix(Some(half), None), Some(IDENTITY));
+        assert_eq!(held_matrix(Some(half), Some(IDENTITY)), Some(IDENTITY));
+        assert_eq!(held_matrix(Some(IDENTITY), None), Some(IDENTITY));
+        // A matrix left by an earlier Denial.
+        assert_eq!(held_matrix(Some([f32::NAN; 9]), None), Some(IDENTITY));
     }
 
     #[test]

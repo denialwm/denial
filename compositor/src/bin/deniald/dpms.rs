@@ -560,6 +560,8 @@ pub(super) fn apply_output_power_requests(
             for &(output, scanout_index, _) in &targets {
                 scheduler.power_off(runtime, output, scanouts)?;
                 scanouts[scanout_index].powered = false;
+                // Gamma control gives the dark CRTC the identity matrix.
+                events.gamma_reapply_requested = true;
                 events.dpms_topology.note_powered_off(output);
                 power_changed = true;
                 events.output_control_dirty = true;

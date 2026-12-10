@@ -548,6 +548,9 @@ the `GAMMA_LUT` before a `wlr-gamma-control` ramp, the ICC calibration and
 the dimmer. A CRTC with a `CTM` alone (Snapdragon 8 Elite and newer in Linux
 7.3) shows white balance, exposure and saturation. It then renders straight
 into scanout, and the CRTC grades the cursor and direct-scanout clients too.
+Once a CRTC holds a `CTM` it keeps one: no grade is the identity matrix,
+and an output that powers off gets it too, because putting a `CTM` on or
+taking it off is a modeset in some drivers (msm adds or drops a DSPP).
 A grade with vibrance or a base look moves the output to the scene copy
 (rebuilding its pools, which restarts the shell), and so does a CRTC that
 refuses the grade. A copy the grade no longer needs stays until every output
