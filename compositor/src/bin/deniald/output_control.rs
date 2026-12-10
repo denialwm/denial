@@ -924,12 +924,14 @@ fn color_outputs_state() -> Value {
         .map(|display| {
             let placement = display.look;
             let shows = look && placement != super::output_color::LookPlacement::Unavailable;
+            // A grade without a base look or vibrance goes in the CRTC
+            // where it can.
+            let crtc = display.crtc_grade && !super::output_color::crtc_grade_refused(display.id);
             json!({
                 "output": display.name,
                 "display": display.identity,
                 "look": placement.name(),
-                // A grade without a base look or vibrance; today the same.
-                "grade": placement.name(),
+                "grade": if crtc { "display" } else { placement.name() },
                 "reason": placement.reason(),
                 "shows_look": shows,
             })

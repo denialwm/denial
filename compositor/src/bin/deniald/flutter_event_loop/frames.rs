@@ -1001,8 +1001,14 @@ fn synchronize_plane_color(
 ) {
     let look = output_color::desktop_look_present();
     let mut rebuild = false;
+    let mut crtc_graded = Vec::new();
     for pool in &mut pools.outputs {
-        rebuild |= pool.copies_for_look.is_some_and(|built| built != look);
+        let copies = look && output_color::look_would_copy(pool.output_id, pool.crtc_grade);
+        rebuild |= pool.copies_for_look.is_some_and(|built| built != copies);
+        // The CRTC shows the grade only once the pool stopped copying it.
+        if pool.crtc_grade && pool.copies_for_look == Some(false) && !copies {
+            crtc_graded.push(pool.output_id);
+        }
         let Some(color) = &mut pool.plane_color else {
             continue;
         };
@@ -1021,12 +1027,13 @@ fn synchronize_plane_color(
             }
         }
     }
-    plane_color::set_look_ready(
-        !pools
-            .outputs
-            .iter()
-            .any(|pool| pool.copies_for_look == Some(false)),
-    );
+    if output_color::set_crtc_graded(crtc_graded) {
+        events.gamma_reapply_requested = true;
+    }
+    plane_color::set_look_ready(!pools.outputs.iter().any(|pool| {
+        pool.copies_for_look == Some(false)
+            && output_color::look_would_copy(pool.output_id, pool.crtc_grade)
+    }));
     if rebuild && !events.kms_reconfigure_requested {
         info!("rebuilding output pools for a display color change");
         events.kms_reconfigure_requested = true;

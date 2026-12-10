@@ -1826,7 +1826,11 @@ impl OutputScheduler {
                         .or_else(|| pool.color.map(|c| c.matrix))
                 })
                 .filter(|_| crate::output_color::correction_enabled());
-            if plane.select(wanted, gamut, look.as_ref()) {
+            // A CRTC that shows the grade grades the cursor plane too.
+            let look = look
+                .as_ref()
+                .filter(|_| crate::output_color::crtc_grade(id).is_none());
+            if plane.select(wanted, gamut, look) {
                 selected.push(id);
             } else if wanted.is_some() {
                 complete = false;

@@ -541,7 +541,14 @@ editor sends false while a control moves and true on release.
 A grade runs in the order a display's CRTC color stages run: vibrance, then
 one 3×3 matrix on the encoded values (white balance, exposure, saturation),
 each channel clamped to 0..1, then one curve per channel (contrast, lift,
-gamma, gain). Only vibrance and a base look need a 3D table.
+gamma, gain). Only vibrance and a base look need a 3D table. An output whose
+CRTC has `CTM` and `GAMMA_LUT`, and that copies its scene for nothing else,
+shows such a grade there: the matrix in the `CTM`, the curves in the
+`GAMMA_LUT` before a `wlr-gamma-control` ramp, the ICC calibration and the
+dimmer. It then renders straight into scanout, and the CRTC grades the cursor
+and direct-scanout clients too. A grade with vibrance or a base look moves
+the output to the scene copy (rebuilding its pools), and so does a CRTC that
+refuses the grade.
 `color.grade.get` takes `{"app_id":…}` or `{}`, and both answer
 `{"app_id":null,"grade":{…},"base":"Warm"}`.
 

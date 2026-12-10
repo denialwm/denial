@@ -1281,9 +1281,12 @@ pub struct OutputSwapchain {
     /// The primary plane's color pipeline. When it shows the desktop look and
     /// correction, nothing copies the scene and `color` is None.
     pub plane_color: Option<denial_color::plane_color::PlaneColor>,
-    /// Whether a desktop look was loaded when the pool was made, when only
+    /// Whether the pool copies its scene for the desktop look, when only
     /// the look decided whether it has a scene target to copy.
     pub copies_for_look: Option<bool>,
+    /// Its CRTC shows a grade without a table (CTM and `GAMMA_LUT`) instead
+    /// of a copy (`output_color::look_would_copy`).
+    pub crtc_grade: bool,
     /// Deferred AR24 overlay allocation parameters; consumed on first demand
     /// when direct+overlay composition is actually needed on this output.
     overlay_plan: Option<OverlayAllocationPlan>,
@@ -1353,6 +1356,7 @@ impl OutputSwapchains {
                 identity: display_color.identity.clone(),
                 profile: display_color.profile.clone(),
                 look: denial_color::output_color::LookPlacement::Unavailable,
+                crtc_grade: false,
             });
             let desktop_look = denial_color::output_color::desktop_lut().is_some();
             let mut hdr = display_color
@@ -1409,6 +1413,17 @@ impl OutputSwapchains {
             if let Some(pipeline) = &mut plane_color {
                 pipeline.set_shows(hdr.is_none() && !offscreen_blit);
             }
+            // An output that copies for nothing else can show a grade
+            // without a table in its CRTC instead.
+            let crtc_grade = !offscreen_blit
+                && display_color.correction.is_none()
+                && hdr.is_none()
+                && !plane_color
+                    .as_ref()
+                    .is_some_and(denial_color::plane_color::PlaneColor::shows)
+                && crtc_takes_grade(&allocator_guard.0.drm_fd, scanout.output.crtc);
+            let desktop_look = desktop_look
+                && denial_color::output_color::look_would_copy(scanout.output.id, crtc_grade);
             let plane_colored = plane_color
                 .as_ref()
                 .is_some_and(denial_color::plane_color::PlaneColor::shows);
@@ -1451,6 +1466,7 @@ impl OutputSwapchains {
                                 hdr = hdr.is_some(),
                                 desktop_look,
                                 plane_colored,
+                                crtc_grade,
                                 "allocated output pool"
                             );
                             return Ok((pool, color, scene_target));
@@ -1584,6 +1600,7 @@ impl OutputSwapchains {
             // Where a look shows on this output, for Settings to tell.
             if let Some(display) = displays.last_mut() {
                 use denial_color::output_color::{GpuLookReason, LookPlacement};
+                display.crtc_grade = crtc_grade;
                 display.look = if buffers.iter().any(|buffer| buffer.scene_transfer.is_some()) {
                     LookPlacement::Unavailable
                 } else if plane_color
@@ -1609,6 +1626,7 @@ impl OutputSwapchains {
                 buffers,
                 current: 0,
                 copies_for_look,
+                crtc_grade,
                 color,
                 plane_color,
                 overlay_plan,
@@ -1806,6 +1824,22 @@ pub struct AtlasFormat {
 
 /// Return, in the order of `fourccs`, each format that every plane can scan
 /// out and EGL can render into, with its usable modifiers.
+/// Whether `crtc` has both color stages a grade without a table needs.
+fn crtc_takes_grade(drm: &impl ControlDevice, crtc: crtc::Handle) -> bool {
+    let Ok(properties) = drm.get_properties(crtc) else {
+        return false;
+    };
+    let (handles, _) = properties.as_props_and_values();
+    let names = handles
+        .iter()
+        .filter_map(|handle| drm.get_property(*handle).ok())
+        .map(|info| info.name().to_bytes().to_vec())
+        .collect::<Vec<_>>();
+    [&b"CTM"[..], b"GAMMA_LUT"]
+        .iter()
+        .all(|name| names.iter().any(|found| found == name))
+}
+
 fn compatible_scanout_formats(
     fourccs: &[Fourcc],
     plane_formats: &[&FormatSet],
