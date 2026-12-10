@@ -3,6 +3,7 @@ import 'package:flutter/widgets.dart';
 import '../../l10n/generated/app_localizations.dart';
 import '../models/denial_window.dart';
 import '../models/shell_power_status.dart';
+import '../platform/bridge/weather_client.dart';
 
 /// Installs Denial's generated localizations without introducing a
 /// [WidgetsApp] or [MaterialApp] above the compositor scene.
@@ -250,4 +251,19 @@ String localizedThermalSensor(
   ShellThermalSensor.svooc => l10n.thermalSensorSvooc,
   ShellThermalSensor.pmic => l10n.thermalSensorPmic,
   ShellThermalSensor.exp2 => l10n.thermalSensorExp2,
+};
+
+String localizedWeatherCondition(
+  AppLocalizations l10n,
+  ShellWeatherCondition condition,
+) => switch (condition) {
+  ShellWeatherCondition.clear => l10n.weatherConditionClear,
+  ShellWeatherCondition.partlyCloudy => l10n.weatherConditionPartlyCloudy,
+  ShellWeatherCondition.cloudy => l10n.weatherConditionCloudy,
+  ShellWeatherCondition.fog => l10n.weatherConditionFog,
+  ShellWeatherCondition.drizzle => l10n.weatherConditionDrizzle,
+  ShellWeatherCondition.rain => l10n.weatherConditionRain,
+  ShellWeatherCondition.snow => l10n.weatherConditionSnow,
+  ShellWeatherCondition.storm => l10n.weatherConditionStorm,
+  ShellWeatherCondition.unknown => '',
 };

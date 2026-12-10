@@ -63,6 +63,9 @@ class _EditorialClockFace extends StatelessWidget {
     final now = clock.now;
     final pieces = _clockTimePieces(context, now);
     final shortWeekday = localizedShortWeekday(l10n, now.weekday);
+    final conditionLabel = clock.weather.available
+        ? localizedWeatherCondition(l10n, clock.weather.condition)
+        : '';
     final dd = now.day.toString().padLeft(2, '0');
     final mm = now.month.toString().padLeft(2, '0');
     final bright = ShellMediaColors.lightForeground.withValues(
@@ -159,6 +162,13 @@ class _EditorialClockFace extends StatelessWidget {
                     SizedBox(width: smallSize * 0.50),
                   ],
                   Text(clock.weather.formattedTemperature, style: glanceStyle),
+                  if (conditionLabel.isNotEmpty) ...[
+                    SizedBox(width: smallSize * 0.45),
+                    Text(
+                      conditionLabel,
+                      style: glanceStyle.copyWith(color: semi),
+                    ),
+                  ],
                 ],
               ),
             ],
@@ -201,26 +211,41 @@ class _EditorialClockFace extends StatelessWidget {
             mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              Text.rich(
-                TextSpan(
-                  style: displayStyle,
-                  children: [
-                    TextSpan(
-                      text: dd,
-                      style: TextStyle(color: crisp),
+              Row(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.center,
+                children: [
+                  Text(
+                    dd,
+                    maxLines: 1,
+                    softWrap: false,
+                    style: displayStyle.copyWith(color: crisp),
+                  ),
+                  Padding(
+                    padding: EdgeInsets.symmetric(
+                      horizontal: displaySize * 0.03,
                     ),
-                    TextSpan(
-                      text: '/',
-                      style: TextStyle(color: semi),
+                    child: Transform.translate(
+                      offset: Offset(0, -displaySize * 0.02),
+                      child: Text(
+                        '/',
+                        maxLines: 1,
+                        softWrap: false,
+                        style: displayStyle.copyWith(
+                          color: semi,
+                          fontSize: displaySize * 0.68,
+                          height: 0.90,
+                        ),
+                      ),
                     ),
-                    TextSpan(
-                      text: mm,
-                      style: TextStyle(color: crisp),
-                    ),
-                  ],
-                ),
-                maxLines: 1,
-                softWrap: false,
+                  ),
+                  Text(
+                    mm,
+                    maxLines: 1,
+                    softWrap: false,
+                    style: displayStyle.copyWith(color: crisp),
+                  ),
+                ],
               ),
               SizedBox(width: displaySize * 0.12),
               Padding(
@@ -241,7 +266,7 @@ class _EditorialClockFace extends StatelessWidget {
           HomeClockPart.date,
           Row(
             mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.center,
+            crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               Text(
                 clock.weather.temperatureDigits,
@@ -249,42 +274,33 @@ class _EditorialClockFace extends StatelessWidget {
                 softWrap: false,
                 style: displayStyle.copyWith(color: bright, height: 0.82),
               ),
-              SizedBox(width: displaySize * 0.06),
+              SizedBox(width: displaySize * 0.08),
               SizedBox(
-                height: displaySize * 0.80,
+                height: displaySize * 0.82,
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   mainAxisAlignment: MainAxisAlignment.spaceBetween,
                   children: [
                     Padding(
-                      padding: EdgeInsets.only(top: displaySize * 0.02),
-                      child: Text(
-                        clock.weather.unitSymbol,
-                        maxLines: 1,
-                        softWrap: false,
-                        style: displayStyle.copyWith(
-                          color: semi,
-                          fontSize: displaySize * 0.36,
-                          height: 1.0,
-                          letterSpacing: 0,
-                          fontVariations: const [
-                            FontVariation.weight(420),
-                            FontVariation.width(100),
-                            FontVariation.opticalSize(20),
-                          ],
-                        ),
+                      padding: EdgeInsets.only(top: displaySize * 0.05),
+                      child: _DegreeCircle(
+                        size: displaySize * 0.28,
+                        strokeWidth: (displaySize * 0.052)
+                            .clamp(2.0, 12.0)
+                            .toDouble(),
+                        color: semi,
                       ),
                     ),
                     if (clock.weather.available)
                       Padding(
                         padding: EdgeInsets.only(
-                          left: displaySize * 0.10,
+                          left: displaySize * 0.04,
                           bottom: displaySize * 0.02,
                         ),
                         child: _WeatherGlyph(
                           condition: clock.weather.condition,
                           isDay: clock.weather.isDay,
-                          size: displaySize * 0.36,
+                          size: displaySize * 0.34,
                           color: crisp,
                         ),
                       ),
@@ -917,6 +933,54 @@ class _MonoClockFace extends StatelessWidget {
       },
     );
   }
+}
+
+/// Crisp geometric degree ring aligned to the top of Editorial's large
+/// temperature digits.
+class _DegreeCircle extends StatelessWidget {
+  const _DegreeCircle({
+    required this.size,
+    required this.strokeWidth,
+    required this.color,
+  });
+
+  final double size;
+  final double strokeWidth;
+  final Color color;
+
+  @override
+  Widget build(BuildContext context) {
+    return SizedBox.square(
+      dimension: size,
+      child: CustomPaint(
+        painter: _DegreeCirclePainter(strokeWidth: strokeWidth, color: color),
+      ),
+    );
+  }
+}
+
+class _DegreeCirclePainter extends CustomPainter {
+  const _DegreeCirclePainter({required this.strokeWidth, required this.color});
+
+  final double strokeWidth;
+  final Color color;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final center = Offset(size.width / 2, size.height / 2);
+    final radius = (math.min(size.width, size.height) - strokeWidth) / 2;
+    if (radius <= 0) return;
+    final paint = Paint()
+      ..color = color
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = strokeWidth
+      ..isAntiAlias = true;
+    canvas.drawCircle(center, radius, paint);
+  }
+
+  @override
+  bool shouldRepaint(covariant _DegreeCirclePainter oldDelegate) =>
+      oldDelegate.strokeWidth != strokeWidth || oldDelegate.color != color;
 }
 
 /// Crisp geometric weather icon that scales cleanly at any size without

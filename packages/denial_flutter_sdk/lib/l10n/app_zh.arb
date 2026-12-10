@@ -1656,5 +1656,13 @@
   "mobilePowerTapToRestartDenial": "再次点按以重启 Denial。打开的应用会关闭。",
   "triggerPointsTile": "肩键触点",
   "triggerPointsHint": "将 L 和 R 拖到每个肩键要点按的位置。长按可清除。",
-  "triggerPointsReset": "全部清除"
+  "triggerPointsReset": "全部清除",
+  "weatherConditionClear": "晴",
+  "weatherConditionPartlyCloudy": "多云",
+  "weatherConditionCloudy": "阴",
+  "weatherConditionFog": "雾",
+  "weatherConditionDrizzle": "毛毛雨",
+  "weatherConditionRain": "雨",
+  "weatherConditionSnow": "雪",
+  "weatherConditionStorm": "雷暴"
 }

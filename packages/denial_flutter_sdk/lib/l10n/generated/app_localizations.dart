@@ -9879,6 +9879,54 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'Clear both'**
   String get triggerPointsReset;
+
+  /// Weather condition label for clear sky.
+  ///
+  /// In en, this message translates to:
+  /// **'Clear'**
+  String get weatherConditionClear;
+
+  /// Weather condition label for partly cloudy sky.
+  ///
+  /// In en, this message translates to:
+  /// **'Partly cloudy'**
+  String get weatherConditionPartlyCloudy;
+
+  /// Weather condition label for overcast sky.
+  ///
+  /// In en, this message translates to:
+  /// **'Cloudy'**
+  String get weatherConditionCloudy;
+
+  /// Weather condition label for fog.
+  ///
+  /// In en, this message translates to:
+  /// **'Fog'**
+  String get weatherConditionFog;
+
+  /// Weather condition label for drizzle.
+  ///
+  /// In en, this message translates to:
+  /// **'Drizzle'**
+  String get weatherConditionDrizzle;
+
+  /// Weather condition label for rain.
+  ///
+  /// In en, this message translates to:
+  /// **'Rain'**
+  String get weatherConditionRain;
+
+  /// Weather condition label for snow.
+  ///
+  /// In en, this message translates to:
+  /// **'Snow'**
+  String get weatherConditionSnow;
+
+  /// Weather condition label for thunderstorm.
+  ///
+  /// In en, this message translates to:
+  /// **'Storm'**
+  String get weatherConditionStorm;
 }
 
 class _AppLocalizationsDelegate

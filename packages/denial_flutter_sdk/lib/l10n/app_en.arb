@@ -7137,5 +7137,21 @@
   "triggerPointsHint": "Drag L and R to where each shoulder trigger should touch. Hold one to clear it.",
   "@triggerPointsHint": {"description": "Hint at the top of the shoulder trigger editor, shown over the app."},
   "triggerPointsReset": "Clear both",
-  "@triggerPointsReset": {"description": "Shoulder trigger editor button that removes both touch spots for this app."}
+  "@triggerPointsReset": {"description": "Shoulder trigger editor button that removes both touch spots for this app."},
+  "weatherConditionClear": "Clear",
+  "@weatherConditionClear": {"description": "Weather condition label for clear sky."},
+  "weatherConditionPartlyCloudy": "Partly cloudy",
+  "@weatherConditionPartlyCloudy": {"description": "Weather condition label for partly cloudy sky."},
+  "weatherConditionCloudy": "Cloudy",
+  "@weatherConditionCloudy": {"description": "Weather condition label for overcast sky."},
+  "weatherConditionFog": "Fog",
+  "@weatherConditionFog": {"description": "Weather condition label for fog."},
+  "weatherConditionDrizzle": "Drizzle",
+  "@weatherConditionDrizzle": {"description": "Weather condition label for drizzle."},
+  "weatherConditionRain": "Rain",
+  "@weatherConditionRain": {"description": "Weather condition label for rain."},
+  "weatherConditionSnow": "Snow",
+  "@weatherConditionSnow": {"description": "Weather condition label for snow."},
+  "weatherConditionStorm": "Storm",
+  "@weatherConditionStorm": {"description": "Weather condition label for thunderstorm."}
 }
