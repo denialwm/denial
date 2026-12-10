@@ -125,6 +125,7 @@ fn interactive_service_work_pending(events: &RuntimeState, now: Instant) -> bool
         || events.settings_external_change_pending
         || events.charge_hold.changed
         || events.weather.has_pending_update()
+        || events.fcitx_keyboard.has_pending_update()
         || events.pending_text_prediction.is_some()
         || events
             .wayland
@@ -261,6 +262,7 @@ fn synchronize_periodic_shell_services(
             .synchronize_settings(settings_revision, weather_settings);
     }
     events.weather.publish(runtime)?;
+    events.fcitx_keyboard.publish(runtime)?;
     crate::charge_hold::publish(runtime, events)?;
     Ok(())
 }
@@ -1139,6 +1141,7 @@ pub(super) fn run_flutter_event_loop(
     }
     let initial_weather = events.frontend().settings.weather();
     events.weather.start(initial_weather);
+    events.fcitx_keyboard.start();
     let sensors = services::start_sensors(event_loop)?;
     events.text_prediction = services::start_text_prediction(event_loop)?;
     let (volition_wake, volition_wake_source) = make_ping()?;

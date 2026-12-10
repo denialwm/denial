@@ -664,6 +664,8 @@ pub(crate) fn dispatch_shell_keyboard(
         } => {
             let frontend = state.frontend_mut();
             frontend.set_keyboard_height(*height, *duration_ms);
+            let served = frontend.serves_external_input_method();
+            state.fcitx_keyboard.set_shown(*height > 0 && served);
             true
         }
         super::super::wire::KeyboardCommand::NextLayout => {
@@ -672,6 +674,22 @@ pub(crate) fn dispatch_shell_keyboard(
         }
         super::super::wire::KeyboardCommand::Text(text) => {
             let strokes = shell_text_key_strokes(state, &keyboard, text);
+            if fcitx_takes_keys(state) {
+                if let Some(keys) = fcitx_text_keys(text, &strokes) {
+                    state.fcitx_keyboard.set_shown(true);
+                    for key in keys {
+                        state.fcitx_keyboard.tap(key, time.millis());
+                    }
+                    return true;
+                }
+                // fcitx gives a key it does not use back to the editor by
+                // its keycode, so text off the layout's two plain levels is
+                // committed as it is.
+                if let Some(delivered) = state.frontend_mut().commit_shell_keyboard_text(None, text)
+                {
+                    return delivered;
+                }
+            }
             // An editor takes any text, the layout only its own characters.
             // Level-3 (AltGr) symbols also commit as text when no external
             // input method composes the field, so clients with their own
@@ -742,6 +760,34 @@ pub(crate) fn dispatch_shell_keyboard(
                 warn!(%key, "ignored unsupported shell keyboard key");
                 return false;
             };
+            if fcitx_takes_keys(state)
+                && let Some(keysym) = named_keysym(key)
+            {
+                let mut modifiers = 0;
+                if stroke.shift {
+                    modifiers |= crate::fcitx_keyboard::SHIFT_MASK;
+                }
+                if *ctrl {
+                    modifiers |= crate::fcitx_keyboard::CONTROL_MASK;
+                }
+                let key = crate::fcitx_keyboard::Key {
+                    keysym,
+                    keycode: stroke.evdev_keycode + XKB_KEYCODE_OFFSET,
+                    state: modifiers,
+                };
+                state.fcitx_keyboard.set_shown(true);
+                let fcitx = &state.fcitx_keyboard;
+                match phase {
+                    super::super::wire::KeyboardKeyPhase::Tap => fcitx.tap(key, time.millis()),
+                    super::super::wire::KeyboardKeyPhase::Pressed => {
+                        fcitx.transition(key, false, time.millis());
+                    }
+                    super::super::wire::KeyboardKeyPhase::Released => {
+                        fcitx.transition(key, true, time.millis());
+                    }
+                }
+                return true;
+            }
             match phase {
                 super::super::wire::KeyboardKeyPhase::Tap => {
                     inject_shell_key_stroke(state, &keyboard, stroke, *ctrl, time)
@@ -755,6 +801,56 @@ pub(crate) fn dispatch_shell_keyboard(
             }
         }
     }
+}
+
+/// fcitx serves the focused editor with its on-screen keyboard interface:
+/// the shell keyboard types through fcitx, which shows its candidates in the
+/// keyboard's strip. A key reaching fcitx any other way sends it back to its
+/// own popup.
+fn fcitx_takes_keys(state: &RuntimeState) -> bool {
+    state.fcitx_keyboard.routes_keys() && state.frontend().serves_external_input_method()
+}
+
+/// The keys fcitx gets for text the layout types without AltGr, or `None`.
+fn fcitx_text_keys(
+    text: &str,
+    strokes: &[Option<ShellKeyStroke>],
+) -> Option<Vec<crate::fcitx_keyboard::Key>> {
+    text.chars()
+        .zip(strokes)
+        .map(|(character, stroke)| {
+            let stroke = stroke.filter(|stroke| stroke.level3.is_none())?;
+            let keysym = xkb::utf32_to_keysym(u32::from(character)).raw();
+            (keysym != 0).then_some(crate::fcitx_keyboard::Key {
+                keysym,
+                keycode: stroke.evdev_keycode + XKB_KEYCODE_OFFSET,
+                state: if stroke.shift {
+                    crate::fcitx_keyboard::SHIFT_MASK
+                } else {
+                    0
+                },
+            })
+        })
+        .collect()
+}
+
+/// The keysym of a shell keyboard key name, as `shell_named_key_stroke`
+/// knows them.
+fn named_keysym(key: &str) -> Option<u32> {
+    let name = match key {
+        "Alt" => "Alt_L",
+        "Backspace" => "BackSpace",
+        "Enter" => "Return",
+        "Space" => "space",
+        name => name,
+    };
+    let mut characters = name.chars();
+    if let (Some(character), None) = (characters.next(), characters.next()) {
+        let keysym = xkb::utf32_to_keysym(u32::from(character)).raw();
+        return (keysym != 0).then_some(keysym);
+    }
+    let keysym = xkb::keysym_from_name(name, xkb::KEYSYM_NO_FLAGS).raw();
+    (keysym != 0).then_some(keysym)
 }
 
 fn inject_shell_text_strokes(

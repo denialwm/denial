@@ -153,6 +153,9 @@ class ShellOskPanel extends StatefulWidget {
     this.predictions,
     this.onPredict,
     this.onSwipe,
+    this.inputMethodPanels,
+    this.onCandidate,
+    this.onCandidatePage,
     this.shortcuts = false,
     this.onShortcutsChanged,
     this.onStripDragStart,
@@ -188,6 +191,13 @@ class ShellOskPanel extends StatefulWidget {
   final Stream<DenialTextPrediction>? predictions;
   final ValueChanged<ShellOskWordRequest>? onPredict;
   final ValueChanged<ShellOskSwipe>? onSwipe;
+
+  /// An input method's candidates while it composes: the strip shows them
+  /// in place of suggestions, and [onCandidate] picks one by its index.
+  /// [onCandidatePage] turns forward with true.
+  final Stream<DenialInputMethodPanel>? inputMethodPanels;
+  final ValueChanged<int>? onCandidate;
+  final ValueChanged<bool>? onCandidatePage;
 
   /// A portrait panel shows its row of shortcut keys.
   final bool shortcuts;
@@ -345,6 +355,11 @@ class _ShellOskPanelState extends State<ShellOskPanel> {
   );
   int _predictionSerial = 0;
 
+  StreamSubscription<DenialInputMethodPanel>? _candidateSubscription;
+  final _candidates = ValueNotifier<DenialInputMethodPanel>(
+    DenialInputMethodPanel.empty,
+  );
+
   /// The word last asked about, and its answer once it came.
   String? _requestedWord;
   DenialTextPrediction? _prediction;
@@ -367,6 +382,14 @@ class _ShellOskPanelState extends State<ShellOskPanel> {
     super.initState();
     _inputSubscription = widget.textInputStates?.listen(_handleInput);
     _listenPredictions();
+    _listenCandidates();
+  }
+
+  void _listenCandidates() {
+    _candidates.value = DenialInputMethodPanel.empty;
+    _candidateSubscription = widget.inputMethodPanels?.listen(
+      (panel) => _candidates.value = panel,
+    );
   }
 
   @override
@@ -379,6 +402,10 @@ class _ShellOskPanelState extends State<ShellOskPanel> {
     if (oldWidget.predictions != widget.predictions) {
       unawaited(_predictionSubscription?.cancel());
       _listenPredictions();
+    }
+    if (oldWidget.inputMethodPanels != widget.inputMethodPanels) {
+      unawaited(_candidateSubscription?.cancel());
+      _listenCandidates();
     }
   }
 
@@ -411,12 +438,14 @@ class _ShellOskPanelState extends State<ShellOskPanel> {
   void dispose() {
     unawaited(_inputSubscription?.cancel());
     unawaited(_predictionSubscription?.cancel());
+    unawaited(_candidateSubscription?.cancel());
     _releaseAll();
     _recognizer.dispose();
     _pressed.dispose();
     _popup.dispose();
     _trail.dispose();
     _strip.dispose();
+    _candidates.dispose();
     super.dispose();
   }
 
@@ -1418,7 +1447,10 @@ class _ShellOskPanelState extends State<ShellOskPanel> {
   Widget build(BuildContext context) {
     final rows = _rows;
     final safeBottom = MediaQuery.paddingOf(context).bottom;
-    final suggestions = widget.predictions == null ? null : _strip;
+    final suggestions =
+        widget.predictions == null && widget.inputMethodPanels == null
+        ? null
+        : _strip;
     final view = MediaQuery.sizeOf(context);
     final atSides = ReferenceShellMetrics.oskShortcutsAtSides(view);
     final shortcutRow = widget.shortcuts && !atSides;
@@ -1542,15 +1574,32 @@ class _ShellOskPanelState extends State<ShellOskPanel> {
         if (suggestions == null) return keys;
         Widget strip = SizedBox(
           height: stripHeight,
-          child: ValueListenableBuilder<_StripSuggestions>(
-            valueListenable: suggestions,
-            builder: (context, stripState, _) => _SuggestionStrip(
-              words: stripState.words,
-              autoCommit: stripState.autoCommit,
-              onSelected: _pickSuggestion,
-              shortcuts: atSides ? null : widget.shortcuts,
-              onShortcuts: _toggleShortcuts,
-            ),
+          child: ValueListenableBuilder<DenialInputMethodPanel>(
+            valueListenable: _candidates,
+            builder: (context, candidates, _) => candidates.composing
+                ? _CandidateStrip(
+                    panel: candidates,
+                    onSelected: (index) {
+                      widget.onKeyDown?.call();
+                      widget.onCandidate?.call(index);
+                    },
+                    onPage: (forward) {
+                      widget.onKeyDown?.call();
+                      widget.onCandidatePage?.call(forward);
+                    },
+                    shortcuts: atSides ? null : widget.shortcuts,
+                    onShortcuts: _toggleShortcuts,
+                  )
+                : ValueListenableBuilder<_StripSuggestions>(
+                    valueListenable: suggestions,
+                    builder: (context, stripState, _) => _SuggestionStrip(
+                      words: stripState.words,
+                      autoCommit: stripState.autoCommit,
+                      onSelected: _pickSuggestion,
+                      shortcuts: atSides ? null : widget.shortcuts,
+                      onShortcuts: _toggleShortcuts,
+                    ),
+                  ),
           ),
         );
         if (widget.onStripDragStart != null ||
@@ -2523,6 +2572,99 @@ class _SuggestionStrip extends StatelessWidget {
         if (shortcuts != null)
           _ShortcutsToggle(
             width: _toggleWidth,
+            shown: shortcuts,
+            onTap: onShortcuts,
+          ),
+      ],
+    );
+  }
+}
+
+/// An input method's candidates after the text they come from, scrolled
+/// sideways, with arrows for its pages. A candidate types when tapped.
+class _CandidateStrip extends StatelessWidget {
+  const _CandidateStrip({
+    required this.panel,
+    required this.onSelected,
+    required this.onPage,
+    required this.shortcuts,
+    required this.onShortcuts,
+  });
+
+  final DenialInputMethodPanel panel;
+  final ValueChanged<int> onSelected;
+  final ValueChanged<bool> onPage;
+  final bool? shortcuts;
+  final VoidCallback onShortcuts;
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = context.shellColors;
+    final candidates = panel.candidates;
+    final shortcuts = this.shortcuts;
+    Widget arrow(IconData icon, bool forward) => GestureDetector(
+      behavior: HitTestBehavior.opaque,
+      onTap: () => onPage(forward),
+      child: SizedBox(
+        width: 44,
+        child: Icon(icon, size: 26, color: colors.textSecondary),
+      ),
+    );
+    return Row(
+      children: [
+        if (panel.preedit.isNotEmpty)
+          Padding(
+            padding: const EdgeInsets.only(left: 10, right: 6),
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 140),
+              child: Text(
+                panel.preedit,
+                maxLines: 1,
+                softWrap: false,
+                overflow: TextOverflow.fade,
+                style: ShellText.cardTitle.copyWith(
+                  color: colors.textSecondary,
+                  fontSize: 16,
+                  height: 1,
+                ),
+              ),
+            ),
+          ),
+        if (panel.previous) arrow(Icons.keyboard_arrow_left_rounded, false),
+        Expanded(
+          child: ListView.builder(
+            // A new word starts at its first candidate.
+            key: ValueKey(panel.preedit),
+            scrollDirection: Axis.horizontal,
+            itemCount: candidates.length,
+            itemBuilder: (context, index) => GestureDetector(
+              behavior: HitTestBehavior.opaque,
+              onTap: () => onSelected(index),
+              child: Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 12),
+                child: Center(
+                  child: Text(
+                    candidates[index],
+                    maxLines: 1,
+                    softWrap: false,
+                    style: ShellText.cardTitle.copyWith(
+                      color: colors.panelText,
+                      fontSize: 22,
+                      fontWeight: index == panel.cursor
+                          ? FontWeight.w600
+                          : FontWeight.w400,
+                      height: 1,
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+        if (panel.next) arrow(Icons.keyboard_arrow_right_rounded, true),
+        if (shortcuts != null)
+          _ShortcutsToggle(
+            width: _SuggestionStrip._toggleWidth,
             shown: shortcuts,
             onTap: onShortcuts,
           ),

@@ -10,6 +10,8 @@ Flutter channels are outside this inventory.
 | `denial/input_deck` | Dart → native | UTF-8 JSON, at most 1 KiB | Embedded-shell input display selection, raw evdev keys, relative motion, buttons, finger axes and touch-cancellation acknowledgements |
 | `denial/input_deck_state` | Native → Dart | UTF-8 JSON | Mapped touch outputs, availability, active reservation and current XKB key legends |
 | `denial/weather_state` | Native → Dart | UTF-8 JSON | Validated weather snapshot from the optional session D-Bus provider `org.denialwm.Weather1` (`weather-v1.md`) |
+| `denial/input_method_panel_state` | Native → Dart | UTF-8 JSON | fcitx5's candidates and preedit for the keyboard's suggestion strip (see "Input method candidates") |
+| `denial/input_method_panel` | Dart → native | 1 or 5 bytes | Pick a candidate (`0` and a little-endian `int32` index) or turn to the previous (`1`) or next (`2`) page |
 | `denial/haptics` | Dart → native | 1 byte | Prewarm, click, tick, heavy click, texture tick or vibration strength through the optional hapticd system D-Bus service |
 | `denial/audio` | Dart → native | bounded fixed packet | Read/set default output, enumerate/control application streams, or set active call playback (opcode 6 and a little-endian uint32 step) |
 | `denial/audio_state` | Native → Dart | 8 bytes | Media level, request serial, mute, limit reached and hardware key flag |
@@ -50,6 +52,12 @@ hapticd separately; its default actuator handles 15 ms taps at 30% intensity.
 A trusted fingerprint rejection in the current lock epoch requests two 35 ms
 pulses at 70%, separated by 60 ms. The bounded worker drops stale feedback;
 missing hardware or a stopped service never blocks input or authentication.
+
+## Input method candidates
+
+deniald owns `org.fcitx.Fcitx5.VirtualKeyboard` on the session bus and serves fcitx5's own on-screen keyboard interface, `org.fcitx.Fcitx5.VirtualKeyboard1`, at `/org/fcitx/virtualkeyboard/impanel`. While the shell keyboard is up over an editor an input method serves, it asks fcitx (`org.fcitx.Fcitx5`, `/virtualkeyboard`, `org.fcitx.Fcitx.VirtualKeyboard1.ShowVirtualKeyboard`) for on-screen keyboard mode, and the shell keyboard's keys go to fcitx's `org.fcitx.Fcitx5.VirtualKeyboardBackend1.ProcessKeyEvent` rather than the input method's keyboard grab: a key arriving that way would send fcitx back to its own popup. fcitx hands a key it does not use back to the editor. Text the layout types only with AltGr, or not at all, is committed as it is. When the keyboard hides deniald asks fcitx to hide its keyboard, which puts it back in physical keyboard mode.
+
+The state is `{"candidates": [...], "previous": bool, "next": bool, "cursor": int, "preedit": "..."}`: at most 512 candidates of at most 512 bytes each, from fcitx's unique name only. An index picks from that list (all of a bulk list, otherwise the page). Without fcitx, or with an fcitx that lacks the `virtualkeyboard` addon, nothing changes.
 
 ## System-command packet
 

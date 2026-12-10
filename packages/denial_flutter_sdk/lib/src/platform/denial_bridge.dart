@@ -30,6 +30,7 @@ import 'bridge/events_client.dart';
 import 'bridge/input_client.dart';
 import 'bridge/input_deck_client.dart';
 import 'bridge/shell_drop_client.dart';
+import 'bridge/input_method_panel_client.dart';
 import 'bridge/weather_client.dart';
 export 'bridge/input_deck_client.dart' show InputDeckSnapshot;
 export 'bridge/weather_client.dart'
@@ -73,6 +74,7 @@ class DenialBridge {
     _input = BridgeInputClient(_context);
     _inputDeck = BridgeInputDeckClient(_context);
     _weather = BridgeWeatherClient();
+    _inputMethodPanel = BridgeInputMethodPanelClient(_context);
     shellDrops = BridgeShellDropClient(_context);
     _brightness = BridgeBrightnessClient(_context);
     _audio = BridgeAudioClient(_context);
@@ -89,6 +91,7 @@ class DenialBridge {
     platform.bind({
       'denial/input_deck_state': _inputDeck.handleState,
       'denial/weather_state': _weather.handleState,
+      BridgeInputMethodPanelClient.stateChannel: _inputMethodPanel.handleState,
       'denial/shell_drop_events': shellDrops.handleEvent,
       wire.denialWireToFlutterChannel: _events.handleMessage,
       'denial/call_volume_state': _audio.handleCallVolume,
@@ -114,6 +117,7 @@ class DenialBridge {
   late final BridgeInputClient _input;
   late final BridgeInputDeckClient _inputDeck;
   late final BridgeWeatherClient _weather;
+  late final BridgeInputMethodPanelClient _inputMethodPanel;
   late final BridgeShellDropClient shellDrops;
   late final BridgeBrightnessClient _brightness;
   late final BridgeAudioClient _audio;
@@ -134,6 +138,15 @@ class DenialBridge {
 
   ShellWeatherSnapshot get currentWeather => _weather.current;
   Stream<ShellWeatherSnapshot> get weatherStates => _weather.states;
+
+  /// fcitx5's candidates while it composes in the focused editor.
+  DenialInputMethodPanel get currentInputMethodPanel =>
+      _inputMethodPanel.current;
+  Stream<DenialInputMethodPanel> get inputMethodPanels =>
+      _inputMethodPanel.panels;
+  void selectInputMethodCandidate(int index) => _inputMethodPanel.select(index);
+  void turnInputMethodPage({required bool forward}) =>
+      _inputMethodPanel.turnPage(forward: forward);
 
   Stream<({int generation, String id, int? monitorId})> get pluginActions =>
       _events.pluginActions;
@@ -806,6 +819,7 @@ class DenialBridge {
     releaseInputDeck();
     _inputDeck.dispose();
     _weather.dispose();
+    _inputMethodPanel.dispose();
     shellDrops.dispose();
     _context.platform.dispose();
     _settingsDocument.dispose();

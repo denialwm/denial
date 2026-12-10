@@ -100,6 +100,14 @@ impl FlutterRuntime {
             }
             return Ok(());
         }
+        if message.channel == crate::fcitx_keyboard::CONTROL_CHANNEL {
+            let result = crate::fcitx_keyboard::handle_shell_packet(&message.data);
+            self.host().respond(&mut message, &[])?;
+            if let Err(error) = result {
+                warn!(%error, "rejected an input method panel packet");
+            }
+            return Ok(());
+        }
         if message.channel.as_bytes() == text_input::CHANNEL.to_bytes() {
             let host = self
                 .host

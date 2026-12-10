@@ -722,6 +722,13 @@ impl FlutterRuntime {
         Ok(())
     }
 
+    pub(crate) fn send_input_method_panel(&mut self, payload: &[u8]) -> Result<(), Box<dyn Error>> {
+        self.host()
+            .engine()
+            .send_platform_message(crate::fcitx_keyboard::STATE_CHANNEL, payload)?;
+        Ok(())
+    }
+
     pub(crate) fn publish_weather(
         &mut self,
         revision: u64,

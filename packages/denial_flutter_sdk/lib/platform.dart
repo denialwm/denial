@@ -4,6 +4,8 @@
 library;
 
 export 'src/platform/bridge/input_deck_client.dart' show InputDeckSnapshot;
+export 'src/platform/bridge/input_method_panel_client.dart'
+    show DenialInputMethodPanel;
 
 export 'src/platform/authentication_protocol.dart'
     show AuthenticationPromptStyle;

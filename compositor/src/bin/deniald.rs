@@ -29,6 +29,8 @@ mod fingerprint_verify;
 mod user_verify;
 #[path = "deniald/flutter_event_loop.rs"]
 mod flutter_event_loop;
+#[path = "deniald/fcitx_keyboard.rs"]
+mod fcitx_keyboard;
 #[path = "deniald/flutter_launcher.rs"]
 mod flutter_launcher;
 #[path = "deniald/flutter_runtime.rs"]
