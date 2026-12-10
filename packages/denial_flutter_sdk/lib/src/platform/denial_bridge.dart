@@ -145,6 +145,7 @@ class DenialBridge {
   Stream<DenialInputMethodPanel> get inputMethodPanels =>
       _inputMethodPanel.panels;
   void selectInputMethodCandidate(int index) => _inputMethodPanel.select(index);
+  void switchInputMethod(String name) => _inputMethodPanel.switchTo(name);
   void turnInputMethodPage({required bool forward}) =>
       _inputMethodPanel.turnPage(forward: forward);
 

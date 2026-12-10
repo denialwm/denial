@@ -443,7 +443,15 @@ fn shell_named_key_stroke(
             level3: None,
         });
     }
-    let character = match key {
+    let character = shell_key_character(key)?;
+    shell_text_key_strokes(state, keyboard, character.encode_utf8(&mut [0; 4]))
+        .pop()
+        .flatten()
+}
+
+/// The character a shell keyboard key name types, for keys a layout places.
+fn shell_key_character(key: &str) -> Option<char> {
+    Some(match key {
         "comma" => ',',
         "period" => '.',
         "slash" => '/',
@@ -462,10 +470,7 @@ fn shell_named_key_stroke(
                 _ => return None,
             }
         }
-    };
-    shell_text_key_strokes(state, keyboard, character.encode_utf8(&mut [0; 4]))
-        .pop()
-        .flatten()
+    })
 }
 
 fn inject_shell_key_stroke(
@@ -675,8 +680,12 @@ pub(crate) fn dispatch_shell_keyboard(
         super::super::wire::KeyboardCommand::Text(text) => {
             let strokes = shell_text_key_strokes(state, &keyboard, text);
             if fcitx_takes_keys(state) {
-                if let Some(keys) = fcitx_text_keys(text, &strokes) {
-                    state.fcitx_keyboard.set_shown(true);
+                state.fcitx_keyboard.set_shown(true);
+                if let Some(layout) = state.fcitx_keyboard.key_layout() {
+                    if type_in_fcitx_layout(state, &keyboard, &layout, text, time) {
+                        return true;
+                    }
+                } else if let Some(keys) = fcitx_text_keys(text, &strokes) {
                     for key in keys {
                         state.fcitx_keyboard.tap(key, time.millis());
                     }
@@ -756,6 +765,23 @@ pub(crate) fn dispatch_shell_keyboard(
             {
                 return delivered;
             }
+            if fcitx_takes_keys(state)
+                && !*ctrl
+                && matches!(phase, super::super::wire::KeyboardKeyPhase::Tap)
+                && let Some(layout) = state.fcitx_keyboard.key_layout()
+                && let Some(character) = shell_key_character(key)
+            {
+                state.fcitx_keyboard.set_shown(true);
+                let text = character.to_string();
+                if type_in_fcitx_layout(state, &keyboard, &layout, &text, time) {
+                    return true;
+                }
+                if let Some(delivered) =
+                    state.frontend_mut().commit_shell_keyboard_text(None, &text)
+                {
+                    return delivered;
+                }
+            }
             let Some(stroke) = shell_named_key_stroke(state, &keyboard, key) else {
                 warn!(%key, "ignored unsupported shell keyboard key");
                 return false;
@@ -832,6 +858,130 @@ fn fcitx_text_keys(
             })
         })
         .collect()
+}
+
+thread_local! {
+    /// The key table of the last layout an fcitx input method typed in.
+    static FCITX_LAYOUT_KEYS: RefCell<Option<FcitxLayoutKeys>> = const { RefCell::new(None) };
+}
+
+type FcitxLayoutKeys = (crate::fcitx_keyboard::KeyLayout, Option<ShellLayoutKeys>);
+
+/// The keys of an fcitx input method's own layout that type `text`, or
+/// `None` when it lacks a character.
+fn fcitx_layout_strokes(
+    layout: &crate::fcitx_keyboard::KeyLayout,
+    text: &str,
+) -> Option<Vec<ShellKeyStroke>> {
+    FCITX_LAYOUT_KEYS.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if cache.as_ref().is_none_or(|(cached, _)| cached != layout) {
+            let context = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
+            let keys = xkb::Keymap::new_from_names(
+                &context,
+                "evdev",
+                "pc105",
+                &layout.0,
+                &layout.1,
+                None,
+                xkb::KEYMAP_COMPILE_NO_FLAGS,
+            )
+            .map(|keymap| ShellLayoutKeys::new(&keymap, 0));
+            if keys.is_none() {
+                warn!(layout = %layout.0, variant = %layout.1, "fcitx names a layout XKB lacks");
+            }
+            *cache = Some((layout.clone(), keys));
+        }
+        let keys = cache.as_ref()?.1.as_ref()?;
+        text.chars().map(|character| keys.stroke(character)).collect()
+    })
+}
+
+/// The keysym Denial's own layout gives a key: what a physical key reports.
+fn seat_keysym(
+    state: &mut RuntimeState,
+    keyboard: &KeyboardHandle<RuntimeState>,
+    stroke: ShellKeyStroke,
+) -> u32 {
+    keyboard.with_xkb_state(state, |context| {
+        let xkb = context
+            .xkb()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let layout = xkb.active_layout().0;
+        // SAFETY: the keymap reference ends with this closure.
+        let keymap = unsafe { xkb.keymap() };
+        let level = u32::from(stroke.shift) + if stroke.level3.is_some() { 2 } else { 0 };
+        keymap
+            .key_get_syms_by_level(
+                Keycode::new(stroke.evdev_keycode + XKB_KEYCODE_OFFSET),
+                layout,
+                level,
+            )
+            .first()
+            .map_or(0, |keysym| keysym.raw())
+    })
+}
+
+/// Types `text` through fcitx while its input method reads keys by keycode
+/// in a layout of its own, as it does a physical keyboard's: that layout's
+/// keys, Shift and AltGr pressed around a key, and the keysym Denial's own
+/// layout gives each key, so fcitx commits its own layout's character where
+/// they differ. False when that layout lacks a character.
+fn type_in_fcitx_layout(
+    state: &mut RuntimeState,
+    keyboard: &KeyboardHandle<RuntimeState>,
+    layout: &crate::fcitx_keyboard::KeyLayout,
+    text: &str,
+    time: InputTime,
+) -> bool {
+    use crate::fcitx_keyboard::{Key, MOD5_MASK, SHIFT_MASK};
+    const LEFT_SHIFT: u32 = 42;
+
+    let Some(strokes) = fcitx_layout_strokes(layout, text) else {
+        return false;
+    };
+    let keysyms: Vec<u32> = strokes
+        .iter()
+        .map(|&stroke| seat_keysym(state, keyboard, stroke))
+        .collect();
+    let fcitx = &state.fcitx_keyboard;
+    let millis = time.millis();
+    for (stroke, keysym) in strokes.into_iter().zip(keysyms) {
+        let mut held = Vec::with_capacity(2);
+        let mut modifiers = 0;
+        if stroke.shift {
+            held.push(Key {
+                keysym: xkb::keysyms::KEY_Shift_L,
+                keycode: LEFT_SHIFT + XKB_KEYCODE_OFFSET,
+                state: 0,
+            });
+            modifiers |= SHIFT_MASK;
+        }
+        if let Some(evdev) = stroke.level3 {
+            held.push(Key {
+                keysym: xkb::keysyms::KEY_ISO_Level3_Shift,
+                keycode: evdev + XKB_KEYCODE_OFFSET,
+                state: modifiers,
+            });
+            modifiers |= MOD5_MASK;
+        }
+        for &key in &held {
+            fcitx.transition(key, false, millis);
+        }
+        fcitx.tap(
+            Key {
+                keysym,
+                keycode: stroke.evdev_keycode + XKB_KEYCODE_OFFSET,
+                state: modifiers,
+            },
+            millis,
+        );
+        for &key in held.iter().rev() {
+            fcitx.transition(key, true, millis);
+        }
+    }
+    true
 }
 
 /// The keysym of a shell keyboard key name, as `shell_named_key_stroke`

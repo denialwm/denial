@@ -1,7 +1,7 @@
 import 'dart:async';
 import 'dart:math' as math;
 
-import 'package:flutter/foundation.dart' show setEquals;
+import 'package:flutter/foundation.dart' show listEquals, setEquals;
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart' show Icons;
 import 'package:flutter/scheduler.dart' show Ticker;
@@ -156,6 +156,8 @@ class ShellOskPanel extends StatefulWidget {
     this.inputMethodPanels,
     this.onCandidate,
     this.onCandidatePage,
+    this.inputMethodPanel = DenialInputMethodPanel.empty,
+    this.onInputMethod,
     this.shortcuts = false,
     this.onShortcutsChanged,
     this.onStripDragStart,
@@ -198,6 +200,16 @@ class ShellOskPanel extends StatefulWidget {
   final Stream<DenialInputMethodPanel>? inputMethodPanels;
   final ValueChanged<int>? onCandidate;
   final ValueChanged<bool>? onCandidatePage;
+
+  /// The input method panel when the keyboard opens; [inputMethodPanels]
+  /// brings its changes.
+  final DenialInputMethodPanel inputMethodPanel;
+
+  /// Makes fcitx's input method of this name the active one. With it, while
+  /// fcitx composes the editor and has two or more input methods, the
+  /// language key cycles them in place of [onNextLayout], the space bar
+  /// names the active one, and the letters follow its layout.
+  final ValueChanged<String>? onInputMethod;
 
   /// A portrait panel shows its row of shortcut keys.
   final bool shortcuts;
@@ -386,10 +398,42 @@ class _ShellOskPanelState extends State<ShellOskPanel> {
   }
 
   void _listenCandidates() {
-    _candidates.value = DenialInputMethodPanel.empty;
-    _candidateSubscription = widget.inputMethodPanels?.listen(
-      (panel) => _candidates.value = panel,
-    );
+    _candidates.value = widget.inputMethodPanel;
+    _candidateSubscription = widget.inputMethodPanels?.listen((panel) {
+      final before = _candidates.value;
+      _candidates.value = panel;
+      if (before.current != panel.current ||
+          !listEquals(before.methods, panel.methods)) {
+        setState(() {});
+      }
+    });
+  }
+
+  /// fcitx composes the editor: its active input method, when the keyboard
+  /// follows fcitx's.
+  DenialInputMethod? get _inputMethod {
+    if (widget.onInputMethod == null || _input?.inputMethod != true) {
+      return null;
+    }
+    return _candidates.value.currentMethod;
+  }
+
+  /// The language key's action: fcitx's next input method while it
+  /// composes, else [ShellOskPanel.onNextLayout].
+  VoidCallback? get _onNextLayout {
+    if (_inputMethod != null) {
+      final next = _candidates.value.nextMethod;
+      final onInputMethod = widget.onInputMethod;
+      if (next == null || onInputMethod == null) return null;
+      return () => onInputMethod(next.name);
+    }
+    return widget.onNextLayout;
+  }
+
+  String? get _layoutName {
+    final method = _inputMethod;
+    if (method != null) return method.label;
+    return widget.layoutName;
   }
 
   @override
@@ -1272,7 +1316,7 @@ class _ShellOskPanelState extends State<ShellOskPanel> {
       case _OskControl.arrowRight:
         _sendCursorKey(_modifiedKey('Right'));
       case _OskControl.language:
-        widget.onNextLayout?.call();
+        _onNextLayout?.call();
     }
   }
 
@@ -1418,13 +1462,17 @@ class _ShellOskPanelState extends State<ShellOskPanel> {
 
   static final _usLayout = oskLetterLayout('us', '');
 
-  OskLetterLayout get _layout => widget.layout ?? _usLayout;
+  OskLetterLayout get _layout {
+    final method = _inputMethod;
+    if (method != null) return oskLetterLayout(method.layout, method.variant);
+    return widget.layout ?? _usLayout;
+  }
 
   (OskLetterLayout, bool)? _lettersFor;
   List<_OskRowData> _letters = const [];
 
   List<_OskRowData> get _letterRows {
-    final key = (_layout, widget.onNextLayout != null);
+    final key = (_layout, _onNextLayout != null);
     if (_lettersFor != key) {
       _lettersFor = key;
       _letters = _buildLetterRows(_layout, languageKey: key.$2);
@@ -1530,9 +1578,9 @@ class _ShellOskPanelState extends State<ShellOskPanel> {
                               rect: key.rect,
                               child: _OskKeyCap(
                                 spec: key.spec,
-                                spaceLabel: widget.onNextLayout == null
+                                spaceLabel: _onNextLayout == null
                                     ? null
-                                    : widget.layoutName,
+                                    : _layoutName,
                                 shift: _shift,
                                 ctrlArmed: _ctrlArmed,
                                 altArmed: _altArmed,

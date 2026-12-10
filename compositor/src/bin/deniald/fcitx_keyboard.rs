@@ -10,8 +10,17 @@
 //! JSON; the shell picks a candidate or turns a page on
 //! `denial/input_method_panel`.
 //!
+//! The panel also names the input methods of fcitx's current group and the
+//! active one, with the XKB layout each types in, so the keyboard's language
+//! key cycles fcitx's input methods and its letters show the layout fcitx
+//! types. An input method with a layout of its own (`keyboard-ru`, or one
+//! given a layout in fcitx's group) makes fcitx read keys by keycode in that
+//! layout, as it does a physical keyboard's: the shell keyboard then sends
+//! that layout's keycodes, with Shift and AltGr pressed around a key.
+//!
 //! These are fcitx5's own interfaces; no other desktop's are involved.
 
+use std::collections::HashMap;
 use std::error::Error;
 use std::ffi::CStr;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -25,7 +34,8 @@ use tracing::debug;
 use zbus::fdo::DBusProxy;
 use zbus::message::Header;
 use zbus::names::BusName;
-use zbus::{Connection, connection::Builder as ConnectionBuilder};
+use zbus::zvariant::OwnedValue;
+use zbus::{Connection, MatchRule, MessageStream, connection::Builder as ConnectionBuilder};
 
 pub(super) const STATE_CHANNEL: &CStr = c"denial/input_method_panel_state";
 pub(super) const CONTROL_CHANNEL: &str = "denial/input_method_panel";
@@ -37,9 +47,13 @@ const FCITX_PATH: &str = "/virtualkeyboard";
 const FCITX_INTERFACE: &str = "org.fcitx.Fcitx.VirtualKeyboard1";
 const BACKEND_NAME: &str = "org.fcitx.Fcitx5.VirtualKeyboardBackend";
 const BACKEND_INTERFACE: &str = "org.fcitx.Fcitx5.VirtualKeyboardBackend1";
+const CONTROLLER_PATH: &str = "/controller";
+const CONTROLLER_INTERFACE: &str = "org.fcitx.Fcitx.Controller1";
 
 const MAX_CANDIDATES: usize = 512;
 const MAX_TEXT_BYTES: usize = 512;
+const MAX_METHODS: usize = 64;
+const MAX_METHOD_NAME_BYTES: usize = 256;
 const CALL_TIMEOUT: Duration = Duration::from_millis(500);
 const RECONNECT_DELAY: Duration = Duration::from_secs(5);
 const MAX_QUEUED_COMMANDS: usize = 256;
@@ -47,9 +61,10 @@ const MAX_QUEUED_COMMANDS: usize = 256;
 /// X11 modifier masks fcitx reads in a key's state.
 pub(super) const SHIFT_MASK: u32 = 1 << 0;
 pub(super) const CONTROL_MASK: u32 = 1 << 2;
+pub(super) const MOD5_MASK: u32 = 1 << 7;
 
 /// What the strip shows: fcitx's candidates for the word being composed and
-/// the text it composes from.
+/// the text it composes from; and fcitx's input methods for the language key.
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub(super) struct PanelSnapshot {
     candidates: Vec<String>,
@@ -57,7 +72,29 @@ pub(super) struct PanelSnapshot {
     next: bool,
     cursor: i32,
     preedit: String,
+    methods: Vec<InputMethod>,
+    current: String,
 }
+
+/// One input method of fcitx's current group.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub(super) struct InputMethod {
+    /// fcitx's unique name, such as `pinyin` or `keyboard-ru`.
+    name: String,
+    /// For the space bar: `拼音`, `English (US)`.
+    label: String,
+    /// fcitx's short label: `拼`, `en`.
+    short: String,
+    /// The XKB layout and variant it types in.
+    layout: String,
+    variant: String,
+    /// fcitx reads keys in this layout by keycode, not by keysym.
+    #[serde(skip)]
+    own_layout: bool,
+}
+
+/// An XKB layout and variant.
+pub(super) type KeyLayout = (String, String);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct Key {
@@ -79,6 +116,8 @@ enum Command {
     Select(i32),
     PreviousPage,
     NextPage,
+    Switch(String),
+    Refresh,
 }
 
 struct Shared {
@@ -88,6 +127,9 @@ struct Shared {
     routes: AtomicBool,
     /// fcitx's unique name, the only sender whose panel is shown.
     fcitx: Mutex<Option<String>>,
+    /// The layout fcitx reads keys in by keycode, when the active input
+    /// method has one of its own.
+    key_layout: Mutex<Option<KeyLayout>>,
 }
 
 impl Shared {
@@ -104,7 +146,23 @@ impl Shared {
         crate::loop_wake::wake();
     }
 
+    /// No word is being composed.
     fn clear(&self) {
+        self.update(|snapshot| {
+            snapshot.candidates.clear();
+            snapshot.previous = false;
+            snapshot.next = false;
+            snapshot.cursor = 0;
+            snapshot.preedit.clear();
+        });
+    }
+
+    /// fcitx is gone.
+    fn forget(&self) {
+        *self
+            .key_layout
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = None;
         self.update(|snapshot| *snapshot = PanelSnapshot::default());
     }
 
@@ -136,6 +194,7 @@ impl FcitxKeyboard {
             dirty: AtomicBool::new(false),
             routes: AtomicBool::new(false),
             fcitx: Mutex::new(None),
+            key_layout: Mutex::new(None),
         });
         match denial_platform::services::spawn(run_worker(rx, Arc::clone(&shared))) {
             Ok(task) => {
@@ -154,6 +213,18 @@ impl FcitxKeyboard {
         self.shared
             .as_ref()
             .is_some_and(|shared| shared.routes.load(Ordering::Acquire))
+    }
+
+    /// The layout fcitx reads the shell keyboard's keys in by keycode, or
+    /// none when it takes their keysyms.
+    pub(super) fn key_layout(&self) -> Option<KeyLayout> {
+        self.shared.as_ref().and_then(|shared| {
+            shared
+                .key_layout
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone()
+        })
     }
 
     /// The shell keyboard is up over an editor an input method serves, or
@@ -209,7 +280,8 @@ impl FcitxKeyboard {
 }
 
 /// A packet from the shell: `0` and a little-endian `i32` picks that
-/// candidate, `1` turns to the previous page and `2` to the next.
+/// candidate, `1` turns to the previous page and `2` to the next, `3` and
+/// an input method's UTF-8 name switches to it.
 pub(super) fn handle_shell_packet(data: &[u8]) -> Result<(), &'static str> {
     let command = match data {
         [0, index @ ..] => {
@@ -222,6 +294,13 @@ pub(super) fn handle_shell_packet(data: &[u8]) -> Result<(), &'static str> {
         }
         [1] => Command::PreviousPage,
         [2] => Command::NextPage,
+        [3, name @ ..] => {
+            let name = std::str::from_utf8(name).map_err(|_| "input method name is not UTF-8")?;
+            if name.is_empty() || name.len() > MAX_METHOD_NAME_BYTES {
+                return Err("bad input method name");
+            }
+            Command::Switch(name.to_owned())
+        }
         _ => return Err("unknown input method panel packet"),
     };
     send(command);
@@ -249,8 +328,14 @@ struct Panel {
     introspection_docs = false
 )]
 impl Panel {
+    /// fcitx shows its keyboard when an editor takes focus, whose input
+    /// method may differ from the last one's.
     #[zbus(name = "ShowVirtualKeyboard")]
-    fn show_virtual_keyboard(&self) {}
+    fn show_virtual_keyboard(&self, #[zbus(header)] header: Header<'_>) {
+        if self.shared.from_fcitx(&header) {
+            send(Command::Refresh);
+        }
+    }
 
     #[zbus(name = "HideVirtualKeyboard")]
     fn hide_virtual_keyboard(&self, #[zbus(header)] header: Header<'_>) {
@@ -295,13 +380,21 @@ impl Panel {
     }
 
     #[zbus(name = "NotifyIMActivated")]
-    fn notify_im_activated(&self, _name: String) {}
+    fn notify_im_activated(&self, _name: String, #[zbus(header)] header: Header<'_>) {
+        if self.shared.from_fcitx(&header) {
+            send(Command::Refresh);
+        }
+    }
 
     #[zbus(name = "NotifyIMDeactivated")]
     fn notify_im_deactivated(&self, _name: String) {}
 
     #[zbus(name = "NotifyIMListChanged")]
-    fn notify_im_list_changed(&self) {}
+    fn notify_im_list_changed(&self, #[zbus(header)] header: Header<'_>) {
+        if self.shared.from_fcitx(&header) {
+            send(Command::Refresh);
+        }
+    }
 }
 
 fn bounded(mut text: String) -> String {
@@ -324,7 +417,7 @@ async fn run_worker(commands: Receiver<Command>, shared: Arc<Shared>) {
         };
         debug!(%error, "fcitx keyboard panel lost the session bus");
         shared.routes.store(false, Ordering::Release);
-        shared.clear();
+        shared.forget();
         // Keep the latest visibility; drop keys meant for a gone fcitx.
         let retry = async {
             async_io::Timer::after(RECONNECT_DELAY).await;
@@ -380,6 +473,14 @@ async fn serve(
     let mut backend_owners = dbus
         .receive_name_owner_changed_with_args(&[(0, BACKEND_NAME)])
         .await?;
+    let groups = MatchRule::builder()
+        .msg_type(zbus::message::Type::Signal)
+        .sender(FCITX_NAME)?
+        .path(CONTROLLER_PATH)?
+        .interface(CONTROLLER_INTERFACE)?
+        .member("InputMethodGroupsChanged")?
+        .build();
+    let mut groups = MessageStream::for_match_rule(groups, &connection, Some(8)).await?;
 
     let mut fcitx = Fcitx::default();
     let owner = dbus
@@ -401,6 +502,7 @@ async fn serve(
             Command(Option<Command>),
             Fcitx(Option<Option<String>>),
             Backend(Option<bool>),
+            Groups(bool),
         }
         let wake = async { Wake::Command(commands.recv().await.ok()) }
             .or(async {
@@ -419,13 +521,14 @@ async fn serve(
                         .map(|signal| signal.args().is_ok_and(|args| args.new_owner().is_some())),
                 )
             })
+            .or(async { Wake::Groups(groups.next().await.is_some()) })
             .await;
         match wake {
             Wake::Command(None) => return Ok(()),
             Wake::Command(Some(command)) => {
-                run_command(&connection, &mut fcitx, shown, command).await;
+                run_command(&connection, shared, &mut fcitx, shown, command).await;
             }
-            Wake::Fcitx(None) | Wake::Backend(None) => {
+            Wake::Fcitx(None) | Wake::Backend(None) | Wake::Groups(false) => {
                 return Err(zbus::Error::Failure(
                     "the bus closed a signal stream".into(),
                 ));
@@ -435,6 +538,11 @@ async fn serve(
                 fcitx_appeared(&connection, shared, &mut fcitx, owner).await;
                 if *shown {
                     show(&connection, &mut fcitx, true).await;
+                }
+            }
+            Wake::Groups(true) => {
+                if fcitx.supported {
+                    refresh_methods(&connection, shared).await;
                 }
             }
             Wake::Backend(Some(on_screen)) => {
@@ -459,7 +567,10 @@ async fn fcitx_appeared(
     *shared.fcitx.lock().unwrap_or_else(PoisonError::into_inner) = owner;
     fcitx.supported = present && has_virtual_keyboard(connection).await;
     shared.routes.store(fcitx.supported, Ordering::Release);
-    shared.clear();
+    shared.forget();
+    if fcitx.supported {
+        refresh_methods(connection, shared).await;
+    }
     if present {
         debug!(supported = fcitx.supported, "fcitx is on the session bus");
     }
@@ -485,6 +596,7 @@ async fn has_virtual_keyboard(connection: &Connection) -> bool {
 
 async fn run_command(
     connection: &Connection,
+    shared: &Shared,
     fcitx: &mut Fcitx,
     shown: &mut bool,
     command: Command,
@@ -520,7 +632,151 @@ async fn run_command(
         Command::Select(index) => backend_call(connection, "SelectCandidate", &(index,)).await,
         Command::PreviousPage => backend_call(connection, "PrevPage", &()).await,
         Command::NextPage => backend_call(connection, "NextPage", &()).await,
+        Command::Switch(name) => {
+            if !fcitx.supported {
+                return;
+            }
+            if let Err(error) = controller_call(connection, "SetCurrentIM", &(name.as_str(),)).await
+            {
+                debug!(%error, %name, "fcitx did not switch input methods");
+            }
+            refresh_methods(connection, shared).await;
+        }
+        Command::Refresh => {
+            if fcitx.supported {
+                refresh_methods(connection, shared).await;
+            }
+        }
     }
+}
+
+async fn controller_call<B>(
+    connection: &Connection,
+    method: &'static str,
+    body: &B,
+) -> zbus::Result<zbus::Message>
+where
+    B: serde::Serialize + zbus::zvariant::DynamicType,
+{
+    connection
+        .call_method(
+            Some(FCITX_NAME),
+            CONTROLLER_PATH,
+            Some(CONTROLLER_INTERFACE),
+            method,
+            body,
+        )
+        .await
+}
+
+/// An item of `FullInputMethodGroupInfo`: unique name, name, native name,
+/// icon, label, language code, addon, configurable, layout, properties.
+type GroupItem = (
+    String,
+    String,
+    String,
+    String,
+    String,
+    String,
+    String,
+    bool,
+    String,
+    HashMap<String, OwnedValue>,
+);
+
+async fn refresh_methods(connection: &Connection, shared: &Shared) {
+    match read_methods(connection).await {
+        Ok((methods, current)) => {
+            let key_layout = methods
+                .iter()
+                .find(|method| method.name == current && method.own_layout)
+                .map(|method| (method.layout.clone(), method.variant.clone()));
+            *shared
+                .key_layout
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = key_layout;
+            shared.update(|snapshot| {
+                snapshot.methods = methods;
+                snapshot.current = current;
+            });
+        }
+        Err(error) => debug!(%error, "could not read fcitx's input methods"),
+    }
+}
+
+async fn read_methods(connection: &Connection) -> zbus::Result<(Vec<InputMethod>, String)> {
+    let group: String = controller_call(connection, "CurrentInputMethodGroup", &())
+        .await?
+        .body()
+        .deserialize()?;
+    let info = controller_call(connection, "FullInputMethodGroupInfo", &(group.as_str(),)).await?;
+    let (_name, _default_method, default_layout, _properties, items): (
+        String,
+        String,
+        String,
+        HashMap<String, OwnedValue>,
+        Vec<GroupItem>,
+    ) = info.body().deserialize()?;
+    let current: String = controller_call(connection, "CurrentInputMethod", &())
+        .await?
+        .body()
+        .deserialize()?;
+    Ok((group_methods(&default_layout, items), bounded(current)))
+}
+
+/// fcitx's group as the keyboard shows it. The layout an input method types
+/// in follows fcitx: its own in the group, else a `keyboard-` method's, else
+/// the group's.
+fn group_methods(default_layout: &str, items: Vec<GroupItem>) -> Vec<InputMethod> {
+    items
+        .into_iter()
+        .take(MAX_METHODS)
+        .map(
+            |(
+                name,
+                long_name,
+                native,
+                _icon,
+                short,
+                _language,
+                _addon,
+                _configurable,
+                layout,
+                _,
+            )| {
+                let own = if layout.is_empty() {
+                    name.strip_prefix("keyboard-")
+                        .unwrap_or_default()
+                        .to_owned()
+                } else {
+                    layout
+                };
+                let own_layout = !own.is_empty() && own != default_layout;
+                let effective = if own.is_empty() {
+                    default_layout
+                } else {
+                    own.as_str()
+                };
+                let (layout, variant) = effective.split_once('-').unwrap_or((effective, ""));
+                let label = if native.is_empty() {
+                    long_name
+                        .strip_prefix("Keyboard - ")
+                        .unwrap_or(&long_name)
+                        .to_owned()
+                } else {
+                    native
+                };
+                InputMethod {
+                    name: bounded(name),
+                    label: bounded(label),
+                    short: bounded(short),
+                    layout: bounded(layout.to_owned()),
+                    variant: bounded(variant.to_owned()),
+                    own_layout,
+                }
+            },
+        )
+        .collect()
 }
 
 async fn show(connection: &Connection, fcitx: &mut Fcitx, shown: bool) {
@@ -579,6 +835,9 @@ mod tests {
         assert!(handle_shell_packet(&[0, 1, 0]).is_err());
         assert!(handle_shell_packet(&[0, 0xff, 0xff, 0xff, 0xff]).is_err());
         assert!(handle_shell_packet(&[3]).is_err());
+        assert!(handle_shell_packet(b"\x03pinyin").is_ok());
+        assert!(handle_shell_packet(&[3, 0xff]).is_err());
+        assert!(handle_shell_packet(&[4]).is_err());
         assert!(handle_shell_packet(&[]).is_err());
     }
 
@@ -598,10 +857,64 @@ mod tests {
             next: true,
             cursor: 0,
             preedit: "ni hao".into(),
+            methods: group_methods("us", vec![item("pinyin", "Pinyin", "拼音", "拼", "")]),
+            current: "pinyin".into(),
         };
         assert_eq!(
             serde_json::to_string(&snapshot).unwrap(),
-            r#"{"candidates":["你好","拟好"],"previous":false,"next":true,"cursor":0,"preedit":"ni hao"}"#
+            concat!(
+                r#"{"candidates":["你好","拟好"],"previous":false,"next":true,"cursor":0,"#,
+                r#""preedit":"ni hao","methods":[{"name":"pinyin","label":"拼音","short":"拼","#,
+                r#""layout":"us","variant":""}],"current":"pinyin"}"#
+            )
+        );
+    }
+
+    fn item(name: &str, long_name: &str, native: &str, short: &str, layout: &str) -> GroupItem {
+        (
+            name.into(),
+            long_name.into(),
+            native.into(),
+            String::new(),
+            short.into(),
+            String::new(),
+            String::new(),
+            true,
+            layout.into(),
+            HashMap::new(),
+        )
+    }
+
+    #[test]
+    fn methods_type_in_fcitx_layouts() {
+        let methods = group_methods(
+            "us",
+            vec![
+                item("keyboard-us", "Keyboard - English (US)", "", "en", ""),
+                item("pinyin", "Pinyin", "拼音", "拼", ""),
+                item("keyboard-de-nodeadkeys", "Keyboard - German", "", "de", ""),
+                item("mozc", "Mozc", "", "あ", "jp"),
+            ],
+        );
+        let summary: Vec<_> = methods
+            .iter()
+            .map(|method| {
+                (
+                    method.label.as_str(),
+                    method.layout.as_str(),
+                    method.variant.as_str(),
+                    method.own_layout,
+                )
+            })
+            .collect();
+        assert_eq!(
+            summary,
+            [
+                ("English (US)", "us", "", false),
+                ("拼音", "us", "", false),
+                ("German", "de", "nodeadkeys", true),
+                ("Mozc", "jp", "", true),
+            ]
         );
     }
 }

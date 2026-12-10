@@ -769,6 +769,8 @@ class _EdgePanelContent extends ConsumerWidget {
                       milliseconds: swipe.milliseconds,
                     ),
                     inputMethodPanels: bridge.inputMethodPanels,
+                    inputMethodPanel: bridge.currentInputMethodPanel,
+                    onInputMethod: bridge.switchInputMethod,
                     onCandidate: bridge.selectInputMethodCandidate,
                     onCandidatePage: (forward) =>
                         bridge.turnInputMethodPage(forward: forward),
