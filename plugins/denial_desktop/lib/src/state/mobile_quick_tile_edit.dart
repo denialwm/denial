@@ -64,6 +64,7 @@ class MobileQuickTileEditController extends Notifier<MobileQuickTileEditState> {
         hidden: state.hidden,
       ),
       availableIds: availableIds,
+      defaultHiddenIds: MobileQuickTileIds.defaultHidden,
     );
     final visible = List<String>.of(resolved.visible);
     final hidden = List<String>.of(resolved.hidden);
@@ -103,6 +104,7 @@ class MobileQuickTileEditController extends Notifier<MobileQuickTileEditState> {
         hidden: state.hidden,
       ),
       availableIds: availableIds,
+      defaultHiddenIds: MobileQuickTileIds.defaultHidden,
     );
     final saved = ref.read(mobileQuickTileSavedLayoutProvider);
     final merged = MobileQuickTileLayout.mergeForSave(

@@ -46,6 +46,7 @@ import 'package:denial_flutter_sdk/effects.dart';
 import '../liquid/water_reveal.dart';
 import '../mobile_ui_metrics.dart';
 import 'liquid_range_bar.dart';
+import 'quick_settings_media_tile.dart';
 import 'quick_settings_tiles.dart';
 
 import 'mobile_notification_history.dart';
@@ -906,6 +907,7 @@ class _ControlCenterPageState extends ConsumerState<_ControlCenterPage> {
     final resolved = MobileQuickTileLayout.resolve(
       saved: saved,
       availableIds: _editAvailableIds,
+      defaultHiddenIds: MobileQuickTileIds.defaultHidden,
     );
     ref.read(mobileQuickTileEditProvider.notifier).begin(resolved);
   }
@@ -1373,6 +1375,30 @@ class _QuickSettingsTilesSection extends ConsumerWidget {
         ),
       );
     }
+    addItem(
+      QuickSettingsGridItem(
+        id: MobileQuickTileIds.airplaneMode,
+        span: QuickTileSpan.square,
+        child: QuickTile(
+          icon: Icons.airplanemode_active_rounded,
+          title: 'Airplane mode',
+          active: false,
+          onTap: () {},
+        ),
+      ),
+    );
+    addItem(
+      QuickSettingsGridItem(
+        id: MobileQuickTileIds.flashlight,
+        span: QuickTileSpan.square,
+        child: QuickTile(
+          icon: Icons.flashlight_on_rounded,
+          title: 'Flashlight',
+          active: false,
+          onTap: () {},
+        ),
+      ),
+    );
     for (final tile in pluginTiles) {
       if (tile.watch(context, ref) case final state?) {
         addItem(
@@ -1400,6 +1426,13 @@ class _QuickSettingsTilesSection extends ConsumerWidget {
         editVisible: true,
       );
     }
+    addItem(
+      QuickSettingsGridItem(
+        id: MobileQuickTileIds.media,
+        span: QuickTileSpan.large,
+        child: QuickSettingsMediaTile(active: active),
+      ),
+    );
 
     onTilesCataloged(editDefaultOrder, registeredIds);
 
@@ -1410,10 +1443,12 @@ class _QuickSettingsTilesSection extends ConsumerWidget {
               hidden: editState.hidden,
             ),
             availableIds: editDefaultOrder,
+            defaultHiddenIds: MobileQuickTileIds.defaultHidden,
           )
         : MobileQuickTileLayout.resolve(
             saved: savedLayout,
             availableIds: defaultOrder,
+            defaultHiddenIds: MobileQuickTileIds.defaultHidden,
           );
 
     final visibleItems = [for (final id in resolved.visible) ?itemsById[id]];

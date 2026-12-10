@@ -38,13 +38,63 @@ void main() {
         MobileQuickTileIds.wifi,
         MobileQuickTileIds.bluetooth,
         'com.example.tile',
+        MobileQuickTileIds.media,
       ];
       final resolved = MobileQuickTileLayout.resolve(
         saved: null,
         availableIds: available,
+        defaultHiddenIds: MobileQuickTileIds.defaultHidden,
       );
-      expect(resolved.visible, available);
-      expect(resolved.hidden, isEmpty);
+      expect(resolved.visible, <String>[
+        MobileQuickTileIds.wifi,
+        MobileQuickTileIds.bluetooth,
+        'com.example.tile',
+      ]);
+      expect(resolved.hidden, <String>[MobileQuickTileIds.media]);
+    });
+
+    test('resolve keeps newly added default-hidden tiles hidden for existing saved layouts until enabled', () {
+      const saved = MobileQuickTileLayout(
+        visible: <String>[MobileQuickTileIds.wifi],
+        hidden: <String>[MobileQuickTileIds.bluetooth],
+      );
+      final resolved = MobileQuickTileLayout.resolve(
+        saved: saved,
+        availableIds: const <String>[
+          MobileQuickTileIds.wifi,
+          MobileQuickTileIds.bluetooth,
+          MobileQuickTileIds.media,
+          MobileQuickTileIds.airplaneMode,
+        ],
+        defaultHiddenIds: MobileQuickTileIds.defaultHidden,
+      );
+      expect(resolved.visible, <String>[
+        MobileQuickTileIds.wifi,
+        MobileQuickTileIds.airplaneMode,
+      ]);
+      expect(resolved.hidden, <String>[
+        MobileQuickTileIds.bluetooth,
+        MobileQuickTileIds.media,
+      ]);
+
+      const enabledSaved = MobileQuickTileLayout(
+        visible: <String>[MobileQuickTileIds.media, MobileQuickTileIds.wifi],
+        hidden: <String>[MobileQuickTileIds.bluetooth],
+      );
+      final resolvedEnabled = MobileQuickTileLayout.resolve(
+        saved: enabledSaved,
+        availableIds: const <String>[
+          MobileQuickTileIds.wifi,
+          MobileQuickTileIds.bluetooth,
+          MobileQuickTileIds.media,
+        ],
+        defaultHiddenIds: MobileQuickTileIds.defaultHidden,
+      );
+      expect(resolvedEnabled.visible, <String>[
+        MobileQuickTileIds.media,
+        MobileQuickTileIds.wifi,
+      ]);
+      expect(resolvedEnabled.hidden, <String>[MobileQuickTileIds.bluetooth]);
     });
 
     test('resolve appends newly installed plugin tiles to visible and skips removed plugins', () {
@@ -283,6 +333,60 @@ void main() {
       expect(
         byId[MobileQuickTileIds.brightness]!.box.bottom,
         byId[MobileQuickTileIds.bluetooth]!.box.bottom,
+      );
+    });
+
+    test('packs a 2x2 square media tile beside sliders and wide tiles', () {
+      const entries = <QuickTileGridEntry>[
+        QuickTileGridEntry(
+          id: MobileQuickTileIds.media,
+          span: QuickTileSpan.large,
+        ),
+        QuickTileGridEntry(
+          id: MobileQuickTileIds.brightness,
+          span: QuickTileSpan.tall,
+        ),
+        QuickTileGridEntry(
+          id: MobileQuickTileIds.volume,
+          span: QuickTileSpan.tall,
+        ),
+        QuickTileGridEntry(
+          id: MobileQuickTileIds.airplaneMode,
+          span: QuickTileSpan.square,
+        ),
+      ];
+      final packed = packQuickTileGrid(entries, geometry);
+      final byId = {for (final tile in packed.tiles) tile.id: tile};
+
+      expect(
+        (
+          byId[MobileQuickTileIds.media]!.row,
+          byId[MobileQuickTileIds.media]!.column,
+        ),
+        (0, 0),
+      );
+      expect(byId[MobileQuickTileIds.media]!.box.width, 138);
+      expect(byId[MobileQuickTileIds.media]!.box.height, 138);
+      expect(
+        (
+          byId[MobileQuickTileIds.brightness]!.row,
+          byId[MobileQuickTileIds.brightness]!.column,
+        ),
+        (0, 2),
+      );
+      expect(
+        (
+          byId[MobileQuickTileIds.volume]!.row,
+          byId[MobileQuickTileIds.volume]!.column,
+        ),
+        (0, 3),
+      );
+      expect(
+        (
+          byId[MobileQuickTileIds.airplaneMode]!.row,
+          byId[MobileQuickTileIds.airplaneMode]!.column,
+        ),
+        (2, 0),
       );
     });
   });

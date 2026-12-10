@@ -16,6 +16,9 @@ abstract final class MobileQuickTileIds {
   static const String screenRecording = 'builtin:screen_recording';
   static const String desktopMode = 'builtin:desktop_mode';
   static const String triggerPoints = 'builtin:trigger_points';
+  static const String airplaneMode = 'builtin:airplane_mode';
+  static const String flashlight = 'builtin:flashlight';
+  static const String media = 'builtin:media';
 
   static const Set<String> all = <String>{
     wifi,
@@ -29,14 +32,22 @@ abstract final class MobileQuickTileIds {
     screenRecording,
     desktopMode,
     triggerPoints,
+    airplaneMode,
+    flashlight,
+    media,
   };
+
+  /// Built-in tiles that start disabled (below the edit divider) until the
+  /// user moves them into the visible section.
+  static const Set<String> defaultHidden = <String>{media};
 }
 
 /// Grid footprint of a quick-settings tile in the 4-column mobile shade.
 enum QuickTileSpan {
   square(columns: 1, rows: 1),
   wide(columns: 2, rows: 1),
-  tall(columns: 1, rows: 2);
+  tall(columns: 1, rows: 2),
+  large(columns: 2, rows: 2);
 
   const QuickTileSpan({required this.columns, required this.rows});
 
@@ -103,13 +114,16 @@ class MobileQuickTileLayout {
 
   /// Reconciles [saved] against the tiles currently available on screen.
   ///
-  /// Without a saved layout, every available tile is shown in [availableIds]
-  /// order. With one, unknown tiles (such as newly installed plugin tiles) are
-  /// appended to [visible], and tiles absent from [availableIds] (removed
-  /// plugins or unsupported hardware) are omitted.
+  /// Without a saved layout, available tiles outside [defaultHiddenIds] are
+  /// shown in [availableIds] order and those in [defaultHiddenIds] start in
+  /// [hidden]. With one, unknown tiles (such as newly installed plugin tiles)
+  /// are appended to [visible] unless listed in [defaultHiddenIds], and tiles
+  /// absent from [availableIds] (removed plugins or unsupported hardware) are
+  /// omitted.
   static MobileQuickTileLayout resolve({
     required MobileQuickTileLayout? saved,
     required List<String> availableIds,
+    Set<String> defaultHiddenIds = const <String>{},
   }) {
     final dedupedAvailable = <String>[];
     final availableSet = <String>{};
@@ -120,8 +134,14 @@ class MobileQuickTileLayout {
     }
     if (saved == null) {
       return MobileQuickTileLayout(
-        visible: List<String>.unmodifiable(dedupedAvailable),
-        hidden: const <String>[],
+        visible: List<String>.unmodifiable([
+          for (final id in dedupedAvailable)
+            if (!defaultHiddenIds.contains(id)) id,
+        ]),
+        hidden: List<String>.unmodifiable([
+          for (final id in dedupedAvailable)
+            if (defaultHiddenIds.contains(id)) id,
+        ]),
       );
     }
     final seen = <String>{};
@@ -139,7 +159,11 @@ class MobileQuickTileLayout {
     }
     for (final id in dedupedAvailable) {
       if (seen.add(id)) {
-        visible.add(id);
+        if (defaultHiddenIds.contains(id)) {
+          hidden.add(id);
+        } else {
+          visible.add(id);
+        }
       }
     }
     return MobileQuickTileLayout(
