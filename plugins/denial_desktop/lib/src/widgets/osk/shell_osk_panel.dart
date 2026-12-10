@@ -1021,6 +1021,7 @@ class _ShellOskPanelState extends State<ShellOskPanel> {
     if (touch == null) return;
     if (touch.swiping) {
       _trail.end();
+      widget.onKeyDown?.call();
       _sendSwipe(touch.path!);
     } else if (!touch.done) {
       _commit(touch.key.spec, touch: touch);
