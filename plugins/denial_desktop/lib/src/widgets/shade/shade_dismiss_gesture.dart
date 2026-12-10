@@ -32,12 +32,14 @@ class ShadeDismissGesture extends ConsumerStatefulWidget {
     required this.progress,
     required this.child,
     this.canDrag,
+    this.enabled = true,
     super.key,
   });
 
   final Animation<double> progress;
   final Widget child;
   final bool Function()? canDrag;
+  final bool enabled;
 
   @override
   ConsumerState<ShadeDismissGesture> createState() =>
@@ -54,9 +56,9 @@ class _ShadeDismissGestureState extends ConsumerState<ShadeDismissGesture> {
     final progress = ShadeDragProgress.maybeOf(context) ?? widget.progress;
     return GestureDetector(
       behavior: HitTestBehavior.opaque,
-      onTap: controller.closeQuickSettings,
+      onTap: widget.enabled ? controller.closeQuickSettings : null,
       onVerticalDragStart: (_) {
-        _dragging = widget.canDrag?.call() ?? true;
+        _dragging = widget.enabled && (widget.canDrag?.call() ?? true);
         _distance = 0;
         if (_dragging) {
           controller.startQuickSettingsDrag(progress: progress.value);
