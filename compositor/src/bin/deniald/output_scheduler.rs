@@ -68,6 +68,15 @@ fn kms_submit_lead(blanking: Duration, nominal_interval: Duration) -> Duration {
         .min(nominal_interval / 2)
 }
 
+/// A flip that switches the refresh rate (`MODE_ID`) goes to KMS half a
+/// period ahead. A video-mode DSI panel retimes only while it scans the
+/// active lines, which on some end about 2 ms before the edge (#390): sent
+/// at the usual lead, the switch would slip a refresh. Half a period is
+/// still after the edge before, so the frame cannot land early.
+fn switch_submit_lead(nominal_interval: Duration) -> Duration {
+    nominal_interval / 2
+}
+
 /// Advances an already-elapsed fixed-refresh submission target to the next
 /// physical vblank edge after `last_presented_edge`.
 ///
@@ -3266,9 +3275,12 @@ impl OutputScheduler {
                 .as_ref()
                 .and_then(|switch| switch.apply(request.as_ref().unwrap_or(&base)));
             let switching = switched.is_some();
-            if switching {
+            let submit_lead = if switching {
                 request = switched;
-            }
+                switch_submit_lead(frame.request.tick.nominal_interval)
+            } else {
+                submit_lead
+            };
             // A cover latched before its producer finished it, or a composed
             // frame whose GPU fence has not signaled yet: pass the fence on the
             // primary plane's IN_FENCE_FD so KMS waits right up to hardware latch.
@@ -4653,5 +4665,20 @@ mod idle_vrr_hold_tests {
         let hold = idle_vrr_hold(60, Some(Duration::from_nanos(6_944_444))).unwrap();
         assert!(hold > Duration::from_millis(14) && hold < Duration::from_millis(15));
         assert!(idle_vrr_hold(48, None).is_some());
+    }
+}
+
+#[cfg(test)]
+mod switch_submit_lead_tests {
+    use super::*;
+
+    #[test]
+    fn a_refresh_switch_reaches_kms_before_the_active_lines_end() {
+        // sheng at 120 Hz: the active lines end 2.02 ms before the edge.
+        let period = Duration::from_nanos(8_333_333);
+        let lead = switch_submit_lead(period);
+        assert!(lead > Duration::from_micros(2_020));
+        assert!(lead > kms_submit_lead(Duration::from_micros(630), period));
+        assert!(lead < period);
     }
 }
