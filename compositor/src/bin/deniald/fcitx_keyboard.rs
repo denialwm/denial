@@ -127,9 +127,6 @@ struct Shared {
     routes: AtomicBool,
     /// fcitx's unique name, the only sender whose panel is shown.
     fcitx: Mutex<Option<String>>,
-    /// The layout fcitx reads keys in by keycode, when the active input
-    /// method has one of its own.
-    key_layout: Mutex<Option<KeyLayout>>,
 }
 
 impl Shared {
@@ -159,10 +156,6 @@ impl Shared {
 
     /// fcitx is gone.
     fn forget(&self) {
-        *self
-            .key_layout
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = None;
         self.update(|snapshot| *snapshot = PanelSnapshot::default());
     }
 
@@ -194,7 +187,6 @@ impl FcitxKeyboard {
             dirty: AtomicBool::new(false),
             routes: AtomicBool::new(false),
             fcitx: Mutex::new(None),
-            key_layout: Mutex::new(None),
         });
         match denial_platform::services::spawn(run_worker(rx, Arc::clone(&shared))) {
             Ok(task) => {
@@ -218,13 +210,17 @@ impl FcitxKeyboard {
     /// The layout fcitx reads the shell keyboard's keys in by keycode, or
     /// none when it takes their keysyms.
     pub(super) fn key_layout(&self) -> Option<KeyLayout> {
-        self.shared.as_ref().and_then(|shared| {
-            shared
-                .key_layout
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .clone()
-        })
+        let shared = self.shared.as_ref()?;
+        let snapshot = shared
+            .snapshot
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let (_, snapshot) = &*snapshot;
+        snapshot
+            .methods
+            .iter()
+            .find(|method| method.name == snapshot.current && method.own_layout)
+            .map(|method| (method.layout.clone(), method.variant.clone()))
     }
 
     /// The shell keyboard is up over an editor an input method serves, or
@@ -579,16 +575,9 @@ async fn fcitx_appeared(
 /// fcitx 5.1 and newer with the `virtualkeyboard` addon serve its interface;
 /// without it, keys keep going the usual way.
 async fn has_virtual_keyboard(connection: &Connection) -> bool {
-    let reply = connection
-        .call_method(
-            Some(FCITX_NAME),
-            FCITX_PATH,
-            Some("org.freedesktop.DBus.Introspectable"),
-            "Introspect",
-            &(),
-        )
-        .await;
-    reply
+    const INTROSPECTABLE: (&str, &str) = (FCITX_PATH, "org.freedesktop.DBus.Introspectable");
+    call(connection, INTROSPECTABLE, "Introspect", &())
+        .await
         .ok()
         .and_then(|reply| reply.body().deserialize::<String>().ok())
         .is_some_and(|xml| xml.contains(&format!("\"{FCITX_INTERFACE}\"")))
@@ -636,7 +625,8 @@ async fn run_command(
             if !fcitx.supported {
                 return;
             }
-            if let Err(error) = controller_call(connection, "SetCurrentIM", &(name.as_str(),)).await
+            if let Err(error) =
+                call(connection, CONTROLLER, "SetCurrentIM", &(name.as_str(),)).await
             {
                 debug!(%error, %name, "fcitx did not switch input methods");
             }
@@ -650,8 +640,14 @@ async fn run_command(
     }
 }
 
-async fn controller_call<B>(
+const CONTROLLER: (&str, &str) = (CONTROLLER_PATH, CONTROLLER_INTERFACE);
+const KEYBOARD: (&str, &str) = (FCITX_PATH, FCITX_INTERFACE);
+const BACKEND: (&str, &str) = (FCITX_PATH, BACKEND_INTERFACE);
+
+/// A method of fcitx's object at `path`.
+async fn call<B>(
     connection: &Connection,
+    (path, interface): (&str, &str),
     method: &'static str,
     body: &B,
 ) -> zbus::Result<zbus::Message>
@@ -659,13 +655,7 @@ where
     B: serde::Serialize + zbus::zvariant::DynamicType,
 {
     connection
-        .call_method(
-            Some(FCITX_NAME),
-            CONTROLLER_PATH,
-            Some(CONTROLLER_INTERFACE),
-            method,
-            body,
-        )
+        .call_method(Some(FCITX_NAME), path, Some(interface), method, body)
         .await
 }
 
@@ -686,30 +676,26 @@ type GroupItem = (
 
 async fn refresh_methods(connection: &Connection, shared: &Shared) {
     match read_methods(connection).await {
-        Ok((methods, current)) => {
-            let key_layout = methods
-                .iter()
-                .find(|method| method.name == current && method.own_layout)
-                .map(|method| (method.layout.clone(), method.variant.clone()));
-            *shared
-                .key_layout
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner) = key_layout;
-            shared.update(|snapshot| {
-                snapshot.methods = methods;
-                snapshot.current = current;
-            });
-        }
+        Ok((methods, current)) => shared.update(|snapshot| {
+            snapshot.methods = methods;
+            snapshot.current = current;
+        }),
         Err(error) => debug!(%error, "could not read fcitx's input methods"),
     }
 }
 
 async fn read_methods(connection: &Connection) -> zbus::Result<(Vec<InputMethod>, String)> {
-    let group: String = controller_call(connection, "CurrentInputMethodGroup", &())
+    let group: String = call(connection, CONTROLLER, "CurrentInputMethodGroup", &())
         .await?
         .body()
         .deserialize()?;
-    let info = controller_call(connection, "FullInputMethodGroupInfo", &(group.as_str(),)).await?;
+    let info = call(
+        connection,
+        CONTROLLER,
+        "FullInputMethodGroupInfo",
+        &(group.as_str(),),
+    )
+    .await?;
     let (_name, _default_method, default_layout, _properties, items): (
         String,
         String,
@@ -717,7 +703,7 @@ async fn read_methods(connection: &Connection) -> zbus::Result<(Vec<InputMethod>
         HashMap<String, OwnedValue>,
         Vec<GroupItem>,
     ) = info.body().deserialize()?;
-    let current: String = controller_call(connection, "CurrentInputMethod", &())
+    let current: String = call(connection, CONTROLLER, "CurrentInputMethod", &())
         .await?
         .body()
         .deserialize()?;
@@ -788,16 +774,7 @@ async fn show(connection: &Connection, fcitx: &mut Fcitx, shown: bool) {
     } else {
         "HideVirtualKeyboard"
     };
-    match connection
-        .call_method(
-            Some(FCITX_NAME),
-            FCITX_PATH,
-            Some(FCITX_INTERFACE),
-            method,
-            &(),
-        )
-        .await
-    {
+    match call(connection, KEYBOARD, method, &()).await {
         // fcitx switches its interface before it answers, so the backend is
         // there for the next key; its name follows as a signal.
         Ok(_) => fcitx.on_screen = shown,
@@ -809,16 +786,7 @@ async fn backend_call<B>(connection: &Connection, method: &'static str, body: &B
 where
     B: serde::Serialize + zbus::zvariant::DynamicType,
 {
-    if let Err(error) = connection
-        .call_method(
-            Some(FCITX_NAME),
-            FCITX_PATH,
-            Some(BACKEND_INTERFACE),
-            method,
-            body,
-        )
-        .await
-    {
+    if let Err(error) = call(connection, BACKEND, method, body).await {
         debug!(%error, method, "fcitx keyboard backend call failed");
     }
 }
