@@ -98,10 +98,6 @@ struct OutputGamma {
     calibration: Option<Vec<u16>>,
     /// The desktop grade this CRTC shows (`output_color::crtc_grade`).
     grade: Option<color_grade::Grade>,
-    ctm: Option<property::Handle>,
-    /// The matrix in the CTM, and the blob that holds it.
-    ctm_matrix: Option<[f32; 9]>,
-    ctm_blob: Option<u64>,
     /// The driver refused the last LUT.
     failed: bool,
     dirty: bool,
@@ -116,6 +112,8 @@ impl OutputGamma {
 #[derive(Debug, Default)]
 pub(super) struct GammaController {
     outputs: BTreeMap<OutputId, OutputGamma>,
+    /// Every output whose CRTC has a `CTM`, with or without `GAMMA_LUT`.
+    matrices: BTreeMap<OutputId, CrtcMatrix>,
     unsupported: BTreeMap<OutputId, crtc::Handle>,
     internal_levels: BTreeMap<OutputId, f64>,
     /// What `color.icc.get` reads changed since it was last published.
@@ -162,6 +160,7 @@ impl GammaController {
         }
 
         self.unpublished = true;
+        self.reconcile_matrices(drm, scanouts);
         self.unsupported
             .retain(|output, _| scanouts.iter().any(|scanout| scanout.output.id == *output));
         if force_reapply {
@@ -244,6 +243,7 @@ impl GammaController {
         let outcome = self.apply_with(external_changes, internal_requests, |state, level| {
             apply_output(drm, state, level)
         });
+        self.apply_matrices(drm);
         if changed {
             self.publish();
         }
@@ -396,8 +396,50 @@ impl GammaController {
         }
     }
 
+    /// Keeps a `CTM` record for each output whose CRTC has one, taking the
+    /// matrix off a CRTC an output leaves.
+    fn reconcile_matrices(&mut self, drm: &DrmDevice, scanouts: &[Scanout]) {
+        self.matrices.retain(|output, matrix| {
+            let kept = scanouts
+                .iter()
+                .any(|scanout| scanout.output.id == *output && scanout.output.crtc == matrix.crtc);
+            if !kept && let Err(error) = matrix.set(drm, None) {
+                warn!(?output, %error, "could not take the grade off a CRTC");
+            }
+            kept
+        });
+        for scanout in scanouts {
+            if self.matrices.contains_key(&scanout.output.id) {
+                continue;
+            }
+            if let Some(matrix) = CrtcMatrix::probe(drm, scanout.output.crtc) {
+                self.matrices.insert(scanout.output.id, matrix);
+            }
+        }
+    }
+
+    /// Puts each CRTC's share of the desktop grade in its `CTM`. A CRTC that
+    /// refuses it gives up the grade: its output copies its scene instead.
+    fn apply_matrices(&mut self, drm: &DrmDevice) {
+        for (&output, matrix) in &mut self.matrices {
+            let wanted = output_color::crtc_grade(output).map(|grade| grade.matrix());
+            if let Err(error) = matrix.set(drm, wanted) {
+                warn!(?output, %error, "the display refused the grade's matrix; the GPU applies the grade instead");
+                output_color::refuse_crtc_grade(output);
+                if let Err(error) = matrix.set(drm, None) {
+                    warn!(?output, %error, "could not take the grade's matrix off");
+                }
+            }
+        }
+    }
+
     pub(super) fn restore_all(&mut self, drm: &DrmDevice) -> Vec<String> {
         let mut failures = Vec::new();
+        for (output, mut matrix) in std::mem::take(&mut self.matrices) {
+            if let Err(error) = matrix.set(drm, None) {
+                failures.push(format!("output {} CTM restore failed: {error}", output.0));
+            }
+        }
         for (output, mut state) in std::mem::take(&mut self.outputs) {
             if let Err(error) = restore_output(drm, &mut state) {
                 failures.push(format!("output {} gamma restore failed: {error}", output.0));
@@ -504,7 +546,6 @@ pub(super) fn synchronize_gamma_control(
 fn probe_output(drm: &DrmDevice, scanout: &Scanout) -> Result<OutputGamma, Box<dyn Error>> {
     let mut gamma_lut = None;
     let mut gamma_lut_size = None;
-    let mut ctm = None;
     for (handle, value) in drm.get_properties(scanout.output.crtc)? {
         let info = drm.get_property(handle)?;
         let Ok(name) = info.name().to_str() else {
@@ -518,9 +559,6 @@ fn probe_output(drm: &DrmDevice, scanout: &Scanout) -> Result<OutputGamma, Box<d
                 if matches!(info.value_type(), property::ValueType::UnsignedRange(_, _)) =>
             {
                 gamma_lut_size = Some(value);
-            }
-            "CTM" if matches!(info.value_type(), property::ValueType::Blob) => {
-                ctm = Some((handle, value));
             }
             _ => {}
         }
@@ -567,12 +605,8 @@ fn probe_output(drm: &DrmDevice, scanout: &Scanout) -> Result<OutputGamma, Box<d
         calibration_source: None,
         calibration: None,
         grade: None,
-        ctm: ctm.map(|(handle, _)| handle),
-        // A CTM left set (by a Denial that stopped) is taken off at once.
-        ctm_matrix: ctm.filter(|&(_, blob)| blob != 0).map(|_| [f32::NAN; 9]),
-        ctm_blob: None,
         failed: false,
-        dirty: replace_inherited || ctm.is_some_and(|(_, blob)| blob != 0),
+        dirty: replace_inherited,
     })
 }
 
@@ -592,7 +626,6 @@ fn decode_drm_lut(bytes: &[u8], size: u32) -> Option<Vec<u16>> {
 
 fn apply_output(drm: &DrmDevice, state: &mut OutputGamma, level: f64) -> Result<(), String> {
     state.dirty = false;
-    apply_ctm(drm, state)?;
     let Some(mut bytes) = output_lut(state, level)? else {
         return install_blob(drm, state, 0, None);
     };
@@ -602,37 +635,67 @@ fn apply_output(drm: &DrmDevice, state: &mut OutputGamma, level: f64) -> Result<
     install_blob(drm, state, blob, Some(blob))
 }
 
-/// Puts the grade's matrix in the CRTC's CTM, or takes it off.
-fn apply_ctm(drm: &DrmDevice, state: &mut OutputGamma) -> Result<(), String> {
-    const IDENTITY: [f32; 9] = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
-    let wanted = state
-        .grade
-        .map(|grade| grade.matrix())
-        .filter(|matrix| *matrix != IDENTITY);
-    if wanted == state.ctm_matrix {
-        return Ok(());
+/// A CRTC's `CTM`, where the desktop grade's matrix goes.
+#[derive(Debug)]
+struct CrtcMatrix {
+    crtc: crtc::Handle,
+    property: property::Handle,
+    /// The matrix it holds, and our blob that holds it.
+    matrix: Option<[f32; 9]>,
+    blob: Option<u64>,
+}
+
+impl CrtcMatrix {
+    fn probe(drm: &DrmDevice, crtc: crtc::Handle) -> Option<Self> {
+        let (property, value) =
+            drm.get_properties(crtc)
+                .ok()?
+                .into_iter()
+                .find(|(handle, _)| {
+                    drm.get_property(*handle).is_ok_and(|info| {
+                        info.name().to_bytes() == b"CTM"
+                            && matches!(info.value_type(), property::ValueType::Blob)
+                    })
+                })?;
+        Some(Self {
+            crtc,
+            property,
+            // A CTM left set (by a Denial that stopped) is taken off at once.
+            matrix: (value != 0).then_some([f32::NAN; 9]),
+            blob: None,
+        })
     }
-    let property = state.ctm.ok_or("the CRTC has no CTM")?;
-    let blob = match wanted {
-        Some(matrix) => {
-            let mut bytes = ctm_bytes(&matrix);
-            let blob = drm_ffi::mode::create_property_blob(drm.as_fd(), &mut bytes)
-                .map_err(|error| format!("creating CTM blob failed: {error}"))?;
-            u64::from(blob.blob_id)
+
+    /// Holds `wanted`, or nothing for None or the identity.
+    fn set(&mut self, drm: &DrmDevice, wanted: Option<[f32; 9]>) -> Result<(), String> {
+        const IDENTITY: [f32; 9] = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
+        let wanted = wanted.filter(|matrix| *matrix != IDENTITY);
+        if wanted == self.matrix {
+            return Ok(());
         }
-        None => 0,
-    };
-    if let Err(error) = drm.set_property(state.crtc, property, property::Value::Blob(blob).into()) {
-        if blob != 0 {
-            let _ = drm.destroy_property_blob(blob);
+        let blob = match wanted {
+            Some(matrix) => {
+                let mut bytes = ctm_bytes(&matrix);
+                let blob = drm_ffi::mode::create_property_blob(drm.as_fd(), &mut bytes)
+                    .map_err(|error| format!("creating CTM blob failed: {error}"))?;
+                u64::from(blob.blob_id)
+            }
+            None => 0,
+        };
+        if let Err(error) =
+            drm.set_property(self.crtc, self.property, property::Value::Blob(blob).into())
+        {
+            if blob != 0 {
+                let _ = drm.destroy_property_blob(blob);
+            }
+            return Err(format!("setting CTM failed: {error}"));
         }
-        return Err(format!("setting CTM failed: {error}"));
+        if let Some(previous) = std::mem::replace(&mut self.blob, (blob != 0).then_some(blob)) {
+            let _ = drm.destroy_property_blob(previous);
+        }
+        self.matrix = wanted;
+        Ok(())
     }
-    if let Some(previous) = std::mem::replace(&mut state.ctm_blob, (blob != 0).then_some(blob)) {
-        let _ = drm.destroy_property_blob(previous);
-    }
-    state.ctm_matrix = wanted;
-    Ok(())
 }
 
 /// A row-major matrix as `drm_color_ctm`: S31.32 sign-magnitude entries.
@@ -809,9 +872,6 @@ mod tests {
                 calibration_source: None,
                 calibration: None,
                 grade: None,
-                ctm: None,
-                ctm_matrix: None,
-                ctm_blob: None,
                 failed: false,
                 dirty: false,
             },
@@ -853,9 +913,6 @@ mod tests {
                 calibration_source: None,
                 calibration: None,
                 grade: None,
-                ctm: None,
-                ctm_matrix: None,
-                ctm_blob: None,
                 failed: false,
                 dirty: false,
             },
@@ -968,9 +1025,6 @@ mod tests {
             calibration_source: None,
             calibration: None,
             grade: None,
-            ctm: None,
-            ctm_matrix: None,
-            ctm_blob: None,
             failed: false,
             dirty: false,
         };
@@ -1000,9 +1054,6 @@ mod tests {
             calibration_source: None,
             calibration,
             grade: None,
-            ctm: None,
-            ctm_matrix: None,
-            ctm_blob: None,
             failed: false,
             dirty: false,
         }

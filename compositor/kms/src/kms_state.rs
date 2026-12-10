@@ -1284,9 +1284,9 @@ pub struct OutputSwapchain {
     /// Whether the pool copies its scene for the desktop look, when only
     /// the look decided whether it has a scene target to copy.
     pub copies_for_look: Option<bool>,
-    /// Its CRTC shows a grade without a table (CTM and `GAMMA_LUT`) instead
-    /// of a copy (`output_color::look_would_copy`).
-    pub crtc_grade: bool,
+    /// The CRTC stages that show a grade without a table instead of a copy
+    /// (`output_color::look_would_copy`).
+    pub crtc: denial_color::output_color::CrtcStages,
     /// Deferred AR24 overlay allocation parameters; consumed on first demand
     /// when direct+overlay composition is actually needed on this output.
     overlay_plan: Option<OverlayAllocationPlan>,
@@ -1356,7 +1356,7 @@ impl OutputSwapchains {
                 identity: display_color.identity.clone(),
                 profile: display_color.profile.clone(),
                 look: denial_color::output_color::LookPlacement::Unavailable,
-                crtc_grade: false,
+                crtc: denial_color::output_color::CrtcStages::default(),
             });
             let desktop_look = denial_color::output_color::desktop_lut().is_some();
             let mut hdr = display_color
@@ -1415,15 +1415,19 @@ impl OutputSwapchains {
             }
             // An output that copies for nothing else can show a grade
             // without a table in its CRTC instead.
-            let crtc_grade = !offscreen_blit
+            let crtc = if !offscreen_blit
                 && display_color.correction.is_none()
                 && hdr.is_none()
                 && !plane_color
                     .as_ref()
                     .is_some_and(denial_color::plane_color::PlaneColor::shows)
-                && crtc_takes_grade(&allocator_guard.0.drm_fd, scanout.output.crtc);
+            {
+                crtc_stages(&allocator_guard.0.drm_fd, scanout.output.crtc)
+            } else {
+                denial_color::output_color::CrtcStages::default()
+            };
             let desktop_look = desktop_look
-                && denial_color::output_color::look_would_copy(scanout.output.id, crtc_grade);
+                && denial_color::output_color::look_would_copy(scanout.output.id, crtc);
             let plane_colored = plane_color
                 .as_ref()
                 .is_some_and(denial_color::plane_color::PlaneColor::shows);
@@ -1466,7 +1470,8 @@ impl OutputSwapchains {
                                 hdr = hdr.is_some(),
                                 desktop_look,
                                 plane_colored,
-                                crtc_grade,
+                                crtc_matrix = crtc.matrix,
+                                crtc_curves = crtc.curves,
                                 "allocated output pool"
                             );
                             return Ok((pool, color, scene_target));
@@ -1600,7 +1605,7 @@ impl OutputSwapchains {
             // Where a look shows on this output, for Settings to tell.
             if let Some(display) = displays.last_mut() {
                 use denial_color::output_color::{GpuLookReason, LookPlacement};
-                display.crtc_grade = crtc_grade;
+                display.crtc = crtc;
                 display.look = if buffers.iter().any(|buffer| buffer.scene_transfer.is_some()) {
                     LookPlacement::Unavailable
                 } else if plane_color
@@ -1626,7 +1631,7 @@ impl OutputSwapchains {
                 buffers,
                 current: 0,
                 copies_for_look,
-                crtc_grade,
+                crtc,
                 color,
                 plane_color,
                 overlay_plan,
@@ -1824,20 +1829,24 @@ pub struct AtlasFormat {
 
 /// Return, in the order of `fourccs`, each format that every plane can scan
 /// out and EGL can render into, with its usable modifiers.
-/// Whether `crtc` has both color stages a grade without a table needs.
-fn crtc_takes_grade(drm: &impl ControlDevice, crtc: crtc::Handle) -> bool {
+/// The color stages `crtc` offers a grade without a table.
+fn crtc_stages(
+    drm: &impl ControlDevice,
+    crtc: crtc::Handle,
+) -> denial_color::output_color::CrtcStages {
+    let mut stages = denial_color::output_color::CrtcStages::default();
     let Ok(properties) = drm.get_properties(crtc) else {
-        return false;
+        return stages;
     };
     let (handles, _) = properties.as_props_and_values();
-    let names = handles
-        .iter()
-        .filter_map(|handle| drm.get_property(*handle).ok())
-        .map(|info| info.name().to_bytes().to_vec())
-        .collect::<Vec<_>>();
-    [&b"CTM"[..], b"GAMMA_LUT"]
-        .iter()
-        .all(|name| names.iter().any(|found| found == name))
+    for info in handles.iter().filter_map(|handle| drm.get_property(*handle).ok()) {
+        match info.name().to_bytes() {
+            b"CTM" => stages.matrix = true,
+            b"GAMMA_LUT" => stages.curves = true,
+            _ => {}
+        }
+    }
+    stages
 }
 
 fn compatible_scanout_formats(

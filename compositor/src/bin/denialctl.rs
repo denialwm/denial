@@ -1742,17 +1742,24 @@ fn print_hdr(result: &Value) {
 }
 
 fn print_look_placement(result: &Value) {
+    let place = |output: &Value, key: &str| match output[key].as_str() {
+        Some("display") => "display hardware".to_owned(),
+        Some("gpu") => format!(
+            "GPU every frame ({})",
+            output["reason"].as_str().unwrap_or("?")
+        ),
+        Some("none") => "nothing to do".to_owned(),
+        _ => "not shown (the scene reaches it through another GPU)".to_owned(),
+    };
     for output in result["outputs"].as_array().into_iter().flatten() {
-        let name = output["output"].as_str().unwrap_or("?");
-        let place = match output["look"].as_str() {
-            Some("display") => "in the display hardware".to_owned(),
-            Some("gpu") => format!(
-                "by the GPU on every frame ({})",
-                output["reason"].as_str().unwrap_or("?")
-            ),
-            _ => "not shown (the scene reaches it through another GPU)".to_owned(),
-        };
-        println!("Look on {name}: {place}");
+        println!(
+            "Color on {}: now {}; white balance, exposure, saturation: {}; contrast and wheels: {}; looks and vibrance: {}",
+            output["output"].as_str().unwrap_or("?"),
+            place(output, "now"),
+            place(output, "matrix"),
+            place(output, "curves"),
+            place(output, "table"),
+        );
     }
 }
 

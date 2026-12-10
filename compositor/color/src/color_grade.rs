@@ -95,6 +95,18 @@ impl Grade {
         self.vibrance != 0.0
     }
 
+    /// Whether the matrix stage is the identity: no white balance,
+    /// exposure or saturation.
+    pub fn matrix_is_identity(&self) -> bool {
+        [self.exposure, self.temperature, self.tint, self.saturation] == [0.0; 4]
+    }
+
+    /// Whether the curve stage is the identity: no contrast, lift, gamma or
+    /// gain.
+    pub fn curves_are_identity(&self) -> bool {
+        self.contrast == 0.0 && [self.lift, self.gamma, self.gain] == [[0.0; 3]; 3]
+    }
+
     /// The matrix stage, row-major (`out[r] = Σ m[3r + c] · in[c]`) on
     /// encoded values: white balance and exposure scale each channel, then
     /// saturation turns around luminance.
