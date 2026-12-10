@@ -23,10 +23,10 @@ class ProvenanceTests(unittest.TestCase):
         self.addCleanup(self.temporary.cleanup)
         self.root = Path(self.temporary.name)
         self.flutter = self.root / 'flutter'
-        self.skia = self.root / 'skia'
+        self.skia = self.flutter / 'engine/src/flutter/third_party/skia'
         self.denial = self.root / 'denial'
         for repo in [self.flutter, self.skia, self.denial]:
-            repo.mkdir()
+            repo.mkdir(parents=True, exist_ok=True)
             subprocess.run(['git', 'init', '-q', str(repo)], check=True)
             subprocess.run(['git', '-C', str(repo), '-c', 'user.name=Fixture',
                             '-c', 'user.email=fixture@example.invalid',
@@ -34,7 +34,6 @@ class ProvenanceTests(unittest.TestCase):
         self.engine = self.root / 'out/release'
         self.engine.mkdir(parents=True)
         self.write(self.flutter / 'engine/src/flutter/third_party/marker', 'source')
-        (self.flutter / 'engine/src/flutter/third_party/skia').symlink_to(self.skia)
         self.revision = kit.checkout_identity(self.flutter)['revision']
         self.version = {'frameworkRevision': self.revision}
         self.args = '\n'.join(f'{k} = {json.dumps(v) if isinstance(v, str) else str(v).lower()}'
@@ -55,8 +54,7 @@ class ProvenanceTests(unittest.TestCase):
         self.write(self.flutter / 'bin/cache/dart-sdk/version', '3.13.4')
         self.write(self.flutter / 'bin/cache/dart-sdk/bin/snapshots/frontend_server_aot.dart.snapshot', 'frontend')
         self.addCleanup(patch.stopall)
-        patch.dict(os.environ, {'DENIAL_FLUTTER_SOURCE_ROOT': str(self.flutter),
-                                'DENIAL_SKIA_SOURCE_ROOT': str(self.skia)}).start()
+        patch.dict(os.environ, {'DENIAL_FLUTTER_SOURCE_ROOT': str(self.flutter)}).start()
         self.real_output = subprocess.check_output
         self.ninja = 'ninja: no work to do.\n'
         patch.object(kit.subprocess, 'check_output', self.output).start()

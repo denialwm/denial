@@ -12,7 +12,6 @@ SOURCE_LOCK="$ROOT/prebuilt/flutter-engine/SOURCE_LOCK.json"
 CACHE_SCHEMA='4'
 CACHE_ROOT="${DENIAL_FLUTTER_ENGINE_CACHE_ROOT:-${XDG_CACHE_HOME:-${HOME:?HOME is required}/.cache}/denial/flutter-engine}"
 CANONICAL_FLUTTER_SOURCE='/mnt/exty/denial-flutter-fork-3.44.7'
-CANONICAL_SKIA_SOURCE='/mnt/exty/denial-skia-fork-3.44.7'
 MANAGED_CHECKOUT="$CACHE_ROOT/checkout"
 BUILD_ROOT="$CACHE_ROOT/build"
 # A cross build's application view of BUILD_ROOT; see prepare_cross_view.
@@ -143,8 +142,6 @@ Commands:
 
 Environment:
   DENIAL_FLUTTER_SOURCE_ROOT        Prepared Flutter source tree override.
-  DENIAL_SKIA_SOURCE_ROOT           Prepared Skia source tree override.
-                                      Set both or neither.
   DENIAL_FLUTTER_ENGINE_CACHE_ROOT  Persistent build and artifact cache.
   DENIAL_FLUTTER_ENGINE_JOBS        Explicit Ninja parallelism.
   DENIAL_FLUTTER_ENGINE_DEDICATED_BUILDER
@@ -416,10 +413,9 @@ validate_source_lock() {
     and .flutter.branch == "denial/3.47.5"
     and (.flutter.revision | test("^[0-9a-f]{40}$"))
     and (.flutter.upstream_revision | test("^[0-9a-f]{40}$"))
-    and .skia.repository == "https://github.com/denialwm/skia.git"
-    and .skia.branch == "denial/3.47.5-r1"
+    and .skia.repository == "https://skia.googlesource.com/skia.git"
     and (.skia.revision | test("^[0-9a-f]{40}$"))
-    and (.skia.upstream_revision | test("^[0-9a-f]{40}$"))
+    and .skia.upstream_revision == .skia.revision
     and .depot_tools.repository ==
       "https://chromium.googlesource.com/chromium/tools/depot_tools.git"
     and (.depot_tools.revision | test("^[0-9a-f]{40}$"))
@@ -556,26 +552,19 @@ require_clean_checkout() {
 
 resolve_source_roots() {
   local flutter_override="${DENIAL_FLUTTER_SOURCE_ROOT:-}"
-  local skia_override="${DENIAL_SKIA_SOURCE_ROOT:-}"
 
-  if [[ -n "$flutter_override" || -n "$skia_override" ]]; then
-    [[ -n "$flutter_override" && -n "$skia_override" ]] \
-      || fail 'DENIAL_FLUTTER_SOURCE_ROOT and DENIAL_SKIA_SOURCE_ROOT must be set together'
-    [[ "$flutter_override" == /* && "$skia_override" == /* ]] \
-      || fail 'source-root overrides must be absolute paths'
+  if [[ -n "$flutter_override" ]]; then
+    [[ "$flutter_override" == /* ]] \
+      || fail 'source-root override must be an absolute path'
     CHECKOUT="$flutter_override"
-    SKIA_CHECKOUT="$skia_override"
+    SKIA_CHECKOUT="$CHECKOUT/engine/src/flutter/third_party/skia"
     SOURCE_MODE='external'
     return
   fi
 
-  if [[ -e "$CANONICAL_FLUTTER_SOURCE" \
-    || -e "$CANONICAL_SKIA_SOURCE" ]]; then
-    [[ -d "$CANONICAL_FLUTTER_SOURCE" \
-      && -d "$CANONICAL_SKIA_SOURCE" ]] \
-      || fail 'canonical Flutter and Skia source trees must either both exist or both be absent'
+  if [[ -d "$CANONICAL_FLUTTER_SOURCE" ]]; then
     CHECKOUT="$CANONICAL_FLUTTER_SOURCE"
-    SKIA_CHECKOUT="$CANONICAL_SKIA_SOURCE"
+    SKIA_CHECKOUT="$CHECKOUT/engine/src/flutter/third_party/skia"
     SOURCE_MODE='external'
     return
   fi
@@ -588,9 +577,6 @@ resolve_source_roots() {
 validate_external_sources() {
   local checkout_depot="$CHECKOUT/engine/src/flutter/third_party/depot_tools"
   local flutter_revision
-  local nested_skia="$CHECKOUT/engine/src/flutter/third_party/skia"
-  local nested_skia_real
-  local skia_real
   local skia_revision
   local depot_revision
 
@@ -616,17 +602,8 @@ validate_external_sources() {
       || fail "Skia source does not match SOURCE_LOCK.json: $SKIA_CHECKOUT"
   fi
 
-  [[ -L "$nested_skia" ]] \
-    || fail "Flutter's nested Skia path is not a symlink: $nested_skia"
-  nested_skia_real="$(readlink -f -- "$nested_skia")" \
-    || fail "could not resolve Flutter's nested Skia path: $nested_skia"
-  skia_real="$(readlink -f -- "$SKIA_CHECKOUT")" \
-    || fail "could not resolve Skia source path: $SKIA_CHECKOUT"
-  [[ "$nested_skia_real" == "$skia_real" ]] \
-    || fail "Flutter's nested Skia resolves to $nested_skia_real, expected $skia_real"
-
   if ((LOCAL_ENGINE)); then
-    printf 'Using the local Flutter and Skia trees as they are on disk:\n'
+    printf 'Using the local Flutter tree as it is on disk:\n'
     printf '  Flutter %s at %s\n  Skia    %s at %s\n' \
       "$LOCAL_FLUTTER_STATE" "$CHECKOUT" "$LOCAL_SKIA_STATE" "$SKIA_CHECKOUT"
     return
@@ -634,8 +611,8 @@ validate_external_sources() {
   [[ "$(git -C "$checkout_depot" rev-parse HEAD 2>/dev/null || true)" \
     == "$depot_revision" ]] \
     || fail "Flutter's synchronized depot_tools does not match SOURCE_LOCK.json: $checkout_depot"
-  printf 'Using validated Flutter and Skia source trees at %s and %s\n' \
-    "$CHECKOUT" "$SKIA_CHECKOUT"
+  printf 'Using validated Flutter and upstream Skia source tree at %s\n' \
+    "$CHECKOUT"
 }
 
 ensure_repository() {

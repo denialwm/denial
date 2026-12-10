@@ -171,9 +171,7 @@ def main():
     options = parser.parse_args()
     root = Path(__file__).resolve().parents[1]
     flutter = Path(os.environ.get("DENIAL_FLUTTER_SOURCE_ROOT", "/mnt/exty/denial-flutter-fork-3.44.7"))
-    skia = Path(os.environ.get("DENIAL_SKIA_SOURCE_ROOT", "/mnt/exty/denial-skia-fork-3.44.7"))
-    if bool(os.environ.get("DENIAL_FLUTTER_SOURCE_ROOT")) != bool(os.environ.get("DENIAL_SKIA_SOURCE_ROOT")):
-        parser.error("set both source-root overrides or neither")
+    skia = flutter / "engine/src/flutter/third_party/skia"
     try:
         refresh(root, flutter, skia, options.check)
     except (OSError, ValueError, subprocess.CalledProcessError) as error:

@@ -145,13 +145,12 @@ does not include it.
 [docs/BUILDING.md](docs/BUILDING.md) describes the engine workflow; these are
 its rules.
 
-- During development the engine is built from the forks as they are on disk,
-  uncommitted changes included: Flutter `/mnt/exty/denial-flutter-fork-3.44.7`
-  and Skia `/mnt/exty/denial-skia-fork-3.44.7`, relocated only together with
-  `DENIAL_FLUTTER_SOURCE_ROOT` and `DENIAL_SKIA_SOURCE_ROOT`. Edit, format and
-  commit engine source only there. Never make or use a lock-pinned projection or
-  other copy of the forks on a development machine, and never edit the one an
-  isolated builder keeps.
+- During development the engine is built from the Flutter fork as it is on disk,
+  uncommitted changes included: `/mnt/exty/denial-flutter-fork-3.44.7` (with
+  upstream Skia synced under `engine/src/flutter/third_party/skia`), relocated
+  with `DENIAL_FLUTTER_SOURCE_ROOT`. Edit, format and commit engine source only
+  there. Never make or use a lock-pinned projection or other copy of the fork on
+  a development machine, and never edit the one an isolated builder keeps.
 - A local engine request means only the current machine's native RELEASE
   engine (`denial_host_release` here). Reuse a matching engine after checking
   its architecture, release arguments, source provenance and local checksum;

@@ -411,8 +411,8 @@ sources of truth. The exact release inputs are the immutable commits in
 
 - Flutter: [`denialwm/flutter`](https://github.com/denialwm/flutter),
   branch `denial/3.47.5`, exact commit in `.flutter.revision`;
-- Skia: [`denialwm/skia`](https://github.com/denialwm/skia),
-  branch `denial/3.47.5-r1`, exact commit in `.skia.revision`.
+- Skia: upstream [`skia.googlesource.com/skia`](https://skia.googlesource.com/skia),
+  exact commit in `.skia.revision` (synced via Flutter `DEPS`).
 
 The engine portions of these histories were independently verified on
 2026-07-25; the three Flutter framework/tool commits were migrated and tested
@@ -499,11 +499,9 @@ directory.
 It provisions and verifies build-only source at the locked revisions, compares
 generated GN arguments with the committed configuration, and verifies all
 three engine checksums. An unchanged lock is an artifact-cache hit; compatible
-Ninja outputs may support an incremental rebuild. Developers edit only
-`/mnt/exty/denial-flutter-fork-3.44.7` and
-`/mnt/exty/denial-skia-fork-3.44.7`; CI validates or provisions a detached
-projection of the lock. Neither local nor CI cache copies are authoritative
-source trees.
+Ninja outputs may support an incremental rebuild. Developers edit only `/mnt/exty/denial-flutter-fork-3.44.7`; CI validates or
+provisions a detached projection of the lock. Neither local nor CI cache copies
+are authoritative source trees.
 
 For an upgrade, rebase the logical commits and review semantic drift with
 `git range-diff`:
