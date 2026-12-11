@@ -357,7 +357,7 @@ class _LockScreenLayerState extends ConsumerState<LockScreenLayer>
                   ambient: desktop ? kAlwaysDismissedAnimation : _ambient,
                   fingerprintOnly:
                       !desktop && _look == _AmbientLook.fingerprint,
-                  subjectFalloff: false, // UpaAOD preview, temporary
+                  subjectFalloff: !desktop && _look == _AmbientLook.picture,
                 ),
               ],
             );
