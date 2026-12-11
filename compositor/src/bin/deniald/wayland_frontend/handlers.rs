@@ -1657,6 +1657,9 @@ impl CompositorHandler for RuntimeState {
             self.frontend_mut()
                 .recycle_published_surface_ids(published.buffer_surface_ids);
         }
+        if buffer_attached {
+            super::ambient::committed(self, surface);
+        }
     }
 
     fn destroyed(&mut self, surface: &WlSurface) {

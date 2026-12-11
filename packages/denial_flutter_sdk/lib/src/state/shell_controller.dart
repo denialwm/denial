@@ -114,6 +114,7 @@ class ShellController extends Notifier<ShellState>
           final snapshot = await _bridge.listWindows([
             ...state.windows,
             ...state.layerSurfaces,
+            ?state.ambientSurface,
           ]);
           if (!isBuildGenerationActive(generation)) return;
           _applyWindowSnapshot(snapshot);
@@ -136,9 +137,13 @@ class ShellController extends Notifier<ShellState>
     }
     final windows = <DenialWindow>[];
     final layerSurfaces = <DenialWindow>[];
+    DenialWindow? ambientSurface;
     var foregroundStillVisible = false;
     for (final window in snapshot.windows) {
-      if (window.isLayerShell) {
+      if (window.isAmbient) {
+        // Shown only on the always-on display: no layer list has it.
+        ambientSurface = window;
+      } else if (window.isLayerShell) {
         layerSurfaces.add(window);
       } else {
         windows.add(window);
@@ -147,7 +152,8 @@ class ShellController extends Notifier<ShellState>
     }
     if (_hasLoadedWindowSnapshot &&
         _sameWindows(state.windows, windows) &&
-        _sameWindows(state.layerSurfaces, layerSurfaces)) {
+        _sameWindows(state.layerSurfaces, layerSurfaces) &&
+        state.ambientSurface == ambientSurface) {
       if (snapshot.sequence > state.windowSnapshotSequence) {
         state = state.copyWith(windowSnapshotSequence: snapshot.sequence);
       }
@@ -163,6 +169,8 @@ class ShellController extends Notifier<ShellState>
     state = state.copyWith(
       windows: windows,
       layerSurfaces: layerSurfaces,
+      ambientSurface: ambientSurface,
+      clearAmbientSurface: ambientSurface == null,
       windowSnapshotSequence: snapshot.sequence,
       foregroundObjectId: successor?.objectId,
       clearForegroundObjectId: !foregroundStillVisible && successor == null,

@@ -5173,6 +5173,8 @@ impl<'a> Window<'a> {
   pub const VT_KEYBOARD_INSET: flatbuffers::VOffsetT = 108;
   pub const VT_CLIENT_TITLE_BAR: flatbuffers::VOffsetT = 110;
   pub const VT_WANTS_ATTENTION: flatbuffers::VOffsetT = 112;
+  pub const VT_AMBIENT: flatbuffers::VOffsetT = 114;
+  pub const VT_AMBIENT_FRAME: flatbuffers::VOffsetT = 116;
 
   #[inline]
   pub unsafe fn init_from_table(table: flatbuffers::Table<'a>) -> Self {
@@ -5211,6 +5213,7 @@ impl<'a> Window<'a> {
     builder.add_window_id(args.window_id);
     builder.add_surface_id(args.surface_id);
     builder.add_object_id(args.object_id);
+    builder.add_ambient_frame(args.ambient_frame);
     if let Some(x) = args.client_texture { builder.add_client_texture(x); }
     builder.add_pet_holds(args.pet_holds);
     builder.add_held_hold(args.held_hold);
@@ -5223,6 +5226,7 @@ impl<'a> Window<'a> {
     builder.add_width(args.width);
     if let Some(x) = args.app_id { builder.add_app_id(x); }
     if let Some(x) = args.title { builder.add_title(x); }
+    builder.add_ambient(args.ambient);
     builder.add_wants_attention(args.wants_attention);
     builder.add_client_title_bar(args.client_title_bar);
     builder.add_keyboard_inset(args.keyboard_inset);
@@ -5628,6 +5632,20 @@ impl<'a> Window<'a> {
     // which contains a valid value in this slot
     unsafe { self._tab.get::<bool>(Window::VT_WANTS_ATTENTION, Some(false)).unwrap()}
   }
+  #[inline]
+  pub fn ambient(&self) -> bool {
+    // Safety:
+    // Created from valid Table for this object
+    // which contains a valid value in this slot
+    unsafe { self._tab.get::<bool>(Window::VT_AMBIENT, Some(false)).unwrap()}
+  }
+  #[inline]
+  pub fn ambient_frame(&self) -> u32 {
+    // Safety:
+    // Created from valid Table for this object
+    // which contains a valid value in this slot
+    unsafe { self._tab.get::<u32>(Window::VT_AMBIENT_FRAME, Some(0)).unwrap()}
+  }
 }
 
 impl flatbuffers::Verifiable for Window<'_> {
@@ -5692,6 +5710,8 @@ impl flatbuffers::Verifiable for Window<'_> {
      .visit_field::<bool>("keyboard_inset", Self::VT_KEYBOARD_INSET, false)?
      .visit_field::<bool>("client_title_bar", Self::VT_CLIENT_TITLE_BAR, false)?
      .visit_field::<bool>("wants_attention", Self::VT_WANTS_ATTENTION, false)?
+     .visit_field::<bool>("ambient", Self::VT_AMBIENT, false)?
+     .visit_field::<u32>("ambient_frame", Self::VT_AMBIENT_FRAME, false)?
      .finish();
     Ok(())
   }
@@ -5752,6 +5772,8 @@ pub struct WindowArgs<'a> {
     pub keyboard_inset: bool,
     pub client_title_bar: bool,
     pub wants_attention: bool,
+    pub ambient: bool,
+    pub ambient_frame: u32,
 }
 impl<'a> Default for WindowArgs<'a> {
   #[inline]
@@ -5812,6 +5834,8 @@ impl<'a> Default for WindowArgs<'a> {
       keyboard_inset: false,
       client_title_bar: false,
       wants_attention: false,
+      ambient: false,
+      ambient_frame: 0,
     }
   }
 }
@@ -6042,6 +6066,14 @@ impl<'a: 'b, 'b, A: flatbuffers::Allocator + 'a> WindowBuilder<'a, 'b, A> {
     self.fbb_.push_slot::<bool>(Window::VT_WANTS_ATTENTION, wants_attention, false);
   }
   #[inline]
+  pub fn add_ambient(&mut self, ambient: bool) {
+    self.fbb_.push_slot::<bool>(Window::VT_AMBIENT, ambient, false);
+  }
+  #[inline]
+  pub fn add_ambient_frame(&mut self, ambient_frame: u32) {
+    self.fbb_.push_slot::<u32>(Window::VT_AMBIENT_FRAME, ambient_frame, 0);
+  }
+  #[inline]
   pub fn new(_fbb: &'b mut flatbuffers::FlatBufferBuilder<'a, A>) -> WindowBuilder<'a, 'b, A> {
     let start = _fbb.start_table();
     WindowBuilder {
@@ -6114,6 +6146,8 @@ impl core::fmt::Debug for Window<'_> {
       ds.field("keyboard_inset", &self.keyboard_inset());
       ds.field("client_title_bar", &self.client_title_bar());
       ds.field("wants_attention", &self.wants_attention());
+      ds.field("ambient", &self.ambient());
+      ds.field("ambient_frame", &self.ambient_frame());
       ds.finish()
   }
 }

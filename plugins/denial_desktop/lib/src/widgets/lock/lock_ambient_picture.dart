@@ -139,15 +139,22 @@ class _AmbientPictureFile extends ChangeNotifier {
   }
 }
 
+/// The always-on picture: an app's surface (denial-ambient-v1) or the file
+/// being tried out, drawn the same way.
 class _AmbientPicture extends StatelessWidget {
   const _AmbientPicture({
-    required this.image,
+    required this.size,
+    required this.picture,
     required this.fade,
     required this.widthShare,
     required this.brightness,
   });
 
-  final ui.Image image;
+  /// The picture's size in its own pixels.
+  final Size size;
+
+  /// Paints the picture over the box it is given, nearest neighbour.
+  final Widget picture;
   final double fade;
   final double widthShare;
   final double brightness;
@@ -157,8 +164,11 @@ class _AmbientPicture extends StatelessWidget {
     final ratio = MediaQuery.devicePixelRatioOf(context);
     return LayoutBuilder(
       builder: (context, constraints) {
+        if (size.isEmpty) {
+          return const SizedBox.shrink();
+        }
         final width = constraints.maxWidth * ratio * widthShare;
-        final scale = math.max(1, (width / image.width).floor());
+        final scale = math.max(1, (width / size.width).floor());
         return Center(
           child: BurnInShift(
             // One mask does both the edge and the dimming: over black,
@@ -173,12 +183,10 @@ class _AmbientPicture extends StatelessWidget {
                 ],
                 stops: [0.0, 1.0 - fade, 1.0],
               ).createShader(bounds),
-              child: RawImage(
-                image: image,
-                width: image.width * scale / ratio,
-                height: image.height * scale / ratio,
-                fit: BoxFit.fill,
-                filterQuality: FilterQuality.none,
+              child: SizedBox(
+                width: size.width * scale / ratio,
+                height: size.height * scale / ratio,
+                child: picture,
               ),
             ),
           ),

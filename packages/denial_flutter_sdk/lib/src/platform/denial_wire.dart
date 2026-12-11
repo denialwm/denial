@@ -1952,6 +1952,7 @@ class DenialWireCodec {
         keyboardInset: window.keyboardInset,
         clientTitleBar: window.clientTitleBar,
         wantsAttention: window.wantsAttention,
+        ambientFrame: window.ambient ? window.ambientFrame : null,
       );
       // FlatBuffers getters parse their field on each access. Validate the
       // materialized snapshot so geometry and layer fields are read only once.

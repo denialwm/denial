@@ -922,6 +922,8 @@ fn create_window_snapshot<'a, 'b>(
                 pet: description.pet.is_some(),
                 pet_holds: description.pet.map_or(0, |pet| pet.holds),
                 pet_dragged: description.pet.is_some_and(|pet| pet.dragged),
+                ambient: description.ambient.is_some(),
+                ambient_frame: description.ambient.unwrap_or(0),
                 keyboard_inset: description.keyboard_inset,
                 client_title_bar: description.client_title_bar,
                 wants_attention: description.wants_attention,

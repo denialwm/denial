@@ -176,6 +176,12 @@ class _LockScreenLayerState extends ConsumerState<LockScreenLayer>
   void initState() {
     super.initState();
     _picture.addListener(_pictureChanged);
+    ref.listenManual<int?>(
+      shellControllerProvider.select(
+        (state) => state.ambientSurface?.ambientFrame,
+      ),
+      _ambientFrameChanged,
+    );
     _entrance = AnimationController(
       vsync: this,
       duration: const Duration(milliseconds: 360),
@@ -226,6 +232,7 @@ class _LockScreenLayerState extends ConsumerState<LockScreenLayer>
       return _AmbientLook.fingerprint;
     }
     return ref.read(mobileWallpaperClientProvider) != null ||
+            ref.read(shellControllerProvider).ambientSurface != null ||
             _picture.image != null
         ? _AmbientLook.clock
         : _AmbientLook.picture;
@@ -286,6 +293,22 @@ class _LockScreenLayerState extends ConsumerState<LockScreenLayer>
   /// A new picture on a dark screen goes out at once.
   void _pictureChanged() {
     setState(() {});
+    _redrawAmbient();
+  }
+
+  /// The always-on app answered a frame: its new picture goes out at once,
+  /// unless the always-on display is still fading in, whose READY covers it.
+  void _ambientFrameChanged(int? previous, int? next) {
+    if (next == null || next == 0 || next == previous) {
+      return;
+    }
+    if (_ambient.isAnimating || _reveal.isAnimating) {
+      return;
+    }
+    _redrawAmbient();
+  }
+
+  void _redrawAmbient() {
     final bridge = ref.read(denialBridgeProvider);
     if (!bridge.ambientDisplayActive || _look != _AmbientLook.clock) {
       return;
@@ -325,6 +348,10 @@ class _LockScreenLayerState extends ConsumerState<LockScreenLayer>
       ),
     );
     final ambientOnly = widget.ambientOnly;
+    final ambientSurface = ref.watch(
+      shellControllerProvider.select((state) => state.ambientSurface),
+    );
+    final image = _picture.image;
     return ShellInputRegion(
       debugLabel: ambientOnly
           ? 'unlocked always-on display'
@@ -369,17 +396,38 @@ class _LockScreenLayerState extends ConsumerState<LockScreenLayer>
                       black: _look != _AmbientLook.picture,
                     ),
                   ),
-                if (!desktop && _picture.image != null)
+                if (!desktop && (ambientSurface != null || image != null))
                   Offstage(
                     offstage: !_ambientShown || _look != _AmbientLook.clock,
                     child: FadeTransition(
                       opacity: _ambient,
-                      child: _AmbientPicture(
-                        image: _picture.image!,
-                        fade: _picture.fade,
-                        widthShare: _picture.width,
-                        brightness: _picture.brightness,
-                      ),
+                      child: ambientSurface != null
+                          ? _AmbientPicture(
+                              size: Size(
+                                ambientSurface.width.toDouble(),
+                                ambientSurface.height.toDouble(),
+                              ),
+                              picture: WindowSurfaceTree(
+                                window: ambientSurface,
+                              ),
+                              fade: _picture.fade,
+                              widthShare: _picture.width,
+                              brightness: _picture.brightness,
+                            )
+                          : _AmbientPicture(
+                              size: Size(
+                                image!.width.toDouble(),
+                                image.height.toDouble(),
+                              ),
+                              picture: RawImage(
+                                image: image,
+                                fit: BoxFit.fill,
+                                filterQuality: FilterQuality.none,
+                              ),
+                              fade: _picture.fade,
+                              widthShare: _picture.width,
+                              brightness: _picture.brightness,
+                            ),
                     ),
                   ),
                 // The scene comes back through the veil near the subject's

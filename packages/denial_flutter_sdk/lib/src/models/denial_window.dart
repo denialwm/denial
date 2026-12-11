@@ -240,6 +240,7 @@ class DenialWindow {
     this.keyboardInset = false,
     this.clientTitleBar = false,
     this.wantsAttention = false,
+    this.ambientFrame,
   });
 
   final int objectId;
@@ -303,6 +304,15 @@ class DenialWindow {
   /// The app asked for the user while another window had the focus, and this
   /// window has not had it since.
   final bool wantsAttention;
+
+  /// The frame (denial-ambient-v1) this layer surface's picture answers, if
+  /// it is the always-on picture; zero before its first answer, a new one
+  /// for each new picture. Null for anything else. The shell shows it only
+  /// on the always-on display, never as a layer.
+  final int? ambientFrame;
+
+  /// Whether this layer surface is the always-on picture; see [ambientFrame].
+  bool get isAmbient => ambientFrame != null;
 
   /// The window holding this layer surface, if it is a pet one holds. A held
   /// pet is drawn and hit with that window instead of in its layer's plane.
@@ -573,6 +583,7 @@ class DenialWindow {
         other.contentKind == contentKind &&
         other.opacityClass == opacityClass &&
         other.pet == pet &&
+        other.ambientFrame == ambientFrame &&
         other.keyboardInset == keyboardInset &&
         listEquals(other.surfaceLayers, surfaceLayers);
   }
@@ -631,6 +642,7 @@ class DenialWindow {
     contentHeight,
     contentKind,
     pet,
+    ambientFrame,
     keyboardInset,
     ...surfaceLayers,
   ]);

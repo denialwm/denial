@@ -43,6 +43,13 @@
 //! REDRAW, sent once the frame with the new picture is on its way, before
 //! it turns off.
 //!
+//! An app may keep a picture there too (denial-ambient-v1, the frontend's
+//! `ambient`): while the clock shows, it is asked for one at once and then
+//! on its interval's grid in wall time, `REFRESH_LAG` after each tick as the
+//! clock's minute is. The shell shows the answer with a REDRAW like any new
+//! picture; the minute's own refresh waits a moment for it, so the clock
+//! and the app share one wake.
+//!
 //! The session must be able to write the switch. An edited profile applies
 //! from the next blank.
 
@@ -90,6 +97,10 @@ const REFRESH_LAG: Duration = Duration::from_millis(250);
 
 /// Past this a refresh's output turns off without its frame.
 const REFRESH_LIMIT: Duration = Duration::from_secs(2);
+
+/// How long the minute's refresh waits for an app asked for its picture
+/// to answer (its REDRAW), so both go out in one wake.
+const APP_ANSWER: Duration = Duration::from_millis(300);
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -326,6 +337,10 @@ pub(super) struct AmbientDisplay {
     undrawn: u32,
     /// The profile's refresh rate in mHz, read at the blank.
     rate: Option<u32>,
+    /// When the always-on app's next picture is due (denial-ambient-v1).
+    app_due: Option<Instant>,
+    /// When the app was asked for a picture whose REDRAW has not come yet.
+    app_asked: Option<Instant>,
 }
 
 impl AmbientDisplay {
@@ -424,6 +439,9 @@ impl AmbientDisplay {
     /// The shell's always-on picture changed: show it now rather than at
     /// the next minute. Only a dark clock picture has frames to refresh.
     fn redraw(&mut self, now: Instant) {
+        // Whoever's picture this is, the app's answer or not, it goes out
+        // now: the minute waits no longer.
+        self.app_asked = None;
         if self.look != Look::Clock || self.dark.is_empty() {
             return;
         }
@@ -442,6 +460,8 @@ impl AmbientDisplay {
             self.switching.as_ref().map(|pending| pending.deadline),
             self.refresh_due,
             self.refresh.map(|refresh| refresh.started + REFRESH_LIMIT),
+            self.app_due,
+            self.app_asked.map(|asked| asked + APP_ANSWER),
         ]
         .into_iter()
         .flatten()
@@ -469,6 +489,7 @@ pub(super) fn hold_power_off(
     if runtime.take_ambient_display_redraw() {
         events.ambient_display.redraw(now);
     }
+    app_frames(events, now);
 
     // A covered output woken or kept lit for fingerprint acquisition keeps
     // its always-on shell picture and backlight, but clears the panel's
@@ -755,6 +776,9 @@ fn refresh(
         || state.switching.is_some()
         || events.fingerprint.active()
         || state.refresh_due.is_none_or(|due| now < due)
+        || state
+            .app_asked
+            .is_some_and(|asked| now < asked + APP_ANSWER)
     {
         return false;
     }
@@ -777,6 +801,56 @@ fn refresh(
     });
     events.output_power_requests.insert(output, true);
     true
+}
+
+/// Asks the always-on app (denial-ambient-v1) for its picture while the
+/// clock shows: at once, then on its interval's grid in wall time,
+/// `REFRESH_LAG` after each tick.
+fn app_frames(events: &mut RuntimeState, now: Instant) {
+    let showing =
+        !events.ambient_display.entered.is_empty() && events.ambient_display.look == Look::Clock;
+    let interval = events
+        .wayland
+        .as_ref()
+        .filter(|_| showing)
+        .and_then(|frontend| frontend.ambient_interval())
+        .filter(|interval| !interval.is_zero());
+    let state = &mut events.ambient_display;
+    let Some(interval) = interval else {
+        state.app_due = None;
+        state.app_asked = None;
+        return;
+    };
+    if state.app_due.is_some_and(|due| now < due) {
+        return;
+    }
+    let wall = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .saturating_sub(REFRESH_LAG);
+    let into = wall.as_nanos() % interval.as_nanos();
+    let next = interval.saturating_sub(Duration::from_nanos(into as u64));
+    let boot = boot_time();
+    let asked = events
+        .wayland
+        .as_mut()
+        .is_some_and(|frontend| frontend.ambient_frame(boot, boot + next));
+    let state = &mut events.ambient_display;
+    state.app_due = Some(now + next);
+    state.app_asked = asked.then_some(now);
+}
+
+/// CLOCK_BOOTTIME, which counts suspend: the clock of denial-ambient-v1.
+fn boot_time() -> Duration {
+    let mut time = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: CLOCK_BOOTTIME with a valid out pointer has no other contract.
+    if unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut time) } != 0 {
+        return Duration::ZERO;
+    }
+    Duration::new(time.tv_sec as u64, time.tv_nsec as u32)
 }
 
 /// The instant the shell's clock shows the next minute.
@@ -870,6 +944,8 @@ fn leave(runtime: &mut FlutterRuntime, events: &mut RuntimeState) {
     state.redraw_after = false;
     state.redraw_due = false;
     state.undrawn = 0;
+    state.app_due = None;
+    state.app_asked = None;
     let _ = state.set_switch(false);
     send(runtime, LEAVE);
     fade_backlight(events, false);

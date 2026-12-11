@@ -178,6 +178,8 @@ mod managed_window;
 pub(super) use focus::{restore_shell_keyboard_focus, suspend_keyboard_focus_for_shell};
 pub(super) use input::{dispatch_shell_keyboard, reconcile_flutter_pointer_route};
 pub(super) use input::eis::command as eis_command;
+#[path = "wayland_frontend/ambient.rs"]
+mod ambient;
 #[path = "wayland_frontend/input_source.rs"]
 mod input_source;
 #[path = "wayland_frontend/layer_shell.rs"]
@@ -674,6 +676,7 @@ pub(super) struct WaylandFrontend {
     presentation: presentation::PresentationTracker,
     frame_timeline: frame_timeline::FrameTimelineManager,
     pets: pet::Pets,
+    ambient: ambient::AmbientSurfaces,
     mobile_shell: bool,
     /// The output under the last touch down or button press.
     last_press_output: Option<OutputId>,

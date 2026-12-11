@@ -541,6 +541,12 @@ table Window {
   // Appended for compatibility. The client asked for the user while another
   // window had the focus, and has not had it since.
   wants_attention:bool;
+  // Appended for compatibility. The layer surface is the always-on picture
+  // (denial-ambient-v1): the shell shows it only on the always-on display,
+  // never as a layer. ambient_frame is the frame its picture answers, zero
+  // before its first; a new one is a new picture.
+  ambient:bool;
+  ambient_frame:uint;
 }
 
 table WindowSnapshot {
