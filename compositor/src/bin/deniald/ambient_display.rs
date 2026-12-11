@@ -37,8 +37,10 @@
 //! shell's choice.
 //!
 //! The shell may also ask for a frame sooner than the next minute when its
-//! always-on picture changed (REDRAW): the output lights for that one frame
-//! the same way, at once, or right after a refresh already under way.
+//! always-on picture changed (REDRAW): the output lights the same way, at
+//! once, or right after a refresh already under way. The shell only draws
+//! while the output is lit, so that refresh waits for its READY, sent once
+//! the frame with the new picture is on its way, before it turns off.
 //!
 //! The session must be able to write the switch. An edited profile applies
 //! from the next blank.
@@ -164,6 +166,8 @@ struct Refresh {
     started: Instant,
     /// The frame is out and the output's power-off queued.
     shown: bool,
+    /// Asked for by the shell: it ends with the shell's READY.
+    redraw: bool,
 }
 
 struct SwitchJob {
@@ -307,6 +311,10 @@ pub(super) struct AmbientDisplay {
     /// The shell asked for a frame while a refresh was under way: the next
     /// one starts as soon as that one is over.
     redraw_after: bool,
+    /// The refresh due next is the shell's.
+    redraw_due: bool,
+    /// The shell said READY while dark: it has drawn its new picture.
+    drawn: bool,
 }
 
 impl AmbientDisplay {
@@ -406,6 +414,7 @@ impl AmbientDisplay {
             self.redraw_after = true;
         } else {
             self.refresh_due = Some(now);
+            self.redraw_due = true;
         }
     }
 
@@ -435,6 +444,9 @@ pub(super) fn hold_power_off(
     now: Instant,
 ) {
     let ready = runtime.take_ambient_display_ready();
+    if ready && events.ambient_display.held.is_none() {
+        events.ambient_display.drawn = true;
+    }
     if runtime.take_ambient_display_redraw() {
         events.ambient_display.redraw(now);
     }
@@ -687,13 +699,16 @@ fn refresh(
         if refresh.shown {
             if !scanout.powered {
                 state.refresh = None;
-                state.refresh_due = Some(if std::mem::take(&mut state.redraw_after) {
+                state.redraw_due = std::mem::take(&mut state.redraw_after);
+                state.refresh_due = Some(if state.redraw_due {
                     now
                 } else {
                     next_minute(now)
                 });
             }
-        } else if scanout.powered && !scheduler.power_on_pending(output)
+        } else if scanout.powered
+            && !scheduler.power_on_pending(output)
+            && (!refresh.redraw || std::mem::take(&mut state.drawn))
             || now >= refresh.started + REFRESH_LIMIT
         {
             if now >= refresh.started + REFRESH_LIMIT {
@@ -714,6 +729,7 @@ fn refresh(
         return false;
     }
     state.refresh_due = None;
+    let redraw = std::mem::take(&mut state.redraw_due);
     let Some(output) = state.dark.first().copied() else {
         return false;
     };
@@ -727,6 +743,7 @@ fn refresh(
         output,
         started: now,
         shown: false,
+        redraw,
     });
     events.output_power_requests.insert(output, true);
     true
@@ -824,6 +841,8 @@ fn leave(runtime: &mut FlutterRuntime, events: &mut RuntimeState) {
     state.refresh_due = None;
     state.refresh = None;
     state.redraw_after = false;
+    state.redraw_due = false;
+    state.drawn = false;
     let _ = state.set_switch(false);
     send(runtime, LEAVE);
     fade_backlight(events, false);

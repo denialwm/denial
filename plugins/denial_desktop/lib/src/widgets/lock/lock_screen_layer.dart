@@ -287,9 +287,20 @@ class _LockScreenLayerState extends ConsumerState<LockScreenLayer>
   void _pictureChanged() {
     setState(() {});
     final bridge = ref.read(denialBridgeProvider);
-    if (bridge.ambientDisplayActive && _look == _AmbientLook.clock) {
-      bridge.ambientDisplayRedraw();
+    if (!bridge.ambientDisplayActive || _look != _AmbientLook.clock) {
+      return;
     }
+    // Nothing draws while the output is off: deniald lights it for this,
+    // and keeps it lit until READY says the new picture is drawn and on its
+    // way to the display, as when the always-on display starts.
+    bridge.ambientDisplayRedraw();
+    unawaited(() async {
+      await SchedulerBinding.instance.endOfFrame;
+      await SchedulerBinding.instance.endOfFrame;
+      if (mounted && bridge.ambientDisplayActive) {
+        bridge.ambientDisplayReady();
+      }
+    }());
   }
 
   @override
