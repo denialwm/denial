@@ -150,6 +150,7 @@ class _MobileMediaCardState extends ConsumerState<MobileMediaCard> {
       crossAxisAlignment: CrossAxisAlignment.center,
       children: [
         _MediaCardArtwork(
+          key: ValueKey(playback.serviceName),
           artUrl: details ? playback.artUrl : '',
           size: visual(MobileMediaMetrics.artwork),
           radius: visual(MobileMediaMetrics.artworkRadius),
@@ -528,8 +529,9 @@ class _MediaCardButton extends StatelessWidget {
 
 /// Cover art from a local file, read bounded off the UI isolate, or from
 /// the web; a note on the accent when there is none.
-class _MediaCardArtwork extends ConsumerWidget {
+class _MediaCardArtwork extends StatelessWidget {
   const _MediaCardArtwork({
+    super.key,
     required this.artUrl,
     required this.size,
     required this.radius,
@@ -540,47 +542,26 @@ class _MediaCardArtwork extends ConsumerWidget {
   final double radius;
 
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
-    final pixels = (size * MediaQuery.devicePixelRatioOf(context)).ceil();
+  Widget build(BuildContext context) {
     final fallback = _MediaCardArtworkFallback(size: size);
-    final uri = Uri.tryParse(artUrl);
-    Widget artwork = fallback;
-    if (uri?.scheme == 'file') {
-      String? path;
-      try {
-        path = uri!.toFilePath();
-      } on UnsupportedError {
-        path = null;
-      }
-      final bytes = path == null
-          ? null
-          : ref.watch(notificationStaticImageProvider(path)).value;
-      if (bytes != null) {
-        artwork = Image.memory(
-          bytes,
-          fit: BoxFit.cover,
-          filterQuality: FilterQuality.medium,
-          cacheWidth: pixels,
-          gaplessPlayback: true,
-          errorBuilder: (_, _, _) => fallback,
-        );
-      }
-    } else if (uri?.scheme == 'http' || uri?.scheme == 'https') {
-      artwork = Image.network(
-        artUrl,
-        fit: BoxFit.cover,
-        filterQuality: FilterQuality.medium,
-        cacheWidth: pixels,
-        gaplessPlayback: true,
-        errorBuilder: (_, _, _) => fallback,
-      );
-    }
     return RepaintBoundary(
       child: SizedBox.square(
         dimension: size,
         child: ClipRRect(
           borderRadius: BorderRadius.circular(radius),
-          child: artwork,
+          child: MediaCoverBuilder(
+            url: artUrl,
+            size: size,
+            builder: (image) => image == null
+                ? fallback
+                : Image(
+                    image: image,
+                    fit: BoxFit.cover,
+                    filterQuality: FilterQuality.medium,
+                    gaplessPlayback: true,
+                    errorBuilder: (_, _, _) => fallback,
+                  ),
+          ),
         ),
       ),
     );

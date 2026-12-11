@@ -5,13 +5,12 @@ import 'package:denial_flutter_sdk/glass_configuration.dart';
 import 'package:denial_flutter_sdk/localization.dart';
 import 'package:denial_flutter_sdk/shell_theme.dart';
 import 'package:denial_flutter_sdk/system_services.dart';
-import 'package:flutter/foundation.dart' show listEquals;
 import 'package:flutter/material.dart' show Icons;
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../state/media_tile_artwork.dart';
-import '../notification_media.dart' show notificationStaticImageProvider;
+import '../notification_media.dart' show MediaCoverBuilder;
 import 'shade_reference_geometry.dart';
 
 /// A square 2x2 MPRIS media control tile for the mobile quick-settings grid.
@@ -119,16 +118,17 @@ class _QuickSettingsMediaTileState
                 children: [
                   if (hasMedia)
                     ClipRect(
-                      child: _MediaTileBackdrop(
-                        track: track,
-                        reverse: _reverse,
-                        image: _coverProvider(
-                          ref,
-                          playback.artUrl,
-                          (180 * MediaQuery.devicePixelRatioOf(context)).ceil(),
+                      child: MediaCoverBuilder(
+                        key: ValueKey(playback.serviceName),
+                        url: playback.artUrl,
+                        size: 180,
+                        builder: (image) => _MediaTileBackdrop(
+                          track: track,
+                          reverse: _reverse,
+                          image: image,
+                          duration: duration,
+                          visualScale: visualScale,
                         ),
-                        duration: duration,
-                        visualScale: visualScale,
                       ),
                     ),
                   Padding(
@@ -279,27 +279,6 @@ class _QuickSettingsMediaTileState
   }
 }
 
-ResizeImage? _coverProvider(WidgetRef ref, String url, int pixels) {
-  final uri = Uri.tryParse(url);
-  final ImageProvider image;
-  if (uri?.scheme == 'file') {
-    final String path;
-    try {
-      path = uri!.toFilePath();
-    } on UnsupportedError {
-      return null;
-    }
-    final bytes = ref.watch(notificationStaticImageProvider(path)).value;
-    if (bytes == null) return null;
-    image = MemoryImage(bytes);
-  } else if (uri?.scheme == 'http' || uri?.scheme == 'https') {
-    image = NetworkImage(url);
-  } else {
-    return null;
-  }
-  return ResizeImage(image, width: pixels);
-}
-
 class _MediaTileBackdrop extends StatefulWidget {
   const _MediaTileBackdrop({
     required this.track,
@@ -349,18 +328,6 @@ class _MediaTileBackdropState extends State<_MediaTileBackdrop>
     unawaited(
       _artwork.update(widget.track, widget.reverse, () async {
         if (image == null) return null;
-        // The same JPEG can arrive under a new filename on every metadata
-        // update. Reuse its decoded image even during the slide.
-        final current = _to;
-        if (current != null && current.width == image.width) {
-          final old = current.imageProvider;
-          final next = image.imageProvider;
-          if (old is MemoryImage &&
-              next is MemoryImage &&
-              listEquals(old.bytes, next.bytes)) {
-            return current;
-          }
-        }
         var failed = false;
         await precacheImage(image, context, onError: (_, _) => failed = true);
         return failed ? null : image;

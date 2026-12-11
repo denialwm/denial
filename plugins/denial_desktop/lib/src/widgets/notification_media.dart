@@ -323,3 +323,60 @@ Uint8List? _rgbaPixels(DesktopNotificationImageData image) {
   }
   return output;
 }
+
+/// Keep the same [Image] mounted while a replacement file is being read.
+/// [Image.gaplessPlayback] covers decoding, which starts only after that read.
+class MediaCoverBuilder extends ConsumerStatefulWidget {
+  const MediaCoverBuilder({
+    super.key,
+    required this.url,
+    required this.size,
+    required this.builder,
+  });
+
+  final String url;
+  final double size;
+  final Widget Function(ResizeImage? image) builder;
+
+  @override
+  ConsumerState<MediaCoverBuilder> createState() => _MediaCoverBuilderState();
+}
+
+class _MediaCoverBuilderState extends ConsumerState<MediaCoverBuilder> {
+  ResizeImage? _cover;
+
+  ResizeImage? _resolve(int pixels) {
+    final uri = Uri.tryParse(widget.url);
+    if (uri?.scheme == 'http' || uri?.scheme == 'https') {
+      return ResizeImage(NetworkImage(widget.url), width: pixels);
+    }
+    if (uri == null || uri.scheme != 'file') return null;
+    final String path;
+    try {
+      path = uri.toFilePath();
+    } on UnsupportedError {
+      return null;
+    }
+    final file = ref.watch(notificationStaticImageProvider(path));
+    if (file.isLoading) return _cover;
+    final bytes = file.value;
+    if (bytes == null) return null;
+
+    // Droidloom can publish the same JPEG under several filenames per skip.
+    final previous = _cover?.imageProvider;
+    if (_cover?.width == pixels &&
+        previous is MemoryImage &&
+        listEquals(previous.bytes, bytes)) {
+      return _cover;
+    }
+    return ResizeImage(MemoryImage(bytes), width: pixels);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final pixels = (widget.size * MediaQuery.devicePixelRatioOf(context))
+        .ceil();
+    _cover = _resolve(pixels);
+    return widget.builder(_cover);
+  }
+}

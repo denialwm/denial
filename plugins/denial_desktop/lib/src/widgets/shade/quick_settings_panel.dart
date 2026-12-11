@@ -170,8 +170,14 @@ class QuickSettingsShade extends ConsumerWidget {
                       // above keeps its sliding glyphs out of the tiles'
                       // BackdropGroup frost hash during shade motion.
                       headerAboveChild: page == ShadePage.quickSettings,
-                      header: ShadeHeaderStatusLayer(progress: contents),
+                      // These siblings swap paint order when a swipe settles.
+                      // Keep the pager, its entrance animations and covers.
+                      header: ShadeHeaderStatusLayer(
+                        key: const ValueKey('shade-header'),
+                        progress: contents,
+                      ),
                       child: Focus(
+                        key: const ValueKey('shade-pages'),
                         autofocus: active,
                         canRequestFocus: active,
                         onKeyEvent: (_, event) {
