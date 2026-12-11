@@ -250,26 +250,35 @@ class _MobileMediaCardState extends ConsumerState<MobileMediaCard> {
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
             heading,
-            if (length > Duration.zero) ...[
-              SizedBox(height: visual(MobileNotificationMetrics.copySpacing)),
-              _MediaSeekBar(
-                position: position,
-                length: length,
-                seekable: playback.seekable,
-                onHold: _hold,
-                onRelease: _release,
-                onStep: _seekBy,
-              ),
-              Row(
+            SizedBox(height: visual(MobileNotificationMetrics.copySpacing)),
+            // A new track can arrive before its duration. Keep the controls
+            // below the bar and the scaled time labels while they are hidden.
+            Visibility(
+              visible: length > Duration.zero,
+              maintainState: true,
+              maintainAnimation: true,
+              maintainSize: true,
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
-                  Expanded(child: _MediaTime(position)),
-                  _MediaTime(length),
+                  _MediaSeekBar(
+                    position: position,
+                    length: length,
+                    seekable: playback.seekable,
+                    onHold: _hold,
+                    onRelease: _release,
+                    onStep: _seekBy,
+                  ),
+                  Row(
+                    children: [
+                      Expanded(child: _MediaTime(position)),
+                      _MediaTime(length),
+                    ],
+                  ),
                 ],
               ),
-            ] else
-              SizedBox(
-                height: visual(MobileNotificationMetrics.sectionSpacing),
-              ),
+            ),
             controls,
           ],
         ),
@@ -335,9 +344,11 @@ class _MediaSeekBar extends StatelessWidget {
     final visual = MobileUiMetrics.of(context).visual;
     final colors = context.shellColors;
     final accent = ShellTheme.of(context).accent;
-    final fraction = (position.inMilliseconds / length.inMilliseconds)
-        .clamp(0.0, 1.0)
-        .toDouble();
+    final fraction = length > Duration.zero
+        ? (position.inMicroseconds / length.inMicroseconds)
+              .clamp(0.0, 1.0)
+              .toDouble()
+        : 0.0;
     final track = visual(MobileMediaMetrics.trackHeight);
     final thumb = visual(MobileMediaMetrics.thumb);
     return Semantics(
