@@ -4,7 +4,8 @@ import 'package:denial_desktop/src/state/reference_shell_profile.dart';
 
 import 'dart:async' show StreamSubscription, Timer, unawaited;
 import 'dart:convert' show jsonDecode;
-import 'dart:io' show Directory, File, FileSystemEvent, Platform;
+import 'dart:io'
+    show Directory, File, FileSystemEvent, FileSystemMoveEvent, Platform;
 import 'dart:math' as math;
 import 'dart:ui' as ui;
 import 'dart:ui' show ImageFilter, TileMode;

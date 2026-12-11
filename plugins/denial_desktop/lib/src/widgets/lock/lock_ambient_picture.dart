@@ -34,7 +34,12 @@ class _AmbientPictureFile extends ChangeNotifier {
     final directory = Directory(_directory);
     if (directory.existsSync()) {
       _watch = directory.watch().listen((event) {
-        if (event.path.endsWith('/$_name')) {
+        // A file renamed into place reports its old name as the path.
+        final destination = event is FileSystemMoveEvent
+            ? event.destination
+            : null;
+        if (event.path.endsWith('/$_name') ||
+            (destination?.endsWith('/$_name') ?? false)) {
           unawaited(_load());
         }
       });
@@ -52,6 +57,10 @@ class _AmbientPictureFile extends ChangeNotifier {
       image = (await codec.getNextFrame()).image;
       codec.dispose();
     } on Object {
+      // Half written: the next event brings the rest. Gone: no picture.
+      if (await file.exists()) {
+        return;
+      }
       image = null;
     }
     if (_disposed || generation != _generation) {
