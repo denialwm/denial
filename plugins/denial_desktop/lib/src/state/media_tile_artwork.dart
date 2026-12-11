@@ -1,6 +1,7 @@
 import 'package:denial_sdk/system.dart';
 
-/// Droidloom can publish several artwork files for one MPRIS track.
+/// A presentation key only. Droidloom assigns another MPRIS track ID when
+/// the album arrives after the title and artist. Keep the real ID for seeks.
 typedef MediaTileTrack = (
   String service,
   String id,
@@ -9,12 +10,13 @@ typedef MediaTileTrack = (
 );
 
 MediaTileTrack mediaTileTrack(MprisPlaybackState playback) {
-  final useLabels = playback.trackId.isEmpty;
+  final hasTitle =
+      playback.title.isNotEmpty && playback.title != playback.identity;
   return (
     playback.serviceName,
-    playback.trackId,
-    useLabels ? playback.title : '',
-    useLabels ? playback.artistLabel : '',
+    hasTitle ? '' : playback.trackId,
+    playback.title,
+    playback.artistLabel,
   );
 }
 

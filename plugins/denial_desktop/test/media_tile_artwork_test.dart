@@ -4,31 +4,37 @@ import 'package:denial_desktop/src/state/media_tile_artwork.dart';
 import 'package:denial_sdk/system.dart';
 import 'package:test/test.dart';
 
-MediaTileTrack track(String id, {String title = 'Song', String url = ''}) =>
-    mediaTileTrack(
-      MprisPlaybackState(
-        serviceName: 'player',
-        identity: 'Player',
-        trackId: id,
-        title: title,
-        artists: const ['Artist'],
-        album: '',
-        artUrl: url,
-        length: Duration.zero,
-        position: Duration.zero,
-        observedAt: DateTime(2026),
-        status: MprisPlaybackStatus.playing,
-        canGoNext: true,
-        canGoPrevious: true,
-        canPlay: true,
-        canPause: true,
-      ),
-    );
+MediaTileTrack track(
+  String id, {
+  String? title,
+  String artist = 'Artist',
+  String album = '',
+  String url = '',
+}) => mediaTileTrack(
+  MprisPlaybackState(
+    serviceName: 'player',
+    identity: 'Player',
+    trackId: id,
+    title: title ?? 'Song $id',
+    artists: [artist],
+    album: album,
+    artUrl: url,
+    length: Duration.zero,
+    position: Duration.zero,
+    observedAt: DateTime(2026),
+    status: MprisPlaybackStatus.playing,
+    canGoNext: true,
+    canGoPrevious: true,
+    canPlay: true,
+    canPause: true,
+  ),
+);
 
 void main() {
-  test('track identity ignores artwork and prefers a player track ID', () {
-    expect(track('/1'), track('/1', title: 'Updated', url: 'file:///new.jpg'));
-    expect(track('/1'), isNot(track('/2')));
+  test('track identity follows the title and artist, with an ID fallback', () {
+    expect(track('/1', title: 'Song'), track('/2', title: 'Song'));
+    expect(track('/1', title: 'Player'), isNot(track('/2', title: 'Player')));
+    expect(track('/1'), isNot(track('/1', artist: 'Other')));
     expect(track(''), track('', url: 'file:///new.jpg'));
     expect(track(''), isNot(track('', title: 'Next song')));
   });
@@ -54,6 +60,37 @@ void main() {
       await artwork.update(track('/2'), true, () async => 'two-hd');
       await missing;
       expect(changes, [('one', 'two', -1), ('two', 'two-hd', 0)]);
+    },
+  );
+
+  test(
+    'YouTube Music publishes multiple files and IDs for each skip',
+    () async {
+      Future<void> publish(
+        int id,
+        int file,
+        String song,
+        bool reverse, {
+        String album = '',
+      }) => artwork.update(
+        track('/$id', title: song, album: album, url: 'file:///$file.jpg'),
+        reverse,
+        // Even when every file decodes to a distinct image, only a new
+        // song should slide. Other images may replace the cover in place.
+        () async => 'cover-$file',
+      );
+
+      await publish(14, 21, 'two', false);
+      await publish(14, 22, 'two', false);
+      await publish(15, 23, 'two', false, album: 'Second');
+      await publish(16, 24, 'one', true);
+      await publish(16, 25, 'one', true);
+      await publish(16, 26, 'one', true);
+      await publish(17, 27, 'one', true, album: 'First');
+      expect(changes.where((change) => change.$3 != 0), [
+        ('one', 'cover-21', 1),
+        ('cover-23', 'cover-24', -1),
+      ]);
     },
   );
 
