@@ -87,10 +87,17 @@ class UnlockedAmbientDisplay extends ConsumerWidget {
     final locked = ref.watch(
       referenceShellProvider.select((state) => state.locked),
     );
-    // A locked session shows the always-on picture on its lock screen, and
-    // without a desk the phone always locks before it goes dark.
-    if (locked || ShellPart.of(context) != ShellPart.phone) {
+    // A locked session shows the always-on picture on its lock screen.
+    if (locked) {
       return const SizedBox.shrink();
+    }
+    // Without a desk the phone locks before going dark, so LockScreenLayer
+    // mounts at the power press: keep the depth mask and its ambient halo
+    // warm offstage so they paint on frame 1 of the fade.
+    if (ShellPart.of(context) != ShellPart.phone) {
+      return const Offstage(
+        child: _LockDepthForeground(spread: _ambientHaloSpread, warmOnly: true),
+      );
     }
     return const LockScreenLayer(
       unlockProgress: kAlwaysDismissedAnimation,
@@ -195,6 +202,9 @@ class _LockScreenLayerState extends ConsumerState<LockScreenLayer>
   }
 
   void _revealStatusChanged(AnimationStatus status) {
+    if (!widget.ambientOnly) {
+      return;
+    }
     final revealed = status != AnimationStatus.dismissed;
     if (revealed != _revealed) {
       setState(() => _revealed = revealed);
@@ -236,6 +246,12 @@ class _LockScreenLayerState extends ConsumerState<LockScreenLayer>
       _reveal.value = 0.0;
     }
     fade.animateTo(1.0, curve: Curves.easeInOutCubic).then((_) async {
+      // If the depth mask cache was still warming (such as on the first lock
+      // after a wallpaper change), wait briefly so the panel does not latch
+      // the always-on frame without the subject focus.
+      if (_look == _AmbientLook.picture) {
+        await _LockDepthMaskCache.waitPending();
+      }
       // The last fade frame is drawn at the end of this one and handed to
       // the display by the next.
       await SchedulerBinding.instance.endOfFrame;
