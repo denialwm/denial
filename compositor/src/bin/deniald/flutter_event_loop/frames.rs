@@ -1103,7 +1103,11 @@ fn request_refresh_rates(
             .iter()
             .find(|(id, _)| *id == output)
             .map(|(_, rate)| *rate);
-        let hold = held.filter(|_| crate::output_policy::is_internal_panel(&scanout.output.name));
+        // The always-on picture's rate wins while it shows: it is the
+        // panel's own.
+        let hold = events.ambient_display.refresh_hold(output).or_else(|| {
+            held.filter(|_| crate::output_policy::is_internal_panel(&scanout.output.name))
+        });
         if scheduler.request_refresh(output, vote, hold) {
             info!(
                 output = scanout.output.name,

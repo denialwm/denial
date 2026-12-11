@@ -97,6 +97,13 @@ struct Profile {
     output: String,
     switch: PathBuf,
     brightness: u32,
+    /// The refresh rate the output takes while it shows the always-on
+    /// picture, in Hz: a panel that scans its always-on picture at a rate of
+    /// its own (such as the RM692H5's idle mode at 60 Hz) and tears or
+    /// flickers when the host's mode runs another. A rate the output cannot
+    /// switch to without a modeset is not taken. Unset: the user's rate.
+    #[serde(default)]
+    refresh: Option<u32>,
     /// Older profiles held the finished picture this long before the output
     /// turned off; it is read and no longer waited for.
     #[serde(default, rename = "settle_ms")]
@@ -317,6 +324,8 @@ pub(super) struct AmbientDisplay {
     /// Pictures the shell asked to show (REDRAW) and has not yet said are
     /// drawn (READY, one for each).
     undrawn: u32,
+    /// The profile's refresh rate in mHz, read at the blank.
+    rate: Option<u32>,
 }
 
 impl AmbientDisplay {
@@ -400,6 +409,12 @@ impl AmbientDisplay {
                 .as_ref()
                 .is_some_and(|pending| pending.output == output && pending.on)
             || self.released == Some(output)
+    }
+
+    /// The refresh rate `output` holds while it shows the always-on picture,
+    /// in mHz (`refresh.hold` in `output_scheduler::refresh_switch`).
+    pub(super) fn refresh_hold(&self, output: OutputId) -> Option<u32> {
+        self.rate.filter(|_| self.entered.contains(&output))
     }
 
     pub(super) fn refresh_under_way(&self) -> bool {
@@ -670,6 +685,11 @@ pub(super) fn hold_power_off(
     events.ambient_display.held = Some((output, now + FADE_LIMIT));
     events.ambient_display.entered.insert(output);
     events.ambient_display.look = look;
+    events.ambient_display.rate = events
+        .ambient_display
+        .profile()
+        .and_then(|profile| profile.refresh)
+        .map(|hz| hz.saturating_mul(1_000));
     send(runtime, look.command());
     fade_backlight(events, true);
     info!(?look, "always-on display: waiting for the shell's picture");

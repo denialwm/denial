@@ -12,6 +12,9 @@
 //! A hold (`refresh.hold` on the control socket, for a built-in panel) wins
 //! over both while the output has its exact rate: a stylus that syncs only
 //! at one rate gets it for as long as it is in use.
+//! The always-on display holds the same way while it shows its picture,
+//! with the rate its profile names (`ambient_display`), ahead of a
+//! control-socket hold.
 //!
 //! `DENIAL_REFRESH_FLOOR` (Hz) keeps content from taking a rate below it:
 //! 30 Hz content then gets a whole multiple at or above the floor. A hold
