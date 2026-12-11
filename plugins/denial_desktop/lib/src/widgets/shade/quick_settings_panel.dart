@@ -1628,7 +1628,7 @@ class _BrightnessRangeBar extends ConsumerWidget {
     );
     final controller = ref.read(displayBrightnessProvider.notifier);
     return LiquidRangeBar(
-      iconScale: ShadeReferenceGeometry.inverseScaleOf(context),
+      iconScale: ShadeReferenceGeometry.tileIconScaleOf(context),
       icon: Icons.brightness_6_rounded,
       value: brightness,
       trackColor: context.shellColors.brightnessTrack,
@@ -1657,7 +1657,7 @@ class _VolumeRangeBar extends ConsumerWidget {
     );
     final controller = ref.read(quickSettingsProvider.notifier);
     return LiquidRangeBar(
-      iconScale: ShadeReferenceGeometry.inverseScaleOf(context),
+      iconScale: ShadeReferenceGeometry.tileIconScaleOf(context),
       icon: Icons.volume_up_rounded,
       value: volume,
       trackColor: context.shellColors.volumeTrack,
@@ -1684,7 +1684,7 @@ class _SaturationRangeBar extends ConsumerWidget {
     final grade = ref.watch(desktopSaturationProvider);
     final controller = ref.read(desktopSaturationProvider.notifier);
     return LiquidRangeBar(
-      iconScale: ShadeReferenceGeometry.inverseScaleOf(context),
+      iconScale: ShadeReferenceGeometry.tileIconScaleOf(context),
       icon: Icons.invert_colors_rounded,
       value: grade == null ? null : saturationBarValue(grade),
       trackColor: context.shellColors.brightnessTrack,

@@ -122,7 +122,6 @@ class _MobileMediaCardState extends ConsumerState<MobileMediaCard> {
 
   @override
   Widget build(BuildContext context) {
-    final theme = ShellTheme.of(context);
     final colors = context.shellColors;
     final metrics = MobileUiMetrics.of(context);
     final visual = metrics.visual;
@@ -144,7 +143,7 @@ class _MobileMediaCardState extends ConsumerState<MobileMediaCard> {
     final position = held != null
         ? length * held
         : playback.positionAt(DateTime.now());
-    final radius = BorderRadius.circular(visual(theme.panelRadius));
+    final radius = MobileUiMetrics.notificationCorners(context);
 
     final heading = Row(
       crossAxisAlignment: CrossAxisAlignment.center,

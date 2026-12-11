@@ -11,6 +11,7 @@ import 'package:denial_flutter_sdk/shell_theme.dart';
 
 import '../liquid/liquid.dart';
 import '../liquid/water_reveal.dart' show LiquidRevealScope;
+import 'shade_reference_geometry.dart';
 
 /// The shade's vertical brightness and volume slider, filled with liquid
 /// as the volume indicator is (`docs/LIQUID_MOTION.md`).
@@ -174,7 +175,7 @@ class _LiquidRangeBarState extends State<LiquidRangeBar>
     final bar = LayoutBuilder(
       builder: (context, constraints) {
         final height = constraints.maxHeight;
-        final radius = theme.scaledRadius(20);
+        final radius = theme.scaledRadius(ShadeReferenceGeometry.cardRadius);
         return Listener(
           onPointerSignal: _handlePointerSignal,
           // A short slop: the bar answers almost at once, and the travel
@@ -550,7 +551,10 @@ class _LiquidBarPainter extends CustomPainter {
     // and in the fill's ink where the liquid covers them.
     final grabbed = motion.grabbed.clamp(0.0, 1.0);
     final glyph = String.fromCharCode(icon.codePoint);
-    final iconCentre = Offset(size.width / 2, size.height - 10 - 12);
+    final iconCentre = Offset(
+      size.width / 2,
+      size.height - math.max(22.0, 5 + iconSize / 2),
+    );
     final number = '${(level * 100).round()}';
     final numberCentre = Offset(size.width / 2, 22);
     for (final onFill in [false, true]) {

@@ -465,7 +465,9 @@ class _QuickSettingsTilesState extends ConsumerState<QuickSettingsTiles>
                         decoration: BoxDecoration(
                           color: theme.accent.withValues(alpha: 0.12),
                           borderRadius: BorderRadius.circular(
-                            theme.scaledRadius(20),
+                            theme.scaledRadius(
+                              ShadeReferenceGeometry.cardRadius,
+                            ),
                           ),
                           border: Border.all(
                             color: theme.accent.withValues(alpha: 0.45),
@@ -632,7 +634,7 @@ class _QuickTileState extends State<QuickTile>
       foreground: accent.onPrimary,
       secondary: accent.onPrimary.withValues(alpha: 0.78),
     );
-    final radius = theme.scaledRadius(20);
+    final radius = theme.scaledRadius(ShadeReferenceGeometry.cardRadius);
 
     return Semantics(
       button: true,
@@ -682,7 +684,7 @@ class _QuickTileState extends State<QuickTile>
   }
 
   Widget _buildWide(_TileInk off, _TileInk on, double radius) {
-    final visualScale = ShadeReferenceGeometry.inverseScaleOf(context);
+    final visualScale = ShadeReferenceGeometry.tileIconScaleOf(context);
     return _animatedSurface(
       radius: radius,
       content: (ink) => Padding(
@@ -757,7 +759,7 @@ class _QuickTileState extends State<QuickTile>
   }
 
   Widget _buildSmall(_TileInk off, _TileInk on, double radius) {
-    final visualScale = ShadeReferenceGeometry.inverseScaleOf(context);
+    final visualScale = ShadeReferenceGeometry.tileIconScaleOf(context);
     return LayoutBuilder(
       builder: (context, constraints) {
         // Fill the column so the tile's edges line up with the capsules and
@@ -1286,7 +1288,7 @@ class _TileDetailsButtonState extends State<_TileDetailsButton> {
               dimension: 24,
               child: Icon(
                 Icons.chevron_right_rounded,
-                size: 17 * ShadeReferenceGeometry.inverseScaleOf(context),
+                size: 17 * ShadeReferenceGeometry.tileIconScaleOf(context),
                 color: widget.foreground,
               ),
             ),

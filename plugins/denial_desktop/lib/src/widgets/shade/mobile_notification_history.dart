@@ -427,9 +427,7 @@ class _HistoryMedia extends ConsumerWidget {
     }
     final padding = MediaQuery.viewPaddingOf(context);
     final metrics = MobileUiMetrics.of(context);
-    final radius = BorderRadius.circular(
-      metrics.visual(ShellTheme.of(context).panelRadius),
-    );
+    final radius = MobileUiMetrics.notificationCorners(context);
     return Padding(
       padding: EdgeInsets.fromLTRB(
         padding.left + metrics.visual(MobileNotificationCard.horizontalMargin),
@@ -521,9 +519,7 @@ class _HistoryNotification extends StatelessWidget {
             onDefaultAction: onOpen,
             onAction: onAction,
             surfaceBuilder: (context, card) {
-              final radius = BorderRadius.circular(
-                metrics.visual(ShellTheme.of(context).panelRadius),
-              );
+              final radius = MobileUiMetrics.notificationCorners(context);
               return NotificationShadeSurface(
                 borderRadius: radius,
                 child: ShadeBackdropRegion(borderRadius: radius, child: card),

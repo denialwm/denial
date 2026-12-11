@@ -1,3 +1,4 @@
+import 'package:denial_flutter_sdk/shell_theme.dart';
 import 'package:flutter/widgets.dart';
 
 import 'shade/shade_reference_geometry.dart';
@@ -6,7 +7,7 @@ import 'shade/shade_reference_geometry.dart';
 ///
 /// The ColorOS shade lays out against a fixed reference viewport and scales
 /// that viewport to the device. Text is already counter-scaled by its
-/// [MediaQuery]. Mobile artwork, insets, controls, and radii must use
+/// [MediaQuery]. Mobile artwork, insets, and controls use
 /// [visual] for the same reason or their apparent size changes between a
 /// heads-up notification and the notification shade.
 final class MobileUiMetrics {
@@ -22,6 +23,17 @@ final class MobileUiMetrics {
   final double _visualScale;
 
   double visual(double dimension) => dimension * _visualScale;
+
+  /// Standalone notifications keep the panel shape. Inside the shade the
+  /// card, its glass and the list's clipping path follow the quick tiles.
+  static BorderRadius notificationCorners(BuildContext context) {
+    final theme = ShellTheme.of(context);
+    final shade = context
+        .dependOnInheritedWidgetOfExactType<ShadeReferenceGeometry>();
+    return shade == null
+        ? BorderRadius.circular(theme.panelRadius)
+        : theme.borderRadius(ShadeReferenceGeometry.cardRadius);
+  }
 
   /// Which way a notification swipes away. A tablet keeps it toward the
   /// start edge: its landscape shade has the controls column at the end,

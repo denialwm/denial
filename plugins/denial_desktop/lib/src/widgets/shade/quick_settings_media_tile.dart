@@ -71,7 +71,7 @@ class _QuickSettingsMediaTileState
     final colors = context.shellColors;
     final l10n = context.l10n;
     final glass = theme.transparencyMode == ShellTransparencyMode.glass;
-    final radius = theme.scaledRadius(20);
+    final radius = theme.scaledRadius(ShadeReferenceGeometry.cardRadius);
     final visualScale = ShadeReferenceGeometry.inverseScaleOf(context);
     final duration = MediaQuery.disableAnimationsOf(context)
         ? Duration.zero
@@ -202,7 +202,7 @@ class _QuickSettingsMediaTileState
                                       children: [
                                         Icon(
                                           Icons.music_note_rounded,
-                                          size: 20 * visualScale,
+                                          size: 25 * visualScale,
                                           color: colors.textTertiary.withValues(
                                             alpha: 0.55,
                                           ),
@@ -229,40 +229,47 @@ class _QuickSettingsMediaTileState
                           ),
                         ),
                         Row(
-                          mainAxisAlignment: MainAxisAlignment.spaceBetween,
                           children: [
-                            _MediaTransportButton(
-                              label: l10n.mediaPrevious,
-                              icon: Icons.skip_previous_rounded,
-                              enabled: prevEnabled,
-                              overArtwork: hasMedia,
-                              visualScale: visualScale,
-                              onTap: prevEnabled
-                                  ? () => _previous(service)
-                                  : null,
+                            Expanded(
+                              child: _MediaTransportButton(
+                                label: l10n.mediaPrevious,
+                                icon: Icons.skip_previous_rounded,
+                                enabled: prevEnabled,
+                                overArtwork: hasMedia,
+                                visualScale: visualScale,
+                                onTap: prevEnabled
+                                    ? () => _previous(service)
+                                    : null,
+                              ),
                             ),
-                            _MediaTransportButton(
-                              label: playback.playing
-                                  ? l10n.mediaPause
-                                  : l10n.mediaPlay,
-                              icon: playback.playing
-                                  ? Icons.pause_rounded
-                                  : Icons.play_arrow_rounded,
-                              enabled: playEnabled,
-                              overArtwork: hasMedia,
-                              prominent: true,
-                              visualScale: visualScale,
-                              onTap: playEnabled
-                                  ? () => _playPause(service)
-                                  : null,
+                            Expanded(
+                              child: _MediaTransportButton(
+                                label: playback.playing
+                                    ? l10n.mediaPause
+                                    : l10n.mediaPlay,
+                                icon: playback.playing
+                                    ? Icons.pause_rounded
+                                    : Icons.play_arrow_rounded,
+                                enabled: playEnabled,
+                                overArtwork: hasMedia,
+                                prominent: true,
+                                visualScale: visualScale,
+                                onTap: playEnabled
+                                    ? () => _playPause(service)
+                                    : null,
+                              ),
                             ),
-                            _MediaTransportButton(
-                              label: l10n.mediaNext,
-                              icon: Icons.skip_next_rounded,
-                              enabled: nextEnabled,
-                              overArtwork: hasMedia,
-                              visualScale: visualScale,
-                              onTap: nextEnabled ? () => _next(service) : null,
+                            Expanded(
+                              child: _MediaTransportButton(
+                                label: l10n.mediaNext,
+                                icon: Icons.skip_next_rounded,
+                                enabled: nextEnabled,
+                                overArtwork: hasMedia,
+                                visualScale: visualScale,
+                                onTap: nextEnabled
+                                    ? () => _next(service)
+                                    : null,
+                              ),
                             ),
                           ],
                         ),
@@ -448,8 +455,7 @@ class _MediaTransportButtonState extends State<_MediaTransportButton> {
   @override
   Widget build(BuildContext context) {
     final colors = context.shellColors;
-    final size = widget.prominent ? 34.0 : 28.0;
-    final iconSize = (widget.prominent ? 21.0 : 19.0) * widget.visualScale;
+    final iconSize = (widget.prominent ? 36.0 : 30.0) * widget.visualScale;
 
     final Color iconColor;
     if (!widget.enabled) {
@@ -460,31 +466,6 @@ class _MediaTransportButtonState extends State<_MediaTransportButton> {
       iconColor = const Color(0xFFFFFFFF);
     } else {
       iconColor = colors.panelText;
-    }
-
-    final Color? fillColor;
-    final Border? border;
-    if (widget.prominent) {
-      if (widget.enabled && widget.overArtwork) {
-        fillColor = const Color(0x38FFFFFF);
-        border = Border.all(color: const Color(0x4AFFFFFF), width: 1);
-      } else if (widget.enabled) {
-        fillColor = ShellTheme.of(context).accent;
-        border = null;
-      } else {
-        fillColor = widget.overArtwork
-            ? const Color(0x18FFFFFF)
-            : colors.panelText.withValues(alpha: 0.08);
-        border = Border.all(
-          color: widget.overArtwork
-              ? const Color(0x24FFFFFF)
-              : colors.hairlineSoft.withValues(alpha: 0.5),
-          width: 1,
-        );
-      }
-    } else {
-      fillColor = null;
-      border = null;
     }
 
     return Semantics(
@@ -507,15 +488,11 @@ class _MediaTransportButtonState extends State<_MediaTransportButton> {
           scale: _pressed ? 0.88 : 1.0,
           duration: const Duration(milliseconds: 110),
           curve: Curves.easeOutCubic,
-          child: SizedBox.square(
-            dimension: size,
-            child: DecoratedBox(
-              decoration: BoxDecoration(
-                color: fillColor,
-                shape: BoxShape.circle,
-                border: border,
-              ),
-              child: Center(
+          child: SizedBox(
+            height: 40,
+            child: Center(
+              child: FittedBox(
+                fit: BoxFit.scaleDown,
                 child: Icon(widget.icon, color: iconColor, size: iconSize),
               ),
             ),

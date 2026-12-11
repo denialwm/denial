@@ -32,6 +32,10 @@ class ShadeReferenceGeometry extends InheritedWidget {
 
   final double scale;
 
+  /// Both pages use the same corners in reference units, before the
+  /// viewport scales the grid and notification cards together.
+  static const double cardRadius = 20;
+
   static double scaleOf(BuildContext context) =>
       context
           .dependOnInheritedWidgetOfExactType<ShadeReferenceGeometry>()
@@ -39,6 +43,9 @@ class ShadeReferenceGeometry extends InheritedWidget {
       1;
 
   static double inverseScaleOf(BuildContext context) => 1 / scaleOf(context);
+
+  static double tileIconScaleOf(BuildContext context) =>
+      1.25 * inverseScaleOf(context);
 
   @override
   bool updateShouldNotify(ShadeReferenceGeometry oldWidget) =>
