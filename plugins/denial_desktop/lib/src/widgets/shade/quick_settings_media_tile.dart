@@ -9,6 +9,7 @@ import 'package:flutter/material.dart' show Icons;
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../state/media_tile_artwork.dart';
 import '../notification_media.dart' show notificationStaticImageProvider;
 import 'shade_reference_geometry.dart';
 
@@ -31,15 +32,12 @@ class _QuickSettingsMediaTileState
     extends ConsumerState<QuickSettingsMediaTile> {
   static const Duration _trackTransition = Duration(milliseconds: 380);
 
-  /// Slide direction for incoming track artwork: `1` slides old out left and
-  /// new in from right (next / natural advance); `-1` slides the reverse.
-  int _slideDirection = 1;
-  String _lastTrackKey = '';
+  MediaTileTrack? _lastTrack;
+  bool _reverse = false;
   bool _pendingReverse = false;
 
   void _previous(MediaPlayerService service) {
     _pendingReverse = true;
-    _slideDirection = -1;
     unawaited(service.previous());
   }
 
@@ -49,7 +47,6 @@ class _QuickSettingsMediaTileState
 
   void _next(MediaPlayerService service) {
     _pendingReverse = false;
-    _slideDirection = 1;
     unawaited(service.next());
   }
 
@@ -63,18 +60,12 @@ class _QuickSettingsMediaTileState
         MprisPlaybackState.unavailable();
     final service = ref.read(mediaPlayerServiceProvider);
     final hasMedia = playback.available;
-    final trackKey = hasMedia
-        ? '${playback.serviceName}|${playback.trackId}|${playback.title}|${playback.artUrl}'
-        : 'silence';
-    if (_lastTrackKey.isNotEmpty && trackKey != _lastTrackKey) {
-      if (_pendingReverse) {
-        _slideDirection = -1;
-        _pendingReverse = false;
-      } else {
-        _slideDirection = 1;
-      }
+    final track = mediaTileTrack(playback);
+    if (track != _lastTrack) {
+      _reverse = _pendingReverse;
+      _pendingReverse = false;
+      _lastTrack = track;
     }
-    _lastTrackKey = trackKey;
 
     final theme = ShellTheme.of(context);
     final colors = context.shellColors;
@@ -85,7 +76,6 @@ class _QuickSettingsMediaTileState
     final duration = MediaQuery.disableAnimationsOf(context)
         ? Duration.zero
         : _trackTransition;
-    final direction = _slideDirection.toDouble();
 
     final title = playback.title.isNotEmpty
         ? playback.title
@@ -126,61 +116,20 @@ class _QuickSettingsMediaTileState
               child: Stack(
                 fit: StackFit.expand,
                 children: [
-                  Positioned.fill(
-                    child: ClipRect(
-                      child: AnimatedSwitcher(
+                  if (hasMedia)
+                    ClipRect(
+                      child: _MediaTileBackdrop(
+                        track: track,
+                        reverse: _reverse,
+                        image: _coverProvider(
+                          ref,
+                          playback.artUrl,
+                          (180 * MediaQuery.devicePixelRatioOf(context)).ceil(),
+                        ),
                         duration: duration,
-                        layoutBuilder: (currentChild, previousChildren) =>
-                            Stack(
-                              fit: StackFit.expand,
-                              children: [...previousChildren, ?currentChild],
-                            ),
-                        transitionBuilder: (child, animation) {
-                          final incoming =
-                              child.key == ValueKey<String>(trackKey);
-                          final curved = CurvedAnimation(
-                            parent: animation,
-                            curve: Curves.easeOutCubic,
-                            reverseCurve: Curves.easeInOutCubic,
-                          );
-                          final offset = incoming
-                              ? Tween<Offset>(
-                                  begin: Offset(direction, 0),
-                                  end: Offset.zero,
-                                ).animate(curved)
-                              : Tween<Offset>(
-                                  begin: Offset(-direction, 0),
-                                  end: Offset.zero,
-                                ).animate(curved);
-                          final opacity = incoming
-                              ? Tween<double>(
-                                  begin: 0.35,
-                                  end: 1.0,
-                                ).animate(curved)
-                              : Tween<double>(
-                                  begin: 0.25,
-                                  end: 1.0,
-                                ).animate(curved);
-                          return SlideTransition(
-                            position: offset,
-                            child: FadeTransition(
-                              opacity: opacity,
-                              child: child,
-                            ),
-                          );
-                        },
-                        child: hasMedia
-                            ? _MediaTileBackdrop(
-                                key: ValueKey<String>(trackKey),
-                                artUrl: playback.artUrl,
-                                visualScale: visualScale,
-                              )
-                            : const SizedBox.expand(
-                                key: ValueKey<String>('silence'),
-                              ),
+                        visualScale: visualScale,
                       ),
                     ),
-                  ),
                   Padding(
                     padding: const EdgeInsets.fromLTRB(12, 11, 12, 10),
                     child: Column(
@@ -193,7 +142,7 @@ class _QuickSettingsMediaTileState
                             switchOutCurve: Curves.easeInCubic,
                             child: hasMedia
                                 ? Align(
-                                    key: ValueKey<String>('meta-$trackKey'),
+                                    key: ValueKey(track),
                                     alignment: Alignment.topLeft,
                                     child: Column(
                                       mainAxisSize: MainAxisSize.min,
@@ -329,18 +278,107 @@ class _QuickSettingsMediaTileState
   }
 }
 
-class _MediaTileBackdrop extends ConsumerWidget {
+ImageProvider? _coverProvider(WidgetRef ref, String url, int pixels) {
+  final uri = Uri.tryParse(url);
+  final ImageProvider image;
+  if (uri?.scheme == 'file') {
+    final String path;
+    try {
+      path = uri!.toFilePath();
+    } on UnsupportedError {
+      return null;
+    }
+    final bytes = ref.watch(notificationStaticImageProvider(path)).value;
+    if (bytes == null) return null;
+    image = MemoryImage(bytes);
+  } else if (uri?.scheme == 'http' || uri?.scheme == 'https') {
+    image = NetworkImage(url);
+  } else {
+    return null;
+  }
+  return ResizeImage.resizeIfNeeded(pixels, null, image);
+}
+
+class _MediaTileBackdrop extends StatefulWidget {
   const _MediaTileBackdrop({
-    super.key,
-    required this.artUrl,
+    required this.track,
+    required this.reverse,
+    required this.image,
+    required this.duration,
     required this.visualScale,
   });
 
-  final String artUrl;
+  final MediaTileTrack track;
+  final bool reverse;
+  final ImageProvider? image;
+  final Duration duration;
   final double visualScale;
 
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
+  State<_MediaTileBackdrop> createState() => _MediaTileBackdropState();
+}
+
+class _MediaTileBackdropState extends State<_MediaTileBackdrop>
+    with SingleTickerProviderStateMixin {
+  late final _artwork = MediaTileArtwork<ImageProvider>(_show);
+  late final _controller = AnimationController(vsync: this, value: 1);
+  late final _progress = _controller.drive(
+    CurveTween(curve: Curves.easeOutCubic),
+  );
+  ImageProvider? _from;
+  ImageProvider? _to;
+  int _direction = 0;
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _update();
+  }
+
+  @override
+  void didUpdateWidget(_MediaTileBackdrop oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.track != widget.track || oldWidget.image != widget.image) {
+      _update();
+    }
+  }
+
+  void _update() {
+    final image = widget.image;
+    unawaited(
+      _artwork.update(widget.track, widget.reverse, () async {
+        if (image == null) return null;
+        var failed = false;
+        await precacheImage(image, context, onError: (_, _) => failed = true);
+        return failed ? null : image;
+      }),
+    );
+  }
+
+  Future<void> _show(
+    ImageProvider? from,
+    ImageProvider? to,
+    int direction,
+  ) async {
+    setState(() {
+      _from = from;
+      _to = to;
+      _direction = direction;
+    });
+    _controller.duration = widget.duration;
+    await _controller.forward(from: 0);
+    setState(() => _from = null);
+  }
+
+  @override
+  void dispose() {
+    _artwork.dispose();
+    _controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
     final accent = ShellTheme.of(context).accent;
     final fallback = DecoratedBox(
       decoration: BoxDecoration(
@@ -354,49 +392,42 @@ class _MediaTileBackdrop extends ConsumerWidget {
         child: Icon(
           Icons.music_note_rounded,
           color: const Color(0x40FFFFFF),
-          size: 42 * visualScale,
+          size: 42 * widget.visualScale,
         ),
       ),
     );
 
-    final pixels = (180 * MediaQuery.devicePixelRatioOf(context)).ceil();
-    final uri = Uri.tryParse(artUrl);
-    Widget art = fallback;
-    if (uri?.scheme == 'file') {
-      String? path;
-      try {
-        path = uri!.toFilePath();
-      } on UnsupportedError {
-        path = null;
-      }
-      final bytes = path == null
-          ? null
-          : ref.watch(notificationStaticImageProvider(path)).value;
-      if (bytes != null) {
-        art = Image.memory(
-          bytes,
-          fit: BoxFit.cover,
-          filterQuality: FilterQuality.medium,
-          cacheWidth: pixels,
-          gaplessPlayback: true,
-          errorBuilder: (_, _, _) => fallback,
-        );
-      }
-    } else if (uri?.scheme == 'http' || uri?.scheme == 'https') {
-      art = Image.network(
-        artUrl,
-        fit: BoxFit.cover,
-        filterQuality: FilterQuality.medium,
-        cacheWidth: pixels,
-        gaplessPlayback: true,
-        errorBuilder: (_, _, _) => fallback,
-      );
-    }
+    Widget cover(ImageProvider? image) => image == null
+        ? fallback
+        : Image(
+            image: image,
+            fit: BoxFit.cover,
+            filterQuality: FilterQuality.medium,
+            errorBuilder: (_, _, _) => fallback,
+          );
 
+    // Drive both edges with the same curve. A refreshed image for the
+    // displayed song fades in place without replaying the transport action.
+    final offset = Offset(_direction.toDouble(), 0);
     return Stack(
       fit: StackFit.expand,
       children: [
-        art,
+        if (!_controller.isCompleted)
+          SlideTransition(
+            key: ValueKey(_from),
+            position: Tween(
+              begin: Offset.zero,
+              end: -offset,
+            ).animate(_progress),
+            child: cover(_from),
+          ),
+        SlideTransition(
+          key: ValueKey(_to),
+          position: Tween(begin: offset, end: Offset.zero).animate(_progress),
+          child: _direction == 0
+              ? FadeTransition(opacity: _progress, child: cover(_to))
+              : cover(_to),
+        ),
         const DecoratedBox(
           decoration: BoxDecoration(
             gradient: LinearGradient(
