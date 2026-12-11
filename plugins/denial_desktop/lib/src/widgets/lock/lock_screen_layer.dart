@@ -411,6 +411,7 @@ class _LockScreenLayerState extends ConsumerState<LockScreenLayer>
                                 window: ambientSurface,
                               ),
                               fade: _picture.fade,
+                              corner: _picture.corner,
                               widthShare: _picture.width,
                               brightness: _picture.brightness,
                             )
@@ -425,6 +426,7 @@ class _LockScreenLayerState extends ConsumerState<LockScreenLayer>
                                 filterQuality: FilterQuality.none,
                               ),
                               fade: _picture.fade,
+                              corner: _picture.corner,
                               widthShare: _picture.width,
                               brightness: _picture.brightness,
                             ),

@@ -6,16 +6,18 @@ part of 'lock_screen_layer.dart';
 ///
 /// While the file exists the always-on look is the clock on black, with the
 /// picture above it, scaled by the largest whole number that keeps it within
-/// a share of the screen's width, nearest neighbour, its edge faded into the
-/// black, moving with the burn-in shift. Writing a new file (to a temporary
+/// a share of the screen's width, nearest neighbour, cut to a squircle whose
+/// edge fades into the black, moving with the burn-in shift. Writing a new file (to a temporary
 /// name, then renaming it over this one) shows it at once on a dark screen:
 /// deniald lights the output for that one frame instead of waiting for the
 /// next minute.
 ///
-/// `ambient-picture.json` beside it, if there, tunes the look:
-/// `{"fade": 0.08, "width": 0.6, "brightness": 0.8}`: the faded share of
-/// the radius, the largest share of the screen's width, and how much of the
-/// picture's light reaches the screen. Edits apply at once too.
+/// `ambient-picture.json` beside it, if there, tunes the look, for an app's
+/// picture too: `{"fade": 0.1, "corner": 0.5, "width": 0.6,
+/// "brightness": 0.8}`: the faded share of half the side, the squircle's
+/// corner as a share of half the side (1 is nearly a circle), the largest
+/// share of the screen's width, and how much of the picture's light reaches
+/// the screen. Edits apply at once too.
 class _AmbientPictureFile extends ChangeNotifier {
   _AmbientPictureFile() {
     _start();
@@ -27,9 +29,13 @@ class _AmbientPictureFile extends ChangeNotifier {
   ui.Image? get image => _image;
   ui.Image? _image;
 
-  /// The outer share of the radius that fades into black.
+  /// The outer share of half the side that fades into black.
   double get fade => _fade;
-  double _fade = 0.08;
+  double _fade = 0.1;
+
+  /// The squircle's corner radius, as a share of half the side.
+  double get corner => _corner;
+  double _corner = 0.5;
 
   /// At most this share of the screen's width.
   double get width => _width;
@@ -72,7 +78,8 @@ class _AmbientPictureFile extends ChangeNotifier {
   }
 
   Future<void> _loadTuning() async {
-    double fade = 0.08;
+    double fade = 0.1;
+    double corner = 0.5;
     double width = 0.6;
     double brightness = 0.8;
     try {
@@ -81,6 +88,10 @@ class _AmbientPictureFile extends ChangeNotifier {
       );
       if (values is Map<String, Object?>) {
         fade = ((values['fade'] as num?)?.toDouble() ?? fade).clamp(0.0, 1.0);
+        corner = ((values['corner'] as num?)?.toDouble() ?? corner).clamp(
+          0.0,
+          1.0,
+        );
         width = ((values['width'] as num?)?.toDouble() ?? width).clamp(
           0.1,
           1.0,
@@ -92,10 +103,14 @@ class _AmbientPictureFile extends ChangeNotifier {
       // No file, or half written: the defaults, or the next event.
     }
     if (_disposed ||
-        (fade == _fade && width == _width && brightness == _brightness)) {
+        (fade == _fade &&
+            corner == _corner &&
+            width == _width &&
+            brightness == _brightness)) {
       return;
     }
     _fade = fade;
+    _corner = corner;
     _width = width;
     _brightness = brightness;
     notifyListeners();
@@ -146,6 +161,7 @@ class _AmbientPicture extends StatelessWidget {
     required this.size,
     required this.picture,
     required this.fade,
+    required this.corner,
     required this.widthShare,
     required this.brightness,
   });
@@ -156,6 +172,7 @@ class _AmbientPicture extends StatelessWidget {
   /// Paints the picture over the box it is given, nearest neighbour.
   final Widget picture;
   final double fade;
+  final double corner;
   final double widthShare;
   final double brightness;
 
@@ -171,22 +188,25 @@ class _AmbientPicture extends StatelessWidget {
         final scale = math.max(1, (width / size.width).floor());
         return Center(
           child: BurnInShift(
-            // One mask does both the edge and the dimming: over black,
-            // less alpha is less light.
-            child: ShaderMask(
-              blendMode: BlendMode.dstIn,
-              shaderCallback: (bounds) => RadialGradient(
-                colors: [
-                  Color.from(alpha: brightness, red: 1, green: 1, blue: 1),
-                  Color.from(alpha: brightness, red: 1, green: 1, blue: 1),
-                  const Color(0x00FFFFFF),
+            child: SizedBox(
+              width: size.width * scale / ratio,
+              height: size.height * scale / ratio,
+              // The edge and the dimming are black painted over the
+              // picture, not a mask: an app's surface is drawn apart from
+              // the shell's layers, and no mask reaches it. Over black the
+              // two look the same.
+              child: Stack(
+                fit: StackFit.expand,
+                children: [
+                  picture,
+                  CustomPaint(
+                    painter: _AmbientEdgePainter(
+                      fade: fade,
+                      corner: corner,
+                      brightness: brightness,
+                    ),
+                  ),
                 ],
-                stops: [0.0, 1.0 - fade, 1.0],
-              ).createShader(bounds),
-              child: SizedBox(
-                width: size.width * scale / ratio,
-                height: size.height * scale / ratio,
-                child: picture,
               ),
             ),
           ),
@@ -194,4 +214,45 @@ class _AmbientPicture extends StatelessWidget {
       },
     );
   }
+}
+
+/// Black over the picture: all of it outside a squircle, whose edge fades
+/// in over `fade` of half the side, and `1 - brightness` of it inside.
+class _AmbientEdgePainter extends CustomPainter {
+  const _AmbientEdgePainter({
+    required this.fade,
+    required this.corner,
+    required this.brightness,
+  });
+
+  final double fade;
+  final double corner;
+  final double brightness;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final bounds = Offset.zero & size;
+    final band = size.shortestSide / 2 * fade;
+    canvas.saveLayer(bounds, Paint());
+    canvas.drawRect(bounds, Paint()..color = const Color(0xFF000000));
+    // A blurred edge spans three sigmas either side of the shape's: set in
+    // by half the band, it is clear a band in and fully black at the box.
+    final shape = bounds.deflate(band / 2);
+    final radius = shape.shortestSide / 2 * corner;
+    final hole = Paint()
+      ..blendMode = BlendMode.dstOut
+      ..color = Color.from(alpha: brightness, red: 0, green: 0, blue: 0);
+    if (band > 0) {
+      hole.maskFilter = MaskFilter.blur(BlurStyle.normal, band / 6);
+    }
+    canvas.drawRSuperellipse(
+      RSuperellipse.fromRectXY(shape, radius, radius),
+      hole,
+    );
+    canvas.restore();
+  }
+
+  @override
+  bool shouldRepaint(_AmbientEdgePainter old) =>
+      old.fade != fade || old.corner != corner || old.brightness != brightness;
 }
