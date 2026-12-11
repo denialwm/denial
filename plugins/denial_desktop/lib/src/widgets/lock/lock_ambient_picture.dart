@@ -6,20 +6,33 @@ part of 'lock_screen_layer.dart';
 ///
 /// While the file exists the always-on look is the clock on black, with the
 /// picture above it, scaled by the largest whole number that keeps it within
-/// [_widthShare] of the screen, nearest neighbour, its edge faded into the
+/// a share of the screen's width, nearest neighbour, its edge faded into the
 /// black, moving with the burn-in shift. Writing a new file (to a temporary
 /// name, then renaming it over this one) shows it at once on a dark screen:
 /// deniald lights the output for that one frame instead of waiting for the
 /// next minute.
+///
+/// `ambient-picture.json` beside it, if there, tunes the look:
+/// `{"fade": 0.08, "width": 0.6}`, the faded share of the radius and the
+/// largest share of the screen's width. Edits apply at once too.
 class _AmbientPictureFile extends ChangeNotifier {
   _AmbientPictureFile() {
     _start();
   }
 
   static const String _name = 'ambient-picture.png';
+  static const String _tuning = 'ambient-picture.json';
 
   ui.Image? get image => _image;
   ui.Image? _image;
+
+  /// The outer share of the radius that fades into black.
+  double get fade => _fade;
+  double _fade = 0.08;
+
+  /// At most this share of the screen's width.
+  double get width => _width;
+  double _width = 0.6;
 
   StreamSubscription<FileSystemEvent>? _watch;
   bool _disposed = false;
@@ -38,13 +51,44 @@ class _AmbientPictureFile extends ChangeNotifier {
         final destination = event is FileSystemMoveEvent
             ? event.destination
             : null;
-        if (event.path.endsWith('/$_name') ||
-            (destination?.endsWith('/$_name') ?? false)) {
+        bool named(String name) =>
+            event.path.endsWith('/$name') ||
+            (destination?.endsWith('/$name') ?? false);
+        if (named(_name)) {
           unawaited(_load());
+        }
+        if (named(_tuning)) {
+          unawaited(_loadTuning());
         }
       });
     }
     unawaited(_load());
+    unawaited(_loadTuning());
+  }
+
+  Future<void> _loadTuning() async {
+    double fade = 0.08;
+    double width = 0.6;
+    try {
+      final values = jsonDecode(
+        await File('$_directory/$_tuning').readAsString(),
+      );
+      if (values is Map<String, Object?>) {
+        fade = ((values['fade'] as num?)?.toDouble() ?? fade).clamp(0.0, 1.0);
+        width = ((values['width'] as num?)?.toDouble() ?? width).clamp(
+          0.1,
+          1.0,
+        );
+      }
+    } on Object {
+      // No file, or half written: the defaults, or the next event.
+    }
+    if (_disposed || (fade == _fade && width == _width)) {
+      return;
+    }
+    _fade = fade;
+    _width = width;
+    notifyListeners();
   }
 
   Future<void> _load() async {
@@ -85,35 +129,35 @@ class _AmbientPictureFile extends ChangeNotifier {
   }
 }
 
-/// At most this share of the screen's width.
-const double _widthShare = 0.6;
-
-/// The outer share of the radius that fades into black.
-const double _edgeFade = 0.2;
-
 class _AmbientPicture extends StatelessWidget {
-  const _AmbientPicture({required this.image});
+  const _AmbientPicture({
+    required this.image,
+    required this.fade,
+    required this.widthShare,
+  });
 
   final ui.Image image;
+  final double fade;
+  final double widthShare;
 
   @override
   Widget build(BuildContext context) {
     final ratio = MediaQuery.devicePixelRatioOf(context);
     return LayoutBuilder(
       builder: (context, constraints) {
-        final width = constraints.maxWidth * ratio * _widthShare;
+        final width = constraints.maxWidth * ratio * widthShare;
         final scale = math.max(1, (width / image.width).floor());
         return Center(
           child: BurnInShift(
             child: ShaderMask(
               blendMode: BlendMode.dstIn,
-              shaderCallback: (bounds) => const RadialGradient(
-                colors: [
+              shaderCallback: (bounds) => RadialGradient(
+                colors: const [
                   Color(0xFFFFFFFF),
                   Color(0xFFFFFFFF),
                   Color(0x00FFFFFF),
                 ],
-                stops: [0.0, 1.0 - _edgeFade, 1.0],
+                stops: [0.0, 1.0 - fade, 1.0],
               ).createShader(bounds),
               child: RawImage(
                 image: image,

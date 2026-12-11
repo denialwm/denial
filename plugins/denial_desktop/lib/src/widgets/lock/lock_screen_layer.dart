@@ -363,7 +363,11 @@ class _LockScreenLayerState extends ConsumerState<LockScreenLayer>
                     offstage: !_ambientShown || _look != _AmbientLook.clock,
                     child: FadeTransition(
                       opacity: _ambient,
-                      child: _AmbientPicture(image: _picture.image!),
+                      child: _AmbientPicture(
+                        image: _picture.image!,
+                        fade: _picture.fade,
+                        widthShare: _picture.width,
+                      ),
                     ),
                   ),
                 // The scene comes back through the veil near the subject's
