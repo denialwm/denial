@@ -1420,8 +1420,7 @@ class _QuickSettingsTilesSection extends ConsumerWidget {
                   .show(
                     keyName: 'flashlight-details',
                     debugLabel: 'Flashlight details',
-                    builder: (_, handle) =>
-                        FlashlightDetailSurface(onClose: handle.close),
+                    builder: (_, _) => const FlashlightDetailSurface(),
                   );
             },
           ),
