@@ -203,6 +203,12 @@ impl FlutterRuntime {
         std::mem::take(&mut self.pending_ambient_display_redraw)
     }
 
+    /// The shell said READY or REDRAW and the always-on display has not read
+    /// it yet.
+    pub fn ambient_display_message_pending(&self) -> bool {
+        self.pending_ambient_display_ready || self.pending_ambient_display_redraw
+    }
+
     pub fn send_ambient_display(&mut self, command: u8) -> Result<(), Box<dyn Error>> {
         self.host()
             .engine()

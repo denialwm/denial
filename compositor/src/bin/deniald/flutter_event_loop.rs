@@ -723,6 +723,13 @@ impl Session<'_, '_> {
             if synchronize_requested_display_power(self.flutter, self.scanouts, &mut self.events) {
                 continue;
             }
+            // The always-on display reads the shell's READY and REDRAW in the
+            // power step above: go round again now, not at the next unrelated
+            // wake, which left a new always-on picture waiting for the one
+            // after it.
+            if self.flutter.ambient_display_message_pending() {
+                continue;
+            }
             // Apply scene work-area changes before its input layout can switch
             // native presentation and restore desktop window geometry. This is
             // interactive state, so it must not wait for periodic shell services.
