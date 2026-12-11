@@ -2877,21 +2877,23 @@ impl OutputScheduler {
                 .and_then(|frame| frame.direct.as_mut())
                 && hold.framebuffer.is_none()
             {
-                let imported = scanouts
-                    .get(pipeline.scanout_index)
-                    .ok_or_else(|| "the output has no scanout".to_owned())
-                    .and_then(|scanout| {
-                        if hold.direct.overlay.is_some() && scanout.overlay.get().is_none() {
-                            return Err("no overlay plane was tried".to_owned());
-                        }
-                        let colour = pipeline
-                            .planes
-                            .primary_colour(scanout, &hold.direct.buffer)?;
-                        pipeline
-                            .planes
-                            .framebuffer(scanout, &hold.direct.buffer.dmabuf)
-                            .map(|framebuffer| (framebuffer, colour))
-                    });
+                let scanout = &scanouts[pipeline.scanout_index];
+                // A rebuilt or woken output's probe has not tried the overlay
+                // yet when a frame drawn for the old one arrives.
+                let probed = hold.direct.overlay.is_none() || scanout.overlay.get().is_some();
+                let imported = if probed {
+                    pipeline
+                        .planes
+                        .primary_colour(scanout, &hold.direct.buffer)
+                        .and_then(|colour| {
+                            pipeline
+                                .planes
+                                .framebuffer(scanout, &hold.direct.buffer.dmabuf)
+                                .map(|framebuffer| (framebuffer, colour))
+                        })
+                } else {
+                    Err("no overlay plane was tried".to_owned())
+                };
                 match imported {
                     Ok((framebuffer, colour)) => {
                         hold.framebuffer = Some(framebuffer);
@@ -2899,18 +2901,26 @@ impl OutputScheduler {
                     }
                     Err(error) => {
                         // Its output buffer holds only the region above the
-                        // cover: show nothing of it, and compose this
-                        // buffer's shape from now on.
+                        // cover: show nothing of it. A buffer the planes
+                        // refused composes from now on; one drawn before the
+                        // probe composes until the probe accepts it again.
                         warn!(%error, "planes: cannot show a direct frame");
                         pipeline.direct_bypass = None;
-                        plane_candidates::refuse(
-                            &hold.direct.buffer,
-                            "a direct frame could not be shown",
-                        );
                         let fence_pool_index = ready_fences
                             .iter()
                             .position(|pool| pool.output_id == pipeline.output_id)
                             .ok_or("output pipeline lost its render-fence pool")?;
+                        if probed {
+                            plane_candidates::refuse(
+                                &hold.direct.buffer,
+                                "a direct frame could not be shown",
+                            );
+                        } else {
+                            plane_candidates::forget(
+                                ready_fences[fence_pool_index].render_view_id.get(),
+                            );
+                            pipeline.planes.probe_again();
+                        }
                         let stale = pipeline
                             .frames
                             .take_ready()

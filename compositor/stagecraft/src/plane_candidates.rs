@@ -408,6 +408,15 @@ pub fn accept(view_id: i64, serial: u64) {
     }
 }
 
+/// `view_id`'s output was rebuilt or woke: its arrangements compose until
+/// the new output's probe accepts one, and its output buffers keep no overlay.
+pub fn forget(view_id: i64) {
+    if let Some(view) = views().iter_mut().find(|view| view.view_id == view_id) {
+        view.accepted = 0;
+        view.overlay = None;
+    }
+}
+
 /// What wants composed frames for a while.
 #[derive(Clone, Copy, Debug)]
 pub enum Block {
@@ -1328,5 +1337,28 @@ mod tests {
             layer_corners([0.0, 0.0, 0.0, 1.0], uv, quad, (1080, 2386)),
             None
         );
+    }
+
+    #[test]
+    fn a_forgotten_view_waits_for_its_next_acceptance() {
+        let view_id = 0x464f_5247_4554;
+        views().push(View {
+            view_id,
+            serial: 7,
+            observed: Observed {
+                cover: Cover::Absent,
+                videos: Vec::new(),
+            },
+            since: Instant::now(),
+            accepted: 7,
+            overlay: Some(1),
+        });
+        forget(view_id);
+        let views = views();
+        let view = views
+            .iter()
+            .find(|view| view.view_id == view_id)
+            .expect("view kept");
+        assert_eq!((view.accepted, view.overlay), (0, None));
     }
 }
