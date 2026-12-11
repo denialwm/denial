@@ -367,6 +367,7 @@ class _LockScreenLayerState extends ConsumerState<LockScreenLayer>
                         image: _picture.image!,
                         fade: _picture.fade,
                         widthShare: _picture.width,
+                        brightness: _picture.brightness,
                       ),
                     ),
                   ),

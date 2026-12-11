@@ -13,8 +13,9 @@ part of 'lock_screen_layer.dart';
 /// next minute.
 ///
 /// `ambient-picture.json` beside it, if there, tunes the look:
-/// `{"fade": 0.08, "width": 0.6}`, the faded share of the radius and the
-/// largest share of the screen's width. Edits apply at once too.
+/// `{"fade": 0.08, "width": 0.6, "brightness": 0.8}`: the faded share of
+/// the radius, the largest share of the screen's width, and how much of the
+/// picture's light reaches the screen. Edits apply at once too.
 class _AmbientPictureFile extends ChangeNotifier {
   _AmbientPictureFile() {
     _start();
@@ -33,6 +34,10 @@ class _AmbientPictureFile extends ChangeNotifier {
   /// At most this share of the screen's width.
   double get width => _width;
   double _width = 0.6;
+
+  /// The picture's light is multiplied by this, over black.
+  double get brightness => _brightness;
+  double _brightness = 0.8;
 
   StreamSubscription<FileSystemEvent>? _watch;
   bool _disposed = false;
@@ -69,6 +74,7 @@ class _AmbientPictureFile extends ChangeNotifier {
   Future<void> _loadTuning() async {
     double fade = 0.08;
     double width = 0.6;
+    double brightness = 0.8;
     try {
       final values = jsonDecode(
         await File('$_directory/$_tuning').readAsString(),
@@ -79,15 +85,19 @@ class _AmbientPictureFile extends ChangeNotifier {
           0.1,
           1.0,
         );
+        brightness = ((values['brightness'] as num?)?.toDouble() ?? brightness)
+            .clamp(0.0, 1.0);
       }
     } on Object {
       // No file, or half written: the defaults, or the next event.
     }
-    if (_disposed || (fade == _fade && width == _width)) {
+    if (_disposed ||
+        (fade == _fade && width == _width && brightness == _brightness)) {
       return;
     }
     _fade = fade;
     _width = width;
+    _brightness = brightness;
     notifyListeners();
   }
 
@@ -134,11 +144,13 @@ class _AmbientPicture extends StatelessWidget {
     required this.image,
     required this.fade,
     required this.widthShare,
+    required this.brightness,
   });
 
   final ui.Image image;
   final double fade;
   final double widthShare;
+  final double brightness;
 
   @override
   Widget build(BuildContext context) {
@@ -149,13 +161,15 @@ class _AmbientPicture extends StatelessWidget {
         final scale = math.max(1, (width / image.width).floor());
         return Center(
           child: BurnInShift(
+            // One mask does both the edge and the dimming: over black,
+            // less alpha is less light.
             child: ShaderMask(
               blendMode: BlendMode.dstIn,
               shaderCallback: (bounds) => RadialGradient(
-                colors: const [
-                  Color(0xFFFFFFFF),
-                  Color(0xFFFFFFFF),
-                  Color(0x00FFFFFF),
+                colors: [
+                  Color.from(alpha: brightness, red: 1, green: 1, blue: 1),
+                  Color.from(alpha: brightness, red: 1, green: 1, blue: 1),
+                  const Color(0x00FFFFFF),
                 ],
                 stops: [0.0, 1.0 - fade, 1.0],
               ).createShader(bounds),
