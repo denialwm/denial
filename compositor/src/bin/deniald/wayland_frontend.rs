@@ -154,6 +154,8 @@ mod gamma_control;
 mod handlers;
 #[path = "wayland_frontend/idle_inhibit.rs"]
 mod idle_inhibit;
+#[path = "wayland_frontend/implicit_fence.rs"]
+mod implicit_fence;
 #[path = "wayland_frontend/idle_notify.rs"]
 mod idle_notify;
 #[path = "wayland_frontend/input.rs"]
