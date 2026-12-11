@@ -89,6 +89,10 @@ class _QuickSettingsTilesState extends ConsumerState<QuickSettingsTiles>
   double _autoScrollVelocity = 0;
 
   String? _dragId;
+  // The lifted tile overlaps the grid until its drop animation finishes.
+  // Its glass must sample the tiles below it, outside their shared frost.
+  final _liftedBackdrop = BackdropKey();
+  String? _liftedId;
   QuickTileSpan _dragSpan = QuickTileSpan.square;
   Size _dragSize = Size.zero;
   Offset _dragGrabOffset = Offset.zero;
@@ -108,7 +112,8 @@ class _QuickSettingsTilesState extends ConsumerState<QuickSettingsTiles>
   @override
   void didUpdateWidget(covariant QuickSettingsTiles oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (!widget.editing && _dragId != null) {
+    if (oldWidget.editing && !widget.editing) {
+      _liftedId = null;
       _endDrag(notify: false);
     }
   }
@@ -386,20 +391,18 @@ class _QuickSettingsTilesState extends ConsumerState<QuickSettingsTiles>
         _hiddenEntries = hiddenEntries;
         _placed = allPlaced;
 
-        ({String id, QuickTileSpan span, QuickTileBox box, bool visible})?
-        draggedSlot;
-        final nonDragged =
-            <
-              ({String id, QuickTileSpan span, QuickTileBox box, bool visible})
-            >[];
-        for (final entry in allPlaced) {
-          if (entry.id == _dragId) {
-            draggedSlot = entry;
-          } else {
-            nonDragged.add(entry);
-          }
+        final gridBackdrop = BackdropGroup.of(context)?.backdropKey;
+        if (_dragId != null || animDuration == Duration.zero) {
+          _liftedId = _dragId;
         }
-        final ordered = [...nonDragged, ?draggedSlot];
+        final lifted = allPlaced
+            .where((tile) => tile.id == _liftedId)
+            .firstOrNull;
+        final ordered = [
+          for (final tile in allPlaced)
+            if (tile.id != _liftedId) tile,
+          ?lifted,
+        ];
 
         return RawGestureDetector(
           key: _gridKey,
@@ -446,7 +449,7 @@ class _QuickSettingsTilesState extends ConsumerState<QuickSettingsTiles>
                     ),
                   ),
                 ),
-                if (draggedSlot case final slot?)
+                if (lifted case final slot? when _dragId != null)
                   AnimatedPositioned(
                     key: const ValueKey('qs-edit-placeholder'),
                     duration: animDuration,
@@ -496,6 +499,11 @@ class _QuickSettingsTilesState extends ConsumerState<QuickSettingsTiles>
                         scale: placed.id == _dragId ? 1.05 : 1.0,
                         duration: animDuration,
                         curve: Curves.easeOutCubic,
+                        onEnd: () {
+                          if (_dragId == null && placed.id == _liftedId) {
+                            setState(() => _liftedId = null);
+                          }
+                        },
                         child: AnimatedOpacity(
                           opacity: placed.id == _dragId
                               ? 0.96
@@ -503,7 +511,12 @@ class _QuickSettingsTilesState extends ConsumerState<QuickSettingsTiles>
                               ? 1.0
                               : 0.52,
                           duration: animDuration,
-                          child: itemById[placed.id]!.child,
+                          child: BackdropGroup(
+                            backdropKey: placed.id == _liftedId
+                                ? _liftedBackdrop
+                                : gridBackdrop,
+                            child: itemById[placed.id]!.child,
+                          ),
                         ),
                       ),
                     ),
