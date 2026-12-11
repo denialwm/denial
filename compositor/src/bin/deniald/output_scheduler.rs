@@ -3371,7 +3371,8 @@ impl OutputScheduler {
             && !directly_submitted.is_empty()
         {
             for output in directly_submitted {
-                let announce = !events.ambient_display.refreshing(output);
+                let announce = !events.ambient_display.refreshing(output)
+                    && !events.fingerprint.exclusive_for(output);
                 frontend.output_power_applied(output, true, announce);
             }
         }

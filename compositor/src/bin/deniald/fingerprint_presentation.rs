@@ -456,6 +456,10 @@ pub(super) struct Controller {
     visual_until: Option<Instant>,
     retain_after_stop: bool,
     ambient_until: Option<Instant>,
+    /// True when the screen-off wake sits over an active always-on display:
+    /// the shell already shows the dark always-on picture, so no opaque black
+    /// guard hides it during retries or when returning to always-on display.
+    preserve_ambient: bool,
     /// The sensor output's transform the shell last learned.
     sensor_transform: Option<OutputTransform>,
 }
@@ -507,6 +511,14 @@ impl Controller {
 
     pub(super) fn exclusive_for(&self, output: OutputId) -> bool {
         self.output == Some(output) && self.ambient_until.is_some()
+    }
+
+    /// True while fingerprint presentation needs `output` to stay powered on
+    /// (an active contact or an unexpired screen-off retry window).
+    pub(super) fn wants_lit(&self, output: OutputId, now: Instant) -> bool {
+        self.output == Some(output)
+            && (self.session.contact.is_some()
+                || self.ambient_until.is_some_and(|until| now < until))
     }
 
     pub(super) fn epoch_for(&self, output: OutputId) -> u64 {
@@ -589,6 +601,7 @@ impl Controller {
 
     pub(super) fn independent_wake(&mut self) {
         self.ambient_until = None;
+        self.preserve_ambient = false;
         self.dim_alpha = 0;
         self.reveal_home = false;
         self.fade_target = false;
@@ -600,7 +613,7 @@ impl Controller {
 
     pub(super) fn unlocked(&mut self) {
         let visual = self.visual_until.is_some();
-        let reveal = self.ambient_until.is_some();
+        let reveal = self.ambient_until.is_some() && !self.preserve_ambient;
         self.independent_wake();
         self.reveal_home = reveal;
         self.fade_target = visual;
@@ -628,7 +641,12 @@ impl Controller {
         }
     }
 
-    fn prepare(&mut self, drm: &DrmDevice, scanouts: &[Scanout]) -> Result<bool, Box<dyn Error>> {
+    fn prepare(
+        &mut self,
+        drm: &DrmDevice,
+        scanouts: &[Scanout],
+        ambient_display: &super::ambient_display::AmbientDisplay,
+    ) -> Result<bool, Box<dyn Error>> {
         let profile = self.profile.as_ref().ok_or("missing fingerprint profile")?;
         let scanout = scanouts
             .iter()
@@ -678,11 +696,22 @@ impl Controller {
                 IlluminationControl::Panel { fd: fd.clone() }
             }
         });
-        self.output = Some(scanout.output.id);
+        let output = scanout.output.id;
+        self.output = Some(output);
+        let ambient_covered = ambient_display.covers(output);
+        let was_dark = !scanout.powered
+            || ambient_display.refreshing(output)
+            || ambient_display.turning_off(output);
         let contact = self.session.contact.as_mut().ok_or("missing contact")?;
-        contact.restore_off = !scanout.powered || self.ambient_until.is_some();
+        contact.restore_off = was_dark || self.ambient_until.is_some();
         if contact.restore_off {
             self.ambient_until = Some(Instant::now() + Duration::from_secs(3));
+            self.preserve_ambient = ambient_covered;
+        } else {
+            self.preserve_ambient = false;
+        }
+        let black = self.ambient_until.is_some() && !self.preserve_ambient;
+        if black {
             self.dim_alpha = 0;
         } else if !profile.dim_layer.is_empty() {
             match super::system_controls::read_backlight_raw(&profile.output) {
@@ -702,6 +731,7 @@ impl Controller {
         info!(
             serial = contact.serial,
             screen_off = contact.restore_off,
+            preserve_ambient = self.preserve_ambient,
             dim_alpha = self.dim_alpha,
             "fingerprint contact prepared"
         );
@@ -713,6 +743,7 @@ impl Controller {
         drm: &DrmDevice,
         renderer: &mut GlesRenderer,
         scanouts: &[Scanout],
+        ambient_display: &super::ambient_display::AmbientDisplay,
         runtime: &mut FlutterRuntime,
     ) -> Result<(bool, Vec<(OutputId, bool)>), Box<dyn Error>> {
         let now = Instant::now();
@@ -736,6 +767,7 @@ impl Controller {
                         power.push((output, false));
                     } else {
                         self.ambient_until = None;
+                        self.preserve_ambient = false;
                     }
                 }
             }
@@ -756,7 +788,7 @@ impl Controller {
                 .as_ref()
                 .is_some_and(|c| c.phase != Phase::Stopping)
         {
-            match self.prepare(drm, scanouts) {
+            match self.prepare(drm, scanouts, ambient_display) {
                 Ok(wake) => {
                     if wake {
                         power.push((self.output.unwrap(), true));
@@ -901,7 +933,7 @@ impl Controller {
                 .as_ref()
                 .is_some_and(|c| c.phase != Phase::Stopping);
         let visible = acquiring || self.visual_until.is_some();
-        let black = self.ambient_until.is_some();
+        let black = self.ambient_until.is_some() && !self.preserve_ambient;
         let dim_alpha = if acquiring && !black {
             self.dim_alpha
         } else {
@@ -1092,6 +1124,27 @@ mod protocol_tests {
         controller.unlocked();
         assert!(controller.fade_target);
         assert!(!controller.reveal_home);
+        assert!(controller.visual_until.is_some());
+    }
+
+    #[test]
+    fn ambient_display_unlock_preserves_normal_home_motion_and_clears_state() {
+        let now = Instant::now();
+        let output = OutputId(1);
+        let mut controller = Controller::default();
+        controller.output = Some(output);
+        controller.visual_until = Some(now + Duration::from_millis(400));
+        controller.ambient_until = Some(now + Duration::from_secs(3));
+        controller.preserve_ambient = true;
+        assert!(controller.exclusive_for(output));
+        assert!(controller.wants_lit(output, now));
+        assert!(!controller.wants_lit(output, now + Duration::from_secs(3)));
+
+        controller.unlocked();
+        assert!(controller.fade_target);
+        assert!(!controller.reveal_home);
+        assert!(!controller.preserve_ambient);
+        assert!(!controller.exclusive_for(output));
         assert!(controller.visual_until.is_some());
     }
 

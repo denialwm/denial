@@ -75,7 +75,9 @@ pub(super) fn synchronize(sensor: &SystemSensor, scanouts: &[Scanout], events: &
         .find(|scanout| output_policy::is_internal_panel(&scanout.output.name));
     sensor.set_wanted(
         on && panel.is_some_and(|panel| {
-            panel.powered && !events.ambient_display.refreshing(panel.output.id)
+            panel.powered
+                && !events.ambient_display.refreshing(panel.output.id)
+                && !events.fingerprint.exclusive_for(panel.output.id)
         }),
     );
     let target = if turned_off {

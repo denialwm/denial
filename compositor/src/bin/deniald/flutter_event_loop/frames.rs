@@ -382,9 +382,13 @@ impl Session<'_, '_> {
             bypass_tracker,
             ..
         } = self;
-        let (changed, power) = events
-            .fingerprint
-            .service(drm, renderer, scanouts, flutter)?;
+        let (changed, power) = events.fingerprint.service(
+            drm,
+            renderer,
+            scanouts,
+            &events.ambient_display,
+            flutter,
+        )?;
         for (output, powered) in power {
             events.output_power_requests.insert(output, powered);
         }
@@ -967,7 +971,9 @@ impl Session<'_, '_> {
         ambient_display::synchronize_wake(flutter, scanouts, events, now);
         release_sleep_delay_if_ready(scanouts, events);
         let lit = scanouts.iter().any(|scanout| {
-            scanout.powered && !events.ambient_display.refreshing(scanout.output.id)
+            scanout.powered
+                && !events.ambient_display.refreshing(scanout.output.id)
+                && !events.fingerprint.exclusive_for(scanout.output.id)
         });
         events.wifi_power_save.sync(lit);
         crate::charge_hold::synchronize(events);
