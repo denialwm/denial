@@ -39,8 +39,9 @@
 //! The shell may also ask for a frame sooner than the next minute when its
 //! always-on picture changed (REDRAW): the output lights the same way, at
 //! once, or right after a refresh already under way. The shell only draws
-//! while the output is lit, so that refresh waits for its READY, sent once
-//! the frame with the new picture is on its way, before it turns off.
+//! while the output is lit, so that refresh waits for a READY for each
+//! REDRAW, sent once the frame with the new picture is on its way, before
+//! it turns off.
 //!
 //! The session must be able to write the switch. An edited profile applies
 //! from the next blank.
@@ -313,8 +314,9 @@ pub(super) struct AmbientDisplay {
     redraw_after: bool,
     /// The refresh due next is the shell's.
     redraw_due: bool,
-    /// The shell said READY while dark: it has drawn its new picture.
-    drawn: bool,
+    /// Pictures the shell asked to show (REDRAW) and has not yet said are
+    /// drawn (READY, one for each).
+    undrawn: u32,
 }
 
 impl AmbientDisplay {
@@ -416,6 +418,7 @@ impl AmbientDisplay {
             self.refresh_due = Some(now);
             self.redraw_due = true;
         }
+        self.undrawn += 1;
     }
 
     pub(super) fn limit_dispatch_timeout(&self, now: Instant, timeout: Duration) -> Duration {
@@ -445,7 +448,8 @@ pub(super) fn hold_power_off(
 ) {
     let ready = runtime.take_ambient_display_ready();
     if ready && events.ambient_display.held.is_none() {
-        events.ambient_display.drawn = true;
+        let state = &mut events.ambient_display;
+        state.undrawn = state.undrawn.saturating_sub(1);
     }
     if runtime.take_ambient_display_redraw() {
         events.ambient_display.redraw(now);
@@ -699,7 +703,9 @@ fn refresh(
         if refresh.shown {
             if !scanout.powered {
                 state.refresh = None;
-                state.redraw_due = std::mem::take(&mut state.redraw_after);
+                // Pictures asked for during this refresh that the shell has
+                // already drawn went out with it.
+                state.redraw_due = std::mem::take(&mut state.redraw_after) && state.undrawn > 0;
                 state.refresh_due = Some(if state.redraw_due {
                     now
                 } else {
@@ -708,11 +714,15 @@ fn refresh(
             }
         } else if scanout.powered
             && !scheduler.power_on_pending(output)
-            && (!refresh.redraw || std::mem::take(&mut state.drawn))
+            && (!refresh.redraw || state.undrawn == 0)
             || now >= refresh.started + REFRESH_LIMIT
         {
             if now >= refresh.started + REFRESH_LIMIT {
-                warn!("always-on refresh frame did not come in time");
+                warn!(
+                    undrawn = state.undrawn,
+                    "always-on refresh frame did not come in time"
+                );
+                state.undrawn = 0;
             }
             refresh.shown = true;
             state.refresh = Some(refresh);
@@ -761,10 +771,7 @@ fn next_minute(now: Instant) -> Instant {
 
 /// The lit output whose power-off the always-on display takes over, and
 /// whether a desk shares the session with it.
-fn power_off_to_hold(
-    scanouts: &[Scanout],
-    events: &mut RuntimeState,
-) -> Option<(OutputId, bool)> {
+fn power_off_to_hold(scanouts: &[Scanout], events: &mut RuntimeState) -> Option<(OutputId, bool)> {
     // Load the profile once at startup so a panel switch left set by a
     // previous session (such as a restart during AOD) is cleared immediately.
     if events.ambient_display.profile.is_none() {
@@ -842,7 +849,7 @@ fn leave(runtime: &mut FlutterRuntime, events: &mut RuntimeState) {
     state.refresh = None;
     state.redraw_after = false;
     state.redraw_due = false;
-    state.drawn = false;
+    state.undrawn = 0;
     let _ = state.set_switch(false);
     send(runtime, LEAVE);
     fade_backlight(events, false);
