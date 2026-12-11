@@ -1,33 +1,23 @@
 part of 'lock_screen_layer.dart';
 
-/// A picture shown in the middle of the always-on display, for trying out
-/// what an app could draw there: `$XDG_CONFIG_HOME/denial/ambient-picture.png`
-/// (`~/.config` when unset).
+/// How an app's always-on picture (denial-ambient-v1) is presented, for
+/// trying out until Settings has it: in the middle of the always-on display,
+/// scaled by the largest whole number that keeps it within a share of the
+/// screen's width, nearest neighbour, cut to a squircle whose edge fades
+/// into the black, moving with the burn-in shift.
 ///
-/// While the file exists the always-on look is the clock on black, with the
-/// picture above it, scaled by the largest whole number that keeps it within
-/// a share of the screen's width, nearest neighbour, cut to a squircle whose
-/// edge fades into the black, moving with the burn-in shift. Writing a new file (to a temporary
-/// name, then renaming it over this one) shows it at once on a dark screen:
-/// deniald lights the output for that one frame instead of waiting for the
-/// next minute.
-///
-/// `ambient-picture.json` beside it, if there, tunes the look, for an app's
-/// picture too: `{"fade": 0.1, "corner": 0.5, "width": 0.6,
+/// `$XDG_CONFIG_HOME/denial/ambient-picture.json` (`~/.config` when unset),
+/// if there, tunes it: `{"fade": 0.1, "corner": 0.5, "width": 0.6,
 /// "brightness": 0.8}`: the faded share of half the side, the squircle's
 /// corner as a share of half the side (1 is nearly a circle), the largest
 /// share of the screen's width, and how much of the picture's light reaches
-/// the screen. Edits apply at once too.
-class _AmbientPictureFile extends ChangeNotifier {
-  _AmbientPictureFile() {
+/// the screen. Edits apply at once.
+class _AmbientPictureTuning extends ChangeNotifier {
+  _AmbientPictureTuning() {
     _start();
   }
 
-  static const String _name = 'ambient-picture.png';
-  static const String _tuning = 'ambient-picture.json';
-
-  ui.Image? get image => _image;
-  ui.Image? _image;
+  static const String _name = 'ambient-picture.json';
 
   /// The outer share of half the side that fades into black.
   double get fade => _fade;
@@ -47,7 +37,6 @@ class _AmbientPictureFile extends ChangeNotifier {
 
   StreamSubscription<FileSystemEvent>? _watch;
   bool _disposed = false;
-  int _generation = 0;
 
   String get _directory {
     final paths = RuntimePaths(environment: Platform.environment);
@@ -62,29 +51,23 @@ class _AmbientPictureFile extends ChangeNotifier {
         final destination = event is FileSystemMoveEvent
             ? event.destination
             : null;
-        bool named(String name) =>
-            event.path.endsWith('/$name') ||
-            (destination?.endsWith('/$name') ?? false);
-        if (named(_name)) {
+        if (event.path.endsWith('/$_name') ||
+            (destination?.endsWith('/$_name') ?? false)) {
           unawaited(_load());
-        }
-        if (named(_tuning)) {
-          unawaited(_loadTuning());
         }
       });
     }
     unawaited(_load());
-    unawaited(_loadTuning());
   }
 
-  Future<void> _loadTuning() async {
+  Future<void> _load() async {
     double fade = 0.1;
     double corner = 0.5;
     double width = 0.6;
     double brightness = 0.8;
     try {
       final values = jsonDecode(
-        await File('$_directory/$_tuning').readAsString(),
+        await File('$_directory/$_name').readAsString(),
       );
       if (values is Map<String, Object?>) {
         fade = ((values['fade'] as num?)?.toDouble() ?? fade).clamp(0.0, 1.0);
@@ -116,46 +99,15 @@ class _AmbientPictureFile extends ChangeNotifier {
     notifyListeners();
   }
 
-  Future<void> _load() async {
-    final generation = ++_generation;
-    final file = File('$_directory/$_name');
-    ui.Image? image;
-    try {
-      final bytes = await file.readAsBytes();
-      final codec = await ui.instantiateImageCodec(bytes);
-      image = (await codec.getNextFrame()).image;
-      codec.dispose();
-    } on Object {
-      // Half written: the next event brings the rest. Gone: no picture.
-      if (await file.exists()) {
-        return;
-      }
-      image = null;
-    }
-    if (_disposed || generation != _generation) {
-      image?.dispose();
-      return;
-    }
-    if (image == null && _image == null) {
-      return;
-    }
-    _image?.dispose();
-    _image = image;
-    notifyListeners();
-  }
-
   @override
   void dispose() {
     _disposed = true;
     _watch?.cancel();
-    _image?.dispose();
-    _image = null;
     super.dispose();
   }
 }
 
-/// The always-on picture: an app's surface (denial-ambient-v1) or the file
-/// being tried out, drawn the same way.
+/// The always-on picture: an app's surface (denial-ambient-v1).
 class _AmbientPicture extends StatelessWidget {
   const _AmbientPicture({
     required this.size,

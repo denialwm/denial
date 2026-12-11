@@ -169,13 +169,13 @@ class _LockScreenLayerState extends ConsumerState<LockScreenLayer>
   _AmbientLook _look = _AmbientLook.picture;
   StreamSubscription<bool>? _ambientChanges;
 
-  /// A picture to try on the always-on display, if one is there.
-  final _AmbientPictureFile _picture = _AmbientPictureFile();
+  /// How an app's always-on picture is presented.
+  final _AmbientPictureTuning _tuning = _AmbientPictureTuning();
 
   @override
   void initState() {
     super.initState();
-    _picture.addListener(_pictureChanged);
+    _tuning.addListener(_tuningChanged);
     ref.listenManual<int?>(
       shellControllerProvider.select(
         (state) => state.ambientSurface?.ambientFrame,
@@ -226,14 +226,13 @@ class _LockScreenLayerState extends ConsumerState<LockScreenLayer>
 
   /// deniald says whether only the fingerprint mark stays. A moving
   /// wallpaper is never kept: over one the clock stays on black, and so it
-  /// does under a picture being tried out.
+  /// does under an app's picture.
   _AmbientLook _chooseLook() {
     if (ref.read(denialBridgeProvider).ambientDisplayFingerprintOnly) {
       return _AmbientLook.fingerprint;
     }
     return ref.read(mobileWallpaperClientProvider) != null ||
-            ref.read(shellControllerProvider).ambientSurface != null ||
-            _picture.image != null
+            ref.read(shellControllerProvider).ambientSurface != null
         ? _AmbientLook.clock
         : _AmbientLook.picture;
   }
@@ -290,8 +289,8 @@ class _LockScreenLayerState extends ConsumerState<LockScreenLayer>
     }
   }
 
-  /// A new picture on a dark screen goes out at once.
-  void _pictureChanged() {
+  /// A new look on a dark screen goes out at once.
+  void _tuningChanged() {
     setState(() {});
     _redrawAmbient();
   }
@@ -328,8 +327,8 @@ class _LockScreenLayerState extends ConsumerState<LockScreenLayer>
 
   @override
   void dispose() {
-    _picture.removeListener(_pictureChanged);
-    _picture.dispose();
+    _tuning.removeListener(_tuningChanged);
+    _tuning.dispose();
     _ambientChanges?.cancel();
     _ambient.dispose();
     _reveal.dispose();
@@ -351,7 +350,6 @@ class _LockScreenLayerState extends ConsumerState<LockScreenLayer>
     final ambientSurface = ref.watch(
       shellControllerProvider.select((state) => state.ambientSurface),
     );
-    final image = _picture.image;
     return ShellInputRegion(
       debugLabel: ambientOnly
           ? 'unlocked always-on display'
@@ -396,40 +394,22 @@ class _LockScreenLayerState extends ConsumerState<LockScreenLayer>
                       black: _look != _AmbientLook.picture,
                     ),
                   ),
-                if (!desktop && (ambientSurface != null || image != null))
+                if (!desktop && ambientSurface != null)
                   Offstage(
                     offstage: !_ambientShown || _look != _AmbientLook.clock,
                     child: FadeTransition(
                       opacity: _ambient,
-                      child: ambientSurface != null
-                          ? _AmbientPicture(
-                              size: Size(
-                                ambientSurface.width.toDouble(),
-                                ambientSurface.height.toDouble(),
-                              ),
-                              picture: WindowSurfaceTree(
-                                window: ambientSurface,
-                              ),
-                              fade: _picture.fade,
-                              corner: _picture.corner,
-                              widthShare: _picture.width,
-                              brightness: _picture.brightness,
-                            )
-                          : _AmbientPicture(
-                              size: Size(
-                                image!.width.toDouble(),
-                                image.height.toDouble(),
-                              ),
-                              picture: RawImage(
-                                image: image,
-                                fit: BoxFit.fill,
-                                filterQuality: FilterQuality.none,
-                              ),
-                              fade: _picture.fade,
-                              corner: _picture.corner,
-                              widthShare: _picture.width,
-                              brightness: _picture.brightness,
-                            ),
+                      child: _AmbientPicture(
+                        size: Size(
+                          ambientSurface.width.toDouble(),
+                          ambientSurface.height.toDouble(),
+                        ),
+                        picture: WindowSurfaceTree(window: ambientSurface),
+                        fade: _tuning.fade,
+                        corner: _tuning.corner,
+                        widthShare: _tuning.width,
+                        brightness: _tuning.brightness,
+                      ),
                     ),
                   ),
                 // The scene comes back through the veil near the subject's
