@@ -53,7 +53,7 @@ pub(super) fn apply_configured(raised: bool) -> io::Result<Option<u32>> {
     }
 }
 
-/// The configured UI floor, which semantic hints never go below.
+/// The configured UI floor for the compositor's frame threads.
 pub(super) fn configured() -> Option<u32> {
     *MINIMUM.get_or_init(|| {
         let value = match std::env::var("DENIAL_UI_CPU_MIN") {
