@@ -26,6 +26,7 @@ export 'src/platform/denial_bridge_models.dart'
         DenialAudioState,
         DenialAudioStream,
         DenialBrightnessState,
+        DenialFlashlightState,
         DenialSettingsDocument,
         DenialShellAction,
         DenialShellActionEvent,

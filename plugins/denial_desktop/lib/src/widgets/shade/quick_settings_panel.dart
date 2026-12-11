@@ -46,6 +46,7 @@ import 'package:denial_flutter_sdk/effects.dart';
 
 import '../liquid/water_reveal.dart';
 import '../mobile_ui_metrics.dart';
+import 'flashlight_detail_surface.dart';
 import 'liquid_range_bar.dart';
 import 'quick_settings_media_tile.dart';
 import 'quick_settings_tiles.dart';
@@ -1142,6 +1143,7 @@ class _QuickSettingsTilesSection extends ConsumerWidget {
         !bluetooth.powerChanging;
     final rotationLock = ref.watch(rotationLockProvider);
     final recording = ref.watch(screenRecordingProvider);
+    final flashlight = ref.watch(flashlightProvider);
     final presentation = ref.watch(referenceShellPresentationProvider);
     final singleOutput =
         (ref
@@ -1395,18 +1397,37 @@ class _QuickSettingsTilesSection extends ConsumerWidget {
         ),
       ),
     );
-    addItem(
-      QuickSettingsGridItem(
-        id: MobileQuickTileIds.flashlight,
-        span: QuickTileSpan.square,
-        child: QuickTile(
-          icon: Icons.flashlight_on_rounded,
-          title: 'Flashlight',
-          active: false,
-          onTap: () {},
+    if (flashlight.available) {
+      addItem(
+        QuickSettingsGridItem(
+          id: MobileQuickTileIds.flashlight,
+          span: QuickTileSpan.square,
+          child: QuickTile(
+            icon: Icons.flashlight_on_rounded,
+            title: 'Flashlight',
+            subtitle: flashlight.on
+                ? '${(flashlight.level * 100).round().clamp(1, 100)}%'
+                : l10n.commonOff,
+            active: flashlight.on,
+            onTap: () {
+              ref.read(hapticsServiceProvider).pulse();
+              ref.read(flashlightProvider.notifier).toggle();
+            },
+            onLongPress: () {
+              ref.read(hapticsServiceProvider).heavyClick();
+              ref
+                  .read(shellPopupControllerProvider.notifier)
+                  .show(
+                    keyName: 'flashlight-details',
+                    debugLabel: 'Flashlight details',
+                    builder: (_, handle) =>
+                        FlashlightDetailSurface(onClose: handle.close),
+                  );
+            },
+          ),
         ),
-      ),
-    );
+      );
+    }
     for (final tile in pluginTiles) {
       if (tile.watch(context, ref) case final state?) {
         addItem(

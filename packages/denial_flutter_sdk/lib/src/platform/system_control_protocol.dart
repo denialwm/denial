@@ -130,6 +130,26 @@ abstract final class SystemControlProtocol {
     );
   }
 
+  static ({bool available, bool on, double level})? decodeFlashlight(
+    ByteData? data,
+  ) {
+    if (data == null || data.lengthInBytes < 3) return null;
+    return (
+      available: data.getUint8(0) != 0,
+      on: data.getUint8(1) != 0,
+      level: _percent(data, 2),
+    );
+  }
+
+  static ByteData readFlashlight() => ByteData(1)..setUint8(0, 0);
+
+  static ByteData setFlashlight({required bool on, int? percent}) => ByteData(3)
+    ..setUint8(0, 1)
+    ..setUint8(1, on ? 1 : 0)
+    ..setUint8(2, (percent ?? 0).clamp(0, 100));
+
+  static ByteData toggleFlashlight() => ByteData(1)..setUint8(0, 2);
+
   static double _percent(ByteData data, int offset) =>
       data.getUint8(offset).clamp(0, 100) / 100.0;
 }

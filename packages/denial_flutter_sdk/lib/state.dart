@@ -58,6 +58,8 @@ export 'src/state/display_layout.dart'
     show DisplayLayoutController, ShellEdgeReservation, displayLayoutProvider;
 export 'src/state/fingerprint_scene.dart'
     show FingerprintScene, FingerprintSceneController, fingerprintSceneProvider;
+export 'src/state/flashlight.dart'
+    show FlashlightController, FlashlightState, flashlightProvider;
 export 'src/state/input_device_capabilities.dart'
     show
         InputDeviceCapabilitiesController,

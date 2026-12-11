@@ -617,6 +617,20 @@ impl FlutterRuntime {
                     .engine()
                     .send_platform_message(BRIGHTNESS_STATE_CHANNEL, &packet)?;
             }
+            crate::system_controls::SystemControlEvent::FlashlightState {
+                available,
+                on,
+                level,
+            } => {
+                let packet = [
+                    u8::from(*available),
+                    u8::from(*on),
+                    (level.clamp(0.0, 1.0) * 100.0).round() as u8,
+                ];
+                self.host()
+                    .engine()
+                    .send_platform_message(FLASHLIGHT_STATE_CHANNEL, &packet)?;
+            }
         }
         Ok(())
     }
@@ -631,6 +645,12 @@ impl FlutterRuntime {
         &mut self,
     ) -> impl Iterator<Item = crate::system_controls::BrightnessRequest> + '_ {
         self.pending_brightness_requests.drain(..)
+    }
+
+    pub fn drain_flashlight_requests(
+        &mut self,
+    ) -> impl Iterator<Item = crate::system_controls::FlashlightRequest> + '_ {
+        self.pending_flashlight_requests.drain(..)
     }
 
     pub fn drain_software_dimming_requests(

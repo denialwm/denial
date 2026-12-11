@@ -35,7 +35,7 @@ use super::{
     gamma_control::SoftwareDimmingRequest,
     native_shortcut::ShortcutBinding,
     settings::{ColorChange, ColorSettings, KeyboardSettings, MouseSettings, TouchpadSettings},
-    system_controls::{AudioRequest, BrightnessRequest},
+    system_controls::{AudioRequest, BrightnessRequest, FlashlightRequest},
 };
 
 pub(super) const PROTOCOL_VERSION: u32 = 1;
@@ -709,6 +709,7 @@ pub(super) type SystemControlReplySender = mpsc::SyncSender<SystemControlReply>;
 pub(super) enum SystemControlCommand {
     Audio(AudioRequest),
     Brightness(BrightnessRequest),
+    Flashlight(FlashlightRequest),
 }
 
 #[derive(Debug)]
@@ -741,6 +742,7 @@ pub(super) enum SystemControlWaitKind {
     AudioStreams,
     AudioDevices,
     Brightness(i64),
+    Flashlight,
 }
 
 #[derive(Debug)]
@@ -1541,6 +1543,13 @@ struct BrightnessLevelParams {
     monitor_id: i64,
     connector: String,
     percent: u8,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FlashlightSetParams {
+    on: bool,
+    percent: Option<u8>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -2502,6 +2511,46 @@ fn handle_connection(
                 events,
             )
         }
+        "flashlight.get" => queue_system_control(
+            request.id,
+            SystemControlCommand::Flashlight(FlashlightRequest::Read),
+            events,
+        ),
+        "flashlight.set" => {
+            let parameters = match parse_settings_params::<FlashlightSetParams>(
+                request.id,
+                request.params,
+            ) {
+                Ok(parameters) if parameters.percent.is_none_or(|value| value <= 100) => parameters,
+                Ok(_) => {
+                    return write_response(
+                        &mut stream,
+                        &error_response(
+                            Some(request.id),
+                            "invalid_params",
+                            "flashlight percent must be between 0 and 100",
+                        ),
+                    );
+                }
+                Err(response) => return write_response(&mut stream, &response),
+            };
+            queue_system_control(
+                request.id,
+                SystemControlCommand::Flashlight(FlashlightRequest::Set {
+                    on: parameters.on,
+                    level: parameters
+                        .percent
+                        .filter(|value| *value > 0)
+                        .map(|value| f64::from(value) / 100.0),
+                }),
+                events,
+            )
+        }
+        "flashlight.toggle" => queue_system_control(
+            request.id,
+            SystemControlCommand::Flashlight(FlashlightRequest::Toggle),
+            events,
+        ),
         "software_dimming.get" => {
             let parameters =
                 match parse_settings_params::<SoftwareDimmingParams>(request.id, request.params) {

@@ -27,6 +27,7 @@ import 'bridge/configuration_client.dart';
 import 'bridge/context.dart';
 import 'bridge/displays_client.dart';
 import 'bridge/events_client.dart';
+import 'bridge/flashlight_client.dart';
 import 'bridge/input_client.dart';
 import 'bridge/input_deck_client.dart';
 import 'bridge/shell_drop_client.dart';
@@ -77,6 +78,7 @@ class DenialBridge {
     _inputMethodPanel = BridgeInputMethodPanelClient(_context);
     shellDrops = BridgeShellDropClient(_context);
     _brightness = BridgeBrightnessClient(_context);
+    _flashlight = BridgeFlashlightClient(_context);
     _audio = BridgeAudioClient(_context);
     _session = BridgeSessionClient(_context);
     _userVerification = BridgeUserVerificationClient(_context);
@@ -101,6 +103,7 @@ class DenialBridge {
       'denial/audio_inputs_state': _audio.handleInputs,
       'denial/brightness_state': _brightness.handleBrightnessState,
       'denial/software_dimming_state': _brightness.handleSoftwareDimmingState,
+      'denial/flashlight_state': _flashlight.handleFlashlightState,
       denialUiDevelopmentStateChannel: _session.handleDevelopmentState,
       BridgeSessionClient.ambientDisplayChannel: _session.handleAmbientDisplay,
       BridgeSessionClient.displayPowerChannel: _session.handleDisplayPower,
@@ -120,6 +123,7 @@ class DenialBridge {
   late final BridgeInputMethodPanelClient _inputMethodPanel;
   late final BridgeShellDropClient shellDrops;
   late final BridgeBrightnessClient _brightness;
+  late final BridgeFlashlightClient _flashlight;
   late final BridgeAudioClient _audio;
   late final BridgeSessionClient _session;
   late final BridgeUserVerificationClient _userVerification;
@@ -185,6 +189,17 @@ class DenialBridge {
 
   Stream<DenialSoftwareDimmingState> get softwareDimmingStates =>
       _brightness.softwareDimmingStates;
+
+  Stream<DenialFlashlightState> get flashlightStates =>
+      _flashlight.flashlightStates;
+
+  Future<DenialFlashlightState?> readFlashlight() =>
+      _flashlight.readFlashlight();
+
+  bool setFlashlight({required bool on, double? level}) =>
+      _flashlight.setFlashlight(on: on, level: level);
+
+  bool toggleFlashlight() => _flashlight.toggleFlashlight();
 
   Stream<DesktopNotificationEvent> get notificationEvents =>
       _events.notificationEvents;
@@ -828,6 +843,7 @@ class DenialBridge {
     _windows.dispose();
     _displays.dispose();
     _brightness.dispose();
+    _flashlight.dispose();
     _audio.dispose();
     _session.dispose();
     _events.dispose();

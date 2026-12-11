@@ -9,6 +9,32 @@ import 'package:denial_flutter_sdk/src/platform/bridge/platform_transport.dart';
 import 'package:test/test.dart';
 
 void main() {
+  test('flashlight packets carry availability, power, and brightness', () {
+    expect(SystemControlProtocol.readFlashlight().buffer.asUint8List(), [0]);
+    expect(
+      SystemControlProtocol.setFlashlight(
+        on: true,
+        percent: 65,
+      ).buffer.asUint8List(),
+      [1, 1, 65],
+    );
+    expect(
+      SystemControlProtocol.setFlashlight(on: false).buffer.asUint8List(),
+      [1, 0, 0],
+    );
+    expect(SystemControlProtocol.toggleFlashlight().buffer.asUint8List(), [2]);
+    final packet = ByteData(3)
+      ..setUint8(0, 1)
+      ..setUint8(1, 1)
+      ..setUint8(2, 40);
+    expect(SystemControlProtocol.decodeFlashlight(packet), (
+      available: true,
+      on: true,
+      level: 0.4,
+    ));
+    expect(SystemControlProtocol.decodeFlashlight(ByteData(2)), isNull);
+  });
+
   test('call volume packets carry the actual hardware steps', () {
     final packet = ByteData(12)
       ..setUint32(0, 4, Endian.little)

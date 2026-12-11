@@ -526,6 +526,7 @@ class QuickTile extends StatefulWidget {
     required this.title,
     required this.active,
     required this.onTap,
+    this.onLongPress,
     this.subtitle,
     this.wide = false,
     this.enabled = true,
@@ -538,6 +539,7 @@ class QuickTile extends StatefulWidget {
   final String? subtitle;
   final bool active;
   final VoidCallback onTap;
+  final VoidCallback? onLongPress;
   final bool wide;
   final bool enabled;
   final bool busy;
@@ -651,6 +653,8 @@ class _QuickTileState extends State<QuickTile>
           behavior: HitTestBehavior.opaque,
           onTapUp: widget.enabled ? _noteTap : null,
           onTap: widget.enabled ? widget.onTap : null,
+          onLongPress: widget.enabled ? widget.onLongPress : null,
+          onSecondaryTap: widget.enabled ? widget.onLongPress : null,
           // A tile repaints every frame its liquid moves. On its own layer
           // the other tiles keep their recorded pictures, and the engine
           // reuses what it rendered for them.

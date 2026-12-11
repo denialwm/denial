@@ -84,6 +84,20 @@ class DenialSoftwareDimmingState {
   final bool completesRead;
 }
 
+class DenialFlashlightState {
+  const DenialFlashlightState({
+    required this.available,
+    required this.on,
+    required this.level,
+    this.completesRead = false,
+  });
+
+  final bool available;
+  final bool on;
+  final double level;
+  final bool completesRead;
+}
+
 /// Visual and semantic role of the software keyboard's Enter key.
 enum DenialTextInputEnterAction {
   standard,

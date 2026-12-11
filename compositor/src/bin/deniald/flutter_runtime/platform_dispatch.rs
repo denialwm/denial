@@ -212,6 +212,19 @@ impl FlutterRuntime {
                 ),
                 Err(error) => warn!(%error, "rejected Denial brightness request from Flutter"),
             }
+        } else if message.channel.as_bytes() == FLASHLIGHT_CHANNEL.to_bytes() {
+            match crate::system_controls::decode_flashlight_request(&message.data) {
+                Ok(request)
+                    if self.pending_flashlight_requests.len() < MAX_PENDING_FLASHLIGHT_REQUESTS =>
+                {
+                    self.pending_flashlight_requests.push_back(request);
+                }
+                Ok(_) => warn!(
+                    limit = MAX_PENDING_FLASHLIGHT_REQUESTS,
+                    "dropped excess Denial flashlight request from Flutter"
+                ),
+                Err(error) => warn!(%error, "rejected Denial flashlight request from Flutter"),
+            }
         } else if message.channel.as_bytes() == SOFTWARE_DIMMING_CHANNEL.to_bytes() {
             match crate::gamma_control::decode_software_dimming_request(&message.data) {
                 Ok(request)
