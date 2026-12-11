@@ -36,6 +36,10 @@
 //! shows, the wallpaper's or the clock alone over a moving wallpaper, is the
 //! shell's choice.
 //!
+//! The shell may also ask for a frame sooner than the next minute when its
+//! always-on picture changed (REDRAW): the output lights for that one frame
+//! the same way, at once, or right after a refresh already under way.
+//!
 //! The session must be able to write the switch. An edited profile applies
 //! from the next blank.
 
@@ -66,6 +70,7 @@ const ENTER: u8 = 1;
 const LEAVE: u8 = 2;
 const ENTER_FINGERPRINT: u8 = 3;
 const READY: u8 = 1;
+const REDRAW: u8 = 2;
 
 /// The shell's fade, which the backlight's follows.
 const SHELL_FADE: Duration = Duration::from_millis(420);
@@ -112,6 +117,10 @@ impl Profile {
 
 pub(super) fn decode_ready(packet: &[u8]) -> bool {
     packet == [READY]
+}
+
+pub(super) fn decode_redraw(packet: &[u8]) -> bool {
+    packet == [REDRAW]
 }
 
 /// What the always-on picture keeps.
@@ -295,6 +304,9 @@ pub(super) struct AmbientDisplay {
     /// When the next minute's frame is due.
     refresh_due: Option<Instant>,
     refresh: Option<Refresh>,
+    /// The shell asked for a frame while a refresh was under way: the next
+    /// one starts as soon as that one is over.
+    redraw_after: bool,
 }
 
 impl AmbientDisplay {
@@ -384,6 +396,19 @@ impl AmbientDisplay {
         self.refresh.is_some()
     }
 
+    /// The shell's always-on picture changed: show it now rather than at
+    /// the next minute. Only a dark clock picture has frames to refresh.
+    fn redraw(&mut self, now: Instant) {
+        if self.look != Look::Clock || self.dark.is_empty() {
+            return;
+        }
+        if self.refresh.is_some() {
+            self.redraw_after = true;
+        } else {
+            self.refresh_due = Some(now);
+        }
+    }
+
     pub(super) fn limit_dispatch_timeout(&self, now: Instant, timeout: Duration) -> Duration {
         [
             self.held.map(|(_, deadline)| deadline),
@@ -410,6 +435,9 @@ pub(super) fn hold_power_off(
     now: Instant,
 ) {
     let ready = runtime.take_ambient_display_ready();
+    if runtime.take_ambient_display_redraw() {
+        events.ambient_display.redraw(now);
+    }
 
     // A covered output woken or kept lit for fingerprint acquisition keeps
     // its always-on shell picture and backlight, but clears the panel's
@@ -659,7 +687,11 @@ fn refresh(
         if refresh.shown {
             if !scanout.powered {
                 state.refresh = None;
-                state.refresh_due = Some(next_minute(now));
+                state.refresh_due = Some(if std::mem::take(&mut state.redraw_after) {
+                    now
+                } else {
+                    next_minute(now)
+                });
             }
         } else if scanout.powered && !scheduler.power_on_pending(output)
             || now >= refresh.started + REFRESH_LIMIT
@@ -791,6 +823,7 @@ fn leave(runtime: &mut FlutterRuntime, events: &mut RuntimeState) {
     let state = &mut events.ambient_display;
     state.refresh_due = None;
     state.refresh = None;
+    state.redraw_after = false;
     let _ = state.set_switch(false);
     send(runtime, LEAVE);
     fade_backlight(events, false);

@@ -4,7 +4,7 @@ import 'package:denial_desktop/src/state/reference_shell_profile.dart';
 
 import 'dart:async' show StreamSubscription, Timer, unawaited;
 import 'dart:convert' show jsonDecode;
-import 'dart:io' show File;
+import 'dart:io' show Directory, File, FileSystemEvent, Platform;
 import 'dart:math' as math;
 import 'dart:ui' as ui;
 import 'dart:ui' show ImageFilter, TileMode;
@@ -24,6 +24,7 @@ import 'package:denial_flutter_sdk/applications.dart';
 import 'package:denial_flutter_sdk/lock_screen.dart' show ShellLockWidget;
 
 import '../../features/default_shell/panel_composition.dart';
+import '../burn_in_shift.dart';
 import '../../launcher/widgets/home_tiles.dart';
 
 import 'package:denial_flutter_sdk/localization.dart';
@@ -68,6 +69,7 @@ import '../../features/mobile/mobile_wallpaper_client.dart';
 import '../../state/phone_desk.dart';
 import '../../state/reference_shell_controller.dart';
 
+part 'lock_ambient_picture.dart';
 part 'lock_authentication_panels.dart';
 part 'lock_pin_stage.dart';
 part 'lock_screen_editor.dart';
@@ -166,9 +168,13 @@ class _LockScreenLayerState extends ConsumerState<LockScreenLayer>
   _AmbientLook _look = _AmbientLook.picture;
   StreamSubscription<bool>? _ambientChanges;
 
+  /// A picture to try on the always-on display, if one is there.
+  final _AmbientPictureFile _picture = _AmbientPictureFile();
+
   @override
   void initState() {
     super.initState();
+    _picture.addListener(_pictureChanged);
     _entrance = AnimationController(
       vsync: this,
       duration: const Duration(milliseconds: 360),
@@ -212,12 +218,14 @@ class _LockScreenLayerState extends ConsumerState<LockScreenLayer>
   }
 
   /// deniald says whether only the fingerprint mark stays. A moving
-  /// wallpaper is never kept: over one the clock stays on black.
+  /// wallpaper is never kept: over one the clock stays on black, and so it
+  /// does under a picture being tried out.
   _AmbientLook _chooseLook() {
     if (ref.read(denialBridgeProvider).ambientDisplayFingerprintOnly) {
       return _AmbientLook.fingerprint;
     }
-    return ref.read(mobileWallpaperClientProvider) != null
+    return ref.read(mobileWallpaperClientProvider) != null ||
+            _picture.image != null
         ? _AmbientLook.clock
         : _AmbientLook.picture;
   }
@@ -274,8 +282,19 @@ class _LockScreenLayerState extends ConsumerState<LockScreenLayer>
     }
   }
 
+  /// A new picture on a dark screen goes out at once.
+  void _pictureChanged() {
+    setState(() {});
+    final bridge = ref.read(denialBridgeProvider);
+    if (bridge.ambientDisplayActive && _look == _AmbientLook.clock) {
+      bridge.ambientDisplayRedraw();
+    }
+  }
+
   @override
   void dispose() {
+    _picture.removeListener(_pictureChanged);
+    _picture.dispose();
     _ambientChanges?.cancel();
     _ambient.dispose();
     _reveal.dispose();
@@ -336,6 +355,14 @@ class _LockScreenLayerState extends ConsumerState<LockScreenLayer>
                     painter: _AmbientVeilPainter(
                       _ambient,
                       black: _look != _AmbientLook.picture,
+                    ),
+                  ),
+                if (!desktop && _picture.image != null)
+                  Offstage(
+                    offstage: !_ambientShown || _look != _AmbientLook.clock,
+                    child: FadeTransition(
+                      opacity: _ambient,
+                      child: _AmbientPicture(image: _picture.image!),
                     ),
                   ),
                 // The scene comes back through the veil near the subject's

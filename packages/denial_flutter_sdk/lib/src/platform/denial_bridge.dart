@@ -678,6 +678,10 @@ class DenialBridge {
 
   void ambientDisplayReady() => _session.ambientDisplayReady();
 
+  /// The always-on picture changed: deniald lights a dark output for one
+  /// frame now instead of at the next minute.
+  void ambientDisplayRedraw() => _session.ambientDisplayRedraw();
+
   /// Sheets clients ask for to prove the user, and what became of them.
   Stream<DenialUserVerificationEvent> get userVerifications =>
       _userVerification.events;

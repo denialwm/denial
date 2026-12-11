@@ -26,6 +26,7 @@ final class BridgeSessionClient {
   static const int _ambientLeave = 2;
   static const int _ambientEnterFingerprint = 3;
   static const int _ambientReady = 1;
+  static const int _ambientRedraw = 2;
   static final Uint8List _hapticPrewarmPayload = Uint8List.fromList(const <int>[
     0,
   ]);
@@ -187,6 +188,15 @@ final class BridgeSessionClient {
   /// The always-on picture is on screen: deniald may turn the output off.
   void ambientDisplayReady() {
     final data = ByteData(1)..setUint8(0, _ambientReady);
+    _context.platform
+        .send(ambientDisplayChannel, data)
+        ?.catchError((Object _) => null);
+  }
+
+  /// The always-on picture changed: deniald shows it now on a dark screen
+  /// instead of at the next minute.
+  void ambientDisplayRedraw() {
+    final data = ByteData(1)..setUint8(0, _ambientRedraw);
     _context.platform
         .send(ambientDisplayChannel, data)
         ?.catchError((Object _) => null);

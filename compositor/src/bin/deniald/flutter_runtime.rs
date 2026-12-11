@@ -576,6 +576,7 @@ pub struct FlutterRuntime {
     pending_idle_policy: Option<idle_policy::IdlePolicyConfiguration>,
     pending_display_power: Option<idle_policy::DisplayPowerRequest>,
     pending_ambient_display_ready: bool,
+    pending_ambient_display_redraw: bool,
     pending_user_verification: VecDeque<Vec<u8>>,
     pending_vm_service_uri: Option<String>,
     generation: u64,

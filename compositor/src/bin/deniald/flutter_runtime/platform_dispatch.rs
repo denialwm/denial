@@ -270,6 +270,8 @@ impl FlutterRuntime {
         } else if message.channel.as_bytes() == ambient_display::CHANNEL.to_bytes() {
             if ambient_display::decode_ready(&message.data) {
                 self.pending_ambient_display_ready = true;
+            } else if ambient_display::decode_redraw(&message.data) {
+                self.pending_ambient_display_redraw = true;
             } else {
                 warn!("rejected malformed always-on display message from Flutter");
             }
