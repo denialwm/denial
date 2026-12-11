@@ -34,6 +34,8 @@ class _MobileDataTileState extends ConsumerState<MobileDataTile> {
         ? l10n.mobileChangeFailed
         : state.modemPath == null
         ? l10n.mobileUnavailable
+        : !state.radioPowered
+        ? l10n.commonOff
         : state.locked
         ? l10n.simLocked
         : !state.enabled
@@ -47,7 +49,7 @@ class _MobileDataTileState extends ConsumerState<MobileDataTile> {
       icon: Icons.network_cell_rounded,
       title: l10n.mobileData,
       subtitle: subtitle,
-      active: state.enabled,
+      active: state.enabled && state.radioPowered,
       enabled: state.canToggle && !_busy,
       busy: _busy,
       wide: true,

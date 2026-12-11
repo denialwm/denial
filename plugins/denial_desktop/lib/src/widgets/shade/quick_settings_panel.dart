@@ -1,5 +1,6 @@
 import 'package:denial_desktop/src/state/reference_shell_controller.dart';
 
+import 'dart:async';
 import 'dart:math' as math;
 
 import 'package:denial_flutter_sdk/popups.dart';
@@ -1144,6 +1145,7 @@ class _QuickSettingsTilesSection extends ConsumerWidget {
     final rotationLock = ref.watch(rotationLockProvider);
     final recording = ref.watch(screenRecordingProvider);
     final flashlight = ref.watch(flashlightProvider);
+    final airplaneMode = ref.watch(airplaneModeProvider);
     final presentation = ref.watch(referenceShellPresentationProvider);
     final singleOutput =
         (ref
@@ -1392,8 +1394,14 @@ class _QuickSettingsTilesSection extends ConsumerWidget {
         child: QuickTile(
           icon: Icons.airplanemode_active_rounded,
           title: 'Airplane mode',
-          active: false,
-          onTap: () {},
+          subtitle: airplaneMode.enabled ? l10n.commonOn : l10n.commonOff,
+          active: airplaneMode.enabled,
+          enabled: !airplaneMode.busy,
+          busy: airplaneMode.busy,
+          onTap: () {
+            ref.read(hapticsServiceProvider).pulse();
+            unawaited(ref.read(airplaneModeProvider.notifier).toggle());
+          },
         ),
       ),
     );

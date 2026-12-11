@@ -305,6 +305,30 @@ void main() {
       );
       expect(dmail('failed').canToggle, isFalse);
     });
+
+    test('radio off marks modem unpowered and disables mobile data toggle', () {
+      final off = dmailNetworkSnapshot(
+        state: 'off',
+        technology: '5g',
+        signal: 80,
+        operatorName: 'Iliad',
+        pinRetries: 3,
+        dataEnabled: true,
+        dataState: 'off',
+        radioPowered: false,
+        previous: MobileSimPresence.present,
+      );
+      expect(off.modemPath, dmailPath);
+      expect(off.radioPowered, isFalse);
+      expect(off.registered, isFalse);
+      expect(off.connected, isFalse);
+      expect(off.cellularWorking, isFalse);
+      expect(off.canToggle, isFalse);
+      expect(off.strength, 0);
+      expect(off.technology, '');
+      expect(off.operatorName, '');
+      expect(off.simPresence, MobileSimPresence.present);
+    });
   });
 
   test('ModemManager access technologies map to generations', () {

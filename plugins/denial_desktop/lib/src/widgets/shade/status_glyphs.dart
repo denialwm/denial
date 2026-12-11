@@ -346,19 +346,31 @@ class MobileConnectivityMarks extends ConsumerWidget {
     final mobile = discovery.isLoading || discovery.hasError
         ? lastMobile.unavailable()
         : lastMobile;
+    final airplaneMode =
+        ref.watch(airplaneModeProvider.select((state) => state.enabled)) ||
+        (mobile.modemPath != null && !mobile.radioPowered);
     final foreground = color ?? context.shellColors.textPrimary;
     // The bars show the network's signal whenever the SIM is registered, with
     // or without mobile data; the technology shows while data runs over it.
     final signal =
         mobile.simPresence == MobileSimPresence.present &&
+        mobile.radioPowered &&
         mobile.registered &&
         !mobile.locked;
     return Row(
       mainAxisSize: MainAxisSize.min,
       children: [
-        // Hide only a confirmed absent SIM. Discovery/loading failure remains
-        // visible as unavailable; modem and WWAN policy are not SIM presence.
-        if (mobile.showCellular) ...[
+        if (airplaneMode) ...[
+          Semantics(
+            label: 'Airplane mode',
+            child: Icon(
+              Icons.airplanemode_active_rounded,
+              size: 18 * scale,
+              color: foreground,
+            ),
+          ),
+          SizedBox(width: 7 * scale),
+        ] else if (mobile.showCellular) ...[
           Semantics(
             label: mobile.cellularWorking
                 ? context.l10n.mobileConnected

@@ -6,6 +6,8 @@ library;
 export 'package:denial_sdk/system.dart' show GpuLoad, LoadSeries;
 
 export 'src/models/system_telemetry.dart' show SystemTelemetrySnapshot;
+export 'src/state/airplane_mode.dart'
+    show AirplaneModeController, AirplaneModeState, airplaneModeProvider;
 export 'src/state/app_audio.dart'
     show AppAudioController, AppAudioState, appAudioProvider;
 export 'src/state/audio_devices.dart'
