@@ -57,8 +57,7 @@ any time, with or without a committed buffer. It does not require
 take over the keyboard. A surface has at most one object; a second
 request raises `keyboard_inset_exists`. Destroying the object returns the
 surface to the lift. Destroying the manager leaves existing objects in place.
-Clients bind version 1 when they need only `set_self_managed`, as Droidloom
-does.
+Clients bind version 1 when they need only `set_self_managed`.
 
 While the object exists, deniald marks the window `keyboard_inset` in the
 scene snapshot, and the mobile scene stays in place while that window is the
@@ -92,6 +91,29 @@ moves in step with the keyboard.
 While the height is non-zero the 52 lp gesture zone lies under the keyboard,
 so the bottom inset is the keyboard height alone: a composer sits directly on
 the keys and the content area above it shrinks.
+
+## System insets
+
+A self-managed surface covers the status strip, so its client must know how
+much of it the shell's bars hide. Version 3 adds `get_system_insets(id,
+wl_surface)`, which returns a `denial_system_insets_v1`. Its `insets(top,
+bottom)` event says, in logical pixels, how far the status bar covers the
+surface from the top and the home pill and its gesture from the bottom. It
+arrives once right after creation, then whenever either value changes. Like
+the keyboard inset it is immediate state and needs no configure. A surface
+has at most one object; a second request raises `system_insets_exists`.
+
+Only the mobile presentation reports non-zero values: **48** at the top, the
+status bar, and **24** at the bottom, twice `gesturePillCentre`, for a window
+on the phone with mobile placement that is not full screen. A window on a
+desk, every window in the desktop layout and a full-screen window get zero.
+deniald resends when the presentation changes, a window goes full screen or
+back, a window maps or moves between the phone and a desk, and when outputs
+change. A surface that has not mapped yet gets the phone's values.
+
+Droidloom binds version 3 and passes the values to Android as each task's
+status and navigation bar insets. Without the global, as under other
+compositors, Android gets zero.
 
 ## Geometry and rendering
 

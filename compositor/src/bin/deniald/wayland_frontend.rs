@@ -695,6 +695,7 @@ pub(super) struct WaylandFrontend {
     screencopy: screencopy::ScreencopyManager,
     text_input: TextInputManager,
     keyboard_insets: insets::KeyboardInsets,
+    system_insets: insets::SystemInsets,
     input_method: InputMethodManager,
     outputs: Vec<WaylandOutput>,
     scrolling_layout_axes: BTreeMap<String, ScrollingLayoutAxis>,

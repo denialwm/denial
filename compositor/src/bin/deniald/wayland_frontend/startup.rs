@@ -413,6 +413,7 @@ impl WaylandFrontend {
             screencopy,
             text_input,
             keyboard_insets: Default::default(),
+            system_insets: Default::default(),
             input_method,
             outputs,
             scrolling_layout_axes,

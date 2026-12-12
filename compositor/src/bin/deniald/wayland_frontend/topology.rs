@@ -546,6 +546,8 @@ impl WaylandFrontend {
         self.space.refresh();
         self.refresh_image_copy_constraints();
         self.refresh_eis_regions();
+        // A desk coming or going moves windows off or onto the phone.
+        self.send_system_insets();
         // Hotplug runs outside Wayland client dispatch. Deliver global and
         // global_remove now: a sleeping client may send nothing for minutes,
         // and a bind that arrives after a retired global's grace is fatal.

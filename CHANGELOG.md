@@ -8,6 +8,11 @@ boundaries may change before 1.0.
 
 ### Added
 
+- Version 3 of `denial-insets-v1` tells an app how much of its window the
+  mobile status bar and home pill cover (`get_system_insets`): 48 and 24
+  logical pixels on the phone, zero on a desk, in the desktop layout and for
+  a full-screen window. Droidloom gives these to Android apps, so they lay
+  out around the bars only where there are bars.
 - Direct scanout: when a fullscreen client's buffer is opaque, covers a
   whole output and has no cursor above it, Denial shows that buffer on the
   display's primary plane instead of drawing it into its own frame. It does

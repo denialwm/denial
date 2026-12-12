@@ -1085,6 +1085,7 @@ impl WaylandFrontend {
             output_changed = self
                 .output_window_membership
                 .update(root_surface.id(), window.clone(), output);
+            self.send_window_system_insets(&root_surface);
         }
         if output_changed {
             self.refresh_color_feedback();
