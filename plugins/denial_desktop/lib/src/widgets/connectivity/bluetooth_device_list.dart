@@ -3,12 +3,14 @@ part of 'bluetooth_detail_surface.dart';
 class _BluetoothDeviceList extends StatelessWidget {
   const _BluetoothDeviceList({
     required this.state,
+    required this.scan,
     required this.onPair,
     required this.onToggleTrust,
     required this.onToggleConnection,
     required this.onRemove,
   });
 
+  final Widget? scan;
   final BluetoothState state;
   final ValueChanged<BluetoothDeviceInfo> onPair;
   final ValueChanged<BluetoothDeviceInfo> onToggleTrust;
@@ -41,22 +43,31 @@ class _BluetoothDeviceList extends StatelessWidget {
       );
     }
     if (state.devices.isEmpty) {
-      return ConnectionEmpty(
-        icon: state.discovering
-            ? Icons.bluetooth_searching_rounded
-            : Icons.bluetooth_rounded,
-        title: state.discovering
-            ? l10n.commonScanning
-            : l10n.bluetoothNoDevices,
-        body: state.discovering
-            ? l10n.bluetoothScanningDescription
-            : l10n.bluetoothNoDevicesDescription,
+      return ConnectionSection(
+        title: l10n.quickSettingsNearbyDevices,
+        scan: scan,
+        child: ConnectionEmpty(
+          icon: state.discovering
+              ? Icons.bluetooth_searching_rounded
+              : Icons.bluetooth_rounded,
+          title: state.discovering
+              ? l10n.commonScanning
+              : l10n.bluetoothNoDevices,
+          body: state.discovering
+              ? l10n.bluetoothScanningDescription
+              : l10n.bluetoothNoDevicesDescription,
+        ),
       );
     }
     return connectionList(
       context,
       name: 'bluetooth-device-list',
       count: state.devices.length,
+      saved: (index) =>
+          state.devices[index].paired || state.devices[index].connected,
+      savedTitle: l10n.quickSettingsSavedDevices,
+      nearbyTitle: l10n.quickSettingsNearbyDevices,
+      scan: scan,
       itemBuilder: (context, index) {
         final device = state.devices[index];
         return _BluetoothDeviceRow(
@@ -124,7 +135,7 @@ class _BluetoothDeviceRowState extends State<_BluetoothDeviceRow> {
         key: ValueKey(device.objectPath),
         icon: _deviceIcon(device.icon),
         title: device.name,
-        status: status,
+        status: device.connected || device.blocked ? status : null,
         semanticLabel: label,
         connected: device.connected,
         busy: widget.busy,

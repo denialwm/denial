@@ -15,6 +15,7 @@ import 'package:denial_flutter_sdk/effects.dart';
 
 import '../../state/reference_shell_presentation.dart';
 import '../../state/reference_shell_profile.dart';
+import '../../desktop/settings_application.dart';
 import '../shade/quick_settings_tiles.dart';
 import 'connection_prompt.dart';
 import 'mobile_connection_dialog.dart';
@@ -169,6 +170,17 @@ class _BluetoothDetailSurfaceState
       ),
     };
     final results = _BluetoothDeviceList(
+      scan: scanEnabled || state.scanning
+          ? ConnectionScan(
+              label: state.scanning
+                  ? l10n.bluetoothStopScanning
+                  : l10n.desktopScanBluetooth,
+              stop: state.scanning,
+              onScan: state.scanning
+                  ? () => unawaited(controller.stopScan())
+                  : controller.scan,
+            )
+          : null,
       state: state,
       onPair: (device) => unawaited(controller.pair(device)),
       onToggleTrust: (device) => unawaited(controller.toggleTrust(device)),
@@ -179,32 +191,14 @@ class _BluetoothDetailSurfaceState
     if (ref.watch(referenceShellPresentationProvider) ==
         ReferenceShellProfile.mobile) {
       return MobileConnectionDialog(
-        power: QuickTile(
-          wide: true,
-          icon: Icons.bluetooth_rounded,
-          title: l10n.commonBluetooth,
-          subtitle: bluetoothStatusLabel(state, l10n),
-          active: state.powered && state.available,
-          enabled: powerEnabled,
-          busy: state.powerChanging,
-          onTap: controller.togglePower,
-        ),
-        scan: QuickTile(
-          icon: state.scanning
-              ? Icons.stop_rounded
-              : Icons.bluetooth_searching_rounded,
-          title: state.scanning
-              ? l10n.bluetoothStopScanning
-              : l10n.desktopScanBluetooth,
-          isAction: true,
-          active: state.scanning || state.discovering,
-          enabled: state.scanning || scanEnabled,
-          onTap: state.scanning
-              ? () => unawaited(controller.stopScan())
-              : controller.scan,
-        ),
-        closeLabel: l10n.bluetoothCloseDetails,
-        onClose: _close,
+        title: l10n.commonBluetooth,
+        powered: state.powered && state.available,
+        powerChanging: state.powerChanging,
+        onToggle: powerEnabled ? controller.togglePower : null,
+        onMoreSettings: () {
+          _close();
+          ConnectionSettingsPage.bluetooth.open(ref);
+        },
         notices: notices,
         prompt: prompt,
         results: results,

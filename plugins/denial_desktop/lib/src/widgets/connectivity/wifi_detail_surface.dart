@@ -13,6 +13,7 @@ import 'package:denial_flutter_sdk/shell_theme.dart';
 import 'package:denial_flutter_sdk/tokens.dart';
 import 'package:denial_flutter_sdk/effects.dart';
 
+import '../../desktop/settings_application.dart';
 import '../shade/quick_settings_tiles.dart';
 import 'connection_prompt.dart';
 import 'mobile_connection_dialog.dart';
@@ -173,35 +174,31 @@ class _WifiDetailSurfaceState extends ConsumerState<WifiDetailSurface> {
       ),
     };
     final results = _WifiNetworkList(
+      scan: scanEnabled || state.scanning
+          ? ConnectionScan(
+              label: state.scanning
+                  ? l10n.wifiScanningNetworks
+                  : l10n.wifiScanNetworks,
+              busy: state.scanning,
+              onScan: scanEnabled ? controller.scan : null,
+            )
+          : null,
       state: state,
       onActivate: _activate,
       onForget: (network) => unawaited(controller.forget(network)),
     );
     if (widget.quickSettings) {
       return MobileConnectionDialog(
-        power: QuickTile(
-          wide: true,
-          icon: Icons.wifi_rounded,
-          title: l10n.commonWifi,
-          subtitle: wifiStatusLabel(state, l10n),
-          active: snapshot.wirelessEnabled && snapshot.wifiDeviceAvailable,
-          enabled: radioEnabled && !state.radioChanging,
-          busy: state.radioChanging,
-          onTap: controller.toggleWireless,
-        ),
-        scan: QuickTile(
-          icon: Icons.refresh_rounded,
-          title: state.scanning
-              ? l10n.wifiScanningNetworks
-              : l10n.wifiScanNetworks,
-          isAction: true,
-          active: state.scanning,
-          busy: state.scanning,
-          enabled: scanEnabled,
-          onTap: controller.scan,
-        ),
-        closeLabel: l10n.wifiCloseDetails,
-        onClose: widget.onClose,
+        title: l10n.commonWifi,
+        powered: snapshot.wirelessEnabled && snapshot.wifiDeviceAvailable,
+        powerChanging: state.radioChanging,
+        onToggle: radioEnabled && !state.radioChanging
+            ? controller.toggleWireless
+            : null,
+        onMoreSettings: () {
+          widget.onClose();
+          ConnectionSettingsPage.wifi.open(ref);
+        },
         notices: notices,
         prompt: prompt,
         results: results,

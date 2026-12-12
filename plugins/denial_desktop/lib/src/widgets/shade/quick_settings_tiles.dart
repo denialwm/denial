@@ -643,7 +643,7 @@ class _QuickTileState extends State<QuickTile>
     return Semantics(
       button: true,
       explicitChildNodes: widget.onDetails != null,
-      enabled: widget.enabled,
+      enabled: widget.enabled || widget.onLongPress != null,
       toggled: widget.isAction ? null : widget.active,
       label:
           widget.semanticLabel ??
@@ -677,8 +677,9 @@ class _QuickTileState extends State<QuickTile>
           behavior: HitTestBehavior.opaque,
           onTapUp: widget.enabled ? _noteTap : null,
           onTap: widget.enabled ? widget.onTap : null,
-          onLongPress: widget.enabled ? widget.onLongPress : null,
-          onSecondaryTap: widget.enabled ? widget.onLongPress : null,
+          // A locked SIM or a busy radio can still open its Settings page.
+          onLongPress: widget.onLongPress,
+          onSecondaryTap: widget.onLongPress,
           // A tile repaints every frame its liquid moves. On its own layer
           // the other tiles keep their recorded pictures, and the engine
           // reuses what it rendered for them.
@@ -803,7 +804,7 @@ class _QuickTileState extends State<QuickTile>
     final inDialog = QuickTileDialogGrid.maybeOf(context) != null;
     final colors = _TileSurfaceColors(
       off: inDialog
-          ? context.shellColors.tileOff.withValues(alpha: 0.78)
+          ? context.shellColors.panelText.withValues(alpha: 0.12)
           : theme.cardColor(context.shellColors.tileOff),
       on: accent.primary,
       offBorder: _focused

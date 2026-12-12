@@ -2430,6 +2430,30 @@ abstract class AppLocalizations {
   /// **'Keyboard'**
   String get quickSettingsKeyboard;
 
+  /// Button opening the full Settings page from a quick tile.
+  ///
+  /// In en, this message translates to:
+  /// **'More settings'**
+  String get quickSettingsMoreSettings;
+
+  /// Section heading in a quick tile connection dialog.
+  ///
+  /// In en, this message translates to:
+  /// **'Saved Bluetooth devices'**
+  String get quickSettingsSavedDevices;
+
+  /// Section heading in a quick tile connection dialog.
+  ///
+  /// In en, this message translates to:
+  /// **'Nearby devices'**
+  String get quickSettingsNearbyDevices;
+
+  /// Section heading in a quick tile connection dialog.
+  ///
+  /// In en, this message translates to:
+  /// **'Saved networks'**
+  String get quickSettingsSavedNetworks;
+
   /// English UI text for quickSettingsNormal.
   ///
   /// In en, this message translates to:

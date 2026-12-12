@@ -1150,6 +1150,7 @@ class _QuickSettingsTilesSection extends ConsumerWidget {
           enabled: wifiToggleEnabled,
           busy: wifi.radioChanging,
           onTap: networkController.toggleWireless,
+          onLongPress: () => ConnectionSettingsPage.wifi.open(ref),
           onDetails: () {
             ref
                 .read(shellPopupControllerProvider.notifier)
@@ -1178,6 +1179,7 @@ class _QuickSettingsTilesSection extends ConsumerWidget {
           enabled: bluetoothToggleEnabled,
           busy: bluetooth.powerChanging,
           onTap: bluetoothController.togglePower,
+          onLongPress: () => ConnectionSettingsPage.bluetooth.open(ref),
           onDetails: () {
             ref
                 .read(shellPopupControllerProvider.notifier)

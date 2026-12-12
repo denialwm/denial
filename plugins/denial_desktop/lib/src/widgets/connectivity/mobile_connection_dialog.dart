@@ -1,7 +1,9 @@
+import 'package:flutter/cupertino.dart' show CupertinoButton, CupertinoSwitch;
 import 'package:flutter/material.dart' show CircularProgressIndicator, Icons;
 import 'package:flutter/widgets.dart';
 
 import 'package:denial_flutter_sdk/effects.dart';
+import 'package:denial_flutter_sdk/localization.dart';
 import 'package:denial_flutter_sdk/motion.dart';
 import 'package:denial_flutter_sdk/shell_theme.dart';
 import 'package:denial_flutter_sdk/tokens.dart';
@@ -10,75 +12,71 @@ import '../../state/mobile_quick_tile_layout.dart';
 import '../shade/quick_settings_tiles.dart';
 import '../shade/shade_reference_geometry.dart';
 
-/// The header is one row of the shade's four-column grid. Only the results
-/// scroll, so power, scan and close stay in reach during discovery.
+/// The title and Settings shortcut stay put while discovery updates the list.
 class MobileConnectionDialog extends StatelessWidget {
   const MobileConnectionDialog({
-    required this.power,
-    required this.scan,
-    required this.closeLabel,
-    required this.onClose,
+    required this.title,
+    required this.powered,
+    required this.powerChanging,
+    required this.onToggle,
+    required this.onMoreSettings,
     required this.results,
     this.notices = const [],
     this.prompt,
     super.key,
   });
 
-  final QuickTile power;
-  final QuickTile scan;
-  final String closeLabel;
-  final VoidCallback onClose;
+  final String title;
+  final bool powered;
+  final bool powerChanging;
+  final VoidCallback? onToggle;
+  final VoidCallback onMoreSettings;
   final Widget results;
   final List<Widget> notices;
   final Widget? prompt;
 
   @override
-  Widget build(BuildContext context) =>
-      ShadeReferenceViewport(child: Builder(builder: _buildDialog));
+  Widget build(BuildContext context) => Stack(
+    fit: StackFit.expand,
+    children: [
+      // Blur the shade once, leaving the popup host to handle outside taps.
+      if (context.shellTheme.effectivePanelOpacity < 1)
+        const IgnorePointer(child: ShellBackdropBlur(child: SizedBox.expand())),
+      ShadeReferenceViewport(child: Builder(builder: _buildDialog)),
+    ],
+  );
 
   Widget _buildDialog(BuildContext context) {
     final theme = context.shellTheme;
     final view = MediaQuery.sizeOf(context);
     final landscape = view.width > view.height;
-    const growth = ShadeReferenceGeometry.landscapeGrowth;
     const inset = QuickSettingsGridMetrics.gutter;
     final width = landscape
         ? (view.width / 2).clamp(
             colorOsReferenceShortSide,
-            colorOsReferenceShortSide * growth,
+            colorOsReferenceShortSide * ShadeReferenceGeometry.landscapeGrowth,
           )
-        : view.width;
+        : colorOsReferenceShortSide - 68;
     final radius = BorderRadius.circular(
       theme.scaledRadius(ShadeReferenceGeometry.cardRadius) + inset,
     );
+    final panel = theme.panelColor(context.shellColors.panelBackground);
     return Padding(
       padding: MediaQuery.viewInsetsOf(context),
       child: SafeArea(
+        minimum: const EdgeInsets.all(inset),
         child: Center(
-          child: SizedBox(
+          child: Container(
             width: width,
-            child: Padding(
-              padding: const EdgeInsets.all(inset),
-              child: ShellBackdropBlur(
-                separateChild: true,
-                blur: theme.effectivePanelOpacity < 1,
-                borderRadius: radius,
-                child: DecoratedBox(
-                  decoration: BoxDecoration(
-                    color: theme.panelColor(
-                      context.shellColors.panelBackground,
-                    ),
-                    borderRadius: radius,
-                    border: Border.all(color: context.shellColors.hairline),
-                  ),
-                  child: Padding(
-                    padding: const EdgeInsets.all(inset),
-                    child: FocusTraversalGroup(
-                      child: LayoutBuilder(builder: _buildContent),
-                    ),
-                  ),
-                ),
-              ),
+            height: prompt == null ? 518 : null,
+            decoration: BoxDecoration(
+              color: panel.withValues(alpha: panel.a.clamp(0.65, 1.0)),
+              borderRadius: radius,
+              border: Border.all(color: context.shellColors.hairlineSoft),
+            ),
+            padding: const EdgeInsets.all(inset),
+            child: FocusTraversalGroup(
+              child: LayoutBuilder(builder: _buildContent),
             ),
           ),
         ),
@@ -96,87 +94,232 @@ class MobileConnectionDialog extends StatelessWidget {
       geometry: grid,
       child: prompt != null
           ? SingleChildScrollView(child: prompt)
-          : _controls(grid, constraints.maxHeight),
+          : _controls(context, grid, constraints.maxHeight),
     );
   }
 
-  Widget _controls(QuickTileGridGeometry grid, double height) {
-    final header = SizedBox(
-      height: grid.capsule,
+  Widget _controls(
+    BuildContext context,
+    QuickTileGridGeometry grid,
+    double height,
+  ) {
+    final theme = context.shellTheme;
+    final colors = context.shellColors;
+    final header = Padding(
+      padding: const EdgeInsetsDirectional.fromSTEB(8, 2, 5, 0),
       child: Row(
         children: [
-          Expanded(child: power),
-          SizedBox(width: grid.gutter),
-          SizedBox(
-            width: grid.column,
-            child: Opacity(
-              opacity: scan.enabled || scan.busy ? 1 : 0.45,
-              child: scan,
+          Expanded(
+            child: Semantics(
+              header: true,
+              child: Text(
+                title,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: ShellText.base.copyWith(
+                  fontSize:
+                      24 *
+                      ShadeReferenceGeometry.scaleOf(context).clamp(1.0, 1.35),
+                  fontWeight: FontWeight.w500,
+                  color: colors.panelText,
+                ),
+              ),
             ),
           ),
-          SizedBox(width: grid.gutter),
-          SizedBox(
-            width: grid.column,
-            child: QuickTile(
-              icon: Icons.close_rounded,
-              title: closeLabel,
-              active: false,
-              isAction: true,
-              onTap: onClose,
+          if (powerChanging)
+            Padding(
+              padding: const EdgeInsetsDirectional.only(end: 8),
+              child: SizedBox.square(
+                dimension: 16,
+                child: CircularProgressIndicator(
+                  strokeWidth: 2,
+                  color: theme.accent,
+                ),
+              ),
+            ),
+          Semantics(
+            label: title,
+            child: CupertinoSwitch(
+              value: powered,
+              activeTrackColor: theme.accentPalette.primary,
+              inactiveTrackColor: colors.panelText.withValues(alpha: 0.24),
+              onChanged: onToggle == null ? null : (_) => onToggle!(),
             ),
           ),
         ],
       ),
     );
-    // While the keyboard recedes there may be too little room to pin a row.
-    final pin = height >= grid.row * 2;
-    Widget aboveResults(Widget child) => SliverToBoxAdapter(
-      child: Padding(
-        padding: EdgeInsets.only(bottom: grid.gutter),
-        child: child,
+    final footer = Padding(
+      padding: const EdgeInsets.fromLTRB(8, 12, 8, 8),
+      child: CupertinoButton(
+        padding: const EdgeInsets.symmetric(horizontal: 8),
+        minimumSize: const Size(0, 52),
+        borderRadius: theme.borderRadius(16),
+        color: colors.panelText.withValues(alpha: 0.12),
+        onPressed: onMoreSettings,
+        child: Text(
+          context.l10n.quickSettingsMoreSettings,
+          style: ShellText.base.copyWith(
+            fontSize: 18,
+            fontWeight: FontWeight.w600,
+            color: colors.panelText,
+          ),
+        ),
       ),
     );
+    // While the keyboard recedes there may be too little room to pin both.
+    final pin = height >= 140 + grid.row;
     final list = CustomScrollView(
       primary: false,
-      shrinkWrap: true,
       slivers: [
-        if (!pin) aboveResults(header),
-        for (final notice in notices) aboveResults(notice),
+        if (!pin) SliverToBoxAdapter(child: header),
+        for (final notice in notices)
+          SliverToBoxAdapter(
+            child: Padding(
+              padding: EdgeInsets.only(top: grid.gutter),
+              child: notice,
+            ),
+          ),
         results,
+        if (!pin) SliverToBoxAdapter(child: footer),
       ],
     );
     if (!pin) return list;
     return Column(
-      mainAxisSize: MainAxisSize.min,
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         header,
-        SizedBox(height: grid.gutter),
-        Flexible(
-          child: ConstrainedBox(
-            // A partial last row hints at more results below.
-            constraints: BoxConstraints(maxHeight: grid.row * 5.5),
-            child: list,
-          ),
-        ),
+        Expanded(child: list),
+        footer,
       ],
     );
   }
 }
 
-/// Keep the desktop's list and the dialog's sliver on the same row builders.
+class ConnectionScan extends StatelessWidget {
+  const ConnectionScan({
+    required this.label,
+    required this.onScan,
+    this.busy = false,
+    this.stop = false,
+    super.key,
+  });
+
+  final String label;
+  final VoidCallback? onScan;
+  final bool busy;
+  final bool stop;
+
+  @override
+  Widget build(BuildContext context) => Semantics(
+    label: label,
+    child: CupertinoButton(
+      padding: EdgeInsets.zero,
+      onPressed: onScan,
+      child: busy
+          ? SizedBox.square(
+              dimension: 16,
+              child: CircularProgressIndicator(
+                strokeWidth: 2,
+                color: context.shellTheme.accent,
+              ),
+            )
+          : Icon(
+              stop ? Icons.stop_rounded : Icons.refresh_rounded,
+              size: 20,
+              color: stop
+                  ? context.shellTheme.accent
+                  : context.shellColors.textSecondary,
+            ),
+    ),
+  );
+}
+
+class ConnectionSection extends StatelessWidget {
+  const ConnectionSection({
+    required this.title,
+    required this.child,
+    this.scan,
+    super.key,
+  });
+
+  final String title;
+  final Widget? scan;
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) {
+    if (QuickTileDialogGrid.maybeOf(context) == null) return child;
+    return SliverMainAxisGroup(
+      slivers: [
+        SliverToBoxAdapter(
+          child: Padding(
+            padding: const EdgeInsetsDirectional.only(start: 12),
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(minHeight: 44),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: Semantics(
+                      header: true,
+                      child: Text(
+                        title,
+                        style: ShellText.base.copyWith(
+                          color: context.shellColors.textSecondary,
+                          fontSize: 15,
+                          fontWeight: FontWeight.w500,
+                        ),
+                      ),
+                    ),
+                  ),
+                  ?scan,
+                ],
+              ),
+            ),
+          ),
+        ),
+        child,
+      ],
+    );
+  }
+}
+
+/// Keep each group's existing signal/connection order. The desktop continues
+/// to use the service's single ungrouped list.
 Widget connectionList(
   BuildContext context, {
   required String name,
   required int count,
+  required bool Function(int index) saved,
+  required String savedTitle,
+  required String nearbyTitle,
+  required Widget? scan,
   required IndexedWidgetBuilder itemBuilder,
 }) {
   final grid = QuickTileDialogGrid.maybeOf(context);
   if (grid != null) {
-    return SliverList.separated(
-      itemCount: count,
-      separatorBuilder: (_, _) => SizedBox(height: grid.gutter),
-      itemBuilder: itemBuilder,
+    final known = <int>[];
+    final nearby = <int>[];
+    for (var index = 0; index < count; index++) {
+      (saved(index) ? known : nearby).add(index);
+    }
+    Widget section(String title, List<int> indices, Widget? action) =>
+        ConnectionSection(
+          title: title,
+          scan: action,
+          child: SliverList.separated(
+            itemCount: indices.length,
+            separatorBuilder: (_, _) => SizedBox(height: grid.gutter),
+            itemBuilder: (context, index) =>
+                itemBuilder(context, indices[index]),
+          ),
+        );
+    return SliverMainAxisGroup(
+      slivers: [
+        if (known.isNotEmpty) section(savedTitle, known, scan),
+        if (nearby.isNotEmpty)
+          section(nearbyTitle, nearby, known.isEmpty ? scan : null),
+      ],
     );
   }
   return ListView.separated(
@@ -278,7 +421,7 @@ class MobileConnectionTile extends StatefulWidget {
 
   final IconData icon;
   final String title;
-  final String status;
+  final String? status;
   final String semanticLabel;
   final bool connected;
   final bool enabled;

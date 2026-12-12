@@ -1925,6 +1925,22 @@
   "@quickSettingsKeyboard": {
     "description": "English UI text for quickSettingsKeyboard."
   },
+  "quickSettingsMoreSettings": "More settings",
+  "@quickSettingsMoreSettings": {
+    "description": "Button opening the full Settings page from a quick tile."
+  },
+  "quickSettingsSavedDevices": "Saved Bluetooth devices",
+  "@quickSettingsSavedDevices": {
+    "description": "Section heading in a quick tile connection dialog."
+  },
+  "quickSettingsNearbyDevices": "Nearby devices",
+  "@quickSettingsNearbyDevices": {
+    "description": "Section heading in a quick tile connection dialog."
+  },
+  "quickSettingsSavedNetworks": "Saved networks",
+  "@quickSettingsSavedNetworks": {
+    "description": "Section heading in a quick tile connection dialog."
+  },
   "quickSettingsNormal": "Normal",
   "@quickSettingsNormal": {
     "description": "English UI text for quickSettingsNormal."

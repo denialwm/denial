@@ -5,6 +5,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:denial_flutter_sdk/localization.dart';
 import 'package:denial_flutter_sdk/system_services.dart';
 
+import '../../desktop/settings_application.dart';
 import '../shade/quick_settings_tiles.dart';
 
 class MobileDataTile extends ConsumerStatefulWidget {
@@ -53,6 +54,7 @@ class _MobileDataTileState extends ConsumerState<MobileDataTile> {
       enabled: state.canToggle && !_busy,
       busy: _busy,
       wide: true,
+      onLongPress: () => ConnectionSettingsPage.mobile.open(ref),
       onTap: () async {
         setState(() {
           _busy = true;

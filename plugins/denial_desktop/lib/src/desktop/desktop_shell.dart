@@ -731,7 +731,6 @@ class _DesktopShellState extends ConsumerState<DesktopShell> {
   /// Opens Settings, on [page] when one is named: a page id of the Settings
   /// application's catalog.
   void _openSettingsPage(String? page) {
-    final environment = ref.read(startupEnvironmentProvider);
     _closePanels();
     for (final window in ref.read(referenceShellProvider).desk.openAppWindows) {
       if (isDenialSettingsApplicationId(window.appId)) {
@@ -742,14 +741,7 @@ class _DesktopShellState extends ConsumerState<DesktopShell> {
         break;
       }
     }
-    final binary = environment['DENIAL_SETTINGS_BINARY']?.trim();
-    final executable = binary == null || binary.isEmpty
-        ? 'denial-settings'
-        : binary;
-    ref.read(denialBridgeProvider).launchApplication(<String>[
-      executable,
-      if (page != null) '--page=$page',
-    ]);
+    launchDenialSettings(ref, page: page);
   }
 
   Future<void> _showWallpaperSelector() async {

@@ -3,10 +3,12 @@ part of 'wifi_detail_surface.dart';
 class _WifiNetworkList extends StatelessWidget {
   const _WifiNetworkList({
     required this.state,
+    required this.scan,
     required this.onActivate,
     required this.onForget,
   });
 
+  final Widget? scan;
   final NetworkConnectivityState state;
   final ValueChanged<WifiNetwork> onActivate;
   final ValueChanged<WifiNetwork> onForget;
@@ -45,12 +47,16 @@ class _WifiNetworkList extends StatelessWidget {
       );
     }
     if (snapshot.networks.isEmpty) {
-      return ConnectionEmpty(
-        icon: state.scanning ? Icons.radar_rounded : Icons.wifi_find_rounded,
-        title: state.scanning ? l10n.commonScanning : l10n.wifiNoNetworks,
-        body: state.scanning
-            ? l10n.wifiScanningDescription
-            : l10n.wifiNoNetworksDescription,
+      return ConnectionSection(
+        title: l10n.settingsAvailableNetworksTitle,
+        scan: scan,
+        child: ConnectionEmpty(
+          icon: state.scanning ? Icons.radar_rounded : Icons.wifi_find_rounded,
+          title: state.scanning ? l10n.commonScanning : l10n.wifiNoNetworks,
+          body: state.scanning
+              ? l10n.wifiScanningDescription
+              : l10n.wifiNoNetworksDescription,
+        ),
       );
     }
 
@@ -58,6 +64,11 @@ class _WifiNetworkList extends StatelessWidget {
       context,
       name: 'wifi-network-list',
       count: snapshot.networks.length,
+      saved: (index) =>
+          snapshot.networks[index].saved || snapshot.networks[index].connected,
+      savedTitle: l10n.quickSettingsSavedNetworks,
+      nearbyTitle: l10n.settingsAvailableNetworksTitle,
+      scan: scan,
       itemBuilder: (context, index) {
         final network = snapshot.networks[index];
         return _WifiNetworkRow(

@@ -4,12 +4,12 @@ import 'package:test/test.dart';
 void main() {
   const geometry = QuickTileGridGeometry(column: 62, gutter: 14, capsule: 62);
 
-  group('Quick settings dialog grid', () {
-    test('power, scan and close fit one shade row at each width', () {
+  group('Quick settings grid', () {
+    test('a wide tile and two squares fit one shade row at each width', () {
       for (final width in [232.0, 290.0, 350.67, 554.0]) {
         final grid = QuickSettingsGridMetrics.forWidth(width, 1);
-        final header = grid.wide + 2 * grid.gutter + 2 * grid.column;
-        expect(header, closeTo(width, 0.001));
+        final rowWidth = grid.wide + 2 * grid.gutter + 2 * grid.column;
+        expect(rowWidth, closeTo(width, 0.001));
         expect(grid.capsule, closeTo(width < 290 ? 49.6 : 62, 0.001));
         expect(grid.gutter, closeTo(width < 290 ? 11.2 : 14, 0.001));
       }
