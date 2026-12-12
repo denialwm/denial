@@ -21,10 +21,25 @@ import '../liquid/liquid.dart';
 import '../liquid/water_reveal.dart';
 import 'shade_reference_geometry.dart';
 
-abstract final class QuickSettingsGridMetrics {
-  static const double capsule = 62;
-  static const double gutter = 14;
-  static const double minimumWidth = capsule * 4 + gutter * 3;
+/// Tiles inside a dialog share its glass and the grid of its header.
+class QuickTileDialogGrid extends InheritedWidget {
+  const QuickTileDialogGrid({
+    required this.geometry,
+    required super.child,
+    super.key,
+  });
+
+  final QuickTileGridGeometry geometry;
+
+  static QuickTileGridGeometry? maybeOf(BuildContext context) => context
+      .dependOnInheritedWidgetOfExactType<QuickTileDialogGrid>()
+      ?.geometry;
+
+  @override
+  bool updateShouldNotify(QuickTileDialogGrid oldWidget) =>
+      geometry.column != oldWidget.geometry.column ||
+      geometry.gutter != oldWidget.geometry.gutter ||
+      geometry.capsule != oldWidget.geometry.capsule;
 }
 
 /// A single item placed in the mobile quick-settings grid.
@@ -294,17 +309,9 @@ class _QuickSettingsTilesState extends ConsumerState<QuickSettingsTiles>
         }
 
         final width = constraints.maxWidth;
-        final scale = (width / QuickSettingsGridMetrics.minimumWidth)
-            .clamp(0.0, 1.0)
-            .toDouble();
-        final gutter = QuickSettingsGridMetrics.gutter * scale;
-        final capsule =
-            QuickSettingsGridMetrics.capsule * scale * widget.heightFactor;
-        final column = (width - gutter * 3) / 4;
-        final geometry = QuickTileGridGeometry(
-          column: column,
-          gutter: gutter,
-          capsule: capsule,
+        final geometry = QuickSettingsGridMetrics.forWidth(
+          width,
+          widget.heightFactor,
         );
 
         final itemById = <String, QuickSettingsGridItem>{
@@ -349,7 +356,7 @@ class _QuickSettingsTilesState extends ConsumerState<QuickSettingsTiles>
             QuickTileGridEntry(id: item.id, span: item.span),
         ];
         final hiddenPacked = packQuickTileGrid(hiddenEntries, geometry);
-        final dividerHeight = 36.0 * scale;
+        final dividerHeight = 36.0 * QuickSettingsGridMetrics.scaleFor(width);
         final visibleSectionHeight = widget.visibleTiles.isEmpty
             ? geometry.row
             : visiblePacked.totalHeight;
@@ -538,6 +545,9 @@ class QuickTile extends StatefulWidget {
     this.enabled = true,
     this.busy = false,
     this.onDetails,
+    this.detailsExpanded,
+    this.isAction = false,
+    this.semanticLabel,
   });
 
   final IconData icon;
@@ -550,6 +560,9 @@ class QuickTile extends StatefulWidget {
   final bool enabled;
   final bool busy;
   final VoidCallback? onDetails;
+  final bool? detailsExpanded;
+  final bool isAction;
+  final String? semanticLabel;
 
   @override
   State<QuickTile> createState() => _QuickTileState();
@@ -631,10 +644,15 @@ class _QuickTileState extends State<QuickTile>
       button: true,
       explicitChildNodes: widget.onDetails != null,
       enabled: widget.enabled,
-      toggled: widget.active,
-      label: widget.subtitle == null
-          ? widget.title
-          : context.l10n.commonTitleAndSubtitle(widget.title, widget.subtitle!),
+      toggled: widget.isAction ? null : widget.active,
+      label:
+          widget.semanticLabel ??
+          (widget.subtitle == null
+              ? widget.title
+              : context.l10n.commonTitleAndSubtitle(
+                  widget.title,
+                  widget.subtitle!,
+                )),
       child: FocusableActionDetector(
         enabled: widget.enabled,
         mouseCursor: widget.enabled
@@ -739,6 +757,7 @@ class _QuickTileState extends State<QuickTile>
               _TileDetailsButton(
                 label: context.l10n.quickSettingsOpenDetails(widget.title),
                 foreground: ink.foreground,
+                expanded: widget.detailsExpanded,
                 onPressed: widget.onDetails!,
               ),
           ],
@@ -781,8 +800,11 @@ class _QuickTileState extends State<QuickTile>
     final theme = ShellTheme.of(context);
     final accent = theme.accentPalette;
     final glass = theme.transparencyMode == ShellTransparencyMode.glass;
+    final inDialog = QuickTileDialogGrid.maybeOf(context) != null;
     final colors = _TileSurfaceColors(
-      off: theme.cardColor(context.shellColors.tileOff),
+      off: inDialog
+          ? context.shellColors.tileOff.withValues(alpha: 0.78)
+          : theme.cardColor(context.shellColors.tileOff),
       on: accent.primary,
       offBorder: _focused
           ? accent.primary
@@ -825,7 +847,11 @@ class _QuickTileState extends State<QuickTile>
         // tile sloshing below its brim does not pay for a blur.
         return ShellBackdropBlur(
           grouped: BackdropGroup.of(context) != null,
-          blur: !widget.active && glass && theme.effectivePanelOpacity < 1,
+          blur:
+              !inDialog &&
+              !widget.active &&
+              glass &&
+              theme.effectivePanelOpacity < 1,
           borderRadius: BorderRadius.circular(radius),
           // The painter rounds the tile itself.
           clipUnfiltered: false,
@@ -1158,6 +1184,7 @@ class _TileSurfacePainter extends CustomPainter {
 
 class _TileDetailsButton extends StatefulWidget {
   const _TileDetailsButton({
+    required this.expanded,
     required this.label,
     required this.foreground,
     required this.onPressed,
@@ -1166,6 +1193,7 @@ class _TileDetailsButton extends StatefulWidget {
   final String label;
   final Color foreground;
   final VoidCallback onPressed;
+  final bool? expanded;
 
   @override
   State<_TileDetailsButton> createState() => _TileDetailsButtonState();
@@ -1180,6 +1208,7 @@ class _TileDetailsButtonState extends State<_TileDetailsButton> {
     return Semantics(
       button: true,
       label: widget.label,
+      expanded: widget.expanded,
       child: FocusableActionDetector(
         mouseCursor: SystemMouseCursors.click,
         onShowFocusHighlight: (focused) => setState(() => _focused = focused),
@@ -1209,9 +1238,13 @@ class _TileDetailsButtonState extends State<_TileDetailsButton> {
               border: _focused ? Border.all(color: accent) : null,
             ),
             child: SizedBox.square(
-              dimension: 24,
+              dimension: widget.expanded == null ? 24 : 44,
               child: Icon(
-                Icons.chevron_right_rounded,
+                switch (widget.expanded) {
+                  null => Icons.chevron_right_rounded,
+                  true => Icons.expand_less_rounded,
+                  false => Icons.expand_more_rounded,
+                },
                 size: 17 * ShadeReferenceGeometry.tileIconScaleOf(context),
                 color: widget.foreground,
               ),

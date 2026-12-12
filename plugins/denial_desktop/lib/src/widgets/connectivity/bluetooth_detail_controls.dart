@@ -8,6 +8,7 @@ class _BluetoothPairingPanel extends StatelessWidget {
     required this.inputError,
     required this.onAccept,
     required this.onReject,
+    required this.onClose,
   });
 
   final BluetoothPairingRequest request;
@@ -16,182 +17,38 @@ class _BluetoothPairingPanel extends StatelessWidget {
   final String? inputError;
   final VoidCallback onAccept;
   final VoidCallback onReject;
+  final VoidCallback onClose;
 
   @override
   Widget build(BuildContext context) {
     final l10n = context.l10n;
-    final title = _pairingTitle(request, l10n);
-    final message = _pairingMessage(request, l10n);
-    final theme = ShellTheme.of(context);
-    return DecoratedBox(
-      decoration: BoxDecoration(
-        color: context.shellColors.surfaceContainerHigh,
-        borderRadius: context.shellTheme.borderRadius(16),
-        border: Border.all(
-          color: inputError == null
-              ? context.shellColors.hairlineSoft
-              : context.shellColors.performanceBad,
-        ),
-      ),
-      child: Padding(
-        padding: const EdgeInsets.all(12),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            Row(
-              children: [
-                Icon(Icons.security_rounded, size: 19, color: theme.accent),
-                const SizedBox(width: 8),
-                Expanded(
-                  child: Text(
-                    title,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: ShellText.cardTitle,
-                  ),
-                ),
-              ],
-            ),
-            const SizedBox(height: 6),
-            Text(
-              message,
-              style: ShellText.base.copyWith(
-                color: context.shellColors.textSecondary,
-                fontSize: 11,
-                height: 1.35,
-              ),
-            ),
-            if (request.kind.needsTextInput) ...[
-              const SizedBox(height: 9),
-              Semantics(
-                textField: true,
-                obscured: true,
-                label: request.kind == BluetoothPairingRequestKind.pinCode
-                    ? l10n.bluetoothPinCode
-                    : l10n.bluetoothPasskey,
-                child: DecoratedBox(
-                  decoration: BoxDecoration(
-                    color: theme.cardColor(context.shellColors.panelBackground),
-                    borderRadius: context.shellTheme.borderRadius(12),
-                    border: Border.all(color: context.shellColors.hairline),
-                  ),
-                  child: Padding(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 12,
-                      vertical: 10,
-                    ),
-                    child: EditableText(
-                      controller: responseController,
-                      focusNode: responseFocus,
-                      autofocus: true,
-                      obscureText: true,
-                      enableSuggestions: false,
-                      autocorrect: false,
-                      keyboardType:
-                          request.kind == BluetoothPairingRequestKind.passkey
-                          ? TextInputType.number
-                          : TextInputType.visiblePassword,
-                      inputFormatters:
-                          request.kind == BluetoothPairingRequestKind.passkey
-                          ? <TextInputFormatter>[
-                              FilteringTextInputFormatter.digitsOnly,
-                              LengthLimitingTextInputFormatter(6),
-                            ]
-                          : <TextInputFormatter>[
-                              LengthLimitingTextInputFormatter(16),
-                            ],
-                      textInputAction: TextInputAction.done,
-                      onSubmitted: (_) => onAccept(),
-                      style: context.shellTheme.text.base,
-                      cursorColor: theme.accent,
-                      backgroundCursorColor: context.shellColors.textSecondary,
-                      selectionColor:
-                          context.shellTheme.accentPalette.container,
-                    ),
-                  ),
-                ),
-              ),
-            ],
-            if (inputError case final error?) ...[
-              const SizedBox(height: 7),
-              Text(
-                error,
-                style: ShellText.base.copyWith(
-                  color: context.shellColors.performanceBad,
-                  fontSize: 10.5,
-                  fontWeight: FontWeight.w600,
-                ),
-              ),
-            ],
-            if (!request.kind.informational) ...[
-              const SizedBox(height: 9),
-              Row(
-                mainAxisAlignment: MainAxisAlignment.end,
-                children: [
-                  _BluetoothTextButton(
-                    label: l10n.bluetoothReject,
-                    onPressed: onReject,
-                  ),
-                  const SizedBox(width: 8),
-                  _BluetoothTextButton(
-                    label: request.kind.needsTextInput
-                        ? l10n.bluetoothSubmit
-                        : l10n.bluetoothAllow,
-                    emphasized: true,
-                    onPressed: onAccept,
-                  ),
-                ],
-              ),
-            ],
-          ],
-        ),
-      ),
-    );
-  }
-}
-
-class _BluetoothEmptyState extends StatelessWidget {
-  const _BluetoothEmptyState({
-    required this.icon,
-    required this.title,
-    required this.body,
-  });
-
-  final IconData icon;
-  final String title;
-  final String body;
-
-  @override
-  Widget build(BuildContext context) {
-    return Semantics(
-      label: context.l10n.commonTitleAndBody(title, body),
-      child: Center(
-        child: ConstrainedBox(
-          constraints: const BoxConstraints(maxWidth: 330),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Icon(icon, size: 36, color: context.shellColors.textTertiary),
-              const SizedBox(height: 10),
-              Text(
-                title,
-                textAlign: TextAlign.center,
-                style: ShellText.cardTitle,
-              ),
-              const SizedBox(height: 5),
-              Text(
-                body,
-                textAlign: TextAlign.center,
-                style: ShellText.base.copyWith(
-                  color: context.shellColors.textTertiary,
-                  fontSize: 11.5,
-                  height: 1.35,
-                ),
-              ),
-            ],
-          ),
-        ),
-      ),
+    final passkey = request.kind == BluetoothPairingRequestKind.passkey;
+    return ConnectionPrompt(
+      title: _pairingTitle(request, l10n),
+      message: _pairingMessage(request, l10n),
+      fieldLabel: !request.kind.needsTextInput
+          ? null
+          : passkey
+          ? l10n.bluetoothPasskey
+          : l10n.bluetoothPinCode,
+      controller: responseController,
+      focusNode: responseFocus,
+      error: inputError,
+      keyboardType: passkey
+          ? TextInputType.number
+          : TextInputType.visiblePassword,
+      inputFormatters: [
+        if (passkey) FilteringTextInputFormatter.digitsOnly,
+        LengthLimitingTextInputFormatter(passkey ? 6 : 16),
+      ],
+      cancelLabel: request.kind.informational
+          ? l10n.bluetoothCloseDetails
+          : l10n.bluetoothReject,
+      onCancel: request.kind.informational ? onClose : onReject,
+      submitLabel: request.kind.needsTextInput
+          ? l10n.bluetoothSubmit
+          : l10n.bluetoothAllow,
+      onSubmit: request.kind.informational ? null : onAccept,
     );
   }
 }
@@ -227,7 +84,9 @@ class _BluetoothErrorNotice extends StatelessWidget {
                 overflow: TextOverflow.ellipsis,
                 style: ShellText.base.copyWith(
                   color: context.shellColors.performanceBad,
-                  fontSize: 10.5,
+                  fontSize: QuickTileDialogGrid.maybeOf(context) == null
+                      ? 10.5
+                      : 14,
                   fontWeight: FontWeight.w600,
                 ),
               ),
@@ -392,8 +251,8 @@ class _BluetoothInlineButtonState extends State<_BluetoothInlineButton> {
             duration: MediaQuery.disableAnimationsOf(context)
                 ? Duration.zero
                 : Motion.pill,
-            width: 30,
-            height: 30,
+            width: QuickTileDialogGrid.maybeOf(context) == null ? 30 : 48,
+            height: QuickTileDialogGrid.maybeOf(context) == null ? 30 : 48,
             decoration: BoxDecoration(
               borderRadius: context.shellTheme.borderRadius(9),
               border: _focused ? Border.all(color: accent) : null,
@@ -404,80 +263,6 @@ class _BluetoothInlineButtonState extends State<_BluetoothInlineButton> {
               color: widget.enabled
                   ? context.shellColors.textSecondary
                   : context.shellColors.glyphInactive,
-            ),
-          ),
-        ),
-      ),
-    );
-  }
-}
-
-class _BluetoothTextButton extends StatefulWidget {
-  const _BluetoothTextButton({
-    required this.label,
-    required this.onPressed,
-    this.emphasized = false,
-  });
-
-  final String label;
-  final VoidCallback onPressed;
-  final bool emphasized;
-
-  @override
-  State<_BluetoothTextButton> createState() => _BluetoothTextButtonState();
-}
-
-class _BluetoothTextButtonState extends State<_BluetoothTextButton> {
-  bool _focused = false;
-
-  @override
-  Widget build(BuildContext context) {
-    final accent = ShellTheme.of(context).accent;
-    return Semantics(
-      button: true,
-      label: widget.label,
-      child: FocusableActionDetector(
-        mouseCursor: SystemMouseCursors.click,
-        onShowFocusHighlight: (value) => setState(() => _focused = value),
-        shortcuts: const <ShortcutActivator, Intent>{
-          SingleActivator(LogicalKeyboardKey.enter): ActivateIntent(),
-          SingleActivator(LogicalKeyboardKey.space): ActivateIntent(),
-        },
-        actions: <Type, Action<Intent>>{
-          ActivateIntent: CallbackAction<ActivateIntent>(
-            onInvoke: (_) {
-              widget.onPressed();
-              return null;
-            },
-          ),
-        },
-        child: GestureDetector(
-          behavior: HitTestBehavior.opaque,
-          onTap: widget.onPressed,
-          child: AnimatedContainer(
-            duration: MediaQuery.disableAnimationsOf(context)
-                ? Duration.zero
-                : Motion.pill,
-            decoration: BoxDecoration(
-              color: widget.emphasized
-                  ? context.shellTheme.accentPalette.container
-                  : context.shellColors.surfaceContainerHighest,
-              borderRadius: context.shellTheme.borderRadius(11),
-              border: Border.all(
-                color: _focused ? accent : context.shellColors.hairlineSoft,
-              ),
-            ),
-            child: Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 13, vertical: 8),
-              child: Text(
-                widget.label,
-                style: ShellText.cardTitle.copyWith(
-                  color: widget.emphasized
-                      ? context.shellTheme.accentPalette.onContainer
-                      : context.shellColors.textSecondary,
-                  fontSize: 11.5,
-                ),
-              ),
             ),
           ),
         ),

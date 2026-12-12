@@ -62,9 +62,6 @@ import '../../state/phone_desk.dart';
 
 enum ShadePage { notifications, quickSettings }
 
-/// A landscape shade's columns and tiles against a phone's.
-const double _landscapeShadeGrowth = 1.5;
-
 /// The scene's backdrop frosted once, when the translucent shade can show it
 /// in place of live material.
 WindowBackdropCache? _frostedShadeBackdrop(BuildContext context) =>
@@ -74,13 +71,6 @@ WindowBackdropCache? _frostedShadeBackdrop(BuildContext context) =>
 
 final _blurFraction = Animatable<double>.fromCallback(
   ColorOsShadeMotion.blurFraction,
-);
-
-EdgeInsets _divideInsets(EdgeInsets insets, double divisor) => EdgeInsets.only(
-  left: insets.left / divisor,
-  top: insets.top / divisor,
-  right: insets.right / divisor,
-  bottom: insets.bottom / divisor,
 );
 
 /// ColorOS-style split notification and control-center shade. [progress] is
@@ -197,7 +187,7 @@ class QuickSettingsShade extends ConsumerWidget {
                         child: GestureDetector(
                           behavior: HitTestBehavior.opaque,
                           onTap: () {},
-                          child: _ColorOsReferenceViewport(
+                          child: ShadeReferenceViewport(
                             child: ColorOsShadeContentTranslation(
                               progress: contents,
                               // Sibling tiles and sliders sit above the shade's
@@ -718,7 +708,7 @@ class _ShadePagerState extends State<_ShadePager>
   /// and the controls at the end, each one and a half phones wide.
   Widget _buildSideBySide(double width) {
     final column = math.min(
-      colorOsReferenceShortSide * _landscapeShadeGrowth,
+      colorOsReferenceShortSide * ShadeReferenceGeometry.landscapeGrowth,
       width / 2,
     );
     return ShadeDismissGesture(
@@ -836,52 +826,6 @@ class _ShadePagerState extends State<_ShadePager>
                 buildPage(ShadePage.quickSettings),
                 buildPage(ShadePage.notifications),
               ],
-            ),
-          ),
-        );
-      },
-    );
-  }
-}
-
-class _ColorOsReferenceViewport extends StatelessWidget {
-  const _ColorOsReferenceViewport({required this.child});
-
-  final Widget child;
-
-  @override
-  Widget build(BuildContext context) {
-    return LayoutBuilder(
-      builder: (context, constraints) {
-        final viewport = Size(constraints.maxWidth, constraints.maxHeight);
-        final scale = colorOsShadeScaleForViewport(viewport);
-        final referenceSize = Size(
-          viewport.width / scale,
-          viewport.height / scale,
-        );
-        final media = MediaQuery.of(context);
-        final referenceMedia = media.copyWith(
-          size: referenceSize,
-          devicePixelRatio: media.devicePixelRatio * scale,
-          textScaler: TextScaler.linear(media.textScaler.scale(1) / scale),
-          padding: _divideInsets(media.padding, scale),
-          viewPadding: _divideInsets(media.viewPadding, scale),
-          viewInsets: _divideInsets(media.viewInsets, scale),
-          systemGestureInsets: _divideInsets(media.systemGestureInsets, scale),
-        );
-        return ClipRect(
-          child: Align(
-            alignment: Alignment.topLeft,
-            child: Transform.scale(
-              scale: scale,
-              alignment: Alignment.topLeft,
-              child: SizedBox.fromSize(
-                size: referenceSize,
-                child: MediaQuery(
-                  data: referenceMedia,
-                  child: ShadeReferenceGeometry(scale: scale, child: child),
-                ),
-              ),
             ),
           ),
         );
@@ -1212,8 +1156,10 @@ class _QuickSettingsTilesSection extends ConsumerWidget {
                 .show(
                   keyName: 'wifi-details',
                   debugLabel: 'Wi-Fi details',
-                  builder: (_, handle) =>
-                      WifiDetailSurface(onClose: handle.close),
+                  builder: (_, handle) => WifiDetailSurface(
+                    onClose: handle.close,
+                    quickSettings: true,
+                  ),
                 );
           },
           wide: true,
@@ -1500,7 +1446,9 @@ class _QuickSettingsTilesSection extends ConsumerWidget {
     return QuickSettingsTiles(
       expansionProgress: progress,
       // The wider landscape columns get tiles taller in proportion.
-      heightFactor: view.width > view.height ? _landscapeShadeGrowth : 1,
+      heightFactor: view.width > view.height
+          ? ShadeReferenceGeometry.landscapeGrowth
+          : 1,
       visibleTiles: visibleItems,
       hiddenTiles: hiddenItems,
       editing: editing,

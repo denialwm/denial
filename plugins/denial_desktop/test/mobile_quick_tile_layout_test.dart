@@ -4,6 +4,26 @@ import 'package:test/test.dart';
 void main() {
   const geometry = QuickTileGridGeometry(column: 62, gutter: 14, capsule: 62);
 
+  group('Quick settings dialog grid', () {
+    test('power, scan and close fit one shade row at each width', () {
+      for (final width in [232.0, 290.0, 350.67, 554.0]) {
+        final grid = QuickSettingsGridMetrics.forWidth(width, 1);
+        final header = grid.wide + 2 * grid.gutter + 2 * grid.column;
+        expect(header, closeTo(width, 0.001));
+        expect(grid.capsule, closeTo(width < 290 ? 49.6 : 62, 0.001));
+        expect(grid.gutter, closeTo(width < 290 ? 11.2 : 14, 0.001));
+      }
+    });
+
+    test('landscape height grows independently of the column widths', () {
+      final portrait = QuickSettingsGridMetrics.forWidth(350, 1);
+      final landscape = QuickSettingsGridMetrics.forWidth(350, 1.5);
+      expect(landscape.capsule, 93);
+      expect(landscape.gutter, portrait.gutter);
+      expect(landscape.wide, portrait.wide);
+    });
+  });
+
   group('MobileQuickTileLayout persistence', () {
     test('round-trips through JSON and deduplicates entries', () {
       const layout = MobileQuickTileLayout(

@@ -244,6 +244,26 @@ class QuickTileGridEntry {
   final QuickTileSpan span;
 }
 
+/// Both the shade and its dialogs fit controls to this four-column grid.
+abstract final class QuickSettingsGridMetrics {
+  static const double capsule = 62;
+  static const double gutter = 14;
+  static const double minimumWidth = capsule * 4 + gutter * 3;
+
+  static double scaleFor(double width) =>
+      (width / minimumWidth).clamp(0.0, 1.0);
+
+  static QuickTileGridGeometry forWidth(double width, double heightFactor) {
+    final scale = scaleFor(width);
+    final gap = gutter * scale;
+    return QuickTileGridGeometry(
+      column: (width - gap * 3) / 4,
+      gutter: gap,
+      capsule: capsule * scale * heightFactor,
+    );
+  }
+}
+
 /// Geometry parameters for packing the 4-column quick-settings grid.
 class QuickTileGridGeometry {
   const QuickTileGridGeometry({
