@@ -128,21 +128,24 @@ class PhoneDeskLayout {
   );
 }
 
-/// The split while the mobile shell shares the session with a desk, else
-/// null: the whole session is the phone, or the desktop.
-final phoneDeskProvider = Provider<PhoneDeskLayout?>((ref) {
-  if (ref.watch(referenceShellPresentationProvider) !=
-      ReferenceShellProfile.mobile) {
+/// Resolves the phone/desk split for [presentation] and [layout], returning
+/// null when the internal panel is absent, reserved as an input deck, or no
+/// desktop output is present beside it.
+PhoneDeskLayout? resolvePhoneDeskLayout(
+  ReferenceShellProfile presentation,
+  DisplayLayout? layout,
+) {
+  if (presentation != ReferenceShellProfile.mobile) {
     return null;
   }
-  final outputs =
-      ref.watch(displayLayoutProvider)?.outputs ?? const <DisplayOutput>[];
+  final outputs = layout?.outputs ?? const <DisplayOutput>[];
   DisplayOutput? phone;
   final desks = <DisplayOutput>[];
   for (final output in outputs) {
+    if (output.inputOnly) continue;
     if (isInternalPanel(output.name)) {
       phone ??= output;
-    } else if (!output.inputOnly) {
+    } else {
       desks.add(output);
     }
   }
@@ -150,6 +153,15 @@ final phoneDeskProvider = Provider<PhoneDeskLayout?>((ref) {
   return PhoneDeskLayout(
     phone: phone,
     desks: List<DisplayOutput>.unmodifiable(desks),
+  );
+}
+
+/// The split while the mobile shell shares the session with a desk, else
+/// null: the whole session is the phone, or the desktop.
+final phoneDeskProvider = Provider<PhoneDeskLayout?>((ref) {
+  return resolvePhoneDeskLayout(
+    ref.watch(referenceShellPresentationProvider),
+    ref.watch(displayLayoutProvider),
   );
 });
 

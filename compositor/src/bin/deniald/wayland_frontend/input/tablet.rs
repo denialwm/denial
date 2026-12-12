@@ -486,6 +486,8 @@ pub(super) fn process_event(
             let tool = result.tool;
             match TabletToolTipEvent::tip_state(event) {
                 TabletToolTipState::Down => {
+                    let press_output = state.frontend().output_id_at(result.position);
+                    state.frontend_mut().note_press_output(press_output);
                     if stylus_touch_active(state) || state.flutter_input.stylus_active() {
                         tool.frame(state, event.time());
                         return true;

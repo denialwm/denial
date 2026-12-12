@@ -37,15 +37,18 @@ impl WaylandFrontend {
         if !self.mobile_shell {
             return None;
         }
-        self.outputs
-            .iter()
-            .find(|output| is_internal_panel(&output.connector))
+        self.outputs.iter().find(|output| {
+            self.input_deck_output != Some(output.id) && is_internal_panel(&output.connector)
+        })
     }
 
     /// Whether `output` is a desk: the mobile shell runs, a built-in panel
     /// carries it, and `output` is another display.
     pub(super) fn output_is_desk(&self, output: &WaylandOutput) -> bool {
-        self.mobile_shell && !is_internal_panel(&output.connector) && self.phone_output().is_some()
+        self.mobile_shell
+            && self.input_deck_output != Some(output.id)
+            && !is_internal_panel(&output.connector)
+            && self.phone_output().is_some()
     }
 
     /// Whether the phone shares the session with at least one desk.
@@ -109,9 +112,11 @@ impl WaylandFrontend {
     /// opens on that desk.
     pub(super) fn new_window_output_geometry(&self) -> Option<Rectangle<i32, Logical>> {
         if self.phone_with_desk()
-            && let Some(output) = self
-                .last_press_output
-                .and_then(|id| self.outputs.iter().find(|output| output.id == id))
+            && let Some(output) = self.last_press_output.and_then(|id| {
+                self.outputs
+                    .iter()
+                    .find(|output| output.id == id && self.input_deck_output != Some(output.id))
+            })
         {
             return Some(output.logical_geometry);
         }

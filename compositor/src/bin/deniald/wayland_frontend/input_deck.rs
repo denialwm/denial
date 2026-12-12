@@ -255,6 +255,11 @@ pub(in super::super) fn synchronize_input_deck(
                             .input_deck
                             .button_transition(button, source, pressed, seat_held)
                         {
+                            if pressed {
+                                let frontend = state.frontend_mut();
+                                let output = frontend.output_id_at(frontend.pointer_location);
+                                frontend.note_press_output(output);
+                            }
                             input::flutter_route::route_pointer_button(
                                 state,
                                 button,
