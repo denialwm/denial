@@ -22,7 +22,6 @@ import '../liquid/water_reveal.dart';
 import 'shade_reference_geometry.dart';
 
 abstract final class QuickSettingsGridMetrics {
-  static const double row = 76;
   static const double capsule = 62;
   static const double gutter = 14;
   static const double minimumWidth = capsule * 4 + gutter * 3;
@@ -69,8 +68,7 @@ class QuickSettingsTiles extends ConsumerStatefulWidget {
   final ScrollController? scrollController;
   final Animation<double>? expansionProgress;
 
-  /// How much taller than the reference the tiles are; their labels and the
-  /// gaps between rows keep their size.
+  /// Taller tiles keep the same text size and gaps between rows.
   final double heightFactor;
 
   @override
@@ -302,16 +300,11 @@ class _QuickSettingsTilesState extends ConsumerState<QuickSettingsTiles>
         final gutter = QuickSettingsGridMetrics.gutter * scale;
         final capsule =
             QuickSettingsGridMetrics.capsule * scale * widget.heightFactor;
-        final row =
-            capsule +
-            (QuickSettingsGridMetrics.row - QuickSettingsGridMetrics.capsule) *
-                scale;
         final column = (width - gutter * 3) / 4;
         final geometry = QuickTileGridGeometry(
           column: column,
           gutter: gutter,
           capsule: capsule,
-          row: row,
         );
 
         final itemById = <String, QuickSettingsGridItem>{
@@ -358,12 +351,12 @@ class _QuickSettingsTilesState extends ConsumerState<QuickSettingsTiles>
         final hiddenPacked = packQuickTileGrid(hiddenEntries, geometry);
         final dividerHeight = 36.0 * scale;
         final visibleSectionHeight = widget.visibleTiles.isEmpty
-            ? row
+            ? geometry.row
             : visiblePacked.totalHeight;
         final dividerY = visibleSectionHeight + dividerHeight / 2;
         final hiddenTop = visibleSectionHeight + dividerHeight;
         final hiddenSectionHeight = widget.hiddenTiles.isEmpty
-            ? row
+            ? geometry.row
             : hiddenPacked.totalHeight;
         final totalHeight = hiddenTop + hiddenSectionHeight;
 
@@ -457,9 +450,7 @@ class _QuickSettingsTilesState extends ConsumerState<QuickSettingsTiles>
                     left: slot.box.left,
                     top: slot.box.top,
                     width: slot.box.width,
-                    height: slot.span.hasExternalLabel
-                        ? capsule
-                        : slot.box.height,
+                    height: slot.box.height,
                     child: IgnorePointer(
                       child: DecoratedBox(
                         decoration: BoxDecoration(
@@ -688,11 +679,11 @@ class _QuickTileState extends State<QuickTile>
     return _animatedSurface(
       radius: radius,
       content: (ink) => Padding(
-        padding: const EdgeInsets.fromLTRB(10, 0, 6, 0),
+        padding: const EdgeInsets.fromLTRB(8, 0, 6, 0),
         child: Row(
           children: [
             SizedBox.square(
-              dimension: 42,
+              dimension: 38,
               child: Center(
                 child: widget.busy
                     ? SizedBox.square(
@@ -709,7 +700,7 @@ class _QuickTileState extends State<QuickTile>
                       ),
               ),
             ),
-            const SizedBox(width: 4),
+            const SizedBox(width: 2),
             Expanded(
               child: Column(
                 mainAxisAlignment: MainAxisAlignment.center,
@@ -721,7 +712,7 @@ class _QuickTileState extends State<QuickTile>
                     overflow: TextOverflow.ellipsis,
                     style: TextStyle(
                       color: ink.foreground,
-                      fontSize: 14,
+                      fontSize: 18,
                       height: 1.08,
                       fontWeight: FontWeight.w600,
                       decoration: TextDecoration.none,
@@ -735,7 +726,7 @@ class _QuickTileState extends State<QuickTile>
                       overflow: TextOverflow.ellipsis,
                       style: TextStyle(
                         color: ink.secondary,
-                        fontSize: 10.5,
+                        fontSize: 14,
                         height: 1,
                         decoration: TextDecoration.none,
                       ),
@@ -760,88 +751,21 @@ class _QuickTileState extends State<QuickTile>
 
   Widget _buildSmall(_TileInk off, _TileInk on, double radius) {
     final visualScale = ShadeReferenceGeometry.tileIconScaleOf(context);
-    return LayoutBuilder(
-      builder: (context, constraints) {
-        // Fill the column so the tile's edges line up with the capsules and
-        // sliders around it. A row shorter than the reference scales down;
-        // a taller one makes the tile taller above its label.
-        const row = QuickSettingsGridMetrics.row;
-        final fit = constraints.hasBoundedHeight
-            ? math.min(1.0, constraints.maxHeight / row)
-            : 1.0;
-        final height = constraints.hasBoundedHeight
-            ? math.max(row, constraints.maxHeight)
-            : row;
-        final width = constraints.hasBoundedWidth
-            ? constraints.maxWidth / fit
-            : QuickSettingsGridMetrics.capsule;
-        return FittedBox(
-          fit: BoxFit.scaleDown,
-          alignment: Alignment.topCenter,
-          child: SizedBox(
-            width: width,
-            height: height,
-            child: _buildSmallContent(
-              off,
-              on,
-              radius,
-              visualScale,
-              height - (row - QuickSettingsGridMetrics.capsule),
-            ),
-          ),
-        );
-      },
-    );
-  }
-
-  Widget _buildSmallContent(
-    _TileInk off,
-    _TileInk on,
-    double radius,
-    double visualScale,
-    double capsule,
-  ) {
-    return Column(
-      children: [
-        SizedBox(
-          height: capsule,
-          width: double.infinity,
-          child: _animatedSurface(
-            radius: radius,
-            off: off,
-            on: on,
-            content: (ink) => Center(
-              child: widget.busy
-                  ? SizedBox.square(
-                      dimension: 22 * visualScale,
-                      child: CircularProgressIndicator(
-                        strokeWidth: 2 * visualScale,
-                        color: ink.foreground,
-                      ),
-                    )
-                  : Icon(
-                      widget.icon,
-                      color: ink.foreground,
-                      size: 30 * visualScale,
-                    ),
-            ),
-          ),
-        ),
-        const SizedBox(height: 4),
-        Text(
-          widget.title,
-          maxLines: 1,
-          overflow: TextOverflow.ellipsis,
-          style: TextStyle(
-            color: context.shellColors.panelText,
-            fontSize: 10,
-            height: 1,
-            fontWeight: FontWeight.w500,
-            letterSpacing: 0,
-            decoration: TextDecoration.none,
-          ),
-        ),
-      ],
+    return _animatedSurface(
+      radius: radius,
+      off: off,
+      on: on,
+      content: (ink) => Center(
+        child: widget.busy
+            ? SizedBox.square(
+                dimension: 22 * visualScale,
+                child: CircularProgressIndicator(
+                  strokeWidth: 2 * visualScale,
+                  color: ink.foreground,
+                ),
+              )
+            : Icon(widget.icon, color: ink.foreground, size: 30 * visualScale),
+      ),
     );
   }
 

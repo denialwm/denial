@@ -2,12 +2,7 @@ import 'package:denial_desktop/src/state/mobile_quick_tile_layout.dart';
 import 'package:test/test.dart';
 
 void main() {
-  const geometry = QuickTileGridGeometry(
-    column: 62,
-    gutter: 14,
-    capsule: 62,
-    row: 76,
-  );
+  const geometry = QuickTileGridGeometry(column: 62, gutter: 14, capsule: 62);
 
   group('MobileQuickTileLayout persistence', () {
     test('round-trips through JSON and deduplicates entries', () {
@@ -297,8 +292,15 @@ void main() {
 
       // Brightness bottom aligns with row 2's capsules (76 + 138 == 152 + 62).
       expect(byId[MobileQuickTileIds.brightness]!.box.bottom, 214);
-      // Row 3 clears row 2's square labels by a full gutter (76 * 3 + 14).
-      expect(byId[MobileQuickTileIds.autoRotate]!.box.top, 242);
+      // An icon-only tile ends at the slider's edge, with one gutter below.
+      final square = byId[MobileQuickTileIds.dnd]!.box;
+      expect(square.height, geometry.capsule);
+      expect(square.bottom, byId[MobileQuickTileIds.brightness]!.box.bottom);
+      expect(
+        byId[MobileQuickTileIds.autoRotate]!.box.top,
+        square.bottom + geometry.gutter,
+      );
+      expect(packed.totalHeight, 290);
     });
 
     test('handles moved sliders and wide tiles without overlap', () {

@@ -156,7 +156,7 @@ class _QuickSettingsMediaTileState
                                           overflow: TextOverflow.ellipsis,
                                           style: TextStyle(
                                             color: const Color(0xFFFFFFFF),
-                                            fontSize: 13,
+                                            fontSize: 17,
                                             height: 1.15,
                                             fontWeight: FontWeight.w600,
                                             letterSpacing: -0.1,
@@ -178,7 +178,7 @@ class _QuickSettingsMediaTileState
                                             overflow: TextOverflow.ellipsis,
                                             style: TextStyle(
                                               color: const Color(0xCCFFFFFF),
-                                              fontSize: 10.5,
+                                              fontSize: 14,
                                               height: 1.15,
                                               fontWeight: FontWeight.w400,
                                               decoration: TextDecoration.none,
@@ -215,7 +215,7 @@ class _QuickSettingsMediaTileState
                                           style: TextStyle(
                                             color: colors.textSecondary
                                                 .withValues(alpha: 0.85),
-                                            fontSize: 13,
+                                            fontSize: 17,
                                             height: 1.1,
                                             fontWeight: FontWeight.w400,
                                             fontStyle: FontStyle.italic,
@@ -455,7 +455,7 @@ class _MediaTransportButtonState extends State<_MediaTransportButton> {
   @override
   Widget build(BuildContext context) {
     final colors = context.shellColors;
-    final iconSize = (widget.prominent ? 36.0 : 30.0) * widget.visualScale;
+    final iconSize = (widget.prominent ? 48.0 : 40.0) * widget.visualScale;
 
     final Color iconColor;
     if (!widget.enabled) {
@@ -489,7 +489,7 @@ class _MediaTransportButtonState extends State<_MediaTransportButton> {
           duration: const Duration(milliseconds: 110),
           curve: Curves.easeOutCubic,
           child: SizedBox(
-            height: 40,
+            height: 48,
             child: Center(
               child: FittedBox(
                 fit: BoxFit.scaleDown,

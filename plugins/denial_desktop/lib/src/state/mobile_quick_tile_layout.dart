@@ -55,8 +55,6 @@ enum QuickTileSpan {
 
   final int columns;
   final int rows;
-
-  bool get hasExternalLabel => this == QuickTileSpan.square;
 }
 
 /// Persisted order and visibility of mobile quick-settings tiles.
@@ -252,7 +250,6 @@ class QuickTileGridGeometry {
     required this.column,
     required this.gutter,
     required this.capsule,
-    required this.row,
   });
 
   static const int columns = 4;
@@ -260,7 +257,8 @@ class QuickTileGridGeometry {
   final double column;
   final double gutter;
   final double capsule;
-  final double row;
+
+  double get row => capsule + gutter;
 
   double get pitch => column + gutter;
   double get wide => column * 2 + gutter;
@@ -325,10 +323,8 @@ class PackedQuickTileGrid {
 /// Packs [entries] left-to-right, top-to-bottom into a 4-column grid without
 /// letting later tiles jump into earlier rows above preceding tiles.
 ///
-/// Rows containing square (`1x1`) tiles include extra vertical clearance under
-/// their labels so the next row's capsules never touch the text. Tall (`1x2`)
-/// sliders span two rows and align flush with the bottom of the second row's
-/// capsules.
+/// One-row tiles share a height. Sliders and media tiles span two rows
+/// including the gutter between them.
 PackedQuickTileGrid packQuickTileGrid(
   List<QuickTileGridEntry> entries,
   QuickTileGridGeometry geometry,
@@ -338,12 +334,10 @@ PackedQuickTileGrid packQuickTileGrid(
   }
   const cols = QuickTileGridGeometry.columns;
   final occupied = <List<bool>>[];
-  final rowHasSquare = <bool>[];
 
   void ensureRows(int count) {
     while (occupied.length < count) {
       occupied.add(List<bool>.filled(cols, false));
-      rowHasSquare.add(false);
     }
   }
 
@@ -365,15 +359,12 @@ PackedQuickTileGrid packQuickTileGrid(
         occupied[r + dr][c + dc] = true;
       }
     }
-    if (span.hasExternalLabel) {
-      rowHasSquare[r] = true;
-    }
   }
 
-  final cells = <({QuickTileGridEntry entry, int row, int column})>[];
+  final placed = <PlacedQuickTile>[];
   var minRow = 0;
   var minCol = 0;
-  var maxRow = 0;
+  var totalHeight = 0.0;
 
   for (final entry in entries) {
     var r = minRow;
@@ -386,55 +377,29 @@ PackedQuickTileGrid packQuickTileGrid(
       }
     }
     mark(r, c, entry.span);
-    cells.add((entry: entry, row: r, column: c));
+    final box = QuickTileBox(
+      left: geometry.pitch * c,
+      top: geometry.row * r,
+      width: entry.span.columns == 2 ? geometry.wide : geometry.column,
+      height: geometry.capsule + (entry.span.rows - 1) * geometry.row,
+    );
+    placed.add(
+      PlacedQuickTile(
+        id: entry.id,
+        span: entry.span,
+        row: r,
+        column: c,
+        box: box,
+      ),
+    );
+    totalHeight = math.max(totalHeight, box.bottom);
     minRow = r;
     minCol = c + entry.span.columns;
     if (minCol >= cols) {
       minRow += 1;
       minCol = 0;
     }
-    maxRow = math.max(maxRow, r + entry.span.rows - 1);
   }
-
-  final rowCount = maxRow + 1;
-  ensureRows(rowCount);
-  final rowTops = List<double>.filled(rowCount, 0);
-  for (var r = 1; r < rowCount; r++) {
-    rowTops[r] =
-        rowTops[r - 1] +
-        geometry.row +
-        (rowHasSquare[r - 1] ? geometry.gutter : 0);
-  }
-
-  final placed = <PlacedQuickTile>[];
-  for (final cell in cells) {
-    final span = cell.entry.span;
-    final top = rowTops[cell.row];
-    final left = geometry.pitch * cell.column;
-    final width = span.columns == 2 ? geometry.wide : geometry.column;
-    final double height;
-    if (span.rows == 2) {
-      height = (rowTops[cell.row + 1] + geometry.capsule) - top;
-    } else if (span.hasExternalLabel) {
-      height = geometry.row;
-    } else {
-      height = geometry.capsule;
-    }
-    placed.add(
-      PlacedQuickTile(
-        id: cell.entry.id,
-        span: span,
-        row: cell.row,
-        column: cell.column,
-        box: QuickTileBox(left: left, top: top, width: width, height: height),
-      ),
-    );
-  }
-
-  final lastRow = rowCount - 1;
-  final totalHeight =
-      rowTops[lastRow] +
-      (rowHasSquare[lastRow] ? geometry.row : geometry.capsule);
   return PackedQuickTileGrid(tiles: placed, totalHeight: totalHeight);
 }
 
