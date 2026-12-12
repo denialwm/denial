@@ -267,7 +267,7 @@ pub(super) fn configured_outputs(
                     },
                 )
             })?;
-            let output_mode: OutputMode = mode.into();
+            let output_mode = denial_kms::mode_refresh::output_mode(mode);
             let configured_refresh_millihz =
                 mode_preference.and_then(|preference| preference.refresh_millihz);
             if let (Some(configured), Ok(selected)) = (
@@ -441,7 +441,7 @@ pub(super) fn output_control_state(
 fn output_control_modes(connector: &connector::Info) -> Vec<output_control::OutputControlMode> {
     let mut modes = BTreeMap::new();
     for mode in connector.modes() {
-        let output_mode: OutputMode = (*mode).into();
+        let output_mode = denial_kms::mode_refresh::output_mode(*mode);
         let Ok(width) = u32::try_from(output_mode.size.w) else {
             continue;
         };
@@ -482,14 +482,14 @@ fn output_control_mode(
     connector: &connector::Info,
     mode: Mode,
 ) -> Option<output_control::OutputControlMode> {
-    let output_mode: OutputMode = mode.into();
+    let output_mode = denial_kms::mode_refresh::output_mode(mode);
     Some(output_control::OutputControlMode {
         width: u32::try_from(output_mode.size.w).ok()?,
         height: u32::try_from(output_mode.size.h).ok()?,
         refresh_millihz: u32::try_from(output_mode.refresh).ok()?,
         preferred: connector.modes().iter().any(|candidate| {
             candidate.size() == mode.size()
-                && OutputMode::from(*candidate).refresh == output_mode.refresh
+                && denial_kms::mode_refresh::output_mode(*candidate).refresh == output_mode.refresh
                 && candidate.mode_type().contains(ModeTypeFlags::PREFERRED)
         }),
     })
@@ -877,7 +877,8 @@ fn select_output_mode(
         .iter()
         .filter(|mode| mode.size() == selected_size)
         .filter_map(|mode| {
-            let refresh = u32::try_from(OutputMode::from(*mode).refresh).ok()?;
+            let refresh =
+                u32::try_from(denial_kms::mode_refresh::output_mode(*mode).refresh).ok()?;
             Some((*mode, refresh))
         })
         .collect::<Vec<_>>();
@@ -938,7 +939,7 @@ fn output_specs(
     let mut pending = Vec::with_capacity(outputs.len());
 
     for output in outputs {
-        let mode: OutputMode = output.mode.into();
+        let mode = denial_kms::mode_refresh::output_mode(output.mode);
         let width = u32::try_from(mode.size.w)?;
         let height = u32::try_from(mode.size.h)?;
         let configured_position = configuration.positions.get(&output.name).copied();

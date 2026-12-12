@@ -192,7 +192,6 @@ use smithay::backend::renderer::gles::GlesRenderer;
 use smithay::backend::session::libseat::{LibSeatSession, LibSeatSessionNotifier};
 use smithay::backend::session::{Event as SessionEvent, Session};
 use smithay::backend::udev::{UdevBackend, UdevEvent};
-use smithay::output::Mode as OutputMode;
 use smithay::reexports::calloop::channel::Sender;
 use smithay::reexports::calloop::{Dispatcher, EventLoop, RegistrationToken};
 use smithay::reexports::calloop::{Interest, Mode as PollMode, PostAction, generic::Generic};

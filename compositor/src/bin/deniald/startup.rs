@@ -645,7 +645,7 @@ pub(super) fn run(options: Options) -> Result<(), Box<dyn Error>> {
     for scanout in &kms.scanouts {
         let (framebuffer, state) = current_scanout_state(scanout, &swapchains)?;
         scanout.surface.test_state([state], true)?;
-        let mode: OutputMode = scanout.output.mode.into();
+        let mode = denial_kms::mode_refresh::output_mode(scanout.output.mode);
         info!(
             output = scanout.output.name,
             crtc = ?scanout.output.crtc,

@@ -17,7 +17,6 @@ use smithay::backend::drm::{
 };
 use smithay::backend::renderer::{Bind, Renderer};
 use smithay::backend::renderer::gles::GlesRenderer;
-use smithay::output::Mode as OutputMode;
 use smithay::reexports::drm::buffer::{DrmFourcc, DrmModifier, Handle as BufferHandle, PlanarBuffer};
 use smithay::reexports::drm::control::{
     AtomicCommitFlags, Device as ControlDevice, FbCmd2Flags, Mode, PlaneType, RawResourceHandle,
@@ -3010,7 +3009,7 @@ fn restore_original_modes_with_atlas(
             ));
             continue;
         }
-        let mode: OutputMode = scanout.original_mode.into();
+        let mode = crate::mode_refresh::output_mode(scanout.original_mode);
         info!(
             output = scanout.output.name,
             refresh_millihz = mode.refresh,

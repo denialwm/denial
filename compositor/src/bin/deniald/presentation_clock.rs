@@ -15,7 +15,11 @@ pub(super) fn mode_timing(mode: &Mode) -> ModeTiming {
     {
         return ModeTiming::default();
     }
-    let (clock, horizontal, vertical) = (mode.clock(), mode.hsync().2, mode.vsync().2);
+    let (clock, horizontal, vertical) = (
+        denial_kms::mode_refresh::pixel_clock_khz(mode),
+        mode.hsync().2,
+        mode.vsync().2,
+    );
     ModeTiming {
         blanking_limit: feedback::blanking_lead_limit(clock, horizontal, vertical, mode.size().1)
             .unwrap_or_default(),

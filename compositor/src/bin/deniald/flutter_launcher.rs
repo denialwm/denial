@@ -222,7 +222,7 @@ impl FlutterLauncher {
         }
         let refresh_millihz = scanouts
             .iter()
-            .map(|scanout| OutputMode::from(scanout.output.mode).refresh)
+            .map(|scanout| denial_kms::mode_refresh::output_mode(scanout.output.mode).refresh)
             .max()
             .ok_or("Flutter runtime has no output refresh")?;
         let launch = flutter_runtime::FlutterLaunch {
