@@ -1,0 +1,112 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<protocol name="denial_ambient_v1">
+  <copyright>
+    Copyright 2026 Denial contributors
+    SPDX-License-Identifier: MIT
+  </copyright>
+  <description summary="pictures on the always-on display">
+    The always-on display is what a phone shows while it is off: the clock,
+    dim, on black. An app can keep a picture there too, such as a pet in its
+    room. The picture is a layer surface the app gives this role; the
+    compositor and its shell show it only on the always-on display, never
+    anywhere else, and do all the presentation: where it goes, a whole
+    number scale with no smoothing, its edge faded into the black, how dim,
+    and the small moves against burn-in. The app only draws.
+
+    The compositor decides when the picture changes. Each change wakes the
+    device and lights the display for a moment, whatever the panel's own
+    refresh rate, so the pictures come at an interval the compositor grants
+    from the device, the user's settings, the battery and the app's own
+    hint. While the always-on display shows, a frame event comes once each
+    interval: the app draws the picture as it should look at the frame's
+    show time, commits it, and does nothing until the next frame event.
+    Between frames it should not run at all.
+
+    The interval is a whole number of seconds that divides a minute, and
+    frames land on its grid in wall time, together with the clock's minute:
+    all always-on drawing shares one wake per tick.
+
+    Each frame is a photo of the app's world, held until the next. Anything
+    that moves must suit that: animate by the show time, never by counting
+    frames; and anything periodic whose period is close to the interval, or
+    to a whole fraction of it, shows the same phase in every photo or crawls
+    in slow motion, so it should pick a new pose per frame instead, or
+    become a still.
+  </description>
+
+  <interface name="denial_ambient_manager_v1" version="1">
+    <description summary="makes layer surfaces always-on pictures"/>
+    <enum name="error">
+      <entry name="role" value="1"
+             summary="the wl_surface is not a layer surface"/>
+      <entry name="already_constructed" value="2"
+             summary="the wl_surface already has an ambient surface object"/>
+    </enum>
+    <request name="get_ambient_surface">
+      <description summary="make a layer surface an always-on picture">
+        The surface must have the zwlr_layer_surface_v1 role; it keeps it,
+        and its size is the picture's, in buffer pixels at scale 1. Its
+        anchors, margins, layer and exclusive zone are ignored, and it takes
+        no input: it is not shown anywhere but on the always-on display.
+
+        One app's picture shows at a time, the newest one made.
+      </description>
+      <arg name="id" type="new_id" interface="denial_ambient_surface_v1"/>
+      <arg name="surface" type="object" interface="wl_surface"/>
+    </request>
+    <request name="destroy" type="destructor">
+      <description summary="release this manager binding">
+        Existing ambient surface objects remain valid.
+      </description>
+    </request>
+  </interface>
+
+  <interface name="denial_ambient_surface_v1" version="1">
+    <description summary="a layer surface shown on the always-on display"/>
+
+    <request name="destroy" type="destructor">
+      <description summary="leave the always-on display">
+        The layer surface is a plain layer surface again.
+      </description>
+    </request>
+
+    <request name="set_interval_hint">
+      <description summary="the most often the picture is worth changing">
+        The shortest interval between frames the app has a use for, in
+        milliseconds; zero for no wish. A pet asleep in the dark asks for a
+        minute, one chasing fireflies for a second. The compositor grants
+        this or longer, never shorter, and says so with configure.
+      </description>
+      <arg name="milliseconds" type="uint"/>
+    </request>
+
+    <event name="configure">
+      <description summary="how long each picture stays">
+        The interval granted, in milliseconds: each frame's picture stays on
+        screen this long. Sent before the first frame and again whenever it
+        changes, for instance on the charger or when the battery runs low.
+      </description>
+      <arg name="interval" type="uint"/>
+    </event>
+
+    <event name="frame">
+      <description summary="draw the picture for a moment">
+        Draw the picture as the world looks at the show time, attach it and
+        commit: the first commit with a buffer after this event answers it.
+        The picture goes on screen about the show time and stays until the
+        until time, when the next frame replaces it. A frame not answered
+        before the next one leaves the last picture on screen.
+
+        Times are CLOCK_BOOTTIME, which counts time in suspend, as seconds
+        (high and low 32 bits) and nanoseconds. Serials grow with each frame.
+      </description>
+      <arg name="serial" type="uint"/>
+      <arg name="show_sec_hi" type="uint"/>
+      <arg name="show_sec_lo" type="uint"/>
+      <arg name="show_nsec" type="uint"/>
+      <arg name="until_sec_hi" type="uint"/>
+      <arg name="until_sec_lo" type="uint"/>
+      <arg name="until_nsec" type="uint"/>
+    </event>
+  </interface>
+</protocol>

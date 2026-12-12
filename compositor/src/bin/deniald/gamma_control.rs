@@ -1,9 +1,11 @@
 //! DRM gamma-LUT ownership shared by Denial's software dimmer, Wayland
-//! clients and the display's ICC calibration.
+//! clients, the display's ICC calibration and the desktop grade.
 //!
-//! The LUT is the client ramp (or a linear one), then the calibration curve
-//! of the display's ICC profile, then the dimmer level. With a calibration
-//! the inherited LUT is not used: it may be a calibration itself.
+//! The LUT is the desktop grade's curves, then the client ramp (or a linear
+//! one), then the calibration curve of the display's ICC profile, then the
+//! dimmer level. With a calibration the inherited LUT is not used: it may be
+//! a calibration itself. The grade's matrix goes in the CRTC's `CTM`, which
+//! the display applies before the LUT: the order the grade is defined in.
 
 use super::*;
 use std::collections::{BTreeMap, BTreeSet};
@@ -94,6 +96,8 @@ struct OutputGamma {
     /// profile's curves at this LUT's size, channel after channel.
     calibration_source: Option<Arc<output_color::DisplayProfile>>,
     calibration: Option<Vec<u16>>,
+    /// The desktop grade this CRTC shows (`output_color::crtc_grade`).
+    grade: Option<color_grade::Grade>,
     /// The driver refused the last LUT.
     failed: bool,
     dirty: bool,
@@ -108,6 +112,8 @@ impl OutputGamma {
 #[derive(Debug, Default)]
 pub(super) struct GammaController {
     outputs: BTreeMap<OutputId, OutputGamma>,
+    /// Every output whose CRTC has a `CTM`, with or without `GAMMA_LUT`.
+    matrices: BTreeMap<OutputId, CrtcMatrix>,
     unsupported: BTreeMap<OutputId, crtc::Handle>,
     internal_levels: BTreeMap<OutputId, f64>,
     /// What `color.icc.get` reads changed since it was last published.
@@ -154,6 +160,7 @@ impl GammaController {
         }
 
         self.unpublished = true;
+        self.reconcile_matrices(drm, scanouts);
         self.unsupported
             .retain(|output, _| scanouts.iter().any(|scanout| scanout.output.id == *output));
         if force_reapply {
@@ -231,10 +238,12 @@ impl GammaController {
         internal_requests: &[SoftwareDimmingRequest],
     ) -> GammaApplyOutcome {
         self.refresh_calibration(output_color::calibration);
+        self.refresh_grade(output_color::crtc_grade);
         let changed = self.unpublished || self.outputs.values().any(|state| state.dirty);
         let outcome = self.apply_with(external_changes, internal_requests, |state, level| {
             apply_output(drm, state, level)
         });
+        self.apply_matrices(drm);
         if changed {
             self.publish();
         }
@@ -297,6 +306,17 @@ impl GammaController {
         }
     }
 
+    /// Takes the grade each output's CRTC should show.
+    fn refresh_grade(&mut self, mut wanted: impl FnMut(OutputId) -> Option<color_grade::Grade>) {
+        for (&output, state) in &mut self.outputs {
+            let wanted = wanted(output);
+            if state.grade != wanted {
+                state.grade = wanted;
+                state.dirty = true;
+            }
+        }
+    }
+
     fn apply_with(
         &mut self,
         external_changes: impl IntoIterator<Item = (OutputId, Option<Vec<u16>>)>,
@@ -332,6 +352,16 @@ impl GammaController {
             if let Err(error) = result {
                 warn!(?output, %error, "could not apply DRM gamma LUT");
                 outcome.failed_outputs.insert(output);
+                if state.grade.take().is_some() {
+                    // The output copies its scene for the grade from now on.
+                    warn!(
+                        ?output,
+                        "the display refused the grade in its CRTC; the GPU applies it instead"
+                    );
+                    output_color::refuse_crtc_grade(output);
+                    let reset = apply(state, level);
+                    state.failed = reset.is_err();
+                }
                 if had_external {
                     outcome.failed_external.push(output);
                     state.external_ramp = None;
@@ -366,8 +396,62 @@ impl GammaController {
         }
     }
 
+    /// Keeps a `CTM` record for each output whose CRTC has one, taking the
+    /// matrix off a CRTC an output leaves.
+    fn reconcile_matrices(&mut self, drm: &DrmDevice, scanouts: &[Scanout]) {
+        self.matrices.retain(|output, matrix| {
+            let kept = scanouts
+                .iter()
+                .any(|scanout| scanout.output.id == *output && scanout.output.crtc == matrix.crtc);
+            if !kept && let Err(error) = matrix.clear(drm) {
+                warn!(?output, %error, "could not take the grade off a CRTC");
+            }
+            kept
+        });
+        for scanout in scanouts {
+            if self.matrices.contains_key(&scanout.output.id) {
+                continue;
+            }
+            if let Some(matrix) = CrtcMatrix::probe(drm, scanout.output.crtc) {
+                self.matrices.insert(scanout.output.id, matrix);
+            }
+        }
+    }
+
+    /// Puts each CRTC's share of the desktop grade in its `CTM`. A CRTC that
+    /// refuses it gives up the grade: its output copies its scene instead.
+    fn apply_matrices(&mut self, drm: &DrmDevice) {
+        for (&output, matrix) in &mut self.matrices {
+            let wanted = output_color::crtc_grade(output).map(|grade| grade.matrix());
+            if let Err(error) = matrix.set(drm, wanted) {
+                warn!(?output, %error, "the display refused the grade's matrix; the GPU applies the grade instead");
+                output_color::refuse_crtc_grade(output);
+                if let Err(error) = matrix.clear(drm) {
+                    warn!(?output, %error, "could not take the grade's matrix off");
+                }
+            }
+        }
+    }
+
+    /// Gives an output's CRTC the identity `CTM` while the output is off, so
+    /// the first grade after it wakes needs no modeset (see [`CrtcMatrix::set`]).
+    pub(super) fn prime_matrix(&mut self, drm: &DrmDevice, output: OutputId) {
+        if let Some(matrix) = self.matrices.get_mut(&output)
+            && let Err(error) = matrix.prime(drm)
+        {
+            debug!(?output, %error, "could not give a dark CRTC the identity matrix");
+        }
+    }
+
+    /// Leaves each CRTC's `CTM` at the identity, not off: that shows the
+    /// same and spares the next Denial a modeset on its first grade.
     pub(super) fn restore_all(&mut self, drm: &DrmDevice) -> Vec<String> {
         let mut failures = Vec::new();
+        for (output, mut matrix) in std::mem::take(&mut self.matrices) {
+            if let Err(error) = matrix.set(drm, None) {
+                failures.push(format!("output {} CTM restore failed: {error}", output.0));
+            }
+        }
         for (output, mut state) in std::mem::take(&mut self.outputs) {
             if let Err(error) = restore_output(drm, &mut state) {
                 failures.push(format!("output {} gamma restore failed: {error}", output.0));
@@ -417,6 +501,9 @@ pub(super) fn synchronize_gamma_control(
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let outcome = controller.apply(drm, external_changes, &requests);
+        for scanout in scanouts.iter().filter(|scanout| !scanout.powered) {
+            controller.prime_matrix(drm, scanout.output.id);
+        }
         let states = requests
             .iter()
             .map(|request| {
@@ -532,6 +619,7 @@ fn probe_output(drm: &DrmDevice, scanout: &Scanout) -> Result<OutputGamma, Box<d
         external_ramp: None,
         calibration_source: None,
         calibration: None,
+        grade: None,
         failed: false,
         dirty: replace_inherited,
     })
@@ -562,6 +650,119 @@ fn apply_output(drm: &DrmDevice, state: &mut OutputGamma, level: f64) -> Result<
     install_blob(drm, state, blob, Some(blob))
 }
 
+/// A CRTC's `CTM`, where the desktop grade's matrix goes.
+#[derive(Debug)]
+struct CrtcMatrix {
+    crtc: crtc::Handle,
+    property: property::Handle,
+    /// The matrix it holds, and our blob that holds it.
+    matrix: Option<[f32; 9]>,
+    blob: Option<u64>,
+}
+
+impl CrtcMatrix {
+    fn probe(drm: &DrmDevice, crtc: crtc::Handle) -> Option<Self> {
+        let (property, value) =
+            drm.get_properties(crtc)
+                .ok()?
+                .into_iter()
+                .find(|(handle, _)| {
+                    drm.get_property(*handle).is_ok_and(|info| {
+                        info.name().to_bytes() == b"CTM"
+                            && matches!(info.value_type(), property::ValueType::Blob)
+                    })
+                })?;
+        Some(Self {
+            crtc,
+            property,
+            // A CTM left set (by a Denial that stopped) is unknown: the first
+            // grade replaces it, and no grade makes it the identity.
+            matrix: (value != 0).then_some([f32::NAN; 9]),
+            blob: None,
+        })
+    }
+
+    /// Holds `wanted`. Once the CRTC holds a matrix, no grade (None or the
+    /// identity) keeps the identity rather than taking the `CTM` off: in
+    /// msm, putting a `CTM` on or taking it off adds or drops the DSPP, a
+    /// full modeset that turns the panel off and on and blocks this thread
+    /// for about half a second. The identity is exact in every driver.
+    fn set(&mut self, drm: &DrmDevice, wanted: Option<[f32; 9]>) -> Result<(), String> {
+        self.install(drm, held_matrix(self.matrix, wanted))
+    }
+
+    /// The identity for a CRTC that holds nothing, while its output is off
+    /// and a modeset costs nothing to see.
+    fn prime(&mut self, drm: &DrmDevice) -> Result<(), String> {
+        if self.matrix.is_some() {
+            return Ok(());
+        }
+        self.install(drm, Some(IDENTITY))
+    }
+
+    /// Takes the `CTM` off, for a CRTC its output leaves or one that
+    /// refused a matrix.
+    fn clear(&mut self, drm: &DrmDevice) -> Result<(), String> {
+        self.install(drm, None)
+    }
+
+    fn install(&mut self, drm: &DrmDevice, wanted: Option<[f32; 9]>) -> Result<(), String> {
+        if wanted == self.matrix {
+            return Ok(());
+        }
+        let blob = match wanted {
+            Some(matrix) => {
+                let mut bytes = ctm_bytes(&matrix);
+                let blob = drm_ffi::mode::create_property_blob(drm.as_fd(), &mut bytes)
+                    .map_err(|error| format!("creating CTM blob failed: {error}"))?;
+                u64::from(blob.blob_id)
+            }
+            None => 0,
+        };
+        if let Err(error) =
+            drm.set_property(self.crtc, self.property, property::Value::Blob(blob).into())
+        {
+            if blob != 0 {
+                let _ = drm.destroy_property_blob(blob);
+            }
+            return Err(format!("setting CTM failed: {error}"));
+        }
+        if let Some(previous) = std::mem::replace(&mut self.blob, (blob != 0).then_some(blob)) {
+            let _ = drm.destroy_property_blob(previous);
+        }
+        self.matrix = wanted;
+        Ok(())
+    }
+}
+
+const IDENTITY: [f32; 9] = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
+
+/// What a CRTC holding `current` should hold for `wanted`: nothing stays
+/// nothing, and once it holds a matrix no grade is the identity.
+fn held_matrix(current: Option<[f32; 9]>, wanted: Option<[f32; 9]>) -> Option<[f32; 9]> {
+    match wanted.filter(|matrix| *matrix != IDENTITY) {
+        Some(matrix) => Some(matrix),
+        None => current.map(|_| IDENTITY),
+    }
+}
+
+/// A row-major matrix as `drm_color_ctm`: S31.32 sign-magnitude entries.
+fn ctm_bytes(matrix: &[f32; 9]) -> Vec<u8> {
+    matrix
+        .iter()
+        .flat_map(|&value| {
+            let magnitude =
+                ((f64::from(value).abs() * 4_294_967_296.0).round() as u64) & !(1u64 << 63);
+            let entry = if value < 0.0 {
+                magnitude | 1u64 << 63
+            } else {
+                magnitude
+            };
+            entry.to_ne_bytes()
+        })
+        .collect()
+}
+
 /// The LUT bytes for `level`, or `None` for no LUT. The inherited LUT is rebuilt from its
 /// copy: its blob lives only while the CRTC references it, so its ID dies with the first
 /// LUT we install.
@@ -574,8 +775,12 @@ fn output_lut(state: &OutputGamma, level: f64) -> Result<Option<Vec<u8>>, String
         .calibration
         .as_deref()
         .filter(|calibration| calibration.len() == expected);
+    let curves = state.grade.map(|grade| grade.curves());
+    let curves = curves.as_ref();
     Ok(Some(match state.external_ramp.as_deref() {
-        Some(ramp) if ramp.len() == expected => compose_drm_lut(ramp, size, level, calibration),
+        Some(ramp) if ramp.len() == expected => {
+            compose_drm_lut(ramp, size, level, calibration, curves)
+        }
         Some(ramp) => {
             return Err(format!(
                 "gamma ramp has {} entries, expected {expected}",
@@ -583,24 +788,39 @@ fn output_lut(state: &OutputGamma, level: f64) -> Result<Option<Vec<u8>>, String
             ));
         }
         None if calibration.is_some() => {
-            compose_drm_lut(&linear_ramp(state.size), size, level, calibration)
+            compose_drm_lut(&linear_ramp(state.size), size, level, calibration, curves)
         }
         None => match state.original_ramp.as_deref() {
-            Some(ramp) => compose_drm_lut(ramp, size, level, None),
-            None if level >= 1.0 => return Ok(None),
-            None => compose_drm_lut(&linear_ramp(state.size), size, level, None),
+            Some(ramp) => compose_drm_lut(ramp, size, level, None, curves),
+            None if level >= 1.0 && curves.is_none() => return Ok(None),
+            None => compose_drm_lut(&linear_ramp(state.size), size, level, None, curves),
         },
     }))
 }
 
-/// `base` through `calibration` (both channel after channel, `size` entries
-/// each), then scaled by the dimmer `level`, as `drm_color_lut` entries.
-fn compose_drm_lut(base: &[u16], size: usize, level: f64, calibration: Option<&[u16]>) -> Vec<u8> {
+/// The grade's `curves`, then `base`, then `calibration` (both channel after
+/// channel, `size` entries each), then scaled by the dimmer `level`, as
+/// `drm_color_lut` entries.
+fn compose_drm_lut(
+    base: &[u16],
+    size: usize,
+    level: f64,
+    calibration: Option<&[u16]>,
+    curves: Option<&color_grade::Curves>,
+) -> Vec<u8> {
     let level = level.clamp(0.0, 1.0);
     let mut bytes = Vec::with_capacity(size.saturating_mul(8));
+    let last = size.saturating_sub(1).max(1) as f32;
     for index in 0..size {
         for channel in 0..3 {
-            let mut value = f64::from(base[channel * size + index]);
+            let base_curve = &base[channel * size..(channel + 1) * size];
+            let mut value = match curves {
+                Some(curves) => lookup(
+                    base_curve,
+                    f64::from(curves.apply(channel, index as f32 / last)) * f64::from(u16::MAX),
+                ),
+                None => f64::from(base_curve[index]),
+            };
             if let Some(calibration) = calibration {
                 value = lookup(&calibration[channel * size..(channel + 1) * size], value);
             }
@@ -662,6 +882,7 @@ fn install_blob(
 
 fn restore_output(drm: &DrmDevice, state: &mut OutputGamma) -> Result<(), String> {
     state.external_ramp = None;
+    state.grade = None;
     // The LUT found at start returns, not the calibration made over it.
     state.calibration_source = None;
     state.calibration = None;
@@ -698,6 +919,7 @@ mod tests {
                 external_ramp: None,
                 calibration_source: None,
                 calibration: None,
+                grade: None,
                 failed: false,
                 dirty: false,
             },
@@ -738,6 +960,7 @@ mod tests {
                 external_ramp: None,
                 calibration_source: None,
                 calibration: None,
+                grade: None,
                 failed: false,
                 dirty: false,
             },
@@ -849,6 +1072,7 @@ mod tests {
             external_ramp: None,
             calibration_source: None,
             calibration: None,
+            grade: None,
             failed: false,
             dirty: false,
         };
@@ -877,9 +1101,58 @@ mod tests {
             external_ramp: None,
             calibration_source: None,
             calibration,
+            grade: None,
             failed: false,
             dirty: false,
         }
+    }
+
+    #[test]
+    fn the_grade_curves_come_before_the_client_ramp() {
+        let mut state = calibrated_state(None);
+        let grade = color_grade::Grade {
+            contrast: 1.0,
+            ..color_grade::Grade::default()
+        };
+        state.grade = Some(grade);
+        // Without a ramp, the LUT is the grade's curves.
+        let bytes = output_lut(&state, 1.0).unwrap().expect("a graded LUT");
+        let lut = decode_drm_lut(&bytes, 3).unwrap();
+        let curves = grade.curves();
+        for (index, x) in [0.0f32, 0.5, 1.0].into_iter().enumerate() {
+            let wanted = (curves.apply(0, x) * f32::from(u16::MAX)).round() as u16;
+            assert!(lut[index].abs_diff(wanted) <= 1, "{lut:?}");
+        }
+        // A client ramp that halves every value takes the curves' output.
+        state.external_ramp = Some(vec![
+            0, 16_384, 32_767, 0, 16_384, 32_767, 0, 16_384, 32_767,
+        ]);
+        let bytes = output_lut(&state, 1.0).unwrap().unwrap();
+        let halved = decode_drm_lut(&bytes, 3).unwrap();
+        assert!(halved[1].abs_diff(lut[1] / 2) <= 2, "{halved:?} {lut:?}");
+    }
+
+    #[test]
+    fn a_crtc_that_held_a_matrix_keeps_the_identity() {
+        let half = [0.5, 0.0, 0.0, 0.0, 0.5, 0.0, 0.0, 0.0, 0.5];
+        assert_eq!(held_matrix(None, None), None);
+        assert_eq!(held_matrix(None, Some(IDENTITY)), None);
+        assert_eq!(held_matrix(None, Some(half)), Some(half));
+        assert_eq!(held_matrix(Some(half), None), Some(IDENTITY));
+        assert_eq!(held_matrix(Some(half), Some(IDENTITY)), Some(IDENTITY));
+        assert_eq!(held_matrix(Some(IDENTITY), None), Some(IDENTITY));
+        // A matrix left by an earlier Denial.
+        assert_eq!(held_matrix(Some([f32::NAN; 9]), None), Some(IDENTITY));
+    }
+
+    #[test]
+    fn ctm_entries_are_sign_magnitude_s31_32() {
+        let bytes = ctm_bytes(&[1.0, -0.5, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]);
+        let entry =
+            |index: usize| u64::from_ne_bytes(bytes[index * 8..index * 8 + 8].try_into().unwrap());
+        assert_eq!(entry(0), 1 << 32);
+        assert_eq!(entry(1), (1 << 63) | (1 << 31));
+        assert_eq!(entry(2), 0);
     }
 
     #[test]
@@ -948,7 +1221,7 @@ mod tests {
 
     #[test]
     fn internal_dimming_multiplies_every_external_gamma_channel() {
-        let bytes = compose_drm_lut(&[100, 200, 300, 400, 500, 600], 2, 0.5, None);
+        let bytes = compose_drm_lut(&[100, 200, 300, 400, 500, 600], 2, 0.5, None, None);
         assert_eq!(
             decode_drm_lut(&bytes, 2),
             Some(vec![50, 100, 150, 200, 250, 300]),

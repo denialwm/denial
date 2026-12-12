@@ -255,6 +255,11 @@ pub(in super::super) fn synchronize_input_deck(
                             .input_deck
                             .button_transition(button, source, pressed, seat_held)
                         {
+                            if pressed {
+                                let frontend = state.frontend_mut();
+                                let output = frontend.output_id_at(frontend.pointer_location);
+                                frontend.note_press_output(output);
+                            }
                             input::flutter_route::route_pointer_button(
                                 state,
                                 button,
@@ -397,6 +402,10 @@ pub(in super::super) fn synchronize_input_deck(
     }
     if let Some(frontend) = state.wayland.as_mut() {
         frontend.display_handle.flush_clients()?;
+    }
+    if let Some(frontend) = state.wayland.as_ref() {
+        let shown = frontend.software_keyboard_visible() && frontend.serves_external_input_method();
+        state.fcitx_keyboard.set_shown(shown);
     }
     state.input_deck.last_window_revision = state
         .wayland

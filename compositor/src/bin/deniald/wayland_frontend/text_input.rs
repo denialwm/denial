@@ -57,6 +57,20 @@ struct SurroundingText {
     anchor: u32,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[repr(u8)]
+pub(crate) enum TextInputEnterAction {
+    #[default]
+    Default = 0,
+    Newline = 1,
+    Go = 2,
+    Search = 3,
+    Send = 4,
+    Next = 5,
+    Done = 6,
+    Previous = 7,
+}
+
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 struct PendingState {
     enabled: Option<bool>,
@@ -65,6 +79,7 @@ struct PendingState {
     content_type: Option<(u32, u32)>,
     cursor_rectangle: Option<CursorRectangle>,
     available_actions: Option<Vec<u32>>,
+    enter_action: Option<TextInputEnterAction>,
 }
 
 impl PendingState {
@@ -84,6 +99,7 @@ struct EditorState {
     cursor_rectangle: Option<CursorRectangle>,
     committed_cursor_rectangle: Option<CursorRectangle>,
     available_actions: Vec<u32>,
+    enter_action: TextInputEnterAction,
 }
 
 #[derive(Clone, Debug)]
@@ -284,6 +300,16 @@ where
         }
     }
 
+    fn set_enter_action(&mut self, id: &I, action: TextInputEnterAction) {
+        if let Some(instance) = self
+            .instances
+            .iter_mut()
+            .find(|instance| &instance.id == id && instance.entered)
+        {
+            instance.pending.enter_action = Some(action);
+        }
+    }
+
     fn set_input_panel_hint(&mut self, id: &I, visible: bool) {
         if let Some(instance) = self
             .instances
@@ -413,6 +439,9 @@ where
         if let Some(actions) = pending.available_actions {
             instance.current.available_actions = actions;
         }
+        if let Some(enter_action) = pending.enter_action {
+            instance.current.enter_action = enter_action;
+        }
     }
 
     fn surface_committed(&mut self, surface: &S) {
@@ -465,6 +494,7 @@ struct FlutterEditor {
     surrounding_text: Option<(String, u32, u32)>,
     content_hint: u32,
     content_purpose: u32,
+    enter_action: TextInputEnterAction,
     cursor_rectangle: Option<CursorRectangle>,
 }
 
@@ -564,6 +594,7 @@ impl TextSessionBroker {
                 .map(|text| (text, snapshot.cursor, snapshot.anchor)),
             content_hint: snapshot.content_hint,
             content_purpose: snapshot.content_purpose,
+            enter_action: snapshot.enter_action,
             cursor_rectangle: snapshot.cursor_rectangle.map(|rectangle| CursorRectangle {
                 x: finite_i32(rectangle.x),
                 y: finite_i32(rectangle.y),
@@ -623,6 +654,8 @@ pub(crate) struct SoftwareKeyboardState {
     /// True when `text_before_cursor` begins at the start of the editor's
     /// reported surrounding text.
     pub text_before_cursor_at_start: bool,
+    /// Visual and semantic role of the software keyboard's Enter key.
+    pub enter_action: TextInputEnterAction,
 }
 
 #[derive(Debug)]
@@ -807,6 +840,26 @@ impl TextInputManager {
             content_hint,
             content_purpose,
         );
+        let has_submit = instance.version >= 2
+            && instance
+                .current
+                .available_actions
+                .contains(&(zwp_text_input_v3::Action::Submit as u32));
+        let enter_action = if instance.current.enter_action != TextInputEnterAction::Default {
+            instance.current.enter_action
+        } else if has_submit {
+            if content_purpose == ContentPurpose::Url as u32 {
+                TextInputEnterAction::Go
+            } else {
+                TextInputEnterAction::Done
+            }
+        } else if zwp_text_input_v3::ContentHint::from_bits_truncate(content_hint)
+            .contains(zwp_text_input_v3::ContentHint::Multiline)
+        {
+            TextInputEnterAction::Newline
+        } else {
+            TextInputEnterAction::Default
+        };
         SoftwareKeyboardState {
             active: true,
             input_panel_visible: instance.input_panel_visible_hint.unwrap_or(true)
@@ -819,6 +872,7 @@ impl TextInputManager {
             input_method: false,
             text_before_cursor,
             text_before_cursor_at_start,
+            enter_action,
         }
     }
 
@@ -861,6 +915,7 @@ impl TextInputManager {
             input_method: false,
             text_before_cursor,
             text_before_cursor_at_start,
+            enter_action: editor.enter_action,
         }
     }
 
@@ -946,6 +1001,29 @@ impl TextInputManager {
         resource.delete_surrounding_text(before, after);
         resource.done(serial);
         true
+    }
+
+    pub(super) fn invoke_submit_action(&mut self) -> Option<bool> {
+        let (id, serial) = self.sessions.active_serial()?;
+        let has_submit = self.sessions.instances.iter().any(|instance| {
+            instance.id == id
+                && instance.entered
+                && instance.version >= 2
+                && instance
+                    .current
+                    .available_actions
+                    .contains(&(zwp_text_input_v3::Action::Submit as u32))
+        });
+        if !has_submit {
+            return None;
+        }
+        let Some(resource) = self.resource(&id) else {
+            self.sessions.remove(&id);
+            return Some(false);
+        };
+        resource.action(zwp_text_input_v3::Action::Submit, serial);
+        resource.done(serial);
+        Some(true)
     }
 
     pub(super) fn apply_input_method(
@@ -1261,6 +1339,31 @@ impl WaylandFrontend {
         })
     }
 
+    /// Whether an external Wayland input method (such as Fcitx) currently
+    /// composes the focused editor.
+    pub(crate) fn serves_external_input_method(&self) -> bool {
+        self.input_method.serves_editor()
+    }
+
+    /// Performs the focused editor's Enter action when it declares one, or
+    /// commits a line break in a multi-line editor. Returns `None` when the
+    /// key should travel as a normal `Return` keystroke instead.
+    pub(crate) fn perform_shell_keyboard_enter(&mut self) -> Option<bool> {
+        if self.input_method.serves_editor() {
+            return None;
+        }
+        if !self.text_input.shell_captures_keyboard()
+            && self.text_input.broker.seat_focus == SeatFocusKind::Wayland
+            && let Some(delivered) = self.text_input.invoke_submit_action()
+        {
+            return Some(delivered);
+        }
+        if self.shell_keyboard_editor_multiline() {
+            return self.commit_shell_keyboard_text(None, "\n");
+        }
+        None
+    }
+
     /// Whether the focused editor takes several lines. The shell keyboard's
     /// Enter types a line break there, as an input method's does; elsewhere
     /// it is the Enter key, which may submit.
@@ -1280,6 +1383,7 @@ impl WaylandFrontend {
         if input_method {
             state.text_before_cursor = None;
             state.text_before_cursor_at_start = false;
+            state.enter_action = TextInputEnterAction::Default;
         }
         state
     }
@@ -1633,5 +1737,22 @@ mod tests {
         sessions.set_input_panel_hint(&1, true);
         enable(&mut sessions);
         assert!(!sessions.instances[0].touch_dismissed);
+    }
+
+    #[test]
+    fn enter_action_commits_double_buffered_and_resets_on_reenable() {
+        let mut sessions = focused();
+        sessions.request_enablement(&1, true);
+        sessions.set_enter_action(&1, TextInputEnterAction::Search);
+        assert_eq!(sessions.instances[0].current.enter_action, TextInputEnterAction::Default);
+        assert_eq!(sessions.commit(&1), CommitEffect::Activated);
+        assert_eq!(sessions.instances[0].current.enter_action, TextInputEnterAction::Search);
+
+        sessions.set_enter_action(&1, TextInputEnterAction::Newline);
+        assert_eq!(sessions.commit(&1), CommitEffect::Updated);
+        assert_eq!(sessions.instances[0].current.enter_action, TextInputEnterAction::Newline);
+
+        enable(&mut sessions);
+        assert_eq!(sessions.instances[0].current.enter_action, TextInputEnterAction::Default);
     }
 }

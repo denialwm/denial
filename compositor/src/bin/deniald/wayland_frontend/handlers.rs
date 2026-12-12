@@ -785,23 +785,40 @@ fn install_surface_readiness_hook(surface: &WlSurface) {
 
         // Clients without wp_linux_drm_syncobj_v1 still publish their producer
         // write fence through the DMA-BUF reservation object. Delay the surface
-        // transaction until the exclusive fence is readable, matching the old
-        // C++ compositor's implicit-sync fallback.
-        let Ok((blocker, source)) = dmabuf.generate_blocker(Interest::READ) else {
-            complete_ready(state, count_game_frame);
-            return;
-        };
-        install_acquire_blocker(
-            state,
-            &loop_handle,
-            surface,
-            &client,
-            blocker,
-            source,
-            count_game_frame,
-            frame_target,
-            "implicit DMA-BUF acquire fence",
-        );
+        // transaction until those writes are done.
+        const KIND: &str = "implicit DMA-BUF acquire fence";
+        match super::implicit_fence::export(&dmabuf) {
+            Ok(None) => complete_ready(state, count_game_frame),
+            Ok(Some(fence)) => {
+                let (blocker, source) = super::implicit_fence::wait(fence);
+                install_acquire_blocker(
+                    state,
+                    &loop_handle,
+                    surface,
+                    &client,
+                    blocker,
+                    source,
+                    count_game_frame,
+                    frame_target,
+                    KIND,
+                );
+            }
+            // A kernel before 6.0 exports no sync_file: poll the buffer.
+            Err(_) => match dmabuf.generate_blocker(Interest::READ) {
+                Ok((blocker, source)) => install_acquire_blocker(
+                    state,
+                    &loop_handle,
+                    surface,
+                    &client,
+                    blocker,
+                    source,
+                    count_game_frame,
+                    frame_target,
+                    KIND,
+                ),
+                Err(_) => complete_ready(state, count_game_frame),
+            },
+        }
     });
 }
 
@@ -1639,6 +1656,9 @@ impl CompositorHandler for RuntimeState {
             }
             self.frontend_mut()
                 .recycle_published_surface_ids(published.buffer_surface_ids);
+        }
+        if buffer_attached {
+            super::ambient::committed(self, surface);
         }
     }
 

@@ -587,10 +587,11 @@ impl Worker {
         self.config.pin.then(|| topology.pin_mask()).flatten()
     }
 
+    /// The focused application's floor between interactions. The UI floor
+    /// (`DENIAL_UI_CPU_MIN`, full capacity on the mobile shell) is for frames
+    /// in flight and stays with the compositor's frame threads.
     fn idle_floor(&self) -> u32 {
-        self.config
-            .focus
-            .max(super::capacity::configured().unwrap_or(0))
+        self.config.focus
     }
 
     fn interaction_deadline(&self) -> Instant {

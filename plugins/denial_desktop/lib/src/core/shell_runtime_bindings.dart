@@ -1,7 +1,7 @@
 import 'package:denial_desktop/src/state/notification_groups.dart';
 import 'package:denial_desktop/src/state/reference_shell_controller.dart';
 import 'package:denial_desktop/src/widgets/notification_open.dart';
-import 'package:denial_desktop/src/state/reference_shell_presentation.dart';
+import 'package:denial_desktop/src/state/phone_desk.dart';
 import 'package:denial_desktop/src/state/reference_shell_profile.dart';
 import 'package:denial_desktop/src/widgets/session/mobile_power_menu.dart';
 import 'package:denial_desktop/src/widgets/session/power_session_surface.dart';
@@ -110,7 +110,7 @@ class _ShellRuntimeBindingsState extends ConsumerState<ShellRuntimeBindings> {
           if (!mounted || ref.read(referenceShellProvider).lockLayerVisible) {
             return;
           }
-          if (ref.read(referenceShellPresentationProvider) ==
+          if (ref.read(effectiveShellPresentationProvider) ==
               ReferenceShellProfile.mobile) {
             showMobilePowerMenu(ref);
           } else {

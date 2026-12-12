@@ -31,6 +31,7 @@ pub mod protocol {
 
 use protocol::server::denial_insets_manager_v1::{self, DenialInsetsManagerV1};
 use protocol::server::denial_keyboard_inset_v1::{self, DenialKeyboardInsetV1};
+use protocol::server::denial_system_insets_v1::{self, DenialSystemInsetsV1};
 
 #[cfg(test)]
 #[path = "insets/tests.rs"]
@@ -119,6 +120,10 @@ fn initial_desktop_geometry(
 /// A full-screen window gets no inset: the shell hides the bar over it.
 pub(super) const MOBILE_STATUS_INSET: i32 = 48;
 
+/// The strip the home pill and its gesture take at the bottom of a phone
+/// window: twice the pill's centre line (`gesturePillCentre` in the shell).
+const MOBILE_HOME_INSET: u32 = 24;
+
 struct SelfManagedInsets;
 
 pub(super) fn self_managed(surface: &WlSurface) -> bool {
@@ -142,8 +147,21 @@ struct KeyboardInset {
     sent: u32,
 }
 
+/// Surfaces told how much of them the status bar and home pill cover.
+#[derive(Debug, Default)]
+pub(super) struct SystemInsets {
+    objects: Vec<SystemInset>,
+}
+
+#[derive(Debug)]
+struct SystemInset {
+    resource: DenialSystemInsetsV1,
+    surface: WlSurface,
+    sent: (u32, u32),
+}
+
 pub(super) fn init(display: &DisplayHandle) {
-    display.create_global::<RuntimeState, DenialInsetsManagerV1, _>(2, ());
+    display.create_global::<RuntimeState, DenialInsetsManagerV1, _>(3, ());
 }
 
 impl GlobalDispatch<DenialInsetsManagerV1, ()> for RuntimeState {
@@ -217,6 +235,31 @@ impl Dispatch<DenialInsetsManagerV1, ()> for RuntimeState {
                 // The shell stops lifting the surface's window.
                 state.scene_sync.mark_dirty();
             }
+            denial_insets_manager_v1::Request::GetSystemInsets { id, surface } => {
+                let Some(frontend) = state.wayland.as_mut() else {
+                    return;
+                };
+                if frontend
+                    .system_insets
+                    .objects
+                    .iter()
+                    .any(|object| object.surface == surface)
+                {
+                    resource.post_error(
+                        denial_insets_manager_v1::Error::SystemInsetsExists,
+                        "the surface already has a system insets object",
+                    );
+                    return;
+                }
+                let resource = data_init.init(id, ());
+                let sent = frontend.system_insets_for(&surface);
+                resource.insets(sent.0, sent.1);
+                frontend.system_insets.objects.push(SystemInset {
+                    resource,
+                    surface,
+                    sent,
+                });
+            }
             denial_insets_manager_v1::Request::Destroy => {}
         }
     }
@@ -242,6 +285,83 @@ impl Dispatch<DenialKeyboardInsetV1, ()> for RuntimeState {
                 .retain(|object| object.resource != *resource);
         }
         state.scene_sync.mark_dirty();
+    }
+}
+
+impl Dispatch<DenialSystemInsetsV1, ()> for RuntimeState {
+    fn request(
+        _state: &mut Self,
+        _client: &Client,
+        _resource: &DenialSystemInsetsV1,
+        _request: denial_system_insets_v1::Request,
+        _data: &(),
+        _handle: &DisplayHandle,
+        _data_init: &mut DataInit<'_, Self>,
+    ) {
+    }
+
+    fn destroyed(state: &mut Self, _client: ClientId, resource: &DenialSystemInsetsV1, _: &()) {
+        if let Some(frontend) = state.wayland.as_mut() {
+            frontend
+                .system_insets
+                .objects
+                .retain(|object| object.resource != *resource);
+        }
+    }
+}
+
+impl WaylandFrontend {
+    /// The status bar and home pill cover a window only in the mobile
+    /// presentation, on the phone, with mobile placement and not full screen.
+    /// Desks, the desktop layout and full-screen windows have no shell bars
+    /// over them. A surface not mapped yet takes what the phone would give it.
+    fn system_insets_for(&self, surface: &WlSurface) -> (u32, u32) {
+        if !self.mobile_shell || !self.surface_on_phone(surface) {
+            return (0, 0);
+        }
+        let root = self
+            .owning_toplevel_surface(surface)
+            .unwrap_or_else(|| surface.clone());
+        if self.mobile_fullscreen(&root) {
+            return (0, 0);
+        }
+        if let Some(window) = self.window_for_root_surface(&root)
+            && self.mobile_window_geometry(&window).is_none()
+        {
+            return (0, 0);
+        }
+        (MOBILE_STATUS_INSET as u32, MOBILE_HOME_INSET)
+    }
+
+    /// Tell every system insets object whose heights changed.
+    pub(super) fn send_system_insets(&mut self) {
+        self.send_system_insets_where(|_| true);
+    }
+
+    /// Tell the window of `root` when its heights changed: it moved between
+    /// the phone and a desk, or mapped.
+    pub(super) fn send_window_system_insets(&mut self, root: &WlSurface) {
+        self.send_system_insets_where(|surface| surface == root);
+    }
+
+    fn send_system_insets_where(&mut self, mut filter: impl FnMut(&WlSurface) -> bool) {
+        let insets = self
+            .system_insets
+            .objects
+            .iter()
+            .map(|object| {
+                filter(&object.surface).then(|| self.system_insets_for(&object.surface))
+            })
+            .collect::<Vec<_>>();
+        for (object, insets) in self.system_insets.objects.iter_mut().zip(insets) {
+            let Some(insets) = insets else {
+                continue;
+            };
+            if object.sent != insets && object.surface.is_alive() {
+                object.resource.insets(insets.0, insets.1);
+                object.sent = insets;
+            }
+        }
     }
 }
 
@@ -272,6 +392,11 @@ impl WaylandFrontend {
         }
         self.owning_toplevel_surface(surface)
             .is_none_or(|root| self.root_on_phone(&root.id()))
+    }
+
+    /// Whether any software keyboard (slide-in panel or input deck) is visible.
+    pub(super) fn software_keyboard_visible(&self) -> bool {
+        self.keyboard_insets.height > 0 || self.input_deck_output.is_some()
     }
 
     /// The shell's keyboard starts moving to `height` logical pixels over
@@ -384,6 +509,7 @@ impl WaylandFrontend {
             self.rebuild_window_layout();
         }
         self.send_keyboard_insets(0);
+        self.send_system_insets();
         self.client_input_route_cache = None;
         info!(mobile, "changed native window presentation");
         true
@@ -453,6 +579,7 @@ impl WaylandFrontend {
         };
         record.mobile_fullscreen = fullscreen;
         self.configure_mobile_window(window);
+        self.send_system_insets();
         true
     }
 

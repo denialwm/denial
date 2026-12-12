@@ -128,21 +128,24 @@ class PhoneDeskLayout {
   );
 }
 
-/// The split while the mobile shell shares the session with a desk, else
-/// null: the whole session is the phone, or the desktop.
-final phoneDeskProvider = Provider<PhoneDeskLayout?>((ref) {
-  if (ref.watch(referenceShellPresentationProvider) !=
-      ReferenceShellProfile.mobile) {
+/// Resolves the phone/desk split for [presentation] and [layout], returning
+/// null when the internal panel is absent, reserved as an input deck, or no
+/// desktop output is present beside it.
+PhoneDeskLayout? resolvePhoneDeskLayout(
+  ReferenceShellProfile presentation,
+  DisplayLayout? layout,
+) {
+  if (presentation != ReferenceShellProfile.mobile) {
     return null;
   }
-  final outputs =
-      ref.watch(displayLayoutProvider)?.outputs ?? const <DisplayOutput>[];
+  final outputs = layout?.outputs ?? const <DisplayOutput>[];
   DisplayOutput? phone;
   final desks = <DisplayOutput>[];
   for (final output in outputs) {
+    if (output.inputOnly) continue;
     if (isInternalPanel(output.name)) {
       phone ??= output;
-    } else if (!output.inputOnly) {
+    } else {
       desks.add(output);
     }
   }
@@ -151,6 +154,32 @@ final phoneDeskProvider = Provider<PhoneDeskLayout?>((ref) {
     phone: phone,
     desks: List<DisplayOutput>.unmodifiable(desks),
   );
+}
+
+/// The split while the mobile shell shares the session with a desk, else
+/// null: the whole session is the phone, or the desktop.
+final phoneDeskProvider = Provider<PhoneDeskLayout?>((ref) {
+  return resolvePhoneDeskLayout(
+    ref.watch(referenceShellPresentationProvider),
+    ref.watch(displayLayoutProvider),
+  );
+});
+
+/// The presentation currently shown: switches from mobile to desktop whenever
+/// several outputs are active without a phone/desk split (for example, when
+/// the built-in panel is reserved as an input deck).
+final effectiveShellPresentationProvider = Provider<ReferenceShellProfile>((
+  ref,
+) {
+  final selected = ref.watch(referenceShellPresentationProvider);
+  if (selected != ReferenceShellProfile.mobile) return selected;
+  final split = ref.watch(phoneDeskProvider);
+  final outputs = ref.watch(
+    displayLayoutProvider.select((layout) => layout?.outputs.length ?? 0),
+  );
+  return split == null && outputs > 1
+      ? ReferenceShellProfile.desktop
+      : selected;
 });
 
 /// Which part of the shell a widget belongs to.

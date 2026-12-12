@@ -4,12 +4,13 @@
   <!-- Added for Droidloom: Android must learn that the host keyboard was
        dismissed, so tapping an already-focused editor can request it again.
        This optional extension is generic and does not change window/input paths. -->
-  <interface name="denial_text_input_panel_manager_v1" version="1">
+  <interface name="denial_text_input_panel_manager_v1" version="2">
     <description summary="feedback for a text-input-v3 input panel">
-      Adds host dismissal feedback missing from text-input-v3. Creating a
-      feedback object neither activates text input nor shows a keyboard.
-      One feedback object is allowed per text input. The associated text input
-      must belong to this client. Destroying it makes feedback inert.
+      Adds host dismissal feedback and enter-action hints missing from
+      text-input-v3. Creating a feedback object neither activates text input
+      nor shows a keyboard. One feedback object is allowed per text input.
+      The associated text input must belong to this client. Destroying it
+      makes feedback inert.
     </description>
     <enum name="error"><entry name="invalid_text_input" value="0" summary="invalid or duplicate text input"/></enum>
     <request name="destroy" type="destructor"/>
@@ -18,14 +19,38 @@
       <arg name="text_input" type="object" interface="zwp_text_input_v3"/>
     </request>
   </interface>
-  <interface name="denial_text_input_panel_v1" version="1">
-    <description summary="host panel dismissal for one text input">
-      Only an explicit user dismissal generates this event. Client disable,
-      focus loss, compositor startup and automatic panel hiding do not.
-      This does not request focus loss, text submission or application navigation.
-      Other compositors may omit the extension; clients must remain usable.
+  <interface name="denial_text_input_panel_v1" version="2">
+    <description summary="host panel feedback and enter-action hint for one text input">
+      Only an explicit user dismissal generates the dismissed event. Client
+      disable, focus loss, compositor startup and automatic panel hiding do
+      not. This does not request focus loss, text submission or application
+      navigation. Other compositors may omit the extension; clients must
+      remain usable.
     </description>
+    <enum name="enter_action" since="2">
+      <description summary="visual and semantic role of the panel's Enter key">
+        Hints what the on-screen keyboard's Enter key represents for the
+        associated editor. Actual submission still uses zwp_text_input_v3
+        available actions and the action event.
+      </description>
+      <entry name="default" value="0" summary="ordinary enter or unspecified"/>
+      <entry name="newline" value="1" summary="insert a line break"/>
+      <entry name="go" value="2" summary="go or navigate"/>
+      <entry name="search" value="3" summary="search"/>
+      <entry name="send" value="4" summary="send"/>
+      <entry name="next" value="5" summary="move to next field"/>
+      <entry name="done" value="6" summary="finish or confirm"/>
+      <entry name="previous" value="7" summary="move to previous field"/>
+    </enum>
     <request name="destroy" type="destructor"/>
+    <request name="set_enter_action" since="2">
+      <description summary="hint the Enter key's role for the pending commit">
+        Double-buffered with the associated zwp_text_input_v3 state: takes
+        effect on the next zwp_text_input_v3.commit and resets to default on
+        enable, disable or leave.
+      </description>
+      <arg name="action" type="uint" enum="enter_action"/>
+    </request>
     <event name="dismissed">
       <description summary="user dismissed the input panel">
         Serial is the associated text-input-v3 commit count at dismissal.

@@ -1925,6 +1925,22 @@
   "@quickSettingsKeyboard": {
     "description": "English UI text for quickSettingsKeyboard."
   },
+  "quickSettingsMoreSettings": "More settings",
+  "@quickSettingsMoreSettings": {
+    "description": "Button opening the full Settings page from a quick tile."
+  },
+  "quickSettingsSavedDevices": "Saved Bluetooth devices",
+  "@quickSettingsSavedDevices": {
+    "description": "Section heading in a quick tile connection dialog."
+  },
+  "quickSettingsNearbyDevices": "Nearby devices",
+  "@quickSettingsNearbyDevices": {
+    "description": "Section heading in a quick tile connection dialog."
+  },
+  "quickSettingsSavedNetworks": "Saved networks",
+  "@quickSettingsSavedNetworks": {
+    "description": "Section heading in a quick tile connection dialog."
+  },
   "quickSettingsNormal": "Normal",
   "@quickSettingsNormal": {
     "description": "English UI text for quickSettingsNormal."
@@ -6788,6 +6804,10 @@
   "inputDeckRightClick": "Right click",
   "@inputDeckRightClick": {
     "description": "Touch display keyboard and touchpad mode."
+  },
+  "lockPinAfterRestart": "PIN required after restart",
+  "@lockPinAfterRestart": {
+    "description": "Hint under the lock screen PIN entry: fingerprint unlock waits for the first PIN or password after Denial starts."
   },
   "lockEnterPin": "Enter PIN",
   "@lockEnterPin": {

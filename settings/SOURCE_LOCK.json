@@ -3,7 +3,7 @@
   "denial_apps": {
     "repository": "https://github.com/denialwm/denial-apps.git",
     "branch": "main",
-    "revision": "a0d2673f253525a69f8446da38bb97dff7d3241c"
+    "revision": "a4d55b69f246ca2ead3e03d9f517720a4e0bc356"
   },
   "gpui": {
     "repository": "https://github.com/denialwm/gpui.git",

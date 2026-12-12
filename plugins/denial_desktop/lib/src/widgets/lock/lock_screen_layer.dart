@@ -1,10 +1,10 @@
 import 'package:denial_desktop/src/state/reference_shell_metrics.dart';
-import 'package:denial_desktop/src/state/reference_shell_presentation.dart';
 import 'package:denial_desktop/src/state/reference_shell_profile.dart';
 
 import 'dart:async' show StreamSubscription, Timer, unawaited;
 import 'dart:convert' show jsonDecode;
-import 'dart:io' show File;
+import 'dart:io'
+    show Directory, File, FileSystemEvent, FileSystemMoveEvent, Platform;
 import 'dart:math' as math;
 import 'dart:ui' as ui;
 import 'dart:ui' show ImageFilter, TileMode;
@@ -24,6 +24,7 @@ import 'package:denial_flutter_sdk/applications.dart';
 import 'package:denial_flutter_sdk/lock_screen.dart' show ShellLockWidget;
 
 import '../../features/default_shell/panel_composition.dart';
+import '../burn_in_shift.dart';
 import '../../launcher/widgets/home_tiles.dart';
 
 import 'package:denial_flutter_sdk/localization.dart';
@@ -68,6 +69,7 @@ import '../../features/mobile/mobile_wallpaper_client.dart';
 import '../../state/phone_desk.dart';
 import '../../state/reference_shell_controller.dart';
 
+part 'lock_ambient_picture.dart';
 part 'lock_authentication_panels.dart';
 part 'lock_pin_stage.dart';
 part 'lock_screen_editor.dart';
@@ -87,10 +89,17 @@ class UnlockedAmbientDisplay extends ConsumerWidget {
     final locked = ref.watch(
       referenceShellProvider.select((state) => state.locked),
     );
-    // A locked session shows the always-on picture on its lock screen, and
-    // without a desk the phone always locks before it goes dark.
-    if (locked || ShellPart.of(context) != ShellPart.phone) {
+    // A locked session shows the always-on picture on its lock screen.
+    if (locked) {
       return const SizedBox.shrink();
+    }
+    // Without a desk the phone locks before going dark, so LockScreenLayer
+    // mounts at the power press: keep the depth mask and its ambient halo
+    // warm offstage so they paint on frame 1 of the fade.
+    if (ShellPart.of(context) != ShellPart.phone) {
+      return const Offstage(
+        child: _LockDepthForeground(spread: _ambientHaloSpread, warmOnly: true),
+      );
     }
     return const LockScreenLayer(
       unlockProgress: kAlwaysDismissedAnimation,
@@ -159,9 +168,19 @@ class _LockScreenLayerState extends ConsumerState<LockScreenLayer>
   _AmbientLook _look = _AmbientLook.picture;
   StreamSubscription<bool>? _ambientChanges;
 
+  /// How an app's always-on picture is presented.
+  final _AmbientPictureTuning _tuning = _AmbientPictureTuning();
+
   @override
   void initState() {
     super.initState();
+    _tuning.addListener(_tuningChanged);
+    ref.listenManual<int?>(
+      shellControllerProvider.select(
+        (state) => state.ambientSurface?.ambientFrame,
+      ),
+      _ambientFrameChanged,
+    );
     _entrance = AnimationController(
       vsync: this,
       duration: const Duration(milliseconds: 360),
@@ -195,6 +214,9 @@ class _LockScreenLayerState extends ConsumerState<LockScreenLayer>
   }
 
   void _revealStatusChanged(AnimationStatus status) {
+    if (!widget.ambientOnly) {
+      return;
+    }
     final revealed = status != AnimationStatus.dismissed;
     if (revealed != _revealed) {
       setState(() => _revealed = revealed);
@@ -202,12 +224,14 @@ class _LockScreenLayerState extends ConsumerState<LockScreenLayer>
   }
 
   /// deniald says whether only the fingerprint mark stays. A moving
-  /// wallpaper is never kept: over one the clock stays on black.
+  /// wallpaper is never kept: over one the clock stays on black, and so it
+  /// does under an app's picture.
   _AmbientLook _chooseLook() {
     if (ref.read(denialBridgeProvider).ambientDisplayFingerprintOnly) {
       return _AmbientLook.fingerprint;
     }
-    return ref.read(mobileWallpaperClientProvider) != null
+    return ref.read(mobileWallpaperClientProvider) != null ||
+            ref.read(shellControllerProvider).ambientSurface != null
         ? _AmbientLook.clock
         : _AmbientLook.picture;
   }
@@ -236,6 +260,12 @@ class _LockScreenLayerState extends ConsumerState<LockScreenLayer>
       _reveal.value = 0.0;
     }
     fade.animateTo(1.0, curve: Curves.easeInOutCubic).then((_) async {
+      // If the depth mask cache was still warming (such as on the first lock
+      // after a wallpaper change), wait briefly so the panel does not latch
+      // the always-on frame without the subject focus.
+      if (_look == _AmbientLook.picture) {
+        await _LockDepthMaskCache.waitPending();
+      }
       // The last fade frame is drawn at the end of this one and handed to
       // the display by the next.
       await SchedulerBinding.instance.endOfFrame;
@@ -258,8 +288,46 @@ class _LockScreenLayerState extends ConsumerState<LockScreenLayer>
     }
   }
 
+  /// A new look on a dark screen goes out at once.
+  void _tuningChanged() {
+    setState(() {});
+    _redrawAmbient();
+  }
+
+  /// The always-on app answered a frame: its new picture goes out at once,
+  /// unless the always-on display is still fading in, whose READY covers it.
+  void _ambientFrameChanged(int? previous, int? next) {
+    if (next == null || next == 0 || next == previous) {
+      return;
+    }
+    if (_ambient.isAnimating || _reveal.isAnimating) {
+      return;
+    }
+    _redrawAmbient();
+  }
+
+  void _redrawAmbient() {
+    final bridge = ref.read(denialBridgeProvider);
+    if (!bridge.ambientDisplayActive || _look != _AmbientLook.clock) {
+      return;
+    }
+    // Nothing draws while the output is off: deniald lights it for this,
+    // and keeps it lit until READY says the new picture is drawn and on its
+    // way to the display, as when the always-on display starts.
+    bridge.ambientDisplayRedraw();
+    unawaited(() async {
+      await SchedulerBinding.instance.endOfFrame;
+      await SchedulerBinding.instance.endOfFrame;
+      if (mounted && bridge.ambientDisplayActive) {
+        bridge.ambientDisplayReady();
+      }
+    }());
+  }
+
   @override
   void dispose() {
+    _tuning.removeListener(_tuningChanged);
+    _tuning.dispose();
     _ambientChanges?.cancel();
     _ambient.dispose();
     _reveal.dispose();
@@ -271,13 +339,16 @@ class _LockScreenLayerState extends ConsumerState<LockScreenLayer>
   Widget build(BuildContext context) {
     final layout = ref.watch(sceneDisplayLayoutProvider(ShellPart.of(context)));
     // The shell as shown: a tablet in desktop view locks like a desktop.
-    final shellProfile = ref.watch(referenceShellPresentationProvider);
+    final shellProfile = ref.watch(effectiveShellPresentationProvider);
     final animateEntrance = ref.watch(
       shellSettingsProvider.select(
         (settings) => settings.animations.animateLockScreen,
       ),
     );
     final ambientOnly = widget.ambientOnly;
+    final ambientSurface = ref.watch(
+      shellControllerProvider.select((state) => state.ambientSurface),
+    );
     return ShellInputRegion(
       debugLabel: ambientOnly
           ? 'unlocked always-on display'
@@ -320,6 +391,24 @@ class _LockScreenLayerState extends ConsumerState<LockScreenLayer>
                     painter: _AmbientVeilPainter(
                       _ambient,
                       black: _look != _AmbientLook.picture,
+                    ),
+                  ),
+                if (!desktop && ambientSurface != null)
+                  Offstage(
+                    offstage: !_ambientShown || _look != _AmbientLook.clock,
+                    child: FadeTransition(
+                      opacity: _ambient,
+                      child: _AmbientPicture(
+                        size: Size(
+                          ambientSurface.width.toDouble(),
+                          ambientSurface.height.toDouble(),
+                        ),
+                        picture: WindowSurfaceTree(window: ambientSurface),
+                        fade: _tuning.fade,
+                        corner: _tuning.corner,
+                        widthShare: _tuning.width,
+                        brightness: _tuning.brightness,
+                      ),
                     ),
                   ),
                 // The scene comes back through the veil near the subject's

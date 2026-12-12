@@ -3,12 +3,14 @@ part of 'bluetooth_detail_surface.dart';
 class _BluetoothDeviceList extends StatelessWidget {
   const _BluetoothDeviceList({
     required this.state,
+    required this.scan,
     required this.onPair,
     required this.onToggleTrust,
     required this.onToggleConnection,
     required this.onRemove,
   });
 
+  final Widget? scan;
   final BluetoothState state;
   final ValueChanged<BluetoothDeviceInfo> onPair;
   final ValueChanged<BluetoothDeviceInfo> onToggleTrust;
@@ -17,54 +19,55 @@ class _BluetoothDeviceList extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final accent = ShellTheme.of(context).accent;
     final l10n = context.l10n;
-    if (state.initializing) {
-      return Center(
-        child: SizedBox.square(
-          dimension: 25,
-          child: CircularProgressIndicator(strokeWidth: 2, color: accent),
-        ),
-      );
-    }
+    if (state.initializing) return connectionLoading(context);
     if (!state.serviceAvailable) {
-      return _BluetoothEmptyState(
+      return ConnectionEmpty(
         icon: Icons.bluetooth_disabled_rounded,
         title: l10n.bluetoothServiceUnavailable,
         body: l10n.bluetoothServiceUnavailableDescription,
       );
     }
     if (!state.available) {
-      return _BluetoothEmptyState(
+      return ConnectionEmpty(
         icon: Icons.bluetooth_disabled_rounded,
         title: l10n.bluetoothNoAdapter,
         body: l10n.bluetoothNoAdapterDescription,
       );
     }
     if (!state.powered) {
-      return _BluetoothEmptyState(
+      return ConnectionEmpty(
         icon: Icons.bluetooth_disabled_rounded,
         title: l10n.bluetoothOff,
         body: l10n.bluetoothOffDescription,
       );
     }
     if (state.devices.isEmpty) {
-      return _BluetoothEmptyState(
-        icon: state.discovering
-            ? Icons.bluetooth_searching_rounded
-            : Icons.bluetooth_rounded,
-        title: state.discovering
-            ? l10n.commonScanning
-            : l10n.bluetoothNoDevices,
-        body: state.discovering
-            ? l10n.bluetoothScanningDescription
-            : l10n.bluetoothNoDevicesDescription,
+      return ConnectionSection(
+        title: l10n.quickSettingsNearbyDevices,
+        scan: scan,
+        child: ConnectionEmpty(
+          icon: state.discovering
+              ? Icons.bluetooth_searching_rounded
+              : Icons.bluetooth_rounded,
+          title: state.discovering
+              ? l10n.commonScanning
+              : l10n.bluetoothNoDevices,
+          body: state.discovering
+              ? l10n.bluetoothScanningDescription
+              : l10n.bluetoothNoDevicesDescription,
+        ),
       );
     }
-    return ListView.separated(
-      key: const PageStorageKey<String>('bluetooth-device-list'),
-      itemCount: state.devices.length,
-      separatorBuilder: (_, _) => const SizedBox(height: 7),
+    return connectionList(
+      context,
+      name: 'bluetooth-device-list',
+      count: state.devices.length,
+      saved: (index) =>
+          state.devices[index].paired || state.devices[index].connected,
+      savedTitle: l10n.quickSettingsSavedDevices,
+      nearbyTitle: l10n.quickSettingsNearbyDevices,
+      scan: scan,
       itemBuilder: (context, index) {
         final device = state.devices[index];
         return _BluetoothDeviceRow(
@@ -124,13 +127,51 @@ class _BluetoothDeviceRowState extends State<_BluetoothDeviceRow> {
         : device.signalStrength == null
         ? l10n.settingsAvailable
         : l10n.bluetoothAvailableSignal(device.signalStrength!);
+    final label = device.connected
+        ? l10n.desktopDisconnectDevice(device.name)
+        : l10n.bluetoothConnectDeviceStatus(device.name, status);
+    if (QuickTileDialogGrid.maybeOf(context) != null) {
+      return MobileConnectionTile(
+        key: ValueKey(device.objectPath),
+        icon: _deviceIcon(device.icon),
+        title: device.name,
+        status: device.connected || device.blocked ? status : null,
+        semanticLabel: label,
+        connected: device.connected,
+        busy: widget.busy,
+        enabled: enabled,
+        onTap: widget.onToggleConnection,
+        actions: [
+          if (!device.paired && enabled)
+            (
+              icon: Icons.link_rounded,
+              label: l10n.bluetoothPairDevice(device.name),
+              onTap: widget.onPair,
+            ),
+          if (device.paired && enabled)
+            (
+              icon: device.trusted
+                  ? Icons.verified_rounded
+                  : Icons.verified_outlined,
+              label: device.trusted
+                  ? l10n.bluetoothStopTrustingDevice(device.name)
+                  : l10n.bluetoothTrustDevice(device.name),
+              onTap: widget.onToggleTrust,
+            ),
+          if (device.paired)
+            (
+              icon: Icons.delete_outline_rounded,
+              label: l10n.bluetoothRemoveDevice(device.name),
+              onTap: widget.onRemove,
+            ),
+        ],
+      );
+    }
     return Semantics(
       button: true,
       explicitChildNodes: true,
       enabled: enabled,
-      label: device.connected
-          ? l10n.desktopDisconnectDevice(device.name)
-          : l10n.bluetoothConnectDeviceStatus(device.name, status),
+      label: label,
       child: FocusableActionDetector(
         enabled: enabled,
         mouseCursor: enabled

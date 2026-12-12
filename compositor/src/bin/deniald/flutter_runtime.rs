@@ -132,6 +132,8 @@ const AUDIO_STREAMS_STATE_CHANNEL: &CStr = c"denial/audio_streams_state";
 const AUDIO_DEVICES_STATE_CHANNEL: &CStr = c"denial/audio_devices_state";
 const BRIGHTNESS_CHANNEL: &CStr = c"denial/brightness";
 const BRIGHTNESS_STATE_CHANNEL: &CStr = c"denial/brightness_state";
+const FLASHLIGHT_CHANNEL: &CStr = c"denial/flashlight";
+const FLASHLIGHT_STATE_CHANNEL: &CStr = c"denial/flashlight_state";
 const SOFTWARE_DIMMING_CHANNEL: &CStr = c"denial/software_dimming";
 const SOFTWARE_DIMMING_STATE_CHANNEL: &CStr = c"denial/software_dimming_state";
 const WINDOW_CLOSE_COMPLETE_CHANNEL: &CStr = c"denial/window_close_complete";
@@ -160,6 +162,7 @@ const MAX_LIVE_EXTERNAL_TEXTURE_RESOURCES: usize = 1024;
 const MAX_PENDING_AUDIO_REQUESTS: usize = 128;
 const MAX_PENDING_USER_VERIFICATION: usize = 16;
 const MAX_PENDING_BRIGHTNESS_REQUESTS: usize = 128;
+const MAX_PENDING_FLASHLIGHT_REQUESTS: usize = 64;
 const MAX_PENDING_SOFTWARE_DIMMING_REQUESTS: usize = 128;
 const MAX_PENDING_UI_DEVELOPMENT_COMMANDS: usize = 64;
 const WINDOW_CLOSE_LEASE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -564,6 +567,7 @@ pub struct FlutterRuntime {
     authentication: Arc<super::authentication::AuthenticationController>,
     pending_audio_requests: VecDeque<super::system_controls::AudioRequest>,
     pending_brightness_requests: VecDeque<super::system_controls::BrightnessRequest>,
+    pending_flashlight_requests: VecDeque<super::system_controls::FlashlightRequest>,
     pending_software_dimming_requests: VecDeque<super::gamma_control::SoftwareDimmingRequest>,
     pending_ui_development_commands: VecDeque<super::ui_development::UiDevelopmentCommand>,
     pub(super) input_deck_commands: VecDeque<super::input_deck::Command>,
@@ -572,6 +576,7 @@ pub struct FlutterRuntime {
     pending_idle_policy: Option<idle_policy::IdlePolicyConfiguration>,
     pending_display_power: Option<idle_policy::DisplayPowerRequest>,
     pending_ambient_display_ready: bool,
+    pending_ambient_display_redraw: bool,
     pending_user_verification: VecDeque<Vec<u8>>,
     pending_vm_service_uri: Option<String>,
     generation: u64,

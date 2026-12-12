@@ -2817,6 +2817,115 @@ impl<'a> flatbuffers::Verifiable for InputEdge {
 
 impl flatbuffers::SimpleToVerifyInSlice for InputEdge {}
 #[deprecated(since = "2.0.0", note = "Use associated constants instead. This will no longer be generated in 2021.")]
+pub const ENUM_MIN_TEXT_INPUT_ENTER_ACTION: u8 = 0;
+#[deprecated(since = "2.0.0", note = "Use associated constants instead. This will no longer be generated in 2021.")]
+pub const ENUM_MAX_TEXT_INPUT_ENTER_ACTION: u8 = 7;
+#[deprecated(since = "2.0.0", note = "Use associated constants instead. This will no longer be generated in 2021.")]
+#[allow(non_camel_case_types)]
+pub const ENUM_VALUES_TEXT_INPUT_ENTER_ACTION: [TextInputEnterAction; 8] = [
+  TextInputEnterAction::Default,
+  TextInputEnterAction::Newline,
+  TextInputEnterAction::Go,
+  TextInputEnterAction::Search,
+  TextInputEnterAction::Send,
+  TextInputEnterAction::Next,
+  TextInputEnterAction::Done,
+  TextInputEnterAction::Previous,
+];
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+#[repr(transparent)]
+pub struct TextInputEnterAction(pub u8);
+#[allow(non_upper_case_globals)]
+impl TextInputEnterAction {
+  pub const Default: Self = Self(0);
+  pub const Newline: Self = Self(1);
+  pub const Go: Self = Self(2);
+  pub const Search: Self = Self(3);
+  pub const Send: Self = Self(4);
+  pub const Next: Self = Self(5);
+  pub const Done: Self = Self(6);
+  pub const Previous: Self = Self(7);
+
+  pub const ENUM_MIN: u8 = 0;
+  pub const ENUM_MAX: u8 = 7;
+  pub const ENUM_VALUES: &'static [Self] = &[
+    Self::Default,
+    Self::Newline,
+    Self::Go,
+    Self::Search,
+    Self::Send,
+    Self::Next,
+    Self::Done,
+    Self::Previous,
+  ];
+  /// Returns the variant's name or "" if unknown.
+  pub fn variant_name(self) -> Option<&'static str> {
+    match self {
+      Self::Default => Some("Default"),
+      Self::Newline => Some("Newline"),
+      Self::Go => Some("Go"),
+      Self::Search => Some("Search"),
+      Self::Send => Some("Send"),
+      Self::Next => Some("Next"),
+      Self::Done => Some("Done"),
+      Self::Previous => Some("Previous"),
+      _ => None,
+    }
+  }
+}
+impl core::fmt::Debug for TextInputEnterAction {
+  fn fmt(&self, f: &mut core::fmt::Formatter) -> core::fmt::Result {
+    if let Some(name) = self.variant_name() {
+      f.write_str(name)
+    } else {
+      f.write_fmt(format_args!("<UNKNOWN {:?}>", self.0))
+    }
+  }
+}
+impl<'a> flatbuffers::Follow<'a> for TextInputEnterAction {
+  type Inner = Self;
+  #[inline]
+  unsafe fn follow(buf: &'a [u8], loc: usize) -> Self::Inner {
+    let b = unsafe { flatbuffers::read_scalar_at::<u8>(buf, loc) };
+    Self(b)
+  }
+}
+
+impl flatbuffers::Push for TextInputEnterAction {
+    type Output = TextInputEnterAction;
+    #[inline]
+    unsafe fn push(&self, dst: &mut [u8], _written_len: usize) {
+        unsafe { flatbuffers::emplace_scalar::<u8>(dst, self.0); }
+    }
+}
+
+impl flatbuffers::EndianScalar for TextInputEnterAction {
+  type Scalar = u8;
+  #[inline]
+  fn to_little_endian(self) -> u8 {
+    self.0.to_le()
+  }
+  #[inline]
+  #[allow(clippy::wrong_self_convention)]
+  fn from_little_endian(v: u8) -> Self {
+    let b = u8::from_le(v);
+    Self(b)
+  }
+}
+
+impl<'a> flatbuffers::Verifiable for TextInputEnterAction {
+  #[inline]
+  fn run_verifier(
+    v: &mut flatbuffers::Verifier, pos: usize
+  ) -> Result<(), flatbuffers::InvalidFlatbuffer> {
+    use self::flatbuffers::Verifiable;
+    u8::run_verifier(v, pos)
+  }
+}
+
+impl flatbuffers::SimpleToVerifyInSlice for TextInputEnterAction {}
+#[deprecated(since = "2.0.0", note = "Use associated constants instead. This will no longer be generated in 2021.")]
 pub const ENUM_MIN_SHORTCUT_TARGET: u8 = 0;
 #[deprecated(since = "2.0.0", note = "Use associated constants instead. This will no longer be generated in 2021.")]
 pub const ENUM_MAX_SHORTCUT_TARGET: u8 = 4;
@@ -5064,6 +5173,8 @@ impl<'a> Window<'a> {
   pub const VT_KEYBOARD_INSET: flatbuffers::VOffsetT = 108;
   pub const VT_CLIENT_TITLE_BAR: flatbuffers::VOffsetT = 110;
   pub const VT_WANTS_ATTENTION: flatbuffers::VOffsetT = 112;
+  pub const VT_AMBIENT: flatbuffers::VOffsetT = 114;
+  pub const VT_AMBIENT_FRAME: flatbuffers::VOffsetT = 116;
 
   #[inline]
   pub unsafe fn init_from_table(table: flatbuffers::Table<'a>) -> Self {
@@ -5102,6 +5213,7 @@ impl<'a> Window<'a> {
     builder.add_window_id(args.window_id);
     builder.add_surface_id(args.surface_id);
     builder.add_object_id(args.object_id);
+    builder.add_ambient_frame(args.ambient_frame);
     if let Some(x) = args.client_texture { builder.add_client_texture(x); }
     builder.add_pet_holds(args.pet_holds);
     builder.add_held_hold(args.held_hold);
@@ -5114,6 +5226,7 @@ impl<'a> Window<'a> {
     builder.add_width(args.width);
     if let Some(x) = args.app_id { builder.add_app_id(x); }
     if let Some(x) = args.title { builder.add_title(x); }
+    builder.add_ambient(args.ambient);
     builder.add_wants_attention(args.wants_attention);
     builder.add_client_title_bar(args.client_title_bar);
     builder.add_keyboard_inset(args.keyboard_inset);
@@ -5519,6 +5632,20 @@ impl<'a> Window<'a> {
     // which contains a valid value in this slot
     unsafe { self._tab.get::<bool>(Window::VT_WANTS_ATTENTION, Some(false)).unwrap()}
   }
+  #[inline]
+  pub fn ambient(&self) -> bool {
+    // Safety:
+    // Created from valid Table for this object
+    // which contains a valid value in this slot
+    unsafe { self._tab.get::<bool>(Window::VT_AMBIENT, Some(false)).unwrap()}
+  }
+  #[inline]
+  pub fn ambient_frame(&self) -> u32 {
+    // Safety:
+    // Created from valid Table for this object
+    // which contains a valid value in this slot
+    unsafe { self._tab.get::<u32>(Window::VT_AMBIENT_FRAME, Some(0)).unwrap()}
+  }
 }
 
 impl flatbuffers::Verifiable for Window<'_> {
@@ -5583,6 +5710,8 @@ impl flatbuffers::Verifiable for Window<'_> {
      .visit_field::<bool>("keyboard_inset", Self::VT_KEYBOARD_INSET, false)?
      .visit_field::<bool>("client_title_bar", Self::VT_CLIENT_TITLE_BAR, false)?
      .visit_field::<bool>("wants_attention", Self::VT_WANTS_ATTENTION, false)?
+     .visit_field::<bool>("ambient", Self::VT_AMBIENT, false)?
+     .visit_field::<u32>("ambient_frame", Self::VT_AMBIENT_FRAME, false)?
      .finish();
     Ok(())
   }
@@ -5643,6 +5772,8 @@ pub struct WindowArgs<'a> {
     pub keyboard_inset: bool,
     pub client_title_bar: bool,
     pub wants_attention: bool,
+    pub ambient: bool,
+    pub ambient_frame: u32,
 }
 impl<'a> Default for WindowArgs<'a> {
   #[inline]
@@ -5703,6 +5834,8 @@ impl<'a> Default for WindowArgs<'a> {
       keyboard_inset: false,
       client_title_bar: false,
       wants_attention: false,
+      ambient: false,
+      ambient_frame: 0,
     }
   }
 }
@@ -5933,6 +6066,14 @@ impl<'a: 'b, 'b, A: flatbuffers::Allocator + 'a> WindowBuilder<'a, 'b, A> {
     self.fbb_.push_slot::<bool>(Window::VT_WANTS_ATTENTION, wants_attention, false);
   }
   #[inline]
+  pub fn add_ambient(&mut self, ambient: bool) {
+    self.fbb_.push_slot::<bool>(Window::VT_AMBIENT, ambient, false);
+  }
+  #[inline]
+  pub fn add_ambient_frame(&mut self, ambient_frame: u32) {
+    self.fbb_.push_slot::<u32>(Window::VT_AMBIENT_FRAME, ambient_frame, 0);
+  }
+  #[inline]
   pub fn new(_fbb: &'b mut flatbuffers::FlatBufferBuilder<'a, A>) -> WindowBuilder<'a, 'b, A> {
     let start = _fbb.start_table();
     WindowBuilder {
@@ -6005,6 +6146,8 @@ impl core::fmt::Debug for Window<'_> {
       ds.field("keyboard_inset", &self.keyboard_inset());
       ds.field("client_title_bar", &self.client_title_bar());
       ds.field("wants_attention", &self.wants_attention());
+      ds.field("ambient", &self.ambient());
+      ds.field("ambient_frame", &self.ambient_frame());
       ds.finish()
   }
 }
@@ -8188,6 +8331,7 @@ impl<'a> TextInputState<'a> {
   pub const VT_INPUT_METHOD: flatbuffers::VOffsetT = 16;
   pub const VT_TEXT_BEFORE_CURSOR: flatbuffers::VOffsetT = 18;
   pub const VT_TEXT_BEFORE_CURSOR_AT_START: flatbuffers::VOffsetT = 20;
+  pub const VT_ENTER_ACTION: flatbuffers::VOffsetT = 22;
 
   #[inline]
   pub unsafe fn init_from_table(table: flatbuffers::Table<'a>) -> Self {
@@ -8203,6 +8347,7 @@ impl<'a> TextInputState<'a> {
     if let Some(x) = args.text_before_cursor { builder.add_text_before_cursor(x); }
     builder.add_content_purpose(args.content_purpose);
     builder.add_content_hint(args.content_hint);
+    builder.add_enter_action(args.enter_action);
     builder.add_text_before_cursor_at_start(args.text_before_cursor_at_start);
     builder.add_input_method(args.input_method);
     builder.add_legacy(args.legacy);
@@ -8275,6 +8420,13 @@ impl<'a> TextInputState<'a> {
     // which contains a valid value in this slot
     unsafe { self._tab.get::<bool>(TextInputState::VT_TEXT_BEFORE_CURSOR_AT_START, Some(false)).unwrap()}
   }
+  #[inline]
+  pub fn enter_action(&self) -> TextInputEnterAction {
+    // Safety:
+    // Created from valid Table for this object
+    // which contains a valid value in this slot
+    unsafe { self._tab.get::<TextInputEnterAction>(TextInputState::VT_ENTER_ACTION, Some(TextInputEnterAction::Default)).unwrap()}
+  }
 }
 
 impl flatbuffers::Verifiable for TextInputState<'_> {
@@ -8293,6 +8445,7 @@ impl flatbuffers::Verifiable for TextInputState<'_> {
      .visit_field::<bool>("input_method", Self::VT_INPUT_METHOD, false)?
      .visit_field::<flatbuffers::ForwardsUOffset<&str>>("text_before_cursor", Self::VT_TEXT_BEFORE_CURSOR, false)?
      .visit_field::<bool>("text_before_cursor_at_start", Self::VT_TEXT_BEFORE_CURSOR_AT_START, false)?
+     .visit_field::<TextInputEnterAction>("enter_action", Self::VT_ENTER_ACTION, false)?
      .finish();
     Ok(())
   }
@@ -8307,6 +8460,7 @@ pub struct TextInputStateArgs<'a> {
     pub input_method: bool,
     pub text_before_cursor: Option<flatbuffers::WIPOffset<&'a str>>,
     pub text_before_cursor_at_start: bool,
+    pub enter_action: TextInputEnterAction,
 }
 impl<'a> Default for TextInputStateArgs<'a> {
   #[inline]
@@ -8321,6 +8475,7 @@ impl<'a> Default for TextInputStateArgs<'a> {
       input_method: false,
       text_before_cursor: None,
       text_before_cursor_at_start: false,
+      enter_action: TextInputEnterAction::Default,
     }
   }
 }
@@ -8367,6 +8522,10 @@ impl<'a: 'b, 'b, A: flatbuffers::Allocator + 'a> TextInputStateBuilder<'a, 'b, A
     self.fbb_.push_slot::<bool>(TextInputState::VT_TEXT_BEFORE_CURSOR_AT_START, text_before_cursor_at_start, false);
   }
   #[inline]
+  pub fn add_enter_action(&mut self, enter_action: TextInputEnterAction) {
+    self.fbb_.push_slot::<TextInputEnterAction>(TextInputState::VT_ENTER_ACTION, enter_action, TextInputEnterAction::Default);
+  }
+  #[inline]
   pub fn new(_fbb: &'b mut flatbuffers::FlatBufferBuilder<'a, A>) -> TextInputStateBuilder<'a, 'b, A> {
     let start = _fbb.start_table();
     TextInputStateBuilder {
@@ -8393,6 +8552,7 @@ impl core::fmt::Debug for TextInputState<'_> {
       ds.field("input_method", &self.input_method());
       ds.field("text_before_cursor", &self.text_before_cursor());
       ds.field("text_before_cursor_at_start", &self.text_before_cursor_at_start());
+      ds.field("enter_action", &self.enter_action());
       ds.finish()
   }
 }

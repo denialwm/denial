@@ -122,7 +122,6 @@ class _MobileMediaCardState extends ConsumerState<MobileMediaCard> {
 
   @override
   Widget build(BuildContext context) {
-    final theme = ShellTheme.of(context);
     final colors = context.shellColors;
     final metrics = MobileUiMetrics.of(context);
     final visual = metrics.visual;
@@ -144,12 +143,13 @@ class _MobileMediaCardState extends ConsumerState<MobileMediaCard> {
     final position = held != null
         ? length * held
         : playback.positionAt(DateTime.now());
-    final radius = BorderRadius.circular(visual(theme.panelRadius));
+    final radius = MobileUiMetrics.notificationCorners(context);
 
     final heading = Row(
       crossAxisAlignment: CrossAxisAlignment.center,
       children: [
         _MediaCardArtwork(
+          key: ValueKey(playback.serviceName),
           artUrl: details ? playback.artUrl : '',
           size: visual(MobileMediaMetrics.artwork),
           radius: visual(MobileMediaMetrics.artworkRadius),
@@ -249,26 +249,35 @@ class _MobileMediaCardState extends ConsumerState<MobileMediaCard> {
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
             heading,
-            if (length > Duration.zero) ...[
-              SizedBox(height: visual(MobileNotificationMetrics.copySpacing)),
-              _MediaSeekBar(
-                position: position,
-                length: length,
-                seekable: playback.seekable,
-                onHold: _hold,
-                onRelease: _release,
-                onStep: _seekBy,
-              ),
-              Row(
+            SizedBox(height: visual(MobileNotificationMetrics.copySpacing)),
+            // A new track can arrive before its duration. Keep the controls
+            // below the bar and the scaled time labels while they are hidden.
+            Visibility(
+              visible: length > Duration.zero,
+              maintainState: true,
+              maintainAnimation: true,
+              maintainSize: true,
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
-                  Expanded(child: _MediaTime(position)),
-                  _MediaTime(length),
+                  _MediaSeekBar(
+                    position: position,
+                    length: length,
+                    seekable: playback.seekable,
+                    onHold: _hold,
+                    onRelease: _release,
+                    onStep: _seekBy,
+                  ),
+                  Row(
+                    children: [
+                      Expanded(child: _MediaTime(position)),
+                      _MediaTime(length),
+                    ],
+                  ),
                 ],
               ),
-            ] else
-              SizedBox(
-                height: visual(MobileNotificationMetrics.sectionSpacing),
-              ),
+            ),
             controls,
           ],
         ),
@@ -334,9 +343,11 @@ class _MediaSeekBar extends StatelessWidget {
     final visual = MobileUiMetrics.of(context).visual;
     final colors = context.shellColors;
     final accent = ShellTheme.of(context).accent;
-    final fraction = (position.inMilliseconds / length.inMilliseconds)
-        .clamp(0.0, 1.0)
-        .toDouble();
+    final fraction = length > Duration.zero
+        ? (position.inMicroseconds / length.inMicroseconds)
+              .clamp(0.0, 1.0)
+              .toDouble()
+        : 0.0;
     final track = visual(MobileMediaMetrics.trackHeight);
     final thumb = visual(MobileMediaMetrics.thumb);
     return Semantics(
@@ -528,8 +539,9 @@ class _MediaCardButton extends StatelessWidget {
 
 /// Cover art from a local file, read bounded off the UI isolate, or from
 /// the web; a note on the accent when there is none.
-class _MediaCardArtwork extends ConsumerWidget {
+class _MediaCardArtwork extends StatelessWidget {
   const _MediaCardArtwork({
+    super.key,
     required this.artUrl,
     required this.size,
     required this.radius,
@@ -540,47 +552,26 @@ class _MediaCardArtwork extends ConsumerWidget {
   final double radius;
 
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
-    final pixels = (size * MediaQuery.devicePixelRatioOf(context)).ceil();
+  Widget build(BuildContext context) {
     final fallback = _MediaCardArtworkFallback(size: size);
-    final uri = Uri.tryParse(artUrl);
-    Widget artwork = fallback;
-    if (uri?.scheme == 'file') {
-      String? path;
-      try {
-        path = uri!.toFilePath();
-      } on UnsupportedError {
-        path = null;
-      }
-      final bytes = path == null
-          ? null
-          : ref.watch(notificationStaticImageProvider(path)).value;
-      if (bytes != null) {
-        artwork = Image.memory(
-          bytes,
-          fit: BoxFit.cover,
-          filterQuality: FilterQuality.medium,
-          cacheWidth: pixels,
-          gaplessPlayback: true,
-          errorBuilder: (_, _, _) => fallback,
-        );
-      }
-    } else if (uri?.scheme == 'http' || uri?.scheme == 'https') {
-      artwork = Image.network(
-        artUrl,
-        fit: BoxFit.cover,
-        filterQuality: FilterQuality.medium,
-        cacheWidth: pixels,
-        gaplessPlayback: true,
-        errorBuilder: (_, _, _) => fallback,
-      );
-    }
     return RepaintBoundary(
       child: SizedBox.square(
         dimension: size,
         child: ClipRRect(
           borderRadius: BorderRadius.circular(radius),
-          child: artwork,
+          child: MediaCoverBuilder(
+            url: artUrl,
+            size: size,
+            builder: (image) => image == null
+                ? fallback
+                : Image(
+                    image: image,
+                    fit: BoxFit.cover,
+                    filterQuality: FilterQuality.medium,
+                    gaplessPlayback: true,
+                    errorBuilder: (_, _, _) => fallback,
+                  ),
+          ),
         ),
       ),
     );

@@ -269,12 +269,12 @@ fn power_button_screen_lit(
                 .copied()
                 .unwrap_or(scanout.powered)
                 && !events.ambient_display.refreshing(scanout.output.id)
+                && !events.fingerprint.exclusive_for(scanout.output.id)
         })
 }
 
 /// Turns the screen off or on as the power button does.
 fn toggle_screen(scanouts: &[Scanout], events: &mut RuntimeState) {
-    events.fingerprint.independent_wake();
     // Queued requests are the effective state until the atomic KMS gate runs.
     let outputs = scanouts
         .iter()
@@ -287,10 +287,12 @@ fn toggle_screen(scanouts: &[Scanout], events: &mut RuntimeState) {
                     .get(&output)
                     .copied()
                     .unwrap_or(scanout.powered)
-                    && !events.ambient_display.refreshing(output),
+                    && !events.ambient_display.refreshing(output)
+                    && !events.fingerprint.exclusive_for(output),
             )
         })
         .collect::<Vec<_>>();
+    events.fingerprint.independent_wake();
     let actions = events.idle_policy.toggle_now(outputs, Instant::now());
     if actions.lock {
         if let Some(authentication) = events.authentication.as_ref() {
@@ -461,7 +463,8 @@ pub(super) fn apply_output_power_requests(
                 scheduler.cancel_power_off(output, scanouts);
             }
             if !powered || !scheduler.power_on_pending(output) {
-                let announce = !events.ambient_display.refreshing(output);
+                let announce = !events.ambient_display.refreshing(output)
+                    && !events.fingerprint.exclusive_for(output);
                 events
                     .frontend_mut()
                     .output_power_applied(output, powered, announce);
@@ -560,6 +563,8 @@ pub(super) fn apply_output_power_requests(
             for &(output, scanout_index, _) in &targets {
                 scheduler.power_off(runtime, output, scanouts)?;
                 scanouts[scanout_index].powered = false;
+                // Gamma control gives the dark CRTC the identity matrix.
+                events.gamma_reapply_requested = true;
                 events.dpms_topology.note_powered_off(output);
                 power_changed = true;
                 events.output_control_dirty = true;
@@ -568,7 +573,8 @@ pub(super) fn apply_output_power_requests(
                     output = scanouts[scanout_index].output.name,
                     "powered off KMS output through DRM DPMS"
                 );
-                let announce = !events.ambient_display.refreshing(output);
+                let announce = !events.ambient_display.refreshing(output)
+                    && !events.fingerprint.exclusive_for(output);
                 events
                     .frontend_mut()
                     .output_power_applied(output, false, announce);

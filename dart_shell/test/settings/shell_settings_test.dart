@@ -232,7 +232,12 @@ void main() {
         'lockPreview': 'hidden',
         'wakeScreen': true,
       },
-      'sound': <String, dynamic>{'keyboardVibration': false},
+      'sound': <String, dynamic>{
+        'keyboardVibration': false,
+        'swipeVibration': true,
+        'vibration': false,
+        'vibrationStrength': 9,
+      },
     });
 
     expect(settings.lockScreen.fingerprintUnlock, isFalse);
@@ -244,6 +249,9 @@ void main() {
     expect(settings.notifications.lockPreview, NotificationPreviewMode.hidden);
     expect(settings.notifications.wakeScreen, isTrue);
     expect(settings.sound.keyboardVibration, isFalse);
+    expect(settings.sound.swipeVibration, isTrue);
+    expect(settings.sound.vibration, isFalse);
+    expect(settings.sound.vibrationStrength, vibrationStrengthMaximum);
     expect(ShellSettings.fromJson(settings.toJson()), settings);
   });
 

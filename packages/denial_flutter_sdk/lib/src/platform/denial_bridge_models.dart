@@ -84,6 +84,32 @@ class DenialSoftwareDimmingState {
   final bool completesRead;
 }
 
+class DenialFlashlightState {
+  const DenialFlashlightState({
+    required this.available,
+    required this.on,
+    required this.level,
+    this.completesRead = false,
+  });
+
+  final bool available;
+  final bool on;
+  final double level;
+  final bool completesRead;
+}
+
+/// Visual and semantic role of the software keyboard's Enter key.
+enum DenialTextInputEnterAction {
+  standard,
+  newline,
+  go,
+  search,
+  send,
+  next,
+  done,
+  previous,
+}
+
 class DenialTextInputState {
   const DenialTextInputState({
     required this.active,
@@ -95,6 +121,7 @@ class DenialTextInputState {
     this.inputMethod = false,
     this.textBeforeCursor,
     this.textBeforeCursorAtStart = false,
+    this.enterAction = DenialTextInputEnterAction.standard,
   });
 
   final bool active;
@@ -115,6 +142,9 @@ class DenialTextInputState {
   /// True when [textBeforeCursor] reaches the start of the editor's reported
   /// surrounding text.
   final bool textBeforeCursorAtStart;
+
+  /// Visual and semantic role of the software keyboard's Enter key.
+  final DenialTextInputEnterAction enterAction;
 }
 
 /// Suggestions for the word the software keyboard is typing.

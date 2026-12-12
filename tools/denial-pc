@@ -898,6 +898,15 @@ build_bundle() (
     (
         cd "$ROOT/dart_shell"
         "$FLUTTER" pub get
+        # Flutter's incremental asset stamp omits app.dill, so adding a new
+        # Icons.* glyph without touching asset files leaves a stale subsetted
+        # MaterialIcons font behind. Clear the asset stamp so icon subsetting
+        # always runs against the current app.dill while kernel/AOT stay cached.
+        if [[ -d .dart_tool/flutter_build ]]; then
+            find .dart_tool/flutter_build -maxdepth 2 -type f \
+                -name "release_bundle_${DENIAL_FLUTTER_PLATFORM}_assets.stamp" \
+                -delete
+        fi
         "$FLUTTER" assemble \
             --local-engine-src-path="$LOCAL_ENGINE_SRC_PATH" \
             --local-engine="$LOCAL_ENGINE_TARGET" \

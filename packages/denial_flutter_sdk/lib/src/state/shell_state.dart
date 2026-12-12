@@ -7,6 +7,7 @@ class ShellState {
   factory ShellState({
     required List<DenialWindow> windows,
     List<DenialWindow> layerSurfaces = const [],
+    DenialWindow? ambientSurface,
     required int windowSnapshotSequence,
     required bool locked,
     int? foregroundObjectId,
@@ -14,6 +15,7 @@ class ShellState {
   }) => ShellState._(
     windowIndex: ShellWindowIndex(windows),
     layerSurfaces: List.unmodifiable(layerSurfaces),
+    ambientSurface: ambientSurface,
     windowSnapshotSequence: windowSnapshotSequence,
     locked: locked,
     foregroundObjectId: foregroundObjectId,
@@ -23,6 +25,7 @@ class ShellState {
   const ShellState._({
     required this._windowIndex,
     required this.layerSurfaces,
+    required this.ambientSurface,
     required this.windowSnapshotSequence,
     required this.locked,
     required this.foregroundObjectId,
@@ -40,6 +43,10 @@ class ShellState {
   List<DenialWindow> get positionedPopupSurfaces =>
       _windowIndex.positionedPopupSurfaces;
   final List<DenialWindow> layerSurfaces;
+
+  /// The always-on picture an app keeps (denial-ambient-v1), if any: a
+  /// layer surface shown only on the always-on display, never as a layer.
+  final DenialWindow? ambientSurface;
   final int windowSnapshotSequence;
   final bool locked;
   final int? foregroundObjectId;
@@ -50,6 +57,8 @@ class ShellState {
   ShellState copyWith({
     List<DenialWindow>? windows,
     List<DenialWindow>? layerSurfaces,
+    DenialWindow? ambientSurface,
+    bool clearAmbientSurface = false,
     int? windowSnapshotSequence,
     bool? locked,
     int? foregroundObjectId,
@@ -63,6 +72,9 @@ class ShellState {
         layerSurfaces == null || identical(layerSurfaces, this.layerSurfaces)
         ? this.layerSurfaces
         : List.unmodifiable(layerSurfaces),
+    ambientSurface: clearAmbientSurface
+        ? null
+        : ambientSurface ?? this.ambientSurface,
     windowSnapshotSequence:
         windowSnapshotSequence ?? this.windowSnapshotSequence,
     locked: locked ?? this.locked,

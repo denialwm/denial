@@ -1,6 +1,13 @@
 //! The tuning editor's grade, baked over a target's base look into the one
 //! 3D LUT the renderer already applies. Both work on the scene's encoded
 //! values: sRGB primaries, gamma 2.2, SDR white at 1.
+//!
+//! The grade runs in the order a display's CRTC color stages run, so that a
+//! grade without vibrance can be shown by them instead of a table, and look
+//! the same: vibrance (a table only), then one 3x3 matrix on the encoded
+//! values (white balance, exposure, saturation: the CTM), each result
+//! clamped to 0..1, then one curve per channel (contrast, lift, gamma,
+//! gain: the gamma LUT).
 // Only the Flutter compositor reads displays and applies looks.
 
 use std::collections::BTreeMap;
@@ -47,6 +54,9 @@ const GRADE_LUT_SIZE: usize = 33;
 /// Middle grey, encoded: the contrast pivot.
 const PIVOT: f32 = 0.458_7;
 
+/// Rec. 709 luminance weights: saturation turns around this.
+const LUMA: [f32; 3] = [0.2126, 0.7152, 0.0722];
+
 impl Grade {
     pub fn is_neutral(&self) -> bool {
         *self == Self::default()
@@ -79,31 +89,90 @@ impl Grade {
         Ok(())
     }
 
-    /// The grade's constants, worked out once per bake.
-    fn prepared(&self) -> Prepared {
+    /// Whether only a 3D table can show this grade: vibrance weighs each
+    /// color by its own chroma, which no matrix or per-channel curve does.
+    pub fn needs_table(&self) -> bool {
+        self.vibrance != 0.0
+    }
+
+    /// Whether the matrix stage is the identity: no white balance,
+    /// exposure or saturation.
+    pub fn matrix_is_identity(&self) -> bool {
+        [self.exposure, self.temperature, self.tint, self.saturation] == [0.0; 4]
+    }
+
+    /// Whether the curve stage is the identity: no contrast, lift, gamma or
+    /// gain.
+    pub fn curves_are_identity(&self) -> bool {
+        self.contrast == 0.0 && [self.lift, self.gamma, self.gain] == [[0.0; 3]; 3]
+    }
+
+    /// The matrix stage, row-major (`out[r] = Σ m[3r + c] · in[c]`) on
+    /// encoded values: white balance and exposure scale each channel, then
+    /// saturation turns around luminance.
+    pub fn matrix(&self) -> [f32; 9] {
         let balance = white_balance(self.temperature, self.tint);
         let scale = self.exposure.exp2();
-        Prepared {
-            light: balance.map(|gain| gain * scale),
+        // A gain on light is the same gain to the 1/2.2 on encoded values.
+        let channel = balance.map(|gain| (gain * scale).powf(1.0 / 2.2));
+        let saturation = 1.0 + self.saturation;
+        let mut matrix = [0.0; 9];
+        for row in 0..3 {
+            for column in 0..3 {
+                let identity = if row == column { saturation } else { 0.0 };
+                matrix[row * 3 + column] =
+                    (identity + (1.0 - saturation) * LUMA[column]) * channel[column];
+            }
+        }
+        matrix
+    }
+
+    /// The curve stage: one curve per channel over encoded values in 0..1.
+    pub fn curves(&self) -> Curves {
+        Curves {
             slope: self.contrast.exp2(),
             lift: self.lift,
             gain: self.gain.map(f32::exp2),
             power: self.gamma.map(|gamma| (-gamma).exp2()),
-            saturation: 1.0 + self.saturation,
+        }
+    }
+
+    /// The grade's constants, worked out once per bake.
+    fn prepared(&self) -> Prepared {
+        Prepared {
             vibrance: self.vibrance,
+            matrix: self.matrix(),
+            curves: self.curves(),
         }
     }
 }
 
-struct Prepared {
-    /// White balance times exposure, per channel.
-    light: [f32; 3],
+/// The grade's per-channel curves: contrast around middle grey, then lift,
+/// gain and gamma.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Curves {
     slope: f32,
     lift: [f32; 3],
     gain: [f32; 3],
     power: [f32; 3],
-    saturation: f32,
+}
+
+impl Curves {
+    /// `channel`'s curve at the encoded value `v`, both in 0..1.
+    pub fn apply(&self, channel: usize, v: f32) -> f32 {
+        let v = contrast_curve(v.clamp(0.0, 1.0), self.slope);
+        let lifted = v + self.lift[channel] * (1.0 - v);
+        (lifted * self.gain[channel])
+            .max(0.0)
+            .powf(self.power[channel])
+            .min(1.0)
+    }
+}
+
+struct Prepared {
     vibrance: f32,
+    matrix: [f32; 9],
+    curves: Curves,
 }
 
 impl Prepared {
@@ -111,22 +180,24 @@ impl Prepared {
     fn apply(&self, encoded: [f32; 3]) -> [f32; 3] {
         let decode = |v: f32| v.max(0.0).powf(2.2);
         let encode = |v: f32| v.max(0.0).powf(1.0 / 2.2);
-        // White balance and exposure act on light; contrast, then lift,
-        // gamma and gain, act on the encoded values.
-        let shaped = [0, 1, 2].map(|c| {
-            let v = encode(decode(encoded[c]) * self.light[c]).min(1.0);
-            let v = contrast_curve(v, self.slope);
-            let lifted = v + self.lift[c] * (1.0 - v);
-            (lifted * self.gain[c]).max(0.0).powf(self.power[c])
+        // Vibrance acts on light around its luminance, more on dull colors.
+        let encoded = if self.vibrance == 0.0 {
+            encoded.map(|v| v.clamp(0.0, 1.0))
+        } else {
+            let light = encoded.map(decode);
+            let luma = LUMA[0] * light[0] + LUMA[1] * light[1] + LUMA[2] * light[2];
+            let high = light[0].max(light[1]).max(light[2]);
+            let low = light[0].min(light[1]).min(light[2]);
+            let chroma = if high > 0.0 { (high - low) / high } else { 0.0 };
+            let factor = (1.0 + self.vibrance * (1.0 - chroma)).max(0.0);
+            light.map(|v| encode(luma + (v - luma) * factor).min(1.0))
+        };
+        let m = &self.matrix;
+        let mixed = [0, 1, 2].map(|row| {
+            (m[row * 3] * encoded[0] + m[row * 3 + 1] * encoded[1] + m[row * 3 + 2] * encoded[2])
+                .clamp(0.0, 1.0)
         });
-        // Saturation acts on light around its luminance.
-        let light = shaped.map(decode);
-        let luma = 0.2126 * light[0] + 0.7152 * light[1] + 0.0722 * light[2];
-        let high = light[0].max(light[1]).max(light[2]);
-        let low = light[0].min(light[1]).min(light[2]);
-        let chroma = if high > 0.0 { (high - low) / high } else { 0.0 };
-        let factor = self.saturation * (1.0 + self.vibrance * (1.0 - chroma)).max(0.0);
-        light.map(|v| encode(luma + (v - luma) * factor).min(1.0))
+        [0, 1, 2].map(|channel| self.curves.apply(channel, mixed[channel]))
     }
 }
 
@@ -138,7 +209,7 @@ fn white_balance(temperature: f32, tint: f32) -> [f32; 3] {
         (-0.2 * tint).exp2(),
         (-0.25 * temperature).exp2(),
     ];
-    let luma = 0.2126 * gains[0] + 0.7152 * gains[1] + 0.0722 * gains[2];
+    let luma = LUMA[0] * gains[0] + LUMA[1] * gains[1] + LUMA[2] * gains[2];
     gains.map(|gain| gain / luma)
 }
 
@@ -452,6 +523,54 @@ mod tests {
         .prepared()
         .apply([0.0; 3]);
         assert!(lifted[0] > 0.05 && lifted[1] == 0.0);
+    }
+
+    #[test]
+    fn the_matrix_and_curves_are_the_whole_grade_without_vibrance() {
+        let grade = Grade {
+            exposure: 0.4,
+            contrast: 0.6,
+            saturation: 0.5,
+            temperature: -0.3,
+            tint: 0.2,
+            lift: [0.02, -0.01, 0.0],
+            gamma: [0.1, 0.0, -0.2],
+            gain: [0.0, 0.2, 0.1],
+            ..Grade::default()
+        };
+        assert!(!grade.needs_table());
+        let (matrix, curves) = (grade.matrix(), grade.curves());
+        for color in [[0.1, 0.5, 0.9], [0.8, 0.2, 0.3], [1.0, 1.0, 1.0], [0.0; 3]] {
+            let mixed = [0, 1, 2].map(|r| {
+                (0..3)
+                    .map(|c| matrix[r * 3 + c] * color[c])
+                    .sum::<f32>()
+                    .clamp(0.0, 1.0)
+            });
+            let hardware = [0, 1, 2].map(|c| curves.apply(c, mixed[c]));
+            let table = grade.prepared().apply(color);
+            assert!(close(hardware, table, 1e-6), "{hardware:?} {table:?}");
+        }
+        let vivid = Grade {
+            vibrance: 0.3,
+            ..Grade::default()
+        };
+        assert!(vivid.needs_table());
+    }
+
+    #[test]
+    fn more_saturation_needs_negative_matrix_terms() {
+        let matrix = Grade {
+            saturation: 0.5,
+            ..Grade::default()
+        }
+        .matrix();
+        assert!(matrix[1] < 0.0 && matrix[3] < 0.0);
+        // Rows keep grey: each sums to one without white balance.
+        for row in 0..3 {
+            let sum: f32 = matrix[row * 3..row * 3 + 3].iter().sum();
+            assert!((sum - 1.0).abs() < 1e-5);
+        }
     }
 
     #[test]

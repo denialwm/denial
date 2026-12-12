@@ -3,7 +3,7 @@
 use super::*;
 
 use smithay::backend::input::{
-    ProximityState, TabletToolButtonEvent, TabletToolEvent, TabletToolProximityEvent,
+    InputTime, ProximityState, TabletToolButtonEvent, TabletToolEvent, TabletToolProximityEvent,
     TabletToolTipEvent, TabletToolTipState,
 };
 use smithay::input::tablet::tool::{
@@ -12,6 +12,15 @@ use smithay::input::tablet::tool::{
     UpEvent as ToolUpEvent,
 };
 use smithay::input::tablet::{TabletDescriptor, TabletSeatTrait};
+use smithay::input::touch::{
+    DownEvent as TouchDownEvent, MotionEvent as TouchMotionEvent, UpEvent as TouchUpEvent,
+};
+use smithay::reexports::wayland_server::Resource;
+
+/// Virtual touch slot used when the focused client does not bind
+/// `zwp_tablet_v2`. Kept far above libinput's finger slots and
+/// `trigger_touch::TRIGGER_SLOT_BASE` (0x1000).
+const STYLUS_TOUCH_SLOT: i32 = 0x2000;
 
 #[derive(Clone, Copy)]
 struct TabletOutputMapping {
@@ -164,9 +173,121 @@ fn shell_pen_position(state: &RuntimeState) -> (f64, f64) {
     (scene.x * scale, scene.y * scale)
 }
 
+fn client_supports_tablet(tool: &TabletToolHandle<RuntimeState>, surface: &WlSurface) -> bool {
+    surface
+        .client()
+        .is_some_and(|client| tool.client_tools(&client).next().is_some())
+}
+
+fn stylus_touch_active(state: &RuntimeState) -> bool {
+    state
+        .frontend()
+        .client_touch_routes
+        .contains_key(&STYLUS_TOUCH_SLOT)
+}
+
+fn stylus_touch_down(
+    state: &mut RuntimeState,
+    route: ClientInputRoute,
+    position: Point<f64, Logical>,
+    serial: smithay::utils::Serial,
+    time: InputTime,
+) {
+    {
+        let frontend = state.frontend_mut();
+        frontend.set_pointer_cursor_visible(false);
+        frontend.text_input.note_client_touch();
+    }
+    let (focus, location) = route.touch_at(position);
+    let touch = state
+        .frontend()
+        .seat
+        .get_touch()
+        .expect("seat has no touch");
+    touch.down(
+        state,
+        Some(focus),
+        &TouchDownEvent {
+            slot: Some(STYLUS_TOUCH_SLOT as u32).into(),
+            location,
+            serial,
+            time,
+        },
+    );
+    touch.frame(state);
+    state
+        .frontend_mut()
+        .client_touch_routes
+        .insert(STYLUS_TOUCH_SLOT, route);
+}
+
+fn stylus_touch_motion(
+    state: &mut RuntimeState,
+    position: Point<f64, Logical>,
+    time: InputTime,
+) -> bool {
+    let motion_target = {
+        let frontend = state.frontend();
+        frontend
+            .client_touch_routes
+            .get(&STYLUS_TOUCH_SLOT)
+            .map(|route| {
+                let touch = frontend.seat.get_touch().expect("seat has no touch");
+                if touch.is_grabbed() {
+                    (touch, None, route.touch_location(position))
+                } else {
+                    let (focus, location) = route.touch_at(position);
+                    (touch, Some(focus), location)
+                }
+            })
+    };
+    if let Some((touch, focus, location)) = motion_target {
+        touch.motion(
+            state,
+            focus,
+            &TouchMotionEvent {
+                slot: Some(STYLUS_TOUCH_SLOT as u32).into(),
+                location,
+                time,
+            },
+        );
+        touch.frame(state);
+        return true;
+    }
+    false
+}
+
+fn stylus_touch_up(state: &mut RuntimeState, time: InputTime) -> bool {
+    if state
+        .frontend_mut()
+        .client_touch_routes
+        .remove(&STYLUS_TOUCH_SLOT)
+        .is_none()
+    {
+        return false;
+    }
+    let touch = state
+        .frontend()
+        .seat
+        .get_touch()
+        .expect("seat has no touch");
+    touch.up(
+        state,
+        &TouchUpEvent {
+            slot: Some(STYLUS_TOUCH_SLOT as u32).into(),
+            serial: SERIAL_COUNTER.next_serial(),
+            time,
+        },
+    );
+    touch.frame(state);
+    true
+}
+
 struct RoutedToolMotion {
     tool: TabletToolHandle<RuntimeState>,
+    position: Point<f64, Logical>,
     route: Option<ClientInputRoute>,
+    tablet_client: bool,
 }
 
 /// Move the tool to the event's position, entering proximity first when the
@@ -181,7 +302,16 @@ where
         tablet_position(frontend, event)?
     };
     let tool = tool_handle(state, event);
-    let (focus, _route) = tablet_focus(state, position);
+    let touch_grab = stylus_touch_active(state) || state.flutter_input.stylus_active();
+    let (focus, route) = if touch_grab {
+        (None, None)
+    } else {
+        tablet_focus(state, position)
+    };
+    let tablet_client = focus
+        .as_ref()
+        .is_some_and(|(surface, _)| client_supports_tablet(&tool, surface));
+    let tablet_focus = if tablet_client { focus } else { None };
     let serial = SERIAL_COUNTER.next_serial();
     let time = event.time();
     if tool.current_tablet().is_none() {
@@ -195,7 +325,7 @@ where
             .unwrap_or_else(|| tablet_seat.add_wp_tablet(&display_handle, &descriptor));
         tool.proximity_in(
             state,
-            focus,
+            tablet_focus,
             tablet,
             &ProximityInEvent {
                 location: position,
@@ -208,7 +338,7 @@ where
         tool.axis(state, axis_frame(event));
         tool.motion(
             state,
-            focus,
+            tablet_focus,
             &ToolMotionEvent {
                 location: position,
                 serial,
@@ -219,14 +349,18 @@ where
     {
         let frontend = state.frontend_mut();
         frontend.pointer_location = position;
-        if _route.is_some() {
+        if tablet_client {
             frontend.set_pointer_cursor_visible(true);
             frontend.queue_cursor_position();
+        } else {
+            frontend.set_pointer_cursor_visible(false);
         }
     }
     Some(RoutedToolMotion {
         tool,
-        route: _route,
+        position,
+        route,
+        tablet_client,
     })
 }
 
@@ -283,6 +417,7 @@ pub(super) fn process_event(
         };
         if let Some((tool, time)) = tool {
             state.flutter_input.cancel_stylus();
+            stylus_touch_up(state, time);
             let tablet_seat = state.frontend().seat.tablet_seat();
             if let Some(handle) = tablet_seat.get_tool(&tool) {
                 if handle.current_tablet().is_some() {
@@ -299,11 +434,14 @@ pub(super) fn process_event(
     match event {
         InputEvent::TabletToolAxis { event, .. } => {
             if let Some(result) = route_tool_motion(state, event) {
-                // A pen that went down on the shell drags the shell until it
-                // lifts, also across windows, as a finger does.
+                // A pen that went down on the shell or a touch-fallback client
+                // drags that target until it lifts, also across windows, as a
+                // finger does.
                 if state.flutter_input.stylus_active() {
                     let (x, y) = shell_pen_position(state);
                     state.flutter_input.stylus_move(x, y, event.time().micros());
+                } else {
+                    stylus_touch_motion(state, result.position, event.time());
                 }
                 result.tool.frame(state, event.time());
                 return true;
@@ -320,7 +458,9 @@ pub(super) fn process_event(
             }
             ProximityState::Out => {
                 state.flutter_input.stylus_up(event.time().micros());
+                stylus_touch_up(state, event.time());
                 let frontend = state.frontend_mut();
+                frontend.set_pointer_cursor_visible(false);
                 let tool = frontend.seat.tablet_seat().get_tool(&event.tool());
                 frontend
                     .tablet_output_mappings
@@ -346,35 +486,50 @@ pub(super) fn process_event(
             let tool = result.tool;
             match TabletToolTipEvent::tip_state(event) {
                 TabletToolTipState::Down => {
+                    let press_output = state.frontend().output_id_at(result.position);
+                    state.frontend_mut().note_press_output(press_output);
+                    if stylus_touch_active(state) || state.flutter_input.stylus_active() {
+                        tool.frame(state, event.time());
+                        return true;
+                    }
                     let serial = SERIAL_COUNTER.next_serial();
-                    tool.down(
-                        state,
-                        &ToolDownEvent {
-                            serial,
-                            time: event.time(),
-                        },
-                    );
-                    if let Some(route) = result.route.as_ref() {
-                        if super::flutter_route::activate_client_route(state, route, serial) {
+                    if let Some(route) = result.route {
+                        if super::flutter_route::activate_client_route(state, &route, serial) {
                             state.scene_sync.mark_dirty();
+                        }
+                        if result.tablet_client {
+                            tool.down(
+                                state,
+                                &ToolDownEvent {
+                                    serial,
+                                    time: event.time(),
+                                },
+                            );
+                        } else {
+                            // The client does not bind zwp_tablet_v2: fall back
+                            // to a virtual touch slot so tapping, scrolling and
+                            // dragging work like a finger without a mouse cursor.
+                            stylus_touch_down(state, route, result.position, serial, event.time());
                         }
                     } else {
                         // No window under the tip: the shell takes it as a
                         // finger, a stylus contact Flutter's taps and scrolls
-                        // accept. The tablet-v2 tool keeps its own events.
+                        // accept.
                         let (x, y) = shell_pen_position(state);
                         state.flutter_input.stylus_down(x, y, event.time().micros());
                     }
                 }
                 TabletToolTipState::Up => {
                     state.flutter_input.stylus_up(event.time().micros());
-                    tool.up(
-                        state,
-                        &ToolUpEvent {
-                            serial: SERIAL_COUNTER.next_serial(),
-                            time: event.time(),
-                        },
-                    );
+                    if !stylus_touch_up(state, event.time()) {
+                        tool.up(
+                            state,
+                            &ToolUpEvent {
+                                serial: SERIAL_COUNTER.next_serial(),
+                                time: event.time(),
+                            },
+                        );
+                    }
                 }
             }
             tool.frame(state, event.time());

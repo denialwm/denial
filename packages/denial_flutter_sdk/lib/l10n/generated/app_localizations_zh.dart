@@ -1313,6 +1313,18 @@ class AppLocalizationsZh extends AppLocalizations {
   String get quickSettingsKeyboard => '键盘';
 
   @override
+  String get quickSettingsMoreSettings => '更多设置';
+
+  @override
+  String get quickSettingsSavedDevices => '已保存的蓝牙设备';
+
+  @override
+  String get quickSettingsNearbyDevices => '附近的设备';
+
+  @override
+  String get quickSettingsSavedNetworks => '已保存的网络';
+
+  @override
   String get quickSettingsNormal => '正常';
 
   @override
@@ -4849,6 +4861,9 @@ class AppLocalizationsZh extends AppLocalizations {
 
   @override
   String get inputDeckRightClick => '右键单击';
+
+  @override
+  String get lockPinAfterRestart => '重启后需输入 PIN 码';
 
   @override
   String get lockEnterPin => '输入 PIN 码';

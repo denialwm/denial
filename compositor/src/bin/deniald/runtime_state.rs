@@ -99,6 +99,7 @@ pub(super) struct RuntimeState {
     pub(super) wifi_power_save: wifi_power_save::WifiPowerSave,
     pub(super) charge_hold: charge_hold::ChargeHold,
     pub(super) weather: weather::Weather,
+    pub(super) fcitx_keyboard: fcitx_keyboard::FcitxKeyboard,
     pub(super) lights: lights::Lights,
     pub(super) pending: HashSet<crtc::Handle>,
     pub(super) completed_page_flips: VecDeque<PageFlipCompletion>,

@@ -32,6 +32,13 @@ class ShadeReferenceGeometry extends InheritedWidget {
 
   final double scale;
 
+  /// A landscape shade's columns and tiles against a phone's.
+  static const double landscapeGrowth = 1.5;
+
+  /// Both pages use the same corners in reference units, before the
+  /// viewport scales the grid and notification cards together.
+  static const double cardRadius = 20;
+
   static double scaleOf(BuildContext context) =>
       context
           .dependOnInheritedWidgetOfExactType<ShadeReferenceGeometry>()
@@ -39,6 +46,9 @@ class ShadeReferenceGeometry extends InheritedWidget {
       1;
 
   static double inverseScaleOf(BuildContext context) => 1 / scaleOf(context);
+
+  static double tileIconScaleOf(BuildContext context) =>
+      1.25 * inverseScaleOf(context);
 
   @override
   bool updateShouldNotify(ShadeReferenceGeometry oldWidget) =>
@@ -65,4 +75,59 @@ abstract final class ShadeHeaderClock {
 
   /// Reference-unit gap between the status row and the header block.
   static const double statusGap = 12;
+}
+
+EdgeInsets _divideInsets(EdgeInsets insets, double divisor) => EdgeInsets.only(
+  left: insets.left / divisor,
+  top: insets.top / divisor,
+  right: insets.right / divisor,
+  bottom: insets.bottom / divisor,
+);
+
+/// The shade and its dialogs live in separate overlay layers. Give both the
+/// same reference units while keeping text and glyphs at their native size.
+class ShadeReferenceViewport extends StatelessWidget {
+  const ShadeReferenceViewport({required this.child, super.key});
+
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) {
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final viewport = Size(constraints.maxWidth, constraints.maxHeight);
+        final scale = colorOsShadeScaleForViewport(viewport);
+        final referenceSize = Size(
+          viewport.width / scale,
+          viewport.height / scale,
+        );
+        final media = MediaQuery.of(context);
+        final referenceMedia = media.copyWith(
+          size: referenceSize,
+          devicePixelRatio: media.devicePixelRatio * scale,
+          textScaler: TextScaler.linear(media.textScaler.scale(1) / scale),
+          padding: _divideInsets(media.padding, scale),
+          viewPadding: _divideInsets(media.viewPadding, scale),
+          viewInsets: _divideInsets(media.viewInsets, scale),
+          systemGestureInsets: _divideInsets(media.systemGestureInsets, scale),
+        );
+        return ClipRect(
+          child: Align(
+            alignment: Alignment.topLeft,
+            child: Transform.scale(
+              scale: scale,
+              alignment: Alignment.topLeft,
+              child: SizedBox.fromSize(
+                size: referenceSize,
+                child: MediaQuery(
+                  data: referenceMedia,
+                  child: ShadeReferenceGeometry(scale: scale, child: child),
+                ),
+              ),
+            ),
+          ),
+        );
+      },
+    );
+  }
 }

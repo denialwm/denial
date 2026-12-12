@@ -2262,6 +2262,17 @@ fn default_document(mobile: bool) -> (Map<String, Value>, u64, TypedSettings) {
         .and_then(Value::as_object_mut)
         .expect("default layout is an object")
         .insert("systemBarSide".to_owned(), Value::String("top".to_owned()));
+    // Seed glass explicitly so GPUI apps reading settings.json directly match
+    // the shell's default transparencyMode before the first shell write.
+    document
+        .get_mut("appearance")
+        .and_then(Value::as_object_mut)
+        .expect("default appearance is an object")
+        .insert(
+            "transparencyMode".to_owned(),
+            Value::String("glass".to_owned()),
+        );
+    seed_mobile_quick_tiles(&mut document);
     if mobile {
         seed_mobile_appearance(&mut document);
         seed_mobile_power(&mut document);
@@ -2314,10 +2325,48 @@ fn seed_mobile_power(document: &mut Map<String, Value>) {
     );
 }
 
-/// Apps on a phone open a quarter larger than the shell draws: at the
-/// shell's own size their text and controls are small for a hand-held screen.
+/// Apps on a phone or tablet open half again as large as the shell draws: at
+/// the shell's own size their text and controls are small for a hand-held
+/// screen.
 fn seed_mobile_apps(document: &mut Map<String, Value>) {
-    document.insert("apps".to_owned(), serde_json::json!({"scale": 1.25}));
+    document.insert("apps".to_owned(), serde_json::json!({"scale": 1.5}));
+}
+
+/// Default mobile quick-settings tile order and visibility, for new documents
+/// only: existing users keep either their saved layout or the shell's legacy
+/// fallback order.
+fn seed_mobile_quick_tiles(document: &mut Map<String, Value>) {
+    let layout = serde_json::json!({
+        "visible": [
+            "builtin:wifi",
+            "builtin:bluetooth",
+            "builtin:mobile_data",
+            "builtin:desktop_mode",
+            "builtin:media",
+            "builtin:brightness",
+            "builtin:volume",
+            "builtin:dnd",
+            "builtin:auto_rotate",
+            "builtin:screen_recording",
+            "builtin:airplane_mode",
+            "builtin:power_profile",
+            "builtin:flashlight",
+            "builtin:trigger_points",
+        ],
+        "hidden": [
+            "builtin:saturation",
+        ],
+    })
+    .to_string();
+    document
+        .entry("plugins".to_owned())
+        .or_insert_with(|| Value::Object(Map::new()))
+        .as_object_mut()
+        .expect("default plugins is an object")
+        .insert(
+            "denial_desktop.mobile_quick_tiles".to_owned(),
+            Value::String(layout),
+        );
 }
 
 fn parse_color_scheme_preference(

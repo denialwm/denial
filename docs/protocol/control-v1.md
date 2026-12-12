@@ -537,6 +537,24 @@ grey, ±1.5), `saturation`, `vibrance`, `temperature` and `tint` (±1), and
 are zero, the identity. The compositor bakes the grade over the LUT into one
 LUT, so a graded target costs the same to draw. `save` defaults to true; an
 editor sends false while a control moves and true on release.
+
+A grade runs in the order a display's CRTC color stages run: vibrance, then
+one 3×3 matrix on the encoded values (white balance, exposure, saturation),
+each channel clamped to 0..1, then one curve per channel (contrast, lift,
+gamma, gain). Only vibrance and a base look need a 3D table. An output that
+copies its scene for nothing else shows such a grade in its CRTC when the
+CRTC has the stages the grade uses: the matrix in the `CTM`, the curves in
+the `GAMMA_LUT` before a `wlr-gamma-control` ramp, the ICC calibration and
+the dimmer. A CRTC with a `CTM` alone (Snapdragon 8 Elite and newer in Linux
+7.3) shows white balance, exposure and saturation. It then renders straight
+into scanout, and the CRTC grades the cursor and direct-scanout clients too.
+Once a CRTC holds a `CTM` it keeps one: no grade is the identity matrix,
+and an output that powers off gets it too, because putting a `CTM` on or
+taking it off is a modeset in some drivers (msm adds or drops a DSPP).
+A grade with vibrance or a base look moves the output to the scene copy
+(rebuilding its pools, which restarts the shell), and so does a CRTC that
+refuses the grade. A copy the grade no longer needs stays until every output
+is off, so an edit that crosses zero rebuilds once, not twice.
 `color.grade.get` takes `{"app_id":…}` or `{}`, and both answer
 `{"app_id":null,"grade":{…},"base":"Warm"}`.
 
@@ -546,6 +564,20 @@ It answers `{"ready":true}`, or `{"ready":false}` when that rebuilt the outputs
 and restarts the shell; the compositor then runs the `denial_desktop.colorTuning`
 plugin action once the new shell publishes it. `color.tune.open` runs that
 action now.
+
+`color.outputs.get` says where each output does color, as its pools were
+last built: `{"outputs":[{"output":"DSI-1","display":"…","matrix":"display",
+"curves":"gpu","table":"gpu","reason":"no_color_pipeline","now":"display"}]}`.
+`matrix` is where white balance, exposure and saturation are done, `curves`
+contrast, lift, gamma and gain, `table` a base look and vibrance; `now` is
+where the current desktop look is done, or `none` without one. Each is
+`display` (the display engine applies it, at no rendering cost), `gpu` (the
+GPU copies the whole scene through it on every frame shown) or `unavailable`
+(the output cannot show it). A grade goes to the display only when every
+part of it can; otherwise the whole grade goes where `table` says. `reason`
+says why `table` is not `display`: `no_color_pipeline`, `refused` (the
+driver refused the plane's table this session), `hdr`, `offscreen_blit` or
+`gpu_transfer` (the scene reaches the output through another GPU).
 
 Every color change is saved in the `color` section of the settings document
 and applies again at the next start.

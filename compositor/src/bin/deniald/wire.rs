@@ -867,6 +867,10 @@ pub struct WindowDescription {
     /// What the shell knows of this layer surface if it is a desktop pet
     /// (denial-pet-v1).
     pub pet: Option<PetDescription>,
+    /// The frame (denial-ambient-v1) this layer surface's picture answers,
+    /// if it is the always-on picture: the shell shows it only on the
+    /// always-on display. Zero before its first answer.
+    pub ambient: Option<u32>,
     /// The client lays the window out around the on-screen keyboard
     /// (denial-insets-v1), so the mobile shell does not lift it.
     pub keyboard_inset: bool,

@@ -192,14 +192,16 @@ class BluetoothController extends Notifier<BluetoothState>
     }
   }
 
-  Future<void> togglePower() async {
-    if (state.powerChanging || !state.available) {
+  Future<void> togglePower() => setPowered(!state.powered);
+
+  Future<void> setPowered(bool powered) async {
+    if (state.powerChanging || !state.available || state.powered == powered) {
       return;
     }
     final generation = _buildGeneration;
     state = state.copyWith(powerChanging: true, clearError: true);
     try {
-      await _service.setPowered(!state.powered);
+      await _service.setPowered(powered);
     } on Object catch (error) {
       if (isBuildGenerationActive(generation)) {
         state = state.copyWith(error: _safeMessage(error));

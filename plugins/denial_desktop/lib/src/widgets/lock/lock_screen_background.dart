@@ -732,6 +732,206 @@ class _LockSwipePillPainter extends CustomPainter {
 double _swiped(ValueListenable<Offset> face, double fadeDistance) =>
     fadeDistance > 0.0 ? (-face.value.dy / fadeDistance).clamp(0.0, 1.0) : 0.0;
 
+/// Shared decoded subject mask and blurred halo masks for [_LockDepthForeground].
+///
+/// The standalone phone unmounts [LockScreenLayer] while unlocked, so keeping
+/// the decoded mask and its baked halo blur warm across locks lets a power
+/// press from home fade in the always-on picture with its depth focus already
+/// painted on frame 1.
+class _LockDepthMaskCache {
+  static const int _maxBaked = 4;
+  static const Duration _waitLimit = Duration(milliseconds: 600);
+
+  static String? _wallpaper;
+  static int? _masks;
+  static int _generation = 0;
+  static ui.Image? _source;
+  static bool _sourceLoaded = false;
+  static Future<void>? _loadFuture;
+  static final Map<int, ui.Image> _baked = <int, ui.Image>{};
+  static final Map<int, Future<void>> _bakeFutures = <int, Future<void>>{};
+  static final Set<VoidCallback> _listeners = <VoidCallback>{};
+
+  static void addListener(VoidCallback listener) => _listeners.add(listener);
+
+  static void removeListener(VoidCallback listener) =>
+      _listeners.remove(listener);
+
+  static void _notify() {
+    for (final listener in List<VoidCallback>.of(_listeners)) {
+      listener();
+    }
+  }
+
+  static void _disposeLater(Iterable<ui.Image> images) {
+    final stale = images.toList(growable: false);
+    if (stale.isEmpty) {
+      return;
+    }
+    SchedulerBinding.instance.addPostFrameCallback((_) {
+      for (final image in stale) {
+        image.dispose();
+      }
+    });
+  }
+
+  static int _sigmaKey(double sigma) => (sigma * 1000).round();
+
+  static void _syncSource(
+    String? wallpaper,
+    int masks,
+    RuntimePaths runtimePaths,
+  ) {
+    if (wallpaper == _wallpaper &&
+        masks == _masks &&
+        (_sourceLoaded || _loadFuture != null)) {
+      return;
+    }
+    if (wallpaper != _wallpaper || masks != _masks) {
+      _generation++;
+      final stale = <ui.Image>[?_source, ..._baked.values];
+      _source = null;
+      _sourceLoaded = false;
+      _loadFuture = null;
+      _baked.clear();
+      _bakeFutures.clear();
+      _wallpaper = wallpaper;
+      _masks = masks;
+      _disposeLater(stale);
+    }
+    if (wallpaper == null) {
+      _sourceLoaded = true;
+      return;
+    }
+    final generation = _generation;
+    _loadFuture = _load(wallpaper, runtimePaths, generation);
+  }
+
+  static Future<void> _load(
+    String wallpaper,
+    RuntimePaths runtimePaths,
+    int generation,
+  ) async {
+    ui.Image? image;
+    try {
+      final directory = wallpaperDepthDirectory(runtimePaths);
+      final sidecar = jsonDecode(
+        await File('$directory/lock-mask.json').readAsString(),
+      );
+      if (sidecar is Map && sidecar['wallpaper'] == wallpaper) {
+        final codec = await ui.instantiateImageCodec(
+          await File('$directory/lock-mask.png').readAsBytes(),
+        );
+        image = (await codec.getNextFrame()).image;
+        codec.dispose();
+      }
+    } on Object {
+      image = null;
+    }
+    if (generation != _generation) {
+      image?.dispose();
+      return;
+    }
+    _source = image;
+    _sourceLoaded = true;
+    _loadFuture = null;
+    _notify();
+  }
+
+  static ui.Image? sourceFor(
+    String? wallpaper,
+    int masks,
+    RuntimePaths runtimePaths,
+  ) {
+    _syncSource(wallpaper, masks, runtimePaths);
+    return _source;
+  }
+
+  static ui.Image? maskFor(ui.Image source, double sigma) {
+    if (sigma <= 0.0) {
+      return source;
+    }
+    final key = _sigmaKey(sigma);
+    final cached = _baked[key];
+    if (cached != null) {
+      return cached;
+    }
+    if (!_bakeFutures.containsKey(key)) {
+      final generation = _generation;
+      _bakeFutures[key] = _bake(source, sigma, key, generation);
+    }
+    return null;
+  }
+
+  /// Blurs the mask once with the backdrop's blur, in mask pixels.
+  static Future<void> _bake(
+    ui.Image source,
+    double sigma,
+    int key,
+    int generation,
+  ) async {
+    ui.Image? result;
+    try {
+      final recorder = ui.PictureRecorder();
+      Canvas(recorder).drawImage(
+        source,
+        Offset.zero,
+        Paint()
+          ..imageFilter = ImageFilter.blur(
+            sigmaX: sigma,
+            sigmaY: sigma,
+            tileMode: TileMode.clamp,
+          ),
+      );
+      final picture = recorder.endRecording();
+      result = await picture.toImage(source.width, source.height);
+      picture.dispose();
+    } on Object {
+      result = null;
+    }
+    if (generation != _generation) {
+      result?.dispose();
+      return;
+    }
+    _bakeFutures.remove(key);
+    if (result == null) {
+      return;
+    }
+    if (_baked.length >= _maxBaked && !_baked.containsKey(key)) {
+      final oldestKey = _baked.keys.first;
+      final oldest = _baked.remove(oldestKey);
+      if (oldest != null) {
+        _disposeLater([oldest]);
+      }
+    }
+    final previous = _baked[key];
+    _baked[key] = result;
+    if (previous != null) {
+      _disposeLater([previous]);
+    }
+    _notify();
+  }
+
+  /// Waits briefly for any in-flight mask load or blur bake so the always-on
+  /// picture does not latch before the depth foreground has painted.
+  static Future<void> waitPending() async {
+    final deadline = DateTime.now().add(_waitLimit);
+    while (_loadFuture != null || _bakeFutures.isNotEmpty) {
+      final remaining = deadline.difference(DateTime.now());
+      if (remaining <= Duration.zero) {
+        return;
+      }
+      final pending = <Future<void>>[?_loadFuture, ..._bakeFutures.values];
+      try {
+        await Future.wait(pending).timeout(remaining);
+      } on Object {
+        return;
+      }
+      await SchedulerBinding.instance.endOfFrame;
+    }
+  }
+}
+
 /// Depth effect: the subject cut out of the lock wallpaper, drawn over the
 /// clock so the clock sits behind it. The mask comes from the optional
 /// `wallpaper-depth` program ([wallpaperDepthProvider]):
@@ -740,11 +940,15 @@ double _swiped(ValueListenable<Offset> face, double fadeDistance) =>
 /// again, kept where the mask is, with the mask blurred like the backdrop:
 /// away from the clock it matches the backdrop under it exactly.
 class _LockDepthForeground extends ConsumerStatefulWidget {
-  const _LockDepthForeground({this.spread = 0.0});
+  const _LockDepthForeground({this.spread = 0.0, this.warmOnly = false});
 
   /// Blur beyond the backdrop's, in logical pixels: a spread mask lights
   /// the scene around the subject instead of cutting the subject out.
   final double spread;
+
+  /// Only load and bake the mask into [_LockDepthMaskCache], without mounting
+  /// a painted backdrop layer.
+  final bool warmOnly;
 
   @override
   ConsumerState<_LockDepthForeground> createState() =>
@@ -752,23 +956,27 @@ class _LockDepthForeground extends ConsumerStatefulWidget {
 }
 
 class _LockDepthForegroundState extends ConsumerState<_LockDepthForeground> {
-  String? _wallpaper;
-  int? _masks;
-  ui.Image? _source;
-  ui.Image? _mask;
-  (double, Size)? _maskKey;
   ui.Image? _shaderMask;
   (double, double, double)? _shaderKey;
   ShaderCallback? _shaderCallback;
-  int _generation = 0;
+
+  @override
+  void initState() {
+    super.initState();
+    _LockDepthMaskCache.addListener(_onMaskCacheChanged);
+  }
 
   @override
   void dispose() {
-    _generation++;
+    _LockDepthMaskCache.removeListener(_onMaskCacheChanged);
     _clearShader();
-    _source?.dispose();
-    _mask?.dispose();
     super.dispose();
+  }
+
+  void _onMaskCacheChanged() {
+    if (mounted) {
+      setState(() {});
+    }
   }
 
   void _clearShader() {
@@ -800,74 +1008,6 @@ class _LockDepthForegroundState extends ConsumerState<_LockDepthForeground> {
     _shaderMask = mask;
     _shaderKey = key;
     return _shaderCallback = (_) => shader;
-  }
-
-  void _forget() {
-    _generation++;
-    _clearShader();
-    _source?.dispose();
-    _mask?.dispose();
-    _source = null;
-    _mask = null;
-    _maskKey = null;
-  }
-
-  Future<void> _load(String wallpaper) async {
-    final generation = _generation;
-    ui.Image? image;
-    try {
-      final directory = wallpaperDepthDirectory(ref.read(runtimePathsProvider));
-      final sidecar = jsonDecode(
-        await File('$directory/lock-mask.json').readAsString(),
-      );
-      if (sidecar is Map && sidecar['wallpaper'] == wallpaper) {
-        final codec = await ui.instantiateImageCodec(
-          await File('$directory/lock-mask.png').readAsBytes(),
-        );
-        image = (await codec.getNextFrame()).image;
-        codec.dispose();
-      }
-    } on Object {
-      image = null;
-    }
-    if (!mounted || generation != _generation) {
-      image?.dispose();
-      return;
-    }
-    setState(() => _source = image);
-  }
-
-  /// Blurs the mask once with the backdrop's blur, in mask pixels.
-  Future<void> _bake(ui.Image source, double sigma, Size size) async {
-    final key = (sigma, size);
-    _maskKey = key;
-    final generation = _generation;
-    final recorder = ui.PictureRecorder();
-    Canvas(recorder).drawImage(
-      source,
-      Offset.zero,
-      Paint()
-        ..imageFilter = ImageFilter.blur(
-          sigmaX: sigma,
-          sigmaY: sigma,
-          tileMode: TileMode.clamp,
-        ),
-    );
-    final picture = recorder.endRecording();
-    final result = await picture.toImage(source.width, source.height);
-    picture.dispose();
-    if (!mounted || generation != _generation || _maskKey != key) {
-      result.dispose();
-      return;
-    }
-    setState(() {
-      final previous = _mask;
-      _mask = result;
-      if (identical(_shaderMask, previous)) {
-        _clearShader();
-      }
-      previous?.dispose();
-    });
   }
 
   @override
@@ -907,17 +1047,13 @@ class _LockDepthForegroundState extends ConsumerState<_LockDepthForeground> {
         : null;
     // A new mask may be for this wallpaper: read the cache again.
     final masks = ref.watch(wallpaperDepthProvider);
-    if (wallpaper != _wallpaper || masks != _masks) {
-      _wallpaper = wallpaper;
-      _masks = masks;
-      _forget();
-      if (wallpaper != null) {
-        _load(wallpaper);
-      }
-    }
+    final source = _LockDepthMaskCache.sourceFor(
+      wallpaper,
+      masks,
+      ref.read(runtimePathsProvider),
+    );
     return LayoutBuilder(
       builder: (context, constraints) {
-        final source = _source;
         final size = constraints.biggest;
         if (source == null || size.isEmpty) {
           return const SizedBox.shrink();
@@ -928,10 +1064,13 @@ class _LockDepthForegroundState extends ConsumerState<_LockDepthForeground> {
             math.max(size.width / source.width, size.height / source.height) *
             zoom;
         final sigma = (settings.blurRadius + widget.spread) / cover;
-        if (sigma > 0.0 && _maskKey != (sigma, size)) {
-          _bake(source, sigma, size);
+        final mask = _LockDepthMaskCache.maskFor(source, sigma);
+        if (widget.warmOnly) {
+          if (settings.blurRadius > 0.0) {
+            _LockDepthMaskCache.maskFor(source, settings.blurRadius / cover);
+          }
+          return const SizedBox.shrink();
         }
-        final mask = sigma > 0.0 ? _mask : source;
         if (mask == null) {
           return const SizedBox.shrink();
         }

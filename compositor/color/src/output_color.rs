@@ -538,6 +538,134 @@ pub struct ProfiledDisplay {
     pub name: String,
     pub identity: Option<String>,
     pub profile: Option<Arc<DisplayProfile>>,
+    /// Where the desktop look is done on this output.
+    pub look: LookPlacement,
+    /// The CRTC color stages it can show a grade in, when nothing else makes
+    /// it copy its scene.
+    pub crtc: CrtcStages,
+}
+
+/// The color stages of a CRTC a grade without a table can use.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CrtcStages {
+    /// `CTM`: white balance, exposure, saturation.
+    pub matrix: bool,
+    /// `GAMMA_LUT`: contrast, lift, gamma, gain.
+    pub curves: bool,
+}
+
+impl CrtcStages {
+    pub fn any(self) -> bool {
+        self.matrix || self.curves
+    }
+
+    /// Whether these stages alone show `look`.
+    pub fn show(self, look: &super::color_grade::Look) -> bool {
+        let grade = &look.grade;
+        look.base.is_none()
+            && !grade.needs_table()
+            && (self.matrix || grade.matrix_is_identity())
+            && (self.curves || grade.curves_are_identity())
+    }
+}
+
+static CRTC_GRADE_REFUSED: Mutex<Vec<OutputId>> = Mutex::new(Vec::new());
+/// The outputs whose CRTC shows the desktop grade, with their stages, and
+/// the desktop look generation they were last given.
+static CRTC_GRADED: Mutex<(Vec<(OutputId, CrtcStages)>, u64)> = Mutex::new((Vec::new(), 0));
+
+/// The driver refused a grade in `id`'s CRTC: its pools copy from now on.
+pub fn refuse_crtc_grade(id: OutputId) {
+    let mut refused = CRTC_GRADE_REFUSED
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    if !refused.contains(&id) {
+        refused.push(id);
+    }
+}
+
+pub fn crtc_grade_refused(id: OutputId) -> bool {
+    CRTC_GRADE_REFUSED
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .contains(&id)
+}
+
+/// Whether output `id` copies its scene for the desktop look, given the
+/// CRTC stages its pools were built to grade in.
+pub fn look_would_copy(id: OutputId, stages: CrtcStages) -> bool {
+    !(stages.any() && !crtc_grade_refused(id) && stages.show(&super::color_grade::desktop_look()))
+}
+
+/// The outputs whose CRTC shows the desktop grade now. Whether they or the
+/// desktop look changed since the last call: the CRTCs need the grade again.
+pub fn set_crtc_graded(outputs: Vec<(OutputId, CrtcStages)>) -> bool {
+    let state = (outputs, super::color_grade::desktop_look_generation());
+    let mut graded = CRTC_GRADED.lock().unwrap_or_else(PoisonError::into_inner);
+    let changed = *graded != state;
+    *graded = state;
+    changed
+}
+
+/// The grade output `id`'s CRTC shows: the desktop's, when the output
+/// grades there, its stages show it and it is not the identity.
+pub fn crtc_grade(id: OutputId) -> Option<super::color_grade::Grade> {
+    let stages = CRTC_GRADED
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .0
+        .iter()
+        .find(|(output, _)| *output == id)
+        .map(|&(_, stages)| stages)?;
+    let look = super::color_grade::desktop_look();
+    (!crtc_grade_refused(id) && stages.show(&look) && !look.grade.is_neutral())
+        .then_some(look.grade)
+}
+
+/// Where an output's desktop look and grade are done.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LookPlacement {
+    /// The display engine applies it: no copy, no GPU work.
+    Display,
+    /// The GPU copies the whole scene through it on every frame shown.
+    Gpu(GpuLookReason),
+    /// The output cannot show it (`GpuLookReason::GpuTransfer`).
+    #[default]
+    Unavailable,
+}
+
+/// Why an output's look takes the GPU copy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GpuLookReason {
+    /// Its primary plane has no color pipeline with a 3D LUT.
+    NoColorPipeline,
+    /// The driver refused the plane's table this session.
+    Refused,
+    /// It shows HDR, which the copy encodes.
+    Hdr,
+    /// `--flutter-offscreen-blit` copies every output.
+    OffscreenBlit,
+}
+
+impl LookPlacement {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Display => "display",
+            Self::Gpu(_) => "gpu",
+            Self::Unavailable => "unavailable",
+        }
+    }
+
+    pub fn reason(self) -> Option<&'static str> {
+        match self {
+            Self::Display => None,
+            Self::Gpu(GpuLookReason::NoColorPipeline) => Some("no_color_pipeline"),
+            Self::Gpu(GpuLookReason::Refused) => Some("refused"),
+            Self::Gpu(GpuLookReason::Hdr) => Some("hdr"),
+            Self::Gpu(GpuLookReason::OffscreenBlit) => Some("offscreen_blit"),
+            Self::Unavailable => Some("gpu_transfer"),
+        }
+    }
 }
 
 static DISPLAYS: Mutex<Vec<ProfiledDisplay>> = Mutex::new(Vec::new());
@@ -892,6 +1020,8 @@ mod tests {
             name: "DP-9".into(),
             identity: Some("AOC/2770".into()),
             profile: Some(Arc::clone(&profile)),
+            look: LookPlacement::Display,
+            crtc: CrtcStages::default(),
         }]);
         assert!(calibration(output).is_some_and(|found| Arc::ptr_eq(&found, &profile)));
         assert!(calibration(OutputId(92)).is_none());

@@ -1,110 +1,304 @@
 import 'dart:math' as math;
 
+import 'package:flutter/gestures.dart' show LongPressGestureRecognizer;
 import 'package:flutter/material.dart'
     show CircularProgressIndicator, Icons, IconData;
 import 'package:flutter/foundation.dart' show ValueListenable;
 import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import 'package:denial_flutter_sdk/localization.dart';
+import 'package:denial_flutter_sdk/motion.dart';
 import 'package:denial_flutter_sdk/system_services.dart';
 import 'package:denial_flutter_sdk/glass_configuration.dart';
 import 'package:denial_flutter_sdk/shell_theme.dart';
 import 'package:denial_flutter_sdk/effects.dart';
 
+import '../../state/mobile_quick_tile_layout.dart';
 import '../liquid/liquid.dart';
 import '../liquid/water_reveal.dart';
 import 'shade_reference_geometry.dart';
 
-abstract final class QuickSettingsGridMetrics {
-  static const double row = 76;
-  static const double capsule = 62;
-  static const double gutter = 14;
-  static const double minimumWidth = capsule * 4 + gutter * 3;
-}
-
-/// The grid of quick-settings tiles. Purely presentational: every value and
-/// callback is supplied by the panel.
-class QuickSettingsTiles extends StatelessWidget {
-  const QuickSettingsTiles({
+/// Tiles inside a dialog share its glass and the grid of its header.
+class QuickTileDialogGrid extends InheritedWidget {
+  const QuickTileDialogGrid({
+    required this.geometry,
+    required super.child,
     super.key,
-    this.mobileDataTile,
-    this.brightnessControl,
-    this.volumeControl,
-    this.expansionProgress,
-    this.footerTiles = const [],
-    this.spareTile,
-    this.heightFactor = 1,
-    required this.wifi,
-    required this.wifiSubtitle,
-    required this.wifiEnabled,
-    required this.wifiBusy,
-    required this.bluetooth,
-    required this.bluetoothSubtitle,
-    required this.bluetoothEnabled,
-    required this.bluetoothBusy,
-    required this.dnd,
-    required this.dndReady,
-    required this.profile,
-    required this.onToggleWifi,
-    required this.onOpenWifi,
-    required this.onToggleBluetooth,
-    required this.onOpenBluetooth,
-    required this.onToggleDnd,
-    required this.onCycleProfile,
   });
 
-  final Widget? mobileDataTile;
-  final Widget? brightnessControl;
-  final Widget? volumeControl;
+  final QuickTileGridGeometry geometry;
+
+  static QuickTileGridGeometry? maybeOf(BuildContext context) => context
+      .dependOnInheritedWidgetOfExactType<QuickTileDialogGrid>()
+      ?.geometry;
+
+  @override
+  bool updateShouldNotify(QuickTileDialogGrid oldWidget) =>
+      geometry.column != oldWidget.geometry.column ||
+      geometry.gutter != oldWidget.geometry.gutter ||
+      geometry.capsule != oldWidget.geometry.capsule;
+}
+
+/// A single item placed in the mobile quick-settings grid.
+class QuickSettingsGridItem {
+  const QuickSettingsGridItem({
+    required this.id,
+    required this.span,
+    required this.child,
+  });
+
+  final String id;
+  final QuickTileSpan span;
+  final Widget child;
+}
+
+typedef QuickTileMoveCallback = void Function(
+  String id, {
+  required bool toVisible,
+  required int toIndex,
+});
+
+/// The grid of quick-settings tiles. Purely presentational in normal mode;
+/// in [editing] mode it shows hidden tiles below a thin horizontal separator
+/// line and allows long-press dragging any tile to reorder or toggle visibility.
+class QuickSettingsTiles extends ConsumerStatefulWidget {
+  const QuickSettingsTiles({
+    super.key,
+    required this.visibleTiles,
+    this.hiddenTiles = const <QuickSettingsGridItem>[],
+    this.editing = false,
+    this.onMoveTile,
+    this.scrollController,
+    this.expansionProgress,
+    this.heightFactor = 1,
+  });
+
+  final List<QuickSettingsGridItem> visibleTiles;
+  final List<QuickSettingsGridItem> hiddenTiles;
+  final bool editing;
+  final QuickTileMoveCallback? onMoveTile;
+  final ScrollController? scrollController;
   final Animation<double>? expansionProgress;
 
-  /// Rows below the grid, aligned with its columns: a square tile takes
-  /// one column and a wide one two. A tile that does not fit beside the
-  /// ones before it starts the next row.
-  final List<QuickTile> footerTiles;
-
-  /// A square tile for the cell the power tile leaves free beside Silent.
-  /// With a power tile there is no free cell, and it ends the footer.
-  final QuickTile? spareTile;
-
-  /// How much taller than the reference the tiles are; their labels and the
-  /// gaps between rows keep their size.
+  /// Taller tiles keep the same text size and gaps between rows.
   final double heightFactor;
-  final bool wifi;
-  final String wifiSubtitle;
-  final bool wifiEnabled;
-  final bool wifiBusy;
-  final bool bluetooth;
-  final String bluetoothSubtitle;
-  final bool bluetoothEnabled;
-  final bool bluetoothBusy;
-  final bool dnd;
-  final bool dndReady;
 
-  /// The power profile, or null when no power-profile service answers: no
-  /// power tile, Silent takes its cell, and the spare tile Silent's.
-  final String? profile;
-  final VoidCallback onToggleWifi;
-  final VoidCallback onOpenWifi;
-  final VoidCallback onToggleBluetooth;
-  final VoidCallback onOpenBluetooth;
-  final VoidCallback onToggleDnd;
-  final VoidCallback onCycleProfile;
+  @override
+  ConsumerState<QuickSettingsTiles> createState() => _QuickSettingsTilesState();
+}
+
+class _QuickSettingsTilesState extends ConsumerState<QuickSettingsTiles>
+    with SingleTickerProviderStateMixin {
+  static const Duration _dragHoldDuration = Duration(milliseconds: 280);
+  static const double _autoScrollEdge = 64.0;
+  static const double _autoScrollMaxSpeed = 480.0;
+
+  final GlobalKey _gridKey = GlobalKey(debugLabel: 'quick-settings-tiles-grid');
+  late final Ticker _autoScrollTicker = createTicker(_onAutoScrollTick);
+  Duration _lastAutoScrollElapsed = Duration.zero;
+  double _autoScrollVelocity = 0;
+
+  String? _dragId;
+  // The lifted tile overlaps the grid until its drop animation finishes.
+  // Its glass must sample the tiles below it, outside their shared frost.
+  final _liftedBackdrop = BackdropKey();
+  String? _liftedId;
+  QuickTileSpan _dragSpan = QuickTileSpan.square;
+  Size _dragSize = Size.zero;
+  Offset _dragGrabOffset = Offset.zero;
+  Offset _dragPointerLocal = Offset.zero;
+  Offset _dragGlobalPosition = Offset.zero;
+
+  QuickTileGridGeometry? _geometry;
+  double _dividerHeight = 36;
+  List<QuickTileGridEntry> _visibleEntries = const <QuickTileGridEntry>[];
+  List<QuickTileGridEntry> _hiddenEntries = const <QuickTileGridEntry>[];
+  List<({String id, QuickTileSpan span, QuickTileBox box, bool visible})>
+  _placed =
+      const <
+        ({String id, QuickTileSpan span, QuickTileBox box, bool visible})
+      >[];
+
+  @override
+  void didUpdateWidget(covariant QuickSettingsTiles oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.editing && !widget.editing) {
+      _liftedId = null;
+      _endDrag(notify: false);
+    }
+  }
+
+  @override
+  void dispose() {
+    _autoScrollTicker.dispose();
+    super.dispose();
+  }
+
+  void _endDrag({bool notify = true}) {
+    _stopAutoScroll();
+    if (_dragId == null) return;
+    if (notify && mounted) {
+      setState(() => _dragId = null);
+    } else {
+      _dragId = null;
+    }
+  }
+
+  void _stopAutoScroll() {
+    _autoScrollVelocity = 0;
+    _lastAutoScrollElapsed = Duration.zero;
+    if (_autoScrollTicker.isActive) {
+      _autoScrollTicker.stop();
+    }
+  }
+
+  void _handleLongPressStart(LongPressStartDetails details) {
+    if (!widget.editing) return;
+    final box = _gridKey.currentContext?.findRenderObject() as RenderBox?;
+    if (box == null || !box.hasSize) return;
+    final local = box.globalToLocal(details.globalPosition);
+    for (final tile in _placed) {
+      if (tile.box.contains(local.dx, local.dy)) {
+        ref.read(hapticsServiceProvider).heavyClick();
+        setState(() {
+          _dragId = tile.id;
+          _dragSpan = tile.span;
+          _dragSize = Size(tile.box.width, tile.box.height);
+          _dragGrabOffset = local - Offset(tile.box.left, tile.box.top);
+          _dragPointerLocal = local;
+          _dragGlobalPosition = details.globalPosition;
+        });
+        return;
+      }
+    }
+  }
+
+  void _handleLongPressMoveUpdate(LongPressMoveUpdateDetails details) {
+    if (_dragId == null || !widget.editing) return;
+    final box = _gridKey.currentContext?.findRenderObject() as RenderBox?;
+    if (box == null || !box.hasSize) return;
+    _dragGlobalPosition = details.globalPosition;
+    _dragPointerLocal = box.globalToLocal(details.globalPosition);
+    _updateDropTarget();
+    _syncAutoScroll();
+    setState(() {});
+  }
+
+  void _handleLongPressEnd(LongPressEndDetails _) => _endDrag();
+
+  void _handleLongPressCancel() => _endDrag();
+
+  void _updateDropTarget() {
+    final dragId = _dragId;
+    final geometry = _geometry;
+    if (dragId == null || geometry == null) return;
+    final topLeft = _dragPointerLocal - _dragGrabOffset;
+    final centerX = topLeft.dx + _dragSize.width / 2;
+    final centerY = topLeft.dy + _dragSize.height / 2;
+    final target = findQuickTileDropTarget(
+      dragId: dragId,
+      dragSpan: _dragSpan,
+      centerX: centerX,
+      centerY: centerY,
+      visibleEntries: _visibleEntries,
+      hiddenEntries: _hiddenEntries,
+      geometry: geometry,
+      dividerHeight: _dividerHeight,
+    );
+    widget.onMoveTile?.call(
+      dragId,
+      toVisible: target.visible,
+      toIndex: target.index,
+    );
+  }
+
+  void _syncAutoScroll() {
+    final controller = widget.scrollController;
+    if (_dragId == null || controller == null || !controller.hasClients) {
+      _stopAutoScroll();
+      return;
+    }
+    final scrollable = Scrollable.maybeOf(context);
+    final viewportBox = scrollable?.context.findRenderObject() as RenderBox?;
+    if (viewportBox == null || !viewportBox.hasSize) {
+      _stopAutoScroll();
+      return;
+    }
+    final local = viewportBox.globalToLocal(_dragGlobalPosition);
+    final height = viewportBox.size.height;
+    double velocity = 0;
+    if (local.dy < _autoScrollEdge &&
+        controller.offset > controller.position.minScrollExtent) {
+      final factor = (1 - local.dy / _autoScrollEdge).clamp(0.0, 1.0);
+      velocity = -_autoScrollMaxSpeed * factor;
+    } else if (local.dy > height - _autoScrollEdge &&
+        controller.offset < controller.position.maxScrollExtent) {
+      final factor = (1 - (height - local.dy) / _autoScrollEdge).clamp(
+        0.0,
+        1.0,
+      );
+      velocity = _autoScrollMaxSpeed * factor;
+    }
+    _autoScrollVelocity = velocity;
+    if (velocity == 0) {
+      _stopAutoScroll();
+    } else if (!_autoScrollTicker.isActive) {
+      _lastAutoScrollElapsed = Duration.zero;
+      _autoScrollTicker.start();
+    }
+  }
+
+  void _onAutoScrollTick(Duration elapsed) {
+    final controller = widget.scrollController;
+    if (_dragId == null ||
+        _autoScrollVelocity == 0 ||
+        controller == null ||
+        !controller.hasClients) {
+      _stopAutoScroll();
+      return;
+    }
+    final dt = _lastAutoScrollElapsed == Duration.zero
+        ? 0.0
+        : (elapsed - _lastAutoScrollElapsed).inMicroseconds / 1e6;
+    _lastAutoScrollElapsed = elapsed;
+    if (dt <= 0) return;
+    final position = controller.position;
+    final next = (controller.offset + _autoScrollVelocity * dt).clamp(
+      position.minScrollExtent,
+      position.maxScrollExtent,
+    );
+    if (next == controller.offset) {
+      _stopAutoScroll();
+      return;
+    }
+    controller.jumpTo(next);
+    final box = _gridKey.currentContext?.findRenderObject() as RenderBox?;
+    if (box != null && box.hasSize) {
+      _dragPointerLocal = box.globalToLocal(_dragGlobalPosition);
+      _updateDropTarget();
+      if (mounted) setState(() {});
+    }
+  }
 
   @override
   Widget build(BuildContext context) {
-    final l10n = context.l10n;
+    final animDuration = MediaQuery.disableAnimationsOf(context)
+        ? Duration.zero
+        : Motion.cardSettle;
+    final theme = ShellTheme.of(context);
+
     return LayoutBuilder(
       builder: (context, constraints) {
         // Water runs down the grid with the shade: each row starts filling
         // a little after the one above, and within a row left to right.
         // Closing, the lowest rows drain first, all of it before the
         // shade's blur fades.
-        Widget reveal(int index, Widget child, {required (int, int) cell}) {
+        Widget reveal(Widget child, {required (int, int) cell}) {
           final progress =
-              LiquidRevealProgress.maybeOf(context) ?? expansionProgress;
+              LiquidRevealProgress.maybeOf(context) ?? widget.expansionProgress;
           if (progress == null) return child;
           final (row, column) = cell;
           return WaterReveal(
@@ -115,177 +309,220 @@ class QuickSettingsTiles extends StatelessWidget {
         }
 
         final width = constraints.maxWidth;
-        final scale = (width / QuickSettingsGridMetrics.minimumWidth)
-            .clamp(0.0, 1.0)
-            .toDouble();
-        final gutter = QuickSettingsGridMetrics.gutter * scale;
-        final capsule = QuickSettingsGridMetrics.capsule * scale * heightFactor;
-        final row =
-            capsule +
-            (QuickSettingsGridMetrics.row - QuickSettingsGridMetrics.capsule) *
-                scale;
-        final column = (width - gutter * 3) / 4;
-        final pitch = column + gutter;
-        final wide = column * 2 + gutter;
-        final tall = capsule * 2 + gutter;
-        final footerTop = row * 3 + gutter;
-        final silentColumn = profile == null ? 2 : 3;
-        final spare = profile == null ? spareTile : null;
-        final footer = [
-          ...footerTiles,
-          if (profile != null && spareTile != null) spareTile!,
-        ];
-        // Each footer tile's (row, column), filled left to right.
-        final footerCells = <(int, int)>[];
-        var footerRow = 0;
-        var footerColumn = 0;
-        for (final tile in footer) {
-          final span = tile.wide ? 2 : 1;
-          if (footerColumn + span > 4) {
-            footerRow += 1;
-            footerColumn = 0;
-          }
-          footerCells.add((footerRow, footerColumn));
-          footerColumn += span;
-        }
-        final lastRowSquare = footer.indexed.any(
-          (entry) => footerCells[entry.$1].$1 == footerRow && !entry.$2.wide,
+        final geometry = QuickSettingsGridMetrics.forWidth(
+          width,
+          widget.heightFactor,
         );
-        final footerHeight = row * footerRow + (lastRowSquare ? row : capsule);
-        return SizedBox(
-          height: footer.isEmpty ? row * 3 : footerTop + footerHeight,
-          child: Stack(
-            children: [
-              Positioned(
-                left: 0,
-                top: 0,
-                width: wide,
-                height: capsule,
-                child: reveal(
-                  0,
-                  QuickTile(
-                    icon: Icons.wifi_rounded,
-                    title: l10n.commonWifi,
-                    subtitle: wifiSubtitle,
-                    active: wifi,
-                    enabled: wifiEnabled,
-                    busy: wifiBusy,
-                    onTap: onToggleWifi,
-                    onDetails: onOpenWifi,
-                    wide: true,
-                  ),
-                  cell: (0, 0),
-                ),
-              ),
-              Positioned(
-                left: pitch * 2,
-                top: 0,
-                width: wide,
-                height: capsule,
-                child: reveal(
-                  1,
-                  QuickTile(
-                    icon: Icons.bluetooth_rounded,
-                    title: l10n.commonBluetooth,
-                    subtitle: bluetoothSubtitle,
-                    active: bluetooth,
-                    enabled: bluetoothEnabled,
-                    busy: bluetoothBusy,
-                    onTap: onToggleBluetooth,
-                    onDetails: onOpenBluetooth,
-                    wide: true,
-                  ),
-                  cell: (0, 2),
-                ),
-              ),
-              Positioned(
-                left: 0,
-                top: row,
-                width: column,
-                height: tall,
-                child: reveal(
-                  2,
-                  brightnessControl ?? const SizedBox.expand(),
-                  cell: (1, 0),
-                ),
-              ),
-              Positioned(
-                left: pitch,
-                top: row,
-                width: column,
-                height: tall,
-                child: reveal(
-                  3,
-                  volumeControl ?? const SizedBox.expand(),
-                  cell: (1, 1),
-                ),
-              ),
-              if (mobileDataTile != null)
-                Positioned(
-                  left: pitch * 2,
-                  top: row,
-                  width: wide,
-                  height: capsule,
-                  child: reveal(4, mobileDataTile!, cell: (1, 2)),
-                ),
-              if (profile case final profile?)
-                Positioned(
-                  left: pitch * 2,
-                  top: row * 2,
-                  width: column,
-                  height: row,
-                  child: reveal(
-                    5,
-                    QuickTile(
-                      icon: _profileIcon(profile),
-                      title: _profileLabel(profile, l10n),
-                      active: profile != PowerProfile.balanced,
-                      onTap: onCycleProfile,
+
+        final itemById = <String, QuickSettingsGridItem>{
+          for (final item in widget.visibleTiles) item.id: item,
+          for (final item in widget.hiddenTiles) item.id: item,
+        };
+        final visibleEntries = [
+          for (final item in widget.visibleTiles)
+            QuickTileGridEntry(id: item.id, span: item.span),
+        ];
+        final visiblePacked = packQuickTileGrid(visibleEntries, geometry);
+
+        if (!widget.editing) {
+          _geometry = null;
+          _placed = const [];
+          if (visiblePacked.tiles.isEmpty) {
+            return const SizedBox.shrink();
+          }
+          return SizedBox(
+            height: visiblePacked.totalHeight,
+            child: Stack(
+              children: [
+                for (final placed in visiblePacked.tiles)
+                  Positioned(
+                    key: ValueKey('qs-tile-${placed.id}'),
+                    left: placed.box.left,
+                    top: placed.box.top,
+                    width: placed.box.width,
+                    height: placed.box.height,
+                    child: reveal(
+                      itemById[placed.id]!.child,
+                      cell: (placed.row, placed.column),
                     ),
-                    cell: (2, 2),
+                  ),
+              ],
+            ),
+          );
+        }
+
+        final hiddenEntries = [
+          for (final item in widget.hiddenTiles)
+            QuickTileGridEntry(id: item.id, span: item.span),
+        ];
+        final hiddenPacked = packQuickTileGrid(hiddenEntries, geometry);
+        final dividerHeight = 36.0 * QuickSettingsGridMetrics.scaleFor(width);
+        final visibleSectionHeight = widget.visibleTiles.isEmpty
+            ? geometry.row
+            : visiblePacked.totalHeight;
+        final dividerY = visibleSectionHeight + dividerHeight / 2;
+        final hiddenTop = visibleSectionHeight + dividerHeight;
+        final hiddenSectionHeight = widget.hiddenTiles.isEmpty
+            ? geometry.row
+            : hiddenPacked.totalHeight;
+        final totalHeight = hiddenTop + hiddenSectionHeight;
+
+        final allPlaced =
+            <({String id, QuickTileSpan span, QuickTileBox box, bool visible})>[
+              for (final placed in visiblePacked.tiles)
+                (
+                  id: placed.id,
+                  span: placed.span,
+                  box: placed.box,
+                  visible: true,
+                ),
+              for (final placed in hiddenPacked.tiles)
+                (
+                  id: placed.id,
+                  span: placed.span,
+                  box: placed.box.translateY(hiddenTop),
+                  visible: false,
+                ),
+            ];
+
+        _geometry = geometry;
+        _dividerHeight = dividerHeight;
+        _visibleEntries = visibleEntries;
+        _hiddenEntries = hiddenEntries;
+        _placed = allPlaced;
+
+        final gridBackdrop = BackdropGroup.of(context)?.backdropKey;
+        if (_dragId != null || animDuration == Duration.zero) {
+          _liftedId = _dragId;
+        }
+        final lifted = allPlaced
+            .where((tile) => tile.id == _liftedId)
+            .firstOrNull;
+        final ordered = [
+          for (final tile in allPlaced)
+            if (tile.id != _liftedId) tile,
+          ?lifted,
+        ];
+
+        return RawGestureDetector(
+          key: _gridKey,
+          behavior: HitTestBehavior.opaque,
+          gestures: <Type, GestureRecognizerFactory>{
+            LongPressGestureRecognizer:
+                GestureRecognizerFactoryWithHandlers<
+                  LongPressGestureRecognizer
+                >(
+                  () => LongPressGestureRecognizer(
+                    duration: _dragHoldDuration,
+                    debugOwner: this,
+                  ),
+                  (recognizer) {
+                    recognizer
+                      ..onLongPressStart = _handleLongPressStart
+                      ..onLongPressMoveUpdate = _handleLongPressMoveUpdate
+                      ..onLongPressEnd = _handleLongPressEnd
+                      ..onLongPressCancel = _handleLongPressCancel;
+                  },
+                ),
+          },
+          child: SizedBox(
+            height: totalHeight,
+            child: Stack(
+              clipBehavior: Clip.none,
+              children: [
+                AnimatedPositioned(
+                  key: const ValueKey('qs-edit-divider'),
+                  duration: animDuration,
+                  curve: Curves.easeOutCubic,
+                  left: 0,
+                  right: 0,
+                  top: dividerY - 0.75,
+                  height: 1.5,
+                  child: IgnorePointer(
+                    child: DecoratedBox(
+                      decoration: BoxDecoration(
+                        color: context.shellColors.panelText.withValues(
+                          alpha: 0.24,
+                        ),
+                        borderRadius: BorderRadius.circular(1),
+                      ),
+                    ),
                   ),
                 ),
-              Positioned(
-                left: pitch * silentColumn,
-                top: row * 2,
-                width: column,
-                height: row,
-                child: reveal(
-                  6,
-                  QuickTile(
-                    icon: Icons.notifications_off_rounded,
-                    title: l10n.quickSettingsSilent,
-                    subtitle: dndReady
-                        ? (dnd ? l10n.commonOn : l10n.quickSettingsNormal)
-                        : l10n.commonLoading,
-                    active: dnd,
-                    enabled: dndReady,
-                    onTap: onToggleDnd,
+                if (lifted case final slot? when _dragId != null)
+                  AnimatedPositioned(
+                    key: const ValueKey('qs-edit-placeholder'),
+                    duration: animDuration,
+                    curve: Curves.easeOutCubic,
+                    left: slot.box.left,
+                    top: slot.box.top,
+                    width: slot.box.width,
+                    height: slot.box.height,
+                    child: IgnorePointer(
+                      child: DecoratedBox(
+                        decoration: BoxDecoration(
+                          color: theme.accent.withValues(alpha: 0.12),
+                          borderRadius: BorderRadius.circular(
+                            theme.scaledRadius(
+                              ShadeReferenceGeometry.cardRadius,
+                            ),
+                          ),
+                          border: Border.all(
+                            color: theme.accent.withValues(alpha: 0.45),
+                            width: 1.5,
+                          ),
+                        ),
+                      ),
+                    ),
                   ),
-                  cell: (2, silentColumn),
-                ),
-              ),
-              if (spare != null)
-                Positioned(
-                  left: pitch * 3,
-                  top: row * 2,
-                  width: column,
-                  height: row,
-                  child: reveal(5, spare, cell: (2, 3)),
-                ),
-              for (final (index, tile) in footer.indexed)
-                Positioned(
-                  left: pitch * footerCells[index].$2,
-                  top: footerTop + row * footerCells[index].$1,
-                  width: tile.wide ? wide : column,
-                  height: tile.wide ? capsule : row,
-                  child: reveal(
-                    7 + index,
-                    tile,
-                    cell: (3 + footerCells[index].$1, footerCells[index].$2),
+                for (final placed in ordered)
+                  AnimatedPositioned(
+                    key: ValueKey('qs-tile-${placed.id}'),
+                    duration: placed.id == _dragId
+                        ? Duration.zero
+                        : animDuration,
+                    curve: Curves.easeOutCubic,
+                    left: placed.id == _dragId
+                        ? _dragPointerLocal.dx - _dragGrabOffset.dx
+                        : placed.box.left,
+                    top: placed.id == _dragId
+                        ? _dragPointerLocal.dy - _dragGrabOffset.dy
+                        : placed.box.top,
+                    width: placed.id == _dragId
+                        ? _dragSize.width
+                        : placed.box.width,
+                    height: placed.id == _dragId
+                        ? _dragSize.height
+                        : placed.box.height,
+                    child: IgnorePointer(
+                      child: AnimatedScale(
+                        scale: placed.id == _dragId ? 1.05 : 1.0,
+                        duration: animDuration,
+                        curve: Curves.easeOutCubic,
+                        onEnd: () {
+                          if (_dragId == null && placed.id == _liftedId) {
+                            setState(() => _liftedId = null);
+                          }
+                        },
+                        child: AnimatedOpacity(
+                          opacity: placed.id == _dragId
+                              ? 0.96
+                              : placed.visible
+                              ? 1.0
+                              : 0.52,
+                          duration: animDuration,
+                          child: BackdropGroup(
+                            backdropKey: placed.id == _liftedId
+                                ? _liftedBackdrop
+                                : gridBackdrop,
+                            child: itemById[placed.id]!.child,
+                          ),
+                        ),
+                      ),
+                    ),
                   ),
-                ),
-            ],
+              ],
+            ),
           ),
         );
       },
@@ -302,11 +539,15 @@ class QuickTile extends StatefulWidget {
     required this.title,
     required this.active,
     required this.onTap,
+    this.onLongPress,
     this.subtitle,
     this.wide = false,
     this.enabled = true,
     this.busy = false,
     this.onDetails,
+    this.detailsExpanded,
+    this.isAction = false,
+    this.semanticLabel,
   });
 
   final IconData icon;
@@ -314,10 +555,14 @@ class QuickTile extends StatefulWidget {
   final String? subtitle;
   final bool active;
   final VoidCallback onTap;
+  final VoidCallback? onLongPress;
   final bool wide;
   final bool enabled;
   final bool busy;
   final VoidCallback? onDetails;
+  final bool? detailsExpanded;
+  final bool isAction;
+  final String? semanticLabel;
 
   @override
   State<QuickTile> createState() => _QuickTileState();
@@ -393,16 +638,21 @@ class _QuickTileState extends State<QuickTile>
       foreground: accent.onPrimary,
       secondary: accent.onPrimary.withValues(alpha: 0.78),
     );
-    final radius = theme.scaledRadius(20);
+    final radius = theme.scaledRadius(ShadeReferenceGeometry.cardRadius);
 
     return Semantics(
       button: true,
       explicitChildNodes: widget.onDetails != null,
-      enabled: widget.enabled,
-      toggled: widget.active,
-      label: widget.subtitle == null
-          ? widget.title
-          : context.l10n.commonTitleAndSubtitle(widget.title, widget.subtitle!),
+      enabled: widget.enabled || widget.onLongPress != null,
+      toggled: widget.isAction ? null : widget.active,
+      label:
+          widget.semanticLabel ??
+          (widget.subtitle == null
+              ? widget.title
+              : context.l10n.commonTitleAndSubtitle(
+                  widget.title,
+                  widget.subtitle!,
+                )),
       child: FocusableActionDetector(
         enabled: widget.enabled,
         mouseCursor: widget.enabled
@@ -427,6 +677,9 @@ class _QuickTileState extends State<QuickTile>
           behavior: HitTestBehavior.opaque,
           onTapUp: widget.enabled ? _noteTap : null,
           onTap: widget.enabled ? widget.onTap : null,
+          // A locked SIM or a busy radio can still open its Settings page.
+          onLongPress: widget.onLongPress,
+          onSecondaryTap: widget.onLongPress,
           // A tile repaints every frame its liquid moves. On its own layer
           // the other tiles keep their recorded pictures, and the engine
           // reuses what it rendered for them.
@@ -441,15 +694,15 @@ class _QuickTileState extends State<QuickTile>
   }
 
   Widget _buildWide(_TileInk off, _TileInk on, double radius) {
-    final visualScale = ShadeReferenceGeometry.inverseScaleOf(context);
+    final visualScale = ShadeReferenceGeometry.tileIconScaleOf(context);
     return _animatedSurface(
       radius: radius,
       content: (ink) => Padding(
-        padding: const EdgeInsets.fromLTRB(10, 0, 6, 0),
+        padding: const EdgeInsets.fromLTRB(8, 0, 6, 0),
         child: Row(
           children: [
             SizedBox.square(
-              dimension: 42,
+              dimension: 38,
               child: Center(
                 child: widget.busy
                     ? SizedBox.square(
@@ -466,7 +719,7 @@ class _QuickTileState extends State<QuickTile>
                       ),
               ),
             ),
-            const SizedBox(width: 4),
+            const SizedBox(width: 2),
             Expanded(
               child: Column(
                 mainAxisAlignment: MainAxisAlignment.center,
@@ -478,7 +731,7 @@ class _QuickTileState extends State<QuickTile>
                     overflow: TextOverflow.ellipsis,
                     style: TextStyle(
                       color: ink.foreground,
-                      fontSize: 14,
+                      fontSize: 18,
                       height: 1.08,
                       fontWeight: FontWeight.w600,
                       decoration: TextDecoration.none,
@@ -492,7 +745,7 @@ class _QuickTileState extends State<QuickTile>
                       overflow: TextOverflow.ellipsis,
                       style: TextStyle(
                         color: ink.secondary,
-                        fontSize: 10.5,
+                        fontSize: 14,
                         height: 1,
                         decoration: TextDecoration.none,
                       ),
@@ -505,6 +758,7 @@ class _QuickTileState extends State<QuickTile>
               _TileDetailsButton(
                 label: context.l10n.quickSettingsOpenDetails(widget.title),
                 foreground: ink.foreground,
+                expanded: widget.detailsExpanded,
                 onPressed: widget.onDetails!,
               ),
           ],
@@ -516,89 +770,22 @@ class _QuickTileState extends State<QuickTile>
   }
 
   Widget _buildSmall(_TileInk off, _TileInk on, double radius) {
-    final visualScale = ShadeReferenceGeometry.inverseScaleOf(context);
-    return LayoutBuilder(
-      builder: (context, constraints) {
-        // Fill the column so the tile's edges line up with the capsules and
-        // sliders around it. A row shorter than the reference scales down;
-        // a taller one makes the tile taller above its label.
-        const row = QuickSettingsGridMetrics.row;
-        final fit = constraints.hasBoundedHeight
-            ? math.min(1.0, constraints.maxHeight / row)
-            : 1.0;
-        final height = constraints.hasBoundedHeight
-            ? math.max(row, constraints.maxHeight)
-            : row;
-        final width = constraints.hasBoundedWidth
-            ? constraints.maxWidth / fit
-            : QuickSettingsGridMetrics.capsule;
-        return FittedBox(
-          fit: BoxFit.scaleDown,
-          alignment: Alignment.topCenter,
-          child: SizedBox(
-            width: width,
-            height: height,
-            child: _buildSmallContent(
-              off,
-              on,
-              radius,
-              visualScale,
-              height - (row - QuickSettingsGridMetrics.capsule),
-            ),
-          ),
-        );
-      },
-    );
-  }
-
-  Widget _buildSmallContent(
-    _TileInk off,
-    _TileInk on,
-    double radius,
-    double visualScale,
-    double capsule,
-  ) {
-    return Column(
-      children: [
-        SizedBox(
-          height: capsule,
-          width: double.infinity,
-          child: _animatedSurface(
-            radius: radius,
-            off: off,
-            on: on,
-            content: (ink) => Center(
-              child: widget.busy
-                  ? SizedBox.square(
-                      dimension: 22 * visualScale,
-                      child: CircularProgressIndicator(
-                        strokeWidth: 2 * visualScale,
-                        color: ink.foreground,
-                      ),
-                    )
-                  : Icon(
-                      widget.icon,
-                      color: ink.foreground,
-                      size: 30 * visualScale,
-                    ),
-            ),
-          ),
-        ),
-        const SizedBox(height: 4),
-        Text(
-          widget.title,
-          maxLines: 1,
-          overflow: TextOverflow.ellipsis,
-          style: TextStyle(
-            color: context.shellColors.panelText,
-            fontSize: 10,
-            height: 1,
-            fontWeight: FontWeight.w500,
-            letterSpacing: 0,
-            decoration: TextDecoration.none,
-          ),
-        ),
-      ],
+    final visualScale = ShadeReferenceGeometry.tileIconScaleOf(context);
+    return _animatedSurface(
+      radius: radius,
+      off: off,
+      on: on,
+      content: (ink) => Center(
+        child: widget.busy
+            ? SizedBox.square(
+                dimension: 22 * visualScale,
+                child: CircularProgressIndicator(
+                  strokeWidth: 2 * visualScale,
+                  color: ink.foreground,
+                ),
+              )
+            : Icon(widget.icon, color: ink.foreground, size: 30 * visualScale),
+      ),
     );
   }
 
@@ -614,8 +801,11 @@ class _QuickTileState extends State<QuickTile>
     final theme = ShellTheme.of(context);
     final accent = theme.accentPalette;
     final glass = theme.transparencyMode == ShellTransparencyMode.glass;
+    final inDialog = QuickTileDialogGrid.maybeOf(context) != null;
     final colors = _TileSurfaceColors(
-      off: theme.cardColor(context.shellColors.tileOff),
+      off: inDialog
+          ? context.shellColors.panelText.withValues(alpha: 0.12)
+          : theme.cardColor(context.shellColors.tileOff),
       on: accent.primary,
       offBorder: _focused
           ? accent.primary
@@ -658,7 +848,11 @@ class _QuickTileState extends State<QuickTile>
         // tile sloshing below its brim does not pay for a blur.
         return ShellBackdropBlur(
           grouped: BackdropGroup.of(context) != null,
-          blur: !widget.active && glass && theme.effectivePanelOpacity < 1,
+          blur:
+              !inDialog &&
+              !widget.active &&
+              glass &&
+              theme.effectivePanelOpacity < 1,
           borderRadius: BorderRadius.circular(radius),
           // The painter rounds the tile itself.
           clipUnfiltered: false,
@@ -991,6 +1185,7 @@ class _TileSurfacePainter extends CustomPainter {
 
 class _TileDetailsButton extends StatefulWidget {
   const _TileDetailsButton({
+    required this.expanded,
     required this.label,
     required this.foreground,
     required this.onPressed,
@@ -999,6 +1194,7 @@ class _TileDetailsButton extends StatefulWidget {
   final String label;
   final Color foreground;
   final VoidCallback onPressed;
+  final bool? expanded;
 
   @override
   State<_TileDetailsButton> createState() => _TileDetailsButtonState();
@@ -1013,6 +1209,7 @@ class _TileDetailsButtonState extends State<_TileDetailsButton> {
     return Semantics(
       button: true,
       label: widget.label,
+      expanded: widget.expanded,
       child: FocusableActionDetector(
         mouseCursor: SystemMouseCursors.click,
         onShowFocusHighlight: (focused) => setState(() => _focused = focused),
@@ -1042,10 +1239,14 @@ class _TileDetailsButtonState extends State<_TileDetailsButton> {
               border: _focused ? Border.all(color: accent) : null,
             ),
             child: SizedBox.square(
-              dimension: 24,
+              dimension: widget.expanded == null ? 24 : 44,
               child: Icon(
-                Icons.chevron_right_rounded,
-                size: 17 * ShadeReferenceGeometry.inverseScaleOf(context),
+                switch (widget.expanded) {
+                  null => Icons.chevron_right_rounded,
+                  true => Icons.expand_less_rounded,
+                  false => Icons.expand_more_rounded,
+                },
+                size: 17 * ShadeReferenceGeometry.tileIconScaleOf(context),
                 color: widget.foreground,
               ),
             ),
@@ -1058,43 +1259,195 @@ class _TileDetailsButtonState extends State<_TileDetailsButton> {
 
 /// Compact shade actions. Application-count prose belongs in the overview,
 /// not in quick settings.
-class ShadeActions extends StatelessWidget {
+class ShadeActions extends StatefulWidget {
   const ShadeActions({
     super.key,
     required this.onOpenSettings,
+    required this.onEdit,
+    required this.onSave,
     required this.onOpenPower,
+    this.editing = false,
   });
 
   final VoidCallback onOpenSettings;
+  final VoidCallback onEdit;
+  final VoidCallback onSave;
   final VoidCallback onOpenPower;
+  final bool editing;
+
+  @override
+  State<ShadeActions> createState() => _ShadeActionsState();
+}
+
+class _ShadeActionsState extends State<ShadeActions>
+    with SingleTickerProviderStateMixin {
+  static const Duration _transitionDuration = Duration(milliseconds: 340);
+  static const double _exitScale = 0.72;
+
+  late final AnimationController _controller = AnimationController(
+    vsync: this,
+    duration: _transitionDuration,
+    value: widget.editing ? 1.0 : 0.0,
+  );
+
+  @override
+  void didUpdateWidget(covariant ShadeActions oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.editing != widget.editing) {
+      if (MediaQuery.disableAnimationsOf(context)) {
+        _controller.value = widget.editing ? 1.0 : 0.0;
+      } else if (widget.editing) {
+        _controller.forward();
+      } else {
+        _controller.reverse();
+      }
+    }
+  }
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  /// Shapes a button's opacity and scale for [raw] in `0..1` (0 hidden, 1 shown).
+  (double opacity, double scale) _shape(double raw, {required bool entering}) {
+    if (raw <= 0.0) return (0.0, _exitScale);
+    if (raw >= 1.0) return (1.0, 1.0);
+    if (entering) {
+      final opacity = Curves.easeOutCubic.transform(raw);
+      final scale =
+          _exitScale + (1.0 - _exitScale) * Curves.easeOutBack.transform(raw);
+      return (opacity, scale);
+    }
+    final exit = Curves.easeInCubic.transform(1.0 - raw);
+    return (1.0 - exit, 1.0 - (1.0 - _exitScale) * exit);
+  }
+
+  Widget _animatedButton({
+    required double raw,
+    required bool entering,
+    required bool interactive,
+    required Widget child,
+  }) {
+    if (raw <= 0.0) {
+      return const SizedBox.square(dimension: 36);
+    }
+    final (opacity, scale) = _shape(raw, entering: entering);
+    Widget built = child;
+    if (scale != 1.0) {
+      built = Transform.scale(scale: scale, child: built);
+    }
+    if (opacity < 1.0) {
+      built = Opacity(opacity: opacity.clamp(0.0, 1.0), child: built);
+    }
+    if (!interactive) {
+      built = IgnorePointer(child: ExcludeSemantics(child: built));
+    }
+    return built;
+  }
 
   @override
   Widget build(BuildContext context) {
-    return Row(
-      mainAxisSize: MainAxisSize.min,
-      mainAxisAlignment: MainAxisAlignment.end,
-      children: [
-        _RoundButton(
-          label: context.l10n.settingsShortcutActionOpenSettings,
-          icon: Icons.settings_rounded,
-          onPressed: onOpenSettings,
-        ),
-        const SizedBox(width: 12),
-        _RoundButton(
-          label: context.l10n.desktopOpenPowerControls,
-          icon: Icons.power_settings_new_rounded,
-          onPressed: onOpenPower,
-        ),
-      ],
+    final l10n = context.l10n;
+    final settingsButton = _RoundButton(
+      label: l10n.settingsShortcutActionOpenSettings,
+      icon: Icons.settings_rounded,
+      onPressed: widget.onOpenSettings,
+    );
+    final editButton = _RoundButton(
+      label: l10n.settingsShortcutInputCategoryEditing,
+      icon: Icons.edit_rounded,
+      onPressed: widget.onEdit,
+    );
+    final powerButton = _RoundButton(
+      label: l10n.desktopOpenPowerControls,
+      icon: Icons.power_settings_new_rounded,
+      onPressed: widget.onOpenPower,
+    );
+    final saveButton = _RoundButton(
+      label: l10n.lockEditorDone,
+      icon: Icons.check_rounded,
+      primary: true,
+      onPressed: widget.onSave,
+    );
+
+    return AnimatedBuilder(
+      animation: _controller,
+      builder: (context, _) {
+        final t = _controller.value;
+        final toEdit =
+            _controller.status == AnimationStatus.forward ||
+            _controller.status == AnimationStatus.completed;
+        // Normal buttons cascade out over 0.00..0.44; the save button blooms
+        // in after they are gone over 0.52..1.00 (and symmetrically on exit).
+        final settingsRaw = (1.0 - t / 0.34).clamp(0.0, 1.0);
+        final editRaw = (1.0 - (t - 0.05) / 0.34).clamp(0.0, 1.0);
+        final powerRaw = (1.0 - (t - 0.10) / 0.34).clamp(0.0, 1.0);
+        final saveRaw = ((t - 0.52) / 0.48).clamp(0.0, 1.0);
+
+        final normalInteractive = !widget.editing && t < 0.05;
+        final saveInteractive = widget.editing && t > 0.95;
+
+        return SizedBox(
+          width: 36 * 3 + 12 * 2,
+          height: 36,
+          child: Stack(
+            alignment: AlignmentDirectional.centerEnd,
+            clipBehavior: Clip.none,
+            children: [
+              Row(
+                mainAxisSize: MainAxisSize.min,
+                mainAxisAlignment: MainAxisAlignment.end,
+                children: [
+                  _animatedButton(
+                    raw: settingsRaw,
+                    entering: !toEdit,
+                    interactive: normalInteractive,
+                    child: settingsButton,
+                  ),
+                  const SizedBox(width: 12),
+                  _animatedButton(
+                    raw: editRaw,
+                    entering: !toEdit,
+                    interactive: normalInteractive,
+                    child: editButton,
+                  ),
+                  const SizedBox(width: 12),
+                  _animatedButton(
+                    raw: powerRaw,
+                    entering: !toEdit,
+                    interactive: normalInteractive,
+                    child: powerButton,
+                  ),
+                ],
+              ),
+              if (saveRaw > 0.0)
+                _animatedButton(
+                  raw: saveRaw,
+                  entering: toEdit,
+                  interactive: saveInteractive,
+                  child: saveButton,
+                ),
+            ],
+          ),
+        );
+      },
     );
   }
 }
 
 class _RoundButton extends StatefulWidget {
-  const _RoundButton({required this.label, required this.icon, this.onPressed});
+  const _RoundButton({
+    required this.label,
+    required this.icon,
+    this.primary = false,
+    this.onPressed,
+  });
 
   final String label;
   final IconData icon;
+  final bool primary;
   final VoidCallback? onPressed;
 
   @override
@@ -1108,15 +1461,18 @@ class _RoundButtonState extends State<_RoundButton> {
   Widget build(BuildContext context) {
     final enabled = widget.onPressed != null;
     final theme = ShellTheme.of(context);
-    final accent = theme.accent;
+    final accent = theme.accentPalette;
     final radius = theme.borderRadius(18);
     final surface = DecoratedBox(
       decoration: BoxDecoration(
-        color: theme.cardColor(context.shellColors.chip),
+        color: widget.primary
+            ? accent.primary
+            : theme.cardColor(context.shellColors.chip),
         borderRadius: radius,
         border: _focused
-            ? Border.all(color: accent)
-            : theme.transparencyMode == ShellTransparencyMode.glass
+            ? Border.all(color: accent.primary)
+            : widget.primary ||
+                  theme.transparencyMode == ShellTransparencyMode.glass
             ? null
             : Border.all(color: context.shellColors.hairlineSoft),
       ),
@@ -1125,7 +1481,9 @@ class _RoundButtonState extends State<_RoundButton> {
         height: 36,
         child: Icon(
           widget.icon,
-          color: context.shellColors.panelText,
+          color: widget.primary
+              ? accent.onPrimary
+              : context.shellColors.panelText,
           size: 20 * ShadeReferenceGeometry.inverseScaleOf(context),
         ),
       ),
@@ -1158,6 +1516,7 @@ class _RoundButtonState extends State<_RoundButton> {
           child: ShellBackdropBlur(
             grouped: BackdropGroup.of(context) != null,
             blur:
+                !widget.primary &&
                 theme.transparencyMode == ShellTransparencyMode.glass &&
                 theme.effectivePanelOpacity < 1,
             borderRadius: radius,
@@ -1170,13 +1529,13 @@ class _RoundButtonState extends State<_RoundButton> {
   }
 }
 
-IconData _profileIcon(String profile) => switch (profile) {
+IconData quickSettingsProfileIcon(String profile) => switch (profile) {
   PowerProfile.powerSave => Icons.energy_savings_leaf_rounded,
   PowerProfile.performance => Icons.speed_rounded,
   _ => Icons.balance_rounded,
 };
 
-String _profileLabel(String profile, AppLocalizations l10n) =>
+String quickSettingsProfileLabel(String profile, AppLocalizations l10n) =>
     switch (profile) {
       PowerProfile.powerSave => l10n.quickSettingsBatterySaver,
       PowerProfile.performance => l10n.quickSettingsHighPerformance,

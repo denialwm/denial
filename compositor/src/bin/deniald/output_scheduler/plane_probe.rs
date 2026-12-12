@@ -97,6 +97,11 @@ impl PlaneProbe {
         Self::default()
     }
 
+    /// The next check tries the view's arrangement again.
+    pub(super) fn probe_again(&mut self) {
+        self.seen = 0;
+    }
+
     pub(super) fn is_disabled(&self) -> bool {
         self.disabled
     }

@@ -100,6 +100,14 @@ impl FlutterRuntime {
             }
             return Ok(());
         }
+        if message.channel == crate::fcitx_keyboard::CONTROL_CHANNEL {
+            let result = crate::fcitx_keyboard::handle_shell_packet(&message.data);
+            self.host().respond(&mut message, &[])?;
+            if let Err(error) = result {
+                warn!(%error, "rejected an input method panel packet");
+            }
+            return Ok(());
+        }
         if message.channel.as_bytes() == text_input::CHANNEL.to_bytes() {
             let host = self
                 .host
@@ -204,6 +212,19 @@ impl FlutterRuntime {
                 ),
                 Err(error) => warn!(%error, "rejected Denial brightness request from Flutter"),
             }
+        } else if message.channel.as_bytes() == FLASHLIGHT_CHANNEL.to_bytes() {
+            match crate::system_controls::decode_flashlight_request(&message.data) {
+                Ok(request)
+                    if self.pending_flashlight_requests.len() < MAX_PENDING_FLASHLIGHT_REQUESTS =>
+                {
+                    self.pending_flashlight_requests.push_back(request);
+                }
+                Ok(_) => warn!(
+                    limit = MAX_PENDING_FLASHLIGHT_REQUESTS,
+                    "dropped excess Denial flashlight request from Flutter"
+                ),
+                Err(error) => warn!(%error, "rejected Denial flashlight request from Flutter"),
+            }
         } else if message.channel.as_bytes() == SOFTWARE_DIMMING_CHANNEL.to_bytes() {
             match crate::gamma_control::decode_software_dimming_request(&message.data) {
                 Ok(request)
@@ -249,6 +270,8 @@ impl FlutterRuntime {
         } else if message.channel.as_bytes() == ambient_display::CHANNEL.to_bytes() {
             if ambient_display::decode_ready(&message.data) {
                 self.pending_ambient_display_ready = true;
+            } else if ambient_display::decode_redraw(&message.data) {
+                self.pending_ambient_display_redraw = true;
             } else {
                 warn!("rejected malformed always-on display message from Flutter");
             }

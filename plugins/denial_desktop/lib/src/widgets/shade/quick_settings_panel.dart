@@ -1,5 +1,6 @@
 import 'package:denial_desktop/src/state/reference_shell_controller.dart';
 
+import 'dart:async';
 import 'dart:math' as math;
 
 import 'package:denial_flutter_sdk/popups.dart';
@@ -15,6 +16,8 @@ import 'package:denial_flutter_sdk/settings.dart';
 import 'package:denial_flutter_sdk/state.dart';
 
 import '../../features/default_shell/panel_composition.dart';
+import '../../state/mobile_quick_tile_edit.dart';
+import '../../state/mobile_quick_tile_layout.dart';
 import '../../state/phone_triggers.dart';
 import '../../state/quick_settings.dart';
 import '../../state/reference_shell_presentation.dart';
@@ -32,6 +35,7 @@ import 'package:denial_flutter_sdk/glass_configuration.dart'
 import 'package:denial_flutter_sdk/shell_theme.dart';
 import 'package:denial_flutter_sdk/tokens.dart';
 
+import '../../color_tuning/desktop_saturation.dart';
 import '../../desktop/settings_application.dart';
 import '../connectivity/bluetooth_detail_surface.dart';
 import '../connectivity/wifi_detail_surface.dart';
@@ -43,7 +47,9 @@ import 'package:denial_flutter_sdk/effects.dart';
 
 import '../liquid/water_reveal.dart';
 import '../mobile_ui_metrics.dart';
+import 'flashlight_detail_surface.dart';
 import 'liquid_range_bar.dart';
+import 'quick_settings_media_tile.dart';
 import 'quick_settings_tiles.dart';
 
 import 'mobile_notification_history.dart';
@@ -56,9 +62,6 @@ import '../../state/phone_desk.dart';
 
 enum ShadePage { notifications, quickSettings }
 
-/// A landscape shade's columns and tiles against a phone's.
-const double _landscapeShadeGrowth = 1.5;
-
 /// The scene's backdrop frosted once, when the translucent shade can show it
 /// in place of live material.
 WindowBackdropCache? _frostedShadeBackdrop(BuildContext context) =>
@@ -68,13 +71,6 @@ WindowBackdropCache? _frostedShadeBackdrop(BuildContext context) =>
 
 final _blurFraction = Animatable<double>.fromCallback(
   ColorOsShadeMotion.blurFraction,
-);
-
-EdgeInsets _divideInsets(EdgeInsets insets, double divisor) => EdgeInsets.only(
-  left: insets.left / divisor,
-  top: insets.top / divisor,
-  right: insets.right / divisor,
-  bottom: insets.bottom / divisor,
 );
 
 /// ColorOS-style split notification and control-center shade. [progress] is
@@ -112,10 +108,24 @@ class QuickSettingsShade extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
+    ref.listen<bool>(
+      referenceShellProvider.select(
+        (state) =>
+            !state.quickSettingsVisible && !state.quickSettingsDragActive,
+      ),
+      (_, isClosed) {
+        if (isClosed) {
+          ref.read(mobileQuickTileEditProvider.notifier).cancel();
+        }
+      },
+    );
     final isLive = live ?? (active || !closed);
     if (!isLive) {
       return const SizedBox.shrink();
     }
+    final editing = ref.watch(
+      mobileQuickTileEditProvider.select((state) => state.editing),
+    );
     final controller = ref.read(referenceShellProvider.notifier);
     final sheet = this.sheet;
     final contents = sheet ?? progress;
@@ -138,6 +148,7 @@ class QuickSettingsShade extends ConsumerWidget {
                   children: [
                     ShadeDismissGesture(
                       progress: progress,
+                      enabled: !editing,
                       child: const SizedBox.expand(),
                     ),
                     _FullScreenShade(
@@ -149,13 +160,25 @@ class QuickSettingsShade extends ConsumerWidget {
                       // above keeps its sliding glyphs out of the tiles'
                       // BackdropGroup frost hash during shade motion.
                       headerAboveChild: page == ShadePage.quickSettings,
-                      header: ShadeHeaderStatusLayer(progress: contents),
+                      // These siblings swap paint order when a swipe settles.
+                      // Keep the pager, its entrance animations and covers.
+                      header: ShadeHeaderStatusLayer(
+                        key: const ValueKey('shade-header'),
+                        progress: contents,
+                      ),
                       child: Focus(
+                        key: const ValueKey('shade-pages'),
                         autofocus: active,
                         canRequestFocus: active,
                         onKeyEvent: (_, event) {
                           if (event is KeyDownEvent &&
                               event.logicalKey == LogicalKeyboardKey.escape) {
+                            if (ref.read(mobileQuickTileEditProvider).editing) {
+                              ref
+                                  .read(mobileQuickTileEditProvider.notifier)
+                                  .cancel();
+                              return KeyEventResult.handled;
+                            }
                             controller.closeQuickSettings();
                             return KeyEventResult.handled;
                           }
@@ -164,7 +187,7 @@ class QuickSettingsShade extends ConsumerWidget {
                         child: GestureDetector(
                           behavior: HitTestBehavior.opaque,
                           onTap: () {},
-                          child: _ColorOsReferenceViewport(
+                          child: ShadeReferenceViewport(
                             child: ColorOsShadeContentTranslation(
                               progress: contents,
                               // Sibling tiles and sliders sit above the shade's
@@ -175,6 +198,7 @@ class QuickSettingsShade extends ConsumerWidget {
                                   progress: contents,
                                   closed: closed,
                                   active: active,
+                                  editing: editing,
                                   page: page,
                                   onPageChanged: onPageChanged,
                                 ),
@@ -480,6 +504,7 @@ class _ShadeChrome extends StatelessWidget {
     required this.progress,
     required this.closed,
     required this.active,
+    required this.editing,
     required this.page,
     required this.onPageChanged,
   });
@@ -487,6 +512,7 @@ class _ShadeChrome extends StatelessWidget {
   final Animation<double> progress;
   final bool closed;
   final bool active;
+  final bool editing;
   final ShadePage page;
   final ValueChanged<ShadePage>? onPageChanged;
 
@@ -505,6 +531,7 @@ class _ShadeChrome extends StatelessWidget {
             progress: progress,
             closed: closed,
             active: active,
+            editing: editing,
             page: page,
             onPageChanged: onPageChanged,
           ),
@@ -519,6 +546,7 @@ class _ShadePager extends StatefulWidget {
     required this.progress,
     required this.closed,
     required this.active,
+    required this.editing,
     required this.page,
     required this.onPageChanged,
   });
@@ -526,6 +554,7 @@ class _ShadePager extends StatefulWidget {
   final Animation<double> progress;
   final bool closed;
   final bool active;
+  final bool editing;
   final ShadePage page;
   final ValueChanged<ShadePage>? onPageChanged;
 
@@ -612,7 +641,7 @@ class _ShadePagerState extends State<_ShadePager>
       : (index == 0 ? ShadePage.quickSettings : ShadePage.notifications);
 
   void _startHorizontalDrag(DragStartDetails _) {
-    if (widget.progress.value < 0.98) return;
+    if (widget.editing || widget.progress.value < 0.98) return;
     // A finger that lands while the pages settle catches them where they
     // are; the page they were heading for changes only when one settles.
     _settle.stop();
@@ -679,11 +708,12 @@ class _ShadePagerState extends State<_ShadePager>
   /// and the controls at the end, each one and a half phones wide.
   Widget _buildSideBySide(double width) {
     final column = math.min(
-      colorOsReferenceShortSide * _landscapeShadeGrowth,
+      colorOsReferenceShortSide * ShadeReferenceGeometry.landscapeGrowth,
       width / 2,
     );
     return ShadeDismissGesture(
       progress: widget.progress,
+      enabled: !widget.editing,
       child: Stack(
         fit: StackFit.expand,
         children: [
@@ -804,66 +834,55 @@ class _ShadePagerState extends State<_ShadePager>
   }
 }
 
-class _ColorOsReferenceViewport extends StatelessWidget {
-  const _ColorOsReferenceViewport({required this.child});
-
-  final Widget child;
-
-  @override
-  Widget build(BuildContext context) {
-    return LayoutBuilder(
-      builder: (context, constraints) {
-        final viewport = Size(constraints.maxWidth, constraints.maxHeight);
-        final scale = colorOsShadeScaleForViewport(viewport);
-        final referenceSize = Size(
-          viewport.width / scale,
-          viewport.height / scale,
-        );
-        final media = MediaQuery.of(context);
-        final referenceMedia = media.copyWith(
-          size: referenceSize,
-          devicePixelRatio: media.devicePixelRatio * scale,
-          textScaler: TextScaler.linear(media.textScaler.scale(1) / scale),
-          padding: _divideInsets(media.padding, scale),
-          viewPadding: _divideInsets(media.viewPadding, scale),
-          viewInsets: _divideInsets(media.viewInsets, scale),
-          systemGestureInsets: _divideInsets(media.systemGestureInsets, scale),
-        );
-        return ClipRect(
-          child: Align(
-            alignment: Alignment.topLeft,
-            child: Transform.scale(
-              scale: scale,
-              alignment: Alignment.topLeft,
-              child: SizedBox.fromSize(
-                size: referenceSize,
-                child: MediaQuery(
-                  data: referenceMedia,
-                  child: ShadeReferenceGeometry(scale: scale, child: child),
-                ),
-              ),
-            ),
-          ),
-        );
-      },
-    );
-  }
-}
-
-class _ControlCenterPage extends StatelessWidget {
+class _ControlCenterPage extends ConsumerStatefulWidget {
   const _ControlCenterPage({required this.progress, this.active = true});
 
   final Animation<double> progress;
   final bool active;
 
   @override
+  ConsumerState<_ControlCenterPage> createState() => _ControlCenterPageState();
+}
+
+class _ControlCenterPageState extends ConsumerState<_ControlCenterPage> {
+  final ScrollController _scrollController = ScrollController();
+  List<String> _editAvailableIds = const <String>[];
+  Set<String> _registeredIds = MobileQuickTileIds.all;
+
+  @override
+  void dispose() {
+    _scrollController.dispose();
+    super.dispose();
+  }
+
+  void _handleStartEdit() {
+    final saved = ref.read(mobileQuickTileSavedLayoutProvider);
+    final resolved = MobileQuickTileLayout.resolve(
+      saved: saved,
+      availableIds: _editAvailableIds,
+      defaultHiddenIds: MobileQuickTileIds.defaultHidden,
+    );
+    ref.read(mobileQuickTileEditProvider.notifier).begin(resolved);
+  }
+
+  void _handleSaveEdit() {
+    ref
+        .read(mobileQuickTileEditProvider.notifier)
+        .save(availableIds: _editAvailableIds, registeredIds: _registeredIds);
+  }
+
+  @override
   Widget build(BuildContext context) {
-    if (!active) {
+    if (!widget.active) {
       return const SizedBox.shrink();
     }
+    final editing = ref.watch(
+      mobileQuickTileEditProvider.select((state) => state.editing),
+    );
     final padding = MediaQuery.paddingOf(context);
     return ShadeDismissGesture(
-      progress: progress,
+      progress: widget.progress,
+      enabled: !editing,
       child: Padding(
         padding: EdgeInsets.fromLTRB(padding.left, 0, padding.right, 0),
         child: Column(
@@ -880,10 +899,16 @@ class _ControlCenterPage extends StatelessWidget {
                   // Water, like the tiles: it follows the shade and is
                   // gone before the shade is.
                   child: WaterReveal(
-                    progress: LiquidRevealProgress.maybeOf(context) ?? progress,
+                    progress:
+                        LiquidRevealProgress.maybeOf(context) ??
+                        widget.progress,
                     start: 0.4,
                     span: 0.3,
-                    child: const _ShadeHeaderActions(),
+                    child: _ShadeHeaderActions(
+                      editing: editing,
+                      onEdit: _handleStartEdit,
+                      onSave: _handleSaveEdit,
+                    ),
                   ),
                 ),
               ),
@@ -891,12 +916,18 @@ class _ControlCenterPage extends StatelessWidget {
             const SizedBox(height: 16),
             Expanded(
               child: SingleChildScrollView(
+                controller: _scrollController,
                 primary: false,
                 padding: const EdgeInsets.fromLTRB(28, 0, 28, 24),
                 child: RepaintBoundary(
                   child: _QuickSettingsTilesSection(
-                    progress: progress,
-                    active: active,
+                    progress: widget.progress,
+                    active: widget.active,
+                    scrollController: _scrollController,
+                    onTilesCataloged: (editAvailableIds, registeredIds) {
+                      _editAvailableIds = editAvailableIds;
+                      _registeredIds = registeredIds;
+                    },
                   ),
                 ),
               ),
@@ -975,16 +1006,24 @@ class _QuickSettingsTilesSection extends ConsumerWidget {
   const _QuickSettingsTilesSection({
     required this.progress,
     this.active = true,
+    required this.scrollController,
+    required this.onTilesCataloged,
   });
 
   final Animation<double> progress;
   final bool active;
+  final ScrollController scrollController;
+  final void Function(List<String> editAvailableIds, Set<String> registeredIds)
+  onTilesCataloged;
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     if (!active) {
       return const SizedBox.shrink();
     }
+    final editState = ref.watch(mobileQuickTileEditProvider);
+    final editing = editState.editing;
+    final savedLayout = ref.watch(mobileQuickTileSavedLayoutProvider);
     final profile = ref.watch(
       quickSettingsProvider.select((state) => state.profile),
     );
@@ -1055,6 +1094,8 @@ class _QuickSettingsTilesSection extends ConsumerWidget {
         !bluetooth.powerChanging;
     final rotationLock = ref.watch(rotationLockProvider);
     final recording = ref.watch(screenRecordingProvider);
+    final flashlight = ref.watch(flashlightProvider);
+    final airplaneMode = ref.watch(airplaneModeProvider);
     final presentation = ref.watch(referenceShellPresentationProvider);
     final singleOutput =
         (ref
@@ -1063,12 +1104,10 @@ class _QuickSettingsTilesSection extends ConsumerWidget {
                 .length ??
             0) <=
         1;
+    final triggersSupported = ref.watch(phoneTriggersAvailableProvider);
     // The shoulder triggers touch in the app in front: its spots are
     // placed over it.
-    final (
-      triggerAppId,
-      triggerAppTitle,
-    ) = ref.watch(phoneTriggersAvailableProvider)
+    final (triggerAppId, triggerAppTitle) = triggersSupported
         ? ref.watch(
             referenceShellProvider.select(
               (state) => (
@@ -1078,117 +1117,354 @@ class _QuickSettingsTilesSection extends ConsumerWidget {
             ),
           )
         : (null, null);
-    final footerTiles = [
-      if (rotationLock.supported)
-        QuickTile(
-          icon: rotationLock.locked
-              ? Icons.screen_lock_rotation_rounded
-              : Icons.screen_rotation_rounded,
-          title: l10n.quickSettingsAutoRotate,
-          subtitle: rotationLock.error != null
-              ? l10n.commonError
-              : (rotationLock.locked ? l10n.commonOff : l10n.commonOn),
-          active: !rotationLock.locked,
-          enabled: !rotationLock.busy,
-          busy: rotationLock.busy,
-          onTap: () => ref.read(rotationLockProvider.notifier).toggle(),
-        ),
-      if (recording.available)
-        QuickTile(
-          icon: recording.recording
-              ? Icons.stop_circle_rounded
-              : Icons.radio_button_checked_rounded,
-          title: recording.recording
-              ? l10n.quickSettingsRecording
-              : l10n.quickSettingsScreenRecording,
-          active: recording.recording,
-          enabled: !recording.busy,
-          busy: recording.busy,
-          onTap: () => ref.read(screenRecordingProvider.notifier).toggle(),
-        ),
-      if (singleOutput)
-        QuickTile(
-          icon: Icons.desktop_windows_rounded,
-          title: l10n.shellPresentationDesktop,
-          subtitle: presentation == ReferenceShellProfile.desktop
-              ? l10n.commonOn
-              : l10n.commonOff,
-          active: presentation == ReferenceShellProfile.desktop,
-          wide: true,
-          onTap: () {
-            ref.read(referenceShellProvider.notifier).closeQuickSettings();
-            ref.read(referenceShellPresentationProvider.notifier).toggle();
+    final pluginTiles = ref.watch(quickTilesProvider);
+
+    final registeredIds = <String>{
+      ...MobileQuickTileIds.all,
+      for (final tile in pluginTiles) tile.id,
+    };
+
+    final itemsById = <String, QuickSettingsGridItem>{};
+    final defaultOrder = <String>[];
+    final editDefaultOrder = <String>[];
+
+    void addItem(
+      QuickSettingsGridItem item, {
+      bool normalVisible = true,
+      bool editVisible = true,
+    }) {
+      itemsById[item.id] = item;
+      if (normalVisible) defaultOrder.add(item.id);
+      if (editVisible) editDefaultOrder.add(item.id);
+    }
+
+    addItem(
+      QuickSettingsGridItem(
+        id: MobileQuickTileIds.wifi,
+        span: QuickTileSpan.wide,
+        child: QuickTile(
+          icon: Icons.wifi_rounded,
+          title: l10n.commonWifi,
+          subtitle: _wifiStatusLabel(wifi, l10n),
+          active: wifi.wirelessEnabled && wifi.wifiDeviceAvailable,
+          enabled: wifiToggleEnabled,
+          busy: wifi.radioChanging,
+          onTap: networkController.toggleWireless,
+          onLongPress: () => ConnectionSettingsPage.wifi.open(ref),
+          onDetails: () {
+            ref
+                .read(shellPopupControllerProvider.notifier)
+                .show(
+                  keyName: 'wifi-details',
+                  debugLabel: 'Wi-Fi details',
+                  builder: (_, handle) => WifiDetailSurface(
+                    onClose: handle.close,
+                    quickSettings: true,
+                  ),
+                );
           },
+          wide: true,
         ),
-      for (final tile in ref.watch(quickTilesProvider))
-        if (tile.watch(context, ref) case final state?)
-          QuickTile(
-            key: ValueKey(tile.id),
-            icon: state.icon,
-            title: state.title,
-            subtitle: state.subtitle,
-            active: state.active,
-            enabled: state.enabled,
-            busy: state.busy,
-            onTap: () => tile.activate(ref),
+      ),
+    );
+    addItem(
+      QuickSettingsGridItem(
+        id: MobileQuickTileIds.bluetooth,
+        span: QuickTileSpan.wide,
+        child: QuickTile(
+          icon: Icons.bluetooth_rounded,
+          title: l10n.commonBluetooth,
+          subtitle: _bluetoothStatusLabel(bluetooth, l10n),
+          active: bluetooth.powered && bluetooth.available,
+          enabled: bluetoothToggleEnabled,
+          busy: bluetooth.powerChanging,
+          onTap: bluetoothController.togglePower,
+          onLongPress: () => ConnectionSettingsPage.bluetooth.open(ref),
+          onDetails: () {
+            ref
+                .read(shellPopupControllerProvider.notifier)
+                .show(
+                  keyName: 'bluetooth-details',
+                  debugLabel: 'Bluetooth details',
+                  builder: (_, handle) =>
+                      BluetoothDetailSurface(onClose: handle.close),
+                );
+          },
+          wide: true,
+        ),
+      ),
+    );
+    addItem(
+      QuickSettingsGridItem(
+        id: MobileQuickTileIds.brightness,
+        span: QuickTileSpan.tall,
+        child: _BrightnessRangeBar(active: active),
+      ),
+    );
+    addItem(
+      QuickSettingsGridItem(
+        id: MobileQuickTileIds.volume,
+        span: QuickTileSpan.tall,
+        child: _VolumeRangeBar(active: active),
+      ),
+    );
+    addItem(
+      QuickSettingsGridItem(
+        id: MobileQuickTileIds.saturation,
+        span: QuickTileSpan.tall,
+        child: _SaturationRangeBar(active: active),
+      ),
+    );
+    addItem(
+      QuickSettingsGridItem(
+        id: MobileQuickTileIds.mobileData,
+        span: QuickTileSpan.wide,
+        child: MobileDataTile(active: active),
+      ),
+    );
+    if (profile != null) {
+      addItem(
+        QuickSettingsGridItem(
+          id: MobileQuickTileIds.powerProfile,
+          span: QuickTileSpan.square,
+          child: QuickTile(
+            icon: quickSettingsProfileIcon(profile),
+            title: quickSettingsProfileLabel(profile, l10n),
+            active: profile != PowerProfile.balanced,
+            onTap: quickSettingsController.cycleProfile,
           ),
-    ];
-    final triggerTile = triggerAppId == null
-        ? null
-        : QuickTile(
-            icon: Icons.gamepad_rounded,
-            title: l10n.triggerPointsTile,
-            subtitle: triggerAppTitle,
-            active: false,
+        ),
+      );
+    }
+    addItem(
+      QuickSettingsGridItem(
+        id: MobileQuickTileIds.dnd,
+        span: QuickTileSpan.square,
+        child: QuickTile(
+          icon: Icons.notifications_off_rounded,
+          title: l10n.quickSettingsSilent,
+          subtitle: notificationPolicy.loaded
+              ? (notificationPolicy.doNotDisturb
+                    ? l10n.commonOn
+                    : l10n.quickSettingsNormal)
+              : l10n.commonLoading,
+          active: notificationPolicy.doNotDisturb,
+          enabled: notificationPolicy.loaded,
+          onTap: notificationController.toggleDoNotDisturb,
+        ),
+      ),
+    );
+    final triggerItem = triggersSupported
+        ? QuickSettingsGridItem(
+            id: MobileQuickTileIds.triggerPoints,
+            span: QuickTileSpan.square,
+            child: QuickTile(
+              icon: Icons.gamepad_rounded,
+              title: l10n.triggerPointsTile,
+              subtitle: triggerAppTitle,
+              active: false,
+              onTap: () {
+                final appId = triggerAppId;
+                if (appId == null) return;
+                ref.read(referenceShellProvider.notifier).closeQuickSettings();
+                ref.read(triggerPointsEditorProvider.notifier).open(appId);
+              },
+            ),
+          )
+        : null;
+    if (profile == null && triggerItem != null) {
+      addItem(
+        triggerItem,
+        normalVisible: triggerAppId != null,
+        editVisible: true,
+      );
+    }
+    if (rotationLock.supported) {
+      addItem(
+        QuickSettingsGridItem(
+          id: MobileQuickTileIds.autoRotate,
+          span: QuickTileSpan.square,
+          child: QuickTile(
+            icon: rotationLock.locked
+                ? Icons.screen_lock_rotation_rounded
+                : Icons.screen_rotation_rounded,
+            title: l10n.quickSettingsAutoRotate,
+            subtitle: rotationLock.error != null
+                ? l10n.commonError
+                : (rotationLock.locked ? l10n.commonOff : l10n.commonOn),
+            active: !rotationLock.locked,
+            enabled: !rotationLock.busy,
+            busy: rotationLock.busy,
+            onTap: () => ref.read(rotationLockProvider.notifier).toggle(),
+          ),
+        ),
+      );
+    }
+    if (recording.available) {
+      addItem(
+        QuickSettingsGridItem(
+          id: MobileQuickTileIds.screenRecording,
+          span: QuickTileSpan.square,
+          child: QuickTile(
+            icon: recording.recording
+                ? Icons.stop_circle_rounded
+                : Icons.radio_button_checked_rounded,
+            title: recording.recording
+                ? l10n.quickSettingsRecording
+                : l10n.quickSettingsScreenRecording,
+            active: recording.recording,
+            enabled: !recording.busy,
+            busy: recording.busy,
+            onTap: () => ref.read(screenRecordingProvider.notifier).toggle(),
+          ),
+        ),
+      );
+    }
+    if (singleOutput) {
+      addItem(
+        QuickSettingsGridItem(
+          id: MobileQuickTileIds.desktopMode,
+          span: QuickTileSpan.wide,
+          child: QuickTile(
+            icon: Icons.desktop_windows_rounded,
+            title: l10n.shellPresentationDesktop,
+            subtitle: presentation == ReferenceShellProfile.desktop
+                ? l10n.commonOn
+                : l10n.commonOff,
+            active: presentation == ReferenceShellProfile.desktop,
+            wide: true,
             onTap: () {
               ref.read(referenceShellProvider.notifier).closeQuickSettings();
-              ref.read(triggerPointsEditorProvider.notifier).open(triggerAppId);
+              ref.read(referenceShellPresentationProvider.notifier).toggle();
             },
+          ),
+        ),
+      );
+    }
+    addItem(
+      QuickSettingsGridItem(
+        id: MobileQuickTileIds.airplaneMode,
+        span: QuickTileSpan.square,
+        child: QuickTile(
+          icon: Icons.airplanemode_active_rounded,
+          title: 'Airplane mode',
+          subtitle: airplaneMode.enabled ? l10n.commonOn : l10n.commonOff,
+          active: airplaneMode.enabled,
+          enabled: !airplaneMode.busy,
+          busy: airplaneMode.busy,
+          onTap: () {
+            ref.read(hapticsServiceProvider).pulse();
+            unawaited(ref.read(airplaneModeProvider.notifier).toggle());
+          },
+        ),
+      ),
+    );
+    if (flashlight.available) {
+      addItem(
+        QuickSettingsGridItem(
+          id: MobileQuickTileIds.flashlight,
+          span: QuickTileSpan.square,
+          child: QuickTile(
+            icon: Icons.flashlight_on_rounded,
+            title: 'Flashlight',
+            subtitle: flashlight.on
+                ? '${(flashlight.level * 100).round().clamp(1, 100)}%'
+                : l10n.commonOff,
+            active: flashlight.on,
+            onTap: () {
+              ref.read(hapticsServiceProvider).pulse();
+              ref.read(flashlightProvider.notifier).toggle();
+            },
+            onLongPress: () {
+              ref.read(hapticsServiceProvider).heavyClick();
+              ref
+                  .read(shellPopupControllerProvider.notifier)
+                  .show(
+                    keyName: 'flashlight-details',
+                    debugLabel: 'Flashlight details',
+                    builder: (_, _) => const FlashlightDetailSurface(),
+                  );
+            },
+          ),
+        ),
+      );
+    }
+    for (final tile in pluginTiles) {
+      if (tile.watch(context, ref) case final state?) {
+        addItem(
+          QuickSettingsGridItem(
+            id: tile.id,
+            span: QuickTileSpan.square,
+            child: QuickTile(
+              key: ValueKey(tile.id),
+              icon: state.icon,
+              title: state.title,
+              subtitle: state.subtitle,
+              active: state.active,
+              enabled: state.enabled,
+              busy: state.busy,
+              onTap: () => tile.activate(ref),
+            ),
+          ),
+        );
+      }
+    }
+    if (profile != null && triggerItem != null) {
+      addItem(
+        triggerItem,
+        normalVisible: triggerAppId != null,
+        editVisible: true,
+      );
+    }
+    addItem(
+      QuickSettingsGridItem(
+        id: MobileQuickTileIds.media,
+        span: QuickTileSpan.large,
+        child: QuickSettingsMediaTile(active: active),
+      ),
+    );
+
+    onTilesCataloged(editDefaultOrder, registeredIds);
+
+    final resolved = editing
+        ? MobileQuickTileLayout.resolve(
+            saved: MobileQuickTileLayout(
+              visible: editState.visible,
+              hidden: editState.hidden,
+            ),
+            availableIds: editDefaultOrder,
+            defaultHiddenIds: MobileQuickTileIds.defaultHidden,
+          )
+        : MobileQuickTileLayout.resolve(
+            saved: savedLayout,
+            availableIds: defaultOrder,
+            defaultHiddenIds: MobileQuickTileIds.defaultHidden,
           );
+
+    final visibleItems = [for (final id in resolved.visible) ?itemsById[id]];
+    final hiddenItems = [for (final id in resolved.hidden) ?itemsById[id]];
+
     final view = MediaQuery.sizeOf(context);
     return QuickSettingsTiles(
       expansionProgress: progress,
       // The wider landscape columns get tiles taller in proportion.
-      heightFactor: view.width > view.height ? _landscapeShadeGrowth : 1,
-      footerTiles: footerTiles,
-      spareTile: triggerTile,
-      mobileDataTile: MobileDataTile(active: active),
-      brightnessControl: _BrightnessRangeBar(active: active),
-      volumeControl: _VolumeRangeBar(active: active),
-      wifi: wifi.wirelessEnabled && wifi.wifiDeviceAvailable,
-      wifiSubtitle: _wifiStatusLabel(wifi, l10n),
-      wifiEnabled: wifiToggleEnabled,
-      wifiBusy: wifi.radioChanging,
-      bluetooth: bluetooth.powered && bluetooth.available,
-      bluetoothSubtitle: _bluetoothStatusLabel(bluetooth, l10n),
-      bluetoothEnabled: bluetoothToggleEnabled,
-      bluetoothBusy: bluetooth.powerChanging,
-      dnd: notificationPolicy.doNotDisturb,
-      dndReady: notificationPolicy.loaded,
-      profile: profile,
-      onToggleWifi: networkController.toggleWireless,
-      onOpenWifi: () {
-        ref
-            .read(shellPopupControllerProvider.notifier)
-            .show(
-              keyName: 'wifi-details',
-              debugLabel: 'Wi-Fi details',
-              builder: (_, handle) => WifiDetailSurface(onClose: handle.close),
-            );
-      },
-      onToggleBluetooth: bluetoothController.togglePower,
-      onOpenBluetooth: () {
-        ref
-            .read(shellPopupControllerProvider.notifier)
-            .show(
-              keyName: 'bluetooth-details',
-              debugLabel: 'Bluetooth details',
-              builder: (_, handle) =>
-                  BluetoothDetailSurface(onClose: handle.close),
-            );
-      },
-      onToggleDnd: notificationController.toggleDoNotDisturb,
-      onCycleProfile: quickSettingsController.cycleProfile,
+      heightFactor: view.width > view.height
+          ? ShadeReferenceGeometry.landscapeGrowth
+          : 1,
+      visibleTiles: visibleItems,
+      hiddenTiles: hiddenItems,
+      editing: editing,
+      scrollController: scrollController,
+      onMoveTile: editing
+          ? (id, {required toVisible, required toIndex}) => ref
+                .read(mobileQuickTileEditProvider.notifier)
+                .move(
+                  id,
+                  toVisible: toVisible,
+                  toIndex: toIndex,
+                  availableIds: editDefaultOrder,
+                )
+          : null,
     );
   }
 }
@@ -1302,7 +1578,7 @@ class _BrightnessRangeBar extends ConsumerWidget {
     );
     final controller = ref.read(displayBrightnessProvider.notifier);
     return LiquidRangeBar(
-      iconScale: ShadeReferenceGeometry.inverseScaleOf(context),
+      iconScale: ShadeReferenceGeometry.tileIconScaleOf(context),
       icon: Icons.brightness_6_rounded,
       value: brightness,
       trackColor: context.shellColors.brightnessTrack,
@@ -1331,7 +1607,7 @@ class _VolumeRangeBar extends ConsumerWidget {
     );
     final controller = ref.read(quickSettingsProvider.notifier);
     return LiquidRangeBar(
-      iconScale: ShadeReferenceGeometry.inverseScaleOf(context),
+      iconScale: ShadeReferenceGeometry.tileIconScaleOf(context),
       icon: Icons.volume_up_rounded,
       value: volume,
       trackColor: context.shellColors.volumeTrack,
@@ -1343,12 +1619,50 @@ class _VolumeRangeBar extends ConsumerWidget {
   }
 }
 
+/// The desktop grade's saturation: grey at the bottom, unchanged in the
+/// middle, double at the top. It changes the grade Settings edits.
+class _SaturationRangeBar extends ConsumerWidget {
+  const _SaturationRangeBar({this.active = true});
+
+  final bool active;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    if (!active) {
+      return const SizedBox.shrink();
+    }
+    final grade = ref.watch(desktopSaturationProvider);
+    final controller = ref.read(desktopSaturationProvider.notifier);
+    return LiquidRangeBar(
+      iconScale: ShadeReferenceGeometry.tileIconScaleOf(context),
+      icon: Icons.invert_colors_rounded,
+      value: grade == null ? null : saturationBarValue(grade),
+      trackColor: context.shellColors.brightnessTrack,
+      valueText: (value) =>
+          '${((saturationFromBar(value) + 1) * 100).round()}%',
+      onChanged: (value) => controller.set(value, save: false),
+      onChangeEnd: (value) => controller.set(value, save: true),
+    );
+  }
+}
+
 class _ShadeHeaderActions extends ConsumerWidget {
-  const _ShadeHeaderActions();
+  const _ShadeHeaderActions({
+    required this.editing,
+    required this.onEdit,
+    required this.onSave,
+  });
+
+  final bool editing;
+  final VoidCallback onEdit;
+  final VoidCallback onSave;
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     return ShadeActions(
+      editing: editing,
+      onEdit: onEdit,
+      onSave: onSave,
       onOpenSettings: () {
         ref.read(referenceShellProvider.notifier).closeQuickSettings();
         openApplication(ref, denialSettingsApplication);

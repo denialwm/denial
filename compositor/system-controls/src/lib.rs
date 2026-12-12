@@ -96,6 +96,11 @@ pub enum SystemControlEvent {
         /// The light around the device moved it, not the user.
         automatic: bool,
     },
+    FlashlightState {
+        available: bool,
+        on: bool,
+        level: f64,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -321,6 +326,57 @@ pub fn decode_brightness_request(
         }),
         _ => unreachable!("brightness command was range checked"),
     }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum FlashlightRequest {
+    Read,
+    Set { on: bool, level: Option<f64> },
+    Toggle,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FlashlightRequestDecodeError {
+    InvalidSize(usize),
+    UnsupportedCommand(u8),
+}
+
+impl fmt::Display for FlashlightRequestDecodeError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidSize(size) => write!(formatter, "invalid flashlight packet size {size}"),
+            Self::UnsupportedCommand(command) => {
+                write!(formatter, "unsupported flashlight command {command}")
+            }
+        }
+    }
+}
+
+impl Error for FlashlightRequestDecodeError {}
+
+pub fn decode_flashlight_request(
+    packet: &[u8],
+) -> Result<FlashlightRequest, FlashlightRequestDecodeError> {
+    match packet {
+        [0] => Ok(FlashlightRequest::Read),
+        [1, on, percent] => Ok(FlashlightRequest::Set {
+            on: *on != 0,
+            level: (*percent > 0).then(|| f64::from((*percent).min(100)) / 100.0),
+        }),
+        [2] => Ok(FlashlightRequest::Toggle),
+        [command, ..] if matches!(*command, 0..=2) => {
+            Err(FlashlightRequestDecodeError::InvalidSize(packet.len()))
+        }
+        [command, ..] => Err(FlashlightRequestDecodeError::UnsupportedCommand(*command)),
+        [] => Err(FlashlightRequestDecodeError::InvalidSize(0)),
+    }
+}
+
+enum FlashlightCommand {
+    Read,
+    Set { on: bool, level: Option<f64> },
+    Toggle,
+    Stop,
 }
 
 enum AudioCommand {
@@ -550,12 +606,14 @@ impl SystemControlEventSender {
 pub struct SystemControls {
     audio_commands: SyncSender<AudioCommand>,
     brightness_commands: SyncSender<BrightnessCommand>,
+    flashlight_commands: SyncSender<FlashlightCommand>,
     session_commands: async_channel::Sender<SessionCommand>,
     suspend_mode: Mutex<Option<crate::idle_policy::SuspendMode>>,
     events: Receiver<SystemControlEvent>,
     events_pending: Arc<AtomicBool>,
     audio_worker: Option<JoinHandle<()>>,
     brightness_worker: Option<JoinHandle<()>>,
+    flashlight_worker: Option<JoinHandle<()>>,
     session_worker: Option<denial_platform::services::Task<()>>,
     sleep_monitor: Arc<SleepMonitorShared>,
     sleep_monitor_worker: Option<denial_platform::services::Task<()>>,
@@ -578,16 +636,34 @@ impl SystemControls {
             })?;
 
         let (brightness_commands, brightness_rx) = mpsc::sync_channel(COMMAND_QUEUE_CAPACITY);
+        let brightness_events = events_tx.clone();
         let brightness_worker = match thread::Builder::new()
             .name("denial-brightness".into())
             .spawn(move || {
                 denial_platform::cpu_scheduling::normalize_current_worker("brightness");
-                run_brightness_worker(brightness_rx, events_tx);
+                run_brightness_worker(brightness_rx, brightness_events);
             }) {
             Ok(worker) => worker,
             Err(error) => {
                 let _ = audio_commands.send(AudioCommand::Stop);
                 let _ = audio_worker.join();
+                return Err(error);
+            }
+        };
+
+        let (flashlight_commands, flashlight_rx) = mpsc::sync_channel(COMMAND_QUEUE_CAPACITY);
+        let flashlight_worker = match thread::Builder::new()
+            .name("denial-flashlight".into())
+            .spawn(move || {
+                denial_platform::cpu_scheduling::normalize_current_worker("flashlight");
+                run_flashlight_worker(flashlight_rx, events_tx);
+            }) {
+            Ok(worker) => worker,
+            Err(error) => {
+                let _ = audio_commands.send(AudioCommand::Stop);
+                let _ = brightness_commands.send(BrightnessCommand::Stop);
+                let _ = audio_worker.join();
+                let _ = brightness_worker.join();
                 return Err(error);
             }
         };
@@ -599,8 +675,10 @@ impl SystemControls {
             Err(error) => {
                 let _ = audio_commands.send(AudioCommand::Stop);
                 let _ = brightness_commands.send(BrightnessCommand::Stop);
+                let _ = flashlight_commands.send(FlashlightCommand::Stop);
                 let _ = audio_worker.join();
                 let _ = brightness_worker.join();
+                let _ = flashlight_worker.join();
                 return Err(error);
             }
         };
@@ -612,10 +690,12 @@ impl SystemControls {
                 Err(error) => {
                     let _ = audio_commands.send(AudioCommand::Stop);
                     let _ = brightness_commands.send(BrightnessCommand::Stop);
+                    let _ = flashlight_commands.send(FlashlightCommand::Stop);
                     let _ = session_commands.try_send(SessionCommand::Stop);
                     session_commands.close();
                     let _ = audio_worker.join();
                     let _ = brightness_worker.join();
+                    let _ = flashlight_worker.join();
                     async_io::block_on(session_worker.cancel());
                     return Err(error);
                 }
@@ -625,12 +705,14 @@ impl SystemControls {
         Ok(Self {
             audio_commands,
             brightness_commands,
+            flashlight_commands,
             session_commands,
             suspend_mode: Mutex::new(None),
             events,
             events_pending,
             audio_worker: Some(audio_worker),
             brightness_worker: Some(brightness_worker),
+            flashlight_worker: Some(flashlight_worker),
             session_worker: Some(session_worker),
             sleep_monitor,
             sleep_monitor_worker: Some(sleep_monitor_worker),
@@ -698,6 +780,15 @@ impl SystemControls {
             },
         };
         self.brightness_commands.try_send(command).is_ok()
+    }
+
+    pub fn handle_flashlight_request(&self, request: FlashlightRequest) -> bool {
+        let command = match request {
+            FlashlightRequest::Read => FlashlightCommand::Read,
+            FlashlightRequest::Set { on, level } => FlashlightCommand::Set { on, level },
+            FlashlightRequest::Toggle => FlashlightCommand::Toggle,
+        };
+        self.flashlight_commands.try_send(command).is_ok()
     }
 
     /// Puts the system to sleep after inactivity, as the idle policy says.
@@ -807,6 +898,7 @@ impl Drop for SystemControls {
         self.sleep_monitor.request_stop();
         let _ = self.audio_commands.send(AudioCommand::Stop);
         let _ = self.brightness_commands.send(BrightnessCommand::Stop);
+        let _ = self.flashlight_commands.send(FlashlightCommand::Stop);
         let _ = self.session_commands.try_send(SessionCommand::Stop);
         self.session_commands.close();
         if self
@@ -823,6 +915,13 @@ impl Drop for SystemControls {
         {
             warn!("native brightness worker panicked during shutdown");
         }
+        if self
+            .flashlight_worker
+            .take()
+            .is_some_and(|worker| worker.join().is_err())
+        {
+            warn!("native flashlight worker panicked during shutdown");
+        }
         if let Some(worker) = self.session_worker.take() {
             async_io::block_on(worker);
         }
@@ -838,13 +937,56 @@ mod audio;
 mod brightness;
 #[path = "system_controls/call_volume.rs"]
 mod call_volume;
+#[path = "system_controls/flashlight.rs"]
+mod flashlight;
 #[path = "system_controls/session.rs"]
 mod session;
 
 use audio::run_audio_worker;
 pub use brightness::read_backlight_raw;
 use brightness::run_brightness_worker;
+use flashlight::run_flashlight_worker;
 use session::{run_session_worker, run_sleep_monitor};
+
+#[cfg(test)]
+mod flashlight_request_tests {
+    use super::*;
+
+    #[test]
+    fn flashlight_packets_decode_or_reject() {
+        assert_eq!(decode_flashlight_request(&[0]), Ok(FlashlightRequest::Read));
+        assert_eq!(
+            decode_flashlight_request(&[1, 1, 75]),
+            Ok(FlashlightRequest::Set {
+                on: true,
+                level: Some(0.75),
+            })
+        );
+        assert_eq!(
+            decode_flashlight_request(&[1, 0, 0]),
+            Ok(FlashlightRequest::Set {
+                on: false,
+                level: None,
+            })
+        );
+        assert_eq!(
+            decode_flashlight_request(&[2]),
+            Ok(FlashlightRequest::Toggle)
+        );
+        assert_eq!(
+            decode_flashlight_request(&[]),
+            Err(FlashlightRequestDecodeError::InvalidSize(0))
+        );
+        assert_eq!(
+            decode_flashlight_request(&[1, 1]),
+            Err(FlashlightRequestDecodeError::InvalidSize(2))
+        );
+        assert_eq!(
+            decode_flashlight_request(&[9]),
+            Err(FlashlightRequestDecodeError::UnsupportedCommand(9))
+        );
+    }
+}
 
 #[cfg(test)]
 mod audio_request_tests {

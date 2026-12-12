@@ -1,6 +1,5 @@
 import 'package:denial_desktop/src/state/reference_shell_controller.dart';
 import 'package:denial_desktop/src/state/reference_shell_profile.dart';
-import 'package:denial_desktop/src/state/reference_shell_presentation.dart';
 
 import 'package:denial_flutter_sdk/plugin_settings.dart';
 import 'package:denial_flutter_sdk/popups.dart';
@@ -32,6 +31,7 @@ import '../widgets/low_battery_notification_binding.dart';
 
 import 'package:denial_flutter_sdk/rendering.dart';
 
+import '../widgets/bottom_gesture_handle.dart';
 import '../widgets/edge_panel_layer.dart';
 import '../widgets/input_deck/input_deck_layer.dart';
 import '../widgets/screenshot_selection_layer.dart';
@@ -85,17 +85,15 @@ class DenialShell extends ConsumerWidget {
     final displayLayout = ref.watch(displayLayoutProvider);
     // A phone with a monitor keeps the mobile shell on its panel and runs the
     // desktop shell on the monitor. Several outputs without a built-in panel
-    // run the desktop shell on all of them.
+    // (or with the built-in panel reserved as an input deck) run the desktop
+    // shell on all of them.
     final split = ref.watch(phoneDeskProvider);
     final forceDesktop =
         split == null && (displayLayout?.outputs.length ?? 0) > 1;
     final effectiveProfile = forceDesktop
         ? ReferenceShellProfile.desktop
         : profile;
-    final selectedPresentation = ref.watch(referenceShellPresentationProvider);
-    final effectivePresentation = forceDesktop
-        ? ReferenceShellProfile.desktop
-        : selectedPresentation;
+    final effectivePresentation = ref.watch(effectiveShellPresentationProvider);
     final presentation = ref.watch(
       shellSettingsProvider.select(
         (settings) => (
@@ -341,6 +339,9 @@ class _ProfileScene extends StatelessWidget {
             // A PIN or password an application asks for, under the keyboard.
             const UserVerificationSheet(),
             const SystemKeyboardLayer(hints: true),
+            // Above the keyboard so any gesture on the navigation pill closes
+            // the keyboard and performs the gesture normally.
+            const BottomGestureHandle(),
             // Over everything on the phone, like the lock screen it comes
             // from.
             const UnlockedAmbientDisplay(),

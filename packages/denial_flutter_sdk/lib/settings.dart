@@ -107,6 +107,9 @@ export 'src/settings/shell_settings.dart'
         minimumWorkspaceCount,
         scrollingLayoutWheelSpeedDefault,
         scrollingLayoutWheelSpeedMaximum,
-        scrollingLayoutWheelSpeedMinimum;
+        scrollingLayoutWheelSpeedMinimum,
+        vibrationStrengthDefault,
+        vibrationStrengthMaximum,
+        vibrationStrengthMinimum;
 export 'src/settings/rotation_lock.dart'
     show RotationLockController, RotationLockState, rotationLockProvider;

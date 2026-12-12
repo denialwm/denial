@@ -2,6 +2,7 @@
 #![deny(clippy::undocumented_unsafe_blocks)]
 
 mod access;
+mod app_chooser;
 mod location;
 mod remote_desktop;
 
@@ -222,6 +223,10 @@ fn main() -> Result<(), Box<dyn Error>> {
         )?
         .serve_at(
             OBJECT_PATH,
+            app_chooser::AppChooserInterface::new(dialog.clone()),
+        )?
+        .serve_at(
+            OBJECT_PATH,
             remote_desktop::RemoteDesktopInterface::new(dialog, Arc::clone(&broker)),
         )?
         .build()?;
@@ -239,7 +244,7 @@ fn main() -> Result<(), Box<dyn Error>> {
 }
 
 /// `--dialog PROGRAM`: the program Access requests start as
-/// `PROGRAM --access`.
+/// `PROGRAM --access`, and app choices as `PROGRAM --app-chooser`.
 fn dialog_argument() -> Result<PathBuf, Box<dyn Error>> {
     let mut dialog = PathBuf::from(DEFAULT_DIALOG_PROGRAM);
     let mut arguments = std::env::args_os().skip(1);
@@ -276,12 +281,20 @@ fn receive_updates(
     broker: &remote_desktop::EisBroker,
 ) -> Result<(), Box<dyn Error>> {
     loop {
-        let Some((message, descriptor)) = receive_message(socket.as_raw_fd())? else {
-            return Err(io::Error::new(
-                io::ErrorKind::ConnectionReset,
-                "Denial compositor disconnected from portal backend",
-            )
-            .into());
+        // The compositor going away ends the session: exit cleanly, so a
+        // service manager does not count it as a failure. D-Bus activation
+        // starts the backend again for the next session.
+        let (message, descriptor) = match receive_message(socket.as_raw_fd()) {
+            Ok(Some(received)) => received,
+            Ok(None) => {
+                info!("Denial compositor disconnected; portal backend stopping");
+                return Ok(());
+            }
+            Err(error) if error.kind() == io::ErrorKind::ConnectionReset => {
+                info!("Denial compositor disconnected; portal backend stopping");
+                return Ok(());
+            }
+            Err(error) => return Err(error.into()),
         };
         let snapshot = match message {
             ServerMessage::ThemeSnapshot(snapshot) => snapshot,

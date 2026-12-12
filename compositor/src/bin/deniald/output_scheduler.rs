@@ -68,6 +68,15 @@ fn kms_submit_lead(blanking: Duration, nominal_interval: Duration) -> Duration {
         .min(nominal_interval / 2)
 }
 
+/// A flip that switches the refresh rate (`MODE_ID`) goes to KMS half a
+/// period ahead. A video-mode DSI panel retimes only while it scans the
+/// active lines, which on some end about 2 ms before the edge (#390): sent
+/// at the usual lead, the switch would slip a refresh. Half a period is
+/// still after the edge before, so the frame cannot land early.
+fn switch_submit_lead(nominal_interval: Duration) -> Duration {
+    nominal_interval / 2
+}
+
 /// Advances an already-elapsed fixed-refresh submission target to the next
 /// physical vblank edge after `last_presented_edge`.
 ///
@@ -883,18 +892,36 @@ fn vrr_hold(scanout: &Scanout) -> Option<Duration> {
         return None;
     }
     let edid = crate::output_color::minimum_refresh(scanout.surface.device_fd(), scanout.output.id);
-    let minimum = edid.unwrap_or(VRR_FALLBACK_MINIMUM_HZ).max(1);
+    let minimum = edid.unwrap_or(VRR_FALLBACK_MINIMUM_HZ);
+    let refresh = crate::presentation_clock::mode_timing(&scanout.shown_mode()).refresh;
+    let hold = idle_vrr_hold(minimum, refresh);
+    match hold {
+        Some(hold) => info!(
+            output = scanout.output.name,
+            minimum_hz = minimum,
+            from_edid = edid.is_some(),
+            hold_ms = hold.as_secs_f64() * 1000.,
+            "variable refresh output repeats its frame while idle"
+        ),
+        None => info!(
+            output = scanout.output.name,
+            minimum_hz = minimum,
+            from_edid = edid.is_some(),
+            "variable refresh output keeps no idle repeat: its minimum is its mode's rate"
+        ),
+    }
+    hold
+}
+
+/// How long an idle variable refresh output shows one frame before it is
+/// shown again: just inside `minimum_hz`. None when that is no longer than
+/// one refresh of the shown mode: the panel has no slower rate to fall
+/// below, and a repeat every refresh would only keep KMS busy while idle.
+fn idle_vrr_hold(minimum_hz: u32, refresh: Option<Duration>) -> Option<Duration> {
     let hold = Duration::from_secs(1)
-        .div_f64(f64::from(minimum))
+        .div_f64(f64::from(minimum_hz.max(1)))
         .saturating_sub(VRR_HOLD_MARGIN);
-    info!(
-        output = scanout.output.name,
-        minimum_hz = minimum,
-        from_edid = edid.is_some(),
-        hold_ms = hold.as_secs_f64() * 1000.,
-        "variable refresh output repeats its frame while idle"
-    );
-    Some(hold)
+    (refresh.is_none_or(|refresh| hold > refresh)).then_some(hold)
 }
 
 use super::kms_state::render_ahead;
@@ -1344,12 +1371,6 @@ impl OutputSchedulerAudit {
             self.sequence_samples = self.sequence_samples.saturating_add(1);
             self.sequence_delta_total = self.sequence_delta_total.saturating_add(u64::from(delta));
             self.sequence_delta_max = self.sequence_delta_max.max(delta);
-            self.missed_vblanks = self
-                .missed_vblanks
-                .saturating_add(u64::from(delta.saturating_sub(1)));
-            if let Some(missed) = self.missed_vblanks_by_output.get_mut(output_index) {
-                *missed = missed.saturating_add(u64::from(delta.saturating_sub(1)));
-            }
         }
         *last_sequence = Some(sequence);
     }
@@ -1366,6 +1387,14 @@ impl OutputSchedulerAudit {
         let interval_us = i64::try_from(tick.nominal_interval.as_micros()).unwrap_or(i64::MAX);
         if late_us < interval_us / 2 {
             return;
+        }
+        // Refreshes this frame missed after its own target. The sequence gap
+        // between two presentations would also count the refreshes an idle
+        // screen had nothing to show.
+        let missed = u64::try_from((late_us + interval_us / 2) / interval_us.max(1)).unwrap_or(0);
+        self.missed_vblanks = self.missed_vblanks.saturating_add(missed);
+        if let Some(count) = self.missed_vblanks_by_output.get_mut(output_index) {
+            *count = count.saturating_add(missed);
         }
         let stage = |times: &[Option<Instant>]| {
             buffer_index
@@ -1797,7 +1826,11 @@ impl OutputScheduler {
                         .or_else(|| pool.color.map(|c| c.matrix))
                 })
                 .filter(|_| crate::output_color::correction_enabled());
-            if plane.select(wanted, gamut, look.as_ref()) {
+            // A CRTC that shows the grade grades the cursor plane too.
+            let look = look
+                .as_ref()
+                .filter(|_| crate::output_color::crtc_grade(id).is_none());
+            if plane.select(wanted, gamut, look) {
                 selected.push(id);
             } else if wanted.is_some() {
                 complete = false;
@@ -2844,21 +2877,23 @@ impl OutputScheduler {
                 .and_then(|frame| frame.direct.as_mut())
                 && hold.framebuffer.is_none()
             {
-                let imported = scanouts
-                    .get(pipeline.scanout_index)
-                    .ok_or_else(|| "the output has no scanout".to_owned())
-                    .and_then(|scanout| {
-                        if hold.direct.overlay.is_some() && scanout.overlay.get().is_none() {
-                            return Err("no overlay plane was tried".to_owned());
-                        }
-                        let colour = pipeline
-                            .planes
-                            .primary_colour(scanout, &hold.direct.buffer)?;
-                        pipeline
-                            .planes
-                            .framebuffer(scanout, &hold.direct.buffer.dmabuf)
-                            .map(|framebuffer| (framebuffer, colour))
-                    });
+                let scanout = &scanouts[pipeline.scanout_index];
+                // A rebuilt or woken output's probe has not tried the overlay
+                // yet when a frame drawn for the old one arrives.
+                let probed = hold.direct.overlay.is_none() || scanout.overlay.get().is_some();
+                let imported = if probed {
+                    pipeline
+                        .planes
+                        .primary_colour(scanout, &hold.direct.buffer)
+                        .and_then(|colour| {
+                            pipeline
+                                .planes
+                                .framebuffer(scanout, &hold.direct.buffer.dmabuf)
+                                .map(|framebuffer| (framebuffer, colour))
+                        })
+                } else {
+                    Err("no overlay plane was tried".to_owned())
+                };
                 match imported {
                     Ok((framebuffer, colour)) => {
                         hold.framebuffer = Some(framebuffer);
@@ -2866,18 +2901,26 @@ impl OutputScheduler {
                     }
                     Err(error) => {
                         // Its output buffer holds only the region above the
-                        // cover: show nothing of it, and compose this
-                        // buffer's shape from now on.
+                        // cover: show nothing of it. A buffer the planes
+                        // refused composes from now on; one drawn before the
+                        // probe composes until the probe accepts it again.
                         warn!(%error, "planes: cannot show a direct frame");
                         pipeline.direct_bypass = None;
-                        plane_candidates::refuse(
-                            &hold.direct.buffer,
-                            "a direct frame could not be shown",
-                        );
                         let fence_pool_index = ready_fences
                             .iter()
                             .position(|pool| pool.output_id == pipeline.output_id)
                             .ok_or("output pipeline lost its render-fence pool")?;
+                        if probed {
+                            plane_candidates::refuse(
+                                &hold.direct.buffer,
+                                "a direct frame could not be shown",
+                            );
+                        } else {
+                            plane_candidates::forget(
+                                ready_fences[fence_pool_index].render_view_id.get(),
+                            );
+                            pipeline.planes.probe_again();
+                        }
                         let stale = pipeline
                             .frames
                             .take_ready()
@@ -3246,9 +3289,12 @@ impl OutputScheduler {
                 .as_ref()
                 .and_then(|switch| switch.apply(request.as_ref().unwrap_or(&base)));
             let switching = switched.is_some();
-            if switching {
+            let submit_lead = if switching {
                 request = switched;
-            }
+                switch_submit_lead(frame.request.tick.nominal_interval)
+            } else {
+                submit_lead
+            };
             // A cover latched before its producer finished it, or a composed
             // frame whose GPU fence has not signaled yet: pass the fence on the
             // primary plane's IN_FENCE_FD so KMS waits right up to hardware latch.
@@ -3325,7 +3371,8 @@ impl OutputScheduler {
             && !directly_submitted.is_empty()
         {
             for output in directly_submitted {
-                let announce = !events.ambient_display.refreshing(output);
+                let announce = !events.ambient_display.refreshing(output)
+                    && !events.fingerprint.exclusive_for(output);
                 frontend.output_power_applied(output, true, announce);
             }
         }
@@ -4067,9 +4114,35 @@ mod feedback_audit_tests {
             true,
         );
         assert_eq!(audit.sequence_samples, 0);
-        assert_eq!(audit.missed_vblanks, 0);
+        // Two refreshes after its own target, not a gap bridged from the
+        // sequence before the estimate.
+        assert_eq!(audit.missed_vblanks, 2);
         assert_eq!(audit.presentation_interval.samples, 0);
         assert_eq!(audit.completion_interval.samples, 2);
+    }
+
+    #[test]
+    fn idle_refreshes_between_frames_are_not_missed() {
+        let start = Instant::now();
+        let mut audit = OutputSchedulerAudit::new(3, vec![OutputId(1)]);
+        audit.record_presentation(0, None, start, &tick(start, start), Some(10), true);
+        // Two seconds of a still screen at 4 ms, then a frame on its target.
+        let later = start + Duration::from_secs(2);
+        audit.record_presentation(0, None, later, &tick(later, later), Some(510), true);
+        assert_eq!(audit.sequence_delta_max, 500);
+        assert_eq!(audit.missed_vblanks, 0);
+        // A frame two refreshes after its target missed two.
+        let target = later + Duration::from_millis(4);
+        audit.record_presentation(
+            0,
+            None,
+            target + Duration::from_millis(8),
+            &tick(target, target),
+            Some(513),
+            true,
+        );
+        assert_eq!(audit.missed_vblanks, 2);
+        assert_eq!(audit.missed_vblanks_by_output[0], 2);
     }
 
     #[test]
@@ -4583,5 +4656,44 @@ mod direct_bypass_tests {
         audit.record_retained_replay();
         assert_eq!(audit.retained_replay_frames, 2);
         assert_eq!(audit.direct_bypass_frames, 0);
+    }
+}
+
+#[cfg(test)]
+mod idle_vrr_hold_tests {
+    use super::*;
+
+    const SIXTY_HZ: Duration = Duration::from_nanos(16_666_667);
+
+    #[test]
+    fn a_panel_whose_minimum_is_its_mode_rate_keeps_no_idle_repeat() {
+        // The fallback minimum on a 60 Hz panel: a repeat every 14.7 ms
+        // would land before each refresh (#388).
+        assert_eq!(idle_vrr_hold(60, Some(SIXTY_HZ)), None);
+        assert_eq!(idle_vrr_hold(90, Some(SIXTY_HZ)), None);
+    }
+
+    #[test]
+    fn a_panel_with_room_below_its_mode_repeats_just_inside_its_minimum() {
+        let hold = idle_vrr_hold(48, Some(SIXTY_HZ)).unwrap();
+        assert!(hold > SIXTY_HZ && hold < Duration::from_millis(19));
+        let hold = idle_vrr_hold(60, Some(Duration::from_nanos(6_944_444))).unwrap();
+        assert!(hold > Duration::from_millis(14) && hold < Duration::from_millis(15));
+        assert!(idle_vrr_hold(48, None).is_some());
+    }
+}
+
+#[cfg(test)]
+mod switch_submit_lead_tests {
+    use super::*;
+
+    #[test]
+    fn a_refresh_switch_reaches_kms_before_the_active_lines_end() {
+        // sheng at 120 Hz: the active lines end 2.02 ms before the edge.
+        let period = Duration::from_nanos(8_333_333);
+        let lead = switch_submit_lead(period);
+        assert!(lead > Duration::from_micros(2_020));
+        assert!(lead > kms_submit_lead(Duration::from_micros(630), period));
+        assert!(lead < period);
     }
 }

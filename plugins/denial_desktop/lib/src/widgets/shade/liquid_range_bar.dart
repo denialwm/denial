@@ -11,6 +11,7 @@ import 'package:denial_flutter_sdk/shell_theme.dart';
 
 import '../liquid/liquid.dart';
 import '../liquid/water_reveal.dart' show LiquidRevealScope;
+import 'shade_reference_geometry.dart';
 
 /// The shade's vertical brightness and volume slider, filled with liquid
 /// as the volume indicator is (`docs/LIQUID_MOTION.md`).
@@ -32,6 +33,7 @@ class LiquidRangeBar extends StatefulWidget {
     required this.onChangeEnd,
     this.onChangeStart,
     this.iconScale = 1,
+    this.valueText,
   });
 
   final IconData icon;
@@ -41,6 +43,9 @@ class LiquidRangeBar extends StatefulWidget {
   final ValueChanged<double> onChangeEnd;
   final VoidCallback? onChangeStart;
   final double iconScale;
+
+  /// What a level reads as to a screen reader; a percentage without it.
+  final String Function(double value)? valueText;
 
   @override
   State<LiquidRangeBar> createState() => _LiquidRangeBarState();
@@ -162,13 +167,15 @@ class _LiquidRangeBarState extends State<LiquidRangeBar>
       ink: colors.panelText,
       inkOnFill: theme.accentPalette.onPrimary,
     );
-    final percent = (_motion.target * 100).round();
+    String read(double value) =>
+        widget.valueText?.call(value) ?? '${(value * 100).round()}%';
+    final level = _motion.target;
     final media = MediaQuery.of(context);
     final available = widget.value != null;
     final bar = LayoutBuilder(
       builder: (context, constraints) {
         final height = constraints.maxHeight;
-        final radius = theme.scaledRadius(20);
+        final radius = theme.scaledRadius(ShadeReferenceGeometry.cardRadius);
         return Listener(
           onPointerSignal: _handlePointerSignal,
           // A short slop: the bar answers almost at once, and the travel
@@ -227,9 +234,9 @@ class _LiquidRangeBarState extends State<LiquidRangeBar>
     }
     return Semantics(
       slider: true,
-      value: '$percent%',
-      increasedValue: '${(percent + 5).clamp(0, 100)}%',
-      decreasedValue: '${(percent - 5).clamp(0, 100)}%',
+      value: read(level),
+      increasedValue: read((level + _step).clamp(0.0, 1.0)),
+      decreasedValue: read((level - _step).clamp(0.0, 1.0)),
       onIncrease: () => _adjust(_step),
       onDecrease: () => _adjust(-_step),
       child: bar,
@@ -544,7 +551,10 @@ class _LiquidBarPainter extends CustomPainter {
     // and in the fill's ink where the liquid covers them.
     final grabbed = motion.grabbed.clamp(0.0, 1.0);
     final glyph = String.fromCharCode(icon.codePoint);
-    final iconCentre = Offset(size.width / 2, size.height - 10 - 12);
+    final iconCentre = Offset(
+      size.width / 2,
+      size.height - math.max(22.0, 5 + iconSize / 2),
+    );
     final number = '${(level * 100).round()}';
     final numberCentre = Offset(size.width / 2, 22);
     for (final onFill in [false, true]) {

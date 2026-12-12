@@ -173,32 +173,52 @@ class ColorGrade {
     final lift = _channels(GradeWheel.lift, wheel(GradeWheel.lift));
     final gamma = _channels(GradeWheel.gamma, wheel(GradeWheel.gamma));
     final gain = _channels(GradeWheel.gain, wheel(GradeWheel.gain));
-    final input = <double>[color.r, color.g, color.b];
-    final light = <double>[
+    final saturation = 1 + slider(GradeSlider.saturation);
+    final vibrance = slider(GradeSlider.vibrance);
+    const weights = <double>[0.2126, 0.7152, 0.0722];
+    var input = <double>[
+      for (final v in [color.r, color.g, color.b]) v.clamp(0.0, 1.0),
+    ];
+    // Vibrance acts on light around its luminance, more on dull colors.
+    if (vibrance != 0) {
+      final light = [for (final v in input) decode(v)];
+      final luma = [for (var c = 0; c < 3; c++) weights[c] * light[c]]
+          .reduce((a, b) => a + b);
+      final high = light.reduce(math.max);
+      final low = light.reduce(math.min);
+      final chroma = high > 0 ? (high - low) / high : 0.0;
+      final factor = math.max(1 + vibrance * (1 - chroma), 0);
+      input = [
+        for (final v in light)
+          math.min(encode(luma + (v - luma) * factor), 1.0),
+      ];
+    }
+    // The matrix on encoded values: white balance and exposure per
+    // channel, then saturation around luminance.
+    final scaled = [
+      for (var c = 0; c < 3; c++)
+        input[c] *
+            math.pow(balance[c] / balanceLuma * exposure, 1 / 2.2).toDouble(),
+    ];
+    final scaledLuma = [for (var c = 0; c < 3; c++) weights[c] * scaled[c]]
+        .reduce((a, b) => a + b);
+    final mixed = [
+      for (final v in scaled)
+        (scaledLuma + (v - scaledLuma) * saturation).clamp(0.0, 1.0),
+    ];
+    // The curves, per channel.
+    final out = [
       for (var c = 0; c < 3; c++)
         () {
-          var v = math.min(
-            encode(decode(input[c]) * balance[c] / balanceLuma * exposure),
-            1.0,
-          );
-          v = _contrastCurve(v, slope);
+          final v = _contrastCurve(mixed[c], slope);
           final lifted = v + lift[c] * (1 - v);
-          return decode(
+          return math.min(
             math
                 .pow(math.max(lifted * exp2(gain[c]), 0), exp2(-gamma[c]))
                 .toDouble(),
+            1.0,
           );
         }(),
-    ];
-    final luma = 0.2126 * light[0] + 0.7152 * light[1] + 0.0722 * light[2];
-    final high = light.reduce(math.max);
-    final low = light.reduce(math.min);
-    final chroma = high > 0 ? (high - low) / high : 0.0;
-    final factor =
-        (1 + slider(GradeSlider.saturation)) *
-        math.max(1 + slider(GradeSlider.vibrance) * (1 - chroma), 0);
-    final out = [
-      for (final v in light) math.min(encode(luma + (v - luma) * factor), 1.0),
     ];
     return Color.from(alpha: color.a, red: out[0], green: out[1], blue: out[2]);
   }

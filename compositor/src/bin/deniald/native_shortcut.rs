@@ -1981,6 +1981,10 @@ impl ShortcutEngine {
         }
     }
 
+    pub(super) fn super_held(&self) -> bool {
+        self.logo_keys != 0
+    }
+
     fn active_modifiers(&self) -> u8 {
         let mut modifiers = 0;
         if self.logo_keys != 0 {

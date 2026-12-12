@@ -503,6 +503,18 @@ impl WaylandFrontend {
             })
     }
 
+    fn window_output_eligible(&self, entry: &WaylandOutput) -> bool {
+        self.input_deck_output != Some(entry.id)
+            && (self.input_deck_output.is_none() || entry.powered)
+    }
+
+    fn first_window_output(&self) -> Option<&WaylandOutput> {
+        self.outputs
+            .iter()
+            .find(|entry| self.window_output_eligible(entry))
+            .or_else(|| self.outputs.first())
+    }
+
     pub(super) fn fallback_output_geometry(&self) -> Option<Rectangle<i32, Logical>> {
         let pointer = Point::<i32, Logical>::from((
             self.pointer_location.x.floor() as i32,
@@ -510,8 +522,10 @@ impl WaylandFrontend {
         ));
         self.outputs
             .iter()
-            .find(|entry| entry.logical_geometry.contains(pointer))
-            .or_else(|| self.outputs.first())
+            .find(|entry| {
+                self.window_output_eligible(entry) && entry.logical_geometry.contains(pointer)
+            })
+            .or_else(|| self.first_window_output())
             .map(|entry| entry.logical_geometry)
     }
 
@@ -527,8 +541,11 @@ impl WaylandFrontend {
         let Some(output_id) = self
             .outputs
             .iter()
-            .find(|output| output.logical_geometry.contains(pointer_location))
-            .or_else(|| self.outputs.first())
+            .find(|output| {
+                self.window_output_eligible(output)
+                    && output.logical_geometry.contains(pointer_location)
+            })
+            .or_else(|| self.first_window_output())
             .map(|output| output.id)
         else {
             return;
@@ -546,12 +563,37 @@ impl WaylandFrontend {
         identity: &WindowIdentity,
         fallback_output: Rectangle<i32, Logical>,
     ) -> Option<RestoredWindowPlacement> {
+        // Desktop placement restoration must never pull a desk window back onto
+        // the phone panel or onto an output reserved as an input deck.
+        let phone_with_desk = self.phone_with_desk();
+        let desktop_fallback = if phone_with_desk {
+            self.outputs
+                .iter()
+                .find(|entry| {
+                    self.window_output_eligible(entry)
+                        && self.output_is_desk(entry)
+                        && entry.logical_geometry == fallback_output
+                })
+                .or_else(|| {
+                    self.outputs
+                        .iter()
+                        .find(|entry| self.window_output_eligible(entry) && self.output_is_desk(entry))
+                })
+                .map(|entry| entry.logical_geometry)
+                .unwrap_or(fallback_output)
+        } else {
+            fallback_output
+        };
         self.window_placements.restored_placement(
             identity,
             self.outputs
                 .iter()
+                .filter(|entry| {
+                    self.window_output_eligible(entry)
+                        && (!phone_with_desk || self.output_is_desk(entry))
+                })
                 .map(|entry| (entry.connector.clone(), entry.logical_geometry)),
-            fallback_output,
+            desktop_fallback,
         )
     }
 
@@ -699,8 +741,7 @@ impl WaylandFrontend {
             .output_for_geometry(restored.geometry)
             .map(|output| (output.id, output.logical_geometry))
             .or_else(|| {
-                self.outputs
-                    .first()
+                self.first_window_output()
                     .map(|output| (output.id, output.logical_geometry))
             })?;
         restored.geometry = clamp_window_geometry(restored.geometry, output_geometry);
@@ -776,7 +817,7 @@ impl WaylandFrontend {
         let Some(output_id) = self
             .output_for_geometry(geometry)
             .map(|output| output.id)
-            .or_else(|| self.outputs.first().map(|output| output.id))
+            .or_else(|| self.first_window_output().map(|output| output.id))
         else {
             return false;
         };
@@ -1044,6 +1085,7 @@ impl WaylandFrontend {
             output_changed = self
                 .output_window_membership
                 .update(root_surface.id(), window.clone(), output);
+            self.send_window_system_insets(&root_surface);
         }
         if output_changed {
             self.refresh_color_feedback();

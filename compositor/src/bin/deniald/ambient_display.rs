@@ -36,6 +36,20 @@
 //! shows, the wallpaper's or the clock alone over a moving wallpaper, is the
 //! shell's choice.
 //!
+//! The shell may also ask for a frame sooner than the next minute when its
+//! always-on picture changed (REDRAW): the output lights the same way, at
+//! once, or right after a refresh already under way. The shell only draws
+//! while the output is lit, so that refresh waits for a READY for each
+//! REDRAW, sent once the frame with the new picture is on its way, before
+//! it turns off.
+//!
+//! An app may keep a picture there too (denial-ambient-v1, the frontend's
+//! `ambient`): while the clock shows, it is asked for one at once and then
+//! on its interval's grid in wall time, `REFRESH_LAG` after each tick as the
+//! clock's minute is. The shell shows the answer with a REDRAW like any new
+//! picture; the minute's own refresh waits a moment for it, so the clock
+//! and the app share one wake.
+//!
 //! The session must be able to write the switch. An edited profile applies
 //! from the next blank.
 
@@ -66,6 +80,7 @@ const ENTER: u8 = 1;
 const LEAVE: u8 = 2;
 const ENTER_FINGERPRINT: u8 = 3;
 const READY: u8 = 1;
+const REDRAW: u8 = 2;
 
 /// The shell's fade, which the backlight's follows.
 const SHELL_FADE: Duration = Duration::from_millis(420);
@@ -83,12 +98,23 @@ const REFRESH_LAG: Duration = Duration::from_millis(250);
 /// Past this a refresh's output turns off without its frame.
 const REFRESH_LIMIT: Duration = Duration::from_secs(2);
 
+/// How long the minute's refresh waits for an app asked for its picture
+/// to answer (its REDRAW), so both go out in one wake.
+const APP_ANSWER: Duration = Duration::from_millis(300);
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Profile {
     output: String,
     switch: PathBuf,
     brightness: u32,
+    /// The refresh rate the output takes while it shows the always-on
+    /// picture, in Hz: a panel that scans its always-on picture at a rate of
+    /// its own (such as the RM692H5's idle mode at 60 Hz) and tears or
+    /// flickers when the host's mode runs another. A rate the output cannot
+    /// switch to without a modeset is not taken. Unset: the user's rate.
+    #[serde(default)]
+    refresh: Option<u32>,
     /// Older profiles held the finished picture this long before the output
     /// turned off; it is read and no longer waited for.
     #[serde(default, rename = "settle_ms")]
@@ -112,6 +138,10 @@ impl Profile {
 
 pub(super) fn decode_ready(packet: &[u8]) -> bool {
     packet == [READY]
+}
+
+pub(super) fn decode_redraw(packet: &[u8]) -> bool {
+    packet == [REDRAW]
 }
 
 /// What the always-on picture keeps.
@@ -155,6 +185,8 @@ struct Refresh {
     started: Instant,
     /// The frame is out and the output's power-off queued.
     shown: bool,
+    /// Asked for by the shell: it ends with the shell's READY.
+    redraw: bool,
 }
 
 struct SwitchJob {
@@ -259,6 +291,16 @@ fn run_switch_writer(shared: &(Mutex<SwitchWriterState>, Condvar)) {
     }
 }
 
+#[derive(Debug)]
+struct PendingSwitch {
+    output: OutputId,
+    /// True when turning the panel switch on before DPMS off; false when
+    /// clearing it before waking for fingerprint acquisition.
+    on: bool,
+    deadline: Instant,
+    done: Arc<AtomicBool>,
+}
+
 #[derive(Debug, Default)]
 pub(super) struct AmbientDisplay {
     /// Loaded on use and again whenever the file changes, keyed by its
@@ -270,9 +312,9 @@ pub(super) struct AmbientDisplay {
     switch_writer: Option<SwitchWriter>,
     /// A power-off held while the shell fades, with its deadline.
     held: Option<(OutputId, Instant)>,
-    /// A power-off waiting for the off-thread `"Y"` switch write to complete
-    /// before DRM DPMS disables the panel.
-    switching: Option<(OutputId, Instant, Arc<AtomicBool>)>,
+    /// A power transition waiting for an off-thread panel switch write to
+    /// complete before DRM DPMS runs.
+    switching: Option<PendingSwitch>,
     /// A held power-off the shell let through, until the output is off.
     released: Option<OutputId>,
     /// Outputs whose shell shows the always-on picture.
@@ -285,6 +327,20 @@ pub(super) struct AmbientDisplay {
     /// When the next minute's frame is due.
     refresh_due: Option<Instant>,
     refresh: Option<Refresh>,
+    /// The shell asked for a frame while a refresh was under way: the next
+    /// one starts as soon as that one is over.
+    redraw_after: bool,
+    /// The refresh due next is the shell's.
+    redraw_due: bool,
+    /// Pictures the shell asked to show (REDRAW) and has not yet said are
+    /// drawn (READY, one for each).
+    undrawn: u32,
+    /// The profile's refresh rate in mHz, read at the blank.
+    rate: Option<u32>,
+    /// When the always-on app's next picture is due (denial-ambient-v1).
+    app_due: Option<Instant>,
+    /// When the app was asked for a picture whose REDRAW has not come yet.
+    app_asked: Option<Instant>,
 }
 
 impl AmbientDisplay {
@@ -359,16 +415,53 @@ impl AmbientDisplay {
         self.entered.contains(&output)
     }
 
+    /// The output is still lit only to finish turning off into the always-on
+    /// picture (fading, setting the panel switch, or waiting for DPMS off).
+    pub(super) fn turning_off(&self, output: OutputId) -> bool {
+        self.held.is_some_and(|(held, _)| held == output)
+            || self
+                .switching
+                .as_ref()
+                .is_some_and(|pending| pending.output == output && pending.on)
+            || self.released == Some(output)
+    }
+
+    /// The refresh rate `output` holds while it shows the always-on picture,
+    /// in mHz (`refresh.hold` in `output_scheduler::refresh_switch`).
+    pub(super) fn refresh_hold(&self, output: OutputId) -> Option<u32> {
+        self.rate.filter(|_| self.entered.contains(&output))
+    }
+
     pub(super) fn refresh_under_way(&self) -> bool {
         self.refresh.is_some()
+    }
+
+    /// The shell's always-on picture changed: show it now rather than at
+    /// the next minute. Only a dark clock picture has frames to refresh.
+    fn redraw(&mut self, now: Instant) {
+        // Whoever's picture this is, the app's answer or not, it goes out
+        // now: the minute waits no longer.
+        self.app_asked = None;
+        if self.look != Look::Clock || self.dark.is_empty() {
+            return;
+        }
+        if self.refresh.is_some() {
+            self.redraw_after = true;
+        } else {
+            self.refresh_due = Some(now);
+            self.redraw_due = true;
+        }
+        self.undrawn += 1;
     }
 
     pub(super) fn limit_dispatch_timeout(&self, now: Instant, timeout: Duration) -> Duration {
         [
             self.held.map(|(_, deadline)| deadline),
-            self.switching.as_ref().map(|(_, deadline, _)| *deadline),
+            self.switching.as_ref().map(|pending| pending.deadline),
             self.refresh_due,
             self.refresh.map(|refresh| refresh.started + REFRESH_LIMIT),
+            self.app_due,
+            self.app_asked.map(|asked| asked + APP_ANSWER),
         ]
         .into_iter()
         .flatten()
@@ -389,17 +482,103 @@ pub(super) fn hold_power_off(
     now: Instant,
 ) {
     let ready = runtime.take_ambient_display_ready();
+    if ready && events.ambient_display.held.is_none() {
+        let state = &mut events.ambient_display;
+        state.undrawn = state.undrawn.saturating_sub(1);
+    }
+    if runtime.take_ambient_display_redraw() {
+        events.ambient_display.redraw(now);
+    }
+    app_frames(events, now);
+
+    // A covered output woken or kept lit for fingerprint acquisition keeps
+    // its always-on shell picture and backlight, but clears the panel's
+    // hardware ambient switch so normal refresh and HBM illumination work.
+    let fingerprint_output = events
+        .ambient_display
+        .entered
+        .iter()
+        .copied()
+        .find(|&output| events.fingerprint.wants_lit(output, now));
+    if let Some(output) = fingerprint_output {
+        if events
+            .ambient_display
+            .refresh
+            .is_some_and(|refresh| refresh.output == output)
+        {
+            events.ambient_display.refresh = None;
+        }
+        if events
+            .ambient_display
+            .held
+            .is_some_and(|(held, _)| held == output)
+        {
+            events.ambient_display.held = None;
+            events.ambient_display.dark.insert(output);
+        }
+        if events.ambient_display.released == Some(output) {
+            events.ambient_display.released = None;
+            events.ambient_display.dark.insert(output);
+        }
+        if events
+            .ambient_display
+            .switching
+            .as_ref()
+            .is_some_and(|pending| pending.output == output && pending.on)
+        {
+            events.ambient_display.switching = None;
+            events.ambient_display.dark.insert(output);
+        }
+        if events.output_power_requests.get(&output) == Some(&false) {
+            events.output_power_requests.remove(&output);
+        }
+        if events.ambient_display.switched != Some(false)
+            && let Some(done) = events.ambient_display.set_switch(false)
+            && events.output_power_requests.get(&output) == Some(&true)
+        {
+            events.ambient_display.switching = Some(PendingSwitch {
+                output,
+                on: false,
+                deadline: now + SWITCH_LIMIT,
+                done,
+            });
+            events.output_power_requests.remove(&output);
+            return;
+        }
+    }
+
     if refresh(runtime, scheduler, scanouts, events, now) {
         return;
     }
-    if let Some((output, deadline, done)) = events.ambient_display.switching.as_ref() {
-        let output = *output;
-        let deadline = *deadline;
-        let finished = done.load(Ordering::Acquire);
+    if let Some(pending) = events.ambient_display.switching.as_ref() {
+        let output = pending.output;
+        let on = pending.on;
+        let deadline = pending.deadline;
+        let finished = pending.done.load(Ordering::Acquire);
+        if !on {
+            if !events.fingerprint.exclusive_for(output) {
+                events.ambient_display.switching = None;
+                events.ambient_display.entered.remove(&output);
+                events.ambient_display.dark.remove(&output);
+                leave(runtime, events);
+                events.output_power_requests.insert(output, true);
+                info!("always-on display cancelled by a wake");
+            } else if finished || now >= deadline {
+                if !finished {
+                    warn!("ambient display switch clear did not finish in time");
+                }
+                events.ambient_display.switching = None;
+                events.output_power_requests.insert(output, true);
+            } else {
+                events.output_power_requests.remove(&output);
+            }
+            return;
+        }
         match events.output_power_requests.get(&output) {
             Some(true) => {
                 events.ambient_display.switching = None;
                 events.ambient_display.entered.remove(&output);
+                events.ambient_display.dark.remove(&output);
                 leave(runtime, events);
                 info!("always-on display cancelled by a wake");
             }
@@ -423,6 +602,7 @@ pub(super) fn hold_power_off(
                 // Woken while fading: the output stays lit.
                 events.ambient_display.held = None;
                 events.ambient_display.entered.remove(&output);
+                events.ambient_display.dark.remove(&output);
                 leave(runtime, events);
                 info!("always-on display cancelled by a wake");
             }
@@ -432,7 +612,12 @@ pub(super) fn hold_power_off(
                 }
                 events.ambient_display.held = None;
                 if let Some(done) = events.ambient_display.set_switch(true) {
-                    events.ambient_display.switching = Some((output, now + SWITCH_LIMIT, done));
+                    events.ambient_display.switching = Some(PendingSwitch {
+                        output,
+                        on: true,
+                        deadline: now + SWITCH_LIMIT,
+                        done,
+                    });
                     events.output_power_requests.remove(&output);
                 } else {
                     events.ambient_display.released = Some(output);
@@ -454,9 +639,46 @@ pub(super) fn hold_power_off(
         // Woken before the output went off: it stays lit.
         events.ambient_display.released = None;
         events.ambient_display.entered.remove(&output);
+        events.ambient_display.dark.remove(&output);
         leave(runtime, events);
         return;
     }
+
+    // An output already showing the always-on picture (for instance returning
+    // after a screen-off fingerprint attempt) only needs its panel switch set.
+    let reenter_output = events
+        .ambient_display
+        .entered
+        .iter()
+        .copied()
+        .find(|&output| {
+            events.ambient_display.released != Some(output)
+                && events.output_power_requests.get(&output) == Some(&false)
+                && scanouts
+                    .iter()
+                    .any(|scanout| scanout.output.id == output && scanout.powered)
+        });
+    if let Some(output) = reenter_output {
+        if events.call_proximity.keeps_dark(output) {
+            events.ambient_display.entered.remove(&output);
+            events.ambient_display.dark.remove(&output);
+            leave(runtime, events);
+            return;
+        }
+        if let Some(done) = events.ambient_display.set_switch(true) {
+            events.ambient_display.switching = Some(PendingSwitch {
+                output,
+                on: true,
+                deadline: now + SWITCH_LIMIT,
+                done,
+            });
+            events.output_power_requests.remove(&output);
+        } else {
+            events.ambient_display.released = Some(output);
+        }
+        return;
+    }
+
     let Some((output, beside_desk)) = power_off_to_hold(scanouts, events) else {
         return;
     };
@@ -484,6 +706,11 @@ pub(super) fn hold_power_off(
     events.ambient_display.held = Some((output, now + FADE_LIMIT));
     events.ambient_display.entered.insert(output);
     events.ambient_display.look = look;
+    events.ambient_display.rate = events
+        .ambient_display
+        .profile()
+        .and_then(|profile| profile.refresh)
+        .map(|hz| hz.saturating_mul(1_000));
     send(runtime, look.command());
     fade_backlight(events, true);
     info!(?look, "always-on display: waiting for the shell's picture");
@@ -517,13 +744,26 @@ fn refresh(
         if refresh.shown {
             if !scanout.powered {
                 state.refresh = None;
-                state.refresh_due = Some(next_minute(now));
+                // Pictures asked for during this refresh that the shell has
+                // already drawn went out with it.
+                state.redraw_due = std::mem::take(&mut state.redraw_after) && state.undrawn > 0;
+                state.refresh_due = Some(if state.redraw_due {
+                    now
+                } else {
+                    next_minute(now)
+                });
             }
-        } else if scanout.powered && !scheduler.power_on_pending(output)
+        } else if scanout.powered
+            && !scheduler.power_on_pending(output)
+            && (!refresh.redraw || state.undrawn == 0)
             || now >= refresh.started + REFRESH_LIMIT
         {
             if now >= refresh.started + REFRESH_LIMIT {
-                warn!("always-on refresh frame did not come in time");
+                warn!(
+                    undrawn = state.undrawn,
+                    "always-on refresh frame did not come in time"
+                );
+                state.undrawn = 0;
             }
             refresh.shown = true;
             state.refresh = Some(refresh);
@@ -532,10 +772,18 @@ fn refresh(
         return true;
     }
 
-    if state.held.is_some() || state.refresh_due.is_none_or(|due| now < due) {
+    if state.held.is_some()
+        || state.switching.is_some()
+        || events.fingerprint.active()
+        || state.refresh_due.is_none_or(|due| now < due)
+        || state
+            .app_asked
+            .is_some_and(|asked| now < asked + APP_ANSWER)
+    {
         return false;
     }
     state.refresh_due = None;
+    let redraw = std::mem::take(&mut state.redraw_due);
     let Some(output) = state.dark.first().copied() else {
         return false;
     };
@@ -549,9 +797,60 @@ fn refresh(
         output,
         started: now,
         shown: false,
+        redraw,
     });
     events.output_power_requests.insert(output, true);
     true
+}
+
+/// Asks the always-on app (denial-ambient-v1) for its picture while the
+/// clock shows: at once, then on its interval's grid in wall time,
+/// `REFRESH_LAG` after each tick.
+fn app_frames(events: &mut RuntimeState, now: Instant) {
+    let showing =
+        !events.ambient_display.entered.is_empty() && events.ambient_display.look == Look::Clock;
+    let interval = events
+        .wayland
+        .as_ref()
+        .filter(|_| showing)
+        .and_then(|frontend| frontend.ambient_interval())
+        .filter(|interval| !interval.is_zero());
+    let state = &mut events.ambient_display;
+    let Some(interval) = interval else {
+        state.app_due = None;
+        state.app_asked = None;
+        return;
+    };
+    if state.app_due.is_some_and(|due| now < due) {
+        return;
+    }
+    let wall = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .saturating_sub(REFRESH_LAG);
+    let into = wall.as_nanos() % interval.as_nanos();
+    let next = interval.saturating_sub(Duration::from_nanos(into as u64));
+    let boot = boot_time();
+    let asked = events
+        .wayland
+        .as_mut()
+        .is_some_and(|frontend| frontend.ambient_frame(boot, boot + next));
+    let state = &mut events.ambient_display;
+    state.app_due = Some(now + next);
+    state.app_asked = asked.then_some(now);
+}
+
+/// CLOCK_BOOTTIME, which counts suspend: the clock of denial-ambient-v1.
+fn boot_time() -> Duration {
+    let mut time = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: CLOCK_BOOTTIME with a valid out pointer has no other contract.
+    if unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut time) } != 0 {
+        return Duration::ZERO;
+    }
+    Duration::new(time.tv_sec as u64, time.tv_nsec as u32)
 }
 
 /// The instant the shell's clock shows the next minute.
@@ -566,10 +865,7 @@ fn next_minute(now: Instant) -> Instant {
 
 /// The lit output whose power-off the always-on display takes over, and
 /// whether a desk shares the session with it.
-fn power_off_to_hold(
-    scanouts: &[Scanout],
-    events: &mut RuntimeState,
-) -> Option<(OutputId, bool)> {
+fn power_off_to_hold(scanouts: &[Scanout], events: &mut RuntimeState) -> Option<(OutputId, bool)> {
     // Load the profile once at startup so a panel switch left set by a
     // previous session (such as a restart during AOD) is cleared immediately.
     if events.ambient_display.profile.is_none() {
@@ -595,7 +891,7 @@ fn power_off_to_hold(
             .output
             .id
     };
-    if events.call_proximity.keeps_dark(output) {
+    if events.call_proximity.keeps_dark(output) || events.fingerprint.exclusive_for(output) {
         return None;
     }
     (events.output_power_requests.get(&output) == Some(&false)).then_some((output, beside_desk))
@@ -619,13 +915,15 @@ pub(super) fn synchronize_wake(
         }
         if !scanout.powered {
             // Only the clock changes: the fingerprint's mark stays as it is.
-            if state.dark.insert(output) && state.look == Look::Clock {
-                state.refresh_due = Some(next_minute(now));
-            }
-            if state.released == Some(output) {
+            let newly_dark = state.dark.insert(output);
+            let returned = state.released == Some(output);
+            if returned {
                 state.released = None;
             }
-        } else if state.dark.remove(&output) {
+            if (newly_dark || returned) && state.look == Look::Clock {
+                state.refresh_due = Some(next_minute(now));
+            }
+        } else if !events.fingerprint.exclusive_for(output) && state.dark.remove(&output) {
             state.entered.remove(&output);
             woke = true;
         }
@@ -643,6 +941,11 @@ fn leave(runtime: &mut FlutterRuntime, events: &mut RuntimeState) {
     let state = &mut events.ambient_display;
     state.refresh_due = None;
     state.refresh = None;
+    state.redraw_after = false;
+    state.redraw_due = false;
+    state.undrawn = 0;
+    state.app_due = None;
+    state.app_asked = None;
     let _ = state.set_switch(false);
     send(runtime, LEAVE);
     fade_backlight(events, false);
@@ -684,5 +987,37 @@ mod tests {
         let now = Instant::now();
         let wait = next_minute(now) - now;
         assert!(wait > REFRESH_LAG && wait <= Duration::from_secs(60) + REFRESH_LAG);
+    }
+
+    #[test]
+    fn turning_off_tracks_only_power_off_transitions() {
+        let now = Instant::now();
+        let output = OutputId(1);
+        let mut state = AmbientDisplay::default();
+        assert!(!state.turning_off(output));
+
+        state.held = Some((output, now + FADE_LIMIT));
+        assert!(state.turning_off(output));
+        state.held = None;
+
+        state.switching = Some(PendingSwitch {
+            output,
+            on: false,
+            deadline: now + SWITCH_LIMIT,
+            done: Arc::new(AtomicBool::new(false)),
+        });
+        assert!(!state.turning_off(output));
+
+        state.switching = Some(PendingSwitch {
+            output,
+            on: true,
+            deadline: now + SWITCH_LIMIT,
+            done: Arc::new(AtomicBool::new(false)),
+        });
+        assert!(state.turning_off(output));
+        state.switching = None;
+
+        state.released = Some(output);
+        assert!(state.turning_off(output));
     }
 }

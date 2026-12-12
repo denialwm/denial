@@ -61,6 +61,7 @@ class AuthenticationState {
     this.fingerprintAvailable = false,
     this.fingerprintScanning = false,
     this.fingerprintWanted = false,
+    this.fingerprintAfterTyped = false,
     this.fingerprintSensor,
   });
 
@@ -81,6 +82,7 @@ class AuthenticationState {
       fingerprintAvailable = false,
       fingerprintScanning = false,
       fingerprintWanted = false,
+      fingerprintAfterTyped = false,
       fingerprintSensor = null;
 
   final bool synchronized;
@@ -115,6 +117,10 @@ class AuthenticationState {
   /// fingerprint, so the shell marks the sensor.
   final bool fingerprintWanted;
 
+  /// Fingerprint unlock is on but waits for the first PIN or password since
+  /// Denial started, so the lock screen asks for the PIN.
+  final bool fingerprintAfterTyped;
+
   /// Under-display sensor, as fractions of its output as the shell lays it
   /// out now: it follows the screen's rotation, so a mark drawn there stays
   /// on the sensor. Null for readers that sit outside the screen.
@@ -143,6 +149,7 @@ class AuthenticationState {
     bool? fingerprintAvailable,
     bool? fingerprintScanning,
     bool? fingerprintWanted,
+    bool? fingerprintAfterTyped,
     Rect? fingerprintSensor,
     bool clearFingerprintSensor = false,
   }) {
@@ -167,6 +174,8 @@ class AuthenticationState {
       fingerprintAvailable: fingerprintAvailable ?? this.fingerprintAvailable,
       fingerprintScanning: fingerprintScanning ?? this.fingerprintScanning,
       fingerprintWanted: fingerprintWanted ?? this.fingerprintWanted,
+      fingerprintAfterTyped:
+          fingerprintAfterTyped ?? this.fingerprintAfterTyped,
       fingerprintSensor: clearFingerprintSensor
           ? null
           : (fingerprintSensor ?? this.fingerprintSensor),
@@ -269,6 +278,7 @@ class AuthenticationController extends Notifier<AuthenticationState>
         fingerprintAvailable: fingerprint?.ready ?? false,
         fingerprintScanning: fingerprint?.scanning ?? false,
         fingerprintWanted: fingerprint?.wanted ?? false,
+        fingerprintAfterTyped: _credentialAfterTyped(packet.payload),
         fingerprintSensor: fingerprint?.sensor,
         clearFingerprintSensor: fingerprint?.sensor == null,
       );
@@ -331,6 +341,16 @@ class AuthenticationController extends Notifier<AuthenticationState>
       resultIsError: resultIsError,
     );
     _scheduleCooldownSync(cooldown);
+  }
+
+  /// Whether deniald says fingerprints wait for a typed unlock.
+  static bool _credentialAfterTyped(String payload) {
+    if (payload.isEmpty) return false;
+    try {
+      return (jsonDecode(payload) as Map)['fingerprint_after_typed'] == true;
+    } on Object {
+      return false;
+    }
   }
 
   /// Null without a reader; deniald sends an empty payload then. A payload

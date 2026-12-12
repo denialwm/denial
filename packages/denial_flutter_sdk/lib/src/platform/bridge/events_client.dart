@@ -49,6 +49,7 @@ final class BridgeEventsClient {
   final Map<int, SystemTrayItem> _xembedTrayItems = <int, SystemTrayItem>{};
   final StreamController<DenialTextInputState> _textInputStates =
       StreamController<DenialTextInputState>.broadcast(sync: true);
+  DenialTextInputState? _currentTextInputState;
   final StreamController<DenialTextPrediction> _textPredictions =
       StreamController<DenialTextPrediction>.broadcast(sync: true);
 
@@ -171,19 +172,20 @@ final class BridgeEventsClient {
       } else if (payload is wire.TextInputState) {
         if ((!payload.inputPanelVisible || payload.active) &&
             !_textInputStates.isClosed) {
-          _textInputStates.add(
-            DenialTextInputState(
-              active: payload.active,
-              inputPanelVisible: payload.inputPanelVisible,
-              legacy: payload.legacy,
-              contentHint: payload.contentHint,
-              contentPurpose: payload.contentPurpose,
-              activationSerial: payload.activationSerial,
-              inputMethod: payload.inputMethod,
-              textBeforeCursor: payload.textBeforeCursor,
-              textBeforeCursorAtStart: payload.textBeforeCursorAtStart,
-            ),
+          final state = DenialTextInputState(
+            active: payload.active,
+            inputPanelVisible: payload.inputPanelVisible,
+            legacy: payload.legacy,
+            contentHint: payload.contentHint,
+            contentPurpose: payload.contentPurpose,
+            activationSerial: payload.activationSerial,
+            inputMethod: payload.inputMethod,
+            textBeforeCursor: payload.textBeforeCursor,
+            textBeforeCursorAtStart: payload.textBeforeCursorAtStart,
+            enterAction: _decodeEnterAction(payload.enterAction),
           );
+          _currentTextInputState = state;
+          _textInputStates.add(state);
         }
       } else if (payload is wire.TextPrediction) {
         if (!_textPredictions.isClosed) {
@@ -358,6 +360,8 @@ final class BridgeEventsClient {
   Map<int, SystemTrayItem> get xembedTrayItems =>
       Map<int, SystemTrayItem>.unmodifiable(_xembedTrayItems);
 
+  DenialTextInputState? get currentTextInputState => _currentTextInputState;
+
   Stream<DenialTextInputState> get textInputStates => _textInputStates.stream;
 
   Stream<DenialTextPrediction> get textPredictions => _textPredictions.stream;
@@ -373,4 +377,19 @@ final class BridgeEventsClient {
     unawaited(_textInputStates.close());
     unawaited(_textPredictions.close());
   }
+}
+
+DenialTextInputEnterAction _decodeEnterAction(
+  wire.TextInputEnterAction action,
+) {
+  return switch (action) {
+    wire.TextInputEnterAction.Default => DenialTextInputEnterAction.standard,
+    wire.TextInputEnterAction.Newline => DenialTextInputEnterAction.newline,
+    wire.TextInputEnterAction.Go => DenialTextInputEnterAction.go,
+    wire.TextInputEnterAction.Search => DenialTextInputEnterAction.search,
+    wire.TextInputEnterAction.Send => DenialTextInputEnterAction.send,
+    wire.TextInputEnterAction.Next => DenialTextInputEnterAction.next,
+    wire.TextInputEnterAction.Done => DenialTextInputEnterAction.done,
+    wire.TextInputEnterAction.Previous => DenialTextInputEnterAction.previous,
+  };
 }

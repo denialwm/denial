@@ -4,7 +4,7 @@
     Copyright 2026 Denial contributors
     SPDX-License-Identifier: MIT
   </copyright>
-  <interface name="denial_insets_manager_v1" version="2">
+  <interface name="denial_insets_manager_v1" version="3">
     <description summary="declare client-owned system insets">
       Denial's mobile shell reserves space for system bars in ordinary app
       windows. A client which already supplies those insets to its application
@@ -17,12 +17,17 @@
       Since version 2 a client may also lay a surface out around the
       on-screen keyboard instead of having the shell move it; see
       get_keyboard_inset. The two declarations are independent.
+
+      Since version 3 a self-managed client can learn how much of its surface
+      the shell's own bars cover; see get_system_insets.
     </description>
     <enum name="error">
       <entry name="mapped_surface" value="1"
              summary="the surface already has a committed buffer"/>
       <entry name="keyboard_inset_exists" value="2" since="2"
              summary="the surface already has a keyboard inset object"/>
+      <entry name="system_insets_exists" value="3" since="3"
+             summary="the surface already has a system insets object"/>
     </enum>
     <request name="set_self_managed">
       <description summary="the application already handles system insets">
@@ -60,6 +65,44 @@
       <arg name="id" type="new_id" interface="denial_keyboard_inset_v1"/>
       <arg name="surface" type="object" interface="wl_surface"/>
     </request>
+    <request name="get_system_insets" since="3">
+      <description summary="learn the shell bars' extent over the surface">
+        Create a system insets object for an application toplevel. It reports
+        the heights of the shell's status bar and home indicator over the
+        surface, so a self-managed client can keep its content clear of them.
+
+        The request may be sent at any time and takes effect immediately. A
+        surface has at most one system insets object; another request for it
+        raises system_insets_exists. Destroying this manager does not destroy
+        objects created from it.
+      </description>
+      <arg name="id" type="new_id" interface="denial_system_insets_v1"/>
+      <arg name="surface" type="object" interface="wl_surface"/>
+    </request>
+  </interface>
+
+  <interface name="denial_system_insets_v1" version="3">
+    <description summary="shell bars over one surface">
+      Reports how much of the surface's top and bottom edges the shell's own
+      bars cover: the status bar at the top, the home indicator and its gesture
+      area at the bottom. Only the mobile shell reports non-zero heights, for a
+      window on the phone that is not full screen. On a desk, in desktop
+      layout and for a full-screen window both are zero. The object becomes
+      inert when its surface is destroyed.
+    </description>
+    <request name="destroy" type="destructor">
+      <description summary="stop reporting system insets"/>
+    </request>
+    <event name="insets">
+      <description summary="the covered heights changed">
+        The status bar covers the top logical pixels of the surface and the
+        home indicator the bottom ones. Sent once right after the object is
+        created, then whenever either height changes. This event is immediate
+        state: it is not part of a configure sequence.
+      </description>
+      <arg name="top" type="uint" summary="status bar height, logical pixels"/>
+      <arg name="bottom" type="uint" summary="home indicator height, logical pixels"/>
+    </event>
   </interface>
 
   <interface name="denial_keyboard_inset_v1" version="2">

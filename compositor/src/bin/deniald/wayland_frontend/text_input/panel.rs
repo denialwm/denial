@@ -37,7 +37,7 @@ pub(super) struct PanelFeedback {
 impl PanelFeedback {
     pub(super) fn new(display: &DisplayHandle) -> Self {
         Self {
-            _global: display.create_global::<RuntimeState, DenialTextInputPanelManagerV1, _>(1, ()),
+            _global: display.create_global::<RuntimeState, DenialTextInputPanelManagerV1, _>(2, ()),
             resources: Vec::new(),
         }
     }
@@ -97,24 +97,45 @@ impl Dispatch<DenialTextInputPanelManagerV1, ()> for RuntimeState {
                 );
                 return;
             }
-            manager.panels.resources.push((data.init(id, ()), owner));
+            let panel = data.init(id, owner.clone());
+            manager.panels.resources.push((panel, owner));
         }
     }
 }
 
-impl Dispatch<DenialTextInputPanelV1, ()> for RuntimeState {
+impl Dispatch<DenialTextInputPanelV1, ObjectId> for RuntimeState {
     fn request(
-        _: &mut Self,
+        state: &mut Self,
         _: &Client,
         _: &DenialTextInputPanelV1,
-        _: panel::Request,
-        _: &(),
+        request: panel::Request,
+        owner: &ObjectId,
         _: &DisplayHandle,
         _: &mut DataInit<'_, Self>,
     ) {
+        if let panel::Request::SetEnterAction { action } = request {
+            let Some(frontend) = state.wayland.as_mut() else {
+                return;
+            };
+            let enter_action = match action.into_result() {
+                Ok(panel::EnterAction::Default) => TextInputEnterAction::Default,
+                Ok(panel::EnterAction::Newline) => TextInputEnterAction::Newline,
+                Ok(panel::EnterAction::Go) => TextInputEnterAction::Go,
+                Ok(panel::EnterAction::Search) => TextInputEnterAction::Search,
+                Ok(panel::EnterAction::Send) => TextInputEnterAction::Send,
+                Ok(panel::EnterAction::Next) => TextInputEnterAction::Next,
+                Ok(panel::EnterAction::Done) => TextInputEnterAction::Done,
+                Ok(panel::EnterAction::Previous) => TextInputEnterAction::Previous,
+                Err(_) => TextInputEnterAction::Default,
+            };
+            frontend
+                .text_input
+                .sessions
+                .set_enter_action(owner, enter_action);
+        }
     }
 
-    fn destroyed(state: &mut Self, _: ClientId, resource: &DenialTextInputPanelV1, _: &()) {
+    fn destroyed(state: &mut Self, _: ClientId, resource: &DenialTextInputPanelV1, _: &ObjectId) {
         if let Some(frontend) = state.wayland.as_mut() {
             frontend
                 .text_input

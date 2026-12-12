@@ -27,9 +27,11 @@ import 'bridge/configuration_client.dart';
 import 'bridge/context.dart';
 import 'bridge/displays_client.dart';
 import 'bridge/events_client.dart';
+import 'bridge/flashlight_client.dart';
 import 'bridge/input_client.dart';
 import 'bridge/input_deck_client.dart';
 import 'bridge/shell_drop_client.dart';
+import 'bridge/input_method_panel_client.dart';
 import 'bridge/weather_client.dart';
 export 'bridge/input_deck_client.dart' show InputDeckSnapshot;
 export 'bridge/weather_client.dart'
@@ -73,8 +75,10 @@ class DenialBridge {
     _input = BridgeInputClient(_context);
     _inputDeck = BridgeInputDeckClient(_context);
     _weather = BridgeWeatherClient();
+    _inputMethodPanel = BridgeInputMethodPanelClient(_context);
     shellDrops = BridgeShellDropClient(_context);
     _brightness = BridgeBrightnessClient(_context);
+    _flashlight = BridgeFlashlightClient(_context);
     _audio = BridgeAudioClient(_context);
     _session = BridgeSessionClient(_context);
     _userVerification = BridgeUserVerificationClient(_context);
@@ -89,6 +93,7 @@ class DenialBridge {
     platform.bind({
       'denial/input_deck_state': _inputDeck.handleState,
       'denial/weather_state': _weather.handleState,
+      BridgeInputMethodPanelClient.stateChannel: _inputMethodPanel.handleState,
       'denial/shell_drop_events': shellDrops.handleEvent,
       wire.denialWireToFlutterChannel: _events.handleMessage,
       'denial/call_volume_state': _audio.handleCallVolume,
@@ -98,6 +103,7 @@ class DenialBridge {
       'denial/audio_inputs_state': _audio.handleInputs,
       'denial/brightness_state': _brightness.handleBrightnessState,
       'denial/software_dimming_state': _brightness.handleSoftwareDimmingState,
+      'denial/flashlight_state': _flashlight.handleFlashlightState,
       denialUiDevelopmentStateChannel: _session.handleDevelopmentState,
       BridgeSessionClient.ambientDisplayChannel: _session.handleAmbientDisplay,
       BridgeSessionClient.displayPowerChannel: _session.handleDisplayPower,
@@ -114,8 +120,10 @@ class DenialBridge {
   late final BridgeInputClient _input;
   late final BridgeInputDeckClient _inputDeck;
   late final BridgeWeatherClient _weather;
+  late final BridgeInputMethodPanelClient _inputMethodPanel;
   late final BridgeShellDropClient shellDrops;
   late final BridgeBrightnessClient _brightness;
+  late final BridgeFlashlightClient _flashlight;
   late final BridgeAudioClient _audio;
   late final BridgeSessionClient _session;
   late final BridgeUserVerificationClient _userVerification;
@@ -134,6 +142,16 @@ class DenialBridge {
 
   ShellWeatherSnapshot get currentWeather => _weather.current;
   Stream<ShellWeatherSnapshot> get weatherStates => _weather.states;
+
+  /// fcitx5's candidates while it composes in the focused editor.
+  DenialInputMethodPanel get currentInputMethodPanel =>
+      _inputMethodPanel.current;
+  Stream<DenialInputMethodPanel> get inputMethodPanels =>
+      _inputMethodPanel.panels;
+  void selectInputMethodCandidate(int index) => _inputMethodPanel.select(index);
+  void switchInputMethod(String name) => _inputMethodPanel.switchTo(name);
+  void turnInputMethodPage({required bool forward}) =>
+      _inputMethodPanel.turnPage(forward: forward);
 
   Stream<({int generation, String id, int? monitorId})> get pluginActions =>
       _events.pluginActions;
@@ -172,6 +190,17 @@ class DenialBridge {
   Stream<DenialSoftwareDimmingState> get softwareDimmingStates =>
       _brightness.softwareDimmingStates;
 
+  Stream<DenialFlashlightState> get flashlightStates =>
+      _flashlight.flashlightStates;
+
+  Future<DenialFlashlightState?> readFlashlight() =>
+      _flashlight.readFlashlight();
+
+  bool setFlashlight({required bool on, double? level}) =>
+      _flashlight.setFlashlight(on: on, level: level);
+
+  bool toggleFlashlight() => _flashlight.toggleFlashlight();
+
   Stream<DesktopNotificationEvent> get notificationEvents =>
       _events.notificationEvents;
 
@@ -190,6 +219,9 @@ class DenialBridge {
 
   Stream<DenialShortcutConfiguration> get shortcutConfigurations =>
       _configuration.shortcutConfigurations;
+
+  DenialTextInputState? get currentTextInputState =>
+      _events.currentTextInputState;
 
   Stream<DenialTextInputState> get textInputStates => _events.textInputStates;
 
@@ -649,6 +681,10 @@ class DenialBridge {
 
   void ambientDisplayReady() => _session.ambientDisplayReady();
 
+  /// The always-on picture changed: deniald lights a dark output for one
+  /// frame now instead of at the next minute.
+  void ambientDisplayRedraw() => _session.ambientDisplayRedraw();
+
   /// Sheets clients ask for to prove the user, and what became of them.
   Stream<DenialUserVerificationEvent> get userVerifications =>
       _userVerification.events;
@@ -765,6 +801,12 @@ class DenialBridge {
 
   void sendHapticTap() => _session.sendHapticTap();
 
+  /// [code]: 1 click, 2 tick, 3 heavy click, 5 texture tick.
+  void sendHaptic(int code) => _session.sendHaptic(code);
+
+  /// Percent of the calibrated feel, up to 200; zero turns vibration off.
+  void sendHapticStrength(int percent) => _session.sendHapticStrength(percent);
+
   Future<double?> readAudioLevel() => _audio.readAudioLevel();
 
   void setCallVolume(int step) => _audio.setCallVolume(step);
@@ -800,6 +842,7 @@ class DenialBridge {
     releaseInputDeck();
     _inputDeck.dispose();
     _weather.dispose();
+    _inputMethodPanel.dispose();
     shellDrops.dispose();
     _context.platform.dispose();
     _settingsDocument.dispose();
@@ -807,6 +850,7 @@ class DenialBridge {
     _windows.dispose();
     _displays.dispose();
     _brightness.dispose();
+    _flashlight.dispose();
     _audio.dispose();
     _session.dispose();
     _events.dispose();

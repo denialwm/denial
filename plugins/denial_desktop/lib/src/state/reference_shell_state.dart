@@ -28,7 +28,7 @@ enum GestureDragPhase {
 
 /// The target of the mobile system Back action. See
 /// [ReferenceShellState.backTarget].
-enum MobileBackTarget { none, keyboard, shade, overview, app }
+enum MobileBackTarget { none, keyboard, systemOverlay, shade, overview, app }
 
 /// Reference UI state over the shared SDK snapshot. Gesture updates reuse its
 /// native indexes; presentation focus may differ while home or recents is shown.
@@ -298,13 +298,17 @@ class ReferenceShellState {
   bool get statusBarHidden => inputWindow?.fullscreen ?? false;
 
   /// What the system Back action acts on, in Android's order: the keyboard
-  /// first, then the shade, then recents, then the foreground app.
+  /// first, then Denial's own dialog, then the shade, then recents, then the
+  /// foreground app.
   MobileBackTarget get backTarget {
     if (locked || lockLayerVisible || launchTransitionActive) {
       return MobileBackTarget.none;
     }
     if (edgePanelVisible) {
       return MobileBackTarget.keyboard;
+    }
+    if (systemOverlay != null) {
+      return MobileBackTarget.systemOverlay;
     }
     if (quickSettingsEngaged) {
       return MobileBackTarget.shade;
@@ -351,8 +355,7 @@ class ReferenceShellState {
     if (lockLayerVisible ||
         launchTransitionActive ||
         overviewVisible ||
-        quickSettingsEngaged ||
-        edgePanelEngaged) {
+        quickSettingsEngaged) {
       return false;
     }
     return deckApps.length > (foregroundWindow == null ? 0 : 1);

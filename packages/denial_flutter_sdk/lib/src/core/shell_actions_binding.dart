@@ -34,6 +34,7 @@ class _ShellActionsBindingState extends ConsumerState<ShellActionsBinding> {
   int _generation = 0;
   String? _published;
   static int _nextGeneration = DateTime.now().microsecondsSinceEpoch;
+  static int _activeOwner = 0;
 
   @override
   void initState() {
@@ -118,6 +119,7 @@ class _ShellActionsBindingState extends ConsumerState<ShellActionsBinding> {
     if (_published == signature) return;
     _published = signature;
     _generation = ++_nextGeneration;
+    _activeOwner = _generation;
     _bridge.publishPluginActions(_generation, descriptors);
   }
 
@@ -125,7 +127,13 @@ class _ShellActionsBindingState extends ConsumerState<ShellActionsBinding> {
   void dispose() {
     unawaited(_subscription?.cancel());
     _handlers = const {};
-    _bridge.publishPluginActions(++_nextGeneration, const []);
+    // When a shell scene replaces another, Flutter mounts the new binding
+    // before disposing the old one. Only clear the catalog if no newer
+    // binding has already taken ownership.
+    if (_generation != 0 && _activeOwner == _generation) {
+      _activeOwner = 0;
+      _bridge.publishPluginActions(++_nextGeneration, const []);
+    }
     super.dispose();
   }
 

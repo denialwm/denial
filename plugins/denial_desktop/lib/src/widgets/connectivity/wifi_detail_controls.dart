@@ -19,140 +19,18 @@ class _WifiCredentialPanel extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final theme = ShellTheme.of(context);
     final l10n = context.l10n;
-    return DecoratedBox(
-      decoration: BoxDecoration(
-        color: context.shellColors.surfaceContainerHigh,
-        borderRadius: context.shellTheme.borderRadius(16),
-        border: Border.all(
-          color: error == null
-              ? context.shellColors.hairlineSoft
-              : context.shellColors.performanceBad,
-        ),
-      ),
-      child: Padding(
-        padding: const EdgeInsets.all(12),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            Text(
-              l10n.wifiPasswordFor(network.ssid),
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: ShellText.cardTitle,
-            ),
-            const SizedBox(height: 9),
-            Semantics(
-              textField: true,
-              obscured: true,
-              label: l10n.wifiPasswordField(network.ssid),
-              child: DecoratedBox(
-                decoration: BoxDecoration(
-                  color: theme.cardColor(context.shellColors.panelBackground),
-                  borderRadius: context.shellTheme.borderRadius(12),
-                  border: Border.all(
-                    color: focusNode.hasFocus
-                        ? theme.accent
-                        : context.shellColors.hairline,
-                  ),
-                ),
-                child: Padding(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 12,
-                    vertical: 10,
-                  ),
-                  child: EditableText(
-                    controller: controller,
-                    focusNode: focusNode,
-                    autofocus: true,
-                    obscureText: true,
-                    enableSuggestions: false,
-                    autocorrect: false,
-                    keyboardType: TextInputType.visiblePassword,
-                    textInputAction: TextInputAction.done,
-                    onSubmitted: (_) => onSubmit(),
-                    style: context.shellTheme.text.base,
-                    cursorColor: theme.accent,
-                    backgroundCursorColor: context.shellColors.textSecondary,
-                    selectionColor: context.shellTheme.accentPalette.container,
-                  ),
-                ),
-              ),
-            ),
-            if (error case final message?) ...[
-              const SizedBox(height: 7),
-              Text(
-                message,
-                style: ShellText.base.copyWith(
-                  color: context.shellColors.performanceBad,
-                  fontSize: 10.5,
-                  fontWeight: FontWeight.w600,
-                ),
-              ),
-            ],
-            const SizedBox(height: 9),
-            Row(
-              mainAxisAlignment: MainAxisAlignment.end,
-              children: [
-                _WifiTextButton(label: l10n.commonCancel, onPressed: onCancel),
-                const SizedBox(width: 8),
-                _WifiTextButton(
-                  label: l10n.settingsConnect,
-                  emphasized: true,
-                  onPressed: onSubmit,
-                ),
-              ],
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-}
 
-class _WifiEmptyState extends StatelessWidget {
-  const _WifiEmptyState({
-    required this.icon,
-    required this.title,
-    required this.body,
-  });
-
-  final IconData icon;
-  final String title;
-  final String body;
-
-  @override
-  Widget build(BuildContext context) {
-    return Semantics(
-      label: context.l10n.commonTitleAndBody(title, body),
-      child: Center(
-        child: ConstrainedBox(
-          constraints: const BoxConstraints(maxWidth: 330),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Icon(icon, size: 36, color: context.shellColors.textTertiary),
-              const SizedBox(height: 10),
-              Text(
-                title,
-                textAlign: TextAlign.center,
-                style: ShellText.cardTitle,
-              ),
-              const SizedBox(height: 5),
-              Text(
-                body,
-                textAlign: TextAlign.center,
-                style: ShellText.base.copyWith(
-                  color: context.shellColors.textTertiary,
-                  fontSize: 11.5,
-                  height: 1.35,
-                ),
-              ),
-            ],
-          ),
-        ),
-      ),
+    return ConnectionPrompt(
+      title: l10n.wifiPasswordFor(network.ssid),
+      fieldLabel: l10n.wifiPasswordField(network.ssid),
+      controller: controller,
+      focusNode: focusNode,
+      error: error,
+      cancelLabel: l10n.commonCancel,
+      onCancel: onCancel,
+      submitLabel: l10n.settingsConnect,
+      onSubmit: onSubmit,
     );
   }
 }
@@ -185,7 +63,9 @@ class _WifiNotice extends StatelessWidget {
                 message,
                 style: ShellText.base.copyWith(
                   color: context.shellTheme.accentPalette.onMutedContainer,
-                  fontSize: 10.5,
+                  fontSize: QuickTileDialogGrid.maybeOf(context) == null
+                      ? 10.5
+                      : 14,
                   fontWeight: FontWeight.w600,
                 ),
               ),
@@ -228,7 +108,9 @@ class _WifiErrorNotice extends StatelessWidget {
                 overflow: TextOverflow.ellipsis,
                 style: ShellText.base.copyWith(
                   color: context.shellColors.performanceBad,
-                  fontSize: 10.5,
+                  fontSize: QuickTileDialogGrid.maybeOf(context) == null
+                      ? 10.5
+                      : 14,
                   fontWeight: FontWeight.w600,
                 ),
               ),
@@ -405,8 +287,8 @@ class _WifiInlineButtonState extends State<_WifiInlineButton> {
             duration: MediaQuery.disableAnimationsOf(context)
                 ? Duration.zero
                 : Motion.pill,
-            width: 30,
-            height: 30,
+            width: QuickTileDialogGrid.maybeOf(context) == null ? 30 : 48,
+            height: QuickTileDialogGrid.maybeOf(context) == null ? 30 : 48,
             decoration: BoxDecoration(
               borderRadius: context.shellTheme.borderRadius(9),
               border: _focused ? Border.all(color: accent) : null,
@@ -417,80 +299,6 @@ class _WifiInlineButtonState extends State<_WifiInlineButton> {
               color: widget.enabled
                   ? context.shellColors.textSecondary
                   : context.shellColors.glyphInactive,
-            ),
-          ),
-        ),
-      ),
-    );
-  }
-}
-
-class _WifiTextButton extends StatefulWidget {
-  const _WifiTextButton({
-    required this.label,
-    required this.onPressed,
-    this.emphasized = false,
-  });
-
-  final String label;
-  final VoidCallback onPressed;
-  final bool emphasized;
-
-  @override
-  State<_WifiTextButton> createState() => _WifiTextButtonState();
-}
-
-class _WifiTextButtonState extends State<_WifiTextButton> {
-  bool _focused = false;
-
-  @override
-  Widget build(BuildContext context) {
-    final accent = ShellTheme.of(context).accent;
-    return Semantics(
-      button: true,
-      label: widget.label,
-      child: FocusableActionDetector(
-        mouseCursor: SystemMouseCursors.click,
-        onShowFocusHighlight: (value) => setState(() => _focused = value),
-        shortcuts: const <ShortcutActivator, Intent>{
-          SingleActivator(LogicalKeyboardKey.enter): ActivateIntent(),
-          SingleActivator(LogicalKeyboardKey.space): ActivateIntent(),
-        },
-        actions: <Type, Action<Intent>>{
-          ActivateIntent: CallbackAction<ActivateIntent>(
-            onInvoke: (_) {
-              widget.onPressed();
-              return null;
-            },
-          ),
-        },
-        child: GestureDetector(
-          behavior: HitTestBehavior.opaque,
-          onTap: widget.onPressed,
-          child: AnimatedContainer(
-            duration: MediaQuery.disableAnimationsOf(context)
-                ? Duration.zero
-                : Motion.pill,
-            decoration: BoxDecoration(
-              color: widget.emphasized
-                  ? context.shellTheme.accentPalette.container
-                  : context.shellColors.surfaceContainerHighest,
-              borderRadius: context.shellTheme.borderRadius(11),
-              border: Border.all(
-                color: _focused ? accent : context.shellColors.hairlineSoft,
-              ),
-            ),
-            child: Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 13, vertical: 8),
-              child: Text(
-                widget.label,
-                style: ShellText.cardTitle.copyWith(
-                  color: widget.emphasized
-                      ? context.shellTheme.accentPalette.onContainer
-                      : context.shellColors.textSecondary,
-                  fontSize: 11.5,
-                ),
-              ),
             ),
           ),
         ),

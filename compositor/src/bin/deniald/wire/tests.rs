@@ -1681,6 +1681,7 @@ fn scene_window(id: u64) -> WindowDescription {
         content_kind: WindowContentKind::SurfaceTree,
         opacity_class: WindowOpacityClass::FullyOpaque,
         pet: None,
+        ambient: None,
         keyboard_inset: false,
         client_title_bar: false,
         wants_attention: false,

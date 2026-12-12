@@ -13,6 +13,13 @@ import 'package:denial_flutter_sdk/shell_theme.dart';
 import 'package:denial_flutter_sdk/tokens.dart';
 import 'package:denial_flutter_sdk/effects.dart';
 
+import '../../state/phone_desk.dart';
+import '../../state/reference_shell_profile.dart';
+import '../../desktop/settings_application.dart';
+import '../shade/quick_settings_tiles.dart';
+import 'connection_prompt.dart';
+import 'mobile_connection_dialog.dart';
+
 part 'bluetooth_detail_controls.dart';
 part 'bluetooth_device_list.dart';
 
@@ -143,6 +150,60 @@ class _BluetoothDetailSurfaceState
     final theme = ShellTheme.of(context);
     final l10n = context.l10n;
 
+    final notices = <Widget>[
+      if (state.error != null)
+        _BluetoothErrorNotice(
+          message: l10n.bluetoothOperationFailed,
+          onDismiss: controller.clearError,
+        ),
+    ];
+    final prompt = switch (state.pairingRequest) {
+      null => null,
+      final request => _BluetoothPairingPanel(
+        request: request,
+        responseController: _pairingResponse,
+        responseFocus: _pairingFocus,
+        inputError: _pairingInputError,
+        onAccept: () => _acceptPairing(request),
+        onReject: _rejectPairing,
+        onClose: _close,
+      ),
+    };
+    final results = _BluetoothDeviceList(
+      scan: scanEnabled || state.scanning
+          ? ConnectionScan(
+              label: state.scanning
+                  ? l10n.bluetoothStopScanning
+                  : l10n.desktopScanBluetooth,
+              stop: state.scanning,
+              onScan: state.scanning
+                  ? () => unawaited(controller.stopScan())
+                  : controller.scan,
+            )
+          : null,
+      state: state,
+      onPair: (device) => unawaited(controller.pair(device)),
+      onToggleTrust: (device) => unawaited(controller.toggleTrust(device)),
+      onToggleConnection: (device) =>
+          unawaited(controller.toggleConnection(device)),
+      onRemove: (device) => unawaited(controller.remove(device)),
+    );
+    if (ref.watch(effectiveShellPresentationProvider) ==
+        ReferenceShellProfile.mobile) {
+      return MobileConnectionDialog(
+        title: l10n.commonBluetooth,
+        powered: state.powered && state.available,
+        powerChanging: state.powerChanging,
+        onToggle: powerEnabled ? controller.togglePower : null,
+        onMoreSettings: () {
+          _close();
+          ConnectionSettingsPage.bluetooth.open(ref);
+        },
+        notices: notices,
+        prompt: prompt,
+        results: results,
+      );
+    }
     return SafeArea(
       minimum: const EdgeInsets.all(16),
       child: Center(
@@ -229,38 +290,16 @@ class _BluetoothDetailSurfaceState
                           ),
                         ],
                       ),
-                      if (state.error != null) ...[
+                      for (final notice in notices) ...[
                         const SizedBox(height: 10),
-                        _BluetoothErrorNotice(
-                          message: l10n.bluetoothOperationFailed,
-                          onDismiss: controller.clearError,
-                        ),
+                        notice,
                       ],
-                      if (state.pairingRequest case final request?) ...[
+                      if (prompt != null) ...[
                         const SizedBox(height: 12),
-                        _BluetoothPairingPanel(
-                          request: request,
-                          responseController: _pairingResponse,
-                          responseFocus: _pairingFocus,
-                          inputError: _pairingInputError,
-                          onAccept: () => _acceptPairing(request),
-                          onReject: _rejectPairing,
-                        ),
+                        prompt,
                       ],
                       const SizedBox(height: 12),
-                      Expanded(
-                        child: _BluetoothDeviceList(
-                          state: state,
-                          onPair: (device) =>
-                              unawaited(controller.pair(device)),
-                          onToggleTrust: (device) =>
-                              unawaited(controller.toggleTrust(device)),
-                          onToggleConnection: (device) =>
-                              unawaited(controller.toggleConnection(device)),
-                          onRemove: (device) =>
-                              unawaited(controller.remove(device)),
-                        ),
-                      ),
+                      Expanded(child: results),
                     ],
                   ),
                 ),

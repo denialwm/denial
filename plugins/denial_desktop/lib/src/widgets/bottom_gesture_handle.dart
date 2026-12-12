@@ -12,8 +12,12 @@ import 'package:denial_flutter_sdk/shell_theme.dart' show liquidMotionReducedOf;
 import 'package:denial_flutter_sdk/system_services.dart'
     show hapticsServiceProvider;
 
+import '../features/setup/first_user_account.dart' show firstUserHelperProvider;
 import 'burn_in_shift.dart';
 import 'liquid_pill.dart';
+import 'lock/lock_screen_layer.dart' show userVerificationVisibleProvider;
+import 'shade/shade_progress.dart'
+    show shadeProgressProvider, shadeSheetProvider;
 
 /// The home pill at the bottom of the screen. An upward pull arms recents,
 /// with a tap of the haptic motor, and opens it on release; a fast flick
@@ -46,6 +50,10 @@ class _BottomGestureHandleState extends ConsumerState<BottomGestureHandle>
   static const double _recentsArmFraction = 0.06;
   static const double _recentsDisarmFraction = 0.045;
 
+  /// Minimum finger travel on the pill that counts as a gesture and closes
+  /// an open keyboard, even before the pan recognizer crosses its slop.
+  static const double _keyboardDismissDistance = 8.0;
+
   // The pill follows the drag without rebuilding: its lift moves a retained
   // layer, and only a change of [_armed] rebuilds it.
   late final ValueListenable<Offset> _drag;
@@ -68,6 +76,9 @@ class _BottomGestureHandleState extends ConsumerState<BottomGestureHandle>
     PointerDeviceKind.touch,
   );
   Offset _panTravel = Offset.zero;
+  int? _pointerDownId;
+  Offset _pointerDownPosition = Offset.zero;
+  bool _pointerDismissedKeyboard = false;
 
   @override
   void initState() {
@@ -130,19 +141,40 @@ class _BottomGestureHandleState extends ConsumerState<BottomGestureHandle>
   @override
   Widget build(BuildContext context) {
     ref.listen<bool>(
-      referenceShellProvider.select((state) => state.quickSettingsVisible),
-      (_, visible) {
-        if (visible) _liquid.settleNow();
+      referenceShellProvider.select(
+        (state) =>
+            state.quickSettingsVisible ||
+            state.lockLayerVisible ||
+            state.systemOverlay != null,
+      ),
+      (_, hidden) {
+        if (hidden) _liquid.settleNow();
       },
     );
+    ref.listen<bool>(userVerificationVisibleProvider, (_, visible) {
+      if (visible) _liquid.settleNow();
+    });
     final shell = ref.watch(
       referenceShellProvider.select(
         (state) => (
           overviewVisible: state.overviewVisible,
           hasSwitchTarget: state.canSwitchApps,
+          keyboardOpen: state.edgePanelEngaged,
+          quickSettingsActive:
+              state.quickSettingsEngaged || state.quickSettingsDragActive,
+          covered: state.lockLayerVisible || state.systemOverlay != null,
         ),
       ),
     );
+    final covered =
+        shell.covered ||
+        ref.watch(firstUserHelperProvider) != null ||
+        ref.watch(userVerificationVisibleProvider);
+    if (covered) {
+      _pointerDownId = null;
+      _pointerDismissedKeyboard = false;
+      return const SizedBox.shrink();
+    }
     _overviewVisible = shell.overviewVisible;
     _hasSwitchTarget = shell.hasSwitchTarget;
     final size = MediaQuery.sizeOf(context);
@@ -150,50 +182,117 @@ class _BottomGestureHandleState extends ConsumerState<BottomGestureHandle>
     _recentsDisarmTravel = size.height * _recentsDisarmFraction;
     _syncPill();
     final controller = ref.read(referenceShellProvider.notifier);
+    final shadeProgress = ref.watch(shadeProgressProvider);
+    final sheet = ref.watch(shadeSheetProvider);
+    final hitHeight = shell.keyboardOpen
+        ? ReferenceShellMetrics.gestureKeyboardHitHeight
+        : ReferenceShellMetrics.gestureHitHeight;
 
     return Positioned(
       left: 0,
       right: 0,
       bottom: ReferenceShellMetrics.gestureBottomInset,
-      child: Center(
-        child: RepaintBoundary(
-          child: Listener(
-            onPointerDown: (event) => _liquid.touch(
-              event.localPosition.dx -
-                  ReferenceShellMetrics.gestureHitWidth / 2,
-            ),
-            // A tap, or a swipe the pan has not settled yet.
-            onPointerUp: (_) => _liquid.release(PillRelease.settle),
-            onPointerCancel: (_) => _liquid.release(PillRelease.settle),
-            child: GestureDetector(
-              behavior: HitTestBehavior.opaque,
-              onPanStart: (_) {
-                _beginPanTracking();
-                controller.resetGestureDrag();
-              },
-              onPanUpdate: (details) {
-                _trackPan(details.delta);
-                controller.updateGestureDrag(details.delta);
-                _liquid.drag(
-                  _panTravel,
-                  _panVelocity.getVelocity().pixelsPerSecond.dx,
+      child: AnimatedBuilder(
+        animation: shadeProgress,
+        builder: (context, child) {
+          final progress = shadeProgress.value;
+          final opacity = progress <= 0.0
+              ? 1.0
+              : sheet
+              ? (1.0 - ((progress - 0.90) / 0.08).clamp(0.0, 1.0))
+              : (1.0 - (progress * 3.0).clamp(0.0, 1.0));
+          if (opacity <= 0.0) {
+            return const SizedBox.shrink();
+          }
+          final painted = opacity >= 1.0
+              ? child!
+              : Opacity(opacity: opacity, child: child);
+          return IgnorePointer(
+            ignoring: shell.quickSettingsActive || progress > 0.05,
+            child: painted,
+          );
+        },
+        child: Center(
+          child: RepaintBoundary(
+            child: Listener(
+              onPointerDown: (event) {
+                if (_pointerDownId == null) {
+                  _pointerDownId = event.pointer;
+                  _pointerDownPosition = event.position;
+                  _pointerDismissedKeyboard = false;
+                }
+                _liquid.touch(
+                  event.localPosition.dx -
+                      ReferenceShellMetrics.gestureHitWidth / 2,
                 );
               },
-              onPanCancel: () {
-                controller.resetGestureDrag();
+              onPointerMove: (event) {
+                if (event.pointer == _pointerDownId &&
+                    !_pointerDismissedKeyboard &&
+                    (event.position - _pointerDownPosition).distance >=
+                        _keyboardDismissDistance) {
+                  _pointerDismissedKeyboard = true;
+                  controller.dismissEdgePanel();
+                }
+              },
+              // A tap, or a swipe the pan has not settled yet.
+              onPointerUp: (event) {
+                if (event.pointer == _pointerDownId) {
+                  if (!_pointerDismissedKeyboard &&
+                      (event.position - _pointerDownPosition).distance >=
+                          _keyboardDismissDistance) {
+                    controller.dismissEdgePanel();
+                  }
+                  _pointerDownId = null;
+                  _pointerDismissedKeyboard = false;
+                }
                 _liquid.release(PillRelease.settle);
               },
-              onPanEnd: (details) => _handlePanEnd(controller, details),
-              child: SizedBox(
-                width: ReferenceShellMetrics.gestureHitWidth,
-                height: ReferenceShellMetrics.gestureHitHeight,
-                child: Padding(
-                  padding: const EdgeInsets.only(top: 20),
-                  child: Center(
-                    child: BurnInShift(
-                      child: CompositedTranslation(
-                        translation: _lift,
-                        child: LiquidPill(liquid: _liquid),
+              onPointerCancel: (event) {
+                if (event.pointer == _pointerDownId) {
+                  _pointerDownId = null;
+                  _pointerDismissedKeyboard = false;
+                }
+                _liquid.release(PillRelease.settle);
+              },
+              child: GestureDetector(
+                behavior: HitTestBehavior.opaque,
+                onPanStart: (_) {
+                  _pointerDismissedKeyboard = true;
+                  controller.dismissEdgePanel();
+                  _beginPanTracking();
+                  controller.resetGestureDrag();
+                },
+                onPanUpdate: (details) {
+                  _trackPan(details.delta);
+                  controller.updateGestureDrag(details.delta);
+                  _liquid.drag(
+                    _panTravel,
+                    _panVelocity.getVelocity().pixelsPerSecond.dx,
+                  );
+                },
+                onPanCancel: () {
+                  controller.resetGestureDrag();
+                  _liquid.release(PillRelease.settle);
+                },
+                onPanEnd: (details) => _handlePanEnd(controller, details),
+                child: SizedBox(
+                  width: ReferenceShellMetrics.gestureHitWidth,
+                  height: hitHeight,
+                  child: Align(
+                    alignment: Alignment.bottomCenter,
+                    child: Padding(
+                      padding: const EdgeInsets.only(
+                        bottom:
+                            ReferenceShellMetrics.gesturePillCentre -
+                            ReferenceShellMetrics.gestureBottomInset -
+                            PillLiquid.restThickness / 2,
+                      ),
+                      child: BurnInShift(
+                        child: CompositedTranslation(
+                          translation: _lift,
+                          child: LiquidPill(liquid: _liquid),
+                        ),
                       ),
                     ),
                   ),

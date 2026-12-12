@@ -5,18 +5,13 @@ import 'package:flutter/foundation.dart' show ValueListenable;
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
-import 'package:denial_flutter_sdk/platform.dart';
-import 'package:denial_flutter_sdk/models.dart'
-    show DenialKeyboardConfiguration;
-import 'package:denial_flutter_sdk/settings.dart';
-import 'package:denial_flutter_sdk/system_services.dart';
 import 'package:denial_flutter_sdk/state.dart';
+import 'package:denial_flutter_sdk/system_services.dart';
 import 'package:denial_flutter_sdk/motion.dart';
 import 'package:denial_flutter_sdk/shell_theme.dart';
 
 import 'liquid_pill.dart';
-import 'osk/osk_layouts.dart';
-import 'osk/shell_osk_panel.dart';
+import 'osk/shell_osk_host.dart';
 import '../state/input_deck.dart';
 
 import 'package:denial_flutter_sdk/rendering.dart';
@@ -680,24 +675,10 @@ class _EdgePanelContent extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    final bridge = ref.read(denialBridgeProvider);
-    final haptics = ref.read(hapticsServiceProvider);
-    final (vibrate, osk) = ref.watch(
-      shellSettingsProvider.select(
-        (settings) => (settings.sound.keyboardVibration, settings.osk),
-      ),
-    );
     final shortcuts = ref.watch(
       referenceShellProvider.select((state) => state.oskShortcuts),
     );
     final controller = ref.read(referenceShellProvider.notifier);
-    final keyboard =
-        ref.watch(
-          keyboardConfigurationProvider.select((state) => state.configuration),
-        ) ??
-        const DenialKeyboardConfiguration.defaults();
-    final layout = keyboard.active;
-    final settingsController = ref.read(shellSettingsProvider.notifier);
     final theme = ShellTheme.of(context);
     // The keys sit beside the clipped glass, not in it: key popups rise
     // above the panel's top edge.
@@ -729,16 +710,7 @@ class _EdgePanelContent extends ConsumerWidget {
               const _EdgePanelHandle(),
               Expanded(
                 child: RepaintBoundary(
-                  child: ShellOskPanel(
-                    layout: oskLetterLayout(layout.layout, layout.variant),
-                    layoutName: osk.predictionLanguageLabel,
-                    onNextLayout: osk.canCyclePredictionLanguage
-                        ? settingsController.cycleOskPredictionLanguage
-                        : null,
-                    onKeyDown: vibrate ? haptics.pulse : null,
-                    autocorrect: osk.autocorrect,
-                    showKeyPopup: osk.keyPopup,
-                    onKey: (intent) => _sendOskIntent(bridge, intent),
+                  child: ShellOskHost(
                     shortcuts: shortcuts,
                     onShortcutsChanged: controller.setOskShortcuts,
                     onStripDragStart: controller.startEdgePanelDrag,
@@ -746,21 +718,6 @@ class _EdgePanelContent extends ConsumerWidget {
                         controller.updateEdgePanelDrag(Offset(0.0, dy)),
                     onStripDragEnd: controller.endEdgePanelDrag,
                     onStripDragCancel: () => controller.endEdgePanelDrag(0.0),
-                    textInputStates: bridge.textInputStates,
-                    predictions: bridge.textPredictions,
-                    onPredict: (word) => bridge.requestTextPrediction(
-                      serial: word.serial,
-                      word: word.word,
-                      touchX: word.touchX,
-                      touchY: word.touchY,
-                      manualCapital: word.manualCapital,
-                    ),
-                    onSwipe: (swipe) => bridge.requestSwipePrediction(
-                      serial: swipe.serial,
-                      x: swipe.x,
-                      y: swipe.y,
-                      milliseconds: swipe.milliseconds,
-                    ),
                   ),
                 ),
               ),
@@ -769,29 +726,5 @@ class _EdgePanelContent extends ConsumerWidget {
         ),
       ],
     );
-  }
-
-  void _sendOskIntent(DenialBridge bridge, ShellOskKeyIntent intent) {
-    // Alt is held around the key; Ctrl travels with it.
-    if (intent.alt) bridge.pressKeyboardKey('Alt');
-    switch (intent.action) {
-      case ShellOskKeyAction.text:
-        bridge.sendKeyboardText(intent.text ?? '');
-      case ShellOskKeyAction.key:
-        bridge.sendKeyboardKey(intent.key ?? '', ctrl: intent.ctrl);
-      case ShellOskKeyAction.space:
-        if (intent.ctrl || intent.alt) {
-          bridge.sendKeyboardKey(intent.key ?? 'space', ctrl: intent.ctrl);
-        } else {
-          bridge.sendKeyboardText(' ');
-        }
-      case ShellOskKeyAction.backspace:
-        bridge.sendKeyboardKey(intent.key ?? 'BackSpace', ctrl: intent.ctrl);
-      case ShellOskKeyAction.enter:
-        bridge.sendKeyboardKey(intent.key ?? 'Return', ctrl: intent.ctrl);
-      case ShellOskKeyAction.replace:
-        bridge.sendKeyboardReplace(intent.replaced ?? '', intent.text ?? '');
-    }
-    if (intent.alt) bridge.releaseKeyboardKey('Alt');
   }
 }

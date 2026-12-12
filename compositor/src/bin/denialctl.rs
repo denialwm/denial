@@ -374,8 +374,10 @@ fn execute(client: &mut ControlClient, options: &Options) -> Result<(), CliError
             let apps = client.request("color.app.lut.get", Value::Null)?;
             let hdr = client.request("color.hdr.get", Value::Null)?;
             let icc = client.request("color.icc.get", Value::Null)?;
+            let placement = client.request("color.outputs.get", Value::Null)?;
             if options.json {
                 print_json(&json!({
+                    "outputs": placement.result["outputs"],
                     "correction": correction.result,
                     "lut": lut.result["lut"],
                     "apps": apps.result["apps"],
@@ -388,6 +390,7 @@ fn execute(client: &mut ControlClient, options: &Options) -> Result<(), CliError
                 print_app_luts(&apps.result);
                 print_hdr(&hdr.result);
                 print_icc(&icc.result);
+                print_look_placement(&placement.result);
             }
         }
         Command::ColorTune => {
@@ -1735,6 +1738,28 @@ fn print_hdr(result: &Value) {
                 None => println!("HDR: {name} off, peak {peak:.0} cd/m²"),
             },
         }
+    }
+}
+
+fn print_look_placement(result: &Value) {
+    let place = |output: &Value, key: &str| match output[key].as_str() {
+        Some("display") => "display hardware".to_owned(),
+        Some("gpu") => format!(
+            "GPU every frame ({})",
+            output["reason"].as_str().unwrap_or("?")
+        ),
+        Some("none") => "nothing to do".to_owned(),
+        _ => "not shown (the scene reaches it through another GPU)".to_owned(),
+    };
+    for output in result["outputs"].as_array().into_iter().flatten() {
+        println!(
+            "Color on {}: now {}; white balance, exposure, saturation: {}; contrast and wheels: {}; looks and vibrance: {}",
+            output["output"].as_str().unwrap_or("?"),
+            place(output, "now"),
+            place(output, "matrix"),
+            place(output, "curves"),
+            place(output, "table"),
+        );
     }
 }
 

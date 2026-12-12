@@ -375,7 +375,7 @@ class _DesktopShellState extends ConsumerState<DesktopShell> {
         _cancelWindowSwitcher();
         return;
       }
-      ref.read(hapticsServiceProvider).pulse();
+      ref.read(hapticsServiceProvider).tick();
       return;
     }
 
@@ -441,7 +441,7 @@ class _DesktopShellState extends ConsumerState<DesktopShell> {
     if (next == null) {
       return;
     }
-    ref.read(hapticsServiceProvider).pulse();
+    ref.read(hapticsServiceProvider).tick();
 
     if (previous?.sessionId == next.sessionId) {
       return;
@@ -572,7 +572,7 @@ class _DesktopShellState extends ConsumerState<DesktopShell> {
         .read(desktopWorkspaceProvider.notifier)
         .moveOverviewSelection(direction);
     if (moved) {
-      ref.read(hapticsServiceProvider).pulse();
+      ref.read(hapticsServiceProvider).tick();
     }
   }
 
@@ -731,7 +731,6 @@ class _DesktopShellState extends ConsumerState<DesktopShell> {
   /// Opens Settings, on [page] when one is named: a page id of the Settings
   /// application's catalog.
   void _openSettingsPage(String? page) {
-    final environment = ref.read(startupEnvironmentProvider);
     _closePanels();
     for (final window in ref.read(referenceShellProvider).desk.openAppWindows) {
       if (isDenialSettingsApplicationId(window.appId)) {
@@ -742,14 +741,7 @@ class _DesktopShellState extends ConsumerState<DesktopShell> {
         break;
       }
     }
-    final binary = environment['DENIAL_SETTINGS_BINARY']?.trim();
-    final executable = binary == null || binary.isEmpty
-        ? 'denial-settings'
-        : binary;
-    ref.read(denialBridgeProvider).launchApplication(<String>[
-      executable,
-      if (page != null) '--page=$page',
-    ]);
+    launchDenialSettings(ref, page: page);
   }
 
   Future<void> _showWallpaperSelector() async {

@@ -3,10 +3,12 @@ part of 'wifi_detail_surface.dart';
 class _WifiNetworkList extends StatelessWidget {
   const _WifiNetworkList({
     required this.state,
+    required this.scan,
     required this.onActivate,
     required this.onForget,
   });
 
+  final Widget? scan;
   final NetworkConnectivityState state;
   final ValueChanged<WifiNetwork> onActivate;
   final ValueChanged<WifiNetwork> onForget;
@@ -14,58 +16,59 @@ class _WifiNetworkList extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final snapshot = state.snapshot;
-    final accent = ShellTheme.of(context).accent;
     final l10n = context.l10n;
-    if (state.initializing) {
-      return Center(
-        child: SizedBox.square(
-          dimension: 25,
-          child: CircularProgressIndicator(strokeWidth: 2, color: accent),
-        ),
-      );
-    }
+    if (state.initializing) return connectionLoading(context);
     if (!snapshot.serviceAvailable) {
-      return _WifiEmptyState(
+      return ConnectionEmpty(
         icon: Icons.portable_wifi_off_rounded,
         title: l10n.wifiServiceUnavailable,
         body: l10n.wifiServiceUnavailableDescription,
       );
     }
     if (!snapshot.wifiDeviceAvailable) {
-      return _WifiEmptyState(
+      return ConnectionEmpty(
         icon: Icons.wifi_off_rounded,
         title: l10n.wifiNoAdapter,
         body: l10n.wifiNoAdapterDescription,
       );
     }
     if (!snapshot.wirelessHardwareEnabled) {
-      return _WifiEmptyState(
+      return ConnectionEmpty(
         icon: Icons.phonelink_erase_rounded,
         title: l10n.wifiHardwareBlocked,
         body: l10n.wifiHardwareBlockedDescription,
       );
     }
     if (!snapshot.wirelessEnabled) {
-      return _WifiEmptyState(
+      return ConnectionEmpty(
         icon: Icons.wifi_off_rounded,
         title: l10n.wifiOff,
         body: l10n.wifiOffDescription,
       );
     }
     if (snapshot.networks.isEmpty) {
-      return _WifiEmptyState(
-        icon: state.scanning ? Icons.radar_rounded : Icons.wifi_find_rounded,
-        title: state.scanning ? l10n.commonScanning : l10n.wifiNoNetworks,
-        body: state.scanning
-            ? l10n.wifiScanningDescription
-            : l10n.wifiNoNetworksDescription,
+      return ConnectionSection(
+        title: l10n.settingsAvailableNetworksTitle,
+        scan: scan,
+        child: ConnectionEmpty(
+          icon: state.scanning ? Icons.radar_rounded : Icons.wifi_find_rounded,
+          title: state.scanning ? l10n.commonScanning : l10n.wifiNoNetworks,
+          body: state.scanning
+              ? l10n.wifiScanningDescription
+              : l10n.wifiNoNetworksDescription,
+        ),
       );
     }
 
-    return ListView.separated(
-      key: const PageStorageKey<String>('wifi-network-list'),
-      itemCount: snapshot.networks.length,
-      separatorBuilder: (_, _) => const SizedBox(height: 7),
+    return connectionList(
+      context,
+      name: 'wifi-network-list',
+      count: snapshot.networks.length,
+      saved: (index) =>
+          snapshot.networks[index].saved || snapshot.networks[index].connected,
+      savedTitle: l10n.quickSettingsSavedNetworks,
+      nearbyTitle: l10n.settingsAvailableNetworksTitle,
+      scan: scan,
       itemBuilder: (context, index) {
         final network = snapshot.networks[index];
         return _WifiNetworkRow(
@@ -125,13 +128,35 @@ class _WifiNetworkRowState extends State<_WifiNetworkRow> {
         : network.saved
         ? l10n.wifiSavedWithSecurity(_wifiSecurityLabel(l10n, network.security))
         : _wifiSecurityLabel(l10n, network.security);
+    final label = network.connected
+        ? l10n.wifiDisconnectNetwork(network.ssid)
+        : l10n.wifiConnectNetwork(network.ssid, status, network.strength);
+    if (QuickTileDialogGrid.maybeOf(context) != null) {
+      return MobileConnectionTile(
+        key: ValueKey(network.identity),
+        icon: _strengthIcon(network.strength),
+        title: network.ssid,
+        status: status,
+        semanticLabel: label,
+        connected: network.connected,
+        busy: widget.busy,
+        enabled: enabled,
+        onTap: widget.onActivate,
+        actions: [
+          if (widget.onForget case final forget?)
+            (
+              icon: Icons.delete_outline_rounded,
+              label: l10n.wifiForgetNetwork(network.ssid),
+              onTap: forget,
+            ),
+        ],
+      );
+    }
     return Semantics(
       button: true,
       explicitChildNodes: widget.onForget != null,
       enabled: enabled && !widget.busy,
-      label: network.connected
-          ? l10n.wifiDisconnectNetwork(network.ssid)
-          : l10n.wifiConnectNetwork(network.ssid, status, network.strength),
+      label: label,
       child: FocusableActionDetector(
         enabled: enabled && !widget.busy,
         mouseCursor: enabled && !widget.busy

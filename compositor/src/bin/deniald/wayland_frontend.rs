@@ -154,6 +154,8 @@ mod gamma_control;
 mod handlers;
 #[path = "wayland_frontend/idle_inhibit.rs"]
 mod idle_inhibit;
+#[path = "wayland_frontend/implicit_fence.rs"]
+mod implicit_fence;
 #[path = "wayland_frontend/idle_notify.rs"]
 mod idle_notify;
 #[path = "wayland_frontend/input.rs"]
@@ -176,6 +178,8 @@ mod managed_window;
 pub(super) use focus::{restore_shell_keyboard_focus, suspend_keyboard_focus_for_shell};
 pub(super) use input::{dispatch_shell_keyboard, reconcile_flutter_pointer_route};
 pub(super) use input::eis::command as eis_command;
+#[path = "wayland_frontend/ambient.rs"]
+mod ambient;
 #[path = "wayland_frontend/input_source.rs"]
 mod input_source;
 #[path = "wayland_frontend/layer_shell.rs"]
@@ -262,7 +266,7 @@ use managed_window::toplevel_has_state;
 use output_power::OutputPowerManager;
 use surface_snapshot::{shm_cache_budget_for_atlas, snapshot_shm_buffer};
 use surface_table::{FastRectHit, SurfaceTable};
-pub(crate) use text_input::SoftwareKeyboardState;
+pub(crate) use text_input::{SoftwareKeyboardState, TextInputEnterAction};
 use text_input::{SeatFocusKind, TextInputManager};
 pub(crate) use shell_drop::{
     REPLY_CHANNEL as SHELL_DROP_REPLY_CHANNEL, ShellDropReply, synchronize_shell_drops,
@@ -672,6 +676,7 @@ pub(super) struct WaylandFrontend {
     presentation: presentation::PresentationTracker,
     frame_timeline: frame_timeline::FrameTimelineManager,
     pets: pet::Pets,
+    ambient: ambient::AmbientSurfaces,
     mobile_shell: bool,
     /// The output under the last touch down or button press.
     last_press_output: Option<OutputId>,
@@ -690,6 +695,7 @@ pub(super) struct WaylandFrontend {
     screencopy: screencopy::ScreencopyManager,
     text_input: TextInputManager,
     keyboard_insets: insets::KeyboardInsets,
+    system_insets: insets::SystemInsets,
     input_method: InputMethodManager,
     outputs: Vec<WaylandOutput>,
     scrolling_layout_axes: BTreeMap<String, ScrollingLayoutAxis>,

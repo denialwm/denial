@@ -800,7 +800,7 @@ class ShellLockScreenSettings {
 @immutable
 class ShellPowerSettings {
   const ShellPowerSettings({
-    this.powerButtonAction = PowerButtonAction.powerOff,
+    this.powerButtonAction = PowerButtonAction.dpms,
     this.powerButtonLongPressAction = PowerButtonLongPressAction.powerMenu,
     this.idleLockEnabled = true,
     this.idleLockTimeoutSeconds = 16 * 60,
@@ -1122,21 +1122,52 @@ class ShellNotificationSettings {
   int get hashCode => Object.hash(doNotDisturb, lockPreview, wakeScreen);
 }
 
+const double vibrationStrengthMinimum = 0.25;
+const double vibrationStrengthMaximum = 2;
+const double vibrationStrengthDefault = 1;
+
 @immutable
 class ShellSoundSettings {
-  const ShellSoundSettings({this.keyboardVibration = true});
+  const ShellSoundSettings({
+    this.keyboardVibration = true,
+    this.swipeVibration = false,
+    this.vibration = true,
+    this.vibrationStrength = vibrationStrengthDefault,
+  });
 
   /// The on-screen keyboard's keys pulse the vibration motor.
   final bool keyboardVibration;
 
-  ShellSoundSettings copyWith({bool? keyboardVibration}) {
+  /// A swipe across the on-screen keyboard pulses faintly at each key it
+  /// crosses. Off unless the user turns it on.
+  final bool swipeVibration;
+
+  /// Denial vibrates at all: touches, keys, long presses and a rejected
+  /// fingerprint.
+  final bool vibration;
+
+  /// How strongly, as a share of the phone's calibrated feel.
+  final double vibrationStrength;
+
+  ShellSoundSettings copyWith({
+    bool? keyboardVibration,
+    bool? swipeVibration,
+    bool? vibration,
+    double? vibrationStrength,
+  }) {
     return ShellSoundSettings(
       keyboardVibration: keyboardVibration ?? this.keyboardVibration,
+      swipeVibration: swipeVibration ?? this.swipeVibration,
+      vibration: vibration ?? this.vibration,
+      vibrationStrength: vibrationStrength ?? this.vibrationStrength,
     );
   }
 
   Map<String, Object> toJson() => <String, Object>{
     'keyboardVibration': keyboardVibration,
+    'swipeVibration': swipeVibration,
+    'vibration': vibration,
+    'vibrationStrength': vibrationStrength,
   };
 
   factory ShellSoundSettings.fromJson(Object? value) {
@@ -1146,17 +1177,37 @@ class ShellSoundSettings {
       keyboardVibration: json['keyboardVibration'] is bool
           ? json['keyboardVibration'] as bool
           : defaults.keyboardVibration,
+      swipeVibration: json['swipeVibration'] is bool
+          ? json['swipeVibration'] as bool
+          : defaults.swipeVibration,
+      vibration: json['vibration'] is bool
+          ? json['vibration'] as bool
+          : defaults.vibration,
+      vibrationStrength: _number(
+        json['vibrationStrength'],
+        defaults.vibrationStrength,
+        vibrationStrengthMinimum,
+        vibrationStrengthMaximum,
+      ),
     );
   }
 
   @override
   bool operator ==(Object other) {
     return other is ShellSoundSettings &&
-        other.keyboardVibration == keyboardVibration;
+        other.keyboardVibration == keyboardVibration &&
+        other.swipeVibration == swipeVibration &&
+        other.vibration == vibration &&
+        other.vibrationStrength == vibrationStrength;
   }
 
   @override
-  int get hashCode => keyboardVibration.hashCode;
+  int get hashCode => Object.hash(
+    keyboardVibration,
+    swipeVibration,
+    vibration,
+    vibrationStrength,
+  );
 }
 
 @immutable

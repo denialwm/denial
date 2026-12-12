@@ -5,6 +5,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:denial_flutter_sdk/localization.dart';
 import 'package:denial_flutter_sdk/system_services.dart';
 
+import '../../desktop/settings_application.dart';
 import '../shade/quick_settings_tiles.dart';
 
 class MobileDataTile extends ConsumerStatefulWidget {
@@ -34,6 +35,8 @@ class _MobileDataTileState extends ConsumerState<MobileDataTile> {
         ? l10n.mobileChangeFailed
         : state.modemPath == null
         ? l10n.mobileUnavailable
+        : !state.radioPowered
+        ? l10n.commonOff
         : state.locked
         ? l10n.simLocked
         : !state.enabled
@@ -47,10 +50,11 @@ class _MobileDataTileState extends ConsumerState<MobileDataTile> {
       icon: Icons.network_cell_rounded,
       title: l10n.mobileData,
       subtitle: subtitle,
-      active: state.enabled,
+      active: state.enabled && state.radioPowered,
       enabled: state.canToggle && !_busy,
       busy: _busy,
       wide: true,
+      onLongPress: () => ConnectionSettingsPage.mobile.open(ref),
       onTap: () async {
         setState(() {
           _busy = true;

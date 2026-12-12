@@ -19,7 +19,6 @@ import 'over_lock_window.dart';
 import 'phone_desk.dart';
 import 'phone_desk_input.dart';
 import 'reference_shell_metrics.dart';
-import 'reference_shell_presentation.dart';
 import 'reference_shell_profile.dart';
 import 'reference_input_layout_coordinator.dart';
 
@@ -79,7 +78,7 @@ class ReferenceShellController extends Notifier<ReferenceShellState>
     final previous = stateOrNull;
     final previousForeground = previous?.foregroundObjectId;
     final mobile =
-        ref.read(referenceShellPresentationProvider) ==
+        ref.read(effectiveShellPresentationProvider) ==
         ReferenceShellProfile.mobile;
     if (mobile) {
       _noteRecent(value);
@@ -152,8 +151,9 @@ class ReferenceShellController extends Notifier<ReferenceShellState>
   /// as a desktop keeps its windows side by side, so nothing is minimized
   /// there.
   void _minimizeLeftApp(int? previous, ReferenceShellState next) {
-    if (ref.read(referenceShellPresentationProvider) !=
+    if (ref.read(effectiveShellPresentationProvider) !=
         ReferenceShellProfile.mobile) {
+      _heldBehind = const <int>{};
       return;
     }
     final windows = next.openAppWindowsByObjectId;
@@ -199,14 +199,16 @@ class ReferenceShellController extends Notifier<ReferenceShellState>
         _synchronizePlatform(ref.read(shellControllerProvider));
       }
     });
-    ref.listen<ReferenceShellProfile>(referenceShellPresentationProvider, (
+    ref.listen<ReferenceShellProfile>(effectiveShellPresentationProvider, (
       _,
       next,
     ) {
-      if (isBuildGenerationActive(generation) &&
-          next == ReferenceShellProfile.mobile) {
+      if (!isBuildGenerationActive(generation)) return;
+      if (next == ReferenceShellProfile.mobile) {
         _noteRecent(state);
         _arrangeDeck();
+      } else {
+        _heldBehind = const <int>{};
       }
     });
     _textInputStateSubscription = _bridge.textInputStates.listen((input) {
@@ -926,11 +928,9 @@ class ReferenceShellController extends Notifier<ReferenceShellState>
       case MobileBackTarget.keyboard:
         // A user dismissal, as when the keyboard is dragged closed: the
         // application learns its editor's panel was dismissed.
-        final input = _lastTextInput;
-        if (input != null && input.active) {
-          _bridge.dismissKeyboardPanel(input.activationSerial);
-        }
-        closeEdgePanel();
+        dismissEdgePanel();
+      case MobileBackTarget.systemOverlay:
+        return dismissSystemOverlay();
       case MobileBackTarget.shade:
         closeQuickSettings();
       case MobileBackTarget.overview:
@@ -940,6 +940,15 @@ class ReferenceShellController extends Notifier<ReferenceShellState>
         if (window == null) return false;
         _platform.navigateBack(window);
     }
+    return true;
+  }
+
+  /// Sends Back to Denial's own dialog, which cancels it. Returns false when
+  /// none is up.
+  bool dismissSystemOverlay() {
+    final overlay = state.systemOverlay;
+    if (overlay == null || state.lockLayerVisible) return false;
+    _platform.navigateBack(overlay);
     return true;
   }
 
@@ -1263,7 +1272,7 @@ class ReferenceShellController extends Notifier<ReferenceShellState>
   /// else the stacking order, and the screen is on the app in front, or on
   /// home past the newest app.
   void _arrangeDeck() {
-    if (ref.read(referenceShellPresentationProvider) !=
+    if (ref.read(effectiveShellPresentationProvider) !=
             ReferenceShellProfile.mobile ||
         _deck.presenting.value) {
       return;
@@ -1567,6 +1576,22 @@ class ReferenceShellController extends Notifier<ReferenceShellState>
       quickSettingsDragged: false,
       quickSettingsDragActive: false,
     );
+  }
+
+  /// Dismisses the software keyboard as a user action, informing any active
+  /// editor that its panel was dismissed.
+  void dismissEdgePanel() {
+    if (!state.edgePanelVisible &&
+        !state.edgePanelDragged &&
+        !state.edgePanelDragActive &&
+        !state.edgePanelScrollActive) {
+      return;
+    }
+    final input = _lastTextInput;
+    if (input != null && input.active) {
+      _bridge.dismissKeyboardPanel(input.activationSerial);
+    }
+    closeEdgePanel();
   }
 
   void closeEdgePanel() {

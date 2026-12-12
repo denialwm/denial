@@ -21,15 +21,18 @@ fn controller(locked: bool) -> AuthenticationController {
     controller
 }
 
+/// A typed unlock has happened, as the reader needs after a locked start.
 fn controller_with(pin_store: Option<pin::PinStore>, locked: bool) -> AuthenticationController {
-    AuthenticationController::with_backend(
+    let controller = AuthenticationController::with_backend(
         Box::new(UnavailableBackend {
             reason: "test".into(),
         }),
         pin_store,
         locked,
     )
-    .unwrap()
+    .unwrap();
+    lock_unpoisoned(&controller.shared.state).typed_since_start = true;
+    controller
 }
 
 #[test]

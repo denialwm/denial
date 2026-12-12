@@ -46,6 +46,7 @@ class MobileNetworkSnapshot {
     this.registered = false,
     this.connected = false,
     this.enabled = false,
+    this.radioPowered = true,
     this.hardwareEnabled = false,
     this.managerAvailable = false,
     this.operatorName = '',
@@ -61,6 +62,7 @@ class MobileNetworkSnapshot {
   final bool registered;
   final bool connected;
   final bool enabled;
+  final bool radioPowered;
   final bool hardwareEnabled;
   final bool managerAvailable;
   final String operatorName;
@@ -76,6 +78,7 @@ class MobileNetworkSnapshot {
   bool get cellularWorking =>
       simPresence == MobileSimPresence.present &&
       !locked &&
+      radioPowered &&
       registered &&
       connected &&
       managerAvailable &&
@@ -89,6 +92,7 @@ class MobileNetworkSnapshot {
     simPresence: simPresence == MobileSimPresence.present
         ? MobileSimPresence.present
         : MobileSimPresence.unknown,
+    radioPowered: radioPowered,
   );
 
   bool get pinRequired => unlockRequired == 2 && simPath != null;
@@ -97,7 +101,7 @@ class MobileNetworkSnapshot {
   bool get locked =>
       unlockRequired > 1 && unlockRequired != 3 && unlockRequired != 5;
   bool get canToggle =>
-      managerAvailable && hardwareEnabled && modemPath != null;
+      managerAvailable && hardwareEnabled && radioPowered && modemPath != null;
 
   @override
   bool operator ==(Object other) =>
@@ -111,6 +115,7 @@ class MobileNetworkSnapshot {
       other.registered == registered &&
       other.connected == connected &&
       other.enabled == enabled &&
+      other.radioPowered == radioPowered &&
       other.hardwareEnabled == hardwareEnabled &&
       other.managerAvailable == managerAvailable &&
       other.operatorName == operatorName &&
@@ -127,6 +132,7 @@ class MobileNetworkSnapshot {
     registered,
     connected,
     enabled,
+    radioPowered,
     hardwareEnabled,
     managerAvailable,
     operatorName,
@@ -200,12 +206,14 @@ MobileNetworkSnapshot dmailNetworkSnapshot({
   required int pinRetries,
   required bool dataEnabled,
   required String dataState,
+  bool radioPowered = true,
   MobileSimPresence previous = MobileSimPresence.unknown,
 }) {
+  final effectiveRadio = radioPowered && state != 'off';
   final simPresence = switch (state) {
     'locked' || 'searching' || 'registered' => MobileSimPresence.present,
     'no-sim' => MobileSimPresence.absent,
-    // Starting or failed: no evidence either way.
+    // Starting, off, or failed: no evidence either way.
     _ =>
       previous == MobileSimPresence.present
           ? previous
@@ -224,13 +232,16 @@ MobileNetworkSnapshot dmailNetworkSnapshot({
         ? 4
         : 2,
     pinRetries: locked ? pinRetries : null,
-    strength: signal.clamp(0, 100),
-    registered: state == 'registered',
-    connected: dataState == 'connected',
+    strength: effectiveRadio ? signal.clamp(0, 100) : 0,
+    registered: effectiveRadio && state == 'registered',
+    connected: effectiveRadio && dataState == 'connected',
     enabled: dataEnabled,
+    radioPowered: effectiveRadio,
     hardwareEnabled: true,
     managerAvailable: true,
-    operatorName: operatorName,
-    technology: technology == 'none' ? '' : technology.toUpperCase(),
+    operatorName: effectiveRadio ? operatorName : '',
+    technology: !effectiveRadio || technology == 'none'
+        ? ''
+        : technology.toUpperCase(),
   );
 }

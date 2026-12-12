@@ -3,9 +3,11 @@ import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart' show listEquals;
 import 'package:flutter/gestures.dart';
-import 'package:flutter/services.dart';
 import 'package:denial_flutter_sdk/shell_theme.dart' show liquidMotionReducedOf;
 import 'package:flutter/widgets.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:denial_flutter_sdk/system_services.dart'
+    show hapticsServiceProvider;
 
 import '../widgets/liquid/liquid.dart';
 
@@ -102,7 +104,7 @@ class _LiquidGradeSliderState extends State<LiquidGradeSlider>
     final clamped = wanted.clamp(-1.0, 1.0);
     final pull = (wanted - clamped) * _width / 2;
     if (pull != 0 && _motion.pull == 0) {
-      HapticFeedback.selectionClick();
+      _tick(context);
     }
     _motion.follow(clamped, pull, event.timeStamp, _reduceMotion);
     final next = _snap(clamped * widget.range);
@@ -381,3 +383,9 @@ class _LiquidSliderPainter extends CustomPainter {
       oldDelegate.fill != fill ||
       oldDelegate.ink != ink;
 }
+
+/// A detent: the rim or the end of the track reached.
+void _tick(BuildContext context) => ProviderScope.containerOf(
+  context,
+  listen: false,
+).read(hapticsServiceProvider).tick();

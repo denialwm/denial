@@ -26,15 +26,20 @@ final class BridgeSessionClient {
   static const int _ambientLeave = 2;
   static const int _ambientEnterFingerprint = 3;
   static const int _ambientReady = 1;
+  static const int _ambientRedraw = 2;
   static final Uint8List _hapticPrewarmPayload = Uint8List.fromList(const <int>[
     0,
   ]);
-  static final Uint8List _hapticTapPayload = Uint8List.fromList(const <int>[1]);
   static final ByteData _hapticPrewarmData = ByteData.sublistView(
     _hapticPrewarmPayload,
   );
-  static final ByteData _hapticTapData = ByteData.sublistView(
-    _hapticTapPayload,
+  // Click (the original tap), tick, heavy click and texture tick, by their
+  // byte; 4 starts the strength packet.
+  static final List<ByteData> _hapticData = List<ByteData>.unmodifiable(
+    List<ByteData>.generate(
+      6,
+      (code) => ByteData.sublistView(Uint8List.fromList(<int>[code])),
+    ),
   );
   static const int _launchApplicationCommand = 0;
   static const int _launchDesktopApplicationCommand = 1;
@@ -183,6 +188,15 @@ final class BridgeSessionClient {
   /// The always-on picture is on screen: deniald may turn the output off.
   void ambientDisplayReady() {
     final data = ByteData(1)..setUint8(0, _ambientReady);
+    _context.platform
+        .send(ambientDisplayChannel, data)
+        ?.catchError((Object _) => null);
+  }
+
+  /// The always-on picture changed: deniald shows it now on a dark screen
+  /// instead of at the next minute.
+  void ambientDisplayRedraw() {
+    final data = ByteData(1)..setUint8(0, _ambientRedraw);
     _context.platform
         .send(ambientDisplayChannel, data)
         ?.catchError((Object _) => null);
@@ -463,8 +477,21 @@ final class BridgeSessionClient {
     _context.platform.send(_hapticsChannel, _hapticPrewarmData);
   }
 
-  void sendHapticTap() {
-    _context.platform.send(_hapticsChannel, _hapticTapData);
+  void sendHapticTap() => sendHaptic(1);
+
+  /// How strongly deniald vibrates, in percent of the calibrated feel
+  /// (up to 200); zero is off.
+  void sendHapticStrength(int percent) {
+    _context.platform.send(
+      _hapticsChannel,
+      ByteData.sublistView(Uint8List.fromList(<int>[4, percent.clamp(0, 200)])),
+    );
+  }
+
+  /// [code]: 1 click, 2 tick, 3 heavy click, 5 texture tick.
+  void sendHaptic(int code) {
+    if (code < 1 || code == 4 || code >= _hapticData.length) return;
+    _context.platform.send(_hapticsChannel, _hapticData[code]);
   }
 
   Stream<DenialUiDevelopmentState> get uiDevelopmentStates =>

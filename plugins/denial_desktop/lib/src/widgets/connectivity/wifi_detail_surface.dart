@@ -13,13 +13,23 @@ import 'package:denial_flutter_sdk/shell_theme.dart';
 import 'package:denial_flutter_sdk/tokens.dart';
 import 'package:denial_flutter_sdk/effects.dart';
 
+import '../../desktop/settings_application.dart';
+import '../shade/quick_settings_tiles.dart';
+import 'connection_prompt.dart';
+import 'mobile_connection_dialog.dart';
+
 part 'wifi_detail_controls.dart';
 part 'wifi_network_list.dart';
 
 class WifiDetailSurface extends ConsumerStatefulWidget {
-  const WifiDetailSurface({required this.onClose, super.key});
+  const WifiDetailSurface({
+    required this.onClose,
+    this.quickSettings = false,
+    super.key,
+  });
 
   final VoidCallback onClose;
+  final bool quickSettings;
 
   @override
   ConsumerState<WifiDetailSurface> createState() => _WifiDetailSurfaceState();
@@ -131,6 +141,69 @@ class _WifiDetailSurfaceState extends ConsumerState<WifiDetailSurface> {
     final theme = ShellTheme.of(context);
     final l10n = context.l10n;
 
+    final notices = <Widget>[
+      if (snapshot.radioPermission ==
+              NetworkPermission.authenticationRequired ||
+          snapshot.controlPermission ==
+              NetworkPermission.authenticationRequired)
+        _WifiNotice(
+          icon: Icons.admin_panel_settings_rounded,
+          message: l10n.wifiAuthorizationMayBeRequired,
+        ),
+      if (snapshot.controlPermission == NetworkPermission.denied ||
+          snapshot.modifyPermission == NetworkPermission.denied)
+        _WifiNotice(
+          icon: Icons.block_rounded,
+          message: l10n.wifiPermissionLimited,
+        ),
+      if (state.error != null)
+        _WifiErrorNotice(
+          message: l10n.wifiOperationFailed,
+          onDismiss: controller.clearError,
+        ),
+    ];
+    final prompt = switch (_credentialNetwork) {
+      null => null,
+      final network => _WifiCredentialPanel(
+        network: network,
+        controller: _passwordController,
+        focusNode: _passwordFocus,
+        error: _credentialError,
+        onCancel: _cancelCredential,
+        onSubmit: _submitCredential,
+      ),
+    };
+    final results = _WifiNetworkList(
+      scan: scanEnabled || state.scanning
+          ? ConnectionScan(
+              label: state.scanning
+                  ? l10n.wifiScanningNetworks
+                  : l10n.wifiScanNetworks,
+              busy: state.scanning,
+              onScan: scanEnabled ? controller.scan : null,
+            )
+          : null,
+      state: state,
+      onActivate: _activate,
+      onForget: (network) => unawaited(controller.forget(network)),
+    );
+    if (widget.quickSettings) {
+      return MobileConnectionDialog(
+        title: l10n.commonWifi,
+        powered: snapshot.wirelessEnabled && snapshot.wifiDeviceAvailable,
+        powerChanging: state.radioChanging,
+        onToggle: radioEnabled && !state.radioChanging
+            ? controller.toggleWireless
+            : null,
+        onMoreSettings: () {
+          widget.onClose();
+          ConnectionSettingsPage.wifi.open(ref);
+        },
+        notices: notices,
+        prompt: prompt,
+        results: results,
+      );
+    }
     return SafeArea(
       minimum: const EdgeInsets.all(16),
       child: Center(
@@ -213,53 +286,16 @@ class _WifiDetailSurfaceState extends ConsumerState<WifiDetailSurface> {
                           ),
                         ],
                       ),
-                      if (snapshot.radioPermission ==
-                              NetworkPermission.authenticationRequired ||
-                          snapshot.controlPermission ==
-                              NetworkPermission.authenticationRequired) ...[
+                      for (final notice in notices) ...[
                         const SizedBox(height: 10),
-                        _WifiNotice(
-                          icon: Icons.admin_panel_settings_rounded,
-                          message: l10n.wifiAuthorizationMayBeRequired,
-                        ),
+                        notice,
                       ],
-                      if (snapshot.controlPermission ==
-                              NetworkPermission.denied ||
-                          snapshot.modifyPermission ==
-                              NetworkPermission.denied) ...[
-                        const SizedBox(height: 10),
-                        _WifiNotice(
-                          icon: Icons.block_rounded,
-                          message: l10n.wifiPermissionLimited,
-                        ),
-                      ],
-                      if (state.error != null) ...[
-                        const SizedBox(height: 10),
-                        _WifiErrorNotice(
-                          message: l10n.wifiOperationFailed,
-                          onDismiss: controller.clearError,
-                        ),
-                      ],
-                      if (_credentialNetwork case final network?) ...[
+                      if (prompt != null) ...[
                         const SizedBox(height: 12),
-                        _WifiCredentialPanel(
-                          network: network,
-                          controller: _passwordController,
-                          focusNode: _passwordFocus,
-                          error: _credentialError,
-                          onCancel: _cancelCredential,
-                          onSubmit: _submitCredential,
-                        ),
+                        prompt,
                       ],
                       const SizedBox(height: 12),
-                      Expanded(
-                        child: _WifiNetworkList(
-                          state: state,
-                          onActivate: _activate,
-                          onForget: (network) =>
-                              unawaited(controller.forget(network)),
-                        ),
-                      ),
+                      Expanded(child: results),
                     ],
                   ),
                 ),

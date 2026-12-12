@@ -162,14 +162,17 @@ class MobileNetworkService {
     final data = await dmail
         .getAllProperties('$dmailName.Data1')
         .timeout(_timeout);
+    final state = (modem['State'] as DBusString?)?.value ?? 'starting';
     return dmailNetworkSnapshot(
-      state: (modem['State'] as DBusString?)?.value ?? 'starting',
+      state: state,
       technology: (modem['Technology'] as DBusString?)?.value ?? 'none',
       signal: (modem['Signal'] as DBusByte?)?.value ?? 0,
       operatorName: (modem['Operator'] as DBusString?)?.value ?? '',
       pinRetries: (modem['PinRetries'] as DBusUint32?)?.value ?? 0,
       dataEnabled: (data['Enabled'] as DBusBoolean?)?.value ?? false,
       dataState: (data['State'] as DBusString?)?.value ?? 'off',
+      radioPowered:
+          (modem['RadioPowered'] as DBusBoolean?)?.value ?? (state != 'off'),
       previous: current.modemPath == dmailPath
           ? current.simPresence
           : MobileSimPresence.unknown,
@@ -238,6 +241,9 @@ class MobileNetworkService {
           registered: state >= 8,
           connected: state == 11,
           enabled: (nm['WwanEnabled'] as DBusBoolean?)?.value ?? false,
+          radioPowered:
+              state >= 4 &&
+              ((nm['WwanEnabled'] as DBusBoolean?)?.value ?? true),
           hardwareEnabled:
               (nm['WwanHardwareEnabled'] as DBusBoolean?)?.value ?? false,
           managerAvailable: nm.isNotEmpty,
@@ -271,6 +277,44 @@ class MobileNetworkService {
               DBusBoolean(enabled),
             )
             .timeout(const Duration(seconds: 25));
+      }
+    } finally {
+      await refresh();
+      _mutating = false;
+    }
+  }
+
+  /// Turns the cellular radio off (airplane mode) or back on.
+  Future<void> setRadioPowered(bool powered) async {
+    if (_mutating) throw StateError('Another mobile operation is in progress');
+    _mutating = true;
+    try {
+      await refresh();
+      if (_dmail) {
+        await _object(dmailName, dmailPath)
+            .callMethod('$dmailName.Modem1', 'SetRadioPower', [
+              DBusBoolean(powered),
+            ], replySignature: DBusSignature(''))
+            .timeout(const Duration(seconds: 25));
+      } else if (current.modemPath != null) {
+        if (current.managerAvailable) {
+          await _nm
+              .setProperty(
+                networkManagerName,
+                'WwanEnabled',
+                DBusBoolean(powered),
+              )
+              .timeout(const Duration(seconds: 25));
+        }
+        try {
+          await _object(modemManagerName, current.modemPath!)
+              .callMethod(modemInterface, 'Enable', [
+                DBusBoolean(powered),
+              ], replySignature: DBusSignature(''))
+              .timeout(const Duration(seconds: 15));
+        } on Object {
+          // NetworkManager WWAN switch is already applied.
+        }
       }
     } finally {
       await refresh();

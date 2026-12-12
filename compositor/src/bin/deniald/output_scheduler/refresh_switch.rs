@@ -12,8 +12,16 @@
 //! A hold (`refresh.hold` on the control socket, for a built-in panel) wins
 //! over both while the output has its exact rate: a stylus that syncs only
 //! at one rate gets it for as long as it is in use.
+//! The always-on display holds the same way while it shows its picture,
+//! with the rate its profile names (`ambient_display`), ahead of a
+//! control-socket hold.
+//!
+//! `DENIAL_REFRESH_FLOOR` (Hz) keeps content from taking a rate below it:
+//! 30 Hz content then gets a whole multiple at or above the floor. A hold
+//! and the user's own rate are never held to it.
 
 use std::os::fd::AsFd;
+use std::sync::OnceLock;
 
 use denial_core::volition::PlaneCommit;
 use smithay::backend::drm::{DrmDevice, DrmDeviceFd};
@@ -27,6 +35,30 @@ use super::super::kms_state::{Scanout, seamless_refresh_modes};
 
 /// A rate within this share of a multiple of the frame rate counts as it.
 const RATE_TOLERANCE: f64 = 0.01;
+
+/// The lowest rate content may take, in mHz (`DENIAL_REFRESH_FLOOR`, Hz).
+/// 0 when unset.
+fn floor() -> u32 {
+    static FLOOR: OnceLock<u32> = OnceLock::new();
+    *FLOOR.get_or_init(|| {
+        let Some(value) = std::env::var_os("DENIAL_REFRESH_FLOOR") else {
+            return 0;
+        };
+        match value
+            .to_str()
+            .and_then(|value| value.trim().parse::<u32>().ok())
+        {
+            Some(hz) if hz <= 1_000 => hz * 1_000,
+            _ => {
+                warn!(
+                    ?value,
+                    "refresh: DENIAL_REFRESH_FLOOR is not a rate in Hz; ignored"
+                );
+                0
+            }
+        }
+    })
+}
 
 pub(super) struct RefreshSwitch {
     /// Frees the mode blobs when the switch goes.
@@ -108,6 +140,7 @@ impl RefreshSwitch {
             output = scanout.output.name,
             rates = ?modes.iter().map(|(mode, _)| mode.vrefresh()).collect::<Vec<_>>(),
             shown = modes[shown].0.vrefresh(),
+            floor_hz = floor() / 1_000,
             "refresh: rates the output switches between without a modeset"
         );
         let rates_mhz = modes.iter().map(|(mode, _)| millihertz(*mode)).collect();
@@ -138,7 +171,7 @@ impl RefreshSwitch {
             return false;
         }
         self.last_request = Some(key);
-        let wanted = pick(&self.rates_mhz, frame_rate, hold);
+        let wanted = pick(&self.rates_mhz, frame_rate, hold, floor());
         let changed = wanted != self.wanted;
         self.wanted = wanted;
         changed
@@ -222,31 +255,35 @@ fn multiple(rate: u32, frame_rate: u32) -> Option<u32> {
 }
 
 /// Which of `rates` (mHz, the user's first) to show: `hold`'s own rate,
-/// else what suits content at `frame_rate`, else the user's.
-fn pick(rates: &[u32], frame_rate: Option<u32>, hold: Option<u32>) -> usize {
+/// else what suits content at `frame_rate` from `floor` mHz up, else the
+/// user's.
+fn pick(rates: &[u32], frame_rate: Option<u32>, hold: Option<u32>, floor: u32) -> usize {
     hold.and_then(|rate| rates.iter().position(|&r| multiple(r, rate) == Some(1)))
-        .or_else(|| frame_rate.and_then(|rate| choose(rates, rate)))
+        .or_else(|| frame_rate.and_then(|rate| choose(rates, rate, floor)))
         .unwrap_or(0)
 }
 
 /// Which of `rates` (mHz, the user's first) suits content at `frame_rate`
-/// mHz: the same rate, else the highest whole multiple up to the user's
-/// rate, else none.
-fn choose(rates: &[u32], frame_rate: u32) -> Option<usize> {
+/// mHz, among those from `floor` mHz up: the same rate, else the highest
+/// whole multiple up to the user's rate, else none.
+fn choose(rates: &[u32], frame_rate: u32, floor: u32) -> Option<usize> {
     let user = *rates.first()?;
     if frame_rate == 0 {
         return None;
     }
+    let allowed = |rate: u32| rate + rate / 100 >= floor;
     if let Some(equal) = rates
         .iter()
-        .position(|&rate| multiple(rate, frame_rate) == Some(1))
+        .position(|&rate| allowed(rate) && multiple(rate, frame_rate) == Some(1))
     {
         return Some(equal);
     }
     rates
         .iter()
         .enumerate()
-        .filter(|&(_, &rate)| rate <= user + user / 100 && multiple(rate, frame_rate).is_some())
+        .filter(|&(_, &rate)| {
+            allowed(rate) && rate <= user + user / 100 && multiple(rate, frame_rate).is_some()
+        })
         .max_by_key(|&(_, &rate)| rate)
         .map(|(index, _)| index)
 }
@@ -259,30 +296,45 @@ mod tests {
 
     #[test]
     fn content_gets_its_own_rate_then_the_highest_multiple_up_to_the_users() {
-        assert_eq!(choose(&PANEL, 60_000), Some(3));
-        assert_eq!(choose(&PANEL, 144_000), Some(0));
-        assert_eq!(choose(&PANEL, 30_000), Some(1));
-        assert_eq!(choose(&PANEL, 45_000), Some(2));
-        assert_eq!(choose(&PANEL, 59_940), Some(3));
-        assert_eq!(choose(&PANEL, 50_000), None);
-        assert_eq!(choose(&PANEL, 0), None);
+        assert_eq!(choose(&PANEL, 60_000, 0), Some(3));
+        assert_eq!(choose(&PANEL, 144_000, 0), Some(0));
+        assert_eq!(choose(&PANEL, 30_000, 0), Some(1));
+        assert_eq!(choose(&PANEL, 45_000, 0), Some(2));
+        assert_eq!(choose(&PANEL, 59_940, 0), Some(3));
+        assert_eq!(choose(&PANEL, 50_000, 0), None);
+        assert_eq!(choose(&PANEL, 0, 0), None);
     }
 
     #[test]
     fn a_multiple_never_goes_above_the_users_rate() {
         let user_60 = [60_000, 144_000, 120_000, 90_000];
-        assert_eq!(choose(&user_60, 30_000), Some(0));
-        assert_eq!(choose(&user_60, 120_000), Some(2));
-        assert_eq!(choose(&user_60, 40_000), None);
+        assert_eq!(choose(&user_60, 30_000, 0), Some(0));
+        assert_eq!(choose(&user_60, 120_000, 0), Some(2));
+        assert_eq!(choose(&user_60, 40_000, 0), None);
     }
 
     #[test]
     fn a_hold_wins_only_with_its_own_rate() {
         let pad = [144_253, 120_002, 60_001];
-        assert_eq!(pick(&pad, Some(60_000), Some(120_000)), 1);
-        assert_eq!(pick(&pad, None, Some(120_000)), 1);
-        assert_eq!(pick(&pad, Some(60_000), Some(90_000)), 2);
-        assert_eq!(pick(&pad, None, Some(240_000)), 0);
-        assert_eq!(pick(&pad, None, None), 0);
+        assert_eq!(pick(&pad, Some(60_000), Some(120_000), 0), 1);
+        assert_eq!(pick(&pad, None, Some(120_000), 0), 1);
+        assert_eq!(pick(&pad, Some(60_000), Some(90_000), 0), 2);
+        assert_eq!(pick(&pad, None, Some(240_000), 0), 0);
+        assert_eq!(pick(&pad, None, None, 0), 0);
+    }
+
+    #[test]
+    fn content_never_takes_a_rate_below_the_floor() {
+        // sheng's factory rates, the user at 120 Hz (#390).
+        let sheng = [120_000, 144_000, 90_000, 60_000, 50_000, 48_000, 30_000];
+        assert_eq!(choose(&sheng, 30_000, 0), Some(6));
+        assert_eq!(choose(&sheng, 30_000, 60_000), Some(0));
+        assert_eq!(choose(&sheng, 60_000, 60_000), Some(3));
+        assert_eq!(choose(&sheng, 59_940, 60_000), Some(3));
+        assert_eq!(choose(&sheng, 48_000, 60_000), None);
+        let user_60 = [60_000, 120_000, 30_000];
+        assert_eq!(choose(&user_60, 30_000, 60_000), Some(0));
+        // A hold is not held to the floor.
+        assert_eq!(pick(&sheng, Some(60_000), Some(30_000), 60_000), 6);
     }
 }

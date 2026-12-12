@@ -35,7 +35,7 @@ use super::{
     gamma_control::SoftwareDimmingRequest,
     native_shortcut::ShortcutBinding,
     settings::{ColorChange, ColorSettings, KeyboardSettings, MouseSettings, TouchpadSettings},
-    system_controls::{AudioRequest, BrightnessRequest},
+    system_controls::{AudioRequest, BrightnessRequest, FlashlightRequest},
 };
 
 pub(super) const PROTOCOL_VERSION: u32 = 1;
@@ -709,6 +709,7 @@ pub(super) type SystemControlReplySender = mpsc::SyncSender<SystemControlReply>;
 pub(super) enum SystemControlCommand {
     Audio(AudioRequest),
     Brightness(BrightnessRequest),
+    Flashlight(FlashlightRequest),
 }
 
 #[derive(Debug)]
@@ -741,6 +742,7 @@ pub(super) enum SystemControlWaitKind {
     AudioStreams,
     AudioDevices,
     Brightness(i64),
+    Flashlight,
 }
 
 #[derive(Debug)]
@@ -910,6 +912,42 @@ fn icc_state() -> Value {
                 "output": display.name,
                 "display": display.identity,
                 "profile": profile,
+            })
+        })
+        .collect::<Vec<_>>();
+    json!({"outputs": outputs})
+}
+
+/// Where each output does the desktop look, as its pools were last built.
+fn color_outputs_state() -> Value {
+    let look = super::output_color::desktop_lut().is_some();
+    let outputs = super::output_color::displays()
+        .into_iter()
+        .map(|display| {
+            let placement = display.look;
+            let refused = super::output_color::crtc_grade_refused(display.id);
+            let stage = |has: bool| {
+                if has && !refused {
+                    "display"
+                } else {
+                    placement.name()
+                }
+            };
+            let now = if !look {
+                "none"
+            } else if super::output_color::look_would_copy(display.id, display.crtc) {
+                placement.name()
+            } else {
+                "display"
+            };
+            json!({
+                "output": display.name,
+                "display": display.identity,
+                "matrix": stage(display.crtc.matrix),
+                "curves": stage(display.crtc.curves),
+                "table": placement.name(),
+                "reason": placement.reason(),
+                "now": now,
             })
         })
         .collect::<Vec<_>>();
@@ -1509,6 +1547,13 @@ struct BrightnessLevelParams {
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
+struct FlashlightSetParams {
+    on: bool,
+    percent: Option<u8>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct SoftwareDimmingParams {
     monitor_id: i64,
 }
@@ -1850,6 +1895,7 @@ fn handle_connection(
         "color.lut.get" => success_response(request.id, desktop_lut_state()),
         "color.hdr.get" => success_response(request.id, hdr_state()),
         "color.icc.get" => success_response(request.id, icc_state()),
+        "color.outputs.get" => success_response(request.id, color_outputs_state()),
         "color.icc.set" => match serde_json::from_value::<IccParams>(request.params) {
             Ok(params) => match change_icc(params, events) {
                 Ok(state) => success_response(request.id, state),
@@ -2465,6 +2511,46 @@ fn handle_connection(
                 events,
             )
         }
+        "flashlight.get" => queue_system_control(
+            request.id,
+            SystemControlCommand::Flashlight(FlashlightRequest::Read),
+            events,
+        ),
+        "flashlight.set" => {
+            let parameters = match parse_settings_params::<FlashlightSetParams>(
+                request.id,
+                request.params,
+            ) {
+                Ok(parameters) if parameters.percent.is_none_or(|value| value <= 100) => parameters,
+                Ok(_) => {
+                    return write_response(
+                        &mut stream,
+                        &error_response(
+                            Some(request.id),
+                            "invalid_params",
+                            "flashlight percent must be between 0 and 100",
+                        ),
+                    );
+                }
+                Err(response) => return write_response(&mut stream, &response),
+            };
+            queue_system_control(
+                request.id,
+                SystemControlCommand::Flashlight(FlashlightRequest::Set {
+                    on: parameters.on,
+                    level: parameters
+                        .percent
+                        .filter(|value| *value > 0)
+                        .map(|value| f64::from(value) / 100.0),
+                }),
+                events,
+            )
+        }
+        "flashlight.toggle" => queue_system_control(
+            request.id,
+            SystemControlCommand::Flashlight(FlashlightRequest::Toggle),
+            events,
+        ),
         "software_dimming.get" => {
             let parameters =
                 match parse_settings_params::<SoftwareDimmingParams>(request.id, request.params) {

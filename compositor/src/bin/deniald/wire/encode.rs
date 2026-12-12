@@ -922,6 +922,8 @@ fn create_window_snapshot<'a, 'b>(
                 pet: description.pet.is_some(),
                 pet_holds: description.pet.map_or(0, |pet| pet.holds),
                 pet_dragged: description.pet.is_some_and(|pet| pet.dragged),
+                ambient: description.ambient.is_some(),
+                ambient_frame: description.ambient.unwrap_or(0),
                 keyboard_inset: description.keyboard_inset,
                 client_title_bar: description.client_title_bar,
                 wants_attention: description.wants_attention,
@@ -1324,7 +1326,24 @@ fn encode_text_input_state(
         input_method,
         ref text_before_cursor,
         text_before_cursor_at_start,
+        enter_action,
     } = *state;
+    let enter_action = match enter_action {
+        crate::wayland_frontend::TextInputEnterAction::Default => {
+            fb::TextInputEnterAction::Default
+        }
+        crate::wayland_frontend::TextInputEnterAction::Newline => {
+            fb::TextInputEnterAction::Newline
+        }
+        crate::wayland_frontend::TextInputEnterAction::Go => fb::TextInputEnterAction::Go,
+        crate::wayland_frontend::TextInputEnterAction::Search => fb::TextInputEnterAction::Search,
+        crate::wayland_frontend::TextInputEnterAction::Send => fb::TextInputEnterAction::Send,
+        crate::wayland_frontend::TextInputEnterAction::Next => fb::TextInputEnterAction::Next,
+        crate::wayland_frontend::TextInputEnterAction::Done => fb::TextInputEnterAction::Done,
+        crate::wayland_frontend::TextInputEnterAction::Previous => {
+            fb::TextInputEnterAction::Previous
+        }
+    };
     let text_before_cursor = text_before_cursor
         .as_deref()
         .map(|text| builder.create_string(text));
@@ -1340,6 +1359,7 @@ fn encode_text_input_state(
             input_method,
             text_before_cursor,
             text_before_cursor_at_start,
+            enter_action,
         },
     );
     let envelope = fb::Envelope::create(

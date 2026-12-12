@@ -268,10 +268,15 @@ pub(super) fn process_flutter_input_event(
                         .input_layout
                         .as_ref()
                         .is_some_and(|layout| !layout.exclusive_shell());
+                let time = touch_event.time().micros();
                 let gesture = if desktop_background {
-                    frontend.touch_gestures.down_on_desktop(slot, position)
+                    frontend
+                        .touch_gestures
+                        .down_on_desktop_at(slot, position, time)
                 } else {
-                    frontend.touch_gestures.down(slot, position, target)
+                    frontend
+                        .touch_gestures
+                        .down_at(slot, position, target, time)
                 };
                 (gesture, precomputed_target)
             };

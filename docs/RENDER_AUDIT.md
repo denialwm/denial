@@ -205,9 +205,11 @@ scheduling a Flutter frame. Counts are grouped by Wayland object ID:
   timeline's render deadline. They include `avg`, `p50`, `p95`, `p99`, and
   `max`, making it possible to locate work that averages out in the older
   one-second counters.
-- `missed_vblanks` remains the authoritative displayed-frame miss count when
-  DRM supplies sequence numbers; Dart frame gaps describe engine demand, not
-  guaranteed scanout.
+- `missed_vblanks` counts the refreshes physically timed frames reached the
+  panel after their own target, rounded to whole refreshes. Refreshes an idle
+  screen had nothing to show are not misses; `sequence_delta_*` still reports
+  the raw vblank gap between presentations. Dart frame gaps describe engine
+  demand, not guaranteed scanout.
 - `per_output_timing` keeps mixed-refresh results separate. For each output it
   reports physical presentation-interval p50/p95/p99/max, deadline-to-display
   p99, target lateness p99, and the exact missed-vblank count.

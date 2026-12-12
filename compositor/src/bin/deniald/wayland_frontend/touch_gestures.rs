@@ -26,6 +26,9 @@ pub(super) const WINDOW_TOUCH_STRIP_HEIGHT: f64 = 48.0;
 pub(super) const WINDOW_TOUCH_CORNER_SIZE: f64 = 64.0;
 
 const MOVE_SLOP: f64 = 4.0;
+/// Fingers that land within this of each other start a system swipe
+/// together; a finger joining ones an app already holds is the app's.
+const SWIPE_LANDING_MICROS: u64 = 250_000;
 const MINIMIZE_SWIPE_DISTANCE: f64 = 96.0;
 const PINCH_SLOP: f64 = 16.0;
 const PINCH_TRANSLATION_DOMINANCE: f64 = 1.5;
@@ -79,6 +82,7 @@ struct Contact {
     target: Option<TouchWindowTarget>,
     desktop_background: bool,
     captured: bool,
+    down_micros: u64,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -275,21 +279,38 @@ impl TouchGestureState {
         self.swipe_directions = directions;
     }
 
-    pub(super) fn down(
+    #[cfg(test)]
+    fn down(
         &mut self,
         slot: i32,
         position: Point<f64, Logical>,
         target: Option<TouchWindowTarget>,
     ) -> TouchGestureUpdate {
-        self.down_contact(slot, position, target, false)
+        self.down_at(slot, position, target, 0)
     }
 
-    pub(super) fn down_on_desktop(
+    pub(super) fn down_at(
         &mut self,
         slot: i32,
         position: Point<f64, Logical>,
+        target: Option<TouchWindowTarget>,
+        timestamp_micros: u64,
     ) -> TouchGestureUpdate {
-        self.down_contact(slot, position, None, true)
+        self.down_contact(slot, position, target, false, timestamp_micros)
+    }
+
+    #[cfg(test)]
+    fn down_on_desktop(&mut self, slot: i32, position: Point<f64, Logical>) -> TouchGestureUpdate {
+        self.down_on_desktop_at(slot, position, 0)
+    }
+
+    pub(super) fn down_on_desktop_at(
+        &mut self,
+        slot: i32,
+        position: Point<f64, Logical>,
+        timestamp_micros: u64,
+    ) -> TouchGestureUpdate {
+        self.down_contact(slot, position, None, true, timestamp_micros)
     }
 
     fn down_contact(
@@ -298,6 +319,7 @@ impl TouchGestureState {
         position: Point<f64, Logical>,
         target: Option<TouchWindowTarget>,
         desktop_background: bool,
+        timestamp_micros: u64,
     ) -> TouchGestureUpdate {
         self.contacts.insert(
             slot,
@@ -308,6 +330,7 @@ impl TouchGestureState {
                 target,
                 desktop_background,
                 captured: false,
+                down_micros: timestamp_micros,
             },
         );
         if target.is_none() && !desktop_background {
@@ -338,6 +361,9 @@ impl TouchGestureState {
                     captured_slots: self.capture_slots(&[slot]),
                     actions: Vec::new(),
                 };
+            }
+            if self.app_holds_any(desktop_slots.as_slice(), slot, timestamp_micros) {
+                return TouchGestureUpdate::default();
             }
             return self.begin_swipe(desktop_slots.as_slice(), target);
         }
@@ -909,6 +935,22 @@ impl TouchGestureState {
             captured_slots: self.capture_slots(slots),
             actions,
         }
+    }
+
+    /// Whether an app holds one of `slots` besides `newest`: a contact it
+    /// received that has moved, or that landed well before `newest`. A
+    /// finger beside a held joystick is then the app's, not a swipe.
+    fn app_holds_any(&self, slots: &[i32], newest: i32, timestamp_micros: u64) -> bool {
+        slots
+            .iter()
+            .filter(|&&slot| slot != newest)
+            .filter_map(|slot| self.contacts.get(slot))
+            .any(|contact| {
+                !contact.captured
+                    && (contact.app_drag
+                        || timestamp_micros.saturating_sub(contact.down_micros)
+                            > SWIPE_LANDING_MICROS)
+            })
     }
 
     fn desktop_slots(&self) -> SmallSlots {
