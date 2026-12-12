@@ -1,5 +1,4 @@
 import 'package:denial_desktop/src/state/reference_shell_metrics.dart';
-import 'package:denial_desktop/src/state/reference_shell_presentation.dart';
 import 'package:denial_desktop/src/state/reference_shell_profile.dart';
 
 import 'dart:async' show StreamSubscription, Timer, unawaited;
@@ -340,7 +339,7 @@ class _LockScreenLayerState extends ConsumerState<LockScreenLayer>
   Widget build(BuildContext context) {
     final layout = ref.watch(sceneDisplayLayoutProvider(ShellPart.of(context)));
     // The shell as shown: a tablet in desktop view locks like a desktop.
-    final shellProfile = ref.watch(referenceShellPresentationProvider);
+    final shellProfile = ref.watch(effectiveShellPresentationProvider);
     final animateEntrance = ref.watch(
       shellSettingsProvider.select(
         (settings) => settings.animations.animateLockScreen,

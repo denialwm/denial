@@ -1,5 +1,4 @@
 import 'package:denial_desktop/src/state/reference_shell_controller.dart';
-import 'package:denial_desktop/src/state/reference_shell_presentation.dart';
 import 'package:denial_desktop/src/state/reference_shell_profile.dart';
 
 import 'package:denial_flutter_sdk/models.dart';
@@ -16,7 +15,7 @@ import '../../state/phone_desk.dart';
 /// one stays beneath it, frosted once for the glass of windows and panels:
 /// a moving picture is never captured.
 final mobileWallpaperClientProvider = Provider<DenialWindow?>((ref) {
-  if (ref.watch(referenceShellPresentationProvider) !=
+  if (ref.watch(effectiveShellPresentationProvider) !=
       ReferenceShellProfile.mobile) {
     return null;
   }

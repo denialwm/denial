@@ -13,7 +13,7 @@ import 'package:denial_flutter_sdk/shell_theme.dart';
 import 'package:denial_flutter_sdk/tokens.dart';
 import 'package:denial_flutter_sdk/effects.dart';
 
-import '../../state/reference_shell_presentation.dart';
+import '../../state/phone_desk.dart';
 import '../../state/reference_shell_profile.dart';
 import '../../desktop/settings_application.dart';
 import '../shade/quick_settings_tiles.dart';
@@ -188,7 +188,7 @@ class _BluetoothDetailSurfaceState
           unawaited(controller.toggleConnection(device)),
       onRemove: (device) => unawaited(controller.remove(device)),
     );
-    if (ref.watch(referenceShellPresentationProvider) ==
+    if (ref.watch(effectiveShellPresentationProvider) ==
         ReferenceShellProfile.mobile) {
       return MobileConnectionDialog(
         title: l10n.commonBluetooth,

@@ -165,6 +165,21 @@ final phoneDeskProvider = Provider<PhoneDeskLayout?>((ref) {
   );
 });
 
+/// The presentation currently shown: switches from mobile to desktop whenever
+/// several outputs are active without a phone/desk split (for example, when
+/// the built-in panel is reserved as an input deck).
+final effectiveShellPresentationProvider = Provider<ReferenceShellProfile>((
+  ref,
+) {
+  final selected = ref.watch(referenceShellPresentationProvider);
+  if (selected != ReferenceShellProfile.mobile) return selected;
+  final split = ref.watch(phoneDeskProvider);
+  final outputs = ref.watch(
+    displayLayoutProvider.select((layout) => layout?.outputs.length ?? 0),
+  );
+  return split == null && outputs > 1 ? ReferenceShellProfile.desktop : selected;
+});
+
 /// Which part of the shell a widget belongs to.
 enum ShellPart {
   /// The whole session: no desk beside the phone.
