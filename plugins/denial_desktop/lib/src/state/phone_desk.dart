@@ -177,7 +177,9 @@ final effectiveShellPresentationProvider = Provider<ReferenceShellProfile>((
   final outputs = ref.watch(
     displayLayoutProvider.select((layout) => layout?.outputs.length ?? 0),
   );
-  return split == null && outputs > 1 ? ReferenceShellProfile.desktop : selected;
+  return split == null && outputs > 1
+      ? ReferenceShellProfile.desktop
+      : selected;
 });
 
 /// Which part of the shell a widget belongs to.

@@ -1991,7 +1991,12 @@ class _OskGeometry {
       );
       if (sides != null && deckSides) {
         final leftHit = Rect.fromLTRB(0, hitTop, leftEdge, hitBottom);
-        final rightHit = Rect.fromLTRB(rightEdge, hitTop, size.width, hitBottom);
+        final rightHit = Rect.fromLTRB(
+          rightEdge,
+          hitTop,
+          size.width,
+          hitBottom,
+        );
         final leftKeys = switch (index) {
           0 => const [_tabKey],
           1 => const [_ctrlKey],
