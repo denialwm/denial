@@ -131,127 +131,77 @@ final _telemetryInterestProvider = Provider<_TelemetryInterest>(
   (_) => _TelemetryInterest(),
 );
 
+enum _TelemetryChannel { cpu, gpu, power }
+
+/// Which telemetry channels someone listens to. Each public provider holds its
+/// channel while it lives and is listened to.
+///
+/// A public provider rebuilds on every sample it shows: Riverpod disposes it
+/// when the sample lands and builds it again when it is next read, so it
+/// releases its channel and holds it again a while later. A channel therefore
+/// ends only at a sampling tick that finds no holder. Ending it at the release
+/// would restart it on the rebuild, and a restart samples at once: each sample
+/// then asked for the next, and the shell sampled and drew without rest
+/// (issue 394).
 final class _TelemetryInterest {
-  bool anyBound = false;
-  bool cpu = false;
-  bool gpu = false;
-  bool power = false;
+  final Map<_TelemetryChannel, int> _holders = {};
+  final Set<_TelemetryChannel> _active = {};
+  bool _anyBound = false;
   void Function()? onActivated;
   void Function()? onCpuDeactivated;
+
+  /// Before any public provider bound, sample everything.
+  bool reads(_TelemetryChannel channel) =>
+      !_anyBound || _active.contains(channel);
+
+  void hold(_TelemetryChannel channel) {
+    _anyBound = true;
+    _holders[channel] = (_holders[channel] ?? 0) + 1;
+    if (_active.add(channel)) {
+      onActivated?.call();
+    }
+  }
+
+  void release(_TelemetryChannel channel) {
+    _holders[channel] = (_holders[channel] ?? 1) - 1;
+  }
+
+  /// Ends the channels nobody holds any more; called once per sampling tick.
+  void settle() {
+    for (final channel in _TelemetryChannel.values) {
+      if ((_holders[channel] ?? 0) > 0 || !_active.remove(channel)) {
+        continue;
+      }
+      if (channel == _TelemetryChannel.cpu) {
+        onCpuDeactivated?.call();
+      }
+    }
+  }
 }
 
-final _powerInterestProvider = Provider<void>((ref) {
+/// Holds [channel] while this provider lives and someone listens to it.
+void _holdTelemetry(Ref ref, _TelemetryChannel channel) {
   final interest = ref.read(_telemetryInterestProvider);
-  interest.anyBound = true;
-  var subscribed = true;
-  var disposed = false;
-  void setActive(bool active) {
-    if (interest.power == active) {
-      return;
-    }
-    interest.power = active;
-    if (active) {
-      interest.onActivated?.call();
+  var held = false;
+  void hold() {
+    if (!held) {
+      held = true;
+      interest.hold(channel);
     }
   }
 
-  setActive(true);
-  ref.onCancel(() {
-    subscribed = false;
-    scheduleMicrotask(() {
-      if (!subscribed && !disposed) {
-        setActive(false);
-      }
-    });
-  });
-  ref.onResume(() {
-    subscribed = true;
-    if (!disposed) {
-      setActive(true);
-    }
-  });
-  ref.onDispose(() {
-    subscribed = false;
-    disposed = true;
-    setActive(false);
-  });
-}, isAutoDispose: true);
-
-final _cpuInterestProvider = Provider<void>((ref) {
-  final interest = ref.read(_telemetryInterestProvider);
-  interest.anyBound = true;
-  var subscribed = true;
-  var disposed = false;
-  void setActive(bool active) {
-    if (interest.cpu == active) {
-      return;
-    }
-    interest.cpu = active;
-    if (active) {
-      interest.onActivated?.call();
-    } else {
-      interest.onCpuDeactivated?.call();
+  void release() {
+    if (held) {
+      held = false;
+      interest.release(channel);
     }
   }
 
-  setActive(true);
-  ref.onCancel(() {
-    subscribed = false;
-    scheduleMicrotask(() {
-      if (!subscribed && !disposed) {
-        setActive(false);
-      }
-    });
-  });
-  ref.onResume(() {
-    subscribed = true;
-    if (!disposed) {
-      setActive(true);
-    }
-  });
-  ref.onDispose(() {
-    subscribed = false;
-    disposed = true;
-    setActive(false);
-  });
-}, isAutoDispose: true);
-
-final _gpuInterestProvider = Provider<void>((ref) {
-  final interest = ref.read(_telemetryInterestProvider);
-  interest.anyBound = true;
-  var subscribed = true;
-  var disposed = false;
-  void setActive(bool active) {
-    if (interest.gpu == active) {
-      return;
-    }
-    interest.gpu = active;
-    if (active) {
-      interest.onActivated?.call();
-    }
-  }
-
-  setActive(true);
-  ref.onCancel(() {
-    subscribed = false;
-    scheduleMicrotask(() {
-      if (!subscribed && !disposed) {
-        setActive(false);
-      }
-    });
-  });
-  ref.onResume(() {
-    subscribed = true;
-    if (!disposed) {
-      setActive(true);
-    }
-  });
-  ref.onDispose(() {
-    subscribed = false;
-    disposed = true;
-    setActive(false);
-  });
-}, isAutoDispose: true);
+  hold();
+  ref.onCancel(release);
+  ref.onResume(hold);
+  ref.onDispose(release);
+}
 
 final _systemTelemetryProvider =
     NotifierProvider<SystemTelemetryController, SystemTelemetrySnapshot>(
@@ -260,7 +210,7 @@ final _systemTelemetryProvider =
     );
 
 final powerStatusProvider = Provider<ShellPowerStatus>((ref) {
-  ref.watch(_powerInterestProvider);
+  _holdTelemetry(ref, _TelemetryChannel.power);
   return ref.watch(
     _systemTelemetryProvider.select((telemetry) => telemetry.power),
   );
@@ -277,7 +227,7 @@ final effectivePowerStatusProvider = Provider<ShellPowerStatus>((ref) {
 
 /// Aggregate CPU load plus a short history window for the bar sparkline.
 final cpuUsageProvider = Provider<LoadSeries>((ref) {
-  ref.watch(_cpuInterestProvider);
+  _holdTelemetry(ref, _TelemetryChannel.cpu);
   return ref.watch(
     _systemTelemetryProvider.select((telemetry) => telemetry.cpu),
   );
@@ -285,7 +235,7 @@ final cpuUsageProvider = Provider<LoadSeries>((ref) {
 
 /// Per-GPU load series for every autodetected GPU, in stable order.
 final gpuUsageProvider = Provider<List<GpuLoad>>((ref) {
-  ref.watch(_gpuInterestProvider);
+  _holdTelemetry(ref, _TelemetryChannel.gpu);
   return ref.watch(
     _systemTelemetryProvider.select((telemetry) => telemetry.gpus),
   );
@@ -519,9 +469,10 @@ class SystemTelemetryController extends Notifier<SystemTelemetrySnapshot>
   bool _started = false;
 
   Future<void> _refresh(int generation) async {
-    final readCpu = !_interest.anyBound || _interest.cpu;
-    final readGpu = !_interest.anyBound || _interest.gpu;
-    final readPower = !_interest.anyBound || _interest.power;
+    _interest.settle();
+    final readCpu = _interest.reads(_TelemetryChannel.cpu);
+    final readGpu = _interest.reads(_TelemetryChannel.gpu);
+    final readPower = _interest.reads(_TelemetryChannel.power);
     if (!readCpu && !readGpu && !readPower) {
       return;
     }
@@ -559,11 +510,11 @@ class SystemTelemetryController extends Notifier<SystemTelemetrySnapshot>
     if (needsCpuFollowUp &&
         _cpuAnchored &&
         _cpuFollowUp == null &&
-        (!_interest.anyBound || _interest.cpu)) {
+        _interest.reads(_TelemetryChannel.cpu)) {
       _cpuFollowUp = Timer(_firstLoad, () {
         _cpuFollowUp = null;
         if (isRefreshActive(generation) &&
-            (!_interest.anyBound || _interest.cpu)) {
+            _interest.reads(_TelemetryChannel.cpu)) {
           _refreshNow?.call();
         }
       });
