@@ -562,6 +562,9 @@ impl CaptureWorker {
                         wait_for_transfers(&mut transfers, (!disconnected).then_some(&worker_wake));
                     }
                 }
+                let _ = renderer.invalidate_caches();
+                let _ = renderer.with_context(|gl| unsafe { gl.Flush() });
+                let _ = renderer.egl_context().unbind();
             })?;
         match initialized.recv() {
             Ok(Ok(())) => Ok(Self {

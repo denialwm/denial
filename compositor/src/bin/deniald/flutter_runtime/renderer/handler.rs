@@ -2354,6 +2354,10 @@ impl FlutterGlHandler {
         destroy_shader_blit(gl, &mut external_shader_blit);
         destroy_targets(gl, &self.display, &mut targets);
         destroy_depth_stencils(gl, &mut depth_stencils);
+        // The Flutter raster context disables implicit flush on release, so
+        // flush explicitly so Mesa drops the deleted target BOs immediately.
+        // SAFETY: the Flutter render context is current above.
+        unsafe { (gl.flush)() };
         context.clear_current()
     }
 

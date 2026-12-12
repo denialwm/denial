@@ -235,6 +235,48 @@ pub(super) fn apply_hotplug_topology(
         flutter,
         flutter_launcher,
     } = request;
+    let result = apply_hotplug_topology_inner(HotplugRequest {
+        renderer: &mut *renderer,
+        allocator,
+        drm,
+        swapchain,
+        scanouts,
+        restore_state,
+        topology,
+        outputs,
+        configuration,
+        event_loop,
+        events,
+        flutter,
+        flutter_launcher,
+    });
+    // Prune and flush any EGLImages that `render_blank_output_swapchains`
+    // cached in `renderer` for the retired or aborted output pools so their
+    // DMA-BUFs are released immediately even when no Wayland client is active.
+    let _ = smithay::backend::renderer::Renderer::cleanup_texture_cache(renderer);
+    let _ = renderer.with_context(|gl| unsafe { gl.Flush() });
+    let _ = renderer.egl_context().unbind();
+    result
+}
+
+fn apply_hotplug_topology_inner(
+    request: HotplugRequest<'_, '_>,
+) -> Result<(), Box<dyn Error>> {
+    let HotplugRequest {
+        renderer,
+        allocator,
+        drm,
+        swapchain,
+        scanouts,
+        restore_state,
+        topology,
+        outputs,
+        configuration,
+        event_loop,
+        events,
+        flutter,
+        flutter_launcher,
+    } = request;
     if outputs.is_empty() {
         return Err("all DRM outputs were disconnected during the frame loop".into());
     }

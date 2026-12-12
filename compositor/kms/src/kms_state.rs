@@ -15,7 +15,7 @@ use smithay::backend::allocator::{Allocator, Buffer as AllocatorBuffer, Format, 
 use smithay::backend::drm::{
     DrmDevice, DrmDeviceFd, DrmError, DrmSurface, PlaneClaim, PlaneConfig, PlaneState,
 };
-use smithay::backend::renderer::Bind;
+use smithay::backend::renderer::{Bind, Renderer};
 use smithay::backend::renderer::gles::GlesRenderer;
 use smithay::output::Mode as OutputMode;
 use smithay::reexports::drm::buffer::{DrmFourcc, DrmModifier, Handle as BufferHandle, PlanarBuffer};
@@ -631,8 +631,13 @@ impl ScanoutAllocator {
 
     fn release_source_probe(&mut self) {
         if let Some(transfer) = &mut self.transfer
-            && let Some(probe) = transfer.source_probe.take()
+            && let Some(mut probe) = transfer.source_probe.take()
         {
+            // Smithay's `GlesRenderer::drop` does not clear `dmabuf_cache` or
+            // `buffers` before dropping the context, which would orphan any
+            // remaining `EGLImageKHR` handles on the long-lived `EGLDisplay`.
+            let _ = probe.invalidate_caches();
+            let _ = probe.with_context(|gl| unsafe { gl.Flush() });
             let _ = probe.egl_context().unbind();
             drop(probe);
         }
@@ -658,7 +663,7 @@ impl ScanoutAllocator {
             // Probe actual output-local storage, not physical-device identity.
             // A successful scene FBO import retains the existing direct pool.
             let mut direct = buffer.dmabuf.clone();
-            let bind_result = transfer.source_probe()?.bind(&mut direct).map(drop);
+            let bind_result = transfer.probe_dmabuf(&mut direct);
             if let Err(error) = bind_result {
                 match scene_target {
                     SceneTarget::Required => {
@@ -715,6 +720,17 @@ impl SceneTransferAllocator {
             .source_probe
             .as_mut()
             .expect("source probe initialized above"))
+    }
+
+    fn probe_dmabuf(&mut self, dmabuf: &mut Dmabuf) -> Result<(), Box<dyn Error>> {
+        let probe = self.source_probe()?;
+        let result = probe.bind(dmabuf).map(drop);
+        // One-shot allocation probes are never reused. Evict and flush the
+        // temporary EGLImage immediately so rejected candidates and retired
+        // scanout pools never stay pinned on the scene EGLDisplay.
+        let _ = probe.invalidate_caches();
+        let _ = probe.with_context(|gl| unsafe { gl.Flush() });
+        result.map_err(Into::into)
     }
 
     fn allocate(
@@ -829,7 +845,7 @@ impl SceneTransferAllocator {
                             continue;
                         }
                         let mut source = source_buffer.export()?;
-                        if let Err(error) = self.source_probe()?.bind(&mut source).map(drop) {
+                        if let Err(error) = self.probe_dmabuf(&mut source) {
                             failures.push(format!("{actual:?} source EGL FBO import: {error}"));
                             continue;
                         }
