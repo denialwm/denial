@@ -281,12 +281,20 @@ fn receive_updates(
     broker: &remote_desktop::EisBroker,
 ) -> Result<(), Box<dyn Error>> {
     loop {
-        let Some((message, descriptor)) = receive_message(socket.as_raw_fd())? else {
-            return Err(io::Error::new(
-                io::ErrorKind::ConnectionReset,
-                "Denial compositor disconnected from portal backend",
-            )
-            .into());
+        // The compositor going away ends the session: exit cleanly, so a
+        // service manager does not count it as a failure. D-Bus activation
+        // starts the backend again for the next session.
+        let (message, descriptor) = match receive_message(socket.as_raw_fd()) {
+            Ok(Some(received)) => received,
+            Ok(None) => {
+                info!("Denial compositor disconnected; portal backend stopping");
+                return Ok(());
+            }
+            Err(error) if error.kind() == io::ErrorKind::ConnectionReset => {
+                info!("Denial compositor disconnected; portal backend stopping");
+                return Ok(());
+            }
+            Err(error) => return Err(error.into()),
         };
         let snapshot = match message {
             ServerMessage::ThemeSnapshot(snapshot) => snapshot,
