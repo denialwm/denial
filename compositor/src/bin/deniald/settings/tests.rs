@@ -1156,6 +1156,72 @@ fn mobile_default_document_seeds_the_mobile_appearance() {
 }
 
 #[test]
+fn new_documents_seed_mobile_quick_tiles_without_changing_existing_users() {
+    for mobile in [false, true] {
+        let (document, _, _) = default_document(mobile);
+        let raw = document["plugins"]["denial_desktop.mobile_quick_tiles"]
+            .as_str()
+            .expect("seeded mobile quick tiles JSON string");
+        let parsed: Value = serde_json::from_str(raw).unwrap();
+        assert_eq!(
+            parsed,
+            serde_json::json!({
+                "visible": [
+                    "builtin:wifi",
+                    "builtin:bluetooth",
+                    "builtin:mobile_data",
+                    "builtin:desktop_mode",
+                    "builtin:media",
+                    "builtin:brightness",
+                    "builtin:volume",
+                    "builtin:dnd",
+                    "builtin:auto_rotate",
+                    "builtin:screen_recording",
+                    "builtin:airplane_mode",
+                    "builtin:power_profile",
+                    "builtin:flashlight",
+                    "builtin:trigger_points",
+                ],
+                "hidden": [
+                    "builtin:saturation",
+                ],
+            })
+        );
+        parse_document(serde_json::to_string(&document).unwrap().as_bytes()).unwrap();
+    }
+
+    // Existing documents without a saved quick-tile layout stay untouched so
+    // upgrading users keep the shell's previous implicit default.
+    let temporary = TemporaryDirectory::new("settings-existing-quick-tiles");
+    let path = temporary.settings_path();
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(&path, br#"{"version":30,"plugins":{}}"#).unwrap();
+    let manager = SettingsManager::load_path(path.clone()).unwrap();
+    let loaded: Value = serde_json::from_str(&manager.document_json().unwrap()).unwrap();
+    assert!(
+        loaded["plugins"]
+            .get("denial_desktop.mobile_quick_tiles")
+            .is_none()
+    );
+
+    // Existing users with a customized layout keep it verbatim.
+    let custom = r#"{"visible":["builtin:wifi"],"hidden":["builtin:bluetooth"]}"#;
+    let custom_doc = serde_json::json!({
+        "version": 30,
+        "plugins": {
+            "denial_desktop.mobile_quick_tiles": custom,
+        },
+    });
+    fs::write(&path, custom_doc.to_string()).unwrap();
+    let manager = SettingsManager::load_path(path).unwrap();
+    let loaded: Value = serde_json::from_str(&manager.document_json().unwrap()).unwrap();
+    assert_eq!(
+        loaded["plugins"]["denial_desktop.mobile_quick_tiles"],
+        custom
+    );
+}
+
+#[test]
 fn always_on_display_settings_default_on_and_follow_the_document() {
     let temporary = TemporaryDirectory::new("settings-always-on");
     let path = temporary.settings_path();
