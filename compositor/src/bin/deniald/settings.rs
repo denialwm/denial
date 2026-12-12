@@ -2262,6 +2262,16 @@ fn default_document(mobile: bool) -> (Map<String, Value>, u64, TypedSettings) {
         .and_then(Value::as_object_mut)
         .expect("default layout is an object")
         .insert("systemBarSide".to_owned(), Value::String("top".to_owned()));
+    // Seed glass explicitly so GPUI apps reading settings.json directly match
+    // the shell's default transparencyMode before the first shell write.
+    document
+        .get_mut("appearance")
+        .and_then(Value::as_object_mut)
+        .expect("default appearance is an object")
+        .insert(
+            "transparencyMode".to_owned(),
+            Value::String("glass".to_owned()),
+        );
     seed_mobile_quick_tiles(&mut document);
     if mobile {
         seed_mobile_appearance(&mut document);
@@ -2315,10 +2325,11 @@ fn seed_mobile_power(document: &mut Map<String, Value>) {
     );
 }
 
-/// Apps on a phone open a quarter larger than the shell draws: at the
-/// shell's own size their text and controls are small for a hand-held screen.
+/// Apps on a phone or tablet open half again as large as the shell draws: at
+/// the shell's own size their text and controls are small for a hand-held
+/// screen.
 fn seed_mobile_apps(document: &mut Map<String, Value>) {
-    document.insert("apps".to_owned(), serde_json::json!({"scale": 1.25}));
+    document.insert("apps".to_owned(), serde_json::json!({"scale": 1.5}));
 }
 
 /// Default mobile quick-settings tile order and visibility, for new documents

@@ -1136,6 +1136,7 @@ fn rotation_lock_external_enable_captures_current_not_editor_orientation() {
 fn mobile_default_document_seeds_the_mobile_appearance() {
     let (desktop, _, _) = default_document(false);
     assert!(desktop["appearance"].get("glass").is_none());
+    assert_eq!(desktop["appearance"]["transparencyMode"], "glass");
 
     let (mobile, _, _) = default_document(true);
     let appearance = &mobile["appearance"];
@@ -1148,9 +1149,10 @@ fn mobile_default_document_seeds_the_mobile_appearance() {
     assert_eq!(appearance["glass"]["appPanelOpacity"], 0.4);
     assert_eq!(appearance["glass"]["blurSigma"], 15.9);
     assert_eq!(appearance["colorSchemePreference"], "preferDark");
+    assert_eq!(appearance["transparencyMode"], "glass");
     assert_eq!(mobile["power"]["idleDpmsTimeoutSeconds"], 30);
     assert!(desktop.get("power").is_none());
-    assert_eq!(mobile["apps"]["scale"], 1.25);
+    assert_eq!(mobile["apps"]["scale"], 1.5);
     assert!(desktop.get("apps").is_none());
     parse_document(serde_json::to_string(&mobile).unwrap().as_bytes()).unwrap();
 }
