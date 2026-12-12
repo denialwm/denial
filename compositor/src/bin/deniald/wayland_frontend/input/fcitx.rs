@@ -221,6 +221,8 @@ fn named_keysym(key: &str) -> Option<u32> {
         "Backspace" => "BackSpace",
         "Enter" => "Return",
         "Space" => "space",
+        "PageUp" => "Page_Up",
+        "PageDown" => "Page_Down",
         name => name,
     };
     let keysym = match shell_key_character(name) {

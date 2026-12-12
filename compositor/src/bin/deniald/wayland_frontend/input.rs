@@ -427,14 +427,31 @@ fn shell_named_key_stroke(
     let fixed = match key {
         "Escape" => Some(1),
         "Alt" => Some(56),
+        "Super" => Some(125),
         "BackSpace" | "Backspace" => Some(14),
         "Tab" => Some(15),
         "Return" | "Enter" => Some(28),
         "space" | "Space" => Some(57),
+        "F1" => Some(59),
+        "F2" => Some(60),
+        "F3" => Some(61),
+        "F4" => Some(62),
+        "F5" => Some(63),
+        "F6" => Some(64),
+        "F7" => Some(65),
+        "F8" => Some(66),
+        "F9" => Some(67),
+        "F10" => Some(68),
+        "F11" => Some(87),
+        "F12" => Some(88),
+        "Home" => Some(102),
         "Up" => Some(103),
+        "PageUp" => Some(104),
         "Left" => Some(105),
         "Right" => Some(106),
+        "End" => Some(107),
         "Down" => Some(108),
+        "PageDown" => Some(109),
         "Delete" => Some(111),
         _ => None,
     };
@@ -671,8 +688,9 @@ pub(crate) fn dispatch_shell_keyboard(
         } => {
             let frontend = state.frontend_mut();
             frontend.set_keyboard_height(*height, *duration_ms);
-            let served = frontend.serves_external_input_method();
-            state.fcitx_keyboard.set_shown(*height > 0 && served);
+            let shown =
+                frontend.software_keyboard_visible() && frontend.serves_external_input_method();
+            state.fcitx_keyboard.set_shown(shown);
             true
         }
         super::super::wire::KeyboardCommand::NextLayout => {
@@ -680,7 +698,8 @@ pub(crate) fn dispatch_shell_keyboard(
             true
         }
         super::super::wire::KeyboardCommand::Text(text) => {
-            if fcitx::takes_keys(state) {
+            let super_held = state.native_escape_shortcut.super_held();
+            if !super_held && fcitx::takes_keys(state) {
                 return fcitx::type_text(state, &keyboard, text, time);
             }
             let strokes = shell_text_key_strokes(state, &keyboard, text);
@@ -689,14 +708,18 @@ pub(crate) fn dispatch_shell_keyboard(
             // input method composes the field, so clients with their own
             // physical key maps (such as Droidloom/Android) receive the exact
             // character even where XKB and the client's layout differ.
-            let has_unmapped = strokes.contains(&None);
-            let has_level3 = strokes
-                .iter()
-                .any(|stroke| stroke.is_some_and(|key| key.level3.is_some()));
-            if (has_unmapped || (has_level3 && !state.frontend().serves_external_input_method()))
-                && let Some(delivered) = state.frontend_mut().commit_shell_keyboard_text(None, text)
-            {
-                return delivered;
+            if !super_held {
+                let has_unmapped = strokes.contains(&None);
+                let has_level3 = strokes
+                    .iter()
+                    .any(|stroke| stroke.is_some_and(|key| key.level3.is_some()));
+                if (has_unmapped
+                    || (has_level3 && !state.frontend().serves_external_input_method()))
+                    && let Some(delivered) =
+                        state.frontend_mut().commit_shell_keyboard_text(None, text)
+                {
+                    return delivered;
+                }
             }
             inject_shell_text_strokes(state, &keyboard, text, &strokes, time)
         }
@@ -742,7 +765,9 @@ pub(crate) fn dispatch_shell_keyboard(
             }
         }
         super::super::wire::KeyboardCommand::Key { key, ctrl, phase } => {
-            if matches!(key.as_str(), "Return" | "Enter")
+            let bypass_editor = key == "Super" || state.native_escape_shortcut.super_held();
+            if !bypass_editor
+                && matches!(key.as_str(), "Return" | "Enter")
                 && !*ctrl
                 && matches!(phase, super::super::wire::KeyboardKeyPhase::Tap)
                 && !keyboard.modifier_state().alt
@@ -750,7 +775,8 @@ pub(crate) fn dispatch_shell_keyboard(
             {
                 return delivered;
             }
-            if fcitx::takes_keys(state)
+            if !bypass_editor
+                && fcitx::takes_keys(state)
                 && let Some(delivered) =
                     fcitx::press_key(state, &keyboard, key, *ctrl, phase, time)
             {

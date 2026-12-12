@@ -220,6 +220,9 @@ class DenialBridge {
   Stream<DenialShortcutConfiguration> get shortcutConfigurations =>
       _configuration.shortcutConfigurations;
 
+  DenialTextInputState? get currentTextInputState =>
+      _events.currentTextInputState;
+
   Stream<DenialTextInputState> get textInputStates => _events.textInputStates;
 
   Stream<DenialTextPrediction> get textPredictions => _events.textPredictions;

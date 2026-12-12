@@ -274,6 +274,11 @@ impl WaylandFrontend {
             .is_none_or(|root| self.root_on_phone(&root.id()))
     }
 
+    /// Whether any software keyboard (slide-in panel or input deck) is visible.
+    pub(super) fn software_keyboard_visible(&self) -> bool {
+        self.keyboard_insets.height > 0 || self.input_deck_output.is_some()
+    }
+
     /// The shell's keyboard starts moving to `height` logical pixels over
     /// `duration` milliseconds.
     pub(super) fn set_keyboard_height(&mut self, height: u32, duration: u32) {

@@ -403,6 +403,10 @@ pub(in super::super) fn synchronize_input_deck(
     if let Some(frontend) = state.wayland.as_mut() {
         frontend.display_handle.flush_clients()?;
     }
+    if let Some(frontend) = state.wayland.as_ref() {
+        let shown = frontend.software_keyboard_visible() && frontend.serves_external_input_method();
+        state.fcitx_keyboard.set_shown(shown);
+    }
     state.input_deck.last_window_revision = state
         .wayland
         .as_ref()
