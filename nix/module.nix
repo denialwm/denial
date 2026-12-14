@@ -131,6 +131,7 @@ in
           "gtk"
         ];
         "org.freedesktop.impl.portal.RemoteDesktop" = "denial";
+        "org.freedesktop.impl.portal.Inhibit" = "denial";
         "org.freedesktop.impl.portal.ScreenCast" = "wlr";
         "org.freedesktop.impl.portal.Screenshot" = "wlr";
       };

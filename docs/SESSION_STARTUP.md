@@ -47,8 +47,10 @@ bus name, then stops when the compositor disconnects. XDG desktop portal
 routing selects it for `org.freedesktop.impl.portal.Settings` with GTK as the
 fallback for keys Denial does not implement, and for
 `org.freedesktop.impl.portal.Access` with GTK as the fallback, and for
-`org.freedesktop.impl.portal.RemoteDesktop`. No portal process is placed on
-the compositor render or input path.
+`org.freedesktop.impl.portal.RemoteDesktop` and
+`org.freedesktop.impl.portal.Inhibit`. It also owns `org.freedesktop.ScreenSaver`
+when no other program does, so apps that call it directly keep the screen on
+too. No portal process is placed on the compositor render or input path.
 
 On a system without a systemd user manager, such as a runit system using
 elogind, the launcher remains the session process parent and therefore owns

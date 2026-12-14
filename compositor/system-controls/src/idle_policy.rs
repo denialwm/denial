@@ -249,7 +249,10 @@ impl fmt::Display for IdlePolicyPacketError {
                 )
             }
             Self::InvalidIdleSleep(sleep) => {
-                write!(formatter, "idle policy packet has invalid idle sleep {sleep}")
+                write!(
+                    formatter,
+                    "idle policy packet has invalid idle sleep {sleep}"
+                )
             }
             Self::InvalidPowerButtonAction(action) => {
                 write!(
@@ -309,9 +312,7 @@ pub enum DisplayPowerRequest {
     On,
 }
 
-pub fn decode_display_power(
-    packet: &[u8],
-) -> Result<DisplayPowerRequest, DisplayPowerPacketError> {
+pub fn decode_display_power(packet: &[u8]) -> Result<DisplayPowerRequest, DisplayPowerPacketError> {
     match packet {
         [DISPLAY_POWER_OFF] => Ok(DisplayPowerRequest::Off),
         [DISPLAY_POWER_ON] => Ok(DisplayPowerRequest::On),
@@ -613,6 +614,9 @@ pub struct IdlePolicy {
     configuration: IdlePolicyConfiguration,
     last_activity: Instant,
     inhibited: bool,
+    /// An app holds automatic sleep off; the screen still turns off and
+    /// locks on time.
+    suspend_inhibited: bool,
     lock_triggered: bool,
     dpms_triggered: bool,
     suspend_triggered: bool,
@@ -632,6 +636,7 @@ impl Default for IdlePolicy {
             configuration: IdlePolicyConfiguration::default(),
             last_activity: Instant::now(),
             inhibited: false,
+            suspend_inhibited: false,
             lock_triggered: false,
             dpms_triggered: false,
             suspend_triggered: false,
@@ -846,17 +851,18 @@ impl IdlePolicy {
         self.reset_idle_interval(now);
     }
 
+    /// Hold automatic sleep off, or let it come again. Sleep that the
+    /// inactivity already earned comes at the next evaluation once released.
+    pub fn set_suspend_inhibited(&mut self, inhibited: bool) {
+        self.suspend_inhibited = inhibited;
+    }
+
     pub fn note_activity(&mut self, now: Instant) -> Vec<IdlePowerRequest> {
         self.reset_idle_interval(now);
         self.wake_blanked_outputs()
     }
 
-    pub fn evaluate<I>(
-        &mut self,
-        now: Instant,
-        inhibited: bool,
-        outputs: I,
-    ) -> IdlePolicyActions
+    pub fn evaluate<I>(&mut self, now: Instant, inhibited: bool, outputs: I) -> IdlePolicyActions
     where
         I: IntoIterator<Item = (OutputId, bool)>,
         I::IntoIter: Clone,
@@ -936,6 +942,7 @@ impl IdlePolicy {
         // Beside a desk, nothing suspends while a screen is still lit.
         if actions.power_requests.is_empty()
             && (phone.is_none() || !outputs.clone().any(|(_, powered)| powered))
+            && !self.suspend_inhibited
             && !self.suspend_triggered
             && self
                 .effective_suspend_timeout()
@@ -979,7 +986,7 @@ impl IdlePolicy {
         if !self.dpms_triggered {
             deadline = earlier(deadline, self.configuration.dpms_timeout);
         }
-        if !self.suspend_triggered {
+        if !self.suspend_triggered && !self.suspend_inhibited {
             deadline = earlier(deadline, self.effective_suspend_timeout());
         }
         deadline.map(|timeout| self.last_activity + timeout)

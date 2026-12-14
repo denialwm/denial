@@ -290,7 +290,11 @@ transfer on the GPU for compatible screen recorders and PipeWire portal
 backends. The Settings app also configures a
 compositor-owned inactivity timeout. Mouse, keyboard, touch, tablet and Linux
 joystick activity reset it; visible clients can keep displays awake with
-`zwp_idle_inhibit_manager_v1`, as media players do during playback. The same
+`zwp_idle_inhibit_manager_v1`, as media players do during playback. Apps that
+ask over D-Bus, through `org.freedesktop.ScreenSaver` (SDL games, also under
+Xwayland, browsers, Steam) or the Inhibit portal (sandboxed apps), keep them
+awake too, from wherever their window is; a portal request for suspend only
+holds sleep off and lets the screen go dark. The same
 activity feeds `ext-idle-notify-v1`, so clients such as desktop pets learn
 when the user goes idle and comes back; its idle notifications honour those
 inhibitors, and its input-idle ones (version 2) ignore them. DPMS-off
@@ -305,8 +309,9 @@ Committed settings select the Flutter shell's semantic dark/light theme;
 Flutter resolves custom or wallpaper-derived accent color, and deniald copies
 the complete state as a bounded snapshot to the separate `denial-portal`
 process. That helper implements `org.freedesktop.impl.portal.Settings`,
-`org.freedesktop.impl.portal.Access` and, for input only,
-`org.freedesktop.impl.portal.RemoteDesktop`; it neither parses the settings document
+`org.freedesktop.impl.portal.Access`, `org.freedesktop.impl.portal.Inhibit`
+and, for input only, `org.freedesktop.impl.portal.RemoteDesktop`, and owns
+`org.freedesktop.ScreenSaver` when no other program does; it neither parses the settings document
 nor runs D-Bus work on the compositor event loop.
 
 Measured on the current DP-4/DP-5 setup, the steady dual-output loop runs at
