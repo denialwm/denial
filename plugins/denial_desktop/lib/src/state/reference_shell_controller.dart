@@ -1589,9 +1589,23 @@ class ReferenceShellController extends Notifier<ReferenceShellState>
     }
     final input = _lastTextInput;
     if (input != null && input.active) {
-      _bridge.dismissKeyboardPanel(input.activationSerial);
+      _dismissKeyboard(input.activationSerial);
     }
     closeEdgePanel();
+  }
+
+  /// The user closed the keyboard over an editor. A shell field lets go of
+  /// focus, as a field with no keyboard cannot be typed into on a phone; a
+  /// tap focuses it and brings the keyboard back. An application's editor
+  /// decides for itself.
+  void _dismissKeyboard(int activationSerial) {
+    _bridge.dismissKeyboardPanel(activationSerial);
+    final focus = FocusManager.instance.primaryFocus;
+    if (focus?.context?.findAncestorStateOfType<EditableTextState>() != null) {
+      // Back to what had focus before the field, such as the lock screen
+      // that takes Enter.
+      focus!.unfocus(disposition: UnfocusDisposition.previouslyFocusedChild);
+    }
   }
 
   void closeEdgePanel() {
@@ -1723,7 +1737,7 @@ class ReferenceShellController extends Notifier<ReferenceShellState>
     if (!shouldOpen &&
         _edgePanelDragStartedOpen &&
         _edgePanelDismissalSerial != null) {
-      _bridge.dismissKeyboardPanel(_edgePanelDismissalSerial!);
+      _dismissKeyboard(_edgePanelDismissalSerial!);
     }
     _edgePanelDismissalSerial = null;
     _edgePanelDragStartedOpen = false;
