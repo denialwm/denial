@@ -222,6 +222,7 @@ class _UnlockTransitionHostState extends State<UnlockTransitionHost>
           chrome: widget.chrome,
           lockLayer: child,
           overLock: widget.overLock,
+          locked: widget.locked,
           lockingDark: _darkLock != null && widget.lockLayerVisible,
         );
       },
@@ -321,10 +322,14 @@ class _UnlockVerticalStack extends StatelessWidget {
     required this.chrome,
     required this.lockLayer,
     required this.overLock,
+    required this.locked,
     this.lockingDark = false,
   });
 
   final double progress;
+
+  /// While locked nothing behind the lock may hold or take keyboard focus.
+  final bool locked;
 
   /// [UnlockTransitionHost.lockingDark]: the stage stays where it was.
   final bool lockingDark;
@@ -352,20 +357,27 @@ class _UnlockVerticalStack extends StatelessWidget {
                 fallbackSize: constraints.biggest,
                 child: IgnorePointer(
                   ignoring: currentLockLayer != null,
-                  // At rest behind the lock the stage is a full output below
-                  // the screen. Keep its state and layout, but do not paint or
-                  // tick the wallpaper, scene and chrome nobody can see.
-                  child: Offstage(
-                    offstage: offstage,
-                    child: TickerMode(
-                      enabled: !offstage,
-                      child: Stack(
-                        fit: StackFit.expand,
-                        children: [
-                          if (currentLockLayer != null) backdrop,
-                          scene,
-                          chrome,
-                        ],
+                  // A window or panel behind the lock that asks for focus
+                  // would otherwise take the keyboard from the unlock prompt,
+                  // and the keys deniald hands the shell would reach it.
+                  child: ExcludeFocus(
+                    excluding: locked && currentLockLayer != null,
+                    // At rest behind the lock the stage is a full output
+                    // below the screen. Keep its state and layout, but do not
+                    // paint or tick the wallpaper, scene and chrome nobody
+                    // can see.
+                    child: Offstage(
+                      offstage: offstage,
+                      child: TickerMode(
+                        enabled: !offstage,
+                        child: Stack(
+                          fit: StackFit.expand,
+                          children: [
+                            if (currentLockLayer != null) backdrop,
+                            scene,
+                            chrome,
+                          ],
+                        ),
                       ),
                     ),
                   ),
@@ -376,7 +388,12 @@ class _UnlockVerticalStack extends StatelessWidget {
                   key: const ValueKey<String>('unlock-lock-stage'),
                   offsetFactor: Offset(0, -slide),
                   fallbackSize: constraints.biggest,
-                  child: currentLockLayer,
+                  // Its own scope, so the prompt's autofocus applies even
+                  // when the desktop scope already holds a focused node.
+                  child: FocusScope(
+                    debugLabel: 'lock-screen',
+                    child: currentLockLayer,
+                  ),
                 ),
               if (currentLockLayer != null && overLock != null) overLock!,
             ],

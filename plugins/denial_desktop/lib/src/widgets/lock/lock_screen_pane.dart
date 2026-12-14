@@ -694,6 +694,13 @@ class _LockScreenPaneState extends ConsumerState<_LockScreenPane>
       setState(() => _authenticationVisible = true);
     }
     final authentication = ref.read(authenticationProvider);
+    // A tap outside the field unfocuses it; the next tap or Enter on the lock
+    // screen gives the open prompt the keyboard back.
+    if (!opening &&
+        (authentication.prompt?.requiresResponse ?? false) &&
+        (widget.desktop || !_pinMode(authentication))) {
+      _responseFocus.requestFocus();
+    }
     if (authentication.busy) {
       // On mobile a cancelled attempt may still be closing; open a new one
       // after it.
