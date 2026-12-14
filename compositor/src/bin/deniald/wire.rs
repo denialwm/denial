@@ -872,7 +872,8 @@ pub struct WindowDescription {
     /// always-on display. Zero before its first answer.
     pub ambient: Option<u32>,
     /// The client lays the window out around the on-screen keyboard
-    /// (denial-insets-v1), so the mobile shell does not lift it.
+    /// (denial-insets-v1), or deniald resizes it above the keyboard
+    /// (`osk.resizeApps`), so the mobile shell does not lift it.
     pub keyboard_inset: bool,
     /// The client draws its own title bar; the shell's frame leaves its
     /// title bar out.

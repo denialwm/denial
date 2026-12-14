@@ -51,4 +51,20 @@ void main() {
       'osk': {'activePredictionLanguage': null},
     });
   });
+
+  test('resizeApps is off by default and survives a save', () {
+    expect(const ShellOskSettings().resizeApps, isFalse);
+    expect(ShellOskSettings.fromJson({'resizeApps': 'yes'}).resizeApps, isFalse);
+
+    final enabled = ShellOskSettings.fromJson({'resizeApps': true});
+    expect(enabled.resizeApps, isTrue);
+    expect(enabled.toJson()['resizeApps'], isTrue);
+    expect(enabled.cyclePredictionLanguage().resizeApps, isTrue);
+
+    const off = ShellSettings();
+    final on = off.copyWith(osk: off.osk.copyWith(resizeApps: true));
+    expect(on.differenceFrom(off), {
+      'osk': {'resizeApps': true},
+    });
+  });
 }

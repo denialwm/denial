@@ -149,6 +149,8 @@ pub(super) fn synchronize_settings(
                 expected_revision,
                 document,
             } => {
+                let previous_keyboard_resize =
+                    events.frontend().settings.resize_apps_above_keyboard();
                 let (result, previous_prediction_languages) = {
                     let frontend = events.frontend_mut();
                     let previous_cursor_policy = frontend.settings.allow_client_cursor_surfaces();
@@ -178,6 +180,7 @@ pub(super) fn synchronize_settings(
                 };
                 if result.is_ok() {
                     sync_text_prediction_languages(events, &previous_prediction_languages);
+                    sync_keyboard_resize(events, previous_keyboard_resize);
                 }
                 let (revision, document) = {
                     let frontend = events.frontend_mut();
@@ -548,6 +551,7 @@ fn synchronize_external_settings(
         previous_cursor_size,
         previous_apps_scale,
         previous_prediction_languages,
+        previous_keyboard_resize,
     ) = {
         let frontend = events.frontend();
         (
@@ -558,6 +562,7 @@ fn synchronize_external_settings(
             frontend.settings.cursor_size(),
             frontend.settings.apps_scale(),
             frontend.settings.active_prediction_languages(),
+            frontend.settings.resize_apps_above_keyboard(),
         )
     };
     let next_keyboard = prepared.keyboard().clone();
@@ -653,6 +658,18 @@ fn synchronize_external_settings(
         warn!(%error, "could not notify the embedded shell of externally edited settings");
     }
     sync_text_prediction_languages(events, &previous_prediction_languages);
+    sync_keyboard_resize(events, previous_keyboard_resize);
+}
+
+/// `osk.resizeApps` changed: resize or restore the window the keyboard
+/// covers now, and republish the windows so the shell stops or starts
+/// lifting them.
+fn sync_keyboard_resize(events: &mut RuntimeState, previous: bool) {
+    if events.frontend().settings.resize_apps_above_keyboard() == previous {
+        return;
+    }
+    events.frontend_mut().refresh_keyboard_resize();
+    events.scene_sync.mark_dirty();
 }
 
 fn sync_text_prediction_languages(events: &RuntimeState, previous: &[String]) {
@@ -805,12 +822,15 @@ fn synchronize_control_settings(
                     .frontend()
                     .settings
                     .active_prediction_languages();
+                let previous_keyboard_resize =
+                    events.frontend().settings.resize_apps_above_keyboard();
                 let result =
                     write_settings_document(events.frontend_mut(), expected_revision, &document);
                 match result {
                     Ok((revision, document)) => {
                         events.input_device_capabilities_changed = true;
                         sync_text_prediction_languages(events, &previous_prediction_languages);
+                        sync_keyboard_resize(events, previous_keyboard_resize);
                         if let Err(error) = runtime.send_settings_document_response(
                             0,
                             revision,

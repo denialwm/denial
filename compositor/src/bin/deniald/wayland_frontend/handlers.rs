@@ -1821,6 +1821,7 @@ impl SeatHandler for RuntimeState {
                 focused_surface.clone(),
                 focus_kind,
             );
+            frontend.refresh_keyboard_resize();
             frontend.synchronize_input_method()
         };
         let attention_changed = self

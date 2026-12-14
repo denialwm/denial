@@ -289,7 +289,8 @@ class ReferenceShellState {
   }
 
   /// The foreground app lays itself out around the on-screen keyboard
-  /// (denial-insets-v1 keyboard inset), so the shell does not lift it.
+  /// (denial-insets-v1 keyboard inset), or deniald resizes it above the
+  /// keyboard (`osk.resizeApps`), so the shell does not lift it.
   bool get primaryWindowHandlesKeyboard =>
       primaryWindow?.keyboardInset ?? false;
 
