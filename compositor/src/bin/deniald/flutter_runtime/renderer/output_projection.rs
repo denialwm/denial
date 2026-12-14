@@ -30,6 +30,31 @@ impl RuntimeRenderOutput {
             && y <= self.logical_y + self.logical_height
     }
 
+    /// The logical corner of the panel pixel that contains `(x, y)`, the
+    /// pixel hit testing gives the point to. A point just inside the far
+    /// edge belongs to the last pixel, not to the one past it.
+    pub(crate) fn pixel_corner(self, x: f64, y: f64) -> (f64, f64) {
+        let (width, height) = if self.transform.swaps_axes() {
+            (self.target_size.height, self.target_size.width)
+        } else {
+            (self.target_size.width, self.target_size.height)
+        };
+        let snap = |value: f64, origin: f64, extent: f64, pixels: u32| {
+            let scale = f64::from(pixels) / extent;
+            if !scale.is_finite() || scale <= 0.0 {
+                return value;
+            }
+            let pixel = ((value - origin) * scale)
+                .floor()
+                .clamp(0.0, f64::from(pixels.max(1) - 1));
+            origin + pixel / scale
+        };
+        (
+            snap(x, self.logical_x, self.logical_width, width),
+            snap(y, self.logical_y, self.logical_height, height),
+        )
+    }
+
     pub(crate) fn intersects(self, x: f64, y: f64, width: f64, height: f64) -> bool {
         width > 0.0
             && height > 0.0

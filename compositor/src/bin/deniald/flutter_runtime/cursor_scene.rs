@@ -357,12 +357,17 @@ fn native_cursor_rect(output: &RuntimeRenderOutput, rect: ClientRect) -> (i32, i
 impl FlutterRuntime {
     /// The cursor image placed on every output it touches, partly beyond the
     /// edge of each where it crosses a seam. Empty when no plane may show it.
+    ///
+    /// The outputs are the ones `frame_cursor` sees the placement touch. A
+    /// plane on an output whose frames say the cursor is absent makes every
+    /// frame there stale on arrival, and the output stops presenting.
     pub(crate) fn plane_cursors(&self) -> Vec<crate::output_scheduler::CursorSprite> {
         let cursor = &self.cursor_scene;
-        let (Some(image), Some((rect, _)), Some((px, py))) = (
+        let (Some(image), Some((rect, _)), Some((px, py)), Some(placement)) = (
             cursor.plane_image.as_ref(),
             cursor.geometry,
             cursor.position,
+            cursor.placement,
         ) else {
             return Vec::new();
         };
@@ -370,9 +375,10 @@ impl FlutterRuntime {
             return Vec::new();
         }
         let (x, y) = (px + rect.x, py + rect.y);
+        let [left, top, width, height] = placement.destination;
         self.render_outputs
             .iter()
-            .filter(|o| o.intersects(x, y, rect.width, rect.height))
+            .filter(|o| o.intersects(left, top, width, height))
             .map(|output| {
                 let (x, y, width, height) = native_cursor_rect(output, ClientRect { x, y, ..rect });
                 crate::output_scheduler::CursorSprite {
@@ -523,9 +529,17 @@ impl FlutterRuntime {
         position: Option<(f64, f64)>,
     ) -> Result<(), Box<dyn Error>> {
         let cursor = &mut self.cursor_scene;
-        if let Some(p) = position {
+        if let Some((x, y)) = position {
             cursor.benchmark_origin = None;
-            cursor.position = Some(p);
+            // The hotspot goes to the corner of the pixel the pointer is in,
+            // as the plane always placed it. Unsnapped, a pointer clamped just
+            // inside the right or bottom edge drew the hotspot a pixel past it.
+            cursor.position = Some(
+                self.render_outputs
+                    .iter()
+                    .find(|o| o.contains(x, y))
+                    .map_or((x, y), |o| o.pixel_corner(x, y)),
+            );
         }
         let now = Instant::now();
         if cursor.deadline.is_some_and(|t| now >= t) {
@@ -836,6 +850,69 @@ mod tests {
         cursor.position = Some((199.75, 30.));
         let visible = cursor.destination().unwrap();
         assert_eq!(visible.destination, [199.75, 30., 0.25, 40.]);
+    }
+
+    fn render_output(transform: OutputTransform, scale: f64) -> RuntimeRenderOutput {
+        let output_id = OutputId(3);
+        let (width, height) = if transform.swaps_axes() {
+            (120., 200.)
+        } else {
+            (200., 120.)
+        };
+        RuntimeRenderOutput {
+            output_id,
+            render_view_id: RenderViewId::for_output(output_id).unwrap(),
+            configuration_generation: 1,
+            target_size: PixelSize::new(
+                (200. * scale).round() as u32,
+                (120. * scale).round() as u32,
+            ),
+            transform,
+            logical_x: 0.,
+            logical_y: 0.,
+            logical_width: width,
+            logical_height: height,
+        }
+    }
+
+    #[test]
+    fn the_pointer_takes_the_corner_of_the_pixel_it_is_in() {
+        let output = render_output(OutputTransform::Normal, 1.);
+        assert_eq!(
+            output.pixel_corner(200_f64.next_down(), 120_f64.next_down()),
+            (199., 119.)
+        );
+        assert_eq!(output.pixel_corner(0., 0.), (0., 0.));
+        assert_eq!(output.pixel_corner(12.75, 3.5), (12., 3.));
+        let output = render_output(OutputTransform::Normal, 1.25);
+        assert_eq!(output.pixel_corner(200_f64.next_down(), 1.7), (199.2, 1.6));
+        let output = render_output(OutputTransform::Rotate90, 1.);
+        assert_eq!(
+            output.pixel_corner(120_f64.next_down(), 200_f64.next_down()),
+            (119., 199.)
+        );
+    }
+
+    #[test]
+    fn a_cursor_with_its_hotspot_at_the_corner_stays_drawn_at_the_far_edges() {
+        // Imported themes put the hotspot at the artwork's corner. At the
+        // pointer's clamp, just inside the right or bottom edge, the scene
+        // then had no placement while the plane still showed the cursor.
+        let mut cursor = cursor();
+        cursor.geometry = Some((ClientRect::new(0., 0., 40., 40.).unwrap(), 1.));
+        let output = RuntimeRenderOutput {
+            logical_width: 200.,
+            logical_height: 100.,
+            target_size: PixelSize::new(200, 100),
+            ..render_output(OutputTransform::Normal, 1.)
+        };
+        for (x, y) in [(200_f64.next_down(), 30.), (20., 100_f64.next_down())] {
+            cursor.position = Some(output.pixel_corner(x, y));
+            let placement = cursor.destination().expect("the hotspot pixel is drawn");
+            let [left, top, width, height] = placement.destination;
+            assert!(output.intersects(left, top, width, height));
+            assert!(width >= 1. && height >= 1.);
+        }
     }
 
     #[test]
