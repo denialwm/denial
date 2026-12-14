@@ -416,14 +416,16 @@ impl WaylandFrontend {
         self.refresh_keyboard_resize();
     }
 
-    /// Whether the shell should leave the window of `surface` in place when
-    /// the keyboard shows: with `osk.resizeApps` the compositor resizes it
-    /// above the keyboard instead. Clients laid out around the keyboard
-    /// themselves (denial-insets-v1) keep doing so.
+    /// Whether the shell should leave the window of root `surface` in place
+    /// when the keyboard shows: with `osk.resizeApps` the compositor resizes
+    /// it above the keyboard instead. Clients laid out around the keyboard
+    /// themselves (denial-insets-v1) keep doing so, and a full-screen window
+    /// keeps its size, as on Android, so the shell lifts it as before.
     pub(super) fn resizes_above_keyboard(&self, surface: &WlSurface) -> bool {
         self.settings.resize_apps_above_keyboard()
             && self.mobile_shell
             && !self.keyboard_inset_surface(surface)
+            && !self.mobile_fullscreen(surface)
             && self.surface_on_phone(surface)
     }
 
@@ -646,6 +648,9 @@ impl WaylandFrontend {
             return false;
         };
         record.mobile_fullscreen = fullscreen;
+        // Full screen gives back the room it took for the keyboard; leaving
+        // it with the keyboard up takes that room.
+        self.refresh_keyboard_resize();
         self.configure_mobile_window(window);
         self.send_system_insets();
         true

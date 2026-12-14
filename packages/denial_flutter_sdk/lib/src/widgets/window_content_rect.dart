@@ -27,6 +27,7 @@ class WindowContentRect extends ConsumerWidget {
     this.applyBackdrop = true,
     this.contentPadding = EdgeInsets.zero,
     this.fitWidth = false,
+    this.heightPerWidth,
   });
 
   final DenialWindow window;
@@ -41,6 +42,10 @@ class WindowContentRect extends ConsumerWidget {
   /// ([WindowTextureRect.fitWidth]).
   final bool fitWidth;
 
+  /// The drawn height per width with [fitWidth]
+  /// ([WindowTextureRect.heightPerWidth]).
+  final double? heightPerWidth;
+
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     if (!window.isLocalFlutter) {
@@ -49,6 +54,7 @@ class WindowContentRect extends ConsumerWidget {
         borderRadius: borderRadius,
         applyBackdrop: applyBackdrop,
         fitWidth: fitWidth,
+        heightPerWidth: heightPerWidth,
       );
     }
 
