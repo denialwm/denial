@@ -8,12 +8,17 @@
 //! notices.
 //!
 //! A Wi-Fi driver opts in with a `power_save_allowed` attribute on its device,
-//! and the device's packaging lets Denial write it with a udev rule. Devices
-//! are looked up at each change, so one that binds after Denial starts is
-//! still found. Without such a device nothing changes.
+//! and the device's packaging lets Denial write it with a udev rule. A device
+//! or a user that wants to keep the policy away leaves the attribute as the
+//! kernel makes it, writable by root only: Denial passes over an attribute it
+//! cannot write, without a word. Devices are looked up at each change, so one
+//! that binds after Denial starts, or a rule applied later, is still found.
+//! Without such a device nothing changes.
 use std::collections::BTreeSet;
+use std::ffi::CString;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 const NET: &str = "/sys/class/net";
@@ -68,8 +73,17 @@ fn attributes(net: &Path) -> BTreeSet<PathBuf> {
         .flatten()
         .filter_map(|entry| fs::canonicalize(entry.path().join("device")).ok())
         .map(|device| device.join("power_save_allowed"))
-        .filter(|attribute| attribute.exists())
+        .filter(|attribute| writable(attribute))
         .collect()
+}
+
+/// Whether Denial may write `path`, judged as the kernel would judge the open.
+fn writable(path: &Path) -> bool {
+    let Ok(path) = CString::new(path.as_os_str().as_bytes()) else {
+        return false;
+    };
+    // SAFETY: `path` is a valid NUL-terminated string that outlives the call.
+    unsafe { libc::faccessat(libc::AT_FDCWD, path.as_ptr(), libc::W_OK, libc::AT_EACCESS) == 0 }
 }
 
 fn write(attribute: &Path, allowed: bool) {
@@ -120,6 +134,35 @@ mod tests {
         policy.sync(true);
         drop(policy);
         assert_eq!(read(&attribute), "1", "exit allows power save again");
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn an_attribute_denial_cannot_write_is_left_alone() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = std::env::temp_dir().join(format!("denial-wifi-ps-ro-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let device = root.join("devices/wifi");
+        let net = root.join("net");
+        fs::create_dir_all(&device).unwrap();
+        fs::create_dir_all(net.join("wlan0")).unwrap();
+        std::os::unix::fs::symlink(&device, net.join("wlan0/device")).unwrap();
+        let attribute = device.join("power_save_allowed");
+        fs::write(&attribute, "1").unwrap();
+        fs::set_permissions(&attribute, fs::Permissions::from_mode(0o444)).unwrap();
+        if writable(&attribute) {
+            // Root writes through any mode; nothing to learn here.
+            fs::remove_dir_all(&root).unwrap();
+            return;
+        }
+
+        assert!(attributes(&net).is_empty());
+        fs::set_permissions(&attribute, fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(
+            attributes(&net),
+            BTreeSet::from([fs::canonicalize(&attribute).unwrap()])
+        );
         fs::remove_dir_all(&root).unwrap();
     }
 }
