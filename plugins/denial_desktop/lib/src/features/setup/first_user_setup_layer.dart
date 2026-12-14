@@ -1459,25 +1459,28 @@ class _SetupFieldState extends State<_SetupField> {
                             ),
                           ),
                           const SizedBox(height: 4),
-                          EditableText(
-                            controller: widget.controller,
+                          KeyboardOnTap(
                             focusNode: _focus,
-                            autofocus: widget.autofocus,
-                            obscureText: widget.obscure,
-                            enableSuggestions: false,
-                            autocorrect: false,
-                            keyboardType: widget.obscure
-                                ? TextInputType.visiblePassword
-                                : widget.keyboardType,
-                            textInputAction: TextInputAction.next,
-                            onSubmitted: (_) => widget.onSubmitted?.call(),
-                            style: theme.text.base.copyWith(
-                              color: colors.textPrimary,
-                              fontSize: 17,
+                            child: EditableText(
+                              controller: widget.controller,
+                              focusNode: _focus,
+                              autofocus: widget.autofocus,
+                              obscureText: widget.obscure,
+                              enableSuggestions: false,
+                              autocorrect: false,
+                              keyboardType: widget.obscure
+                                  ? TextInputType.visiblePassword
+                                  : widget.keyboardType,
+                              textInputAction: TextInputAction.next,
+                              onSubmitted: (_) => widget.onSubmitted?.call(),
+                              style: theme.text.base.copyWith(
+                                color: colors.textPrimary,
+                                fontSize: 17,
+                              ),
+                              cursorColor: theme.accent,
+                              backgroundCursorColor: colors.textSecondary,
+                              selectionColor: theme.accentPalette.container,
                             ),
-                            cursorColor: theme.accent,
-                            backgroundCursorColor: colors.textSecondary,
-                            selectionColor: theme.accentPalette.container,
                           ),
                         ],
                       ),

@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import 'package:denial_flutter_sdk/input.dart';
 import 'package:denial_flutter_sdk/localization.dart';
 import 'package:denial_flutter_sdk/shell_theme.dart';
 import 'package:denial_flutter_sdk/tokens.dart';
@@ -66,20 +67,23 @@ class WallpaperSearchField extends StatelessWidget {
                             ),
                           ),
                         ),
-                      EditableText(
-                        controller: controller,
+                      KeyboardOnTap(
                         focusNode: focusNode,
-                        mouseCursor: ShellMouseCursors.text,
-                        maxLines: 1,
-                        keyboardType: TextInputType.text,
-                        textInputAction: TextInputAction.search,
-                        onEditingComplete: () {},
-                        onSubmitted: (_) => onSubmit(),
-                        style: ShellText.base.copyWith(fontSize: 15),
-                        cursorColor: accent.primary,
-                        backgroundCursorColor:
-                            context.shellColors.textSecondary,
-                        selectionColor: accent.selection,
+                        child: EditableText(
+                          controller: controller,
+                          focusNode: focusNode,
+                          mouseCursor: ShellMouseCursors.text,
+                          maxLines: 1,
+                          keyboardType: TextInputType.text,
+                          textInputAction: TextInputAction.search,
+                          onEditingComplete: () {},
+                          onSubmitted: (_) => onSubmit(),
+                          style: ShellText.base.copyWith(fontSize: 15),
+                          cursorColor: accent.primary,
+                          backgroundCursorColor:
+                              context.shellColors.textSecondary,
+                          selectionColor: accent.selection,
+                        ),
                       ),
                     ],
                   ),

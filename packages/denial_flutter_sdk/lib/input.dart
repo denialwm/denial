@@ -1,3 +1,4 @@
+export 'src/input/keyboard_on_tap.dart' show KeyboardOnTap;
 export 'src/input/input_layout.dart'
     show
         InputEdge,
