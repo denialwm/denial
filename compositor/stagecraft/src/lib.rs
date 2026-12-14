@@ -97,6 +97,8 @@ mod pipeline_store;
 pub mod plane_candidates;
 #[path = "record.rs"]
 mod record;
+#[path = "rotation.rs"]
+mod rotation;
 #[path = "shell_queue.rs"]
 mod shell_queue;
 #[path = "slice_pool.rs"]
@@ -128,6 +130,7 @@ use device::{
 };
 use material::Frost;
 pub use record::Placement;
+pub use rotation::RotationLayer;
 use record::{ClipRecord, ClipSpan, Draw, FrostPlan, Glass};
 pub use shell_queue::instance_proc as shell_instance_proc;
 use slice_pool::SlicePool;
@@ -1555,6 +1558,9 @@ pub struct SceneComposer {
     /// allocator work, never while holding it the other way round.
     slice_pool: SlicePool,
     state: Mutex<State>,
+    /// Outputs that turn (rotation.rs). Taken after `state` when both are
+    /// held.
+    rotations: Mutex<rotation::Rotations>,
 }
 
 impl SceneComposer {
@@ -1608,6 +1614,7 @@ impl SceneComposer {
                 redraw_catch_up: redraw_catch_up(),
                 ..State::default()
             }),
+            rotations: Mutex::default(),
         })
     }
 

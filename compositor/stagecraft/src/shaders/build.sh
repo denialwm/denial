@@ -34,3 +34,6 @@ glslc -O --target-env=vulkan1.2 -DBINDLESS direct_tex_glyph.frag -o direct_tex_g
 glslc -O --target-env=vulkan1.2 -DBINDLESS direct_tex_blur.vert -o direct_tex_blur_bindless.vert.spv
 glslc -O --target-env=vulkan1.2 -DBINDLESS direct_tex_blur.frag -o direct_tex_blur_bindless.frag.spv
 glslc -O --target-env=vulkan1.2 -DWITH_CLIPS -DBINDLESS direct_tex_blur.frag -o direct_tex_blur_clipped_bindless.frag.spv
+# The two layers of an output rotation (`rotation_pass.rs`).
+glslc -O --target-env=vulkan1.3 rotation_layers.vert -o rotation_layers.vert.spv
+glslc -O --target-env=vulkan1.3 rotation_layers.frag -o rotation_layers.frag.spv

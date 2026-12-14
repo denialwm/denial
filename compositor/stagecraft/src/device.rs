@@ -35,6 +35,11 @@ use super::record::{
 };
 use super::shell_queue;
 
+#[path = "rotation_pass.rs"]
+mod rotation_pass;
+pub use rotation_pass::LayerMap;
+pub(crate) use rotation_pass::{RotationDraw, RotationPass};
+
 type Result<T> = std::result::Result<T, String>;
 
 /// The composer's device was lost: nothing it submits runs any more.
