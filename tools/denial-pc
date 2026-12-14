@@ -1238,13 +1238,13 @@ test_compositor() {
         || die "dbus-run-session is required for isolated notification service tests"
     (
         cd -- "$COMPOSITOR_ROOT"
+        # deniald and its crates; the portal and the engine bindings run
+        # below, the vendored polling and the text predictor have their own,
+        # and the vendored drm has no tests of its own.
         DENIAL_NOTIFICATION_TEST_BUS=1 \
         DENIAL_FPRINT_TEST_BUS=1 \
         DENIAL_SESSION_LOCK_TEST_BUS=1 \
         CARGO_TARGET_DIR="$RUST_TARGET" \
-        # deniald and its crates; the portal and the engine bindings run
-        # below, the vendored polling and the text predictor have their own,
-        # and the vendored drm has no tests of its own.
         dbus-run-session -- cargo test \
             --locked \
             --jobs "$BUILD_JOBS" \
