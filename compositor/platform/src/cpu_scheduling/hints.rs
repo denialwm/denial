@@ -20,7 +20,8 @@
 //!   a job that left the tree, such as a build a terminal detached, comes
 //!   back with its application, or when that application exits.
 //! - For the same interaction hold, a GPU that its platform lets Denial raise
-//!   runs at its highest frequency. See `gpu_floor`. The shell also reports
+//!   runs at its highest frequency, unless something caps it lower. See
+//!   `gpu_floor`. The shell also reports
 //!   its own animations, such as an arriving banner, which no input drives;
 //!   those raise only the GPU, for the animation and a short hold after it.
 //!
