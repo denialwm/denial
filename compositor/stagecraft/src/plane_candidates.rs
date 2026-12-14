@@ -172,7 +172,9 @@ pub enum Cover {
     /// One could, under `above` draws that change pixels (the cursor not
     /// counted) within `overlay` (output pixels, on `OVERLAY_GRID`, glass
     /// included), `glass` materials whose frosts read `reads` (output
-    /// pixels) and the cursor when `cursor`.
+    /// pixels) and the cursor when `cursor`. `held`: the frame held the
+    /// client's buffer (only a held buffer goes direct); a view's last
+    /// arrangement keeps this, not the guard (`Observed::unheld`).
     Buffer {
         buffer: PlaneBuffer,
         above: u32,
@@ -180,6 +182,7 @@ pub enum Cover {
         glass: u32,
         reads: [i32; 4],
         cursor: bool,
+        held: bool,
     },
 }
 
@@ -242,6 +245,7 @@ impl Cover {
             glass,
             reads,
             cursor: false,
+            held: true,
             ..
         } = self
         else {
@@ -273,7 +277,7 @@ impl Cover {
         } else {
             buffer.source
         };
-        buffer.guard.is_some().then(|| Direct {
+        Some(Direct {
             buffer: PlaneBuffer {
                 source,
                 ..buffer.clone()
@@ -304,6 +308,48 @@ pub struct Observed {
 }
 
 impl Observed {
+    /// The arrangement without the guards of its buffers, as a view keeps
+    /// it for deniald's probe, which judges only their shapes. A guard kept
+    /// here would hold the client's buffer past the frame that showed it:
+    /// while direct frames bypass the composer, until the next composed
+    /// one, and the client stalls for a buffer to draw into (#400).
+    fn unheld(&self) -> Self {
+        let unheld = |buffer: &PlaneBuffer| PlaneBuffer {
+            guard: None,
+            ..buffer.clone()
+        };
+        Self {
+            cover: match &self.cover {
+                Cover::Buffer {
+                    buffer,
+                    above,
+                    overlay,
+                    glass,
+                    reads,
+                    cursor,
+                    held,
+                } => Cover::Buffer {
+                    buffer: unheld(buffer),
+                    above: *above,
+                    overlay: *overlay,
+                    glass: *glass,
+                    reads: *reads,
+                    cursor: *cursor,
+                    held: *held,
+                },
+                other => other.clone(),
+            },
+            videos: self
+                .videos
+                .iter()
+                .map(|video| Video {
+                    buffer: unheld(&video.buffer),
+                    ..video.clone()
+                })
+                .collect(),
+        }
+    }
+
     /// Same arrangement, whatever buffers it holds. Of what lies above,
     /// only whether anything does counts: the shell's draw count changes
     /// with every animation.
@@ -520,7 +566,8 @@ fn views() -> std::sync::MutexGuard<'static, Vec<View>> {
 /// What `view_id`'s composed frame showed. The serial moves on, and the
 /// arrangement is logged, only when the arrangement changes. The frame goes
 /// direct when its arrangement allows it, was accepted and held; it keeps
-/// the overlay on screen when that holds its overlay's `key`.
+/// the overlay on screen when that holds its overlay's `key`. The view keeps
+/// the arrangement without its guards: only the frame holds the buffer.
 fn publish(
     view_id: i64,
     observed: Observed,
@@ -540,7 +587,7 @@ fn publish(
                 view.serial += 1;
                 view.since = now;
             }
-            view.observed = observed;
+            view.observed = observed.unheld();
             view
         }
         None => {
@@ -548,7 +595,7 @@ fn publish(
             views.push(View {
                 view_id,
                 serial: 1,
-                observed,
+                observed: observed.unheld(),
                 since: now,
                 accepted: 0,
                 overlay: None,
@@ -561,7 +608,7 @@ fn publish(
         && now.saturating_duration_since(view.since) >= SETTLE
         && BLOCKED.load(Ordering::Relaxed) == 0
         && !DISABLED.load(Ordering::Relaxed))
-    .then(|| view.observed.cover.direct(output, transparent))
+    .then(|| observed.cover.direct(output, transparent))
     .flatten();
     let last_overlay = view.overlay;
     drop(views);
@@ -572,7 +619,9 @@ fn publish(
             Some(drawn) => (
                 None,
                 transparent
-                    .then(|| on_grid(drawn, output).and_then(|grid| compute_key().map(|k| (k, grid))))
+                    .then(|| {
+                        on_grid(drawn, output).and_then(|grid| compute_key().map(|k| (k, grid)))
+                    })
                     .flatten(),
             ),
         }
@@ -1068,6 +1117,7 @@ impl Observer {
                 glass_drawn = drawn.filter(|_| glass > 0);
                 key_args = overlay.map(|ov| (from, ov));
                 Cover::Buffer {
+                    held: buffer.guard.is_some(),
                     buffer,
                     above,
                     overlay,
@@ -1360,5 +1410,98 @@ mod tests {
             .find(|view| view.view_id == view_id)
             .expect("view kept");
         assert_eq!((view.accepted, view.overlay), (0, None));
+    }
+
+    /// A client's buffer, held as a frame holds it, and what tells when the
+    /// last hold let go.
+    fn held_buffer(
+        size: u32,
+    ) -> (
+        PlaneBuffer,
+        std::sync::Weak<crate::client_buffer::ShmPixelStorage>,
+    ) {
+        use smithay::backend::allocator::dmabuf::DmabufFlags;
+        let mut builder = Dmabuf::builder(
+            (size as i32, size as i32),
+            Fourcc::Xrgb8888,
+            Modifier::Linear,
+            DmabufFlags::empty(),
+        );
+        // Identity only: nothing reads or scans out this buffer.
+        let fd: std::os::fd::OwnedFd = std::fs::File::open("/dev/null").unwrap().into();
+        assert!(builder.add_plane(fd, 0, size * 4));
+        let frame =
+            crate::ShmTextureFrame::new_owned(size, size, 1, vec![0; (size * size * 4) as usize])
+                .expect("SHM frame");
+        let alive = Arc::downgrade(&frame.rgba);
+        let buffer = PlaneBuffer {
+            dmabuf: builder.build().unwrap(),
+            guard: Some(ExternalBufferGuard::OwnedShm { frame }),
+            source: [0.0, 0.0, size as f32, size as f32],
+            target: [0, 0, size as i32, size as i32],
+            ycbcr: None,
+        };
+        (buffer, alive)
+    }
+
+    fn covered_by(buffer: PlaneBuffer) -> Observed {
+        Observed {
+            cover: Cover::Buffer {
+                held: buffer.guard.is_some(),
+                buffer,
+                above: 0,
+                overlay: None,
+                glass: 0,
+                reads: [0; 4],
+                cursor: false,
+            },
+            videos: Vec::new(),
+        }
+    }
+
+    /// #400: while direct frames bypass the composer, the view's last
+    /// arrangement must not hold the buffer a composed frame showed. Three
+    /// buffers rotate through the cover; each goes back to the client as
+    /// soon as its frame lets go, while the one on screen stays held.
+    #[test]
+    fn a_view_keeps_its_arrangement_but_not_the_clients_buffer() {
+        let view_id = 0x0400_4755_4152;
+        let size = 64;
+        let mut on_screen: Option<PlaneBuffer> = None;
+        let mut replaced: Option<std::sync::Weak<_>> = None;
+        for _ in 0..3 {
+            let (buffer, alive) = held_buffer(size);
+            let _ = publish(
+                view_id,
+                covered_by(buffer.clone()),
+                None,
+                || None,
+                0,
+                false,
+                (size, size),
+            );
+            // The new frame takes the screen; the one it replaces lets go.
+            on_screen = Some(buffer);
+            if let Some(old) = replaced.replace(alive) {
+                assert!(old.upgrade().is_none(), "a replaced buffer is still held");
+            }
+            assert!(
+                replaced.as_ref().unwrap().upgrade().is_some(),
+                "the buffer on screen was let go"
+            );
+        }
+        drop(on_screen);
+        assert!(
+            replaced.unwrap().upgrade().is_none(),
+            "the view's arrangement holds the last buffer"
+        );
+        // The probe still reads the arrangement, and judges it as a held
+        // buffer, without its guard.
+        let (_, observed) = changed(view_id, 0).expect("arrangement kept");
+        let direct = observed
+            .cover
+            .direct((size, size), false)
+            .expect("goes direct");
+        assert!(direct.buffer.guard.is_none());
     }
 }
