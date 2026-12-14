@@ -15,11 +15,18 @@
 //! thread is already building one, the render thread waits for it rather than
 //! building it twice.
 //!
+//! At start the compile thread builds every pipeline this GPU drew with
+//! before, unspecialized ones first, from a list kept beside the pipeline
+//! cache (`stagecraft-pipelines-VENDOR-DEVICE.txt`). The list outlives a
+//! driver or shader update, which starts a new pipeline cache: the sets a
+//! device uses are rebuilt before its first frames need them, not on them.
+//!
 //! Every pipeline is created against the device's one `VkPipelineCache`,
 //! which Vulkan synchronizes internally (it is not created
 //! `EXTERNALLY_SYNCHRONIZED`), so both threads use it without a merge.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
@@ -133,6 +140,7 @@ impl Builder {
     }
 }
 
+#[derive(Clone, Copy)]
 enum State {
     Ready(vk::Pipeline),
     Compiling,
@@ -142,27 +150,78 @@ enum State {
     Failed,
 }
 
+struct Slot {
+    state: State,
+    /// In `Slots::listed`: drawn with, or asked for, in this session.
+    listed: bool,
+}
+
 #[derive(Default)]
 struct Slots {
-    map: HashMap<PipelineKey, State>,
+    map: HashMap<PipelineKey, Slot>,
+    /// What this session drew with or asked for, first use first: the head
+    /// of the list saved for the next start.
+    listed: Vec<PipelineKey>,
+    /// How many of `listed` the saved list holds.
+    saved: usize,
 }
 
 impl Slots {
-    /// `key`'s pipeline when it is built.
-    fn ready(&self, key: PipelineKey) -> Option<vk::Pipeline> {
-        match self.map.get(&key)? {
-            State::Ready(pipeline) => Some(*pipeline),
-            State::Compiling | State::Failed => None,
+    /// `key`'s pipeline when it is built, listed as used.
+    fn ready(&mut self, key: PipelineKey) -> Option<vk::Pipeline> {
+        let slot = self.map.get_mut(&key)?;
+        let State::Ready(pipeline) = slot.state else {
+            return None;
+        };
+        if !slot.listed {
+            slot.listed = true;
+            self.listed.push(key);
+        }
+        Some(pipeline)
+    }
+
+    fn list(&mut self, key: PipelineKey) {
+        if let Some(slot) = self.map.get_mut(&key)
+            && !slot.listed
+        {
+            slot.listed = true;
+            self.listed.push(key);
         }
     }
 }
 
 #[derive(Default)]
 struct Queue {
-    /// Feature sets frames asked for, drawn unspecialized until built.
+    /// Feature sets a frame asked for, drawn unspecialized until built.
     urgent: VecDeque<PipelineKey>,
+    /// What earlier sessions used, built ahead of need.
+    backlog: VecDeque<PipelineKey>,
     stop: bool,
 }
+
+/// One saved pipeline: the layout follows from the program.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) struct Entry {
+    pub(super) program: Program,
+    pub(super) format: vk::Format,
+    pub(super) features: u32,
+}
+
+/// The list of pipelines this GPU drew with, beside the pipeline cache.
+struct UsedList {
+    path: PathBuf,
+    /// The shared and bindless layouts: pipelines on a YCbCr conversion's
+    /// layout are not saved, the conversion is made again per video.
+    layouts: [vk::PipelineLayout; 2],
+    /// The list as the last session left it.
+    previous: Vec<Entry>,
+}
+
+/// Bumped whenever a feature bit changes its meaning.
+const LIST_HEADER: &str = "stagecraft-pipelines 1";
+/// The most pipelines kept: some 6 s of compiling on an Adreno 722 after a
+/// driver or shader update, on the compile thread.
+const LIST_MAX: usize = 256;
 
 struct Shared {
     slots: Mutex<Slots>,
@@ -173,6 +232,7 @@ struct Shared {
     wake: Condvar,
     /// Some pipeline was compiled, so the pipeline cache changed.
     compiled: AtomicBool,
+    list: Option<UsedList>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -201,6 +261,7 @@ impl PipelineStore {
                 queue: Mutex::default(),
                 wake: Condvar::new(),
                 compiled: AtomicBool::new(false),
+                list: None,
             }),
             builder: None,
             worker: None,
@@ -208,14 +269,56 @@ impl PipelineStore {
         }
     }
 
-    /// Starts the compile thread.
-    pub(super) fn start(&mut self, builder: Builder) {
+    /// Starts the compile thread with what the list at `list_path` names
+    /// that `usable` accepts (its target format can be drawn to).
+    pub(super) fn start(
+        &mut self,
+        builder: Builder,
+        layouts: [vk::PipelineLayout; 2],
+        list_path: Option<PathBuf>,
+        usable: impl Fn(Entry) -> bool,
+    ) {
+        let list = list_path.map(|path| {
+            let previous = read_list(&path)
+                .into_iter()
+                .filter(|&entry| usable(entry))
+                .collect();
+            UsedList {
+                path,
+                layouts,
+                previous,
+            }
+        });
+        let mut queue = Queue::default();
+        if let Some(list) = &list {
+            // Unspecialized first: the specialized ones fall back on them.
+            let key = |entry: Entry| PipelineKey {
+                program: entry.program,
+                format: entry.format,
+                layout: layouts[usize::from(entry.program.is_bindless())],
+                features: entry.features,
+            };
+            queue.backlog.extend(
+                list.previous
+                    .iter()
+                    .filter(|entry| entry.features == FEATURES_ALL)
+                    .map(|&entry| key(entry)),
+            );
+            queue.backlog.extend(
+                list.previous
+                    .iter()
+                    .filter(|entry| entry.features != FEATURES_ALL)
+                    .map(|&entry| key(entry)),
+            );
+        }
+        let backlog = queue.backlog.len();
         let shared = Arc::new(Shared {
             slots: Mutex::default(),
             settled: Condvar::new(),
-            queue: Mutex::default(),
+            queue: Mutex::new(queue),
             wake: Condvar::new(),
             compiled: AtomicBool::new(false),
+            list,
         });
         let worker = {
             let shared = Arc::clone(&shared);
@@ -233,7 +336,11 @@ impl PipelineStore {
         };
         let unspecialized = std::env::var_os("DENIAL_COMPOSER_UNSPECIALIZED")
             .is_some_and(|value| !value.is_empty() && value != "0");
-        tracing::debug!(unspecialized, "Stagecraft pipeline compile thread started");
+        tracing::debug!(
+            backlog,
+            unspecialized,
+            "Stagecraft pipeline compile thread started"
+        );
         self.specialize = AtomicBool::new(worker.is_some() && !unspecialized);
         self.worker = worker;
         self.shared = shared;
@@ -249,7 +356,11 @@ impl PipelineStore {
             if let Some(pipeline) = slots.ready(key) {
                 return Ok(pipeline);
             }
-            if !matches!(slots.map.get(&key), Some(State::Compiling)) {
+            let compiling = slots
+                .map
+                .get(&key)
+                .is_some_and(|slot| matches!(slot.state, State::Compiling));
+            if !compiling {
                 break;
             }
             slots = shared
@@ -257,7 +368,14 @@ impl PipelineStore {
                 .wait(slots)
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
         }
-        slots.map.insert(key, State::Compiling);
+        let listed = slots.map.get(&key).is_some_and(|slot| slot.listed);
+        slots.map.insert(
+            key,
+            Slot {
+                state: State::Compiling,
+                listed,
+            },
+        );
         drop(slots);
         let built = match &self.builder {
             Some(builder) => builder.build(key),
@@ -267,7 +385,10 @@ impl PipelineStore {
         match built {
             Ok(pipeline) => {
                 shared.compiled.store(true, Ordering::Release);
-                slots.map.insert(key, State::Ready(pipeline));
+                if let Some(slot) = slots.map.get_mut(&key) {
+                    slot.state = State::Ready(pipeline);
+                }
+                slots.list(key);
             }
             Err(_) => {
                 slots.map.remove(&key);
@@ -294,7 +415,14 @@ impl PipelineStore {
             // Compiling, or could not be built.
             return None;
         }
-        slots.map.insert(key, State::Compiling);
+        slots.map.insert(
+            key,
+            Slot {
+                state: State::Compiling,
+                listed: false,
+            },
+        );
+        slots.list(key);
         drop(slots);
         lock(&shared.queue).urgent.push_back(key);
         shared.wake.notify_one();
@@ -319,6 +447,11 @@ impl PipelineStore {
         }
     }
 
+    /// Saves the list of pipelines drawn with for the next start.
+    pub(super) fn save_list(&self) {
+        save_list(&self.shared);
+    }
+
     /// Every built pipeline, for its destruction with the device; after
     /// `stop`.
     pub(super) fn drain(&mut self) -> Vec<vk::Pipeline> {
@@ -326,7 +459,7 @@ impl PipelineStore {
         lock(&self.shared.slots)
             .map
             .drain()
-            .filter_map(|(_, state)| match state {
+            .filter_map(|(_, slot)| match slot.state {
                 State::Ready(pipeline) => Some(pipeline),
                 State::Compiling | State::Failed => None,
             })
@@ -346,7 +479,9 @@ impl PipelineStore {
         lock(&self.shared.slots)
             .map
             .iter()
-            .filter(|(key, state)| key.features != FEATURES_ALL && matches!(state, State::Ready(_)))
+            .filter(|(key, slot)| {
+                key.features != FEATURES_ALL && matches!(slot.state, State::Ready(_))
+            })
             .count()
     }
 
@@ -360,8 +495,8 @@ impl PipelineStore {
                 let compiling = slots
                     .map
                     .values()
-                    .any(|state| matches!(state, State::Compiling));
-                if queue.urgent.is_empty() && !compiling {
+                    .any(|slot| matches!(slot.state, State::Compiling));
+                if queue.urgent.is_empty() && queue.backlog.is_empty() && !compiling {
                     return;
                 }
             }
@@ -371,14 +506,40 @@ impl PipelineStore {
 }
 
 fn compile_thread(shared: &Shared, builder: &Builder) {
+    let started = std::time::Instant::now();
+    // Pipelines built ahead of need, until the backlog first runs out.
+    let mut ahead = Some(0u32);
     loop {
         let mut queue = lock(&shared.queue);
-        let key = loop {
+        let (key, urgent) = loop {
             if queue.stop {
                 return;
             }
             if let Some(key) = queue.urgent.pop_front() {
-                break key;
+                break (key, true);
+            }
+            if let Some(key) = queue.backlog.pop_front() {
+                break (key, false);
+            }
+            if let Some(built) = ahead.take()
+                && built > 0
+            {
+                tracing::info!(
+                    built,
+                    ms = started.elapsed().as_millis() as u64,
+                    "Stagecraft built the pipelines of earlier sessions"
+                );
+            }
+            // Idle: what this session added to the list survives a crash.
+            let unsaved = shared.list.is_some() && {
+                let slots = lock(&shared.slots);
+                slots.listed.len() > slots.saved
+            };
+            if unsaved {
+                drop(queue);
+                save_list(shared);
+                queue = lock(&shared.queue);
+                continue;
             }
             queue = shared
                 .wake
@@ -386,7 +547,21 @@ fn compile_thread(shared: &Shared, builder: &Builder) {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
         };
         drop(queue);
-        // The frame that asked for it claimed it.
+        // A frame's request is claimed already; a backlog entry is claimed
+        // here unless a frame got to it first.
+        if !urgent {
+            let mut slots = lock(&shared.slots);
+            if slots.map.contains_key(&key) {
+                continue;
+            }
+            slots.map.insert(
+                key,
+                Slot {
+                    state: State::Compiling,
+                    listed: false,
+                },
+            );
+        }
         let start = std::time::Instant::now();
         let built = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| builder.build(key)))
             .unwrap_or_else(|_| Err("Stagecraft pipeline compile panicked".into()));
@@ -394,11 +569,15 @@ fn compile_thread(shared: &Shared, builder: &Builder) {
             Ok(pipeline) => {
                 shared.compiled.store(true, Ordering::Release);
                 tracing::debug!(
-                    program = ?key.program,
+                    program = key.program.name(),
                     features = format_args!("{:#x}", key.features),
+                    urgent,
                     ms = start.elapsed().as_secs_f64() * 1e3,
                     "Stagecraft built a pipeline"
                 );
+                if !urgent && let Some(built) = &mut ahead {
+                    *built += 1;
+                }
                 State::Ready(pipeline)
             }
             Err(error) => {
@@ -406,14 +585,229 @@ fn compile_thread(shared: &Shared, builder: &Builder) {
                 State::Failed
             }
         };
-        lock(&shared.slots).map.insert(key, state);
+        if let Some(slot) = lock(&shared.slots).map.get_mut(&key) {
+            slot.state = state;
+        }
         shared.settled.notify_all();
     }
+}
+
+/// Writes this session's pipelines, first use first, then the last saved
+/// list's others, up to `LIST_MAX`.
+fn save_list(shared: &Shared) {
+    let Some(list) = &shared.list else {
+        return;
+    };
+    let mut entries = Vec::new();
+    {
+        let mut slots = lock(&shared.slots);
+        for key in &slots.listed {
+            let failed = slots
+                .map
+                .get(key)
+                .is_none_or(|slot| matches!(slot.state, State::Failed));
+            if !failed && list.layouts.contains(&key.layout) {
+                entries.push(Entry {
+                    program: key.program,
+                    format: key.format,
+                    features: key.features,
+                });
+            }
+        }
+        slots.saved = slots.listed.len();
+    }
+    let mut seen: HashSet<Entry> = entries.iter().copied().collect();
+    entries.extend(
+        list.previous
+            .iter()
+            .filter(|entry| seen.insert(**entry))
+            .copied(),
+    );
+    entries.truncate(LIST_MAX);
+    let mut text = String::with_capacity(32 * (entries.len() + 1));
+    text.push_str(LIST_HEADER);
+    text.push('\n');
+    for entry in &entries {
+        text.push_str(&format!(
+            "{} {} {:#x}\n",
+            entry.program.name(),
+            entry.format.as_raw(),
+            entry.features
+        ));
+    }
+    super::device::write_cache_file(&list.path, text.as_bytes());
+}
+
+/// The list at `path`; empty when it is missing, from another version or
+/// unreadable. Lines it does not understand are left out.
+fn read_list(path: &std::path::Path) -> Vec<Entry> {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    parse_list(&text)
+}
+
+fn parse_list(text: &str) -> Vec<Entry> {
+    let mut lines = text.lines();
+    if lines.next() != Some(LIST_HEADER) {
+        return Vec::new();
+    }
+    let mut entries: Vec<Entry> = Vec::new();
+    for line in lines {
+        let mut fields = line.split_ascii_whitespace();
+        let (Some(name), Some(format), Some(features), None) =
+            (fields.next(), fields.next(), fields.next(), fields.next())
+        else {
+            continue;
+        };
+        let Some(program) = Program::ALL.into_iter().find(|p| p.name() == name) else {
+            continue;
+        };
+        // Core formats only: none other is a target.
+        let Ok(format @ 1..=184) = format.parse::<i32>() else {
+            continue;
+        };
+        let Some(features) = features
+            .strip_prefix("0x")
+            .and_then(|hex| u32::from_str_radix(hex, 16).ok())
+        else {
+            continue;
+        };
+        let mask = program.feature_mask();
+        if features != FEATURES_ALL && (mask == 0 || features & !mask != 0 || features == mask) {
+            continue;
+        }
+        let entry = Entry {
+            program,
+            format: vk::Format::from_raw(format),
+            features,
+        };
+        if !entries.contains(&entry) && entries.len() < LIST_MAX {
+            entries.push(entry);
+        }
+    }
+    entries
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_list_reads_what_it_wrote_and_skips_the_rest() {
+        let compose = Program::Compose.feature_mask();
+        assert_ne!(compose, 0);
+        let text = format!(
+            "{LIST_HEADER}\n\
+             Compose 44 0xffffffff\n\
+             Compose 44 {:#x}\n\
+             Compose 44 0x5\n\
+             Glass 37 0x200\n\
+             Glass 37 0x200\n\
+             Shape 44 0x5\n\
+             Compose 44 {:#x}\n\
+             Compose 44 0x80000000\n\
+             Nothing 44 0xffffffff\n\
+             Compose 1000156000 0xffffffff\n\
+             Compose 44\n\
+             Compose 44 5\n",
+            compose & !super::super::record::FEATURE_STRIP,
+            compose,
+        );
+        let entries = parse_list(&text);
+        let entry = |program, format, features| Entry {
+            program,
+            format: vk::Format::from_raw(format),
+            features,
+        };
+        assert_eq!(
+            entries,
+            [
+                entry(Program::Compose, 44, FEATURES_ALL),
+                entry(
+                    Program::Compose,
+                    44,
+                    compose & !super::super::record::FEATURE_STRIP
+                ),
+                entry(Program::Compose, 44, 0x5),
+                entry(Program::Glass, 37, 0x200),
+            ]
+        );
+        assert!(parse_list("stagecraft-pipelines 0\nCompose 44 0xffffffff\n").is_empty());
+    }
+
+    /// This session's pipelines come first, in the order they were first
+    /// drawn with, then the last list's others; one that could not be
+    /// built and one on a YCbCr conversion's layout are left out.
+    #[test]
+    fn the_list_saves_this_session_first() {
+        use ash::vk::Handle;
+        let path = std::env::temp_dir().join(format!(
+            "stagecraft-pipelines-test-{}.txt",
+            std::process::id()
+        ));
+        let shared = vk::PipelineLayout::from_raw(1);
+        let conversion = vk::PipelineLayout::from_raw(2);
+        let format = vk::Format::B8G8R8A8_UNORM;
+        let entry = |program, features| Entry {
+            program,
+            format,
+            features,
+        };
+        let key = |program, features, layout| PipelineKey {
+            program,
+            format,
+            layout,
+            features,
+        };
+        let state = Shared {
+            slots: Mutex::default(),
+            settled: Condvar::new(),
+            queue: Mutex::default(),
+            wake: Condvar::new(),
+            compiled: AtomicBool::new(false),
+            list: Some(UsedList {
+                path: path.clone(),
+                layouts: [shared, vk::PipelineLayout::null()],
+                previous: vec![
+                    entry(Program::Shape, FEATURES_ALL),
+                    entry(Program::Compose, 0x5),
+                ],
+            }),
+        };
+        {
+            let mut slots = lock(&state.slots);
+            let ready = State::Ready(vk::Pipeline::from_raw(9));
+            for (key, state) in [
+                (key(Program::Compose, 0x5, shared), ready),
+                (key(Program::Glass, FEATURES_ALL, shared), ready),
+                (key(Program::Compose, FEATURES_ALL, conversion), ready),
+                (key(Program::Glass, 0x200, shared), State::Failed),
+            ] {
+                slots.map.insert(
+                    key,
+                    Slot {
+                        state,
+                        listed: false,
+                    },
+                );
+                slots.list(key);
+            }
+        }
+        save_list(&state);
+        let saved = read_list(&path);
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(
+            saved,
+            [
+                entry(Program::Compose, 0x5),
+                entry(Program::Glass, FEATURES_ALL),
+                entry(Program::Shape, FEATURES_ALL),
+            ]
+        );
+        let slots = lock(&state.slots);
+        assert_eq!(slots.saved, slots.listed.len());
+    }
 
     /// Each specialized program's `feature_mask` holds every bit its
     /// fragment shader reads: a bit it reads but the mask lacks would be

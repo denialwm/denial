@@ -27,7 +27,9 @@ use std::{
 
 use super::material::{self, Frost};
 use super::memory_ledger::{self, MemoryLedger};
-use super::pipeline_store::{Builder as PipelineBuilder, PipelineKey, PipelineStore};
+use super::pipeline_store::{
+    Builder as PipelineBuilder, Entry as PipelineEntry, PipelineKey, PipelineStore,
+};
 use super::record::{
     ClipRecord, ColorGrade, Draw, FEATURES_ALL, FrostPlan, Glass, GradStop, Shape, TexQuad,
 };
@@ -100,6 +102,13 @@ macro_rules! define_programs {
         impl Program {
             const COUNT: usize = 0 $(+ { let _ = Self::$variant; 1 })*;
             pub(super) const ALL: [Self; Self::COUNT] = [$(Self::$variant,)*];
+
+            /// The program's name, as the saved pipeline list writes it.
+            pub(super) fn name(self) -> &'static str {
+                match self {
+                    $(Self::$variant => stringify!($variant),)*
+                }
+            }
 
             fn spec(self) -> ProgramSpec {
                 match self {
@@ -299,7 +308,8 @@ fn shaders_spv_hash() -> u64 {
     h
 }
 
-fn pipeline_cache_path(properties: &vk::PhysicalDeviceProperties) -> Option<std::path::PathBuf> {
+/// Where the composer keeps what it learns about a GPU across restarts.
+fn cache_dir() -> Option<std::path::PathBuf> {
     let base = std::env::var_os("XDG_CACHE_HOME")
         .filter(|v| !v.is_empty())
         .map(std::path::PathBuf::from)
@@ -308,6 +318,21 @@ fn pipeline_cache_path(properties: &vk::PhysicalDeviceProperties) -> Option<std:
                 .filter(|v| !v.is_empty())
                 .map(|home| std::path::PathBuf::from(home).join(".cache"))
         })?;
+    Some(base.join("denial"))
+}
+
+/// The pipelines this GPU drew with (`pipeline_store`): kept across driver
+/// and shader updates, which start a new pipeline cache, so the next start
+/// rebuilds them ahead of need.
+fn pipeline_list_path(properties: &vk::PhysicalDeviceProperties) -> Option<std::path::PathBuf> {
+    let filename = format!(
+        "stagecraft-pipelines-{:04x}-{:04x}.txt",
+        properties.vendor_id, properties.device_id,
+    );
+    Some(cache_dir()?.join(filename))
+}
+
+fn pipeline_cache_path(properties: &vk::PhysicalDeviceProperties) -> Option<std::path::PathBuf> {
     let filename = format!(
         "stagecraft-pipeline-cache-{:04x}-{:04x}-{:08x}-{:016x}.bin",
         properties.vendor_id,
@@ -315,10 +340,11 @@ fn pipeline_cache_path(properties: &vk::PhysicalDeviceProperties) -> Option<std:
         properties.driver_version,
         shaders_spv_hash(),
     );
-    Some(base.join("denial").join(filename))
+    Some(cache_dir()?.join(filename))
 }
 
-fn save_pipeline_cache(path: &std::path::Path, data: &[u8]) {
+/// Replaces the file at `path` with `data` at once, or leaves it.
+pub(super) fn write_cache_file(path: &std::path::Path, data: &[u8]) {
     static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
     let Some(parent) = path.parent() else {
         return;
@@ -1064,6 +1090,7 @@ impl Drop for GpuInner {
         unsafe {
             // Before anything it compiles with goes.
             self.pipelines.stop();
+            self.pipelines.save_list();
             {
                 let _queue = shell_queue::lock();
                 let _ = self.device.device_wait_idle();
@@ -1074,7 +1101,7 @@ impl Drop for GpuInner {
                 && let Ok(data) = self.device.get_pipeline_cache_data(self.pipeline_cache)
                 && !data.is_empty()
             {
-                save_pipeline_cache(path, &data);
+                write_cache_file(path, &data);
             }
             for slot in lock(&self.transfer_pool).drain(..) {
                 self.device.destroy_semaphore(slot.wait, None);
@@ -1513,11 +1540,29 @@ impl Gpu {
         // From here on, Drop destroys whatever was created (null handles are
         // ignored by vkDestroy*).
         inner.create_objects(upload_queue_init)?;
-        inner.pipelines.start(PipelineBuilder {
-            device: inner.device.clone(),
-            cache: inner.pipeline_cache,
-            modules: inner.modules,
-        });
+        {
+            let builder = PipelineBuilder {
+                device: inner.device.clone(),
+                cache: inner.pipeline_cache,
+                modules: inner.modules,
+            };
+            let instance = &inner.vulkan.instance;
+            // A saved pipeline's format must still be one this GPU draws to.
+            let usable = |entry: PipelineEntry| {
+                let mut needs = vk::FormatFeatureFlags::COLOR_ATTACHMENT;
+                if entry.program.blends() {
+                    needs |= vk::FormatFeatureFlags::COLOR_ATTACHMENT_BLEND;
+                }
+                // SAFETY: a core format on the instance's own physical device.
+                unsafe { instance.get_physical_device_format_properties(physical, entry.format) }
+                    .optimal_tiling_features
+                    .contains(needs)
+            };
+            let layouts = [inner.layout, inner.bindless_layout];
+            inner
+                .pipelines
+                .start(builder, layouts, pipeline_list_path(&properties), usable);
+        }
         // Slices use dedicated allocations, so shared blocks hold only small
         // private images (frost tiles, placeholders, SHM uploads): start at
         // 4 MiB and double up to 32 MiB when needed.
