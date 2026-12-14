@@ -8,6 +8,8 @@ mod gpu_deadline;
 pub(super) mod native_client;
 #[path = "handler/open_gl.rs"]
 mod open_gl;
+#[path = "handler/rotation.rs"]
+mod rotation;
 #[path = "handler/scene_composer.rs"]
 mod scene_composer;
 use denial_stagecraft as stagecraft;
@@ -227,6 +229,11 @@ pub(in crate::flutter_runtime) struct FlutterGlHandler {
     /// Snapshot of global color-management state captured per render view when
     /// Stagecraft retained its last composed scene.
     retained_color_states: Mutex<HashMap<i64, scene_composer::RetainedColorState>>,
+    /// Outputs that turn (rotation.rs).
+    rotations: Mutex<rotation::Rotations>,
+    /// Whether `rotations` holds anything: the raster thread's check per
+    /// frame.
+    rotating: AtomicBool,
 }
 
 impl FlutterGlHandler {
@@ -942,6 +949,8 @@ impl FlutterGlHandler {
             composer_stage_slots: Mutex::new(HashMap::new()),
             scene_changes: Mutex::new(Vec::new()),
             retained_color_states: Mutex::new(HashMap::new()),
+            rotations: Mutex::default(),
+            rotating: AtomicBool::new(false),
         }))
     }
 
@@ -2350,6 +2359,7 @@ impl FlutterGlHandler {
             unsafe { (gl.delete_framebuffers)(1, &fbo) };
             *convert_fbo = 0;
         }
+        self.destroy_rotation_gl(gl);
         destroy_shader_blit(gl, &mut shader_blit);
         destroy_shader_blit(gl, &mut external_shader_blit);
         destroy_targets(gl, &self.display, &mut targets);

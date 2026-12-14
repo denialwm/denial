@@ -77,43 +77,48 @@ impl FlutterRuntime {
             });
         }
 
-        let host = self
-            .host
-            .as_ref()
-            .ok_or("Flutter runtime is shutting down")?;
-        let mut rotation_animation = (transition == OutputGeometryTransition::AnimatedRotation)
-            .then(|| {
-                OutputRotationAnimation::new(
-                    &self.render_outputs,
-                    &self.render_output_configuration,
-                    &runtime_outputs,
-                    &ffi_outputs,
-                    Instant::now(),
-                )
-            })
-            .flatten();
-        if let Some(animation) = rotation_animation.as_mut() {
-            self.invalidate_retained_scenes();
-            let (initial_outputs, sample) = animation.sample(animation.started_at);
-            debug_assert!(!sample.complete);
-            debug_assert!(!sample.geometry_resize_due);
-            host.engine()
-                .set_render_outputs_reusing(initial_outputs, &mut self.render_output_ffi_scratch)?;
-            self.output_rotation_animation = rotation_animation;
-            self.pending_output_geometry = Some(PendingOutputGeometry {
-                snapshot: snapshot.clone(),
-                atlas: atlas.clone(),
-                ffi_outputs,
-                runtime_outputs,
-            });
-            return Ok(());
+        if self.host.is_none() {
+            return Err("Flutter runtime is shutting down".into());
         }
-
-        host.engine()
-            .set_render_outputs_reusing(&ffi_outputs, &mut self.render_output_ffi_scratch)?;
-        self.output_rotation_animation = None;
-        self.pending_output_geometry = None;
-        self.publish_output_geometry(snapshot, atlas, ffi_outputs, runtime_outputs)
+        let turns = match transition {
+            OutputGeometryTransition::AnimatedRotation => runtime_outputs
+                .iter()
+                .filter_map(|output| {
+                    let previous = self
+                        .render_outputs
+                        .iter()
+                        .find(|previous| previous.output_id == output.output_id)?;
+                    let delta = shortest_rotation_delta(previous.transform, output.transform);
+                    (delta != 0).then_some((output.render_view_id.get(), delta))
+                })
+                .collect::<Vec<_>>(),
+            OutputGeometryTransition::Immediate => Vec::new(),
+        };
+        if !turns.is_empty() {
+            // Before the engine can draw the new geometry: the outputs keep
+            // showing their last frame until the shell and the windows drew
+            // at the new size, then turn it out.
+            self.handler.begin_output_rotation(&turns);
+            self.output_rotation = Some(Instant::now());
+            denial_stagecraft::plane_candidates::block(
+                denial_stagecraft::plane_candidates::Block::Rotation,
+                true,
+            );
+        } else if transition == OutputGeometryTransition::Immediate {
+            self.end_output_rotation();
+        }
+        let installed = match self.host.as_ref() {
+            Some(host) => host
+                .engine()
+                .set_render_outputs_reusing(&ffi_outputs, &mut self.render_output_ffi_scratch)
+                .map_err(Into::into),
+            None => Err("Flutter runtime is shutting down".into()),
+        }
+        .and_then(|()| self.publish_output_geometry(snapshot, atlas, ffi_outputs, runtime_outputs));
+        if installed.is_err() {
+            self.end_output_rotation();
+        }
+        installed
     }
 
     pub(super) fn publish_output_geometry(
@@ -162,56 +167,62 @@ impl FlutterRuntime {
         Ok(())
     }
 
+    /// Whether an output turns: it holds its old frame or draws the turn.
     pub fn output_rotation_animation_active(&self) -> bool {
-        self.output_rotation_animation.is_some()
+        self.output_rotation.is_some()
     }
 
     /// Whether Flutter needs the next output tick: it awaits a vsync, staged
-    /// texture damage, or an output rotation sample.
+    /// texture damage, or an output rotation frame.
     pub fn wants_output_ticks(&self) -> bool {
         self.handler.has_pending_vsync()
             || self.has_output_updates()
             || self.output_rotation_animation_active()
     }
 
-    /// Advances only the synthetic output projection. The engine applies this
-    /// to its retained layer tree, so the Dart scene, external textures, EGL
-    /// targets and native scanout buffers remain untouched between samples.
+    /// Moves an output rotation on: the outputs that hold their old frame
+    /// turn once each drew it for two frames and no window on screen is
+    /// still drawing its new size (`windows_resizing`), or after
+    /// `ROTATION_HOLD_LIMIT`; the rotation ends once every output turned.
+    /// Its frames are drawn on the raster thread (`FlutterGlHandler`).
     pub fn advance_output_rotation_animation(
         &mut self,
         now: Instant,
+        windows_resizing: impl FnOnce() -> bool,
     ) -> Result<OutputRotationAdvance, Box<dyn Error>> {
-        let Some(animation) = self.output_rotation_animation.as_mut() else {
+        let Some(began) = self.output_rotation else {
             return Ok(OutputRotationAdvance::default());
         };
-        let (outputs, sample) = animation.sample(now);
-        self.host
-            .as_ref()
-            .ok_or("Flutter runtime is shutting down")?
-            .engine()
-            .set_render_outputs_reusing(outputs, &mut self.render_output_ffi_scratch)?;
-        if sample.geometry_resize_due {
-            let pending = self
-                .pending_output_geometry
-                .take()
-                .ok_or("output rotation reached its resize point without pending geometry")?;
-            self.publish_output_geometry(
-                &pending.snapshot,
-                &pending.atlas,
-                pending.ffi_outputs,
-                pending.runtime_outputs,
-            )?;
-        }
-        if sample.complete {
-            if self.pending_output_geometry.is_some() {
-                return Err("output rotation completed before publishing pending geometry".into());
+        let progress = self.handler.output_rotation_progress();
+        let elapsed = now.saturating_duration_since(began);
+        if progress.finished || elapsed >= ROTATION_LIMIT {
+            if !progress.finished {
+                warn!(
+                    ?elapsed,
+                    "output rotation did not finish; showing the outputs as they are"
+                );
             }
-            self.output_rotation_animation = None;
+            self.end_output_rotation();
+        } else if progress.holding
+            && (elapsed >= ROTATION_HOLD_LIMIT || (progress.held && !windows_resizing()))
+        {
+            debug!(?elapsed, "output rotation turns");
+            self.handler.release_output_rotation();
         }
-        Ok(OutputRotationAdvance {
-            advanced: true,
-            geometry_published: sample.geometry_resize_due,
-        })
+        Ok(OutputRotationAdvance { advanced: true })
+    }
+
+    /// Ends an output rotation, if one runs: the outputs show their frames
+    /// as they are.
+    pub(super) fn end_output_rotation(&mut self) {
+        if self.output_rotation.take().is_some() {
+            self.handler.end_output_rotation();
+            self.invalidate_retained_scenes();
+            denial_stagecraft::plane_candidates::block(
+                denial_stagecraft::plane_candidates::Block::Rotation,
+                false,
+            );
+        }
     }
 
     pub fn publish_output(&self, output: &ReadyOutputFrame) -> Result<(), Box<dyn Error>> {

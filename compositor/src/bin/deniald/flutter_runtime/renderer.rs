@@ -8,6 +8,8 @@ mod gl_resources;
 mod gpu_timing;
 #[path = "renderer/output_projection.rs"]
 mod output_projection;
+#[path = "renderer/rotation_layers.rs"]
+mod rotation_layers;
 #[path = "renderer/texture.rs"]
 mod texture;
 
@@ -23,9 +25,8 @@ use gl_resources::{
 };
 use gpu_timing::GpuTimingState;
 pub(crate) use output_projection::{OutputGeometryTransition, OutputRotationAdvance};
-pub(super) use output_projection::{
-    OutputRotationAnimation, PendingOutputGeometry, RuntimeRenderOutput,
-};
+pub(super) use output_projection::{RuntimeRenderOutput, shortest_rotation_delta};
+pub(super) use rotation_layers::{ROTATION_HOLD_LIMIT, ROTATION_LIMIT};
 pub(super) use texture::FlutterGlHandler;
 pub use texture::SampledBufferHoldBatch;
 pub(crate) use texture::client_formats;

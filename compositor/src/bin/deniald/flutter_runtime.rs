@@ -118,7 +118,8 @@ pub(super) use renderer::{
     ShmSnapshotPool, ShmTextureFrame, SyncedWaylandScene,
 };
 use renderer::{
-    FlutterGlHandler, OutputRotationAnimation, PendingOutputGeometry, RuntimeRenderOutput,
+    FlutterGlHandler, ROTATION_HOLD_LIMIT, ROTATION_LIMIT, RuntimeRenderOutput,
+    shortest_rotation_delta,
 };
 
 const FLUTTER_KEY_EVENT_CHANNEL: &CStr = c"flutter/keyevent";
@@ -175,8 +176,6 @@ const NATIVE_TEXTURE_RETIREMENT_GRACE: Duration = Duration::from_millis(500);
 const RENDER_AUDIT_INTERVAL: Duration = Duration::from_secs(1);
 const TEXTURE_REPORT_INTERVAL: Duration = Duration::from_secs(5);
 const FLUTTER_RESOURCE_CACHE_MAX_BYTES_THRESHOLD: usize = 256 * 1024 * 1024;
-const OUTPUT_ROTATION_ANIMATION_DURATION: Duration = Duration::from_millis(300);
-const OUTPUT_ROTATION_RESIZE_PROGRESS: f64 = 0.78;
 
 /// Borrowed native storage used only while constructing the Flutter EGL
 /// target table. KMS keeps ownership of every DMA-BUF and framebuffer.
@@ -592,8 +591,8 @@ pub struct FlutterRuntime {
     cursor_output: Option<OutputId>,
     render_outputs: Vec<RuntimeRenderOutput>,
     render_output_configuration: Vec<RenderOutput>,
-    output_rotation_animation: Option<OutputRotationAnimation>,
-    pending_output_geometry: Option<PendingOutputGeometry>,
+    /// When the outputs began to turn, while they do.
+    output_rotation: Option<Instant>,
     render_output_ffi_scratch: RenderOutputFfiScratch,
     texture_output_membership: HashMap<i64, TextureOutputMembership>,
     pending_output_updates: BTreeMap<OutputId, BTreeSet<i64>>,

@@ -973,6 +973,37 @@ impl OpenGlHandler for FlutterGlHandler {
         let framebuffer = pending.framebuffer;
         let target_info = self.target_info(framebuffer);
         let has_transfer = target_info.is_some_and(|target| target.has_transfer);
+        // A turning output's frames repaint whole: what the turn draws over
+        // them covers every pixel.
+        let rotation = match target_info {
+            Some(target) if self.rotating.load(Ordering::Acquire) => {
+                let frame_time = match pending.presentation_time_nanos {
+                    0 => crate::presentation_clock::monotonic_now()
+                        .map_or(0, |now| now.as_nanos() as u64),
+                    time => time,
+                };
+                self.rotation_frame(view_id, frame_time)
+                    .map(|rotation| (rotation, target.size))
+            }
+            _ => None,
+        };
+        let whole;
+        let frame = match &rotation {
+            Some((_, size)) => {
+                whole = [sys::FlutterRect {
+                    left: 0.0,
+                    top: 0.0,
+                    right: f64::from(size.width),
+                    bottom: f64::from(size.height),
+                }];
+                PresentFrame {
+                    framebuffer: frame.framebuffer,
+                    frame_damage: &whole,
+                    buffer_damage: &whole,
+                }
+            }
+            None => frame,
+        };
         let _audit_timer = RenderAuditCallbackTimer::new(
             self.render_audit.as_ref(),
             RenderAuditStage::PresentCallback,
@@ -1008,9 +1039,10 @@ impl OpenGlHandler for FlutterGlHandler {
             // Some(None): composed, and already complete.
             let mut added_damage = None;
             let mut direct = None;
-            let composed = match self.composer_take_staged(view_id) {
+            let mut composed = match self.composer_take_staged(view_id) {
                 Some(staged) => {
-                    let must_present = lock(&self.broker).request_must_present(view_id, framebuffer)
+                    let must_present = rotation.is_some()
+                        || lock(&self.broker).request_must_present(view_id, framebuffer)
                         || !lock(&self.raster_sampled_buffers).is_empty()
                         || !lock(&self.raster_sampled_feedback).is_empty();
                     match self.composer_submit(
@@ -1054,6 +1086,24 @@ impl OpenGlHandler for FlutterGlHandler {
                     None
                 }
             };
+            // The turn draws over the frame; the renderer that holds its
+            // snapshot draws it. After a composer draw its completion is the
+            // frame's; after a GLES draw, GLES fences the frame.
+            let mut gles_after = false;
+            if let Some((rotation, size)) = &rotation
+                && rotation.draws()
+                && direct.is_none()
+                && let Some(completion) = self.draw_rotation(
+                    view_id,
+                    framebuffer,
+                    *size,
+                    rotation,
+                    composed.is_some(),
+                    &mut gles_after,
+                )
+            {
+                composed = Some(completion);
+            }
             // What the composer changed beyond the engine's damage joins
             // the frame's: the scanout copy and the other buffers take it.
             let frame_damage;
@@ -1143,11 +1193,11 @@ impl OpenGlHandler for FlutterGlHandler {
             }
             let fence = match composed {
                 // Without a copy, Vulkan's completion is the frame's fence.
-                Some(Some(completion)) if !needs_blit => Some(completion),
+                Some(Some(completion)) if !needs_blit && !gles_after => Some(completion),
                 // Direct-scanout undrawn frame or already-completed Vulkan
                 // submission without a scanout copy or cross-GPU transfer:
                 // nothing on GLES to flush or fence.
-                Some(None) if !needs_blit && !has_transfer => None,
+                Some(None) if !needs_blit && !has_transfer && !gles_after => None,
                 _ => match self.present_gles_fence() {
                     Some(fence) => {
                         self.composer_gles_fenced(&fence);

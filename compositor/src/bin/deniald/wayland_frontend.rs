@@ -186,6 +186,8 @@ mod input_source;
 mod layer_shell;
 #[path = "wayland_frontend/minimized.rs"]
 mod minimized;
+#[path = "wayland_frontend/rotation_hold.rs"]
+mod rotation_hold;
 #[path = "wayland_frontend/output_power.rs"]
 mod output_power;
 #[path = "wayland_frontend/pet.rs"]

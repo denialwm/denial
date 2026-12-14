@@ -558,7 +558,6 @@ impl Session<'_, '_> {
             scanout_allocator,
             scanouts,
             event_loop,
-            topology,
             screenshot_manager,
             ready_output_apply,
             frame_limit,
@@ -577,16 +576,12 @@ impl Session<'_, '_> {
         let frame_now = Instant::now();
         if runtime.output_rotation_animation_active() && frame_scheduler.output_tick_due(frame_now)
         {
-            let advance = runtime.advance_output_rotation_animation(frame_now)?;
+            let advance = runtime.advance_output_rotation_animation(frame_now, || {
+                events.frontend().windows_on_screen_resizing()
+            })?;
             if advance.advanced {
                 frame_scheduler.mark_all_dirty();
                 bypass_tracker.mark_all_shell_dirty();
-            }
-            if advance.geometry_published {
-                let snapshot = topology.snapshot();
-                let atlas = AtlasPlan::for_snapshot(&snapshot)
-                    .ok_or("animated output resize produced no Flutter desktop geometry")?;
-                synchronize_resident_flutter_geometry_state(events, &atlas);
             }
         }
         collect_flutter_output_damage_tracked(runtime, frame_scheduler, bypass_tracker);

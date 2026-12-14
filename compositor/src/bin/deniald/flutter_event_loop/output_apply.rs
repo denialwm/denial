@@ -646,7 +646,6 @@ impl Session<'_, '_> {
         );
         if requested_rotation == output_configuration.sensor_rotation
             || scheduler.has_pending_scanout_work()
-            || flutter.output_rotation_animation_active()
             || scanouts
                 .iter()
                 .any(|scanout| !flutter.output_target_available(scanout.output.id))

@@ -716,7 +716,7 @@ impl FlutterGlHandler {
 
     /// Orders the raster context's later commands after `completion`: the
     /// wait is kept in `gles_owed` until the next GLES command.
-    fn composer_gles_owe(&self, completion: &OwnedFd) {
+    pub(super) fn composer_gles_owe(&self, completion: &OwnedFd) {
         match completion.try_clone() {
             Ok(fence) => {
                 let mut owed = lock(&self.gles_owed);
