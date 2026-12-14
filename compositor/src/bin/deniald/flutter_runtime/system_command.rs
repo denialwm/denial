@@ -910,6 +910,50 @@ mod startup_launch_tests {
             .trim();
         assert_eq!(u64::from_str_radix(blocked, 16).unwrap(), 0);
     }
+
+    #[test]
+    fn launched_application_leads_a_session_without_a_terminal() {
+        let cat = std::env::var("DENIAL_TEST_CAT").unwrap_or_else(|_| "cat".to_owned());
+        let arguments = [cat, "/proc/self/stat".to_owned()];
+        let session = SessionEnvironment {
+            wayland_display: OsStr::new("wayland-test"),
+            x11_display: None,
+            output_control_socket: None,
+            cursor_size: 24,
+            application: Default::default(),
+        };
+        let mut command = application_command(
+            ApplicationLaunch {
+                arguments: &arguments,
+                desktop_file_id: None,
+                launch_request_id: None,
+                activation_token: None,
+            },
+            &session,
+            None,
+            None,
+        );
+        let child = match command.stdout(Stdio::piped()).spawn() {
+            Ok(child) => child,
+            // Nix's build sandbox blocks the scheduling reset in the hook.
+            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => return,
+            Err(error) => panic!("could not execute the session test child: {error}"),
+        };
+        let pid = child.id().to_string();
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success());
+        let stat = String::from_utf8(output.stdout).unwrap();
+        // After the command name: state, ppid, pgrp, session, tty_nr.
+        let fields = stat
+            .rsplit_once(") ")
+            .unwrap()
+            .1
+            .split_whitespace()
+            .collect::<Vec<_>>();
+        assert_eq!(fields[2], pid, "process group");
+        assert_eq!(fields[3], pid, "session");
+        assert_eq!(fields[4], "0", "controlling terminal");
+    }
 }
 
 fn application_command(
@@ -952,10 +996,7 @@ fn application_command(
         )
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        // Do not place applications in the compositor's signal group. The
-        // login-session owner remains responsible for terminating them.
-        .process_group(0);
+        .stderr(Stdio::null());
     for variable in APPLICATION_ENVIRONMENT_REMOVALS {
         command.env_remove(variable);
     }
@@ -978,6 +1019,18 @@ fn application_command(
     application_environment.apply(&mut command, desktop_file_id, discovered_xmodifiers);
     // Internal tool metadata must never replace an application's restored mask.
     command.env_remove(denial_core::cpu_affinity::APPLICATION_CPUS_ENV);
+    // Each application leads a session of its own, as setsid(1) would start
+    // it. In deniald's session it would keep the terminal Denial was started
+    // from (tty1) as its controlling terminal, in a background process group:
+    // an interactive shell it runs, such as `bash -ilc` reading the login
+    // PATH, sets terminal attributes and stops on SIGTTOU before any window
+    // opens. A new session has no controlling terminal. Its process group ID
+    // is the child's PID, so the application stays out of the compositor's
+    // signal group and terminate_application_group still reaches it all; the
+    // login-session owner remains responsible for terminating it. setsid
+    // replaces Command::process_group(0), which would run first and make the
+    // child a group leader, which setsid refuses.
+    //
     // calloop's signalfd blocks the signals it watches (SIGINT, SIGTERM,
     // SIGUSR1, SIGUSR2, SIGTTOU) and the launching thread may block more. A
     // fork inherits that mask and exec keeps it, so the child starts from an
@@ -985,11 +1038,14 @@ fn application_command(
     // such as xvfb-run wait for SIGUSR1 and would otherwise hang. Also
     // enforce ordinary CPU scheduling even if the compositor's kernel
     // reset-on-fork guard or normal-scheduler fallback changes in the future.
-    // SAFETY: the closure uses only libc signal-mask and scheduling syscalls
-    // which are valid in the post-fork child, touches no shared Rust state,
-    // and returns before exec on every error.
+    // SAFETY: the closure uses only libc session, signal-mask and scheduling
+    // syscalls which are valid in the post-fork child, touches no shared Rust
+    // state, and returns before exec on every error.
     unsafe {
         command.pre_exec(|| {
+            if libc::setsid() < 0 {
+                return Err(io::Error::last_os_error());
+            }
             let mut signals = MaybeUninit::<libc::sigset_t>::uninit();
             if libc::sigemptyset(signals.as_mut_ptr()) != 0 {
                 return Err(io::Error::last_os_error());
@@ -1163,8 +1219,9 @@ fn terminate_application_group(child: &mut Child) -> io::Result<()> {
     if let Ok(process_group) = i32::try_from(child.id())
         && process_group > 0
     {
-        // SAFETY: application_command created a fresh process group whose ID
-        // is the child PID. A negative kill target addresses that group only.
+        // SAFETY: application_command started a new session whose process
+        // group ID is the child PID. A negative kill target addresses that
+        // group only.
         if unsafe { libc::kill(-process_group, libc::SIGKILL) } == 0 {
             return Ok(());
         }
