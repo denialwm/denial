@@ -2,7 +2,8 @@
 // window_glass.frag. The surface, refraction and lighting model is
 // Impeller's glass.frag (Denial's fork), adapted from liquid_glass_renderer,
 // Copyright 2025 Tim Lehmann for whynotmake.it, used under the MIT License.
-// The including shader declares `frost_texture` and includes glass.glsl.
+// The including shader includes features.glsl, declares `frost_texture` and
+// includes glass.glsl.
 
 // The material this fragment draws: set first in main.
 uint glass_index;
@@ -23,7 +24,7 @@ mediump vec4 sampleFrost(vec2 target) {
 // Flat-interior color transform (tint -> saturation -> brightness) applied
 // directly to premultiplied frost pixels without dividing by alpha.
 mediump vec4 shadeInterior(mediump vec4 green) {
-  if (GLASS.color_identity != 0u) {
+  if (UNLESS_FEATURE(FEATURE_COLOR, GLASS.color_identity != 0u)) {
     return green;
   }
   return applyGlassColor(green, GLASS.color_r, GLASS.color_g, GLASS.color_b);
@@ -199,7 +200,8 @@ mediump vec4 glass(vec2 target) {
                             GLASS.refraction_depth_scale;
   const mediump vec4 green = sampleFrost(target + displacement);
   mediump vec3 rgb = straightRgb(green);
-  if (GLASS.dispersion > 0.0001 && any(notEqual(displacement, vec2(0.0)))) {
+  if (WHEN_FEATURE(FEATURE_DISPERSION, GLASS.dispersion > 0.0001) &&
+      any(notEqual(displacement, vec2(0.0)))) {
     const float chroma = GLASS.dispersion * 0.5;
     const mediump float min_alpha = 0.0001;
     const mediump vec4 red_s = sampleFrost(target + displacement * (1.0 + chroma));

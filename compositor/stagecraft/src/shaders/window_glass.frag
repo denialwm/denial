@@ -6,6 +6,7 @@ precision highp int;
 // window_surface.glsl with its backdrop. The client covers the material,
 // which shows through where the client is translucent and its alpha
 // exceeds the material's threshold: surface + material * (1 - surface.a).
+#include "features.glsl"
 #include "draw.glsl"
 #include "glass.glsl"
 #include "clip_coverage.glsl"
@@ -38,7 +39,7 @@ layout(location = 0) out mediump vec4 frag_color;
 // Inside the window's material bounds, when it has them (a popup's
 // geometry inside its client-drawn shadow).
 float materialCoverage() {
-  if (GLASS.has_material_bounds == 0u) {
+  if (UNLESS_FEATURE(FEATURE_BOUNDS, GLASS.has_material_bounds == 0u)) {
     return 1.0;
   }
   const vec4 bounds = GLASS.quad;
@@ -51,8 +52,8 @@ float materialCoverage() {
 void main() {
   glass_index = pass.record;
   const float clip =
-      DRAW.flags.y > 0u
-          ? clipsCoverage(DRAW.clip_first, DRAW.flags.y, v_scene.xy / v_scene.z)
+      WHEN_FEATURE(FEATURE_CLIP, DRAW.flags.y > 0u)
+          ? clipRunCoverage(DRAW.clip_first, DRAW.flags.y, v_scene.xy / v_scene.z)
           : 1.0;
   float outer;
   float inner;
@@ -67,7 +68,7 @@ void main() {
     // Fragment rows run top-down in memory, target pixels bottom-up.
     const vec2 target = vec2(gl_FragCoord.x, GLASS.target_height - gl_FragCoord.y);
     const mediump vec4 backdrop =
-        GLASS.mode == kModeGlass ? glass(target) : sampleFrost(target);
+        WHEN_FEATURE(FEATURE_GLASS, GLASS.mode == kModeGlass) ? glass(target) : sampleFrost(target);
     const mediump float mat_cov = material;
     surface += backdrop * mat_cov * (1.0 - surface.a);
   }

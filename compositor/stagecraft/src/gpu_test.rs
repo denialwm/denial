@@ -5841,3 +5841,265 @@ fn async_upload_queue_shm_and_look_lut_correctness() {
         "frame 3 clean region got {clean_px:?}, expected ~[235, 15, 155, 255]"
     );
 }
+
+/// Renders with the unspecialized compose and glass pipelines, then while
+/// the specialized ones compile (the unspecialized ones stand in), then
+/// with the specialized ones: the same pixels each time, give or take a
+/// rounding step where the driver orders the same arithmetic differently.
+fn assert_specialized_draws_the_same(rig: &Rig, mut render: impl FnMut() -> Vec<[u8; 4]>) {
+    let pipelines = rig.gpu.pipelines();
+    pipelines.set_specialize(false);
+    let reference = render();
+    pipelines.set_specialize(true);
+    let standing_in = render();
+    pipelines.wait_idle();
+    let built = pipelines.specialized_count();
+    let specialized = render();
+    assert!(built > 0, "no specialized pipeline was built");
+    assert_eq!(reference.len(), specialized.len());
+    let differ = |other: &[[u8; 4]]| {
+        reference
+            .iter()
+            .zip(other)
+            .enumerate()
+            .map(|(at, (a, b))| {
+                let most = (0..4).map(|c| a[c].abs_diff(b[c])).max().unwrap_or(0);
+                (most, at)
+            })
+            .max()
+            .unwrap_or((0, 0))
+    };
+    let (most, at) = differ(&standing_in);
+    assert!(most <= 1, "standing in: off by {most} at pixel {at}");
+    let (most, at) = differ(&specialized);
+    assert!(most <= 1, "specialized: off by {most} at pixel {at}");
+}
+
+/// A slice through nested rectangle and rounded clips (`ComposeSingle`
+/// with clips, several of them and rounded ones).
+#[test]
+#[ignore = "needs a GPU"]
+fn a_specialized_compose_pipeline_draws_the_same() {
+    use denial_flutter_engine::scene::Clip;
+    let rig = rig(1, false);
+    let (mut draws, batches) = scene(&rig, 1, false);
+    let clip = |inset: f32, radius: f32| Clip {
+        scene_to_clip: Matrix3::IDENTITY,
+        rect: Rect {
+            left: inset,
+            top: inset,
+            right: W as f32 - inset,
+            bottom: H as f32 - inset,
+        },
+        radii: [[radius; 2]; 4],
+        path: None,
+    };
+    let nested = [clip(2.0, 0.0), clip(6.0, 12.0), clip(9.0, 0.0)];
+    let mut clips = Vec::new();
+    let span = record::intern_clips(&nested, ClipSpan::default(), &mut clips);
+    record::inside_material(&mut draws[0], span, 0.75, &Matrix3::IDENTITY);
+    let mut frame = Frame::new(&rig.gpu).expect("frame");
+    assert_specialized_draws_the_same(&rig, || {
+        submit_with_clips(
+            &rig,
+            &mut frame,
+            1,
+            &draws,
+            &[],
+            &clips,
+            &[],
+            &batches,
+            WHOLE,
+        );
+        read_target(&rig)
+    });
+}
+
+/// A rounded, framed half-transparent window over rounded glass
+/// (`WindowGlass`), and the same glass on its own (`Glass`).
+#[test]
+#[ignore = "needs a GPU"]
+fn specialized_glass_pipelines_draw_the_same() {
+    use denial_flutter_engine::scene::WindowStyle;
+    let mut rig = rig(2, false);
+    fill_with(&mut rig.slices[0].0, pattern);
+    fill_with(&mut rig.slices[1].0, |x, _| [0, 0, (x & 0x7f) as u8, 128]);
+    let rect = Rect {
+        left: 40.0,
+        top: 20.0,
+        right: 216.0,
+        bottom: 108.0,
+    };
+    let content = Rect {
+        left: 44.0,
+        top: 24.0,
+        right: 212.0,
+        bottom: 104.0,
+    };
+    let style = WindowStyle {
+        bounds: rect,
+        content_bounds: content,
+        material_bounds: None,
+        radius: 12.0,
+        frame_color: 0x8040_2010,
+        direct_texture: true,
+    };
+    let local = record::tests::plain_local();
+    let client = Arc::clone(&rig.slices[1].1);
+    let placement = record::Placement::new(content, client.size, None).expect("placement");
+    let draw = record::window(
+        &local,
+        ClipSpan::default(),
+        &record::ndc_from_target(W, H),
+        &style,
+        &Matrix3::IDENTITY,
+        1.0,
+        Some((&placement, client.size)),
+    )
+    .expect("window draw");
+    let mut material = record::tests::glass_material(
+        [rect.left, rect.top, rect.right, rect.bottom],
+        [[12.0; 2]; 4],
+    );
+    material.alpha_threshold = 0.2;
+    let behind = record::window_material(
+        &material,
+        None,
+        &local,
+        ClipSpan::default(),
+        &Matrix3::IDENTITY,
+        rig.target.size,
+    )
+    .expect("supported material")
+    .expect("visible material");
+    let frost = Arc::new(Frost::new(&rig.gpu, behind.plan).expect("frost"));
+    let mut frame = Frame::new(&rig.gpu).expect("frame");
+    assert_specialized_draws_the_same(&rig, || {
+        let (draws, steps) = window_glass_scene(
+            &rig,
+            draw.with_glass(0),
+            behind.plan,
+            &frost,
+            true,
+            &client,
+            None,
+        );
+        submit_and_wait(&rig, &mut frame, &draws, &[behind.glass], &steps);
+        read_target(&rig)
+    });
+    let standalone = record::material(
+        &material,
+        &local,
+        ClipSpan::default(),
+        &Matrix3::IDENTITY,
+        rig.target.size,
+    )
+    .expect("supported material")
+    .expect("visible material");
+    let frost = Arc::new(Frost::new(&rig.gpu, standalone.plan).expect("frost"));
+    assert_specialized_draws_the_same(&rig, || {
+        let (draws, mut steps) = scene(&rig, 1, false);
+        steps.push(material_step(
+            0,
+            standalone.plan,
+            Some(Arc::clone(&frost)),
+            true,
+            None,
+        ));
+        submit_and_wait(&rig, &mut frame, &draws, &[standalone.glass], &steps);
+        read_target(&rig)
+    });
+}
+
+/// Cold compile time of the compose and glass pipelines: unspecialized,
+/// and specialized for the feature sets frames meet. Run with every cache
+/// off (`XDG_CACHE_HOME` an empty folder, `MESA_SHADER_CACHE_DISABLE=true`):
+/// each set is then a new pipeline. Here the calling thread compiles them,
+/// as the compile thread does.
+#[test]
+#[ignore = "needs a GPU"]
+fn pipeline_compile_times() {
+    use super::device::Program;
+    use super::pipeline_store::PipelineKey;
+    use ash::vk;
+    use record::*;
+    let fd = node();
+    let gpu = Gpu::new(fd.as_fd()).expect("Stagecraft device");
+    let format = vk::Format::B8G8R8A8_UNORM;
+    // The driver's first pipeline pays its own start-up.
+    gpu.0
+        .pipeline(Program::SliceSimple, format)
+        .expect("warm-up pipeline");
+    let compose = [
+        FEATURE_SLICE,
+        FEATURE_WINDOW,
+        FEATURE_WINDOW | FEATURE_CLIP | FEATURE_RRECT,
+        FEATURE_SLICE | FEATURE_CLIP,
+        FEATURE_SLICE | FEATURE_CLIP | FEATURE_RRECT,
+        FEATURE_SLICE | FEATURE_WINDOW,
+        FEATURE_WINDOW | FEATURE_FRAME,
+        FEATURE_WINDOW | FEATURE_GRADE,
+        FEATURE_SLICE | FEATURE_STRIP,
+        FEATURE_SLICE
+            | FEATURE_WINDOW
+            | FEATURE_CLIP
+            | FEATURE_CLIPS
+            | FEATURE_RRECT
+            | FEATURE_GRADE,
+    ];
+    let glass = [
+        0,
+        FEATURE_GLASS,
+        FEATURE_CLIP | FEATURE_RRECT,
+        FEATURE_GLASS | FEATURE_CLIP | FEATURE_RRECT,
+        FEATURE_GLASS | FEATURE_DISPERSION,
+        FEATURE_GLASS | FEATURE_COLOR,
+        FEATURE_GLASS | FEATURE_DISPERSION | FEATURE_COLOR,
+        FEATURE_OVERLAY,
+        FEATURE_SHAPED,
+        FEATURE_GLASS | FEATURE_CLIP | FEATURE_PATH,
+    ];
+    let window_glass = [
+        FEATURE_WINDOW,
+        FEATURE_WINDOW | FEATURE_GLASS,
+        FEATURE_WINDOW | FEATURE_CLIP | FEATURE_RRECT,
+        FEATURE_WINDOW | FEATURE_GLASS | FEATURE_CLIP | FEATURE_RRECT,
+        FEATURE_WINDOW | FEATURE_FRAME | FEATURE_GLASS,
+        FEATURE_WINDOW | FEATURE_BOUNDS,
+        FEATURE_WINDOW | FEATURE_GLASS | FEATURE_COLOR,
+        FEATURE_WINDOW | FEATURE_GRADE | FEATURE_GLASS,
+        FEATURE_WINDOW | FEATURE_GLASS | FEATURE_DISPERSION,
+        FEATURE_WINDOW | FEATURE_STRIP,
+    ];
+    let programs: [(Program, &[u32]); 6] = [
+        (Program::Compose, &compose),
+        (Program::ComposeSingle, &compose),
+        (Program::ComposeLayered, &compose),
+        (Program::Glass, &glass),
+        (Program::WindowGlass, &window_glass),
+        (Program::WindowGlassLayered, &window_glass),
+    ];
+    let ms = |d: Duration| d.as_secs_f64() * 1000.0;
+    for (program, sets) in programs {
+        let start = Instant::now();
+        gpu.0
+            .pipeline(program, format)
+            .expect("unspecialized pipeline");
+        println!("compile {program:?} all {:.3}", ms(start.elapsed()));
+        for &features in sets {
+            let features = program.feature_set(features);
+            let key = PipelineKey {
+                program,
+                format,
+                layout: gpu.0.layout,
+                features,
+            };
+            let start = Instant::now();
+            gpu.pipelines().get(key).expect("specialized pipeline");
+            println!(
+                "compile {program:?} {features:#x} {:.3}",
+                ms(start.elapsed())
+            );
+        }
+    }
+}

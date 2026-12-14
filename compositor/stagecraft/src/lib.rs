@@ -91,6 +91,8 @@ mod device;
 mod material;
 #[path = "memory_ledger.rs"]
 mod memory_ledger;
+#[path = "pipeline_store.rs"]
+mod pipeline_store;
 #[path = "plane_candidates.rs"]
 pub mod plane_candidates;
 #[path = "record.rs"]
