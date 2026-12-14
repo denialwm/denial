@@ -4,6 +4,7 @@ import 'package:meta/meta.dart';
 import 'package:path/path.dart' as p;
 
 import 'linux_cpu_usage.dart' show parseLinuxTemperatureC;
+import 'linux_devfreq_gpu.dart' show findGpuDevfreqDir, findMobileGpuBusyFile;
 import 'shell_worker.dart';
 
 /// One GPU utilization reading as a 0-1 fraction.
@@ -16,7 +17,7 @@ class GpuSample {
     this.temperatureC,
   });
 
-  /// Stable identity across reads (`card2`, `nvml0`).
+  /// Stable identity across reads (`card2`, `nvml0`, `devfreq0`).
   final String id;
 
   /// Compact vendor tag for the bar pill (`AMD`, `NV`, `INT`, `GPU`).
@@ -28,15 +29,22 @@ class GpuSample {
 
 /// Autodetects every GPU whose utilization is readable without spawning
 /// processes, following the shell's direct-sysfs pattern: amdgpu publishes
-/// `gpu_busy_percent` under /sys/class/drm, and NVIDIA's proprietary driver
-/// exposes NVML, bound lazily over dart:ffi. GPUs offering neither (i915,
-/// nouveau) simply do not appear; every failure collapses to "no reading".
+/// `gpu_busy_percent` under /sys/class/drm, NVIDIA's proprietary driver
+/// exposes NVML, bound lazily over dart:ffi, and a mobile SoC GPU (Adreno,
+/// Mali) has a devfreq device and its clients' DRM `fdinfo`. GPUs offering
+/// none of these (i915, nouveau) simply do not appear; every failure
+/// collapses to "no reading".
 class GpuUsageService {
-  GpuUsageService({this._drmRoot = '/sys/class/drm', NvmlReader? nvml})
-    : _nvml = nvml ?? NvmlReader();
+  GpuUsageService({
+    this._drmRoot = '/sys/class/drm',
+    NvmlReader? nvml,
+    DevfreqGpuReader? devfreq,
+  }) : _nvml = nvml ?? NvmlReader(),
+       _devfreq = devfreq ?? DevfreqGpuReader();
 
   final String _drmRoot;
   final NvmlReader _nvml;
+  final DevfreqGpuReader _devfreq;
   Future<List<_SysfsGpu>>? _sysfsDiscovery;
   List<File>? _nvidiaRuntimeStatusFiles;
 
@@ -56,6 +64,10 @@ class GpuUsageService {
       for (var index = 0; index < sleepingNvidiaGpus; index += 1) {
         samples.add(GpuSample(id: 'nvml$index', label: 'NV', usage: 0.0));
       }
+    }
+    final devfreq = await _devfreq.read();
+    if (devfreq != null) {
+      samples.add(devfreq);
     }
     return disambiguateGpuLabels(samples);
   }
@@ -299,6 +311,41 @@ class NvmlReader {
       ];
     } on Object {
       return const <GpuSample>[];
+    }
+  }
+}
+
+/// Typed UI-isolate facade for a mobile SoC GPU read by [ShellWorker].
+///
+/// Whether the machine has one is decided once, from a few sysfs entries, so
+/// a desktop never starts the worker isolate.
+class DevfreqGpuReader {
+  DevfreqGpuReader({ShellWorker? worker, this._sysRoot = '/sys'})
+    : _worker = worker ?? ShellWorker.instance;
+
+  final ShellWorker _worker;
+  final String _sysRoot;
+  bool? _present;
+
+  Future<GpuSample?> read() async {
+    final present = _present ??=
+        findGpuDevfreqDir(_sysRoot) != null ||
+        findMobileGpuBusyFile(_sysRoot, null) != null;
+    if (!present) return null;
+    try {
+      final reading = await _worker.readDevfreqGpu();
+      if (reading == null) {
+        _present = false;
+        return null;
+      }
+      return GpuSample(
+        id: 'devfreq0',
+        label: 'GPU',
+        usage: reading.usage,
+        temperatureC: reading.temperatureC,
+      );
+    } on Object {
+      return null;
     }
   }
 }
