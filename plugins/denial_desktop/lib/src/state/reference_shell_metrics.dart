@@ -89,6 +89,21 @@ class ReferenceShellMetrics {
     );
   }
 
+  /// Where a swipe up brings back the gesture pills that stepped aside for a
+  /// full-screen app: the pills' line along the bottom edge, from the home
+  /// pill's area to the right edge, as thin as the keyboard's swipe area so
+  /// the app keeps more of its bottom.
+  static Rect tuckedPillsRect(Size viewSize) {
+    final home = gestureRect(viewSize);
+    final keyboard = edgePanelGestureRect(viewSize);
+    return Rect.fromLTRB(
+      home.left,
+      keyboard.top,
+      math.max(home.right, keyboard.right),
+      keyboard.bottom,
+    );
+  }
+
   /// A landscape keyboard has its shortcut keys at its sides.
   static bool oskShortcutsAtSides(Size viewSize) =>
       viewSize.width > viewSize.height;

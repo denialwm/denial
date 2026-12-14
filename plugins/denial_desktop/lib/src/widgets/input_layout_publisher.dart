@@ -63,6 +63,7 @@ class _InputLayoutPublisherState extends ConsumerState<InputLayoutPublisher> {
           edgePanelDragActive: state.edgePanelDragActive,
           edgePanelScrollActive: state.edgePanelScrollActive,
           oskShortcuts: state.oskShortcuts,
+          gesturePillsTucked: state.gesturePillsTucked,
           lockLayerVisible: state.lockLayerVisible,
           systemOverlay: state.systemOverlay,
         ),

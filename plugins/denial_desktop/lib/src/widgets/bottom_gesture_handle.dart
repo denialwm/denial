@@ -7,7 +7,6 @@ import 'package:flutter/gestures.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
-import 'package:denial_flutter_sdk/rendering.dart' show CompositedTranslation;
 import 'package:denial_flutter_sdk/settings.dart' show shellSettingsProvider;
 import 'package:denial_flutter_sdk/shell_theme.dart' show liquidMotionReducedOf;
 import 'package:denial_flutter_sdk/system_services.dart'
@@ -15,6 +14,7 @@ import 'package:denial_flutter_sdk/system_services.dart'
 
 import '../features/setup/first_user_account.dart' show firstUserHelperProvider;
 import 'burn_in_shift.dart';
+import 'gesture_pill_tuck.dart';
 import 'liquid_pill.dart';
 import 'lock/lock_screen_layer.dart' show userVerificationVisibleProvider;
 import 'shade/shade_progress.dart'
@@ -80,6 +80,11 @@ class _BottomGestureHandleState extends ConsumerState<BottomGestureHandle>
   int? _pointerDownId;
   Offset _pointerDownPosition = Offset.zero;
   bool _pointerDismissedKeyboard = false;
+
+  /// The finger came down while the pill was tucked away for a full-screen
+  /// app; its swipe only brings the pill back ([_revealPan]).
+  bool _tuckedTouch = false;
+  bool _revealPan = false;
 
   @override
   void initState() {
@@ -158,6 +163,7 @@ class _BottomGestureHandleState extends ConsumerState<BottomGestureHandle>
           quickSettingsActive:
               state.quickSettingsEngaged || state.quickSettingsDragActive,
           covered: state.lockLayerVisible || state.systemOverlay != null,
+          tucked: state.gesturePillsTucked,
         ),
       ),
     );
@@ -166,6 +172,8 @@ class _BottomGestureHandleState extends ConsumerState<BottomGestureHandle>
         ref.watch(firstUserHelperProvider) != null ||
         ref.watch(userVerificationVisibleProvider);
     if (covered) {
+      _tuckedTouch = false;
+      _revealPan = false;
       _pointerDownId = null;
       _pointerDismissedKeyboard = false;
       return const SizedBox.shrink();
@@ -219,6 +227,11 @@ class _BottomGestureHandleState extends ConsumerState<BottomGestureHandle>
           child: RepaintBoundary(
             child: Listener(
               onPointerDown: (event) {
+                if (ref.read(referenceShellProvider).gesturePillsTucked) {
+                  _tuckedTouch = true;
+                  return;
+                }
+                controller.holdGesturePills(true);
                 if (_pointerDownId == null) {
                   _pointerDownId = event.pointer;
                   _pointerDownPosition = event.position;
@@ -230,6 +243,7 @@ class _BottomGestureHandleState extends ConsumerState<BottomGestureHandle>
                 );
               },
               onPointerMove: (event) {
+                if (_tuckedTouch) return;
                 if (event.pointer == _pointerDownId &&
                     !_pointerDismissedKeyboard &&
                     (event.position - _pointerDownPosition).distance >=
@@ -240,6 +254,11 @@ class _BottomGestureHandleState extends ConsumerState<BottomGestureHandle>
               },
               // A tap, or a swipe the pan has not settled yet.
               onPointerUp: (event) {
+                controller.holdGesturePills(false);
+                if (_tuckedTouch) {
+                  _tuckedTouch = false;
+                  return;
+                }
                 if (event.pointer == _pointerDownId) {
                   if (!_pointerDismissedKeyboard &&
                       (event.position - _pointerDownPosition).distance >=
@@ -252,6 +271,11 @@ class _BottomGestureHandleState extends ConsumerState<BottomGestureHandle>
                 _liquid.release(PillRelease.settle);
               },
               onPointerCancel: (event) {
+                controller.holdGesturePills(false);
+                if (_tuckedTouch) {
+                  _tuckedTouch = false;
+                  return;
+                }
                 if (event.pointer == _pointerDownId) {
                   _pointerDownId = null;
                   _pointerDismissedKeyboard = false;
@@ -261,12 +285,18 @@ class _BottomGestureHandleState extends ConsumerState<BottomGestureHandle>
               child: GestureDetector(
                 behavior: HitTestBehavior.opaque,
                 onPanStart: (_) {
+                  if (_tuckedTouch) {
+                    _revealPan = true;
+                    controller.revealGesturePills();
+                    return;
+                  }
                   _pointerDismissedKeyboard = true;
                   controller.dismissEdgePanel();
                   _beginPanTracking();
                   controller.resetGestureDrag();
                 },
                 onPanUpdate: (details) {
+                  if (_revealPan) return;
                   _trackPan(details.delta);
                   controller.updateGestureDrag(details.delta);
                   _liquid.drag(
@@ -275,10 +305,20 @@ class _BottomGestureHandleState extends ConsumerState<BottomGestureHandle>
                   );
                 },
                 onPanCancel: () {
+                  if (_revealPan) {
+                    _revealPan = false;
+                    return;
+                  }
                   controller.resetGestureDrag();
                   _liquid.release(PillRelease.settle);
                 },
-                onPanEnd: (details) => _handlePanEnd(controller, details),
+                onPanEnd: (details) {
+                  if (_revealPan) {
+                    _revealPan = false;
+                    return;
+                  }
+                  _handlePanEnd(controller, details);
+                },
                 child: SizedBox(
                   width: ReferenceShellMetrics.gestureHitWidth,
                   height: hitHeight,
@@ -294,8 +334,9 @@ class _BottomGestureHandleState extends ConsumerState<BottomGestureHandle>
                                   PillLiquid.restThickness / 2,
                             ),
                             child: BurnInShift(
-                              child: CompositedTranslation(
-                                translation: _lift,
+                              child: GesturePillTuck(
+                                tucked: shell.tucked,
+                                lift: _lift,
                                 child: LiquidPill(liquid: _liquid),
                               ),
                             ),

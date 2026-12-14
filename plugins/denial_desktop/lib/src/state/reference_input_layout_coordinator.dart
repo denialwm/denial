@@ -161,8 +161,10 @@ class ReferenceInputLayoutCoordinator {
     final scrollStripVisible =
         state.edgePanelVisible && (shellOwnsCanvas || appLifted);
     // Over a full-screen app the status strip lets touches through and
-    // claims only a pull down from the top edge.
+    // claims only a pull down from the top edge; the tucked gesture pills'
+    // strip only a swipe up from the bottom edge, which brings them back.
     final statusEdge = state.statusBarHidden;
+    final pillsEdge = state.gesturePillsTucked;
     final shellRegions = <Rect>[
       if (shellOwnsCanvas)
         canvas
@@ -179,8 +181,10 @@ class ReferenceInputLayoutCoordinator {
           ),
       ] else ...[
         if (!statusEdge) ReferenceShellMetrics.statusRect(viewSize),
-        ReferenceShellMetrics.gestureRect(viewSize),
-        ReferenceShellMetrics.edgePanelGestureRect(viewSize),
+        if (!pillsEdge) ...[
+          ReferenceShellMetrics.gestureRect(viewSize),
+          ReferenceShellMetrics.edgePanelGestureRect(viewSize),
+        ],
       ],
       // Child regions are in scene coordinates.
       for (final region in interactions.childRegions)
@@ -199,6 +203,11 @@ class ReferenceInputLayoutCoordinator {
               InputEdgeSwipeRegion(
                 rect: ReferenceShellMetrics.statusRect(viewSize),
                 edge: InputEdge.top,
+              ),
+            if (pillsEdge && !edgePanelActive)
+              InputEdgeSwipeRegion(
+                rect: ReferenceShellMetrics.tuckedPillsRect(viewSize),
+                edge: InputEdge.bottom,
               ),
           ];
 
