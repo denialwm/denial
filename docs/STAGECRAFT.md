@@ -212,6 +212,37 @@ whose glass reads a few pixels of its top edge leaves the bar's frosts as
 they are, unless its damage reaches that edge. Moves, clips, looks and
 windows drawn from merged or several layers still count whole.
 
+### Pipelines
+
+The compose and glass programs (`Compose`, `ComposeSingle`,
+`ComposeLayered`, `Glass`, `WindowGlass`, `WindowGlassLayered`) each draw
+every case: slices and windows, path and rounded clips, grades, strips,
+frames, glass with dispersion, colour, overlay or bounds. Their registers
+are sized for the worst case, which on a small Adreno leaves one or two
+waves for every draw. Each case is a bit of the specialization constant
+`kFeatures` (`shaders/features.glsl`, `record::FEATURE_*`); a batch's
+pipeline is specialized for the union of what its draws need, and a
+program's key keeps only the bits it reads (`Program::feature_mask`).
+Found by polhdez in #422 (Adreno 610).
+
+A new set costs 20 to 80 ms to compile on an Adreno 722, so the frame never
+waits for one: it draws with the unspecialized pipeline, which draws every
+case the same, while the `stagecraft-pso` thread compiles the set; later
+frames use it. `DENIAL_COMPOSER_UNSPECIALIZED=1` keeps every batch on the
+unspecialized programs, for comparisons.
+
+The pipelines a GPU drew with, unspecialized and specialized, are listed
+beside the pipeline cache in
+`~/.cache/denial/stagecraft-pipelines-VENDOR-DEVICE.txt` (this session's
+first, at most 256). The list outlives a Mesa or shader update, which
+starts a new pipeline cache: at start the same thread builds what it names,
+unspecialized ones first, before the first frames need them (cold, about
+half a second for the six unspecialized programs on the Edge 70; from a
+warm cache 0.02 ms a pipeline). Its log says how many and how long
+(`Stagecraft built the pipelines of earlier sessions`). After a shader edit,
+`cargo test -p denial-stagecraft feature_masks -- --ignored` checks the
+masks against the SPIR-V (needs `spirv-opt`).
+
 ### Phases
 
 | Phase | Scope | Status |

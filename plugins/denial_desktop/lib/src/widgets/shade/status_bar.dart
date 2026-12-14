@@ -644,19 +644,27 @@ class _StatusClockState extends ConsumerState<_StatusClock> {
     }
     final prefix = _cachedPrefix;
     final suffix = _cachedSuffix;
-    return Text.rich(
-      TextSpan(
-        children: prefix == null || suffix == null
-            ? <InlineSpan>[TextSpan(text: _cachedTime!)]
-            : <InlineSpan>[
-                TextSpan(text: prefix),
-                TextSpan(
-                  text: suffix,
-                  style: TextStyle(color: widget.color.withValues(alpha: 0.62)),
-                ),
-              ],
+    // The line box keeps room for descenders: the figures, not the box, sit
+    // on the status marks' centre line.
+    return StatusCapCentred(
+      extent: ShadeHeaderClock.fontSize,
+      fontSize: ShadeHeaderClock.fontSize,
+      child: Text.rich(
+        TextSpan(
+          children: prefix == null || suffix == null
+              ? <InlineSpan>[TextSpan(text: _cachedTime!)]
+              : <InlineSpan>[
+                  TextSpan(text: prefix),
+                  TextSpan(
+                    text: suffix,
+                    style: TextStyle(
+                      color: widget.color.withValues(alpha: 0.62),
+                    ),
+                  ),
+                ],
+        ),
+        style: _baseStyle.copyWith(color: widget.color),
       ),
-      style: _baseStyle.copyWith(color: widget.color),
     );
   }
 }
@@ -708,11 +716,7 @@ class _StatusCluster extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    return StatusCluster(
-      battery: ref.watch(batteryProvider),
-      color: color,
-      scale: 1.1,
-    );
+    return StatusCluster(battery: ref.watch(batteryProvider), color: color);
   }
 }
 

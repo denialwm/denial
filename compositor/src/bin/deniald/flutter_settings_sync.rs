@@ -1378,9 +1378,7 @@ pub(super) fn apply_resident_output_geometry(
     }
     swapchain.set_desktop_size(atlas.pixel_size);
     let animation_started = flutter.output_rotation_animation_active();
-    if !animation_started {
-        synchronize_resident_flutter_geometry_state(events, &atlas);
-    }
+    synchronize_resident_flutter_geometry_state(events, &atlas);
     events.output_control_dirty = true;
     *topology = staged_topology;
     events
@@ -1398,10 +1396,7 @@ pub(super) fn apply_resident_output_geometry(
     Ok(())
 }
 
-pub(super) fn synchronize_resident_flutter_geometry_state(
-    events: &mut RuntimeState,
-    atlas: &AtlasPlan,
-) {
+fn synchronize_resident_flutter_geometry_state(events: &mut RuntimeState, atlas: &AtlasPlan) {
     events
         .flutter_input
         .resize_preserving_state(atlas.pixel_size);

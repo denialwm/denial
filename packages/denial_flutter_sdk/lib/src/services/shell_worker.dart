@@ -4,6 +4,7 @@ import 'dart:isolate';
 import 'package:ffi/ffi.dart' as pkg_ffi;
 
 import 'background_worker.dart';
+import 'linux_devfreq_gpu.dart';
 
 /// Process-wide facade for work which must never execute on Flutter's UI
 /// isolate.
@@ -21,6 +22,11 @@ final class ShellWorker {
     debugName: 'denial-nvidia-worker',
   );
 
+  final BackgroundWorker _devfreqGpu = BackgroundWorker(
+    entrypoint: _devfreqGpuWorkerMain,
+    debugName: 'denial-devfreq-gpu-worker',
+  );
+
   /// Null once NVML is unavailable or reports no devices; it stays so.
   Future<List<NvidiaGpuSample>?> readNvidiaGpuSamples() {
     return _nvidia.invoke<List<NvidiaGpuSample>?>(
@@ -28,6 +34,39 @@ final class ShellWorker {
       decode: _decodeNvidiaGpuSamples,
     );
   }
+
+  /// A mobile SoC GPU's busy share and temperature. Its busy time comes from
+  /// a sweep of every process's DRM `fdinfo`, kept off the UI isolate. Null
+  /// without a devfreq GPU; it stays so.
+  Future<DevfreqGpuReading?> readDevfreqGpu() {
+    return _devfreqGpu.invoke<DevfreqGpuReading?>(
+      operation: _readDevfreqGpu,
+      decode: _decodeDevfreqGpuReading,
+    );
+  }
+}
+
+const int _readDevfreqGpu = 1;
+
+DevfreqGpuReading? _decodeDevfreqGpuReading(Object? response) {
+  if (response == null) return null;
+  if (response case [double usage, double? temperatureC]) {
+    return DevfreqGpuReading(usage: usage, temperatureC: temperatureC);
+  }
+  throw const FormatException('Invalid devfreq GPU worker response');
+}
+
+@pragma('vm:entry-point')
+void _devfreqGpuWorkerMain(List<SendPort> bootstrap) {
+  final sampler = DevfreqGpuSampler();
+  serveBackgroundWorker(bootstrap, (operation, _) {
+    if (operation != _readDevfreqGpu) {
+      throw UnsupportedError('Unknown devfreq GPU worker operation $operation');
+    }
+    final reading = sampler.read();
+    if (reading == null) return null;
+    return <Object?>[reading.usage, reading.temperatureC];
+  });
 }
 
 final class const NvidiaGpuSample({

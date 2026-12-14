@@ -4,6 +4,13 @@ import 'dart:io';
 import 'dart:isolate';
 import 'dart:math' as math;
 
+import 'package:denial_flutter_sdk/linux_telemetry.dart'
+    show
+        DrmGpuBusyMeter,
+        discoverGpuThermalZones,
+        findGpuDevfreqDir,
+        findMobileGpuBusyFile,
+        parseGpuBusyContent;
 import 'package:denial_flutter_sdk/workers.dart';
 
 /// Live telemetry snapshot shown in the mobile recents view.
@@ -314,8 +321,10 @@ final class RecentsStatsCollector {
 
   CpuCoreTicks? _prevAggregateCpu;
   Map<int, CpuCoreTicks> _prevCoreTicks = const <int, CpuCoreTicks>{};
-  Map<int, int>? _prevDrmClientNs;
-  int? _prevDrmTimestampUs;
+  late final DrmGpuBusyMeter _drmMeter = DrmGpuBusyMeter(
+    procRoot: procRoot,
+    clockMicroseconds: () => _clock().microsecondsSinceEpoch,
+  );
 
   RecentsStatsSample sample() {
     if (!_discovered) {
@@ -417,7 +426,7 @@ final class RecentsStatsCollector {
         usage = parseGpuBusyContent(text);
       }
     } else if (sources.useDrmFdinfo) {
-      usage = _readDrmFdinfoUsage();
+      usage = _drmMeter.sample();
     }
 
     int? freqHz;
@@ -453,78 +462,6 @@ final class RecentsStatsCollector {
     return (usage: usage, freqHz: freqHz, maxFreqHz: maxFreqHz);
   }
 
-  double? _readDrmFdinfoUsage() {
-    final nowUs = _clock().microsecondsSinceEpoch;
-    final currentClients = <int, int>{};
-
-    final procDir = Directory(procRoot);
-    List<FileSystemEntity> entries;
-    try {
-      entries = procDir.listSync(followLinks: false);
-    } on FileSystemException {
-      return null;
-    }
-
-    for (final entry in entries) {
-      final pidName = _basename(entry.path);
-      if (!_isAllDigits(pidName)) continue;
-      final fdDir = Directory('${entry.path}/fd');
-      List<FileSystemEntity> fds;
-      try {
-        fds = fdDir.listSync(followLinks: false);
-      } on FileSystemException {
-        continue;
-      }
-      for (final fd in fds) {
-        String target;
-        try {
-          target = Link(fd.path).targetSync();
-        } on FileSystemException {
-          continue;
-        }
-        if (!target.startsWith('/dev/dri/')) continue;
-        final fdName = _basename(fd.path);
-        final info = _readFileSync('${entry.path}/fdinfo/$fdName');
-        if (info == null) continue;
-        final parsed = parseDrmFdinfo(info);
-        if (parsed == null) continue;
-        final existing = currentClients[parsed.clientId];
-        if (existing == null || parsed.engineNs > existing) {
-          currentClients[parsed.clientId] = parsed.engineNs;
-        }
-      }
-    }
-
-    final prevClients = _prevDrmClientNs;
-    final prevUs = _prevDrmTimestampUs;
-    _prevDrmClientNs = currentClients;
-    _prevDrmTimestampUs = nowUs;
-
-    if (prevClients == null || prevUs == null || currentClients.isEmpty) {
-      return null;
-    }
-    final elapsedUs = nowUs - prevUs;
-    if (elapsedUs <= 0) {
-      return null;
-    }
-
-    var deltaNs = 0;
-    var matchedClients = 0;
-    for (final MapEntry(:key, :value) in currentClients.entries) {
-      final prev = prevClients[key];
-      if (prev == null) continue;
-      matchedClients++;
-      if (value > prev) {
-        deltaNs += value - prev;
-      }
-    }
-    if (matchedClients == 0) {
-      return null;
-    }
-    final elapsedNs = elapsedUs * 1000.0;
-    return (deltaNs / elapsedNs).clamp(0.0, 1.0);
-  }
-
   _GpuSources? _discoverGpuSources() {
     File? busyFile;
     File? curFreqFile;
@@ -534,16 +471,11 @@ final class RecentsStatsCollector {
     var freqUnitMultiplier = 1;
     int? maxFreqHz;
 
-    // 1. Check /sys/class/devfreq/* for mobile SoC GPUs (Adreno, Mali, etc.).
-    final devfreqDir = _findGpuDevfreqDir();
+    // 1. Mobile SoC GPUs (Adreno, Mali, etc.): devfreq for the clock, a busy
+    // file where the kernel has one (devfreq load, downstream KGSL).
+    final devfreqDir = findGpuDevfreqDir(sysRoot);
+    busyFile = findMobileGpuBusyFile(sysRoot, devfreqDir);
     if (devfreqDir != null) {
-      final loadCandidate = _firstExisting(<String>[
-        '$devfreqDir/load',
-        '$devfreqDir/utilization',
-      ]);
-      if (loadCandidate != null) {
-        busyFile = loadCandidate;
-      }
       final cur = File('$devfreqDir/cur_freq');
       if (cur.existsSync()) {
         curFreqFile = cur;
@@ -563,14 +495,8 @@ final class RecentsStatsCollector {
       }
     }
 
-    // 2. Check KGSL (downstream Adreno kernels).
+    // 2. KGSL clocks (downstream Adreno kernels).
     final kgslDir = '$sysRoot/class/kgsl/kgsl-3d0';
-    if (busyFile == null) {
-      final kgslBusy = File('$kgslDir/gpubusy');
-      if (kgslBusy.existsSync()) {
-        busyFile = kgslBusy;
-      }
-    }
     if (curFreqFile == null) {
       final kgslClk = _firstExisting(<String>[
         '$kgslDir/gpuclk',
@@ -647,26 +573,6 @@ final class RecentsStatsCollector {
     );
   }
 
-  String? _findGpuDevfreqDir() {
-    final entries = _sortedChildren(Directory('$sysRoot/class/devfreq'));
-    for (final entry in entries) {
-      final name = _basename(entry.path).toLowerCase();
-      if (_isGpuDevfreqName(name)) {
-        return entry.path;
-      }
-      try {
-        final driverLink = Link('${entry.path}/device/driver').targetSync();
-        final driver = _basename(driverLink).toLowerCase();
-        if (_gpuDriverNames.contains(driver)) {
-          return entry.path;
-        }
-      } on FileSystemException {
-        // Ignore entries without a driver symlink.
-      }
-    }
-    return null;
-  }
-
   List<File> _discoverCpuTempFiles() {
     final thermalFiles = <File>[];
     final fallbackThermal = <File>[];
@@ -701,20 +607,7 @@ final class RecentsStatsCollector {
   }
 
   List<File> _discoverGpuTempFiles(String? drmDeviceDir) {
-    final thermalFiles = <File>[];
-    for (final entry in _sortedChildren(Directory('$sysRoot/class/thermal'))) {
-      if (!_basename(entry.path).startsWith('thermal_zone')) continue;
-      final type = _readFileSync('${entry.path}/type')?.trim().toLowerCase();
-      if (type == null || type.isEmpty || type.contains('trip')) continue;
-      if (type.startsWith('gpu') ||
-          type.contains('gpu_thermal') ||
-          type.contains('gpu-thermal')) {
-        final tempFile = File('${entry.path}/temp');
-        if (tempFile.existsSync()) {
-          thermalFiles.add(tempFile);
-        }
-      }
-    }
+    final thermalFiles = discoverGpuThermalZones(sysRoot);
     if (thermalFiles.isNotEmpty) {
       return thermalFiles;
     }
@@ -982,40 +875,6 @@ CpuCoreTicks? _parseCpuLine(String content, int start, int end, int coreIndex) {
   return CpuCoreTicks(coreIndex: coreIndex, busy: total - idle, total: total);
 }
 
-/// Parses GPU busy percentage from `gpu_busy_percent` (`"42"`), KGSL `gpubusy`
-/// (`"12000 40000"`), or devfreq `load` (`"42@600000000"`).
-double? parseGpuBusyContent(String content) {
-  final trimmed = content.trim();
-  if (trimmed.isEmpty) return null;
-
-  // Devfreq load format: "42@600000000"
-  final atIndex = trimmed.indexOf('@');
-  if (atIndex > 0) {
-    final pct = double.tryParse(trimmed.substring(0, atIndex).trim());
-    if (pct != null && pct.isFinite) {
-      return (pct / 100.0).clamp(0.0, 1.0);
-    }
-  }
-
-  // KGSL gpubusy format: "<busy> <total>"
-  final parts = trimmed.split(_whitespacePattern);
-  if (parts.length == 2) {
-    final busy = int.tryParse(parts[0]);
-    final total = int.tryParse(parts[1]);
-    if (busy != null && total != null) {
-      if (total <= 0) return 0.0;
-      return (busy / total).clamp(0.0, 1.0);
-    }
-  }
-
-  // Plain integer/float percentage: "42"
-  final single = double.tryParse(trimmed);
-  if (single != null && single.isFinite) {
-    return (single / 100.0).clamp(0.0, 1.0);
-  }
-  return null;
-}
-
 /// Parses AMD `pp_dpm_sclk` table (`"0: 500Mhz\n1: 1200Mhz *\n2: 2400Mhz"`).
 ({int curHz, int maxHz})? parseDpmSclkFreq(String content) {
   int? curMhz;
@@ -1040,61 +899,6 @@ double? parseGpuBusyContent(String content) {
   return (curHz: curMhz * 1000000, maxHz: maxMhz * 1000000);
 }
 
-/// Parses `drm-client-id` and GPU engine busy time in nanoseconds from a
-/// Linux `/proc/<pid>/fdinfo/<fd>` file.
-({int clientId, int engineNs})? parseDrmFdinfo(String content) {
-  int? clientId;
-  var engineNs = 0;
-  var sawEngine = false;
-
-  var start = 0;
-  while (start < content.length) {
-    final newline = content.indexOf('\n', start);
-    final end = newline < 0 ? content.length : newline;
-    final line = content.substring(start, end);
-    start = newline < 0 ? content.length : newline + 1;
-
-    if (line.startsWith('drm-client-id:')) {
-      clientId = int.tryParse(line.substring(14).trim());
-    } else if (line.startsWith('drm-engine-')) {
-      final colon = line.indexOf(':');
-      if (colon < 0) continue;
-      final engine = line.substring(11, colon).trim().toLowerCase();
-      if (engine == 'gpu' ||
-          engine == 'render' ||
-          engine == '3d' ||
-          engine == 'gfx' ||
-          engine == 'fragment' ||
-          engine == 'rcs') {
-        final parsedNs = _parseDurationNs(line.substring(colon + 1).trim());
-        if (parsedNs != null) {
-          engineNs += parsedNs;
-          sawEngine = true;
-        }
-      }
-    }
-  }
-
-  if (clientId == null || !sawEngine) {
-    return null;
-  }
-  return (clientId: clientId, engineNs: engineNs);
-}
-
-int? _parseDurationNs(String value) {
-  final parts = value.split(_whitespacePattern);
-  if (parts.isEmpty) return null;
-  final amount = int.tryParse(parts[0]);
-  if (amount == null || amount < 0) return null;
-  if (parts.length < 2) return amount;
-  return switch (parts[1].toLowerCase()) {
-    'ns' => amount,
-    'us' => amount * 1000,
-    'ms' => amount * 1000000,
-    _ => amount,
-  };
-}
-
 /// Parses Linux thermal sysfs temperatures.
 ///
 /// Thermal zones and hwmon report millidegrees Celsius; battery power supplies
@@ -1117,27 +921,6 @@ double? parseTemperatureC(String content, {bool decidegrees = false}) {
   }
   return tempC;
 }
-
-bool _isGpuDevfreqName(String name) =>
-    name.contains('gpu') ||
-    name.contains('mali') ||
-    name.contains('panfrost') ||
-    name.contains('panthor') ||
-    name.contains('adreno') ||
-    name.contains('kgsl') ||
-    name.contains('g3d') ||
-    name.contains('pvr');
-
-const Set<String> _gpuDriverNames = <String>{
-  'adreno',
-  'msm',
-  'panfrost',
-  'panthor',
-  'mali',
-  'lima',
-  'etnaviv',
-  'powervr',
-};
 
 const Set<String> _cpuHwmonNames = <String>{
   'coretemp',
@@ -1220,15 +1003,6 @@ List<FileSystemEntity> _sortedChildren(Directory directory) {
 String _basename(String path) {
   final slash = path.lastIndexOf('/');
   return slash < 0 ? path : path.substring(slash + 1);
-}
-
-bool _isAllDigits(String text) {
-  if (text.isEmpty) return false;
-  for (var i = 0; i < text.length; i++) {
-    final c = text.codeUnitAt(i);
-    if (c < 0x30 || c > 0x39) return false;
-  }
-  return true;
 }
 
 final RegExp _cardNamePattern = RegExp(r'^card\d+$');

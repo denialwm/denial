@@ -635,3 +635,44 @@ fn cancelling_a_virtual_modifier_hold_does_not_invoke_its_tap_action() {
         ShortcutDisposition::Consume
     );
 }
+
+#[test]
+fn monitor_focus_actions_are_unbound_and_survive_an_app_holding_shortcuts() {
+    for (name, action, forward) in [
+        ("focusNextMonitor", ShortcutAction::FocusNextMonitor, true),
+        (
+            "focusPreviousMonitor",
+            ShortcutAction::FocusPreviousMonitor,
+            false,
+        ),
+    ] {
+        let decoded: ShortcutAction = serde_json::from_str(&format!("\"{name}\"")).unwrap();
+        assert_eq!(decoded, action);
+        assert_eq!(
+            serde_json::to_string(&action).unwrap(),
+            format!("\"{name}\"")
+        );
+        assert!(ShortcutAction::ALL.contains(&action));
+        let target = ShortcutTarget::DenialAction { action };
+        let mut file = default_shortcut_file();
+        assert!(
+            !file
+                .shortcuts
+                .iter()
+                .any(|binding| binding.target == target)
+        );
+        file.shortcuts.push(ShortcutBinding {
+            shortcut: "Super+F12".into(),
+            target,
+        });
+        let mut engine = ShortcutEngine::from_file(&file).unwrap();
+        engine.observe(KEY_LEFT_META, true);
+        let disposition = engine.observe(KEY_F12, true);
+        assert_eq!(
+            disposition,
+            ShortcutDisposition::RequestFocusMonitor { forward }
+        );
+        assert!(disposition.survives_shortcuts_inhibit());
+        assert!(!disposition.repeats_with_timer());
+    }
+}

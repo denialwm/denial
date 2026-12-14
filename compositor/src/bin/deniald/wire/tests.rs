@@ -1915,6 +1915,8 @@ fn reset_width_shortcut_schema_decodes_and_encodes_without_changing_height_id() 
     assert_eq!(fb::ShortcutActionKind::ResetWindowHeight.0, 58);
     assert_eq!(fb::ShortcutActionKind::ResetWindowWidth.0, 59);
     assert_eq!(fb::ShortcutActionKind::CyclePresetWindowWidth.0, 60);
+    assert_eq!(fb::ShortcutActionKind::FocusNextMonitor.0, 61);
+    assert_eq!(fb::ShortcutActionKind::FocusPreviousMonitor.0, 62);
     let mut bridge = bridge();
     let mut builder = FlatBufferBuilder::new();
     let text = builder.create_string("Super+R");

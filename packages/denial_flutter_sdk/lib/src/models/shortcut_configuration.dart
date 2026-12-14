@@ -35,6 +35,8 @@ enum DenialShortcutAction {
   focusRight,
   focusUp,
   focusDown,
+  focusNextMonitor,
+  focusPreviousMonitor,
   swapLeft,
   swapRight,
   swapUp,

@@ -471,6 +471,8 @@ pub enum Block {
     Output = 1,
     /// Denial's screenshot waits for its frame.
     Screenshot = 2,
+    /// An output rotation draws its layers over every composed frame.
+    Rotation = 4,
 }
 
 /// While any `reason` is `blocked`, every frame is composed.

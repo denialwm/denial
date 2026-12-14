@@ -51,17 +51,6 @@ intr 12345 0 0
       expect(parsed.cores[1].total, 200);
     });
 
-    test(
-      'parseGpuBusyContent handles sysfs percent, kgsl, and devfreq load',
-      () {
-        expect(parseGpuBusyContent('42\n'), closeTo(0.42, 1e-6));
-        expect(parseGpuBusyContent('25000 100000\n'), closeTo(0.25, 1e-6));
-        expect(parseGpuBusyContent('0 0\n'), 0.0);
-        expect(parseGpuBusyContent('68@645000000\n'), closeTo(0.68, 1e-6));
-        expect(parseGpuBusyContent('bad'), isNull);
-      },
-    );
-
     test('parseDpmSclkFreq reads active and max clocks', () {
       const content = '''
 0: 500Mhz
@@ -72,21 +61,6 @@ intr 12345 0 0
       expect(parsed, isNotNull);
       expect(parsed!.curHz, 1200000000);
       expect(parsed.maxHz, 2400000000);
-    });
-
-    test('parseDrmFdinfo reads client id and engine duration', () {
-      const content = '''
-pos:	0
-flags:	02000002
-drm-driver:	msm
-drm-client-id:	284
-drm-engine-gpu:	125000000 ns
-drm-cycles-gpu:	900000
-''';
-      final parsed = parseDrmFdinfo(content);
-      expect(parsed, isNotNull);
-      expect(parsed!.clientId, 284);
-      expect(parsed.engineNs, 125000000);
     });
 
     test('parseTemperatureC handles millidegrees and battery decidegrees', () {

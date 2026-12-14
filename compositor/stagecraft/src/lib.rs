@@ -91,10 +91,14 @@ mod device;
 mod material;
 #[path = "memory_ledger.rs"]
 mod memory_ledger;
+#[path = "pipeline_store.rs"]
+mod pipeline_store;
 #[path = "plane_candidates.rs"]
 pub mod plane_candidates;
 #[path = "record.rs"]
 mod record;
+#[path = "rotation.rs"]
+mod rotation;
 #[path = "shell_queue.rs"]
 mod shell_queue;
 #[path = "slice_pool.rs"]
@@ -126,6 +130,7 @@ use device::{
 };
 use material::Frost;
 pub use record::Placement;
+pub use rotation::RotationLayer;
 use record::{ClipRecord, ClipSpan, Draw, FrostPlan, Glass};
 pub use shell_queue::instance_proc as shell_instance_proc;
 use slice_pool::SlicePool;
@@ -1553,6 +1558,9 @@ pub struct SceneComposer {
     /// allocator work, never while holding it the other way round.
     slice_pool: SlicePool,
     state: Mutex<State>,
+    /// Outputs that turn (rotation.rs). Taken after `state` when both are
+    /// held.
+    rotations: Mutex<rotation::Rotations>,
 }
 
 impl SceneComposer {
@@ -1606,6 +1614,7 @@ impl SceneComposer {
                 redraw_catch_up: redraw_catch_up(),
                 ..State::default()
             }),
+            rotations: Mutex::default(),
         })
     }
 
@@ -6769,6 +6778,11 @@ trait DirectQuad: Copy {
     fn opaque_rect(&self) -> Option<[f32; 4]> {
         None
     }
+    /// What a render pass's clear can stand for (`Shape::is_clear_fill`):
+    /// the rectangle it fills and whether it is opaque.
+    fn clear_fill(&self) -> Option<([f32; 4], bool)> {
+        None
+    }
 }
 
 impl DirectQuad for record::Shape {
@@ -6787,6 +6801,16 @@ impl DirectQuad for record::Shape {
     }
     fn opaque_rect(&self) -> Option<[f32; 4]> {
         (self.is_flat_solid_rect() && self.effective_alpha() >= 1.0 - 1e-4).then_some(self.rect)
+    }
+    fn clear_fill(&self) -> Option<([f32; 4], bool)> {
+        let [ql, qt, qr, qb] = self.quad;
+        let [rl, rt, rr, rb] = self.rect;
+        self.is_clear_fill().then(|| {
+            (
+                [ql.max(rl), qt.max(rt), qr.min(rr), qb.min(rb)],
+                self.effective_alpha() >= 1.0 - 1e-4,
+            )
+        })
     }
 }
 
@@ -6818,6 +6842,7 @@ fn cull_direct_step<T: DirectQuad>(
     mut above_below: Option<&mut Vec<[i32; 4]>>,
     reads: &[[i32; 4]],
     cull_off_target: bool,
+    leading: bool,
     runs: &mut Vec<(u32, u32)>,
     split: &mut RectSplitScratch,
     mut emit: impl FnMut(u32, u32),
@@ -6832,6 +6857,19 @@ fn cull_direct_step<T: DirectQuad>(
     let target = [0, 0, size.0 as i32, size.1 as i32];
     let axis_aligned = is_axis_aligned(output_from_scene);
     let m = output_from_scene.0;
+    // The fills the pass's clear will stand for (`fold_leading_clear`) stay
+    // whole: cut around covers above, they no longer fill the target and
+    // are drawn instead.
+    let whole = if leading && axis_aligned {
+        leading_clear_run(&items[..], first, count, |rect| {
+            record::pixels_contain(
+                scene_rect_inner_cover(output_from_scene, rect, target),
+                target,
+            )
+        })
+    } else {
+        0..0
+    };
     let mut shown = 0u32;
     runs.clear();
     let mut end = first + count;
@@ -6855,6 +6893,7 @@ fn cull_direct_step<T: DirectQuad>(
         }
         shown += 1;
         if axis_aligned
+            && !whole.contains(&index)
             && item.can_split()
             && splittable_pieces_with_scratch(
                 bf,
@@ -6912,6 +6951,124 @@ fn cull_direct_step<T: DirectQuad>(
                 emit(r_first, r_count);
             }
         }
+    }
+}
+
+/// The fills from `first` that a pass's clear will stand for when this is
+/// its first step, `fills` saying which rectangles fill the target. An
+/// opaque fill over the whole target hides everything below it, which
+/// culling then leaves out: the clear starts at the last one, or at the
+/// first draw without one, and takes the fills right above.
+fn leading_clear_run<T: DirectQuad>(
+    items: &[T],
+    first: u32,
+    count: u32,
+    fills: impl Fn([f32; 4]) -> bool,
+) -> std::ops::Range<u32> {
+    let full = |item: &T| item.clear_fill().filter(|&(rect, _)| fills(rect));
+    let range = first..first + count;
+    let start = range
+        .clone()
+        .rev()
+        .find(|&index| full(&items[index as usize]).is_some_and(|(_, opaque)| opaque))
+        .unwrap_or(first);
+    let mut end = start;
+    for index in start..range.end {
+        let item = &items[index as usize];
+        if item.quad() != [0.0; 4] && full(item).is_none() {
+            break;
+        }
+        end = index + 1;
+    }
+    start..end
+}
+
+#[cfg(test)]
+mod leading_clear_tests {
+    use super::*;
+
+    const SIZE: (u32, u32) = (1024, 512);
+    const TARGET: [f32; 4] = [0.0, 0.0, 1024.0, 512.0];
+
+    fn fill(rect: [f32; 4], alpha: f32) -> record::Shape {
+        record::Shape {
+            quad: rect,
+            rect,
+            color: [0.1, 0.2, 0.3, alpha],
+            params0: [0.0, 0.0, 0.0, 1.0],
+            flags: [record::SHAPE_KIND_RRECT, 0, 0, 0],
+            ..Default::default()
+        }
+    }
+
+    /// Culls `shapes` as one step under a cover in the target's middle;
+    /// returns how many fills were cut around it.
+    fn cut_around_a_cover(shapes: &mut Vec<record::Shape>, leading: bool) -> u32 {
+        let mut above = vec![[256, 128, 768, 384]];
+        let (mut culled, mut split) = (0, 0);
+        let count = shapes.len() as u32;
+        cull_direct_step(
+            shapes,
+            &mut culled,
+            &mut split,
+            &Matrix3::IDENTITY,
+            0,
+            count,
+            SIZE,
+            &mut above,
+            None,
+            &[],
+            false,
+            leading,
+            &mut Vec::new(),
+            &mut RectSplitScratch::default(),
+            |_, _| {},
+        );
+        split
+    }
+
+    /// The frame's first fill over the whole target, with a translucent
+    /// one over it, folds into the pass's clear: cut around a cover above,
+    /// it would be drawn instead. Behind an earlier step it is cut.
+    #[test]
+    fn a_leading_fill_stays_whole_for_the_clear() {
+        let fills = || vec![fill(TARGET, 1.0), fill(TARGET, 0.5)];
+        let mut shapes = fills();
+        assert_eq!(cut_around_a_cover(&mut shapes, true), 0);
+        assert_eq!(shapes, fills());
+        let mut shapes = fills();
+        assert_eq!(cut_around_a_cover(&mut shapes, false), 2);
+        assert!(shapes.len() > 2);
+    }
+
+    /// The clear starts at the last opaque fill over the whole target (all
+    /// below it is culled) and takes the fills right above; without one,
+    /// the fills from the first draw.
+    #[test]
+    fn the_clear_starts_at_the_last_opaque_fill() {
+        let small = fill([8.0, 8.0, 32.0, 32.0], 1.0);
+        let mut hidden = small;
+        hidden.quad = [0.0; 4];
+        let shapes = [
+            small,
+            fill(TARGET, 1.0),
+            small,
+            fill(TARGET, 1.0),
+            hidden,
+            fill(TARGET, 0.5),
+            small,
+            fill(TARGET, 0.5),
+        ];
+        let fills = |rect| {
+            record::pixels_contain(
+                scene_rect_inner_cover(&Matrix3::IDENTITY, rect, [0, 0, 1024, 512]),
+                [0, 0, 1024, 512],
+            )
+        };
+        assert_eq!(leading_clear_run(&shapes, 0, 8, fills), 3..6);
+        let translucent = [fill(TARGET, 0.5), fill(TARGET, 0.25), small];
+        assert_eq!(leading_clear_run(&translucent, 0, 3, fills), 0..2);
+        assert_eq!(leading_clear_run(&translucent, 2, 1, fills), 2..2);
     }
 }
 
@@ -7009,6 +7166,7 @@ fn cull_with_scratch(staged: &mut Staged, size: (u32, u32), scratch: &mut StageS
                 Some(above_below),
                 reads,
                 true,
+                steps.is_empty(),
                 runs,
                 split,
                 |r_first, r_count| {
@@ -7036,6 +7194,7 @@ fn cull_with_scratch(staged: &mut Staged, size: (u32, u32), scratch: &mut StageS
                 Some(above_below),
                 reads,
                 true,
+                false,
                 runs,
                 split,
                 |r_first, r_count| {
@@ -7282,6 +7441,7 @@ fn cull_after_frosts_with_scratch(
                 None,
                 &[],
                 false,
+                steps.is_empty(),
                 runs,
                 split,
                 |r_first, r_count| {
@@ -7308,6 +7468,7 @@ fn cull_after_frosts_with_scratch(
                 above,
                 None,
                 &[],
+                false,
                 false,
                 runs,
                 split,

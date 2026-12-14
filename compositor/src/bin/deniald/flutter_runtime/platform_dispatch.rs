@@ -353,6 +353,7 @@ impl FlutterRuntime {
         // No queued task may be run once host shutdown begins. Dropping the
         // permits also releases the producer-side bound before engine joins.
         self.scheduled_tasks.clear();
+        self.end_output_rotation();
         let Some(host) = self.host.take() else {
             return Ok(());
         };

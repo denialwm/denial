@@ -539,8 +539,9 @@ streams supply their responses.
 
 Public namespaces use explicit export lists. Import `service_backends.dart` for
 backend construction/injection contracts, `lifecycle.dart` for plugin-owned
-notifier guards and deferred event dispatch, and `workers.dart` for reusable
-background isolates. Raw native codecs and channel definitions live in
+notifier guards and deferred event dispatch, `workers.dart` for reusable
+background isolates and `linux_telemetry.dart` for the GPU sysfs readers they
+can run. Raw native codecs and channel definitions live in
 `wire.dart`; ordinary operations remain on `platform.dart`'s shared typed bridge.
 Implementation reducers, protocol parsers and test helpers are not plugin APIs.
 

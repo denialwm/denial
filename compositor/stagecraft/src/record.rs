@@ -19,6 +19,62 @@ pub(super) const KIND_SLICE: u32 = 0;
 pub(super) const KIND_TEXTURE: u32 = 1;
 pub(super) const KIND_WINDOW: u32 = 2;
 
+// The cases a compose or glass pipeline draws: `shaders/features.glsl`, bit
+// for bit. A batch's pipeline is specialized for the union of its draws'.
+/// Slices and client textures.
+pub(super) const FEATURE_SLICE: u32 = 0x1;
+/// Windows.
+pub(super) const FEATURE_WINDOW: u32 = 0x2;
+/// Clipped; by more than one clip; by a path; by a rounded rectangle.
+pub(super) const FEATURE_CLIP: u32 = 0x4;
+pub(super) const FEATURE_CLIPS: u32 = 0x8;
+pub(super) const FEATURE_PATH: u32 = 0x10;
+pub(super) const FEATURE_RRECT: u32 = 0x20;
+/// A colour grade or app look.
+pub(super) const FEATURE_GRADE: u32 = 0x40;
+/// A presentation's backing strip.
+pub(super) const FEATURE_STRIP: u32 = 0x80;
+/// A window frame around its content.
+pub(super) const FEATURE_FRAME: u32 = 0x100;
+/// Glass rather than plain frost; its dispersion; a colour transform that
+/// is not the identity; a blur turned off the target's axes; frozen glass's
+/// overlay; a window material's own bounds.
+pub(super) const FEATURE_GLASS: u32 = 0x200;
+pub(super) const FEATURE_DISPERSION: u32 = 0x400;
+pub(super) const FEATURE_COLOR: u32 = 0x800;
+pub(super) const FEATURE_SHAPED: u32 = 0x1000;
+pub(super) const FEATURE_OVERLAY: u32 = 0x2000;
+pub(super) const FEATURE_BOUNDS: u32 = 0x4000;
+/// Every case: the program as built, without specialization.
+pub(super) const FEATURES_ALL: u32 = u32::MAX;
+
+/// The clip cases of the `count` clips from `first` in the frame's `clips`.
+fn clip_features(clips: &[ClipRecord], first: u32, count: u32) -> u32 {
+    if count == 0 {
+        return 0;
+    }
+    let mut features = FEATURE_CLIP;
+    if count > 1 {
+        features |= FEATURE_CLIPS;
+    }
+    let first = first as usize;
+    match clips.get(first..first + count as usize) {
+        Some(run) => {
+            for clip in run {
+                if clip.path[3] != 0 {
+                    features |= FEATURE_PATH;
+                }
+                if clip.radii_top != [0.0; 4] || clip.radii_bottom != [0.0; 4] {
+                    features |= FEATURE_RRECT;
+                }
+            }
+            features
+        }
+        // A run past the frame's clips: assume every kind.
+        None => features | FEATURE_PATH | FEATURE_RRECT,
+    }
+}
+
 /// Exact ray-crossing point-in-polygon test matching `clip_coverage.glsl`'s
 /// `pathCoverage` (half-open vertical span, nonzero or even-odd fill rule).
 fn point_in_path(edges: &[[f32; 4]], even_odd: bool, px: f32, py: f32) -> bool {
@@ -1079,6 +1135,28 @@ impl Draw {
     /// What the draw shows: `KIND_SLICE`, `KIND_TEXTURE` or `KIND_WINDOW`.
     pub(super) fn kind(&self) -> u32 {
         self.flags[0]
+    }
+
+    /// The cases of `shaders/features.glsl` this draw needs (`FEATURE_*`),
+    /// with `clips` the frame's clips. Each bit stands for a condition the
+    /// compose programs test, so a pipeline without it draws this the same.
+    pub(super) fn features(&self, clips: &[ClipRecord]) -> u32 {
+        let mut features = clip_features(clips, self.clip_first, self.flags[1]);
+        features |= if self.flags[0] == KIND_WINDOW {
+            FEATURE_WINDOW
+        } else {
+            FEATURE_SLICE
+        };
+        if self.params[3] != 0.0 {
+            features |= FEATURE_GRADE;
+        }
+        if self.strip[2] > self.strip[0] {
+            features |= FEATURE_STRIP;
+        }
+        if self.window != self.content {
+            features |= FEATURE_FRAME;
+        }
+        features
     }
 
     /// True when this draw is an unclipped, ungraded slice or texture without
@@ -2415,6 +2493,28 @@ pub(super) struct GlassFlatPass {
 
 const _: () = assert!(std::mem::size_of::<GlassFlatPass>() == 96);
 
+/// Push constants for `glass.frag` (128 bytes, the push range every driver
+/// has): the record, then the fields the program reads most. Read from the
+/// record, Turnip loads them all in the preamble, and on an Adreno 610 that
+/// load alone held glass at half its waves.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(super) struct GlassPass {
+    record: u32,
+    thickness: f32,
+    bevel_width_scale: f32,
+    opacity: f32,
+    frost: [f32; 4],
+    frost_limits: [f32; 4],
+    to_material0: [f32; 4],
+    radii: [f32; 4],
+    interior: [f32; 4],
+    normal_transform: [f32; 4],
+    half_size_light: [f32; 4],
+}
+
+const _: () = assert!(std::mem::size_of::<GlassPass>() == 128);
+
 /// Push constants for `window_glass_flat.vert` / `window_glass_flat.frag` (120 bytes).
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -2435,6 +2535,23 @@ pub(super) struct WindowGlassFlatPass {
 const _: () = assert!(std::mem::size_of::<WindowGlassFlatPass>() == 120);
 
 impl Glass {
+    /// Push constants for `glass.frag` drawing this material, record `record`.
+    pub(super) fn pass(&self, record: u32) -> GlassPass {
+        GlassPass {
+            record,
+            thickness: self.thickness,
+            bevel_width_scale: self.bevel_width_scale,
+            opacity: self.opacity,
+            frost: self.frost,
+            frost_limits: self.frost_limits,
+            to_material0: self.to_material0,
+            radii: self.radii,
+            interior: self.interior,
+            normal_transform: self.normal_transform,
+            half_size_light: self.half_size_light,
+        }
+    }
+
     /// Push constants for `glass_flat.frag` (zero SSBO traffic in fragment).
     pub(super) fn flat_pass(&self) -> GlassFlatPass {
         let is_glass = self.mode == MODE_GLASS;
@@ -2864,6 +2981,37 @@ impl Glass {
 
     /// True when this material is an unclipped, unshaped plain blur eligible
     /// for a single `GlassFlat` draw.
+    /// The cases of `shaders/features.glsl` this material needs drawn on
+    /// its own (`FEATURE_*`), with `clips` the frame's clips.
+    pub(super) fn features(&self, clips: &[ClipRecord]) -> u32 {
+        clip_features(clips, self.clip_first, self.clip_count) | self.shading_features()
+    }
+
+    /// `features` but the clips: behind a window, the window's clips cut
+    /// the material.
+    pub(super) fn shading_features(&self) -> u32 {
+        let mut features = 0;
+        if self.mode == MODE_GLASS {
+            features |= FEATURE_GLASS;
+        }
+        if self.dispersion > 0.0 {
+            features |= FEATURE_DISPERSION;
+        }
+        if self.color_identity == 0 {
+            features |= FEATURE_COLOR;
+        }
+        if self.shaped_blur != 0 {
+            features |= FEATURE_SHAPED;
+        }
+        if self.overlay != [0.0; 4] || self.material_opacity != 1.0 {
+            features |= FEATURE_OVERLAY;
+        }
+        if self.has_material_bounds != 0 {
+            features |= FEATURE_BOUNDS;
+        }
+        features
+    }
+
     pub(super) fn is_anchor(&self) -> bool {
         self.mode == MODE_ANCHOR
     }
@@ -4007,6 +4155,16 @@ impl Shape {
 
     /// True when this shape is an unclipped, zero-radii, solid filled rectangle
     /// (not stroked, not gradient-filled, not blurred, not a path).
+    /// A flat solid rectangle a render pass's clear can stand for where it
+    /// covers the pass: unclipped, unrounded, unblurred, no gradient
+    /// (`fold_leading_clear`).
+    pub(super) fn is_clear_fill(&self) -> bool {
+        self.flags == [SHAPE_KIND_RRECT, 0, 0, 0]
+            && self.params0[0] <= 0.0
+            && self.radii_top == [0.0; 4]
+            && self.radii_bottom == [0.0; 4]
+    }
+
     pub(super) fn is_flat_solid_rect(&self) -> bool {
         self.flags[0] == SHAPE_KIND_RRECT
             && self.flags[1] == 0
@@ -4258,6 +4416,58 @@ impl TexQuad {
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
+
+    #[test]
+    fn features_name_the_cases_a_draw_and_a_material_need() {
+        let ndc = ndc_from_target(256, 128);
+        let whole = [0.0, 0.0, 256.0, 128.0];
+        let blit = SliceBlit {
+            source: whole,
+            destination: whole,
+        };
+        let mut draw = slice_blit(&blit, (256, 128), false, &ndc);
+        assert_eq!(draw.features(&[]), FEATURE_SLICE);
+        let clip = |radius: f32| Clip {
+            scene_to_clip: Matrix3::IDENTITY,
+            rect: Rect {
+                left: 4.0,
+                top: 4.0,
+                right: 200.0,
+                bottom: 100.0,
+            },
+            radii: [[radius; 2]; 4],
+            path: None,
+        };
+        let mut clips = Vec::new();
+        let square = intern_clips(&[clip(0.0)], ClipSpan::default(), &mut clips);
+        let both = intern_clips(&[clip(0.0), clip(8.0)], square, &mut clips);
+        inside_material(&mut draw, square, 1.0, &Matrix3::IDENTITY);
+        assert_eq!(draw.features(&clips), FEATURE_SLICE | FEATURE_CLIP);
+        inside_material(&mut draw, both, 1.0, &Matrix3::IDENTITY);
+        assert_eq!(
+            draw.features(&clips),
+            FEATURE_SLICE | FEATURE_CLIP | FEATURE_CLIPS | FEATURE_RRECT
+        );
+        // A run the frame does not hold: every clip kind.
+        assert_eq!(
+            draw.features(&[]),
+            FEATURE_SLICE | FEATURE_CLIP | FEATURE_CLIPS | FEATURE_PATH | FEATURE_RRECT
+        );
+        let material = glass_material([10.0, 10.0, 100.0, 60.0], [[6.0; 2]; 4]);
+        let glass = super::material(
+            &material,
+            &plain_local(),
+            ClipSpan::default(),
+            &Matrix3::IDENTITY,
+            (256, 128),
+        )
+        .expect("supported material")
+        .expect("visible material")
+        .glass;
+        assert_eq!(glass.features(&clips) & FEATURE_GLASS, FEATURE_GLASS);
+        assert_eq!(glass.features(&clips) & (FEATURE_CLIP | FEATURE_OVERLAY), 0);
+        assert_eq!(glass.shading_features(), glass.features(&clips));
+    }
 
     #[test]
     fn consecutive_equal_clips_share_one_run() {

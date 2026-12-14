@@ -27,8 +27,18 @@ use std::{
 
 use super::material::{self, Frost};
 use super::memory_ledger::{self, MemoryLedger};
-use super::record::{ClipRecord, ColorGrade, Draw, FrostPlan, Glass, GradStop, Shape, TexQuad};
+use super::pipeline_store::{
+    Builder as PipelineBuilder, Entry as PipelineEntry, PipelineKey, PipelineStore,
+};
+use super::record::{
+    ClipRecord, ColorGrade, Draw, FEATURES_ALL, FrostPlan, Glass, GradStop, Shape, TexQuad,
+};
 use super::shell_queue;
+
+#[path = "rotation_pass.rs"]
+mod rotation_pass;
+pub use rotation_pass::LayerMap;
+pub(crate) use rotation_pass::{RotationDraw, RotationPass};
 
 type Result<T> = std::result::Result<T, String>;
 
@@ -40,7 +50,7 @@ pub(super) fn device_lost() -> bool {
     DEVICE_LOST.load(std::sync::atomic::Ordering::Acquire)
 }
 
-fn vk_error(stage: &str, error: vk::Result) -> String {
+pub(super) fn vk_error(stage: &str, error: vk::Result) -> String {
     if error == vk::Result::ERROR_DEVICE_LOST {
         DEVICE_LOST.store(true, std::sync::atomic::Ordering::Release);
     }
@@ -97,6 +107,13 @@ macro_rules! define_programs {
         impl Program {
             const COUNT: usize = 0 $(+ { let _ = Self::$variant; 1 })*;
             pub(super) const ALL: [Self; Self::COUNT] = [$(Self::$variant,)*];
+
+            /// The program's name, as the saved pipeline list writes it.
+            pub(super) fn name(self) -> &'static str {
+                match self {
+                    $(Self::$variant => stringify!($variant),)*
+                }
+            }
 
             fn spec(self) -> ProgramSpec {
                 match self {
@@ -193,7 +210,64 @@ define_programs! {
 }
 
 impl Program {
-    fn is_bindless(self) -> bool {
+    pub(super) fn topology(self) -> vk::PrimitiveTopology {
+        self.spec().topology
+    }
+
+    /// The fragment program's SPIR-V. Tests only.
+    #[cfg(test)]
+    pub(super) fn fragment_spirv(self) -> &'static [u8] {
+        self.spec().frag_spv
+    }
+
+    /// Blends over the target rather than replacing it.
+    pub(super) fn blends(self) -> bool {
+        self.spec().blend
+    }
+
+    /// The `record::FEATURE_*` bits the program's fragment shader tests
+    /// (`shaders/features.glsl`); 0 for a program that is not specialized.
+    /// A pipeline's feature set keeps only these, so sets that compile to
+    /// the same code share one pipeline. Each bit must be here when the
+    /// program reads it: `feature_masks_match_the_shaders` checks.
+    pub(super) fn feature_mask(self) -> u32 {
+        use super::record::*;
+        const CLIPS: u32 = FEATURE_CLIP | FEATURE_CLIPS | FEATURE_PATH | FEATURE_RRECT;
+        const GLASS: u32 = FEATURE_GLASS | FEATURE_DISPERSION | FEATURE_COLOR;
+        match self {
+            Self::Compose | Self::ComposeSingle | Self::ComposeLayered => {
+                FEATURE_SLICE
+                    | FEATURE_WINDOW
+                    | CLIPS
+                    | FEATURE_GRADE
+                    | FEATURE_STRIP
+                    | FEATURE_FRAME
+            }
+            Self::Glass => CLIPS | GLASS | FEATURE_SHAPED | FEATURE_OVERLAY,
+            Self::WindowGlass | Self::WindowGlassOpaque => {
+                CLIPS | FEATURE_GRADE | FEATURE_STRIP | FEATURE_FRAME | GLASS | FEATURE_BOUNDS
+            }
+            // A window drawn from its layers has no backing strip.
+            Self::WindowGlassLayered => {
+                CLIPS | FEATURE_GRADE | FEATURE_FRAME | GLASS | FEATURE_BOUNDS
+            }
+            _ => 0,
+        }
+    }
+
+    /// The feature set of a pipeline of this program for draws that need
+    /// `features`: `FEATURES_ALL` when nothing can be left out.
+    pub(super) fn feature_set(self, features: u32) -> u32 {
+        let mask = self.feature_mask();
+        let set = features & mask;
+        if mask == 0 || set == mask {
+            super::record::FEATURES_ALL
+        } else {
+            set
+        }
+    }
+
+    pub(super) fn is_bindless(self) -> bool {
         matches!(
             self,
             Self::SliceSimpleBatchBindless
@@ -239,7 +313,8 @@ fn shaders_spv_hash() -> u64 {
     h
 }
 
-fn pipeline_cache_path(properties: &vk::PhysicalDeviceProperties) -> Option<std::path::PathBuf> {
+/// Where the composer keeps what it learns about a GPU across restarts.
+fn cache_dir() -> Option<std::path::PathBuf> {
     let base = std::env::var_os("XDG_CACHE_HOME")
         .filter(|v| !v.is_empty())
         .map(std::path::PathBuf::from)
@@ -248,6 +323,21 @@ fn pipeline_cache_path(properties: &vk::PhysicalDeviceProperties) -> Option<std:
                 .filter(|v| !v.is_empty())
                 .map(|home| std::path::PathBuf::from(home).join(".cache"))
         })?;
+    Some(base.join("denial"))
+}
+
+/// The pipelines this GPU drew with (`pipeline_store`): kept across driver
+/// and shader updates, which start a new pipeline cache, so the next start
+/// rebuilds them ahead of need.
+fn pipeline_list_path(properties: &vk::PhysicalDeviceProperties) -> Option<std::path::PathBuf> {
+    let filename = format!(
+        "stagecraft-pipelines-{:04x}-{:04x}.txt",
+        properties.vendor_id, properties.device_id,
+    );
+    Some(cache_dir()?.join(filename))
+}
+
+fn pipeline_cache_path(properties: &vk::PhysicalDeviceProperties) -> Option<std::path::PathBuf> {
     let filename = format!(
         "stagecraft-pipeline-cache-{:04x}-{:04x}-{:08x}-{:016x}.bin",
         properties.vendor_id,
@@ -255,10 +345,11 @@ fn pipeline_cache_path(properties: &vk::PhysicalDeviceProperties) -> Option<std:
         properties.driver_version,
         shaders_spv_hash(),
     );
-    Some(base.join("denial").join(filename))
+    Some(cache_dir()?.join(filename))
 }
 
-fn save_pipeline_cache(path: &std::path::Path, data: &[u8]) {
+/// Replaces the file at `path` with `data` at once, or leaves it.
+pub(super) fn write_cache_file(path: &std::path::Path, data: &[u8]) {
     static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
     let Some(parent) = path.parent() else {
         return;
@@ -968,11 +1059,11 @@ pub(super) struct GpuInner {
     pipeline_cache: vk::PipelineCache,
     /// On-disk location for persisting `pipeline_cache` across restarts.
     pipeline_cache_path: Option<std::path::PathBuf>,
-    /// Set whenever a graphics or compute pipeline was compiled in this session.
+    /// Set whenever a compute pipeline was compiled in this session (the
+    /// graphics pipelines' store keeps its own).
     pipeline_cache_dirty: AtomicBool,
-    /// By program, target format and pipeline layout (the shared one, or a
-    /// YCbCr conversion's).
-    pipelines: Mutex<HashMap<(Program, vk::Format, vk::PipelineLayout), vk::Pipeline>>,
+    /// Graphics pipelines, and the thread that compiles specialized ones.
+    pipelines: PipelineStore,
     /// The device samples YCbCr images through conversions.
     ycbcr_conversion: bool,
     /// Conversions made so far, kept for the device's life.
@@ -1002,17 +1093,20 @@ impl Drop for GpuInner {
         // so all work using these objects completed or was abandoned with
         // the device idle (Frame::drop waits).
         unsafe {
+            // Before anything it compiles with goes.
+            self.pipelines.stop();
+            self.pipelines.save_list();
             {
                 let _queue = shell_queue::lock();
                 let _ = self.device.device_wait_idle();
             }
             if self.pipeline_cache != vk::PipelineCache::null()
-                && self.pipeline_cache_dirty.load(Ordering::Acquire)
+                && (self.pipeline_cache_dirty.load(Ordering::Acquire) || self.pipelines.compiled())
                 && let Some(path) = self.pipeline_cache_path.as_deref()
                 && let Ok(data) = self.device.get_pipeline_cache_data(self.pipeline_cache)
                 && !data.is_empty()
             {
-                save_pipeline_cache(path, &data);
+                write_cache_file(path, &data);
             }
             for slot in lock(&self.transfer_pool).drain(..) {
                 self.device.destroy_semaphore(slot.wait, None);
@@ -1028,7 +1122,7 @@ impl Drop for GpuInner {
             // Its blocks go before the device; every image holding one of
             // its allocations is gone with its Arc to this owner.
             drop(lock(&self.allocator).take());
-            for (_, pipeline) in lock(&self.pipelines).drain() {
+            for pipeline in self.pipelines.drain() {
                 self.device.destroy_pipeline(pipeline, None);
             }
             let compute_pipeline = std::mem::replace(
@@ -1439,7 +1533,7 @@ impl Gpu {
             pipeline_cache: vk::PipelineCache::null(),
             pipeline_cache_path: pipeline_cache_path(&properties),
             pipeline_cache_dirty: AtomicBool::new(false),
-            pipelines: Mutex::new(HashMap::new()),
+            pipelines: PipelineStore::new(),
             ycbcr_conversion,
             ycbcr: Mutex::new(Vec::new()),
             modifiers: Mutex::new(HashMap::new()),
@@ -1451,6 +1545,29 @@ impl Gpu {
         // From here on, Drop destroys whatever was created (null handles are
         // ignored by vkDestroy*).
         inner.create_objects(upload_queue_init)?;
+        {
+            let builder = PipelineBuilder {
+                device: inner.device.clone(),
+                cache: inner.pipeline_cache,
+                modules: inner.modules,
+            };
+            let instance = &inner.vulkan.instance;
+            // A saved pipeline's format must still be one this GPU draws to.
+            let usable = |entry: PipelineEntry| {
+                let mut needs = vk::FormatFeatureFlags::COLOR_ATTACHMENT;
+                if entry.program.blends() {
+                    needs |= vk::FormatFeatureFlags::COLOR_ATTACHMENT_BLEND;
+                }
+                // SAFETY: a core format on the instance's own physical device.
+                unsafe { instance.get_physical_device_format_properties(physical, entry.format) }
+                    .optimal_tiling_features
+                    .contains(needs)
+            };
+            let layouts = [inner.layout, inner.bindless_layout];
+            inner
+                .pipelines
+                .start(builder, layouts, pipeline_list_path(&properties), usable);
+        }
         // Slices use dedicated allocations, so shared blocks hold only small
         // private images (frost tiles, placeholders, SHM uploads): start at
         // 4 MiB and double up to 32 MiB when needed.
@@ -1489,6 +1606,12 @@ impl Gpu {
     #[cfg(test)]
     pub(super) fn has_async_upload_queue(&self) -> bool {
         self.0.upload_queue.is_some()
+    }
+
+    /// The device's graphics pipelines. Tests only.
+    #[cfg(test)]
+    pub(super) fn pipelines(&self) -> &PipelineStore {
+        &self.0.pipelines
     }
 
     /// Blocks until the shared queue is idle. Failure paths only.
@@ -1868,12 +1991,44 @@ impl GpuInner {
     }
 
     pub(super) fn pipeline(&self, program: Program, format: vk::Format) -> Result<vk::Pipeline> {
-        let layout = if program.is_bindless() {
+        self.pipelines.get(PipelineKey {
+            program,
+            format,
+            layout: self.program_layout(program),
+            features: FEATURES_ALL,
+        })
+    }
+
+    /// The pipeline of `program` specialized for draws that need
+    /// `features` (`record::Draw::features`), when it is built. None means
+    /// draw with the unspecialized pipeline, which draws them the same: the
+    /// set compiles on the compile thread meanwhile, or nothing can be left
+    /// out of the program.
+    pub(super) fn specialized(
+        &self,
+        program: Program,
+        format: vk::Format,
+        features: u32,
+    ) -> Option<vk::Pipeline> {
+        let features = program.feature_set(features);
+        if features == FEATURES_ALL {
+            return None;
+        }
+        self.pipelines.ready(PipelineKey {
+            program,
+            format,
+            layout: self.program_layout(program),
+            features,
+        })
+    }
+
+    /// The layout `program`'s pipelines take when they sample no YCbCr image.
+    fn program_layout(&self, program: Program) -> vk::PipelineLayout {
+        if program.is_bindless() {
             self.bindless_layout
         } else {
             self.layout
-        };
-        self.pipeline_in(program, format, layout)
+        }
     }
 
     /// Lazily created compute pipeline for the single-dispatch fused frost
@@ -1923,71 +2078,12 @@ impl GpuInner {
         format: vk::Format,
         layout: vk::PipelineLayout,
     ) -> Result<vk::Pipeline> {
-        let mut pipelines = lock(&self.pipelines);
-        if let Some(pipeline) = pipelines.get(&(program, format, layout)) {
-            return Ok(*pipeline);
-        }
-        let (vertex, fragment) = self.modules[program as usize];
-        let stages = [
-            vk::PipelineShaderStageCreateInfo::default()
-                .stage(vk::ShaderStageFlags::VERTEX)
-                .module(vertex)
-                .name(c"main"),
-            vk::PipelineShaderStageCreateInfo::default()
-                .stage(vk::ShaderStageFlags::FRAGMENT)
-                .module(fragment)
-                .name(c"main"),
-        ];
-        let vertex_input = vk::PipelineVertexInputStateCreateInfo::default();
-        // Quads are 4-vertex strips; the frost passes draw one fullscreen triangle.
-        let spec = program.spec();
-        let assembly =
-            vk::PipelineInputAssemblyStateCreateInfo::default().topology(spec.topology);
-        let viewport = vk::PipelineViewportStateCreateInfo::default()
-            .viewport_count(1)
-            .scissor_count(1);
-        let raster = vk::PipelineRasterizationStateCreateInfo::default()
-            .polygon_mode(vk::PolygonMode::FILL)
-            .cull_mode(vk::CullModeFlags::NONE)
-            .line_width(1.0);
-        let multisample = vk::PipelineMultisampleStateCreateInfo::default()
-            .rasterization_samples(vk::SampleCountFlags::TYPE_1);
-        // Premultiplied source over; frost passes and opaque glass paths replace.
-        let blend = [vk::PipelineColorBlendAttachmentState::default()
-            .blend_enable(spec.blend)
-            .src_color_blend_factor(vk::BlendFactor::ONE)
-            .dst_color_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
-            .color_blend_op(vk::BlendOp::ADD)
-            .src_alpha_blend_factor(vk::BlendFactor::ONE)
-            .dst_alpha_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
-            .alpha_blend_op(vk::BlendOp::ADD)
-            .color_write_mask(vk::ColorComponentFlags::RGBA)];
-        let blend = vk::PipelineColorBlendStateCreateInfo::default().attachments(&blend);
-        let dynamic = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
-        let dynamic = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic);
-        let formats = [format];
-        let mut rendering =
-            vk::PipelineRenderingCreateInfo::default().color_attachment_formats(&formats);
-        let create = vk::GraphicsPipelineCreateInfo::default()
-            .stages(&stages)
-            .vertex_input_state(&vertex_input)
-            .input_assembly_state(&assembly)
-            .viewport_state(&viewport)
-            .rasterization_state(&raster)
-            .multisample_state(&multisample)
-            .color_blend_state(&blend)
-            .dynamic_state(&dynamic)
-            .layout(layout)
-            .push_next(&mut rendering);
-        // SAFETY: valid create info; the pipeline is stored and destroyed in Drop.
-        let pipeline = unsafe {
-            self.device
-                .create_graphics_pipelines(self.pipeline_cache, &[create], None)
-        }
-        .map_err(|(_, e)| vk_error("pipeline", e))?[0];
-        self.pipeline_cache_dirty.store(true, Ordering::Release);
-        pipelines.insert((program, format, layout), pipeline);
-        Ok(pipeline)
+        self.pipelines.get(PipelineKey {
+            program,
+            format,
+            layout,
+            features: FEATURES_ALL,
+        })
     }
 
     /// The conversion of `key`, made on first use.
@@ -3322,12 +3418,20 @@ pub(super) struct Repair<'a> {
     pub(super) rects: &'a [[i32; 4]],
 }
 
+/// Specialized pipelines a submission remembers; past these it asks the
+/// device each time.
+const SUBMISSION_SETS: usize = 16;
+
 /// Lazily resolved pipelines for one target format, cached on the stack for
 /// the duration of a single submission.
 struct FormatPipelines<'a> {
     gpu: &'a GpuInner,
     format: vk::Format,
     cache: [vk::Pipeline; Program::ALL.len()],
+    /// Program, feature set and what draws them in this submission: the
+    /// specialized pipeline, or the unspecialized one while it compiles.
+    sets: [(Program, u32, vk::Pipeline); SUBMISSION_SETS],
+    set_count: usize,
 }
 
 impl<'a> FormatPipelines<'a> {
@@ -3336,7 +3440,35 @@ impl<'a> FormatPipelines<'a> {
             gpu,
             format,
             cache: [vk::Pipeline::null(); Program::ALL.len()],
+            sets: [(Program::Compose, 0, vk::Pipeline::null()); SUBMISSION_SETS],
+            set_count: 0,
         }
+    }
+
+    /// `program` for draws that need `features`: its specialized pipeline
+    /// when built, else the unspecialized one. Never waits for a
+    /// specialized compile.
+    fn get_for(&mut self, program: Program, features: u32) -> Result<vk::Pipeline> {
+        let features = program.feature_set(features);
+        if features == FEATURES_ALL {
+            return self.get(program);
+        }
+        let known = &self.sets[..self.set_count];
+        if let Some(&(_, _, pipeline)) = known
+            .iter()
+            .find(|&&(p, f, _)| p == program && f == features)
+        {
+            return Ok(pipeline);
+        }
+        let pipeline = match self.gpu.specialized(program, self.format, features) {
+            Some(pipeline) => pipeline,
+            None => self.get(program)?,
+        };
+        if self.set_count < SUBMISSION_SETS {
+            self.sets[self.set_count] = (program, features, pipeline);
+            self.set_count += 1;
+        }
+        Ok(pipeline)
     }
 
     fn get(&mut self, program: Program) -> Result<vk::Pipeline> {
@@ -6249,11 +6381,7 @@ impl<'a> PassRecorder<'a> {
                 folded_end = idx + 1;
                 continue;
             }
-            if s.flags != [super::record::SHAPE_KIND_RRECT, 0, 0, 0]
-                || s.params0[0] > 0.0
-                || s.radii_top != [0.0; 4]
-                || s.radii_bottom != [0.0; 4]
-            {
+            if !s.is_clear_fill() {
                 break;
             }
             let ql = s.quad[0].max(s.rect[0]);
@@ -6770,23 +6898,34 @@ impl<'a> PassRecorder<'a> {
     }
 
     unsafe fn use_program(&mut self, program: Program) -> Result<()> {
-        let layout = if program.is_bindless() {
-            self.gpu.bindless_layout
-        } else {
-            self.gpu.layout
-        };
-        let wanted = self.pipelines.get(program)?;
+        // SAFETY: upheld by caller.
+        unsafe { self.use_program_with(program, FEATURES_ALL) }
+    }
+
+    /// `use_program` for draws that need no more than `features`
+    /// (`record::FEATURE_*`): the pipeline specialized for them once built.
+    unsafe fn use_program_with(&mut self, program: Program, features: u32) -> Result<()> {
+        let layout = self.gpu.program_layout(program);
+        let wanted = self.pipelines.get_for(program, features)?;
         // SAFETY: upheld by caller.
         unsafe { self.use_pipeline(wanted, layout) };
         Ok(())
     }
 
-    unsafe fn use_program_for(&mut self, program: Program, image: &Image) -> Result<()> {
+    /// `use_program_with` sampling `image` at binding 0. A YCbCr image's
+    /// pipelines are not specialized: they are rare, and their layout is
+    /// its conversion's.
+    unsafe fn use_program_for(
+        &mut self,
+        program: Program,
+        image: &Image,
+        features: u32,
+    ) -> Result<()> {
         let layout = self.gpu.layout_for(image);
         let wanted = if image.ycbcr.is_some() {
             self.gpu.pipeline_for(program, self.into.format, image)?
         } else {
-            self.pipelines.get(program)?
+            self.pipelines.get_for(program, features)?
         };
         // SAFETY: upheld by caller.
         unsafe { self.use_pipeline(wanted, layout) };
@@ -6881,8 +7020,8 @@ impl<'a> PassRecorder<'a> {
                 }
             }
             if !glass_rects.is_empty() {
-                self.push(&record);
-                self.use_program(Program::Glass)?;
+                self.push(&g.pass(record));
+                self.use_program_with(Program::Glass, g.features(scene.clips))?;
                 for &r in glass_rects.as_slice() {
                     self.set_scissor(r);
                     d.cmd_draw(command, 4, 1, 0, record);
@@ -6901,10 +7040,15 @@ impl<'a> PassRecorder<'a> {
         let scene = self.scene;
         let first = batch.first.max(self.from);
         let count = batch.first + batch.count - first;
+        // The cases the batch's draws need: the compose pipelines are
+        // specialized for them.
+        let features = (first..first + count).fold(0, |features, i| {
+            features | scene.draws[i as usize].features(scene.clips)
+        });
         // SAFETY: recording inside an active render pass; handles are retained.
         unsafe {
             if batch.layers.is_some() {
-                self.use_program(Program::ComposeLayered)?;
+                self.use_program_with(Program::ComposeLayered, features)?;
                 self.ensure_bound_image(batch, true);
                 for draw_index in first..first + count {
                     self.push(&draw_index);
@@ -6922,7 +7066,7 @@ impl<'a> PassRecorder<'a> {
                     let d0 = &scene.draws[first as usize];
                     match batch.image.ycbcr {
                         Some(_) => {
-                            self.use_program_for(Program::ComposeSingle, &batch.image)?;
+                            self.use_program_for(Program::ComposeSingle, &batch.image, features)?;
                             self.push(&first);
                         }
                         None if d0.is_simple_slice() => {
@@ -6962,7 +7106,10 @@ impl<'a> PassRecorder<'a> {
                                         for strip in subtract_rect_strips(outer, inner) {
                                             if !pushed {
                                                 self.push(&first);
-                                                self.use_program(Program::ComposeSingle)?;
+                                                self.use_program_with(
+                                                    Program::ComposeSingle,
+                                                    features,
+                                                )?;
                                                 pushed = true;
                                             }
                                             self.set_scissor(strip);
@@ -6976,12 +7123,12 @@ impl<'a> PassRecorder<'a> {
                                     return Ok(());
                                 }
                             }
-                            self.use_program(Program::ComposeSingle)?;
+                            self.use_program_with(Program::ComposeSingle, features)?;
                             self.push(&first);
                         }
                     }
                 } else if batch.image.ycbcr.is_some() {
-                    self.use_program_for(Program::Compose, &batch.image)?;
+                    self.use_program_for(Program::Compose, &batch.image, features)?;
                 } else if (first..first + count)
                     .all(|i| scene.draws[i as usize].is_simple_slice())
                 {
@@ -6996,7 +7143,7 @@ impl<'a> PassRecorder<'a> {
                         Program::SliceSimpleBatch
                     })?;
                 } else {
-                    self.use_program(Program::Compose)?;
+                    self.use_program_with(Program::Compose, features)?;
                 }
                 self.ensure_bound_image(batch, need_look);
             }
@@ -7330,6 +7477,9 @@ impl<'a> PassRecorder<'a> {
         let size = self.size;
         let d_win = &scene.draws[window.draw as usize];
         let glass = &scene.glasses[material.record as usize];
+        // The cases the window and its material need; the window's clips
+        // cut both.
+        let features = d_win.features(scene.clips) | glass.shading_features();
         let opaque_covers =
             if self.from == 0 && window.layers.is_none() && window.image.ycbcr.is_none() {
                 d_win.window_glass_opaque_covers(glass, window.opaque_surface, size)
@@ -7369,9 +7519,9 @@ impl<'a> PassRecorder<'a> {
             if window.layers.is_some() || window.image.ycbcr.is_some() {
                 self.push(&win_push);
                 if window.layers.is_some() {
-                    self.use_program(Program::WindowGlassLayered)?;
+                    self.use_program_with(Program::WindowGlassLayered, features)?;
                 } else {
-                    self.use_program_for(Program::WindowGlass, &window.image)?;
+                    self.use_program_for(Program::WindowGlass, &window.image, features)?;
                 }
                 for &mat_area in vis_areas {
                     self.set_scissor(mat_area);
@@ -7412,7 +7562,7 @@ impl<'a> PassRecorder<'a> {
                                     self.push(&win_push);
                                     pushed_strip = true;
                                 }
-                                self.use_program(wg_program(strip))?;
+                                self.use_program_with(wg_program(strip), features)?;
                                 self.set_scissor(strip);
                                 d.cmd_draw(command, 4, 1, 0, window.draw);
                             }
@@ -7420,7 +7570,7 @@ impl<'a> PassRecorder<'a> {
                         }
                     }
                     self.push(&win_push);
-                    self.use_program(wg_program(outer))?;
+                    self.use_program_with(wg_program(outer), features)?;
                     self.set_scissor(outer);
                     d.cmd_draw(command, 4, 1, 0, window.draw);
                 }

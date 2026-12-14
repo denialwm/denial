@@ -678,7 +678,9 @@ enum ShortcutActionKind {
   ResizeShrinkHeight(57),
   ResetWindowHeight(58),
   ResetWindowWidth(59),
-  CyclePresetWindowWidth(60);
+  CyclePresetWindowWidth(60),
+  FocusNextMonitor(61),
+  FocusPreviousMonitor(62);
 
   final int value;
   const ShortcutActionKind(this.value);
@@ -746,6 +748,8 @@ enum ShortcutActionKind {
       case 58: return ShortcutActionKind.ResetWindowHeight;
       case 59: return ShortcutActionKind.ResetWindowWidth;
       case 60: return ShortcutActionKind.CyclePresetWindowWidth;
+      case 61: return ShortcutActionKind.FocusNextMonitor;
+      case 62: return ShortcutActionKind.FocusPreviousMonitor;
       default: throw StateError('Invalid value $value for bit flag enum');
     }
   }
@@ -754,7 +758,7 @@ enum ShortcutActionKind {
       value == null ? null : ShortcutActionKind.fromValue(value);
 
   static const int minValue = 0;
-  static const int maxValue = 60;
+  static const int maxValue = 62;
   static const fb.Reader<ShortcutActionKind> reader = _ShortcutActionKindReader();
 }
 

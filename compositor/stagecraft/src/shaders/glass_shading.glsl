@@ -2,19 +2,26 @@
 // window_glass.frag. The surface, refraction and lighting model is
 // Impeller's glass.frag (Denial's fork), adapted from liquid_glass_renderer,
 // Copyright 2025 Tim Lehmann for whynotmake.it, used under the MIT License.
-// The including shader declares `frost_texture` and includes glass.glsl.
+// The including shader includes features.glsl, declares `frost_texture` and
+// includes glass.glsl.
 
 // The material this fragment draws: set first in main.
 uint glass_index;
 // The surface's antialiased coverage where glass() last evaluated it.
 mediump float glass_coverage = 0.0;
 #define GLASS glasses[glass_index]
+// Where the record's most read fields come from: glass.frag pushes them
+// (frost, frost_limits, to_material0, radii, interior, normal_transform,
+// half_size_light, thickness, bevel_width_scale), the record otherwise.
+#ifndef GLASS_PUSHED
+#define GLASS_PUSHED GLASS
+#endif
 
 mediump vec4 sampleFrost(vec2 target) {
-  const vec2 uv = (target - GLASS.frost.xy) * GLASS.frost.zw;
+  const vec2 uv = (target - GLASS_PUSHED.frost.xy) * GLASS_PUSHED.frost.zw;
   // One level: no derivatives, so it may run in non-uniform control flow.
-  const mediump vec4 s =
-      textureLod(frost_texture, clamp(uv, GLASS.frost_limits.xy, GLASS.frost_limits.zw), 0.0);
+  const mediump vec4 s = textureLod(
+      frost_texture, clamp(uv, GLASS_PUSHED.frost_limits.xy, GLASS_PUSHED.frost_limits.zw), 0.0);
   return vec4(s.rgb * GLASS.frost_scale, s.a);
 }
 
@@ -23,7 +30,7 @@ mediump vec4 sampleFrost(vec2 target) {
 // Flat-interior color transform (tint -> saturation -> brightness) applied
 // directly to premultiplied frost pixels without dividing by alpha.
 mediump vec4 shadeInterior(mediump vec4 green) {
-  if (GLASS.color_identity != 0u) {
+  if (UNLESS_FEATURE(FEATURE_COLOR, GLASS.color_identity != 0u)) {
     return green;
   }
   return applyGlassColor(green, GLASS.color_r, GLASS.color_g, GLASS.color_b);
@@ -33,7 +40,7 @@ mediump vec4 shadeInterior(mediump vec4 green) {
 // coordinates).
 vec2 materialPosition(vec2 target) {
   const vec3 p = vec3(target, 1.0);
-  return vec2(dot(GLASS.to_material0.xyz, p), dot(GLASS.to_material1.xyz, p));
+  return vec2(dot(GLASS_PUSHED.to_material0.xyz, p), dot(GLASS.to_material1.xyz, p));
 }
 
 // Signed distance to the material's rectangle in its own frame, physical
@@ -46,9 +53,9 @@ float boundsDistance(vec2 target) {
 
 float cornerRadius(vec2 centered) {
   if (centered.y < 0.0) {
-    return centered.x < 0.0 ? GLASS.radii.x : GLASS.radii.y;
+    return centered.x < 0.0 ? GLASS_PUSHED.radii.x : GLASS_PUSHED.radii.y;
   }
-  return centered.x < 0.0 ? GLASS.radii.w : GLASS.radii.z;
+  return centered.x < 0.0 ? GLASS_PUSHED.radii.w : GLASS_PUSHED.radii.z;
 }
 
 // Signed distance to the rounded surface, its outward normal, and how far
@@ -64,7 +71,7 @@ void roundedBoxField(vec2 position, vec2 half_size, out float signed_distance,
   outward_normal = vec2(0.0);
   normal_confidence = 0.0;
   // Below the bevel the surface is flat.
-  if (signed_distance <= -max(GLASS.thickness * GLASS.bevel_width_scale, 0.0001)) {
+  if (signed_distance <= -max(GLASS_PUSHED.thickness * GLASS_PUSHED.bevel_width_scale, 0.0001)) {
     return;
   }
   const vec2 side = vec2(centered.x < 0.0 ? -1.0 : 1.0,
@@ -129,7 +136,7 @@ mediump vec3 rimLight(mediump vec3 normal, float signed_distance, float thicknes
       GLASS.light_intensity < 0.01 || GLASS.edge_strength < 0.01) {
     return vec3(0.0);
   }
-  const mediump vec2 light = GLASS.half_size_light.zw;
+  const mediump vec2 light = GLASS_PUSHED.half_size_light.zw;
   const mediump float influence = max(0.0, dot(normal.xy, light)) +
                                   max(0.0, dot(normal.xy, -light)) *
                                       GLASS.opposite_light_strength;
@@ -152,13 +159,13 @@ mediump vec3 tinted(mediump vec3 color) {
 // The glass surface at target pixel `target`.
 mediump vec4 glass(vec2 target) {
   const vec2 pos = materialPosition(target);
-  const vec2 half_size = GLASS.half_size_light.xy;
+  const vec2 half_size = GLASS_PUSHED.half_size_light.xy;
   const vec2 abs_c = abs(pos - half_size);
   // Flat interior: away from the bevel and antialiased edge there is no
   // refraction or rim light, so the whole material reduces to one frost
   // sample and the precomputed affine color transform.
-  if (all(lessThanEqual(abs_c, GLASS.interior.xy)) &&
-      (abs_c.x <= GLASS.interior.z || abs_c.y <= GLASS.interior.w)) {
+  if (all(lessThanEqual(abs_c, GLASS_PUSHED.interior.xy)) &&
+      (abs_c.x <= GLASS_PUSHED.interior.z || abs_c.y <= GLASS_PUSHED.interior.w)) {
     glass_coverage = 1.0;
     return shadeInterior(sampleFrost(target));
   }
@@ -169,25 +176,26 @@ mediump vec4 glass(vec2 target) {
                   normal_confidence);
   // The field's gradient in target pixels, where refraction and light act.
   if (dot(outward_normal, outward_normal) > 0.0) {
-    outward_normal = normalize(GLASS.normal_transform.xy * outward_normal.x +
-                               GLASS.normal_transform.zw * outward_normal.y);
+    outward_normal = normalize(GLASS_PUSHED.normal_transform.xy * outward_normal.x +
+                               GLASS_PUSHED.normal_transform.zw * outward_normal.y);
   }
   const mediump float coverage = 1.0 - smoothstep(-2.0, 0.0, signed_distance);
   glass_coverage = coverage;
   if (coverage < 0.01) {
     return vec4(0.0);
   }
-  const float thickness = max(GLASS.thickness, 0.0001);
-  const float bevel = thickness * GLASS.bevel_width_scale;
+  const float thickness = max(GLASS_PUSHED.thickness, 0.0001);
+  const float bevel = thickness * GLASS_PUSHED.bevel_width_scale;
   if (signed_distance <= -bevel) {
     return shadeInterior(sampleFrost(target)) * coverage;
   }
   const mediump float slope = clamp((bevel + signed_distance) / bevel, 0.0, 1.0) *
                               normal_confidence;
-  const mediump vec3 normal = normalize(vec3(outward_normal * (slope / GLASS.bevel_width_scale),
-                                             sqrt(max(0.0, 1.0 - slope * slope))));
+  const mediump vec3 normal =
+      normalize(vec3(outward_normal * (slope / GLASS_PUSHED.bevel_width_scale),
+                     sqrt(max(0.0, 1.0 - slope * slope))));
   const mediump float height =
-      glassHeight(signed_distance / GLASS.bevel_width_scale, thickness);
+      glassHeight(signed_distance / GLASS_PUSHED.bevel_width_scale, thickness);
   // Closed-form refract(vec3(0, 0, -1), normal, eta) avoids general dot/vec3 overhead.
   const mediump float eta = 1.0 / max(GLASS.refractive_index, 1.0);
   const mediump float k = 1.0 - eta * eta * max(0.0, 1.0 - normal.z * normal.z);
@@ -199,7 +207,8 @@ mediump vec4 glass(vec2 target) {
                             GLASS.refraction_depth_scale;
   const mediump vec4 green = sampleFrost(target + displacement);
   mediump vec3 rgb = straightRgb(green);
-  if (GLASS.dispersion > 0.0001 && any(notEqual(displacement, vec2(0.0)))) {
+  if (WHEN_FEATURE(FEATURE_DISPERSION, GLASS.dispersion > 0.0001) &&
+      any(notEqual(displacement, vec2(0.0)))) {
     const float chroma = GLASS.dispersion * 0.5;
     const mediump float min_alpha = 0.0001;
     const mediump vec4 red_s = sampleFrost(target + displacement * (1.0 + chroma));

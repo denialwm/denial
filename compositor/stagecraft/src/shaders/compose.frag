@@ -2,6 +2,7 @@
 #extension GL_GOOGLE_include_directive : require
 precision highp float;
 precision highp int;
+#include "features.glsl"
 #ifdef SINGLE_DRAW
 #include "draw.glsl"
 #else
@@ -42,12 +43,12 @@ void main() {
   const vec4 params = WIN_PARAMS;
 #ifdef SINGLE_DRAW
   const float clip =
-      flags.y > 0u
-          ? clipsCoverage(DRAW.clip_first, flags.y, v_scene.xy / v_scene.z)
+      WHEN_FEATURE(FEATURE_CLIP, flags.y > 0u)
+          ? clipRunCoverage(DRAW.clip_first, flags.y, v_scene.xy / v_scene.z)
           : 1.0;
 #else
   const float clip =
-      flags.y > 0u
+      WHEN_FEATURE(FEATURE_CLIP, flags.y > 0u)
           ? drawClipsCoverage(DRAW_CLIP_HEAD, v_clip_first, flags.y, v_scene.xy / v_scene.z)
           : 1.0;
 #endif
@@ -56,13 +57,16 @@ void main() {
   const vec4 limits = WIN_LIMITS;
   const vec2 uv = v_uv;
 #ifdef LAYERED
-  if (flags.x == kTexture) {
+  if (WHEN_FEATURE(FEATURE_SLICE, flags.x == kTexture)) {
     // A native window's layers drawn as one texture.
     frag_color = graded(layeredClient()) * params.y * clip;
     return;
   }
 #endif
-  if (flags.x == kSlice || flags.x == kTexture) {
+  // Without windows every draw is a slice or texture; without those,
+  // every draw is a window.
+  if (UNLESS_FEATURE(FEATURE_WINDOW,
+                     WHEN_FEATURE(FEATURE_SLICE, flags.x == kSlice || flags.x == kTexture))) {
     // A merged window's layer (flags.z) covers nothing where it reaches
     // past its buffer, as the GLES merge pass discards there.
     const bool past = flags.z != 0u &&
@@ -70,7 +74,7 @@ void main() {
     const mediump float alpha = past ? 0.0 : params.y * clip;
     // A texture beside its backing strip covers only its destination; the
     // strip takes its texel, the rest of the quad stays clear.
-    if (WIN_STRIP.z > WIN_STRIP.x && !inCoverage(uv)) {
+    if (WHEN_FEATURE(FEATURE_STRIP, WIN_STRIP.z > WIN_STRIP.x) && !inCoverage(uv)) {
       frag_color = inStrip(uv) ? stripColor() * alpha : vec4(0.0);
       return;
     }

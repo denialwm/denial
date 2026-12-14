@@ -1238,12 +1238,13 @@ test_compositor() {
         || die "dbus-run-session is required for isolated notification service tests"
     (
         cd -- "$COMPOSITOR_ROOT"
+        # deniald and its crates; the portal and the engine bindings run
+        # below, the vendored polling and the text predictor have their own,
+        # and the vendored drm has no tests of its own.
         DENIAL_NOTIFICATION_TEST_BUS=1 \
         DENIAL_FPRINT_TEST_BUS=1 \
         DENIAL_SESSION_LOCK_TEST_BUS=1 \
         CARGO_TARGET_DIR="$RUST_TARGET" \
-        # deniald and its crates; the portal and the engine bindings run
-        # below, the vendored polling and the text predictor have their own.
         dbus-run-session -- cargo test \
             --locked \
             --jobs "$BUILD_JOBS" \
@@ -1251,6 +1252,7 @@ test_compositor() {
             --exclude denial-portal \
             --exclude denial-flutter-engine \
             --exclude polling \
+            --exclude drm \
             --exclude denial-text-prediction \
             --lib \
             --bins \
@@ -1329,7 +1331,7 @@ PYSDK
             "$dart" analyze --fatal-infos
             if [[ "$package" == packages/denial_flutter_sdk ]]; then
                 # Core SDK persistence and lifecycle tests need no development engine.
-                "$dart" test test/glass_configuration_test.dart test/surface_events_test.dart test/settings_document_test.dart test/bridge_transport_test.dart test/system_bar_outputs_test.dart test/input_deck_settings_test.dart test/mpris_playback_protocol_test.dart
+                "$dart" test test/glass_configuration_test.dart test/surface_events_test.dart test/settings_document_test.dart test/bridge_transport_test.dart test/system_bar_outputs_test.dart test/input_deck_settings_test.dart test/mpris_playback_protocol_test.dart test/power_profile_test.dart
             fi
             if [[ "$package" == plugins/denial_pets ]]; then
                 # The perching rule is plain Dart.

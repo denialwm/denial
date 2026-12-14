@@ -18,8 +18,14 @@
 //! (684 MHz on a Xiaomi 17, 922 MHz on a RedMagic 11 Pro). The system grants
 //! the write to Denial alone, so no one else's minimum is lost; Denial also
 //! withdraws any minimum when it starts, such as one an earlier Denial left
-//! raised when it exited. Thermal limits still apply: devfreq never raises
-//! the minimum above the current maximum.
+//! raised when it exited.
+//!
+//! Denial raises no floor while something caps the GPU below its highest
+//! operating point: a power-saver profile, a thermal limit. devfreq clamps a
+//! minimum to the current maximum, so the floor would pin the GPU at its cap
+//! for the whole interaction, the opposite of what the cap is for. The cap
+//! is read when an interaction starts: devfreq announces no change to
+//! `max_freq`, and one read per interaction is cheaper than watching it.
 //!
 //! Only a GPU devfreq device whose `min_freq` Denial may write is used. The
 //! system grants that permission with a udev rule (the phone image does for
@@ -40,8 +46,23 @@ const GPU_DRIVERS: &[&str] = &["adreno", "panfrost", "panthor"];
 pub(super) struct GpuFloor {
     device: PathBuf,
     min_freq: File,
+    /// `None` when it cannot be read; the floor then ignores caps.
+    max_freq: Option<File>,
     boost: u64,
-    raised: bool,
+    state: State,
+    /// Whether the last interaction found the GPU capped, to log changes only.
+    capped: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum State {
+    /// No minimum from Denial.
+    Withdrawn,
+    /// The minimum is the boost until the interaction ends.
+    Raised,
+    /// This interaction raises nothing: the minimum already was at least the
+    /// boost, or the GPU is capped.
+    Declined,
 }
 
 impl GpuFloor {
@@ -80,11 +101,14 @@ impl GpuFloor {
             else {
                 continue;
             };
+            let max_freq = File::open(device.join("max_freq")).ok();
             let floor = Self {
                 device,
                 min_freq,
+                max_freq,
                 boost,
-                raised: false,
+                state: State::Withdrawn,
+                capped: false,
             };
             floor.withdraw();
             tracing::info!(
@@ -99,26 +123,47 @@ impl GpuFloor {
     }
 
     /// Raises the minimum frequency for an interaction. A minimum that is
-    /// already at least the boost is left alone.
+    /// already at least the boost, or a GPU capped below the boost, is left
+    /// alone until [`Self::lower`] ends the interaction.
     pub(super) fn raise(&mut self) {
-        if self.raised {
+        if self.state != State::Withdrawn {
             return;
         }
         let Some(current) = self.current() else {
             return;
         };
         if current >= self.boost {
+            self.state = State::Declined;
+            return;
+        }
+        let cap = self.max_freq.as_ref().and_then(read_hz);
+        let capped = cap.is_some_and(|cap| cap < self.boost);
+        if capped != self.capped {
+            self.capped = capped;
+            if capped {
+                tracing::info!(
+                    maximum_hz = cap,
+                    boost_hz = self.boost,
+                    "GPU interaction floor paused: the GPU is capped below its highest operating point"
+                );
+            } else {
+                tracing::info!("GPU interaction floor resumed: the GPU cap is lifted");
+            }
+        }
+        if capped {
+            self.state = State::Declined;
             return;
         }
         match self.write(self.boost) {
-            Ok(()) => self.raised = true,
+            Ok(()) => self.state = State::Raised,
             Err(error) => tracing::debug!(%error, "could not raise the GPU interaction floor"),
         }
     }
 
-    /// Withdraws the minimum that [`Self::raise`] set.
+    /// Ends the interaction, withdrawing the minimum that [`Self::raise`]
+    /// set.
     pub(super) fn lower(&mut self) {
-        if std::mem::take(&mut self.raised) {
+        if std::mem::replace(&mut self.state, State::Withdrawn) == State::Raised {
             self.withdraw();
         }
     }
@@ -131,13 +176,7 @@ impl GpuFloor {
     }
 
     fn current(&self) -> Option<u64> {
-        let mut buffer = [0u8; 32];
-        let length = self.min_freq.read_at(&mut buffer, 0).ok()?;
-        std::str::from_utf8(&buffer[..length])
-            .ok()?
-            .trim()
-            .parse()
-            .ok()
+        read_hz(&self.min_freq)
     }
 
     fn write(&self, hz: u64) -> io::Result<()> {
@@ -157,6 +196,17 @@ impl Drop for GpuFloor {
     }
 }
 
+/// Reads a devfreq frequency attribute from the start, without reopening it.
+fn read_hz(file: &File) -> Option<u64> {
+    let mut buffer = [0u8; 32];
+    let length = file.read_at(&mut buffer, 0).ok()?;
+    std::str::from_utf8(&buffer[..length])
+        .ok()?
+        .trim()
+        .parse()
+        .ok()
+}
+
 fn highest_frequency(list: &str) -> Option<u64> {
     list.split_whitespace()
         .filter_map(|value| value.parse::<u64>().ok())
@@ -172,5 +222,60 @@ mod tests {
         let list = "259000000 355000000 600000000 900000000 1150000000 975000000\n";
         assert_eq!(highest_frequency(list), Some(1_150_000_000));
         assert_eq!(highest_frequency(" \n"), None);
+    }
+
+    /// A floor over plain files standing in for devfreq's `min_freq` and
+    /// `max_freq`.
+    fn floor(name: &str, min_hz: u64, max_hz: u64) -> (GpuFloor, PathBuf) {
+        let device =
+            std::env::temp_dir().join(format!("denial-gpu-floor-{name}-{}", std::process::id()));
+        fs::create_dir_all(&device).unwrap();
+        fs::write(device.join("min_freq"), format!("{min_hz:<10}\n")).unwrap();
+        fs::write(device.join("max_freq"), format!("{max_hz}\n")).unwrap();
+        let min_freq = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(device.join("min_freq"))
+            .unwrap();
+        let max_freq = File::open(device.join("max_freq")).ok();
+        let floor = GpuFloor {
+            device: device.clone(),
+            min_freq,
+            max_freq,
+            boost: 1_200_000_000,
+            state: State::Withdrawn,
+            capped: false,
+        };
+        (floor, device)
+    }
+
+    #[test]
+    fn raises_an_uncapped_gpu_to_its_highest_operating_point() {
+        let (mut floor, device) = floor("uncapped", 160_000_000, 1_200_000_000);
+        floor.raise();
+        assert!(floor.state == State::Raised);
+        assert_eq!(floor.current(), Some(1_200_000_000));
+        floor.lower();
+        assert!(floor.state == State::Withdrawn);
+        drop(floor);
+        fs::remove_dir_all(device).unwrap();
+    }
+
+    #[test]
+    fn leaves_a_capped_gpu_alone_for_the_whole_interaction() {
+        let (mut floor, device) = floor("capped", 160_000_000, 646_000_000);
+        floor.raise();
+        assert!(floor.state == State::Declined);
+        assert_eq!(floor.current(), Some(160_000_000));
+        // The cap lifts mid-interaction: the next interaction raises.
+        fs::write(device.join("max_freq"), "1200000000\n").unwrap();
+        floor.raise();
+        assert_eq!(floor.current(), Some(160_000_000));
+        floor.lower();
+        floor.raise();
+        assert!(floor.state == State::Raised);
+        assert_eq!(floor.current(), Some(1_200_000_000));
+        drop(floor);
+        fs::remove_dir_all(device).unwrap();
     }
 }

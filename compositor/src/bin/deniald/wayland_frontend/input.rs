@@ -3312,6 +3312,9 @@ fn execute_shortcut_disposition_at(
                 }
             }
         }
+        ShortcutDisposition::RequestFocusMonitor { forward } => {
+            focus_adjacent_monitor(state, forward)
+        }
         ShortcutDisposition::RequestSwap(direction) => {
             super::window_management::swap_toplevel_in_direction(state, direction);
             true
@@ -3498,6 +3501,64 @@ fn publish_active_keyboard_layout(state: &mut RuntimeState, active: usize) {
         layout_name = name,
         "switched keyboard layout"
     );
+}
+
+/// Moves the pointer to the middle of the next (or previous) monitor and the
+/// keyboard focus with it: to the window the pointer lands on, else to the
+/// topmost window of that monitor. A client holding the pointer, such as a
+/// game with it locked or confined, lets go first, as with `releasePointer`:
+/// its lock comes back with the next click on it.
+fn focus_adjacent_monitor(state: &mut RuntimeState, forward: bool) -> bool {
+    let Some((output, landing)) = state
+        .wayland
+        .as_ref()
+        .and_then(|frontend| frontend.adjacent_pointer_output(forward))
+    else {
+        return false;
+    };
+    if client_holds_pointer(state) {
+        release_pointer_to_shell(state);
+    }
+    flutter_route::route_absolute_pointer_motion(state, landing, InputTime::now());
+    let (shell_owns_scene, landed_on) = {
+        let frontend = state.frontend_mut();
+        let shell_owns_scene = frontend
+            .input_layout
+            .as_ref()
+            .is_some_and(InputLayoutSnapshot::exclusive_shell);
+        let landed_on = frontend
+            .input_route(landing)
+            .and_then(|route| route.window.clone());
+        (shell_owns_scene, landed_on)
+    };
+    // An open overview or launcher keeps the keyboard; the pointer has moved.
+    if !shell_owns_scene {
+        super::window_management::focus_output(state, output, landed_on);
+    }
+    info!(output = output.0, forward, "moved focus to another monitor");
+    true
+}
+
+/// Whether a client holds the pointer: an active lock or confinement, a grab,
+/// or buttons still pressed on it.
+fn client_holds_pointer(state: &RuntimeState) -> bool {
+    let Some(frontend) = state.wayland.as_ref() else {
+        return false;
+    };
+    let Some(pointer) = frontend.seat.get_pointer() else {
+        return false;
+    };
+    if pointer.is_grabbed()
+        || frontend.client_pointer_capture.is_some()
+        || !frontend.wayland_pointer_buttons.is_empty()
+    {
+        return true;
+    }
+    pointer.current_focus().is_some_and(|surface| {
+        with_pointer_constraint(&surface, &pointer, |constraint| {
+            constraint.is_some_and(|constraint| constraint.is_active())
+        })
+    })
 }
 
 fn release_pointer_to_shell(state: &mut RuntimeState) {

@@ -1,6 +1,7 @@
 import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart';
+import 'package:denial_flutter_sdk/motion.dart' show unit;
 import 'package:denial_flutter_sdk/shell_theme.dart' show liquidMotionReducedOf;
 import 'package:flutter/widgets.dart';
 
@@ -267,25 +268,138 @@ class _WaterClipper extends CustomClipper<Path> {
   bool shouldReclip(_WaterClipper oldClipper) => oldClipper.shape != shape;
 }
 
-/// What the panel's water reveals follow when it is not the panel's own
-/// progress: a shade that slides down as one sheet shows its contents
-/// whole from the start, so its water follows the sheet's travel instead.
-class LiquidRevealProgress extends InheritedWidget {
-  const LiquidRevealProgress({
+/// Reveals a panel node as its panel opens. On a [LiquidSheet] the node
+/// comes down whole with the sheet; otherwise it fills with water while
+/// [progress] crosses `start .. start + span` ([WaterReveal]).
+Widget liquidPanelReveal(
+  BuildContext context, {
+  required Animation<double> progress,
+  required double start,
+  double span = 0.45,
+  required Widget child,
+}) => context.dependOnInheritedWidgetOfExactType<LiquidSheet>() == null
+    ? WaterReveal(progress: progress, start: start, span: span, child: child)
+    : SheetReveal(child: child);
+
+/// A sheet that slides its contents down over the screen: [travel] 0 holds
+/// it a full [extent] above the screen, 1 brings it down to cover it. Wraps
+/// the sheet's body inside the motion, so the body's own coordinates are
+/// where its contents rest when the sheet is down.
+class LiquidSheet extends InheritedWidget {
+  const LiquidSheet({
     super.key,
-    required this.progress,
+    required this.travel,
+    required this.extent,
     required super.child,
   });
 
-  final Animation<double> progress;
+  final Animation<double> travel;
+  final double extent;
 
-  static Animation<double>? maybeOf(BuildContext context) => context
-      .dependOnInheritedWidgetOfExactType<LiquidRevealProgress>()
-      ?.progress;
+  static InheritedElement? _of(BuildContext context) =>
+      context.getElementForInheritedWidgetOfExactType<LiquidSheet>();
 
   @override
-  bool updateShouldNotify(LiquidRevealProgress oldWidget) =>
-      progress != oldWidget.progress;
+  bool updateShouldNotify(LiquidSheet oldWidget) =>
+      travel != oldWidget.travel || extent != oldWidget.extent;
+}
+
+/// A node carried whole by its [LiquidSheet]. The liquid inside it follows
+/// how much of the node the sheet has brought into view, from 0 while the
+/// node is still above the screen to 1 once all of it has come down: it
+/// arrives as the node is seen, however far down the sheet the node sits
+/// and however fast the sheet moves, and leaves the same way when the
+/// sheet goes back up. Nothing runs on a clock and nothing is clipped.
+class SheetReveal extends StatefulWidget {
+  const SheetReveal({super.key, required this.child});
+
+  final Widget child;
+
+  @override
+  State<SheetReveal> createState() => _SheetRevealState();
+}
+
+class _SheetRevealState extends State<SheetReveal> {
+  InheritedElement? _sheet;
+  Animation<double>? _travel;
+  final _inView = ValueNotifier<double>(0);
+  final _shown = ValueNotifier<bool>(false);
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final sheet = LiquidSheet._of(context);
+    if (sheet != null) context.dependOnInheritedElement(sheet);
+    _sheet = sheet;
+    final travel = (sheet?.widget as LiquidSheet?)?.travel;
+    if (travel != _travel) {
+      _travel?.removeListener(_measure);
+      _travel = travel?..addListener(_measure);
+      // Before the first layout only the sheet's ends are known; the
+      // frame after it measures the node where it is.
+      _set(unit(travel?.value ?? 1) >= 1 ? 1 : 0);
+    }
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) _measure();
+    });
+  }
+
+  @override
+  void dispose() {
+    _travel?.removeListener(_measure);
+    _inView.dispose();
+    _shown.dispose();
+    super.dispose();
+  }
+
+  void _set(double amount) {
+    _inView.value = amount;
+    _shown.value = amount > 0;
+  }
+
+  void _measure() {
+    final sheet = _sheet?.widget as LiquidSheet?;
+    if (sheet == null) return;
+    final travel = unit(sheet.travel.value);
+    final node = context.findRenderObject();
+    final body = _sheet!.findRenderObject();
+    if (travel <= 0 ||
+        travel >= 1 ||
+        node is! RenderBox ||
+        body is! RenderBox ||
+        !node.attached ||
+        !node.hasSize) {
+      _set(travel >= 1 ? 1 : 0);
+      return;
+    }
+    // Where the node rests on the sheet, scale and scrolling included,
+    // and how much of it the sheet has brought below the screen's top.
+    final transform = node.getTransformTo(body);
+    final top = MatrixUtils.transformPoint(transform, Offset.zero).dy;
+    final bottom = MatrixUtils.transformPoint(
+      transform,
+      Offset(0, node.size.height),
+    ).dy;
+    final height = bottom - top;
+    if (height <= 0) return;
+    _set(unit((bottom - (1 - travel) * sheet.extent) / height));
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return ValueListenableBuilder<bool>(
+      valueListenable: _shown,
+      child: LiquidRevealScope(reveal: _inView, child: widget.child),
+      // Above the screen the node keeps its state but draws nothing.
+      builder: (context, shown, child) => Visibility(
+        visible: shown,
+        maintainState: true,
+        maintainAnimation: true,
+        maintainSize: true,
+        child: child!,
+      ),
+    );
+  }
 }
 
 /// The water reveal a node is in, for descendants that pour their own

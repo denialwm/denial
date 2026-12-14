@@ -1865,6 +1865,38 @@ pub(super) fn swap_toplevel_in_direction(
     true
 }
 
+/// Gives the keyboard to `landed_on`, the window the pointer has just landed
+/// on in `output`, else to the topmost window of the output's visible
+/// workspace. With neither, the window focused on another monitor lets go of
+/// the keyboard, so typing does not go back to the monitor just left.
+pub(super) fn focus_output(
+    state: &mut RuntimeState,
+    output: denial_core::topology::OutputId,
+    landed_on: Option<Window>,
+) -> bool {
+    if let Some(window) = landed_on {
+        if focused_window(state).as_ref() == Some(&window) {
+            return true;
+        }
+        if activate_window(state, &window, SERIAL_COUNTER.next_serial()) {
+            return true;
+        }
+    }
+    let workspace = state.frontend().active_workspace(output);
+    if let Ok(monitor_id) = i64::try_from(output.0)
+        && activate_workspace_fallback(state, monitor_id, workspace)
+    {
+        return true;
+    }
+    if let Some(window) = focused_window(state) {
+        release_window_focus(state, &window);
+    }
+    if focused_local_window(state).is_some() {
+        state.frontend_mut().clear_local_flutter_focus();
+    }
+    false
+}
+
 /// Drop keyboard/activation focus only when `window` currently owns it.
 ///
 /// Minimized clients remain mapped so Flutter can keep presenting their live

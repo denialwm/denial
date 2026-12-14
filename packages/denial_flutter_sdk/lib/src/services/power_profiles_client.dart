@@ -2,6 +2,10 @@ import 'package:dbus/dbus.dart';
 
 import '../models/power_profile.dart';
 
+/// The profile a power-profile service runs, and the profiles it offers in
+/// canonical identifiers (empty when it does not say).
+typedef PowerProfiles = ({String active, List<String> available});
+
 /// Selects a power-profiles-daemon endpoint on a caller-owned bus connection.
 /// Discovery returns the profile it already read instead of querying it twice.
 final class PowerProfilesClient {
@@ -42,6 +46,15 @@ final class PowerProfilesClient {
     return null;
   }
 
+  /// The active profile with the service's offer, read from the endpoint
+  /// that answered for the active profile.
+  Future<PowerProfiles?> readProfiles() async {
+    final active = await readActiveProfile();
+    final endpoint = _active;
+    if (active == null || endpoint == null) return null;
+    return (active: active, available: await endpoint._readAvailableProfiles());
+  }
+
   /// Retains the chosen endpoint for writes, as long as a read has not shown it
   /// unavailable. Callers decide whether a write failure permits a fallback.
   Future<PowerProfilesEndpoint?> resolve() async {
@@ -74,7 +87,42 @@ final class PowerProfilesEndpoint {
     }
   }
 
+  Future<List<String>> _readAvailableProfiles() async {
+    try {
+      final value = await _object
+          .getProperty(_interface, 'Profiles')
+          .timeout(_timeout);
+      return availableProfilesFrom(value);
+    } on Object {
+      return const [];
+    }
+  }
+
   Future<void> setActiveProfile(String profile) => _object
       .setProperty(_interface, 'ActiveProfile', DBusString(profile))
       .timeout(_timeout);
+}
+
+/// The canonical profiles in a service's `Profiles` property (`aa{sv}`, one
+/// dictionary per profile with its name under "Profile"), in its order.
+/// Entries it does not recognize are skipped.
+List<String> availableProfilesFrom(DBusValue value) {
+  if (value is! DBusArray) return const [];
+  final profiles = <String>[];
+  for (final entry in value.children) {
+    if (entry is! DBusDict) continue;
+    final DBusValue? name;
+    try {
+      name = entry.asStringVariantDict()['Profile'];
+    } on Object {
+      continue;
+    }
+    final profile = name is DBusString
+        ? PowerProfile.normalize(name.value)
+        : null;
+    if (profile != null && !profiles.contains(profile)) {
+      profiles.add(profile);
+    }
+  }
+  return profiles;
 }

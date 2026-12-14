@@ -87,6 +87,9 @@ pub(super) struct OutputBufferPool {
     pub(super) slots: Vec<OutputBufferSlot>,
     pub(super) authorized_request: Option<AuthorizedOutputRequest>,
     capture_revision: u64,
+    /// The buffer of the newest frame, unless that frame went direct: what
+    /// an output rotation takes as its snapshot.
+    shown: Option<u32>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -188,6 +191,7 @@ impl OutputBufferBroker {
                 slots,
                 authorized_request: None,
                 capture_revision: next_capture_revision(),
+                shown: None,
             });
         }
         if pools.is_empty() {
@@ -615,6 +619,7 @@ impl OutputBufferBroker {
                 slot.damage.union(&frame_damage_region);
             }
         }
+        pool.shown = completion.direct.is_none().then_some(framebuffer);
         let slot = &mut pool.slots[index];
         slot.damage.clear();
         slot.ready_damage = Some(buffer_damage_region);
@@ -675,6 +680,28 @@ impl OutputBufferBroker {
             });
         }
         outputs
+    }
+
+    /// Every buffer of `render_view_id` repaints whole when next drawn.
+    pub(super) fn damage_all(&mut self, render_view_id: i64) {
+        if let Some(pool) = self
+            .pools
+            .iter_mut()
+            .find(|pool| pool.render_view_id.get() == render_view_id)
+        {
+            for slot in &mut pool.slots {
+                slot.damage = DamageRegion::full(pool.size.width, pool.size.height);
+            }
+        }
+    }
+
+    /// The buffer of `render_view_id`'s newest frame, unless that frame
+    /// went direct.
+    pub(super) fn shown_framebuffer(&self, render_view_id: i64) -> Option<u32> {
+        self.pools
+            .iter()
+            .find(|pool| pool.render_view_id.get() == render_view_id)?
+            .shown
     }
 
     pub(super) fn populate_existing_damage(

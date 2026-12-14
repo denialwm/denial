@@ -19,6 +19,7 @@ class QuickSettingsState {
     required this.profile,
     required this.screenshotRunning,
     this.muted = false,
+    this.profiles = const <String>[],
   });
 
   factory QuickSettingsState.initial() => const QuickSettingsState(
@@ -34,6 +35,10 @@ class QuickSettingsState {
   /// The system power profile, or null while no power-profile service has
   /// answered: the shade then shows no power tile.
   final String? profile;
+
+  /// The profiles the power-profile service offers, which the tile cycles
+  /// through; empty when the service has not said.
+  final List<String> profiles;
   final bool screenshotRunning;
   final bool muted;
 
@@ -41,12 +46,14 @@ class QuickSettingsState {
     bool? muted,
     double? volume,
     String? profile,
+    List<String>? profiles,
     bool clearProfile = false,
     bool? screenshotRunning,
   }) {
     return QuickSettingsState(
       volume: volume ?? this.volume,
       profile: clearProfile ? null : profile ?? this.profile,
+      profiles: clearProfile ? const <String>[] : profiles ?? this.profiles,
       screenshotRunning: screenshotRunning ?? this.screenshotRunning,
       muted: muted ?? this.muted,
     );
@@ -143,9 +150,12 @@ class QuickSettingsController extends Notifier<QuickSettingsState>
   }
 
   Future<void> _loadInitialPowerProfile(int generation) async {
-    final profile = await _power.read();
-    if (isBuildGenerationActive(generation) && profile != null) {
-      state = state.copyWith(profile: profile);
+    final profiles = await _power.readProfiles();
+    if (isBuildGenerationActive(generation) && profiles != null) {
+      state = state.copyWith(
+        profile: profiles.active,
+        profiles: profiles.available,
+      );
     }
   }
 
@@ -327,7 +337,12 @@ class QuickSettingsController extends Notifier<QuickSettingsState>
     if (current == null) {
       return;
     }
-    final next = PowerProfile.next(current);
+    // Only what the service offers: power-profiles-daemon without a
+    // performance driver refuses `performance`, and the tile would snap back.
+    final next = PowerProfile.next(current, state.profiles);
+    if (next == current) {
+      return;
+    }
     state = state.copyWith(profile: next);
     unawaited(_applyProfile(next, _buildGeneration));
   }
@@ -337,11 +352,11 @@ class QuickSettingsController extends Notifier<QuickSettingsState>
   /// longer answers takes the tile away.
   Future<void> _applyProfile(String profile, int generation) async {
     await _power.write(profile);
-    final actual = await _power.read();
+    final actual = await _power.readProfiles();
     if (isBuildGenerationActive(generation) && state.profile == profile) {
       state = actual == null
           ? state.copyWith(clearProfile: true)
-          : state.copyWith(profile: actual);
+          : state.copyWith(profile: actual.active, profiles: actual.available);
     }
   }
 
