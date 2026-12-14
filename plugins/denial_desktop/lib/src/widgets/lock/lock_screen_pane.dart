@@ -340,6 +340,11 @@ class _LockScreenPaneState extends ConsumerState<_LockScreenPane>
     final lockSettings = ref.watch(
       shellSettingsProvider.select((settings) => settings.lockScreen),
     );
+    final swipePillHidden = ref.watch(
+      shellSettingsProvider.select(
+        (settings) => settings.appearance.hideGesturePills,
+      ),
+    );
     if (widget.authenticationEnabled &&
         authentication.prompt?.sequence != _focusedPromptSequence) {
       _focusedPromptSequence = authentication.prompt?.sequence;
@@ -472,7 +477,8 @@ class _LockScreenPaneState extends ConsumerState<_LockScreenPane>
               // The shell draws the fingerprint mark (FingerprintMark).
               if (!widget.desktop &&
                   widget.authenticationEnabled &&
-                  !docked) ...[
+                  !docked &&
+                  !swipePillHidden) ...[
                 _AmbientHidden(
                   opacity: _ambientHidden,
                   child: _LockSwipePill(

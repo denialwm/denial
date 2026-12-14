@@ -8,6 +8,7 @@ import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import 'package:denial_flutter_sdk/rendering.dart' show CompositedTranslation;
+import 'package:denial_flutter_sdk/settings.dart' show shellSettingsProvider;
 import 'package:denial_flutter_sdk/shell_theme.dart' show liquidMotionReducedOf;
 import 'package:denial_flutter_sdk/system_services.dart'
     show hapticsServiceProvider;
@@ -86,12 +87,6 @@ class _BottomGestureHandleState extends ConsumerState<BottomGestureHandle>
     _drag = ref.read(referenceShellProvider.notifier).gestureDrag
       ..addListener(_dragged);
     ref.read(hapticsServiceProvider).prewarm();
-  }
-
-  @override
-  void didChangeDependencies() {
-    super.didChangeDependencies();
-    _liquid.reduced = liquidMotionReducedOf(context);
   }
 
   @override
@@ -175,6 +170,14 @@ class _BottomGestureHandleState extends ConsumerState<BottomGestureHandle>
       _pointerDismissedKeyboard = false;
       return const SizedBox.shrink();
     }
+    // Hidden, the pill keeps its gestures and its liquid stays still: the
+    // ticker never starts for a pill nobody sees.
+    final pillHidden = ref.watch(
+      shellSettingsProvider.select(
+        (settings) => settings.appearance.hideGesturePills,
+      ),
+    );
+    _liquid.reduced = pillHidden || liquidMotionReducedOf(context);
     _overviewVisible = shell.overviewVisible;
     _hasSwitchTarget = shell.hasSwitchTarget;
     final size = MediaQuery.sizeOf(context);
@@ -279,23 +282,25 @@ class _BottomGestureHandleState extends ConsumerState<BottomGestureHandle>
                 child: SizedBox(
                   width: ReferenceShellMetrics.gestureHitWidth,
                   height: hitHeight,
-                  child: Align(
-                    alignment: Alignment.bottomCenter,
-                    child: Padding(
-                      padding: const EdgeInsets.only(
-                        bottom:
-                            ReferenceShellMetrics.gesturePillCentre -
-                            ReferenceShellMetrics.gestureBottomInset -
-                            PillLiquid.restThickness / 2,
-                      ),
-                      child: BurnInShift(
-                        child: CompositedTranslation(
-                          translation: _lift,
-                          child: LiquidPill(liquid: _liquid),
+                  child: pillHidden
+                      ? null
+                      : Align(
+                          alignment: Alignment.bottomCenter,
+                          child: Padding(
+                            padding: const EdgeInsets.only(
+                              bottom:
+                                  ReferenceShellMetrics.gesturePillCentre -
+                                  ReferenceShellMetrics.gestureBottomInset -
+                                  PillLiquid.restThickness / 2,
+                            ),
+                            child: BurnInShift(
+                              child: CompositedTranslation(
+                                translation: _lift,
+                                child: LiquidPill(liquid: _liquid),
+                              ),
+                            ),
+                          ),
                         ),
-                      ),
-                    ),
-                  ),
                 ),
               ),
             ),

@@ -5,6 +5,7 @@ import 'package:flutter/foundation.dart' show ValueListenable;
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import 'package:denial_flutter_sdk/settings.dart' show shellSettingsProvider;
 import 'package:denial_flutter_sdk/state.dart';
 import 'package:denial_flutter_sdk/system_services.dart';
 import 'package:denial_flutter_sdk/motion.dart';
@@ -387,6 +388,11 @@ class _EdgePanelGestureTarget extends ConsumerWidget {
         (state) => (state.edgePanelVisible, state.lockLayerVisible),
       ),
     );
+    final pillHidden = ref.watch(
+      shellSettingsProvider.select(
+        (settings) => settings.appearance.hideGesturePills,
+      ),
+    );
     final controller = ref.read(referenceShellProvider.notifier);
     final size = MediaQuery.sizeOf(context);
     final target = ReferenceShellMetrics.edgePanelGestureRect(size);
@@ -408,7 +414,7 @@ class _EdgePanelGestureTarget extends ConsumerWidget {
               controller.endEdgePanelDrag(details.primaryVelocity ?? 0.0);
             },
             onVerticalDragCancel: () => controller.endEdgePanelDrag(0.0),
-            child: !pill || edgePanelVisible || locked
+            child: !pill || pillHidden || edgePanelVisible || locked
                 ? const SizedBox.expand()
                 : Stack(
                     children: [
@@ -643,6 +649,11 @@ class _EdgePanelHandle extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final controller = ref.read(referenceShellProvider.notifier);
+    final pillHidden = ref.watch(
+      shellSettingsProvider.select(
+        (settings) => settings.appearance.hideGesturePills,
+      ),
+    );
     return GestureDetector(
       behavior: HitTestBehavior.opaque,
       onVerticalDragStart: (_) => controller.startEdgePanelDrag(),
@@ -656,14 +667,20 @@ class _EdgePanelHandle extends ConsumerWidget {
       child: SizedBox(
         height: ReferenceShellMetrics.oskHandleHeight,
         child: Center(
-          child: Container(
-            width: _pillWidth,
-            height: PillLiquid.restThickness,
-            decoration: BoxDecoration(
-              color: context.shellColors.gesturePill.withValues(alpha: 0.6),
-              borderRadius: BorderRadius.circular(PillLiquid.restThickness / 2),
-            ),
-          ),
+          child: pillHidden
+              ? null
+              : Container(
+                  width: _pillWidth,
+                  height: PillLiquid.restThickness,
+                  decoration: BoxDecoration(
+                    color: context.shellColors.gesturePill.withValues(
+                      alpha: 0.6,
+                    ),
+                    borderRadius: BorderRadius.circular(
+                      PillLiquid.restThickness / 2,
+                    ),
+                  ),
+                ),
         ),
       ),
     );
