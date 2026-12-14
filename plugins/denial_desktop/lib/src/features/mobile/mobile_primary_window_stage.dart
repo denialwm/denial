@@ -16,11 +16,17 @@ class MobilePrimaryWindowStage extends StatelessWidget {
     required this.currentWindow,
     this.behind = const <DenialWindow>[],
     required this.opacity,
+    this.resizeApps = false,
   });
 
   final DenialWindow currentWindow;
   final List<DenialWindow> behind;
   final double opacity;
+
+  /// `osk.resizeApps`: deniald resizes the app above the keyboard, so an app
+  /// it leaves in place is drawn at the screen's width from the top, never
+  /// stretched to cover the keys.
+  final bool resizeApps;
 
   @override
   Widget build(BuildContext context) {
@@ -39,6 +45,7 @@ class MobilePrimaryWindowStage extends StatelessWidget {
               ),
               key: ValueKey<int>(app.objectId),
               window: app,
+              fitWidth: resizeApps && app.keyboardInset,
             ),
           WindowContentRect(
             contentPadding: const EdgeInsets.only(
@@ -46,6 +53,7 @@ class MobilePrimaryWindowStage extends StatelessWidget {
             ),
             key: ValueKey<int>(window.objectId),
             window: window,
+            fitWidth: resizeApps && window.keyboardInset,
             active: true,
             // Glass would hide the apps it opened over.
             applyBackdrop: behind.isEmpty,

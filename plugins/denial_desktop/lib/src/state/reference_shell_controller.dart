@@ -10,6 +10,7 @@ import 'package:denial_flutter_sdk/models.dart';
 import 'package:denial_flutter_sdk/motion.dart' show ShellSprings;
 import 'package:denial_flutter_sdk/platform.dart';
 import 'package:denial_flutter_sdk/state.dart';
+import 'package:denial_flutter_sdk/settings.dart' show shellSettingsProvider;
 
 import 'app_deck.dart';
 import 'reference_shell_state.dart';
@@ -1846,6 +1847,7 @@ class ReferenceShellController extends Notifier<ReferenceShellState>
       edgePanelViewportScroll: _edgePanelViewportScroll.value,
       topInset: topInset,
       appsMoving: _deck.presenting.value,
+      resizeApps: ref.read(shellSettingsProvider).osk.resizeApps,
       overLockWindow: ref.read(overLockWindowProvider),
       sceneOrigin: split?.phoneRect.topLeft ?? Offset.zero,
       composer: split == null ? null : ref.read(phoneDeskInputComposerProvider),

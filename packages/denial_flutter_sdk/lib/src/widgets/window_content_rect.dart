@@ -26,6 +26,7 @@ class WindowContentRect extends ConsumerWidget {
     this.active = false,
     this.applyBackdrop = true,
     this.contentPadding = EdgeInsets.zero,
+    this.fitWidth = false,
   });
 
   final DenialWindow window;
@@ -36,6 +37,10 @@ class WindowContentRect extends ConsumerWidget {
   /// Insets supplied by the shell for in-bundle application content.
   final EdgeInsets contentPadding;
 
+  /// Scale to the width from the top instead of covering
+  /// ([WindowTextureRect.fitWidth]).
+  final bool fitWidth;
+
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     if (!window.isLocalFlutter) {
@@ -43,6 +48,7 @@ class WindowContentRect extends ConsumerWidget {
         window: window,
         borderRadius: borderRadius,
         applyBackdrop: applyBackdrop,
+        fitWidth: fitWidth,
       );
     }
 
@@ -58,7 +64,7 @@ class WindowContentRect extends ConsumerWidget {
     final translucent = applyBackdrop && (application?.translucent ?? false);
     final cache = translucent ? WindowBackdropCache.maybeOf(context) : null;
     Widget content = FittedBox(
-      fit: BoxFit.cover,
+      fit: fitWidth ? BoxFit.fitWidth : BoxFit.cover,
       alignment: Alignment.topCenter,
       child: SizedBox.fromSize(
         size: layoutSize,
