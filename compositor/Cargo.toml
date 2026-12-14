@@ -14,6 +14,7 @@ members = [
     "color",
     "core",
     "denial-portal",
+    "drm",
     "flutter-engine",
     "kms",
     "frame-demand",
@@ -168,8 +169,10 @@ path = "src/bin/denial_ui.rs"
 required-features = ["ui-development"]
 
 # calloop's poller without upstream's per-wait timerfd and notifier re-arming;
-# see polling/src/lib.rs.
+# see polling/src/lib.rs. drm 0.14.1 without the index panic on a property a
+# driver reports with too few values; see drm/Cargo.toml.
 [patch.crates-io]
+drm = { path = "drm" }
 polling = { path = "polling" }
 
 [profile.release]

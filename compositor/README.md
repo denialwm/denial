@@ -48,7 +48,7 @@ package's `flutter` feature turns it on in each of them.
 ```sh
 cargo test --manifest-path compositor/Cargo.toml --workspace \
   --exclude denial-portal --exclude denial-flutter-engine \
-  --exclude polling --exclude denial-text-prediction \
+  --exclude polling --exclude drm --exclude denial-text-prediction \
   --lib --bins --tests --features denial/flutter
 cargo clippy --manifest-path compositor/Cargo.toml --workspace --all-targets \
   --features denial/flutter -- -D warnings

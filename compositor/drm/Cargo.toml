@@ -1,0 +1,37 @@
+# drm 0.14.1 from crates.io (Smithay/drm-rs b65efbc2), replacing it through
+# `[patch.crates-io]` in the workspace manifest; Smithay and gbm ask for
+# drm 0.14, so the version must keep satisfying that. The only change
+# is in `Device::get_property` (src/control/mod.rs): a range or object
+# property the driver reports with too few values is `ValueType::Unknown`
+# instead of an index panic. The examples, their dev-dependencies and the
+# `use_bindgen` feature are left out.
+[package]
+name = "drm"
+version = "0.14.1"
+authors = [
+    "Tyler Slabinski <tslabinski@slabity.net>",
+    "Victoria Brekenfeld <crates-io@drakulix.de>",
+]
+edition = "2021"
+rust-version = "1.66"
+description = "Safe, low-level bindings to the Direct Rendering Manager API"
+license = "MIT"
+repository = "https://github.com/Smithay/drm-rs"
+publish = false
+
+[dependencies]
+bitflags = "2"
+bytemuck = { version = "1.12", features = ["extern_crate_alloc", "derive"] }
+drm-ffi = "0.9.0"
+drm-fourcc = "^2.2.0"
+rustix = { version = "0.38.22", features = ["mm", "fs"] }
+
+[target.'cfg(target_os = "freebsd")'.dependencies]
+libc = "0.2"
+
+# Upstream code as published: lints newer than it are not ours to fix.
+[lints.rust]
+mismatched_lifetime_syntaxes = "allow"
+
+[lints.clippy]
+all = "allow"
