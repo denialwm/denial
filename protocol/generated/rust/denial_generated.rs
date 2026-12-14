@@ -1487,10 +1487,10 @@ impl flatbuffers::SimpleToVerifyInSlice for SettingsResponseKind {}
 #[deprecated(since = "2.0.0", note = "Use associated constants instead. This will no longer be generated in 2021.")]
 pub const ENUM_MIN_SHORTCUT_ACTION_KIND: u8 = 0;
 #[deprecated(since = "2.0.0", note = "Use associated constants instead. This will no longer be generated in 2021.")]
-pub const ENUM_MAX_SHORTCUT_ACTION_KIND: u8 = 60;
+pub const ENUM_MAX_SHORTCUT_ACTION_KIND: u8 = 62;
 #[deprecated(since = "2.0.0", note = "Use associated constants instead. This will no longer be generated in 2021.")]
 #[allow(non_camel_case_types)]
-pub const ENUM_VALUES_SHORTCUT_ACTION_KIND: [ShortcutActionKind; 61] = [
+pub const ENUM_VALUES_SHORTCUT_ACTION_KIND: [ShortcutActionKind; 63] = [
   ShortcutActionKind::Shutdown,
   ShortcutActionKind::OpenApplications,
   ShortcutActionKind::OpenOverview,
@@ -1552,6 +1552,8 @@ pub const ENUM_VALUES_SHORTCUT_ACTION_KIND: [ShortcutActionKind; 61] = [
   ShortcutActionKind::ResetWindowHeight,
   ShortcutActionKind::ResetWindowWidth,
   ShortcutActionKind::CyclePresetWindowWidth,
+  ShortcutActionKind::FocusNextMonitor,
+  ShortcutActionKind::FocusPreviousMonitor,
 ];
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
@@ -1620,9 +1622,11 @@ impl ShortcutActionKind {
   pub const ResetWindowHeight: Self = Self(58);
   pub const ResetWindowWidth: Self = Self(59);
   pub const CyclePresetWindowWidth: Self = Self(60);
+  pub const FocusNextMonitor: Self = Self(61);
+  pub const FocusPreviousMonitor: Self = Self(62);
 
   pub const ENUM_MIN: u8 = 0;
-  pub const ENUM_MAX: u8 = 60;
+  pub const ENUM_MAX: u8 = 62;
   pub const ENUM_VALUES: &'static [Self] = &[
     Self::Shutdown,
     Self::OpenApplications,
@@ -1685,6 +1689,8 @@ impl ShortcutActionKind {
     Self::ResetWindowHeight,
     Self::ResetWindowWidth,
     Self::CyclePresetWindowWidth,
+    Self::FocusNextMonitor,
+    Self::FocusPreviousMonitor,
   ];
   /// Returns the variant's name or "" if unknown.
   pub fn variant_name(self) -> Option<&'static str> {
@@ -1750,6 +1756,8 @@ impl ShortcutActionKind {
       Self::ResetWindowHeight => Some("ResetWindowHeight"),
       Self::ResetWindowWidth => Some("ResetWindowWidth"),
       Self::CyclePresetWindowWidth => Some("CyclePresetWindowWidth"),
+      Self::FocusNextMonitor => Some("FocusNextMonitor"),
+      Self::FocusPreviousMonitor => Some("FocusPreviousMonitor"),
       _ => None,
     }
   }

@@ -1697,6 +1697,8 @@ fn shortcut_action_to_wire(action: ShortcutAction) -> fb::ShortcutActionKind {
         ShortcutAction::FocusRight => fb::ShortcutActionKind::FocusRight,
         ShortcutAction::FocusUp => fb::ShortcutActionKind::FocusUp,
         ShortcutAction::FocusDown => fb::ShortcutActionKind::FocusDown,
+        ShortcutAction::FocusNextMonitor => fb::ShortcutActionKind::FocusNextMonitor,
+        ShortcutAction::FocusPreviousMonitor => fb::ShortcutActionKind::FocusPreviousMonitor,
         ShortcutAction::SwapLeft => fb::ShortcutActionKind::SwapLeft,
         ShortcutAction::SwapRight => fb::ShortcutActionKind::SwapRight,
         ShortcutAction::SwapUp => fb::ShortcutActionKind::SwapUp,

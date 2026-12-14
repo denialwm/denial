@@ -2,6 +2,30 @@
 
 use super::*;
 
+/// The output after (or before) `current`, ordered by left edge and then by
+/// top edge, wrapping around. Without a current output, the first (or last).
+/// None with fewer than two outputs.
+pub(super) fn adjacent_output(
+    outputs: &[(OutputId, Rectangle<i32, Logical>)],
+    current: Option<OutputId>,
+    forward: bool,
+) -> Option<(OutputId, Rectangle<i32, Logical>)> {
+    if outputs.len() < 2 {
+        return None;
+    }
+    let mut ordered = outputs.to_vec();
+    ordered.sort_by_key(|(id, area)| (area.loc.x, area.loc.y, id.0));
+    let count = ordered.len();
+    let position = current.and_then(|current| ordered.iter().position(|(id, _)| *id == current));
+    let index = match position {
+        Some(index) if forward => (index + 1) % count,
+        Some(index) => (index + count - 1) % count,
+        None if forward => 0,
+        None => count - 1,
+    };
+    Some(ordered[index])
+}
+
 pub(super) fn constrain_pointer_to_outputs(
     position: Point<f64, Logical>,
     outputs: impl IntoIterator<Item = Rectangle<i32, Logical>>,
@@ -93,16 +117,38 @@ impl WaylandFrontend {
         released_shell_focus
     }
 
+    /// The outputs the pointer can reach: every output but a phone used as
+    /// an input deck, and while there is one, only those that are on.
+    fn pointer_outputs(&self) -> impl Iterator<Item = &WaylandOutput> {
+        self.outputs.iter().filter(|output| {
+            self.input_deck_output != Some(output.id)
+                && (self.input_deck_output.is_none() || output.powered)
+        })
+    }
+
+    /// The monitor after (or before) the one under the pointer, as
+    /// [`adjacent_output`] orders them, with the middle of its area. None
+    /// with fewer than two monitors.
+    pub(super) fn adjacent_pointer_output(
+        &self,
+        forward: bool,
+    ) -> Option<(OutputId, Point<f64, Logical>)> {
+        let outputs = self
+            .pointer_outputs()
+            .map(|output| (output.id, output.logical_geometry))
+            .collect::<Vec<_>>();
+        let (id, area) = adjacent_output(&outputs, self.pointer_output_id(), forward)?;
+        let middle = Point::from((
+            f64::from(area.loc.x) + f64::from(area.size.w) / 2.0,
+            f64::from(area.loc.y) + f64::from(area.size.h) / 2.0,
+        ));
+        Some((id, middle))
+    }
+
     pub(super) fn clamp_pointer(&self, position: Point<f64, Logical>) -> Point<f64, Logical> {
         if let Some(position) = constrain_pointer_to_outputs(
             position,
-            self.outputs
-                .iter()
-                .filter(|output| {
-                    self.input_deck_output != Some(output.id)
-                        && (self.input_deck_output.is_none() || output.powered)
-                })
-                .map(|output| output.logical_geometry),
+            self.pointer_outputs().map(|output| output.logical_geometry),
         ) {
             return position;
         }
@@ -586,4 +632,57 @@ fn parked_wallpaper_shown_in(
                 })
         })
     })
+}
+
+#[cfg(test)]
+mod adjacent_output_tests {
+    use super::*;
+
+    fn area(x: i32, y: i32) -> Rectangle<i32, Logical> {
+        Rectangle::new((x, y).into(), (1920, 1080).into())
+    }
+
+    #[test]
+    fn steps_through_monitors_by_position_and_wraps() {
+        // Listed out of order: the middle monitor first.
+        let outputs = [
+            (OutputId(7), area(1920, 0)),
+            (OutputId(3), area(3840, 0)),
+            (OutputId(5), area(0, 0)),
+        ];
+        let next = |current, forward| {
+            adjacent_output(&outputs, Some(OutputId(current)), forward).map(|(id, _)| id.0)
+        };
+        assert_eq!(next(5, true), Some(7));
+        assert_eq!(next(7, true), Some(3));
+        assert_eq!(next(3, true), Some(5));
+        assert_eq!(next(5, false), Some(3));
+        assert_eq!(next(7, false), Some(5));
+    }
+
+    #[test]
+    fn stacked_monitors_go_top_to_bottom_and_lost_pointer_starts_at_an_end() {
+        let outputs = [(OutputId(2), area(0, 1080)), (OutputId(1), area(0, 0))];
+        assert_eq!(
+            adjacent_output(&outputs, Some(OutputId(1)), true).map(|(id, _)| id),
+            Some(OutputId(2))
+        );
+        assert_eq!(
+            adjacent_output(&outputs, None, true).map(|(id, _)| id),
+            Some(OutputId(1))
+        );
+        assert_eq!(
+            adjacent_output(&outputs, None, false).map(|(id, _)| id),
+            Some(OutputId(2))
+        );
+    }
+
+    #[test]
+    fn a_single_monitor_has_no_neighbor() {
+        assert_eq!(
+            adjacent_output(&[(OutputId(1), area(0, 0))], Some(OutputId(1)), true),
+            None
+        );
+        assert_eq!(adjacent_output(&[], None, false), None);
+    }
 }
