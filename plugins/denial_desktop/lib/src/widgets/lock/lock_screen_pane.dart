@@ -609,11 +609,10 @@ class _LockScreenPaneState extends ConsumerState<_LockScreenPane>
           bindings: <ShortcutActivator, VoidCallback>{
             const SingleActivator(LogicalKeyboardKey.escape):
                 _cancelAuthentication,
-            const SingleActivator(LogicalKeyboardKey.enter):
-                _showAuthentication,
           },
           child: Focus(
             autofocus: true,
+            onKeyEvent: _openOnEnter,
             child: Semantics(
               container: true,
               explicitChildNodes: true,
@@ -669,6 +668,19 @@ class _LockScreenPaneState extends ConsumerState<_LockScreenPane>
     }
 
     _animateFaceTo(0.0, curve: Motion.standard);
+  }
+
+  /// Enter opens the prompt. In the response field it is left unhandled:
+  /// deniald submits only a key the shell did not take, so taking it here
+  /// would swallow the field's Enter, the keyboard's included.
+  KeyEventResult _openOnEnter(FocusNode node, KeyEvent event) {
+    if (event is! KeyDownEvent ||
+        event.logicalKey != LogicalKeyboardKey.enter ||
+        _responseFocus.hasFocus) {
+      return KeyEventResult.ignored;
+    }
+    _showAuthentication();
+    return KeyEventResult.handled;
   }
 
   void _showAuthentication() {

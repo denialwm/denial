@@ -528,7 +528,10 @@ class _UserVerificationPasswordPanel extends StatelessWidget {
     final l10n = context.l10n;
     final accent = ShellTheme.of(context).accentPalette;
     return Positioned.fill(
-      child: MobileKeyboardViewport(
+      // The card sits at the bottom, where the keyboard slides in: it rides
+      // above the keys while they are up.
+      child: KeyboardRide(
+        clearance: math.max(MediaQuery.paddingOf(context).bottom, 22),
         child: SafeArea(
           minimum: const EdgeInsets.fromLTRB(18, 12, 18, 22),
           child: Align(

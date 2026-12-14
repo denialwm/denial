@@ -356,7 +356,10 @@ class _MobileLockAuthenticationPanel extends StatelessWidget {
     final size = MediaQuery.sizeOf(context);
 
     return Positioned.fill(
-      child: MobileKeyboardViewport(
+      // The card sits at the bottom, where the keyboard slides in: it rides
+      // above the keys while they are up.
+      child: KeyboardRide(
+        clearance: math.max(MediaQuery.paddingOf(context).bottom, 22),
         child: SafeArea(
           minimum: const EdgeInsets.fromLTRB(18, 12, 18, 22),
           child: Align(
