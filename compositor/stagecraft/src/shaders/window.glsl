@@ -1,7 +1,7 @@
 // A window draw's coverage and client, as Impeller's window_surface.glsl.
 // Shared by compose.frag and window_glass.frag; the includer includes
-// features.glsl, declares `surface_texture` and either defines DRAW_RECORD (e.g. `draws[pass.draw]`)
-// or includes draw_varyings.glsl.
+// features.glsl, declares `surface_texture` and either defines DRAW_RECORD
+// (e.g. `draws[pass.draw]`) or includes draw_varyings.glsl.
 #ifdef DRAW_RECORD
 #define WIN_PARAMS DRAW_RECORD.params
 #define WIN_FLAGS DRAW_RECORD.flags

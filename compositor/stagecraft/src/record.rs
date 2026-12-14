@@ -2493,6 +2493,28 @@ pub(super) struct GlassFlatPass {
 
 const _: () = assert!(std::mem::size_of::<GlassFlatPass>() == 96);
 
+/// Push constants for `glass.frag` (128 bytes, the push range every driver
+/// has): the record, then the fields the program reads most. Read from the
+/// record, Turnip loads them all in the preamble, and on an Adreno 610 that
+/// load alone held glass at half its waves.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(super) struct GlassPass {
+    record: u32,
+    thickness: f32,
+    bevel_width_scale: f32,
+    opacity: f32,
+    frost: [f32; 4],
+    frost_limits: [f32; 4],
+    to_material0: [f32; 4],
+    radii: [f32; 4],
+    interior: [f32; 4],
+    normal_transform: [f32; 4],
+    half_size_light: [f32; 4],
+}
+
+const _: () = assert!(std::mem::size_of::<GlassPass>() == 128);
+
 /// Push constants for `window_glass_flat.vert` / `window_glass_flat.frag` (120 bytes).
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -2513,6 +2535,23 @@ pub(super) struct WindowGlassFlatPass {
 const _: () = assert!(std::mem::size_of::<WindowGlassFlatPass>() == 120);
 
 impl Glass {
+    /// Push constants for `glass.frag` drawing this material, record `record`.
+    pub(super) fn pass(&self, record: u32) -> GlassPass {
+        GlassPass {
+            record,
+            thickness: self.thickness,
+            bevel_width_scale: self.bevel_width_scale,
+            opacity: self.opacity,
+            frost: self.frost,
+            frost_limits: self.frost_limits,
+            to_material0: self.to_material0,
+            radii: self.radii,
+            interior: self.interior,
+            normal_transform: self.normal_transform,
+            half_size_light: self.half_size_light,
+        }
+    }
+
     /// Push constants for `glass_flat.frag` (zero SSBO traffic in fragment).
     pub(super) fn flat_pass(&self) -> GlassFlatPass {
         let is_glass = self.mode == MODE_GLASS;
