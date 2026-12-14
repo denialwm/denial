@@ -1,17 +1,30 @@
-# Contributing during the beta
+# Contributing
 
-Denial is not accepting pull requests while the project remains in beta.
-Pull requests opened during this period will be closed without review.
+Denial does not accept pull requests. Pull requests are closed without
+review.
 
-The compositor, Flutter shell contract, native protocols, configuration, and
-package boundaries are still changing quickly. Keeping implementation work
-within the core project during beta allows those foundations to settle before
-contributors are asked to build against them.
+## Why
 
-Bug reports, compatibility findings, and focused technical feedback remain
-welcome through [GitHub Issues](https://github.com/denialwm/denial/issues).
+Denial does not need code. What matters most is direction: how something
+should be done, not merely getting it done. Reviewing changes written
+elsewhere, which may or may not be correct and may or may not fit where
+Denial is going, takes effort we would rather spend on Denial itself. So
+every change in Denial is written by the project.
+
+## Issues are how to contribute
+
+Issues are very welcome, and they are what moves Denial forward:
+
+- Bug reports, with the Denial version, the hardware and a log.
+- Requests for a feature or a behaviour: describe exactly what you want and
+  why.
+- Compatibility findings and measurements.
+- Work you did on a fork: link the branch in an issue and describe what it
+  changes and what you measured. We read it as a finding.
+
+When a request aligns with Denial's direction, we do it, and the work
+credits the issue and you by your GitHub name. Open issues at
+[GitHub Issues](https://github.com/denialwm/denial/issues).
+
 Security-sensitive reports must follow the private process in
 [SECURITY.md](SECURITY.md).
-
-This restriction is temporary. Denial will publish contribution guidance and
-begin accepting pull requests after it explicitly exits beta.

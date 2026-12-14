@@ -8,7 +8,7 @@ Project-level release documents live at the repository root:
 
 - [Changelog](../CHANGELOG.md)
 - [Security policy](../SECURITY.md)
-- [Beta contribution policy](../CONTRIBUTING.md)
+- [Contribution policy](../CONTRIBUTING.md)
 
 ## Development and architecture
 
