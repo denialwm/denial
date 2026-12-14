@@ -132,84 +132,81 @@ class QuickSettingsShade extends ConsumerWidget {
 
     final shade = IgnorePointer(
       ignoring: !active,
-      child: _sheetReveal(
-        sheet == null ? null : progress,
-        ShadeBackdropScene(
-          progress: contents,
-          dimProgress: progress,
-          cached: sheet == null && _frostedShadeBackdrop(context) != null,
-          child: BackdropGroup(
-            // A drag on the contents continues from where the shade is.
-            child: ShadeDragProgress(
-              progress: progress,
-              child: ClipRect(
-                child: Stack(
-                  fit: StackFit.expand,
-                  children: [
-                    ShadeDismissGesture(
-                      progress: progress,
-                      enabled: !editing,
-                      child: const SizedBox.expand(),
-                    ),
-                    _FullScreenShade(
+      child: ShadeBackdropScene(
+        progress: contents,
+        dimProgress: progress,
+        cached: sheet == null && _frostedShadeBackdrop(context) != null,
+        child: BackdropGroup(
+          // A drag on the contents continues from where the shade is.
+          child: ShadeDragProgress(
+            progress: progress,
+            child: ClipRect(
+              child: Stack(
+                fit: StackFit.expand,
+                children: [
+                  ShadeDismissGesture(
+                    progress: progress,
+                    enabled: !editing,
+                    child: const SizedBox.expand(),
+                  ),
+                  _FullScreenShade(
+                    progress: contents,
+                    slide: sheet == null ? null : progress,
+                    // Notifications scroll over the status row, so it stays
+                    // beneath them on the notifications page; on quick
+                    // settings nothing overlaps the header, so painting it
+                    // above keeps its sliding glyphs out of the tiles'
+                    // BackdropGroup frost hash during shade motion.
+                    headerAboveChild: page == ShadePage.quickSettings,
+                    // These siblings swap paint order when a swipe settles.
+                    // Keep the pager, its entrance animations and covers.
+                    header: ShadeHeaderStatusLayer(
+                      key: const ValueKey('shade-header'),
                       progress: contents,
-                      slide: sheet == null ? null : progress,
-                      // Notifications scroll over the status row, so it stays
-                      // beneath them on the notifications page; on quick
-                      // settings nothing overlaps the header, so painting it
-                      // above keeps its sliding glyphs out of the tiles'
-                      // BackdropGroup frost hash during shade motion.
-                      headerAboveChild: page == ShadePage.quickSettings,
-                      // These siblings swap paint order when a swipe settles.
-                      // Keep the pager, its entrance animations and covers.
-                      header: ShadeHeaderStatusLayer(
-                        key: const ValueKey('shade-header'),
-                        progress: contents,
-                      ),
-                      child: Focus(
-                        key: const ValueKey('shade-pages'),
-                        autofocus: active,
-                        canRequestFocus: active,
-                        onKeyEvent: (_, event) {
-                          if (event is KeyDownEvent &&
-                              event.logicalKey == LogicalKeyboardKey.escape) {
-                            if (ref.read(mobileQuickTileEditProvider).editing) {
-                              ref
-                                  .read(mobileQuickTileEditProvider.notifier)
-                                  .cancel();
-                              return KeyEventResult.handled;
-                            }
-                            controller.closeQuickSettings();
+                    ),
+                    child: Focus(
+                      key: const ValueKey('shade-pages'),
+                      autofocus: active,
+                      canRequestFocus: active,
+                      onKeyEvent: (_, event) {
+                        if (event is KeyDownEvent &&
+                            event.logicalKey == LogicalKeyboardKey.escape) {
+                          if (ref.read(mobileQuickTileEditProvider).editing) {
+                            ref
+                                .read(mobileQuickTileEditProvider.notifier)
+                                .cancel();
                             return KeyEventResult.handled;
                           }
-                          return KeyEventResult.ignored;
-                        },
-                        child: GestureDetector(
-                          behavior: HitTestBehavior.opaque,
-                          onTap: () {},
-                          child: ShadeReferenceViewport(
-                            child: ColorOsShadeContentTranslation(
-                              progress: contents,
-                              // Sibling tiles and sliders sit above the shade's
-                              // glass and backing tint without overlapping each
-                              // other, so they share one frosted backdrop here.
-                              child: BackdropGroup(
-                                child: _ShadeChrome(
-                                  progress: contents,
-                                  closed: closed,
-                                  active: active,
-                                  editing: editing,
-                                  page: page,
-                                  onPageChanged: onPageChanged,
-                                ),
+                          controller.closeQuickSettings();
+                          return KeyEventResult.handled;
+                        }
+                        return KeyEventResult.ignored;
+                      },
+                      child: GestureDetector(
+                        behavior: HitTestBehavior.opaque,
+                        onTap: () {},
+                        child: ShadeReferenceViewport(
+                          child: ColorOsShadeContentTranslation(
+                            progress: contents,
+                            // Sibling tiles and sliders sit above the shade's
+                            // glass and backing tint without overlapping each
+                            // other, so they share one frosted backdrop here.
+                            child: BackdropGroup(
+                              child: _ShadeChrome(
+                                progress: contents,
+                                closed: closed,
+                                active: active,
+                                editing: editing,
+                                page: page,
+                                onPageChanged: onPageChanged,
                               ),
                             ),
                           ),
                         ),
                       ),
                     ),
-                  ],
-                ),
+                  ),
+                ],
               ),
             ),
           ),
@@ -226,19 +223,6 @@ class QuickSettingsShade extends ConsumerWidget {
     );
   }
 }
-
-/// The sheet's tiles come into view only near the end of its travel: their
-/// water pours over its last stretch, under the finger, instead of filling
-/// off screen at the first touch.
-Widget _sheetReveal(Animation<double>? sheetTravel, Widget child) =>
-    sheetTravel == null
-    ? child
-    : LiquidRevealProgress(
-        progress: sheetTravel.drive(_sheetRevealSpan),
-        child: child,
-      );
-
-final _sheetRevealSpan = CurveTween(curve: const Interval(0.6, 1));
 
 class _FullScreenShade extends StatefulWidget {
   const _FullScreenShade({
@@ -462,18 +446,24 @@ class _FullScreenShadeState extends State<_FullScreenShade> {
         child: _slide(
           context,
           offset,
-          Stack(
-            fit: StackFit.expand,
-            children: [
-              ShadeBackdropRegion(
-                occludesNotifications: false,
-                borderRadius: radius,
-                child: glass(background, radius),
-              ),
-              if (!widget.headerAboveChild) header,
-              child,
-              if (widget.headerAboveChild) header,
-            ],
+          // Its contents come down whole and are seen as the sheet brings
+          // them into view; their liquid moves as they are.
+          LiquidSheet(
+            travel: widget.slide!,
+            extent: _height,
+            child: Stack(
+              fit: StackFit.expand,
+              children: [
+                ShadeBackdropRegion(
+                  occludesNotifications: false,
+                  borderRadius: radius,
+                  child: glass(background, radius),
+                ),
+                if (!widget.headerAboveChild) header,
+                child,
+                if (widget.headerAboveChild) header,
+              ],
+            ),
           ),
         ),
       );
@@ -896,12 +886,11 @@ class _ControlCenterPageState extends ConsumerState<_ControlCenterPage> {
                 padding: const EdgeInsets.symmetric(horizontal: 28),
                 child: Align(
                   alignment: AlignmentDirectional.centerEnd,
-                  // Water, like the tiles: it follows the shade and is
-                  // gone before the shade is.
-                  child: WaterReveal(
-                    progress:
-                        LiquidRevealProgress.maybeOf(context) ??
-                        widget.progress,
+                  // Like the tiles: water that follows the shade and is
+                  // gone before the shade is, or carried by the sheet.
+                  child: liquidPanelReveal(
+                    context,
+                    progress: widget.progress,
                     start: 0.4,
                     span: 0.3,
                     child: _ShadeHeaderActions(

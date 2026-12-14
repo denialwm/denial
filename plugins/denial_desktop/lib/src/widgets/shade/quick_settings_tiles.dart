@@ -296,12 +296,14 @@ class _QuickSettingsTilesState extends ConsumerState<QuickSettingsTiles>
         // a little after the one above, and within a row left to right.
         // Closing, the lowest rows drain first, all of it before the
         // shade's blur fades.
+        // On a sheet the tiles come down whole with it instead, and their
+        // liquid arrives as each one comes into view.
         Widget reveal(Widget child, {required (int, int) cell}) {
-          final progress =
-              LiquidRevealProgress.maybeOf(context) ?? widget.expansionProgress;
+          final progress = widget.expansionProgress;
           if (progress == null) return child;
           final (row, column) = cell;
-          return WaterReveal(
+          return liquidPanelReveal(
+            context,
             progress: progress,
             start: 0.33 + 0.05 * row + 0.01 * column,
             child: child,

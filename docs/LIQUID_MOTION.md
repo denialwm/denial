@@ -49,6 +49,11 @@ or follow a finger start from here.
   liquid widget reads both through `liquidMotionReducedOf(context)`, and
   `WaterReveal` reveals behind a straight edge instead of water.
 - Text is laid out once per value and colour and cached.
+- A node a moving sheet carries (the glass sheet shade's tiles) comes
+  down whole with it. Its liquid follows how much of it is in view, not
+  the sheet's travel (`SheetReveal`): a node near the top of the sheet is
+  seen only at the end of the pull, and liquid keyed to the travel would
+  have settled off screen.
 
 ## Tuning
 
