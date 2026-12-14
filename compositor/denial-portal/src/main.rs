@@ -193,7 +193,9 @@ fn main() -> Result<(), Box<dyn Error>> {
     {
         use tracing_subscriber::prelude::*;
 
-        let filter = denial_core::log_filter::LogFilter::from_default_env_or("info");
+        // zbus wraps every method call in an info span holding the whole
+        // message header, which would prefix each line an interface logs.
+        let filter = denial_core::log_filter::LogFilter::from_default_env_or("info,zbus=warn");
         tracing_subscriber::registry()
             .with(
                 tracing_subscriber::fmt::layer()
