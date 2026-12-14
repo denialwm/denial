@@ -4116,6 +4116,16 @@ impl Shape {
 
     /// True when this shape is an unclipped, zero-radii, solid filled rectangle
     /// (not stroked, not gradient-filled, not blurred, not a path).
+    /// A flat solid rectangle a render pass's clear can stand for where it
+    /// covers the pass: unclipped, unrounded, unblurred, no gradient
+    /// (`fold_leading_clear`).
+    pub(super) fn is_clear_fill(&self) -> bool {
+        self.flags == [SHAPE_KIND_RRECT, 0, 0, 0]
+            && self.params0[0] <= 0.0
+            && self.radii_top == [0.0; 4]
+            && self.radii_bottom == [0.0; 4]
+    }
+
     pub(super) fn is_flat_solid_rect(&self) -> bool {
         self.flags[0] == SHAPE_KIND_RRECT
             && self.flags[1] == 0

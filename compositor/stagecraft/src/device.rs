@@ -6376,11 +6376,7 @@ impl<'a> PassRecorder<'a> {
                 folded_end = idx + 1;
                 continue;
             }
-            if s.flags != [super::record::SHAPE_KIND_RRECT, 0, 0, 0]
-                || s.params0[0] > 0.0
-                || s.radii_top != [0.0; 4]
-                || s.radii_bottom != [0.0; 4]
-            {
+            if !s.is_clear_fill() {
                 break;
             }
             let ql = s.quad[0].max(s.rect[0]);
