@@ -95,7 +95,7 @@ export 'src/services/network_backend.dart'
         WifiSecurity;
 export 'src/services/network_service.dart' show networkServiceProvider;
 export 'src/services/power_profile_service.dart'
-    show PowerProfileService, powerProfileServiceProvider;
+    show PowerProfiles, PowerProfileService, powerProfileServiceProvider;
 export 'src/services/power_status_service.dart'
     show PowerStatusService, powerStatusServiceProvider;
 export 'src/services/status_notifier_service.dart' show StatusNotifierService;

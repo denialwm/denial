@@ -5,6 +5,7 @@ import '../models/power_profile.dart';
 import 'power_profiles_client.dart';
 
 export '../models/power_profile.dart';
+export 'power_profiles_client.dart' show PowerProfiles;
 
 final powerProfileServiceProvider = Provider<PowerProfileService>((ref) {
   return const PowerProfileService();
@@ -22,6 +23,10 @@ class PowerProfileService {
 
   /// The active profile, or null when no power-profile service answers.
   Future<String?> read() => _client.readActiveProfile();
+
+  /// The active profile with the profiles the service offers, or null when
+  /// no power-profile service answers.
+  Future<PowerProfiles?> readProfiles() => _client.readProfiles();
 
   /// Asks the service for [profile]. Returns whether it accepted it.
   Future<bool> write(String profile) async {
