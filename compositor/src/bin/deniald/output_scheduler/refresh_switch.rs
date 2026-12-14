@@ -25,7 +25,6 @@ use std::sync::OnceLock;
 
 use denial_core::volition::PlaneCommit;
 use smithay::backend::drm::{DrmDevice, DrmDeviceFd};
-use smithay::output::Mode as OutputMode;
 use smithay::reexports::drm::control::{
     Device as ControlDevice, Mode, RawResourceHandle, framebuffer, property,
 };
@@ -241,7 +240,7 @@ fn mode_blob(drm: &DrmDevice, mode: Mode) -> Option<u64> {
 }
 
 pub(in super::super) fn millihertz(mode: Mode) -> u32 {
-    u32::try_from(OutputMode::from(mode).refresh).unwrap_or(0)
+    denial_kms::mode_refresh::refresh_millihz(mode)
 }
 
 /// Which whole multiple of `frame_rate` mHz `rate` mHz is, if any.

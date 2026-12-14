@@ -23,11 +23,23 @@ class WindowTextureRect extends StatelessWidget {
     required this.window,
     this.borderRadius = BorderRadius.zero,
     this.applyBackdrop = true,
+    this.fitWidth = false,
+    this.heightPerWidth,
   });
 
   final DenialWindow window;
   final BorderRadius borderRadius;
   final bool applyBackdrop;
+
+  /// Scale the window to the parent's width from the top instead of covering
+  /// the parent: a phone app resized above the keyboard ends where the
+  /// keyboard starts, and covering would stretch it over the keys.
+  final bool fitWidth;
+
+  /// With [fitWidth], the drawn height as a multiple of the width in place
+  /// of the window's own, so a caller can move the texture from one window
+  /// size to the next after a single resize.
+  final double? heightPerWidth;
 
   @override
   Widget build(BuildContext context) {
@@ -59,12 +71,17 @@ class WindowTextureRect extends StatelessWidget {
         // its on-screen size and maps the buffer itself: its material is
         // resolved in the plane's own units and must not sit under a
         // buffer-to-screen scale.
-        final size =
-            windowSize *
-            math.max(
-              parent.width / windowSize.width,
-              parent.height / windowSize.height,
-            );
+        final widthScale = parent.width / windowSize.width;
+        final drawnAspect = fitWidth ? heightPerWidth : null;
+        final size = drawnAspect != null
+            ? Size(parent.width, parent.width * drawnAspect)
+            : windowSize *
+                  (fitWidth
+                      ? widthScale
+                      : math.max(
+                          widthScale,
+                          parent.height / windowSize.height,
+                        ));
         final radius = borderRadius.topLeft.x;
         final backdrop = glass && cache == null
             ? theme.backdropFilterConfigAt(

@@ -528,7 +528,10 @@ class _UserVerificationPasswordPanel extends StatelessWidget {
     final l10n = context.l10n;
     final accent = ShellTheme.of(context).accentPalette;
     return Positioned.fill(
-      child: MobileKeyboardViewport(
+      // The card sits at the bottom, where the keyboard slides in: it rides
+      // above the keys while they are up.
+      child: KeyboardRide(
+        clearance: math.max(MediaQuery.paddingOf(context).bottom, 22),
         child: SafeArea(
           minimum: const EdgeInsets.fromLTRB(18, 12, 18, 22),
           child: Align(
@@ -617,34 +620,39 @@ class _UserVerificationPasswordPanel extends StatelessWidget {
                                   child: Row(
                                     children: [
                                       Expanded(
-                                        child: EditableText(
-                                          controller: controller,
+                                        child: KeyboardOnTap(
                                           focusNode: focusNode,
-                                          autofocus: true,
-                                          readOnly: !enabled,
-                                          style: context.shellTheme.text.base
-                                              .copyWith(
-                                                fontSize: 17,
-                                                letterSpacing: 2.2,
+                                          child: EditableText(
+                                            controller: controller,
+                                            focusNode: focusNode,
+                                            autofocus: true,
+                                            readOnly: !enabled,
+                                            style: context.shellTheme.text.base
+                                                .copyWith(
+                                                  fontSize: 17,
+                                                  letterSpacing: 2.2,
+                                                ),
+                                            cursorColor: accent.primary,
+                                            backgroundCursorColor: context
+                                                .shellColors
+                                                .textTertiary,
+                                            selectionColor: accent.selection,
+                                            obscureText: true,
+                                            obscuringCharacter: '•',
+                                            autocorrect: false,
+                                            enableSuggestions: false,
+                                            enableInteractiveSelection: false,
+                                            keyboardType:
+                                                TextInputType.visiblePassword,
+                                            textInputAction:
+                                                TextInputAction.done,
+                                            inputFormatters: [
+                                              LengthLimitingTextInputFormatter(
+                                                1024,
                                               ),
-                                          cursorColor: accent.primary,
-                                          backgroundCursorColor:
-                                              context.shellColors.textTertiary,
-                                          selectionColor: accent.selection,
-                                          obscureText: true,
-                                          obscuringCharacter: '•',
-                                          autocorrect: false,
-                                          enableSuggestions: false,
-                                          enableInteractiveSelection: false,
-                                          keyboardType:
-                                              TextInputType.visiblePassword,
-                                          textInputAction: TextInputAction.done,
-                                          inputFormatters: [
-                                            LengthLimitingTextInputFormatter(
-                                              1024,
-                                            ),
-                                          ],
-                                          onSubmitted: (_) => onSubmit(),
+                                            ],
+                                            onSubmitted: (_) => onSubmit(),
+                                          ),
                                         ),
                                       ),
                                       const SizedBox(width: 8),

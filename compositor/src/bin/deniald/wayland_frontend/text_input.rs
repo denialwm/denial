@@ -750,6 +750,11 @@ impl TextInputManager {
         self.focus_surface = Some(surface);
     }
 
+    /// The client surface holding the seat's keyboard focus.
+    pub(super) fn focus_surface(&self) -> Option<&WlSurface> {
+        self.focus_surface.as_ref()
+    }
+
     pub(super) fn surface_committed(&mut self, surface: &WlSurface) {
         self.sessions.surface_committed(&surface.id());
     }

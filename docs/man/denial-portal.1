@@ -9,9 +9,15 @@ denial-portal \- serve Denial's desktop portal backend
 .B denial-portal
 is the D-Bus-activated backend for
 .BR org.freedesktop.impl.portal.Settings ,
-.B org.freedesktop.impl.portal.Access
+.BR org.freedesktop.impl.portal.Access ,
+.B org.freedesktop.impl.portal.RemoteDesktop
 and
-.BR org.freedesktop.impl.portal.RemoteDesktop .
+.BR org.freedesktop.impl.portal.Inhibit ,
+and the owner of
+.B org.freedesktop.ScreenSaver
+when no other program holds it. Inhibitors from either interface keep
+Denial's screen on, or hold automatic sleep off, until the app releases them
+or leaves the bus.
 For Settings, it publishes Denial's committed
 .B org.freedesktop.appearance/color-scheme
 preference and resolved

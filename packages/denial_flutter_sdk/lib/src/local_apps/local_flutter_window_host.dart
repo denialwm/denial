@@ -99,6 +99,16 @@ class _LocalFlutterWindowHostState
 
   @override
   Widget build(BuildContext context) {
+    // The lock takes focus from everything behind it; the active window takes
+    // it back once the session unlocks.
+    ref.listen<bool>(shellControllerProvider.select((state) => state.locked), (
+      wasLocked,
+      locked,
+    ) {
+      if (wasLocked == true && !locked && widget.active) {
+        _requestFocusAfterFrame();
+      }
+    });
     final application = ref.watch(
       localFlutterApplicationRegistryProvider,
     )[widget.window.appId];

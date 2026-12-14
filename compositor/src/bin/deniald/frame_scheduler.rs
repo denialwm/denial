@@ -25,7 +25,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
 use denial_core::topology::OutputId;
-use smithay::output::Mode as OutputMode;
 use tracing::info;
 
 use super::kms_state::Scanout;
@@ -1350,10 +1349,11 @@ fn timeline_source(scanout: &Scanout) -> TimelineSource {
 }
 
 fn refresh_interval(scanout: &Scanout) -> Duration {
-    let refresh_millihz = u64::try_from(OutputMode::from(scanout.shown_mode()).refresh)
-        .ok()
-        .filter(|refresh| *refresh > 0)
-        .unwrap_or(60_000);
+    let refresh_millihz =
+        u64::try_from(denial_kms::mode_refresh::output_mode(scanout.shown_mode()).refresh)
+            .ok()
+            .filter(|refresh| *refresh > 0)
+            .unwrap_or(60_000);
     Duration::from_nanos(1_000_000_000_000 / refresh_millihz)
 }
 

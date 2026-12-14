@@ -236,7 +236,11 @@ impl TextInputPlugin {
 
         let result = match method {
             SHOW => {
-                if self.client.is_some() && !self.input_panel_visible {
+                // Reported even while visible: the user may have closed the
+                // keyboard, which this flag does not see, and a tap on the
+                // focused field asks for it again with this call. The
+                // keyboard reopens only for a report that follows a touch.
+                if self.client.is_some() {
                     self.input_panel_visible = true;
                     self.note_state_change();
                 }
@@ -1199,6 +1203,20 @@ mod tests {
                 "secret".encode_utf16().collect::<Vec<_>>()
             );
         }
+    }
+
+    #[test]
+    fn show_reports_again_while_visible() {
+        let mut plugin = configured_plugin("TextInputType.visiblePassword", "TextInputAction.done");
+        let show = format!(r#"{{"method":"{SHOW}"}}"#);
+        plugin.handle_platform_message(show.as_bytes());
+        let first = plugin.take_state_change().unwrap();
+        assert!(first.input_panel_visible);
+        assert!(plugin.take_state_change().is_none());
+        plugin.handle_platform_message(show.as_bytes());
+        let second = plugin.take_state_change().unwrap();
+        assert!(second.input_panel_visible);
+        assert_ne!(first.revision, second.revision);
     }
 
     #[test]

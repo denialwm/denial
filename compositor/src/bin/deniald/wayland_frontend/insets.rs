@@ -133,11 +133,13 @@ pub(super) fn self_managed(surface: &WlSurface) -> bool {
 }
 
 /// Surfaces laid out around the on-screen keyboard instead of being lifted
-/// by the shell, and the keyboard height the shell last reported.
+/// by the shell, the keyboard height the shell last reported, and the phone
+/// window resized to the space above it (`osk.resizeApps`).
 #[derive(Debug, Default)]
 pub(super) struct KeyboardInsets {
     objects: Vec<KeyboardInset>,
     height: u32,
+    resized: Option<WlSurface>,
 }
 
 #[derive(Debug)]
@@ -330,7 +332,14 @@ impl WaylandFrontend {
         {
             return (0, 0);
         }
-        (MOBILE_STATUS_INSET as u32, MOBILE_HOME_INSET)
+        // A window resized above the keyboard ends where the keyboard
+        // starts, so the home pill sits over the keyboard instead.
+        let bottom = if self.keyboard_insets.resized.as_ref() == Some(&root) {
+            0
+        } else {
+            MOBILE_HOME_INSET
+        };
+        (MOBILE_STATUS_INSET as u32, bottom)
     }
 
     /// Tell every system insets object whose heights changed.
@@ -404,6 +413,62 @@ impl WaylandFrontend {
     pub(super) fn set_keyboard_height(&mut self, height: u32, duration: u32) {
         self.keyboard_insets.height = height;
         self.send_keyboard_insets(duration);
+        self.refresh_keyboard_resize();
+    }
+
+    /// Whether the shell should leave the window of root `surface` in place
+    /// when the keyboard shows: with `osk.resizeApps` the compositor resizes
+    /// it above the keyboard instead. Clients laid out around the keyboard
+    /// themselves (denial-insets-v1) keep doing so, and a full-screen window
+    /// keeps its size, as on Android, so the shell lifts it as before.
+    pub(super) fn resizes_above_keyboard(&self, surface: &WlSurface) -> bool {
+        self.settings.resize_apps_above_keyboard()
+            && self.mobile_shell
+            && !self.keyboard_inset_surface(surface)
+            && !self.mobile_fullscreen(surface)
+            && self.surface_on_phone(surface)
+    }
+
+    /// The phone window the on-screen keyboard types into, when
+    /// `osk.resizeApps` resizes it to the space above the keyboard.
+    fn keyboard_resize_target(&self) -> Option<WlSurface> {
+        if self.keyboard_insets.height == 0 {
+            return None;
+        }
+        // The shell taking the keyboard focus (the shade, a gesture) leaves
+        // the window as it is until another window takes it.
+        let root = match self.text_input.focus_surface() {
+            Some(surface) => self.owning_toplevel_surface(surface)?,
+            None => self.keyboard_insets.resized.clone()?,
+        };
+        if !self.resizes_above_keyboard(&root) {
+            return None;
+        }
+        let window = self.window_for_root_surface(&root)?;
+        self.mobile_window_geometry(&window)?;
+        Some(root)
+    }
+
+    /// Resize the window the keyboard types into once to the space between
+    /// the status bar and where the keyboard settles, and give back the full
+    /// height to the window it no longer covers. Called when the keyboard
+    /// starts moving, the keyboard focus or the setting changes; never per
+    /// animation frame.
+    pub(crate) fn refresh_keyboard_resize(&mut self) {
+        let target = self.keyboard_resize_target();
+        let previous = std::mem::replace(&mut self.keyboard_insets.resized, target.clone());
+        let mut roots = previous.into_iter().collect::<Vec<_>>();
+        if let Some(target) = target
+            && !roots.contains(&target)
+        {
+            roots.push(target);
+        }
+        for root in roots {
+            if let Some(window) = self.window_for_root_surface(&root) {
+                self.configure_mobile_window(&window);
+            }
+            self.send_window_system_insets(&root);
+        }
     }
 
     fn send_keyboard_insets(&mut self, duration: u32) {
@@ -509,6 +574,7 @@ impl WaylandFrontend {
             self.rebuild_window_layout();
         }
         self.send_keyboard_insets(0);
+        self.refresh_keyboard_resize();
         self.send_system_insets();
         self.client_input_route_cache = None;
         info!(mobile, "changed native window presentation");
@@ -557,6 +623,10 @@ impl WaylandFrontend {
         };
         geometry.loc.y += top;
         geometry.size.h -= top;
+        if self.keyboard_insets.resized.as_ref() == Some(&root) {
+            let height = i32::try_from(self.keyboard_insets.height).unwrap_or(i32::MAX);
+            geometry.size.h = geometry.size.h.saturating_sub(height).max(1);
+        }
         Some(geometry)
     }
 
@@ -578,6 +648,9 @@ impl WaylandFrontend {
             return false;
         };
         record.mobile_fullscreen = fullscreen;
+        // Full screen gives back the room it took for the keyboard; leaving
+        // it with the keyboard up takes that room.
+        self.refresh_keyboard_resize();
         self.configure_mobile_window(window);
         self.send_system_insets();
         true

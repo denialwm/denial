@@ -505,6 +505,30 @@ impl RuntimeState {
         }
     }
 
+    /// What every app holding an inhibitor through the portal asks for
+    /// together, `INHIBIT_*` bits.
+    pub(super) fn set_portal_inhibits(&mut self, inhibits: u32) {
+        use denial_core::portal_protocol::{INHIBIT_IDLE, INHIBIT_SUSPEND};
+
+        let idle = inhibits & INHIBIT_IDLE != 0;
+        let suspend = inhibits & INHIBIT_SUSPEND != 0;
+        self.idle_policy.set_suspend_inhibited(suspend);
+        if let Some(frontend) = self.wayland.as_mut() {
+            frontend.set_portal_idle_inhibit(idle);
+        }
+        info!(idle, suspend, "apps changed what they hold off");
+    }
+
+    /// An app said the user is active (`SimulateUserActivity`): the idle
+    /// timers start again and idle-dark screens wake, as with input.
+    pub(super) fn note_portal_user_activity(&mut self) {
+        let requests = self.idle_policy.note_activity(Instant::now());
+        self.queue_idle_power_requests(requests);
+        if let Some(frontend) = self.wayland.as_mut() {
+            frontend.note_idle_activity();
+        }
+    }
+
     pub(super) fn queue_idle_power_requests(
         &mut self,
         requests: impl IntoIterator<Item = idle_policy::IdlePowerRequest>,

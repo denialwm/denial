@@ -208,43 +208,46 @@ class _LockAuthenticationPanel extends StatelessWidget {
                                 horizontal: 14,
                                 vertical: 4,
                               ),
-                              child: EditableText(
-                                controller: controller,
+                              child: KeyboardOnTap(
                                 focusNode: focusNode,
-                                style: context.shellTheme.text.base.copyWith(
-                                  fontSize: 16,
-                                  letterSpacing: pin
-                                      ? 6
-                                      : prompt.obscure
-                                      ? 2.5
-                                      : 0,
-                                ),
-                                cursorColor: accent.primary,
-                                backgroundCursorColor:
-                                    context.shellColors.textTertiary,
-                                selectionColor: accent.selection,
-                                obscureText: prompt.obscure,
-                                obscuringCharacter: '•',
-                                autocorrect: false,
-                                enableSuggestions: false,
-                                enableInteractiveSelection: false,
-                                keyboardType: pin
-                                    ? TextInputType.number
-                                    : TextInputType.visiblePassword,
-                                textInputAction: TextInputAction.done,
-                                inputFormatters: _responseFormatters(
-                                  pin: pin,
-                                  pinLength: state.pinLength,
-                                ),
-                                // The last PIN digit submits, as on mobile.
-                                onChanged: pin
-                                    ? (text) {
-                                        if (text.length == state.pinLength) {
-                                          onSubmit();
+                                child: EditableText(
+                                  controller: controller,
+                                  focusNode: focusNode,
+                                  style: context.shellTheme.text.base.copyWith(
+                                    fontSize: 16,
+                                    letterSpacing: pin
+                                        ? 6
+                                        : prompt.obscure
+                                        ? 2.5
+                                        : 0,
+                                  ),
+                                  cursorColor: accent.primary,
+                                  backgroundCursorColor:
+                                      context.shellColors.textTertiary,
+                                  selectionColor: accent.selection,
+                                  obscureText: prompt.obscure,
+                                  obscuringCharacter: '•',
+                                  autocorrect: false,
+                                  enableSuggestions: false,
+                                  enableInteractiveSelection: false,
+                                  keyboardType: pin
+                                      ? TextInputType.number
+                                      : TextInputType.visiblePassword,
+                                  textInputAction: TextInputAction.done,
+                                  inputFormatters: _responseFormatters(
+                                    pin: pin,
+                                    pinLength: state.pinLength,
+                                  ),
+                                  // The last PIN digit submits, as on mobile.
+                                  onChanged: pin
+                                      ? (text) {
+                                          if (text.length == state.pinLength) {
+                                            onSubmit();
+                                          }
                                         }
-                                      }
-                                    : null,
-                                onSubmitted: (_) => onSubmit(),
+                                      : null,
+                                  onSubmitted: (_) => onSubmit(),
+                                ),
                               ),
                             ),
                           ),
@@ -356,7 +359,10 @@ class _MobileLockAuthenticationPanel extends StatelessWidget {
     final size = MediaQuery.sizeOf(context);
 
     return Positioned.fill(
-      child: MobileKeyboardViewport(
+      // The card sits at the bottom, where the keyboard slides in: it rides
+      // above the keys while they are up.
+      child: KeyboardRide(
+        clearance: math.max(MediaQuery.paddingOf(context).bottom, 22),
         child: SafeArea(
           minimum: const EdgeInsets.fromLTRB(18, 12, 18, 22),
           child: Align(
@@ -491,37 +497,42 @@ class _MobileLockAuthenticationPanel extends StatelessWidget {
                                   child: Row(
                                     children: [
                                       Expanded(
-                                        child: EditableText(
-                                          key: const ValueKey<String>(
-                                            'lock-authentication-field',
-                                          ),
-                                          controller: controller,
+                                        child: KeyboardOnTap(
                                           focusNode: focusNode,
-                                          style: context.shellTheme.text.base
-                                              .copyWith(
-                                                fontSize: 17,
-                                                letterSpacing: prompt.obscure
-                                                    ? 2.2
-                                                    : 0,
-                                              ),
-                                          cursorColor: accent.primary,
-                                          backgroundCursorColor:
-                                              context.shellColors.textTertiary,
-                                          selectionColor: accent.selection,
-                                          obscureText: prompt.obscure,
-                                          obscuringCharacter: '•',
-                                          autocorrect: false,
-                                          enableSuggestions: false,
-                                          enableInteractiveSelection: false,
-                                          keyboardType:
-                                              TextInputType.visiblePassword,
-                                          textInputAction: TextInputAction.done,
-                                          inputFormatters: [
-                                            LengthLimitingTextInputFormatter(
-                                              1024,
+                                          child: EditableText(
+                                            key: const ValueKey<String>(
+                                              'lock-authentication-field',
                                             ),
-                                          ],
-                                          onSubmitted: (_) => onSubmit(),
+                                            controller: controller,
+                                            focusNode: focusNode,
+                                            style: context.shellTheme.text.base
+                                                .copyWith(
+                                                  fontSize: 17,
+                                                  letterSpacing: prompt.obscure
+                                                      ? 2.2
+                                                      : 0,
+                                                ),
+                                            cursorColor: accent.primary,
+                                            backgroundCursorColor: context
+                                                .shellColors
+                                                .textTertiary,
+                                            selectionColor: accent.selection,
+                                            obscureText: prompt.obscure,
+                                            obscuringCharacter: '•',
+                                            autocorrect: false,
+                                            enableSuggestions: false,
+                                            enableInteractiveSelection: false,
+                                            keyboardType:
+                                                TextInputType.visiblePassword,
+                                            textInputAction:
+                                                TextInputAction.done,
+                                            inputFormatters: [
+                                              LengthLimitingTextInputFormatter(
+                                                1024,
+                                              ),
+                                            ],
+                                            onSubmitted: (_) => onSubmit(),
+                                          ),
                                         ),
                                       ),
                                       const SizedBox(width: 8),

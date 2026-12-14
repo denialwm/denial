@@ -114,25 +114,29 @@ class _DesktopAppSearchField extends StatelessWidget {
                                 ),
                               ),
                             ),
-                          EditableText(
-                            controller: controller,
+                          KeyboardOnTap(
                             focusNode: focusNode,
-                            mouseCursor: _LauncherScope.of(context).textCursor,
-                            autofocus: true,
-                            maxLines: 1,
-                            keyboardType: TextInputType.text,
-                            textInputAction: TextInputAction.search,
-                            onEditingComplete: () {},
-                            onSubmitted: (_) => onSubmit(),
-                            style: context.shellTheme.text.base,
-                            cursorColor: accent.primary,
-                            backgroundCursorColor:
-                                context.shellColors.textSecondary,
-                            selectionColor: accent.selection,
-                            // Raw shortcuts and text input are separate
-                            // channels. Deny control characters in case an IME
-                            // commits one.
-                            inputFormatters: _inputFormatters,
+                            child: EditableText(
+                              controller: controller,
+                              focusNode: focusNode,
+                              mouseCursor: _LauncherScope.of(context)
+                                  .textCursor,
+                              autofocus: true,
+                              maxLines: 1,
+                              keyboardType: TextInputType.text,
+                              textInputAction: TextInputAction.search,
+                              onEditingComplete: () {},
+                              onSubmitted: (_) => onSubmit(),
+                              style: context.shellTheme.text.base,
+                              cursorColor: accent.primary,
+                              backgroundCursorColor:
+                                  context.shellColors.textSecondary,
+                              selectionColor: accent.selection,
+                              // Raw shortcuts and text input are separate
+                              // channels. Deny control characters in case an IME
+                              // commits one.
+                              inputFormatters: _inputFormatters,
+                            ),
                           ),
                         ],
                       ),

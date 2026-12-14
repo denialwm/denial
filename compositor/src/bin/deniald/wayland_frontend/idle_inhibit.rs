@@ -94,23 +94,25 @@ impl WaylandFrontend {
         })
     }
 
-    /// Whether a mapped, visible client surface currently asks Denial to keep
-    /// the displays awake. Hidden/minimized videos do not inhibit DPMS.
+    /// Whether a mapped, visible client surface, or an app through D-Bus,
+    /// currently asks Denial to keep the displays awake. Hidden/minimized
+    /// videos do not inhibit DPMS; D-Bus inhibitors name no window.
     pub(crate) fn idle_inhibited(&mut self) -> bool {
         if !self.idle_inhibition_dirty {
             return self.idle_inhibition_cached;
         }
         self.idle_inhibitors.prune();
-        let inhibited = self.idle_inhibitors.surfaces.values().any(|entry| {
-            let Some(root) = self.owning_toplevel_surface(&entry.surface) else {
-                return false;
-            };
-            if self.surface_is_minimized(&root.id()) {
-                return false;
-            }
-            self.surface_id(&root)
-                .is_some_and(|window_id| self.window_expects_sample(window_id))
-        });
+        let inhibited = self.portal_idle_inhibit
+            || self.idle_inhibitors.surfaces.values().any(|entry| {
+                let Some(root) = self.owning_toplevel_surface(&entry.surface) else {
+                    return false;
+                };
+                if self.surface_is_minimized(&root.id()) {
+                    return false;
+                }
+                self.surface_id(&root)
+                    .is_some_and(|window_id| self.window_expects_sample(window_id))
+            });
         self.idle_inhibition_cached = inhibited;
         self.idle_inhibition_dirty = false;
         // Idle clients see the same inhibition as Denial's own display power.
@@ -118,19 +120,28 @@ impl WaylandFrontend {
         inhibited
     }
 
-    /// Whether a visible window on the phone holds idling off.
+    /// Hold idling off for an app that asked through D-Bus, or stop.
+    pub(crate) fn set_portal_idle_inhibit(&mut self, inhibit: bool) {
+        if std::mem::replace(&mut self.portal_idle_inhibit, inhibit) != inhibit {
+            self.invalidate_idle_inhibition();
+        }
+    }
+
+    /// Whether a visible window on the phone, or an app through D-Bus,
+    /// holds idling off.
     pub(crate) fn phone_idle_inhibited(&mut self) -> bool {
         self.idle_inhibitors.prune();
-        self.idle_inhibitors.surfaces.values().any(|entry| {
-            let Some(root) = self.owning_toplevel_surface(&entry.surface) else {
-                return false;
-            };
-            !self.surface_is_minimized(&root.id())
-                && self.root_on_phone(&root.id())
-                && self
-                    .surface_id(&root)
-                    .is_some_and(|window_id| self.window_expects_sample(window_id))
-        })
+        self.portal_idle_inhibit
+            || self.idle_inhibitors.surfaces.values().any(|entry| {
+                let Some(root) = self.owning_toplevel_surface(&entry.surface) else {
+                    return false;
+                };
+                !self.surface_is_minimized(&root.id())
+                    && self.root_on_phone(&root.id())
+                    && self
+                        .surface_id(&root)
+                        .is_some_and(|window_id| self.window_expects_sample(window_id))
+            })
     }
 }
 

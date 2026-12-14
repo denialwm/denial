@@ -773,6 +773,8 @@ struct TypedSettings {
     allow_client_cursor_surfaces: bool,
     /// `layout.focusFollowsCursor`, read on every pointer motion.
     focus_follows_cursor: bool,
+    /// `osk.resizeApps`, read for every phone window description.
+    resize_apps_above_keyboard: bool,
     window_layout_kind: WindowLayoutKind,
     scrolling_layout_default_column_width: f64,
     workspace_settings: WorkspaceSettings,
@@ -1161,6 +1163,12 @@ impl SettingsManager {
         self.typed.focus_follows_cursor
     }
 
+    /// A phone app the on-screen keyboard types into is resized to the space
+    /// above it, instead of the keyboard covering it.
+    pub(super) fn resize_apps_above_keyboard(&self) -> bool {
+        self.typed.resize_apps_above_keyboard
+    }
+
     pub(super) fn cursor_size(&self) -> u32 {
         parse_cursor_size(&self.document).unwrap_or(DEFAULT_CURSOR_SIZE)
     }
@@ -1485,6 +1493,7 @@ impl SettingsManager {
         parse_scrolling_layout_preserve_swap_sizes(&incoming)?;
         let workspace_settings = parse_workspace_settings(&incoming)?;
         let focus_follows_cursor = parse_focus_follows_cursor(&incoming)?;
+        let resize_apps_above_keyboard = parse_resize_apps_above_keyboard(&incoming)?;
         let (prediction_languages, active_prediction_language) =
             parse_prediction_languages(&incoming)?;
         self.prepare(
@@ -1493,6 +1502,7 @@ impl SettingsManager {
                 color_scheme_preference,
                 allow_client_cursor_surfaces,
                 focus_follows_cursor,
+                resize_apps_above_keyboard,
                 window_layout_kind,
                 scrolling_layout_default_column_width,
                 workspace_settings,
@@ -2083,6 +2093,7 @@ fn parse_document(bytes: &[u8]) -> Result<ParsedSettingsDocument, SettingsError>
     };
     set_workspace_settings(&mut document, workspace_settings)?;
     let focus_follows_cursor = parse_focus_follows_cursor(&document)?;
+    let resize_apps_above_keyboard = parse_resize_apps_above_keyboard(&document)?;
     migrate_idle_timeouts(&mut document);
     let migrated = version != SETTINGS_SCHEMA_VERSION
         || !document.contains_key("revision")
@@ -2129,6 +2140,7 @@ fn parse_document(bytes: &[u8]) -> Result<ParsedSettingsDocument, SettingsError>
             color_scheme_preference,
             allow_client_cursor_surfaces,
             focus_follows_cursor,
+            resize_apps_above_keyboard,
             window_layout_kind: window_layout,
             scrolling_layout_default_column_width,
             workspace_settings,
@@ -2286,6 +2298,7 @@ fn default_document(mobile: bool) -> (Map<String, Value>, u64, TypedSettings) {
         color_scheme_preference,
         allow_client_cursor_surfaces,
         focus_follows_cursor: false,
+        resize_apps_above_keyboard: false,
         window_layout_kind: WindowLayoutKind::Stacking,
         scrolling_layout_default_column_width: DEFAULT_SCROLLING_COLUMN_FRACTION,
         workspace_settings: WorkspaceSettings::default(),
@@ -2598,6 +2611,20 @@ fn parse_focus_follows_cursor(document: &Map<String, Value>) -> Result<bool, Set
         Some(value) => value.as_bool().ok_or_else(|| {
             SettingsError::Document("layout.focusFollowsCursor must be a boolean".to_owned())
         }),
+    }
+}
+
+/// `osk.resizeApps`: off when absent.
+fn parse_resize_apps_above_keyboard(document: &Map<String, Value>) -> Result<bool, SettingsError> {
+    match document
+        .get("osk")
+        .and_then(Value::as_object)
+        .and_then(|osk| osk.get("resizeApps"))
+    {
+        None => Ok(false),
+        Some(value) => value
+            .as_bool()
+            .ok_or_else(|| SettingsError::Document("osk.resizeApps must be a boolean".to_owned())),
     }
 }
 

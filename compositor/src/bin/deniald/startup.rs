@@ -120,7 +120,6 @@ pub(super) fn physical_drm_identity(path: &Path) -> Result<std::path::PathBuf, B
 }
 
 pub(super) fn run(options: Options) -> Result<(), Box<dyn Error>> {
-
     let runtime_limit = options.runtime_limit();
     // calloop's signal source masks only the thread that creates it. Create it
     // before settings, libseat, RTKit, graphics drivers, or any Denial worker
@@ -161,8 +160,7 @@ pub(super) fn run(options: Options) -> Result<(), Box<dyn Error>> {
         .then(settings::SettingsManager::load)
         .transpose()?;
     if let Some(settings) = settings.as_mut() {
-        settings.rotation_lock_supported =
-            options.flutter_bundle.is_some();
+        settings.rotation_lock_supported = options.flutter_bundle.is_some();
         if let Some(rotation) = settings.locked_sensor_rotation() {
             output_configuration.sensor_rotation = rotation;
         }
@@ -183,16 +181,16 @@ pub(super) fn run(options: Options) -> Result<(), Box<dyn Error>> {
         output_control::restore_color(settings.color());
     }
 
-    // The portal worker's emulated-input requests reach the frame loop,
-    // which serves the connections, through this channel.
-    let (eis_commands, eis_command_source) =
-        smithay::reexports::calloop::channel::channel::<crate::portal_ipc::EisCommand>();
+    // The portal worker's emulated-input requests and inhibitors reach the
+    // frame loop through this channel.
+    let (portal_commands, portal_command_source) =
+        smithay::reexports::calloop::channel::channel::<crate::portal_ipc::PortalCommand>();
     let portal_ipc_server = if options.flutter_bundle.is_some() && options.wayland {
         let initial = settings
             .as_ref()
             .expect("Wayland settings were loaded before portal IPC startup")
             .theme_snapshot();
-        Some(PortalIpcServer::start(initial, eis_commands)?)
+        Some(PortalIpcServer::start(initial, portal_commands)?)
     } else {
         None
     };
@@ -645,7 +643,7 @@ pub(super) fn run(options: Options) -> Result<(), Box<dyn Error>> {
     for scanout in &kms.scanouts {
         let (framebuffer, state) = current_scanout_state(scanout, &swapchains)?;
         scanout.surface.test_state([state], true)?;
-        let mode: OutputMode = scanout.output.mode.into();
+        let mode = denial_kms::mode_refresh::output_mode(scanout.output.mode);
         info!(
             output = scanout.output.name,
             crtc = ?scanout.output.crtc,
@@ -694,17 +692,29 @@ pub(super) fn run(options: Options) -> Result<(), Box<dyn Error>> {
     if portal_ipc_server.is_some() {
         use smithay::reexports::calloop::channel::Event as ChannelEvent;
 
+        use crate::portal_ipc::PortalCommand;
+
         frame_event_loop
             .as_mut()
-            .ok_or("emulated input has no event loop")?
+            .ok_or("the portal has no event loop")?
             .handle()
-            .insert_source(eis_command_source, |event, _, state: &mut RuntimeState| {
-                if let ChannelEvent::Msg(command) = event
-                    && state.wayland.is_some()
-                {
-                    wayland_frontend::eis_command(state, command);
-                }
-            })?;
+            .insert_source(
+                portal_command_source,
+                |event, _, state: &mut RuntimeState| {
+                    let ChannelEvent::Msg(command) = event else {
+                        return;
+                    };
+                    match command {
+                        PortalCommand::Eis(command) => {
+                            if state.wayland.is_some() {
+                                wayland_frontend::eis_command(state, command);
+                            }
+                        }
+                        PortalCommand::Inhibit { inhibits } => state.set_portal_inhibits(inhibits),
+                        PortalCommand::UserActivity => state.note_portal_user_activity(),
+                    }
+                },
+            )?;
     }
 
     let mut flutter_launcher = if let Some(bundle) = options.flutter_bundle.as_deref() {
@@ -795,6 +805,12 @@ pub(super) fn run(options: Options) -> Result<(), Box<dyn Error>> {
                     warn!(%error, "could not activate the compositor session environment")
                 }
             }
+        }
+        // Apps that keep the screen on call org.freedesktop.ScreenSaver
+        // directly, which nothing activates; the portal owns it, so it
+        // starts with the session instead of with the first portal call.
+        if runtime_limit == RuntimeLimit::UntilLogout && portal_ipc_server.is_some() {
+            crate::session_activation::start_portal();
         }
         // Non-systemd sessions also get the dedicated authentication agent.
         // This starts its backend only; the agent opens UI on a Polkit challenge.

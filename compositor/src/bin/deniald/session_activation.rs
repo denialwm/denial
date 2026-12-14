@@ -6,6 +6,29 @@ const DENIAL_SESSION_TARGET: &str = "denial-session.target";
 const GRAPHICAL_SESSION_TARGET: &str = "graphical-session.target";
 const SYSTEMD_DBUS_NAME: &str = "org.freedesktop.systemd1";
 
+const PORTAL_DBUS_NAME: &str = "org.freedesktop.impl.portal.desktop.denial";
+
+/// Start Denial's portal through D-Bus activation, systemd or not, off the
+/// frame loop: it connects back to deniald before it owns its names.
+pub(super) fn start_portal() {
+    let started = std::thread::Builder::new()
+        .name("portal-start".to_owned())
+        .spawn(|| {
+            let result = crate::bus::blocking_session().and_then(|connection| {
+                zbus::blocking::fdo::DBusProxy::new(&connection)?
+                    .start_service_by_name(PORTAL_DBUS_NAME.try_into()?, 0)
+                    .map_err(zbus::Error::from)
+            });
+            match result {
+                Ok(reply) => info!(?reply, "started the portal"),
+                Err(error) => warn!(%error, "could not start the portal"),
+            }
+        });
+    if let Err(error) = started {
+        warn!(%error, "could not start the portal");
+    }
+}
+
 pub(super) fn preserves_predecessor_kms_state(
     runtime_limit: RuntimeLimit,
     no_predecessor: bool,

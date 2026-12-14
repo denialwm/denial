@@ -1101,3 +1101,59 @@ fn a_version_5_packet_still_suspends() {
 fn the_power_button_never_asks_for_suspend_then_hibernate() {
     assert_eq!(PowerButtonAction::decode(4), None);
 }
+
+#[test]
+fn a_suspend_inhibitor_lets_the_screen_go_dark_but_holds_sleep() {
+    let started = Instant::now();
+    let mut policy = IdlePolicy::default();
+    policy.configure(
+        configuration(
+            Some(Duration::from_secs(5)),
+            Some(Duration::from_secs(10)),
+            Some(Duration::from_secs(15)),
+        ),
+        started,
+    );
+    policy.set_suspend_inhibited(true);
+
+    assert!(
+        policy
+            .evaluate(started + Duration::from_secs(5), false, [(output(1), true)])
+            .lock
+    );
+    assert_eq!(
+        policy
+            .evaluate(
+                started + Duration::from_secs(10),
+                false,
+                [(output(1), true)]
+            )
+            .power_requests,
+        [IdlePowerRequest {
+            output: output(1),
+            powered: false,
+        }]
+    );
+    assert_eq!(policy.next_deadline(), None);
+    assert!(
+        !policy
+            .evaluate(
+                started + Duration::from_secs(60),
+                false,
+                [(output(1), false)]
+            )
+            .suspend
+    );
+
+    // The sleep the inactivity earned comes once nothing holds it.
+    policy.set_suspend_inhibited(false);
+    assert!(
+        policy
+            .evaluate(
+                started + Duration::from_secs(61),
+                false,
+                [(output(1), false)]
+            )
+            .suspend
+    );
+}

@@ -10,6 +10,7 @@ import 'package:denial_flutter_sdk/models.dart';
 import 'package:denial_flutter_sdk/motion.dart' show ShellSprings;
 import 'package:denial_flutter_sdk/platform.dart';
 import 'package:denial_flutter_sdk/state.dart';
+import 'package:denial_flutter_sdk/settings.dart' show shellSettingsProvider;
 
 import 'app_deck.dart';
 import 'reference_shell_state.dart';
@@ -222,6 +223,8 @@ class ReferenceShellController extends Notifier<ReferenceShellState>
       _launchRequestTimer = null;
       _appSwitchOrderTimer?.cancel();
       _appSwitchOrderTimer = null;
+      _gesturePillsTuckTimer?.cancel();
+      _gesturePillsTuckTimer = null;
       unawaited(_textInputStateSubscription?.cancel());
       _textInputStateSubscription = null;
     });
@@ -397,6 +400,11 @@ class ReferenceShellController extends Notifier<ReferenceShellState>
   Timer? _automaticSoftwareKeyboardCloseTimer;
   StreamSubscription<DenialTextInputState>? _textInputStateSubscription;
 
+  /// How long gesture pills brought back over a full-screen app wait,
+  /// untouched, before they step aside again.
+  static const Duration _gesturePillsRevealTime = Duration(seconds: 3);
+  Timer? _gesturePillsTuckTimer;
+
   void _resetBuildFields() {
     _lastTextInput = null;
     _edgePanelDismissalSerial = null;
@@ -423,6 +431,8 @@ class ReferenceShellController extends Notifier<ReferenceShellState>
     _launchRequestTimer = null;
     _appSwitchOrderTimer?.cancel();
     _appSwitchOrderTimer = null;
+    _gesturePillsTuckTimer?.cancel();
+    _gesturePillsTuckTimer = null;
     _legacyTextInputAppIds.clear();
     _backgroundLaunchAppIds.clear();
   }
@@ -1589,9 +1599,23 @@ class ReferenceShellController extends Notifier<ReferenceShellState>
     }
     final input = _lastTextInput;
     if (input != null && input.active) {
-      _bridge.dismissKeyboardPanel(input.activationSerial);
+      _dismissKeyboard(input.activationSerial);
     }
     closeEdgePanel();
+  }
+
+  /// The user closed the keyboard over an editor. A shell field lets go of
+  /// focus, as a field with no keyboard cannot be typed into on a phone; a
+  /// tap focuses it and brings the keyboard back. An application's editor
+  /// decides for itself.
+  void _dismissKeyboard(int activationSerial) {
+    _bridge.dismissKeyboardPanel(activationSerial);
+    final focus = FocusManager.instance.primaryFocus;
+    if (focus?.context?.findAncestorStateOfType<EditableTextState>() != null) {
+      // Back to what had focus before the field, such as the lock screen
+      // that takes Enter.
+      focus!.unfocus(disposition: UnfocusDisposition.previouslyFocusedChild);
+    }
   }
 
   void closeEdgePanel() {
@@ -1637,6 +1661,33 @@ class ReferenceShellController extends Notifier<ReferenceShellState>
       return;
     }
     state = state.copyWith(edgePanelScrollActive: false);
+  }
+
+  /// A swipe from the bottom edge over a full-screen app brings the tucked
+  /// gesture pills back without acting; they step aside again unless a
+  /// finger takes them in time.
+  void revealGesturePills() {
+    if (!state.gesturePillsTucked) return;
+    state = state.copyWith(gesturePillsRevealed: true);
+    _scheduleGesturePillsTuck();
+  }
+
+  /// A finger on revealed pills keeps them; lifting it starts the wait again.
+  void holdGesturePills(bool held) {
+    if (!state.gesturePillsRevealed) return;
+    _gesturePillsTuckTimer?.cancel();
+    _gesturePillsTuckTimer = null;
+    if (!held) _scheduleGesturePillsTuck();
+  }
+
+  void _scheduleGesturePillsTuck() {
+    _gesturePillsTuckTimer?.cancel();
+    _gesturePillsTuckTimer = Timer(_gesturePillsRevealTime, () {
+      _gesturePillsTuckTimer = null;
+      if (state.gesturePillsRevealed) {
+        state = state.copyWith(gesturePillsRevealed: false);
+      }
+    });
   }
 
   void setOskShortcuts(bool shown) {
@@ -1723,7 +1774,7 @@ class ReferenceShellController extends Notifier<ReferenceShellState>
     if (!shouldOpen &&
         _edgePanelDragStartedOpen &&
         _edgePanelDismissalSerial != null) {
-      _bridge.dismissKeyboardPanel(_edgePanelDismissalSerial!);
+      _dismissKeyboard(_edgePanelDismissalSerial!);
     }
     _edgePanelDismissalSerial = null;
     _edgePanelDragStartedOpen = false;
@@ -1796,6 +1847,7 @@ class ReferenceShellController extends Notifier<ReferenceShellState>
       edgePanelViewportScroll: _edgePanelViewportScroll.value,
       topInset: topInset,
       appsMoving: _deck.presenting.value,
+      resizeApps: ref.read(shellSettingsProvider).osk.resizeApps,
       overLockWindow: ref.read(overLockWindowProvider),
       sceneOrigin: split?.phoneRect.topLeft ?? Offset.zero,
       composer: split == null ? null : ref.read(phoneDeskInputComposerProvider),

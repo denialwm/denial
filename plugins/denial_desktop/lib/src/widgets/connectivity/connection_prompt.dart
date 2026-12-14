@@ -2,6 +2,7 @@ import 'package:flutter/material.dart' show Icons;
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 
+import 'package:denial_flutter_sdk/input.dart';
 import 'package:denial_flutter_sdk/motion.dart';
 import 'package:denial_flutter_sdk/shell_theme.dart';
 import 'package:denial_flutter_sdk/tokens.dart';
@@ -106,23 +107,26 @@ class ConnectionPrompt extends StatelessWidget {
                       : colors.hairline,
                 ),
               ),
-              child: EditableText(
-                controller: controller,
+              child: KeyboardOnTap(
                 focusNode: focusNode,
-                autofocus: true,
-                obscureText: true,
-                enableSuggestions: false,
-                autocorrect: false,
-                keyboardType: keyboardType,
-                inputFormatters: inputFormatters,
-                textInputAction: TextInputAction.done,
-                onSubmitted: (_) => onSubmit?.call(),
-                style: mobile
-                    ? theme.text.base.copyWith(fontSize: 18)
-                    : theme.text.base,
-                cursorColor: theme.accent,
-                backgroundCursorColor: colors.textSecondary,
-                selectionColor: theme.accentPalette.container,
+                child: EditableText(
+                  controller: controller,
+                  focusNode: focusNode,
+                  autofocus: true,
+                  obscureText: true,
+                  enableSuggestions: false,
+                  autocorrect: false,
+                  keyboardType: keyboardType,
+                  inputFormatters: inputFormatters,
+                  textInputAction: TextInputAction.done,
+                  onSubmitted: (_) => onSubmit?.call(),
+                  style: mobile
+                      ? theme.text.base.copyWith(fontSize: 18)
+                      : theme.text.base,
+                  cursorColor: theme.accent,
+                  backgroundCursorColor: colors.textSecondary,
+                  selectionColor: theme.accentPalette.container,
+                ),
               ),
             ),
           ),
