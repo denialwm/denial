@@ -16,9 +16,14 @@ List<T> unoccludedSurfaceLayers<T>(
   required bool Function(T) opaque,
   required SurfaceBounds Function(T) bounds,
 }) {
+  final ordered = layers is List<T> ? layers : layers.toList(growable: false);
+  if (ordered.isEmpty) {
+    return List<T>.empty();
+  }
   final visible = <T>[];
   final covers = <SurfaceBounds>[];
-  for (final layer in layers.toList(growable: false).reversed) {
+  for (var index = ordered.length - 1; index >= 0; index -= 1) {
+    final layer = ordered[index];
     if (!paints(layer)) continue;
     final source = bounds(layer);
     final rect = (
@@ -28,19 +33,25 @@ List<T> unoccludedSurfaceLayers<T>(
       bottom: source.bottom < clip.bottom ? source.bottom : clip.bottom,
     );
     if (rect.right <= rect.left || rect.bottom <= rect.top) continue;
-    if (covers.any(
-      (cover) =>
-          cover.left <= rect.left &&
+    var covered = false;
+    for (var coverIndex = 0; coverIndex < covers.length; coverIndex += 1) {
+      final cover = covers[coverIndex];
+      if (cover.left <= rect.left &&
           cover.top <= rect.top &&
           cover.right >= rect.right &&
-          cover.bottom >= rect.bottom,
-    )) {
-      continue;
+          cover.bottom >= rect.bottom) {
+        covered = true;
+        break;
+      }
     }
+    if (covered) continue;
     visible.add(layer);
     // Bound work for client-controlled trees. Ignoring additional coverage
     // hints only draws more layers; it can never hide visible content.
     if (opaque(layer) && covers.length < 64) covers.add(rect);
+  }
+  if (visible.isEmpty) {
+    return List<T>.empty();
   }
   return visible.reversed.toList(growable: false);
 }

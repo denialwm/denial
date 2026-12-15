@@ -1,3 +1,5 @@
+import 'dart:collection';
+
 import 'package:flutter/foundation.dart';
 import 'package:flutter/widgets.dart';
 
@@ -191,6 +193,7 @@ class DenialClientTexture {
       Object.hash(textureId, width, height, sourceWidth, sourceHeight);
 }
 
+@immutable
 class DenialWindow {
   const DenialWindow({
     required this.objectId,
@@ -388,13 +391,25 @@ class DenialWindow {
   Iterable<DenialSurfaceLayer> get mainSurfaceLayers =>
       surfaceLayers.where((layer) => !layer.belongsToPopup);
 
+  static final Expando<List<DenialSurfaceLayer>>
+  _paintedMainSurfaceLayersCache = Expando<List<DenialSurfaceLayer>>(
+    'DenialWindow paintedMainSurfaceLayers',
+  );
+
   /// Paint only layers that can contribute to the clipped window. Keep the
   /// protocol tree intact for input, popup parenting and future unocclusion.
   /// An opaque layer must cover the entire destination of a lower layer;
   /// partial coverage and translucent overlaps retain normal composition.
   List<DenialSurfaceLayer> get paintedMainSurfaceLayers {
+    if (surfaceLayers.isEmpty) {
+      return const <DenialSurfaceLayer>[];
+    }
+    final cached = _paintedMainSurfaceLayersCache[this];
+    if (cached != null) {
+      return cached;
+    }
     final clip = presentationCoordinateRect;
-    return unoccludedSurfaceLayers(
+    final computed = unoccludedSurfaceLayers(
       surfaceLayers,
       clip: (
         left: clip.left,
@@ -412,6 +427,11 @@ class DenialWindow {
         bottom: layer.surfaceY + layer.surfaceHeight,
       ),
     );
+    final result = computed.isEmpty
+        ? const <DenialSurfaceLayer>[]
+        : UnmodifiableListView<DenialSurfaceLayer>(computed);
+    _paintedMainSurfaceLayersCache[this] = result;
+    return result;
   }
 
   Iterable<DenialSurfaceLayer> get popupSurfaceLayers =>
@@ -466,7 +486,12 @@ class DenialWindow {
       }
       return;
     }
-    for (final layer in [...paintedMainSurfaceLayers, ...popupSurfaceLayers]) {
+    for (final layer in paintedMainSurfaceLayers) {
+      if (layer.textureId > 0) {
+        yield layer.surfaceId;
+      }
+    }
+    for (final layer in popupSurfaceLayers) {
       if (layer.textureId > 0) {
         yield layer.surfaceId;
       }
