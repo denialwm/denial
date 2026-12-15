@@ -134,7 +134,7 @@ class ReferenceInputLayoutCoordinator {
           ),
         ],
         softwareKeyboardRegions: softwareKeyboardRegions(
-          scrollStripVisible: state.edgePanelVisible,
+          scrollStripVisible: state.keyboardScrollStripVisible,
         ),
       );
       return;
@@ -160,8 +160,7 @@ class ReferenceInputLayoutCoordinator {
         state.launchTransitionActive ||
         quickSettingsActive ||
         interactions.capturesFullScene;
-    final scrollStripVisible =
-        state.edgePanelVisible && (shellOwnsCanvas || appLifted);
+    final scrollStripVisible = state.keyboardScrollStripVisible;
     // Over a full-screen app the status strip lets touches through and
     // claims only a pull down from the top edge; the tucked gesture pills'
     // strip only a swipe up from the bottom edge, which brings them back.

@@ -294,6 +294,16 @@ class ReferenceShellState {
   bool get primaryWindowHandlesKeyboard =>
       primaryWindow?.keyboardInset ?? false;
 
+  /// The open keyboard's right-edge scroll strip, which lifts what the
+  /// keyboard covers. An app in front that is laid out above the keyboard
+  /// (its own insets, or resized with `osk.resizeApps`) has nothing under
+  /// it, so the strip, its thumb and its input region are not there.
+  bool get keyboardScrollStripVisible =>
+      edgePanelVisible &&
+      !(inputWindow != null &&
+          primaryWindowHandlesKeyboard &&
+          !quickSettingsEngaged);
+
   DenialWindow? get inputWindow {
     if (lockLayerVisible || launchTransitionActive || overviewVisible) {
       return null;

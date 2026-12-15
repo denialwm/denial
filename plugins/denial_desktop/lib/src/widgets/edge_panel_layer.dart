@@ -519,12 +519,12 @@ class _EdgePanelScrollStrip extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    final (edgePanelVisible, shortcuts) = ref.watch(
+    final (stripVisible, shortcuts) = ref.watch(
       referenceShellProvider.select(
-        (state) => (state.edgePanelVisible, state.oskShortcuts),
+        (state) => (state.keyboardScrollStripVisible, state.oskShortcuts),
       ),
     );
-    if (!edgePanelVisible || !enabled) {
+    if (!stripVisible || !enabled) {
       return const SizedBox.expand();
     }
 
@@ -541,7 +541,10 @@ class _EdgePanelScrollStrip extends ConsumerWidget {
       bottom: panelHeight,
       width: ReferenceShellMetrics.edgePanelScrollStripWidth,
       child: GestureDetector(
-        behavior: HitTestBehavior.opaque,
+        // The Back strip under the keyboard lies along the same edge: both
+        // see the touch, and a swipe inward goes back while one up or down
+        // scrolls.
+        behavior: HitTestBehavior.translucent,
         // The content follows the finger: up lifts it from under the
         // keyboard.
         onVerticalDragStart: (_) {
@@ -556,7 +559,9 @@ class _EdgePanelScrollStrip extends ConsumerWidget {
         },
         onVerticalDragEnd: (_) => controller.endEdgePanelViewportScroll(),
         onVerticalDragCancel: () => controller.endEdgePanelViewportScroll(),
-        child: thumb ? const _ScrollThumb() : const SizedBox.expand(),
+        child: thumb
+            ? const IgnorePointer(child: _ScrollThumb())
+            : const SizedBox.expand(),
       ),
     );
   }
