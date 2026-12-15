@@ -59,6 +59,20 @@ pub(super) fn factor(surface: &WlSurface) -> f64 {
         .map_or(1.0, |client| client_factor(&client))
 }
 
+/// `length` logical pixels in `surface`'s client's own pixels, which the
+/// insets protocol speaks in: a client drawing apps larger sees the screen,
+/// and so the shell's bars and keyboard over it, that many times smaller.
+pub(super) fn client_length(surface: &WlSurface, length: u32) -> u32 {
+    length_in(factor(surface), length)
+}
+
+fn length_in(factor: f64, length: u32) -> u32 {
+    if factor == 1.0 {
+        return length;
+    }
+    (f64::from(length) / factor).round() as u32
+}
+
 /// Puts the client of a new layer surface back at the screen's scale.
 /// Answers whether it was drawing apps larger, so its outputs need telling.
 pub(super) fn leave_apps(surface: &WlSurface) -> bool {
@@ -208,5 +222,14 @@ mod tests {
             scale_point(Point::from((-3, 7)), 1.5),
             Point::from((-5, 11))
         );
+    }
+
+    #[test]
+    fn inset_lengths_are_in_the_clients_pixels() {
+        // The shell's 414 px keyboard over an app drawn at App size 1.5.
+        assert_eq!(length_in(1.5, 414), 276);
+        assert_eq!(length_in(1.5, 48), 32);
+        assert_eq!(length_in(1.0, 414), 414);
+        assert_eq!(length_in(1.25, 0), 0);
     }
 }

@@ -339,7 +339,10 @@ impl WaylandFrontend {
         } else {
             MOBILE_HOME_INSET
         };
-        (MOBILE_STATUS_INSET as u32, bottom)
+        (
+            super::app_scale::client_length(surface, MOBILE_STATUS_INSET as u32),
+            super::app_scale::client_length(surface, bottom),
+        )
     }
 
     /// Tell every system insets object whose heights changed.
@@ -358,9 +361,7 @@ impl WaylandFrontend {
             .system_insets
             .objects
             .iter()
-            .map(|object| {
-                filter(&object.surface).then(|| self.system_insets_for(&object.surface))
-            })
+            .map(|object| filter(&object.surface).then(|| self.system_insets_for(&object.surface)))
             .collect::<Vec<_>>();
         for (object, insets) in self.system_insets.objects.iter_mut().zip(insets) {
             let Some(insets) = insets else {
@@ -386,10 +387,11 @@ impl WaylandFrontend {
 
     /// Only mobile app windows reach the bottom of the output, so only the
     /// mobile presentation reports the keyboard over them, and only to
-    /// windows on the phone: the keyboard never shows on a desk.
+    /// windows on the phone: the keyboard never shows on a desk. The shell
+    /// gives the height in logical pixels; the client gets its own.
     fn keyboard_inset_height(&self, surface: &WlSurface) -> u32 {
         if self.mobile_shell && self.surface_on_phone(surface) {
-            self.keyboard_insets.height
+            super::app_scale::client_length(surface, self.keyboard_insets.height)
         } else {
             0
         }
