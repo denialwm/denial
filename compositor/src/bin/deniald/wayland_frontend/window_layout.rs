@@ -6,6 +6,7 @@ use denial_core::topology::OutputId;
 use smithay::desktop::Window;
 use smithay::reexports::wayland_server::Resource;
 use smithay::reexports::wayland_server::backend::ObjectId;
+use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::utils::{Logical, Point, Rectangle, Size};
 use smithay::wayland::seat::WaylandFocus;
 use tracing::info;
@@ -21,7 +22,7 @@ use super::super::window_layout::{
 };
 use super::ShellFrame;
 use super::WindowId;
-use super::managed_window::ManagedWindow;
+use super::managed_window::{ManagedWindow, ManagedWindowFacts};
 use super::shell_content_geometry;
 use super::window_presentation::{ShellFullscreenUnderlay, ShellWindowPresentation};
 use super::{WaylandFrontend, WindowGeometryAuthority};
@@ -929,24 +930,28 @@ impl WaylandFrontend {
         let remembered_anchor = self
             .window_record_for_surface_mut(&window_id)
             .and_then(|record| record.layout_insertion_anchor.take());
-        if !self.window_layout_eligible(window) {
+        let facts = ManagedWindow::new(window).map(|managed| managed.facts());
+        let Some(eligible_facts) = facts
+            .as_ref()
+            .filter(|facts| self.window_layout_eligible_for_facts(window, &root, facts, false))
+        else {
             let removed = self.window_layout.remove(&window_id);
             if removed {
-                self.restore_detached_window_geometry(window, &window_id);
+                self.restore_detached_window_geometry(window, &window_id, facts.as_ref());
                 self.arrange_layout_windows();
             } else if let Some(record) = self.window_record_for_surface_mut(&window_id) {
                 record.layout_restore_geometry = None;
             }
             return removed;
-        }
-        let adopt_scrolling_maximize = self.should_adopt_scrolling_maximize(window);
+        };
+        let adopt_scrolling_maximize =
+            self.should_adopt_scrolling_maximize_for_facts(&window_id, eligible_facts);
         if self.window_layout.contains(&window_id) {
             if adopt_scrolling_maximize && self.adopt_scrolling_maximize(&window_id) {
                 self.arrange_layout_windows();
                 return true;
             }
-            let minimum = self.layout_minimum_size(window);
-            let maximum = self.layout_maximum_size(window);
+            let (minimum, maximum) = self.layout_size_constraints_for_facts(window, eligible_facts);
             let changed = self.window_layout.update_minimum_size(&window_id, minimum);
             if self.window_layout.update_maximum_size(&window_id, maximum) || changed {
                 self.arrange_layout_windows();
@@ -986,9 +991,8 @@ impl WaylandFrontend {
             space,
             anchor,
         });
-        let minimum = self.layout_minimum_size(window);
+        let (minimum, maximum) = self.layout_size_constraints_for_facts(window, eligible_facts);
         self.window_layout.update_minimum_size(&window_id, minimum);
-        let maximum = self.layout_maximum_size(window);
         self.window_layout.update_maximum_size(&window_id, maximum);
         if adopt_scrolling_maximize {
             self.adopt_scrolling_maximize(&window_id);
@@ -1092,10 +1096,12 @@ impl WaylandFrontend {
             .space
             .elements()
             .filter_map(|window| {
-                if !self.window_layout_eligible(window) {
+                let root = self.window_root_surface(window)?;
+                let facts = ManagedWindow::new(window)?.facts();
+                if !self.window_layout_eligible_for_facts(window, &root, &facts, false) {
                     return None;
                 }
-                let root = self.window_root_surface(window)?;
+                let window_id = root.id();
                 let geometry = self.window_geometry_target(window);
                 let restore = self.stacking_geometry_for_layout(window, geometry);
                 let physical_output = self
@@ -1104,8 +1110,9 @@ impl WaylandFrontend {
                     .or(self.ticker_output)
                     .or_else(|| self.outputs.first().map(|output| output.id))?;
                 let space = self.layout_space_for_window(window, physical_output);
-                let adopt_scrolling_maximize = self.should_adopt_scrolling_maximize(window);
-                Some((root.id(), space, restore, adopt_scrolling_maximize))
+                let adopt_scrolling_maximize =
+                    self.should_adopt_scrolling_maximize_for_facts(&window_id, &facts);
+                Some((window_id, space, restore, adopt_scrolling_maximize))
             })
             .collect::<Vec<_>>();
         let mut previous_by_space = HashMap::<LayoutSpace, ObjectId>::new();
@@ -1213,31 +1220,41 @@ impl WaylandFrontend {
         changed
     }
 
-    fn layout_minimum_size(&self, window: &Window) -> Size<i32, Logical> {
-        let minimum = self.window_size_constraints(window).0;
-        let frame = self.frame_for(window);
-        layout_frame_minimum_size(minimum, frame)
+    fn layout_size_constraints_for_facts(
+        &self,
+        window: &Window,
+        facts: &ManagedWindowFacts,
+    ) -> (Size<i32, Logical>, Size<i32, Logical>) {
+        let frame = self.frame_for_facts(window, facts);
+        (
+            layout_frame_minimum_size(facts.minimum_size, frame),
+            layout_frame_maximum_size(facts.maximum_size, frame),
+        )
     }
 
-    fn layout_maximum_size(&self, window: &Window) -> Size<i32, Logical> {
-        let maximum = self.window_size_constraints(window).1;
-        let frame = self.frame_for(window);
-        layout_frame_maximum_size(maximum, frame)
+    fn layout_size_constraints(&self, window: &Window) -> (Size<i32, Logical>, Size<i32, Logical>) {
+        let Some(facts) = ManagedWindow::new(window).map(|managed| managed.facts()) else {
+            return (
+                layout_frame_minimum_size(Size::from((0, 0)), ShellFrame::NONE),
+                layout_frame_maximum_size(Size::from((0, 0)), ShellFrame::NONE),
+            );
+        };
+        self.layout_size_constraints_for_facts(window, &facts)
     }
 
     fn refresh_layout_size_constraints(&mut self) -> bool {
-        let minimum_sizes = self
+        let size_constraints = self
             .space
             .elements()
             .filter_map(|window| {
                 let window_id = self.window_root_surface(window)?.id();
                 self.window_layout.contains(&window_id).then(|| {
-                    let minimum = self.layout_minimum_size(window);
-                    (window_id, minimum, self.layout_maximum_size(window))
+                    let (minimum, maximum) = self.layout_size_constraints(window);
+                    (window_id, minimum, maximum)
                 })
             })
             .collect::<Vec<_>>();
-        minimum_sizes
+        size_constraints
             .into_iter()
             .fold(false, |changed, (window, minimum, maximum)| {
                 let minimum_changed = self.window_layout.update_minimum_size(&window, minimum);
@@ -1340,14 +1357,22 @@ impl WaylandFrontend {
         }
     }
 
-    fn restore_detached_window_geometry(&mut self, window: &Window, window_id: &ObjectId) {
+    fn restore_detached_window_geometry(
+        &mut self,
+        window: &Window,
+        window_id: &ObjectId,
+        facts: Option<&ManagedWindowFacts>,
+    ) {
         let current = self.window_geometry_target(window);
         let mut restore = self
             .window_record_for_surface_mut(window_id)
             .and_then(|record| record.layout_restore_geometry.take())
             .map(|saved| visible_stacking_restore(saved, current))
             .unwrap_or(current);
-        let (minimum, maximum) = self.window_size_constraints(window);
+        let (minimum, maximum) = facts.map_or_else(
+            || (Size::from((0, 0)), Size::from((0, 0))),
+            |facts| (facts.minimum_size, facts.maximum_size),
+        );
         restore.size = Size::from((
             constrain_dimension(restore.size.w, minimum.w, maximum.w),
             constrain_dimension(restore.size.h, minimum.h, maximum.h),
@@ -1368,14 +1393,25 @@ impl WaylandFrontend {
         let Some(root) = self.window_root_surface(window) else {
             return false;
         };
-        let minimized = !restoring && self.surface_is_minimized(&root.id());
-        let pinned = self.window_is_pinned(window)
-            || self
-                .window_record_for_surface(&root.id())
-                .is_some_and(|record| record.floating);
-        let Some(facts) = ManagedWindow::new(window).map(|window| window.facts()) else {
+        let Some(facts) = ManagedWindow::new(window).map(|managed| managed.facts()) else {
             return false;
         };
+        self.window_layout_eligible_for_facts(window, &root, &facts, restoring)
+    }
+
+    fn window_layout_eligible_for_facts(
+        &self,
+        window: &Window,
+        root: &WlSurface,
+        facts: &ManagedWindowFacts,
+        restoring: bool,
+    ) -> bool {
+        let root_id = root.id();
+        let minimized = !restoring && self.surface_is_minimized(&root_id);
+        let pinned = self.window_is_pinned(window)
+            || self
+                .window_record_for_surface(&root_id)
+                .is_some_and(|record| record.floating);
         // Phone windows fill the panel; only desk windows take part.
         if self.window_on_phone(window) {
             return false;
@@ -1386,9 +1422,9 @@ impl WaylandFrontend {
         // X11 size hints arrive before the window maps.
         let shown = facts.x11
             || self
-                .window_record_for_surface(&root.id())
+                .window_record_for_surface(&root_id)
                 .is_some_and(|record| record.shown);
-        let keeps_leaf = shown && self.window_layout.contains(&root.id());
+        let keeps_leaf = shown && self.window_layout.contains(&root_id);
         LayoutWindowProperties {
             alive: root.is_alive(),
             transient: self.window_has_transient_parent(window),
@@ -1414,18 +1450,19 @@ impl WaylandFrontend {
         )
     }
 
-    fn should_adopt_scrolling_maximize(&self, window: &Window) -> bool {
+    fn should_adopt_scrolling_maximize_for_facts(
+        &self,
+        window_id: &ObjectId,
+        facts: &ManagedWindowFacts,
+    ) -> bool {
         if self.window_layout.kind() != WindowLayoutKind::Scrolling {
             return false;
         }
-        let client_maximized =
-            ManagedWindow::new(window).is_some_and(|window| window.facts().client_state.maximized);
-        let shell_maximized = self.window_root_surface(window).is_some_and(|root| {
-            self.window_record_for_surface(&root.id())
+        facts.client_state.maximized
+            || self
+                .window_record_for_surface(window_id)
                 .and_then(|record| record.shell_presentation)
                 .is_some_and(ShellWindowPresentation::has_maximized_underlay)
-        });
-        client_maximized || shell_maximized
     }
 
     fn adopt_scrolling_maximize(&mut self, window: &ObjectId) -> bool {

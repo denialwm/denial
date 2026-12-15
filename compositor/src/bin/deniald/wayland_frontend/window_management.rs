@@ -22,7 +22,9 @@ use super::WindowGeometryAuthority;
 use super::clamp_window_geometry;
 use super::focus::clear_keyboard_focus;
 use super::focus::request_keyboard_focus;
-use super::managed_window::{ClientStateRequestKind, ClientWindowState, ManagedWindow};
+use super::managed_window::{
+    ClientStateRequestKind, ClientWindowState, ManagedWindow, ManagedWindowFacts,
+};
 use super::window_presentation::{
     ShellFixedMaximizeTransition, ShellFullscreenExit, ShellWindowPresentation,
 };
@@ -127,13 +129,31 @@ impl ShellFrames {
         }
     }
 
-    /// The frames of `window`: without their title bars when its client
-    /// draws its own.
-    pub(super) fn of_window(self, window: &Window) -> Self {
-        if ManagedWindow::new(window).is_some_and(|window| window.facts().client_title_bar) {
+    /// These frames for a window described by `facts`: without their title
+    /// bars when its client draws its own.
+    pub(super) fn for_facts(self, facts: &ManagedWindowFacts) -> Self {
+        if facts.client_title_bar {
             self.without_title_bar()
         } else {
             self
+        }
+    }
+
+    /// The frame around a window described by `facts`, maximized or not.
+    pub(super) fn frame_from_facts(
+        self,
+        facts: &ManagedWindowFacts,
+        maximized: bool,
+        managed_layout: bool,
+    ) -> ShellFrame {
+        if !facts.server_side_decorated {
+            return ShellFrame::NONE;
+        }
+        let frames = self.for_facts(facts);
+        if maximized {
+            frames.maximized_window(true, managed_layout)
+        } else {
+            frames.window(true)
         }
     }
 
@@ -161,10 +181,6 @@ impl ShellFrames {
             None => ShellFrame::NONE,
         }
     }
-}
-
-pub(super) fn shell_draws_server_frame(window: &Window) -> bool {
-    ManagedWindow::new(window).is_some_and(|window| window.facts().server_side_decorated)
 }
 
 /// The content of a window whose outer rectangle is `frame`. A frame too
@@ -207,27 +223,44 @@ impl super::WaylandFrontend {
             .unwrap_or(self.shell_frames)
     }
 
-    /// The frames the shell draws on the output `window` is on.
-    fn shell_frames_of(&self, window: &Window) -> ShellFrames {
-        let frames = if self.output_shell_frames.is_empty() {
+    /// The output-level frames the shell draws for `window`, before applying
+    /// per-window decoration facts.
+    fn output_shell_frames_of(&self, window: &Window) -> ShellFrames {
+        if self.output_shell_frames.is_empty() {
             self.shell_frames
         } else {
             self.shell_frames_at(self.window_geometry_target(window))
-        };
-        frames.of_window(window)
+        }
+    }
+
+    /// The frame around `window` while it is neither maximized nor fullscreen,
+    /// reusing pre-fetched `facts`.
+    pub(super) fn frame_for_facts(
+        &self,
+        window: &Window,
+        facts: &ManagedWindowFacts,
+    ) -> ShellFrame {
+        self.output_shell_frames_of(window)
+            .frame_from_facts(facts, false, self.window_layout_manages_geometry())
     }
 
     /// The frame around `window` while it is neither maximized nor
     /// fullscreen.
     pub(super) fn frame_for(&self, window: &Window) -> ShellFrame {
-        self.shell_frames_of(window)
-            .window(shell_draws_server_frame(window))
+        let Some(facts) = ManagedWindow::new(window).map(|managed| managed.facts()) else {
+            return ShellFrame::NONE;
+        };
+        self.frame_for_facts(window, &facts)
     }
 
     /// The frame around `window` while it is maximized.
     pub(super) fn maximized_frame_for(&self, window: &Window) -> ShellFrame {
-        self.shell_frames_of(window).maximized_window(
-            shell_draws_server_frame(window),
+        let Some(facts) = ManagedWindow::new(window).map(|managed| managed.facts()) else {
+            return ShellFrame::NONE;
+        };
+        self.output_shell_frames_of(window).frame_from_facts(
+            &facts,
+            true,
             self.window_layout_manages_geometry(),
         )
     }
@@ -240,13 +273,14 @@ impl super::WaylandFrontend {
         geometry: Rectangle<i32, Logical>,
         maximized: bool,
     ) -> ShellFrame {
-        let frames = self.shell_frames_at(geometry).of_window(window);
-        let decorated = shell_draws_server_frame(window);
-        if maximized {
-            frames.maximized_window(decorated, self.window_layout_manages_geometry())
-        } else {
-            frames.window(decorated)
-        }
+        let Some(facts) = ManagedWindow::new(window).map(|managed| managed.facts()) else {
+            return ShellFrame::NONE;
+        };
+        self.shell_frames_at(geometry).frame_from_facts(
+            &facts,
+            maximized,
+            self.window_layout_manages_geometry(),
+        )
     }
 }
 
@@ -1737,7 +1771,7 @@ pub(super) fn resize_focused_toplevel(
         return false;
     };
     let frame = frontend.maximize_work_area(Some(&output.output), output.logical_geometry);
-    let work_area = shell_content_geometry(frame, frontend.frame_for(&window));
+    let work_area = shell_content_geometry(frame, frontend.frame_for_facts(&window, &facts));
     let target = action.geometry(
         current,
         work_area,
@@ -3248,6 +3282,62 @@ mod tests {
         assert_eq!(
             ShellFrames::default().without_title_bar(),
             ShellFrames::default()
+        );
+    }
+
+    #[test]
+    fn frame_from_facts_combines_decoration_and_title_bar_flags() {
+        let frames = ShellFrames {
+            normal: ShellFrame {
+                left: 1,
+                top: 40,
+                right: 1,
+                bottom: 1,
+            },
+            maximized: Some(ShellFrame {
+                top: 40,
+                ..ShellFrame::NONE
+            }),
+        };
+        let make_facts = |server_side_decorated, client_title_bar| super::ManagedWindowFacts {
+            client_state: super::ClientWindowState::default(),
+            server_side_decorated,
+            client_title_bar,
+            auxiliary: false,
+            override_redirect: false,
+            minimum_size: Size::from((0, 0)),
+            maximum_size: Size::from((0, 0)),
+            x11: false,
+            protocol_window_id: None,
+            transient_parent_id: None,
+            opacity: 1.0,
+        };
+
+        let decorated = make_facts(true, false);
+        assert_eq!(frames.frame_from_facts(&decorated, false, false), frames.normal);
+        assert_eq!(
+            frames.frame_from_facts(&decorated, true, false),
+            frames.maximized.unwrap()
+        );
+
+        let client_bar = make_facts(true, true);
+        assert_eq!(
+            frames.frame_from_facts(&client_bar, false, false),
+            ShellFrame::uniform(1)
+        );
+        assert_eq!(
+            frames.frame_from_facts(&client_bar, true, false),
+            ShellFrame::NONE
+        );
+
+        let undecorated = make_facts(false, false);
+        assert_eq!(
+            frames.frame_from_facts(&undecorated, false, true),
+            ShellFrame::NONE
+        );
+        assert_eq!(
+            frames.frame_from_facts(&undecorated, true, true),
+            ShellFrame::NONE
         );
     }
 }

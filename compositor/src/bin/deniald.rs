@@ -5,6 +5,8 @@
 mod ambient_display;
 #[path = "deniald/application_theming.rs"]
 mod application_theming;
+#[path = "deniald/atomic_file.rs"]
+mod atomic_file;
 use denial_authentication as authentication;
 use denial_platform::bus;
 use denial_kms::client_release;

@@ -1,13 +1,11 @@
 use std::error::Error;
 use std::ffi::CStr;
 use std::fmt;
-use std::fs::{self, OpenOptions};
-use std::io::{Read, Write};
-use std::os::unix::fs::OpenOptionsExt;
+use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+use super::atomic_file::{self, AtomicFileError};
 use super::plugin_bundle::{self, PluginSelection};
 
 use serde::{Deserialize, Serialize};
@@ -27,7 +25,6 @@ const CONFIG_SCHEMA_VERSION: u32 = 1;
 const PLUGIN_CONFIRM_DELAY: Duration = Duration::from_secs(3);
 /// A compiled plugin without a first frame by then is replaced.
 const PLUGIN_START_TIMEOUT: Duration = Duration::from_secs(20);
-static CONFIG_TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -1395,21 +1392,19 @@ fn regular_file(path: &Path) -> bool {
 }
 
 fn read_workspace_marker(path: &Path, label: &str) -> Result<PathBuf, String> {
-    if !regular_file(path) {
-        return Err(format!(
-            "{label} is missing its workspace marker at {}.",
-            path.display()
-        ));
-    }
-    let mut bytes = Vec::with_capacity(256);
-    fs::File::open(path)
-        .map_err(|error| format!("Could not open {}: {error}", path.display()))?
-        .take((MAX_WORKSPACE_BYTES + 2) as u64)
-        .read_to_end(&mut bytes)
-        .map_err(|error| format!("Could not read {}: {error}", path.display()))?;
-    if bytes.len() > MAX_WORKSPACE_BYTES + 1 {
-        return Err(format!("{label} workspace marker exceeds the size limit."));
-    }
+    let mut bytes = match atomic_file::read_regular_file_bounded(path, MAX_WORKSPACE_BYTES + 1) {
+        Ok(Some(bytes)) => bytes,
+        Ok(None) | Err(AtomicFileError::NotRegularFile(_)) => {
+            return Err(format!(
+                "{label} is missing its workspace marker at {}.",
+                path.display()
+            ));
+        }
+        Err(AtomicFileError::TooLarge { .. }) => {
+            return Err(format!("{label} workspace marker exceeds the size limit."));
+        }
+        Err(error) => return Err(format!("Could not read {}: {error}", path.display())),
+    };
     if bytes.last() == Some(&b'\n') {
         bytes.pop();
     }
@@ -1431,42 +1426,18 @@ fn read_workspace_marker(path: &Path, label: &str) -> Result<PathBuf, String> {
 }
 
 fn default_config_path() -> Option<PathBuf> {
-    let root = std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .filter(|path| path.is_absolute())
-        .or_else(|| {
-            std::env::var_os("HOME")
-                .map(PathBuf::from)
-                .filter(|path| path.is_absolute())
-                .map(|path| path.join(".config"))
-        })?;
-    Some(root.join("denial/ui-development.json"))
+    atomic_file::xdg_dir("XDG_CONFIG_HOME", ".config")
+        .map(|root| root.join("denial/ui-development.json"))
 }
 
 fn default_debug_bundle_path() -> Option<PathBuf> {
-    let root = std::env::var_os("XDG_CACHE_HOME")
-        .map(PathBuf::from)
-        .filter(|path| path.is_absolute())
-        .or_else(|| {
-            std::env::var_os("HOME")
-                .map(PathBuf::from)
-                .filter(|path| path.is_absolute())
-                .map(|path| path.join(".cache"))
-        })?;
-    Some(root.join("denial/ui-development/debug/bundle"))
+    atomic_file::xdg_dir("XDG_CACHE_HOME", ".cache")
+        .map(|root| root.join("denial/ui-development/debug/bundle"))
 }
 
 fn default_profile_bundle_path() -> Option<PathBuf> {
-    let root = std::env::var_os("XDG_CACHE_HOME")
-        .map(PathBuf::from)
-        .filter(|path| path.is_absolute())
-        .or_else(|| {
-            std::env::var_os("HOME")
-                .map(PathBuf::from)
-                .filter(|path| path.is_absolute())
-                .map(|path| path.join(".cache"))
-        })?;
-    Some(root.join("denial/ui-development/profile/bundle"))
+    atomic_file::xdg_dir("XDG_CACHE_HOME", ".cache")
+        .map(|root| root.join("denial/ui-development/profile/bundle"))
 }
 
 fn default_vm_service_path() -> Option<PathBuf> {
@@ -1857,96 +1828,26 @@ mod tests {
 }
 
 fn load_config(path: &Path) -> Option<PersistedUiDevelopment> {
-    let metadata = fs::symlink_metadata(path).ok()?;
-    if !metadata.file_type().is_file() {
-        return None;
-    }
-    let mut bytes = Vec::with_capacity(4096);
-    fs::File::open(path)
-        .ok()?
-        .take((MAX_CONFIG_BYTES + 1) as u64)
-        .read_to_end(&mut bytes)
-        .ok()?;
-    if bytes.len() > MAX_CONFIG_BYTES {
-        return None;
-    }
+    let bytes = atomic_file::read_regular_file_bounded(path, MAX_CONFIG_BYTES)
+        .ok()
+        .flatten()?;
     let configuration: PersistedUiDevelopment = serde_json::from_slice(&bytes).ok()?;
     (configuration.schema_version == CONFIG_SCHEMA_VERSION).then_some(configuration)
 }
 
 fn save_config(path: &Path, configuration: &PersistedUiDevelopment) -> Result<(), Box<dyn Error>> {
-    let parent = path
-        .parent()
-        .ok_or("UI development config has no parent directory")?;
-    fs::create_dir_all(parent)?;
-    if fs::symlink_metadata(parent)?.file_type().is_symlink() {
-        return Err("UI development config directory is a symlink".into());
-    }
-    if fs::symlink_metadata(path)
-        .ok()
-        .is_some_and(|metadata| !metadata.file_type().is_file())
-    {
-        return Err("UI development config target is not a regular file".into());
-    }
-    let file_name = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .ok_or("UI development config file name is not valid UTF-8")?;
-    let sequence = CONFIG_TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-    let temporary = parent.join(format!(
-        ".{file_name}.{}.{}.tmp",
-        std::process::id(),
-        sequence
-    ));
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&temporary)?;
-    let write_result = (|| -> Result<(), Box<dyn Error>> {
-        serde_json::to_writer_pretty(&mut file, configuration)?;
-        file.write_all(b"\n")?;
-        file.sync_all()?;
-        fs::rename(&temporary, path)?;
-        Ok(())
-    })();
-    if write_result.is_err() {
-        let _ = fs::remove_file(&temporary);
-    }
-    write_result
+    let mut bytes = serde_json::to_vec_pretty(configuration)?;
+    bytes.push(b'\n');
+    atomic_file::atomic_replace_file(path, &bytes, false)?;
+    Ok(())
 }
 
 fn save_vm_service_info(path: &Path, uri: &str) -> Result<(), Box<dyn Error>> {
     if uri.len() > 2048 || uri.contains('\0') || uri.contains('\n') {
         return Err("VM service URI is malformed".into());
     }
-    let parent = path
-        .parent()
-        .ok_or("VM service endpoint has no parent directory")?;
-    fs::create_dir_all(parent)?;
-    if fs::symlink_metadata(parent)?.file_type().is_symlink() {
-        return Err("VM service endpoint directory is a symlink".into());
-    }
-    let sequence = CONFIG_TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-    let temporary = parent.join(format!(
-        ".flutter-vm-service.{}.{}.tmp",
-        std::process::id(),
-        sequence
-    ));
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&temporary)?;
-    let write_result = (|| -> Result<(), Box<dyn Error>> {
-        serde_json::to_writer(&mut file, &VmServiceInfo { uri })?;
-        file.write_all(b"\n")?;
-        file.sync_all()?;
-        fs::rename(&temporary, path)?;
-        Ok(())
-    })();
-    if write_result.is_err() {
-        let _ = fs::remove_file(&temporary);
-    }
-    write_result
+    let mut bytes = serde_json::to_vec(&VmServiceInfo { uri })?;
+    bytes.push(b'\n');
+    atomic_file::atomic_replace_file(path, &bytes, false)?;
+    Ok(())
 }

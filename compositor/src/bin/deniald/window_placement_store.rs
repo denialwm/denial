@@ -1,9 +1,6 @@
 use std::collections::HashMap;
 use std::error::Error;
-use std::ffi::OsString;
-use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Write};
-use std::os::unix::fs::OpenOptionsExt;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
@@ -13,10 +10,12 @@ use serde::{Deserialize, Serialize};
 use smithay::utils::{Logical, Point, Rectangle, Size};
 use tracing::warn;
 
+use super::atomic_file::{self, AtomicFileError};
+
 const FORMAT_VERSION: u32 = 3;
 const LEGACY_FORMAT_VERSION: u32 = 1;
 const UNPROVENANCED_STATE_FORMAT_VERSION: u32 = 2;
-const MAX_FILE_BYTES: u64 = 1024 * 1024;
+const MAX_FILE_BYTES: usize = 1024 * 1024;
 const MAX_PLACEMENTS: usize = 256;
 const MAX_APP_ID_BYTES: usize = 512;
 const MAX_CONNECTOR_BYTES: usize = 256;
@@ -250,31 +249,22 @@ impl WindowPlacementStore {
         let Some(path) = path else {
             return Ok(Self::empty(None));
         };
-        let mut file = match File::open(&path) {
-            Ok(file) => file,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                return Ok(Self::empty(Some(path)));
-            }
-            Err(error) => return Err(error.into()),
+        let Some(bytes) = atomic_file::read_regular_file_bounded(&path, MAX_FILE_BYTES).map_err(
+            |error| match error {
+                AtomicFileError::TooLarge { .. } => io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "window placement state exceeds the size limit",
+                ),
+                AtomicFileError::NotRegularFile(_) => io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "window placement state is not a regular file",
+                ),
+                other => other.into_io_error(),
+            },
+        )?
+        else {
+            return Ok(Self::empty(Some(path)));
         };
-        if file.metadata()?.len() > MAX_FILE_BYTES {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "window placement state exceeds the size limit",
-            )
-            .into());
-        }
-        let mut bytes = Vec::new();
-        Read::by_ref(&mut file)
-            .take(MAX_FILE_BYTES + 1)
-            .read_to_end(&mut bytes)?;
-        if bytes.len() as u64 > MAX_FILE_BYTES {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "window placement state exceeds the size limit",
-            )
-            .into());
-        }
         let persisted: PlacementFile = serde_json::from_slice(&bytes)?;
         if persisted.version != FORMAT_VERSION
             && persisted.version != LEGACY_FORMAT_VERSION
@@ -552,69 +542,34 @@ fn run_persist_worker(path: PathBuf, shared: &(Mutex<PersistState>, Condvar)) {
 }
 
 fn write_placements(path: &Path, mut records: Vec<PersistedPlacement>) -> StoreResult<()> {
-    let Some(parent) = path.parent() else {
+    if path.parent().is_none() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "window placement state path has no parent",
         )
         .into());
-    };
-    fs::create_dir_all(parent)?;
+    }
     records.sort_by(|left, right| left.identity.cmp(&right.identity));
     let mut payload = serde_json::to_vec_pretty(&PlacementFile {
         version: FORMAT_VERSION,
         placements: records,
     })?;
     payload.push(b'\n');
-    if payload.len() as u64 > MAX_FILE_BYTES {
+    if payload.len() > MAX_FILE_BYTES {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "serialized window placement state exceeds the size limit",
         )
         .into());
     }
-
-    let temporary = temporary_path(path);
-    let result = (|| -> StoreResult<()> {
-        let mut file = OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .write(true)
-            .mode(0o600)
-            .open(&temporary)?;
-        file.write_all(&payload)?;
-        file.sync_all()?;
-        fs::rename(&temporary, path)?;
-        Ok(())
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&temporary);
-    }
-    result
+    atomic_file::atomic_replace_file(path, &payload, false)
+        .map_err(AtomicFileError::into_io_error)?;
+    Ok(())
 }
 
 pub(super) fn default_state_path() -> Option<PathBuf> {
-    state_path(std::env::var_os("XDG_STATE_HOME"), std::env::var_os("HOME"))
-}
-
-fn state_path(xdg_state_home: Option<OsString>, home: Option<OsString>) -> Option<PathBuf> {
-    let state_root = xdg_state_home
-        .map(PathBuf::from)
-        .filter(|path| path.is_absolute())
-        .or_else(|| {
-            home.map(PathBuf::from)
-                .filter(|path| path.is_absolute())
-                .map(|path| path.join(".local/state"))
-        })?;
-    Some(state_root.join("denial/window-placements.json"))
-}
-
-fn temporary_path(path: &Path) -> PathBuf {
-    let mut name = path
-        .file_name()
-        .map_or_else(|| OsString::from("window-placements.json"), OsString::from);
-    name.push(format!(".tmp-{}", std::process::id()));
-    path.with_file_name(name)
+    atomic_file::xdg_dir("XDG_STATE_HOME", ".local/state")
+        .map(|state_root| state_root.join("denial/window-placements.json"))
 }
 
 fn valid_connector(connector: &str) -> bool {
@@ -629,6 +584,7 @@ fn valid_size(size: Size<i32, Logical>) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::*;
