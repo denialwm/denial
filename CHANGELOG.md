@@ -49,6 +49,12 @@ boundaries may change before 1.0.
   transform and integer scale.
 - Fedora 45 has a package repository, and the setup script recognizes it
   ([#351](https://github.com/denialwm/denial/issues/351)).
+- Where Phonewave's steinerd is absent, Denial reads the device's
+  orientation, light and proximity from iio-sensor-proxy, so laptops and
+  tablets on other distributions rotate their built-in panel. Light in
+  vendor units does not drive automatic brightness. steinerd takes over
+  when it starts
+  ([#391](https://github.com/denialwm/denial/issues/391)).
 
 ### Changed
 

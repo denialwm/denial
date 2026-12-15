@@ -220,7 +220,8 @@ changing live KMS state. Unlisted outputs use the deterministic left-to-right
 fallback.
 
 When steinerd (Phonewave `services/sensors/steinerd`) offers orientation,
-Denial automatically rotates built-in `DSI-*`, `eDP-*`, and `LVDS-*` panels.
+or iio-sensor-proxy where steinerd is absent, Denial automatically rotates
+built-in `DSI-*`, `eDP-*`, and `LVDS-*` panels.
 The configured `transform=` is the panel's fixed mounting transform; sensor
 rotation is transient and is not written back to the output file. Sensor and
 manual transform-only changes keep the Flutter engine, native output buffers,

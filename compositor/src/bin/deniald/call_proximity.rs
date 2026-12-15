@@ -12,7 +12,7 @@ use tracing::info;
 use super::RuntimeState;
 use super::kms_state::Scanout;
 use super::output_policy;
-use super::system_sensor::{Reading, SystemSensor};
+use super::system_sensor::{ProxySensor, Reading, SystemSensor};
 
 /// Whether something is close to the screen.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -22,6 +22,13 @@ impl Reading for Near {
     const SENSOR: &'static str = "proximity";
     const PRESENT: &'static str = "HasProximity";
     const PROPERTY: &'static str = "Near";
+    const PROXY: ProxySensor = ProxySensor {
+        claim: "ClaimProximity",
+        release: "ReleaseProximity",
+        present: "HasProximity",
+        property: "ProximityNear",
+        requires: None,
+    };
     const NONE: Self = Self(false);
     // The last call may have ended at the ear.
     const STARTS_WITH_LAST: bool = false;
