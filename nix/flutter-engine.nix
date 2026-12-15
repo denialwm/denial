@@ -56,6 +56,16 @@ let
   flutterSource = runCommand "denial-flutter-${flutterVersion}-source" { } ''
     cp --recursive ${fetchedFlutter} $out
     chmod --recursive u+w $out/bin
+    # The SDK is immutable in the store: never populate the cache or check
+    # for a newer Flutter at run time.
+    chmod u+w $out/packages/flutter_tools/lib/src/runner \
+      $out/packages/flutter_tools/lib/src/runner/flutter_command.dart \
+      $out/packages/flutter_tools/lib/src/runner/flutter_command_runner.dart
+    substituteInPlace $out/packages/flutter_tools/lib/src/runner/flutter_command.dart \
+      --replace-fail 'if (shouldUpdateCache) {' 'if (false) {'
+    substituteInPlace $out/packages/flutter_tools/lib/src/runner/flutter_command_runner.dart \
+      --replace-fail 'flutterVersion.ensureVersionFile();' "" \
+      --replace-fail 'if (await _shouldCheckForUpdates(topLevelResults)) {' 'if (false) {'
     mkdir --parents $out/bin/cache
     cp $out/bin/internal/engine.version $out/bin/cache/engine.stamp
     mkdir --parents $out/bin/cache/artifacts
@@ -86,8 +96,10 @@ let
     "override-operating-system.patch"
   ];
 
+  # Nixpkgs' disable-auto-update.patch no longer applies to Flutter 3.50
+  # (flutter_tools dropped its `globals.` prefixes), so flutterSource makes
+  # the same two edits itself.
   versionPatches = map (name: flutterNix + "/versions/3_41/patches/${name}") [
-    "disable-auto-update.patch"
     "deregister-pub-dependencies-artifact.patch"
   ];
 

@@ -434,9 +434,10 @@ reference.
 ## Source and build boundaries
 
 Project-owned native code lives in `compositor/`; the shell lives in
-`dart_shell/`; and the shared ABI lives in `protocol/`. Flutter and Skia
-changes required by Denial live in the exact fork commits recorded by
-`prebuilt/flutter-engine/SOURCE_LOCK.json`.
+`dart_shell/`; and the shared ABI lives in `protocol/`. Flutter and engine
+changes required by Denial live in the exact Flutter fork commit recorded by
+`prebuilt/flutter-engine/SOURCE_LOCK.json`; Skia is upstream's, at the commit
+the fork's `DEPS` pins.
 
 The canonical editable local fork is `/mnt/exty/denial-flutter-fork-3.44.7`,
 with upstream Skia synced at `engine/src/flutter/third_party/skia`.

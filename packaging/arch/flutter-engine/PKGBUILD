@@ -15,8 +15,8 @@ conflicts=('denial-flutter-engine-git')
 options=('!strip' '!debug')
 source_x86_64=('manifest.json')
 source_aarch64=('manifest.aarch64.json')
-sha256sums_x86_64=('2d8dd934cdf5350e2c861660bf0e8a3f45f88a411a1a9d7b9075f1520449035e')
-sha256sums_aarch64=('2b8bacdd65251f899fb52b27d74502de7148ff45a1104b3f435f5cd544fe57d0')
+sha256sums_x86_64=('c2f007f4027c4f6fcb29cc1c9b5080062ee88a5c888bd805a50247e900d4c97b')
+sha256sums_aarch64=('03eaf57c86b48be6de76652f3389026a5250db26795805d4289e10d3579af64b')
 
 _engine_sha256_x86_64='e708c7d0ff61ef2e8463bc9bfcebe30697fe2342bc50583fe47551b5930cea14'
 _engine_sha256_aarch64='6a0bb2cc6e83f5472a35ac84f27ee334d21ea323b4587719ec96dc3f2e330cd2'

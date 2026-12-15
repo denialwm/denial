@@ -2,8 +2,8 @@
 
 > Historical note: this report records the temporary reconstruction series
 > used during initial validation. Denial no longer stores or applies those
-> files. Current builds use the exact Flutter and Skia fork commits in
-> `prebuilt/flutter-engine/SOURCE_LOCK.json`.
+> files. Current builds use the exact Flutter fork commit and upstream Skia
+> commit in `prebuilt/flutter-engine/SOURCE_LOCK.json`.
 
 ## Checkpoint
 

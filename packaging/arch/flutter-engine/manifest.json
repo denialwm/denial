@@ -21,8 +21,7 @@
     "skia_revision": "0e5d8d1be81b22f5529a41cf4810dd89b63527ba",
     "flutter_repository": "https://github.com/denialwm/flutter.git",
     "flutter_fork_revision": "166b273c3001a6a4debfdb305c083b7a1e9a0732",
-    "skia_repository": "https://skia.googlesource.com/skia.git",
-    "skia_fork_revision": "0e5d8d1be81b22f5529a41cf4810dd89b63527ba"
+    "skia_repository": "https://skia.googlesource.com/skia.git"
   },
   "source_lock": {
     "path": "prebuilt/flutter-engine/SOURCE_LOCK.json",

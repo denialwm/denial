@@ -58,6 +58,10 @@ boundaries may change before 1.0.
 
 ### Changed
 
+- Denial's engine and shell move to Flutter 3.50.3 and Dart 3.14.3. The
+  engine compatibility capability is now
+  `denial-flutter-engine-abi=3.50.3.denial1`, and `pacman -Syu` updates the
+  engine and Denial together.
 - A focused fullscreen window that paces its frames to its own rate no
   longer gets the interaction CPU floor on its threads or the GPU floor
   from input.

@@ -140,6 +140,13 @@ write_flutter_pub_lock() {
   temporary_root="$(mktemp -d)"
   cp -- "$flutter_source/packages/flutter_tools/pubspec.yaml" \
     "$temporary_root/pubspec.yaml"
+  # Since Flutter 3.50 flutter_tools is a Pub workspace. Its members resolve
+  # with it, so their pubspecs come along; the Flutter revision pins them.
+  while IFS= read -r member; do
+    mkdir -p -- "$temporary_root/$member"
+    cp -- "$flutter_source/packages/flutter_tools/$member/pubspec.yaml" \
+      "$temporary_root/$member/pubspec.yaml"
+  done < <("$YQ_GO" -r '.workspace // [] | .[]' "$temporary_root/pubspec.yaml")
   (
     cd "$temporary_root"
     "$dart_command" pub get

@@ -21,7 +21,7 @@ provides=('denial-ui-development-engine=3.50.3.denial1')
 conflicts=('denial-ui-development-git')
 options=('!strip' '!debug')
 source=('manifest.json')
-sha256sums=('8b41523c20acf14ca683ce5beb7eb36dcf31bc7ee766f34c75d2eec7d7e0f3c1')
+sha256sums=('0e4e55e52f7ba00182b517643bf01f0e1cbd31d025617b273eb5e8b219682688')
 
 _flutter_revision='166b273c3001a6a4debfdb305c083b7a1e9a0732'
 _dart_revision='b530c21f7de367b94fb04787bfed9d8e989d75e8'

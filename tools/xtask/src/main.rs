@@ -2113,7 +2113,7 @@ fn validate_package(
     }
 
     let development_bytes = tree_bytes(&root.join("usr/lib/denial/ui-development"))?;
-    // The lock-matched 3.47.5 SDK and both development engines occupy 609.1 MiB.
+    // The retained 3.47.5 development SDK and both engines occupy 609.1 MiB.
     // Retain a narrow ceiling while allowing this verified source generation.
     const MAX_DEVELOPMENT_BYTES: u64 = 616 * 1024 * 1024;
     if development_bytes > MAX_DEVELOPMENT_BYTES {

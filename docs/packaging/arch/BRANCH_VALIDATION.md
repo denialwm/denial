@@ -44,7 +44,7 @@ For either trusted branch, the owner-operated x86-64 runner:
 2. audits committed inputs and qualifies the builder;
 3. bootstraps the pinned Flutter and Rust toolchains;
 4. builds or reuses the native release Flutter Engine from the exact locked
-   Denial Flutter and Skia fork commits;
+   Denial Flutter fork commit and its upstream Skia commit;
 5. builds the release Flutter integration bundle;
 6. runs the Dart-only SDK tests, first-party plugin and Plugin Manager checks,
    release-path Rust compositor tests, and the Flutter tool's non-pausing

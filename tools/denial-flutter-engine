@@ -154,10 +154,10 @@ Environment:
   DENIAL_FLUTTER_TEST_COMMAND          Prepared lock-matched Flutter launcher
                                       used to run shell tests.
 
-The source lock contains exact Denial Flutter and Skia fork commits. Artifact
-hits skip checkout synchronization, GN, Ninja, and linking. On a source or
-configuration change, mode-specific Ninja output directories are retained so
-only invalidated targets rebuild.
+The source lock contains the exact Denial Flutter fork commit and the upstream
+Skia commit its DEPS pins. Artifact hits skip checkout synchronization, GN,
+Ninja, and linking. On a source or configuration change, mode-specific Ninja
+output directories are retained so only invalidated targets rebuild.
 
 When both canonical local trees exist below /mnt/exty, they are used as
 read-only source inputs. Explicit source overrides select another prepared
