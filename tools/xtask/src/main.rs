@@ -2386,7 +2386,7 @@ fn validate_packaged_flutter_tool(
     fs::write(
         &analysis_probe,
         "\
-import 'package:flutter/material.dart';
+import 'package:flutter/widgets.dart';
 
 Color denialAnalyzerColor() => const Color(0xff000000);
 VoidCallback denialAnalyzerCallback(VoidCallback callback) => callback;

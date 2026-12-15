@@ -1,5 +1,5 @@
 import 'package:denial_flutter_sdk/motion.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 class DesktopWidgetVerticalTransition extends StatefulWidget {
   const DesktopWidgetVerticalTransition({

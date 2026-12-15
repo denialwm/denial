@@ -1,6 +1,6 @@
 import 'package:denial_flutter_sdk/input.dart';
 import 'package:flutter/gestures.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 class DesktopPanelEdgeTrigger extends StatelessWidget {
   const DesktopPanelEdgeTrigger({

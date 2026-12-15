@@ -106,13 +106,13 @@ packages:
     source: hosted
     version: "3.0.7"
   cupertino_ui:
-    dependency: transitive
+    dependency: "direct dev"
     description:
       name: cupertino_ui
-      sha256: c23816577a1280cff409e989541767887011f8f1d8c1863a794ed308af46f2a9
+      sha256: "97e193a476a8aae209594f9378dfffe4912ab9a4fe9616a8caacdcb788a8133f"
       url: "https://pub.dev"
     source: hosted
-    version: "1.1.1"
+    version: "1.1.8"
   dbus:
     dependency: "direct dev"
     description:
@@ -401,13 +401,13 @@ packages:
     source: hosted
     version: "0.13.0"
   material_ui:
-    dependency: transitive
+    dependency: "direct dev"
     description:
       name: material_ui
-      sha256: "134ab2f0843545c4e661e4ba2753fe1bcf0753cb690d5a9ee4870638a40411e9"
+      sha256: "78e38fa3f51c5210da9f4880a5ced6104286d03bec9852bc36339f204e80c626"
       url: "https://pub.dev"
     source: hosted
-    version: "1.4.0"
+    version: "1.14.0"
   meta:
     dependency: "direct dev"
     description:

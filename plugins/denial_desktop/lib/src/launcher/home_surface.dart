@@ -3,7 +3,7 @@ import 'dart:async';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/gestures.dart'
     show DragStartBehavior, LongPressGestureRecognizer;
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/scheduler.dart' show Ticker, TickerCallback;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 

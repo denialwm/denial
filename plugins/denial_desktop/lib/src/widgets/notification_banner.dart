@@ -10,7 +10,7 @@ import 'package:flutter/gestures.dart'
         PointerEvent,
         PointerUpEvent,
         TapGestureRecognizer;
-import 'package:flutter/material.dart' show Icons;
+import 'package:material_ui/material_ui.dart' show Icons;
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';

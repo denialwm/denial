@@ -1,5 +1,7 @@
-import 'package:flutter/cupertino.dart' show CupertinoButton, CupertinoSwitch;
-import 'package:flutter/material.dart' show CircularProgressIndicator, Icons;
+import 'package:cupertino_ui/cupertino_ui.dart'
+    show CupertinoButton, CupertinoSwitch;
+import 'package:material_ui/material_ui.dart'
+    show CircularProgressIndicator, Icons;
 import 'package:flutter/widgets.dart';
 
 import 'package:denial_flutter_sdk/effects.dart';

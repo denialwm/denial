@@ -1,5 +1,5 @@
 import 'package:denial_desktop/src/core/shell_secure_stage.dart';
-import 'package:flutter/material.dart';
+import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 /// Issue 399: a node behind the lock that takes focus must not take the
