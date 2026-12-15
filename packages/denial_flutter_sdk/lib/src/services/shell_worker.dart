@@ -1,7 +1,9 @@
+import 'dart:async';
 import 'dart:ffi' as ffi;
 import 'dart:isolate';
 
 import 'package:ffi/ffi.dart' as pkg_ffi;
+import 'package:meta/meta.dart';
 
 import 'background_worker.dart';
 import 'linux_devfreq_gpu.dart';
@@ -13,36 +15,90 @@ import 'linux_devfreq_gpu.dart';
 /// persistent worker lane so future blocking domains do not need to share one
 /// isolate merely because they share this facade.
 final class ShellWorker {
-  ShellWorker._();
+  ShellWorker._({BackgroundWorker? nvidia, BackgroundWorker? devfreqGpu})
+    : _nvidia =
+          nvidia ??
+          BackgroundWorker(
+            entrypoint: _nvidiaWorkerMain,
+            debugName: 'denial-nvidia-worker',
+          ),
+      _devfreqGpu =
+          devfreqGpu ??
+          BackgroundWorker(
+            entrypoint: _devfreqGpuWorkerMain,
+            debugName: 'denial-devfreq-gpu-worker',
+          );
+
+  @visibleForTesting
+  ShellWorker.forTesting({
+    BackgroundWorker? nvidia,
+    BackgroundWorker? devfreqGpu,
+  }) : this._(nvidia: nvidia, devfreqGpu: devfreqGpu);
 
   static final ShellWorker instance = ShellWorker._();
 
-  final BackgroundWorker _nvidia = BackgroundWorker(
-    entrypoint: _nvidiaWorkerMain,
-    debugName: 'denial-nvidia-worker',
-  );
+  final BackgroundWorker _nvidia;
+  bool _nvidiaUnavailable = false;
+  int _nvidiaInFlight = 0;
 
-  final BackgroundWorker _devfreqGpu = BackgroundWorker(
-    entrypoint: _devfreqGpuWorkerMain,
-    debugName: 'denial-devfreq-gpu-worker',
-  );
+  final BackgroundWorker _devfreqGpu;
+  bool _devfreqGpuUnavailable = false;
+  int _devfreqGpuInFlight = 0;
 
   /// Null once NVML is unavailable or reports no devices; it stays so.
   Future<List<NvidiaGpuSample>?> readNvidiaGpuSamples() {
-    return _nvidia.invoke<List<NvidiaGpuSample>?>(
-      operation: _readNvidiaGpuSamples,
-      decode: _decodeNvidiaGpuSamples,
-    );
+    if (_nvidiaUnavailable) {
+      return Future<List<NvidiaGpuSample>?>.value(null);
+    }
+    return _invokeNvidia();
+  }
+
+  Future<List<NvidiaGpuSample>?> _invokeNvidia() async {
+    _nvidiaInFlight++;
+    try {
+      final samples = await _nvidia.invoke<List<NvidiaGpuSample>?>(
+        operation: _readNvidiaGpuSamples,
+        decode: _decodeNvidiaGpuSamples,
+      );
+      if (samples == null) {
+        _nvidiaUnavailable = true;
+      }
+      return samples;
+    } finally {
+      _nvidiaInFlight--;
+      if (_nvidiaUnavailable && _nvidiaInFlight == 0) {
+        unawaited(_nvidia.close());
+      }
+    }
   }
 
   /// A mobile SoC GPU's busy share and temperature. Its busy time comes from
   /// a sweep of every process's DRM `fdinfo`, kept off the UI isolate. Null
   /// without a devfreq GPU; it stays so.
   Future<DevfreqGpuReading?> readDevfreqGpu() {
-    return _devfreqGpu.invoke<DevfreqGpuReading?>(
-      operation: _readDevfreqGpu,
-      decode: _decodeDevfreqGpuReading,
-    );
+    if (_devfreqGpuUnavailable) {
+      return Future<DevfreqGpuReading?>.value(null);
+    }
+    return _invokeDevfreqGpu();
+  }
+
+  Future<DevfreqGpuReading?> _invokeDevfreqGpu() async {
+    _devfreqGpuInFlight++;
+    try {
+      final reading = await _devfreqGpu.invoke<DevfreqGpuReading?>(
+        operation: _readDevfreqGpu,
+        decode: _decodeDevfreqGpuReading,
+      );
+      if (reading == null) {
+        _devfreqGpuUnavailable = true;
+      }
+      return reading;
+    } finally {
+      _devfreqGpuInFlight--;
+      if (_devfreqGpuUnavailable && _devfreqGpuInFlight == 0) {
+        unawaited(_devfreqGpu.close());
+      }
+    }
   }
 }
 
