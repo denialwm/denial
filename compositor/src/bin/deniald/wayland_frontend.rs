@@ -555,6 +555,9 @@ pub(super) struct WaylandFrontend {
     window_membership_scratch: Vec<Window>,
     output_window_membership: OutputWindowMembership<ObjectId, Window>,
     pending_frame_callback_windows: HashSet<ObjectId>,
+    /// Each output's next tick: when a client buffer must be ready to be
+    /// taken into that output's next frame, and the period after it.
+    next_output_ticks: Vec<(OutputId, Instant, Duration)>,
     minimized_windows: minimized::MinimizedWindows,
     pending_layer_frame_callback_roots: HashSet<ObjectId>,
     /// Wallpapers (background layer surfaces) that asked for a frame while

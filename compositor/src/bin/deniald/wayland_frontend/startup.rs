@@ -298,6 +298,7 @@ impl WaylandFrontend {
             window_membership_scratch: Vec::new(),
             output_window_membership: OutputWindowMembership::default(),
             pending_frame_callback_windows: HashSet::new(),
+            next_output_ticks: Vec::new(),
             minimized_windows: Default::default(),
             pending_layer_frame_callback_roots: HashSet::new(),
             parked_wallpaper_frame_roots: ParkedWallpaperRoots::default(),
