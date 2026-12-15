@@ -14,8 +14,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::{Value, json};
 
-const FLUTTER_ENGINE_ABI: &str = "3.47.5.denial4";
-const FLUTTER_SDK_VERSION: &str = "3.47.5";
+const FLUTTER_ENGINE_ABI: &str = "3.50.3.denial1";
+const FLUTTER_SDK_VERSION: &str = "3.50.3";
 const CANONICAL_FLUTTER_SOURCE: &str = "/mnt/exty/denial-flutter-fork-3.44.7";
 const UI_PACKAGE_NAME: &str = "denial-ui-development";
 const UI_DENIAL_MINIMUM_VERSION: &str = "0.2.1";
@@ -1164,7 +1164,6 @@ fn build_flutter_sdk_runtime(paths: &BuildPaths) -> Result<(), ToolError> {
         "AUTHORS",
         "LICENSE",
         "PATENT_GRANT",
-        "bin/cache/artifacts/engine/linux-x64/const_finder.dart.snapshot",
         "bin/cache/artifacts/engine/linux-x64/font-subset",
         "bin/cache/artifacts/engine/linux-x64/icudtl.dat",
         "bin/cache/artifacts/engine/linux-x64/impellerc",
@@ -1272,12 +1271,6 @@ fn overlay_locked_development_sdk(paths: &BuildPaths, destination: &Path) -> Res
         (
             paths.debug_sdk_output.join("flutter_linux"),
             "bin/cache/artifacts/engine/linux-x64/flutter_linux",
-        ),
-        (
-            paths
-                .debug_sdk_output
-                .join("gen/const_finder.dart.snapshot"),
-            "bin/cache/artifacts/engine/linux-x64/const_finder.dart.snapshot",
         ),
         (
             paths.debug_sdk_output.join("font-subset"),
@@ -1747,9 +1740,6 @@ fn validate_package_inputs(paths: &BuildPaths) -> Result<(), ToolError> {
             .debug_sdk_output
             .join("flutter_patched_sdk/platform_strong.dill"),
         paths.debug_sdk_output.join("flutter_linux/flutter_linux.h"),
-        paths
-            .debug_sdk_output
-            .join("gen/const_finder.dart.snapshot"),
         paths.debug_sdk_output.join("font-subset"),
         paths.debug_sdk_output.join("impellerc"),
         paths.profile_sdk_output.join("gen_snapshot"),
@@ -2001,7 +1991,6 @@ fn validate_package(
         "usr/lib/denial/ui-development/flutter/bin/cache/dart-sdk/bin/resources/devtools/main.dart.js",
         "usr/lib/denial/ui-development/flutter/bin/cache/dart-sdk/bin/resources/devtools/version.json",
         "usr/lib/denial/ui-development/flutter/bin/cache/artifacts/engine/linux-x64/flutter_linux/flutter_linux.h",
-        "usr/lib/denial/ui-development/flutter/bin/cache/artifacts/engine/linux-x64/const_finder.dart.snapshot",
         "usr/lib/denial/ui-development/flutter/bin/cache/artifacts/engine/linux-x64/font-subset",
         "usr/lib/denial/ui-development/flutter/bin/cache/artifacts/engine/linux-x64/icudtl.dat",
         "usr/lib/denial/ui-development/flutter/bin/cache/artifacts/engine/linux-x64/impellerc",

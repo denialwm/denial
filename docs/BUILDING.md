@@ -229,13 +229,13 @@ Set `DENIAL_PC_DEPENDENCY_ROOT`, `DENIAL_PC_BUILD_ROOT`, or
 
 The current development generation couples:
 
-- Flutter `3.47.5`;
-- the exact Denial Flutter and Skia fork commits in
+- Flutter `3.50.3`;
+- the exact Denial Flutter fork and upstream Skia commits in
   `prebuilt/flutter-engine/SOURCE_LOCK.json`;
 - upstream Flutter compatibility revision
-  `6a19cca56475dbfba1478ee68d7bd0c2ef891da1`;
-- Dart `3.13.4`;
-- engine artifact revision `af7e796e161ae0bb1ff0758c71a7105418bd9ded`;
+  `493b58a7f990b9f69491a0116208c713946ece77`;
+- Dart `3.14.3`;
+- engine artifact revision `95122026668d749d712dbdb069255e7385e5029f`;
 - the generated Rust embedder ABI in
   `compositor/flutter-engine/src/sys.rs`.
 

@@ -108,7 +108,7 @@ The signed package set contains two Arch archives: one
 `denial-flutter-engine` and one `denial`. It also contains a matching pair for
 Debian-family systems and another pair for Fedora. The optional
 `denial-ui-development` archive is not built for the release-only Flutter
-3.47.5 generation.
+3.50.3 generation.
 The set also contains a `denial-flutter-engine`/`denial` APK pair for Alpine
 3.24. Those APKs have adjacent OpenPGP signatures; APK-native RSA signatures
 and an APKINDEX are not claimed yet.

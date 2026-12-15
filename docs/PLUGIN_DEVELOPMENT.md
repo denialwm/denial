@@ -101,7 +101,7 @@ publish_to: none
 version: 0.0.0
 environment:
   sdk: ^3.13.0
-  flutter: 3.47.5
+  flutter: 3.50.3
 dependencies:
   flutter:
     sdk: flutter

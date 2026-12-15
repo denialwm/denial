@@ -43,7 +43,7 @@ runCommand "denial-flutter-engine-raw-${sourceEngine.version}"
     for asset in \
       libflutter_engine.so icudtl.dat gen_snapshot impellerc font-subset \
       dart-sdk flutter_patched_sdk gen/dart-pkg/sky_engine shader_lib flutter_linux \
-      gen/const_finder.dart.snapshot libflutter_linux_gtk.so; do
+      libflutter_linux_gtk.so; do
       mkdir -p "$out/out/host_release/$(dirname "$asset")"
       cp -RL ${sourceEngine}/out/host_release/"$asset" "$out/out/host_release/$asset"
     done

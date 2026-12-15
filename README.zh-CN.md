@@ -116,7 +116,7 @@ curl -fsSL https://install.denialwm.org | sh
 
 如果改出了问题，`denialctl ui restore` 可以恢复软件包自带的桌面外壳，哪怕设置界面打不开也没关系。
 
-> **关于实时 JIT 热重载：**Flutter 3.47.5 代际目前仅随附 release 引擎，可选的 `denial-ui-development` 软件包（`denialctl ui setup`）在该代际暂缓发布；其源码工具仍保留在仓库中，待后续开发引擎更新时恢复。
+> **关于实时 JIT 热重载：**Flutter 3.50.3 代际目前仅随附 release 引擎，可选的 `denial-ui-development` 软件包（`denialctl ui setup`）在该代际暂缓发布；其源码工具仍保留在仓库中，待后续开发引擎更新时恢复。
 
 [插件开发指南](docs/PLUGIN_DEVELOPMENT.md) ·
 [官方插件仓库](https://github.com/denialwm/denial-plugins) ·

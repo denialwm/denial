@@ -116,7 +116,7 @@ Install the optional `denial-plugin-manager` package (or set `programs.denial.pl
 
 If an edit ever goes wrong, `denialctl ui restore` gets you back to the packaged shell, even when Settings cannot open.
 
-> **Note on live JIT hot reload:** the Flutter 3.47.5 generation currently ships only the release engine, so the optional `denial-ui-development` package (`denialctl ui setup`) is paused for this generation. Its source tooling stays in-tree for a future development engine refresh.
+> **Note on live JIT hot reload:** the Flutter 3.50.3 generation currently ships only the release engine, so the optional `denial-ui-development` package (`denialctl ui setup`) is paused for this generation. Its source tooling stays in-tree for a future development engine refresh.
 
 [Plugin development guide](docs/PLUGIN_DEVELOPMENT.md) ·
 [Official plugins](https://github.com/denialwm/denial-plugins) ·

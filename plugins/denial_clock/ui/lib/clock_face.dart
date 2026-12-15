@@ -1,5 +1,7 @@
 import 'dart:math' as math;
 
+// Deferred package:flutter/material.dart -> package:material_ui migration on Flutter 3.50.3.
+// ignore: deprecated_member_use
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
 import 'package:denial_flutter_sdk/localization.dart';

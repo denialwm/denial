@@ -213,14 +213,14 @@ else
 
         version_file="$FLUTTER_ROOT/bin/cache/flutter.version.json"
         if ! jq -e --arg revision "$revision" \
-            '.frameworkVersion == "3.47.5"
-                and .flutterVersion == "3.47.5"
+            '.frameworkVersion == "3.50.3"
+                and .flutterVersion == "3.50.3"
                 and .frameworkRevision == $revision' \
             "$version_file" >/dev/null; then
             rendered_version="$(mktemp -- "$version_file.XXXXXX")"
             jq --arg revision "$revision" \
-                '.frameworkVersion = "3.47.5"
-                    | .flutterVersion = "3.47.5"
+                '.frameworkVersion = "3.50.3"
+                    | .flutterVersion = "3.50.3"
                     | .frameworkRevision = $revision' \
                 "$version_file" >"$rendered_version"
             mv -- "$rendered_version" "$version_file"

@@ -51,7 +51,7 @@ class ProvenanceTests(unittest.TestCase):
         for name in kit.COMPILER_INPUTS:
             self.write(self.engine / name, name)
         self.write(self.engine / 'gen/dart-pkg/sky_engine/lib/ui.dart', 'ui')
-        self.write(self.flutter / 'bin/cache/dart-sdk/version', '3.13.4')
+        self.write(self.flutter / 'bin/cache/dart-sdk/version', '3.14.3')
         self.write(self.flutter / 'bin/cache/dart-sdk/bin/snapshots/frontend_server_aot.dart.snapshot', 'frontend')
         self.addCleanup(patch.stopall)
         patch.dict(os.environ, {'DENIAL_FLUTTER_SOURCE_ROOT': str(self.flutter)}).start()

@@ -1,4 +1,7 @@
 analyzer:
   exclude:
     - build/**
+  errors:
+    # Deferred package:flutter/material.dart -> package:material_ui migration on Flutter 3.50.3.
+    deprecated_member_use: ignore
 include: package:flutter_lints/flutter.yaml
