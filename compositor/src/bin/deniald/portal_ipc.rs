@@ -934,6 +934,27 @@ mod tests {
         received
     }
 
+    /// Dispatches until `count` commands have arrived, for at most two
+    /// seconds: a client that goes away sends two, and one dispatch may wake
+    /// for the first alone.
+    fn commands_until(
+        event_loop: &mut EventLoop<'_, Vec<PortalCommand>>,
+        count: usize,
+    ) -> Vec<PortalCommand> {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut received = Vec::new();
+        while received.len() < count {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            event_loop
+                .dispatch(Some(remaining), &mut received)
+                .expect("dispatch");
+        }
+        received
+    }
+
     #[test]
     fn a_granted_eis_connection_joins_the_app_and_the_main_loop() {
         let directory =
@@ -1018,7 +1039,7 @@ mod tests {
         ));
         drop(portal);
         assert!(matches!(
-            commands(&mut event_loop).as_slice(),
+            commands_until(&mut event_loop, 2).as_slice(),
             [
                 PortalCommand::Eis(EisCommand::CloseAll),
                 PortalCommand::Inhibit { inhibits: 0 }

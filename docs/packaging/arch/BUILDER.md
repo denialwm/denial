@@ -114,6 +114,9 @@ pax-utils
 clang
 lld
 bpf
+libclc
+spirv-llvm-translator
+python-ply
 ninja
 cmake
 pkgconf
