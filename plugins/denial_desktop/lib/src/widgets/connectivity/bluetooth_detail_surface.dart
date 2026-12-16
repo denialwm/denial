@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:cupertino_ui/cupertino_ui.dart' show CupertinoSwitch;
 import 'package:material_ui/material_ui.dart'
     show CircularProgressIndicator, Icons;
 import 'package:flutter/services.dart';
@@ -42,6 +43,7 @@ class _BluetoothDetailSurfaceState
   BluetoothPairingRequest? _activePairingRequest;
   String? _pairingInputError;
   bool _disposing = false;
+  bool _showUnnamed = false;
 
   @override
   void initState() {
@@ -183,6 +185,8 @@ class _BluetoothDetailSurfaceState
             )
           : null,
       state: state,
+      showUnnamed: _showUnnamed,
+      onShowUnnamed: (value) => setState(() => _showUnnamed = value),
       onPair: (device) => unawaited(controller.pair(device)),
       onToggleTrust: (device) => unawaited(controller.toggleTrust(device)),
       onToggleConnection: (device) =>

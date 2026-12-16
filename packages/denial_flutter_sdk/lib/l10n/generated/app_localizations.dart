@@ -509,6 +509,12 @@ abstract class AppLocalizations {
   /// **'Start a scan and make the other device discoverable.'**
   String get bluetoothNoDevicesDescription;
 
+  /// Switch in the Bluetooth card that lists nearby devices known only by their address.
+  ///
+  /// In en, this message translates to:
+  /// **'Show unnamed devices'**
+  String get bluetoothShowUnnamedDevices;
+
   /// English UI text for bluetoothOff.
   ///
   /// In en, this message translates to:

@@ -358,6 +358,10 @@
   "@bluetoothNoDevicesDescription": {
     "description": "English UI text for bluetoothNoDevicesDescription."
   },
+  "bluetoothShowUnnamedDevices": "Show unnamed devices",
+  "@bluetoothShowUnnamedDevices": {
+    "description": "Switch in the Bluetooth card that lists nearby devices known only by their address."
+  },
   "bluetoothOff": "Bluetooth is off",
   "@bluetoothOff": {
     "description": "English UI text for bluetoothOff."

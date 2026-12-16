@@ -259,6 +259,9 @@ class AppLocalizationsEn extends AppLocalizations {
       'Start a scan and make the other device discoverable.';
 
   @override
+  String get bluetoothShowUnnamedDevices => 'Show unnamed devices';
+
+  @override
   String get bluetoothOff => 'Bluetooth is off';
 
   @override

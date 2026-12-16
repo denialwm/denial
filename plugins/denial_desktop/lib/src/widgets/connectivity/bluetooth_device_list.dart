@@ -4,6 +4,8 @@ class _BluetoothDeviceList extends StatelessWidget {
   const _BluetoothDeviceList({
     required this.state,
     required this.scan,
+    required this.showUnnamed,
+    required this.onShowUnnamed,
     required this.onPair,
     required this.onToggleTrust,
     required this.onToggleConnection,
@@ -12,6 +14,8 @@ class _BluetoothDeviceList extends StatelessWidget {
 
   final Widget? scan;
   final BluetoothState state;
+  final bool showUnnamed;
+  final ValueChanged<bool> onShowUnnamed;
   final ValueChanged<BluetoothDeviceInfo> onPair;
   final ValueChanged<BluetoothDeviceInfo> onToggleTrust;
   final ValueChanged<BluetoothDeviceInfo> onToggleConnection;
@@ -42,8 +46,19 @@ class _BluetoothDeviceList extends StatelessWidget {
         body: l10n.bluetoothOffDescription,
       );
     }
-    if (state.devices.isEmpty) {
-      return ConnectionSection(
+    // Saved devices always show; a nearby one known only by its address
+    // waits for its name unless the switch asks for it.
+    final devices = showUnnamed
+        ? state.devices
+        : [
+            for (final device in state.devices)
+              if (device.named || device.paired || device.connected) device,
+          ];
+    final footer = showUnnamed || devices.length < state.devices.length
+        ? _BluetoothUnnamedSwitch(value: showUnnamed, onChanged: onShowUnnamed)
+        : null;
+    if (devices.isEmpty) {
+      final empty = ConnectionSection(
         title: l10n.quickSettingsNearbyDevices,
         scan: scan,
         child: ConnectionEmpty(
@@ -58,18 +73,33 @@ class _BluetoothDeviceList extends StatelessWidget {
               : l10n.bluetoothNoDevicesDescription,
         ),
       );
+      if (footer == null) return empty;
+      return QuickTileDialogGrid.maybeOf(context) == null
+          ? Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Expanded(child: empty),
+                footer,
+              ],
+            )
+          : SliverMainAxisGroup(
+              slivers: [
+                empty,
+                SliverToBoxAdapter(child: footer),
+              ],
+            );
     }
     return connectionList(
       context,
       name: 'bluetooth-device-list',
-      count: state.devices.length,
-      saved: (index) =>
-          state.devices[index].paired || state.devices[index].connected,
+      count: devices.length,
+      saved: (index) => devices[index].paired || devices[index].connected,
       savedTitle: l10n.quickSettingsSavedDevices,
       nearbyTitle: l10n.quickSettingsNearbyDevices,
       scan: scan,
+      footer: footer,
       itemBuilder: (context, index) {
-        final device = state.devices[index];
+        final device = devices[index];
         return _BluetoothDeviceRow(
           device: device,
           busy: state.busyDevices.contains(device.objectPath),
@@ -79,6 +109,55 @@ class _BluetoothDeviceList extends StatelessWidget {
           onRemove: () => onRemove(device),
         );
       },
+    );
+  }
+}
+
+class _BluetoothUnnamedSwitch extends StatelessWidget {
+  const _BluetoothUnnamedSwitch({required this.value, required this.onChanged});
+
+  final bool value;
+  final ValueChanged<bool> onChanged;
+
+  @override
+  Widget build(BuildContext context) {
+    final mobile = QuickTileDialogGrid.maybeOf(context) != null;
+    final label = context.l10n.bluetoothShowUnnamedDevices;
+    return MergeSemantics(
+      child: Padding(
+        padding: EdgeInsetsDirectional.only(
+          start: 12,
+          top: mobile ? 6 : 0,
+          end: mobile ? 0 : 4,
+        ),
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(minHeight: 44),
+          child: Row(
+            children: [
+              Expanded(
+                child: Text(
+                  label,
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                  style: ShellText.base.copyWith(
+                    color: context.shellColors.textSecondary,
+                    fontSize: mobile ? 15 : 12,
+                    fontWeight: FontWeight.w500,
+                  ),
+                ),
+              ),
+              CupertinoSwitch(
+                value: value,
+                activeTrackColor: context.shellTheme.accentPalette.primary,
+                inactiveTrackColor: context.shellColors.panelText.withValues(
+                  alpha: 0.24,
+                ),
+                onChanged: onChanged,
+              ),
+            ],
+          ),
+        ),
+      ),
     );
   }
 }

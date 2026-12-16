@@ -69,6 +69,7 @@
   "bluetoothNoAdapterShort": "无适配器",
   "bluetoothNoDevices": "未找到设备",
   "bluetoothNoDevicesDescription": "开始扫描，并将另一台设备设为可发现。",
+  "bluetoothShowUnnamedDevices": "显示未命名设备",
   "bluetoothOff": "蓝牙已关闭",
   "bluetoothOffDescription": "开启蓝牙以查看已配对和附近的设备。",
   "bluetoothOperationFailed": "蓝牙无法完成请求。",
