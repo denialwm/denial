@@ -113,6 +113,7 @@ patchelf
 pax-utils
 clang
 lld
+bpf
 ninja
 cmake
 pkgconf
