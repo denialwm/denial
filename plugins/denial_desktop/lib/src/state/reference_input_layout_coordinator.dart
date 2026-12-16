@@ -110,11 +110,14 @@ class ReferenceInputLayoutCoordinator {
     // canvas, the shell those around it, and the app none.
     final overlay = state.systemOverlay;
     if (overlay != null) {
-      final rect = ReferenceShellMetrics.systemOverlayRect(
+      final rect = ReferenceShellMetrics.systemOverlayInputRect(
         viewSize,
-        overlay.geometry!.size,
-        resolvedEdgePanelProgress,
-        shortcuts: shortcuts,
+        ReferenceShellMetrics.systemOverlayRect(
+          viewSize,
+          overlay.geometry!.size,
+          resolvedEdgePanelProgress,
+          shortcuts: shortcuts,
+        ),
       );
       _publishInputLayout(
         viewSize: viewSize,

@@ -202,9 +202,9 @@ class ReferenceShellMetrics {
     );
   }
 
-  /// Where a system overlay of `surface`'s size sits on a phone: centred
-  /// across, and down the space between the status bar and the keyboard as
-  /// far as it is open.
+  /// Where a system overlay of `surface`'s size sits on a phone: a sheet
+  /// on the screen's bottom edge, or on the keyboard as far as it is open,
+  /// centred across, never above the status bar.
   static Rect systemOverlayRect(
     Size viewSize,
     Size surface,
@@ -219,11 +219,22 @@ class ReferenceShellMetrics {
     final top = statusBarHeight.clamp(0.0, bottom).toDouble();
     return Rect.fromLTWH(
       (viewSize.width - surface.width) / 2.0,
-      (top + (bottom - top - surface.height) / 2.0)
-          .clamp(0.0, double.infinity)
-          .toDouble(),
+      (bottom - surface.height).clamp(top, double.infinity).toDouble(),
       surface.width,
       surface.height,
+    );
+  }
+
+  /// The part of a system overlay at `rect` that takes touches: all of it
+  /// but the home gesture's strip along the screen's bottom edge, which a
+  /// sheet there runs on under and which stays the shell's.
+  static Rect systemOverlayInputRect(Size viewSize, Rect rect) {
+    final home = gestureRect(viewSize).top;
+    return Rect.fromLTRB(
+      rect.left,
+      rect.top,
+      rect.right,
+      rect.bottom.clamp(rect.top, home).toDouble(),
     );
   }
 
