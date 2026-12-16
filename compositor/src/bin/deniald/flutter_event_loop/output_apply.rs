@@ -430,7 +430,7 @@ impl Session<'_, '_> {
         self.scheduler
             .prepare_reconfiguration(self.scanouts, &mut self.events)?;
         let transition = if transform_only {
-            flutter_runtime::OutputGeometryTransition::AnimatedRotation
+            crate::flutter_settings_sync::rotation_transition(&outputs, self.scanouts)
         } else {
             flutter_runtime::OutputGeometryTransition::Immediate
         };
