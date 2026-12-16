@@ -32,7 +32,7 @@ use super::window_layout::{
     DEFAULT_SCROLLING_COLUMN_FRACTION, MIN_SCROLLING_COLUMN_FRACTION, WindowLayoutKind,
 };
 
-pub(super) const SETTINGS_SCHEMA_VERSION: u64 = 30;
+pub(super) const SETTINGS_SCHEMA_VERSION: u64 = 31;
 pub(super) const MIN_WORKSPACE_COUNT: u8 = 2;
 pub(super) const MAX_WORKSPACE_COUNT: u8 = 9;
 pub(super) const DEFAULT_WORKSPACE_COUNT: u8 = 4;
@@ -2114,6 +2114,9 @@ fn parse_document(bytes: &[u8]) -> Result<ParsedSettingsDocument, SettingsError>
     let focus_follows_cursor = parse_focus_follows_cursor(&document)?;
     let resize_apps_above_keyboard = parse_resize_apps_above_keyboard(&document)?;
     migrate_idle_timeouts(&mut document);
+    if version < 31 {
+        migrate_default_suspend_mode(&mut document);
+    }
     let migrated = version != SETTINGS_SCHEMA_VERSION
         || !document.contains_key("revision")
         || !document.contains_key("keyboard")
@@ -2419,6 +2422,19 @@ fn parse_color_scheme_preference(
             "unsupported appearance.colorSchemePreference {value:?}"
         ))
     })
+}
+
+/// Schema 31 defaults `power.suspendMode` to `systemDefault` so the kernel's
+/// `mem_sleep` default wins unless the user picks another mode. Earlier
+/// documents serialized the old `deep` default even when never chosen, which
+/// overrode `mem_sleep_default=s2idle` on phones and modern laptops.
+fn migrate_default_suspend_mode(document: &mut Map<String, Value>) {
+    let Some(power) = document.get_mut("power").and_then(Value::as_object_mut) else {
+        return;
+    };
+    if power.get("suspendMode").and_then(Value::as_str) == Some("deep") {
+        power.insert("suspendMode".to_owned(), Value::from("systemDefault"));
+    }
 }
 
 /// Schema 30 counts the idle timeouts in seconds; earlier documents kept

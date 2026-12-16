@@ -92,6 +92,38 @@ fn migrates_idle_timeouts_from_minutes_to_seconds() {
 }
 
 #[test]
+fn migrates_legacy_deep_suspend_mode_to_system_default() {
+    let temporary = TemporaryDirectory::new("settings-suspend-mode");
+    let path = temporary.settings_path();
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+
+    // Schema 30 serialized the old `deep` default; migrate it to systemDefault.
+    fs::write(
+        &path,
+        br#"{"version":30,"power":{"suspendMode":"deep","idleDpmsTimeoutSeconds":300}}"#,
+    )
+    .unwrap();
+    let manager = SettingsManager::load_path(path.clone()).unwrap();
+    let document: Value = serde_json::from_str(&manager.document_json().unwrap()).unwrap();
+    assert_eq!(document["version"], SETTINGS_SCHEMA_VERSION);
+    assert_eq!(document["power"]["suspendMode"], "systemDefault");
+
+    // Non-deep modes from earlier schemas are preserved.
+    fs::write(&path, br#"{"version":30,"power":{"suspendMode":"s2idle"}}"#).unwrap();
+    let manager = SettingsManager::load_path(path.clone()).unwrap();
+    let document: Value = serde_json::from_str(&manager.document_json().unwrap()).unwrap();
+    assert_eq!(document["version"], SETTINGS_SCHEMA_VERSION);
+    assert_eq!(document["power"]["suspendMode"], "s2idle");
+
+    // Explicit `deep` under schema 31 is preserved.
+    fs::write(&path, br#"{"version":31,"power":{"suspendMode":"deep"}}"#).unwrap();
+    let manager = SettingsManager::load_path(path).unwrap();
+    let document: Value = serde_json::from_str(&manager.document_json().unwrap()).unwrap();
+    assert_eq!(document["version"], SETTINGS_SCHEMA_VERSION);
+    assert_eq!(document["power"]["suspendMode"], "deep");
+}
+
+#[test]
 fn migrates_existing_shell_document_without_losing_sections() {
     let temporary = TemporaryDirectory::new("settings-migrate");
     let path = temporary.settings_path();

@@ -918,7 +918,7 @@ class ShellPowerSettings {
     this.idleDpmsTimeoutSeconds = 15 * 60,
     this.idleSuspendEnabled = false,
     this.idleSuspendTimeoutSeconds = 30 * 60,
-    this.suspendMode = SuspendMode.deep,
+    this.suspendMode = SuspendMode.systemDefault,
     this.idleSleep = IdleSleep.suspend,
     this.onBattery = const ShellBatteryIdleSettings(),
     this.screenOffLockDelaySeconds = 0,
@@ -1721,7 +1721,7 @@ class ShellSettings {
 
   // Blur levels are additive in schema 9. Keep emitting the derived legacy
   // sigma so older shells can read settings written by this version.
-  static const int schemaVersion = 30;
+  static const int schemaVersion = 31;
 
   final InputDeckSettings inputDeck;
   final ShellLocalizationSettings localization;

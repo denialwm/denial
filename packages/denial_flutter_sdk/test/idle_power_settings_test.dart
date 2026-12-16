@@ -1,9 +1,17 @@
 // Execution requires explicitly authorized Flutter development-engine testing.
-import 'package:denial_flutter_sdk/models.dart' show IdleSleep;
+import 'package:denial_flutter_sdk/models.dart' show IdleSleep, SuspendMode;
 import 'package:denial_flutter_sdk/settings.dart';
 import 'package:test/test.dart';
 
 void main() {
+  test('suspend mode defaults to systemDefault so kernel mem_sleep wins', () {
+    expect(const ShellPowerSettings().suspendMode, SuspendMode.systemDefault);
+    expect(
+      ShellSettings.fromJson(<String, dynamic>{}).power.suspendMode,
+      SuspendMode.systemDefault,
+    );
+  });
+
   test('battery values follow the plugged-in ones until set', () {
     final power = ShellSettings.fromJson({
       'power': {
