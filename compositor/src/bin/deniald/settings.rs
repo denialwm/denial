@@ -907,6 +907,14 @@ impl SettingsPersistWorker {
         changed.notify_all();
     }
 
+    /// Takes `bytes` as what the file holds now. An external reload read
+    /// them while nothing was pending or in flight; the worker's own record
+    /// still holds its last write, from before the outside edit.
+    fn adopt_disk_bytes(&self, bytes: Option<Vec<u8>>) {
+        let mut guard = self.shared.0.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.last_disk_bytes = bytes;
+    }
+
     fn has_pending_or_in_flight(&self) -> bool {
         let guard = self.shared.0.lock().unwrap_or_else(PoisonError::into_inner);
         guard.pending_write.is_some() || guard.in_flight
@@ -1702,7 +1710,9 @@ impl SettingsManager {
         typed.keyboard.compiled_layout_names()?;
         document.insert("version".to_owned(), Value::from(SETTINGS_SCHEMA_VERSION));
         document.insert("revision".to_owned(), Value::from(self.next_revision()?));
-        self.prepare_against(document, typed, observed).map(Some)
+        let mut prepared = self.prepare_against(document, typed, observed)?;
+        prepared.read_from_disk = true;
+        Ok(Some(prepared))
     }
 
     pub(super) fn commit(
@@ -1724,6 +1734,9 @@ impl SettingsManager {
             let theme = Some(super::application_theming::Theme::from_document(
                 &self.document,
             ));
+            if prepared.read_from_disk {
+                worker.adopt_disk_bytes(prepared.expected_disk_bytes.clone());
+            }
             worker.schedule(bytes, prepared.expected_disk_bytes.take(), theme);
             return Ok(());
         }
@@ -1798,6 +1811,7 @@ impl SettingsManager {
             typed,
             bytes,
             expected_disk_bytes,
+            read_from_disk: false,
             committed: false,
         })
     }
@@ -1818,6 +1832,9 @@ pub(super) struct PreparedSettingsUpdate {
     typed: TypedSettings,
     bytes: Vec<u8>,
     expected_disk_bytes: Option<Vec<u8>>,
+    /// `expected_disk_bytes` were just read from the file (an external
+    /// reload), not taken from what this manager last wrote.
+    read_from_disk: bool,
     committed: bool,
 }
 
