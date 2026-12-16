@@ -780,12 +780,23 @@ mod tests {
         let mut tracked = Tracked::new(tid as u32);
         tracked.counters = counters;
         let before = tracked.read().expect("a reading");
-        let mut x = 0u64;
-        for i in 0..5_000_000u64 {
-            x = x.wrapping_mul(31).wrapping_add(i);
-        }
-        std::hint::black_box(x);
-        let after = tracked.read().expect("a reading");
+        // schedstat's run time moves only when the scheduler accounts the
+        // running thread (a tick, a switch, a yield): with a long tick or
+        // nohz_full one loop can finish unseen. Work and yield until it
+        // moves.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let after = loop {
+            let mut x = 0u64;
+            for i in 0..5_000_000u64 {
+                x = x.wrapping_mul(31).wrapping_add(i);
+            }
+            std::hint::black_box(x);
+            std::thread::yield_now();
+            let after = tracked.read().expect("a reading");
+            if after.ran > before.ran || Instant::now() >= deadline {
+                break after;
+            }
+        };
         assert!(after.cycles > before.cycles);
         assert!(after.ran > before.ran);
         assert!(
