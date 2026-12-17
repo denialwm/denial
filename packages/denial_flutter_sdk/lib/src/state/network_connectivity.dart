@@ -106,6 +106,8 @@ class NetworkConnectivityController extends Notifier<NetworkConnectivityState>
     ref.onDispose(() {
       _scanTimer?.cancel();
       _scanTimer = null;
+      _signInTimer?.cancel();
+      _signInTimer = null;
     });
     scheduleMicrotask(() {
       if (isBuildGenerationActive(generation)) {
@@ -116,11 +118,15 @@ class NetworkConnectivityController extends Notifier<NetworkConnectivityState>
   }
 
   static const Duration _scanFallback = Duration(seconds: 15);
+  static const Duration _signInCheckInterval = Duration(seconds: 5);
+  static const Duration _signInCheckWindow = Duration(minutes: 3);
 
   late NetworkBackend _service;
   late int _buildGeneration;
   Timer? _scanTimer;
   int _scanBaseline = -1;
+  Timer? _signInTimer;
+  bool _signInChecking = false;
 
   Future<void> _start(int generation) async {
     try {
@@ -250,6 +256,33 @@ class NetworkConnectivityController extends Notifier<NetworkConnectivityState>
         state = state.copyWith(busyNetworks: remaining);
       }
     }
+  }
+
+  /// Checks internet access every few seconds for a while after the user
+  /// opened a captive portal's sign-in page, so the network shows online
+  /// soon after the portal lets it through instead of at the manager's next
+  /// periodic check. Stops once the portal is gone.
+  void watchSignIn() {
+    _signInTimer?.cancel();
+    final generation = _buildGeneration;
+    final elapsed = Stopwatch()..start();
+    _signInTimer = Timer.periodic(_signInCheckInterval, (timer) {
+      if (!isBuildGenerationActive(generation) ||
+          state.snapshot.status != NetworkConnectivityStatus.captivePortal ||
+          elapsed.elapsed >= _signInCheckWindow) {
+        timer.cancel();
+        if (identical(_signInTimer, timer)) _signInTimer = null;
+        return;
+      }
+      if (_signInChecking) return;
+      _signInChecking = true;
+      unawaited(
+        _service
+            .checkConnectivity()
+            .catchError((Object _) {})
+            .whenComplete(() => _signInChecking = false),
+      );
+    });
   }
 
   void clearError() {

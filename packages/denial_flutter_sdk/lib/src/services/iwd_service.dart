@@ -573,6 +573,11 @@ class IwdService implements NetworkBackend {
         .timeout(_methodTimeout);
   }
 
+  // iwd and systemd-networkd report no captive portals, so there is
+  // nothing to check again.
+  @override
+  Future<void> checkConnectivity() => Future<void>.value();
+
   Future<void> _ensureAgent() async {
     if (!_agentRegistered) {
       await _tryRegisterAgent();

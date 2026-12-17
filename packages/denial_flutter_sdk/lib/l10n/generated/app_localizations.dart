@@ -7094,6 +7094,30 @@ abstract class AppLocalizations {
   /// **'Sign-in required'**
   String get wifiSignInRequired;
 
+  /// Button and notification action that opens a captive portal's sign-in page.
+  ///
+  /// In en, this message translates to:
+  /// **'Sign in'**
+  String get wifiSignIn;
+
+  /// Title of the notification shown while a captive portal holds the connected network.
+  ///
+  /// In en, this message translates to:
+  /// **'Sign in to the network'**
+  String get wifiSignInNotificationTitle;
+
+  /// Body of the captive portal notification and the Wi-Fi panel's sign-in notice.
+  ///
+  /// In en, this message translates to:
+  /// **'{network} asks you to sign in before it gives internet access.'**
+  String wifiSignInNotificationBody(String network);
+
+  /// Captive portal notification body when the network has no name to show.
+  ///
+  /// In en, this message translates to:
+  /// **'This network asks you to sign in before it gives internet access.'**
+  String get wifiSignInNotificationBodyUnnamed;
+
   /// English UI text for wifiTurnOff.
   ///
   /// In en, this message translates to:

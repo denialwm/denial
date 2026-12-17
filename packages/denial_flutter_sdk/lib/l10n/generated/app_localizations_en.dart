@@ -3989,6 +3989,21 @@ class AppLocalizationsEn extends AppLocalizations {
   String get wifiSignInRequired => 'Sign-in required';
 
   @override
+  String get wifiSignIn => 'Sign in';
+
+  @override
+  String get wifiSignInNotificationTitle => 'Sign in to the network';
+
+  @override
+  String wifiSignInNotificationBody(String network) {
+    return '$network asks you to sign in before it gives internet access.';
+  }
+
+  @override
+  String get wifiSignInNotificationBodyUnnamed =>
+      'This network asks you to sign in before it gives internet access.';
+
+  @override
   String get wifiTurnOff => 'Turn Wi-Fi off';
 
   @override

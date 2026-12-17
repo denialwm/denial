@@ -5363,6 +5363,27 @@
   "@wifiSignInRequired": {
     "description": "English UI text for wifiSignInRequired."
   },
+  "wifiSignIn": "Sign in",
+  "@wifiSignIn": {
+    "description": "Button and notification action that opens a captive portal's sign-in page."
+  },
+  "wifiSignInNotificationTitle": "Sign in to the network",
+  "@wifiSignInNotificationTitle": {
+    "description": "Title of the notification shown while a captive portal holds the connected network."
+  },
+  "wifiSignInNotificationBody": "{network} asks you to sign in before it gives internet access.",
+  "@wifiSignInNotificationBody": {
+    "description": "Body of the captive portal notification and the Wi-Fi panel's sign-in notice.",
+    "placeholders": {
+      "network": {
+        "type": "String"
+      }
+    }
+  },
+  "wifiSignInNotificationBodyUnnamed": "This network asks you to sign in before it gives internet access.",
+  "@wifiSignInNotificationBodyUnnamed": {
+    "description": "Captive portal notification body when the network has no name to show."
+  },
   "wifiTurnOff": "Turn Wi-Fi off",
   "@wifiTurnOff": {
     "description": "English UI text for wifiTurnOff."

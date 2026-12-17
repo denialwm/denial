@@ -3807,6 +3807,20 @@ class AppLocalizationsZh extends AppLocalizations {
   String get wifiSignInRequired => '需要登录';
 
   @override
+  String get wifiSignIn => '登录';
+
+  @override
+  String get wifiSignInNotificationTitle => '登录网络';
+
+  @override
+  String wifiSignInNotificationBody(String network) {
+    return '$network 需要先登录才能访问互联网。';
+  }
+
+  @override
+  String get wifiSignInNotificationBodyUnnamed => '此网络需要先登录才能访问互联网。';
+
+  @override
   String get wifiTurnOff => '关闭 Wi-Fi';
 
   @override

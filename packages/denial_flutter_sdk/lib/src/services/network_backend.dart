@@ -223,6 +223,7 @@ class NetworkSnapshot {
     required this.radioPermission,
     required this.controlPermission,
     required this.modifyPermission,
+    this.signInUri,
   }) : networks = List<WifiNetwork>.unmodifiable(networks);
 
   const NetworkSnapshot.unavailable()
@@ -237,7 +238,8 @@ class NetworkSnapshot {
       lastScan = -1,
       radioPermission = NetworkPermission.unknown,
       controlPermission = NetworkPermission.unknown,
-      modifyPermission = NetworkPermission.unknown;
+      modifyPermission = NetworkPermission.unknown,
+      signInUri = null;
 
   final bool serviceAvailable;
   final bool wifiDeviceAvailable;
@@ -251,6 +253,10 @@ class NetworkSnapshot {
   final NetworkPermission radioPermission;
   final NetworkPermission controlPermission;
   final NetworkPermission modifyPermission;
+
+  /// A plain HTTP address that a captive portal answers with its sign-in
+  /// page. Set only while [status] is [NetworkConnectivityStatus.captivePortal].
+  final String? signInUri;
 
   WifiNetwork? get connectedNetwork {
     for (final network in networks) {
@@ -276,7 +282,8 @@ class NetworkSnapshot {
           other.lastScan == lastScan &&
           other.radioPermission == radioPermission &&
           other.controlPermission == controlPermission &&
-          other.modifyPermission == modifyPermission;
+          other.modifyPermission == modifyPermission &&
+          other.signInUri == signInUri;
 
   @override
   int get hashCode => Object.hash(
@@ -292,6 +299,7 @@ class NetworkSnapshot {
     radioPermission,
     controlPermission,
     modifyPermission,
+    signInUri,
   );
 }
 
@@ -313,6 +321,11 @@ abstract interface class NetworkBackend {
   Future<void> disconnect();
 
   Future<void> forget(WifiNetwork network);
+
+  /// Asks the network manager to check internet access again now, so a
+  /// finished captive portal sign-in shows without waiting for its next
+  /// periodic check. A manager without connectivity checks does nothing.
+  Future<void> checkConnectivity();
 
   Future<void> dispose();
 }

@@ -147,6 +147,20 @@ class NetworkManagerService implements NetworkBackend {
   }
 
   @override
+  Future<void> checkConnectivity() async {
+    // NetworkManager answers once the check finishes; the new state also
+    // arrives as a Connectivity property change.
+    await _root
+        .callMethod(
+          _managerInterface,
+          'CheckConnectivity',
+          const <DBusValue>[],
+          replySignature: DBusSignature('u'),
+        )
+        .timeout(_methodTimeout);
+  }
+
+  @override
   Future<void> requestScan() async {
     final devicePath = _current.devicePath;
     if (devicePath == null) {
@@ -434,18 +448,29 @@ class NetworkManagerService implements NetworkBackend {
         .map((device) => device.lastScan)
         .fold<int>(-1, (current, value) => value > current ? value : current);
 
+    final status = classifyNetworkConnectivity(
+      hardwareEnabled: hardwareEnabled,
+      wirelessEnabled: wirelessEnabled,
+      managerState: managerState,
+      connectivity: connectivity,
+      deviceState: deviceState,
+    );
+    // A portal intercepts the plain HTTP check address and answers with its
+    // own sign-in page, so that address is the page to open.
+    final checkUri = rootProperties['ConnectivityCheckUri'];
+    final signInUri =
+        status == NetworkConnectivityStatus.captivePortal &&
+            checkUri is DBusString &&
+            checkUri.value.isNotEmpty
+        ? checkUri.value
+        : null;
+
     return NetworkSnapshot(
       serviceAvailable: true,
       wifiDeviceAvailable: true,
       wirelessHardwareEnabled: hardwareEnabled,
       wirelessEnabled: wirelessEnabled,
-      status: classifyNetworkConnectivity(
-        hardwareEnabled: hardwareEnabled,
-        wirelessEnabled: wirelessEnabled,
-        managerState: managerState,
-        connectivity: connectivity,
-        deviceState: deviceState,
-      ),
+      status: status,
       networks: networks,
       activeNetworkPath: activeConnection,
       devicePath: primaryDevice.path,
@@ -453,6 +478,7 @@ class NetworkManagerService implements NetworkBackend {
       radioPermission: permissions.radio,
       controlPermission: permissions.control,
       modifyPermission: permissions.modify,
+      signInUri: signInUri,
     );
   }
 
