@@ -933,6 +933,20 @@ impl WaylandFrontend {
     }
 
     /// Whether frames of the window `surface` belongs to are a game's.
+    /// The window the CPU floors treat as a game: its key for the CPU hints
+    /// and its root surface.
+    pub(super) fn game_window(&self) -> Option<(u64, &WlSurface)> {
+        self.frame_timeline
+            .game
+            .as_ref()
+            .map(|game| (game.key, &game.surface))
+    }
+
+    /// The root surface of the window with keyboard focus.
+    pub(super) fn focused_root(&self) -> Option<&WlSurface> {
+        self.frame_timeline.focused_root.as_ref()
+    }
+
     pub(super) fn counts_game_frames(&self, surface: &WlSurface) -> bool {
         self.frame_timeline
             .game

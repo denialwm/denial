@@ -227,6 +227,9 @@ mod window_layout_adapter;
 pub(crate) use window_layout_adapter::LayoutDropTarget;
 #[path = "wayland_frontend/session_apps.rs"]
 mod session_apps;
+#[path = "wayland_frontend/window_report.rs"]
+mod window_report;
+pub(crate) use window_report::WindowsReport;
 #[path = "wayland_frontend/shortcuts_inhibit.rs"]
 mod shortcuts_inhibit;
 #[path = "wayland_frontend/window_management.rs"]

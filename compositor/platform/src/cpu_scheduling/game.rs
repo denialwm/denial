@@ -150,6 +150,18 @@ impl Game {
         self.source
     }
 
+    /// What the game is and the clamps its threads have now.
+    pub(super) fn report(&self) -> super::GameReport {
+        super::GameReport {
+            key: self.key,
+            pid: match self.source {
+                Source::Native(pid) => Some(pid),
+                Source::Remote => None,
+            },
+            clamps: self.applied.clone(),
+        }
+    }
+
     /// Whether Denial floors this process's threads for the game.
     pub(super) fn owns(&self, pid: libc::pid_t) -> bool {
         self.source == Source::Native(pid)

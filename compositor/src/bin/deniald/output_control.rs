@@ -798,6 +798,9 @@ pub(super) enum ControlEvent {
     },
     /// A display color change to keep for the next start.
     SaveColor(ColorChange),
+    /// `windows.get`: the windows, idle inhibitors and game window, built
+    /// once on the main loop.
+    Windows(mpsc::SyncSender<super::wayland_frontend::WindowsReport>),
     /// Show the color tuning editor.
     OpenColorTuning,
     /// Show it again once the shell restarted for the desktop look.
@@ -1887,6 +1890,7 @@ fn handle_connection(
 
     let response = match request.method.as_str() {
         "outputs.get" => success_response(request.id, publisher.snapshot()),
+        "windows.get" => windows_report(request.id, events),
         "wallpaper.status" => success_response(request.id, publisher.wallpaper_status()),
         "color.correction.get" => success_response(
             request.id,
@@ -2808,6 +2812,72 @@ fn queue_shell_control(
             ),
         },
     }
+}
+
+/// How long `windows.get` waits for the CPU hints to name the game's floors.
+const GAME_REPORT_TIMEOUT: Duration = Duration::from_millis(250);
+
+/// The session's windows, what holds idling off, and the game window with
+/// the floors its threads have. Read-only, built when asked.
+fn windows_report(id: u64, events: &SyncSender<ControlEvent>) -> Value {
+    let (reply, result) = mpsc::sync_channel(1);
+    match events.try_send(ControlEvent::Windows(reply)) {
+        Err(mpsc::TrySendError::Full(_)) => {
+            return error_response(Some(id), "busy", "the compositor control queue is full");
+        }
+        Err(mpsc::TrySendError::Disconnected(_)) => {
+            return error_response(
+                Some(id),
+                "unavailable",
+                "the compositor control queue is unavailable",
+            );
+        }
+        Ok(()) => {}
+    }
+    let report = match result.recv_timeout(SYSTEM_CONTROL_TIMEOUT) {
+        Ok(report) => report,
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            return error_response(
+                Some(id),
+                "timeout",
+                "the compositor did not list its windows in time",
+            );
+        }
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            return error_response(
+                Some(id),
+                "unavailable",
+                "the compositor stopped before listing its windows",
+            );
+        }
+    };
+    // Asked from this thread, so the main loop never waits on the hints.
+    let floors = report.game.as_ref().and_then(|game| {
+        crate::cpu_scheduling::game_report(GAME_REPORT_TIMEOUT)
+            .filter(|floored| floored.key == game.key)
+    });
+    let mut value = match serde_json::to_value(&report) {
+        Ok(value) => value,
+        Err(error) => return error_response(Some(id), "internal", error.to_string()),
+    };
+    if let Some(game) = value.get_mut("game").and_then(Value::as_object_mut) {
+        let floors = floors.map_or_else(Vec::new, |floored| {
+            floored
+                .clamps
+                .iter()
+                .filter(|clamp| clamp.floor > 0 || clamp.ceiling < 1024)
+                .map(|clamp| {
+                    json!({
+                        "tid": clamp.thread,
+                        "util_min": clamp.floor,
+                        "util_max": clamp.ceiling,
+                    })
+                })
+                .collect()
+        });
+        game.insert("floors".to_owned(), Value::Array(floors));
+    }
+    success_response(id, value)
 }
 
 fn queue_system_control(

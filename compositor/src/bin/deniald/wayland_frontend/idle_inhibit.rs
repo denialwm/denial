@@ -120,6 +120,47 @@ impl WaylandFrontend {
         inhibited
     }
 
+    /// Every idle inhibitor: each surface that asks, by its window and
+    /// process, and the apps that asked through D-Bus.
+    pub(super) fn idle_inhibitor_report(&self) -> Vec<super::window_report::IdleInhibitorReport> {
+        let mut report = self
+            .idle_inhibitors
+            .surfaces
+            .values()
+            .filter(|entry| entry.count > 0 && entry.surface.is_alive())
+            .map(|entry| {
+                let root = self.owning_toplevel_surface(&entry.surface);
+                let window = root.as_ref().and_then(|root| self.surface_id(root));
+                let active = root.as_ref().is_some_and(|root| {
+                    !self.surface_is_minimized(&root.id())
+                        && window.is_some_and(|id| self.window_expects_sample(id))
+                });
+                let pid = entry
+                    .surface
+                    .client()
+                    .and_then(|client| client.get_credentials(&self.display_handle).ok())
+                    .map(|credentials| credentials.pid);
+                super::window_report::IdleInhibitorReport {
+                    why: "wayland",
+                    pid,
+                    window: window.map(|id| id.to_string()),
+                    active,
+                }
+            })
+            .collect::<Vec<_>>();
+        if self.portal_idle_inhibit {
+            // The portal names no window, and holds idling off for whoever
+            // asked through it.
+            report.push(super::window_report::IdleInhibitorReport {
+                why: "dbus",
+                pid: None,
+                window: None,
+                active: true,
+            });
+        }
+        report
+    }
+
     /// Hold idling off for an app that asked through D-Bus, or stop.
     pub(crate) fn set_portal_idle_inhibit(&mut self, inhibit: bool) {
         if std::mem::replace(&mut self.portal_idle_inhibit, inhibit) != inhibit {

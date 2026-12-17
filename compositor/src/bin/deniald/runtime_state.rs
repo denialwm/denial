@@ -242,6 +242,14 @@ impl RuntimeState {
                     warn!(%error, "could not save the display color settings");
                 }
             }
+            ControlEvent::Windows(reply) => {
+                let report = self
+                    .wayland
+                    .as_ref()
+                    .map(wayland_frontend::WaylandFrontend::windows_report)
+                    .unwrap_or_default();
+                let _ = reply.try_send(report);
+            }
             ControlEvent::Shell(request) => {
                 let result = if self.secure_session_locked() {
                     Err(OutputControlFailure::new(
