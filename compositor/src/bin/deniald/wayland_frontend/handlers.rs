@@ -186,6 +186,7 @@ impl WaylandClientBudget {
             peer_uid: None,
             chromium_browser: false,
             own_dialog: false,
+            security_context: None,
         })
     }
 }
@@ -262,6 +263,9 @@ pub(super) struct DenialClientState {
     pub(super) chromium_browser: bool,
     /// One of Denial's own dialogs: see `own_dialogs`.
     pub(super) own_dialog: bool,
+    /// Attached when the client connected through a `wp_security_context_v1`
+    /// sandbox listener.
+    pub(super) security_context: Option<super::security_context::SecurityContext>,
     compositor_state: CompositorClientState,
     /// `f64` bits of the scale this client draws apps at; see `app_scale`.
     apps_scale: AtomicU64,
@@ -282,6 +286,7 @@ impl Default for DenialClientState {
             peer_uid: None,
             chromium_browser: false,
             own_dialog: false,
+            security_context: None,
         }
     }
 }
@@ -1786,7 +1791,13 @@ impl DmabufHandler for RuntimeState {
     }
 }
 
-impl OutputHandler for RuntimeState {}
+impl OutputHandler for RuntimeState {
+    fn output_bound(&mut self, output: Output, wl_output: wl_output::WlOutput) {
+        if let Some(frontend) = self.wayland.as_mut() {
+            frontend.foreign_toplevel_output_bound(&output, &wl_output);
+        }
+    }
+}
 
 impl smithay::wayland::fractional_scale::FractionalScaleHandler for RuntimeState {
     fn new_fractional_scale(&mut self, surface: WlSurface) {

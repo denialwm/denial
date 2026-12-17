@@ -695,6 +695,10 @@ impl WaylandFrontend {
 }
 
 impl GlobalDispatch<DenialPetManagerV1, ()> for RuntimeState {
+    fn can_view(client: Client, _data: &()) -> bool {
+        super::security_context::is_unsandboxed_client(&client)
+    }
+
     fn bind(
         _state: &mut Self,
         _handle: &DisplayHandle,

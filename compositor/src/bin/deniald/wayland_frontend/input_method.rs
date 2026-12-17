@@ -55,8 +55,11 @@ const PIN_PURPOSE: u32 = 9;
 
 fn is_public_session_client(client: &Client) -> bool {
     // Connections accepted on Denial's public socket carry this state.
-    // Compositor-owned clients such as Xwayland use separate client data.
-    client.get_data::<DenialClientState>().is_some()
+    // Compositor-owned clients such as Xwayland use separate client data, and
+    // sandboxed clients carry a security context.
+    client
+        .get_data::<DenialClientState>()
+        .is_some_and(|state| state.security_context.is_none())
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]

@@ -884,6 +884,9 @@ impl Session<'_, '_> {
             // release on its GPU fence, wait in each client's buffer until a
             // flush. Send them before sleeping, as libwayland's loop does; an
             // empty flush makes no syscall.
+            self.events
+                .frontend_mut()
+                .sync_foreign_toplevel_management();
             self.events.frontend_mut().display_handle.flush_clients()?;
             self.event_loop
                 .dispatch(dispatch_timeout, &mut self.events)?;
