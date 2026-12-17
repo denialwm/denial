@@ -230,6 +230,26 @@ runtime state, and published like a Settings application change. Invalid edits
 remain on disk while the last known-good configuration stays active; deleting
 the file restores and recreates the defaults.
 
+A distribution, an image or a configuration manager ships system defaults in
+the first `denial/settings.json` found in `$XDG_CONFIG_DIRS` (normally
+`/etc/xdg/denial/settings.json`), with the same schema. The effective settings
+are those defaults with the user's document layered over them: objects merge
+key by key, and any other user value, arrays and `null` included, replaces the
+default. Validation runs on the merged document, so `{"keyboard":
+{"repeatRateHz": 30}}` keeps the default layouts. While defaults exist, the
+user's file holds only what differs from them, plus `version` and `revision`:
+a value set back to its default is dropped and follows the system again, and
+removing a key from the user's file returns it to the default. `{}` is a valid
+user document. Numbers compare by value (`1` is `1.0`). The defaults cannot set
+`revision`, `rotationLockSupported` or the locked orientation, which the
+session owns. A key the defaults set can be changed in the user's file but not
+removed. A new session starts from the defaults alone, in place of the values
+Denial seeds itself. The defaults reload live like the user's file, in the
+directories that exist when Denial starts; an invalid defaults file at startup
+is ignored with a warning, and an invalid change during the session keeps the
+last valid defaults. Without a defaults file nothing changes. Programs that read
+`settings.json` directly layer it over the same defaults.
+
 Settings runs as a separate Wayland process (`denial-settings`): a GPUI
 application whose source is in denial-apps and which the `denial` package
 installs (`settings/README.md`). It talks to `deniald` through control

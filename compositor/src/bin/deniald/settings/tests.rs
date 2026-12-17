@@ -1470,3 +1470,208 @@ fn prediction_languages_default_normalize_and_validate() {
         ));
     }
 }
+
+fn defaults_manager(
+    temporary: &TemporaryDirectory,
+    defaults: Value,
+    user: Option<Value>,
+) -> (SettingsManager, PathBuf) {
+    let path = temporary.settings_path();
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let defaults_path = temporary.0.join("xdg/denial/settings.json");
+    fs::create_dir_all(defaults_path.parent().unwrap()).unwrap();
+    fs::write(&defaults_path, defaults.to_string()).unwrap();
+    if let Some(user) = user {
+        fs::write(&path, user.to_string()).unwrap();
+    }
+    let missing = temporary.0.join("missing/denial/settings.json");
+    let manager = SettingsManager::load_paths(path, vec![missing, defaults_path.clone()]).unwrap();
+    (manager, defaults_path)
+}
+
+fn on_disk(manager: &SettingsManager) -> Value {
+    serde_json::from_slice(&fs::read(manager.path()).unwrap()).unwrap()
+}
+
+fn effective(manager: &SettingsManager) -> Value {
+    serde_json::from_str(&manager.document_json().unwrap()).unwrap()
+}
+
+#[test]
+fn a_new_session_starts_from_the_system_defaults_and_writes_no_copy() {
+    let temporary = TemporaryDirectory::new("settings-defaults-new");
+    let (manager, _) = defaults_manager(
+        &temporary,
+        serde_json::json!({
+            "version": SETTINGS_SCHEMA_VERSION,
+            "revision": 77,
+            "rotationLockSupported": true,
+            "apps": {"scale": 1.25},
+            "appearance": {"cursorSize": 40},
+            "layout": {"workspacesEnabled": true},
+            "power": {"suspendMode": "systemDefault"},
+        }),
+        None,
+    );
+    assert_eq!(manager.cursor_size(), 40);
+    assert!(manager.workspace_settings().enabled);
+    let document = effective(&manager);
+    assert_eq!(document["apps"]["scale"], 1.25);
+    assert_eq!(document["power"]["suspendMode"], "systemDefault");
+    // The session owns the revision; the defaults' seeds stand in for
+    // Denial's own.
+    assert_eq!(document["revision"], 1);
+    assert!(document.get("plugins").is_none());
+    assert_eq!(
+        on_disk(&manager),
+        serde_json::json!({"version": SETTINGS_SCHEMA_VERSION, "revision": 1})
+    );
+}
+
+#[test]
+fn the_user_file_holds_only_what_differs_from_the_defaults() {
+    let temporary = TemporaryDirectory::new("settings-defaults-changes");
+    let (mut manager, _) = defaults_manager(
+        &temporary,
+        serde_json::json!({
+            "version": SETTINGS_SCHEMA_VERSION,
+            "apps": {"scale": 1.25},
+            "layout": {"clipboardTrayExtent": 160.0},
+            "applicationEnvironment": {"default": {"QT_QPA_PLATFORM": "wayland", "KEEP": "1"}},
+        }),
+        Some(serde_json::json!({
+            "version": SETTINGS_SCHEMA_VERSION,
+            "revision": 5,
+            "keyboard": {"repeatRateHz": 30},
+            "applicationEnvironment": {"default": {"QT_QPA_PLATFORM": null}},
+        })),
+    );
+    // Validation ran on the merged document: the partial keyboard is valid.
+    assert_eq!(manager.keyboard().repeat_rate_hz, 30);
+    let document = effective(&manager);
+    assert_eq!(
+        document["applicationEnvironment"]["default"],
+        serde_json::json!({"QT_QPA_PLATFORM": null, "KEEP": "1"})
+    );
+
+    // The shell sends the whole document. A value equal to the default by
+    // value is dropped, one set back to it follows the system again, and a
+    // change is kept.
+    let mut whole = document.as_object().unwrap().clone();
+    whole.remove("rotationLockSupported");
+    whole["apps"]["scale"] = serde_json::json!(1.25);
+    whole["layout"]["clipboardTrayExtent"] = serde_json::json!(160);
+    whole.insert(
+        "lockScreen".to_owned(),
+        serde_json::json!({"callsApp": "org.example.Calls"}),
+    );
+    let prepared = manager
+        .prepare_shell_update(manager.revision(), &serde_json::to_string(&whole).unwrap())
+        .unwrap();
+    manager.commit(prepared).unwrap();
+    let saved = on_disk(&manager);
+    assert_eq!(saved["revision"], manager.revision());
+    assert_eq!(saved["lockScreen"]["callsApp"], "org.example.Calls");
+    assert_eq!(saved["keyboard"], serde_json::json!({"repeatRateHz": 30}));
+    assert_eq!(
+        saved["applicationEnvironment"],
+        serde_json::json!({"default": {"QT_QPA_PLATFORM": null}})
+    );
+    for key in [
+        "apps",
+        "layout",
+        "rotationLock",
+        "mouse",
+        "touchpad",
+        "color",
+        "appearance",
+    ] {
+        assert!(saved.get(key).is_none(), "{key} was written: {saved}");
+    }
+}
+
+#[test]
+fn defaults_and_the_user_file_reload_live() {
+    let temporary = TemporaryDirectory::new("settings-defaults-reload");
+    let (mut manager, defaults_path) = defaults_manager(
+        &temporary,
+        serde_json::json!({"version": SETTINGS_SCHEMA_VERSION, "appearance": {"cursorSize": 40}}),
+        Some(serde_json::json!({
+            "version": SETTINGS_SCHEMA_VERSION,
+            "appearance": {"cursorSize": 48},
+        })),
+    );
+    assert_eq!(manager.cursor_size(), 48);
+
+    // Removing the key from the user's file returns it to the default.
+    fs::write(
+        manager.path(),
+        serde_json::json!({"version": SETTINGS_SCHEMA_VERSION}).to_string(),
+    )
+    .unwrap();
+    let prepared = manager.prepare_external_reload().unwrap().unwrap();
+    manager.commit(prepared).unwrap();
+    assert_eq!(manager.cursor_size(), 40);
+
+    // A new default reaches the user.
+    fs::write(
+        &defaults_path,
+        serde_json::json!({"version": SETTINGS_SCHEMA_VERSION, "appearance": {"cursorSize": 56}})
+            .to_string(),
+    )
+    .unwrap();
+    let prepared = manager.prepare_external_reload().unwrap().unwrap();
+    manager.commit(prepared).unwrap();
+    assert_eq!(manager.cursor_size(), 56);
+    assert!(manager.prepare_external_reload().unwrap().is_none());
+
+    // An invalid change keeps the last valid defaults.
+    fs::write(
+        &defaults_path,
+        b"{\"version\": 30, \"apps\": {\"scale\": 9}}",
+    )
+    .unwrap();
+    assert!(manager.prepare_external_reload().is_err());
+    assert_eq!(manager.cursor_size(), 56);
+
+    // Without defaults, the user's file is the whole document again.
+    fs::remove_file(&defaults_path).unwrap();
+    let prepared = manager.prepare_external_reload().unwrap().unwrap();
+    manager.commit(prepared).unwrap();
+    assert_eq!(manager.cursor_size(), DEFAULT_CURSOR_SIZE);
+}
+
+#[test]
+fn invalid_defaults_at_startup_are_ignored() {
+    let temporary = TemporaryDirectory::new("settings-defaults-invalid");
+    let (manager, _) = defaults_manager(
+        &temporary,
+        serde_json::json!({"version": SETTINGS_SCHEMA_VERSION, "apps": {"scale": 9}}),
+        Some(serde_json::json!({
+            "version": SETTINGS_SCHEMA_VERSION,
+            "appearance": {"cursorSize": 48},
+        })),
+    );
+    assert_eq!(manager.cursor_size(), 48);
+    assert!(manager.defaults.is_none());
+}
+
+#[test]
+fn a_layout_group_set_in_part_keeps_what_it_sets() {
+    let parsed = parse_document(
+        serde_json::json!({
+            "version": SETTINGS_SCHEMA_VERSION,
+            "layout": {"workspacesEnabled": true, "scrollingLayoutWheelSpeed": 2.0},
+        })
+        .to_string()
+        .as_bytes(),
+    )
+    .unwrap();
+    assert!(parsed.typed.workspace_settings.enabled);
+    assert_eq!(
+        parsed.typed.workspace_settings.count,
+        DEFAULT_WORKSPACE_COUNT
+    );
+    assert_eq!(parsed.document["layout"]["scrollingLayoutWheelSpeed"], 2.0);
+    assert!(parsed.migrated);
+}

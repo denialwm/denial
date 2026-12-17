@@ -1117,6 +1117,7 @@ pub(super) fn run_flutter_event_loop(
     let clipboard = initial_runtime.clipboard();
     let native_escape_shortcut = wayland.shortcuts.engine();
     let settings_path = wayland.settings.path().to_path_buf();
+    let defaults_paths = wayland.settings.defaults_watch_paths();
     let initial_theme_snapshot = portal_ipc.as_ref().map(|publisher| publisher.snapshot());
     let initial_settings_document_revision = output_control.settings_document_revision();
     let mut events = RuntimeState {
@@ -1145,6 +1146,12 @@ pub(super) fn run_flutter_event_loop(
     synchronize_fingerprint_unlock(&events);
     if let Err(error) = settings_watch::install(&event_loop.handle(), &settings_path) {
         warn!(%error, path = %settings_path.display(), "could not watch Denial settings for external edits");
+    }
+    // System defaults reload live too, in the directories that exist now.
+    for path in &defaults_paths {
+        if let Err(error) = settings_watch::install(&event_loop.handle(), path) {
+            warn!(%error, path = %path.display(), "could not watch the system settings defaults");
+        }
     }
     if let Err(error) = crate::charge_hold::watch(&event_loop.handle()) {
         warn!(%error, "could not watch the power supplies for bypass charging");
