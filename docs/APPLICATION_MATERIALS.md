@@ -1,6 +1,10 @@
 # Denial application materials
 
-Scope: desktop applications. Native phone apps follow [MOBILE_APP_MATERIALS.md](MOBILE_APP_MATERIALS.md).
+Scope: Flutter applications built on the SDK's `materials.dart`. Denial's own
+apps are native GPUI apps in denial-apps and follow
+[MOBILE_APP_MATERIALS.md](MOBILE_APP_MATERIALS.md) on phones and desks alike,
+including Settings' two-pane layout; none of them uses this API. The Flutter
+Settings and Plugins apps this API was made for are gone.
 
 Status: repository-local API under active design. Plugins is the first consumer.
 This implements [GLASS_UI_DESIGN_SKILL.md](GLASS_UI_DESIGN_SKILL.md).

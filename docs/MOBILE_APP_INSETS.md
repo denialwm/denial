@@ -88,7 +88,7 @@ deniald, which forwards it to every keyboard inset object whose last height
 differs. A client that animates its layout over `duration`, decelerating,
 moves in step with the keyboard.
 
-While the height is non-zero the 52 lp gesture zone lies under the keyboard,
+While the height is non-zero the gesture zone lies under the keyboard,
 so the bottom inset is the keyboard height alone: a composer sits directly on
 the keys and the content area above it shrinks.
 

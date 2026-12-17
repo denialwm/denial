@@ -5,6 +5,13 @@ description: Refactor Denial Flutter apps to the accepted Plugins design: floati
 
 # Denial application design contract
 
+Scope: Flutter applications built on the SDK's `materials.dart`. The Flutter
+Settings and Plugins apps named below are gone: Settings is now a native GPUI
+app, and Denial's native apps follow
+[MOBILE_APP_MATERIALS.md](MOBILE_APP_MATERIALS.md) and denial-look on phones
+and desks alike, not this document. The numbers here (sidebar, reveal gap,
+content padding, page headings, corners) belong to the Flutter API only.
+
 ## Authority and use
 
 This is the accepted application design established with Plugins on 2026-09-27.
