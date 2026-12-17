@@ -918,7 +918,9 @@ class ShellPowerSettings {
     this.idleDpmsTimeoutSeconds = 15 * 60,
     this.idleSuspendEnabled = false,
     this.idleSuspendTimeoutSeconds = 30 * 60,
-    this.suspendMode = SuspendMode.deep,
+    // The mode the kernel booted with: a host that does not resume from
+    // deep sleep only gets it when someone chooses it.
+    this.suspendMode = SuspendMode.systemDefault,
     this.idleSleep = IdleSleep.suspend,
     this.onBattery = const ShellBatteryIdleSettings(),
     this.screenOffLockDelaySeconds = 0,
