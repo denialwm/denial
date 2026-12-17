@@ -47,6 +47,9 @@ mod desktop_damage;
 mod desktop_gl;
 #[path = "deniald/flutter_runtime/renderer/handler/gpu_deadline.rs"]
 mod gpu_deadline;
+#[allow(dead_code)]
+#[path = "deniald/sync_file_deadline.rs"]
+mod sync_file_deadline;
 
 fn clock_micros(clock: ClockId) -> u64 {
     let time = clock_gettime(clock);

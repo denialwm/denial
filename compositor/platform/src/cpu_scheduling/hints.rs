@@ -429,17 +429,10 @@ fn parse_stat(stat: &str) -> Option<(&str, StatFields)> {
     let open = stat.find('(')?;
     let close = stat.rfind(')')?;
     let comm = stat.get(open + 1..close)?;
-    let fields = stat
-        .get(close + 1..)?
-        .split_whitespace()
-        .collect::<Vec<_>>();
-    Some((
-        comm,
-        StatFields {
-            ppid: fields.get(1)?.parse().ok()?,
-            start: fields.get(19)?.parse().ok()?,
-        },
-    ))
+    let mut fields = stat.get(close + 1..)?.split_whitespace();
+    let ppid = fields.nth(1)?.parse().ok()?;
+    let start = fields.nth(17)?.parse().ok()?;
+    Some((comm, StatFields { ppid, start }))
 }
 
 /// Recognizes threads whose work feeds every frame of a focused application,
@@ -490,6 +483,7 @@ struct Worker {
     own_pid: libc::pid_t,
     warned: bool,
     game: Option<Game>,
+    last_exit_check: Option<Instant>,
 }
 
 impl Worker {
@@ -510,6 +504,7 @@ impl Worker {
             own_pid: std::process::id() as libc::pid_t,
             warned: false,
             game: None,
+            last_exit_check: None,
         }
     }
 
@@ -530,28 +525,60 @@ impl Worker {
                 None => receiver.recv().map_err(|_| RecvTimeoutError::Disconnected),
             };
             match event {
-                Ok(Event::Focus(pid)) => self.focus(pid),
-                Ok(Event::Interaction) => self.interaction_started(),
-                Ok(Event::Animation(active)) => self.animation(active),
-                Ok(Event::GameStart { key, pid }) => self.game_start(key, pid),
-                Ok(Event::GameStop(key)) => self.game_stop(key),
-                Ok(Event::GameThread { key, tid, counter }) => {
-                    if let Some(game) = self.game.as_mut().filter(|game| game.key() == key) {
-                        game.remote_thread(tid, counter);
-                    }
+                Ok(event) => self.step(event),
+                Err(RecvTimeoutError::Timeout) => {
+                    self.expire();
+                    self.update_gpu();
                 }
-                Ok(Event::GameFrame {
-                    key,
-                    at,
-                    refresh,
-                    rate,
-                }) => self.game_frame(key, at, refresh, rate),
-                Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => return,
             }
-            self.expire();
-            self.update_gpu();
         }
+    }
+
+    fn step(&mut self, event: Event) {
+        let throttle_exit_check = match event {
+            Event::Focus(pid) => {
+                self.focus(pid);
+                false
+            }
+            Event::Interaction => {
+                self.interaction_started();
+                false
+            }
+            Event::Animation(active) => {
+                self.animation(active);
+                false
+            }
+            Event::GameStart { key, pid } => {
+                self.game_start(key, pid);
+                false
+            }
+            Event::GameStop(key) => {
+                self.game_stop(key);
+                false
+            }
+            Event::GameThread { key, tid, counter } => {
+                if let Some(game) = self.game.as_mut().filter(|game| game.key() == key) {
+                    game.remote_thread(tid, counter);
+                }
+                true
+            }
+            Event::GameFrame {
+                key,
+                at,
+                refresh,
+                rate,
+            } => {
+                self.game_frame(key, at, refresh, rate);
+                true
+            }
+        };
+        if throttle_exit_check {
+            self.expire_at(Instant::now(), true);
+        } else {
+            self.expire();
+        }
+        self.update_gpu();
     }
 
     fn topology(&mut self) -> Topology {
@@ -758,7 +785,10 @@ impl Worker {
     }
 
     fn expire(&mut self) {
-        let now = Instant::now();
+        self.expire_at(Instant::now(), false);
+    }
+
+    fn expire_at(&mut self, now: Instant, throttle_exit_check: bool) {
         if self.boosting && self.interaction_deadline() <= now {
             // Input can race with this transition. An input thread stores its
             // timestamp before it swaps INTERACTING. If the swap comes first
@@ -787,7 +817,14 @@ impl Worker {
                 }
             }
         }
-        self.release_exited();
+        let check_exited = !throttle_exit_check
+            || self
+                .last_exit_check
+                .is_none_or(|last| now.saturating_duration_since(last) >= self.config.demote_delay);
+        if check_exited {
+            self.last_exit_check = Some(now);
+            self.release_exited();
+        }
     }
 
     fn owned(&self, pid: libc::pid_t) -> bool {
@@ -808,8 +845,10 @@ impl Worker {
             // A realtime compositor thread already fits only the CPUs that
             // its realtime clamp default allows. An explicit floor would
             // replace that default, so leave it to the platform policy.
-            if policy(tid) == Some(libc::SCHED_OTHER) {
-                let result = set_clamp(tid, Some(floor), None, true);
+            if let Some(current) = get_attr(tid)
+                && current.sched_policy as libc::c_int == libc::SCHED_OTHER
+            {
+                let result = set_clamp_with_attr(tid, &current, Some(floor), None, true);
                 self.report(result, tid, "compositor frame thread");
             }
         }
@@ -845,15 +884,14 @@ impl Worker {
         for &tid in &tids {
             // Leave realtime, deadline, batch and idle threads to the policy
             // their owner chose.
-            match policy(tid) {
-                Some(libc::SCHED_OTHER) => {}
-                Some(_) => continue,
-                None => {
-                    exited = true;
-                    continue;
-                }
+            let Some(current) = get_attr(tid) else {
+                exited = true;
+                continue;
+            };
+            if current.sched_policy as libc::c_int != libc::SCHED_OTHER {
+                continue;
             }
-            let result = set_clamp(tid, Some(floor), None, true);
+            let result = set_clamp_with_attr(tid, &current, Some(floor), None, true);
             exited |= result
                 .as_ref()
                 .is_err_and(|error| error.raw_os_error() == Some(libc::ESRCH));
@@ -889,7 +927,7 @@ impl Worker {
                 continue;
             }
             let moved = capped + pinned;
-            for (tid, _) in threads(pid) {
+            for tid in thread_ids(pid) {
                 let Some(attr) = get_attr(tid) else { continue };
                 let policy = attr.sched_policy as libc::c_int;
                 if !matches!(
@@ -983,6 +1021,9 @@ impl Worker {
     /// behind, such as a build its terminal detached. Nothing would restore
     /// them any more, so they get the whole domain back now.
     fn release_exited(&mut self) {
+        if self.demoted.is_empty() {
+            return;
+        }
         let exited = self
             .demoted
             .keys()
@@ -1012,7 +1053,7 @@ impl Worker {
         let maximum = self.background_max_for(topology);
         let pin = self.pin_mask(topology);
         for &pid in pids {
-            for (tid, _) in threads(pid) {
+            for tid in thread_ids(pid) {
                 if maximum < UTIL_MAX
                     && get_attr(tid).is_some_and(|attr| attr.sched_util_max == maximum)
                 {
@@ -1093,6 +1134,16 @@ fn process_children() -> HashMap<libc::pid_t, Vec<libc::pid_t>> {
     children
 }
 
+fn thread_ids(pid: libc::pid_t) -> Vec<libc::pid_t> {
+    let Ok(tasks) = fs::read_dir(format!("/proc/{pid}/task")) else {
+        return Vec::new();
+    };
+    tasks
+        .flatten()
+        .filter_map(|task| task.file_name().to_str()?.parse().ok())
+        .collect()
+}
+
 fn threads(pid: libc::pid_t) -> Vec<(libc::pid_t, String)> {
     let Ok(tasks) = fs::read_dir(format!("/proc/{pid}/task")) else {
         return Vec::new();
@@ -1129,18 +1180,43 @@ pub(super) fn set_clamp(
     maximum: Option<u32>,
     reset_on_fork: bool,
 ) -> io::Result<()> {
-    let current = get_attr(tid).ok_or_else(io::Error::last_os_error)?;
+    if reset_on_fork {
+        let current = get_attr(tid).ok_or_else(io::Error::last_os_error)?;
+        set_clamp_with_attr(tid, &current, minimum, maximum, true)
+    } else {
+        apply_clamp(tid, minimum, maximum, None)
+    }
+}
+
+fn set_clamp_with_attr(
+    tid: libc::pid_t,
+    current: &SchedAttr,
+    minimum: Option<u32>,
+    maximum: Option<u32>,
+    reset_on_fork: bool,
+) -> io::Result<()> {
     let policy = current.sched_policy as libc::c_int;
     let already_reset = current.sched_flags & libc::SCHED_FLAG_RESET_ON_FORK as u64 != 0;
+    let reset_policy = (reset_on_fork && !already_reset && policy == libc::SCHED_OTHER)
+        .then_some(current.sched_policy);
+    apply_clamp(tid, minimum, maximum, reset_policy)
+}
+
+fn apply_clamp(
+    tid: libc::pid_t,
+    minimum: Option<u32>,
+    maximum: Option<u32>,
+    reset_policy: Option<u32>,
+) -> io::Result<()> {
     let mut attr = SchedAttr {
         size: std::mem::size_of::<SchedAttr>() as u32,
         ..SchedAttr::default()
     };
     let mut flags = libc::SCHED_FLAG_KEEP_PARAMS as u64;
-    if reset_on_fork && !already_reset && policy == libc::SCHED_OTHER {
+    if let Some(policy) = reset_policy {
         // Setting RESET_ON_FORK needs an explicit policy. KEEP_PARAMS still
         // keeps the thread's nice value, read at the time of the call.
-        attr.sched_policy = policy as u32;
+        attr.sched_policy = policy;
         flags |= libc::SCHED_FLAG_RESET_ON_FORK as u64;
     } else {
         // KEEP_POLICY also keeps the current reset-on-fork state.
@@ -1220,6 +1296,120 @@ mod tests {
         assert_eq!(comm, "Web (Content) x");
         assert_eq!(fields.ppid, 17);
         assert_eq!(fields.start, 123456);
+    }
+
+    #[test]
+    fn parse_stat_handles_boundaries_and_malformed_input() {
+        // Exactly 20 fields after ')': index 1 (ppid) and index 19 (start).
+        let exact = "7 (a) R 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 99999";
+        let (comm, fields) = parse_stat(exact).unwrap();
+        assert_eq!(comm, "a");
+        assert_eq!(fields.ppid, 1);
+        assert_eq!(fields.start, 99999);
+
+        let empty_comm = "7 () R 42 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 555";
+        let (comm, fields) = parse_stat(empty_comm).unwrap();
+        assert_eq!(comm, "");
+        assert_eq!(fields.ppid, 42);
+        assert_eq!(fields.start, 555);
+
+        for invalid in [
+            // Truncated to 19 fields after ')': missing start time (index 19).
+            "7 (a) R 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18",
+            // Missing or inverted parentheses.
+            "7 a R 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 99999",
+            "7 )a( R 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 99999",
+            // Non-numeric ppid or start time.
+            "7 (a) R nope 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 99999",
+            "7 (a) R 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 nope",
+        ] {
+            assert!(parse_stat(invalid).is_none(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn thread_ids_lists_this_process_threads() {
+        let pid = std::process::id() as libc::pid_t;
+        // SAFETY: gettid has no arguments and cannot fail.
+        let tid = unsafe { libc::syscall(libc::SYS_gettid) } as libc::pid_t;
+        assert!(thread_ids(pid).contains(&tid));
+    }
+
+    #[test]
+    fn exit_check_is_throttled_on_game_events_by_configured_demote_delay() {
+        let _ = epoch();
+        let current = Process::identify(std::process::id() as libc::pid_t).unwrap();
+        let exited = Process {
+            pid: current.pid,
+            start: current.start.wrapping_add(1),
+        };
+        assert!(!exited.alive());
+
+        // Configured demote delay longer than DEFAULT_DEMOTE_DELAY (5000 ms vs 2000 ms).
+        let mut worker = Worker::new(Config::from_lookup(|key| match key {
+            "DENIAL_CPU_HINTS" => Some("0".to_owned()),
+            "DENIAL_GPU_HINTS" => Some("0".to_owned()),
+            "DENIAL_CPU_HINTS_HOLD_MS" => Some("0".to_owned()),
+            "DENIAL_CPU_HINTS_DEMOTE_MS" => Some("5000".to_owned()),
+            _ => None,
+        }));
+        assert_eq!(worker.config.demote_delay, Duration::from_millis(5000));
+
+        worker.expire();
+        let t0 = worker.last_exit_check.unwrap();
+        worker.demoted.insert(exited, Vec::new());
+        worker.pending.push((exited, t0));
+        worker.boosting = true;
+
+        // High-frequency GameFrame throttles release_exited() while still
+        // expiring interaction boost and pending demotions.
+        worker.step(Event::GameFrame {
+            key: 1,
+            at: Instant::now(),
+            refresh: Duration::from_millis(16),
+            rate: None,
+        });
+        assert!(!worker.boosting);
+        assert!(worker.pending.is_empty());
+        assert!(worker.demoted.contains_key(&exited));
+
+        // GameThread is likewise throttled.
+        worker.step(Event::GameThread {
+            key: 1,
+            tid: 1,
+            counter: None,
+        });
+        assert!(worker.demoted.contains_key(&exited));
+
+        // Past DEFAULT_DEMOTE_DELAY (2000 ms) but still below configured 5000 ms.
+        worker.expire_at(t0 + Duration::from_millis(2500), true);
+        assert!(worker.demoted.contains_key(&exited));
+
+        // Reaching configured demote_delay triggers release_exited().
+        worker.expire_at(t0 + Duration::from_millis(5000), true);
+        assert!(worker.demoted.is_empty());
+
+        // Non-game events such as GameStop release exited processes immediately.
+        worker.demoted.insert(exited, Vec::new());
+        worker.last_exit_check = Some(Instant::now());
+        worker.step(Event::GameStop(1));
+        assert!(worker.demoted.is_empty());
+
+        // Configured demote delay shorter than DEFAULT_DEMOTE_DELAY (50 ms vs 2000 ms).
+        let mut short_worker = Worker::new(Config::from_lookup(|key| match key {
+            "DENIAL_CPU_HINTS" => Some("0".to_owned()),
+            "DENIAL_GPU_HINTS" => Some("0".to_owned()),
+            "DENIAL_CPU_HINTS_DEMOTE_MS" => Some("50".to_owned()),
+            _ => None,
+        }));
+        assert_eq!(short_worker.config.demote_delay, Duration::from_millis(50));
+        short_worker.expire();
+        let t1 = short_worker.last_exit_check.unwrap();
+        short_worker.demoted.insert(exited, Vec::new());
+        short_worker.expire_at(t1 + Duration::from_millis(49), true);
+        assert!(short_worker.demoted.contains_key(&exited));
+        short_worker.expire_at(t1 + Duration::from_millis(50), true);
+        assert!(short_worker.demoted.is_empty());
     }
 
     #[test]
@@ -1482,7 +1672,12 @@ mod tests {
         assert_eq!((capped.sched_util_min, capped.sched_util_max), (0, 500));
         assert_eq!(capped.sched_policy, before.sched_policy);
         set_clamp(tid, None, Some(UTIL_MAX), false).unwrap();
-        assert_eq!(get_attr(tid).unwrap().sched_util_max, UTIL_MAX);
+        let restored = get_attr(tid).unwrap();
+        assert_eq!(restored.sched_util_max, UTIL_MAX);
+        set_clamp_with_attr(tid, &restored, Some(400), None, true).unwrap();
+        let reused = get_attr(tid).unwrap();
+        assert_eq!(reused.sched_util_min, 400);
+        assert_eq!(reused.sched_policy, before.sched_policy);
         finish();
         worker.join().unwrap();
     }

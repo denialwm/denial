@@ -2,7 +2,7 @@ import 'dart:async';
 import 'dart:math' as math;
 
 import 'package:denial_flutter_sdk/popups.dart';
-import 'package:flutter/material.dart'
+import 'package:material_ui/material_ui.dart'
     show CircularProgressIndicator, IconData, Icons;
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';

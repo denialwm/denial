@@ -2,7 +2,7 @@ import 'package:denial_flutter_sdk/environment.dart';
 import 'package:denial_flutter_sdk/models.dart';
 import 'package:denial_flutter_sdk/rendering.dart';
 import 'package:denial_flutter_sdk/settings.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../state/desktop_window_switcher.dart';
 import '../widgets/desktop_visibility_transition.dart';

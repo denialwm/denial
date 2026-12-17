@@ -290,7 +290,18 @@ impl PlaneProbe {
         size: (u32, u32),
         shown: framebuffer::Handle,
     ) {
-        let result = self.test_direct(scanout, direct, size, shown);
+        // A buffer the display cannot take as a framebuffer (a modifier its
+        // planes do not scan out) says nothing about other arrangements:
+        // that shape composes, and it does not count toward turning direct
+        // frames off for the session.
+        let framebuffer = match self.framebuffer(scanout, &direct.buffer.dmabuf) {
+            Ok(framebuffer) => framebuffer,
+            Err(error) => {
+                plane_candidates::refuse(&direct.buffer, &error);
+                return;
+            }
+        };
+        let result = self.test_direct(scanout, direct, &framebuffer, size, shown);
         match &result {
             Ok(plane) => {
                 self.refusals = 0;
@@ -323,12 +334,12 @@ impl PlaneProbe {
         &mut self,
         scanout: &Scanout,
         direct: &Direct,
+        framebuffer: &ScanoutFramebuffer,
         size: (u32, u32),
         shown: framebuffer::Handle,
     ) -> Result<Option<u32>, String> {
         let buffer = &direct.buffer;
         let primary = scanout.surface.plane();
-        let framebuffer = self.framebuffer(scanout, &buffer.dmabuf)?;
         let colour = self.primary_colour(scanout, buffer)?;
         let fd = scanout.surface.device_fd();
         let mut request = AtomicModeReq::new();

@@ -125,6 +125,17 @@ impl GlTarget {
     pub(super) fn needs_blit(self) -> bool {
         self.gl_backed && self.render_framebuffer != self.scanout_framebuffer
     }
+
+    /// The texture behind `render_framebuffer`, the one Flutter drew into:
+    /// the scene texture off screen, else the scanout buffer's own. Flutter
+    /// drawing straight into scanout leaves `render_texture` at 0.
+    pub(super) fn frame_texture(self) -> u32 {
+        if self.render_framebuffer == self.scanout_framebuffer {
+            self.scanout_texture
+        } else {
+            self.render_texture
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -986,5 +997,36 @@ mod lazy_egl_target_tests {
             ..synthetic
         };
         assert!(!direct_gl.needs_blit());
+    }
+
+    #[test]
+    fn frame_texture_is_the_texture_flutter_drew_into() {
+        let output = OutputId(1);
+        let direct = GlTarget {
+            output_id: output,
+            render_view_id: RenderViewId::for_output(output).unwrap(),
+            configuration_generation: 1,
+            size: PixelSize::new(1216, 2688),
+            buffer_index: 0,
+            gl_backed: true,
+            scanout_image: 0,
+            render_image: 0,
+            scanout_texture: 7,
+            scanout_framebuffer: 10,
+            render_texture: 0,
+            render_framebuffer: 10,
+            gl_format: gl::RGBA8,
+            gamut: None,
+            pq_white: 0.0,
+            copied: None,
+        };
+        assert_eq!(direct.frame_texture(), 7);
+
+        let offscreen = GlTarget {
+            render_texture: 8,
+            render_framebuffer: 11,
+            ..direct
+        };
+        assert_eq!(offscreen.frame_texture(), 8);
     }
 }

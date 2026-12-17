@@ -191,6 +191,7 @@ libmng
 libmnl
 libmodplug
 libmpc
+libndp
 libnetfilter_conntrack
 libnfnetlink
 libnftnl

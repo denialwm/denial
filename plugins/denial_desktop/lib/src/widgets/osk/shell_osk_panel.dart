@@ -1,9 +1,10 @@
 import 'dart:async';
 import 'dart:math' as math;
 
-import 'package:flutter/foundation.dart' show listEquals, setEquals;
+import 'package:flutter/foundation.dart'
+    show ValueListenable, listEquals, setEquals;
 import 'package:flutter/gestures.dart';
-import 'package:flutter/material.dart' show Icons;
+import 'package:material_ui/material_ui.dart' show Icons;
 import 'package:flutter/scheduler.dart' show Ticker;
 import 'package:flutter/widgets.dart';
 
@@ -1673,6 +1674,7 @@ class _ShellOskPanelState extends State<ShellOskPanel> {
           deckSides: deckSides,
         );
 
+        final spaceLabel = _onNextLayout == null ? null : _layoutName;
         final keys = Listener(
           behavior: HitTestBehavior.opaque,
           onPointerDown: _recognizer.addPointer,
@@ -1683,32 +1685,27 @@ class _ShellOskPanelState extends State<ShellOskPanel> {
               children: [
                 Positioned.fill(
                   child: RepaintBoundary(
-                    child: ListenableBuilder(
-                      listenable: _pressed,
-                      builder: (context, _) => Stack(
-                        children: [
-                          for (final key in geometry.keys)
-                            Positioned.fromRect(
-                              rect: key.rect,
-                              child: _OskKeyCap(
-                                spec: key.spec,
-                                deck: deck,
-                                keyHeight: key.rect.height,
-                                spaceLabel: _onNextLayout == null
-                                    ? null
-                                    : _layoutName,
-                                shift: _shift,
-                                ctrlArmed: _ctrlArmed,
-                                altArmed: _altArmed,
-                                superHeld: _superHeld,
-                                ctrlOnSymbols: _ctrlOnSymbols,
-                                enterAction: _enterAction,
-                                pressed: _pressed.contains(key.spec),
-                                onActivate: () => _commit(key.spec),
-                              ),
+                    child: Stack(
+                      children: [
+                        for (final key in geometry.keys)
+                          Positioned.fromRect(
+                            rect: key.rect,
+                            child: _OskKeyCap(
+                              spec: key.spec,
+                              deck: deck,
+                              keyHeight: key.rect.height,
+                              spaceLabel: spaceLabel,
+                              shift: _shift,
+                              ctrlArmed: _ctrlArmed,
+                              altArmed: _altArmed,
+                              superHeld: _superHeld,
+                              ctrlOnSymbols: _ctrlOnSymbols,
+                              enterAction: _enterAction,
+                              pressed: _pressed.listenableFor(key.spec),
+                              onActivate: () => _commit(key.spec),
                             ),
-                        ],
-                      ),
+                          ),
+                      ],
                     ),
                   ),
                 ),
@@ -1849,19 +1846,23 @@ class _OskTouchRecognizer extends OneSequenceGestureRecognizer {
 
 /// Keys under a finger, and keys just released that stay lit a moment so
 /// a quick tap still shows.
-class _PressedKeys extends ChangeNotifier {
+class _PressedKeys {
   static const minimum = Duration(milliseconds: 90);
 
   final _held = <_OskKeySpec, int>{};
   final _lingering = <_OskKeySpec, Timer>{};
+  final _notifiers = <_OskKeySpec, ValueNotifier<bool>>{};
 
   bool contains(_OskKeySpec spec) =>
       _held.containsKey(spec) || _lingering.containsKey(spec);
 
+  ValueListenable<bool> listenableFor(_OskKeySpec spec) =>
+      _notifiers.putIfAbsent(spec, () => ValueNotifier<bool>(contains(spec)));
+
   void press(_OskKeySpec spec) {
     _lingering.remove(spec)?.cancel();
     _held.update(spec, (count) => count + 1, ifAbsent: () => 1);
-    notifyListeners();
+    _notifiers[spec]?.value = true;
   }
 
   void lift(_OskKeySpec spec, {required Duration heldFor}) {
@@ -1876,28 +1877,37 @@ class _PressedKeys extends ChangeNotifier {
     if (remaining > Duration.zero) {
       _lingering[spec] = Timer(remaining, () {
         _lingering.remove(spec);
-        notifyListeners();
+        _notifiers[spec]?.value = _held.containsKey(spec);
       });
     } else {
-      notifyListeners();
+      _notifiers[spec]?.value = false;
     }
   }
 
   void clear() {
+    if (_held.isEmpty && _lingering.isEmpty) return;
     for (final timer in _lingering.values) {
       timer.cancel();
     }
     _lingering.clear();
     _held.clear();
-    notifyListeners();
+    // Reset in place without disposing: the mobile sheet stays mounted while
+    // hidden and reuses these notifiers when shown again.
+    for (final notifier in _notifiers.values) {
+      notifier.value = false;
+    }
   }
 
-  @override
   void dispose() {
     for (final timer in _lingering.values) {
       timer.cancel();
     }
-    super.dispose();
+    _lingering.clear();
+    _held.clear();
+    for (final notifier in _notifiers.values) {
+      notifier.dispose();
+    }
+    _notifiers.clear();
   }
 }
 
@@ -1918,6 +1928,7 @@ class _OskGeometry {
   const _OskGeometry._(
     this.rows,
     this.shortcuts,
+    this.keys,
     this.slideMargin,
     this.size,
     this.pitch,
@@ -2124,7 +2135,16 @@ class _OskGeometry {
     final rowPitch = rows.length < 2 || rows[1].isEmpty || rows[0].isEmpty
         ? rowHeight + rowGap
         : rows[1].first.rect.top - rows[0].first.rect.top;
-    return _OskGeometry._(rows, shortcuts, slideMargin, size, pitch, rowPitch);
+    final keys = <_PlacedKey>[for (final row in rows) ...row, ...shortcuts];
+    return _OskGeometry._(
+      rows,
+      shortcuts,
+      keys,
+      slideMargin,
+      size,
+      pitch,
+      rowPitch,
+    );
   }
 
   /// One row of [keys] across [width] from [left], less [inset] each side;
@@ -2167,14 +2187,13 @@ class _OskGeometry {
 
   /// The shortcut keys, in their row or at the sides.
   final List<_PlacedKey> shortcuts;
+  final List<_PlacedKey> keys;
   final double slideMargin;
   final Size size;
 
   /// From one letter's center to the next, and from row to row.
   final double pitch;
   final double rowPitch;
-
-  Iterable<_PlacedKey> get keys => [...rows.expand((row) => row), ...shortcuts];
 
   _PlacedKey? keyAt(Offset position) {
     for (final key in shortcuts) {
@@ -2222,7 +2241,7 @@ class _OskKeyCap extends StatelessWidget {
   final bool superHeld;
   final bool ctrlOnSymbols;
   final DenialTextInputEnterAction enterAction;
-  final bool pressed;
+  final ValueListenable<bool> pressed;
 
   /// Types the key for assistive technology, which has no touch.
   final VoidCallback onActivate;
@@ -2234,6 +2253,7 @@ class _OskKeyCap extends StatelessWidget {
     final colors = context.shellColors;
     final accentPalette = theme.accentPalette;
     final accent = ShellTheme.of(context).accent;
+    final l10n = context.l10n;
     final selected = spec.isSelected(
       shift: shift,
       ctrlArmed: ctrlArmed,
@@ -2248,25 +2268,16 @@ class _OskKeyCap extends StatelessWidget {
     final highlighted = selected || enterActionAccent;
     final capital = shift != _Shift.off;
     Color surface(Color color) => deck ? theme.cardColor(color) : color;
-    var background = highlighted
+    final baseBackground = highlighted
         ? accentPalette.container
         : control == _OskControl.space
         ? surface(colors.surfaceContainerHighest)
         : control != null
         ? surface(colors.surfaceContainer)
         : surface(colors.surfaceContainerHigh);
-    if (pressed) {
-      background = Color.lerp(
-        background,
-        highlighted
-            ? accentPalette.onContainer
-            : (deck ? accentPalette.container : accent),
-        deck ? 0.85 : 0.4,
-      )!;
-    }
-    final foreground = highlighted || (deck && pressed)
+    Color foregroundFor(bool isPressed) => highlighted || (deck && isPressed)
         ? accentPalette.onContainer
-        : control == null || pressed
+        : control == null || isPressed
         ? colors.panelText
         : colors.textSecondary;
     final icon = switch (control) {
@@ -2296,115 +2307,159 @@ class _OskKeyCap extends StatelessWidget {
         ? (keyHeight * 0.32).clamp(18.0, 30.0)
         : (spec.isShortcut ? 26.0 : 30.0);
 
-    final Widget content;
+    final isLabeledSpace = control == _OskControl.space && spaceLabel != null;
+    final String? labelText;
     if (control == _OskControl.superKey) {
-      final labelSize = fontSize ?? 17.0;
-      content = Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 8),
-        child: FittedBox(
-          fit: BoxFit.scaleDown,
-          child: Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Icon(
-                Icons.apps_rounded,
-                color: foreground,
-                size: labelSize * 1.25,
-              ),
-              const SizedBox(width: 6),
-              Text(
-                spec.labelText(
-                  capital: capital,
-                  ctrlArmed: false,
-                  l10n: context.l10n,
-                ),
-                softWrap: false,
-                style: ShellText.cardTitle.copyWith(
-                  color: foreground,
-                  fontSize: labelSize,
-                  fontWeight: FontWeight.w700,
-                  height: 1,
-                ),
-              ),
-            ],
-          ),
-        ),
+      labelText = spec.labelText(
+        capital: capital,
+        ctrlArmed: false,
+        l10n: l10n,
       );
-    } else if (control == _OskControl.space && spaceLabel != null) {
-      content = _OskKeyLabel(
-        label: spaceLabel!,
-        color: deck && pressed ? foreground : colors.textSecondary,
-        size: _OskLabelSize.shortcut,
-        fontSize: fontSize,
-      );
+    } else if (isLabeledSpace) {
+      labelText = spaceLabel!;
     } else if (icon == null) {
-      content = _OskKeyLabel(
-        label: spec.labelText(
-          capital: capital,
-          ctrlArmed: ctrlArmed && ctrlOnSymbols,
-          l10n: context.l10n,
-        ),
-        color: foreground,
-        size: spec.isShortcut
-            ? _OskLabelSize.shortcut
-            : spec.flex >= 28
-            ? _OskLabelSize.wide
-            : _OskLabelSize.key,
-        fontSize: fontSize,
+      labelText = spec.labelText(
+        capital: capital,
+        ctrlArmed: ctrlArmed && ctrlOnSymbols,
+        l10n: l10n,
       );
     } else {
-      content = Icon(icon, color: foreground, size: iconSize);
+      labelText = null;
     }
 
-    final BoxDecoration decoration;
-    if (deck) {
-      final sheen = Color.alphaBlend(
-        ShellMediaColors.contrastLight.withValues(alpha: 0.07),
-        background,
-      );
-      decoration = BoxDecoration(
-        gradient: LinearGradient(
-          begin: Alignment.topCenter,
-          end: Alignment.bottomCenter,
-          colors: [pressed ? background : sheen, background],
-        ),
-        borderRadius: theme.borderRadius(12),
-        border: Border.all(
-          color: highlighted || pressed ? accent : colors.hairlineSoft,
-        ),
-        boxShadow: pressed
-            ? [
-                BoxShadow(
-                  color: accentPalette.primary.withValues(alpha: 0.38),
-                  blurRadius: 16,
+    Widget buildContent(Color color) {
+      if (control == _OskControl.superKey) {
+        final labelSize = fontSize ?? 17.0;
+        return Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 8),
+          child: FittedBox(
+            fit: BoxFit.scaleDown,
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Icon(Icons.apps_rounded, color: color, size: labelSize * 1.25),
+                const SizedBox(width: 6),
+                Text(
+                  labelText!,
+                  softWrap: false,
+                  style: ShellText.cardTitle.copyWith(
+                    color: color,
+                    fontSize: labelSize,
+                    fontWeight: FontWeight.w700,
+                    height: 1,
+                  ),
                 ),
-              ]
-            : null,
-      );
-    } else {
-      decoration = BoxDecoration(
-        color: background,
-        borderRadius: theme.borderRadius(12),
-        border: Border.all(
-          color: highlighted || pressed ? accent : colors.hairlineSoft,
-        ),
-      );
+              ],
+            ),
+          ),
+        );
+      }
+      if (isLabeledSpace) {
+        return _OskKeyLabel(
+          label: labelText!,
+          color: color,
+          size: _OskLabelSize.shortcut,
+          fontSize: fontSize,
+        );
+      }
+      if (icon == null) {
+        return _OskKeyLabel(
+          label: labelText!,
+          color: color,
+          size: spec.isShortcut
+              ? _OskLabelSize.shortcut
+              : spec.flex >= 28
+              ? _OskLabelSize.wide
+              : _OskLabelSize.key,
+          fontSize: fontSize,
+        );
+      }
+      return Icon(icon, color: color, size: iconSize);
     }
 
-    Widget cap = DecoratedBox(
-      decoration: decoration,
-      child: Center(child: content),
-    );
-    if (deck && pressed) {
-      cap = Transform.scale(scale: 0.97, child: cap);
-    }
+    final unpressedContentColor = isLabeledSpace
+        ? colors.textSecondary
+        : foregroundFor(false);
+    final pressedContentColor = isLabeledSpace
+        ? (deck ? foregroundFor(true) : colors.textSecondary)
+        : foregroundFor(true);
+    final staticChild = unpressedContentColor == pressedContentColor
+        ? Center(child: buildContent(unpressedContentColor))
+        : null;
+    final borderRadius = theme.borderRadius(12);
 
     return Semantics(
       button: true,
       selected: selected,
-      label: spec.semanticLabel(shift: shift, l10n: context.l10n),
+      label: spec.semanticLabel(shift: shift, l10n: l10n),
       onTap: onActivate,
-      child: cap,
+      child: ValueListenableBuilder<bool>(
+        valueListenable: pressed,
+        child: staticChild,
+        builder: (context, isPressed, child) {
+          final background = isPressed
+              ? Color.lerp(
+                  baseBackground,
+                  highlighted
+                      ? accentPalette.onContainer
+                      : (deck ? accentPalette.container : accent),
+                  deck ? 0.85 : 0.4,
+                )!
+              : baseBackground;
+
+          final BoxDecoration decoration;
+          if (deck) {
+            final topColor = isPressed
+                ? background
+                : Color.alphaBlend(
+                    ShellMediaColors.contrastLight.withValues(alpha: 0.07),
+                    background,
+                  );
+            decoration = BoxDecoration(
+              gradient: LinearGradient(
+                begin: Alignment.topCenter,
+                end: Alignment.bottomCenter,
+                colors: [topColor, background],
+              ),
+              borderRadius: borderRadius,
+              border: Border.all(
+                color: highlighted || isPressed ? accent : colors.hairlineSoft,
+              ),
+              boxShadow: isPressed
+                  ? [
+                      BoxShadow(
+                        color: accentPalette.primary.withValues(alpha: 0.38),
+                        blurRadius: 16,
+                      ),
+                    ]
+                  : null,
+            );
+          } else {
+            decoration = BoxDecoration(
+              color: background,
+              borderRadius: borderRadius,
+              border: Border.all(
+                color: highlighted || isPressed ? accent : colors.hairlineSoft,
+              ),
+            );
+          }
+
+          Widget cap = DecoratedBox(
+            decoration: decoration,
+            child:
+                child ??
+                Center(
+                  child: buildContent(
+                    isPressed ? pressedContentColor : unpressedContentColor,
+                  ),
+                ),
+          );
+          if (deck && isPressed) {
+            cap = Transform.scale(scale: 0.97, child: cap);
+          }
+          return cap;
+        },
+      ),
     );
   }
 }
@@ -3117,6 +3172,7 @@ class _OskRowData {
   final int columns;
 }
 
+@immutable
 class _OskKeySpec {
   const _OskKeySpec.text(this.value, {this.flex = 10, this.capital})
     : control = null,
@@ -3335,6 +3391,19 @@ class _OskKeySpec {
       _ => false,
     };
   }
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is _OskKeySpec &&
+          other.value == value &&
+          other.control == control &&
+          other.icon == icon &&
+          other.flex == flex &&
+          other.capital == capital;
+
+  @override
+  int get hashCode => Object.hash(value, control, icon, flex, capital);
 }
 
 /// The letters layer: [layout]'s three rows, every letter as wide as in

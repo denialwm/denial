@@ -4,7 +4,7 @@ publish_to: none
 version: 0.0.0
 environment:
   sdk: ^3.13.0
-  flutter: 3.47.5
+  flutter: 3.50.3
 dependencies:
   denial_sdk:
     path: ../../packages/denial_sdk
@@ -12,6 +12,7 @@ dependencies:
     path: ../../packages/denial_flutter_sdk
   flutter:
     sdk: flutter
+  material_ui: ^1.14.0
 dev_dependencies:
   flutter_lints: ^6.0.0
 

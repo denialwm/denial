@@ -3,16 +3,14 @@
 use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::fmt;
-use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Write};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
 
+use super::atomic_file::{self, AtomicFileError};
 use super::keyboard_resize::KeyboardResize;
 use super::window_layout::LayoutDirection;
 
@@ -25,7 +23,6 @@ pub(super) const MAX_SPAWN_ARGUMENTS: usize = 64;
 const MAX_SPAWN_ARGUMENT_BYTES: usize = 4096;
 const MAX_SHELL_COMMAND_BYTES: usize = 4096;
 const WINDOW_SWITCHER_GESTURE_HOLD_DELAY: Duration = Duration::from_millis(190);
-static SHORTCUT_TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 const SHORTCUT_V2_ADDITIONS: &[(&str, ShortcutAction)] = &[
     ("ThreeFingerSwipeLeft", ShortcutAction::WindowSwitcher),
@@ -527,6 +524,34 @@ impl From<serde_json::Error> for ShortcutError {
     }
 }
 
+impl From<AtomicFileError> for ShortcutError {
+    fn from(error: AtomicFileError) -> Self {
+        match error {
+            AtomicFileError::NotRegularFile(path) => Self::Path(format!(
+                "shortcut path {} is not a regular file",
+                path.display()
+            )),
+            AtomicFileError::TooLarge { max_bytes } => {
+                Self::Document(format!("shortcut file exceeds {max_bytes} bytes"))
+            }
+            AtomicFileError::ParentNotDirectory(parent) => Self::Path(format!(
+                "shortcut directory {} is not a directory",
+                parent.display()
+            )),
+            AtomicFileError::MissingParent(path) => {
+                Self::Path(format!("shortcut path {} has no parent", path.display()))
+            }
+            AtomicFileError::MissingFileName(_) => {
+                Self::Path("shortcut path has no file name".to_owned())
+            }
+            AtomicFileError::TempAllocationFailed(_) => {
+                Self::Path("could not allocate a unique shortcut transaction file".to_owned())
+            }
+            AtomicFileError::Io(error) => Self::Io(error),
+        }
+    }
+}
+
 pub(super) struct ShortcutManager {
     path: PathBuf,
     file: ShortcutFile,
@@ -708,9 +733,7 @@ impl ShortcutManager {
         prepared.committed = true;
         self.file = std::mem::replace(&mut prepared.file, empty_shortcut_file());
         self.persisted_bytes = std::mem::take(&mut prepared.bytes);
-        if let Err(error) = sync_parent(&self.path) {
-            warn!(%error, path = %self.path.display(), "shortcuts were committed but directory fsync failed");
-        }
+        atomic_file::sync_parent(&self.path);
         Ok(())
     }
 
@@ -733,7 +756,7 @@ impl ShortcutManager {
             .ok_or_else(|| ShortcutError::Document("shortcut revision exhausted".to_owned()))?;
         normalize_and_compile_shortcuts(&mut file)?;
         let bytes = render_shortcut_file(&file)?;
-        let temporary = write_temporary(&self.path, &bytes)?;
+        let temporary = atomic_file::write_temporary_file(&self.path, &bytes, true)?;
         let engine = ShortcutEngine::from_file(&file)?;
         Ok(PreparedShortcutUpdate {
             target: self.path.clone(),
@@ -1091,31 +1114,12 @@ fn migrate_default_shortcut_action(
 }
 
 fn read_shortcut_bytes(path: &Path) -> Result<Vec<u8>, ShortcutError> {
-    let metadata = fs::symlink_metadata(path)?;
-    if metadata.file_type().is_symlink() || !metadata.is_file() {
-        return Err(ShortcutError::Path(format!(
-            "shortcut path {} is not a regular file",
-            path.display()
-        )));
-    }
-    if metadata.size() > MAX_SHORTCUT_FILE_BYTES as u64 {
-        return Err(ShortcutError::Document(format!(
-            "shortcut file exceeds {MAX_SHORTCUT_FILE_BYTES} bytes"
-        )));
-    }
-    let mut bytes = Vec::with_capacity(metadata.size() as usize);
-    OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW)
-        .open(path)?
-        .take((MAX_SHORTCUT_FILE_BYTES + 1) as u64)
-        .read_to_end(&mut bytes)?;
-    if bytes.len() > MAX_SHORTCUT_FILE_BYTES {
-        return Err(ShortcutError::Document(format!(
-            "shortcut file exceeds {MAX_SHORTCUT_FILE_BYTES} bytes"
-        )));
-    }
-    Ok(bytes)
+    atomic_file::read_regular_file_bounded(path, MAX_SHORTCUT_FILE_BYTES)?.ok_or_else(|| {
+        ShortcutError::Io(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!("shortcut file {} does not exist", path.display()),
+        ))
+    })
 }
 
 fn write_default_file(path: &Path) -> Result<(), ShortcutError> {
@@ -1124,14 +1128,7 @@ fn write_default_file(path: &Path) -> Result<(), ShortcutError> {
 }
 
 fn replace_shortcut_file(path: &Path, bytes: &[u8]) -> Result<(), ShortcutError> {
-    let temporary = write_temporary(path, bytes)?;
-    match fs::rename(&temporary, path) {
-        Ok(()) => sync_parent(path),
-        Err(error) => {
-            let _ = fs::remove_file(&temporary);
-            Err(error.into())
-        }
-    }
+    atomic_file::atomic_replace_file(path, bytes, true).map_err(ShortcutError::from)
 }
 
 fn render_shortcut_file(file: &ShortcutFile) -> Result<Vec<u8>, ShortcutError> {
@@ -1143,46 +1140,6 @@ fn render_shortcut_file(file: &ShortcutFile) -> Result<Vec<u8>, ShortcutError> {
         )));
     }
     Ok(bytes)
-}
-
-fn write_temporary(target: &Path, bytes: &[u8]) -> Result<PathBuf, ShortcutError> {
-    let parent = target.parent().ok_or_else(|| {
-        ShortcutError::Path(format!("shortcut path {} has no parent", target.display()))
-    })?;
-    fs::create_dir_all(parent)?;
-    fs::set_permissions(parent, fs::Permissions::from_mode(0o700))?;
-    let file_name = target
-        .file_name()
-        .ok_or_else(|| ShortcutError::Path("shortcut path has no file name".to_owned()))?;
-    for _ in 0..64 {
-        let sequence = SHORTCUT_TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-        let temporary = parent.join(format!(
-            ".{}.{}.{}.tmp",
-            file_name.to_string_lossy(),
-            std::process::id(),
-            sequence
-        ));
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW)
-            .open(&temporary)
-        {
-            Ok(mut output) => {
-                if let Err(error) = output.write_all(bytes).and_then(|()| output.sync_all()) {
-                    let _ = fs::remove_file(&temporary);
-                    return Err(error.into());
-                }
-                return Ok(temporary);
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(error) => return Err(error.into()),
-        }
-    }
-    Err(ShortcutError::Path(
-        "could not allocate a unique shortcut transaction file".to_owned(),
-    ))
 }
 
 fn move_invalid_file_aside(path: &Path) -> Result<PathBuf, ShortcutError> {
@@ -1208,7 +1165,7 @@ fn move_invalid_file_aside(path: &Path) -> Result<PathBuf, ShortcutError> {
             continue;
         }
         fs::rename(path, &candidate)?;
-        sync_parent(path)?;
+        atomic_file::sync_parent(path);
         return Ok(candidate);
     }
     Err(ShortcutError::Path(
@@ -1216,31 +1173,12 @@ fn move_invalid_file_aside(path: &Path) -> Result<PathBuf, ShortcutError> {
     ))
 }
 
-fn sync_parent(path: &Path) -> Result<(), ShortcutError> {
-    let parent = path.parent().ok_or_else(|| {
-        ShortcutError::Path(format!("shortcut path {} has no parent", path.display()))
-    })?;
-    File::open(parent)?.sync_all()?;
-    Ok(())
-}
-
 fn shortcut_path() -> Result<PathBuf, ShortcutError> {
-    let config_home = std::env::var_os("XDG_CONFIG_HOME")
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from)
-        .filter(|path| path.is_absolute())
-        .or_else(|| {
-            std::env::var_os("HOME")
-                .filter(|value| !value.is_empty())
-                .map(PathBuf::from)
-                .filter(|path| path.is_absolute())
-                .map(|home| home.join(".config"))
-        })
-        .ok_or_else(|| {
-            ShortcutError::Path(
-                "cannot resolve shortcut path: XDG_CONFIG_HOME and HOME are unavailable".to_owned(),
-            )
-        })?;
+    let config_home = atomic_file::xdg_dir("XDG_CONFIG_HOME", ".config").ok_or_else(|| {
+        ShortcutError::Path(
+            "cannot resolve shortcut path: XDG_CONFIG_HOME and HOME are unavailable".to_owned(),
+        )
+    })?;
     Ok(config_home.join("denial/shortcuts.json"))
 }
 

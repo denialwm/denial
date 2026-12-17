@@ -42,8 +42,8 @@ their uncommitted changes:
 
 ```text
 Using the local Flutter tree as it is on disk:
-  Flutter 48e0f675…+40df9477… at /mnt/exty/denial-flutter-fork-3.44.7
-  Skia    8df24be6… at /mnt/exty/denial-flutter-fork-3.44.7/engine/src/flutter/third_party/skia
+  Flutter 166b273c…+40df9477… at /mnt/exty/denial-flutter-fork-3.44.7
+  Skia    0e5d8d1b… at /mnt/exty/denial-flutter-fork-3.44.7/engine/src/flutter/third_party/skia
 ```
 
 Not for development:
@@ -229,18 +229,19 @@ Set `DENIAL_PC_DEPENDENCY_ROOT`, `DENIAL_PC_BUILD_ROOT`, or
 
 The current development generation couples:
 
-- Flutter `3.47.5`;
-- the exact Denial Flutter and Skia fork commits in
+- Flutter `3.50.3`;
+- the exact Denial Flutter fork and upstream Skia commits in
   `prebuilt/flutter-engine/SOURCE_LOCK.json`;
 - upstream Flutter compatibility revision
-  `6a19cca56475dbfba1478ee68d7bd0c2ef891da1`;
-- Dart `3.13.4`;
-- engine artifact revision `af7e796e161ae0bb1ff0758c71a7105418bd9ded`;
+  `493b58a7f990b9f69491a0116208c713946ece77`;
+- Dart `3.14.3`;
+- engine artifact revision `95122026668d749d712dbdb069255e7385e5029f`;
 - the generated Rust embedder ABI in
   `compositor/flutter-engine/src/sys.rs`.
 
-All downstream Flutter, engine, and Skia changes are commits in the locked
-forks. The repository does not reconstruct them from patches.
+All downstream Flutter and engine changes are commits in the locked Flutter
+fork. Skia is upstream's, at the commit the fork's `DEPS` pins. The repository
+does not reconstruct either from patches.
 
 ### Engine source workflow
 
@@ -265,8 +266,8 @@ engine built from them is checked against its own checksum
 output serves every build; a build from another tree regenerates it first.
 
 The lock's exact Flutter and Skia commits are the immutable authority for CI
-and release builds. Before pushing, commit in the forks and advance the lock
-to their HEADs, so that what is pushed is what was tested. CI never inherits
+and release builds. Before pushing, commit in the Flutter fork and advance the
+lock to its HEAD, so that what is pushed is what was tested. CI never inherits
 a developer checkout; it validates or provisions a detached projection of the
 lock. Only verified artifacts, dependencies, compatible build outputs, and
 locked projections may be reused across jobs.

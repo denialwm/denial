@@ -1,5 +1,7 @@
-import 'package:flutter/cupertino.dart' show CupertinoButton, CupertinoSwitch;
-import 'package:flutter/material.dart' show CircularProgressIndicator, Icons;
+import 'package:cupertino_ui/cupertino_ui.dart'
+    show CupertinoButton, CupertinoSwitch;
+import 'package:material_ui/material_ui.dart'
+    show CircularProgressIndicator, Icons;
 import 'package:flutter/widgets.dart';
 
 import 'package:denial_flutter_sdk/effects.dart';
@@ -295,6 +297,7 @@ Widget connectionList(
   required String nearbyTitle,
   required Widget? scan,
   required IndexedWidgetBuilder itemBuilder,
+  Widget? footer,
 }) {
   final grid = QuickTileDialogGrid.maybeOf(context);
   if (grid != null) {
@@ -319,14 +322,16 @@ Widget connectionList(
         if (known.isNotEmpty) section(savedTitle, known, scan),
         if (nearby.isNotEmpty)
           section(nearbyTitle, nearby, known.isEmpty ? scan : null),
+        if (footer != null) SliverToBoxAdapter(child: footer),
       ],
     );
   }
   return ListView.separated(
     key: PageStorageKey<String>(name),
-    itemCount: count,
+    itemCount: count + (footer == null ? 0 : 1),
     separatorBuilder: (_, _) => const SizedBox(height: 7),
-    itemBuilder: itemBuilder,
+    itemBuilder: (context, index) =>
+        index < count ? itemBuilder(context, index) : footer!,
   );
 }
 

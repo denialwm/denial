@@ -1315,6 +1315,52 @@ fn background_persist_coalesces_rapid_commits_and_flushes_on_drop() {
 }
 
 #[test]
+fn background_persist_keeps_writing_after_an_external_edit() {
+    let temporary = TemporaryDirectory::new("settings-bg-external");
+    let path = temporary.settings_path();
+    let mut manager = SettingsManager::load_path(path.clone()).unwrap();
+    manager.enable_background_persist(Duration::ZERO);
+    let wait_for_writes = |manager: &SettingsManager, count: usize| {
+        let worker = manager.persist_worker.as_ref().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while worker.write_count() < count || worker.has_pending_or_in_flight() {
+            assert!(
+                Instant::now() < deadline,
+                "the settings write never finished"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+    };
+    let set_cursor = |manager: &mut SettingsManager, size: u64| {
+        let update = shell_document(serde_json::json!({
+            "appearance": {
+                "colorSchemePreference": "preferDark",
+                "cursorSize": size
+            }
+        }));
+        let prepared = manager
+            .prepare_shell_update(manager.revision(), &update)
+            .unwrap();
+        manager.commit(prepared).unwrap();
+    };
+
+    set_cursor(&mut manager, 32);
+    wait_for_writes(&manager, 1);
+
+    let mut edited: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    edited["appearance"]["cursorSize"] = serde_json::json!(24);
+    fs::write(&path, serde_json::to_vec_pretty(&edited).unwrap()).unwrap();
+    let prepared = manager.prepare_external_reload().unwrap().unwrap();
+    manager.commit(prepared).unwrap();
+    assert_eq!(manager.cursor_size(), 24);
+    wait_for_writes(&manager, 2);
+
+    set_cursor(&mut manager, 48);
+    wait_for_writes(&manager, 3);
+    assert_eq!(SettingsManager::load_path(path).unwrap().cursor_size(), 48);
+}
+
+#[test]
 fn prediction_languages_default_normalize_and_validate() {
     let temporary = TemporaryDirectory::new("settings-prediction-languages");
     let path = temporary.settings_path();

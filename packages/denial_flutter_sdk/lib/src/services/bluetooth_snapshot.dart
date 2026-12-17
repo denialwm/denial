@@ -57,19 +57,18 @@ BluetoothSnapshot buildBluetoothSnapshot(
       continue;
     }
     final address = _bounded(_string(properties, 'Address'), 32);
-    final name = _bounded(
-      _string(
-        properties,
-        'Alias',
-        fallback: _string(properties, 'Name', fallback: address),
-      ),
-      96,
-    );
+    // BlueZ fills Alias with the address when the device never sent a name.
+    final readable = [
+      _string(properties, 'Alias'),
+      _string(properties, 'Name'),
+    ].where((label) => !_unreadableBluetoothLabel(label, address));
+    final name = _bounded(readable.firstOrNull ?? address, 96);
     final candidate = BluetoothDeviceInfo(
       objectPath: entry.key.value,
       adapterPath: adapter.path,
       address: address,
       name: name.isEmpty ? 'Unknown device' : name,
+      named: readable.isNotEmpty,
       icon: _bounded(_string(properties, 'Icon'), 64),
       connected: _boolean(properties, 'Connected'),
       paired: _boolean(properties, 'Paired') || _boolean(properties, 'Bonded'),
@@ -238,3 +237,14 @@ int _compareBluetoothDevices(
 
 String _bounded(String value, int maxLength) =>
     value.length <= maxLength ? value : value.substring(0, maxLength);
+
+final _addressSeparators = RegExp('[:-]');
+
+/// A label is unreadable when it is blank or only the device's own address,
+/// whichever separator and case it uses.
+bool _unreadableBluetoothLabel(String label, String address) {
+  if (label.isEmpty) return true;
+  String bare(String value) =>
+      value.replaceAll(_addressSeparators, '').toLowerCase();
+  return address.isNotEmpty && bare(label) == bare(address);
+}

@@ -41,7 +41,10 @@ impl WaylandFrontend {
         let compositor_state = CompositorState::new_v6::<RuntimeState>(&display_handle);
         let xdg_shell_state = XdgShellState::new::<RuntimeState>(&display_handle);
         let xdg_foreign_state = XdgForeignState::new::<RuntimeState>(&display_handle);
-        let layer_shell_state = WlrLayerShellState::new::<RuntimeState>(&display_handle);
+        let layer_shell_state = WlrLayerShellState::new_with_filter::<RuntimeState, _>(
+            &display_handle,
+            security_context::is_unsandboxed_client,
+        );
         let xdg_activation_state = XdgActivationState::new::<RuntimeState>(&display_handle);
         let relative_pointer_manager_state =
             RelativePointerManagerState::new::<RuntimeState>(&display_handle);
@@ -74,6 +77,9 @@ impl WaylandFrontend {
         let gamma_control = gamma_control::GammaControlManager::new(&display_handle);
         let color_management = color_management::ColorManagement::new(&display_handle);
         let screencopy = screencopy::ScreencopyManager::new(&display_handle);
+        let foreign_toplevel_management =
+            foreign_toplevel::ForeignToplevelManagement::new(&display_handle);
+        let security_context = security_context::SecurityContextManager::new(&display_handle);
         let text_input = TextInputManager::new(&display_handle);
         let input_method = InputMethodManager::new(&display_handle);
         let shm_state = ShmState::new::<RuntimeState>(&display_handle, vec![]);
@@ -99,10 +105,16 @@ impl WaylandFrontend {
         // manufacturing a focused helper surface just to obtain an input
         // serial. Advertise both the standardized protocol and its widely
         // deployed wlroots predecessor so current and older tools work.
-        let ext_data_control_state =
-            ExtDataControlState::new::<RuntimeState, _>(&display_handle, None, |_| true);
-        let wlr_data_control_state =
-            WlrDataControlState::new::<RuntimeState, _>(&display_handle, None, |_| true);
+        let ext_data_control_state = ExtDataControlState::new::<RuntimeState, _>(
+            &display_handle,
+            None,
+            security_context::is_unsandboxed_client,
+        );
+        let wlr_data_control_state = WlrDataControlState::new::<RuntimeState, _>(
+            &display_handle,
+            None,
+            security_context::is_unsandboxed_client,
+        );
         let mut seat_state = SeatState::new();
         let mut seat = seat_state.new_wl_seat(&display_handle, "seat0");
         let window_layout_kind = settings.window_layout_kind();
@@ -221,7 +233,7 @@ impl WaylandFrontend {
         let atlas_scale = atlas.engine_scale_120 as f64 / denial_core::topology::SCALE_BASE as f64;
 
         let client_budget = Arc::new(WaylandClientBudget::default());
-        let socket_name = init_listener(display, event_loop, client_budget)?;
+        let socket_name = init_listener(display, event_loop)?;
         let xwayland = xwayland::XWaylandState::start(
             xwayland_enabled,
             event_loop,
@@ -252,6 +264,7 @@ impl WaylandFrontend {
         let mut frontend = Self {
             output_metadata_device: display_device,
             socket_name,
+            client_budget,
             loop_handle,
             display_handle,
             space,
@@ -298,6 +311,7 @@ impl WaylandFrontend {
             window_membership_scratch: Vec::new(),
             output_window_membership: OutputWindowMembership::default(),
             pending_frame_callback_windows: HashSet::new(),
+            next_output_ticks: Vec::new(),
             minimized_windows: Default::default(),
             pending_layer_frame_callback_roots: HashSet::new(),
             parked_wallpaper_frame_roots: ParkedWallpaperRoots::default(),
@@ -412,6 +426,8 @@ impl WaylandFrontend {
             gamma_control,
             color_management,
             screencopy,
+            foreign_toplevel_management,
+            security_context,
             text_input,
             keyboard_insets: Default::default(),
             system_insets: Default::default(),

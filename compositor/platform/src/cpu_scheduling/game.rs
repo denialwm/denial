@@ -16,6 +16,7 @@
 
 use super::hints::{policy, set_clamp};
 use denial_frame_demand::{Clamp, FrameDemand, Sample, Topology, UTIL_MAX};
+use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{self, Read};
@@ -100,8 +101,8 @@ pub(super) struct Game {
     epoch: Instant,
     /// A native game's thread runtimes at the last scan.
     scanned: Option<(Instant, HashMap<u32, u64>)>,
-    /// The floor each thread has now.
-    applied: HashMap<u32, Clamp>,
+    /// The floor each thread has now, sorted by unique thread ID.
+    applied: Vec<Clamp>,
     changed_at: Option<Instant>,
     logged_at: Instant,
     pmus: Vec<u32>,
@@ -118,7 +119,7 @@ impl Game {
             threads: HashMap::new(),
             epoch: now,
             scanned: None,
-            applied: HashMap::new(),
+            applied: Vec::new(),
             changed_at: None,
             logged_at: now,
             pmus: core_pmus(),
@@ -244,55 +245,22 @@ impl Game {
     /// The clamps that differ from the applied ones, once it is time to
     /// give them: at once for a rise, after `LOWER_EVERY` for a fall.
     fn changes(&mut self, at: Instant) -> Option<Vec<Clamp>> {
-        let wanted: HashMap<u32, Clamp> = self
-            .demand
-            .clamps()
-            .iter()
-            .map(|clamp| (clamp.thread, *clamp))
-            .collect();
-        let mut changes: Vec<Clamp> = wanted
-            .values()
-            .filter(|clamp| self.applied.get(&clamp.thread) != Some(clamp))
-            .copied()
-            .chain(
-                self.applied
-                    .keys()
-                    .filter(|tid| !wanted.contains_key(tid))
-                    .map(|tid| released(*tid)),
-            )
-            .collect();
-        if changes.is_empty() {
-            return None;
-        }
-        let rises = changes.iter().any(|clamp| {
-            self.applied.get(&clamp.thread).is_none_or(|applied| {
-                clamp.floor > applied.floor || clamp.ceiling > applied.ceiling
-            })
-        });
-        if !rises
-            && self
-                .changed_at
-                .is_some_and(|changed| at.duration_since(changed) < LOWER_EVERY)
-        {
-            return None;
-        }
-        self.changed_at = Some(at);
-        for clamp in &changes {
-            if *clamp == released(clamp.thread) {
-                self.applied.remove(&clamp.thread);
-            } else {
-                self.applied.insert(clamp.thread, *clamp);
-            }
-        }
-        changes.sort_unstable();
-        Some(changes)
+        diff_clamps(
+            &mut self.applied,
+            &mut self.changed_at,
+            self.demand.clamps(),
+            at,
+        )
     }
 
     /// Every clamp back to none, for a game that ends.
     pub(super) fn release(&mut self) -> Vec<Clamp> {
         self.log();
         tracing::info!(key = self.key, "game CPU floors: stopped");
-        self.applied.drain().map(|(tid, _)| released(tid)).collect()
+        self.applied
+            .drain(..)
+            .map(|clamp| released(clamp.thread))
+            .collect()
     }
 
     /// Gives a native game's threads their clamps.
@@ -377,6 +345,89 @@ fn released(thread: u32) -> Clamp {
         floor: 0,
         ceiling: UTIL_MAX,
     }
+}
+
+/// Returns whether any clamp in `wanted` raises a floor or ceiling over
+/// `applied`, adds a new thread, or releases a thread whose ceiling was capped.
+fn has_rise(applied: &[Clamp], wanted: &[Clamp]) -> bool {
+    let mut i = 0;
+    let mut j = 0;
+    while i < applied.len() && j < wanted.len() {
+        let a = applied[i];
+        let w = wanted[j];
+        match a.thread.cmp(&w.thread) {
+            Ordering::Less => {
+                if a.ceiling < UTIL_MAX {
+                    return true;
+                }
+                i += 1;
+            }
+            Ordering::Greater => return true,
+            Ordering::Equal => {
+                if w.floor > a.floor || w.ceiling > a.ceiling {
+                    return true;
+                }
+                i += 1;
+                j += 1;
+            }
+        }
+    }
+    j < wanted.len() || applied[i..].iter().any(|a| a.ceiling < UTIL_MAX)
+}
+
+/// Two-pointer diff of sorted unique-thread clamp slices, allocating the
+/// returned change list only when changes are emitted.
+fn diff_clamps(
+    applied: &mut Vec<Clamp>,
+    changed_at: &mut Option<Instant>,
+    wanted: &[Clamp],
+    at: Instant,
+) -> Option<Vec<Clamp>> {
+    debug_assert!(applied.is_sorted_by(|a, b| a.thread < b.thread));
+    debug_assert!(wanted.is_sorted_by(|a, b| a.thread < b.thread));
+    if wanted == applied.as_slice() {
+        return None;
+    }
+    if changed_at.is_some_and(|changed| at.duration_since(changed) < LOWER_EVERY)
+        && !has_rise(applied, wanted)
+    {
+        return None;
+    }
+    *changed_at = Some(at);
+    let mut changes = Vec::new();
+    let mut i = 0;
+    let mut j = 0;
+    while i < applied.len() && j < wanted.len() {
+        let a = applied[i];
+        let w = wanted[j];
+        match a.thread.cmp(&w.thread) {
+            Ordering::Less => {
+                changes.push(released(a.thread));
+                i += 1;
+            }
+            Ordering::Greater => {
+                changes.push(w);
+                j += 1;
+            }
+            Ordering::Equal => {
+                if a != w {
+                    changes.push(w);
+                }
+                i += 1;
+                j += 1;
+            }
+        }
+    }
+    changes.extend(applied[i..].iter().map(|a| released(a.thread)));
+    changes.extend_from_slice(&wanted[j..]);
+    applied.clear();
+    applied.extend(
+        wanted
+            .iter()
+            .copied()
+            .filter(|clamp| *clamp != released(clamp.thread)),
+    );
+    Some(changes)
 }
 
 fn topology() -> Topology {
@@ -513,6 +564,211 @@ fn is_perf_event(fd: &OwnedFd) -> bool {
 mod tests {
     use super::*;
 
+    fn clamp(thread: u32, floor: u32, ceiling: u32) -> Clamp {
+        Clamp {
+            thread,
+            floor,
+            ceiling,
+        }
+    }
+
+    fn reference_diff_clamps(
+        applied: &mut HashMap<u32, Clamp>,
+        changed_at: &mut Option<Instant>,
+        wanted_slice: &[Clamp],
+        at: Instant,
+    ) -> Option<Vec<Clamp>> {
+        let wanted: HashMap<u32, Clamp> = wanted_slice
+            .iter()
+            .map(|clamp| (clamp.thread, *clamp))
+            .collect();
+        let mut changes: Vec<Clamp> = wanted
+            .values()
+            .filter(|clamp| applied.get(&clamp.thread) != Some(clamp))
+            .copied()
+            .chain(
+                applied
+                    .keys()
+                    .filter(|tid| !wanted.contains_key(tid))
+                    .map(|tid| released(*tid)),
+            )
+            .collect();
+        if changes.is_empty() {
+            return None;
+        }
+        let rises = changes.iter().any(|clamp| {
+            applied.get(&clamp.thread).is_none_or(|applied| {
+                clamp.floor > applied.floor || clamp.ceiling > applied.ceiling
+            })
+        });
+        if !rises
+            && changed_at.is_some_and(|changed| at.duration_since(changed) < LOWER_EVERY)
+        {
+            return None;
+        }
+        *changed_at = Some(at);
+        for clamp in &changes {
+            if *clamp == released(clamp.thread) {
+                applied.remove(&clamp.thread);
+            } else {
+                applied.insert(clamp.thread, *clamp);
+            }
+        }
+        changes.sort_unstable();
+        Some(changes)
+    }
+
+    #[test]
+    fn diff_clamps_handles_unchanged_rises_falls_and_releases() {
+        let t0 = Instant::now();
+        let mut applied = Vec::new();
+        let mut changed_at = None;
+        let mut ref_applied = HashMap::new();
+        let mut ref_changed_at = None;
+
+        let mut check = |wanted: &[Clamp], at: Instant| -> Option<Vec<Clamp>> {
+            let actual = diff_clamps(&mut applied, &mut changed_at, wanted, at);
+            let expected = reference_diff_clamps(&mut ref_applied, &mut ref_changed_at, wanted, at);
+            assert_eq!(actual, expected);
+            assert_eq!(changed_at, ref_changed_at);
+            let mut ref_sorted: Vec<Clamp> = ref_applied.values().copied().collect();
+            ref_sorted.sort_unstable();
+            assert_eq!(applied, ref_sorted);
+            actual
+        };
+
+        // Empty to empty emits nothing.
+        assert_eq!(check(&[], t0), None);
+
+        // Initial clamps emit immediately in sorted order.
+        let initial = [clamp(10, 300, UTIL_MAX), clamp(20, 400, UTIL_MAX)];
+        assert_eq!(check(&initial, t0), Some(initial.to_vec()));
+
+        // Identical frame emits nothing.
+        assert_eq!(check(&initial, t0 + Duration::from_millis(16)), None);
+
+        // Pure fall within LOWER_EVERY is rate-limited.
+        let lowered = [clamp(10, 200, UTIL_MAX), clamp(20, 400, UTIL_MAX)];
+        assert_eq!(check(&lowered, t0 + Duration::from_millis(50)), None);
+
+        // Pure fall at LOWER_EVERY emits only the changed thread.
+        let t1 = t0 + LOWER_EVERY;
+        assert_eq!(check(&lowered, t1), Some(vec![clamp(10, 200, UTIL_MAX)]));
+
+        // Dropping a thread with ceiling == UTIL_MAX is a fall and is rate-limited.
+        let kept_only_10 = [clamp(10, 200, UTIL_MAX)];
+        assert_eq!(check(&kept_only_10, t1 + Duration::from_millis(50)), None);
+        let t2 = t1 + LOWER_EVERY;
+        assert_eq!(check(&kept_only_10, t2), Some(vec![released(20)]));
+
+        // Adding a new thread while lowering an existing one is a rise and emits both immediately.
+        let t3 = t2 + Duration::from_millis(10);
+        let mixed = [clamp(10, 100, UTIL_MAX), clamp(25, 350, UTIL_MAX)];
+        assert_eq!(check(&mixed, t3), Some(mixed.to_vec()));
+
+        // Lowering a ceiling is rate-limited; raising it or releasing a capped ceiling is a rise.
+        let t4 = t3 + LOWER_EVERY;
+        let capped = [clamp(10, 100, 600), clamp(25, 350, UTIL_MAX)];
+        assert_eq!(check(&capped, t4), Some(vec![clamp(10, 100, 600)]));
+
+        let t5 = t4 + Duration::from_millis(10);
+        let raised_ceiling = [clamp(10, 100, 800), clamp(25, 350, UTIL_MAX)];
+        assert_eq!(check(&raised_ceiling, t5), Some(vec![clamp(10, 100, 800)]));
+
+        // Releasing thread 10 raises its ceiling from 800 to UTIL_MAX, so it emits immediately.
+        let t6 = t5 + Duration::from_millis(10);
+        let drop_capped = [clamp(25, 350, UTIL_MAX)];
+        assert_eq!(check(&drop_capped, t6), Some(vec![released(10)]));
+    }
+
+    #[test]
+    fn game_changes_handles_many_remote_threads_and_release() {
+        let mut game = Game::new(42, Source::Remote);
+        let cpus = [(762, 3_628_800); 6]
+            .into_iter()
+            .chain([(1024, 4_396_800); 2]);
+        game.demand = FrameDemand::new(Topology::new(cpus));
+
+        let period = Duration::from_nanos(16_666_667);
+        let thread_count = MAX_THREADS * 3;
+        let samples_for = |cycles: u64, count: usize| -> Vec<Sample> {
+            (0..count)
+                .map(|i| Sample {
+                    thread: 1000 + (i as u32) * 3,
+                    cycles,
+                    ran: Duration::from_millis(8),
+                    waited: Duration::ZERO,
+                })
+                .collect()
+        };
+
+        // Drive past FrameDemand's warm-up window with 48 remote threads (> MAX_THREADS).
+        let heavy = samples_for(30_000_000, thread_count);
+        let mut at = Duration::ZERO;
+        for _ in 0..35 {
+            at += period;
+            game.demand.frame(at, period, Some(period), &heavy);
+        }
+        assert_eq!(game.demand.clamps().len(), thread_count);
+
+        let t0 = Instant::now();
+        let initial = game.changes(t0).expect("initial clamps for all remote threads");
+        assert_eq!(initial.len(), thread_count);
+        assert!(initial.is_sorted_by(|a, b| a.thread < b.thread));
+        assert_eq!(game.changes(t0 + Duration::from_millis(16)), None);
+
+        // Two-pointer diff with 64 threads: interleaved removals, falls, unchanged, and rises.
+        let mut applied: Vec<Clamp> = (0..64u32)
+            .map(|i| clamp(100 + i * 2, 256 + (i % 8) * 32, UTIL_MAX))
+            .collect();
+        let mut changed_at = Some(t0);
+        let mut ref_applied: HashMap<u32, Clamp> = applied
+            .iter()
+            .map(|c| (c.thread, *c))
+            .collect();
+        let mut ref_changed_at = changed_at;
+
+        // Pure falls + removals within LOWER_EVERY: must return None and leave applied intact.
+        let falls_only: Vec<Clamp> = (10..64u32)
+            .map(|i| {
+                let floor = if i % 2 == 1 {
+                    192 + (i % 8) * 16
+                } else {
+                    256 + (i % 8) * 32
+                };
+                clamp(100 + i * 2, floor, UTIL_MAX)
+            })
+            .collect();
+        let t1 = t0 + Duration::from_millis(20);
+        assert_eq!(diff_clamps(&mut applied, &mut changed_at, &falls_only, t1), None);
+        assert_eq!(
+            reference_diff_clamps(&mut ref_applied, &mut ref_changed_at, &falls_only, t1),
+            None
+        );
+
+        // Adding new remote threads alongside falls and removals emits everything immediately.
+        let mut mixed_many = falls_only;
+        for extra in 0..8u32 {
+            mixed_many.push(clamp(500 + extra, 512, UTIL_MAX));
+        }
+        let actual = diff_clamps(&mut applied, &mut changed_at, &mixed_many, t1);
+        let expected =
+            reference_diff_clamps(&mut ref_applied, &mut ref_changed_at, &mixed_many, t1);
+        assert_eq!(actual, expected);
+        let emitted = actual.expect("new threads trigger immediate emission");
+        assert!(emitted.is_sorted_by(|a, b| a.thread < b.thread));
+        // 10 removed + 27 lowered odd threads + 8 newly added threads = 45 changes.
+        assert_eq!(emitted.len(), 10 + 27 + 8);
+        assert_eq!(applied, mixed_many);
+
+        // Game::release releases every applied thread in sorted order and clears applied.
+        let released_all = game.release();
+        assert_eq!(released_all.len(), thread_count);
+        assert!(released_all.is_sorted_by(|a, b| a.thread < b.thread));
+        assert!(released_all.iter().all(|c| *c == released(c.thread)));
+        assert!(game.applied.is_empty());
+    }
+
     #[test]
     fn this_thread_counts_its_cycles() {
         // SAFETY: gettid has no arguments and cannot fail.
@@ -524,12 +780,23 @@ mod tests {
         let mut tracked = Tracked::new(tid as u32);
         tracked.counters = counters;
         let before = tracked.read().expect("a reading");
-        let mut x = 0u64;
-        for i in 0..5_000_000u64 {
-            x = x.wrapping_mul(31).wrapping_add(i);
-        }
-        std::hint::black_box(x);
-        let after = tracked.read().expect("a reading");
+        // schedstat's run time moves only when the scheduler accounts the
+        // running thread (a tick, a switch, a yield): with a long tick or
+        // nohz_full one loop can finish unseen. Work and yield until it
+        // moves.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let after = loop {
+            let mut x = 0u64;
+            for i in 0..5_000_000u64 {
+                x = x.wrapping_mul(31).wrapping_add(i);
+            }
+            std::hint::black_box(x);
+            std::thread::yield_now();
+            let after = tracked.read().expect("a reading");
+            if after.ran > before.ran || Instant::now() >= deadline {
+                break after;
+            }
+        };
         assert!(after.cycles > before.cycles);
         assert!(after.ran > before.ran);
         assert!(

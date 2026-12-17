@@ -146,6 +146,8 @@ mod color_management;
 mod cursor_state;
 #[path = "wayland_frontend/focus.rs"]
 mod focus;
+#[path = "wayland_frontend/foreign_toplevel.rs"]
+mod foreign_toplevel;
 #[path = "wayland_frontend/frame_timeline.rs"]
 mod frame_timeline;
 #[path = "wayland_frontend/gamma_control.rs"]
@@ -200,6 +202,8 @@ mod presentation;
 mod scene_input;
 #[path = "wayland_frontend/screencopy.rs"]
 mod screencopy;
+#[path = "wayland_frontend/security_context.rs"]
+mod security_context;
 #[path = "wayland_frontend/startup.rs"]
 mod startup;
 pub(crate) use startup::FrontendConfig;
@@ -501,6 +505,7 @@ mod output_metadata;
 pub(super) struct WaylandFrontend {
     output_metadata_device: DrmDeviceFd,
     socket_name: OsString,
+    client_budget: Arc<WaylandClientBudget>,
     loop_handle: LoopHandle<'static, RuntimeState>,
     pub display_handle: DisplayHandle,
     pub space: Space<Window>,
@@ -555,6 +560,9 @@ pub(super) struct WaylandFrontend {
     window_membership_scratch: Vec<Window>,
     output_window_membership: OutputWindowMembership<ObjectId, Window>,
     pending_frame_callback_windows: HashSet<ObjectId>,
+    /// Each output's next tick: when a client buffer must be ready to be
+    /// taken into that output's next frame, and the period after it.
+    next_output_ticks: Vec<(OutputId, Instant, Duration)>,
     minimized_windows: minimized::MinimizedWindows,
     pending_layer_frame_callback_roots: HashSet<ObjectId>,
     /// Wallpapers (background layer surfaces) that asked for a frame while
@@ -698,6 +706,8 @@ pub(super) struct WaylandFrontend {
     gamma_control: gamma_control::GammaControlManager,
     color_management: color_management::ColorManagement,
     screencopy: screencopy::ScreencopyManager,
+    foreign_toplevel_management: foreign_toplevel::ForeignToplevelManagement,
+    security_context: security_context::SecurityContextManager,
     text_input: TextInputManager,
     keyboard_insets: insets::KeyboardInsets,
     system_insets: insets::SystemInsets,
@@ -1191,10 +1201,46 @@ fn flutter_compose_state() -> Option<xkb::compose::State> {
     }
 }
 
+impl WaylandFrontend {
+    fn accept_wayland_client(
+        &mut self,
+        client_stream: std::os::unix::net::UnixStream,
+        security_context: Option<security_context::SecurityContext>,
+    ) {
+        let Some(mut client_state) = self.client_budget.try_reserve_client() else {
+            warn!(
+                limit = MAX_WAYLAND_CLIENTS,
+                "discarding Wayland connection because the client budget is exhausted"
+            );
+            return;
+        };
+        if let Some(credentials) = socket_peer_credentials(&client_stream) {
+            client_state.peer_pid = Some(credentials.pid);
+            client_state.peer_uid = Some(credentials.uid);
+        }
+        client_state.chromium_browser = app_specific::is_chromium_browser(client_state.peer_pid);
+        client_state.own_dialog =
+            security_context.is_none() && own_dialogs::is_dialog_program(client_state.peer_pid);
+        client_state.security_context = security_context;
+        client_state.set_apps_scale(app_scale::connection_scale(
+            client_state.peer_pid,
+            self.settings.apps_scale(),
+        ));
+        if let Err(error) = self
+            .display_handle
+            .insert_client(client_stream, Arc::new(client_state))
+        {
+            // Resource exhaustion or a client disconnect during accept
+            // must not turn a failed connection into a compositor panic.
+            // Dropping the stream rejects this client only.
+            warn!(%error, "failed to insert Wayland client");
+        }
+    }
+}
+
 fn init_listener(
     display: Display<RuntimeState>,
     event_loop: &mut EventLoop<'_, RuntimeState>,
-    client_budget: Arc<WaylandClientBudget>,
 ) -> Result<OsString, Box<dyn Error>> {
     let listening_socket = ListeningSocketSource::new_auto()?;
     let socket_name = listening_socket.socket_name().to_os_string();
@@ -1206,33 +1252,7 @@ fn init_listener(
                 warn!("discarding Wayland connection without frontend state");
                 return;
             };
-            let Some(mut client_state) = client_budget.try_reserve_client() else {
-                warn!(
-                    limit = MAX_WAYLAND_CLIENTS,
-                    "discarding Wayland connection because the client budget is exhausted"
-                );
-                return;
-            };
-            if let Some(credentials) = socket_peer_credentials(&client_stream) {
-                client_state.peer_pid = Some(credentials.pid);
-                client_state.peer_uid = Some(credentials.uid);
-            }
-            client_state.chromium_browser =
-                app_specific::is_chromium_browser(client_state.peer_pid);
-            client_state.own_dialog = own_dialogs::is_dialog_program(client_state.peer_pid);
-            client_state.set_apps_scale(app_scale::connection_scale(
-                client_state.peer_pid,
-                frontend.settings.apps_scale(),
-            ));
-            if let Err(error) = frontend
-                .display_handle
-                .insert_client(client_stream, Arc::new(client_state))
-            {
-                // Resource exhaustion or a client disconnect during accept
-                // must not turn a failed connection into a compositor panic.
-                // Dropping the stream rejects this client only.
-                warn!(%error, "failed to insert Wayland client");
-            }
+            frontend.accept_wayland_client(client_stream, None);
         })?;
     event_loop.handle().insert_source(
         Generic::new(display, Interest::READ, PollMode::Level),
@@ -1244,6 +1264,7 @@ fn init_listener(
                 display.dispatch_clients(state)?;
                 if let Some(frontend) = state.wayland.as_mut() {
                     frontend.finish_color_information();
+                    frontend.sync_foreign_toplevel_management();
                 }
                 display.flush_clients()?;
             }
@@ -1294,15 +1315,16 @@ fn socket_peer_credentials(stream: &std::os::unix::net::UnixStream) -> Option<li
 pub(super) fn is_root_client(client: &Client) -> bool {
     client
         .get_data::<handlers::DenialClientState>()
-        .is_some_and(|state| state.peer_uid == Some(0))
+        .is_some_and(|state| state.security_context.is_none() && state.peer_uid == Some(0))
 }
 
-/// Root, or the user the session runs as.
+/// Root, or the user the session runs as (never a sandboxed client).
 pub(super) fn is_session_user_client(client: &Client) -> bool {
     // SAFETY: getuid has no preconditions.
     let session_uid = unsafe { libc::getuid() };
     client
         .get_data::<handlers::DenialClientState>()
+        .filter(|state| state.security_context.is_none())
         .and_then(|state| state.peer_uid)
         .is_some_and(|uid| uid == 0 || uid == session_uid)
 }

@@ -20,16 +20,18 @@
 //!
 //! These are fcitx5's own interfaces; no other desktop's are involved.
 
-use std::collections::HashMap;
+use std::cell::RefCell;
+use std::collections::{HashMap, VecDeque};
 use std::error::Error;
 use std::ffi::CStr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_channel::{Receiver, Sender};
 use futures_lite::{FutureExt, StreamExt};
 use serde::Serialize;
+use smithay::input::keyboard::xkb::keysyms;
 use tracing::debug;
 use zbus::fdo::DBusProxy;
 use zbus::message::Header;
@@ -57,6 +59,10 @@ const MAX_METHOD_NAME_BYTES: usize = 256;
 const CALL_TIMEOUT: Duration = Duration::from_millis(500);
 const RECONNECT_DELAY: Duration = Duration::from_secs(5);
 const MAX_QUEUED_COMMANDS: usize = 256;
+/// fcitx hands an unused key back within milliseconds; a key it has not
+/// handed back by then it kept.
+const HAND_BACK_WINDOW: Duration = Duration::from_secs(1);
+const MAX_SENT_KEYS: usize = 64;
 
 /// X11 modifier masks fcitx reads in a key's state.
 pub(super) const SHIFT_MASK: u32 = 1 << 0;
@@ -169,11 +175,22 @@ impl Shared {
 
 static COMMANDS: OnceLock<Sender<Command>> = OnceLock::new();
 
+/// A shell keyboard key sent to fcitx, as fcitx may hand it back.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct SentKey {
+    /// X11 modifier mask the key went with.
+    pub(super) state: u32,
+    /// Shift or AltGr held around a key: its state carries it.
+    pub(super) modifier: bool,
+}
+
 #[derive(Default)]
 pub(super) struct FcitxKeyboard {
     shared: Option<Arc<Shared>>,
     _task: Option<denial_platform::services::Task<()>>,
     shown: bool,
+    /// Presses sent, oldest first, by evdev keycode.
+    sent: RefCell<VecDeque<(u32, SentKey, Instant)>>,
 }
 
 impl FcitxKeyboard {
@@ -232,8 +249,46 @@ impl FcitxKeyboard {
         }
     }
 
+    /// The shell keyboard key fcitx hands back as `evdev`, if it sent one
+    /// lately. Keys sent before it fcitx kept.
+    pub(super) fn handed_back(&self, evdev: u32) -> Option<SentKey> {
+        let mut sent = self.sent.borrow_mut();
+        let now = Instant::now();
+        while sent
+            .front()
+            .is_some_and(|&(_, _, at)| now.duration_since(at) > HAND_BACK_WINDOW)
+        {
+            sent.pop_front();
+        }
+        let at = sent.iter().position(|&(keycode, _, _)| keycode == evdev)?;
+        sent.drain(..=at).last().map(|(_, key, _)| key)
+    }
+
+    fn remember(&self, key: Key) {
+        if self.shared.is_none() {
+            return;
+        }
+        let mut sent = self.sent.borrow_mut();
+        if sent.len() == MAX_SENT_KEYS {
+            sent.pop_front();
+        }
+        let modifier = matches!(
+            key.keysym,
+            keysyms::KEY_Shift_L..=keysyms::KEY_Hyper_R | keysyms::KEY_ISO_Level3_Shift
+        );
+        sent.push_back((
+            key.keycode.saturating_sub(8),
+            SentKey {
+                state: key.state,
+                modifier,
+            },
+            Instant::now(),
+        ));
+    }
+
     /// One key, pressed and released.
     pub(super) fn tap(&self, key: Key, time: u32) {
+        self.remember(key);
         send(Command::Key {
             key,
             release: None,
@@ -242,6 +297,9 @@ impl FcitxKeyboard {
     }
 
     pub(super) fn transition(&self, key: Key, release: bool, time: u32) {
+        if !release {
+            self.remember(key);
+        }
         send(Command::Key {
             key,
             release: Some(release),

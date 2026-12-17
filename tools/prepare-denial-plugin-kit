@@ -25,7 +25,7 @@ def digest(file):
 COMPILER_INPUTS = [
     'gen_snapshot', 'font-subset', 'impellerc', 'icudtl.dat',
     'flutter_patched_sdk', 'flutter_linux', 'libflutter_linux_gtk.so',
-    'shader_lib', 'gen/const_finder.dart.snapshot',
+    'shader_lib',
 ]
 
 
@@ -120,7 +120,7 @@ def development_provenance(root, flutter, engine, platform, version):
         '/usr/bin/ninja', '-n', '-C', str(engine), 'libflutter_engine.so',
         'gen_snapshot', 'flutter_patched_sdk/platform_strong.dill',
         'flutter/sky/packages/sky_engine:sky_engine',
-        'gen/const_finder.dart.snapshot', 'font-subset', 'impellerc',
+        'font-subset', 'impellerc',
         'libflutter_linux_gtk.so'], text=True)
     if not ready.rstrip().endswith('ninja: no work to do.'):
         raise ValueError('development release compiler graph needs work; prepare only its required targets')
@@ -369,8 +369,6 @@ exec "$dart" --packages="$packages" "$snapshot" \\
     for path in ['shader_lib', 'font-subset', 'impellerc', 'icudtl.dat']:
         link(target_engine / path,
              sdk / f'bin/cache/artifacts/engine/{args.platform}' / path)
-    link(target_engine / 'gen/const_finder.dart.snapshot',
-         sdk / f'bin/cache/artifacts/engine/{args.platform}/const_finder.dart.snapshot')
     # Fingerprint the entire shipped input set, including dirty development inputs.
     files = {str(file.relative_to(output)): digest(file)
              for file in sorted(output.rglob('*')) if file.is_file() and not file.is_symlink()}

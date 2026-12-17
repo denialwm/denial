@@ -8,7 +8,7 @@ use tracing::info;
 use super::RuntimeState;
 use super::kms_state::Scanout;
 use super::output_policy;
-use super::system_sensor::{Reading, SystemSensor};
+use super::system_sensor::{ProxySensor, Reading, SystemSensor};
 
 /// The light around the device in lux, where a sensor reads it.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -18,6 +18,14 @@ impl Reading for Light {
     const SENSOR: &'static str = "light";
     const PRESENT: &'static str = "HasLight";
     const PROPERTY: &'static str = "Light";
+    // Some sensors read in their own units, which no lux curve fits.
+    const PROXY: ProxySensor = ProxySensor {
+        claim: "ClaimLight",
+        release: "ReleaseLight",
+        present: "HasAmbientLight",
+        property: "LightLevel",
+        requires: Some(("LightLevelUnit", "lux")),
+    };
     const NONE: Self = Self(None);
 
     type Value = f64;

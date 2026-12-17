@@ -1,8 +1,8 @@
-//! Which way up the device is held, from steinerd.
+//! Which way up the device is held, from steinerd or iio-sensor-proxy.
 
 use denial_core::topology::OutputTransform;
 
-use super::system_sensor::Reading;
+use super::system_sensor::{ProxySensor, Reading};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Orientation {
@@ -66,6 +66,14 @@ impl Reading for Orientation {
     const SENSOR: &'static str = "orientation";
     const PRESENT: &'static str = "HasOrientation";
     const PROPERTY: &'static str = "Orientation";
+    // Names the edge which points upward in the same words.
+    const PROXY: ProxySensor = ProxySensor {
+        claim: "ClaimAccelerometer",
+        release: "ReleaseAccelerometer",
+        present: "HasAccelerometer",
+        property: "AccelerometerOrientation",
+        requires: None,
+    };
     const NONE: Self = Self::Undefined;
 
     type Value = String;

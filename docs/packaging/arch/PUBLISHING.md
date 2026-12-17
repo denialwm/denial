@@ -7,9 +7,10 @@
 > candidate when the ephemeral runner is armed. Only after that candidate is
 > green is a version chosen; the clean signed tag promotes its exact compiled
 > payloads through the separate hosted release, signing, verification, and
-> Pages path without rebuilding them. Flutter 3.47.5 release, debug, and profile
-> engines have been refreshed. `denial-ui-development` publication remains
-> paused pending complete package and editor validation for this generation.
+> Pages path without rebuilding them. The Flutter 3.50.3 release engines are
+> refreshed for x86_64 and aarch64; the debug and profile engines are still the
+> retained 3.47.5 set, so `denial-ui-development` publication remains paused
+> until matching engines pass complete package and editor validation.
 > Stage 2 and Stage 3 remain later hardening work
 > rather than prerequisites for an honest alpha.
 
@@ -257,30 +258,29 @@ Denial uses a named Flutter generation rather than treating
 compatibility capability is:
 
 ```text
-3.47.5.denial4
+3.50.3.denial1
 ```
 
 Its human-readable generation identifier is:
 
 ```text
-flutter-3.47.5-engine-af7e796e-denial-r1
+flutter-3.50.3-engine-95122026-denial-r1
 ```
 
-The first generation records at least:
+The current generation records at least:
 
 ```text
-Flutter version:             3.47.5
-Flutter source revision:     6a19cca56475dbfba1478ee68d7bd0c2ef891da1
-Engine artifact revision:    af7e796e161ae0bb1ff0758c71a7105418bd9ded
-Dart source revision:        b530c21f7de367b94fb04787bfed9d8e989d75e8
-Skia upstream revision:      8df24be66531469e576a806749a0202ae26b8d08
-Flutter fork revision:       718ccf2c2314f6cac9808e5eb37d0117407eb4e4
-Skia fork revision:          5b495e3e15a59ee76af882d83316d351654c1e88
-Fork source lock:             prebuilt/flutter-engine/SOURCE_LOCK.json
-Embedder header checksum:    recorded in compositor/flutter-engine/src/sys.rs
+Flutter version:             3.50.3
+Flutter source revision:     493b58a7f990b9f69491a0116208c713946ece77
+Engine artifact revision:    95122026668d749d712dbdb069255e7385e5029f
+Dart version and revision:   3.14.3, a1c36d80a694895d4174b7229251261d7d524d2d
+Skia upstream revision:      0e5d8d1be81b22f5529a41cf4810dd89b63527ba
+Flutter fork revision:       166b273c3001a6a4debfdb305c083b7a1e9a0732
+Source lock:                 prebuilt/flutter-engine/SOURCE_LOCK.json
+Embedder header checksum:    recorded in packaging/flutter-engine-abi.json
 ```
 
-Every change to a Flutter, Dart, or Skia revision, either fork history, engine
+Every change to a Flutter, Dart, or Skia revision, the fork history, engine
 or framework/tool behavior, an AOT compiler input, embedder header, or
 compatibility-relevant GN configuration creates a new checksummed engine
 artifact identity. The next signed Denial tag gives that artifact a fresh
@@ -302,7 +302,7 @@ the versioned virtual capability separately:
 ```bash
 pkgver="${DENIAL_PACKAGE_VERSION}"
 epoch=1
-_flutter_generation=3.47.5.denial4
+_flutter_generation=3.50.3.denial1
 
 provides=("denial-flutter-engine-abi=${_flutter_generation}")
 ```
@@ -316,7 +316,7 @@ provides=("denial-flutter-aot-generation=${_flutter_generation}")
 The Denial package declares:
 
 ```bash
-_flutter_generation=3.47.5.denial4
+_flutter_generation=3.50.3.denial1
 
 depends+=(
   denial-flutter-engine
@@ -346,7 +346,7 @@ The manifest installed by `denial-flutter-engine` should contain:
 - schema version;
 - package version and release;
 - Flutter, engine, Dart, and Skia revisions;
-- Flutter and Skia fork repositories and exact commits;
+- the Flutter fork and Skia repositories and exact commits;
 - the immutable source-lock hash;
 - embedder-header SHA-256;
 - target architecture;
@@ -364,7 +364,7 @@ Flutter and Denial deliberately have separate cadences.
 Routine development looks like:
 
 ```text
-Flutter generation 3.47.5.denial1
+Flutter generation 3.50.3.denial1
 ├── Denial 0.1.0
 ├── Denial 0.2.0
 ├── Denial 0.3.0
@@ -382,7 +382,7 @@ hardware validation. Once both architecture lanes are supported, it looks
 like:
 
 ```text
-Flutter generation 3.45.x.denial1
+Flutter generation 3.53.x.denial1
 ├── engine/toolchain build for x86_64
 ├── engine/toolchain build for aarch64
 ├── Denial rebuild for each supported architecture
@@ -401,41 +401,39 @@ Unscheduled releases remain possible for:
 The repository must monitor these conditions instead of assuming that a
 calendar pin is safe indefinitely.
 
-## Flutter and Skia fork provenance
+## Flutter fork provenance
 
-Flutter checks out Skia as a separate Git dependency. Denial modifies both
-histories, so one Flutter fork cannot honestly contain the complete source
-delta. The paired public Flutter and Skia forks are the development and CI
-sources of truth. The exact release inputs are the immutable commits in
-`prebuilt/flutter-engine/SOURCE_LOCK.json`:
+Flutter checks out Skia as a separate Git dependency. Denial changes only the
+Flutter history, so one public fork carries the complete source delta and
+Skia is upstream's, at the commit Flutter `DEPS` pins. The exact release
+inputs are the immutable commits in `prebuilt/flutter-engine/SOURCE_LOCK.json`:
 
 - Flutter: [`denialwm/flutter`](https://github.com/denialwm/flutter),
-  branch `denial/3.47.5`, exact commit in `.flutter.revision`;
+  branch `denial/3.50.3`, exact commit in `.flutter.revision`;
 - Skia: upstream [`skia.googlesource.com/skia`](https://skia.googlesource.com/skia),
   exact commit in `.skia.revision` (synced via Flutter `DEPS`).
 
-The engine portions of these histories were independently verified on
-2026-07-25; the three Flutter framework/tool commits were migrated and tested
-on 2026-07-29. The branches are movable review references. Build and release
-inputs use the immutable commit IDs in the lock, never an unpinned branch name.
+The branches are movable review references. Build and release inputs use the
+immutable commit IDs in the lock, never an unpinned branch name.
 
-On 2026-10-09 the Flutter publication branch was corrected from
-`denia/3.47.5` to `denial/3.47.5`, preserving the lineage already pinned on
-`main`. The older divergent Flutter `denial/3.47.5-r1` remains intact as a
-historical reference; its optimization/API set is not merged into the current
-lineage. Skia continues to use its separate `denial/3.47.5-r1` branch.
+Until 2026-12-10 Denial also kept a `denialwm/skia` fork (branch
+`denial/3.47.5-r1`, two DMSAA commits). Denial has built against upstream
+Skia since then, and the Skia fork is no longer part of any lock.
 
-The
-[engine validation report](../../flutter-engine/3.47.5/VALIDATION.md)
-records the historical reconstruction, exact fork-tree comparison,
-x86_64 source build, artifact comparison, and engine unit-test results.
+`denial/3.50.3` is one commit on upstream `3.50.3` that carries the whole
+Denial delta of `denial/3.47.5`, ported in one step. The per-change history of
+that delta stays on `denial/3.47.5` (`9ce0c93a1acd6f7faae154837b3a5be8c63a73e1`),
+which is kept published. Changes made during the 3.50.3 generation land as
+ordinary commits on top. The
+[engine validation report](../../flutter-engine/3.50.3/VALIDATION.md)
+records the port, its build and test results, and its hardware checks.
 
 ```text
-upstream flutter/flutter                 upstream google/skia
+upstream flutter/flutter @ 3.50.3        upstream google/skia
           │                                       │
-          ▼                                       ▼
-Denial Flutter branch                     Denial Skia branch
-  - fourteen logical commits                - two logical commits
+          ▼                                       │ pinned by Flutter DEPS
+denial/3.50.3                                     │
+  - the Denial delta, then later commits          │
           │                                       │
           ▼                                       ▼
 immutable Flutter commit                 immutable Skia commit
@@ -446,44 +444,15 @@ immutable Flutter commit                 immutable Skia commit
         verified incremental engine build
 ```
 
-The branches start at their exact upstream revisions:
+Commit messages must describe the problem, Denial's dependency on the
+behavior, and validation evidence.
 
-```text
-flutter/flutter @ 6a19cca56475dbfba1478ee68d7bd0c2ef891da1
-└── denial/3.47.5-r1
-    ├── Query embedder FBO capabilities
-    ├── Enable stencil for GL surfaces
-    ├── Wrap texture-backed FBOs for GLES DMSAA loads
-    ├── Describe XRGB scanout textures as RGB8
-    ├── Preserve partial damage for reused layer trees
-    ├── Damage only marked external textures
-    ├── Decouple autonomous damage from the raster clip
-    ├── Schedule batched external-texture frames
-    ├── Cache rotating embedder GL surfaces
-    ├── Pin the Denial Skia fork
-    ├── Format the rotating surface cache
-    ├── Tune pointer resampling for 120 Hz shells
-    ├── Allow explicit attach for raw embedder projects
-    └── Keep Denial attach sessions non-pausing
-
-google/skia @ 8df24be66531469e576a806749a0202ae26b8d08
-└── denial/3.47.5-r1
-    ├── Fix DMSAA lifetime and stencil continuity on wrapped GL FBOs
-    └── Use highp coordinates for partial DMSAA loads
-```
-
-Keep one reviewable change in each commit. Commit messages must describe the
-problem, Denial's dependency on the behavior, validation evidence, and any
-corresponding upstream issue or pull request.
-
-Do not let Flutter or Skia inherit an unrelated machine-wide identity. Before
-creating Denial-owned commits, configure both fork checkouts explicitly:
+Do not let the Flutter fork inherit an unrelated machine-wide identity. Before
+creating Denial-owned commits, configure the fork checkout explicitly:
 
 ```sh
 git -C /path/to/flutter-fork config --local user.name 'Doctor Logix'
 git -C /path/to/flutter-fork config --local user.email 'doctor.logix@gmail.com'
-git -C /path/to/skia-fork config --local user.name 'Doctor Logix'
-git -C /path/to/skia-fork config --local user.email 'doctor.logix@gmail.com'
 ```
 
 This configuration affects only new commits. If a commit already has the
@@ -499,20 +468,19 @@ directory.
 It provisions and verifies build-only source at the locked revisions, compares
 generated GN arguments with the committed configuration, and verifies all
 three engine checksums. An unchanged lock is an artifact-cache hit; compatible
-Ninja outputs may support an incremental rebuild. Developers edit only `/mnt/exty/denial-flutter-fork-3.44.7`; CI validates or
-provisions a detached projection of the lock. Neither local nor CI cache copies
-are authoritative source trees.
+Ninja outputs may support an incremental rebuild. Developers edit only
+`/mnt/exty/denial-flutter-fork-3.44.7`; CI validates or provisions a detached
+projection of the lock. Neither local nor CI cache copies are authoritative
+source trees.
 
-For an upgrade, rebase the logical commits and review semantic drift with
-`git range-diff`:
+For an upgrade, port the delta onto the new upstream release and review the
+semantic drift against the previous branch:
 
 ```sh
 git range-diff \
-  old-upstream..denial/3.47.5-r1 \
-  new-upstream..denial/3.45.x
+  3.47.5..denial/3.47.5 \
+  3.50.3..denial/3.50.3
 ```
-
-Run the same review independently for the paired Skia branch.
 
 Keep old release source locks immutable. Generally useful fixes should be
 proposed upstream so accepted changes can disappear naturally from future
@@ -529,7 +497,7 @@ The common source closure contains:
 - the exact Flutter monorepo revision;
 - all Git repositories selected by Flutter `DEPS`;
 - exact Dart, Skia, ICU, Vulkan, and other third-party sources;
-- the immutable Denial Flutter and Skia fork commits;
+- the immutable Denial Flutter fork commit;
 - locked Rust crate sources required by the Flutter/engine build;
 - locked Dart and Pub sources required to construct the framework and
   toolchain;
@@ -548,14 +516,14 @@ dependency or be built from redistributable source.
 A suggested release layout is:
 
 ```text
-denial-flutter-source-3.47.5.denial1.tar.zst
-denial-flutter-source-3.47.5.denial1.tar.zst.sig
-denial-flutter-tools-3.47.5.denial1-x86_64.tar.zst
-denial-flutter-tools-3.47.5.denial1-x86_64.tar.zst.sig
-denial-flutter-tools-3.47.5.denial1-aarch64.tar.zst
-denial-flutter-tools-3.47.5.denial1-aarch64.tar.zst.sig
-denial-flutter-3.47.5.denial1-manifest.json
-denial-flutter-3.47.5.denial1-manifest.json.sig
+denial-flutter-source-3.50.3.denial1.tar.zst
+denial-flutter-source-3.50.3.denial1.tar.zst.sig
+denial-flutter-tools-3.50.3.denial1-x86_64.tar.zst
+denial-flutter-tools-3.50.3.denial1-x86_64.tar.zst.sig
+denial-flutter-tools-3.50.3.denial1-aarch64.tar.zst
+denial-flutter-tools-3.50.3.denial1-aarch64.tar.zst.sig
+denial-flutter-3.50.3.denial1-manifest.json
+denial-flutter-3.50.3.denial1-manifest.json.sig
 ```
 
 The source PKGBUILD declares the common closure in `source=()` and the tool
@@ -620,7 +588,7 @@ pkgname=(
   denial-flutter-engine
   denial-flutter-toolchain
 )
-pkgver=3.47.5.denial1
+pkgver=3.50.3.denial1
 pkgrel=1
 arch=(x86_64 aarch64)
 
@@ -700,7 +668,7 @@ pkgver="${DENIAL_PACKAGE_VERSION:?verified tag version is required}"
 pkgrel=1
 arch=(x86_64 aarch64)
 
-_flutter_generation=3.47.5.denial1
+_flutter_generation=3.50.3.denial1
 
 depends=(
   denial-flutter-engine
@@ -899,7 +867,7 @@ Every build must:
 
 1. verify source hashes and available signatures;
 2. verify the generation manifest and exact fork source lock;
-3. verify that Flutter DEPS resolves the locked Skia fork commit;
+3. verify that Flutter DEPS resolves the locked Skia commit;
 4. use only locked Cargo and Pub dependencies;
 5. run the package compilation phase with the network namespace disabled;
 6. fail if a tool attempts to modify an installed system package;
@@ -981,7 +949,7 @@ userspace execution but cannot replace real display and driver tests.
 This heavy pipeline runs rarely:
 
 1. approve the new generation manifest;
-2. tag the tested Flutter and Skia forks;
+2. tag the tested Flutter fork;
 3. update and review the immutable fork source lock;
 4. create the signed offline source closure;
 5. build `denial-flutter-engine` and `denial-flutter-toolchain` for every
@@ -1223,8 +1191,9 @@ The repository has not yet implemented the complete production design:
 
 - the complete source delta of the working prebuilt engine has been recovered,
   including `DenialFlutterEngineScheduleFrameForExternalTextures`, separated
-  into logical commits, and published on the paired `denialwm/flutter` and
-  `denialwm/skia` branches; the exact commits are locked directly and their
+  into logical commits, and published on `denialwm/flutter` (a paired
+  `denialwm/skia` fork existed until 2026-12-10; Skia is upstream's since);
+  the exact commits are locked directly and their
   promoted engine passes the x86_64 source build, engine unit tests, and
   real-hardware validation;
 - the two Stage 1 PKGBUILDs are `x86_64`-only and package artifacts produced

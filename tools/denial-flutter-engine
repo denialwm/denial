@@ -154,10 +154,10 @@ Environment:
   DENIAL_FLUTTER_TEST_COMMAND          Prepared lock-matched Flutter launcher
                                       used to run shell tests.
 
-The source lock contains exact Denial Flutter and Skia fork commits. Artifact
-hits skip checkout synchronization, GN, Ninja, and linking. On a source or
-configuration change, mode-specific Ninja output directories are retained so
-only invalidated targets rebuild.
+The source lock contains the exact Denial Flutter fork commit and the upstream
+Skia commit its DEPS pins. Artifact hits skip checkout synchronization, GN,
+Ninja, and linking. On a source or configuration change, mode-specific Ninja
+output directories are retained so only invalidated targets rebuild.
 
 When both canonical local trees exist below /mnt/exty, they are used as
 read-only source inputs. Explicit source overrides select another prepared
@@ -410,7 +410,7 @@ validate_source_lock() {
   jq -e '
     .schema_version == 1
     and .flutter.repository == "https://github.com/denialwm/flutter.git"
-    and .flutter.branch == "denial/3.47.5"
+    and .flutter.branch == "denial/3.50.3"
     and (.flutter.revision | test("^[0-9a-f]{40}$"))
     and (.flutter.upstream_revision | test("^[0-9a-f]{40}$"))
     and .skia.repository == "https://skia.googlesource.com/skia.git"
@@ -1293,7 +1293,6 @@ prepare_app_build() {
     flutter_patched_sdk/platform_strong.dill
     gen_snapshot
     flutter/shell/platform/linux:publish_headers_linux
-    flutter/tools/const_finder:const_finder
     flutter/tools/font_subset:font_subset
   )
   host_libraries=(libflutter_linux_gtk.so)
@@ -1309,7 +1308,6 @@ prepare_app_build() {
       "clang_$DENIAL_HOST_FLUTTER_ARCH/gen_snapshot"
       impellerc
       flutter/shell/platform/linux:publish_headers_linux
-      flutter/tools/const_finder:const_finder
       flutter/tools/font_subset:font_subset
     )
     target_libraries=(libflutter_linux_gtk.so libflutter_engine.so)
@@ -1353,8 +1351,6 @@ prepare_app_build() {
     || fail "lock-matched Linux GTK engine is missing: $host_output"
   [[ -f "$host_output/flutter_linux/flutter_linux.h" ]] \
     || fail "lock-matched Linux GTK headers are missing: $host_output"
-  [[ -f "$host_output/gen/const_finder.dart.snapshot" ]] \
-    || fail "lock-matched const_finder is missing: $host_output"
   [[ -x "$host_output/font-subset" ]] \
     || fail "lock-matched font-subset is missing: $host_output"
   if ((DENIAL_CROSS)); then
@@ -1483,7 +1479,6 @@ prepare_development_sdk() {
           dart_sdk \
           flutter_patched_sdk/platform_strong.dill \
           flutter/shell/platform/linux:publish_headers_linux \
-          flutter/tools/const_finder:const_finder \
           flutter/tools/font_subset:font_subset \
           impellerc
       [[ -x "$output/dart-sdk/bin/dart" ]] \
@@ -1492,8 +1487,6 @@ prepare_development_sdk() {
         || fail "lock-matched development platform dill is missing: $output"
       [[ -f "$output/flutter_linux/flutter_linux.h" ]] \
         || fail "lock-matched development Linux headers are missing: $output"
-      [[ -f "$output/gen/const_finder.dart.snapshot" ]] \
-        || fail "lock-matched development const_finder is missing: $output"
       [[ -x "$output/font-subset" ]] \
         || fail "lock-matched development font-subset is missing: $output"
       [[ -x "$output/impellerc" ]] \

@@ -13,7 +13,7 @@ import 'package:denial_flutter_sdk/surface_hosting.dart';
 import 'package:denial_flutter_sdk/services.dart' show ShellServicesScope;
 import 'package:denial_flutter_sdk/surfaces.dart';
 import 'package:flutter/foundation.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../core/shell_plugin_services.dart';

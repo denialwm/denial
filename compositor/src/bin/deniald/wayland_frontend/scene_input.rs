@@ -310,12 +310,46 @@ impl WaylandFrontend {
         shown
     }
 
+    fn record_next_output_tick(&mut self, tick: FrameTick) {
+        let next = (tick.output, tick.presentation_target, tick.nominal_interval);
+        match self
+            .next_output_ticks
+            .iter_mut()
+            .find(|(output, ..)| *output == tick.output)
+        {
+            Some(entry) => *entry = next,
+            None => self.next_output_ticks.push(next),
+        }
+    }
+
+    /// When the buffer `surface` commits now must be ready: the next tick of
+    /// the output it is shown on, where the frame scheduler takes it. `None`
+    /// for a surface on no ticking output.
+    pub(super) fn client_buffer_deadline(&self, surface: &WlSurface) -> Option<Instant> {
+        let output = self.surface_output_id(surface)?;
+        let &(_, tick, period) = self
+            .next_output_ticks
+            .iter()
+            .find(|(each, ..)| *each == output)?;
+        let now = Instant::now();
+        if tick > now {
+            return Some(tick);
+        }
+        // The tick is due and not yet taken, or the output idled: the buffer
+        // goes into the first tick still ahead on the same phase.
+        let period = period.as_nanos().max(1);
+        let late = now.duration_since(tick).as_nanos();
+        let ahead = (late / period + 1) * period;
+        Some(tick + Duration::from_nanos(ahead as u64))
+    }
+
     pub fn frame_tick(
         &mut self,
         tick: FrameTick,
         direct_lead: Option<std::time::Duration>,
         unused: bool,
     ) -> Result<(), Box<dyn Error>> {
+        self.record_next_output_tick(tick);
         let callback_time = self.presentation.timeline_time(tick.render_deadline);
         let mut sent = self.publish_frame_grant(tick, direct_lead, unused);
         let callback_millis = callback_time.as_millis() as u32;

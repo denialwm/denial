@@ -8,11 +8,12 @@ use std::collections::BTreeMap;
 use std::error::Error;
 use std::ffi::OsStr;
 use std::fmt;
-use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Write};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::fs;
+#[cfg(test)]
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+#[cfg(test)]
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
@@ -26,6 +27,7 @@ use tracing::warn;
 use denial_core::portal_protocol::{DesktopColorSchemePreference, DesktopThemeSnapshot};
 use denial_core::topology::OutputTransform;
 
+use super::atomic_file::{self, AtomicFileError};
 use super::window_layout::{
     DEFAULT_SCROLLING_COLUMN_FRACTION, MIN_SCROLLING_COLUMN_FRACTION, WindowLayoutKind,
 };
@@ -66,6 +68,7 @@ pub(super) const DEFAULT_CURSOR_SIZE: u32 = 32;
 const MAX_CURSOR_SIZE: u32 = 64;
 /// How much larger than the screen's scale apps may be drawn.
 const APPS_SCALE: std::ops::RangeInclusive<f64> = 1.0..=3.0;
+#[cfg(test)]
 static SETTINGS_TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 // This is a backend policy, not a literal GTK_IM_MODULE value. GTK's Wayland
 // backend chooses its built-in input context automatically; Denial publishes
@@ -615,6 +618,34 @@ impl From<serde_json::Error> for SettingsError {
     }
 }
 
+impl From<AtomicFileError> for SettingsError {
+    fn from(error: AtomicFileError) -> Self {
+        match error {
+            AtomicFileError::NotRegularFile(path) => Self::Path(format!(
+                "refusing non-regular settings file {}",
+                path.display()
+            )),
+            AtomicFileError::TooLarge { max_bytes } => {
+                Self::Document(format!("settings document exceeds {max_bytes} bytes"))
+            }
+            AtomicFileError::ParentNotDirectory(parent) => Self::Path(format!(
+                "settings directory {} is not a directory",
+                parent.display()
+            )),
+            AtomicFileError::MissingParent(path) => {
+                Self::Path(format!("settings path {} has no parent", path.display()))
+            }
+            AtomicFileError::MissingFileName(_) => {
+                Self::Path("settings path has no file name".to_owned())
+            }
+            AtomicFileError::TempAllocationFailed(_) => {
+                Self::Path("could not allocate a unique settings transaction file".to_owned())
+            }
+            AtomicFileError::Io(error) => Self::Io(error),
+        }
+    }
+}
+
 const MAX_SAVED_APP_LUTS: usize = 64;
 const MAX_SAVED_APP_GRADES: usize = 64;
 const MAX_SAVED_HDR_OUTPUTS: usize = 16;
@@ -876,6 +907,14 @@ impl SettingsPersistWorker {
         changed.notify_all();
     }
 
+    /// Takes `bytes` as what the file holds now. An external reload read
+    /// them while nothing was pending or in flight; the worker's own record
+    /// still holds its last write, from before the outside edit.
+    fn adopt_disk_bytes(&self, bytes: Option<Vec<u8>>) {
+        let mut guard = self.shared.0.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.last_disk_bytes = bytes;
+    }
+
     fn has_pending_or_in_flight(&self) -> bool {
         let guard = self.shared.0.lock().unwrap_or_else(PoisonError::into_inner);
         guard.pending_write.is_some() || guard.in_flight
@@ -987,7 +1026,7 @@ fn commit_bytes_to_disk(
     bytes: &[u8],
     expected_disk_bytes: Option<&[u8]>,
 ) -> Result<(), SettingsError> {
-    let temporary = write_temporary(path, bytes)?;
+    let temporary = atomic_file::write_temporary_file(path, bytes, true)?;
     let observed = match read_settings_file(path) {
         Ok(observed) => observed,
         Err(error) => {
@@ -1003,9 +1042,7 @@ fn commit_bytes_to_disk(
         let _ = fs::remove_file(&temporary);
         return Err(error.into());
     }
-    if let Err(error) = sync_parent(path) {
-        warn!(%error, path = %path.display(), "settings were committed but directory fsync failed");
-    }
+    atomic_file::sync_parent(path);
     Ok(())
 }
 
@@ -1673,7 +1710,9 @@ impl SettingsManager {
         typed.keyboard.compiled_layout_names()?;
         document.insert("version".to_owned(), Value::from(SETTINGS_SCHEMA_VERSION));
         document.insert("revision".to_owned(), Value::from(self.next_revision()?));
-        self.prepare_against(document, typed, observed).map(Some)
+        let mut prepared = self.prepare_against(document, typed, observed)?;
+        prepared.read_from_disk = true;
+        Ok(Some(prepared))
     }
 
     pub(super) fn commit(
@@ -1695,6 +1734,9 @@ impl SettingsManager {
             let theme = Some(super::application_theming::Theme::from_document(
                 &self.document,
             ));
+            if prepared.read_from_disk {
+                worker.adopt_disk_bytes(prepared.expected_disk_bytes.clone());
+            }
             worker.schedule(bytes, prepared.expected_disk_bytes.take(), theme);
             return Ok(());
         }
@@ -1715,9 +1757,7 @@ impl SettingsManager {
         // live keyboard aligned with the renamed file even on filesystems
         // which reject directory fsync; reporting a failed commit here would
         // cause the caller to roll back a configuration that is on disk.
-        if let Err(error) = sync_parent(&self.path) {
-            warn!(%error, path = %self.path.display(), "settings were committed but directory fsync failed");
-        }
+        atomic_file::sync_parent(&self.path);
         Ok(())
     }
 
@@ -1761,7 +1801,7 @@ impl SettingsManager {
         let temporary = if self.persist_worker.is_some() {
             None
         } else {
-            Some(write_temporary(&self.path, &bytes)?)
+            Some(atomic_file::write_temporary_file(&self.path, &bytes, true)?)
         };
         Ok(PreparedSettingsUpdate {
             target: self.path.clone(),
@@ -1771,22 +1811,15 @@ impl SettingsManager {
             typed,
             bytes,
             expected_disk_bytes,
+            read_from_disk: false,
             committed: false,
         })
     }
 
     fn persist_current(&mut self) -> Result<(), SettingsError> {
         let bytes = render_document(&self.document)?;
-        let temporary = write_temporary(&self.path, &bytes)?;
-        if read_settings_file(&self.path)? != self.persisted_bytes {
-            let _ = fs::remove_file(&temporary);
-            return Err(SettingsError::Conflict);
-        }
-        fs::rename(&temporary, &self.path)?;
+        commit_bytes_to_disk(&self.path, &bytes, self.persisted_bytes.as_deref())?;
         self.persisted_bytes = Some(bytes);
-        if let Err(error) = sync_parent(&self.path) {
-            warn!(%error, path = %self.path.display(), "settings were committed but directory fsync failed");
-        }
         Ok(())
     }
 }
@@ -1799,6 +1832,9 @@ pub(super) struct PreparedSettingsUpdate {
     typed: TypedSettings,
     bytes: Vec<u8>,
     expected_disk_bytes: Option<Vec<u8>>,
+    /// `expected_disk_bytes` were just read from the file (an external
+    /// reload), not taken from what this manager last wrote.
+    read_from_disk: bool,
     committed: bool,
 }
 
@@ -2781,55 +2817,16 @@ fn set_workspace_settings(
 }
 
 fn settings_path() -> Result<PathBuf, SettingsError> {
-    let config_home = std::env::var_os("XDG_CONFIG_HOME")
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from)
-        .filter(|path| path.is_absolute())
-        .or_else(|| {
-            std::env::var_os("HOME")
-                .filter(|value| !value.is_empty())
-                .map(PathBuf::from)
-                .filter(|path| path.is_absolute())
-                .map(|home| home.join(".config"))
-        })
-        .ok_or_else(|| {
-            SettingsError::Path(
-                "cannot resolve settings path: XDG_CONFIG_HOME and HOME are unavailable".to_owned(),
-            )
-        })?;
+    let config_home = atomic_file::xdg_dir("XDG_CONFIG_HOME", ".config").ok_or_else(|| {
+        SettingsError::Path(
+            "cannot resolve settings path: XDG_CONFIG_HOME and HOME are unavailable".to_owned(),
+        )
+    })?;
     Ok(config_home.join("denial/settings.json"))
 }
 
 fn read_settings_file(path: &Path) -> Result<Option<Vec<u8>>, SettingsError> {
-    let metadata = match fs::symlink_metadata(path) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error.into()),
-    };
-    if metadata.file_type().is_symlink() || !metadata.is_file() {
-        return Err(SettingsError::Path(format!(
-            "refusing non-regular settings file {}",
-            path.display()
-        )));
-    }
-    if metadata.size() > MAX_SETTINGS_BYTES as u64 {
-        return Err(SettingsError::Document(format!(
-            "settings document exceeds {MAX_SETTINGS_BYTES} bytes"
-        )));
-    }
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW)
-        .open(path)?;
-    let mut bytes = Vec::with_capacity(metadata.size() as usize);
-    file.take((MAX_SETTINGS_BYTES + 1) as u64)
-        .read_to_end(&mut bytes)?;
-    if bytes.len() > MAX_SETTINGS_BYTES {
-        return Err(SettingsError::Document(format!(
-            "settings document exceeds {MAX_SETTINGS_BYTES} bytes"
-        )));
-    }
-    Ok(Some(bytes))
+    atomic_file::read_regular_file_bounded(path, MAX_SETTINGS_BYTES).map_err(SettingsError::from)
 }
 
 fn render_document(document: &Map<String, Value>) -> Result<Vec<u8>, SettingsError> {
@@ -2841,56 +2838,6 @@ fn render_document(document: &Map<String, Value>) -> Result<Vec<u8>, SettingsErr
         )));
     }
     Ok(bytes)
-}
-
-fn write_temporary(target: &Path, bytes: &[u8]) -> Result<PathBuf, SettingsError> {
-    let parent = target.parent().ok_or_else(|| {
-        SettingsError::Path(format!("settings path {} has no parent", target.display()))
-    })?;
-    fs::create_dir_all(parent)?;
-    // The settings include lock-screen and shell preferences. They are not
-    // credentials, but there is no reason to expose them to other users.
-    fs::set_permissions(parent, fs::Permissions::from_mode(0o700))?;
-    let file_name = target
-        .file_name()
-        .ok_or_else(|| SettingsError::Path("settings path has no file name".to_owned()))?;
-    for _ in 0..64 {
-        let sequence = SETTINGS_TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-        let temporary = parent.join(format!(
-            ".{}.{}.{}.tmp",
-            file_name.to_string_lossy(),
-            std::process::id(),
-            sequence
-        ));
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW)
-            .open(&temporary)
-        {
-            Ok(mut file) => {
-                if let Err(error) = file.write_all(bytes).and_then(|()| file.sync_all()) {
-                    let _ = fs::remove_file(&temporary);
-                    return Err(error.into());
-                }
-                return Ok(temporary);
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(error) => return Err(error.into()),
-        }
-    }
-    Err(SettingsError::Path(
-        "could not allocate a unique settings transaction file".to_owned(),
-    ))
-}
-
-fn sync_parent(path: &Path) -> Result<(), SettingsError> {
-    let parent = path.parent().ok_or_else(|| {
-        SettingsError::Path(format!("settings path {} has no parent", path.display()))
-    })?;
-    File::open(parent)?.sync_all()?;
-    Ok(())
 }
 
 #[cfg(test)]

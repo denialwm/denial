@@ -104,7 +104,7 @@ impl WaylandFrontend {
         self.xwayland.raise_windows(&pinned_windows);
     }
 
-    fn transient_parent_window(&self, window: &Window) -> Option<Window> {
+    pub(super) fn transient_parent_window(&self, window: &Window) -> Option<Window> {
         if window.toplevel().is_some() {
             return xdg_transient_parent_surface(window)
                 .and_then(|parent| self.window_for_root_surface(&parent));

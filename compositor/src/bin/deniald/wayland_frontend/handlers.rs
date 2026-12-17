@@ -18,7 +18,7 @@ use smithay::wayland::xdg_activation::{
     XdgActivationHandler, XdgActivationState, XdgActivationToken, XdgActivationTokenData,
 };
 use std::collections::HashSet;
-use std::os::fd::OwnedFd;
+use std::os::fd::{AsFd, OwnedFd};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use tracing::debug;
@@ -186,6 +186,7 @@ impl WaylandClientBudget {
             peer_uid: None,
             chromium_browser: false,
             own_dialog: false,
+            security_context: None,
         })
     }
 }
@@ -262,6 +263,9 @@ pub(super) struct DenialClientState {
     pub(super) chromium_browser: bool,
     /// One of Denial's own dialogs: see `own_dialogs`.
     pub(super) own_dialog: bool,
+    /// Attached when the client connected through a `wp_security_context_v1`
+    /// sandbox listener.
+    pub(super) security_context: Option<super::security_context::SecurityContext>,
     compositor_state: CompositorClientState,
     /// `f64` bits of the scale this client draws apps at; see `app_scale`.
     apps_scale: AtomicU64,
@@ -282,6 +286,7 @@ impl Default for DenialClientState {
             peer_uid: None,
             chromium_browser: false,
             own_dialog: false,
+            security_context: None,
         }
     }
 }
@@ -672,6 +677,27 @@ fn install_acquire_blocker<B, S>(
     }
 }
 
+/// Kernels before 6.4 have no fence deadlines; one refusal stops the tries.
+static CLIENT_FENCE_DEADLINES_UNAVAILABLE: AtomicBool = AtomicBool::new(false);
+
+/// Tells the client buffer's driver when Denial takes the buffer. A GPU
+/// governor that only sees average load keeps a frame whose GPU work starts
+/// late in its period at a clock too slow to finish it in time: busy well
+/// under its threshold, the frame still misses. msm raises the clock when the
+/// fence is still pending shortly before this deadline.
+fn hint_client_fence_deadline(fence: std::os::fd::BorrowedFd<'_>, deadline: Instant) {
+    if CLIENT_FENCE_DEADLINES_UNAVAILABLE.load(Ordering::Relaxed) {
+        return;
+    }
+    let deadline_ns = crate::sync_file_deadline::monotonic_ns(deadline);
+    if let Err(error) = crate::sync_file_deadline::set(fence, deadline_ns)
+        && error != smithay::reexports::rustix::io::Errno::INTR
+    {
+        CLIENT_FENCE_DEADLINES_UNAVAILABLE.store(true, Ordering::Relaxed);
+        debug!(%error, "client buffer fence deadlines unavailable");
+    }
+}
+
 fn install_surface_readiness_hook(surface: &WlSurface) {
     add_pre_commit_hook::<RuntimeState, _>(surface, |state, _display, surface| {
         // LoopHandle is deliberately fetched at invocation time: Smithay's
@@ -751,7 +777,18 @@ fn install_surface_readiness_hook(surface: &WlSurface) {
             complete_ready(state, count_now);
             return;
         }
+        // Where the commit waits for its GPU work, the driver learns when the
+        // buffer is needed. A plane's flip sets its own (KMS waits for the
+        // fence with the vblank as deadline).
+        let buffer_deadline = frame_target
+            .map(|target| target.deadline)
+            .or_else(|| state.frontend().client_buffer_deadline(surface));
         if let Some(acquire_point) = acquire_point {
+            if let Some(deadline) = buffer_deadline
+                && let Ok(fence) = acquire_point.export_sync_file()
+            {
+                hint_client_fence_deadline(fence.as_fd(), deadline);
+            }
             let (blocker, source) = match acquire_point.generate_blocker() {
                 Ok(pair) => pair,
                 Err(error) => {
@@ -790,6 +827,9 @@ fn install_surface_readiness_hook(surface: &WlSurface) {
         match super::implicit_fence::export(&dmabuf) {
             Ok(None) => complete_ready(state, count_game_frame),
             Ok(Some(fence)) => {
+                if let Some(deadline) = buffer_deadline {
+                    hint_client_fence_deadline(fence.as_fd(), deadline);
+                }
                 let (blocker, source) = super::implicit_fence::wait(fence);
                 install_acquire_blocker(
                     state,
@@ -1751,7 +1791,13 @@ impl DmabufHandler for RuntimeState {
     }
 }
 
-impl OutputHandler for RuntimeState {}
+impl OutputHandler for RuntimeState {
+    fn output_bound(&mut self, output: Output, wl_output: wl_output::WlOutput) {
+        if let Some(frontend) = self.wayland.as_mut() {
+            frontend.foreign_toplevel_output_bound(&output, &wl_output);
+        }
+    }
+}
 
 impl smithay::wayland::fractional_scale::FractionalScaleHandler for RuntimeState {
     fn new_fractional_scale(&mut self, surface: WlSurface) {

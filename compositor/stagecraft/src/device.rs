@@ -462,9 +462,12 @@ impl Usage {
     }
 }
 
-/// What a target additionally needs for materials to sample and repair to copy from it.
+/// What a target additionally needs for materials to sample it and for
+/// repair to copy from it and into it.
 const COPY_USAGE: vk::ImageUsageFlags = vk::ImageUsageFlags::from_raw(
-    vk::ImageUsageFlags::TRANSFER_SRC.as_raw() | vk::ImageUsageFlags::SAMPLED.as_raw(),
+    vk::ImageUsageFlags::TRANSFER_SRC.as_raw()
+        | vk::ImageUsageFlags::TRANSFER_DST.as_raw()
+        | vk::ImageUsageFlags::SAMPLED.as_raw(),
 );
 const COPY_FEATURES: vk::FormatFeatureFlags = vk::FormatFeatureFlags::from_raw(
     vk::FormatFeatureFlags::BLIT_SRC.as_raw()
@@ -1364,10 +1367,12 @@ impl Gpu {
         let reports = has_extension(&extensions, ash::ext::device_memory_report::NAME);
         let mut supported11 = vk::PhysicalDeviceVulkan11Features::default();
         let mut supported12 = vk::PhysicalDeviceVulkan12Features::default();
+        let mut supported13 = vk::PhysicalDeviceVulkan13Features::default();
         let mut supported_reports = vk::PhysicalDeviceDeviceMemoryReportFeaturesEXT::default();
         let mut supported = vk::PhysicalDeviceFeatures2::default()
             .push_next(&mut supported11)
-            .push_next(&mut supported12);
+            .push_next(&mut supported12)
+            .push_next(&mut supported13);
         if reports {
             supported = supported.push_next(&mut supported_reports);
         }
@@ -1383,6 +1388,10 @@ impl Gpu {
             )
         };
         let base = supported.features;
+        // Impeller's shaders demote fragments to helper invocations where
+        // the device can.
+        features13.shader_demote_to_helper_invocation =
+            supported13.shader_demote_to_helper_invocation;
         let bindless_supported = supported12.descriptor_binding_sampled_image_update_after_bind
             == vk::TRUE
             && supported12.descriptor_binding_partially_bound == vk::TRUE

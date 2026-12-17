@@ -686,11 +686,23 @@ impl ScreencopyManager {
             _legacy_global: display
                 .create_global::<RuntimeState, ZwlrScreencopyManagerV1, _>(PROTOCOL_VERSION, ()),
             _image_capture_source: ImageCaptureSourceState::new(),
-            output_capture_source: OutputCaptureSourceState::new::<RuntimeState>(display),
-            foreign_toplevel_list: ForeignToplevelListState::new::<RuntimeState>(display),
-            toplevel_capture_source: ToplevelCaptureSourceState::new::<RuntimeState>(display),
+            output_capture_source: OutputCaptureSourceState::new_with_filter::<RuntimeState, _>(
+                display,
+                super::security_context::is_unsandboxed_client,
+            ),
+            foreign_toplevel_list: ForeignToplevelListState::new_with_filter::<RuntimeState>(
+                display,
+                super::security_context::is_unsandboxed_client,
+            ),
+            toplevel_capture_source: ToplevelCaptureSourceState::new_with_filter::<RuntimeState, _>(
+                display,
+                super::security_context::is_unsandboxed_client,
+            ),
             foreign_toplevels: HashMap::new(),
-            image_copy_capture: ImageCopyCaptureState::new::<RuntimeState>(display),
+            image_copy_capture: ImageCopyCaptureState::new_with_filter::<RuntimeState, _>(
+                display,
+                super::security_context::is_unsandboxed_client,
+            ),
             image_copy_sessions: Vec::new(),
             pending: Vec::new(),
             dmabuf_formats: FormatSet::default(),
@@ -1405,6 +1417,7 @@ impl WaylandFrontend {
         self.screencopy
             .foreign_toplevels
             .insert(surface.id(), handle);
+        self.announce_wlr_foreign_toplevel(window, &surface);
     }
 
     pub(super) fn update_foreign_toplevel(&mut self, window: &Window) {
@@ -1417,16 +1430,16 @@ impl WaylandFrontend {
         let (title, app_id) = foreign_toplevel_metadata(window);
         let title_changed = handle.title() != title;
         let app_id_changed = handle.app_id() != app_id;
-        if !title_changed && !app_id_changed {
-            return;
+        if title_changed || app_id_changed {
+            handle.send_title(&title);
+            handle.send_app_id(&app_id);
+            handle.send_done();
+            if app_id_changed {
+                // An app changed its id: bypass charging looks again.
+                self.charge_hold_dirty = true;
+            }
         }
-        handle.send_title(&title);
-        handle.send_app_id(&app_id);
-        handle.send_done();
-        if app_id_changed {
-            // An app changed its id: bypass charging looks again.
-            self.charge_hold_dirty = true;
-        }
+        self.sync_foreign_toplevel_management();
     }
 
     pub(super) fn remove_foreign_toplevel(&mut self, surface: &WlSurface) {
@@ -1434,6 +1447,7 @@ impl WaylandFrontend {
         {
             self.charge_hold_dirty = true;
         }
+        self.remove_wlr_foreign_toplevel(surface);
         let stable_id = self.surfaces.stable_id(&surface.id());
         let Some(handle) = self.screencopy.foreign_toplevels.remove(&surface.id()) else {
             return;
@@ -2521,6 +2535,10 @@ impl ImageCopyCaptureHandler for RuntimeState {
 }
 
 impl GlobalDispatch<ZwlrScreencopyManagerV1, ()> for RuntimeState {
+    fn can_view(client: Client, _data: &()) -> bool {
+        super::security_context::is_unsandboxed_client(&client)
+    }
+
     fn bind(
         _state: &mut Self,
         _handle: &DisplayHandle,

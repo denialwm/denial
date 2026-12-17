@@ -763,6 +763,7 @@ impl EngineHost {
                     get_instance_proc_address_callback: Some(resolve_vulkan_proc),
                     get_next_image_callback: Some(vulkan_next_image),
                     present_image_callback: Some(vulkan_present_image),
+                    external_texture_frame_callback: None,
                     denial_begin_frame_callback: Some(make_current),
                     denial_present_callback: Some(present),
                     denial_populate_existing_damage: Some(populate_existing_damage),

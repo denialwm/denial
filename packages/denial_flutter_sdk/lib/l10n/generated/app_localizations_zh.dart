@@ -247,6 +247,9 @@ class AppLocalizationsZh extends AppLocalizations {
   String get bluetoothNoDevicesDescription => '开始扫描，并将另一台设备设为可发现。';
 
   @override
+  String get bluetoothShowUnnamedDevices => '显示未命名设备';
+
+  @override
   String get bluetoothOff => '蓝牙已关闭';
 
   @override

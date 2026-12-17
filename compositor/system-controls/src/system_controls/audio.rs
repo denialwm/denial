@@ -432,7 +432,7 @@ impl PulseConnection {
     ) -> Result<Self, &'static str> {
         // SAFETY: all handles are created and destroyed through the matching
         // libpulse API and remain confined to the audio worker.
-        unsafe {
+        let mut connection = unsafe {
             let mainloop = (api.mainloop_new)();
             if mainloop.is_null() {
                 return Err("could not allocate PulseAudio mainloop");
@@ -485,35 +485,28 @@ impl PulseConnection {
                 connection.close();
                 return Err("PulseAudio context did not become ready");
             }
+            connection
+        };
 
-            (api.mainloop_lock)(mainloop);
-            let query = SuccessQuery {
-                mainloop,
-                signal: api.mainloop_signal,
-                state: Mutex::new(SuccessQueryState {
-                    done: false,
-                    success: false,
-                }),
-            };
-            let operation = (api.context_subscribe)(
+        // SAFETY: see apply_operation.
+        let subscribed = apply_operation(api, &connection, |context, done, data| unsafe {
+            (api.context_subscribe)(
                 context,
                 PA_SUBSCRIPTION_MASK_SINK
                     | PA_SUBSCRIPTION_MASK_SOURCE
                     | PA_SUBSCRIPTION_MASK_SINK_INPUT
                     | PA_SUBSCRIPTION_MASK_SOURCE_OUTPUT
                     | PA_SUBSCRIPTION_MASK_SERVER,
-                Some(on_success),
-                (&query as *const SuccessQuery).cast_mut().cast(),
-            );
-            let subscribed = wait_for_success(api, &connection, operation, &query);
-            (api.mainloop_unlock)(mainloop);
-            if !subscribed {
-                connection.close();
-                return Err("could not subscribe to PulseAudio state changes");
-            }
-            info!("Denial Rust audio connected through native libpulse");
-            Ok(connection)
+                done,
+                data,
+            )
+        });
+        if !subscribed {
+            connection.close();
+            return Err("could not subscribe to PulseAudio state changes");
         }
+        info!("Denial Rust audio connected through native libpulse");
+        Ok(connection)
     }
 
     fn close(&mut self) {
@@ -557,12 +550,46 @@ fn context_state_is_good(state: c_int) -> bool {
     (0..=PA_CONTEXT_READY).contains(&state)
 }
 
-struct ServerQuery {
+type ProplistGetsFn = unsafe extern "C" fn(*const PaProplist, *const c_char) -> *const c_char;
+type CVolumeAvgFn = unsafe extern "C" fn(*const PaCVolume) -> u32;
+
+struct PulseQuery<S, E = ()> {
     mainloop: *mut PaThreadedMainloop,
     signal: unsafe extern "C" fn(*mut PaThreadedMainloop, c_int),
-    state: Mutex<ServerQueryState>,
+    extra: E,
+    state: Mutex<S>,
 }
 
+impl<S> PulseQuery<S> {
+    fn new(api: &PulseApi, connection: &PulseConnection, state: S) -> Self {
+        Self::with_extra(api, connection, (), state)
+    }
+}
+
+impl<S, E> PulseQuery<S, E> {
+    fn with_extra(api: &PulseApi, connection: &PulseConnection, extra: E, state: S) -> Self {
+        Self {
+            mainloop: connection.mainloop,
+            signal: api.mainloop_signal,
+            extra,
+            state: Mutex::new(state),
+        }
+    }
+
+    /// Wakes the worker thread waiting on this query's threaded mainloop.
+    ///
+    /// # Safety
+    /// Must only be called while `self.mainloop` is live (for example from a
+    /// PulseAudio callback running on that mainloop).
+    unsafe fn signal(&self) {
+        // SAFETY: caller guarantees this is the live mainloop associated with the query.
+        unsafe { (self.signal)(self.mainloop, 0) };
+    }
+}
+
+type ServerQuery = PulseQuery<ServerQueryState>;
+
+#[derive(Default)]
 struct ServerQueryState {
     done: bool,
     sink: Option<CString>,
@@ -605,15 +632,12 @@ unsafe extern "C" fn on_server_info(
     state.done = true;
     drop(state);
     // SAFETY: this is the live mainloop associated with the query.
-    unsafe { (query.signal)(query.mainloop, 0) };
+    unsafe { query.signal() };
 }
 
-struct SinkQuery {
-    mainloop: *mut PaThreadedMainloop,
-    signal: unsafe extern "C" fn(*mut PaThreadedMainloop, c_int),
-    state: Mutex<SinkQueryState>,
-}
+type SinkQuery = PulseQuery<SinkQueryState>;
 
+#[derive(Default)]
 struct SinkQueryState {
     done: bool,
     sink: Option<PulseSinkState>,
@@ -627,13 +651,9 @@ struct PulseSinkState {
     available: bool,
 }
 
-struct SinkListQuery {
-    mainloop: *mut PaThreadedMainloop,
-    signal: unsafe extern "C" fn(*mut PaThreadedMainloop, c_int),
-    default_sink: CString,
-    state: Mutex<SinkListQueryState>,
-}
+type SinkListQuery = PulseQuery<SinkListQueryState, CString>;
 
+#[derive(Default)]
 struct SinkListQueryState {
     done: bool,
     success: bool,
@@ -666,6 +686,7 @@ fn sink_is_available(info: &PaSinkInfoPrefix) -> bool {
     info.active_port.is_null() || {
         // UNKNOWN is deliberately selectable: many built-in outputs do not
         // implement jack detection. Only an explicit NO means disconnected.
+        // SAFETY: `active_port` was checked non-null above and belongs to this callback record.
         unsafe { (*info.active_port).available != PA_PORT_AVAILABLE_NO }
     }
 }
@@ -701,7 +722,7 @@ unsafe extern "C" fn on_sink_list(
                     MAX_AUDIO_DEVICE_NAME_BYTES,
                 ),
                 description: truncate_utf8(description, MAX_AUDIO_DEVICE_DESCRIPTION_BYTES),
-                active: name == query.default_sink.as_c_str(),
+                active: name == query.extra.as_c_str(),
                 available: sink_is_available(info),
             });
         }
@@ -710,7 +731,7 @@ unsafe extern "C" fn on_sink_list(
     drop(state);
     if done {
         // SAFETY: this is the live mainloop associated with the query.
-        unsafe { (query.signal)(query.mainloop, 0) };
+        unsafe { query.signal() };
     }
 }
 
@@ -750,16 +771,13 @@ unsafe extern "C" fn on_sink_info(
     drop(state);
     if done {
         // SAFETY: this is the live mainloop associated with the query.
-        unsafe { (query.signal)(query.mainloop, 0) };
+        unsafe { query.signal() };
     }
 }
 
-struct SinkInputQuery {
-    mainloop: *mut PaThreadedMainloop,
-    signal: unsafe extern "C" fn(*mut PaThreadedMainloop, c_int),
-    state: Mutex<SinkInputQueryState>,
-}
+type SinkInputQuery = PulseQuery<SinkInputQueryState>;
 
+#[derive(Default)]
 struct SinkInputQueryState {
     done: bool,
     input: Option<PulseSinkInputState>,
@@ -803,18 +821,18 @@ unsafe extern "C" fn on_sink_input_info(
     drop(state);
     if done {
         // SAFETY: this is the live mainloop associated with the query.
-        unsafe { (query.signal)(query.mainloop, 0) };
+        unsafe { query.signal() };
     }
 }
 
-struct SinkInputListQuery {
-    mainloop: *mut PaThreadedMainloop,
-    signal: unsafe extern "C" fn(*mut PaThreadedMainloop, c_int),
-    proplist_gets: unsafe extern "C" fn(*const PaProplist, *const c_char) -> *const c_char,
-    cvolume_avg: unsafe extern "C" fn(*const PaCVolume) -> u32,
-    state: Mutex<SinkInputListQueryState>,
+struct StreamListFns {
+    proplist_gets: ProplistGetsFn,
+    cvolume_avg: CVolumeAvgFn,
 }
 
+type SinkInputListQuery = PulseQuery<SinkInputListQueryState, StreamListFns>;
+
+#[derive(Default)]
 struct SinkInputListQueryState {
     done: bool,
     success: bool,
@@ -844,16 +862,16 @@ unsafe extern "C" fn on_sink_input_list(
         // SAFETY: libpulse supplies the stable sink-input prefix for callback life.
         let info = unsafe { &*info };
         // SAFETY: volume is a complete pa_cvolume copied from libpulse.
-        let average = unsafe { (query.cvolume_avg)(&info.volume) };
+        let average = unsafe { (query.extra.cvolume_avg)(&info.volume) };
         state.clients.push(info.client);
         state.streams.push(AudioStreamState {
             id: info.index,
             // SAFETY: every inspected string is owned by libpulse for callback life.
-            name: unsafe { pulse_stream_name(query.proplist_gets, info.proplist, info.name) },
+            name: unsafe { pulse_stream_name(query.extra.proplist_gets, info.proplist, info.name) },
             // SAFETY: as for the name.
-            app_id: unsafe { pulse_stream_app(query.proplist_gets, info.proplist) },
+            app_id: unsafe { pulse_stream_app(query.extra.proplist_gets, info.proplist) },
             // SAFETY: as for the name.
-            processes: unsafe { pulse_stream_processes(query.proplist_gets, info.proplist) },
+            processes: unsafe { pulse_stream_processes(query.extra.proplist_gets, info.proplist) },
             device: info.sink,
             level_percent: ((f64::from(average) / 65_536.0).clamp(0.0, 1.0) * 100.0).round() as u8,
             muted: info.mute != 0,
@@ -863,7 +881,7 @@ unsafe extern "C" fn on_sink_input_list(
     drop(state);
     if done {
         // SAFETY: this is the live mainloop associated with the query.
-        unsafe { (query.signal)(query.mainloop, 0) };
+        unsafe { query.signal() };
     }
 }
 
@@ -978,12 +996,9 @@ fn truncate_utf8(mut value: String, maximum: usize) -> String {
     value
 }
 
-struct SuccessQuery {
-    mainloop: *mut PaThreadedMainloop,
-    signal: unsafe extern "C" fn(*mut PaThreadedMainloop, c_int),
-    state: Mutex<SuccessQueryState>,
-}
+type SuccessQuery = PulseQuery<SuccessQueryState>;
 
+#[derive(Default)]
 struct SuccessQueryState {
     done: bool,
     success: bool,
@@ -1000,7 +1015,7 @@ unsafe extern "C" fn on_success(_context: *mut PaContext, success: c_int, userda
     state.done = true;
     drop(state);
     // SAFETY: this is the live mainloop associated with the query.
-    unsafe { (query.signal)(query.mainloop, 0) };
+    unsafe { query.signal() };
 }
 
 fn query_default_sink(api: &PulseApi, connection: &PulseConnection) -> Option<CString> {
@@ -1040,71 +1055,82 @@ unsafe fn wait_for_operation(
     }
 }
 
+/// Starts a PulseAudio operation under the threaded-mainloop lock and waits
+/// until its callback finishes or the connection fails, returning whether the
+/// operation started.
+fn run_operation<S, E>(
+    api: &PulseApi,
+    connection: &PulseConnection,
+    query: &PulseQuery<S, E>,
+    mut is_done: impl FnMut(&S) -> bool,
+    start: impl FnOnce(*mut PaContext, *mut c_void) -> *mut PaOperation,
+) -> bool {
+    // SAFETY: the threaded-mainloop lock serializes the context operation, and
+    // wait_for_operation cancels any unfinished operation before returning so
+    // `query` remains live on the caller's stack until no callback can run.
+    unsafe {
+        (api.mainloop_lock)(connection.mainloop);
+        let operation = start(
+            connection.context,
+            (query as *const PulseQuery<S, E>).cast_mut().cast(),
+        );
+        let started = !operation.is_null();
+        if started {
+            wait_for_operation(api, connection, operation, || {
+                is_done(&lock_unpoisoned(&query.state))
+            });
+        }
+        (api.mainloop_unlock)(connection.mainloop);
+        started
+    }
+}
+
 /// The default output and the default input.
 fn query_defaults(
     api: &PulseApi,
     connection: &PulseConnection,
 ) -> Option<(Option<CString>, Option<CString>)> {
-    // SAFETY: the threaded mainloop lock serializes every context operation;
-    // the stack query stays live until wait_for_operation finishes or cancels it.
-    unsafe {
-        let query = ServerQuery {
-            mainloop: connection.mainloop,
-            signal: api.mainloop_signal,
-            state: Mutex::new(ServerQueryState {
-                done: false,
-                sink: None,
-                source: None,
-            }),
-        };
-        (api.mainloop_lock)(connection.mainloop);
-        let operation = (api.context_get_server_info)(
-            connection.context,
-            Some(on_server_info),
-            (&query as *const ServerQuery).cast_mut().cast(),
-        );
-        if operation.is_null() {
-            (api.mainloop_unlock)(connection.mainloop);
-            return None;
-        }
-        wait_for_operation(api, connection, operation, || {
-            lock_unpoisoned(&query.state).done
-        });
-        (api.mainloop_unlock)(connection.mainloop);
-        let mut state = lock_unpoisoned(&query.state);
-        Some((state.sink.take(), state.source.take()))
+    let query = ServerQuery::new(api, connection, ServerQueryState::default());
+    if !run_operation(
+        api,
+        connection,
+        &query,
+        |state| state.done,
+        |context, data| {
+            // SAFETY: run_operation holds the mainloop lock and keeps `query`
+            // live until wait_for_operation finishes or cancels the operation.
+            unsafe { (api.context_get_server_info)(context, Some(on_server_info), data) }
+        },
+    ) {
+        return None;
     }
+    let mut state = lock_unpoisoned(&query.state);
+    Some((state.sink.take(), state.source.take()))
 }
 
 fn query_sink(api: &PulseApi, connection: &PulseConnection, sink: &CStr) -> Option<PulseSinkState> {
-    // SAFETY: see query_defaults; the same ownership and locking rules
-    // apply to this introspection operation.
-    unsafe {
-        let query = SinkQuery {
-            mainloop: connection.mainloop,
-            signal: api.mainloop_signal,
-            state: Mutex::new(SinkQueryState {
-                done: false,
-                sink: None,
-            }),
-        };
-        (api.mainloop_lock)(connection.mainloop);
-        let operation = (api.context_get_sink_info_by_name)(
-            connection.context,
-            sink.as_ptr(),
-            Some(on_sink_info),
-            (&query as *const SinkQuery).cast_mut().cast(),
-        );
-        if operation.is_null() {
-            (api.mainloop_unlock)(connection.mainloop);
-            return None;
-        }
-        wait_for_operation(api, connection, operation, || {
-            lock_unpoisoned(&query.state).done
-        });
-        (api.mainloop_unlock)(connection.mainloop);
-        lock_unpoisoned(&query.state).sink.take()
+    let query = SinkQuery::new(api, connection, SinkQueryState::default());
+    if !run_operation(
+        api,
+        connection,
+        &query,
+        |state| state.done,
+        |context, data| {
+            // SAFETY: run_operation holds the mainloop lock and keeps `query`
+            // and `sink` live until wait_for_operation finishes or cancels it.
+            unsafe {
+                (api.context_get_sink_info_by_name)(
+                    context,
+                    sink.as_ptr(),
+                    Some(on_sink_info),
+                    data,
+                )
+            }
+        },
+    ) {
+        return None;
     }
+    lock_unpoisoned(&query.state).sink.take()
 }
 
 fn query_audio_devices(
@@ -1112,39 +1138,34 @@ fn query_audio_devices(
     connection: &PulseConnection,
 ) -> Option<Vec<AudioDeviceState>> {
     let default_sink = query_default_sink(api, connection)?;
-    // SAFETY: the threaded-mainloop lock serializes the list operation and
-    // the callback copies all server-owned strings before returning.
-    unsafe {
-        let query = SinkListQuery {
-            mainloop: connection.mainloop,
-            signal: api.mainloop_signal,
-            default_sink,
-            state: Mutex::new(SinkListQueryState {
-                done: false,
-                success: false,
-                devices: Vec::with_capacity(8),
-            }),
-        };
-        (api.mainloop_lock)(connection.mainloop);
-        let operation = (api.context_get_sink_info_list)(
-            connection.context,
-            Some(on_sink_list),
-            (&query as *const SinkListQuery).cast_mut().cast(),
-        );
-        if operation.is_null() {
-            (api.mainloop_unlock)(connection.mainloop);
-            return None;
-        }
-        wait_for_operation(api, connection, operation, || {
-            lock_unpoisoned(&query.state).done
-        });
-        (api.mainloop_unlock)(connection.mainloop);
-        let mut state = lock_unpoisoned(&query.state);
-        state
-            .devices
-            .sort_by_cached_key(|device| device.description.to_lowercase());
-        state.success.then(|| std::mem::take(&mut state.devices))
+    let query = SinkListQuery::with_extra(
+        api,
+        connection,
+        default_sink,
+        SinkListQueryState {
+            devices: Vec::with_capacity(8),
+            ..Default::default()
+        },
+    );
+    if !run_operation(
+        api,
+        connection,
+        &query,
+        |state| state.done,
+        |context, data| {
+            // SAFETY: run_operation holds the mainloop lock and keeps `query`
+            // live until wait_for_operation finishes or cancels the operation;
+            // the callback copies all server-owned strings before returning.
+            unsafe { (api.context_get_sink_info_list)(context, Some(on_sink_list), data) }
+        },
+    ) {
+        return None;
     }
+    let mut state = lock_unpoisoned(&query.state);
+    state
+        .devices
+        .sort_by_cached_key(|device| device.description.to_lowercase());
+    state.success.then(|| std::mem::take(&mut state.devices))
 }
 
 fn query_sink_input(
@@ -1152,90 +1173,82 @@ fn query_sink_input(
     connection: &PulseConnection,
     stream_id: u32,
 ) -> Option<PulseSinkInputState> {
-    // SAFETY: the threaded-mainloop lock serializes this operation and the
-    // stack query stays live until wait_for_operation finishes or cancels it.
-    unsafe {
-        let query = SinkInputQuery {
-            mainloop: connection.mainloop,
-            signal: api.mainloop_signal,
-            state: Mutex::new(SinkInputQueryState {
-                done: false,
-                input: None,
-            }),
-        };
-        (api.mainloop_lock)(connection.mainloop);
-        let operation = (api.context_get_sink_input_info)(
-            connection.context,
-            stream_id,
-            Some(on_sink_input_info),
-            (&query as *const SinkInputQuery).cast_mut().cast(),
-        );
-        if operation.is_null() {
-            (api.mainloop_unlock)(connection.mainloop);
-            return None;
-        }
-        wait_for_operation(api, connection, operation, || {
-            lock_unpoisoned(&query.state).done
-        });
-        (api.mainloop_unlock)(connection.mainloop);
-        lock_unpoisoned(&query.state).input.take()
+    let query = SinkInputQuery::new(api, connection, SinkInputQueryState::default());
+    if !run_operation(
+        api,
+        connection,
+        &query,
+        |state| state.done,
+        |context, data| {
+            // SAFETY: run_operation holds the mainloop lock and keeps `query`
+            // live until wait_for_operation finishes or cancels the operation.
+            unsafe {
+                (api.context_get_sink_input_info)(
+                    context,
+                    stream_id,
+                    Some(on_sink_input_info),
+                    data,
+                )
+            }
+        },
+    ) {
+        return None;
     }
+    lock_unpoisoned(&query.state).input.take()
 }
 
 fn query_sink_inputs(
     api: &PulseApi,
     connection: &PulseConnection,
 ) -> Option<Vec<AudioStreamState>> {
-    // SAFETY: the threaded-mainloop lock serializes this operation and the
-    // callback never retains any server-owned pointers.
-    unsafe {
-        let query = SinkInputListQuery {
-            mainloop: connection.mainloop,
-            signal: api.mainloop_signal,
+    let query = SinkInputListQuery::with_extra(
+        api,
+        connection,
+        StreamListFns {
             proplist_gets: api.proplist_gets,
             cvolume_avg: api.cvolume_avg,
-            state: Mutex::new(SinkInputListQueryState {
-                done: false,
-                success: false,
-                streams: Vec::with_capacity(16),
-                clients: Vec::with_capacity(16),
-            }),
-        };
-        (api.mainloop_lock)(connection.mainloop);
-        let operation = (api.context_get_sink_input_info_list)(
-            connection.context,
-            Some(on_sink_input_list),
-            (&query as *const SinkInputListQuery).cast_mut().cast(),
-        );
-        if operation.is_null() {
-            (api.mainloop_unlock)(connection.mainloop);
-            return None;
-        }
-        wait_for_operation(api, connection, operation, || {
-            lock_unpoisoned(&query.state).done
-        });
-        (api.mainloop_unlock)(connection.mainloop);
-        take_streams(api, connection, &query)
+        },
+        SinkInputListQueryState {
+            streams: Vec::with_capacity(16),
+            clients: Vec::with_capacity(16),
+            ..Default::default()
+        },
+    );
+    if !run_operation(
+        api,
+        connection,
+        &query,
+        |state| state.done,
+        |context, data| {
+            // SAFETY: run_operation holds the mainloop lock and keeps `query`
+            // live until wait_for_operation finishes or cancels the operation;
+            // the callback never retains server-owned pointers.
+            unsafe {
+                (api.context_get_sink_input_info_list)(context, Some(on_sink_input_list), data)
+            }
+        },
+    ) {
+        return None;
     }
+    take_streams(api, connection, &query)
 }
 
-fn wait_for_success(
-    api: &PulseApi,
-    connection: &PulseConnection,
-    operation: *mut PaOperation,
-    query: &SuccessQuery,
-) -> bool {
-    if operation.is_null() {
-        return false;
+fn populate_stream_clients(
+    streams: &mut [AudioStreamState],
+    clients: &[u32],
+    mut query_client: impl FnMut(u32) -> (String, Vec<i32>),
+) {
+    let mut cache = HashMap::<u32, (String, Vec<i32>)>::new();
+    // PipeWire's own clients say who they are once, not on every stream.
+    for (stream, &client) in streams.iter_mut().zip(clients) {
+        if stream.processes.is_empty() && client != PA_INVALID_INDEX {
+            let (app_id, processes) = cache.entry(client).or_insert_with(|| query_client(client));
+            stream.processes.clone_from(processes);
+            if stream.app_id.is_empty() {
+                stream.app_id.clone_from(app_id);
+            }
+        }
     }
-    // SAFETY: caller holds the threaded mainloop lock; query stays alive until
-    // wait_for_operation finishes or cancels the operation.
-    unsafe {
-        wait_for_operation(api, connection, operation, || {
-            lock_unpoisoned(&query.state).done
-        });
-    }
-    lock_unpoisoned(&query.state).success
 }
 
 /// The streams a finished list query found.
@@ -1251,21 +1264,13 @@ fn take_streams(
     let mut streams = std::mem::take(&mut state.streams);
     let clients = std::mem::take(&mut state.clients);
     drop(state);
-    // PipeWire's own clients say who they are once, not on every stream.
-    for (stream, client) in streams.iter_mut().zip(clients) {
-        if stream.processes.is_empty() && client != PA_INVALID_INDEX {
-            name_stream_client(api, connection, client, stream);
-        }
-    }
+    populate_stream_clients(&mut streams, &clients, |client| {
+        query_client_info(api, connection, client)
+    });
     Some(streams)
 }
 
-struct ClientQuery {
-    mainloop: *mut PaThreadedMainloop,
-    signal: unsafe extern "C" fn(*mut PaThreadedMainloop, c_int),
-    proplist_gets: unsafe extern "C" fn(*const PaProplist, *const c_char) -> *const c_char,
-    state: Mutex<ClientQueryState>,
-}
+type ClientQuery = PulseQuery<ClientQueryState, ProplistGetsFn>;
 
 #[derive(Default)]
 struct ClientQueryState {
@@ -1291,51 +1296,47 @@ unsafe extern "C" fn on_client_info(
     } else if !info.is_null() {
         // SAFETY: libpulse supplies this record for callback life.
         unsafe {
-            state.app_id = pulse_stream_app(query.proplist_gets, (*info).proplist);
-            state.processes = pulse_stream_processes(query.proplist_gets, (*info).proplist);
+            state.app_id = pulse_stream_app(query.extra, (*info).proplist);
+            state.processes = pulse_stream_processes(query.extra, (*info).proplist);
         }
     }
     let done = state.done;
     drop(state);
     if done {
         // SAFETY: this is the live mainloop associated with the query.
-        unsafe { (query.signal)(query.mainloop, 0) };
+        unsafe { query.signal() };
     }
 }
 
-fn name_stream_client(
+fn query_client_info(
     api: &PulseApi,
     connection: &PulseConnection,
     client: u32,
-    stream: &mut AudioStreamState,
-) {
-    let query = ClientQuery {
-        mainloop: connection.mainloop,
-        signal: api.mainloop_signal,
-        proplist_gets: api.proplist_gets,
-        state: Mutex::default(),
-    };
-    run_list(
+) -> (String, Vec<i32>) {
+    let query = ClientQuery::with_extra(
         api,
         connection,
-        || lock_unpoisoned(&query.state).done,
-        |context| {
-            // SAFETY: the query lives through run_list's wait.
-            unsafe {
-                (api.context_get_client_info)(
-                    context,
-                    client,
-                    Some(on_client_info),
-                    (&query as *const ClientQuery).cast_mut().cast(),
-                )
-            }
-        },
+        api.proplist_gets,
+        ClientQueryState::default(),
     );
-    let mut state = lock_unpoisoned(&query.state);
-    stream.processes = std::mem::take(&mut state.processes);
-    if stream.app_id.is_empty() {
-        stream.app_id = std::mem::take(&mut state.app_id);
+    if !run_operation(
+        api,
+        connection,
+        &query,
+        |state| state.done,
+        |context, data| {
+            // SAFETY: run_operation holds the mainloop lock and keeps `query`
+            // live until wait_for_operation finishes or cancels the operation.
+            unsafe { (api.context_get_client_info)(context, client, Some(on_client_info), data) }
+        },
+    ) {
+        return (String::new(), Vec::new());
     }
+    let mut state = lock_unpoisoned(&query.state);
+    (
+        std::mem::take(&mut state.app_id),
+        std::mem::take(&mut state.processes),
+    )
 }
 
 /// Runs one operation that only answers whether it worked.
@@ -1344,26 +1345,14 @@ fn apply_operation(
     connection: &PulseConnection,
     start: impl FnOnce(*mut PaContext, SuccessCallback, *mut c_void) -> *mut PaOperation,
 ) -> bool {
-    let query = SuccessQuery {
-        mainloop: connection.mainloop,
-        signal: api.mainloop_signal,
-        state: Mutex::new(SuccessQueryState {
-            done: false,
-            success: false,
-        }),
-    };
-    // SAFETY: the threaded-mainloop lock serializes the context operation, and
-    // the query and everything `start` borrows live through the wait.
-    unsafe { (api.mainloop_lock)(connection.mainloop) };
-    let operation = start(
-        connection.context,
-        Some(on_success),
-        (&query as *const SuccessQuery).cast_mut().cast(),
-    );
-    let applied = wait_for_success(api, connection, operation, &query);
-    // SAFETY: balances the lock acquired above.
-    unsafe { (api.mainloop_unlock)(connection.mainloop) };
-    applied
+    let query = SuccessQuery::new(api, connection, SuccessQueryState::default());
+    run_operation(
+        api,
+        connection,
+        &query,
+        |state| state.done,
+        |context, data| start(context, Some(on_success), data),
+    ) && lock_unpoisoned(&query.state).success
 }
 
 fn read_pulse_state(api: &PulseApi, connection: &PulseConnection) -> Option<(f64, bool)> {
@@ -1391,9 +1380,13 @@ fn pulse_level(api: &PulseApi, volume: &PaCVolume) -> f64 {
     (f64::from(unsafe { (api.cvolume_avg)(volume) }) / 65_536.0).clamp(0.0, 1.0)
 }
 
-fn set_pulse_level(api: &PulseApi, connection: &PulseConnection, target: f64) -> Option<f64> {
-    let sink = query_default_sink(api, connection)?;
-    let state = query_sink(api, connection, &sink)?;
+fn apply_pulse_sink_level(
+    api: &PulseApi,
+    connection: &PulseConnection,
+    sink: &CStr,
+    state: &PulseSinkState,
+    target: f64,
+) -> Option<f64> {
     let target = target.clamp(0.0, MAX_AUDIO_LEVEL);
     let volume = pulse_volume(api, state.channels, target);
     // SAFETY: see apply_operation.
@@ -1404,19 +1397,24 @@ fn set_pulse_level(api: &PulseApi, connection: &PulseConnection, target: f64) ->
         return None;
     }
     // Raising a level is an explicit request to hear that output.
-    if target > 0.0 && state.muted && !mute_pulse_sink(api, connection, &sink, false) {
+    if target > 0.0 && state.muted && !mute_pulse_sink(api, connection, sink, false) {
         return None;
     }
     Some(target.clamp(0.0, 1.0))
+}
+
+fn set_pulse_level(api: &PulseApi, connection: &PulseConnection, target: f64) -> Option<f64> {
+    let sink = query_default_sink(api, connection)?;
+    let state = query_sink(api, connection, &sink)?;
+    apply_pulse_sink_level(api, connection, &sink, &state, target)
 }
 
 fn adjust_pulse_level(api: &PulseApi, connection: &PulseConnection, delta: f64) -> Option<f64> {
     let sink = query_default_sink(api, connection)?;
     let state = query_sink(api, connection, &sink)?;
     // SAFETY: state.volume is a valid pa_cvolume copied from libpulse.
-    let current = unsafe { (api.cvolume_avg)(&state.volume) } as f64 / 65_536.0;
-    let target = (current + delta).clamp(0.0, MAX_AUDIO_LEVEL);
-    set_pulse_level(api, connection, target)
+    let current = f64::from(unsafe { (api.cvolume_avg)(&state.volume) }) / 65_536.0;
+    apply_pulse_sink_level(api, connection, &sink, &state, current + delta)
 }
 
 fn mute_pulse_sink(api: &PulseApi, connection: &PulseConnection, sink: &CStr, muted: bool) -> bool {
@@ -1511,12 +1509,7 @@ fn set_pulse_output_device(api: &PulseApi, connection: &PulseConnection, name: &
     Some(())
 }
 
-struct SourceListQuery {
-    mainloop: *mut PaThreadedMainloop,
-    signal: unsafe extern "C" fn(*mut PaThreadedMainloop, c_int),
-    default_source: Option<CString>,
-    state: Mutex<SourceListQueryState>,
-}
+type SourceListQuery = PulseQuery<SourceListQueryState, Option<CString>>;
 
 #[derive(Default)]
 struct SourceListQueryState {
@@ -1548,7 +1541,7 @@ unsafe extern "C" fn on_source_list(
         if !info.name.is_null() && info.monitor_source == PA_INVALID_INDEX {
             // SAFETY: PulseAudio callback strings are NUL-terminated.
             let name = unsafe { CStr::from_ptr(info.name) };
-            let active = query.default_source.as_deref() == Some(name);
+            let active = query.extra.as_deref() == Some(name);
             if active {
                 state.active = Some(PulseSinkState {
                     index: info.index,
@@ -1577,7 +1570,7 @@ unsafe extern "C" fn on_source_list(
     drop(state);
     if done {
         // SAFETY: this is the live mainloop associated with the query.
-        unsafe { (query.signal)(query.mainloop, 0) };
+        unsafe { query.signal() };
     }
 }
 
@@ -1585,28 +1578,30 @@ unsafe extern "C" fn on_source_list(
 fn query_sources(
     api: &PulseApi,
     connection: &PulseConnection,
+    default_source: Option<&CStr>,
 ) -> Option<(Vec<AudioDeviceState>, Option<PulseSinkState>)> {
-    let query = SourceListQuery {
-        mainloop: connection.mainloop,
-        signal: api.mainloop_signal,
-        default_source: query_default_source(api, connection),
-        state: Mutex::default(),
-    };
-    run_list(
+    let default_source = default_source
+        .map(CStr::to_owned)
+        .or_else(|| query_default_source(api, connection));
+    let query = SourceListQuery::with_extra(
         api,
         connection,
-        || lock_unpoisoned(&query.state).done,
-        |context| {
-            // SAFETY: the query lives through run_list's wait.
-            unsafe {
-                (api.context_get_source_info_list)(
-                    context,
-                    Some(on_source_list),
-                    (&query as *const SourceListQuery).cast_mut().cast(),
-                )
-            }
-        },
+        default_source,
+        SourceListQueryState::default(),
     );
+    if !run_operation(
+        api,
+        connection,
+        &query,
+        |state| state.done,
+        |context, data| {
+            // SAFETY: run_operation holds the mainloop lock and keeps `query`
+            // live until wait_for_operation finishes or cancels the operation.
+            unsafe { (api.context_get_source_info_list)(context, Some(on_source_list), data) }
+        },
+    ) {
+        return None;
+    }
     let mut state = lock_unpoisoned(&query.state);
     state
         .devices
@@ -1634,16 +1629,16 @@ unsafe extern "C" fn on_source_output_list(
     } else if !info.is_null() && state.streams.len() < MAX_AUDIO_STREAMS {
         // SAFETY: libpulse supplies the stable source-output prefix for callback life.
         let info = unsafe { &*info };
-        // SAFETY: every inspected value is owned by libpulse for callback life.
         state.clients.push(info.client);
+        // SAFETY: every inspected value is owned by libpulse for callback life.
         state.streams.push(unsafe {
             AudioStreamState {
                 id: info.index,
-                name: pulse_stream_name(query.proplist_gets, info.proplist, info.name),
-                app_id: pulse_stream_app(query.proplist_gets, info.proplist),
-                processes: pulse_stream_processes(query.proplist_gets, info.proplist),
+                name: pulse_stream_name(query.extra.proplist_gets, info.proplist, info.name),
+                app_id: pulse_stream_app(query.extra.proplist_gets, info.proplist),
+                processes: pulse_stream_processes(query.extra.proplist_gets, info.proplist),
                 device: info.source,
-                level_percent: ((f64::from((query.cvolume_avg)(&info.volume)) / 65_536.0)
+                level_percent: ((f64::from((query.extra.cvolume_avg)(&info.volume)) / 65_536.0)
                     .clamp(0.0, 1.0)
                     * 100.0)
                     .round() as u8,
@@ -1655,7 +1650,7 @@ unsafe extern "C" fn on_source_output_list(
     drop(state);
     if done {
         // SAFETY: this is the live mainloop associated with the query.
-        unsafe { (query.signal)(query.mainloop, 0) };
+        unsafe { query.signal() };
     }
 }
 
@@ -1663,56 +1658,39 @@ fn query_source_outputs(
     api: &PulseApi,
     connection: &PulseConnection,
 ) -> Option<Vec<AudioStreamState>> {
-    let query = SinkInputListQuery {
-        mainloop: connection.mainloop,
-        signal: api.mainloop_signal,
-        proplist_gets: api.proplist_gets,
-        cvolume_avg: api.cvolume_avg,
-        state: Mutex::new(SinkInputListQueryState {
-            done: false,
-            success: false,
-            streams: Vec::new(),
-            clients: Vec::new(),
-        }),
-    };
-    run_list(
+    let query = SinkInputListQuery::with_extra(
         api,
         connection,
-        || lock_unpoisoned(&query.state).done,
-        |context| {
-            // SAFETY: the query lives through run_list's wait.
+        StreamListFns {
+            proplist_gets: api.proplist_gets,
+            cvolume_avg: api.cvolume_avg,
+        },
+        SinkInputListQueryState::default(),
+    );
+    if !run_operation(
+        api,
+        connection,
+        &query,
+        |state| state.done,
+        |context, data| {
+            // SAFETY: run_operation holds the mainloop lock and keeps `query`
+            // live until wait_for_operation finishes or cancels the operation.
             unsafe {
                 (api.context_get_source_output_info_list)(
                     context,
                     Some(on_source_output_list),
-                    (&query as *const SinkInputListQuery).cast_mut().cast(),
+                    data,
                 )
             }
         },
-    );
+    ) {
+        return None;
+    }
     take_streams(api, connection, &query)
 }
 
-/// Starts a list operation and waits until its callback reports the end.
-fn run_list(
-    api: &PulseApi,
-    connection: &PulseConnection,
-    done: impl Fn() -> bool,
-    start: impl FnOnce(*mut PaContext) -> *mut PaOperation,
-) {
-    // SAFETY: the threaded-mainloop lock serializes the context operation.
-    unsafe {
-        (api.mainloop_lock)(connection.mainloop);
-        let operation = start(connection.context);
-        if !operation.is_null() {
-            wait_for_operation(api, connection, operation, done);
-        }
-        (api.mainloop_unlock)(connection.mainloop);
-    }
-}
-
 fn read_pulse_inputs(api: &PulseApi, connection: &PulseConnection) -> Option<AudioInputState> {
-    let (devices, active) = query_sources(api, connection)?;
+    let (devices, active) = query_sources(api, connection, None)?;
     let mut streams = query_source_outputs(api, connection)?;
     // A screen recorder or a visualizer listens to an output, not to the user.
     streams.retain(|stream| devices.iter().any(|device| device.id == stream.device));
@@ -1769,7 +1747,7 @@ fn apply_audio_change(api: &PulseApi, connection: &PulseConnection, change: &Aud
             let Some(source) = query_default_source(api, connection) else {
                 return;
             };
-            let Some((_, Some(active))) = query_sources(api, connection) else {
+            let Some((_, Some(active))) = query_sources(api, connection, Some(&source)) else {
                 return;
             };
             let volume = pulse_volume(api, active.channels, f64::from(*percent) / 100.0);
@@ -1973,7 +1951,7 @@ pub(super) fn run_audio_worker(
         }
         if !operation_failed && state_requested {
             if let Some((level, muted)) = read_pulse_state(api, active) {
-                let _ = events.try_send(SystemControlEvent::AudioLevel {
+                events.try_send(SystemControlEvent::AudioLevel {
                     level,
                     muted,
                     from_key: adjusted,
@@ -1986,21 +1964,21 @@ pub(super) fn run_audio_worker(
         }
         if !operation_failed && streams_requested {
             if let Some(streams) = query_sink_inputs(api, active) {
-                let _ = events.try_send(SystemControlEvent::AudioStreams(streams));
+                events.try_send(SystemControlEvent::AudioStreams(streams));
             } else {
                 operation_failed = true;
             }
         }
         if !operation_failed && devices_requested {
             if let Some(devices) = query_audio_devices(api, active) {
-                let _ = events.try_send(SystemControlEvent::AudioDevices(devices));
+                events.try_send(SystemControlEvent::AudioDevices(devices));
             } else {
                 operation_failed = true;
             }
         }
         if !operation_failed && inputs_requested {
             if let Some(inputs) = read_pulse_inputs(api, active) {
-                let _ = events.try_send(SystemControlEvent::AudioInputs(inputs));
+                events.try_send(SystemControlEvent::AudioInputs(inputs));
             } else {
                 operation_failed = true;
             }
@@ -2018,5 +1996,230 @@ pub(super) fn run_audio_worker(
     }
     if let Some(mut active) = connection {
         active.close();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::AtomicUsize;
+
+    use super::*;
+
+    fn test_stream(id: u32, app_id: &str, processes: Vec<i32>) -> AudioStreamState {
+        AudioStreamState {
+            id,
+            name: format!("stream-{id}"),
+            app_id: app_id.to_owned(),
+            processes,
+            device: 1,
+            level_percent: 100,
+            muted: false,
+        }
+    }
+
+    unsafe extern "C" fn count_signal(mainloop: *mut PaThreadedMainloop, _wait: c_int) {
+        if mainloop.is_null() {
+            return;
+        }
+        // SAFETY: tests pass a live `&AtomicUsize` pointer through `mainloop`.
+        let counter = unsafe { &*mainloop.cast::<AtomicUsize>() };
+        counter.fetch_add(1, Ordering::Relaxed);
+    }
+
+    unsafe extern "C" fn fake_proplist_gets(
+        _proplist: *const PaProplist,
+        key: *const c_char,
+    ) -> *const c_char {
+        if key.is_null() {
+            return ptr::null();
+        }
+        // SAFETY: callers pass static NUL-terminated property names.
+        let key = unsafe { CStr::from_ptr(key) };
+        if key == c"application.id" {
+            c"org.example.client".as_ptr()
+        } else {
+            ptr::null()
+        }
+    }
+
+    #[test]
+    fn populate_stream_clients_memoizes_and_preserves_app_id_precedence() {
+        let mut streams = vec![
+            test_stream(1, "org.example.per_stream", Vec::new()),
+            test_stream(2, "", Vec::new()),
+            test_stream(3, "", Vec::new()),
+            test_stream(4, "org.example.override", Vec::new()),
+            test_stream(5, "", vec![999]),
+            test_stream(6, "", Vec::new()),
+        ];
+        let clients = [42, 42, 7, 7, 42, PA_INVALID_INDEX];
+        let mut lookups = Vec::new();
+
+        populate_stream_clients(&mut streams, &clients, |client| {
+            lookups.push(client);
+            match client {
+                42 => ("org.example.client42".to_owned(), vec![100, 10]),
+                7 => ("org.example.client7".to_owned(), vec![200]),
+                other => panic!("unexpected client lookup {other}"),
+            }
+        });
+
+        assert_eq!(lookups, vec![42, 7]);
+        assert_eq!(streams[0].app_id, "org.example.per_stream");
+        assert_eq!(streams[0].processes, vec![100, 10]);
+        assert_eq!(streams[1].app_id, "org.example.client42");
+        assert_eq!(streams[1].processes, vec![100, 10]);
+        assert_eq!(streams[2].app_id, "org.example.client7");
+        assert_eq!(streams[2].processes, vec![200]);
+        assert_eq!(streams[3].app_id, "org.example.override");
+        assert_eq!(streams[3].processes, vec![200]);
+        assert_eq!(streams[4].app_id, "");
+        assert_eq!(streams[4].processes, vec![999]);
+        assert_eq!(streams[5].app_id, "");
+        assert!(streams[5].processes.is_empty());
+    }
+
+    #[test]
+    fn on_success_updates_pulse_query_and_signals() {
+        let signals = AtomicUsize::new(0);
+        let query = SuccessQuery {
+            mainloop: (&signals as *const AtomicUsize).cast_mut().cast(),
+            signal: count_signal,
+            extra: (),
+            state: Mutex::default(),
+        };
+        let userdata = (&query as *const SuccessQuery).cast_mut().cast();
+
+        // SAFETY: `query` and `signals` remain live for the callback invocation.
+        unsafe { on_success(ptr::null_mut(), 1, userdata) };
+
+        let state = lock_unpoisoned(&query.state);
+        assert!(state.done);
+        assert!(state.success);
+        assert_eq!(signals.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn on_source_list_handles_absent_and_present_default_source() {
+        let mut volume = PaCVolume {
+            channels: 2,
+            values: [0; 32],
+        };
+        volume.values[0] = 65_536;
+        volume.values[1] = 65_536;
+
+        let make_source = |index: u32, name: &'static CStr, monitor_source: u32| PaSinkInfoPrefix {
+            name: name.as_ptr(),
+            index,
+            description: name.as_ptr(),
+            sample_spec: PaSampleSpec::default(),
+            channel_map: PaChannelMap::default(),
+            owner_module: 0,
+            volume,
+            mute: 0,
+            monitor_source,
+            monitor_source_name: ptr::null(),
+            latency: 0,
+            driver: ptr::null(),
+            flags: 0,
+            proplist: ptr::null_mut(),
+            configured_latency: 0,
+            base_volume: 65_536,
+            state: 0,
+            n_volume_steps: 0,
+            card: 0,
+            n_ports: 0,
+            ports: ptr::null_mut(),
+            active_port: ptr::null_mut(),
+        };
+
+        let monitor = make_source(1, c"speaker.monitor", 9);
+        let mic = make_source(2, c"mic.usb", PA_INVALID_INDEX);
+
+        let signals = AtomicUsize::new(0);
+        let query_without_default = SourceListQuery {
+            mainloop: (&signals as *const AtomicUsize).cast_mut().cast(),
+            signal: count_signal,
+            extra: None,
+            state: Mutex::default(),
+        };
+        let userdata = (&query_without_default as *const SourceListQuery)
+            .cast_mut()
+            .cast();
+        // SAFETY: query, signals, and stack source records stay live across callbacks.
+        unsafe {
+            on_source_list(ptr::null_mut(), &monitor, 0, userdata);
+            on_source_list(ptr::null_mut(), &mic, 0, userdata);
+            assert_eq!(signals.load(Ordering::Relaxed), 0);
+            on_source_list(ptr::null_mut(), ptr::null(), 1, userdata);
+        }
+        {
+            let state = lock_unpoisoned(&query_without_default.state);
+            assert!(state.done);
+            assert!(state.success);
+            assert!(state.active.is_none());
+            assert_eq!(state.devices.len(), 1);
+            assert_eq!(state.devices[0].name, "mic.usb");
+            assert!(!state.devices[0].active);
+            assert_eq!(signals.load(Ordering::Relaxed), 1);
+        }
+
+        let signals = AtomicUsize::new(0);
+        let query_with_default = SourceListQuery {
+            mainloop: (&signals as *const AtomicUsize).cast_mut().cast(),
+            signal: count_signal,
+            extra: Some(c"mic.usb".to_owned()),
+            state: Mutex::default(),
+        };
+        let userdata = (&query_with_default as *const SourceListQuery)
+            .cast_mut()
+            .cast();
+        // SAFETY: query, signals, and stack source record stay live across callbacks.
+        unsafe {
+            on_source_list(ptr::null_mut(), &mic, 0, userdata);
+            on_source_list(ptr::null_mut(), ptr::null(), 1, userdata);
+        }
+        let state = lock_unpoisoned(&query_with_default.state);
+        assert!(state.done);
+        assert!(state.success);
+        assert_eq!(state.devices.len(), 1);
+        assert!(state.devices[0].active);
+        assert_eq!(state.active.as_ref().map(|active| active.index), Some(2));
+        assert_eq!(state.active.as_ref().map(|active| active.channels), Some(2));
+        assert_eq!(signals.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn on_client_info_captures_app_id_and_signals_on_end() {
+        let signals = AtomicUsize::new(0);
+        let query = ClientQuery {
+            mainloop: (&signals as *const AtomicUsize).cast_mut().cast(),
+            signal: count_signal,
+            extra: fake_proplist_gets,
+            state: Mutex::default(),
+        };
+        let userdata = (&query as *const ClientQuery).cast_mut().cast();
+        let mut fake_proplist = 0u8;
+        let info = PaClientInfo {
+            index: 42,
+            name: c"client".as_ptr(),
+            owner_module: 0,
+            driver: ptr::null(),
+            proplist: (&mut fake_proplist as *mut u8).cast::<PaProplist>(),
+        };
+
+        // SAFETY: query, signals, and info remain live across callbacks;
+        // fake_proplist_gets ignores the opaque proplist pointer.
+        unsafe {
+            on_client_info(ptr::null_mut(), &info, 0, userdata);
+            assert_eq!(signals.load(Ordering::Relaxed), 0);
+            on_client_info(ptr::null_mut(), ptr::null(), 1, userdata);
+        }
+
+        let state = lock_unpoisoned(&query.state);
+        assert!(state.done);
+        assert_eq!(state.app_id, "org.example.client");
+        assert!(state.processes.is_empty());
+        assert_eq!(signals.load(Ordering::Relaxed), 1);
     }
 }

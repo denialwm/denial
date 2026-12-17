@@ -7,7 +7,7 @@
 
 use std::collections::{HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use smithay::backend::input::{InputTime, KeyState, Keycode};
 use smithay::input::Seat;
@@ -55,8 +55,11 @@ const PIN_PURPOSE: u32 = 9;
 
 fn is_public_session_client(client: &Client) -> bool {
     // Connections accepted on Denial's public socket carry this state.
-    // Compositor-owned clients such as Xwayland use separate client data.
-    client.get_data::<DenialClientState>().is_some()
+    // Compositor-owned clients such as Xwayland use separate client data, and
+    // sandboxed clients carry a security context.
+    client
+        .get_data::<DenialClientState>()
+        .is_some_and(|state| state.security_context.is_none())
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -827,6 +830,7 @@ pub(super) struct InputMethodKeyboardUserData {
 pub(super) struct VirtualKeyboardUserData {
     accepted: bool,
     keymap_ready: AtomicBool,
+    companion: Mutex<CompanionKeys>,
 }
 
 impl VirtualKeyboardUserData {
@@ -834,6 +838,7 @@ impl VirtualKeyboardUserData {
         Self {
             accepted,
             keymap_ready: AtomicBool::new(false),
+            companion: Mutex::default(),
         }
     }
 
@@ -886,6 +891,31 @@ fn forward_virtual_modifiers(
     {
         focus.modifiers(&seat, state, modifiers, SERIAL_COUNTER.next_serial());
     }
+}
+
+/// The seat's modifiers with an X11 modifier mask's held as well.
+fn with_x11_mask(
+    keyboard: &KeyboardHandle<RuntimeState>,
+    state: &mut RuntimeState,
+    mask: u32,
+) -> SerializedMods {
+    const X11_MODIFIERS: [&str; 8] = [
+        "Shift", "Lock", "Control", "Mod1", "Mod2", "Mod3", "Mod4", "Mod5",
+    ];
+    let mut modifiers = keyboard.modifier_state().serialized;
+    modifiers.depressed |= keyboard.with_xkb_state(state, |context| {
+        let xkb = context.xkb().lock().unwrap();
+        // SAFETY: the keymap is borrowed only while the XKB mutex is held.
+        let keymap = unsafe { xkb.keymap() };
+        X11_MODIFIERS
+            .iter()
+            .enumerate()
+            .filter(|&(bit, _)| mask & (1 << bit) != 0)
+            .map(|(_, name)| keymap.mod_get_index(name))
+            .filter(|&index| index < 32)
+            .fold(0, |depressed, index| depressed | 1 << index)
+    });
+    modifiers
 }
 
 impl GlobalDispatch<ZwpVirtualKeyboardManagerV1, ()> for RuntimeState {
@@ -1000,13 +1030,37 @@ impl Dispatch<ZwpVirtualKeyboardV1, VirtualKeyboardUserData> for RuntimeState {
                 }) else {
                     return;
                 };
-                forward_virtual_key(
-                    &keyboard,
-                    state,
-                    key,
-                    key_state,
-                    InputTime::from_millis(time),
-                );
+                let action = {
+                    let mut companion = data
+                        .companion
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    match key_state {
+                        KeyState::Pressed => {
+                            companion.press(key, state.fcitx_keyboard.handed_back(key))
+                        }
+                        KeyState::Released => companion.release(key),
+                    }
+                };
+                let CompanionKey::Forward { mask, restore } = action else {
+                    return;
+                };
+                // fcitx stamps the keys it hands back 0, which Android
+                // takes for a stale event.
+                let time = if time == 0 {
+                    InputTime::now()
+                } else {
+                    InputTime::from_millis(time)
+                };
+                if let Some(mask) = mask {
+                    let modifiers = with_x11_mask(&keyboard, state, mask);
+                    forward_virtual_modifiers(&keyboard, state, modifiers);
+                }
+                forward_virtual_key(&keyboard, state, key, key_state, time);
+                if restore {
+                    let modifiers = keyboard.modifier_state().serialized;
+                    forward_virtual_modifiers(&keyboard, state, modifiers);
+                }
             }
             zwp_virtual_keyboard_v1::Request::Modifiers {
                 mods_depressed,
@@ -1343,6 +1397,11 @@ impl Dispatch<ZwpInputMethodKeyboardGrabV2, InputMethodKeyboardUserData> for Run
         }
     }
 }
+
+#[path = "input_method/companion_keys.rs"]
+mod companion_keys;
+
+use companion_keys::{CompanionKey, CompanionKeys};
 
 #[cfg(test)]
 mod tests {

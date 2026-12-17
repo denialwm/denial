@@ -15,9 +15,9 @@ Skia, Dart and content identities; `ENGINE_REVISION` and `FLUTTER_REVISION`
 record the coupled upstream ABI revisions without duplicating mutable lock
 values in this document.
 
-The Flutter fork’s DEPS file pins the Skia fork commit. Engine, framework, and
-Flutter-tool changes all live as normal commits in those forks; the Denial
-repository does not carry or reconstruct a downstream patch series.
+The Flutter fork’s DEPS file pins the upstream Skia commit. Engine, framework,
+and Flutter-tool changes all live as normal commits in the Flutter fork; the
+Denial repository does not carry or reconstruct a downstream patch series.
 
 ## Build and cache behavior
 

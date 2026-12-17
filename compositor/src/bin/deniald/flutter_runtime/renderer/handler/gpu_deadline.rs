@@ -3,15 +3,9 @@
 use std::os::fd::BorrowedFd;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use smithay::reexports::rustix::{io, ioctl, time};
+use smithay::reexports::rustix::io;
 
-#[repr(C)]
-struct SyncSetDeadline {
-    deadline_ns: u64,
-    pad: u64,
-}
-
-const _: () = assert!(std::mem::size_of::<SyncSetDeadline>() == 16);
+use crate::sync_file_deadline;
 
 #[derive(Default)]
 pub(crate) struct GpuDeadlineHints {
@@ -30,23 +24,9 @@ impl GpuDeadlineHints {
         let deadline_ns = if target_ns != 0 {
             target_ns
         } else {
-            let now = time::clock_gettime(time::ClockId::Monotonic);
-            now.tv_sec as u64 * 1_000_000_000 + now.tv_nsec as u64
+            sync_file_deadline::monotonic_now_ns()
         };
-        // Linux sync_file.h: _IOW('>', 5, struct sync_set_deadline).
-        const REQUEST: ioctl::Opcode = ioctl::opcode::write::<SyncSetDeadline>(b'>', 5);
-        // SAFETY: this exact C-layout UAPI struct has zero padding and the
-        // borrowed descriptor remains valid for the synchronous ioctl call.
-        let result = unsafe {
-            ioctl::ioctl(
-                fence,
-                ioctl::Setter::<REQUEST, _>::new(SyncSetDeadline {
-                    deadline_ns,
-                    pad: 0,
-                }),
-            )
-        };
-        if let Err(error) = result {
+        if let Err(error) = sync_file_deadline::set(fence, deadline_ns) {
             if error != io::Errno::INTR {
                 self.unavailable.store(true, Ordering::Relaxed);
             }

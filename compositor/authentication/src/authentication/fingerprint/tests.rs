@@ -436,6 +436,24 @@ fn unavailable_reader_retries_promptly_without_a_new_lock() {
 }
 
 #[test]
+fn a_host_without_a_reader_asks_again_only_at_the_next_lock() {
+    let controller = controller(true);
+    let (started, starts) = mpsc::channel();
+    let (results, result) = mpsc::channel();
+    let shared = Arc::clone(&controller.shared);
+    let worker =
+        thread::spawn(move || run_worker(&shared, &mut ControlledBackend { started, result }));
+    *lock_unpoisoned(&controller.fingerprint_worker) = Some(worker);
+    starts.recv_timeout(Duration::from_secs(2)).unwrap();
+    results.send(Verification::NoReader).unwrap();
+    // No reader: fprintd is not asked again within the retry backoff.
+    assert!(starts.recv_timeout(Duration::from_secs(3)).is_err());
+    assert!(controller.locked());
+    controller.lock();
+    starts.recv_timeout(Duration::from_secs(2)).unwrap();
+}
+
+#[test]
 fn unavailable_backoff_is_bounded() {
     assert_eq!(unavailable_retry(1), Duration::ZERO);
     assert_eq!(unavailable_retry(2), Duration::from_secs(1));

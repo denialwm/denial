@@ -53,7 +53,7 @@ system; it is a design contract, not authorization to implement or deploy it.
 - Copying the checkout, uncommitted work included, to `.18` and `.188` is not
   exfiltration. Run Nix lock refreshes and checks on the workstation (its Nix
   store is on `/mnt/exty`) or on `.18`.
-- Commits in the Flutter and Skia forks and in temporary repositories use
+- Commits in the Flutter fork and in temporary repositories use
   `Doctor Logix <doctor.logix@gmail.com>`, set locally; never rely on the
   global Git config.
 - Agent shells are zsh: quote globs and never rely on word splitting.

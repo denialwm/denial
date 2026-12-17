@@ -91,9 +91,11 @@ def refresh(root, flutter, skia, check=False):
         manifest = json.loads(path.read_text()) if path.exists() else json.loads(json.dumps(template))
         manifest["package"]["architecture"] = architecture
         manifest["source_lock"]["sha256"] = digest(lock_path)
+        manifest["sources"]["flutter_fork_revision"] = lock["flutter"]["revision"]
         for name in ("flutter", "skia"):
-            manifest["sources"][f"{name}_fork_revision"] = lock[name]["revision"]
             manifest["sources"][f"{name}_repository"] = lock[name]["repository"]
+        # Skia is upstream: skia_revision already names the locked commit.
+        manifest["sources"].pop("skia_fork_revision", None)
         manifest["sources"]["engine_content_hash"] = content_hash
         manifest["abi"]["denial_embedder_header_sha256"] = digest(
             flutter / "engine/src/flutter/shell/platform/embedder/embedder.h")
@@ -122,9 +124,10 @@ def refresh(root, flutter, skia, check=False):
     path = directory / "manifest.json"
     manifest = json.loads(path.read_text())
     manifest["source_lock"]["sha256"] = digest(lock_path)
+    manifest["sources"]["flutter_fork_revision"] = lock["flutter"]["revision"]
     for name in ("flutter", "skia"):
-        manifest["sources"][f"{name}_fork_revision"] = lock[name]["revision"]
         manifest["sources"][f"{name}_repository"] = lock[name]["repository"]
+    manifest["sources"].pop("skia_fork_revision", None)
     recipe = (directory / "PKGBUILD").read_text()
     retained = {}
     for mode in ("debug", "profile"):
@@ -132,7 +135,7 @@ def refresh(root, flutter, skia, check=False):
         revision = gn_value(legacy / "args.gn", "engine_version")
         retained[mode] = {
             "flutter_fork_revision": revision,
-            "skia_fork_revision": gn_value(legacy / "args.gn", "skia_version"),
+            "skia_revision": gn_value(legacy / "args.gn", "skia_version"),
             "engine_content_hash": gn_value(legacy / "args.gn", "content_hash"),
             "matches_current_source_lock": revision == lock["flutter"]["revision"],
         }

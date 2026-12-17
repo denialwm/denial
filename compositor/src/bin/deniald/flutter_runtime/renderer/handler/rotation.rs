@@ -470,7 +470,7 @@ impl FlutterGlHandler {
         if let Some(source) = source {
             copy_to_scanout(
                 gl,
-                source.render_texture,
+                source.frame_texture(),
                 layers.snapshot.1,
                 size,
                 shader_blit,
@@ -483,7 +483,7 @@ impl FlutterGlHandler {
             (Some(_), Some((texture, live_framebuffer))) => {
                 copy_to_scanout(
                     gl,
-                    target.render_texture,
+                    target.frame_texture(),
                     live_framebuffer,
                     size,
                     shader_blit,

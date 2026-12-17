@@ -1,5 +1,5 @@
 import 'package:denial_flutter_sdk/models.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 
 import '../state/desktop_window_switcher.dart';

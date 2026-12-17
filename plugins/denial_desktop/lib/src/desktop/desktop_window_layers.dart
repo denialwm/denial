@@ -1,7 +1,7 @@
 import 'package:denial_flutter_sdk/models.dart';
 import 'package:denial_flutter_sdk/motion.dart';
 import 'package:denial_flutter_sdk/settings.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../state/desktop_window_switcher.dart';
 import '../widgets/desktop_window_reveal.dart';

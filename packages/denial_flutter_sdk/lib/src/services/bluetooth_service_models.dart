@@ -57,6 +57,7 @@ class BluetoothDeviceInfo {
     required this.blocked,
     required this.servicesResolved,
     required this.signalStrength,
+    this.named = true,
   });
 
   final String objectPath;
@@ -70,6 +71,9 @@ class BluetoothDeviceInfo {
   final bool blocked;
   final bool servicesResolved;
   final int? signalStrength;
+
+  /// False when BlueZ knows no alias or name beyond the device's address.
+  final bool named;
 
   @override
   bool operator ==(Object other) =>
@@ -85,7 +89,8 @@ class BluetoothDeviceInfo {
           other.trusted == trusted &&
           other.blocked == blocked &&
           other.servicesResolved == servicesResolved &&
-          other.signalStrength == signalStrength;
+          other.signalStrength == signalStrength &&
+          other.named == named;
 
   @override
   int get hashCode => Object.hash(
@@ -100,6 +105,7 @@ class BluetoothDeviceInfo {
     blocked,
     servicesResolved,
     signalStrength,
+    named,
   );
 }
 

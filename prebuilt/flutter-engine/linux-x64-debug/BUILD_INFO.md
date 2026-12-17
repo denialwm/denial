@@ -12,8 +12,8 @@ The authoritative source input is
 revision files record the derived build and ABI identities without duplicating
 mutable lock values in this document.
 
-All Denial changes are commits in the two forks. No downstream patch series is
-applied during bootstrap or engine builds.
+All Denial changes are commits in the Flutter fork. No downstream patch series
+is applied during bootstrap or engine builds.
 
 ## Build
 
@@ -24,7 +24,7 @@ DENIAL_FLUTTER_ENGINE_DEVELOPMENT_MODES=1 tools/denial-flutter-engine build
 ```
 
 It checks out the exact locked commits, verifies that Flutter DEPS resolves the
-locked Skia fork, compares generated GN arguments with `args.gn`, and verifies
+locked Skia commit, compares generated GN arguments with `args.gn`, and verifies
 the resulting library against `libflutter_engine.so.sha256`. Exact cache hits
 skip synchronization, GN, Ninja, and linking. Source changes retain
 `out/denial_host_debug`, allowing Ninja to rebuild only invalidated targets.

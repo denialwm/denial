@@ -11,19 +11,19 @@ _denial_version_before="${DENIAL_PACKAGE_DENIAL_VERSION_BEFORE:-0.3.0}"
 depends=(
   "denial>=$pkgver"
   "denial<$_denial_version_before"
-  'denial-flutter-engine-abi=3.47.5.denial4'
+  'denial-flutter-engine-abi=3.50.3.denial1'
   'fontconfig'
   'git'
   'glibc'
   'libgcc'
 )
-provides=('denial-ui-development-engine=3.47.5.denial4')
+provides=('denial-ui-development-engine=3.50.3.denial1')
 conflicts=('denial-ui-development-git')
 options=('!strip' '!debug')
 source=('manifest.json')
-sha256sums=('d471686f156026c7173be4231edded339dc89c2616bc08744afb77fa0a588021')
+sha256sums=('0e4e55e52f7ba00182b517643bf01f0e1cbd31d025617b273eb5e8b219682688')
 
-_flutter_revision='9ce0c93a1acd6f7faae154837b3a5be8c63a73e1'
+_flutter_revision='166b273c3001a6a4debfdb305c083b7a1e9a0732'
 _dart_revision='b530c21f7de367b94fb04787bfed9d8e989d75e8'
 _engine_sha256='0103c4b53ddb75538a20008914ae442d66aa688fd0db10435c1aa918bf17024b'
 _profile_engine_sha256='82569727237b13b6f2db06fc98db1cdb8f17fd6c30681c87d18652b23b7573fd'
@@ -82,7 +82,6 @@ package() {
     "$flutter_sdk_runtime/bin/cache/dart-sdk/bin/resources/devtools/index.html" \
     "$flutter_sdk_runtime/bin/cache/dart-sdk/bin/resources/devtools/main.dart.js" \
     "$flutter_sdk_runtime/bin/cache/dart-sdk/bin/resources/devtools/version.json" \
-    "$flutter_sdk_runtime/bin/cache/artifacts/engine/linux-x64/const_finder.dart.snapshot" \
     "$flutter_sdk_runtime/bin/cache/artifacts/engine/linux-x64/font-subset" \
     "$flutter_sdk_runtime/bin/cache/artifacts/engine/linux-x64/flutter_linux/flutter_linux.h" \
     "$flutter_sdk_runtime/bin/cache/artifacts/engine/linux-x64/icudtl.dat" \

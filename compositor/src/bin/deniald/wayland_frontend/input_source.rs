@@ -15,32 +15,18 @@
 //! as Smithay would. Every other event stays Smithay's.
 
 use std::io;
-use std::{
-    cell::RefCell,
-    collections::HashSet,
-    os::fd::{AsFd, BorrowedFd, OwnedFd},
-    path::{Path, PathBuf},
-    rc::Rc,
-};
 
 use smithay::backend::input::{
     Event as InputEventTrait, InputEvent, InputTime, PointerMotionEvent, TouchEvent,
 };
 use smithay::backend::libinput::LibinputInputBackend;
-use smithay::backend::session::Session;
-use smithay::backend::session::libseat::LibSeatSession;
 use smithay::reexports::calloop::{
     self, EventSource, Poll, PostAction, Readiness, Token, TokenFactory,
 };
-use smithay::reexports::calloop::{Interest, LoopHandle, Mode, generic::Generic};
 use smithay::reexports::input::{
     self as libinput, AsRaw as _, Libinput, event::DeviceEvent, event::EventTrait as _,
 };
-use smithay::reexports::rustix::{fs::OFlags, io as rustix_io};
 use smithay::utils::{Logical, Point};
-use tracing::{debug, warn};
-
-use super::super::RuntimeState;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct CoalescedPointerMotion {
@@ -288,171 +274,6 @@ impl EventSource for LibinputBatchSource {
             .filter(|_| self.device_event_queued())
             .map(|token| (Readiness::EMPTY, token)))
     }
-}
-
-const JOYSTICK_EVENT_BYTES: usize = 8;
-const JOYSTICK_AXIS_ACTIVITY_THRESHOLD: i32 = 512;
-const JS_EVENT_BUTTON: u8 = 0x01;
-const JS_EVENT_AXIS: u8 = 0x02;
-const JS_EVENT_INIT: u8 = 0x80;
-
-/// libinput deliberately excludes gamepads. Keep a read-only watch on Linux's
-/// joystick character devices so gamepad buttons and meaningful axis motion
-/// participate in the same compositor-owned idle clock. `input_hotplug` runs
-/// the returned scan.
-pub(super) fn joystick_scan(
-    handle: &LoopHandle<'static, RuntimeState>,
-    session: LibSeatSession,
-) -> Box<dyn FnMut()> {
-    let watched = Rc::new(RefCell::new(HashSet::new()));
-    let handle = handle.clone();
-    Box::new(move || scan_joysticks(&handle, &session, &watched))
-}
-
-fn scan_joysticks(
-    handle: &LoopHandle<'static, RuntimeState>,
-    session: &LibSeatSession,
-    watched: &Rc<RefCell<HashSet<PathBuf>>>,
-) {
-    let Ok(entries) = std::fs::read_dir("/dev/input") else {
-        return;
-    };
-    for path in entries.flatten().filter_map(|entry| {
-        let name = entry.file_name();
-        let name = name.to_str()?;
-        name.strip_prefix("js")
-            .is_some_and(|suffix| {
-                !suffix.is_empty() && suffix.bytes().all(|byte| byte.is_ascii_digit())
-            })
-            .then(|| entry.path())
-    }) {
-        if watched.borrow().contains(&path) {
-            continue;
-        }
-        if let Err(error) = watch_joystick(handle, session.clone(), watched.clone(), path.clone()) {
-            debug!(%error, device = %path.display(), "could not watch joystick for idle activity");
-        }
-    }
-}
-
-fn watch_joystick(
-    handle: &LoopHandle<'static, RuntimeState>,
-    mut session: LibSeatSession,
-    watched: Rc<RefCell<HashSet<PathBuf>>>,
-    path: PathBuf,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let fd = session.open(
-        Path::new(&path),
-        OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK,
-    )?;
-    watched.borrow_mut().insert(path.clone());
-    let device = SeatJoystickFd {
-        fd: Some(fd),
-        session,
-        path,
-        watched,
-        axes: RefCell::new(JoystickAxes::default()),
-    };
-    handle.insert_source(
-        Generic::new(device, Interest::READ, Mode::Level),
-        |_, device, state| {
-            let mut buffer = [0u8; JOYSTICK_EVENT_BYTES * 64];
-            let mut activity = false;
-            loop {
-                match rustix_io::read(device.as_fd(), &mut buffer) {
-                    Ok(0) => return Ok(PostAction::Remove),
-                    Ok(read) => {
-                        activity |= joystick_events_have_activity(
-                            &buffer[..read],
-                            &mut device.as_ref().axes.borrow_mut(),
-                        );
-                    }
-                    Err(rustix_io::Errno::AGAIN) => break,
-                    Err(error) => {
-                        warn!(%error, "joystick idle-activity source stopped");
-                        return Ok(PostAction::Remove);
-                    }
-                }
-            }
-            if activity {
-                state.note_user_activity();
-            }
-            Ok(PostAction::Continue)
-        },
-    )?;
-    Ok(())
-}
-
-struct SeatJoystickFd {
-    fd: Option<OwnedFd>,
-    session: LibSeatSession,
-    path: PathBuf,
-    watched: Rc<RefCell<HashSet<PathBuf>>>,
-    axes: RefCell<JoystickAxes>,
-}
-
-impl AsFd for SeatJoystickFd {
-    fn as_fd(&self) -> BorrowedFd<'_> {
-        self.fd
-            .as_ref()
-            .expect("joystick fd is unavailable before drop")
-            .as_fd()
-    }
-}
-
-impl Drop for SeatJoystickFd {
-    fn drop(&mut self) {
-        self.watched.borrow_mut().remove(&self.path);
-        if let Some(fd) = self.fd.take()
-            && let Err(error) = self.session.close(fd)
-        {
-            debug!(%error, device = %self.path.display(), "could not close joystick seat device");
-        }
-    }
-}
-
-struct JoystickAxes {
-    values: [i16; 256],
-    known: [bool; 256],
-}
-
-impl Default for JoystickAxes {
-    fn default() -> Self {
-        Self {
-            values: [0; 256],
-            known: [false; 256],
-        }
-    }
-}
-
-fn joystick_events_have_activity(bytes: &[u8], axes: &mut JoystickAxes) -> bool {
-    let mut activity = false;
-    for event in bytes.as_chunks::<JOYSTICK_EVENT_BYTES>().0 {
-        let value = i16::from_ne_bytes([event[4], event[5]]);
-        let kind = event[6];
-        let axis = usize::from(event[7]);
-        let initial = kind & JS_EVENT_INIT != 0;
-        match kind & !JS_EVENT_INIT {
-            JS_EVENT_BUTTON if !initial => activity = true,
-            JS_EVENT_AXIS => {
-                if initial {
-                    axes.values[axis] = value;
-                    axes.known[axis] = true;
-                } else if !axes.known[axis] {
-                    axes.values[axis] = value;
-                    axes.known[axis] = true;
-                    activity = true;
-                } else if i32::from(value).abs_diff(i32::from(axes.values[axis]))
-                    >= JOYSTICK_AXIS_ACTIVITY_THRESHOLD as u32
-                {
-                    axes.values[axis] = value;
-                    activity = true;
-                }
-            }
-            _ => {}
-        }
-    }
-    activity
 }
 
 #[cfg(test)]

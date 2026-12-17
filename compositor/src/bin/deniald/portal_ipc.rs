@@ -14,11 +14,11 @@
 //! screen on, and sends what they ask for together; it ends with the portal.
 
 use std::error::Error;
-use std::fs::{self, DirBuilder, File, OpenOptions, Permissions};
-use std::io::{self, Read, Write};
+use std::fs::{self, DirBuilder, Permissions};
+use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -32,12 +32,13 @@ use denial_core::portal_protocol::{
 use smithay::reexports::calloop::channel::Sender;
 use tracing::{info, warn};
 
+use super::atomic_file::{self, AtomicFileError};
+
 const SOCKET_DIRECTORY: &str = "denial";
 const ACCENT_STATE_FILE: &str = "accent-color-v1";
 const ACCENT_STATE_MAGIC: [u8; 8] = *b"DENACNT\0";
 const ACCENT_STATE_BYTES: usize = 12;
 const ACCENT_STATE_PERSIST_DEBOUNCE: Duration = Duration::from_millis(350);
-static ACCENT_STATE_TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone)]
 pub(super) struct PortalIpcPublisher {
@@ -711,27 +712,22 @@ fn unix_address(path: &Path) -> io::Result<(libc::sockaddr_un, libc::socklen_t)>
 }
 
 fn default_accent_state_path() -> Option<PathBuf> {
-    let root = std::env::var_os("XDG_STATE_HOME")
-        .map(PathBuf::from)
-        .filter(|path| path.is_absolute())
-        .or_else(|| {
-            std::env::var_os("HOME")
-                .map(PathBuf::from)
-                .filter(|path| path.is_absolute())
-                .map(|home| home.join(".local/state"))
-        })?;
-    Some(root.join(SOCKET_DIRECTORY).join(ACCENT_STATE_FILE))
+    atomic_file::xdg_dir("XDG_STATE_HOME", ".local/state")
+        .map(|root| root.join(SOCKET_DIRECTORY).join(ACCENT_STATE_FILE))
 }
 
 fn load_accent_state(path: &Path) -> io::Result<Option<DesktopAccentColor>> {
-    let file = match File::open(path) {
-        Ok(file) => file,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error),
+    let Some(bytes) = atomic_file::read_regular_file_bounded(path, ACCENT_STATE_BYTES).map_err(
+        |error| match error {
+            AtomicFileError::TooLarge { .. } | AtomicFileError::NotRegularFile(_) => {
+                io::Error::new(io::ErrorKind::InvalidData, "invalid Denial accent state")
+            }
+            other => other.into_io_error(),
+        },
+    )?
+    else {
+        return Ok(None);
     };
-    let mut bytes = Vec::with_capacity(ACCENT_STATE_BYTES + 1);
-    file.take((ACCENT_STATE_BYTES + 1) as u64)
-        .read_to_end(&mut bytes)?;
     if bytes.len() != ACCENT_STATE_BYTES || bytes[..8] != ACCENT_STATE_MAGIC || bytes[8] != 1 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -744,28 +740,6 @@ fn load_accent_state(path: &Path) -> io::Result<Option<DesktopAccentColor>> {
 }
 
 fn persist_accent_state(path: &Path, accent: DesktopAccentColor) -> io::Result<()> {
-    let parent = path
-        .parent()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "accent state has no parent"))?;
-    match fs::symlink_metadata(parent) {
-        Ok(metadata) if metadata.file_type().is_dir() => {
-            fs::set_permissions(parent, Permissions::from_mode(0o700))?;
-        }
-        Ok(_) => {
-            return Err(io::Error::new(
-                io::ErrorKind::AlreadyExists,
-                "accent state parent is not a directory",
-            ));
-        }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            DirBuilder::new()
-                .recursive(true)
-                .mode(0o700)
-                .create(parent)?;
-        }
-        Err(error) => return Err(error),
-    }
-
     let mut bytes = [0u8; ACCENT_STATE_BYTES];
     bytes[..8].copy_from_slice(&ACCENT_STATE_MAGIC);
     bytes[8] = 1;
@@ -773,27 +747,7 @@ fn persist_accent_state(path: &Path, accent: DesktopAccentColor) -> io::Result<(
     bytes[10] = accent.green;
     bytes[11] = accent.blue;
 
-    let sequence = ACCENT_STATE_TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-    let temp = parent.join(format!(
-        ".{ACCENT_STATE_FILE}.{}-{sequence}.tmp",
-        std::process::id()
-    ));
-    let result = (|| -> io::Result<()> {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&temp)?;
-        file.write_all(&bytes)?;
-        file.sync_all()?;
-        fs::rename(&temp, path)?;
-        File::open(parent)?.sync_all()?;
-        Ok(())
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&temp);
-    }
-    result
+    atomic_file::atomic_replace_file(path, &bytes, true).map_err(AtomicFileError::into_io_error)
 }
 
 fn default_socket_path() -> Result<PathBuf, Box<dyn Error>> {
@@ -857,6 +811,8 @@ fn prepare_socket_path(path: &Path) -> Result<(), Box<dyn Error>> {
 
 #[cfg(test)]
 mod tests {
+    use std::io::{Read, Write};
+
     use super::*;
     use denial_core::portal_protocol::{
         DesktopColorSchemePreference, EIS_DEVICE_KEYBOARD, INHIBIT_IDLE, decode_server_message,
@@ -931,6 +887,27 @@ mod tests {
         event_loop
             .dispatch(Some(Duration::from_secs(2)), &mut received)
             .expect("dispatch");
+        received
+    }
+
+    /// Dispatches until `count` commands have arrived, for at most two
+    /// seconds: a client that goes away sends two, and one dispatch may wake
+    /// for the first alone.
+    fn commands_until(
+        event_loop: &mut EventLoop<'_, Vec<PortalCommand>>,
+        count: usize,
+    ) -> Vec<PortalCommand> {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut received = Vec::new();
+        while received.len() < count {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            event_loop
+                .dispatch(Some(remaining), &mut received)
+                .expect("dispatch");
+        }
         received
     }
 
@@ -1018,7 +995,7 @@ mod tests {
         ));
         drop(portal);
         assert!(matches!(
-            commands(&mut event_loop).as_slice(),
+            commands_until(&mut event_loop, 2).as_slice(),
             [
                 PortalCommand::Eis(EisCommand::CloseAll),
                 PortalCommand::Inhibit { inhibits: 0 }

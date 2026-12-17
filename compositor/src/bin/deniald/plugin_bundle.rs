@@ -6,14 +6,18 @@
 //! engine accepts it, which is proven by starting it rather than predicted
 //! from the engine's checksum. A composition carries no engine of its own.
 
-use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Write};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::fs::{self, File};
+use std::io::Read;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+
+use super::atomic_file::{self, AtomicFileError};
+
+const MAX_PLUGIN_SELECTION_BYTES: usize = 64 * 1024;
 
 #[derive(Deserialize)]
 struct Manifest {
@@ -272,21 +276,27 @@ pub(super) struct PluginSelection {
 
 impl PluginSelection {
     pub(super) fn open(path: Option<PathBuf>) -> Result<Self, String> {
-        let value = if let Some(path) = path.as_deref().filter(|p| p.exists()) {
-            let bytes = fs::read(path).map_err(|e| e.to_string())?;
-            if bytes.len() > 64 * 1024 {
-                return Err("plugin selection exceeds 64 KiB".into());
+        let value = match path
+            .as_deref()
+            .map(|path| atomic_file::read_regular_file_bounded(path, MAX_PLUGIN_SELECTION_BYTES))
+            .transpose()
+            .map_err(|error| match error {
+                AtomicFileError::TooLarge { .. } => "plugin selection exceeds 64 KiB".to_owned(),
+                other => other.to_string(),
+            })?
+            .flatten()
+        {
+            Some(bytes) => {
+                let value: Selection = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+                if value.schema != 1 {
+                    return Err("unsupported plugin selection schema".into());
+                }
+                value
             }
-            let value: Selection = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
-            if value.schema != 1 {
-                return Err("unsupported plugin selection schema".into());
-            }
-            value
-        } else {
-            Selection {
+            None => Selection {
                 schema: 1,
                 ..Selection::default()
-            }
+            },
         };
         let mut selection = Self {
             path,
@@ -400,25 +410,8 @@ impl PluginSelection {
         let Some(path) = self.path.as_ref() else {
             return Err("plugin selection storage is unavailable".into());
         };
-        let parent = path
-            .parent()
-            .ok_or("plugin selection has no parent directory")?;
-        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-        let temp = path.with_extension(format!("{}.tmp", std::process::id()));
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&temp)
-            .map_err(|e| e.to_string())?;
-        file.write_all(&serde_json::to_vec_pretty(&self.value).map_err(|e| e.to_string())?)
-            .map_err(|e| e.to_string())?;
-        file.sync_all().map_err(|e| e.to_string())?;
-        fs::rename(temp, path).map_err(|e| e.to_string())?;
-        File::open(parent)
-            .and_then(|f| f.sync_all())
-            .map_err(|e| e.to_string())
+        let bytes = serde_json::to_vec_pretty(&self.value).map_err(|e| e.to_string())?;
+        atomic_file::atomic_replace_file(path, &bytes, false).map_err(|e| e.to_string())
     }
 }
 

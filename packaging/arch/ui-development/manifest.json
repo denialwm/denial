@@ -10,22 +10,21 @@
     "denial_ui_development_api": 1,
     "denial_minimum_version": "0.2.1",
     "denial_version_before": "0.3.0",
-    "flutter_engine_abi": "3.47.5.denial4"
+    "flutter_engine_abi": "3.50.3.denial1"
   },
   "sources": {
-    "flutter_version": "3.47.5",
-    "flutter_revision": "6a19cca56475dbfba1478ee68d7bd0c2ef891da1",
-    "engine_artifact_revision": "af7e796e161ae0bb1ff0758c71a7105418bd9ded",
-    "dart_version": "3.13.4",
-    "dart_revision": "b530c21f7de367b94fb04787bfed9d8e989d75e8",
+    "flutter_version": "3.50.3",
+    "flutter_revision": "493b58a7f990b9f69491a0116208c713946ece77",
+    "engine_artifact_revision": "95122026668d749d712dbdb069255e7385e5029f",
+    "dart_version": "3.14.3",
+    "dart_revision": "a1c36d80a694895d4174b7229251261d7d524d2d",
     "flutter_repository": "https://github.com/denialwm/flutter.git",
-    "flutter_fork_revision": "9ce0c93a1acd6f7faae154837b3a5be8c63a73e1",
-    "skia_repository": "https://skia.googlesource.com/skia.git",
-    "skia_fork_revision": "8df24be66531469e576a806749a0202ae26b8d08"
+    "flutter_fork_revision": "166b273c3001a6a4debfdb305c083b7a1e9a0732",
+    "skia_repository": "https://skia.googlesource.com/skia.git"
   },
   "source_lock": {
     "path": "prebuilt/flutter-engine/SOURCE_LOCK.json",
-    "sha256": "7fa8274f3aea06e6844b2c449b83aa04ab3dc07480036f1ef53e5a120c9286cd"
+    "sha256": "051000c727ce2dd8efa002e521716a40af7ace6ebee0b91ce9b3dc28c70b6abe"
   },
   "artifacts": {
     "debug_engine_sha256": "0103c4b53ddb75538a20008914ae442d66aa688fd0db10435c1aa918bf17024b",
@@ -84,13 +83,13 @@
   "artifact_provenance": {
     "debug": {
       "flutter_fork_revision": "f8489afa8ca81e9b91d494ffa0a30bdb6bd076d5",
-      "skia_fork_revision": "5b495e3e15a59ee76af882d83316d351654c1e88",
+      "skia_revision": "5b495e3e15a59ee76af882d83316d351654c1e88",
       "engine_content_hash": "e946e7b781ceadff25dc1a62c6b7e813e0aa8b8e",
       "matches_current_source_lock": false
     },
     "profile": {
       "flutter_fork_revision": "f8489afa8ca81e9b91d494ffa0a30bdb6bd076d5",
-      "skia_fork_revision": "5b495e3e15a59ee76af882d83316d351654c1e88",
+      "skia_revision": "5b495e3e15a59ee76af882d83316d351654c1e88",
       "engine_content_hash": "e946e7b781ceadff25dc1a62c6b7e813e0aa8b8e",
       "matches_current_source_lock": false
     }

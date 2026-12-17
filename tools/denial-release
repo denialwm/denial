@@ -589,7 +589,7 @@ source_audit() {
       and .package.version_source == "denial-release-tag"
       and .package.epoch == 1
       and .package.architecture == "x86_64"
-      and .compatibility.flutter_engine_abi == "3.47.5.denial4"
+      and .compatibility.flutter_engine_abi == "3.50.3.denial1"
       and .assurances.offline_source_closure == false
       and .assurances.reproducible_package == false
       and .assurances.signed_generation_tags == false
@@ -617,7 +617,7 @@ source_audit() {
       and .package.name == "denial-ui-development"
       and .package.architecture == "x86_64"
       and .compatibility.denial_ui_development_api == 1
-      and .compatibility.flutter_engine_abi == "3.47.5.denial4"
+      and .compatibility.flutter_engine_abi == "3.50.3.denial1"
       and .runtime.engine_mode == "debug-jit"
       and .runtime.flutter_tool_snapshot_kind == "app-aot-elf"
       and .runtime.flutter_tool_runtime == "dartaotruntime"
@@ -638,7 +638,7 @@ source_audit() {
   if jq -e '
       .schema_version == 1
       and .flutter.repository == "https://github.com/denialwm/flutter.git"
-      and .flutter.branch == "denial/3.47.5"
+      and .flutter.branch == "denial/3.50.3"
       and (.flutter.revision | test("^[0-9a-f]{40}$"))
       and (.flutter.upstream_revision | test("^[0-9a-f]{40}$"))
       and .skia.repository == "https://skia.googlesource.com/skia.git"
@@ -648,9 +648,9 @@ source_audit() {
         "https://chromium.googlesource.com/chromium/tools/depot_tools.git"
       and (.depot_tools.revision | test("^[0-9a-f]{40}$"))
     ' "$source_lock" >/dev/null; then
-    pass 'Flutter and Skia fork source lock is valid'
+    pass 'Flutter fork and Skia source lock is valid'
   else
-    fail 'Flutter and Skia fork source lock is invalid'
+    fail 'Flutter fork and Skia source lock is invalid'
   fi
   if [[ ! -d "$ROOT/patches" ]] \
     && [[ -z "$(
@@ -663,7 +663,7 @@ source_audit() {
     )" ]]; then
     pass 'repository contains no downstream patch series'
   else
-    fail 'downstream patches must live as commits in the Flutter or Skia fork'
+    fail 'downstream patches must live as commits in the Flutter fork'
   fi
   if [[ -x "$ROOT/tools/denial-flutter-engine" ]] \
     && [[ "$("$ROOT/tools/denial-flutter-engine" cache-key)" \
@@ -808,15 +808,11 @@ source_audit() {
     "$(jq -r '.sources.flutter_fork_revision' "$manifest")" \
     "$(jq -r '.flutter.revision' "$source_lock")"
   check_equal \
-    'engine manifest identifies the Skia fork commit' \
-    "$(jq -r '.sources.skia_fork_revision' "$manifest")" \
-    "$(jq -r '.skia.revision' "$source_lock")"
-  check_equal \
     'engine manifest identifies the Flutter fork repository' \
     "$(jq -r '.sources.flutter_repository' "$manifest")" \
     "$(jq -r '.flutter.repository' "$source_lock")"
   check_equal \
-    'engine manifest identifies the Skia fork repository' \
+    'engine manifest identifies the Skia repository' \
     "$(jq -r '.sources.skia_repository' "$manifest")" \
     "$(jq -r '.skia.repository' "$source_lock")"
   check_equal \
@@ -835,10 +831,6 @@ source_audit() {
     'UI manifest identifies the Flutter fork commit' \
     "$(jq -r '.sources.flutter_fork_revision' "$ui_manifest")" \
     "$(jq -r '.flutter.revision' "$source_lock")"
-  check_equal \
-    'UI manifest identifies the Skia fork commit' \
-    "$(jq -r '.sources.skia_fork_revision' "$ui_manifest")" \
-    "$(jq -r '.skia.revision' "$source_lock")"
   check_equal \
     'UI manifest identifies the upstream Flutter compatibility revision' \
     "$(jq -r '.sources.flutter_revision' "$ui_manifest")" \

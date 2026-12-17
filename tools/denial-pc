@@ -61,7 +61,7 @@ CANONICAL_FLUTTER_SOURCE="/mnt/exty/denial-flutter-fork-3.44.7"
 
 FLUTTER_SDK_REPOSITORY="$(jq -er '.flutter.repository' "$FLUTTER_SOURCE_LOCK")"
 export FLUTTER_GIT_URL="$FLUTTER_SDK_REPOSITORY"
-FLUTTER_SDK_VERSION="3.47.5"
+FLUTTER_SDK_VERSION="3.50.3"
 FLUTTER_SDK_REVISION="$(jq -er '.flutter.revision' "$FLUTTER_SOURCE_LOCK")"
 FLUTTER_UPSTREAM_REVISION="$(
     jq -er '.flutter.upstream_revision' "$FLUTTER_SOURCE_LOCK"
@@ -1244,6 +1244,7 @@ test_compositor() {
         DENIAL_NOTIFICATION_TEST_BUS=1 \
         DENIAL_FPRINT_TEST_BUS=1 \
         DENIAL_SESSION_LOCK_TEST_BUS=1 \
+        DENIAL_SENSOR_TEST_BUS=1 \
         CARGO_TARGET_DIR="$RUST_TARGET" \
         dbus-run-session -- cargo test \
             --locked \

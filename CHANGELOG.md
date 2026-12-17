@@ -49,9 +49,19 @@ boundaries may change before 1.0.
   transform and integer scale.
 - Fedora 45 has a package repository, and the setup script recognizes it
   ([#351](https://github.com/denialwm/denial/issues/351)).
+- Where Phonewave's steinerd is absent, Denial reads the device's
+  orientation, light and proximity from iio-sensor-proxy, so laptops and
+  tablets on other distributions rotate their built-in panel. Light in
+  vendor units does not drive automatic brightness. steinerd takes over
+  when it starts
+  ([#391](https://github.com/denialwm/denial/issues/391)).
 
 ### Changed
 
+- Denial's engine and shell move to Flutter 3.50.3 and Dart 3.14.3. The
+  engine compatibility capability is now
+  `denial-flutter-engine-abi=3.50.3.denial1`, and `pacman -Syu` updates the
+  engine and Denial together.
 - A focused fullscreen window that paces its frames to its own rate no
   longer gets the interaction CPU floor on its threads or the GPU floor
   from input.

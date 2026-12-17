@@ -17,6 +17,9 @@ class ReferenceShellMetrics {
   /// Upward drag over which the home pill rises to its full lift.
   static const double gesturePillLiftTravel = 280.0;
   static const double edgePanelGestureWidth = 220.0;
+
+  /// The keyboard's pill, and the width of its swipe area under it.
+  static const double edgePanelPillWidth = 48.0;
   static const double edgePanelGestureHeight = 28.0;
 
   /// From the view's bottom edge to the middle of the home pill, whose line
@@ -73,26 +76,29 @@ class ReferenceShellMetrics {
     return Rect.fromLTWH(left, top, width, gestureKeyboardHitHeight);
   }
 
-  /// Where the keyboard's swipe starts: along the right of the bottom edge,
-  /// never over the home swipe's area. On a narrow view (a phone at a large
-  /// scale) the two would overlap, and a swipe meant for the app switcher
-  /// would open the keyboard.
+  /// Where the keyboard's swipe starts: right under its pill and as wide as
+  /// it. The pill sits in the middle of the bottom edge's right part, never
+  /// over the home swipe's area: on a narrow view (a phone at a large scale)
+  /// the two would overlap, and a swipe meant for the app switcher would
+  /// open the keyboard. A swipe beside the pill stays with the app.
   static Rect edgePanelGestureRect(Size viewSize) {
     final width = edgePanelGestureWidth.clamp(0.0, viewSize.width);
     final left = math.max(viewSize.width - width, gestureRect(viewSize).right);
+    final centre = (left + viewSize.width) / 2.0;
+    final pill = math.min(edgePanelPillWidth, viewSize.width - left);
     final top = viewSize.height - edgePanelGestureHeight - gestureBottomInset;
     return Rect.fromLTRB(
-      left,
+      centre - pill / 2.0,
       top,
-      viewSize.width,
+      centre + pill / 2.0,
       top + edgePanelGestureHeight,
     );
   }
 
   /// Where a swipe up brings back the gesture pills that stepped aside for a
   /// full-screen app: the pills' line along the bottom edge, from the home
-  /// pill's area to the right edge, as thin as the keyboard's swipe area so
-  /// the app keeps more of its bottom.
+  /// pill's area to the keyboard's pill, as thin as the keyboard's swipe area
+  /// so the app keeps more of its bottom.
   static Rect tuckedPillsRect(Size viewSize) {
     final home = gestureRect(viewSize);
     final keyboard = edgePanelGestureRect(viewSize);
@@ -196,9 +202,9 @@ class ReferenceShellMetrics {
     );
   }
 
-  /// Where a system overlay of `surface`'s size sits on a phone: centred
-  /// across, and down the space between the status bar and the keyboard as
-  /// far as it is open.
+  /// Where a system overlay of `surface`'s size sits on a phone: a sheet
+  /// on the screen's bottom edge, or on the keyboard as far as it is open,
+  /// centred across, never above the status bar.
   static Rect systemOverlayRect(
     Size viewSize,
     Size surface,
@@ -213,11 +219,22 @@ class ReferenceShellMetrics {
     final top = statusBarHeight.clamp(0.0, bottom).toDouble();
     return Rect.fromLTWH(
       (viewSize.width - surface.width) / 2.0,
-      (top + (bottom - top - surface.height) / 2.0)
-          .clamp(0.0, double.infinity)
-          .toDouble(),
+      (bottom - surface.height).clamp(top, double.infinity).toDouble(),
       surface.width,
       surface.height,
+    );
+  }
+
+  /// The part of a system overlay at `rect` that takes touches: all of it
+  /// but the home gesture's strip along the screen's bottom edge, which a
+  /// sheet there runs on under and which stays the shell's.
+  static Rect systemOverlayInputRect(Size viewSize, Rect rect) {
+    final home = gestureRect(viewSize).top;
+    return Rect.fromLTRB(
+      rect.left,
+      rect.top,
+      rect.right,
+      rect.bottom.clamp(rect.top, home).toDouble(),
     );
   }
 

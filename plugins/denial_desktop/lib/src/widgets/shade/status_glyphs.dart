@@ -1,6 +1,6 @@
 import 'dart:math' as math;
 
-import 'package:flutter/material.dart' show Icons;
+import 'package:material_ui/material_ui.dart' show Icons;
 import 'package:flutter/rendering.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -398,12 +398,17 @@ class WifiGlyph extends StatelessWidget {
     super.key,
     required this.active,
     this.strength = 0,
+    this.level,
     this.height = _grid,
     this.color,
   });
 
   final bool active;
   final int strength;
+
+  /// Explicit lit segments, 1 to 3, when already quantized by the caller.
+  /// When omitted, derived from [strength] via [levelOf].
+  final int? level;
   final double height;
   final Color? color;
 
@@ -414,12 +419,12 @@ class WifiGlyph extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final foreground = color ?? context.shellColors.textPrimary;
+    final resolvedLevel = active
+        ? (level?.clamp(1, 3) ?? levelOf(strength))
+        : 0;
     return CustomPaint(
       size: Size(height * _wifiWidth / _grid, height),
-      painter: _WifiPainter(
-        level: active ? levelOf(strength) : 0,
-        color: foreground,
-      ),
+      painter: _WifiPainter(level: resolvedLevel, color: foreground),
     );
   }
 }
@@ -853,6 +858,8 @@ class StatusIconCluster extends StatelessWidget {
   return (mark: CellularMark.unavailable, level: 0);
 }
 
+enum _CellularSemanticState { connected, locked, unavailable, disconnected }
+
 class MobileConnectivityMarks extends ConsumerWidget {
   const MobileConnectivityMarks({super.key, this.color, this.scale = 1});
   final Color? color;
@@ -860,23 +867,58 @@ class MobileConnectivityMarks extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    final wifi = ref
-        .watch(networkConnectivityProvider)
-        .snapshot
-        .connectedNetwork;
-    final discovery = ref.watch(mobileNetworkProvider);
-    final lastMobile = discovery.value ?? const MobileNetworkSnapshot();
-    final mobile = discovery.isLoading || discovery.hasError
-        ? lastMobile.unavailable()
-        : lastMobile;
+    final wifi = ref.watch(
+      networkConnectivityProvider.select((state) {
+        final connected = state.snapshot.connectedNetwork;
+        return (
+          active: connected != null,
+          level: connected == null ? 0 : WifiGlyph.levelOf(connected.strength),
+        );
+      }),
+    );
+    final cellular = ref.watch(
+      mobileNetworkProvider.select((discovery) {
+        final lastMobile = discovery.value ?? const MobileNetworkSnapshot();
+        final mobile = discovery.isLoading || discovery.hasError
+            ? lastMobile.unavailable()
+            : lastMobile;
+        final radioOffline = mobile.modemPath != null && !mobile.radioPowered;
+        if (radioOffline || !mobile.showCellular) {
+          return (
+            radioOffline: radioOffline,
+            showCellular: false,
+            mark: CellularMark.unavailable,
+            level: 0,
+            technology: '',
+            semanticState: _CellularSemanticState.unavailable,
+          );
+        }
+        final mark = cellularMarkOf(mobile);
+        // The technology shows, before the bars, while data runs over it.
+        final technology = mobile.cellularWorking ? mobile.technology : '';
+        final semanticState = mobile.cellularWorking
+            ? _CellularSemanticState.connected
+            : mark.mark == CellularMark.locked
+            ? _CellularSemanticState.locked
+            : mobile.simPresence == MobileSimPresence.unknown ||
+                  !mobile.managerAvailable
+            ? _CellularSemanticState.unavailable
+            : _CellularSemanticState.disconnected;
+        return (
+          radioOffline: false,
+          showCellular: true,
+          mark: mark.mark,
+          level: mark.level,
+          technology: technology,
+          semanticState: semanticState,
+        );
+      }),
+    );
     final airplaneMode =
         ref.watch(airplaneModeProvider.select((state) => state.enabled)) ||
-        (mobile.modemPath != null && !mobile.radioPowered);
+        cellular.radioOffline;
     final foreground = color ?? context.shellColors.textPrimary;
     final metrics = StatusRowMetrics(scale);
-    final cellular = cellularMarkOf(mobile);
-    // The technology shows, before the bars, while data runs over it.
-    final technology = mobile.cellularWorking ? mobile.technology : '';
     return Row(
       mainAxisSize: MainAxisSize.min,
       children: [
@@ -886,25 +928,25 @@ class MobileConnectivityMarks extends ConsumerWidget {
             child: _AirplaneGlyph(metrics: metrics, color: foreground),
           ),
           SizedBox(width: metrics.groupGap),
-        ] else if (mobile.showCellular) ...[
+        ] else if (cellular.showCellular) ...[
           Semantics(
             // The technology is the value, not text merged into the label.
             excludeSemantics: true,
-            value: technology,
-            label: mobile.cellularWorking
-                ? context.l10n.mobileConnected
-                : cellular.mark == CellularMark.locked
-                ? context.l10n.simLocked
-                : mobile.simPresence == MobileSimPresence.unknown ||
-                      !mobile.managerAvailable
-                ? context.l10n.mobileUnavailable
-                : context.l10n.mobileDisconnected,
+            value: cellular.technology,
+            label: switch (cellular.semanticState) {
+              _CellularSemanticState.connected => context.l10n.mobileConnected,
+              _CellularSemanticState.locked => context.l10n.simLocked,
+              _CellularSemanticState.unavailable =>
+                context.l10n.mobileUnavailable,
+              _CellularSemanticState.disconnected =>
+                context.l10n.mobileDisconnected,
+            },
             child: Row(
               mainAxisSize: MainAxisSize.min,
               children: [
-                if (technology.isNotEmpty) ...[
+                if (cellular.technology.isNotEmpty) ...[
                   _StatusLabel(
-                    text: technology,
+                    text: cellular.technology,
                     metrics: metrics,
                     color: foreground,
                   ),
@@ -922,8 +964,8 @@ class MobileConnectivityMarks extends ConsumerWidget {
           SizedBox(width: metrics.groupGap),
         ],
         WifiGlyph(
-          active: wifi != null,
-          strength: wifi?.strength ?? 0,
+          active: wifi.active,
+          level: wifi.level,
           height: metrics.iconHeight,
           color: foreground,
         ),
