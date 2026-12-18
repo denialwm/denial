@@ -385,6 +385,15 @@ class _RenderBackdropSampleRegion extends RenderProxyBox {
     );
   }
 
+  // Moved under a global key, the region is detached, which withdraws its
+  // request, and attached again; a clean repaint boundary above it would
+  // keep its layer without painting it, so it asks to be painted.
+  @override
+  void attach(PipelineOwner owner) {
+    super.attach(owner);
+    markNeedsPaint();
+  }
+
   @override
   void detach() {
     _registration.update(null);

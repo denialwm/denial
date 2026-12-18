@@ -159,4 +159,62 @@ void main() {
     await tester.pump();
     expect(sent.last.getUint8(1), 0);
   });
+
+  testWidgets('keeps its request when a global key moves it', (tester) async {
+    final messenger = tester.binding.defaultBinaryMessenger;
+    final sent = <ByteData>[];
+    messenger.setMockMessageHandler('denial/backdrop_sample', (data) async {
+      sent.add(data!);
+      return null;
+    });
+    addTearDown(
+      () => messenger.setMockMessageHandler('denial/backdrop_sample', null),
+    );
+    final key = GlobalKey();
+    BackdropSample? built;
+    Widget scene({required bool faded}) {
+      final sampler = RepaintBoundary(
+        key: key,
+        child: SizedBox(
+          width: 200,
+          height: 40,
+          child: BackdropSampler(
+            builder: (context, sample, child) {
+              built = sample;
+              return const SizedBox.expand();
+            },
+          ),
+        ),
+      );
+      return Directionality(
+        textDirection: TextDirection.ltr,
+        child: Align(
+          alignment: Alignment.topLeft,
+          child: faded ? Opacity(opacity: 0.5, child: sampler) : sampler,
+        ),
+      );
+    }
+
+    await tester.pumpWidget(scene(faded: false));
+    await tester.pump();
+    final id = sent.last.getUint32(2, Endian.little);
+    await messenger.handlePlatformMessage(
+      'denial/backdrop_sample_state',
+      _samplePacket(id, 1, 1, [
+        [0.5, 0.5, 0.5, 1.0],
+      ]),
+      (_) {},
+    );
+    await tester.pump();
+    expect(built?.luminance(), closeTo(0.5, 1e-6));
+
+    // An Opacity wraps it, then lets it go: the same sampler, still asking.
+    for (final faded in [true, false]) {
+      await tester.pumpWidget(scene(faded: faded));
+      await tester.pump();
+      expect(sent.last.getUint8(1), 1, reason: 'faded: $faded');
+      expect(sent.last.getUint32(2, Endian.little), id);
+      expect(built?.luminance(), closeTo(0.5, 1e-6));
+    }
+  });
 }
