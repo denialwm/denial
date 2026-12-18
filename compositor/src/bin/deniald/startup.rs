@@ -69,44 +69,131 @@ fn await_presentable_outputs(
     }
 }
 
-/// LightDM starts the session command before it asks logind to activate the
-/// session, so the first activation typically arrives a few hundred
-/// milliseconds after deniald opens its seat.
+/// Bounded diagnostic runs wait at most this long for logind to activate the
+/// session. A real login session waits until activation or until it is asked
+/// to end: a tty login can start while another VT is still in front.
 const SEAT_ACTIVATION_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Waits for logind to activate a session that the display manager started
-/// before activating it. The caller must already hold its DRM device: libseat
-/// 0.8 learns of the activation only through that device's `ResumeDevice`.
+#[derive(Default)]
+struct SeatActivationWait {
+    active: bool,
+    shutdown: Option<ShutdownReason>,
+}
+
+trait SignalEvent {
+    fn signal_kind(&self) -> Signal;
+}
+
+impl SignalEvent for calloop::signals::Event {
+    fn signal_kind(&self) -> Signal {
+        self.signal()
+    }
+}
+
+fn seat_activation_timeout(runtime_limit: RuntimeLimit) -> Option<Duration> {
+    (runtime_limit != RuntimeLimit::UntilLogout).then_some(SEAT_ACTIVATION_TIMEOUT)
+}
+
+fn seat_activation_shutdown_reason(signal: Signal) -> Option<ShutdownReason> {
+    match signal {
+        Signal::SIGINT => Some(ShutdownReason::Interrupt),
+        Signal::SIGTERM => Some(ShutdownReason::Terminate),
+        _ => None,
+    }
+}
+
+/// Waits for logind to activate a session whose VT is not yet in front, such
+/// as one started by a display manager before activation or by a tty login
+/// while another program holds the console. The caller must already hold its
+/// DRM device: libseat 0.8 learns of the activation only through that device's
+/// `ResumeDevice`.
+///
+/// Returns `None` when the session is asked to end before it activates.
 fn wait_for_seat_activation(
     session: &LibSeatSession,
     notifier: LibSeatSessionNotifier,
-) -> Result<LibSeatSessionNotifier, Box<dyn Error>> {
+    signal_source: Option<Signals>,
+    runtime_limit: RuntimeLimit,
+) -> Result<Option<(LibSeatSessionNotifier, Option<Signals>)>, Box<dyn Error>> {
     if session.is_active() {
-        return Ok(notifier);
+        return Ok(Some((notifier, signal_source)));
     }
     info!("waiting for logind to activate the session");
+    wait_for_seat_activation_events(
+        notifier,
+        signal_source,
+        seat_activation_timeout(runtime_limit),
+    )
+}
+
+fn wait_for_seat_activation_events<S, T>(
+    notifier: S,
+    signal_source: Option<T>,
+    timeout: Option<Duration>,
+) -> Result<Option<(S, Option<T>)>, Box<dyn Error>>
+where
+    S: smithay::reexports::calloop::EventSource<Event = SessionEvent, Ret = ()> + 'static,
+    S::Error: Error + Send + Sync + 'static,
+    T: smithay::reexports::calloop::EventSource<Ret = ()> + 'static,
+    T::Event: SignalEvent,
+    T::Error: Error + Send + Sync + 'static,
+{
     let started = Instant::now();
-    let mut event_loop = EventLoop::<bool>::try_new()?;
-    let dispatcher = Dispatcher::new(notifier, |event, _, active: &mut bool| {
-        *active = matches!(event, SessionEvent::ActivateSession);
-    });
-    let token = event_loop
+    let deadline = timeout.map(|limit| started + limit);
+    let mut event_loop = EventLoop::<SeatActivationWait>::try_new()?;
+    let session_dispatcher =
+        Dispatcher::new(notifier, |event, _, state: &mut SeatActivationWait| {
+            state.active = matches!(event, SessionEvent::ActivateSession);
+        });
+    let session_token = event_loop
         .handle()
-        .register_dispatcher(dispatcher.clone())?;
-    let mut active = false;
-    while !active {
-        let remaining = SEAT_ACTIVATION_TIMEOUT
-            .checked_sub(started.elapsed())
-            .ok_or("logind did not activate the session")?;
-        event_loop.dispatch(remaining, &mut active)?;
+        .register_dispatcher(session_dispatcher.clone())?;
+    let signal_registration = signal_source
+        .map(|signals| -> Result<_, Box<dyn Error>> {
+            let dispatcher =
+                Dispatcher::new(signals, |event, _, state: &mut SeatActivationWait| {
+                    if let Some(reason) = seat_activation_shutdown_reason(event.signal_kind()) {
+                        state.shutdown.get_or_insert(reason);
+                    }
+                });
+            let token = event_loop
+                .handle()
+                .register_dispatcher(dispatcher.clone())?;
+            Ok((dispatcher, token))
+        })
+        .transpose()?;
+
+    let mut state = SeatActivationWait::default();
+    while state.shutdown.is_none() && !state.active {
+        let dispatch_timeout = match inactive_dispatch(Instant::now(), deadline) {
+            InactiveDispatch::DeadlineReached => {
+                return Err("logind did not activate the session".into());
+            }
+            InactiveDispatch::Wait(remaining) => remaining,
+        };
+        event_loop.dispatch(dispatch_timeout, &mut state)?;
     }
-    event_loop.handle().remove(token);
+
+    event_loop.handle().remove(session_token);
+    let signal_dispatcher = signal_registration.map(|(dispatcher, token)| {
+        event_loop.handle().remove(token);
+        dispatcher
+    });
     drop(event_loop);
+
+    if let Some(reason) = state.shutdown {
+        log_shutdown(reason);
+        return Ok(None);
+    }
+
     info!(
         waited_ms = started.elapsed().as_millis(),
         "logind activated the session"
     );
-    Ok(dispatcher.into_source_inner())
+    Ok(Some((
+        session_dispatcher.into_source_inner(),
+        signal_dispatcher.map(Dispatcher::into_source_inner),
+    )))
 }
 
 /// Card and render-node aliases share one physical sysfs device. Paths and
@@ -202,7 +289,11 @@ pub(super) fn run(options: Options) -> Result<(), Box<dyn Error>> {
         Path::new(&options.device),
         OFlags::RDWR | OFlags::CLOEXEC | OFlags::NOCTTY | OFlags::NONBLOCK,
     )?;
-    let session_notifier = wait_for_seat_activation(&session, session_notifier)?;
+    let Some((session_notifier, signal_source)) =
+        wait_for_seat_activation(&session, session_notifier, signal_source, runtime_limit)?
+    else {
+        return Ok(());
+    };
     // RTKit grants priority only to active local sessions. Prepare the policy
     // after libseat activation, but keep this thread ordinary until Flutter,
     // graphics drivers, and persistent compositor workers have initialized.
@@ -967,4 +1058,170 @@ pub(super) fn run(options: Options) -> Result<(), Box<dyn Error>> {
         info!("KMS hold complete; DRM ownership released without atomic restore");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use smithay::reexports::calloop::channel::{Channel, Event as ChannelEvent, channel};
+    use smithay::reexports::calloop::{EventSource, Poll, Readiness, Token, TokenFactory};
+
+    impl SignalEvent for Signal {
+        fn signal_kind(&self) -> Signal {
+            *self
+        }
+    }
+
+    struct MsgSource<E>(Channel<E>);
+
+    impl<E> EventSource for MsgSource<E> {
+        type Event = E;
+        type Metadata = ();
+        type Ret = ();
+        type Error = std::io::Error;
+
+        fn process_events<F>(
+            &mut self,
+            readiness: Readiness,
+            token: Token,
+            mut callback: F,
+        ) -> Result<PostAction, Self::Error>
+        where
+            F: FnMut(Self::Event, &mut Self::Metadata) -> Self::Ret,
+        {
+            self.0
+                .process_events(readiness, token, |event, _| {
+                    if let ChannelEvent::Msg(message) = event {
+                        callback(message, &mut ());
+                    }
+                })
+                .map_err(|error| std::io::Error::other(error.to_string()))
+        }
+
+        fn register(&mut self, poll: &mut Poll, factory: &mut TokenFactory) -> calloop::Result<()> {
+            self.0.register(poll, factory)
+        }
+
+        fn reregister(
+            &mut self,
+            poll: &mut Poll,
+            factory: &mut TokenFactory,
+        ) -> calloop::Result<()> {
+            self.0.reregister(poll, factory)
+        }
+
+        fn unregister(&mut self, poll: &mut Poll) -> calloop::Result<()> {
+            self.0.unregister(poll)
+        }
+    }
+
+    #[test]
+    fn until_logout_waits_without_timeout_while_bounded_runs_keep_limit() {
+        assert_eq!(seat_activation_timeout(RuntimeLimit::UntilLogout), None);
+        assert_eq!(
+            seat_activation_timeout(RuntimeLimit::TestOnly),
+            Some(SEAT_ACTIVATION_TIMEOUT)
+        );
+        assert_eq!(
+            seat_activation_timeout(RuntimeLimit::Frames(1)),
+            Some(SEAT_ACTIVATION_TIMEOUT)
+        );
+        assert_eq!(
+            seat_activation_timeout(RuntimeLimit::Duration(Duration::from_secs(1))),
+            Some(SEAT_ACTIVATION_TIMEOUT)
+        );
+    }
+
+    #[test]
+    fn unlimited_wait_returns_both_sources_after_activation() {
+        let (session_tx, session_rx) = channel::<SessionEvent>();
+        let (signal_tx, signal_rx) = channel::<Signal>();
+        session_tx.send(SessionEvent::PauseSession).unwrap();
+        signal_tx.send(Signal::SIGUSR1).unwrap();
+        signal_tx.send(Signal::SIGUSR2).unwrap();
+
+        let activator = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            session_tx.send(SessionEvent::ActivateSession).unwrap();
+            session_tx
+        });
+
+        let (session_source, signal_source) = wait_for_seat_activation_events(
+            MsgSource(session_rx),
+            Some(MsgSource(signal_rx)),
+            None,
+        )
+        .unwrap()
+        .expect("activation should resume startup");
+        let session_tx = activator.join().unwrap();
+
+        // Both sources must be unregistered cleanly and reusable in the frame loop.
+        let mut next_loop = EventLoop::<bool>::try_new().unwrap();
+        next_loop
+            .handle()
+            .insert_source(session_source, |event, _, active| {
+                *active = matches!(event, SessionEvent::ActivateSession);
+            })
+            .unwrap();
+        next_loop
+            .handle()
+            .insert_source(signal_source.unwrap(), |_, _, _| {})
+            .unwrap();
+        session_tx.send(SessionEvent::ActivateSession).unwrap();
+        let mut active = false;
+        next_loop.dispatch(Duration::from_millis(50), &mut active).unwrap();
+        assert!(active);
+        drop(signal_tx);
+    }
+
+    #[test]
+    fn shutdown_signals_end_unlimited_wait_cleanly() {
+        for signal in [Signal::SIGINT, Signal::SIGTERM] {
+            let (_session_tx, session_rx) = channel::<SessionEvent>();
+            let (signal_tx, signal_rx) = channel::<Signal>();
+            let stopper = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(15));
+                signal_tx.send(signal).unwrap();
+                signal_tx
+            });
+
+            let result = wait_for_seat_activation_events(
+                MsgSource(session_rx),
+                Some(MsgSource(signal_rx)),
+                None,
+            )
+            .unwrap();
+            let _signal_tx = stopper.join().unwrap();
+            assert!(result.is_none());
+        }
+    }
+
+    #[test]
+    fn shutdown_wins_when_signal_and_activation_arrive_together() {
+        let (session_tx, session_rx) = channel::<SessionEvent>();
+        let (signal_tx, signal_rx) = channel::<Signal>();
+        session_tx.send(SessionEvent::ActivateSession).unwrap();
+        signal_tx.send(Signal::SIGTERM).unwrap();
+
+        let result = wait_for_seat_activation_events(
+            MsgSource(session_rx),
+            Some(MsgSource(signal_rx)),
+            None,
+        )
+        .unwrap();
+        assert!(result.is_none());
+    }
+
+    #[test]
+    fn bounded_wait_errors_when_session_never_activates() {
+        let (_session_tx, session_rx) = channel::<SessionEvent>();
+        let error = wait_for_seat_activation_events(
+            MsgSource(session_rx),
+            None::<MsgSource<Signal>>,
+            Some(Duration::from_millis(20)),
+        )
+        .err()
+        .expect("bounded wait should fail when activation never arrives");
+        assert_eq!(error.to_string(), "logind did not activate the session");
+    }
 }
