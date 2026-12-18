@@ -392,7 +392,12 @@ impl GammaController {
         SoftwareDimmingState {
             output,
             level: self.internal_level(output),
-            supported: self.outputs.contains_key(&output) && !failed,
+            supported: !failed
+                && (self.outputs.contains_key(&output)
+                    || self
+                        .matrices
+                        .get(&output)
+                        .is_some_and(|matrix| !matrix.refused)),
         }
     }
 
@@ -418,14 +423,28 @@ impl GammaController {
         }
     }
 
-    /// Puts each CRTC's share of the desktop grade in its `CTM`. A CRTC that
-    /// refuses it gives up the grade: its output copies its scene instead.
+    /// Puts each CRTC's share of the desktop grade in its `CTM`, and the
+    /// software dimming where the CRTC has no gamma LUT to carry it. A CRTC
+    /// that refuses its matrix gives up both: its output copies its scene for
+    /// the grade, and it cannot dim.
     fn apply_matrices(&mut self, drm: &DrmDevice) {
-        for (&output, matrix) in &mut self.matrices {
-            let wanted = output_color::crtc_grade(output).map(|grade| grade.matrix());
-            if let Err(error) = matrix.set(drm, wanted) {
-                warn!(?output, %error, "the display refused the grade's matrix; the GPU applies the grade instead");
+        let Self {
+            matrices,
+            outputs,
+            internal_levels,
+            ..
+        } = self;
+        for (&output, matrix) in matrices.iter_mut().filter(|(_, matrix)| !matrix.refused) {
+            let grade = output_color::crtc_grade(output).map(|grade| grade.matrix());
+            let level = if outputs.contains_key(&output) {
+                1.0
+            } else {
+                internal_levels.get(&output).copied().unwrap_or(1.0)
+            };
+            if let Err(error) = matrix.set(drm, dimmed_matrix(grade, level)) {
+                warn!(?output, %error, "the display refused the CTM; the GPU applies the grade instead and the output cannot dim");
                 output_color::refuse_crtc_grade(output);
+                matrix.refused = true;
                 if let Err(error) = matrix.clear(drm) {
                     warn!(?output, %error, "could not take the grade's matrix off");
                 }
@@ -658,6 +677,8 @@ struct CrtcMatrix {
     /// The matrix it holds, and our blob that holds it.
     matrix: Option<[f32; 9]>,
     blob: Option<u64>,
+    /// The driver refused a matrix: the CRTC is left without one.
+    refused: bool,
 }
 
 impl CrtcMatrix {
@@ -679,6 +700,7 @@ impl CrtcMatrix {
             // grade replaces it, and no grade makes it the identity.
             matrix: (value != 0).then_some([f32::NAN; 9]),
             blob: None,
+            refused: false,
         })
     }
 
@@ -736,6 +758,17 @@ impl CrtcMatrix {
 }
 
 const IDENTITY: [f32; 9] = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
+
+/// The grade's matrix with the software dimming in it. Scaling the matrix
+/// scales each channel's value, as the dimming does in a gamma LUT. Without
+/// dimming the grade stays as it is, so no grade still asks for no matrix.
+fn dimmed_matrix(grade: Option<[f32; 9]>, level: f64) -> Option<[f32; 9]> {
+    let level = level.clamp(0.0, 1.0) as f32;
+    if level >= 1.0 {
+        return grade;
+    }
+    Some(grade.unwrap_or(IDENTITY).map(|value| value * level))
+}
 
 /// What a CRTC holding `current` should hold for `wanted`: nothing stays
 /// nothing, and once it holds a matrix no grade is the identity.
@@ -1143,6 +1176,45 @@ mod tests {
         assert_eq!(held_matrix(Some(IDENTITY), None), Some(IDENTITY));
         // A matrix left by an earlier Denial.
         assert_eq!(held_matrix(Some([f32::NAN; 9]), None), Some(IDENTITY));
+    }
+
+    #[test]
+    fn dimming_scales_the_grade_matrix() {
+        let warm = [1.0, 0.1, 0.0, 0.0, 0.9, 0.0, 0.0, 0.0, 0.8];
+        assert_eq!(dimmed_matrix(None, 1.0), None, "no grade, no dimming");
+        assert_eq!(dimmed_matrix(Some(warm), 1.0), Some(warm));
+        assert_eq!(
+            dimmed_matrix(None, 0.5),
+            Some([0.5, 0.0, 0.0, 0.0, 0.5, 0.0, 0.0, 0.0, 0.5])
+        );
+        assert_eq!(
+            dimmed_matrix(Some(warm), 0.5),
+            Some([0.5, 0.05, 0.0, 0.0, 0.45, 0.0, 0.0, 0.0, 0.4])
+        );
+    }
+
+    #[test]
+    fn a_crtc_matrix_without_a_gamma_lut_can_dim_until_refused() {
+        let output = OutputId(7);
+        let mut controller = GammaController::default();
+        assert!(!controller.software_state(output, false).supported);
+        controller.matrices.insert(
+            output,
+            CrtcMatrix {
+                crtc: from_u32(1).expect("nonzero CRTC handle"),
+                property: from_u32(2).expect("nonzero property handle"),
+                matrix: None,
+                blob: None,
+                refused: false,
+            },
+        );
+        assert!(controller.software_state(output, false).supported);
+        controller
+            .matrices
+            .get_mut(&output)
+            .expect("matrix")
+            .refused = true;
+        assert!(!controller.software_state(output, false).supported);
     }
 
     #[test]
