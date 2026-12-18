@@ -110,6 +110,7 @@ struct PaSinkInputInfoPrefix {
     driver: *const c_char,
     mute: c_int,
     proplist: *mut PaProplist,
+    corked: c_int,
 }
 
 #[repr(C)]
@@ -875,6 +876,7 @@ unsafe extern "C" fn on_sink_input_list(
             device: info.sink,
             level_percent: ((f64::from(average) / 65_536.0).clamp(0.0, 1.0) * 100.0).round() as u8,
             muted: info.mute != 0,
+            active: info.corked == 0,
         });
     }
     let done = state.done;
@@ -1643,6 +1645,7 @@ unsafe extern "C" fn on_source_output_list(
                     * 100.0)
                     .round() as u8,
                 muted: info.mute != 0,
+                active: info.corked == 0,
             }
         });
     }
@@ -1687,6 +1690,39 @@ fn query_source_outputs(
         return None;
     }
     take_streams(api, connection, &query)
+}
+
+/// What plays to the user or records from them now. `playing` are the
+/// output streams when they were just read.
+fn read_audio_activity(
+    api: &PulseApi,
+    connection: &PulseConnection,
+    playing: Option<Vec<AudioStreamState>>,
+) -> Option<AudioActivity> {
+    let playing = match playing {
+        Some(playing) => playing,
+        None => query_sink_inputs(api, connection)?,
+    };
+    let (microphones, _) = query_sources(api, connection, None)?;
+    let recording = query_source_outputs(api, connection)?;
+    Some(audio_activity(playing, recording, &microphones))
+}
+
+/// Of every output and input stream, those the user hears or that record
+/// from `microphones`: not paused, not muted, and playing above silence.
+fn audio_activity(
+    mut playing: Vec<AudioStreamState>,
+    mut recording: Vec<AudioStreamState>,
+    microphones: &[AudioDeviceState],
+) -> AudioActivity {
+    playing.retain(|stream| stream.active && !stream.muted && stream.level_percent > 0);
+    // A screen recorder or a visualizer listens to an output, not to the user.
+    recording.retain(|stream| {
+        stream.active
+            && !stream.muted
+            && microphones.iter().any(|device| device.id == stream.device)
+    });
+    AudioActivity { playing, recording }
 }
 
 fn read_pulse_inputs(api: &PulseApi, connection: &PulseConnection) -> Option<AudioInputState> {
@@ -1799,6 +1835,8 @@ pub(super) fn run_audio_worker(
     let mut failure_latched = false;
     // Nobody hears about microphones before someone asked for them.
     let mut inputs_watched = false;
+    let mut activity_watched = false;
+    let mut activity = AudioActivity::default();
     'worker: while let Ok(first) = commands.recv() {
         let mut level = None;
         let mut delta = 0.0;
@@ -1811,6 +1849,7 @@ pub(super) fn run_audio_worker(
         let mut devices_requested = false;
         let mut selected_device = None;
         let mut inputs_requested = false;
+        let mut activity_requested = false;
         let mut changes = Vec::new();
 
         let mut absorb = |command: AudioCommand| -> bool {
@@ -1850,7 +1889,10 @@ pub(super) fn run_audio_worker(
                     state_requested = true;
                     request_serial = 0;
                 }
-                AudioCommand::RequestStreams => streams_requested = true,
+                AudioCommand::RequestStreams => {
+                    streams_requested = true;
+                    activity_requested |= activity_watched;
+                }
                 AudioCommand::SetStreamLevel { stream_id, level } => {
                     stream_levels.insert(stream_id, level.clamp(0.0, 1.0));
                     streams_requested = true;
@@ -1866,7 +1908,14 @@ pub(super) fn run_audio_worker(
                     inputs_watched = true;
                     inputs_requested = true;
                 }
-                AudioCommand::InputsChanged => inputs_requested |= inputs_watched,
+                AudioCommand::InputsChanged => {
+                    inputs_requested |= inputs_watched;
+                    activity_requested |= activity_watched;
+                }
+                AudioCommand::WatchActivity => {
+                    activity_watched = true;
+                    activity_requested = true;
+                }
                 AudioCommand::Change(change) => {
                     match &change {
                         AudioChange::Mute {
@@ -1903,7 +1952,12 @@ pub(super) fn run_audio_worker(
                 break 'worker;
             }
         }
-        if !(state_requested || streams_requested || devices_requested || inputs_requested) {
+        if !(state_requested
+            || streams_requested
+            || devices_requested
+            || inputs_requested
+            || activity_requested)
+        {
             continue;
         }
         let Some(api) = &api else { continue };
@@ -1962,11 +2016,26 @@ pub(super) fn run_audio_worker(
                 operation_failed = true;
             }
         }
+        let mut playing = None;
         if !operation_failed && streams_requested {
             if let Some(streams) = query_sink_inputs(api, active) {
+                if activity_requested {
+                    playing = Some(streams.clone());
+                }
                 events.try_send(SystemControlEvent::AudioStreams(streams));
             } else {
                 operation_failed = true;
+            }
+        }
+        if !operation_failed && activity_requested {
+            match read_audio_activity(api, active, playing) {
+                Some(now) => {
+                    if now != activity {
+                        activity = now;
+                        events.try_send(SystemControlEvent::AudioActivity(activity.clone()));
+                    }
+                }
+                None => operation_failed = true,
             }
         }
         if !operation_failed && devices_requested {
@@ -1987,6 +2056,11 @@ pub(super) fn run_audio_worker(
             if !std::mem::replace(&mut failure_latched, true) {
                 warn!("native PulseAudio operation failed; reconnecting");
             }
+            // Without the audio service nothing is heard.
+            if activity.holds_sleep() {
+                activity = AudioActivity::default();
+                events.try_send(SystemControlEvent::AudioActivity(activity.clone()));
+            }
             if let Some(mut active) = connection.take() {
                 active.close();
             }
@@ -2005,6 +2079,53 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn only_streams_the_user_hears_or_that_record_them_hold_sleep() {
+        let playing = vec![
+            test_stream(1, "music", Vec::new()),
+            AudioStreamState {
+                active: false,
+                ..test_stream(2, "paused", Vec::new())
+            },
+            AudioStreamState {
+                muted: true,
+                ..test_stream(3, "muted", Vec::new())
+            },
+            AudioStreamState {
+                level_percent: 0,
+                ..test_stream(4, "silent", Vec::new())
+            },
+        ];
+        let recording = vec![
+            AudioStreamState {
+                device: 7,
+                ..test_stream(5, "recorder", Vec::new())
+            },
+            AudioStreamState {
+                device: 8,
+                ..test_stream(6, "visualizer", Vec::new())
+            },
+        ];
+        let microphone = AudioDeviceState {
+            id: 7,
+            name: "mic".to_owned(),
+            description: "Microphone".to_owned(),
+            active: true,
+            available: true,
+        };
+        let activity = audio_activity(playing, recording, &[microphone]);
+        let apps = |streams: &[AudioStreamState]| {
+            streams
+                .iter()
+                .map(|stream| stream.app_id.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(apps(&activity.playing), ["music"]);
+        assert_eq!(apps(&activity.recording), ["recorder"]);
+        assert!(activity.holds_sleep());
+        assert!(!AudioActivity::default().holds_sleep());
+    }
+
     fn test_stream(id: u32, app_id: &str, processes: Vec<i32>) -> AudioStreamState {
         AudioStreamState {
             id,
@@ -2014,6 +2135,7 @@ mod tests {
             device: 1,
             level_percent: 100,
             muted: false,
+            active: true,
         }
     }
 

@@ -307,12 +307,27 @@ class _DesktopInputLayoutPublisherState
     // Hover panels must not take pointer ownership of the whole scene. Changing
     // ownership while leaving a hot edge can synthesize another edge enter and
     // make the launcher repeatedly open and close over client windows.
-    if (!interactions.capturesFullScene) {
-      for (final popup in popupSurfaces) {
-        shellRegions = _subtractFromAll(shellRegions, popup.geometry!);
+    void addChildRegion(Rect region) {
+      final clipped = region.intersect(canvas);
+      if (clipped.isEmpty) {
+        return;
       }
+      if (phoneRect == null) {
+        shellRegions.add(clipped);
+      } else {
+        shellRegions.addAll(_subtractFromAll(<Rect>[clipped], phoneRect));
+      }
+    }
+
+    if (!interactions.capturesFullScene) {
       for (final surface in backgroundLayerSurfaces) {
         subtractSurfaceTree(surface);
+      }
+      // Bars and the desktop are drawn above background layers and below
+      // every window and popup: what covers them takes their presses.
+      interactions.childRegionsBelowWindows.forEach(addChildRegion);
+      for (final popup in popupSurfaces) {
+        shellRegions = _subtractFromAll(shellRegions, popup.geometry!);
       }
       for (final placement in placements) {
         final visualContentRect = placement.contentRect;
@@ -383,17 +398,7 @@ class _DesktopInputLayoutPublisherState
       }
       shellRegions.addAll(frameRegions);
     }
-    for (final region in interactions.childRegions) {
-      final clipped = region.intersect(canvas);
-      if (clipped.isEmpty) {
-        continue;
-      }
-      if (phoneRect == null) {
-        shellRegions.add(clipped);
-      } else {
-        shellRegions.addAll(_subtractFromAll(<Rect>[clipped], phoneRect));
-      }
-    }
+    interactions.childRegionsAboveWindows.forEach(addChildRegion);
     if (!interactions.capturesFullScene) {
       // Top and overlay layer surfaces are painted above Flutter's normal
       // desktop controls, so they also outrank child shell hit regions.

@@ -31,17 +31,21 @@ enum ConnectionSettingsPage {
   bluetooth,
   mobile;
 
-  void open(WidgetRef ref) {
-    final state = ref.read(referenceShellProvider);
-    if (state.lockLayerVisible) return;
-    final shell = ref.read(referenceShellProvider.notifier);
-    shell.closeQuickSettings();
-    for (final window in state.allOpenAppWindows) {
-      if (isDenialSettingsApplicationId(window.appId)) {
-        shell.focusWindow(window);
-        break;
-      }
+  void open(WidgetRef ref) => openDenialSettingsPage(ref, name);
+}
+
+/// Opens Settings on [page] from the shade: the shade closes and a running
+/// Settings window comes forward. Nothing opens under the lock screen.
+void openDenialSettingsPage(WidgetRef ref, String page) {
+  final state = ref.read(referenceShellProvider);
+  if (state.lockLayerVisible) return;
+  final shell = ref.read(referenceShellProvider.notifier);
+  shell.closeQuickSettings();
+  for (final window in state.allOpenAppWindows) {
+    if (isDenialSettingsApplicationId(window.appId)) {
+      shell.focusWindow(window);
+      break;
     }
-    launchDenialSettings(ref, page: name);
   }
+  launchDenialSettings(ref, page: page);
 }

@@ -276,9 +276,12 @@ class _Ripple {
 
 /// Paints [liquid] as the home pill, centred in a box the pill's size.
 class LiquidPill extends StatelessWidget {
-  const LiquidPill({super.key, required this.liquid});
+  const LiquidPill({super.key, required this.liquid, this.body});
 
   final PillLiquid liquid;
+
+  /// The pill's colour at rest; the theme's gesture pill colour when null.
+  final Color? body;
 
   @override
   Widget build(BuildContext context) {
@@ -289,7 +292,7 @@ class LiquidPill extends StatelessWidget {
       child: CustomPaint(
         painter: _LiquidPillPainter(
           liquid,
-          body: context.shellColors.gesturePill,
+          body: body ?? context.shellColors.gesturePill,
           accent: theme.accent,
         ),
       ),

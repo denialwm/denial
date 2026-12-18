@@ -1157,3 +1157,30 @@ fn a_suspend_inhibitor_lets_the_screen_go_dark_but_holds_sleep() {
             .suspend
     );
 }
+
+#[test]
+fn an_inhibition_that_lapses_is_looked_at_again_when_it_does() {
+    let started = Instant::now();
+    let mut policy = IdlePolicy::default();
+    policy.configure(
+        configuration(
+            Some(Duration::from_secs(5)),
+            Some(Duration::from_secs(10)),
+            None,
+        ),
+        started,
+    );
+    assert!(
+        policy
+            .evaluate(started + Duration::from_secs(1), true, [(output(1), true)])
+            .power_requests
+            .is_empty()
+    );
+    // A held policy has no deadline of its own: the lapse is the only one.
+    assert_eq!(policy.next_deadline(), None);
+    let lapse = started + Duration::from_secs(3);
+    policy.inhibition_lapses_at(Some(lapse));
+    assert_eq!(policy.next_deadline(), Some(lapse));
+    policy.inhibition_lapses_at(None);
+    assert_eq!(policy.next_deadline(), None);
+}

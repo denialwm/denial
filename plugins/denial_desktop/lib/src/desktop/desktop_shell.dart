@@ -4,6 +4,8 @@ import 'package:denial_desktop/src/state/reference_shell_controller.dart';
 import 'package:denial_flutter_sdk/actions.dart';
 import 'package:denial_flutter_sdk/applications.dart';
 import 'package:denial_flutter_sdk/environment.dart';
+import 'package:denial_flutter_sdk/input.dart'
+    show shellClientPointerPressesProvider;
 import 'package:denial_flutter_sdk/models.dart';
 import 'package:denial_flutter_sdk/motion.dart';
 import 'package:denial_flutter_sdk/platform.dart';
@@ -34,7 +36,6 @@ import 'desktop_scene.dart';
 import 'desktop_scene_selection.dart';
 import 'desktop_window_coordinator.dart';
 import 'desktop_workspace.dart';
-import 'system_tray_module.dart';
 import '../state/phone_desk.dart';
 
 class DesktopShell extends ConsumerStatefulWidget {
@@ -265,7 +266,7 @@ class _DesktopShellState extends ConsumerState<DesktopShell> {
         // The tablet lock screen editor belongs to the mobile shell.
         break;
       case DenialShellAction.clientPointerPressed:
-        dismissOpenSystemTrayMenu(ref);
+        ref.read(shellClientPointerPressesProvider.notifier).notePress();
       case DenialShellAction.wallpaper:
         unawaited(_showWallpaperSelector());
       case DenialShellAction.openSettings:

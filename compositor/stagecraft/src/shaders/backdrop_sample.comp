@@ -1,0 +1,95 @@
+#version 450
+precision highp float;
+precision highp int;
+// Backdrop sampling for the shell: one workgroup per cell of a request's
+// grid averages the texels under the cell (decoded to linear light, weighted
+// by their alpha) from a frost or from the target, and writes the cell's
+// mean colour and how much of it the backdrop covers. Runs after a frame's
+// draws, on frames a request is due.
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D frost;
+layout(set = 0, binding = 1, std430) writeonly buffer Cells { vec4 cells[]; };
+
+layout(push_constant) uniform SamplePass {
+  // Texel coordinates of the request's corner at cell (0, 0).
+  vec2 origin;
+  // Texels from one column of cells to the next, and one row to the
+  // next. Either may run along either axis: the output may be rotated.
+  vec2 column;
+  vec2 row;
+  // Columns and rows of the grid.
+  uvec2 grid;
+  // Texels the source holds (a frost plan fills the tile's top-left part).
+  uvec2 size;
+  // Index of the request's first cell in `cells`.
+  uint first;
+  uint _pad;
+}
+pass;
+
+shared vec4 sums[64];
+
+vec3 decode(vec3 encoded) {
+  const vec3 low = encoded / 12.92;
+  const vec3 high = pow((encoded + 0.055) / 1.055, vec3(2.4));
+  return mix(high, low, lessThanEqual(encoded, vec3(0.04045)));
+}
+
+void main() {
+  const uint cell = gl_WorkGroupID.x;
+  const uint lane = gl_LocalInvocationIndex;
+  const vec2 at = vec2(float(cell % pass.grid.x), float(cell / pass.grid.x));
+  const vec2 a = pass.origin + at.x * pass.column + at.y * pass.row;
+  const vec2 b = a + pass.column + pass.row;
+  const vec2 lo = min(a, b);
+  const vec2 hi = max(a, b);
+  const vec2 bounds = vec2(pass.size);
+  const vec2 inner_lo = clamp(lo, vec2(0.0), bounds);
+  const vec2 inner_hi = clamp(hi, vec2(0.0), bounds);
+  const vec2 inner = max(inner_hi - inner_lo, vec2(0.0));
+  const vec2 whole = max(hi - lo, vec2(1e-6));
+  const float coverage = (inner.x * inner.y) / (whole.x * whole.y);
+
+  // Texels whose centres lie inside the cell; a cell narrower than a texel
+  // takes the texel under its centre.
+  ivec2 t0 = ivec2(ceil(inner_lo - 0.5));
+  ivec2 t1 = ivec2(ceil(inner_hi - 0.5));
+  const ivec2 centre = clamp(ivec2(floor((inner_lo + inner_hi) * 0.5)), ivec2(0),
+                             ivec2(pass.size) - 1);
+  if (t1.x <= t0.x) {
+    t0.x = centre.x;
+    t1.x = centre.x + 1;
+  }
+  if (t1.y <= t0.y) {
+    t0.y = centre.y;
+    t1.y = centre.y + 1;
+  }
+  const ivec2 n = t1 - t0;
+  const uint count = coverage > 0.0 ? uint(n.x * n.y) : 0u;
+
+  // Premultiplied linear colour and alpha: a texel with nothing in it
+  // counts for no colour and lowers the coverage.
+  vec4 sum = vec4(0.0);
+  for (uint i = lane; i < count; i += 64u) {
+    const ivec2 texel = t0 + ivec2(int(i % uint(n.x)), int(i / uint(n.x)));
+    const vec4 value = texelFetch(frost, texel, 0);
+    const vec3 straight = value.a > 0.0 ? value.rgb / value.a : vec3(0.0);
+    sum += vec4(decode(clamp(straight, 0.0, 1.0)) * value.a, value.a);
+  }
+  sums[lane] = sum;
+  barrier();
+  for (uint stride = 32u; stride > 0u; stride >>= 1u) {
+    if (lane < stride) {
+      sums[lane] += sums[lane + stride];
+    }
+    barrier();
+  }
+  if (lane == 0u) {
+    const vec4 total = sums[0];
+    const vec3 mean = total.a > 0.0 ? total.rgb / total.a : vec3(0.0);
+    const float alpha = count > 0u ? total.a / float(count) : 0.0;
+    cells[pass.first + cell] = vec4(mean, coverage * alpha);
+  }
+}

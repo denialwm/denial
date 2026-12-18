@@ -30,6 +30,8 @@ Flutter channels are outside this inventory.
 | `denial/ui_development/control` | Dart → native | bounded versioned packet | Query or change the Flutter workspace/runtime and request development or recovery actions |
 | `denial/ui_development/state` | Native → Dart | bounded versioned packet | Active/desired runtime, capabilities, operation progress, VM-service URI, errors, and source diagnostics |
 | `denial/system_command` | Dart → native | bounded length-prefixed packet | Launch application, toggle OSK, take screenshot, or log out |
+| `denial/backdrop_sample` | Dart → native | version 1, count, then 32 bytes per request (little-endian): `uint32` id, `int64` view id, left, top, right, bottom in physical pixels (`float32`), columns and rows (1 to 8), `uint16` interval ms; at most 16; an empty list stops sampling | What the shell's `BackdropSampler`s want sampled behind them (`STAGECRAFT.md`, "Backdrop samples") |
+| `denial/backdrop_sample_state` | Native → Dart | version 1, count, then per sample `uint32` id, columns, rows, and per cell linear red, green, blue and coverage (`float32`) | The samples Stagecraft took, the newest per request |
 | `denial/window_close_complete` | Dart → native | little-endian nonzero `uint64` window ID | Release native texture leases after Flutter's close animation |
 
 Structured messages are limited to 1 MiB, 4,096 windows, 8,192 input regions,

@@ -20,8 +20,19 @@ final class SettingsDocumentProjection {
     _revision = revision;
   }
 
-  String encode(Map<String, Object?> settings) =>
-      '${const JsonEncoder.withIndent('  ').convert(_merge(_document, settings))}\n';
+  /// The remembered document with [settings] over it. [shellDefaults], the
+  /// shell's own defaults, go with it: deniald layers the user's settings
+  /// over them and keeps only what differs.
+  String encode(
+    Map<String, Object?> settings, {
+    Map<String, Object?>? shellDefaults,
+  }) {
+    final document = {
+      ..._merge(_document, settings),
+      'shellDefaults': ?shellDefaults,
+    };
+    return '${const JsonEncoder.withIndent('  ').convert(document)}\n';
+  }
 
   static Map<String, Object?> _merge(
     Map<String, Object?> document,

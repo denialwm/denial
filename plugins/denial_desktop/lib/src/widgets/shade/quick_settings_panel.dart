@@ -47,6 +47,7 @@ import 'package:denial_flutter_sdk/effects.dart';
 
 import '../liquid/water_reveal.dart';
 import '../mobile_ui_metrics.dart';
+import 'display_detail_surface.dart';
 import 'flashlight_detail_surface.dart';
 import 'liquid_range_bar.dart';
 import 'quick_settings_media_tile.dart';
@@ -1675,9 +1676,9 @@ class _BrightnessRangeBar extends ConsumerWidget {
     if (!active) {
       return const SizedBox.shrink();
     }
+    final part = ShellPart.of(context);
     final output = ref.watch(
-      sceneDisplayLayoutProvider(ShellPart.of(context))
-          .select((layout) => layout?.mainOutput),
+      sceneDisplayLayoutProvider(part).select((layout) => layout?.mainOutput),
     );
     final brightness = ref.watch(
       displayBrightnessProvider.select(
@@ -1686,6 +1687,17 @@ class _BrightnessRangeBar extends ConsumerWidget {
     );
     final controller = ref.read(displayBrightnessProvider.notifier);
     return LiquidRangeBar(
+      onLongPress: () {
+        ref.read(hapticsServiceProvider).heavyClick();
+        ref
+            .read(shellPopupControllerProvider.notifier)
+            .show(
+              keyName: 'display-details',
+              debugLabel: 'Display details',
+              builder: (_, handle) =>
+                  DisplayDetailSurface(part: part, onClose: handle.close),
+            );
+      },
       iconScale: ShadeReferenceGeometry.tileIconScaleOf(context),
       icon: Icons.brightness_6_rounded,
       value: brightness,

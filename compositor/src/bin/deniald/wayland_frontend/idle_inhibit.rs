@@ -1,6 +1,7 @@
 //! `zwp_idle_inhibit_manager_v1` integration for visible client surfaces.
 
 use std::collections::HashMap;
+use std::time::Instant;
 
 use smithay::reexports::wayland_server::Resource;
 use smithay::reexports::wayland_server::backend::ObjectId;
@@ -95,9 +96,20 @@ impl WaylandFrontend {
     }
 
     /// Whether a mapped, visible client surface, or an app through D-Bus,
-    /// currently asks Denial to keep the displays awake. Hidden/minimized
-    /// videos do not inhibit DPMS; D-Bus inhibitors name no window.
+    /// currently asks Denial to keep the displays awake, or a full-screen
+    /// window in focus shows something that moves. Hidden/minimized videos
+    /// do not inhibit DPMS; D-Bus inhibitors name no window.
     pub(crate) fn idle_inhibited(&mut self) -> bool {
+        let inhibited =
+            self.requested_idle_inhibition() || self.shown_motion(Instant::now()).is_some();
+        if std::mem::replace(&mut self.idle_notified, inhibited) != inhibited {
+            // Idle clients see the same inhibition as Denial's own display power.
+            self.idle_notifier.set_is_inhibited(inhibited);
+        }
+        inhibited
+    }
+
+    fn requested_idle_inhibition(&mut self) -> bool {
         if !self.idle_inhibition_dirty {
             return self.idle_inhibition_cached;
         }
@@ -115,9 +127,71 @@ impl WaylandFrontend {
             });
         self.idle_inhibition_cached = inhibited;
         self.idle_inhibition_dirty = false;
-        // Idle clients see the same inhibition as Denial's own display power.
-        self.idle_notifier.set_is_inhibited(inhibited);
         inhibited
+    }
+
+    /// The focused full-screen window, shown and not minimized, while what
+    /// it shows moves: a video or a game that asked for nothing. Its root
+    /// surface, and until when it holds without another frame.
+    pub(crate) fn shown_motion(&self, now: Instant) -> Option<(WlSurface, Instant)> {
+        let (root, until) = self.fullscreen_motion(now)?;
+        (!self.surface_is_minimized(&root.id())
+            && self
+                .surface_id(root)
+                .is_some_and(|window_id| self.window_expects_sample(window_id)))
+        .then(|| (root.clone(), until))
+    }
+
+    /// Every idle inhibitor: each surface that asks, by its window and
+    /// process, and the apps that asked through D-Bus.
+    pub(super) fn idle_inhibitor_report(&self) -> Vec<super::window_report::IdleInhibitorReport> {
+        let mut report = self
+            .idle_inhibitors
+            .surfaces
+            .values()
+            .filter(|entry| entry.count > 0 && entry.surface.is_alive())
+            .map(|entry| {
+                let root = self.owning_toplevel_surface(&entry.surface);
+                let window = root.as_ref().and_then(|root| self.surface_id(root));
+                let active = root.as_ref().is_some_and(|root| {
+                    !self.surface_is_minimized(&root.id())
+                        && window.is_some_and(|id| self.window_expects_sample(id))
+                });
+                let pid = entry
+                    .surface
+                    .client()
+                    .and_then(|client| client.get_credentials(&self.display_handle).ok())
+                    .map(|credentials| credentials.pid);
+                super::window_report::IdleInhibitorReport {
+                    why: "wayland",
+                    pid,
+                    window: window.map(|id| id.to_string()),
+                    active,
+                }
+            })
+            .collect::<Vec<_>>();
+        if let Some((root, _)) = self.shown_motion(Instant::now()) {
+            report.push(super::window_report::IdleInhibitorReport {
+                why: "motion",
+                pid: root
+                    .client()
+                    .and_then(|client| client.get_credentials(&self.display_handle).ok())
+                    .map(|credentials| credentials.pid),
+                window: self.surface_id(&root).map(|id| id.to_string()),
+                active: true,
+            });
+        }
+        if self.portal_idle_inhibit {
+            // The portal names no window, and holds idling off for whoever
+            // asked through it.
+            report.push(super::window_report::IdleInhibitorReport {
+                why: "dbus",
+                pid: None,
+                window: None,
+                active: true,
+            });
+        }
+        report
     }
 
     /// Hold idling off for an app that asked through D-Bus, or stop.
@@ -132,6 +206,9 @@ impl WaylandFrontend {
     pub(crate) fn phone_idle_inhibited(&mut self) -> bool {
         self.idle_inhibitors.prune();
         self.portal_idle_inhibit
+            || self
+                .shown_motion(Instant::now())
+                .is_some_and(|(root, _)| self.root_on_phone(&root.id()))
             || self.idle_inhibitors.surfaces.values().any(|entry| {
                 let Some(root) = self.owning_toplevel_surface(&entry.surface) else {
                     return false;

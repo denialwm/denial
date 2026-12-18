@@ -386,6 +386,12 @@ impl Session<'_, '_> {
             ..
         } = self;
         let deadline = *deadline;
+        // Flutter keeps drawing while the frames drain, so a gesture it
+        // animates must see its end: without the finger's release a held
+        // slider animates forever and the drain never finishes.
+        if events.flutter_input.has_pending() {
+            flutter.process_input_batch(&mut events.flutter_input)?;
+        }
         submit_ready_frames(
             flutter,
             scheduler,
@@ -541,6 +547,7 @@ impl Session<'_, '_> {
                 continue;
             }
             self.synchronize_software_dimming()?;
+            self.synchronize_backdrop_samples()?;
             self.events.frontend_mut().reap_capture_source_reads();
             let iteration_now = next_iteration_now.take().unwrap_or_else(Instant::now);
             if self.events.dpms_topology.service_deadline(iteration_now) {
@@ -1104,7 +1111,9 @@ pub(super) fn run_flutter_event_loop(
                 .ok_or("Flutter session duration exceeds the monotonic clock range")
         })
         .transpose()?;
-    let system_controls = Some(SystemControls::new()?);
+    let system_controls = SystemControls::new()?;
+    system_controls.watch_audio_activity();
+    let system_controls = Some(system_controls);
     let notification_server = services::start_notification_server(event_loop)?;
     // The startup boundary owns the runtime; it stays alive for the whole
     // loop. A replacement that cannot start, nor restart the old shell,
@@ -1117,6 +1126,7 @@ pub(super) fn run_flutter_event_loop(
     let clipboard = initial_runtime.clipboard();
     let native_escape_shortcut = wayland.shortcuts.engine();
     let settings_path = wayland.settings.path().to_path_buf();
+    let defaults_paths = wayland.settings.defaults_watch_paths();
     let initial_theme_snapshot = portal_ipc.as_ref().map(|publisher| publisher.snapshot());
     let initial_settings_document_revision = output_control.settings_document_revision();
     let mut events = RuntimeState {
@@ -1145,6 +1155,12 @@ pub(super) fn run_flutter_event_loop(
     synchronize_fingerprint_unlock(&events);
     if let Err(error) = settings_watch::install(&event_loop.handle(), &settings_path) {
         warn!(%error, path = %settings_path.display(), "could not watch Denial settings for external edits");
+    }
+    // System defaults reload live too, in the directories that exist now.
+    for path in &defaults_paths {
+        if let Err(error) = settings_watch::install(&event_loop.handle(), path) {
+            warn!(%error, path = %path.display(), "could not watch the system settings defaults");
+        }
     }
     if let Err(error) = crate::charge_hold::watch(&event_loop.handle()) {
         warn!(%error, "could not watch the power supplies for bypass charging");

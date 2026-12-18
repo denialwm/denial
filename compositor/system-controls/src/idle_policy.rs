@@ -624,6 +624,9 @@ pub struct IdlePolicy {
     manually_blanked: bool,
     /// When the dark screen locks, while `lock_after_screen_off` counts.
     screen_off_lock_at: Option<Instant>,
+    /// When an inhibition that lasts only while something keeps happening
+    /// ends unless it happens again: idling is looked at again then.
+    inhibition_lapses_at: Option<Instant>,
     phone: Option<PhoneScreen>,
 }
 
@@ -643,6 +646,7 @@ impl Default for IdlePolicy {
             blanked_outputs: BTreeSet::new(),
             manually_blanked: false,
             screen_off_lock_at: None,
+            inhibition_lapses_at: None,
             phone: None,
         }
     }
@@ -853,6 +857,12 @@ impl IdlePolicy {
 
     /// Hold automatic sleep off, or let it come again. Sleep that the
     /// inactivity already earned comes at the next evaluation once released.
+    /// An inhibition holds only until `at` unless renewed, as a moving
+    /// full-screen window's does: the policy looks again then.
+    pub fn inhibition_lapses_at(&mut self, at: Option<Instant>) {
+        self.inhibition_lapses_at = at;
+    }
+
     pub fn set_suspend_inhibited(&mut self, inhibited: bool) {
         self.suspend_inhibited = inhibited;
     }
@@ -969,10 +979,10 @@ impl IdlePolicy {
             (Some(idle), Some(phone)) => Some(idle.min(phone)),
             (idle, phone) => idle.or(phone),
         };
-        match (idle, self.screen_off_lock_at) {
-            (Some(idle), Some(lock)) => Some(idle.min(lock)),
-            (idle, lock) => idle.or(lock),
-        }
+        [idle, self.screen_off_lock_at, self.inhibition_lapses_at]
+            .into_iter()
+            .flatten()
+            .min()
     }
 
     fn next_idle_deadline(&self) -> Option<Instant> {

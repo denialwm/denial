@@ -290,6 +290,15 @@ impl FlutterRuntime {
                 }
                 None => warn!("rejected malformed window close completion from Flutter"),
             }
+        } else if message.channel.as_bytes() == crate::backdrop_sample::CHANNEL.to_bytes() {
+            match crate::backdrop_sample::decode_requests(&message.data) {
+                Ok(requests) => {
+                    self.handler.set_backdrop_samples(&requests);
+                    self.backdrop_sampling = !requests.is_empty();
+                    self.pending_backdrop_redraw = self.backdrop_sampling;
+                }
+                Err(error) => warn!(%error, "rejected backdrop sample requests from Flutter"),
+            }
         } else if message.channel.as_bytes() == CURSOR_PRESENTED_CHANNEL.to_bytes() {
             match decode_cursor_presented(&message.data) {
                 Some(epoch) if self.acknowledge_cursor_epoch(epoch)? => {}

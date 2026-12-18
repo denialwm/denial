@@ -2657,6 +2657,208 @@ fn a_frame_copies_earlier_changes_from_the_shown_buffer() {
     );
 }
 
+/// Submitting a repaired frame immediately after a frame with a compute frost
+/// pass (as under render-ahead, without waiting for the first frame's fence)
+/// must order the repair copy after the first frame's post-frost fragment pass
+/// even on drivers with separate hardware compute and fragment subqueues.
+#[test]
+#[ignore = "needs a GPU"]
+fn back_to_back_repair_waits_for_post_frost_fragment_pass() {
+    const RW: u32 = 1024;
+    const RH: u32 = 768;
+    let gbm =
+        GbmDevice::new(DrmDeviceFd::new(smithay::utils::DeviceFd::from(node()))).expect("GBM");
+    let gpu = Gpu::new(node().as_fd()).expect("Stagecraft device");
+    let mut target_buffer = allocate_sized(&gbm, RW, RH);
+    let mut shown_buffer = allocate_sized(&gbm, RW, RH);
+    let mut bg_buffer = allocate_sized(&gbm, RW, RH);
+    let mut fg_buffer = allocate_sized(&gbm, RW, RH);
+    let fill_solid = |buf: &mut GbmBuffer, color: [u8; 4]| {
+        buf.map_mut(0, 0, RW, RH, |mapping| {
+            let stride = mapping.stride() as usize;
+            let bytes = mapping.buffer_mut();
+            for y in 0..RH {
+                for x in 0..RW {
+                    let at = y as usize * stride + x as usize * 4;
+                    bytes[at..at + 4].copy_from_slice(&color);
+                }
+            }
+        })
+        .expect("map buffer");
+    };
+    fill_solid(&mut bg_buffer, [0, 0, 255, 255]);
+    fill_solid(&mut fg_buffer, [0, 255, 0, 255]);
+    let target = gpu
+        .import(&target_buffer.export().unwrap(), Usage::Target, None)
+        .expect("target import");
+    let shown = gpu
+        .import(&shown_buffer.export().unwrap(), Usage::Target, None)
+        .expect("shown import");
+    let bg = gpu
+        .import(&bg_buffer.export().unwrap(), Usage::Sampled, None)
+        .expect("bg import");
+    let fg = gpu
+        .import(&fg_buffer.export().unwrap(), Usage::Sampled, None)
+        .expect("fg import");
+    assert!(target.copyable && shown.copyable, "targets not copyable");
+    let no_look = gpu
+        .look_image(1, &[0.0, 0.0, 0.0, 1.0])
+        .expect("look stand-in");
+
+    let ndc = record::ndc_from_target(RW, RH);
+    let full = [0.0, 0.0, f64::from(RW), f64::from(RH)];
+    let blit = SliceBlit {
+        source: full,
+        destination: full,
+    };
+    let d_bg = record::slice_blit(&blit, bg.size, false, &ndc);
+    let d_fg = record::slice_blit(&blit, fg.size, false, &ndc);
+    let material = record::tests::glass_material(
+        [64.0, 64.0, (RW - 64) as f32, (RH - 64) as f32],
+        [[0.0; 2]; 4],
+    );
+    let mat_draw = record::material(
+        &material,
+        &record::tests::plain_local(),
+        ClipSpan::default(),
+        &record::tests::flip(RH),
+        shown.size,
+    )
+    .expect("supported material")
+    .expect("visible material");
+    let frost = Arc::new(Frost::new(&gpu, mat_draw.plan).expect("frost"));
+
+    // Frame A draws bg (Pass 1), computes frost (Pass 2 on COMPUTE), then
+    // draws glass + multiple fg passes (Pass 3 on FRAGMENT).
+    let mut draws_a = vec![d_bg];
+    let mut steps_a = vec![
+        Step::Draws(Batch {
+            image: Arc::clone(&bg),
+            look: Arc::clone(&no_look),
+            nearest: true,
+            first: 0,
+            count: 1,
+            content: 0,
+            damage_tracked: false,
+            layers: None,
+        }),
+        material_step(0, mat_draw.plan, Some(Arc::clone(&frost)), true, None),
+    ];
+    for _ in 0..8 {
+        let idx = draws_a.len() as u32;
+        draws_a.push(d_fg);
+        steps_a.push(Step::Draws(Batch {
+            image: Arc::clone(&fg),
+            look: Arc::clone(&no_look),
+            nearest: true,
+            first: idx,
+            count: 1,
+            content: 0,
+            damage_tracked: false,
+            layers: None,
+        }));
+    }
+    let draws_b = [d_fg];
+    let steps_b = [Step::Draws(Batch {
+        image: Arc::clone(&fg),
+        look: Arc::clone(&no_look),
+        nearest: true,
+        first: 0,
+        count: 1,
+        content: 0,
+        damage_tracked: false,
+        layers: None,
+    })];
+    let own = [0, 0, 16, 16];
+    let mut rects = Vec::new();
+    record::rect_subtract(
+        [0.0, 0.0, RW as f32, RH as f32],
+        own.map(|v| v as f32),
+        &mut rects,
+    );
+    let repair_rects: Vec<[i32; 4]> = rects.iter().map(|r| r.map(|v| v as i32)).collect();
+
+    let mut frame_a = Frame::new(&gpu).expect("frame a");
+    let mut frame_b = Frame::new(&gpu).expect("frame b");
+    let mut serial = 0u64;
+    for iter in 0..16 {
+        // Seed both targets with distinct stale red so any premature copy shows up.
+        fill_solid(&mut shown_buffer, [255, 0, 0, 255]);
+        fill_solid(&mut target_buffer, [255, 0, 0, 255]);
+        serial += 1;
+        let done_a = frame_a
+            .submit(
+                serial,
+                &shown,
+                &draws_a,
+                &[mat_draw.glass],
+                &[],
+                &[],
+                &[],
+                &steps_a,
+                &[],
+                WHOLE,
+                0,
+                None,
+                None,
+                None,
+            )
+            .expect("submit frame a");
+        // Immediately submit frame b without waiting on frame a.
+        serial += 1;
+        let done_b = frame_b
+            .submit(
+                serial,
+                &target,
+                &draws_b,
+                &[],
+                &[],
+                &[],
+                &[],
+                &steps_b,
+                &[],
+                own,
+                0,
+                None,
+                Some(device::Repair {
+                    source: &shown,
+                    rects: &repair_rects,
+                }),
+                None,
+            )
+            .expect("submit frame b");
+        if let Some(fd) = done_a {
+            assert!(wait_fd(fd.as_fd(), 5000), "frame a did not complete");
+        }
+        if let Some(fd) = done_b {
+            assert!(wait_fd(fd.as_fd(), 5000), "frame b did not complete");
+        }
+        assert!(frame_a.idle() && frame_b.idle());
+
+        let mut mismatch = None;
+        target_buffer
+            .map(0, 0, RW, RH, |mapping| {
+                let stride = mapping.stride() as usize;
+                let bytes = mapping.buffer();
+                for y in 0..RH {
+                    for x in 0..RW {
+                        let at = y as usize * stride + x as usize * 4;
+                        let px: [u8; 4] = bytes[at..at + 4].try_into().unwrap();
+                        if px != [0, 255, 0, 255] {
+                            mismatch = Some((x, y, px));
+                            return;
+                        }
+                    }
+                }
+            })
+            .expect("map target");
+        assert_eq!(
+            mismatch, None,
+            "iteration {iter}: repair raced prior post-frost fragment pass"
+        );
+    }
+}
+
 #[test]
 fn memory_fill_lists_blocks_largest_first_in_mib() {
     let mib = 1 << 20;
@@ -4588,6 +4790,7 @@ fn op_golden_differential_and_timing() {
                     0,
                     None,
                     None,
+                    &[],
                     None,
                 )
                 .expect("Stagecraft submit_with_shapes");
@@ -5463,6 +5666,7 @@ fn bindless_tex_quads_batch_many_textures_bit_exact() {
                 0,
                 None,
                 None,
+                &[],
                 None,
             )
             .expect("submit tex quads");
@@ -5723,6 +5927,7 @@ fn async_upload_queue_shm_and_look_lut_correctness() {
                         0,
                         None,
                         None,
+                        &[],
                         None,
                     )
                     .expect("submit async upload");
@@ -6102,4 +6307,147 @@ fn pipeline_compile_times() {
             );
         }
     }
+}
+
+/// Red on the left half, blue on the right, and a white bar (the surface
+/// that asks) over the middle without glass: the sample reads what lies
+/// below the bar, and the target still shows the bar afterwards.
+#[test]
+#[ignore = "needs a GPU"]
+fn backdrop_sample_redraws_what_lies_below_a_surface() {
+    use super::backdrop_sample::{BackdropSampleRequest, Layer, Sampler};
+
+    let mut rig = rig(2, false);
+    // A colour per quarter: red and blue in the bottom half of the target,
+    // yellow and cyan in its top half. Target pixels count y up from the
+    // bottom, memory rows down from the top: the request and the bar lie in
+    // the bottom half, and a sample that read memory rows as target y would
+    // find yellow and cyan.
+    fill_with(&mut rig.slices[0].0, |x, y| match (x < W / 2, y < H / 2) {
+        (true, true) => [255, 0, 0, 255],
+        (false, true) => [0, 0, 255, 255],
+        (true, false) => [255, 255, 0, 255],
+        (false, false) => [0, 255, 255, 255],
+    });
+    fill_with(&mut rig.slices[1].0, |_, _| [255, 255, 255, 255]);
+    let ndc = record::ndc_from_target(W, H);
+    let bar = [96.0, 16.0, 160.0, 32.0];
+    let whole = [0.0, 0.0, f64::from(W), f64::from(H)];
+    let draws = vec![
+        record::slice_blit(
+            &SliceBlit {
+                source: whole,
+                destination: whole,
+            },
+            rig.slices[0].1.size,
+            false,
+            &ndc,
+        ),
+        record::slice_blit(
+            &SliceBlit {
+                source: bar,
+                destination: bar,
+            },
+            rig.slices[1].1.size,
+            false,
+            &ndc,
+        ),
+    ];
+    let steps: Vec<Step> = (0..2)
+        .map(|index| {
+            Step::Draws(Batch {
+                image: Arc::clone(&rig.slices[index].1),
+                look: Arc::clone(&rig.no_look),
+                nearest: true,
+                first: index as u32,
+                count: 1,
+                content: 0,
+                damage_tracked: false,
+                layers: None,
+            })
+        })
+        .collect();
+    let now = Instant::now();
+    let mut sampler = Sampler::default();
+    sampler.set(
+        &[BackdropSampleRequest {
+            id: 4,
+            view_id: -1,
+            rect: [64.0, 8.0, 192.0, 40.0],
+            columns: 2,
+            rows: 1,
+            interval: Duration::from_millis(200),
+        }],
+        now,
+    );
+    let jobs = sampler.jobs(now, &Matrix3::IDENTITY, (W, H), true, || {
+        vec![
+            Layer::Other {
+                bounds: [0, 0, W as i32, H as i32],
+            },
+            Layer::Shell {
+                bounds: bar.map(|v| v as i32),
+                step: 1,
+                shape: None,
+            },
+        ]
+    });
+    assert_eq!(jobs.len(), 1);
+    let mut frame = Frame::new(&rig.gpu).expect("frame");
+    let done = frame
+        .submit_with_shapes(
+            1,
+            &rig.target,
+            &draws,
+            &[],
+            &[],
+            None,
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            [[0.0; 4]; 2],
+            &[],
+            &steps,
+            &[],
+            &[],
+            WHOLE,
+            0,
+            None,
+            None,
+            &jobs,
+            None,
+        )
+        .expect("submit");
+    if let Some(done) = done {
+        assert!(wait_fd(done.as_fd(), 5000), "submission did not complete");
+    }
+    assert!(frame.idle());
+    sampler.finished(frame.sampled.drain(..), now);
+    let samples = sampler.take();
+    assert_eq!(samples.len(), 1);
+    let [left, right] = samples[0].cells[..] else {
+        panic!("two cells: {:?}", samples[0].cells);
+    };
+    eprintln!("left {left:?} right {right:?}");
+    assert!(
+        left[0] > 0.99 && left[1] < 0.01 && left[2] < 0.01,
+        "left {left:?}"
+    );
+    assert!(
+        right[2] > 0.99 && right[0] < 0.01 && right[1] < 0.01,
+        "right {right:?}"
+    );
+    assert_eq!(left[3], 1.0);
+    assert_eq!(right[3], 1.0);
+    // Memory rows count down from the top: target y 16 to 32 are rows 96
+    // to 112.
+    let pixels = read_target(&rig);
+    let at = |x: u32, y: u32| pixels[(y * W + x) as usize];
+    assert_eq!(at(128, 104)[..3], [255, 255, 255], "the bar is drawn again");
+    assert_eq!(at(70, 100)[..3], [255, 0, 0]);
+    assert_eq!(at(180, 120)[..3], [0, 0, 255]);
+    assert_eq!(at(180, 20)[..3], [0, 255, 255]);
 }

@@ -211,9 +211,11 @@ pub(in super::super) fn synchronize_input_deck(
                 }
                 requested = true;
             }
-            _ if locked
-                || current.active_output.is_none()
-                || state.input_deck.screen_gestures.blocks_input() => {}
+            _ if locked || state.input_deck.screen_gestures.blocks_input() => {}
+            // Keys come from a reserved deck alone. The pointer also comes
+            // from the keyboard's touchpad in desktop mode, on the screen it
+            // moves over.
+            Command::Key { .. } if current.active_output.is_none() => {}
             command => {
                 state.note_user_activity();
                 let frontend = state.frontend();

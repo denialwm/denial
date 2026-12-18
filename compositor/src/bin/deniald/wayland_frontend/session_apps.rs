@@ -62,7 +62,7 @@ impl WaylandFrontend {
         }
     }
 
-    fn window_pid(&self, window: &Window) -> Option<i32> {
+    pub(super) fn window_pid(&self, window: &Window) -> Option<i32> {
         #[cfg(feature = "xwayland")]
         if let Some(surface) = window.x11_surface() {
             return i32::try_from(surface.pid()?).ok();

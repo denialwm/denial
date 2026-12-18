@@ -576,6 +576,10 @@ pub struct FlutterRuntime {
     pending_display_power: Option<idle_policy::DisplayPowerRequest>,
     pending_ambient_display_ready: bool,
     pending_ambient_display_redraw: bool,
+    /// The shell asks for backdrop samples (`backdrop_sample.rs`).
+    backdrop_sampling: bool,
+    /// Its requests changed: a still screen needs a frame to sample them.
+    pending_backdrop_redraw: bool,
     pending_user_verification: VecDeque<Vec<u8>>,
     pending_vm_service_uri: Option<String>,
     generation: u64,

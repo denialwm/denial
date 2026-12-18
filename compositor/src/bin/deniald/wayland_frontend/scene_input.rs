@@ -598,6 +598,18 @@ fn surfaces_seen_in(
     })
 }
 
+impl WaylandFrontend {
+    /// Whether the composer hides every surface of `window`: it then gets
+    /// one frame callback a second.
+    pub(super) fn window_hidden_whole(&self, window: &Window) -> bool {
+        crate::client_visibility::with_views(|views| {
+            surfaces_hidden_in(&views, &self.surfaces, |each| {
+                window.with_surfaces(|surface, _| each(surface));
+            })
+        })
+    }
+}
+
 fn surfaces_hidden_in(
     views: &crate::client_visibility::Views<'_>,
     surfaces_table: &SurfaceTable,

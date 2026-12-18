@@ -115,6 +115,21 @@ changes persist while the declarative source is unchanged. If
 is unset, the default is
 .IR ~/.local/state .
 .TP
+.I $XDG_CONFIG_DIRS/denial/settings.json
+System settings defaults with the same schema, normally
+.IR /etc/xdg/denial/settings.json ;
+the first one found is used. They lie over the shell's and Denial's own
+defaults, and the user's settings document is layered over all of them: it
+holds only the values that differ from them.
+.TP
+.I $XDG_RUNTIME_DIR/denial/settings.json
+The effective settings of the running session, every default included,
+rewritten with each change. Programs that read Denial's settings read them
+here.
+.TP
+.I $XDG_STATE_HOME/denial/shell-settings-defaults.json
+The defaults the shell declared, kept for the start of the next session.
+.TP
 .I $XDG_CONFIG_HOME/denial/settings.json
 Rust-managed per-user settings document. The Settings application submits
 application-environment changes through Denial's native settings bridge;

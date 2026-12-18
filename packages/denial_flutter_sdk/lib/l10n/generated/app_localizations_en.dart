@@ -1364,6 +1364,18 @@ class AppLocalizationsEn extends AppLocalizations {
   String get quickSettingsMoreSettings => 'More settings';
 
   @override
+  String get quickSettingsDisplay => 'Display';
+
+  @override
+  String get quickSettingsColor => 'Color';
+
+  @override
+  String get quickSettingsExtraDim => 'Extra dim';
+
+  @override
+  String get quickSettingsAutomaticBrightness => 'Automatic brightness';
+
+  @override
   String get quickSettingsSavedDevices => 'Saved Bluetooth devices';
 
   @override
@@ -1403,9 +1415,6 @@ class AppLocalizationsEn extends AppLocalizations {
   @override
   String get settingsAboutArchitecture =>
       'Flutter is not an overlay placed on top of another compositor. It is part of the compositor’s foundation.';
-
-  @override
-  String get settingsAboutBelief => 'Origin does not have to dictate purpose.';
 
   @override
   String get settingsAboutCollaboration =>
@@ -3987,6 +3996,21 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get wifiSignInRequired => 'Sign-in required';
+
+  @override
+  String get wifiSignIn => 'Sign in';
+
+  @override
+  String get wifiSignInNotificationTitle => 'Sign in to the network';
+
+  @override
+  String wifiSignInNotificationBody(String network) {
+    return '$network asks you to sign in before it gives internet access.';
+  }
+
+  @override
+  String get wifiSignInNotificationBodyUnnamed =>
+      'This network asks you to sign in before it gives internet access.';
 
   @override
   String get wifiTurnOff => 'Turn Wi-Fi off';

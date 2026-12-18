@@ -8,6 +8,7 @@ export 'src/input/input_layout.dart'
 export 'src/input/shell_interaction_registry.dart'
     show
         ShellCompositorPolicy,
+        ShellInputBelowWindows,
         ShellInputClip,
         ShellInputRegion,
         ShellInputScope,
@@ -17,3 +18,8 @@ export 'src/input/shell_interaction_registry.dart'
         ShellKeyboardPolicy,
         ShellPointerPolicy,
         shellInteractionRegistryProvider;
+export 'src/input/shell_outside_press.dart'
+    show
+        ShellClientPointerPresses,
+        ShellOutsidePressScope,
+        shellClientPointerPressesProvider;

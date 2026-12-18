@@ -241,10 +241,30 @@ struct GameWindow {
     /// The output's refresh period, and the frame period the content names.
     refresh: Duration,
     rate: Option<Duration>,
+    /// What the window shows moves: the spans in a row in which it made
+    /// `MOTION_RATE` frames a second or more, and its last frame.
+    motion_spans: u32,
+    last_frame: Instant,
 }
 
 /// How long the window's surfaces' frames are counted to tell its content.
 const CONTENT_SPAN: Duration = Duration::from_secs(1);
+/// A full-screen window that makes this many frames a second, for
+/// `MOTION_SPANS` spans in a row, shows something that moves: a video or a
+/// game. It keeps the screen on until it stops for `MOTION_GRACE`.
+const MOTION_RATE: f64 = 10.0;
+const MOTION_SPANS: u32 = 3;
+const MOTION_GRACE: Duration = Duration::from_secs(2);
+
+/// The spans in a row in which a window showed motion, after one more in
+/// which it made `frames` in `counted`.
+fn motion_spans(spans: u32, frames: u32, counted: Duration) -> u32 {
+    if f64::from(frames) >= MOTION_RATE * counted.as_secs_f64() {
+        spans.saturating_add(1)
+    } else {
+        0
+    }
+}
 
 impl FrameTimelineManager {
     pub(super) fn new(display: &DisplayHandle) -> Self {
@@ -933,6 +953,28 @@ impl WaylandFrontend {
     }
 
     /// Whether frames of the window `surface` belongs to are a game's.
+    /// The window the CPU floors treat as a game: its key for the CPU hints
+    /// and its root surface.
+    pub(super) fn game_window(&self) -> Option<(u64, &WlSurface)> {
+        self.frame_timeline
+            .game
+            .as_ref()
+            .map(|game| (game.key, &game.surface))
+    }
+
+    /// The focused full-screen window while what it shows moves, and until
+    /// when it holds the screen on without another frame.
+    pub(super) fn fullscreen_motion(&self, now: Instant) -> Option<(&WlSurface, Instant)> {
+        let game = self.frame_timeline.game.as_ref()?;
+        let until = game.last_frame + MOTION_GRACE;
+        (game.motion_spans >= MOTION_SPANS && now < until).then_some((&game.surface, until))
+    }
+
+    /// The root surface of the window with keyboard focus.
+    pub(super) fn focused_root(&self) -> Option<&WlSurface> {
+        self.frame_timeline.focused_root.as_ref()
+    }
+
     pub(super) fn counts_game_frames(&self, surface: &WlSurface) -> bool {
         self.frame_timeline
             .game
@@ -956,7 +998,15 @@ impl WaylandFrontend {
         let now = Instant::now();
         let id = surface.id();
         *game.counts.entry(id.clone()).or_default() += 1;
-        if now.duration_since(game.counted_since) >= CONTENT_SPAN {
+        game.last_frame = now;
+        let counted = now.duration_since(game.counted_since);
+        if counted >= CONTENT_SPAN {
+            let held = game.motion_spans >= MOTION_SPANS;
+            game.motion_spans =
+                motion_spans(game.motion_spans, game.counts.values().sum(), counted);
+            if held != (game.motion_spans >= MOTION_SPANS) {
+                info!(moving = !held, "game: full-screen motion");
+            }
             game.content = game
                 .counts
                 .iter()
@@ -1104,6 +1154,8 @@ impl WaylandFrontend {
             counted_since: Instant::now(),
             refresh,
             rate,
+            motion_spans: 0,
+            last_frame: Instant::now(),
         });
     }
 
@@ -1814,6 +1866,19 @@ fn duration_nanos(value: Duration) -> u64 {
 mod tests {
     use super::*;
     use smithay::reexports::wayland_server::Display;
+
+    #[test]
+    fn motion_is_frames_every_span_in_a_row() {
+        let second = Duration::from_secs(1);
+        // A 24 fps film and a 60 fps game move; a clock ticking once a
+        // second and a terminal do not.
+        assert_eq!(motion_spans(0, 24, second), 1);
+        assert_eq!(motion_spans(2, 60, second), 3);
+        assert_eq!(motion_spans(5, 1, second), 0);
+        // A span counted late is judged by its rate.
+        assert_eq!(motion_spans(1, 15, Duration::from_millis(1_500)), 2);
+        assert_eq!(motion_spans(1, 12, Duration::from_millis(1_500)), 0);
+    }
     use smithay::reexports::wayland_server::backend::ClientData;
     use std::io::{ErrorKind, Read};
     use std::os::unix::net::UnixStream;

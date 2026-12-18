@@ -144,6 +144,8 @@ enum Command {
     Version,
     Status,
     Outputs,
+    /// The session's windows; `true` when `--json` follows the command.
+    Windows(bool),
     Color,
     ColorCorrection(Option<bool>),
     /// Switch an output, or `None` for the state.
@@ -241,6 +243,8 @@ fn parse_command(arguments: Vec<OsString>) -> Result<Command, CliError> {
         ["version"] => Ok(Command::Version),
         ["status"] => Ok(Command::Status),
         ["outputs"] | ["output", "status"] => Ok(Command::Outputs),
+        ["windows"] => Ok(Command::Windows(false)),
+        ["windows", "--json"] => Ok(Command::Windows(true)),
         ["color"] | ["color", "status"] => Ok(Command::Color),
         ["color", "lut"] | ["color", "lut", "status"] => Ok(Command::ColorLut(None)),
         ["color", "lut", "load", _] => Ok(Command::ColorLut(Some(Some(lut_path(&arguments[3])?)))),
@@ -366,6 +370,14 @@ fn execute(client: &mut ControlClient, options: &Options) -> Result<(), CliError
                 print_json(&response.result)?;
             } else {
                 print_outputs(&decode_output_state(&response.result)?);
+            }
+        }
+        Command::Windows(json) => {
+            let response = client.request("windows.get", Value::Null)?;
+            if options.json || *json {
+                print_json(&response.result)?;
+            } else {
+                print_windows(&response.result);
             }
         }
         Command::Color => {
@@ -1420,6 +1432,104 @@ fn print_status(ui: &UiState, outputs: &OutputState) {
     }
 }
 
+fn print_windows(result: &Value) {
+    let windows = result["windows"].as_array().map_or(&[][..], Vec::as_slice);
+    if windows.is_empty() {
+        println!("No windows");
+    }
+    for window in windows {
+        let text = |key: &str| window[key].as_str().unwrap_or("").to_owned();
+        let flag = |key: &str| window[key].as_bool().unwrap_or(false);
+        let mut state = Vec::new();
+        for (key, word) in [
+            ("focused", "focused"),
+            ("fullscreen", "fullscreen"),
+            ("minimized", "minimized"),
+            ("locked", "under the lock screen"),
+            ("x11", "X11"),
+        ] {
+            if flag(key) {
+                state.push(word);
+            }
+        }
+        state.push(match window["frames"].as_str() {
+            Some("none") => "paused",
+            Some("once_a_second") => "hidden, a frame a second",
+            _ => "drawing",
+        });
+        let pid = window["pid"]
+            .as_i64()
+            .map_or_else(|| "no pid".to_owned(), |pid| format!("pid {pid}"));
+        let output = window["output"].as_str().unwrap_or("no output");
+        println!(
+            "  {} {} \"{}\" ({pid}, {output}): {}",
+            text("id"),
+            text("app_id"),
+            text("title"),
+            state.join(", ")
+        );
+    }
+    let inhibitors = result["idle_inhibitors"]
+        .as_array()
+        .map_or(&[][..], Vec::as_slice);
+    if !inhibitors.is_empty() {
+        println!("Keeping the screen on:");
+    }
+    for inhibitor in inhibitors {
+        let pid = inhibitor["pid"]
+            .as_i64()
+            .map_or_else(|| "an app".to_owned(), |pid| format!("pid {pid}"));
+        let window = inhibitor["window"]
+            .as_str()
+            .map_or_else(String::new, |window| format!(", window {window}"));
+        let active = if inhibitor["active"].as_bool().unwrap_or(false) {
+            ""
+        } else {
+            ", not now: its window is hidden"
+        };
+        let why = match inhibitor["why"].as_str() {
+            Some("motion") => "full screen in motion",
+            Some(why) => why,
+            None => "?",
+        };
+        println!("  {pid} through {why}{window}{active}");
+    }
+    let holds = result["sleep_holds"]
+        .as_array()
+        .map_or(&[][..], Vec::as_slice);
+    if !holds.is_empty() {
+        println!("Keeping the system awake:");
+    }
+    for hold in holds {
+        let pid = hold["pid"]
+            .as_i64()
+            .map_or_else(String::new, |pid| format!(" (pid {pid})"));
+        let app = hold["app"].as_str().unwrap_or("an app");
+        match hold["why"].as_str() {
+            Some("sound") => println!("  {app}{pid}: plays sound"),
+            Some("recording") => println!("  {app}{pid}: records"),
+            Some(why) => println!("  {app}{pid} through {why}"),
+            None => {}
+        }
+    }
+    let game = &result["game"];
+    if game.is_object() {
+        let pid = game["pid"]
+            .as_i64()
+            .map_or_else(String::new, |pid| format!(", pid {pid}"));
+        println!(
+            "Game: window {}{pid}",
+            game["window"].as_str().unwrap_or("?")
+        );
+        for floor in game["floors"].as_array().into_iter().flatten() {
+            println!(
+                "  thread {}: util_min {}, util_max {}",
+                floor["tid"], floor["util_min"], floor["util_max"]
+            );
+        }
+    }
+}
+
 fn print_outputs(state: &OutputState) {
     println!("Output configuration serial {}", state.serial);
     if state.outputs.is_empty() {
@@ -1847,6 +1957,8 @@ Usage: denialctl [--json] [--no-wait] [--socket PATH] COMMAND
 Commands:
   status                         Show compositor, Flutter UI and output status
   outputs                        List the current output state
+  windows [--json]               List windows, what keeps the screen on, and the
+                                 game window with its CPU floors
   color                          Show the display color state
   color correction [on|off]      Show or switch each display's gamut correction
   color hdr                      List HDR displays and whether they show HDR
@@ -1893,4 +2005,28 @@ cooperation; 'denialctl ui restore' is the native recovery path.
 revision recorded by denial-ui-development, and never overwrites an existing
 tree."
     );
+}
+
+#[cfg(test)]
+mod windows_command_tests {
+    use super::*;
+
+    fn parse(words: &[&str]) -> Options {
+        Options::parse(words.iter().map(OsString::from)).expect("parses")
+    }
+
+    #[test]
+    fn json_may_come_before_or_after_windows() {
+        let before = parse(&["--json", "windows"]);
+        assert!(before.json);
+        assert!(matches!(before.command, Command::Windows(false)));
+        assert!(matches!(
+            parse(&["windows", "--json"]).command,
+            Command::Windows(true)
+        ));
+        assert!(matches!(
+            parse(&["windows"]).command,
+            Command::Windows(false)
+        ));
+    }
 }

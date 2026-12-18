@@ -8,7 +8,8 @@ import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import 'package:denial_flutter_sdk/settings.dart' show shellSettingsProvider;
-import 'package:denial_flutter_sdk/shell_theme.dart' show liquidMotionReducedOf;
+import 'package:denial_flutter_sdk/shell_theme.dart'
+    show ShellThemeBuildContext, liquidMotionReducedOf;
 import 'package:denial_flutter_sdk/system_services.dart'
     show hapticsServiceProvider;
 
@@ -16,6 +17,7 @@ import '../features/setup/first_user_account.dart' show firstUserHelperProvider;
 import 'burn_in_shift.dart';
 import 'gesture_pill_tuck.dart';
 import 'liquid_pill.dart';
+import 'sampled_ink.dart';
 import 'lock/lock_screen_layer.dart' show userVerificationVisibleProvider;
 import 'shade/shade_progress.dart'
     show shadeProgressProvider, shadeSheetProvider;
@@ -85,6 +87,10 @@ class _BottomGestureHandleState extends ConsumerState<BottomGestureHandle>
   /// app; its swipe only brings the pill back ([_revealPan]).
   bool _tuckedTouch = false;
   bool _revealPan = false;
+
+  /// The pill's subtree, kept with its backdrop sample while the shade's
+  /// fade wraps it in an [Opacity] and back out.
+  final _pill = GlobalKey();
 
   @override
   void initState() {
@@ -212,9 +218,9 @@ class _BottomGestureHandleState extends ConsumerState<BottomGestureHandle>
               : sheet
               ? (1.0 - ((progress - 0.90) / 0.08).clamp(0.0, 1.0))
               : (1.0 - (progress * 3.0).clamp(0.0, 1.0));
-          if (opacity <= 0.0) {
-            return const SizedBox.shrink();
-          }
+          // Hidden under the shade, the pill stays mounted and keeps
+          // sampling what lies behind it: it comes back in that ink, not
+          // the theme's colour a new sampler starts from.
           final painted = opacity >= 1.0
               ? child!
               : Opacity(opacity: opacity, child: child);
@@ -224,6 +230,7 @@ class _BottomGestureHandleState extends ConsumerState<BottomGestureHandle>
           );
         },
         child: Center(
+          key: _pill,
           child: RepaintBoundary(
             child: Listener(
               onPointerDown: (event) {
@@ -331,14 +338,12 @@ class _BottomGestureHandleState extends ConsumerState<BottomGestureHandle>
                               bottom:
                                   ReferenceShellMetrics.gesturePillCentre -
                                   ReferenceShellMetrics.gestureBottomInset -
-                                  PillLiquid.restThickness / 2,
+                                  _PillOverBackdrop.sampleHeight / 2,
                             ),
-                            child: BurnInShift(
-                              child: GesturePillTuck(
-                                tucked: shell.tucked,
-                                lift: _lift,
-                                child: LiquidPill(liquid: _liquid),
-                              ),
+                            child: _PillOverBackdrop(
+                              liquid: _liquid,
+                              tucked: shell.tucked,
+                              lift: _lift,
                             ),
                           ),
                         ),
@@ -464,5 +469,44 @@ class _BottomGestureHandleState extends ConsumerState<BottomGestureHandle>
     }
     return drag.dx.abs() > drag.dy.abs() * _axisLockRatio ||
         velocity.dx.abs() > velocity.dy.abs() * _axisLockRatio;
+  }
+}
+
+/// The pill in the ink of what Denial composites behind it ([SampledInk]).
+/// The sampled band is the pill's resting place, a little taller than the
+/// pill, in three parts, so the worst of them sets the colour.
+class _PillOverBackdrop extends StatelessWidget {
+  const _PillOverBackdrop({
+    required this.liquid,
+    required this.tucked,
+    required this.lift,
+  });
+
+  /// The sampled band's height, centred on the pill.
+  static const double sampleHeight = 20;
+
+  final PillLiquid liquid;
+  final bool tucked;
+  final ValueListenable<Offset> lift;
+
+  @override
+  Widget build(BuildContext context) {
+    return SizedBox(
+      width: PillLiquid.restWidth,
+      height: sampleHeight,
+      child: SampledInk(
+        columns: 3,
+        fallback: context.shellColors.gesturePill,
+        builder: (context, ink, _) => Center(
+          child: BurnInShift(
+            child: GesturePillTuck(
+              tucked: tucked,
+              lift: lift,
+              child: LiquidPill(liquid: liquid, body: ink),
+            ),
+          ),
+        ),
+      ),
+    );
   }
 }

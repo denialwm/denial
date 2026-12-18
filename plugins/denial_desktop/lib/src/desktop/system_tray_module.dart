@@ -160,10 +160,6 @@ const systemTrayMenuDismissLayerKey = ValueKey<String>(
   'system-tray-menu-dismiss-layer',
 );
 
-void dismissOpenSystemTrayMenu(WidgetRef ref) {
-  ref.read(_systemTrayMenuSessionProvider.notifier).dismiss();
-}
-
 class _SystemTrayMenuSession {
   const _SystemTrayMenuSession({required this.owner, required this.dismiss});
 
@@ -218,9 +214,10 @@ class _SystemTrayMenuSessionController
 /// Passively observes client and Flutter clicks while an application menu is
 /// open.
 ///
-/// This surface owns no pointer area. Native input mirrors client clicks, while
-/// Flutter's global pointer route observes shell clicks after hit testing. The
-/// original target receives either event without requiring a second click.
+/// This surface owns no pointer area. The compositor reports client clicks
+/// ([shellClientPointerPressesProvider]), while Flutter's global pointer route
+/// observes shell clicks after hit testing. The original target receives
+/// either event without requiring a second click.
 class SystemTrayMenuDismissLayer extends ConsumerStatefulWidget {
   const SystemTrayMenuDismissLayer({super.key});
 
@@ -264,6 +261,9 @@ class _SystemTrayMenuDismissLayerState
   @override
   Widget build(BuildContext context) {
     final active = ref.watch(_systemTrayMenuSessionProvider) != null;
+    ref.listen(shellClientPointerPressesProvider, (_, _) {
+      _menuSessions.dismiss();
+    });
     return ShellInputRegion(
       debugLabel: 'System tray menu dismissal',
       active: active,
@@ -379,6 +379,13 @@ class _SystemTrayButtonState extends ConsumerState<_SystemTrayButton> {
   final Set<int> _failedSubmenus = <int>{};
   int _menuGeneration = 0;
 
+  /// The output the tray sits on, in scene coordinates, and the part of the
+  /// menu overlay it covers. The menu stays inside it, not just inside the
+  /// whole canvas, which spans every output.
+  Rect? _outputBounds;
+  Rect? _menuArea;
+  Size _menuOverlaySize = Size.zero;
+
   @override
   void initState() {
     super.initState();
@@ -428,6 +435,7 @@ class _SystemTrayButtonState extends ConsumerState<_SystemTrayButton> {
       _loadingSubmenus.clear();
       _failedSubmenus.clear();
       _menuEntries = visibleEntries;
+      _placeMenuArea();
     });
     await WidgetsBinding.instance.endOfFrame;
     if (!mounted || generation != _menuGeneration) {
@@ -489,6 +497,46 @@ class _SystemTrayButtonState extends ConsumerState<_SystemTrayButton> {
         entries.where((entry) => entry.visible),
       );
     });
+  }
+
+  /// Full-height strips left and right of [area], then strips above and
+  /// below it, as Material splits the screen around them in that order.
+  static Iterable<ui.DisplayFeature> _outsideOutput(Rect area, Size overlay) {
+    return <Rect>[
+          Rect.fromLTRB(0, 0, area.left, overlay.height),
+          Rect.fromLTRB(area.right, 0, overlay.width, overlay.height),
+          Rect.fromLTRB(area.left, 0, area.right, area.top),
+          Rect.fromLTRB(area.left, area.bottom, area.right, overlay.height),
+        ]
+        .where((strip) => strip.width > 0 && strip.height > 0)
+        .map(
+          (strip) => ui.DisplayFeature(
+            bounds: strip,
+            type: ui.DisplayFeatureType.unknown,
+            state: ui.DisplayFeatureState.unknown,
+          ),
+        );
+  }
+
+  void _placeMenuArea() {
+    _menuArea = null;
+    final output = _outputBounds;
+    final overlay = Overlay.maybeOf(context)?.context.findRenderObject();
+    if (output == null || overlay is! RenderBox || !overlay.hasSize) {
+      return;
+    }
+    final toOverlay = Matrix4.tryInvert(overlay.getTransformTo(null));
+    if (toOverlay == null) {
+      return;
+    }
+    final area = MatrixUtils.transformRect(
+      toOverlay,
+      output,
+    ).intersect(Offset.zero & overlay.size);
+    if (!area.isEmpty) {
+      _menuArea = area;
+      _menuOverlaySize = overlay.size;
+    }
   }
 
   Widget _menuInputRegion({required String debugLabel, required Widget child}) {
@@ -627,7 +675,7 @@ class _SystemTrayButtonState extends ConsumerState<_SystemTrayButton> {
 
   MenuStyle _menuStyle(BuildContext context) {
     final accent = ShellTheme.of(context).accentPalette;
-    final viewHeight = MediaQuery.sizeOf(context).height;
+    final viewHeight = _menuArea?.height ?? MediaQuery.sizeOf(context).height;
     return MenuStyle(
       backgroundColor: WidgetStatePropertyAll<Color>(
         context.shellColors.panelBackgroundBottom,
@@ -764,70 +812,90 @@ class _SystemTrayButtonState extends ConsumerState<_SystemTrayButton> {
         ? item.iconName
         : 'System tray';
     void activate() => unawaited(_activatePrimary(_centerPosition()));
-    return MenuAnchor(
-      controller: _menuController,
-      consumeOutsideTap: false,
-      useRootOverlay: false,
-      clipBehavior: Clip.antiAlias,
-      style: _menuStyle(context),
-      onOpen: () => _menuSessions.show(_menuOwner, _menuController.close),
-      onClose: () => _menuSessions.clear(_menuOwner),
-      menuChildren: _buildMenuChildren(context, _menuEntries),
-      child: Semantics(
-        button: true,
-        label: label,
-        value: _statusSemantics(item.status),
-        onTap: activate,
-        child: ExcludeSemantics(
-          child: MouseRegion(
-            cursor: ShellMouseCursors.link,
-            child: Listener(
-              onPointerDown: (event) {
-                if (event.buttons == kMiddleMouseButton) {
-                  unawaited(
-                    _invoke(SystemTrayAction.secondaryActivate, event.position),
-                  );
-                }
-              },
-              child: GestureDetector(
-                behavior: HitTestBehavior.opaque,
-                onTapDown: (details) =>
-                    _primaryPosition = details.globalPosition,
-                onTap: () => unawaited(
-                  _activatePrimary(_primaryPosition ?? _centerPosition()),
-                ),
-                onSecondaryTapDown: (details) =>
-                    unawaited(_openContextMenu(details.globalPosition)),
-                child: SizedBox.square(
-                  dimension: 22,
-                  child: Stack(
-                    clipBehavior: Clip.none,
-                    children: <Widget>[
-                      Center(
-                        child: SizedBox.square(
-                          key: systemTrayItemIconKey(item.id),
-                          dimension: 18,
-                          child: Opacity(
-                            opacity: passive ? 0.52 : 1,
-                            child: RepaintBoundary(
-                              child: _SystemTrayIcon(item: item),
-                            ),
-                          ),
-                        ),
+    _outputBounds = ShellInputClip.boundsOf(context);
+    // A menu keeps to the part of its overlay between display features.
+    // Cover all of the overlay outside this output with them. Padding would
+    // not reach it: OverlayPortal gives its child the overlay's padding.
+    final media = MediaQuery.of(context);
+    final area = _menuArea;
+    final menuMedia = area == null
+        ? media
+        : media.copyWith(
+            displayFeatures: <ui.DisplayFeature>[
+              ...media.displayFeatures,
+              ..._outsideOutput(area, _menuOverlaySize),
+            ],
+          );
+    return MediaQuery(
+      data: menuMedia,
+      child: MenuAnchor(
+        controller: _menuController,
+        consumeOutsideTap: false,
+        useRootOverlay: false,
+        clipBehavior: Clip.antiAlias,
+        style: _menuStyle(context),
+        onOpen: () => _menuSessions.show(_menuOwner, _menuController.close),
+        onClose: () => _menuSessions.clear(_menuOwner),
+        menuChildren: _buildMenuChildren(context, _menuEntries),
+        child: Semantics(
+          button: true,
+          label: label,
+          value: _statusSemantics(item.status),
+          onTap: activate,
+          child: ExcludeSemantics(
+            child: MouseRegion(
+              cursor: ShellMouseCursors.link,
+              child: Listener(
+                onPointerDown: (event) {
+                  if (event.buttons == kMiddleMouseButton) {
+                    unawaited(
+                      _invoke(
+                        SystemTrayAction.secondaryActivate,
+                        event.position,
                       ),
-                      if (attention)
-                        Positioned(
-                          top: 0,
-                          right: 0,
-                          child: DecoratedBox(
-                            decoration: BoxDecoration(
-                              color: widget.accent,
-                              shape: BoxShape.circle,
+                    );
+                  }
+                },
+                child: GestureDetector(
+                  behavior: HitTestBehavior.opaque,
+                  onTapDown: (details) =>
+                      _primaryPosition = details.globalPosition,
+                  onTap: () => unawaited(
+                    _activatePrimary(_primaryPosition ?? _centerPosition()),
+                  ),
+                  onSecondaryTapDown: (details) =>
+                      unawaited(_openContextMenu(details.globalPosition)),
+                  child: SizedBox.square(
+                    dimension: 22,
+                    child: Stack(
+                      clipBehavior: Clip.none,
+                      children: <Widget>[
+                        Center(
+                          child: SizedBox.square(
+                            key: systemTrayItemIconKey(item.id),
+                            dimension: 18,
+                            child: Opacity(
+                              opacity: passive ? 0.52 : 1,
+                              child: RepaintBoundary(
+                                child: _SystemTrayIcon(item: item),
+                              ),
                             ),
-                            child: const SizedBox.square(dimension: 4),
                           ),
                         ),
-                    ],
+                        if (attention)
+                          Positioned(
+                            top: 0,
+                            right: 0,
+                            child: DecoratedBox(
+                              decoration: BoxDecoration(
+                                color: widget.accent,
+                                shape: BoxShape.circle,
+                              ),
+                              child: const SizedBox.square(dimension: 4),
+                            ),
+                          ),
+                      ],
+                    ),
                   ),
                 ),
               ),

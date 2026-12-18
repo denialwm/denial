@@ -2585,6 +2585,41 @@ impl FlutterGlHandler {
         first
     }
 
+    /// Replaces the shell's backdrop sample requests; nothing without
+    /// Stagecraft.
+    pub(in crate::flutter_runtime) fn set_backdrop_samples(
+        &self,
+        requests: &[stagecraft::backdrop_sample::BackdropSampleRequest],
+    ) {
+        if let Some(composer) = &self.scene_composer {
+            composer.set_backdrop_samples(requests);
+        }
+    }
+
+    /// When a still screen wants a frame for a backdrop sample.
+    pub(in crate::flutter_runtime) fn backdrop_sample_catch_up_at(&self) -> Option<Instant> {
+        self.scene_composer
+            .as_ref()
+            .and_then(stagecraft::SceneComposer::backdrop_sample_catch_up_at)
+    }
+
+    /// Whether a still screen wants a frame for a backdrop sample now.
+    pub(in crate::flutter_runtime) fn take_backdrop_sample_catch_up(&self, now: Instant) -> bool {
+        self.scene_composer
+            .as_ref()
+            .is_some_and(|composer| composer.take_backdrop_sample_catch_up(now))
+    }
+
+    /// Backdrop samples taken since the last call.
+    pub(in crate::flutter_runtime) fn take_backdrop_samples(
+        &self,
+    ) -> Vec<stagecraft::backdrop_sample::BackdropSample> {
+        self.scene_composer
+            .as_ref()
+            .map(stagecraft::SceneComposer::take_backdrop_samples)
+            .unwrap_or_default()
+    }
+
     pub(in crate::flutter_runtime) fn invalidate_retained_scenes(&self, view_id: Option<i64>) {
         {
             let mut states = lock(&self.retained_color_states);

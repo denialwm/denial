@@ -135,6 +135,45 @@ class ShellWeatherSettings {
   int get hashCode => Object.hash(mode, country, city);
 }
 
+/// The display settings deniald acts on. The Settings app shows them on its
+/// Display page; the shade's display dialog changes them too.
+@immutable
+class ShellDisplaySettings {
+  const ShellDisplaySettings({this.automaticBrightness = false});
+
+  /// The built-in panel's brightness follows the light around it.
+  final bool automaticBrightness;
+
+  ShellDisplaySettings copyWith({bool? automaticBrightness}) {
+    return ShellDisplaySettings(
+      automaticBrightness: automaticBrightness ?? this.automaticBrightness,
+    );
+  }
+
+  Map<String, Object> toJson() {
+    return <String, Object>{'automaticBrightness': automaticBrightness};
+  }
+
+  factory ShellDisplaySettings.fromJson(Object? raw) {
+    const defaults = ShellDisplaySettings();
+    final json = _map(raw);
+    return ShellDisplaySettings(
+      automaticBrightness: json['automaticBrightness'] is bool
+          ? json['automaticBrightness'] as bool
+          : defaults.automaticBrightness,
+    );
+  }
+
+  @override
+  bool operator ==(Object other) {
+    return other is ShellDisplaySettings &&
+        other.automaticBrightness == automaticBrightness;
+  }
+
+  @override
+  int get hashCode => automaticBrightness.hashCode;
+}
+
 @immutable
 class ShellLocalizationSettings {
   const ShellLocalizationSettings({
@@ -918,7 +957,9 @@ class ShellPowerSettings {
     this.idleDpmsTimeoutSeconds = 15 * 60,
     this.idleSuspendEnabled = false,
     this.idleSuspendTimeoutSeconds = 30 * 60,
-    this.suspendMode = SuspendMode.deep,
+    // The mode the kernel booted with: a host that does not resume from
+    // deep sleep only gets it when someone chooses it.
+    this.suspendMode = SuspendMode.systemDefault,
     this.idleSleep = IdleSleep.suspend,
     this.onBattery = const ShellBatteryIdleSettings(),
     this.screenOffLockDelaySeconds = 0,
@@ -1716,6 +1757,7 @@ class ShellSettings {
     this.applicationEnvironment = const ShellApplicationEnvironmentSettings(),
     this.phoneTriggers = const ShellPhoneTriggerSettings(),
     this.weather = const ShellWeatherSettings(),
+    this.display = const ShellDisplaySettings(),
     this.plugins = const ShellPluginSettings(),
   });
 
@@ -1737,6 +1779,7 @@ class ShellSettings {
   final ShellApplicationEnvironmentSettings applicationEnvironment;
   final ShellPhoneTriggerSettings phoneTriggers;
   final ShellWeatherSettings weather;
+  final ShellDisplaySettings display;
   final ShellPluginSettings plugins;
 
   ShellSettings copyWith({
@@ -1754,6 +1797,7 @@ class ShellSettings {
     ShellApplicationEnvironmentSettings? applicationEnvironment,
     ShellPhoneTriggerSettings? phoneTriggers,
     ShellWeatherSettings? weather,
+    ShellDisplaySettings? display,
     ShellPluginSettings? plugins,
   }) {
     return ShellSettings(
@@ -1772,6 +1816,7 @@ class ShellSettings {
           applicationEnvironment ?? this.applicationEnvironment,
       phoneTriggers: phoneTriggers ?? this.phoneTriggers,
       weather: weather ?? this.weather,
+      display: display ?? this.display,
       plugins: plugins ?? this.plugins,
     );
   }
@@ -1875,6 +1920,10 @@ class ShellSettings {
       patch['weather'] = weather.toJson();
     }
 
+    if (display != previous.display) {
+      patch['display'] = display.toJson();
+    }
+
     if (plugins != previous.plugins) {
       patch['plugins'] = <String, Object>{
         for (final MapEntry(:key, :value) in plugins.values.entries)
@@ -1902,6 +1951,7 @@ class ShellSettings {
       'applicationEnvironment': applicationEnvironment.toJson(),
       'phoneTriggers': phoneTriggers.toJson(),
       'weather': weather.toJson(),
+      'display': display.toJson(),
       'plugins': plugins.toJson(),
     };
   }
@@ -2350,6 +2400,7 @@ class ShellSettings {
       ),
       phoneTriggers: ShellPhoneTriggerSettings.fromJson(json['phoneTriggers']),
       weather: ShellWeatherSettings.fromJson(json['weather']),
+      display: ShellDisplaySettings.fromJson(json['display']),
       plugins: ShellPluginSettings.fromJson(json['plugins']),
     );
   }
@@ -2371,6 +2422,7 @@ class ShellSettings {
         other.applicationEnvironment == applicationEnvironment &&
         other.phoneTriggers == phoneTriggers &&
         other.weather == weather &&
+        other.display == display &&
         other.plugins == plugins;
   }
 
@@ -2390,6 +2442,7 @@ class ShellSettings {
     applicationEnvironment,
     phoneTriggers,
     weather,
+    display,
     plugins,
   );
 }

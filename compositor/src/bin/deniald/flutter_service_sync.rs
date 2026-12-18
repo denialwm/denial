@@ -220,8 +220,17 @@ pub(super) fn synchronize_system_control_events(
             }
         }
     }
+    let mut audio_activity = None;
     if controls.take_event_signal() {
         while let Some(mut event) = controls.try_event() {
+            if let system_controls::SystemControlEvent::AudioActivity(activity) = &mut event {
+                if let Some(wayland) = events.wayland.as_ref() {
+                    wayland.name_stream_apps(&mut activity.playing);
+                    wayland.name_stream_apps(&mut activity.recording);
+                }
+                audio_activity = Some(std::mem::take(activity));
+                continue;
+            }
             if let (
                 Some(wayland),
                 system_controls::SystemControlEvent::AudioStreams(streams)
@@ -235,6 +244,9 @@ pub(super) fn synchronize_system_control_events(
             resolve_system_control_waits(&mut events.control.system_waits, &event);
             runtime.send_system_control_event(&event)?;
         }
+    }
+    if let Some(activity) = audio_activity {
+        events.set_audio_activity(activity);
     }
     Ok(())
 }
@@ -266,7 +278,8 @@ fn resolve_system_control_waits(
 ) {
     let (kind, result) = match update {
         system_controls::SystemControlEvent::CallVolume { .. }
-        | system_controls::SystemControlEvent::AudioInputs(_) => return,
+        | system_controls::SystemControlEvent::AudioInputs(_)
+        | system_controls::SystemControlEvent::AudioActivity(_) => return,
         system_controls::SystemControlEvent::AudioLevel {
             level,
             muted,

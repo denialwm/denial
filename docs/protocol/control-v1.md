@@ -486,6 +486,50 @@ as a fallback. An unsupported method or failed query means unknown status, never
 output as its saved wallpaper preview. Appearance polls every three seconds;
 leaving the page disposes the subscription.
 
+## Windows
+
+`windows.get` is read-only. It lists what Denial knows about the session's
+windows, built when asked: nothing is kept or counted per frame for it.
+
+```json
+{"version":1,"id":7,"method":"windows.get"}
+```
+
+```json
+{"windows":[{"id":"17","pid":42,"app_id":"org.game","title":"Game","x11":false,
+             "output":"DSI-1","focused":true,"fullscreen":true,"minimized":false,
+             "locked":false,"frames":"output","paused":false}],
+ "idle_inhibitors":[{"why":"wayland","pid":42,"window":"17","active":true}],
+ "sleep_holds":[{"why":"sound","app":"org.music","pid":51}],
+ "game":{"window":"17","pid":42,"floors":[{"tid":55,"util_min":512,"util_max":1024}]}}
+```
+
+- `id` is the window's stable id, the one the shell and foreign toplevels
+  use. `pid` is the process behind the window's connection (for X11, the
+  process the window names) and may be null. `output` is the connector the
+  window is on.
+- `frames` is how often the window gets frame callbacks: `output` on every
+  frame of its output, `once_a_second` while the composer hides all of it,
+  `none` while it is minimized on the phone, until it is restored. `paused`
+  is `frames == "none"`: minimized windows on the desktop and on a desk next
+  to the phone keep drawing. `locked` means the lock screen covers the window
+  and keeps it suspended.
+- `idle_inhibitors` lists every idle inhibitor: `why` is `wayland` for a
+  surface's inhibitor, with its window and process, and `dbus` for apps that
+  asked through the inhibit portal, which names neither, and `motion` for the
+  focused full-screen window while what it shows moves. A Wayland inhibitor
+  is `active` only while its window is shown and not minimized.
+- `sleep_holds` lists what keeps the system awake while the screen still goes
+  dark and locks: `sound` for each stream that plays to the user, `recording`
+  for each that records from a microphone, with its app and process, and
+  `dbus` for apps that hold suspend through the inhibit portal.
+- `game` is the focused fullscreen window the CPU floors treat as a game, or
+  null. `floors` are the `sched_util_min` and `sched_util_max` its threads
+  have now; empty while the CPU hints are off or have set none.
+
+There is no method that closes a window: anything that reaches the control
+socket could then close other apps' windows.
+
 ## Color correction
 
 Displays whose EDID primaries differ from sRGB show the sRGB scene converted to

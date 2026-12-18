@@ -126,6 +126,12 @@ impl WaylandFrontend {
         }
     }
 
+    /// Whether the window rooted at `root` gets no frame callbacks until it
+    /// is restored.
+    pub(super) fn window_paused(&self, root: &ObjectId) -> bool {
+        self.frame_pace(root) == FramePace::Paused
+    }
+
     /// Queues the frame callbacks of the window rooted at `root` for the next
     /// output frame, or parks them while the window is paused.
     pub(super) fn queue_window_frame_callbacks(&mut self, root: ObjectId) {

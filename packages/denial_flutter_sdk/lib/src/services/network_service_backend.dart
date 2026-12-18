@@ -221,6 +221,11 @@ class NetworkService implements NetworkBackend {
     await (await _activeBackend()).forget(network);
   }
 
+  @override
+  Future<void> checkConnectivity() async {
+    await (await _activeBackend()).checkConnectivity();
+  }
+
   void _emit(NetworkSnapshot snapshot) {
     if (_disposed || snapshot == _current) {
       return;

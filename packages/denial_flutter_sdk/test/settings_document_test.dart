@@ -89,4 +89,36 @@ void main() {
       expect(document.revision, 2);
     },
   );
+
+  test('the shell\'s defaults go beside the document, not into it', () {
+    final document = SettingsDocumentProjection()
+      ..remember(
+        revision: 3,
+        document: jsonEncode({
+          'version': 30,
+          'lockScreen': {'callsApp': 'org.example.Calls'},
+        }),
+      );
+    final encoded = jsonDecode(
+      document.encode(
+        {
+          'lockScreen': {'fingerprintUnlock': false},
+        },
+        shellDefaults: {
+          'lockScreen': {'fingerprintUnlock': true},
+        },
+      ),
+    ) as Map<String, Object?>;
+    expect(encoded['lockScreen'], {
+      'callsApp': 'org.example.Calls',
+      'fingerprintUnlock': false,
+    });
+    expect(encoded['shellDefaults'], {
+      'lockScreen': {'fingerprintUnlock': true},
+    });
+    expect(
+      jsonDecode(document.encode(const {})),
+      isNot(contains('shellDefaults')),
+    );
+  });
 }

@@ -314,6 +314,22 @@ pub fn game_floors(key: u64) -> Option<Vec<Clamp>> {
     hints::game_floors(key)
 }
 
+/// The game the CPU hints floor now: its key from `game_started`, the
+/// process Denial floors itself (none when its client hands its threads
+/// over), and the clamp each of its threads has.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GameReport {
+    pub key: u64,
+    pub pid: Option<libc::pid_t>,
+    pub clamps: Vec<Clamp>,
+}
+
+/// The game the CPU hints floor now, or none. Asks the hint worker and waits
+/// up to `timeout`: call it off the frame loop, on a request.
+pub fn game_report(timeout: std::time::Duration) -> Option<GameReport> {
+    hints::game_report(timeout)
+}
+
 /// Whether the focused window is fullscreen content paced to a frame rate it
 /// named, whose frames have a floor of their own: input then raises neither
 /// its threads' floor nor the GPU's.

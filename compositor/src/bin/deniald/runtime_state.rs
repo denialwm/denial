@@ -121,6 +121,11 @@ pub(super) struct RuntimeState {
     pub(super) clipboard_deferred_capture: Option<wayland_frontend::DeferredClipboardCapture>,
     pub(super) scene_sync: SceneSyncState,
     pub(super) system_controls: Option<SystemControls>,
+    /// An app asked through the inhibit portal to keep the system awake.
+    pub(super) portal_suspend_hold: bool,
+    /// What plays to the user or records from them. It keeps the system
+    /// awake; the screen still goes dark and locks on time.
+    pub(super) audio_activity: crate::system_controls::AudioActivity,
     pub(super) gamma_control: Arc<Mutex<gamma_control::GammaController>>,
     pub(super) gamma_reapply_requested: bool,
     pub(super) vblank_events: u64,
@@ -241,6 +246,15 @@ impl RuntimeState {
                 {
                     warn!(%error, "could not save the display color settings");
                 }
+            }
+            ControlEvent::Windows(reply) => {
+                let mut report = self
+                    .wayland
+                    .as_ref()
+                    .map(wayland_frontend::WaylandFrontend::windows_report)
+                    .unwrap_or_default();
+                report.sleep_holds = self.sleep_hold_report();
+                let _ = reply.try_send(report);
             }
             ControlEvent::Shell(request) => {
                 let result = if self.secure_session_locked() {
@@ -505,6 +519,58 @@ impl RuntimeState {
         }
     }
 
+    /// What plays or records now, as the audio service reported it.
+    pub(super) fn set_audio_activity(&mut self, activity: crate::system_controls::AudioActivity) {
+        let held = self.audio_activity.holds_sleep();
+        self.audio_activity = activity;
+        if held != self.audio_activity.holds_sleep() {
+            info!(
+                playing = self.audio_activity.playing.len(),
+                recording = self.audio_activity.recording.len(),
+                "sound changed what keeps the system awake"
+            );
+        }
+        self.update_sleep_hold();
+    }
+
+    /// Sleep waits while an app asked for it or while sound plays or
+    /// records: it would stop what the user hears.
+    fn update_sleep_hold(&mut self) {
+        self.idle_policy
+            .set_suspend_inhibited(self.portal_suspend_hold || self.audio_activity.holds_sleep());
+    }
+
+    /// What keeps the system awake without keeping the screen on.
+    fn sleep_hold_report(&self) -> Vec<wayland_frontend::SleepHoldReport> {
+        let streams = |why, streams: &[crate::system_controls::AudioStreamState]| {
+            streams
+                .iter()
+                .map(move |stream| {
+                    let pid = stream.processes.first().copied();
+                    // A stream from a program with no window and no app id
+                    // (pacat, a music daemon) goes by its process name.
+                    let app = Some(stream.app_id.clone())
+                        .filter(|app| !app.is_empty())
+                        .or_else(|| {
+                            let comm = std::fs::read_to_string(format!("/proc/{}/comm", pid?));
+                            comm.ok().map(|name| name.trim_end().to_owned())
+                        });
+                    wayland_frontend::SleepHoldReport { why, app, pid }
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut report = streams("sound", &self.audio_activity.playing);
+        report.extend(streams("recording", &self.audio_activity.recording));
+        if self.portal_suspend_hold {
+            report.push(wayland_frontend::SleepHoldReport {
+                why: "dbus",
+                app: None,
+                pid: None,
+            });
+        }
+        report
+    }
+
     /// What every app holding an inhibitor through the portal asks for
     /// together, `INHIBIT_*` bits.
     pub(super) fn set_portal_inhibits(&mut self, inhibits: u32) {
@@ -512,7 +578,8 @@ impl RuntimeState {
 
         let idle = inhibits & INHIBIT_IDLE != 0;
         let suspend = inhibits & INHIBIT_SUSPEND != 0;
-        self.idle_policy.set_suspend_inhibited(suspend);
+        self.portal_suspend_hold = suspend;
+        self.update_sleep_hold();
         if let Some(frontend) = self.wayland.as_mut() {
             frontend.set_portal_idle_inhibit(idle);
         }

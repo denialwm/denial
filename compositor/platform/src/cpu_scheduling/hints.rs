@@ -33,6 +33,7 @@
 //! - _HOLD_MS and _DEMOTE_MS take milliseconds.
 //! - _PIN=0 keeps the caps but never changes affinity.
 //! - _THREADS adds comma-separated frame thread names.
+use super::GameReport;
 use super::capacity::SchedAttr;
 use super::game::{Game, Source};
 use super::gpu_floor::GpuFloor;
@@ -116,6 +117,8 @@ enum Event {
         refresh: Duration,
         rate: Option<Duration>,
     },
+    /// Someone asks which game the worker floors now, and how.
+    GameReport(mpsc::SyncSender<Option<GameReport>>),
 }
 
 fn send(event: Event) {
@@ -143,6 +146,15 @@ pub(super) fn game_frame(key: u64, at: Instant, refresh: Duration, rate: Option<
         refresh,
         rate,
     });
+}
+
+/// The game the worker floors now, asked from outside the frame loop: the
+/// worker answers between its own events, within `timeout`.
+pub(super) fn game_report(timeout: Duration) -> Option<GameReport> {
+    let sender = SENDER.get()?;
+    let (reply, answer) = mpsc::sync_channel(1);
+    sender.send(Event::GameReport(reply)).ok()?;
+    answer.recv_timeout(timeout).ok().flatten()
 }
 
 pub(super) fn game_floors(key: u64) -> Option<Vec<Clamp>> {
@@ -571,6 +583,11 @@ impl Worker {
             } => {
                 self.game_frame(key, at, refresh, rate);
                 true
+            }
+            Event::GameReport(reply) => {
+                // A question changes nothing: no expiry, no GPU step.
+                let _ = reply.try_send(self.game.as_ref().map(Game::report));
+                return;
             }
         };
         if throttle_exit_check {
@@ -1333,6 +1350,37 @@ mod tests {
         // SAFETY: gettid has no arguments and cannot fail.
         let tid = unsafe { libc::syscall(libc::SYS_gettid) } as libc::pid_t;
         assert!(thread_ids(pid).contains(&tid));
+    }
+
+    #[test]
+    fn a_report_names_the_game_and_changes_nothing() {
+        let _ = epoch();
+        let mut worker = Worker::new(Config::from_lookup(|key| match key {
+            "DENIAL_GPU_HINTS" => Some("0".to_owned()),
+            _ => None,
+        }));
+        let report = |worker: &mut Worker| {
+            let (reply, answer) = mpsc::sync_channel(1);
+            worker.step(Event::GameReport(reply));
+            answer.try_recv().expect("the worker answers at once")
+        };
+        assert_eq!(report(&mut worker), None);
+        worker.step(Event::GameStart {
+            key: 9_001,
+            pid: None,
+        });
+        let checked = worker.last_exit_check;
+        assert_eq!(
+            report(&mut worker),
+            Some(GameReport {
+                key: 9_001,
+                pid: None,
+                clamps: Vec::new(),
+            })
+        );
+        assert_eq!(worker.last_exit_check, checked);
+        worker.step(Event::GameStop(9_001));
+        assert_eq!(report(&mut worker), None);
     }
 
     #[test]

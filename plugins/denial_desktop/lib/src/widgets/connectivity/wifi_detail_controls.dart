@@ -77,6 +77,63 @@ class _WifiNotice extends StatelessWidget {
   }
 }
 
+/// The connected network's captive portal asks for a sign-in; the button
+/// opens its page.
+class _WifiSignInNotice extends StatelessWidget {
+  const _WifiSignInNotice({
+    required this.message,
+    required this.actionLabel,
+    required this.onSignIn,
+  });
+
+  final String message;
+  final String actionLabel;
+  final VoidCallback onSignIn;
+
+  @override
+  Widget build(BuildContext context) {
+    final palette = context.shellTheme.accentPalette;
+    return DecoratedBox(
+      decoration: BoxDecoration(
+        color: palette.mutedContainer,
+        borderRadius: context.shellTheme.borderRadius(12),
+      ),
+      child: Padding(
+        padding: const EdgeInsets.only(left: 10, top: 7, bottom: 7),
+        child: Row(
+          children: [
+            Icon(
+              Icons.login_rounded,
+              size: 16,
+              color: palette.onMutedContainer,
+            ),
+            const SizedBox(width: 8),
+            Expanded(
+              child: Text(
+                message,
+                maxLines: 3,
+                overflow: TextOverflow.ellipsis,
+                style: ShellText.base.copyWith(
+                  color: palette.onMutedContainer,
+                  fontSize: QuickTileDialogGrid.maybeOf(context) == null
+                      ? 10.5
+                      : 14,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+            ),
+            _WifiInlineButton(
+              label: actionLabel,
+              icon: Icons.open_in_new_rounded,
+              onPressed: onSignIn,
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
 class _WifiErrorNotice extends StatelessWidget {
   const _WifiErrorNotice({required this.message, required this.onDismiss});
 

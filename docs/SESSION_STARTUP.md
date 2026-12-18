@@ -52,6 +52,16 @@ fallback for keys Denial does not implement, and for
 when no other program does, so apps that call it directly keep the screen on
 too. No portal process is placed on the compositor render or input path.
 
+Besides what apps ask for, two things hold idling off by themselves. Sound
+that plays to the user, or a recording from a microphone, keeps the system
+awake: a stream that is not paused, not muted and above silence holds idle
+sleep, as an app holding suspend through the Inhibit portal does, while the
+screen still goes dark and locks on time. And the focused full-screen window,
+while it is shown and makes 10 frames a second or more for three seconds in a
+row, keeps the screen on and unlocked like an app's inhibitor: a video or a
+game that asked for nothing. It holds until two seconds after its last frame,
+so a still full-screen window, a paused video or a terminal, idles as usual.
+
 On a system without a systemd user manager, such as a runit system using
 elogind, the launcher remains the session process parent and therefore owns
 the compositor lifecycle directly. D-Bus-activated desktop services still

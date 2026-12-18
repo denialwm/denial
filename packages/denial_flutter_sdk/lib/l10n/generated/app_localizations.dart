@@ -2439,6 +2439,30 @@ abstract class AppLocalizations {
   /// **'More settings'**
   String get quickSettingsMoreSettings;
 
+  /// Title of the display dialog opened by long-pressing the shade's brightness bar.
+  ///
+  /// In en, this message translates to:
+  /// **'Display'**
+  String get quickSettingsDisplay;
+
+  /// Display dialog slider: grey at 0%, full color at 100%.
+  ///
+  /// In en, this message translates to:
+  /// **'Color'**
+  String get quickSettingsColor;
+
+  /// Display dialog slider: software dimming below the backlight.
+  ///
+  /// In en, this message translates to:
+  /// **'Extra dim'**
+  String get quickSettingsExtraDim;
+
+  /// Display dialog tile: brightness follows the light around the device.
+  ///
+  /// In en, this message translates to:
+  /// **'Automatic brightness'**
+  String get quickSettingsAutomaticBrightness;
+
   /// Section heading in a quick tile connection dialog.
   ///
   /// In en, this message translates to:
@@ -2510,12 +2534,6 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'Flutter is not an overlay placed on top of another compositor. It is part of the compositor’s foundation.'**
   String get settingsAboutArchitecture;
-
-  /// Denial's founding belief, shown prominently on the Settings About page.
-  ///
-  /// In en, this message translates to:
-  /// **'Origin does not have to dictate purpose.'**
-  String get settingsAboutBelief;
 
   /// Collaboration credit on the Settings About page.
   ///
@@ -7093,6 +7111,30 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'Sign-in required'**
   String get wifiSignInRequired;
+
+  /// Button and notification action that opens a captive portal's sign-in page.
+  ///
+  /// In en, this message translates to:
+  /// **'Sign in'**
+  String get wifiSignIn;
+
+  /// Title of the notification shown while a captive portal holds the connected network.
+  ///
+  /// In en, this message translates to:
+  /// **'Sign in to the network'**
+  String get wifiSignInNotificationTitle;
+
+  /// Body of the captive portal notification and the Wi-Fi panel's sign-in notice.
+  ///
+  /// In en, this message translates to:
+  /// **'{network} asks you to sign in before it gives internet access.'**
+  String wifiSignInNotificationBody(String network);
+
+  /// Captive portal notification body when the network has no name to show.
+  ///
+  /// In en, this message translates to:
+  /// **'This network asks you to sign in before it gives internet access.'**
+  String get wifiSignInNotificationBodyUnnamed;
 
   /// English UI text for wifiTurnOff.
   ///

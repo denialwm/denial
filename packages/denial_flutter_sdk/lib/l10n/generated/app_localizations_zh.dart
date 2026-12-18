@@ -1319,6 +1319,18 @@ class AppLocalizationsZh extends AppLocalizations {
   String get quickSettingsMoreSettings => '更多设置';
 
   @override
+  String get quickSettingsDisplay => '显示';
+
+  @override
+  String get quickSettingsColor => '色彩';
+
+  @override
+  String get quickSettingsExtraDim => '超暗';
+
+  @override
+  String get quickSettingsAutomaticBrightness => '自动亮度';
+
+  @override
   String get quickSettingsSavedDevices => '已保存的蓝牙设备';
 
   @override
@@ -1358,9 +1370,6 @@ class AppLocalizationsZh extends AppLocalizations {
   @override
   String get settingsAboutArchitecture =>
       'Flutter 不是覆盖在另一个合成器之上的界面，而是合成器基础的一部分。';
-
-  @override
-  String get settingsAboutBelief => '起源不必决定用途。';
 
   @override
   String get settingsAboutCollaboration =>
@@ -3805,6 +3814,20 @@ class AppLocalizationsZh extends AppLocalizations {
 
   @override
   String get wifiSignInRequired => '需要登录';
+
+  @override
+  String get wifiSignIn => '登录';
+
+  @override
+  String get wifiSignInNotificationTitle => '登录网络';
+
+  @override
+  String wifiSignInNotificationBody(String network) {
+    return '$network 需要先登录才能访问互联网。';
+  }
+
+  @override
+  String get wifiSignInNotificationBodyUnnamed => '此网络需要先登录才能访问互联网。';
 
   @override
   String get wifiTurnOff => '关闭 Wi-Fi';

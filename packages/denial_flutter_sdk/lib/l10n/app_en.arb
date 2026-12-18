@@ -1933,6 +1933,22 @@
   "@quickSettingsMoreSettings": {
     "description": "Button opening the full Settings page from a quick tile."
   },
+  "quickSettingsDisplay": "Display",
+  "@quickSettingsDisplay": {
+    "description": "Title of the display dialog opened by long-pressing the shade's brightness bar."
+  },
+  "quickSettingsColor": "Color",
+  "@quickSettingsColor": {
+    "description": "Display dialog slider: grey at 0%, full color at 100%."
+  },
+  "quickSettingsExtraDim": "Extra dim",
+  "@quickSettingsExtraDim": {
+    "description": "Display dialog slider: software dimming below the backlight."
+  },
+  "quickSettingsAutomaticBrightness": "Automatic brightness",
+  "@quickSettingsAutomaticBrightness": {
+    "description": "Display dialog tile: brightness follows the light around the device."
+  },
   "quickSettingsSavedDevices": "Saved Bluetooth devices",
   "@quickSettingsSavedDevices": {
     "description": "Section heading in a quick tile connection dialog."
@@ -1990,10 +2006,6 @@
   "settingsAboutArchitecture": "Flutter is not an overlay placed on top of another compositor. It is part of the compositor’s foundation.",
   "@settingsAboutArchitecture": {
     "description": "Second explanatory paragraph on the Settings About page."
-  },
-  "settingsAboutBelief": "Origin does not have to dictate purpose.",
-  "@settingsAboutBelief": {
-    "description": "Denial's founding belief, shown prominently on the Settings About page."
   },
   "settingsAboutCollaboration": "Built in continuous collaboration with AI models, mostly Sol 6.1 and Opus 5.5.",
   "@settingsAboutCollaboration": {
@@ -5362,6 +5374,27 @@
   "wifiSignInRequired": "Sign-in required",
   "@wifiSignInRequired": {
     "description": "English UI text for wifiSignInRequired."
+  },
+  "wifiSignIn": "Sign in",
+  "@wifiSignIn": {
+    "description": "Button and notification action that opens a captive portal's sign-in page."
+  },
+  "wifiSignInNotificationTitle": "Sign in to the network",
+  "@wifiSignInNotificationTitle": {
+    "description": "Title of the notification shown while a captive portal holds the connected network."
+  },
+  "wifiSignInNotificationBody": "{network} asks you to sign in before it gives internet access.",
+  "@wifiSignInNotificationBody": {
+    "description": "Body of the captive portal notification and the Wi-Fi panel's sign-in notice.",
+    "placeholders": {
+      "network": {
+        "type": "String"
+      }
+    }
+  },
+  "wifiSignInNotificationBodyUnnamed": "This network asks you to sign in before it gives internet access.",
+  "@wifiSignInNotificationBodyUnnamed": {
+    "description": "Captive portal notification body when the network has no name to show."
   },
   "wifiTurnOff": "Turn Wi-Fi off",
   "@wifiTurnOff": {

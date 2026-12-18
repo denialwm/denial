@@ -199,6 +199,37 @@ impl FlutterRuntime {
         std::mem::take(&mut self.pending_ambient_display_ready)
     }
 
+    /// The shell's backdrop sample requests changed since the last call, or
+    /// a sample the last frames of a motion went past is due.
+    pub fn take_backdrop_sample_redraw(&mut self, now: Instant) -> bool {
+        let changed = std::mem::take(&mut self.pending_backdrop_redraw);
+        let catch_up = self.backdrop_sampling && self.handler.take_backdrop_sample_catch_up(now);
+        changed || catch_up
+    }
+
+    /// When a still screen wants a frame for a backdrop sample.
+    pub(super) fn backdrop_sample_catch_up_at(&self) -> Option<Instant> {
+        self.backdrop_sampling
+            .then(|| self.handler.backdrop_sample_catch_up_at())
+            .flatten()
+    }
+
+    /// Sends the backdrop samples Stagecraft took since the last call.
+    pub fn forward_backdrop_samples(&mut self) -> Result<(), Box<dyn Error>> {
+        if !self.backdrop_sampling {
+            return Ok(());
+        }
+        let samples = self.handler.take_backdrop_samples();
+        if samples.is_empty() {
+            return Ok(());
+        }
+        let packet = crate::backdrop_sample::encode_samples(&samples);
+        self.host()
+            .engine()
+            .send_platform_message(crate::backdrop_sample::STATE_CHANNEL, &packet)?;
+        Ok(())
+    }
+
     pub fn take_ambient_display_redraw(&mut self) -> bool {
         std::mem::take(&mut self.pending_ambient_display_redraw)
     }
@@ -606,6 +637,8 @@ impl FlutterRuntime {
                     .engine()
                     .send_platform_message(AUDIO_DEVICES_STATE_CHANNEL, &packet)?;
             }
+            // Only the idle policy follows it.
+            crate::system_controls::SystemControlEvent::AudioActivity(_) => {}
             crate::system_controls::SystemControlEvent::AudioInputs(inputs) => {
                 let mut packet = vec![inputs.level_percent.min(100), u8::from(inputs.muted)];
                 push_audio_devices(&mut packet, &inputs.devices)?;

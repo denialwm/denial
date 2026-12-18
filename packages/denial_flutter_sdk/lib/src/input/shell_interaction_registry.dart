@@ -2,6 +2,8 @@ import 'package:flutter/rendering.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import 'shell_outside_press.dart';
+
 enum ShellPointerPolicy { none, childBounds, fullScene }
 
 enum ShellKeyboardPolicy { none, capture }
@@ -18,6 +20,7 @@ class ShellInteractionSurface {
     required this.compositorPolicy,
     this.bounds,
     this.observeClientPointerPresses = false,
+    this.belowWindows = false,
   });
 
   final int id;
@@ -28,6 +31,10 @@ class ShellInteractionSurface {
   final Rect? bounds;
   final bool observeClientPointerPresses;
 
+  /// Drawn in a plane below application windows ([ShellInputBelowWindows]):
+  /// a window over these bounds takes the pointer there.
+  final bool belowWindows;
+
   @override
   bool operator ==(Object other) {
     return other is ShellInteractionSurface &&
@@ -37,7 +44,8 @@ class ShellInteractionSurface {
         other.keyboardPolicy == keyboardPolicy &&
         other.compositorPolicy == compositorPolicy &&
         other.bounds == bounds &&
-        other.observeClientPointerPresses == observeClientPointerPresses;
+        other.observeClientPointerPresses == observeClientPointerPresses &&
+        other.belowWindows == belowWindows;
   }
 
   @override
@@ -49,6 +57,7 @@ class ShellInteractionSurface {
     compositorPolicy,
     bounds,
     observeClientPointerPresses,
+    belowWindows,
   );
 }
 
@@ -83,14 +92,28 @@ class ShellInteractionSnapshot {
   bool get observesClientPointerPresses =>
       surfaces.values.any((surface) => surface.observeClientPointerPresses);
 
-  List<Rect> get childRegions => orderedSurfaces
-      .where(
-        (surface) =>
-            surface.pointerPolicy == ShellPointerPolicy.childBounds &&
-            surface.bounds != null,
-      )
-      .map((surface) => surface.bounds!)
-      .toList(growable: false);
+  /// Every child-bound region, wherever it is drawn.
+  List<Rect> get childRegions => _childRegions((_) => true);
+
+  /// Child-bound regions drawn above application windows.
+  List<Rect> get childRegionsAboveWindows =>
+      _childRegions((surface) => !surface.belowWindows);
+
+  /// Child-bound regions drawn below application windows, which windows
+  /// over them cover.
+  List<Rect> get childRegionsBelowWindows =>
+      _childRegions((surface) => surface.belowWindows);
+
+  List<Rect> _childRegions(bool Function(ShellInteractionSurface) test) =>
+      orderedSurfaces
+          .where(
+            (surface) =>
+                surface.pointerPolicy == ShellPointerPolicy.childBounds &&
+                surface.bounds != null &&
+                test(surface),
+          )
+          .map((surface) => surface.bounds!)
+          .toList(growable: false);
 }
 
 final shellInteractionRegistryProvider =
@@ -165,6 +188,21 @@ class ShellInputClip extends InheritedWidget {
       bounds != oldWidget.bounds;
 }
 
+/// Marks a subtree drawn below application windows, such as a bar or the
+/// desktop. A window over a [ShellInputRegion] in it takes the pointer there.
+///
+/// The mark follows the render tree, not the widget tree: a menu or flyout
+/// the subtree opens in an [Overlay] above the windows is not below them.
+class ShellInputBelowWindows extends SingleChildRenderObjectWidget {
+  const ShellInputBelowWindows({super.child, super.key});
+
+  @override
+  RenderObject createRenderObject(BuildContext context) =>
+      _RenderShellInputBelowWindows();
+}
+
+class _RenderShellInputBelowWindows extends RenderProxyBox {}
+
 /// Declares a shell-owned input surface without requiring callers to calculate
 /// or publish its global rectangle. Child-bound surfaces are measured from the
 /// render tree after paint, including their current transform.
@@ -197,6 +235,8 @@ class _ShellInputRegionState extends ConsumerState<ShellInputRegion> {
   late final int _surfaceId;
   Rect? _paintBounds;
   Rect? _pendingBounds;
+  bool _belowWindows = false;
+  bool? _pendingBelowWindows;
   bool _publishScheduled = false;
   bool _scopeEnabled = true;
   Rect? _scopeClip;
@@ -235,11 +275,13 @@ class _ShellInputRegionState extends ConsumerState<ShellInputRegion> {
     }
   }
 
-  void _handlePaintBounds(Rect bounds) {
-    if (_pendingBounds == bounds || _paintBounds == bounds) {
+  void _handlePaintBounds(Rect bounds, bool belowWindows) {
+    if ((_pendingBounds ?? _paintBounds) == bounds &&
+        (_pendingBelowWindows ?? _belowWindows) == belowWindows) {
       return;
     }
     _pendingBounds = bounds;
+    _pendingBelowWindows = belowWindows;
     _schedulePublish();
   }
 
@@ -261,6 +303,10 @@ class _ShellInputRegionState extends ConsumerState<ShellInputRegion> {
       if (_pendingBounds case final bounds?) {
         _paintBounds = bounds;
         _pendingBounds = null;
+      }
+      if (_pendingBelowWindows case final belowWindows?) {
+        _belowWindows = belowWindows;
+        _pendingBelowWindows = null;
       }
       if (widget.pointerPolicy == ShellPointerPolicy.childBounds &&
           _paintBounds == null) {
@@ -292,6 +338,7 @@ class _ShellInputRegionState extends ConsumerState<ShellInputRegion> {
           compositorPolicy: widget.compositorPolicy,
           observeClientPointerPresses: widget.observeClientPointerPresses,
           bounds: bounds,
+          belowWindows: _belowWindows,
         ),
       );
     });
@@ -313,7 +360,7 @@ class _ShellInputRegionState extends ConsumerState<ShellInputRegion> {
     }
     return _PaintBoundsReporter(
       onPaintBounds: _handlePaintBounds,
-      child: widget.child,
+      child: ShellOutsidePressScope.markInside(context, widget.child),
     );
   }
 }
@@ -324,7 +371,7 @@ class _PaintBoundsReporter extends SingleChildRenderObjectWidget {
     required super.child,
   });
 
-  final ValueChanged<Rect> onPaintBounds;
+  final void Function(Rect bounds, bool belowWindows) onPaintBounds;
 
   @override
   RenderObject createRenderObject(BuildContext context) {
@@ -343,8 +390,16 @@ class _PaintBoundsReporter extends SingleChildRenderObjectWidget {
 class _RenderPaintBoundsReporter extends RenderProxyBox {
   _RenderPaintBoundsReporter(this.onPaintBounds);
 
-  ValueChanged<Rect> onPaintBounds;
+  void Function(Rect bounds, bool belowWindows) onPaintBounds;
   Rect? _lastBounds;
+  bool? _belowWindows;
+
+  @override
+  void attach(PipelineOwner owner) {
+    super.attach(owner);
+    // Found again on the next paint: the render tree may have moved it.
+    _belowWindows = null;
+  }
 
   @override
   void paint(PaintingContext context, Offset offset) {
@@ -356,10 +411,22 @@ class _RenderPaintBoundsReporter extends RenderProxyBox {
       getTransformTo(null),
       Offset.zero & size,
     );
-    if (bounds == _lastBounds) {
+    final known = _belowWindows;
+    if (bounds == _lastBounds && known != null) {
       return;
     }
+    final belowWindows = known ?? _findBelowWindows();
     _lastBounds = bounds;
-    onPaintBounds(bounds);
+    _belowWindows = belowWindows;
+    onPaintBounds(bounds, belowWindows);
+  }
+
+  bool _findBelowWindows() {
+    for (RenderObject? node = parent; node != null; node = node.parent) {
+      if (node is _RenderShellInputBelowWindows) {
+        return true;
+      }
+    }
+    return false;
   }
 }

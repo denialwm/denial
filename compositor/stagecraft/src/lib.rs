@@ -83,6 +83,8 @@ impl Grade {
     }
 }
 
+#[path = "backdrop_sample.rs"]
+pub mod backdrop_sample;
 #[path = "convert.rs"]
 mod convert;
 #[path = "device.rs"]
@@ -1104,6 +1106,8 @@ struct State {
     retained_scratch: Option<RetainedScene>,
     replay_scratch: ReplayScratch,
     next_retained_id: u64,
+    /// The shell's backdrop sample requests (`backdrop_sample.rs`).
+    backdrop: backdrop_sample::Sampler,
 }
 
 impl State {
@@ -1798,6 +1802,7 @@ impl SceneComposer {
             }
         }
         state.completed = completed;
+        Self::collect_samples(state);
         let mut scratch = std::mem::take(&mut state.reap_retired);
         let staged_slices = state
             .staged
@@ -1819,6 +1824,50 @@ impl SceneComposer {
             serial.saturating_sub(import.last_serial) < CLIENT_IMPORT_IDLE_SUBMITS
         });
         retired
+    }
+
+    /// Moves the samples of completed submissions to the sampler.
+    fn collect_samples(state: &mut State) {
+        let now = std::time::Instant::now();
+        for frame in &mut state.frames {
+            if !frame.sampled.is_empty() {
+                state.backdrop.finished(frame.sampled.drain(..), now);
+            }
+        }
+    }
+
+    /// Replaces the shell's backdrop sample requests
+    /// (`backdrop_sample.rs`). An empty list stops sampling.
+    pub fn set_backdrop_samples(&self, requests: &[backdrop_sample::BackdropSampleRequest]) {
+        lock(&self.state)
+            .backdrop
+            .set(requests, std::time::Instant::now());
+    }
+
+    /// When a frame is wanted for a backdrop sample on a still screen: the
+    /// last frames of a motion went past a request before it was due.
+    pub fn backdrop_sample_catch_up_at(&self) -> Option<std::time::Instant> {
+        lock(&self.state).backdrop.catch_up_at()
+    }
+
+    /// Whether a frame is wanted now for a backdrop sample on a still
+    /// screen (`backdrop_sample_catch_up_at`). True once per such sample.
+    pub fn take_backdrop_sample_catch_up(&self, now: std::time::Instant) -> bool {
+        lock(&self.state).backdrop.catch_up(now)
+    }
+
+    /// Samples taken since the last call, the newest per request. Looks at
+    /// completed submissions without waiting for any.
+    pub fn take_backdrop_samples(&self) -> Vec<backdrop_sample::BackdropSample> {
+        let mut state = lock(&self.state);
+        if state.backdrop.is_empty() {
+            return Vec::new();
+        }
+        for frame in &mut state.frames {
+            frame.idle();
+        }
+        Self::collect_samples(&mut state);
+        state.backdrop.take()
     }
 
     fn pool_retired_slices(&self, retired: Vec<Arc<Image>>) {
@@ -2860,10 +2909,17 @@ impl SceneComposer {
         {
             let mut state = lock(&self.state);
             let view_id = staged.view_id;
+            // A due backdrop sample needs this frame: a still screen draws
+            // no other.
             if !state.unaccounted.contains(&view_id)
                 && state.shown.contains_key(&view_id)
                 && damage.frame.is_empty()
                 && let Some(target) = state.targets.get(&framebuffer)
+                && !state.backdrop.due(
+                    std::time::Instant::now(),
+                    &staged.output_from_scene,
+                    target.size,
+                )
             {
                 let size = target.size;
                 candidate_retained = self.capture_retained(&mut state, staged, size);
@@ -3212,6 +3268,92 @@ impl SceneComposer {
         });
         staged.ensure_flat_covers(size);
         let serial = state.serial + 1;
+        let sample_jobs = if state.backdrop.is_empty() {
+            Vec::new()
+        } else {
+            let staged = &*staged;
+            let layers = || {
+                let mut layers = Vec::new();
+                for (step_index, step) in staged.steps.iter().enumerate() {
+                    match step {
+                        Step::Draws(batch) => {
+                            let range = batch.first as usize..(batch.first + batch.count) as usize;
+                            for draw in &staged.draws[range] {
+                                if draw.hidden() {
+                                    continue;
+                                }
+                                let bounds = draw.bounds(size);
+                                layers.push(if batch.image.impeller_written {
+                                    backdrop_sample::Layer::Shell {
+                                        bounds,
+                                        step: step_index,
+                                        shape: None,
+                                    }
+                                } else {
+                                    backdrop_sample::Layer::Other { bounds }
+                                });
+                            }
+                        }
+                        Step::Shapes { first, count } => {
+                            for shape in *first..*first + *count {
+                                let quad = staged.shapes[shape as usize].quad;
+                                if quad == [0.0; 4] {
+                                    continue;
+                                }
+                                layers.push(backdrop_sample::Layer::Shell {
+                                    bounds: backdrop_sample::direct_bounds(
+                                        staged.direct_ndc,
+                                        size,
+                                        quad,
+                                    ),
+                                    step: step_index,
+                                    shape: Some(shape),
+                                });
+                            }
+                        }
+                        Step::TexQuads { first, count, .. } => {
+                            for quad in *first..*first + *count {
+                                let quad = staged.tex_quads[quad as usize].quad;
+                                if quad == [0.0; 4] {
+                                    continue;
+                                }
+                                layers.push(backdrop_sample::Layer::Shell {
+                                    bounds: backdrop_sample::direct_bounds(
+                                        staged.direct_ndc,
+                                        size,
+                                        quad,
+                                    ),
+                                    step: step_index,
+                                    shape: None,
+                                });
+                            }
+                        }
+                        Step::Material(material) => {
+                            if let Some(&bounds) = staged.outputs.get(material.record as usize) {
+                                layers.push(backdrop_sample::Layer::Other { bounds });
+                            }
+                        }
+                    }
+                }
+                layers
+            };
+            state.backdrop.jobs(
+                std::time::Instant::now(),
+                &staged.output_from_scene,
+                size,
+                target.copyable,
+                layers,
+            )
+        };
+        // A redraw sample needs the frame to draw: a frame without damage
+        // draws the sampled areas, which come out as they were.
+        let area = if record::pixels_empty(area) {
+            sample_jobs
+                .iter()
+                .fold(area, |area, job| record::pixels_union(area, job.area))
+        } else {
+            area
+        };
         let completion = state.frames[index].submit_with_shapes(
             serial,
             &target,
@@ -3234,8 +3376,13 @@ impl SceneComposer {
             from,
             backdrop.as_ref().map(|(image, reads)| (image, *reads)),
             repair,
+            &sample_jobs,
             wait,
         )?;
+        if !sample_jobs.is_empty() {
+            let state = &mut *state;
+            state.backdrop.recorded(state.frames[index].sampling_ids());
+        }
         state.serial = serial;
         // Commit any 3D look images uploaded in this submission only after
         // submission succeeded so a declined/skipped frame never caches an

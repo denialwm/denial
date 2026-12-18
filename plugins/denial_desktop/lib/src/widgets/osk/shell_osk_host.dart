@@ -7,6 +7,10 @@ import 'package:denial_flutter_sdk/system_services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../state/phone_desk.dart';
+import '../../state/reference_shell_controller.dart';
+import '../../state/reference_shell_profile.dart';
+import '../input_deck/input_deck_touchpad.dart';
 import 'osk_layouts.dart';
 import 'shell_osk_panel.dart';
 
@@ -41,6 +45,9 @@ class ShellOskHost extends ConsumerWidget {
   Widget build(BuildContext context, WidgetRef ref) {
     final DenialBridge activeBridge = bridge ?? ref.read(denialBridgeProvider);
     final haptics = ref.read(hapticsServiceProvider);
+    // Read now: the keyboard lets go of Super as it closes, after this
+    // widget is gone.
+    final shell = ref.read(referenceShellProvider.notifier);
     final (vibrate, swipeVibrate, osk) = ref.watch(
       shellSettingsProvider.select(
         (settings) => (
@@ -56,6 +63,17 @@ class ShellOskHost extends ConsumerWidget {
         ) ??
         const DenialKeyboardConfiguration.defaults();
     final layout = keyboard.active;
+    // In desktop mode the sheet carries the input deck's touchpad, where
+    // its split board has the room.
+    final desktop =
+        presentation == ShellOskPresentation.sheet &&
+        ref.watch(effectiveShellPresentationProvider) ==
+            ReferenceShellProfile.desktop;
+    final touchpadSettings = desktop
+        ? ref.watch(
+            shellSettingsProvider.select((settings) => settings.inputDeck),
+          )
+        : null;
     final settingsController = ref.read(shellSettingsProvider.notifier);
 
     final String? layoutName;
@@ -82,6 +100,7 @@ class ShellOskHost extends ConsumerWidget {
       showKeyPopup: osk.keyPopup,
       onKey: (intent) => sendShellOskIntent(activeBridge, intent),
       onSuperChanged: (pressed) {
+        shell.noteKeyboardSuper(pressed);
         if (pressed) {
           activeBridge.pressKeyboardKey('Super');
         } else {
@@ -94,6 +113,9 @@ class ShellOskHost extends ConsumerWidget {
       onStripDragUpdate: onStripDragUpdate,
       onStripDragEnd: onStripDragEnd,
       onStripDragCancel: onStripDragCancel,
+      touchpad: touchpadSettings == null
+          ? null
+          : InputDeckTouchpad(bridge: activeBridge, settings: touchpadSettings),
       textInputState: activeBridge.currentTextInputState,
       textInputStates: activeBridge.textInputStates,
       predictions: activeBridge.textPredictions,
@@ -121,7 +143,8 @@ class ShellOskHost extends ConsumerWidget {
 }
 
 void sendShellOskIntent(DenialBridge bridge, ShellOskKeyIntent intent) {
-  // Alt is held around the key; Ctrl travels with it.
+  // Alt is held around the key; Ctrl travels with it. Super is already
+  // down: the keyboard holds it between two taps.
   if (intent.alt) bridge.pressKeyboardKey('Alt');
   switch (intent.action) {
     case ShellOskKeyAction.text:
@@ -129,7 +152,7 @@ void sendShellOskIntent(DenialBridge bridge, ShellOskKeyIntent intent) {
     case ShellOskKeyAction.key:
       bridge.sendKeyboardKey(intent.key ?? '', ctrl: intent.ctrl);
     case ShellOskKeyAction.space:
-      if (intent.ctrl || intent.alt) {
+      if (intent.ctrl || intent.alt || intent.superKey) {
         bridge.sendKeyboardKey(intent.key ?? 'space', ctrl: intent.ctrl);
       } else {
         bridge.sendKeyboardText(' ');

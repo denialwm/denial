@@ -26,6 +26,17 @@ double saturationFromBar(double value) {
   return saturation.abs() < 0.04 ? 0 : saturation;
 }
 
+/// Color on the display dialog's bar: grey at the bottom, the picture's own
+/// color at the top. A grade that adds saturation reads as the top.
+double colorBarValue(ColorGrade grade) =>
+    (1 + grade.slider(GradeSlider.saturation)).clamp(0.0, 1.0);
+
+/// The saturation a color bar position means; near the top it is none.
+double saturationFromColorBar(double value) {
+  final saturation = value.clamp(0.0, 1.0) - 1;
+  return saturation > -0.02 ? 0 : saturation;
+}
+
 class DesktopSaturation extends Notifier<ColorGrade?> {
   ({ColorGrade grade, bool save})? _queued;
   bool _sending = false;
@@ -49,13 +60,14 @@ class DesktopSaturation extends Notifier<ColorGrade?> {
   }
 
   /// The bar moved to [value]; [save] once it is let go.
-  void set(double value, {required bool save}) {
+  void set(double value, {required bool save}) =>
+      setSaturation(saturationFromBar(value), save: save);
+
+  /// The grade's saturation, -1 grey to 1 double; [save] once let go.
+  void setSaturation(double saturation, {required bool save}) {
     final grade = state;
     if (grade == null) return;
-    final next = grade.withSlider(
-      GradeSlider.saturation,
-      saturationFromBar(value),
-    );
+    final next = grade.withSlider(GradeSlider.saturation, saturation);
     state = next;
     final keepSave = _queued?.save ?? false;
     _queued = (grade: next, save: save || keepSave);

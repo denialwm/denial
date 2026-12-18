@@ -330,6 +330,8 @@ impl FlutterRuntime {
             pending_display_power: None,
             pending_ambient_display_ready: false,
             pending_ambient_display_redraw: false,
+            backdrop_sampling: false,
+            pending_backdrop_redraw: false,
             pending_user_verification: VecDeque::new(),
             pending_vm_service_uri: None,
             generation,
@@ -668,6 +670,7 @@ impl FlutterRuntime {
             .into_iter()
             .chain(self.cursor_scene.deadline)
             .chain(self.retiring_native_textures.values().copied())
+            .chain(self.backdrop_sample_catch_up_at())
             .min()
             .map(|deadline| deadline.saturating_duration_since(now));
         task.into_iter()

@@ -108,6 +108,18 @@ and the current output-configuration serial:
 denialctl outputs
 ```
 
+List the windows, what keeps the screen on, what keeps the system awake, and
+the window the CPU floors treat as a game, with the floors its threads have:
+
+```sh
+denialctl windows
+denialctl windows --json
+```
+
+A window marked paused gets no frame callbacks until it is restored; a hidden
+one gets one a second. See `windows.get` in
+[Control protocol v1](protocol/control-v1.md).
+
 Display changes continue to use the complete transactional output API. The
 first `denialctl` version intentionally inspects that state but does not
 provide a partial per-field mutation syntax which could bypass the existing
