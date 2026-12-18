@@ -1844,6 +1844,18 @@ impl SceneComposer {
             .set(requests, std::time::Instant::now());
     }
 
+    /// When a frame is wanted for a backdrop sample on a still screen: the
+    /// last frames of a motion went past a request before it was due.
+    pub fn backdrop_sample_catch_up_at(&self) -> Option<std::time::Instant> {
+        lock(&self.state).backdrop.catch_up_at()
+    }
+
+    /// Whether a frame is wanted now for a backdrop sample on a still
+    /// screen (`backdrop_sample_catch_up_at`). True once per such sample.
+    pub fn take_backdrop_sample_catch_up(&self, now: std::time::Instant) -> bool {
+        lock(&self.state).backdrop.catch_up(now)
+    }
+
     /// Samples taken since the last call, the newest per request. Looks at
     /// completed submissions without waiting for any.
     pub fn take_backdrop_samples(&self) -> Vec<backdrop_sample::BackdropSample> {
@@ -3331,6 +3343,8 @@ impl SceneComposer {
                 size,
                 target.copyable,
                 layers,
+                // DIAGNOSTIC (pill): the frame a sample is taken on.
+                || format!("from={from} direct={region:?} area={area:?}"),
             )
         };
         // A redraw sample needs the frame to draw: a frame without damage

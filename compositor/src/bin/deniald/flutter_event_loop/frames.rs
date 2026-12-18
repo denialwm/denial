@@ -365,9 +365,10 @@ impl Session<'_, '_> {
     }
 
     /// A still screen draws no frames: new backdrop sample requests ask for
-    /// one. Samples Stagecraft took go to the shell.
+    /// one, and so does a sample the last frames of a motion went past.
+    /// Samples Stagecraft took go to the shell.
     pub(super) fn synchronize_backdrop_samples(&mut self) -> Result<(), Box<dyn Error>> {
-        if self.flutter.take_backdrop_sample_redraw() {
+        if self.flutter.take_backdrop_sample_redraw(Instant::now()) {
             self.frame_scheduler.mark_all_dirty();
         }
         self.flutter.forward_backdrop_samples()

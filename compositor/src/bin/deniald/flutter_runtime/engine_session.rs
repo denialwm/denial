@@ -670,6 +670,7 @@ impl FlutterRuntime {
             .into_iter()
             .chain(self.cursor_scene.deadline)
             .chain(self.retiring_native_textures.values().copied())
+            .chain(self.backdrop_sample_catch_up_at())
             .min()
             .map(|deadline| deadline.saturating_duration_since(now));
         task.into_iter()

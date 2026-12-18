@@ -199,9 +199,19 @@ impl FlutterRuntime {
         std::mem::take(&mut self.pending_ambient_display_ready)
     }
 
-    /// The shell's backdrop sample requests changed since the last call.
-    pub fn take_backdrop_sample_redraw(&mut self) -> bool {
-        std::mem::take(&mut self.pending_backdrop_redraw)
+    /// The shell's backdrop sample requests changed since the last call, or
+    /// a sample the last frames of a motion went past is due.
+    pub fn take_backdrop_sample_redraw(&mut self, now: Instant) -> bool {
+        let changed = std::mem::take(&mut self.pending_backdrop_redraw);
+        let catch_up = self.backdrop_sampling && self.handler.take_backdrop_sample_catch_up(now);
+        changed || catch_up
+    }
+
+    /// When a still screen wants a frame for a backdrop sample.
+    pub(super) fn backdrop_sample_catch_up_at(&self) -> Option<Instant> {
+        self.backdrop_sampling
+            .then(|| self.handler.backdrop_sample_catch_up_at())
+            .flatten()
     }
 
     /// Sends the backdrop samples Stagecraft took since the last call.

@@ -6376,18 +6376,25 @@ fn backdrop_sample_redraws_what_lies_below_a_surface() {
         }],
         now,
     );
-    let jobs = sampler.jobs(now, &Matrix3::IDENTITY, (W, H), true, || {
-        vec![
-            Layer::Other {
-                bounds: [0, 0, W as i32, H as i32],
-            },
-            Layer::Shell {
-                bounds: bar.map(|v| v as i32),
-                step: 1,
-                shape: None,
-            },
-        ]
-    });
+    let jobs = sampler.jobs(
+        now,
+        &Matrix3::IDENTITY,
+        (W, H),
+        true,
+        || {
+            vec![
+                Layer::Other {
+                    bounds: [0, 0, W as i32, H as i32],
+                },
+                Layer::Shell {
+                    bounds: bar.map(|v| v as i32),
+                    step: 1,
+                    shape: None,
+                },
+            ]
+        },
+        String::new,
+    );
     assert_eq!(jobs.len(), 1);
     let mut frame = Frame::new(&rig.gpu).expect("frame");
     let done = frame

@@ -2596,6 +2596,20 @@ impl FlutterGlHandler {
         }
     }
 
+    /// When a still screen wants a frame for a backdrop sample.
+    pub(in crate::flutter_runtime) fn backdrop_sample_catch_up_at(&self) -> Option<Instant> {
+        self.scene_composer
+            .as_ref()
+            .and_then(stagecraft::SceneComposer::backdrop_sample_catch_up_at)
+    }
+
+    /// Whether a still screen wants a frame for a backdrop sample now.
+    pub(in crate::flutter_runtime) fn take_backdrop_sample_catch_up(&self, now: Instant) -> bool {
+        self.scene_composer
+            .as_ref()
+            .is_some_and(|composer| composer.take_backdrop_sample_catch_up(now))
+    }
+
     /// Backdrop samples taken since the last call.
     pub(in crate::flutter_runtime) fn take_backdrop_samples(
         &self,
