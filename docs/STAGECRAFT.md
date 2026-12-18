@@ -218,7 +218,10 @@ A shell surface can ask what lies behind it, to pick its ink by the windows
 and wallpaper below it (`BackdropSampler` in the Flutter SDK,
 `backdrop_sample.rs` here and in deniald). A request names a rectangle of a
 view in its physical pixels, a grid of up to 8 by 8 cells and an interval
-of at least 100 ms; deniald takes at most 16.
+of at least 100 ms; deniald takes at most 16. Denial draws the implicit
+view alone, and every output's scene is in its physical pixels: a request
+is sampled on the output its rectangle reaches, and keeps no other output
+drawing.
 
 On a frame of that view where a request is due, the topmost shell content
 meeting the rectangle (a slice's draw, a direct-drawn shape or textured

@@ -37,6 +37,9 @@ pub const MIN_INTERVAL: Duration = Duration::from_millis(100);
 pub struct BackdropSampleRequest {
     /// Chosen by the shell; samples carry it back.
     pub id: u32,
+    /// The Flutter view the rectangle lies in. Denial draws the implicit
+    /// view alone, and every output's scene is in its physical pixels, so a
+    /// request is sampled on the output its rectangle reaches.
     pub view_id: i64,
     /// Scene pixels (the view's physical pixels): left, top, right, bottom.
     pub rect: [f32; 4],
@@ -169,21 +172,21 @@ impl Sampler {
         self.tracked.is_empty()
     }
 
-    /// Whether a request of `view_id` is due.
-    pub(super) fn due(&self, view_id: i64, now: Instant) -> bool {
+    /// Whether a request whose rectangle reaches a target of `size` through
+    /// `output_from_scene` is due.
+    pub(super) fn due(&self, now: Instant, output_from_scene: &Matrix3, size: (u32, u32)) -> bool {
         self.tracked
             .iter()
-            .any(|t| t.request.view_id == view_id && !t.pending && t.due <= now)
+            .any(|t| !t.pending && t.due <= now && reaches(output_from_scene, t.request.rect, size))
     }
 
-    /// The samples a frame of `view_id` records into a `target` of `size`.
-    /// `layers` lists what the frame draws, in paint order, and `steps` how
-    /// many steps it has; it is called only when a request is due. A due
-    /// request that cannot be sampled (nothing of it on the target, or a
-    /// target the frame cannot read back) gets its empty sample now.
+    /// The samples a frame records into a `target` of `size`, for the due
+    /// requests whose rectangles reach it. `layers` lists what the frame
+    /// draws, in paint order; it is called only when such a request is due.
+    /// A request on a target the frame cannot read back gets its empty
+    /// sample now.
     pub(super) fn jobs<'a>(
         &mut self,
-        view_id: i64,
         now: Instant,
         output_from_scene: &Matrix3,
         size: (u32, u32),
@@ -191,18 +194,23 @@ impl Sampler {
         layers: impl FnOnce() -> Vec<Layer<&'a Arc<Image>>>,
     ) -> Vec<SampleJob> {
         let mut jobs = Vec::new();
-        if !self.due(view_id, now) {
+        if !self.due(now, output_from_scene, size) {
             return jobs;
         }
         let layers = layers();
         let target = [0.0, 0.0, size.0 as f32, size.1 as f32];
         for tracked in &mut self.tracked {
             let request = tracked.request;
-            if request.view_id != view_id || tracked.pending || tracked.due > now {
+            if tracked.pending || tracked.due > now {
                 continue;
             }
-            let job = target_rect(output_from_scene, request.rect).and_then(|rect| {
-                let area = pixel_area(rect, size)?;
+            // Another output's, or none's.
+            let Some((rect, area)) = target_rect(output_from_scene, request.rect)
+                .and_then(|rect| Some((rect, pixel_area(rect, size)?)))
+            else {
+                continue;
+            };
+            let job = (|| {
                 let chosen = source(&layers, rect);
                 // DIAGNOSTIC (pill): what the request is sampled from.
                 let surface = layers.iter().rposition(
@@ -260,7 +268,7 @@ impl Sampler {
                     }
                     Source::Redraw { .. } => None,
                 }
-            });
+            })();
             match job {
                 Some(job) => jobs.push(job),
                 None => {
@@ -359,6 +367,13 @@ fn target_rect(m: &Matrix3, [l, t, r, b]: [f32; 4]) -> Option<[f32; 4]> {
 
 fn area([l, t, r, b]: [f32; 4]) -> f32 {
     (r - l).max(0.0) * (b - t).max(0.0)
+}
+
+/// Whether `rect` (scene pixels) reaches a target of `size`.
+fn reaches(output_from_scene: &Matrix3, rect: [f32; 4], size: (u32, u32)) -> bool {
+    target_rect(output_from_scene, rect)
+        .and_then(|rect| pixel_area(rect, size))
+        .is_some()
 }
 
 /// Whole target pixels `rect` (target pixels) reaches, within a target of
@@ -504,6 +519,8 @@ fn sample_pass<F>(
 mod tests {
     use super::*;
 
+    const SIZE: (u32, u32) = (1000, 2000);
+
     fn request(id: u32, rect: [f32; 4]) -> BackdropSampleRequest {
         BackdropSampleRequest {
             id,
@@ -534,9 +551,9 @@ mod tests {
         let now = Instant::now();
         let mut sampler = Sampler::default();
         sampler.set(&[request(1, [0.0, 0.0, 100.0, 20.0])], now);
-        assert!(sampler.due(-1, now));
+        assert!(sampler.due(now, &Matrix3::IDENTITY, SIZE));
         sampler.recorded([1].into_iter());
-        assert!(!sampler.due(-1, now));
+        assert!(!sampler.due(now, &Matrix3::IDENTITY, SIZE));
         sampler.finished(
             [BackdropSample {
                 id: 1,
@@ -548,11 +565,11 @@ mod tests {
             now,
         );
         sampler.set(&[request(1, [0.0, 0.0, 100.0, 20.0])], now);
-        assert!(!sampler.due(-1, now + Duration::from_millis(200)));
-        assert!(sampler.due(-1, now + Duration::from_millis(250)));
+        assert!(!sampler.due(now + Duration::from_millis(200), &Matrix3::IDENTITY, SIZE));
+        assert!(sampler.due(now + Duration::from_millis(250), &Matrix3::IDENTITY, SIZE));
         // A moved surface is due at once.
         sampler.set(&[request(1, [0.0, 10.0, 100.0, 30.0])], now);
-        assert!(sampler.due(-1, now));
+        assert!(sampler.due(now, &Matrix3::IDENTITY, SIZE));
     }
 
     #[test]
@@ -575,8 +592,8 @@ mod tests {
             .into_iter(),
             now,
         );
-        assert!(!sampler.due(-1, now + Duration::from_millis(50)));
-        assert!(sampler.due(-1, now + MIN_INTERVAL));
+        assert!(!sampler.due(now + Duration::from_millis(50), &Matrix3::IDENTITY, SIZE));
+        assert!(sampler.due(now + MIN_INTERVAL, &Matrix3::IDENTITY, SIZE));
     }
 
     fn glass(bounds: [i32; 4]) -> Candidate<()> {
@@ -668,17 +685,41 @@ mod tests {
     }
 
     #[test]
-    fn request_off_the_target_gets_an_empty_sample() {
+    fn a_request_is_sampled_on_the_output_it_reaches() {
         let now = Instant::now();
         let mut sampler = Sampler::default();
-        sampler.set(&[request(7, [2000.0, 0.0, 2100.0, 20.0])], now);
-        let jobs = sampler.jobs(-1, now, &Matrix3::IDENTITY, (1000, 2000), true, Vec::new);
+        // The implicit view's id: every output's scene is in its pixels.
+        sampler.set(&[request(7, [1100.0, 0.0, 1200.0, 20.0])], now);
+        // The first output shows scene pixels 0 to 1000 across.
+        assert!(!sampler.due(now, &Matrix3::IDENTITY, SIZE));
+        let jobs = sampler.jobs(now, &Matrix3::IDENTITY, SIZE, true, Vec::new);
+        assert!(jobs.is_empty());
+        assert!(sampler.take().is_empty());
+        // The second, scene pixels 1000 to 2000.
+        let second = Matrix3([1.0, 0.0, -1000.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]);
+        assert!(sampler.due(now, &second, SIZE));
+        let jobs = sampler.jobs(now, &second, SIZE, true, Vec::new);
+        assert_eq!(jobs.len(), 1);
+        assert!(matches!(
+            jobs[0].source,
+            SampleSource::Redraw {
+                area: [100, 0, 200, 20],
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn an_unreadable_target_gives_an_empty_sample() {
+        let now = Instant::now();
+        let mut sampler = Sampler::default();
+        sampler.set(&[request(7, [0.0, 0.0, 100.0, 20.0])], now);
+        let jobs = sampler.jobs(now, &Matrix3::IDENTITY, SIZE, false, Vec::new);
         assert!(jobs.is_empty());
         let samples = sampler.take();
         assert_eq!(samples.len(), 1);
-        assert_eq!(samples[0].id, 7);
         assert!(samples[0].cells.iter().all(|cell| cell[3] == 0.0));
-        assert!(!sampler.due(-1, now));
+        assert!(!sampler.due(now, &Matrix3::IDENTITY, SIZE));
     }
 
     #[test]

@@ -6354,7 +6354,7 @@ fn backdrop_sample_reads_each_cell_from_the_frost() {
         steps: super::material::downsample_steps(&plan),
         size: plan.level_size(plan.levels() - 1),
     };
-    let jobs = sampler.jobs(-1, now, &Matrix3::IDENTITY, (W, H), true, || {
+    let jobs = sampler.jobs(now, &Matrix3::IDENTITY, (W, H), true, || {
         vec![Layer::Glass(candidate)]
     });
     assert_eq!(jobs.len(), 1);
@@ -6470,7 +6470,7 @@ fn backdrop_sample_redraws_what_lies_below_a_surface() {
         }],
         now,
     );
-    let jobs = sampler.jobs(-1, now, &Matrix3::IDENTITY, (W, H), true, || {
+    let jobs = sampler.jobs(now, &Matrix3::IDENTITY, (W, H), true, || {
         vec![
             Layer::Other {
                 bounds: [0, 0, W as i32, H as i32],

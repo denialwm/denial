@@ -1844,13 +1844,6 @@ impl SceneComposer {
             .set(requests, std::time::Instant::now());
     }
 
-    /// Whether a request of `view_id` waits for a frame to be sampled in.
-    pub fn backdrop_sample_due(&self, view_id: i64) -> bool {
-        lock(&self.state)
-            .backdrop
-            .due(view_id, std::time::Instant::now())
-    }
-
     /// Samples taken since the last call, the newest per request. Looks at
     /// completed submissions without waiting for any.
     pub fn take_backdrop_samples(&self) -> Vec<backdrop_sample::BackdropSample> {
@@ -2909,8 +2902,12 @@ impl SceneComposer {
             if !state.unaccounted.contains(&view_id)
                 && state.shown.contains_key(&view_id)
                 && damage.frame.is_empty()
-                && !state.backdrop.due(view_id, std::time::Instant::now())
                 && let Some(target) = state.targets.get(&framebuffer)
+                && !state.backdrop.due(
+                    std::time::Instant::now(),
+                    &staged.output_from_scene,
+                    target.size,
+                )
             {
                 let size = target.size;
                 candidate_retained = self.capture_retained(&mut state, staged, size);
@@ -3343,7 +3340,6 @@ impl SceneComposer {
                 layers
             };
             state.backdrop.jobs(
-                view_id,
                 std::time::Instant::now(),
                 &staged.output_from_scene,
                 size,
@@ -3355,9 +3351,9 @@ impl SceneComposer {
         // draws the sampled areas, which come out as they were.
         let area = if record::pixels_empty(area) {
             sample_jobs.iter().fold(area, |area, job| match job.source {
-                device::SampleSource::Redraw {
-                    area: sampled, ..
-                } => record::pixels_union(area, sampled),
+                device::SampleSource::Redraw { area: sampled, .. } => {
+                    record::pixels_union(area, sampled)
+                }
                 device::SampleSource::Frost { .. } => area,
             })
         } else {
