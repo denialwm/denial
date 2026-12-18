@@ -53,6 +53,25 @@ pub struct AudioStreamState {
     pub device: u32,
     pub level_percent: u8,
     pub muted: bool,
+    /// The stream plays or records now: its app has not paused it.
+    pub active: bool,
+}
+
+/// The streams that play to the user or record from them now: not paused,
+/// not muted, and playing above silence. Recording counts only from a real
+/// input, not from a recording of an output.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct AudioActivity {
+    pub playing: Vec<AudioStreamState>,
+    pub recording: Vec<AudioStreamState>,
+}
+
+impl AudioActivity {
+    /// Whether the system must stay awake for them: sleep would stop what
+    /// the user hears or records.
+    pub fn holds_sleep(&self) -> bool {
+        !self.playing.is_empty() || !self.recording.is_empty()
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -90,6 +109,8 @@ pub enum SystemControlEvent {
     AudioStreams(Vec<AudioStreamState>),
     AudioDevices(Vec<AudioDeviceState>),
     AudioInputs(AudioInputState),
+    /// What plays or records changed.
+    AudioActivity(AudioActivity),
     BrightnessLevel {
         monitor_id: i64,
         level: f64,
@@ -401,6 +422,8 @@ enum AudioCommand {
     RequestInputs,
     /// The audio service reports a change to a microphone or a recording.
     InputsChanged,
+    /// Report what plays or records from now on.
+    WatchActivity,
     Change(AudioChange),
     Stop,
 }
@@ -735,6 +758,12 @@ impl SystemControls {
 
     pub fn toggle_mute(&self) {
         let _ = self.audio_commands.try_send(AudioCommand::ToggleMute);
+    }
+
+    /// Reports `SystemControlEvent::AudioActivity` from now on, whenever
+    /// what plays or records changes.
+    pub fn watch_audio_activity(&self) {
+        let _ = self.audio_commands.try_send(AudioCommand::WatchActivity);
     }
 
     pub fn handle_audio_request(&self, request: AudioRequest) -> bool {

@@ -14,7 +14,19 @@ use super::managed_window::ManagedWindow;
 pub(crate) struct WindowsReport {
     pub(crate) windows: Vec<WindowReport>,
     pub(crate) idle_inhibitors: Vec<IdleInhibitorReport>,
+    /// What keeps the system awake but lets the screen go dark and lock.
+    pub(crate) sleep_holds: Vec<SleepHoldReport>,
     pub(crate) game: Option<GameWindowReport>,
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct SleepHoldReport {
+    /// `sound` for a stream that plays, `recording` for one that records
+    /// from a microphone, `dbus` for an app that asked through the inhibit
+    /// portal.
+    pub(crate) why: &'static str,
+    pub(crate) app: Option<String>,
+    pub(crate) pid: Option<i32>,
 }
 
 #[derive(Debug, Serialize)]
@@ -52,7 +64,8 @@ pub(crate) enum FramePolicy {
 #[derive(Debug, Serialize)]
 pub(crate) struct IdleInhibitorReport {
     /// `wayland` for a surface's idle inhibitor, `dbus` for an app that
-    /// asked through the inhibit portal.
+    /// asked through the inhibit portal, `motion` for the focused
+    /// full-screen window while what it shows moves.
     pub(crate) why: &'static str,
     pub(crate) pid: Option<i32>,
     pub(crate) window: Option<String>,
@@ -86,6 +99,7 @@ impl WaylandFrontend {
             key,
         });
         WindowsReport {
+            sleep_holds: Vec::new(),
             windows,
             idle_inhibitors: self.idle_inhibitor_report(),
             game,
@@ -163,6 +177,11 @@ mod tests {
                 window: Some("17".to_owned()),
                 active: true,
             }],
+            sleep_holds: vec![SleepHoldReport {
+                why: "sound",
+                app: Some("org.music".to_owned()),
+                pid: Some(51),
+            }],
             game: Some(GameWindowReport {
                 window: Some("17".to_owned()),
                 pid: Some(42),
@@ -173,6 +192,7 @@ mod tests {
         assert_eq!(value["windows"][0]["frames"], "once_a_second");
         assert_eq!(value["windows"][0]["output"], "DSI-1");
         assert_eq!(value["idle_inhibitors"][0]["why"], "wayland");
+        assert_eq!(value["sleep_holds"][0]["app"], "org.music");
         assert_eq!(value["game"]["window"], "17");
         assert!(value["game"].get("key").is_none());
         let empty = serde_json::to_value(WindowsReport::default()).expect("serializes");

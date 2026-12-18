@@ -606,6 +606,8 @@ impl FlutterRuntime {
                     .engine()
                     .send_platform_message(AUDIO_DEVICES_STATE_CHANNEL, &packet)?;
             }
+            // Only the idle policy follows it.
+            crate::system_controls::SystemControlEvent::AudioActivity(_) => {}
             crate::system_controls::SystemControlEvent::AudioInputs(inputs) => {
                 let mut packet = vec![inputs.level_percent.min(100), u8::from(inputs.muted)];
                 push_audio_devices(&mut packet, &inputs.devices)?;

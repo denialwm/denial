@@ -1104,7 +1104,9 @@ pub(super) fn run_flutter_event_loop(
                 .ok_or("Flutter session duration exceeds the monotonic clock range")
         })
         .transpose()?;
-    let system_controls = Some(SystemControls::new()?);
+    let system_controls = SystemControls::new()?;
+    system_controls.watch_audio_activity();
+    let system_controls = Some(system_controls);
     let notification_server = services::start_notification_server(event_loop)?;
     // The startup boundary owns the runtime; it stays alive for the whole
     // loop. A replacement that cannot start, nor restart the old shell,

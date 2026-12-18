@@ -418,6 +418,7 @@ impl WaylandFrontend {
             idle_inhibition_dirty: true,
             charge_hold_dirty: true,
             idle_inhibition_cached: false,
+            idle_notified: false,
             portal_idle_inhibit: false,
             idle_notifier,
             output_power,

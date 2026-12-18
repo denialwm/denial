@@ -1487,10 +1487,30 @@ fn print_windows(result: &Value) {
         } else {
             ", not now: its window is hidden"
         };
-        println!(
-            "  {pid} through {}{window}{active}",
-            inhibitor["why"].as_str().unwrap_or("?")
-        );
+        let why = match inhibitor["why"].as_str() {
+            Some("motion") => "full screen in motion",
+            Some(why) => why,
+            None => "?",
+        };
+        println!("  {pid} through {why}{window}{active}");
+    }
+    let holds = result["sleep_holds"]
+        .as_array()
+        .map_or(&[][..], Vec::as_slice);
+    if !holds.is_empty() {
+        println!("Keeping the system awake:");
+    }
+    for hold in holds {
+        let pid = hold["pid"]
+            .as_i64()
+            .map_or_else(String::new, |pid| format!(" (pid {pid})"));
+        let app = hold["app"].as_str().unwrap_or("an app");
+        match hold["why"].as_str() {
+            Some("sound") => println!("  {app}{pid}: plays sound"),
+            Some("recording") => println!("  {app}{pid}: records"),
+            Some(why) => println!("  {app}{pid} through {why}"),
+            None => {}
+        }
     }
     let game = &result["game"];
     if game.is_object() {

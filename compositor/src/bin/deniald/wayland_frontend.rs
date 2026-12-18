@@ -229,7 +229,7 @@ pub(crate) use window_layout_adapter::LayoutDropTarget;
 mod session_apps;
 #[path = "wayland_frontend/window_report.rs"]
 mod window_report;
-pub(crate) use window_report::WindowsReport;
+pub(crate) use window_report::{SleepHoldReport, WindowsReport};
 #[path = "wayland_frontend/shortcuts_inhibit.rs"]
 mod shortcuts_inhibit;
 #[path = "wayland_frontend/window_management.rs"]
@@ -699,6 +699,8 @@ pub(super) struct WaylandFrontend {
     /// last looked at which apps are on screen.
     charge_hold_dirty: bool,
     idle_inhibition_cached: bool,
+    /// What idle clients were last told.
+    idle_notified: bool,
     /// An app holds idling off through the ScreenSaver or Inhibit portal
     /// interfaces, which name no window.
     portal_idle_inhibit: bool,

@@ -108,8 +108,8 @@ and the current output-configuration serial:
 denialctl outputs
 ```
 
-List the windows, what keeps the screen on, and the window the CPU floors
-treat as a game, with the floors its threads have:
+List the windows, what keeps the screen on, what keeps the system awake, and
+the window the CPU floors treat as a game, with the floors its threads have:
 
 ```sh
 denialctl windows

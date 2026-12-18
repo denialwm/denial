@@ -500,6 +500,7 @@ windows, built when asked: nothing is kept or counted per frame for it.
              "output":"DSI-1","focused":true,"fullscreen":true,"minimized":false,
              "locked":false,"frames":"output","paused":false}],
  "idle_inhibitors":[{"why":"wayland","pid":42,"window":"17","active":true}],
+ "sleep_holds":[{"why":"sound","app":"org.music","pid":51}],
  "game":{"window":"17","pid":42,"floors":[{"tid":55,"util_min":512,"util_max":1024}]}}
 ```
 
@@ -515,8 +516,13 @@ windows, built when asked: nothing is kept or counted per frame for it.
   and keeps it suspended.
 - `idle_inhibitors` lists every idle inhibitor: `why` is `wayland` for a
   surface's inhibitor, with its window and process, and `dbus` for apps that
-  asked through the inhibit portal, which names neither. A Wayland inhibitor
+  asked through the inhibit portal, which names neither, and `motion` for the
+  focused full-screen window while what it shows moves. A Wayland inhibitor
   is `active` only while its window is shown and not minimized.
+- `sleep_holds` lists what keeps the system awake while the screen still goes
+  dark and locks: `sound` for each stream that plays to the user, `recording`
+  for each that records from a microphone, with its app and process, and
+  `dbus` for apps that hold suspend through the inhibit portal.
 - `game` is the focused fullscreen window the CPU floors treat as a game, or
   null. `floors` are the `sched_util_min` and `sched_util_max` its threads
   have now; empty while the CPU hints are off or have set none.
