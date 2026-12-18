@@ -9,7 +9,8 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import 'package:denial_flutter_sdk/rendering.dart' show BackdropSampler;
 import 'package:denial_flutter_sdk/settings.dart' show shellSettingsProvider;
-import 'package:denial_flutter_sdk/shell_theme.dart' show liquidMotionReducedOf;
+import 'package:denial_flutter_sdk/shell_theme.dart'
+    show ShellThemeBuildContext, liquidMotionReducedOf;
 import 'package:denial_flutter_sdk/system_services.dart'
     show hapticsServiceProvider;
 
@@ -511,8 +512,9 @@ class _PillOverBackdropState extends State<_PillOverBackdrop> {
             current: _ink,
           );
           _ink = ink;
+          // The tween needs a colour to end on: the theme's without a sample.
           return TweenAnimationBuilder<Color?>(
-            tween: ColorTween(end: ink),
+            tween: ColorTween(end: ink ?? context.shellColors.gesturePill),
             duration: const Duration(milliseconds: 220),
             curve: Curves.easeOut,
             builder: (context, body, _) => Center(
