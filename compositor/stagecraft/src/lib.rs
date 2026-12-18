@@ -425,6 +425,7 @@ struct RetainedScene {
     slices: Vec<SliceKey>,
     shown_textures: Vec<i64>,
     hidden_textures: Vec<i64>,
+    missing_textures: Vec<(i64, Rect)>,
     clients: Vec<RetainedClient>,
     step_bindings: Vec<RetainedStepBinding>,
 }
@@ -458,6 +459,7 @@ impl RetainedScene {
             slices,
             shown_textures,
             hidden_textures,
+            missing_textures,
             clients,
             step_bindings,
         } = self;
@@ -482,6 +484,7 @@ impl RetainedScene {
         slices.clear();
         shown_textures.clear();
         hidden_textures.clear();
+        missing_textures.clear();
         clients.clear();
         step_bindings.clear();
     }
@@ -497,7 +500,6 @@ impl RetainedScene {
             && staged.layered == 0
             && staged.omitted.is_empty()
             && staged.credits.is_empty()
-            && !staged.has_missing_client
             && !staged.clients.is_empty()
             && !staged.tracked_clients.is_empty()
     }
@@ -508,11 +510,18 @@ impl RetainedScene {
             .any(|client| client.tracks_texture(texture_id))
     }
 
+    fn tracks_missing_texture(&self, texture_id: i64) -> bool {
+        self.missing_textures.iter().any(|&(missing_id, _)| {
+            missing_id == texture_id
+                || crate::native_window::surface_texture(missing_id) == texture_id
+        })
+    }
+
     fn tracks_all_textures(&self, dirty_textures: &[i64]) -> bool {
         !dirty_textures.is_empty()
-            && dirty_textures
-                .iter()
-                .all(|&texture_id| self.tracks_texture(texture_id))
+            && dirty_textures.iter().all(|&texture_id| {
+                !self.tracks_missing_texture(texture_id) && self.tracks_texture(texture_id)
+            })
     }
 
     /// Populates `out` with a fresh mutable copy of this retained scene ready
@@ -721,9 +730,11 @@ pub struct Staged {
     /// The frame goes direct (`plane_candidates`): the composer draws only
     /// its overlay region.
     direct: Option<plane_candidates::Direct>,
-    /// True if any `SceneEntry::Texture` or `SceneEntry::Window` resolved to
-    /// `Client::Missing`, which disqualifies scene retention.
-    has_missing_client: bool,
+    /// Scene texture IDs (and bounds) that resolved to `Client::Missing` during
+    /// staging (for example, a hidden software cursor on touchscreen devices or
+    /// an unmapped surface). Replay verifies they remain absent and falls back
+    /// to Flutter as soon as any of them appears.
+    missing_textures: Vec<(i64, Rect)>,
     /// Per-client-draw specs recorded during `stage` for scene retention.
     tracked_clients: Vec<TrackedClientSpec>,
 }
@@ -777,7 +788,7 @@ impl Staged {
             hidden_textures,
             full_cover,
             direct,
-            has_missing_client,
+            missing_textures,
             tracked_clients,
         } = self;
         *view_id = 0;
@@ -824,7 +835,7 @@ impl Staged {
         hidden_textures.clear();
         *full_cover = None;
         *direct = None;
-        *has_missing_client = false;
+        missing_textures.clear();
         tracked_clients.clear();
     }
 
@@ -2484,8 +2495,6 @@ impl SceneComposer {
                 "cap_omitted"
             } else if !staged.credits.is_empty() {
                 "cap_credits"
-            } else if staged.has_missing_client {
-                "cap_missing_client"
             } else if staged.clients.is_empty() {
                 "cap_no_clients"
             } else {
@@ -2666,6 +2675,9 @@ impl SceneComposer {
         retained
             .hidden_textures
             .extend_from_slice(&staged.hidden_textures);
+        retained
+            .missing_textures
+            .extend_from_slice(&staged.missing_textures);
         Some(retained)
     }
 
@@ -2686,7 +2698,7 @@ impl SceneComposer {
         }
         // Snapshot client specs outside `self.state` so `resolve.client` never
         // nests locks with `self.state`.
-        let (retained_id, target_size, specs) = {
+        let (retained_id, target_size, specs, missing_textures) = {
             let state = lock(&self.state);
             if state.broken
                 || state.gles_read
@@ -2704,8 +2716,19 @@ impl SceneComposer {
             if retained.size != target.size {
                 return Ok(ReplayOutcome::Fallback);
             }
-            (retained.id, target.size, retained.clients.clone())
+            (
+                retained.id,
+                target.size,
+                retained.clients.clone(),
+                retained.missing_textures.clone(),
+            )
         };
+
+        for &(missing_id, bounds) in &missing_textures {
+            if !matches!(resolve.client(missing_id, bounds), Ok(Client::Missing)) {
+                return Ok(ReplayOutcome::Fallback);
+            }
+        }
 
         struct ResolvedReplayClient {
             sampled: SampledClient,
@@ -6099,8 +6122,13 @@ impl SceneComposer {
                     } => {
                         let clips = reduce(local.clips.clone(), &mut staged.clips);
                         let client = resolve.client(*texture_id, *bounds)?;
-                        if matches!(client, Client::Missing) {
-                            staged.has_missing_client = true;
+                        if matches!(client, Client::Missing)
+                            && !staged
+                                .missing_textures
+                                .iter()
+                                .any(|&(id, _)| id == *texture_id)
+                        {
+                            staged.missing_textures.push((*texture_id, *bounds));
                         }
                         let image_spec = match &client {
                             Client::Image { sampled, look, .. } => Some((
@@ -6230,8 +6258,15 @@ impl SceneComposer {
                     } => {
                         let clips = reduce(local.clips.clone(), &mut staged.clips);
                         let client = resolve.client(*texture_id, *texture_bounds)?;
-                        if matches!(client, Client::Missing) {
-                            staged.has_missing_client = true;
+                        if matches!(client, Client::Missing)
+                            && !staged
+                                .missing_textures
+                                .iter()
+                                .any(|&(id, _)| id == *texture_id)
+                        {
+                            staged
+                                .missing_textures
+                                .push((*texture_id, *texture_bounds));
                         }
                         let image_spec = match &client {
                             Client::Image { sampled, look, .. } => Some((
@@ -8811,11 +8846,22 @@ mod retained_scene_tests {
         ));
         assert!(RetainedScene::is_eligible(&with_tex_quad));
 
-        // Missing or omitted/credited clients disqualify retention.
+        // Absent clients (for example, a hidden software cursor on touchscreen
+        // devices) remain eligible; replay verifies they stay missing and falls
+        // back to Flutter as soon as one appears.
         let mut missing = eligible_staged_scene();
-        missing.has_missing_client = true;
-        assert!(!RetainedScene::is_eligible(&missing));
+        missing.missing_textures.push((
+            77,
+            Rect {
+                left: 0.0,
+                top: 0.0,
+                right: 32.0,
+                bottom: 32.0,
+            },
+        ));
+        assert!(RetainedScene::is_eligible(&missing));
 
+        // Omitted or credited clients still disqualify retention.
         let mut omitted = eligible_staged_scene();
         omitted.omitted.push(sample_shm_client(99, 1));
         assert!(!RetainedScene::is_eligible(&omitted));
@@ -8885,6 +8931,15 @@ mod retained_scene_tests {
             slices: Vec::new(),
             shown_textures: vec![55],
             hidden_textures: Vec::new(),
+            missing_textures: vec![(
+                (1_i64 << 62) | 88,
+                Rect {
+                    left: 0.0,
+                    top: 0.0,
+                    right: 32.0,
+                    bottom: 32.0,
+                },
+            )],
             clients: vec![client],
             step_bindings: Vec::new(),
         };
@@ -8894,6 +8949,9 @@ mod retained_scene_tests {
         assert!(retained.tracks_all_textures(&[55, merged_id]));
         assert!(!retained.tracks_all_textures(&[]));
         assert!(!retained.tracks_all_textures(&[55, 999]));
+        // A dirty missing texture (by scene or surface ID) forces Flutter fallback.
+        assert!(!retained.tracks_all_textures(&[55, (1_i64 << 62) | 88]));
+        assert!(!retained.tracks_all_textures(&[55, 88]));
     }
 
     #[test]
@@ -9008,6 +9066,7 @@ mod retained_scene_tests {
             }],
             shown_textures: vec![texture_id],
             hidden_textures: vec![texture_id + 1],
+            missing_textures: vec![(texture_id + 2, bounds)],
             clients: vec![client],
             step_bindings: vec![RetainedStepBinding::Batch {
                 step_idx: 0,
@@ -9037,6 +9096,7 @@ mod retained_scene_tests {
             retained.slices.capacity(),
             retained.shown_textures.capacity(),
             retained.hidden_textures.capacity(),
+            retained.missing_textures.capacity(),
             retained.clients.capacity(),
             retained.step_bindings.capacity(),
         ];
@@ -9072,6 +9132,7 @@ mod retained_scene_tests {
         assert!(retained.slices.is_empty());
         assert!(retained.shown_textures.is_empty());
         assert!(retained.hidden_textures.is_empty());
+        assert!(retained.missing_textures.is_empty());
         assert!(retained.clients.is_empty());
         assert!(retained.step_bindings.is_empty());
 
@@ -9090,6 +9151,7 @@ mod retained_scene_tests {
             retained.slices.capacity(),
             retained.shown_textures.capacity(),
             retained.hidden_textures.capacity(),
+            retained.missing_textures.capacity(),
             retained.clients.capacity(),
             retained.step_bindings.capacity(),
         ];

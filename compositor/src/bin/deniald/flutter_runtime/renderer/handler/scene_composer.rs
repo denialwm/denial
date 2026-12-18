@@ -993,7 +993,7 @@ impl FlutterGlHandler {
             Some((source, presentation, grade))
         });
         let Some((source, presentation, grade)) = slot.clone() else {
-            return Err("replay client missing");
+            return Ok(Client::Missing);
         };
         let owned_native = matches!(
             &source,
