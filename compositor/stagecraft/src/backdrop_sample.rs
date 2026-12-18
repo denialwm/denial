@@ -118,6 +118,9 @@ struct Tracked {
     due: Instant,
     /// A submission writes its sample.
     pending: bool,
+    // DIAGNOSTIC (pill): the source logged last and the luminance logged last.
+    logged: Option<String>,
+    logged_luminance: f32,
 }
 
 /// The shell's requests and the samples it has not taken yet.
@@ -153,6 +156,8 @@ impl Sampler {
                     request,
                     due: now,
                     pending: false,
+                    logged: None,
+                    logged_luminance: -1.0,
                 },
             });
         }
@@ -198,7 +203,34 @@ impl Sampler {
             }
             let job = target_rect(output_from_scene, request.rect).and_then(|rect| {
                 let area = pixel_area(rect, size)?;
-                match source(&layers, rect) {
+                let chosen = source(&layers, rect);
+                // DIAGNOSTIC (pill): what the request is sampled from.
+                let surface = layers.iter().rposition(
+                    |layer| matches!(layer, Layer::Shell { bounds, .. } if meets(*bounds, rect)),
+                );
+                let described = format!(
+                    "{} rect={rect:?} area={area:?} layers={} surface={:?} readable={readable}",
+                    match &chosen {
+                        Source::Frost(candidate) => format!("frost bounds={:?}", candidate.bounds),
+                        Source::Redraw { below, shapes_end } => {
+                            format!("redraw below={below} shapes_end={shapes_end:?}")
+                        }
+                    },
+                    layers.len(),
+                    surface.map(|index| match &layers[index] {
+                        Layer::Shell {
+                            bounds,
+                            step,
+                            shape,
+                        } => (*bounds, *step, *shape),
+                        _ => unreachable!(),
+                    }),
+                );
+                if tracked.logged.as_deref() != Some(described.as_str()) {
+                    tracing::info!(id = request.id, "backdrop sample source: {described}");
+                    tracked.logged = Some(described);
+                }
+                match chosen {
                     Source::Frost(best) => Some(SampleJob {
                         id: request.id,
                         source: SampleSource::Frost {
@@ -270,6 +302,24 @@ impl Sampler {
                 continue;
             }
             tracked.due = now + tracked.request.interval;
+            // DIAGNOSTIC (pill): each cell's luminance and coverage when the
+            // mean moves.
+            let luminance = |c: &[f32; 4]| 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
+            let mean =
+                sample.cells.iter().map(luminance).sum::<f32>() / sample.cells.len().max(1) as f32;
+            if (mean - tracked.logged_luminance).abs() > 0.05 {
+                tracked.logged_luminance = mean;
+                let cells: Vec<String> = sample
+                    .cells
+                    .iter()
+                    .map(|c| format!("{:.3}/{:.2}", luminance(c), c[3]))
+                    .collect();
+                tracing::info!(
+                    id = sample.id,
+                    "backdrop sample luminance/coverage: {}",
+                    cells.join(" ")
+                );
+            }
             self.out.retain(|old| old.id != sample.id);
             self.out.push(sample);
         }

@@ -3351,6 +3351,18 @@ impl SceneComposer {
                 layers,
             )
         };
+        // A redraw sample needs the frame to draw: a frame without damage
+        // draws the sampled areas, which come out as they were.
+        let area = if record::pixels_empty(area) {
+            sample_jobs.iter().fold(area, |area, job| match job.source {
+                device::SampleSource::Redraw {
+                    area: sampled, ..
+                } => record::pixels_union(area, sampled),
+                device::SampleSource::Frost { .. } => area,
+            })
+        } else {
+            area
+        };
         let completion = state.frames[index].submit_with_shapes(
             serial,
             &target,
