@@ -87,7 +87,11 @@ class _DesktopInputLayoutPublisherState
     );
     ref.watch(
       shellSettingsProvider.select(
-        (settings) => (settings.overlays.launcher, settings.overlays.dashboard),
+        (settings) => (
+          settings.overlays.launcher,
+          settings.overlays.dashboard,
+          settings.overlays.openOverFullscreen,
+        ),
       ),
     );
     ref.watch(desktopLauncherProvider);
@@ -165,12 +169,19 @@ class _DesktopInputLayoutPublisherState
       final deckActive =
           !shell.locked && ref.read(inputDeckProvider).activeOutput != null;
       final desktop = ref.read(desktopWorkspaceProvider);
-      final panelSwipes = desktop.overviewActive
+      final overlays = ref.read(shellSettingsProvider).overlays;
+      final panelOutput = displayLayout?.systemBarOutput;
+      // Same rule as the hover strips in DesktopPanelOverlay.
+      final edgesResting =
+          desktop.overviewActive ||
+          (!overlays.openOverFullscreen &&
+              desktop.showsFullscreenOn(panelOutput?.monitorId));
+      final panelSwipes = edgesResting
           ? (launcher: null, dashboard: null)
           : DesktopMetrics.panelSwipes(
               viewSize,
-              outputRect: displayLayout?.systemBarOutput?.logicalRect,
-              overlays: ref.read(shellSettingsProvider).overlays,
+              outputRect: panelOutput?.logicalRect,
+              overlays: overlays,
               hasLauncher: ref.read(desktopLauncherProvider) != null,
             );
       final source = _DesktopInputLayoutSource(

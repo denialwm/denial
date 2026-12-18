@@ -992,6 +992,20 @@ class DesktopWorkspaceState {
 
   bool isInOverview(int objectId) => overview?.contains(objectId) ?? false;
 
+  /// Whether a full-screen window shows on [monitorId]'s active workspace;
+  /// on any output when [monitorId] is null (no display layout yet).
+  bool showsFullscreenOn(int? monitorId) {
+    for (final placement in placements.values) {
+      if (placement.fullscreen &&
+          !placement.minimized &&
+          (monitorId == null || placement.monitorId == monitorId) &&
+          isPlacementOnActiveWorkspace(placement)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   Rect visualFrame(DesktopWindowPlacement placement) {
     return overview?.frames[placement.objectId] ?? placement.frame;
   }

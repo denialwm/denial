@@ -1267,6 +1267,7 @@ class _DesktopSceneState extends ConsumerState<DesktopScene> {
                 builder: (viewSize, shellOutputRect) => DesktopPanelOverlay(
                   viewSize: viewSize,
                   shellOutputRect: shellOutputRect,
+                  shellMonitorId: displayLayout?.systemBarOutput?.monitorId,
                   panelTravel: widget.panelTravel,
                   panelDurationScale: widget.panelDurationScale,
                   applicationSearchFocusNode: applicationSearchFocusNode,

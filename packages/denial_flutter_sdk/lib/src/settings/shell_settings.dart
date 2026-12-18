@@ -740,12 +740,21 @@ class ShellOverlaySettings {
       height: 74,
       margin: 10,
     ),
+    this.openOverFullscreen = true,
   });
 
   final ShellPopupPlacement launcher;
   final ShellPopupPlacement dashboard;
   final ShellPopupPlacement notifications;
   final ShellPopupPlacement systemHud;
+
+  /// Whether the screen edges open the launcher and the dashboard while a
+  /// full-screen window shows on the output that holds them
+  /// (`overlays.openOverFullscreen`). Off, their hover and swipe strips
+  /// rest there until the window leaves full screen, so the pointer and the
+  /// fingers at the edge stay with the window. Shortcuts still open them. On
+  /// by default.
+  final bool openOverFullscreen;
 
   ShellPopupPlacement placementFor(ShellOverlaySurface surface) {
     return switch (surface) {
@@ -761,6 +770,7 @@ class ShellOverlaySettings {
     ShellPopupPlacement placement,
   ) {
     return ShellOverlaySettings(
+      openOverFullscreen: openOverFullscreen,
       launcher: surface == ShellOverlaySurface.launcher ? placement : launcher,
       dashboard: surface == ShellOverlaySurface.dashboard
           ? placement
@@ -780,7 +790,18 @@ class ShellOverlaySettings {
       'dashboard': _placementToJson(dashboard),
       'notifications': _placementToJson(notifications),
       'systemHud': _placementToJson(systemHud),
+      'openOverFullscreen': openOverFullscreen,
     };
+  }
+
+  ShellOverlaySettings copyWith({bool? openOverFullscreen}) {
+    return ShellOverlaySettings(
+      launcher: launcher,
+      dashboard: dashboard,
+      notifications: notifications,
+      systemHud: systemHud,
+      openOverFullscreen: openOverFullscreen ?? this.openOverFullscreen,
+    );
   }
 
   @override
@@ -789,12 +810,18 @@ class ShellOverlaySettings {
         other.launcher == launcher &&
         other.dashboard == dashboard &&
         other.notifications == notifications &&
-        other.systemHud == systemHud;
+        other.systemHud == systemHud &&
+        other.openOverFullscreen == openOverFullscreen;
   }
 
   @override
-  int get hashCode =>
-      Object.hash(launcher, dashboard, notifications, systemHud);
+  int get hashCode => Object.hash(
+    launcher,
+    dashboard,
+    notifications,
+    systemHud,
+    openOverFullscreen,
+  );
 }
 
 /// Which side of a tablet's landscape lock screen keeps the PIN pad.
@@ -2257,6 +2284,9 @@ class ShellSettings {
           minWidth: 220,
           minHeight: 64,
         ),
+        openOverFullscreen: overlaysJson['openOverFullscreen'] is bool
+            ? overlaysJson['openOverFullscreen'] as bool
+            : defaults.overlays.openOverFullscreen,
       ),
       animations: ShellAnimationSettings(
         windowCloseEffect: _enumValue(
