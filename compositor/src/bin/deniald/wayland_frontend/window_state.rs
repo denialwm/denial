@@ -1446,19 +1446,14 @@ impl WaylandFrontend {
         focused_window_id.map(PendingWindowEvent::Activated)
     }
 
-    pub(super) fn register_surface(&mut self, surface: &WlSurface) -> u64 {
-        if let Some(surface_id) = self.surfaces.stable_id(&surface.id()) {
-            return surface_id;
-        }
-
+    pub(super) fn allocate_surface_id(&mut self) -> u64 {
         let maximum = i64::MAX as u64;
         let mut surface_id = self.next_surface_id.clamp(1, maximum);
         let first_candidate = surface_id;
-        while self.surfaces_by_id.contains_key(&surface_id) || {
-            {
-                self.local_windows.contains(surface_id)
-            }
-        } {
+        while self.surfaces_by_id.contains_key(&surface_id)
+            || self.local_windows.contains(surface_id)
+            || self.widgets.has_widget_id(surface_id)
+        {
             surface_id = if surface_id == maximum {
                 1
             } else {
@@ -1474,6 +1469,14 @@ impl WaylandFrontend {
         } else {
             surface_id + 1
         };
+        surface_id
+    }
+
+    pub(super) fn register_surface(&mut self, surface: &WlSurface) -> u64 {
+        if let Some(surface_id) = self.surfaces.stable_id(&surface.id()) {
+            return surface_id;
+        }
+        let surface_id = self.allocate_surface_id();
         self.surfaces.set_stable_id(surface.id(), surface_id);
         self.surfaces_by_id.insert(surface_id, surface.clone());
         surface_id
@@ -1721,6 +1724,7 @@ impl WaylandFrontend {
             self.pending_layer_frame_callback_roots.remove(&object_id);
             self.parked_wallpaper_frame_roots.remove(&object_id);
             self.pending_input_method_frame_callbacks.remove(&object_id);
+            self.pending_widget_frame_callback_roots.remove(&object_id);
             self.pending_cursor_frame_callback_roots.remove(&object_id);
             if let Some(stable_id) = stable_id {
                 self.pointer_constraint_escape.forget_window(stable_id);

@@ -8,13 +8,26 @@ pub(super) fn synchronize_flutter_window_commands(
     events: &mut RuntimeState,
 ) -> Result<(), Box<dyn Error>> {
     let commands = runtime.drain_window_commands().collect::<Vec<_>>();
-    if events.secure_session_locked() {
+    let widget_commands = runtime.drain_widget_commands().collect::<Vec<_>>();
+    let secure_locked = events.secure_session_locked();
+    if secure_locked {
         wayland_frontend::refuse_window_commands(events, commands);
     } else {
         wayland_frontend::apply_window_commands(events, commands)?;
     }
+    if !widget_commands.is_empty() {
+        wayland_frontend::apply_widget_commands(events, widget_commands, secure_locked);
+    }
     while let Some(result) = events.window_events.place_results.pop_front() {
         runtime.send_window_place_result(result)?;
+    }
+    let widget_events = events
+        .wayland
+        .as_mut()
+        .map(wayland_frontend::WaylandFrontend::drain_widget_events)
+        .unwrap_or_default();
+    for event in widget_events {
+        runtime.send_widget_event(&event)?;
     }
     Ok(())
 }

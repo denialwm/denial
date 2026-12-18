@@ -88,7 +88,7 @@
              summary="client executable is not authorized by provider.json for this provider_id"/>
     </enum>
 
-    <enum name="instance_flag" bitfield="true">
+    <enum name="instance_flag">
       <description summary="flags carried by an instance event"/>
       <entry name="added" value="1"
              summary="newly added by an interactive user action (not a session restore)"/>
@@ -115,8 +115,8 @@
     <request name="preview_ready">
       <description summary="a requested preview image is ready on disk">
         Answers a request_preview event after the provider atomically writes
-        the PNG into $XDG_CACHE_HOME/denial/widget-previews/&lt;provider_id&gt;/
-        named &lt;preview_key&gt;-&lt;width&gt;x&lt;height&gt;.png (mode 0600).
+        the PNG into $XDG_CACHE_HOME/denial/widget-previews/{provider_id}/
+        named {preview_key}-{width}x{height}.png (mode 0600).
         serial matches the request_preview serial; zero may be used for
         unsolicited updates. Unknown or stale kinds are silently ignored.
       </description>
@@ -202,7 +202,7 @@
         units (matching wp_fractional_scale_v1) so the provider can compute
         logical dimensions and density.
 
-        The provider writes &lt;preview_key&gt;-&lt;width&gt;x&lt;height&gt;.png atomically
+        The provider writes {preview_key}-{width}x{height}.png atomically
         (mode 0600) inside its preview cache directory and replies with
         preview_ready, or replies with preview_failed on failure.
       </description>
@@ -255,7 +255,7 @@
              summary="visible on an active, lit output; render updates normally"/>
     </enum>
 
-    <enum name="appearance_flag" bitfield="true">
+    <enum name="appearance_flag">
       <description summary="per-tile appearance hints from the shell"/>
       <entry name="on_light_background" value="1"
              summary="the wallpaper beneath this widget tile is light"/>
@@ -275,7 +275,7 @@
              summary="permanently removed, uninstalled, or initial setup cancelled"/>
     </enum>
 
-    <enum name="status_flag" bitfield="true">
+    <enum name="status_flag">
       <description summary="orthogonal properties of this widget instance"/>
       <entry name="time_sensitive" value="1"
              summary="displays live time or elapsed duration; never show a stale snapshot"/>

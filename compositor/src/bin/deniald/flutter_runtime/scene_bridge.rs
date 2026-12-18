@@ -167,6 +167,7 @@ impl FlutterRuntime {
         &mut self,
         metadata_revision: u64,
         mut windows: Vec<wire::WindowDescription>,
+        widgets: Vec<wire::WidgetDescription>,
         mut frames: Vec<ExternalTextureFrame>,
         kept_texture_ids: &[u64],
         restored_window_ids: &BTreeSet<u64>,
@@ -248,9 +249,13 @@ impl FlutterRuntime {
                 .as_ref()
                 .expect("Flutter runtime is shutting down")
                 .engine();
-            let (update, recycled_windows) =
-                self.wire
-                    .update_windows(metadata_revision, windows, restored_window_ids)?;
+            let (update, recycled_windows, _recycled_widgets) =
+                self.wire.update_windows_and_widgets(
+                    metadata_revision,
+                    windows,
+                    widgets,
+                    restored_window_ids,
+                )?;
             let changed = if let Some(update) = update {
                 engine.send_platform_message(wire::TO_FLUTTER_CHANNEL, update)?;
                 true

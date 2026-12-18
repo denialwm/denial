@@ -1305,6 +1305,206 @@ class _PetRequestKindReader extends fb.Reader<PetRequestKind> {
       PetRequestKind.fromValue(const fb.Uint8Reader().read(bc, offset));
 }
 
+enum WidgetAxis {
+  Vertical(1),
+  Horizontal(2);
+
+  final int value;
+  const WidgetAxis(this.value);
+
+  factory WidgetAxis.fromValue(int value) {
+    switch (value) {
+      case 1: return WidgetAxis.Vertical;
+      case 2: return WidgetAxis.Horizontal;
+      default: throw StateError('Invalid value $value for bit flag enum');
+    }
+  }
+
+  static WidgetAxis? _createOrNull(int? value) =>
+      value == null ? null : WidgetAxis.fromValue(value);
+
+  static const int minValue = 1;
+  static const int maxValue = 2;
+  static const fb.Reader<WidgetAxis> reader = _WidgetAxisReader();
+}
+
+class _WidgetAxisReader extends fb.Reader<WidgetAxis> {
+  const _WidgetAxisReader();
+
+  @override
+  int get size => 1;
+
+  @override
+  WidgetAxis read(fb.BufferContext bc, int offset) =>
+      WidgetAxis.fromValue(const fb.Uint8Reader().read(bc, offset));
+}
+
+enum WidgetStatus {
+  Loading(0),
+  Ready(1),
+  NeedsSetup(2),
+  Unavailable(3),
+  Gone(4);
+
+  final int value;
+  const WidgetStatus(this.value);
+
+  factory WidgetStatus.fromValue(int value) {
+    switch (value) {
+      case 0: return WidgetStatus.Loading;
+      case 1: return WidgetStatus.Ready;
+      case 2: return WidgetStatus.NeedsSetup;
+      case 3: return WidgetStatus.Unavailable;
+      case 4: return WidgetStatus.Gone;
+      default: throw StateError('Invalid value $value for bit flag enum');
+    }
+  }
+
+  static WidgetStatus? _createOrNull(int? value) =>
+      value == null ? null : WidgetStatus.fromValue(value);
+
+  static const int minValue = 0;
+  static const int maxValue = 4;
+  static const fb.Reader<WidgetStatus> reader = _WidgetStatusReader();
+}
+
+class _WidgetStatusReader extends fb.Reader<WidgetStatus> {
+  const _WidgetStatusReader();
+
+  @override
+  int get size => 1;
+
+  @override
+  WidgetStatus read(fb.BufferContext bc, int offset) =>
+      WidgetStatus.fromValue(const fb.Uint8Reader().read(bc, offset));
+}
+
+enum WidgetState {
+  Frozen(0),
+  Live(1);
+
+  final int value;
+  const WidgetState(this.value);
+
+  factory WidgetState.fromValue(int value) {
+    switch (value) {
+      case 0: return WidgetState.Frozen;
+      case 1: return WidgetState.Live;
+      default: throw StateError('Invalid value $value for bit flag enum');
+    }
+  }
+
+  static WidgetState? _createOrNull(int? value) =>
+      value == null ? null : WidgetState.fromValue(value);
+
+  static const int minValue = 0;
+  static const int maxValue = 1;
+  static const fb.Reader<WidgetState> reader = _WidgetStateReader();
+}
+
+class _WidgetStateReader extends fb.Reader<WidgetState> {
+  const _WidgetStateReader();
+
+  @override
+  int get size => 1;
+
+  @override
+  WidgetState read(fb.BufferContext bc, int offset) =>
+      WidgetState.fromValue(const fb.Uint8Reader().read(bc, offset));
+}
+
+enum WidgetRequestKind {
+  SyncInstances(0),
+  CreateInstance(1),
+  Configure(2),
+  UpdateSizes(3),
+  SetState(4),
+  SetAppearance(5),
+  Reconfigure(6),
+  Remove(7),
+  RequestPreview(8),
+  RefreshCatalog(9),
+  ClaimTouch(10);
+
+  final int value;
+  const WidgetRequestKind(this.value);
+
+  factory WidgetRequestKind.fromValue(int value) {
+    switch (value) {
+      case 0: return WidgetRequestKind.SyncInstances;
+      case 1: return WidgetRequestKind.CreateInstance;
+      case 2: return WidgetRequestKind.Configure;
+      case 3: return WidgetRequestKind.UpdateSizes;
+      case 4: return WidgetRequestKind.SetState;
+      case 5: return WidgetRequestKind.SetAppearance;
+      case 6: return WidgetRequestKind.Reconfigure;
+      case 7: return WidgetRequestKind.Remove;
+      case 8: return WidgetRequestKind.RequestPreview;
+      case 9: return WidgetRequestKind.RefreshCatalog;
+      case 10: return WidgetRequestKind.ClaimTouch;
+      default: throw StateError('Invalid value $value for bit flag enum');
+    }
+  }
+
+  static WidgetRequestKind? _createOrNull(int? value) =>
+      value == null ? null : WidgetRequestKind.fromValue(value);
+
+  static const int minValue = 0;
+  static const int maxValue = 10;
+  static const fb.Reader<WidgetRequestKind> reader = _WidgetRequestKindReader();
+}
+
+class _WidgetRequestKindReader extends fb.Reader<WidgetRequestKind> {
+  const _WidgetRequestKindReader();
+
+  @override
+  int get size => 1;
+
+  @override
+  WidgetRequestKind read(fb.BufferContext bc, int offset) =>
+      WidgetRequestKind.fromValue(const fb.Uint8Reader().read(bc, offset));
+}
+
+enum WidgetEventKind {
+  SourceConnected(0),
+  SourceDisconnected(1),
+  CatalogChanged(2),
+  PreviewReady(3),
+  PreviewFailed(4);
+
+  final int value;
+  const WidgetEventKind(this.value);
+
+  factory WidgetEventKind.fromValue(int value) {
+    switch (value) {
+      case 0: return WidgetEventKind.SourceConnected;
+      case 1: return WidgetEventKind.SourceDisconnected;
+      case 2: return WidgetEventKind.CatalogChanged;
+      case 3: return WidgetEventKind.PreviewReady;
+      case 4: return WidgetEventKind.PreviewFailed;
+      default: throw StateError('Invalid value $value for bit flag enum');
+    }
+  }
+
+  static WidgetEventKind? _createOrNull(int? value) =>
+      value == null ? null : WidgetEventKind.fromValue(value);
+
+  static const int minValue = 0;
+  static const int maxValue = 4;
+  static const fb.Reader<WidgetEventKind> reader = _WidgetEventKindReader();
+}
+
+class _WidgetEventKindReader extends fb.Reader<WidgetEventKind> {
+  const _WidgetEventKindReader();
+
+  @override
+  int get size => 1;
+
+  @override
+  WidgetEventKind read(fb.BufferContext bc, int offset) =>
+      WidgetEventKind.fromValue(const fb.Uint8Reader().read(bc, offset));
+}
+
 enum PayloadTypeId {
   NONE(0),
   InputLayout(1),
@@ -1332,7 +1532,9 @@ enum PayloadTypeId {
   TextPredictionRequest(23),
   TextPrediction(24),
   PluginSettingsPages(25),
-  PluginWindowRules(26);
+  PluginWindowRules(26),
+  WidgetRequest(27),
+  WidgetEvent(28);
 
   final int value;
   const PayloadTypeId(this.value);
@@ -1366,6 +1568,8 @@ enum PayloadTypeId {
       case 24: return PayloadTypeId.TextPrediction;
       case 25: return PayloadTypeId.PluginSettingsPages;
       case 26: return PayloadTypeId.PluginWindowRules;
+      case 27: return PayloadTypeId.WidgetRequest;
+      case 28: return PayloadTypeId.WidgetEvent;
       default: throw StateError('Invalid value $value for bit flag enum');
     }
   }
@@ -1374,7 +1578,7 @@ enum PayloadTypeId {
       value == null ? null : PayloadTypeId.fromValue(value);
 
   static const int minValue = 0;
-  static const int maxValue = 26;
+  static const int maxValue = 28;
   static const fb.Reader<PayloadTypeId> reader = _PayloadTypeIdReader();
 }
 
@@ -2946,10 +3150,12 @@ class WindowSnapshot {
   List<int>? get restoredWindowIds => const fb.ListReader<int>(fb.Uint64Reader()).vTableGetNullable(_bc, _bcOffset, 6);
   bool get delta => const fb.BoolReader().vTableGet(_bc, _bcOffset, 8, false);
   List<int>? get windowOrder => const fb.ListReader<int>(fb.Uint64Reader()).vTableGetNullable(_bc, _bcOffset, 10);
+  List<WidgetDescription>? get widgets => const fb.ListReader<WidgetDescription>(WidgetDescription.reader).vTableGetNullable(_bc, _bcOffset, 12);
+  bool get widgetsIncluded => const fb.BoolReader().vTableGet(_bc, _bcOffset, 14, false);
 
   @override
   String toString() {
-    return 'WindowSnapshot{windows: ${windows}, restoredWindowIds: ${restoredWindowIds}, delta: ${delta}, windowOrder: ${windowOrder}}';
+    return 'WindowSnapshot{windows: ${windows}, restoredWindowIds: ${restoredWindowIds}, delta: ${delta}, windowOrder: ${windowOrder}, widgets: ${widgets}, widgetsIncluded: ${widgetsIncluded}}';
   }
 }
 
@@ -2967,7 +3173,7 @@ class WindowSnapshotBuilder {
   final fb.Builder fbBuilder;
 
   void begin() {
-    fbBuilder.startTable(4);
+    fbBuilder.startTable(6);
   }
 
   int addWindowsOffset(int? offset) {
@@ -2986,6 +3192,14 @@ class WindowSnapshotBuilder {
     fbBuilder.addOffset(3, offset);
     return fbBuilder.offset;
   }
+  int addWidgetsOffset(int? offset) {
+    fbBuilder.addOffset(4, offset);
+    return fbBuilder.offset;
+  }
+  int addWidgetsIncluded(bool? widgetsIncluded) {
+    fbBuilder.addBool(5, widgetsIncluded);
+    return fbBuilder.offset;
+  }
 
   int finish() {
     return fbBuilder.endTable();
@@ -2997,17 +3211,23 @@ class WindowSnapshotObjectBuilder extends fb.ObjectBuilder {
   final List<int>? _restoredWindowIds;
   final bool? _delta;
   final List<int>? _windowOrder;
+  final List<WidgetDescriptionObjectBuilder>? _widgets;
+  final bool? _widgetsIncluded;
 
   WindowSnapshotObjectBuilder({
     List<WindowObjectBuilder>? windows,
     List<int>? restoredWindowIds,
     bool? delta,
     List<int>? windowOrder,
+    List<WidgetDescriptionObjectBuilder>? widgets,
+    bool? widgetsIncluded,
   })
       : _windows = windows,
         _restoredWindowIds = restoredWindowIds,
         _delta = delta,
-        _windowOrder = windowOrder;
+        _windowOrder = windowOrder,
+        _widgets = widgets,
+        _widgetsIncluded = widgetsIncluded;
 
   /// Finish building, and store into the [fbBuilder].
   @override
@@ -3018,11 +3238,15 @@ class WindowSnapshotObjectBuilder extends fb.ObjectBuilder {
         : fbBuilder.writeListUint64(_restoredWindowIds!);
     final int? windowOrderOffset = _windowOrder == null ? null
         : fbBuilder.writeListUint64(_windowOrder!);
-    fbBuilder.startTable(4);
+    final int? widgetsOffset = _widgets == null ? null
+        : fbBuilder.writeList(_widgets!.map((b) => b.getOrCreateOffset(fbBuilder)).toList());
+    fbBuilder.startTable(6);
     fbBuilder.addOffset(0, windowsOffset);
     fbBuilder.addOffset(1, restoredWindowIdsOffset);
     fbBuilder.addBool(2, _delta);
     fbBuilder.addOffset(3, windowOrderOffset);
+    fbBuilder.addOffset(4, widgetsOffset);
+    fbBuilder.addBool(5, _widgetsIncluded);
     return fbBuilder.endTable();
   }
 
@@ -8071,6 +8295,937 @@ class PetRequestObjectBuilder extends fb.ObjectBuilder {
     return fbBuilder.buffer;
   }
 }
+class WidgetGestureRegion {
+  WidgetGestureRegion._(this._bc, this._bcOffset);
+  factory WidgetGestureRegion(List<int> bytes) {
+    final rootRef = fb.BufferContext.fromBytes(bytes);
+    return reader.read(rootRef, 0);
+  }
+
+  static const fb.Reader<WidgetGestureRegion> reader = _WidgetGestureRegionReader();
+
+  final fb.BufferContext _bc;
+  final int _bcOffset;
+
+  WidgetAxis get axis => WidgetAxis.fromValue(const fb.Uint8Reader().vTableGet(_bc, _bcOffset, 4, 1));
+  WireRect? get rect => WireRect.reader.vTableGetNullable(_bc, _bcOffset, 6);
+
+  @override
+  String toString() {
+    return 'WidgetGestureRegion{axis: ${axis}, rect: ${rect}}';
+  }
+}
+
+class _WidgetGestureRegionReader extends fb.TableReader<WidgetGestureRegion> {
+  const _WidgetGestureRegionReader();
+
+  @override
+  WidgetGestureRegion createObject(fb.BufferContext bc, int offset) => 
+    WidgetGestureRegion._(bc, offset);
+}
+
+class WidgetGestureRegionBuilder {
+  WidgetGestureRegionBuilder(this.fbBuilder);
+
+  final fb.Builder fbBuilder;
+
+  void begin() {
+    fbBuilder.startTable(2);
+  }
+
+  int addAxis(WidgetAxis? axis) {
+    fbBuilder.addUint8(0, axis?.value);
+    return fbBuilder.offset;
+  }
+  int addRect(int offset) {
+    fbBuilder.addStruct(1, offset);
+    return fbBuilder.offset;
+  }
+
+  int finish() {
+    return fbBuilder.endTable();
+  }
+}
+
+class WidgetGestureRegionObjectBuilder extends fb.ObjectBuilder {
+  final WidgetAxis? _axis;
+  final WireRectObjectBuilder? _rect;
+
+  WidgetGestureRegionObjectBuilder({
+    WidgetAxis? axis,
+    WireRectObjectBuilder? rect,
+  })
+      : _axis = axis,
+        _rect = rect;
+
+  /// Finish building, and store into the [fbBuilder].
+  @override
+  int finish(fb.Builder fbBuilder) {
+    fbBuilder.startTable(2);
+    fbBuilder.addUint8(0, _axis?.value);
+    if (_rect != null) {
+      fbBuilder.addStruct(1, _rect!.finish(fbBuilder));
+    }
+    return fbBuilder.endTable();
+  }
+
+  /// Convenience method to serialize to byte list.
+  @override
+  Uint8List toBytes([String? fileIdentifier]) {
+    final fbBuilder = fb.Builder(deduplicateTables: false);
+    fbBuilder.finish(finish(fbBuilder), fileIdentifier);
+    return fbBuilder.buffer;
+  }
+}
+class WidgetSize {
+  WidgetSize._(this._bc, this._bcOffset);
+  factory WidgetSize(List<int> bytes) {
+    final rootRef = fb.BufferContext.fromBytes(bytes);
+    return reader.read(rootRef, 0);
+  }
+
+  static const fb.Reader<WidgetSize> reader = _WidgetSizeReader();
+
+  final fb.BufferContext _bc;
+  final int _bcOffset;
+
+  int get width => const fb.Uint32Reader().vTableGet(_bc, _bcOffset, 4, 0);
+  int get height => const fb.Uint32Reader().vTableGet(_bc, _bcOffset, 6, 0);
+
+  @override
+  String toString() {
+    return 'WidgetSize{width: ${width}, height: ${height}}';
+  }
+}
+
+class _WidgetSizeReader extends fb.TableReader<WidgetSize> {
+  const _WidgetSizeReader();
+
+  @override
+  WidgetSize createObject(fb.BufferContext bc, int offset) => 
+    WidgetSize._(bc, offset);
+}
+
+class WidgetSizeBuilder {
+  WidgetSizeBuilder(this.fbBuilder);
+
+  final fb.Builder fbBuilder;
+
+  void begin() {
+    fbBuilder.startTable(2);
+  }
+
+  int addWidth(int? width) {
+    fbBuilder.addUint32(0, width);
+    return fbBuilder.offset;
+  }
+  int addHeight(int? height) {
+    fbBuilder.addUint32(1, height);
+    return fbBuilder.offset;
+  }
+
+  int finish() {
+    return fbBuilder.endTable();
+  }
+}
+
+class WidgetSizeObjectBuilder extends fb.ObjectBuilder {
+  final int? _width;
+  final int? _height;
+
+  WidgetSizeObjectBuilder({
+    int? width,
+    int? height,
+  })
+      : _width = width,
+        _height = height;
+
+  /// Finish building, and store into the [fbBuilder].
+  @override
+  int finish(fb.Builder fbBuilder) {
+    fbBuilder.startTable(2);
+    fbBuilder.addUint32(0, _width);
+    fbBuilder.addUint32(1, _height);
+    return fbBuilder.endTable();
+  }
+
+  /// Convenience method to serialize to byte list.
+  @override
+  Uint8List toBytes([String? fileIdentifier]) {
+    final fbBuilder = fb.Builder(deduplicateTables: false);
+    fbBuilder.finish(finish(fbBuilder), fileIdentifier);
+    return fbBuilder.buffer;
+  }
+}
+class WidgetDescription {
+  WidgetDescription._(this._bc, this._bcOffset);
+  factory WidgetDescription(List<int> bytes) {
+    final rootRef = fb.BufferContext.fromBytes(bytes);
+    return reader.read(rootRef, 0);
+  }
+
+  static const fb.Reader<WidgetDescription> reader = _WidgetDescriptionReader();
+
+  final fb.BufferContext _bc;
+  final int _bcOffset;
+
+  int get widgetId => const fb.Uint64Reader().vTableGet(_bc, _bcOffset, 4, 0);
+  String? get instanceId => const fb.StringReader().vTableGetNullable(_bc, _bcOffset, 6);
+  String? get providerId => const fb.StringReader().vTableGetNullable(_bc, _bcOffset, 8);
+  String? get kind => const fb.StringReader().vTableGetNullable(_bc, _bcOffset, 10);
+  int get surfaceId => const fb.Uint64Reader().vTableGet(_bc, _bcOffset, 12, 0);
+  int get textureId => const fb.Uint64Reader().vTableGet(_bc, _bcOffset, 14, 0);
+  int get width => const fb.Uint32Reader().vTableGet(_bc, _bcOffset, 16, 0);
+  int get height => const fb.Uint32Reader().vTableGet(_bc, _bcOffset, 18, 0);
+  double get surfaceWidth => const fb.Float64Reader().vTableGet(_bc, _bcOffset, 20, 0.0);
+  double get surfaceHeight => const fb.Float64Reader().vTableGet(_bc, _bcOffset, 22, 0.0);
+  double get textureSourceX => const fb.Float64Reader().vTableGet(_bc, _bcOffset, 24, 0.0);
+  double get textureSourceY => const fb.Float64Reader().vTableGet(_bc, _bcOffset, 26, 0.0);
+  double get textureSourceWidth => const fb.Float64Reader().vTableGet(_bc, _bcOffset, 28, 0.0);
+  double get textureSourceHeight => const fb.Float64Reader().vTableGet(_bc, _bcOffset, 30, 0.0);
+  int get transform => const fb.Uint32Reader().vTableGet(_bc, _bcOffset, 32, 0);
+  int get scale120 => const fb.Uint32Reader().vTableGet(_bc, _bcOffset, 34, 120);
+  List<SurfaceLayer>? get surfaces => const fb.ListReader<SurfaceLayer>(SurfaceLayer.reader).vTableGetNullable(_bc, _bcOffset, 36);
+  WidgetStatus get status => WidgetStatus.fromValue(const fb.Uint8Reader().vTableGet(_bc, _bcOffset, 38, 0));
+  int get statusFlags => const fb.Uint32Reader().vTableGet(_bc, _bcOffset, 40, 0);
+  bool get liveSurface => const fb.BoolReader().vTableGet(_bc, _bcOffset, 42, false);
+  bool get sourceConnected => const fb.BoolReader().vTableGet(_bc, _bcOffset, 44, false);
+  List<WidgetGestureRegion>? get gestureRegions => const fb.ListReader<WidgetGestureRegion>(WidgetGestureRegion.reader).vTableGetNullable(_bc, _bcOffset, 46);
+  String? get snapshotPath => const fb.StringReader().vTableGetNullable(_bc, _bcOffset, 48);
+  int get snapshotGeneration => const fb.Uint64Reader().vTableGet(_bc, _bcOffset, 50, 0);
+
+  @override
+  String toString() {
+    return 'WidgetDescription{widgetId: ${widgetId}, instanceId: ${instanceId}, providerId: ${providerId}, kind: ${kind}, surfaceId: ${surfaceId}, textureId: ${textureId}, width: ${width}, height: ${height}, surfaceWidth: ${surfaceWidth}, surfaceHeight: ${surfaceHeight}, textureSourceX: ${textureSourceX}, textureSourceY: ${textureSourceY}, textureSourceWidth: ${textureSourceWidth}, textureSourceHeight: ${textureSourceHeight}, transform: ${transform}, scale120: ${scale120}, surfaces: ${surfaces}, status: ${status}, statusFlags: ${statusFlags}, liveSurface: ${liveSurface}, sourceConnected: ${sourceConnected}, gestureRegions: ${gestureRegions}, snapshotPath: ${snapshotPath}, snapshotGeneration: ${snapshotGeneration}}';
+  }
+}
+
+class _WidgetDescriptionReader extends fb.TableReader<WidgetDescription> {
+  const _WidgetDescriptionReader();
+
+  @override
+  WidgetDescription createObject(fb.BufferContext bc, int offset) => 
+    WidgetDescription._(bc, offset);
+}
+
+class WidgetDescriptionBuilder {
+  WidgetDescriptionBuilder(this.fbBuilder);
+
+  final fb.Builder fbBuilder;
+
+  void begin() {
+    fbBuilder.startTable(24);
+  }
+
+  int addWidgetId(int? widgetId) {
+    fbBuilder.addUint64(0, widgetId);
+    return fbBuilder.offset;
+  }
+  int addInstanceIdOffset(int? offset) {
+    fbBuilder.addOffset(1, offset);
+    return fbBuilder.offset;
+  }
+  int addProviderIdOffset(int? offset) {
+    fbBuilder.addOffset(2, offset);
+    return fbBuilder.offset;
+  }
+  int addKindOffset(int? offset) {
+    fbBuilder.addOffset(3, offset);
+    return fbBuilder.offset;
+  }
+  int addSurfaceId(int? surfaceId) {
+    fbBuilder.addUint64(4, surfaceId);
+    return fbBuilder.offset;
+  }
+  int addTextureId(int? textureId) {
+    fbBuilder.addUint64(5, textureId);
+    return fbBuilder.offset;
+  }
+  int addWidth(int? width) {
+    fbBuilder.addUint32(6, width);
+    return fbBuilder.offset;
+  }
+  int addHeight(int? height) {
+    fbBuilder.addUint32(7, height);
+    return fbBuilder.offset;
+  }
+  int addSurfaceWidth(double? surfaceWidth) {
+    fbBuilder.addFloat64(8, surfaceWidth);
+    return fbBuilder.offset;
+  }
+  int addSurfaceHeight(double? surfaceHeight) {
+    fbBuilder.addFloat64(9, surfaceHeight);
+    return fbBuilder.offset;
+  }
+  int addTextureSourceX(double? textureSourceX) {
+    fbBuilder.addFloat64(10, textureSourceX);
+    return fbBuilder.offset;
+  }
+  int addTextureSourceY(double? textureSourceY) {
+    fbBuilder.addFloat64(11, textureSourceY);
+    return fbBuilder.offset;
+  }
+  int addTextureSourceWidth(double? textureSourceWidth) {
+    fbBuilder.addFloat64(12, textureSourceWidth);
+    return fbBuilder.offset;
+  }
+  int addTextureSourceHeight(double? textureSourceHeight) {
+    fbBuilder.addFloat64(13, textureSourceHeight);
+    return fbBuilder.offset;
+  }
+  int addTransform(int? transform) {
+    fbBuilder.addUint32(14, transform);
+    return fbBuilder.offset;
+  }
+  int addScale120(int? scale120) {
+    fbBuilder.addUint32(15, scale120);
+    return fbBuilder.offset;
+  }
+  int addSurfacesOffset(int? offset) {
+    fbBuilder.addOffset(16, offset);
+    return fbBuilder.offset;
+  }
+  int addStatus(WidgetStatus? status) {
+    fbBuilder.addUint8(17, status?.value);
+    return fbBuilder.offset;
+  }
+  int addStatusFlags(int? statusFlags) {
+    fbBuilder.addUint32(18, statusFlags);
+    return fbBuilder.offset;
+  }
+  int addLiveSurface(bool? liveSurface) {
+    fbBuilder.addBool(19, liveSurface);
+    return fbBuilder.offset;
+  }
+  int addSourceConnected(bool? sourceConnected) {
+    fbBuilder.addBool(20, sourceConnected);
+    return fbBuilder.offset;
+  }
+  int addGestureRegionsOffset(int? offset) {
+    fbBuilder.addOffset(21, offset);
+    return fbBuilder.offset;
+  }
+  int addSnapshotPathOffset(int? offset) {
+    fbBuilder.addOffset(22, offset);
+    return fbBuilder.offset;
+  }
+  int addSnapshotGeneration(int? snapshotGeneration) {
+    fbBuilder.addUint64(23, snapshotGeneration);
+    return fbBuilder.offset;
+  }
+
+  int finish() {
+    return fbBuilder.endTable();
+  }
+}
+
+class WidgetDescriptionObjectBuilder extends fb.ObjectBuilder {
+  final int? _widgetId;
+  final String? _instanceId;
+  final String? _providerId;
+  final String? _kind;
+  final int? _surfaceId;
+  final int? _textureId;
+  final int? _width;
+  final int? _height;
+  final double? _surfaceWidth;
+  final double? _surfaceHeight;
+  final double? _textureSourceX;
+  final double? _textureSourceY;
+  final double? _textureSourceWidth;
+  final double? _textureSourceHeight;
+  final int? _transform;
+  final int? _scale120;
+  final List<SurfaceLayerObjectBuilder>? _surfaces;
+  final WidgetStatus? _status;
+  final int? _statusFlags;
+  final bool? _liveSurface;
+  final bool? _sourceConnected;
+  final List<WidgetGestureRegionObjectBuilder>? _gestureRegions;
+  final String? _snapshotPath;
+  final int? _snapshotGeneration;
+
+  WidgetDescriptionObjectBuilder({
+    int? widgetId,
+    String? instanceId,
+    String? providerId,
+    String? kind,
+    int? surfaceId,
+    int? textureId,
+    int? width,
+    int? height,
+    double? surfaceWidth,
+    double? surfaceHeight,
+    double? textureSourceX,
+    double? textureSourceY,
+    double? textureSourceWidth,
+    double? textureSourceHeight,
+    int? transform,
+    int? scale120,
+    List<SurfaceLayerObjectBuilder>? surfaces,
+    WidgetStatus? status,
+    int? statusFlags,
+    bool? liveSurface,
+    bool? sourceConnected,
+    List<WidgetGestureRegionObjectBuilder>? gestureRegions,
+    String? snapshotPath,
+    int? snapshotGeneration,
+  })
+      : _widgetId = widgetId,
+        _instanceId = instanceId,
+        _providerId = providerId,
+        _kind = kind,
+        _surfaceId = surfaceId,
+        _textureId = textureId,
+        _width = width,
+        _height = height,
+        _surfaceWidth = surfaceWidth,
+        _surfaceHeight = surfaceHeight,
+        _textureSourceX = textureSourceX,
+        _textureSourceY = textureSourceY,
+        _textureSourceWidth = textureSourceWidth,
+        _textureSourceHeight = textureSourceHeight,
+        _transform = transform,
+        _scale120 = scale120,
+        _surfaces = surfaces,
+        _status = status,
+        _statusFlags = statusFlags,
+        _liveSurface = liveSurface,
+        _sourceConnected = sourceConnected,
+        _gestureRegions = gestureRegions,
+        _snapshotPath = snapshotPath,
+        _snapshotGeneration = snapshotGeneration;
+
+  /// Finish building, and store into the [fbBuilder].
+  @override
+  int finish(fb.Builder fbBuilder) {
+    final int? instanceIdOffset = _instanceId == null ? null
+        : fbBuilder.writeString(_instanceId!);
+    final int? providerIdOffset = _providerId == null ? null
+        : fbBuilder.writeString(_providerId!);
+    final int? kindOffset = _kind == null ? null
+        : fbBuilder.writeString(_kind!);
+    final int? surfacesOffset = _surfaces == null ? null
+        : fbBuilder.writeList(_surfaces!.map((b) => b.getOrCreateOffset(fbBuilder)).toList());
+    final int? gestureRegionsOffset = _gestureRegions == null ? null
+        : fbBuilder.writeList(_gestureRegions!.map((b) => b.getOrCreateOffset(fbBuilder)).toList());
+    final int? snapshotPathOffset = _snapshotPath == null ? null
+        : fbBuilder.writeString(_snapshotPath!);
+    fbBuilder.startTable(24);
+    fbBuilder.addUint64(0, _widgetId);
+    fbBuilder.addOffset(1, instanceIdOffset);
+    fbBuilder.addOffset(2, providerIdOffset);
+    fbBuilder.addOffset(3, kindOffset);
+    fbBuilder.addUint64(4, _surfaceId);
+    fbBuilder.addUint64(5, _textureId);
+    fbBuilder.addUint32(6, _width);
+    fbBuilder.addUint32(7, _height);
+    fbBuilder.addFloat64(8, _surfaceWidth);
+    fbBuilder.addFloat64(9, _surfaceHeight);
+    fbBuilder.addFloat64(10, _textureSourceX);
+    fbBuilder.addFloat64(11, _textureSourceY);
+    fbBuilder.addFloat64(12, _textureSourceWidth);
+    fbBuilder.addFloat64(13, _textureSourceHeight);
+    fbBuilder.addUint32(14, _transform);
+    fbBuilder.addUint32(15, _scale120);
+    fbBuilder.addOffset(16, surfacesOffset);
+    fbBuilder.addUint8(17, _status?.value);
+    fbBuilder.addUint32(18, _statusFlags);
+    fbBuilder.addBool(19, _liveSurface);
+    fbBuilder.addBool(20, _sourceConnected);
+    fbBuilder.addOffset(21, gestureRegionsOffset);
+    fbBuilder.addOffset(22, snapshotPathOffset);
+    fbBuilder.addUint64(23, _snapshotGeneration);
+    return fbBuilder.endTable();
+  }
+
+  /// Convenience method to serialize to byte list.
+  @override
+  Uint8List toBytes([String? fileIdentifier]) {
+    final fbBuilder = fb.Builder(deduplicateTables: false);
+    fbBuilder.finish(finish(fbBuilder), fileIdentifier);
+    return fbBuilder.buffer;
+  }
+}
+class WidgetInstanceSpec {
+  WidgetInstanceSpec._(this._bc, this._bcOffset);
+  factory WidgetInstanceSpec(List<int> bytes) {
+    final rootRef = fb.BufferContext.fromBytes(bytes);
+    return reader.read(rootRef, 0);
+  }
+
+  static const fb.Reader<WidgetInstanceSpec> reader = _WidgetInstanceSpecReader();
+
+  final fb.BufferContext _bc;
+  final int _bcOffset;
+
+  String? get instanceId => const fb.StringReader().vTableGetNullable(_bc, _bcOffset, 4);
+  String? get providerId => const fb.StringReader().vTableGetNullable(_bc, _bcOffset, 6);
+  String? get kind => const fb.StringReader().vTableGetNullable(_bc, _bcOffset, 8);
+  int get width => const fb.Uint32Reader().vTableGet(_bc, _bcOffset, 10, 0);
+  int get height => const fb.Uint32Reader().vTableGet(_bc, _bcOffset, 12, 0);
+  List<WidgetSize>? get sizes => const fb.ListReader<WidgetSize>(WidgetSize.reader).vTableGetNullable(_bc, _bcOffset, 14);
+  WidgetState get state => WidgetState.fromValue(const fb.Uint8Reader().vTableGet(_bc, _bcOffset, 16, 0));
+  int get appearanceFlags => const fb.Uint32Reader().vTableGet(_bc, _bcOffset, 18, 0);
+  int get monitorId => const fb.Int64Reader().vTableGet(_bc, _bcOffset, 20, -1);
+
+  @override
+  String toString() {
+    return 'WidgetInstanceSpec{instanceId: ${instanceId}, providerId: ${providerId}, kind: ${kind}, width: ${width}, height: ${height}, sizes: ${sizes}, state: ${state}, appearanceFlags: ${appearanceFlags}, monitorId: ${monitorId}}';
+  }
+}
+
+class _WidgetInstanceSpecReader extends fb.TableReader<WidgetInstanceSpec> {
+  const _WidgetInstanceSpecReader();
+
+  @override
+  WidgetInstanceSpec createObject(fb.BufferContext bc, int offset) => 
+    WidgetInstanceSpec._(bc, offset);
+}
+
+class WidgetInstanceSpecBuilder {
+  WidgetInstanceSpecBuilder(this.fbBuilder);
+
+  final fb.Builder fbBuilder;
+
+  void begin() {
+    fbBuilder.startTable(9);
+  }
+
+  int addInstanceIdOffset(int? offset) {
+    fbBuilder.addOffset(0, offset);
+    return fbBuilder.offset;
+  }
+  int addProviderIdOffset(int? offset) {
+    fbBuilder.addOffset(1, offset);
+    return fbBuilder.offset;
+  }
+  int addKindOffset(int? offset) {
+    fbBuilder.addOffset(2, offset);
+    return fbBuilder.offset;
+  }
+  int addWidth(int? width) {
+    fbBuilder.addUint32(3, width);
+    return fbBuilder.offset;
+  }
+  int addHeight(int? height) {
+    fbBuilder.addUint32(4, height);
+    return fbBuilder.offset;
+  }
+  int addSizesOffset(int? offset) {
+    fbBuilder.addOffset(5, offset);
+    return fbBuilder.offset;
+  }
+  int addState(WidgetState? state) {
+    fbBuilder.addUint8(6, state?.value);
+    return fbBuilder.offset;
+  }
+  int addAppearanceFlags(int? appearanceFlags) {
+    fbBuilder.addUint32(7, appearanceFlags);
+    return fbBuilder.offset;
+  }
+  int addMonitorId(int? monitorId) {
+    fbBuilder.addInt64(8, monitorId);
+    return fbBuilder.offset;
+  }
+
+  int finish() {
+    return fbBuilder.endTable();
+  }
+}
+
+class WidgetInstanceSpecObjectBuilder extends fb.ObjectBuilder {
+  final String? _instanceId;
+  final String? _providerId;
+  final String? _kind;
+  final int? _width;
+  final int? _height;
+  final List<WidgetSizeObjectBuilder>? _sizes;
+  final WidgetState? _state;
+  final int? _appearanceFlags;
+  final int? _monitorId;
+
+  WidgetInstanceSpecObjectBuilder({
+    String? instanceId,
+    String? providerId,
+    String? kind,
+    int? width,
+    int? height,
+    List<WidgetSizeObjectBuilder>? sizes,
+    WidgetState? state,
+    int? appearanceFlags,
+    int? monitorId,
+  })
+      : _instanceId = instanceId,
+        _providerId = providerId,
+        _kind = kind,
+        _width = width,
+        _height = height,
+        _sizes = sizes,
+        _state = state,
+        _appearanceFlags = appearanceFlags,
+        _monitorId = monitorId;
+
+  /// Finish building, and store into the [fbBuilder].
+  @override
+  int finish(fb.Builder fbBuilder) {
+    final int? instanceIdOffset = _instanceId == null ? null
+        : fbBuilder.writeString(_instanceId!);
+    final int? providerIdOffset = _providerId == null ? null
+        : fbBuilder.writeString(_providerId!);
+    final int? kindOffset = _kind == null ? null
+        : fbBuilder.writeString(_kind!);
+    final int? sizesOffset = _sizes == null ? null
+        : fbBuilder.writeList(_sizes!.map((b) => b.getOrCreateOffset(fbBuilder)).toList());
+    fbBuilder.startTable(9);
+    fbBuilder.addOffset(0, instanceIdOffset);
+    fbBuilder.addOffset(1, providerIdOffset);
+    fbBuilder.addOffset(2, kindOffset);
+    fbBuilder.addUint32(3, _width);
+    fbBuilder.addUint32(4, _height);
+    fbBuilder.addOffset(5, sizesOffset);
+    fbBuilder.addUint8(6, _state?.value);
+    fbBuilder.addUint32(7, _appearanceFlags);
+    fbBuilder.addInt64(8, _monitorId);
+    return fbBuilder.endTable();
+  }
+
+  /// Convenience method to serialize to byte list.
+  @override
+  Uint8List toBytes([String? fileIdentifier]) {
+    final fbBuilder = fb.Builder(deduplicateTables: false);
+    fbBuilder.finish(finish(fbBuilder), fileIdentifier);
+    return fbBuilder.buffer;
+  }
+}
+class WidgetRequest {
+  WidgetRequest._(this._bc, this._bcOffset);
+  factory WidgetRequest(List<int> bytes) {
+    final rootRef = fb.BufferContext.fromBytes(bytes);
+    return reader.read(rootRef, 0);
+  }
+
+  static const fb.Reader<WidgetRequest> reader = _WidgetRequestReader();
+
+  final fb.BufferContext _bc;
+  final int _bcOffset;
+
+  WidgetRequestKind get kind => WidgetRequestKind.fromValue(const fb.Uint8Reader().vTableGet(_bc, _bcOffset, 4, 0));
+  bool get authoritative => const fb.BoolReader().vTableGet(_bc, _bcOffset, 6, false);
+  List<WidgetInstanceSpec>? get instances => const fb.ListReader<WidgetInstanceSpec>(WidgetInstanceSpec.reader).vTableGetNullable(_bc, _bcOffset, 8);
+  WidgetInstanceSpec? get instance => WidgetInstanceSpec.reader.vTableGetNullable(_bc, _bcOffset, 10);
+  String? get instanceId => const fb.StringReader().vTableGetNullable(_bc, _bcOffset, 12);
+  String? get providerId => const fb.StringReader().vTableGetNullable(_bc, _bcOffset, 14);
+  String? get widgetKind => const fb.StringReader().vTableGetNullable(_bc, _bcOffset, 16);
+  int get width => const fb.Uint32Reader().vTableGet(_bc, _bcOffset, 18, 0);
+  int get height => const fb.Uint32Reader().vTableGet(_bc, _bcOffset, 20, 0);
+  int get scale120 => const fb.Uint32Reader().vTableGet(_bc, _bcOffset, 22, 0);
+  int get serial => const fb.Uint32Reader().vTableGet(_bc, _bcOffset, 24, 0);
+  List<WidgetSize>? get sizes => const fb.ListReader<WidgetSize>(WidgetSize.reader).vTableGetNullable(_bc, _bcOffset, 26);
+  WidgetState get state => WidgetState.fromValue(const fb.Uint8Reader().vTableGet(_bc, _bcOffset, 28, 0));
+  int get appearanceFlags => const fb.Uint32Reader().vTableGet(_bc, _bcOffset, 30, 0);
+  int get widgetId => const fb.Uint64Reader().vTableGet(_bc, _bcOffset, 32, 0);
+  int get monitorId => const fb.Int64Reader().vTableGet(_bc, _bcOffset, 34, -1);
+
+  @override
+  String toString() {
+    return 'WidgetRequest{kind: ${kind}, authoritative: ${authoritative}, instances: ${instances}, instance: ${instance}, instanceId: ${instanceId}, providerId: ${providerId}, widgetKind: ${widgetKind}, width: ${width}, height: ${height}, scale120: ${scale120}, serial: ${serial}, sizes: ${sizes}, state: ${state}, appearanceFlags: ${appearanceFlags}, widgetId: ${widgetId}, monitorId: ${monitorId}}';
+  }
+}
+
+class _WidgetRequestReader extends fb.TableReader<WidgetRequest> {
+  const _WidgetRequestReader();
+
+  @override
+  WidgetRequest createObject(fb.BufferContext bc, int offset) => 
+    WidgetRequest._(bc, offset);
+}
+
+class WidgetRequestBuilder {
+  WidgetRequestBuilder(this.fbBuilder);
+
+  final fb.Builder fbBuilder;
+
+  void begin() {
+    fbBuilder.startTable(16);
+  }
+
+  int addKind(WidgetRequestKind? kind) {
+    fbBuilder.addUint8(0, kind?.value);
+    return fbBuilder.offset;
+  }
+  int addAuthoritative(bool? authoritative) {
+    fbBuilder.addBool(1, authoritative);
+    return fbBuilder.offset;
+  }
+  int addInstancesOffset(int? offset) {
+    fbBuilder.addOffset(2, offset);
+    return fbBuilder.offset;
+  }
+  int addInstanceOffset(int? offset) {
+    fbBuilder.addOffset(3, offset);
+    return fbBuilder.offset;
+  }
+  int addInstanceIdOffset(int? offset) {
+    fbBuilder.addOffset(4, offset);
+    return fbBuilder.offset;
+  }
+  int addProviderIdOffset(int? offset) {
+    fbBuilder.addOffset(5, offset);
+    return fbBuilder.offset;
+  }
+  int addWidgetKindOffset(int? offset) {
+    fbBuilder.addOffset(6, offset);
+    return fbBuilder.offset;
+  }
+  int addWidth(int? width) {
+    fbBuilder.addUint32(7, width);
+    return fbBuilder.offset;
+  }
+  int addHeight(int? height) {
+    fbBuilder.addUint32(8, height);
+    return fbBuilder.offset;
+  }
+  int addScale120(int? scale120) {
+    fbBuilder.addUint32(9, scale120);
+    return fbBuilder.offset;
+  }
+  int addSerial(int? serial) {
+    fbBuilder.addUint32(10, serial);
+    return fbBuilder.offset;
+  }
+  int addSizesOffset(int? offset) {
+    fbBuilder.addOffset(11, offset);
+    return fbBuilder.offset;
+  }
+  int addState(WidgetState? state) {
+    fbBuilder.addUint8(12, state?.value);
+    return fbBuilder.offset;
+  }
+  int addAppearanceFlags(int? appearanceFlags) {
+    fbBuilder.addUint32(13, appearanceFlags);
+    return fbBuilder.offset;
+  }
+  int addWidgetId(int? widgetId) {
+    fbBuilder.addUint64(14, widgetId);
+    return fbBuilder.offset;
+  }
+  int addMonitorId(int? monitorId) {
+    fbBuilder.addInt64(15, monitorId);
+    return fbBuilder.offset;
+  }
+
+  int finish() {
+    return fbBuilder.endTable();
+  }
+}
+
+class WidgetRequestObjectBuilder extends fb.ObjectBuilder {
+  final WidgetRequestKind? _kind;
+  final bool? _authoritative;
+  final List<WidgetInstanceSpecObjectBuilder>? _instances;
+  final WidgetInstanceSpecObjectBuilder? _instance;
+  final String? _instanceId;
+  final String? _providerId;
+  final String? _widgetKind;
+  final int? _width;
+  final int? _height;
+  final int? _scale120;
+  final int? _serial;
+  final List<WidgetSizeObjectBuilder>? _sizes;
+  final WidgetState? _state;
+  final int? _appearanceFlags;
+  final int? _widgetId;
+  final int? _monitorId;
+
+  WidgetRequestObjectBuilder({
+    WidgetRequestKind? kind,
+    bool? authoritative,
+    List<WidgetInstanceSpecObjectBuilder>? instances,
+    WidgetInstanceSpecObjectBuilder? instance,
+    String? instanceId,
+    String? providerId,
+    String? widgetKind,
+    int? width,
+    int? height,
+    int? scale120,
+    int? serial,
+    List<WidgetSizeObjectBuilder>? sizes,
+    WidgetState? state,
+    int? appearanceFlags,
+    int? widgetId,
+    int? monitorId,
+  })
+      : _kind = kind,
+        _authoritative = authoritative,
+        _instances = instances,
+        _instance = instance,
+        _instanceId = instanceId,
+        _providerId = providerId,
+        _widgetKind = widgetKind,
+        _width = width,
+        _height = height,
+        _scale120 = scale120,
+        _serial = serial,
+        _sizes = sizes,
+        _state = state,
+        _appearanceFlags = appearanceFlags,
+        _widgetId = widgetId,
+        _monitorId = monitorId;
+
+  /// Finish building, and store into the [fbBuilder].
+  @override
+  int finish(fb.Builder fbBuilder) {
+    final int? instancesOffset = _instances == null ? null
+        : fbBuilder.writeList(_instances!.map((b) => b.getOrCreateOffset(fbBuilder)).toList());
+    final int? instanceOffset = _instance?.getOrCreateOffset(fbBuilder);
+    final int? instanceIdOffset = _instanceId == null ? null
+        : fbBuilder.writeString(_instanceId!);
+    final int? providerIdOffset = _providerId == null ? null
+        : fbBuilder.writeString(_providerId!);
+    final int? widgetKindOffset = _widgetKind == null ? null
+        : fbBuilder.writeString(_widgetKind!);
+    final int? sizesOffset = _sizes == null ? null
+        : fbBuilder.writeList(_sizes!.map((b) => b.getOrCreateOffset(fbBuilder)).toList());
+    fbBuilder.startTable(16);
+    fbBuilder.addUint8(0, _kind?.value);
+    fbBuilder.addBool(1, _authoritative);
+    fbBuilder.addOffset(2, instancesOffset);
+    fbBuilder.addOffset(3, instanceOffset);
+    fbBuilder.addOffset(4, instanceIdOffset);
+    fbBuilder.addOffset(5, providerIdOffset);
+    fbBuilder.addOffset(6, widgetKindOffset);
+    fbBuilder.addUint32(7, _width);
+    fbBuilder.addUint32(8, _height);
+    fbBuilder.addUint32(9, _scale120);
+    fbBuilder.addUint32(10, _serial);
+    fbBuilder.addOffset(11, sizesOffset);
+    fbBuilder.addUint8(12, _state?.value);
+    fbBuilder.addUint32(13, _appearanceFlags);
+    fbBuilder.addUint64(14, _widgetId);
+    fbBuilder.addInt64(15, _monitorId);
+    return fbBuilder.endTable();
+  }
+
+  /// Convenience method to serialize to byte list.
+  @override
+  Uint8List toBytes([String? fileIdentifier]) {
+    final fbBuilder = fb.Builder(deduplicateTables: false);
+    fbBuilder.finish(finish(fbBuilder), fileIdentifier);
+    return fbBuilder.buffer;
+  }
+}
+class WidgetEvent {
+  WidgetEvent._(this._bc, this._bcOffset);
+  factory WidgetEvent(List<int> bytes) {
+    final rootRef = fb.BufferContext.fromBytes(bytes);
+    return reader.read(rootRef, 0);
+  }
+
+  static const fb.Reader<WidgetEvent> reader = _WidgetEventReader();
+
+  final fb.BufferContext _bc;
+  final int _bcOffset;
+
+  WidgetEventKind get kind => WidgetEventKind.fromValue(const fb.Uint8Reader().vTableGet(_bc, _bcOffset, 4, 2));
+  String? get providerId => const fb.StringReader().vTableGetNullable(_bc, _bcOffset, 6);
+  int get generation => const fb.Uint32Reader().vTableGet(_bc, _bcOffset, 8, 0);
+  int get serial => const fb.Uint32Reader().vTableGet(_bc, _bcOffset, 10, 0);
+  String? get widgetKind => const fb.StringReader().vTableGetNullable(_bc, _bcOffset, 12);
+
+  @override
+  String toString() {
+    return 'WidgetEvent{kind: ${kind}, providerId: ${providerId}, generation: ${generation}, serial: ${serial}, widgetKind: ${widgetKind}}';
+  }
+}
+
+class _WidgetEventReader extends fb.TableReader<WidgetEvent> {
+  const _WidgetEventReader();
+
+  @override
+  WidgetEvent createObject(fb.BufferContext bc, int offset) => 
+    WidgetEvent._(bc, offset);
+}
+
+class WidgetEventBuilder {
+  WidgetEventBuilder(this.fbBuilder);
+
+  final fb.Builder fbBuilder;
+
+  void begin() {
+    fbBuilder.startTable(5);
+  }
+
+  int addKind(WidgetEventKind? kind) {
+    fbBuilder.addUint8(0, kind?.value);
+    return fbBuilder.offset;
+  }
+  int addProviderIdOffset(int? offset) {
+    fbBuilder.addOffset(1, offset);
+    return fbBuilder.offset;
+  }
+  int addGeneration(int? generation) {
+    fbBuilder.addUint32(2, generation);
+    return fbBuilder.offset;
+  }
+  int addSerial(int? serial) {
+    fbBuilder.addUint32(3, serial);
+    return fbBuilder.offset;
+  }
+  int addWidgetKindOffset(int? offset) {
+    fbBuilder.addOffset(4, offset);
+    return fbBuilder.offset;
+  }
+
+  int finish() {
+    return fbBuilder.endTable();
+  }
+}
+
+class WidgetEventObjectBuilder extends fb.ObjectBuilder {
+  final WidgetEventKind? _kind;
+  final String? _providerId;
+  final int? _generation;
+  final int? _serial;
+  final String? _widgetKind;
+
+  WidgetEventObjectBuilder({
+    WidgetEventKind? kind,
+    String? providerId,
+    int? generation,
+    int? serial,
+    String? widgetKind,
+  })
+      : _kind = kind,
+        _providerId = providerId,
+        _generation = generation,
+        _serial = serial,
+        _widgetKind = widgetKind;
+
+  /// Finish building, and store into the [fbBuilder].
+  @override
+  int finish(fb.Builder fbBuilder) {
+    final int? providerIdOffset = _providerId == null ? null
+        : fbBuilder.writeString(_providerId!);
+    final int? widgetKindOffset = _widgetKind == null ? null
+        : fbBuilder.writeString(_widgetKind!);
+    fbBuilder.startTable(5);
+    fbBuilder.addUint8(0, _kind?.value);
+    fbBuilder.addOffset(1, providerIdOffset);
+    fbBuilder.addUint32(2, _generation);
+    fbBuilder.addUint32(3, _serial);
+    fbBuilder.addOffset(4, widgetKindOffset);
+    return fbBuilder.endTable();
+  }
+
+  /// Convenience method to serialize to byte list.
+  @override
+  Uint8List toBytes([String? fileIdentifier]) {
+    final fbBuilder = fb.Builder(deduplicateTables: false);
+    fbBuilder.finish(finish(fbBuilder), fileIdentifier);
+    return fbBuilder.buffer;
+  }
+}
 class Envelope {
   Envelope._(this._bc, this._bcOffset);
   factory Envelope(List<int> bytes) {
@@ -8115,6 +9270,8 @@ class Envelope {
       case 24: return TextPrediction.reader.vTableGetNullable(_bc, _bcOffset, 12);
       case 25: return PluginSettingsPages.reader.vTableGetNullable(_bc, _bcOffset, 12);
       case 26: return PluginWindowRules.reader.vTableGetNullable(_bc, _bcOffset, 12);
+      case 27: return WidgetRequest.reader.vTableGetNullable(_bc, _bcOffset, 12);
+      case 28: return WidgetEvent.reader.vTableGetNullable(_bc, _bcOffset, 12);
       default: return null;
     }
   }

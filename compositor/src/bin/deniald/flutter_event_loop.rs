@@ -131,6 +131,10 @@ fn interactive_service_work_pending(events: &RuntimeState, now: Instant) -> bool
             .wayland
             .as_ref()
             .is_some_and(wayland_frontend::WaylandFrontend::has_shell_drop_events)
+        || events
+            .wayland
+            .as_ref()
+            .is_some_and(wayland_frontend::WaylandFrontend::has_widget_events)
 }
 
 fn output_transaction_waiting(
@@ -772,6 +776,13 @@ impl Session<'_, '_> {
                 )? {
                     continue;
                 }
+            }
+            if self
+                .events
+                .frontend_mut()
+                .process_widget_snapshots(self.renderer)?
+            {
+                self.events.scene_sync.mark_dirty();
             }
             synchronize_flutter_scene_and_input(
                 &self.output_control,

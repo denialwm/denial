@@ -76,13 +76,61 @@ mod tablet;
 mod trigger_touch;
 
 pub(super) use flutter_route::begin_shell_window_grab;
+pub(super) use flutter_route::claim_widget_touch;
 use flutter_route::process_flutter_input_event;
 pub(crate) use flutter_route::reconcile_flutter_pointer_route;
 pub(super) use flutter_route::release_client_geometry_for_shell_grab;
 
 /// Cancel the whole client sequence before retiring any of its surface routes.
 /// wl_touch.cancel is client-wide, not a per-slot or per-surface event.
+/// For widget surfaces (`denial-widget-v1`), use per-instance `cancel_touch`
+/// and silently retire those slots instead so other surfaces on the same client
+/// connection remain unaffected.
 pub(super) fn cancel_touch_for_surface(state: &mut RuntimeState, surface: &WlSurface) -> bool {
+    let widget_id = state.frontend().widgets.widget_id_for_surface(surface);
+    if let Some(widget_id) = widget_id {
+        let (touch, widget_slots, affected) = {
+            let frontend = state.frontend();
+            let touch = frontend.seat.get_touch().expect("seat has no touch");
+            let widget_slots: Vec<i32> = frontend
+                .client_touch_routes
+                .iter()
+                .filter_map(|(&slot, route)| (route.widget_id == Some(widget_id)).then_some(slot))
+                .collect();
+            let grab_matches = touch
+                .with_grab(|_, grab| {
+                    grab.downcast_ref::<denial_core::touch_grab::TouchSessionGrab<RuntimeState>>()
+                        .and_then(|grab| grab.focus())
+                        .is_some_and(|focus| {
+                            frontend.widgets.widget_id_for_surface(focus) == Some(widget_id)
+                        })
+                })
+                .unwrap_or(false);
+            let affected = !widget_slots.is_empty() || grab_matches;
+            (touch, widget_slots, affected)
+        };
+        if affected {
+            let retire_slots: Vec<smithay::backend::input::TouchSlot> = widget_slots
+                .iter()
+                .map(|&slot| Some(slot as u32).into())
+                .collect();
+            denial_core::touch_grab::retire_touch_slots(&touch, state, &retire_slots);
+            let frontend = state.frontend_mut();
+            for slot in widget_slots {
+                frontend.client_touch_routes.remove(&slot);
+                frontend.edge_swipe_candidates.remove(&slot);
+                if frontend.flutter_observed_touch_slots.remove(&slot).is_some() {
+                    frontend.flutter_touch_slots.insert(slot);
+                }
+            }
+            if frontend.client_touch_routes.is_empty() {
+                frontend.client_touch_frame_pending = false;
+            }
+            frontend.widgets.send_cancel_touch(widget_id);
+        }
+        return affected;
+    }
+
     let frontend = state.frontend();
     let touch = frontend.seat.get_touch().expect("seat has no touch");
     let belongs_to_surface = |focus: &WlSurface| {
@@ -823,6 +871,7 @@ fn inject_shell_text_strokes(
 pub(super) struct ClientInputRoute {
     window: Option<smithay::desktop::Window>,
     pub(super) layer_root: Option<WlSurface>,
+    pub(super) widget_id: Option<u64>,
     pub(super) surface: WlSurface,
     region: InputWindowRegion,
     layout_index: usize,
@@ -1425,6 +1474,9 @@ impl WaylandFrontend {
                     self.layer_root_surface(&route.surface)
                         .is_some_and(|(current, _)| current == *expected)
                 })
+                || route.widget_id.is_some_and(|expected| {
+                    self.widgets.widget_id_for_surface(&route.surface) == Some(expected)
+                })
                 || self.input_method.owns_popup_surface(&route.surface))
     }
 
@@ -1504,6 +1556,7 @@ impl WaylandFrontend {
                     ClientInputRoute {
                         window: None,
                         layer_root: None,
+                        widget_id: None,
                         surface,
                         region: *region,
                         layout_index,
@@ -1521,6 +1574,27 @@ impl WaylandFrontend {
                 let route = ClientInputRoute {
                     window: None,
                     layer_root: Some(layer_root),
+                    widget_id: None,
+                    surface,
+                    region: *region,
+                    layout_index,
+                    scene_origin: self.atlas_origin,
+                    fast_rect_hit,
+                };
+                let Some(focus) = route.focus_at_if_hit(position) else {
+                    continue;
+                };
+                resolved = Some((route, Some(focus)));
+                break;
+            }
+            if let Some(widget_id) = self.widgets.widget_id_for_surface(&surface) {
+                if widget_id != region.window_id {
+                    continue;
+                }
+                let route = ClientInputRoute {
+                    window: None,
+                    layer_root: None,
+                    widget_id: Some(widget_id),
                     surface,
                     region: *region,
                     layout_index,
@@ -1545,6 +1619,7 @@ impl WaylandFrontend {
             let route = ClientInputRoute {
                 window: Some(window),
                 layer_root: None,
+                widget_id: None,
                 surface,
                 region: *region,
                 layout_index,
@@ -1682,6 +1757,7 @@ impl WaylandFrontend {
                 resolved = Some(ClientInputRoute {
                     window: None,
                     layer_root: None,
+                    widget_id: None,
                     surface,
                     region: *region,
                     layout_index,
@@ -1697,6 +1773,27 @@ impl WaylandFrontend {
                 let route = ClientInputRoute {
                     window: None,
                     layer_root: Some(layer_root),
+                    widget_id: None,
+                    surface,
+                    region: *region,
+                    layout_index,
+                    scene_origin: self.atlas_origin,
+                    fast_rect_hit,
+                };
+                if route.focus_at_if_hit(position).is_none() {
+                    continue;
+                }
+                resolved = Some(route);
+                break;
+            }
+            if let Some(widget_id) = self.widgets.widget_id_for_surface(&surface) {
+                if widget_id != region.window_id {
+                    continue;
+                }
+                let route = ClientInputRoute {
+                    window: None,
+                    layer_root: None,
+                    widget_id: Some(widget_id),
                     surface,
                     region: *region,
                     layout_index,
@@ -1721,6 +1818,7 @@ impl WaylandFrontend {
             let route = ClientInputRoute {
                 window: Some(window),
                 layer_root: None,
+                widget_id: None,
                 surface,
                 region: *region,
                 layout_index,
@@ -2686,6 +2784,7 @@ fn reset_input_devices(state: &mut RuntimeState, reset: InputDeviceReset) {
     if reset.touch {
         {
             frontend.flutter_touch_slots.clear();
+            frontend.flutter_observed_touch_slots.clear();
             frontend.client_touch_routes.clear();
             frontend.edge_swipe_candidates.clear();
             frontend.client_touch_frame_pending = false;

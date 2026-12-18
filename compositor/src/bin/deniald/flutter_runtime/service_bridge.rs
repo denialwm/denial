@@ -98,6 +98,21 @@ impl FlutterRuntime {
         self.wire.drain_settings_commands()
     }
 
+    pub fn drain_widget_commands(&mut self) -> impl Iterator<Item = wire::WidgetCommand> + '_ {
+        self.wire.drain_widget_commands()
+    }
+
+    pub fn send_widget_event(&mut self, event: &wire::WidgetEvent) -> Result<(), Box<dyn Error>> {
+        let engine = self
+            .host
+            .as_ref()
+            .expect("Flutter runtime is shutting down")
+            .engine();
+        let encoded = self.wire.encode_widget_event(event)?;
+        engine.send_platform_message(wire::TO_FLUTTER_CHANNEL, encoded)?;
+        Ok(())
+    }
+
     pub fn take_plugin_actions(&mut self) -> Option<crate::plugin_actions::ActionCatalog> {
         self.wire.take_plugin_actions()
     }

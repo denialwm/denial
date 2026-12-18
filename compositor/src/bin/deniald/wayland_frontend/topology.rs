@@ -415,6 +415,7 @@ impl WaylandFrontend {
             layer_map_for_output(&output.output).arrange();
         }
         self.refresh_color_outputs();
+        self.refresh_widget_outputs();
         self.reconcile_workspace_outputs();
 
         let new_output_geometries = self

@@ -24,6 +24,7 @@ use super::super::input_method::InputMethodManager;
 use super::super::output_power::OutputPowerManager;
 use super::super::pet;
 use super::super::screencopy::ScreencopyManager;
+use super::super::widget;
 
 static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -200,6 +201,7 @@ fn sandboxed_clients_are_hidden_from_privileged_globals() {
     ambient::init(&handle);
     exact_placement::init(&handle);
     pet::init(&handle);
+    widget::init(&handle);
     crate::user_verify::init(&handle);
     crate::fingerprint_verify::init(&handle);
 
@@ -225,6 +227,7 @@ fn sandboxed_clients_are_hidden_from_privileged_globals() {
         "denial_ambient_manager_v1",
         "denial_exact_placement_manager_v1",
         "denial_pet_manager_v1",
+        "denial_widget_manager_v1",
         "denial_user_verifier_v1",
         "denial_fingerprint_verifier_v1",
     ];
