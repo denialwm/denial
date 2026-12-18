@@ -6314,11 +6314,15 @@ fn pipeline_compile_times() {
 #[test]
 #[ignore = "needs a GPU"]
 fn backdrop_sample_reads_each_cell_from_the_frost() {
-    use super::backdrop_sample::{BackdropSampleRequest, Candidate, Sampler};
+    use super::backdrop_sample::{BackdropSampleRequest, Candidate, Layer, Sampler};
 
     let mut rig = rig(1, false);
     fill_with(&mut rig.slices[0].0, |x, _| {
-        if x < W / 2 { [255, 0, 0, 255] } else { [0, 0, 255, 255] }
+        if x < W / 2 {
+            [255, 0, 0, 255]
+        } else {
+            [0, 0, 255, 255]
+        }
     });
     let mut frame = Frame::new(&rig.gpu).expect("frame");
     let rect = [16.0, 16.0, 240.0, 112.0];
@@ -6350,7 +6354,9 @@ fn backdrop_sample_reads_each_cell_from_the_frost() {
         steps: super::material::downsample_steps(&plan),
         size: plan.level_size(plan.levels() - 1),
     };
-    let jobs = sampler.jobs(-1, now, &Matrix3::IDENTITY, std::iter::once(candidate));
+    let jobs = sampler.jobs(-1, now, &Matrix3::IDENTITY, (W, H), true, || {
+        vec![Layer::Glass(candidate)]
+    });
     assert_eq!(jobs.len(), 1);
     let done = frame
         .submit_with_shapes(
@@ -6395,4 +6401,140 @@ fn backdrop_sample_reads_each_cell_from_the_frost() {
     assert!(left[1] < 0.01 && right[1] < 0.01);
     assert_eq!(left[3], 1.0);
     assert_eq!(right[3], 1.0);
+}
+
+/// Red on the left half, blue on the right, and a white bar (the surface
+/// that asks) over the middle without glass: the sample reads what lies
+/// below the bar, and the target still shows the bar afterwards.
+#[test]
+#[ignore = "needs a GPU"]
+fn backdrop_sample_redraws_what_lies_below_a_surface() {
+    use super::backdrop_sample::{BackdropSampleRequest, Layer, Sampler};
+
+    let mut rig = rig(2, false);
+    fill_with(&mut rig.slices[0].0, |x, _| {
+        if x < W / 2 {
+            [255, 0, 0, 255]
+        } else {
+            [0, 0, 255, 255]
+        }
+    });
+    fill_with(&mut rig.slices[1].0, |_, _| [255, 255, 255, 255]);
+    let ndc = record::ndc_from_target(W, H);
+    let bar = [96.0, 48.0, 160.0, 80.0];
+    let whole = [0.0, 0.0, f64::from(W), f64::from(H)];
+    let draws = vec![
+        record::slice_blit(
+            &SliceBlit {
+                source: whole,
+                destination: whole,
+            },
+            rig.slices[0].1.size,
+            false,
+            &ndc,
+        ),
+        record::slice_blit(
+            &SliceBlit {
+                source: bar,
+                destination: bar,
+            },
+            rig.slices[1].1.size,
+            false,
+            &ndc,
+        ),
+    ];
+    let steps: Vec<Step> = (0..2)
+        .map(|index| {
+            Step::Draws(Batch {
+                image: Arc::clone(&rig.slices[index].1),
+                look: Arc::clone(&rig.no_look),
+                nearest: true,
+                first: index as u32,
+                count: 1,
+                content: 0,
+                damage_tracked: false,
+                layers: None,
+            })
+        })
+        .collect();
+    let now = Instant::now();
+    let mut sampler = Sampler::default();
+    sampler.set(
+        &[BackdropSampleRequest {
+            id: 4,
+            view_id: -1,
+            rect: [64.0, 32.0, 192.0, 96.0],
+            columns: 2,
+            rows: 1,
+            interval: Duration::from_millis(200),
+        }],
+        now,
+    );
+    let jobs = sampler.jobs(-1, now, &Matrix3::IDENTITY, (W, H), true, || {
+        vec![
+            Layer::Other {
+                bounds: [0, 0, W as i32, H as i32],
+            },
+            Layer::Shell {
+                bounds: bar.map(|v| v as i32),
+                step: 1,
+                shape: None,
+            },
+        ]
+    });
+    assert_eq!(jobs.len(), 1);
+    let mut frame = Frame::new(&rig.gpu).expect("frame");
+    let done = frame
+        .submit_with_shapes(
+            1,
+            &rig.target,
+            &draws,
+            &[],
+            &[],
+            None,
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            [[0.0; 4]; 2],
+            &[],
+            &steps,
+            &[],
+            &[],
+            WHOLE,
+            0,
+            None,
+            None,
+            &jobs,
+            None,
+        )
+        .expect("submit");
+    if let Some(done) = done {
+        assert!(wait_fd(done.as_fd(), 5000), "submission did not complete");
+    }
+    assert!(frame.idle());
+    sampler.finished(frame.sampled.drain(..), now);
+    let samples = sampler.take();
+    assert_eq!(samples.len(), 1);
+    let [left, right] = samples[0].cells[..] else {
+        panic!("two cells: {:?}", samples[0].cells);
+    };
+    eprintln!("left {left:?} right {right:?}");
+    assert!(
+        left[0] > 0.99 && left[1] < 0.01 && left[2] < 0.01,
+        "left {left:?}"
+    );
+    assert!(
+        right[2] > 0.99 && right[0] < 0.01 && right[1] < 0.01,
+        "right {right:?}"
+    );
+    assert_eq!(left[3], 1.0);
+    assert_eq!(right[3], 1.0);
+    let pixels = read_target(&rig);
+    let at = |x: u32, y: u32| pixels[(y * W + x) as usize];
+    assert_eq!(at(128, 64)[..3], [255, 255, 255], "the bar is drawn again");
+    assert_eq!(at(70, 40)[..3], [255, 0, 0]);
+    assert_eq!(at(180, 90)[..3], [0, 0, 255]);
 }

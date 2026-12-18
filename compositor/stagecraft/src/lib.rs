@@ -3262,26 +3262,93 @@ impl SceneComposer {
         let sample_jobs = if state.backdrop.is_empty() {
             Vec::new()
         } else {
-            let candidates = staged.steps.iter().filter_map(|step| match step {
-                Step::Material(material) if material.frozen.is_none() => {
-                    let frost = material.frost.as_ref()?;
-                    let plan = &material.plan;
-                    Some(backdrop_sample::Candidate {
-                        bounds: *staged.outputs.get(material.record as usize)?,
-                        frost: &frost.tile,
-                        fresh: material.fresh,
-                        covered: plan.covered(),
-                        steps: material::downsample_steps(plan),
-                        size: plan.level_size(plan.levels() - 1),
-                    })
+            let staged = &*staged;
+            let layers = || {
+                let mut layers = Vec::new();
+                for (step_index, step) in staged.steps.iter().enumerate() {
+                    match step {
+                        Step::Draws(batch) => {
+                            let range = batch.first as usize..(batch.first + batch.count) as usize;
+                            for draw in &staged.draws[range] {
+                                if draw.hidden() {
+                                    continue;
+                                }
+                                let bounds = draw.bounds(size);
+                                layers.push(if batch.image.impeller_written {
+                                    backdrop_sample::Layer::Shell {
+                                        bounds,
+                                        step: step_index,
+                                        shape: None,
+                                    }
+                                } else {
+                                    backdrop_sample::Layer::Other { bounds }
+                                });
+                            }
+                        }
+                        Step::Shapes { first, count } => {
+                            for shape in *first..*first + *count {
+                                let quad = staged.shapes[shape as usize].quad;
+                                if quad == [0.0; 4] {
+                                    continue;
+                                }
+                                layers.push(backdrop_sample::Layer::Shell {
+                                    bounds: backdrop_sample::direct_bounds(
+                                        staged.direct_ndc,
+                                        size,
+                                        quad,
+                                    ),
+                                    step: step_index,
+                                    shape: Some(shape),
+                                });
+                            }
+                        }
+                        Step::TexQuads { first, count, .. } => {
+                            for quad in *first..*first + *count {
+                                let quad = staged.tex_quads[quad as usize].quad;
+                                if quad == [0.0; 4] {
+                                    continue;
+                                }
+                                layers.push(backdrop_sample::Layer::Shell {
+                                    bounds: backdrop_sample::direct_bounds(
+                                        staged.direct_ndc,
+                                        size,
+                                        quad,
+                                    ),
+                                    step: step_index,
+                                    shape: None,
+                                });
+                            }
+                        }
+                        Step::Material(material) => {
+                            let Some(&bounds) = staged.outputs.get(material.record as usize) else {
+                                continue;
+                            };
+                            let plan = &material.plan;
+                            layers.push(match &material.frost {
+                                Some(frost) if material.frozen.is_none() => {
+                                    backdrop_sample::Layer::Glass(backdrop_sample::Candidate {
+                                        bounds,
+                                        frost: &frost.tile,
+                                        fresh: material.fresh,
+                                        covered: plan.covered(),
+                                        steps: material::downsample_steps(plan),
+                                        size: plan.level_size(plan.levels() - 1),
+                                    })
+                                }
+                                _ => backdrop_sample::Layer::Other { bounds },
+                            });
+                        }
+                    }
                 }
-                _ => None,
-            });
+                layers
+            };
             state.backdrop.jobs(
                 view_id,
                 std::time::Instant::now(),
                 &staged.output_from_scene,
-                candidates,
+                size,
+                target.copyable,
+                layers,
             )
         };
         let completion = state.frames[index].submit_with_shapes(

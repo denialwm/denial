@@ -1,24 +1,27 @@
-//! Backdrop samples for the shell: what lies behind a shell surface's glass,
-//! as a coarse grid of mean colours, for a plugin that picks its ink by what
-//! it sits on (`docs/STAGECRAFT.md`, "Backdrop samples").
+//! Backdrop samples for the shell: what lies behind a shell surface, as a
+//! coarse grid of mean colours, for a plugin that picks its ink by what it
+//! sits on (`docs/STAGECRAFT.md`, "Backdrop samples").
 //!
 //! A request names a rectangle of a view in scene pixels, a grid of at most
 //! 8x8 cells and how often it wants a sample. On a frame of that view where
-//! a request is due, the glass whose draw covers most of the rectangle is
-//! chosen (the smallest of equals, so a bar's own glass wins over a
-//! full-screen one below it), and one compute dispatch averages the cells
-//! from that glass's frost, which the frame made already. The sample is
-//! read once the frame's fence has signalled: nothing waits for the GPU.
-//! A rectangle no glass covers gets a sample at once whose cells all have
-//! coverage 0. Nothing is sampled without a request, and a still screen
-//! draws no frames, so it samples nothing either.
+//! a request is due, the topmost shell content meeting the rectangle (a
+//! slice's draw, a direct-drawn shape or textured quad) is taken as the
+//! surface that asked, and what lies below it is sampled. When the first
+//! thing below meeting the rectangle is glass covering all of it, one
+//! compute dispatch averages the cells from that glass's frost, which the
+//! frame made already. Otherwise the frame, once drawn, draws the steps
+//! below that surface again over the rectangle, the dispatch averages them
+//! there, and the rectangle is drawn again as the frame shows it. The sample
+//! is read once the frame's fence has signalled: nothing waits for the GPU.
+//! Nothing is sampled without a request, and a still screen draws no
+//! frames, so it samples nothing either.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use denial_flutter_engine::scene::Matrix3;
 
-use super::device::{Image, SampleJob, SamplePass};
+use super::device::{Image, SampleJob, SamplePass, SampleSource};
 
 /// Requests at most.
 pub const MAX_REQUESTS: usize = 16;
@@ -57,7 +60,7 @@ impl BackdropSampleRequest {
 
 /// One sample: the request's cells row by row, each the mean linear-light
 /// RGB of the backdrop under it and the part of the cell the backdrop
-/// covered (0: no glass there, the colour means nothing).
+/// covered (0: nothing there, the colour means nothing).
 #[derive(Clone, Debug, PartialEq)]
 pub struct BackdropSample {
     pub id: u32,
@@ -67,7 +70,7 @@ pub struct BackdropSample {
 }
 
 /// A frost a request may be sampled from.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct Candidate<F> {
     /// Target pixels the material's draw covers.
     pub(super) bounds: [i32; 4],
@@ -80,6 +83,34 @@ pub(super) struct Candidate<F> {
     pub(super) steps: (u32, u32),
     /// Frost texels the plan fills.
     pub(super) size: (u32, u32),
+}
+
+/// What a frame draws, in paint order, as far as a sample needs it.
+pub(super) enum Layer<F> {
+    /// Shell content: a slice's draw, a direct-drawn textured quad, or the
+    /// direct-drawn shape `shape` of step `step`.
+    Shell {
+        bounds: [i32; 4],
+        step: usize,
+        shape: Option<u32>,
+    },
+    /// Glass whose frost a sample may read.
+    Glass(Candidate<F>),
+    /// Anything else: a client window, glass without a frost.
+    Other { bounds: [i32; 4] },
+}
+
+/// What a request is sampled from.
+#[derive(Debug, PartialEq)]
+pub(super) enum Source<F> {
+    /// The frost of the glass right below the surface that asked.
+    Frost(Candidate<F>),
+    /// The frame's first `below` steps drawn again; with `shapes_end`, the
+    /// last of them draws only its shapes before that one.
+    Redraw {
+        below: usize,
+        shapes_end: Option<u32>,
+    },
 }
 
 struct Tracked {
@@ -140,33 +171,63 @@ impl Sampler {
             .any(|t| t.request.view_id == view_id && !t.pending && t.due <= now)
     }
 
-    /// The samples a frame of `view_id` records, from `candidates` (the
-    /// frame's materials). A due request no candidate covers gets its empty
-    /// sample now.
+    /// The samples a frame of `view_id` records into a `target` of `size`.
+    /// `layers` lists what the frame draws, in paint order, and `steps` how
+    /// many steps it has; it is called only when a request is due. A due
+    /// request that cannot be sampled (nothing of it on the target, or a
+    /// target the frame cannot read back) gets its empty sample now.
     pub(super) fn jobs<'a>(
         &mut self,
         view_id: i64,
         now: Instant,
         output_from_scene: &Matrix3,
-        candidates: impl Iterator<Item = Candidate<&'a Arc<Image>>> + Clone,
+        size: (u32, u32),
+        readable: bool,
+        layers: impl FnOnce() -> Vec<Layer<&'a Arc<Image>>>,
     ) -> Vec<SampleJob> {
         let mut jobs = Vec::new();
         if !self.due(view_id, now) {
             return jobs;
         }
+        let layers = layers();
+        let target = [0.0, 0.0, size.0 as f32, size.1 as f32];
         for tracked in &mut self.tracked {
             let request = tracked.request;
             if request.view_id != view_id || tracked.pending || tracked.due > now {
                 continue;
             }
             let job = target_rect(output_from_scene, request.rect).and_then(|rect| {
-                let best = best_candidate(rect, candidates.clone())?;
-                Some(SampleJob {
-                    id: request.id,
-                    frost: Arc::clone(best.frost),
-                    fresh: best.fresh,
-                    pass: sample_pass(output_from_scene, &request, &best)?,
-                })
+                let area = pixel_area(rect, size)?;
+                match source(&layers, rect) {
+                    Source::Frost(best) => Some(SampleJob {
+                        id: request.id,
+                        source: SampleSource::Frost {
+                            image: Arc::clone(best.frost),
+                            fresh: best.fresh,
+                        },
+                        pass: sample_pass(output_from_scene, &request, &best)?,
+                    }),
+                    Source::Redraw { below, shapes_end } if readable => {
+                        let whole = Candidate {
+                            bounds: target.map(|v| v as i32),
+                            frost: (),
+                            fresh: true,
+                            covered: target,
+                            steps: (1, 1),
+                            size,
+                        };
+                        Some(SampleJob {
+                            id: request.id,
+                            source: SampleSource::Redraw {
+                                below,
+                                shapes_end,
+                                area,
+                            },
+                            pass: sample_pass(output_from_scene, &request, &whole)?,
+                        })
+                    }
+                    Source::Redraw { .. } => None,
+                }
             });
             match job {
                 Some(job) => jobs.push(job),
@@ -250,38 +311,109 @@ fn area([l, t, r, b]: [f32; 4]) -> f32 {
     (r - l).max(0.0) * (b - t).max(0.0)
 }
 
-/// The candidate whose draw covers most of `rect` (target pixels); the
-/// smallest of those covering as much.
-fn best_candidate<F>(
-    rect: [f32; 4],
-    candidates: impl Iterator<Item = Candidate<F>>,
-) -> Option<Candidate<F>> {
-    let mut best: Option<(f32, f32, Candidate<F>)> = None;
-    for candidate in candidates {
-        let bounds = candidate.bounds.map(|v| v as f32);
-        let overlap = area([
-            rect[0].max(bounds[0]),
-            rect[1].max(bounds[1]),
-            rect[2].min(bounds[2]),
-            rect[3].min(bounds[3]),
-        ]);
-        if overlap <= 0.0 {
-            continue;
+/// Whole target pixels `rect` (target pixels) reaches, within a target of
+/// `size`; None when it reaches none.
+fn pixel_area(rect: [f32; 4], size: (u32, u32)) -> Option<[i32; 4]> {
+    let area = [
+        rect[0].floor().max(0.0) as i32,
+        rect[1].floor().max(0.0) as i32,
+        rect[2].ceil().min(size.0 as f32) as i32,
+        rect[3].ceil().min(size.1 as f32) as i32,
+    ];
+    (area[2] > area[0] && area[3] > area[1]).then_some(area)
+}
+
+fn meets(bounds: [i32; 4], rect: [f32; 4]) -> bool {
+    let bounds = bounds.map(|v| v as f32);
+    area([
+        rect[0].max(bounds[0]),
+        rect[1].max(bounds[1]),
+        rect[2].min(bounds[2]),
+        rect[3].min(bounds[3]),
+    ]) > 0.0
+}
+
+/// Where `rect` (target pixels) is sampled from. The topmost shell content
+/// meeting it is the surface that asked; what lies below that is its
+/// backdrop. Glass that is the first thing below and covers all of `rect`
+/// lends its frost; anything else is drawn again. With no shell content
+/// there, everything the frame draws is the backdrop.
+pub(super) fn source<F: Copy>(layers: &[Layer<F>], rect: [f32; 4]) -> Source<F> {
+    let surface = layers
+        .iter()
+        .rposition(|layer| matches!(layer, Layer::Shell { bounds, .. } if meets(*bounds, rect)));
+    let (below, redraw) = match surface.map(|index| (index, &layers[index])) {
+        Some((index, &Layer::Shell { step, shape, .. })) => (
+            &layers[..index],
+            Source::Redraw {
+                below: step + usize::from(shape.is_some()),
+                shapes_end: shape,
+            },
+        ),
+        _ => (
+            layers,
+            Source::Redraw {
+                below: usize::MAX,
+                shapes_end: None,
+            },
+        ),
+    };
+    let first = below.iter().rev().find(|layer| match layer {
+        Layer::Shell { bounds, .. } | Layer::Other { bounds } => meets(*bounds, rect),
+        Layer::Glass(candidate) => meets(candidate.bounds, rect),
+    });
+    match first {
+        Some(Layer::Glass(candidate))
+            if (candidate.bounds[0] as f32) <= rect[0] + 0.5
+                && (candidate.bounds[1] as f32) <= rect[1] + 0.5
+                && (candidate.bounds[2] as f32) >= rect[2] - 0.5
+                && (candidate.bounds[3] as f32) >= rect[3] - 0.5 =>
+        {
+            Source::Frost(*candidate)
         }
-        let size = area(bounds);
-        let better = best.as_ref().is_none_or(|&(best_overlap, best_size, _)| {
-            // Within a pixel's worth of the same overlap, the smaller wins.
-            if (overlap - best_overlap).abs() <= 1.0 {
-                size < best_size
-            } else {
-                overlap > best_overlap
-            }
-        });
-        if better {
-            best = Some((overlap, size, candidate));
-        }
+        _ => redraw,
     }
-    best.map(|(_, _, candidate)| candidate)
+}
+
+/// Target pixels a direct-drawn `quad` (scene pixels) can change, through
+/// the scene's NDC rows (`Staged::direct_ndc`; zero: scene is target).
+pub(super) fn direct_bounds(
+    direct_ndc: [[f32; 4]; 2],
+    size: (u32, u32),
+    quad: [f32; 4],
+) -> [i32; 4] {
+    let (w, h) = (size.0 as f32, size.1 as f32);
+    let [r0, r1] = if direct_ndc[0] == [0.0; 4] {
+        [[2.0 / w, 0.0, -1.0, 0.0], [0.0, -2.0 / h, 1.0, 0.0]]
+    } else {
+        direct_ndc
+    };
+    let mut out = [
+        f32::INFINITY,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        f32::NEG_INFINITY,
+    ];
+    let [l, t, r, b] = quad;
+    for [x, y] in [[l, t], [r, t], [l, b], [r, b]] {
+        let nx = r0[0] * x + r0[1] * y + r0[2];
+        let ny = r1[0] * x + r1[1] * y + r1[2];
+        let (px, py) = ((nx + 1.0) * w * 0.5, (1.0 - ny) * h * 0.5);
+        out = [
+            out[0].min(px),
+            out[1].min(py),
+            out[2].max(px),
+            out[3].max(py),
+        ];
+    }
+    // Rounded out, as `Draw::bounds`, past what the NDC round trip loses.
+    const SLACK: f32 = 1e-3;
+    [
+        (out[0] + SLACK).floor() as i32,
+        (out[1] + SLACK).floor() as i32,
+        (out[2] - SLACK).ceil() as i32,
+        (out[3] - SLACK).ceil() as i32,
+    ]
 }
 
 /// The shader pass sampling `request`'s grid from `candidate`'s frost: cell
@@ -397,49 +529,114 @@ mod tests {
         assert!(sampler.due(-1, now + MIN_INTERVAL));
     }
 
-    #[test]
-    fn tightest_covering_glass_wins() {
-        let bar = Candidate {
-            bounds: [0, 0, 1000, 40],
+    fn glass(bounds: [i32; 4]) -> Candidate<()> {
+        Candidate {
+            bounds,
             frost: (),
             fresh: true,
-            covered: [0.0, 0.0, 1000.0, 48.0],
+            covered: bounds.map(|v| v as f32),
             steps: (4, 4),
-            size: (250, 12),
-        };
-        let screen = Candidate {
-            bounds: [0, 0, 1000, 2000],
-            frost: (),
-            fresh: true,
-            covered: [0.0, 0.0, 1000.0, 2000.0],
-            steps: (8, 8),
-            size: (125, 250),
-        };
-        let popup = Candidate {
-            bounds: [800, 20, 1000, 400],
-            frost: (),
-            fresh: true,
-            covered: [800.0, 20.0, 1000.0, 400.0],
-            steps: (4, 4),
-            size: (50, 95),
-        };
-        let best = best_candidate([0.0, 0.0, 1000.0, 40.0], [screen, popup, bar].into_iter())
-            .expect("covered");
-        assert_eq!(best.bounds, [0, 0, 1000, 40]);
+            size: (
+                (bounds[2] - bounds[0]) as u32 / 4,
+                (bounds[3] - bounds[1]) as u32 / 4,
+            ),
+        }
+    }
+
+    fn shell(bounds: [i32; 4], step: usize, shape: Option<u32>) -> Layer<()> {
+        Layer::Shell {
+            bounds,
+            step,
+            shape,
+        }
     }
 
     #[test]
-    fn uncovered_request_gets_an_empty_sample() {
+    fn a_bar_samples_its_own_glass() {
+        let bar = glass([0, 0, 1000, 40]);
+        let layers = [
+            Layer::Other {
+                bounds: [0, 0, 1000, 2000],
+            },
+            Layer::Glass(glass([0, 0, 1000, 2000])),
+            shell([0, 0, 1000, 2000], 2, None),
+            Layer::Glass(bar),
+            shell([0, 0, 1000, 40], 4, None),
+        ];
+        assert_eq!(
+            source(&layers, [0.0, 0.0, 1000.0, 40.0]),
+            Source::Frost(bar)
+        );
+    }
+
+    #[test]
+    fn a_pill_without_glass_redraws_what_lies_below_it() {
+        let layers = [
+            Layer::Other {
+                bounds: [0, 0, 1000, 2000],
+            },
+            shell([0, 0, 1000, 2000], 1, None),
+            shell([0, 1900, 1000, 2000], 2, Some(7)),
+            shell([400, 1960, 600, 1970], 2, Some(8)),
+            // A toast elsewhere above it.
+            shell([0, 0, 1000, 100], 3, None),
+        ];
+        assert_eq!(
+            source(&layers, [380.0, 1950.0, 620.0, 1980.0]),
+            Source::Redraw {
+                below: 3,
+                shapes_end: Some(8),
+            }
+        );
+        // Glass under the pill that does not cover all of it is drawn
+        // again with the rest.
+        let layers = [
+            Layer::Glass(glass([0, 1955, 1000, 2000])),
+            shell([400, 1960, 600, 1970], 1, None),
+        ];
+        assert_eq!(
+            source(&layers, [380.0, 1950.0, 620.0, 1980.0]),
+            Source::Redraw {
+                below: 1,
+                shapes_end: None,
+            }
+        );
+    }
+
+    #[test]
+    fn without_shell_content_everything_is_the_backdrop() {
+        let layers: [Layer<()>; 1] = [Layer::Other {
+            bounds: [0, 0, 1000, 2000],
+        }];
+        assert_eq!(
+            source(&layers, [0.0, 0.0, 10.0, 10.0]),
+            Source::Redraw {
+                below: usize::MAX,
+                shapes_end: None,
+            }
+        );
+    }
+
+    #[test]
+    fn request_off_the_target_gets_an_empty_sample() {
         let now = Instant::now();
         let mut sampler = Sampler::default();
-        sampler.set(&[request(7, [0.0, 0.0, 100.0, 20.0])], now);
-        let jobs = sampler.jobs(-1, now, &Matrix3::IDENTITY, std::iter::empty());
+        sampler.set(&[request(7, [2000.0, 0.0, 2100.0, 20.0])], now);
+        let jobs = sampler.jobs(-1, now, &Matrix3::IDENTITY, (1000, 2000), true, Vec::new);
         assert!(jobs.is_empty());
         let samples = sampler.take();
         assert_eq!(samples.len(), 1);
         assert_eq!(samples[0].id, 7);
         assert!(samples[0].cells.iter().all(|cell| cell[3] == 0.0));
         assert!(!sampler.due(-1, now));
+    }
+
+    #[test]
+    fn direct_bounds_follow_the_ndc_rows() {
+        assert_eq!(
+            direct_bounds([[0.0; 4]; 2], (100, 200), [10.0, 20.5, 30.0, 40.0]),
+            [10, 20, 30, 40]
+        );
     }
 
     #[test]

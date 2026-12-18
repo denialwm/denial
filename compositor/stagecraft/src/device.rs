@@ -452,13 +452,30 @@ pub(super) struct SamplePass {
 const _: () = assert!(std::mem::size_of::<SamplePass>() == 48);
 
 /// One due backdrop sample a frame records after its draws: `pass` over
-/// `frost`, for the request `id`.
+/// its source, for the request `id`.
 pub(super) struct SampleJob {
     pub(super) id: u32,
-    pub(super) frost: Arc<Image>,
-    /// The frame makes the frost: only a frame that draws can sample it.
-    pub(super) fresh: bool,
+    pub(super) source: SampleSource,
     pub(super) pass: SamplePass,
+}
+
+/// What a backdrop sample reads.
+pub(super) enum SampleSource {
+    /// A material's frost.
+    Frost {
+        image: Arc<Image>,
+        /// The frame makes the frost: only a frame that draws can sample it.
+        fresh: bool,
+    },
+    /// The target, over `area` (target pixels), once the frame's first
+    /// `below` steps are drawn there again; with `shapes_end`, the last of
+    /// them draws only its shapes before that one. The frame then draws
+    /// `area` again as it shows it.
+    Redraw {
+        below: usize,
+        shapes_end: Option<u32>,
+        area: [i32; 4],
+    },
 }
 const DMA_BUF: vk::ExternalMemoryHandleTypeFlags = vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT;
 
@@ -4648,9 +4665,29 @@ impl Frame {
         self.sampling.iter().map(|&(id, ..)| id)
     }
 
-    /// Records `jobs` after the frame's draws: each job's cells averaged from
-    /// its frost into `samples`, read once the submission completes. Jobs
-    /// past the buffer's room wait for a later frame.
+    /// Makes room for a frame's backdrop samples.
+    fn ensure_sample_buffer(&mut self) -> Result<()> {
+        let capacity = SAMPLE_BYTES;
+        if self.samples.capacity >= capacity {
+            return Ok(());
+        }
+        let d = &self.gpu.device;
+        // SAFETY: the frame is idle: nothing pending reads the old buffer.
+        unsafe { self.samples.destroy(d) };
+        self.samples = MappedBuffer::new(
+            &self.gpu,
+            capacity,
+            vk::BufferUsageFlags::STORAGE_BUFFER,
+            "backdrop samples",
+        )?;
+        Ok(())
+    }
+
+    /// Records the frost samples of `jobs` after the frame's draws, each
+    /// job's cells averaged from its frost into `samples`, then makes every
+    /// sample of the frame visible to the host, which reads them once the
+    /// submission completes. Jobs past the buffer's room wait for a later
+    /// frame.
     ///
     /// # Safety
     /// `command` is recording, outside rendering; every frost is in
@@ -4661,94 +4698,69 @@ impl Frame {
         jobs: &[SampleJob],
         frosts_made: bool,
     ) -> Result<()> {
-        self.sampling.clear();
         // A frame that draws nothing makes none of its frosts.
-        if !jobs.iter().any(|job| frosts_made || !job.fresh) {
-            return Ok(());
-        }
+        let frosts = || {
+            jobs.iter().filter_map(|job| match &job.source {
+                SampleSource::Frost { image, fresh } if frosts_made || !fresh => Some((job, image)),
+                _ => None,
+            })
+        };
         let gpu = Arc::clone(&self.gpu);
         let d = &gpu.device;
-        let capacity = (crate::backdrop_sample::MAX_FRAME_CELLS * 16) as u64;
-        if self.samples.capacity < capacity {
-            // SAFETY: the frame is idle: nothing pending reads the old buffer.
-            unsafe { self.samples.destroy(d) };
-            self.samples = MappedBuffer::new(
-                &gpu,
-                capacity,
-                vk::BufferUsageFlags::STORAGE_BUFFER,
-                "backdrop samples",
-            )?;
-        }
-        let pipeline = gpu.sample_pipeline()?;
-        // Frosts made in this submission were last written by a compute
-        // dispatch or a colour pass and then read by fragments only.
-        let written = [vk::MemoryBarrier2::default()
-            .src_stage_mask(
-                vk::PipelineStageFlags2::COMPUTE_SHADER
-                    | vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
-            )
-            .src_access_mask(
-                vk::AccessFlags2::SHADER_STORAGE_WRITE | vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
-            )
-            .dst_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
-            .dst_access_mask(vk::AccessFlags2::SHADER_SAMPLED_READ)];
-        let host = [vk::MemoryBarrier2::default()
-            .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
-            .src_access_mask(vk::AccessFlags2::SHADER_STORAGE_WRITE)
-            .dst_stage_mask(vk::PipelineStageFlags2::HOST)
-            .dst_access_mask(vk::AccessFlags2::HOST_READ)];
-        let buffer = [vk::DescriptorBufferInfo::default()
-            .buffer(self.samples.buffer)
-            .offset(0)
-            .range(capacity)];
-        let mut first = 0u32;
-        // SAFETY: upheld by the caller.
-        unsafe {
-            d.cmd_pipeline_barrier2(
-                command,
-                &vk::DependencyInfo::default().memory_barriers(&written),
-            );
-            d.cmd_bind_pipeline(command, vk::PipelineBindPoint::COMPUTE, pipeline);
-            for job in jobs {
-                let cells = job.pass.grid[0] * job.pass.grid[1];
-                if (job.fresh && !frosts_made)
-                    || cells == 0
-                    || first + cells > crate::backdrop_sample::MAX_FRAME_CELLS
-                {
-                    continue;
-                }
-                let image = [vk::DescriptorImageInfo::default()
-                    .sampler(gpu.samplers[0])
-                    .image_view(job.frost.view)
-                    .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
-                let writes = [
-                    vk::WriteDescriptorSet::default()
-                        .dst_binding(0)
-                        .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-                        .image_info(&image),
-                    vk::WriteDescriptorSet::default()
-                        .dst_binding(1)
-                        .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-                        .buffer_info(&buffer),
-                ];
-                gpu.push.cmd_push_descriptor_set(
+        if frosts().next().is_some() {
+            let pipeline = gpu.sample_pipeline()?;
+            // Frosts made in this submission were last written by a compute
+            // dispatch or a colour pass and then read by fragments only.
+            let written = [vk::MemoryBarrier2::default()
+                .src_stage_mask(
+                    vk::PipelineStageFlags2::COMPUTE_SHADER
+                        | vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+                )
+                .src_access_mask(
+                    vk::AccessFlags2::SHADER_STORAGE_WRITE
+                        | vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+                )
+                .dst_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+                .dst_access_mask(vk::AccessFlags2::SHADER_SAMPLED_READ)];
+            // SAFETY: upheld by the caller.
+            unsafe {
+                d.cmd_pipeline_barrier2(
                     command,
-                    vk::PipelineBindPoint::COMPUTE,
-                    gpu.sample_layout,
-                    0,
-                    &writes,
+                    &vk::DependencyInfo::default().memory_barriers(&written),
                 );
-                let pass = SamplePass { first, ..job.pass };
-                push_compute_constants(d, command, gpu.sample_layout, &pass);
-                d.cmd_dispatch(command, cells, 1, 1);
-                self.keep.push(Arc::clone(&job.frost));
-                self.sampling.push((job.id, job.pass.grid, first));
-                first += cells;
             }
-            d.cmd_pipeline_barrier2(
-                command,
-                &vk::DependencyInfo::default().memory_barriers(&host),
-            );
+            for (job, image) in frosts() {
+                // SAFETY: upheld by the caller.
+                let recorded = unsafe {
+                    dispatch_sample(
+                        &gpu,
+                        command,
+                        pipeline,
+                        &self.samples,
+                        &mut self.sampling,
+                        image.view,
+                        job.id,
+                        &job.pass,
+                    )
+                };
+                if recorded {
+                    self.keep.push(Arc::clone(image));
+                }
+            }
+        }
+        if !self.sampling.is_empty() {
+            let host = [vk::MemoryBarrier2::default()
+                .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+                .src_access_mask(vk::AccessFlags2::SHADER_STORAGE_WRITE)
+                .dst_stage_mask(vk::PipelineStageFlags2::HOST)
+                .dst_access_mask(vk::AccessFlags2::HOST_READ)];
+            // SAFETY: upheld by the caller.
+            unsafe {
+                d.cmd_pipeline_barrier2(
+                    command,
+                    &vk::DependencyInfo::default().memory_barriers(&host),
+                );
+            }
         }
         Ok(())
     }
@@ -4943,6 +4955,10 @@ impl Frame {
         }
         // SAFETY: the frame is idle: its fence is not in use.
         unsafe { d.reset_fences(&[self.fence]) }.map_err(|e| vk_error("reset frame fence", e))?;
+        self.sampling.clear();
+        if !samples.is_empty() {
+            self.ensure_sample_buffer()?;
+        }
         // What the frame redraws (left, top, right, bottom target pixels, as
         // `FrostPlan::region`):
         // the whole target replaces its contents, part of it keeps the rest,
@@ -5597,6 +5613,99 @@ impl Frame {
                     true,
                     &mut self.scratch,
                 )?;
+                // A backdrop sample of what lies below a surface without
+                // glass: the steps below it drawn again over its area, read
+                // there, and the area drawn again as the frame shows it.
+                let mut sample_pipeline = vk::Pipeline::null();
+                for job in samples {
+                    let SampleSource::Redraw {
+                        below,
+                        shapes_end,
+                        area: sample_area,
+                    } = job.source
+                    else {
+                        continue;
+                    };
+                    let rect = target_to_vk_rect(sample_area, (width, height));
+                    if is_empty_rect(rect) {
+                        continue;
+                    }
+                    if sample_pipeline == vk::Pipeline::null() {
+                        sample_pipeline = gpu.sample_pipeline()?;
+                    }
+                    let drawn = [vk::MemoryBarrier2::default()
+                        .src_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
+                        .src_access_mask(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE)
+                        .dst_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
+                        .dst_access_mask(
+                            vk::AccessFlags2::COLOR_ATTACHMENT_READ
+                                | vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+                        )];
+                    d.cmd_pipeline_barrier2(
+                        command,
+                        &vk::DependencyInfo::default().memory_barriers(&drawn),
+                    );
+                    recorder.shapes_end = shapes_end;
+                    let redrawn = recorder.record_into(
+                        target,
+                        0,
+                        false,
+                        rect,
+                        &steps[..below.min(steps.len())],
+                        true,
+                        &mut self.scratch,
+                    );
+                    recorder.shapes_end = None;
+                    redrawn?;
+                    image_barriers(
+                        d,
+                        command,
+                        &[image_barrier(
+                            target.image,
+                            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                        )
+                        .src_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
+                        .src_access_mask(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE)
+                        .dst_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+                        .dst_access_mask(vk::AccessFlags2::SHADER_SAMPLED_READ)],
+                    );
+                    dispatch_sample(
+                        &gpu,
+                        command,
+                        sample_pipeline,
+                        &self.samples,
+                        &mut self.sampling,
+                        target.view,
+                        job.id,
+                        &job.pass,
+                    );
+                    image_barriers(
+                        d,
+                        command,
+                        &[image_barrier(
+                            target.image,
+                            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                        )
+                        .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+                        .src_access_mask(vk::AccessFlags2::NONE)
+                        .dst_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
+                        .dst_access_mask(
+                            vk::AccessFlags2::COLOR_ATTACHMENT_READ
+                                | vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+                        )],
+                    );
+                    recorder.record_into(
+                        target,
+                        from,
+                        false,
+                        rect,
+                        steps,
+                        true,
+                        &mut self.scratch,
+                    )?;
+                }
                 #[cfg(test)]
                 {
                     self.last_draw_calls = recorder.draw_calls;
@@ -6381,6 +6490,72 @@ impl<const N: usize> InlineRects<N> {
     }
 }
 
+/// Bytes of a frame's backdrop sample buffer.
+const SAMPLE_BYTES: u64 = crate::backdrop_sample::MAX_FRAME_CELLS as u64 * 16;
+
+/// Records one backdrop sample of `view` (in `SHADER_READ_ONLY_OPTIMAL`)
+/// for request `id`: `pass`'s cells averaged into the next cells of
+/// `samples`, noted in `sampling`. False when the buffer has no room left.
+///
+/// # Safety
+/// `command` is recording, outside rendering; `view` and `samples` are live
+/// until the submission completes.
+#[allow(clippy::too_many_arguments)]
+unsafe fn dispatch_sample(
+    gpu: &GpuInner,
+    command: vk::CommandBuffer,
+    pipeline: vk::Pipeline,
+    samples: &MappedBuffer,
+    sampling: &mut Vec<(u32, [u32; 2], u32)>,
+    view: vk::ImageView,
+    id: u32,
+    pass: &SamplePass,
+) -> bool {
+    let cells = pass.grid[0] * pass.grid[1];
+    let first: u32 = sampling.iter().map(|&(_, [c, r], _)| c * r).sum();
+    if cells == 0
+        || first + cells > crate::backdrop_sample::MAX_FRAME_CELLS
+        || samples.capacity < SAMPLE_BYTES
+    {
+        return false;
+    }
+    let d = &gpu.device;
+    let image = [vk::DescriptorImageInfo::default()
+        .sampler(gpu.samplers[0])
+        .image_view(view)
+        .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
+    let buffer = [vk::DescriptorBufferInfo::default()
+        .buffer(samples.buffer)
+        .offset(0)
+        .range(SAMPLE_BYTES)];
+    let writes = [
+        vk::WriteDescriptorSet::default()
+            .dst_binding(0)
+            .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+            .image_info(&image),
+        vk::WriteDescriptorSet::default()
+            .dst_binding(1)
+            .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+            .buffer_info(&buffer),
+    ];
+    // SAFETY: upheld by the caller.
+    unsafe {
+        d.cmd_bind_pipeline(command, vk::PipelineBindPoint::COMPUTE, pipeline);
+        gpu.push.cmd_push_descriptor_set(
+            command,
+            vk::PipelineBindPoint::COMPUTE,
+            gpu.sample_layout,
+            0,
+            &writes,
+        );
+        let pass = SamplePass { first, ..*pass };
+        push_compute_constants(d, command, gpu.sample_layout, &pass);
+        d.cmd_dispatch(command, cells, 1, 1);
+    }
+    sampling.push((id, pass.grid, first));
+    true
+}
+
 /// Records `steps` into one target image at a time (optional backdrop, then
 /// final target), lazily resolving and caching pipelines for each format.
 struct PassRecorder<'a> {
@@ -6409,6 +6584,9 @@ struct PassRecorder<'a> {
     direct_ndc_pushed: bool,
     current_scissor: vk::Rect2D,
     skip_shapes_before: Option<u32>,
+    /// Shapes from this one on are not drawn: a backdrop sample's redraw
+    /// stops below the surface that asked (`SampleSource::Redraw`).
+    shapes_end: Option<u32>,
     #[cfg(test)]
     draw_calls: u32,
     #[cfg(test)]
@@ -6488,6 +6666,7 @@ impl<'a> PassRecorder<'a> {
             direct_ndc_pushed: false,
             current_scissor: vk::Rect2D::default(),
             skip_shapes_before: None,
+            shapes_end: None,
             #[cfg(test)]
             draw_calls: 0,
             #[cfg(test)]
@@ -6672,6 +6851,9 @@ impl<'a> PassRecorder<'a> {
         let mut folded_end = *first;
         let mut folded_any = false;
         for idx in *first..*first + *count {
+            if self.shapes_end.is_some_and(|end| idx >= end) {
+                break;
+            }
             let s = &self.scene.shapes[idx as usize];
             if s.quad == [0.0; 4] {
                 folded_end = idx + 1;
@@ -6732,7 +6914,7 @@ impl<'a> PassRecorder<'a> {
             }
             Step::Shapes { first, count } => {
                 for index in *first..*first + *count {
-                    if self.skip_shapes_before.is_some_and(|cut| index < cut) {
+                    if self.shape_skipped(index) {
                         continue;
                     }
                     let quad = scene.shapes[index as usize].quad;
@@ -6814,7 +6996,7 @@ impl<'a> PassRecorder<'a> {
                 }
                 Step::Shapes { first, count } if seg_reached => {
                     for index in *first..*first + *count {
-                        if self.skip_shapes_before.is_some_and(|cut| index < cut) {
+                        if self.shape_skipped(index) {
                             continue;
                         }
                         let quad = scene.shapes[index as usize].quad;
@@ -6871,7 +7053,7 @@ impl<'a> PassRecorder<'a> {
                     })
             }
             Step::Shapes { first, count } => (*first..*first + *count).any(|index| {
-                !self.skip_shapes_before.is_some_and(|cut| index < cut)
+                !self.shape_skipped(index)
                     && self.quad_overlaps_padded(self.scene.shapes[index as usize].quad, region)
             }),
             Step::TexQuads { first, count, .. } => (*first..*first + *count).any(|index| {
@@ -7013,6 +7195,12 @@ impl<'a> PassRecorder<'a> {
         let inner_px = inner_vk.extent.width as u64 * inner_vk.extent.height as u64;
         let load_px = load_area.extent.width as u64 * load_area.extent.height as u64;
         (inner_px >= 128 * 128 && inner_px * 2 >= load_px).then_some(inner_vk)
+    }
+
+    /// Whether shape `index` is left out of this pass.
+    fn shape_skipped(&self, index: u32) -> bool {
+        self.skip_shapes_before.is_some_and(|cut| index < cut)
+            || self.shapes_end.is_some_and(|end| index >= end)
     }
 
     fn invalidate_descriptors(&mut self) {
@@ -7604,9 +7792,7 @@ impl<'a> PassRecorder<'a> {
                 count,
                 |this, idx| {
                     let s = &this.scene.shapes[idx as usize];
-                    if this.skip_shapes_before.is_some_and(|cut| idx < cut)
-                        || s.quad == [0.0; 4]
-                    {
+                    if this.shape_skipped(idx) || s.quad == [0.0; 4] {
                         None
                     } else {
                         Some(this.shape_program(s))

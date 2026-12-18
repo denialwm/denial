@@ -2,9 +2,9 @@
 //! (`docs/protocol/CHANNEL_INVENTORY.md`, "Backdrop samples").
 //!
 //! The shell sends its whole request list on `denial/backdrop_sample` each
-//! time it changes; an empty list stops sampling. Stagecraft samples the
-//! glass under each request on frames where it is due, and deniald forwards
-//! what it took on `denial/backdrop_sample_state`.
+//! time it changes; an empty list stops sampling. Stagecraft samples what
+//! lies below each request's surface on frames where it is due, and deniald
+//! forwards what it took on `denial/backdrop_sample_state`.
 //!
 //! Request packet, little-endian: version 1 (`u8`), count (`u8`, at most
 //! `MAX_REQUESTS`), then per request 32 bytes: id (`u32`), view id (`i64`),

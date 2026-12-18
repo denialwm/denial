@@ -19,8 +19,8 @@ class BackdropCell {
   final double green;
   final double blue;
 
-  /// The part of the cell glass covered, 0 to 1. A cell with coverage 0
-  /// has no backdrop sample: its colour means nothing.
+  /// The part of the cell the backdrop covered, 0 to 1. A cell with
+  /// coverage 0 has nothing behind it: its colour means nothing.
   final double coverage;
 
   bool get covered => coverage > 0;
@@ -53,7 +53,7 @@ class BackdropCell {
       '${blue.toStringAsFixed(3)}, coverage ${coverage.toStringAsFixed(2)})';
 }
 
-/// What lies behind a [BackdropSampler]'s glass: a [columns] by [rows]
+/// What lies behind a [BackdropSampler]: a [columns] by [rows]
 /// grid of [BackdropCell]s, row by row, over the sampler's whole area.
 @immutable
 class BackdropSample {
@@ -70,8 +70,8 @@ class BackdropSample {
 
   BackdropCell cell(int column, int row) => cells[row * columns + column];
 
-  /// Whether any cell has a backdrop sample. False when no glass lies
-  /// under the sampler: fall back to the theme or the wallpaper.
+  /// Whether any cell has a backdrop sample. False when nothing lies under
+  /// the sampler: fall back to the theme.
   bool get covered => cells.any((cell) => cell.covered);
 
   /// The coverage-weighted mean of the cells within [fraction] of the
@@ -221,17 +221,20 @@ double _encode(double linear) => linear <= 0.0031308
     ? linear * 12.92
     : 1.055 * math.pow(linear, 1 / 2.4) - 0.055;
 
-/// Samples what Denial composites behind its child's glass, a few times a
-/// second, and builds with the latest [BackdropSample]: for a bar or panel
-/// whose ink depends on the windows below it, not only the wallpaper.
+/// Samples what Denial composites behind its child, a few times a second,
+/// and builds with the latest [BackdropSample]: for a bar, panel or handle
+/// whose ink depends on the windows and wallpaper below it.
 ///
-/// Put it inside the surface's [ShellBackdropBlur] (or any backdrop
-/// filter): Denial samples the glass whose area best matches the
-/// sampler's. Without glass under it, or on GLES, the sample stays null or
-/// has no covered cell; build from the theme then.
+/// Denial takes the topmost shell content inside the sampler's area for the
+/// surface that asks and samples what it draws below that. Inside a
+/// [ShellBackdropBlur] covering the area, it reads that glass's frost;
+/// without glass it draws the area's backdrop again to read it. On GLES the
+/// sample stays null; before the first one, or where nothing lies below,
+/// it has no covered cell: build from the theme then.
 ///
 /// Only samplers that exist cost anything: each due sample is one small GPU
-/// dispatch on a frame Denial draws anyway, read without waiting.
+/// dispatch on a frame Denial draws anyway, plus two redraws of the area
+/// without glass, read without waiting.
 class BackdropSampler extends StatefulWidget {
   const BackdropSampler({
     required this.builder,

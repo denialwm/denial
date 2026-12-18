@@ -7,6 +7,7 @@ import 'package:flutter/gestures.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import 'package:denial_flutter_sdk/rendering.dart' show BackdropSampler;
 import 'package:denial_flutter_sdk/settings.dart' show shellSettingsProvider;
 import 'package:denial_flutter_sdk/shell_theme.dart' show liquidMotionReducedOf;
 import 'package:denial_flutter_sdk/system_services.dart'
@@ -331,14 +332,12 @@ class _BottomGestureHandleState extends ConsumerState<BottomGestureHandle>
                               bottom:
                                   ReferenceShellMetrics.gesturePillCentre -
                                   ReferenceShellMetrics.gestureBottomInset -
-                                  PillLiquid.restThickness / 2,
+                                  _PillOverBackdrop.sampleHeight / 2,
                             ),
-                            child: BurnInShift(
-                              child: GesturePillTuck(
-                                tucked: shell.tucked,
-                                lift: _lift,
-                                child: LiquidPill(liquid: _liquid),
-                              ),
+                            child: _PillOverBackdrop(
+                              liquid: _liquid,
+                              tucked: shell.tucked,
+                              lift: _lift,
                             ),
                           ),
                         ),
@@ -464,5 +463,70 @@ class _BottomGestureHandleState extends ConsumerState<BottomGestureHandle>
     }
     return drag.dx.abs() > drag.dy.abs() * _axisLockRatio ||
         velocity.dx.abs() > velocity.dy.abs() * _axisLockRatio;
+  }
+}
+
+/// The pill, light over a dark backdrop and dark over a bright one, by what
+/// Denial composites behind it (`BackdropSampler`): the windows and the
+/// wallpaper below it, never itself. It keeps the theme's colour until a
+/// sample comes, and where nothing lies behind it. The sampled band is the
+/// pill's resting place, a little taller than the pill, in three parts, so
+/// the worst of them sets the colour.
+class _PillOverBackdrop extends StatefulWidget {
+  const _PillOverBackdrop({
+    required this.liquid,
+    required this.tucked,
+    required this.lift,
+  });
+
+  /// The sampled band's height, centred on the pill.
+  static const double sampleHeight = 20;
+
+  static const Color _light = Color(0xeef4f4f6);
+  static const Color _dark = Color(0xdf1b1b21);
+
+  final PillLiquid liquid;
+  final bool tucked;
+  final ValueListenable<Offset> lift;
+
+  @override
+  State<_PillOverBackdrop> createState() => _PillOverBackdropState();
+}
+
+class _PillOverBackdropState extends State<_PillOverBackdrop> {
+  /// The ink picked last, so a backdrop near the middle keeps it.
+  Color? _ink;
+
+  @override
+  Widget build(BuildContext context) {
+    return SizedBox(
+      width: PillLiquid.restWidth,
+      height: _PillOverBackdrop.sampleHeight,
+      child: BackdropSampler(
+        columns: 3,
+        builder: (context, sample, pill) {
+          final ink = sample?.inkFor(
+            light: _PillOverBackdrop._light,
+            dark: _PillOverBackdrop._dark,
+            current: _ink,
+          );
+          _ink = ink;
+          return TweenAnimationBuilder<Color?>(
+            tween: ColorTween(end: ink),
+            duration: const Duration(milliseconds: 220),
+            curve: Curves.easeOut,
+            builder: (context, body, _) => Center(
+              child: BurnInShift(
+                child: GesturePillTuck(
+                  tucked: widget.tucked,
+                  lift: widget.lift,
+                  child: LiquidPill(liquid: widget.liquid, body: body),
+                ),
+              ),
+            ),
+          );
+        },
+      ),
+    );
   }
 }
