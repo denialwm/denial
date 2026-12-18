@@ -51,9 +51,10 @@ pub(super) struct RuntimeOutputConfiguration {
     pub(super) sensor_rotation: OutputTransform,
     pub(super) vrr_outputs: BTreeSet<String>,
     pub(super) disabled_outputs: BTreeSet<String>,
-    /// Transient lid position. It shapes which outputs are lit, but it is
-    /// never saved with the output preferences.
-    pub(super) lid_closed: bool,
+    /// What covers the built-in panels now: the lid, or a monitor beside a
+    /// phone whose screen stays off beside one. It shapes which outputs are
+    /// lit, but it is never saved with the output preferences.
+    pub(super) cover: output_policy::PanelCover,
 }
 
 #[derive(Clone, Debug)]
@@ -145,8 +146,19 @@ impl RuntimeOutputConfiguration {
             sensor_rotation: OutputTransform::Normal,
             vrr_outputs: options.vrr_outputs.clone(),
             disabled_outputs: options.disabled_outputs.clone(),
-            lid_closed: false,
+            cover: output_policy::PanelCover::default(),
         }
+    }
+
+    /// Returns to the user's earlier `configuration`, as a rollback does.
+    /// What follows the device, the lid, the monitors and the orientation
+    /// sensor, stays as it is now.
+    pub(super) fn roll_back_to(&mut self, configuration: Self) {
+        let cover = std::mem::take(&mut self.cover);
+        let sensor_rotation = self.sensor_rotation;
+        *self = configuration;
+        self.cover = cover;
+        self.sensor_rotation = sensor_rotation;
     }
 
     pub(super) fn effective_transform(&self, name: &str) -> OutputTransform {
@@ -290,7 +302,7 @@ pub(super) fn configured_outputs(
     let selection = output_policy::select_outputs(
         named.iter().map(|(name, _)| name.as_str()),
         &configuration.disabled_outputs,
-        configuration.lid_closed,
+        &configuration.cover,
     );
     let connected = named
         .iter()
@@ -894,8 +906,8 @@ pub(super) fn configuration_from_output_request(
             staged.vrr_outputs.remove(&name);
         }
     }
-    // Settings shows a fallback output as on and a panel under the closed lid
-    // as off. Changing only the preferences this layout needs keeps such an
+    // Settings shows a fallback output as on and a covered panel as off.
+    // Changing only the preferences this layout needs keeps such an
     // output's saved preference when the user leaves it untouched.
     let names = connectors
         .iter()
@@ -904,7 +916,7 @@ pub(super) fn configuration_from_output_request(
     staged.disabled_outputs = output_policy::reconcile_disabled_outputs(
         &names.iter().map(String::as_str).collect::<Vec<_>>(),
         &current.disabled_outputs,
-        current.lid_closed,
+        &current.cover,
         |name| requested_by_name[name].enabled,
     );
     Ok((staged, power))
@@ -1227,7 +1239,7 @@ mod tests {
             sensor_rotation: OutputTransform::Rotate270,
             vrr_outputs: BTreeSet::new(),
             disabled_outputs: BTreeSet::new(),
-            lid_closed: false,
+            cover: Default::default(),
         };
         // The native frozen offset applies to internal panels, including a
         // panel that reconnects later; never rotate an external monitor.

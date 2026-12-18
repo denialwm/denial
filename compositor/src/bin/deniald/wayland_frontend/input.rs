@@ -40,6 +40,7 @@ use super::super::lifecycle::ShutdownReason;
 use super::super::native_shortcut::{
     ShortcutAction, ShortcutDisposition, ShortcutGesture, ShortcutTarget,
 };
+use super::super::output_policy::is_internal_panel;
 use super::super::settings::KeyboardSettings;
 use super::super::settings::{MouseSettings, TouchpadSettings};
 use super::super::window_grab::{
@@ -201,6 +202,37 @@ fn resolve_touch_output_index(
         })
 }
 
+/// Whether `device` is the touchscreen of a built-in panel that the display
+/// policy keeps dark: covered by the lid or a monitor, or left off by
+/// `disabled=`. Its contacts do nothing, as on a panel that is asleep; they
+/// never land on another output where the user cannot see them.
+fn touchscreen_on_dark_panel(frontend: &WaylandFrontend, device: &LibinputDevice) -> bool {
+    !frontend.dark_panels.is_empty()
+        && touch_on_dark_panel(
+            device.output_name().as_deref(),
+            &frontend.dark_panels,
+            frontend
+                .outputs
+                .iter()
+                .map(|output| output.connector.as_str()),
+        )
+}
+
+/// The rule behind [`touchscreen_on_dark_panel`]. An output binding names
+/// the panel a touchscreen belongs to. Without one, a touchscreen belongs to
+/// the built-in panel, as [`resolve_touch_output_index`] maps it, and is dark
+/// while no built-in panel is `lit`.
+fn touch_on_dark_panel<'a>(
+    binding: Option<&str>,
+    dark_panels: &[String],
+    mut lit: impl Iterator<Item = &'a str>,
+) -> bool {
+    match binding {
+        Some(output) => dark_panels.iter().any(|panel| panel == output),
+        None => !dark_panels.is_empty() && !lit.any(is_internal_panel),
+    }
+}
+
 pub(super) fn touch_output_for_device<'a>(
     frontend: &'a WaylandFrontend,
     device: &LibinputDevice,
@@ -264,6 +296,36 @@ fn project_touch_position(
         (top + y * f64::from(bounds.size.h))
             .clamp(top, (top + f64::from(bounds.size.h)).next_down()),
     ))
+}
+
+#[cfg(test)]
+mod dark_panel_touch_tests {
+    use super::touch_on_dark_panel;
+
+    fn dark(binding: Option<&str>, dark_panels: &[&str], lit: &[&str]) -> bool {
+        let dark_panels = dark_panels
+            .iter()
+            .map(|name| (*name).to_owned())
+            .collect::<Vec<_>>();
+        touch_on_dark_panel(binding, &dark_panels, lit.iter().copied())
+    }
+
+    #[test]
+    fn an_unbound_touchscreen_is_dark_while_no_built_in_panel_is_lit() {
+        assert!(dark(None, &["DSI-1"], &["DP-1"]));
+        assert!(!dark(None, &[], &["DP-1"]));
+        assert!(!dark(None, &[], &["DSI-1", "DP-1"]));
+        // A second panel still lit keeps the unbound touchscreen working.
+        assert!(!dark(None, &["DSI-1"], &["DSI-2", "DP-1"]));
+    }
+
+    #[test]
+    fn a_binding_names_the_panel_a_touchscreen_belongs_to() {
+        assert!(dark(Some("DSI-1"), &["DSI-1"], &["DSI-2"]));
+        assert!(!dark(Some("DSI-2"), &["DSI-1"], &["DSI-2"]));
+        // A touch monitor bound to its own output is never a panel's.
+        assert!(!dark(Some("DP-1"), &["DSI-1"], &["DP-1"]));
+    }
 }
 
 #[cfg(test)]
@@ -2582,13 +2644,16 @@ fn process_input_event(
                 .as_ref()
                 .map(|frontend| {
                     let output = touch_output_for_device(frontend, &device);
-                    let powered = output.is_none_or(|output| {
-                        state
-                            .output_power_requests
-                            .get(&output.id)
-                            .copied()
-                            .unwrap_or(output.powered)
-                    });
+                    // A dark panel's touchscreen is off with it, as a sleeping
+                    // panel's is, while another output stays lit.
+                    let powered = !touchscreen_on_dark_panel(frontend, &device)
+                        && output.is_none_or(|output| {
+                            state
+                                .output_power_requests
+                                .get(&output.id)
+                                .copied()
+                                .unwrap_or(output.powered)
+                        });
                     let mapping = output
                         .map(|output| (output.logical_geometry, output.transform))
                         .unwrap_or((frontend.touch_bounds, frontend.touch_transform));

@@ -937,6 +937,43 @@ fn resize_apps_above_keyboard_is_off_until_set_and_persists() {
 }
 
 #[test]
+fn the_phone_screen_stays_on_beside_a_monitor_until_set_off() {
+    let temporary = TemporaryDirectory::new("settings-phone-screen-with-monitor");
+    let path = temporary.settings_path();
+    let mut manager = SettingsManager::load_path(path.clone()).unwrap();
+    assert!(manager.phone_screen_with_monitor());
+    for kept_on in [false, true] {
+        let update = manager
+            .prepare_shell_update(
+                manager.revision(),
+                &shell_document(serde_json::json!({
+                    "appearance": {"colorSchemePreference": "preferDark"},
+                    "power": {"phoneScreenWithMonitor": kept_on}
+                })),
+            )
+            .unwrap();
+        manager.commit(update).unwrap();
+        assert_eq!(manager.phone_screen_with_monitor(), kept_on);
+        assert_eq!(
+            SettingsManager::load_path(path.clone())
+                .unwrap()
+                .phone_screen_with_monitor(),
+            kept_on
+        );
+    }
+    for invalid in [Value::Null, Value::from(0), Value::from("false")] {
+        let document = shell_document(serde_json::json!({
+            "appearance": {"colorSchemePreference": "preferDark"},
+            "power": {"phoneScreenWithMonitor": invalid}
+        }));
+        assert!(matches!(
+            manager.prepare_shell_update(manager.revision(), &document),
+            Err(SettingsError::Document(_))
+        ));
+    }
+}
+
+#[test]
 fn automation_protocols_are_off_until_set_and_persist() {
     let temporary = TemporaryDirectory::new("settings-automation-protocols");
     let path = temporary.settings_path();

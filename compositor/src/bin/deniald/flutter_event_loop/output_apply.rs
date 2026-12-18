@@ -172,7 +172,7 @@ impl Session<'_, '_> {
                     if let Some(prepared) = pending.prepared_persistence
                         && let Err(error) = prepared.commit()
                     {
-                        *output_configuration = pending.rollback_configuration;
+                        output_configuration.roll_back_to(pending.rollback_configuration);
                         events.output_power_requests.extend(pending.rollback_power);
                         events.resident_geometry_reconfigure_requested = true;
                         events.output_control_dirty = true;
@@ -188,7 +188,7 @@ impl Session<'_, '_> {
                     successful_confirmations.push_back(request);
                 }
                 OutputConfirmationAction::Rollback => {
-                    *output_configuration = pending.rollback_configuration;
+                    output_configuration.roll_back_to(pending.rollback_configuration);
                     events.output_power_requests.extend(pending.rollback_power);
                     events.resident_geometry_reconfigure_requested = true;
                     events.output_control_dirty = true;
@@ -643,7 +643,6 @@ impl Session<'_, '_> {
         let Self {
             pending_sensor_rotation,
             output_configuration,
-            active_output_confirmation,
             scanouts,
             swapchain,
             topology,
@@ -699,9 +698,6 @@ impl Session<'_, '_> {
         if wake_answered {
             events.wake_orientation.end();
         }
-        if let Some(pending) = active_output_confirmation.as_mut() {
-            pending.rollback_configuration.sensor_rotation = requested_rotation;
-        }
         events.frontend_mut().settings.current_sensor_rotation =
             output_configuration.sensor_rotation;
         scheduler.clear_direct_bypass_baselines();
@@ -717,22 +713,42 @@ impl Session<'_, '_> {
     pub(super) fn apply_pending_lid_position(&mut self) {
         let Self {
             output_configuration,
-            active_output_confirmation,
             events,
             ..
         } = self;
         let Some(closed) = events.lid.take_pending() else {
             return;
         };
-        if closed == output_configuration.lid_closed {
+        if closed == output_configuration.cover.lid_closed {
             return;
         }
-        output_configuration.lid_closed = closed;
-        // A rollback restores the user's configuration, not an older lid position.
-        if let Some(pending) = active_output_confirmation.as_mut() {
-            pending.rollback_configuration.lid_closed = closed;
-        }
+        output_configuration.cover.lid_closed = closed;
         info!(closed, "lid moved");
+        events.topology_dirty = true;
+    }
+
+    /// Lets the display policy follow `power.phoneScreenWithMonitor`,
+    /// whoever changed it: the shell, Settings or an edit of the file. As
+    /// for the lid, a topology rescan then lights or turns off the built-in
+    /// panels, and nothing changes without a monitor that shows its frames.
+    pub(super) fn apply_phone_screen_setting(&mut self) {
+        let Self {
+            output_configuration,
+            events,
+            ..
+        } = self;
+        let Some(frontend) = events.wayland.as_ref() else {
+            return;
+        };
+        let monitor_covers = !frontend.settings.phone_screen_with_monitor();
+        if monitor_covers == output_configuration.cover.monitor_covers {
+            return;
+        }
+        output_configuration.cover.monitor_covers = monitor_covers;
+        info!(
+            phone_screen_with_monitor = !monitor_covers,
+            "the phone screen setting beside a monitor changed"
+        );
         events.topology_dirty = true;
     }
 
@@ -752,7 +768,7 @@ impl Session<'_, '_> {
         let pending = active_confirmation
             .take()
             .expect("expired output confirmation exists");
-        *output_configuration = pending.rollback_configuration;
+        output_configuration.roll_back_to(pending.rollback_configuration);
         events.output_power_requests.extend(pending.rollback_power);
         events.resident_geometry_reconfigure_requested = true;
         events.output_control_dirty = true;

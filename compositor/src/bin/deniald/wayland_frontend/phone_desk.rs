@@ -51,6 +51,12 @@ impl WaylandFrontend {
             && self.phone_output().is_some()
     }
 
+    /// Records the connected built-in panels the display policy keeps dark,
+    /// after each connector scan. Their touchscreens do nothing.
+    pub(crate) fn set_dark_panels(&mut self, panels: Vec<String>) {
+        self.dark_panels = panels;
+    }
+
     /// Whether the phone shares the session with at least one desk.
     pub(crate) fn phone_with_desk(&self) -> bool {
         self.outputs

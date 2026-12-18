@@ -476,6 +476,7 @@ impl Session<'_, '_> {
             scheduler,
             frame_scheduler,
             bypass_tracker,
+            output_configuration,
             ..
         } = self;
         let (changed, power) = events.fingerprint.service(
@@ -543,6 +544,22 @@ impl Session<'_, '_> {
                 frame_scheduler.observe_presentation_budget(presented.id, budget);
             }
         }
+        if output_configuration.cover.monitor_covers {
+            for presented in scheduler.presented_outputs() {
+                let Some(scanout) = scanouts
+                    .iter()
+                    .find(|scanout| scanout.output.id == presented.id)
+                else {
+                    continue;
+                };
+                let flip = if presented.presented_at.is_some() {
+                    output_policy::MonitorFlip::Timed
+                } else {
+                    output_policy::MonitorFlip::Untimed
+                };
+                follow_monitor(output_configuration, &scanout.output.name, flip, events);
+            }
+        }
         if !drm.is_active() {
             return Ok(false);
         }
@@ -561,6 +578,14 @@ impl Session<'_, '_> {
             stalled_ms = stall.elapsed.as_millis(),
             "KMS presentation stopped making progress; rebuilding the DRM and render stack in this session"
         );
+        if output_configuration.cover.monitor_covers {
+            follow_monitor(
+                output_configuration,
+                output,
+                output_policy::MonitorFlip::Stalled,
+                events,
+            );
+        }
         // A DPMS wake can accept a commit while its link is still training and
         // then withhold the flip event. Recover synchronously without ending the
         // display-manager session.
@@ -1423,4 +1448,28 @@ mod direct_bypass_tracker_tests {
         tracker.take_bypassed_textures_for_resume(output, &mut resume);
         assert_eq!(resume, vec![201, 202]);
     }
+}
+
+/// Follows whether the monitor `output` shows its frames, while a monitor
+/// may cover the phone's screen. Only one that shows them covers it, and the
+/// screen lights again when they stop (`output_policy::MonitorChecks`).
+fn follow_monitor(
+    configuration: &mut RuntimeOutputConfiguration,
+    output: &str,
+    flip: output_policy::MonitorFlip,
+    events: &mut RuntimeState,
+) {
+    let Some(change) = configuration.cover.monitors.record(output, flip) else {
+        return;
+    };
+    match change {
+        output_policy::MonitorChange::Shown => info!(output, "the monitor showed its first frame"),
+        output_policy::MonitorChange::Failed => warn!(
+            output,
+            ?flip,
+            "the monitor is not showing frames; the phone screen stays on until the monitor \
+             is connected again"
+        ),
+    }
+    events.topology_dirty = true;
 }

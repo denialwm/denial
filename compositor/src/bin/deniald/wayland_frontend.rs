@@ -720,6 +720,9 @@ pub(super) struct WaylandFrontend {
     ambient: ambient::AmbientSurfaces,
     mobile_shell: bool,
     mobile_splits: mobile_splits::MobileSplitState,
+    /// Connected built-in panels the display policy keeps dark: covered by
+    /// the lid or a monitor, or left off by `disabled=`.
+    dark_panels: Vec<String>,
     /// The output under the last touch down or button press.
     last_press_output: Option<OutputId>,
     idle_inhibitors: IdleInhibitors,
