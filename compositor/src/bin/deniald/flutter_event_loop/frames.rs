@@ -529,6 +529,16 @@ impl Session<'_, '_> {
             else {
                 break;
             };
+            if ready.retained_replay {
+                if let Some(watch) =
+                    scheduler.publish_retained_replay(runtime, ready, metadata_revision)?
+                {
+                    install_ready_fence_watch(event_loop, watch)?;
+                }
+                *raster_frames = raster_frames.saturating_add(1);
+                published = true;
+                continue;
+            }
             let output = ready.output_id;
             let dirty_serial = ready.request.dirty_serial;
             if let Some(watch) = scheduler.publish_ready(runtime, ready, metadata_revision)? {
@@ -685,14 +695,18 @@ impl Session<'_, '_> {
                 {
                     match replay {
                         flutter_runtime::RetainedReplayResult::Ready(ready) => {
-                            if let Some(watch) = scheduler.publish_retained_replay(
-                                runtime,
-                                ready,
-                                Some(metadata_revision),
-                            )? {
-                                install_ready_fence_watch(event_loop, watch)?;
+                            if scheduler.ready_handoff_available(output) {
+                                if let Some(watch) = scheduler.publish_retained_replay(
+                                    runtime,
+                                    ready,
+                                    Some(metadata_revision),
+                                )? {
+                                    install_ready_fence_watch(event_loop, watch)?;
+                                }
+                                *raster_frames = raster_frames.saturating_add(1);
+                            } else {
+                                runtime.enqueue_retained_ready_frame(ready);
                             }
-                            *raster_frames = raster_frames.saturating_add(1);
                         }
                         flutter_runtime::RetainedReplayResult::Unchanged => {}
                     }

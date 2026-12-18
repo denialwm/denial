@@ -1795,6 +1795,14 @@ impl FlutterGlHandler {
         self.notify_frame_ready()
     }
 
+    /// Parks a compositor-thread retained scene replay frame in `ready_frames`
+    /// while `DENIAL_RENDER_AHEAD` holds an earlier frame in the output's Ready
+    /// slot; the caller is already on the event-loop thread so no channel
+    /// wakeup is needed.
+    pub(in crate::flutter_runtime) fn enqueue_ready_frame(&self, frame: ReadyOutputFrame) {
+        lock(&self.ready_frames).push_back(frame);
+    }
+
     fn notify_frame_ready(&self) -> bool {
         if !self.frame_ready_wakeup.begin() {
             return true;

@@ -384,6 +384,12 @@ impl OutputPipelineFrames {
         self.ready.is_none()
     }
 
+    fn ready_is_direct(&self) -> bool {
+        self.ready
+            .as_ref()
+            .is_some_and(|frame| frame.direct.is_some())
+    }
+
     fn install_ready(&mut self, frame: OutputFrame) -> Result<(), &'static str> {
         if self.ready.is_some() {
             return Err("an output successor is already ready");
@@ -1820,6 +1826,25 @@ pub(super) struct OutputScheduler {
     last_cursor_sync: Option<CursorSyncSignature>,
 }
 
+#[allow(clippy::too_many_arguments)]
+fn pipeline_retained_replay_eligible(
+    powering_off: bool,
+    render_available: bool,
+    render_ahead: bool,
+    vrr: bool,
+    scanning_direct: bool,
+    in_flight_direct: bool,
+    ready_direct: bool,
+    cursor_matches: bool,
+) -> bool {
+    !powering_off
+        && (render_available || (render_ahead && !vrr))
+        && !scanning_direct
+        && !in_flight_direct
+        && !ready_direct
+        && cursor_matches
+}
+
 impl OutputScheduler {
     fn cursor_sync_signature(
         &self,
@@ -2443,6 +2468,7 @@ impl OutputScheduler {
             request,
             feedback,
             direct,
+            retained_replay: _,
         } = output;
         if let Some(audit) = self.audit.as_mut() {
             let audit_index = fence_pool_index * self.audit_stride + index;
@@ -2544,8 +2570,9 @@ impl OutputScheduler {
     }
 
     /// Returns true when `output`'s pipeline is currently scanning out a
-    /// composed frame with a free Ready slot, unchanged cursor placement mode,
-    /// and no pending wake modeset or refresh switch.
+    /// composed frame with a render slot available (immediately or via
+    /// fixed-refresh `DENIAL_RENDER_AHEAD` lookahead), unchanged cursor
+    /// placement mode, and no pending wake modeset or refresh switch.
     pub(super) fn retained_replay_eligible(&self, output: OutputId, cursor: FrameCursor) -> bool {
         if self
             .pipelines
@@ -2565,14 +2592,19 @@ impl OutputScheduler {
             .iter()
             .find(|pipeline| pipeline.output_id == output)
             .is_some_and(|pipeline| {
-                !pipeline.powering_off
-                    && pipeline.frames.render_available()
-                    && pipeline.scanning_direct.is_none()
-                    && pipeline
+                pipeline_retained_replay_eligible(
+                    pipeline.powering_off,
+                    pipeline.frames.render_available(),
+                    self.render_ahead,
+                    pipeline.vrr,
+                    pipeline.scanning_direct.is_some(),
+                    pipeline
                         .frames
                         .in_flight_since()
-                        .is_none_or(|(frame, _)| frame.direct.is_none())
-                    && pipeline.scanning_cursor == cursor
+                        .is_some_and(|(frame, _)| frame.direct.is_some()),
+                    pipeline.frames.ready_is_direct(),
+                    pipeline.scanning_cursor == cursor,
+                )
             })
     }
 
@@ -4924,6 +4956,32 @@ mod direct_bypass_tests {
         audit.record_retained_replay();
         assert_eq!(audit.retained_replay_frames, 2);
         assert_eq!(audit.direct_bypass_frames, 0);
+    }
+
+    #[test]
+    fn retained_replay_eligibility_supports_fixed_refresh_render_ahead() {
+        // Occupied Ready slot blocks replay when render_ahead is off or on VRR.
+        assert!(!pipeline_retained_replay_eligible(
+            false, false, false, false, false, false, false, true
+        ));
+        assert!(!pipeline_retained_replay_eligible(
+            false, false, true, true, false, false, false, true
+        ));
+        // Fixed-refresh render_ahead allows lookahead replay while composed Ready is occupied.
+        assert!(pipeline_retained_replay_eligible(
+            false, false, true, false, false, false, false, true
+        ));
+        // A direct frame already waiting in Ready still blocks retained replay.
+        assert!(!pipeline_retained_replay_eligible(
+            false, false, true, false, false, false, true, true
+        ));
+        // Cursor placement change or power-off blocks replay.
+        assert!(!pipeline_retained_replay_eligible(
+            false, true, true, false, false, false, false, false
+        ));
+        assert!(!pipeline_retained_replay_eligible(
+            true, true, true, false, false, false, false, true
+        ));
     }
 }
 

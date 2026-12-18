@@ -3106,6 +3106,125 @@ impl Glass {
         inscribed_pixels(rect, 32 * 32)
     }
 
+    /// Target-pixel outer rectangle covered by this opaque material's quad
+    /// intersected with every clip's bounding box (preserving rounded-rect
+    /// corner regions). Paired with `opaque_contains_rect` so a heavy stacked
+    /// blur can chain when its blur margin grazes the parent's rounded corners
+    /// while every visible child output remains strictly inside the parent's
+    /// corner-free interior.
+    pub(super) fn quad_clip_bounds(
+        &self,
+        clips: &[ClipRecord],
+        edges: &[[f32; 4]],
+        size: (u32, u32),
+    ) -> Option<[i32; 4]> {
+        if self.shaped_blur != 0 || !self.is_opaque_flat() {
+            return None;
+        }
+        let target_f = [0.0, 0.0, size.0 as f32, size.1 as f32];
+        let mut rect = intersect(self.quad, target_f)?;
+        if self.clip_count > 0 {
+            let start = self.clip_first as usize;
+            let end = start.checked_add(self.clip_count as usize)?;
+            let run = clips.get(start..end)?;
+            for clip in run {
+                let xform = clip.target_transform(&self.scene)?;
+                let intersect_clip = |q: [f32; 4]| intersect(rect, xform.to_target(q)?);
+                if clip.path[3] != 0 {
+                    let first = clip.path[0] as usize;
+                    let count = clip.path[1] as usize;
+                    let slice = edges.get(first..first.checked_add(count)?)?;
+                    let (sx, sy) = xform.scale();
+                    let pad = 1.5 * sx.max(sy).max(1.0);
+                    let inner =
+                        path_inscribed_interior(clip.rect, slice, clip.path[2] != 0, pad)?;
+                    rect = intersect_clip(inner)?;
+                } else {
+                    rect = intersect_clip(clip.rect)?;
+                }
+            }
+        }
+        inscribed_pixels(rect, 32 * 32)
+    }
+
+    /// True when `query` lies strictly inside this opaque material's quad and
+    /// every clip's corner-free interior (for a rounded-rect clip, inside
+    /// either its horizontal or vertical corner-free bar).
+    pub(super) fn opaque_contains_rect(
+        &self,
+        clips: &[ClipRecord],
+        edges: &[[f32; 4]],
+        query: [i32; 4],
+        size: (u32, u32),
+    ) -> bool {
+        if self.shaped_blur != 0 || !self.is_opaque_flat() || pixels_empty(query) {
+            return false;
+        }
+        let target_f = [0.0, 0.0, size.0 as f32, size.1 as f32];
+        let Some(quad) = intersect(self.quad, target_f) else {
+            return false;
+        };
+        let Some(quad_px) = inscribed_pixels(quad, 1) else {
+            return false;
+        };
+        if !pixels_contain(quad_px, query) {
+            return false;
+        }
+        if self.clip_count == 0 {
+            return true;
+        }
+        let start = self.clip_first as usize;
+        let Some(end) = start.checked_add(self.clip_count as usize) else {
+            return false;
+        };
+        let Some(run) = clips.get(start..end) else {
+            return false;
+        };
+        for clip in run {
+            let Some(xform) = clip.target_transform(&self.scene) else {
+                return false;
+            };
+            let contains = |q: [f32; 4]| {
+                xform
+                    .to_target(q)
+                    .and_then(|r| intersect(r, target_f))
+                    .and_then(|r| inscribed_pixels(r, 1))
+                    .is_some_and(|r| pixels_contain(r, query))
+            };
+            if clip.path[3] != 0 {
+                let first = clip.path[0] as usize;
+                let count = clip.path[1] as usize;
+                let Some(slice) = first
+                    .checked_add(count)
+                    .and_then(|e| edges.get(first..e))
+                else {
+                    return false;
+                };
+                let (sx, sy) = xform.scale();
+                let pad = 1.5 * sx.max(sy).max(1.0);
+                let Some(inner) =
+                    path_inscribed_interior(clip.rect, slice, clip.path[2] != 0, pad)
+                else {
+                    return false;
+                };
+                if !contains(inner) {
+                    return false;
+                }
+            } else if clip.is_hard() {
+                if !contains(clip.rect) {
+                    return false;
+                }
+            } else if !clip
+                .cross_bars(clip.rect, 1.0, 1.0, 0.0)
+                .into_iter()
+                .any(contains)
+            {
+                return false;
+            }
+        }
+        true
+    }
+
     /// Target-pixel rectangle covered by this material's flat fast path
     /// (`GlassFlat`): `plain_flat_cover` for an unclipped plain blur, else
     /// `flat_interior_rect_with_edges`.

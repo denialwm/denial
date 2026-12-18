@@ -1561,7 +1561,7 @@ fn log_frame_breakdown(frame: u64, staged: &Staged, pixels: i64, whole: i64, siz
     }
     let (mut mats, mut fresh, mut flat_g, mut full_g) = (0u32, 0u32, 0u32, 0u32);
     let mut fresh_desc = Vec::new();
-    for step in &staged.steps {
+    for (step_idx, step) in staged.steps.iter().enumerate() {
         let Step::Material(m) = step else {
             continue;
         };
@@ -1593,7 +1593,9 @@ fn log_frame_breakdown(frame: u64, staged: &Staged, pixels: i64, whole: i64, siz
                     Step::Material(p) => format!(":c{}", p.record),
                     _ => String::new(),
                 },
-                None => String::new(),
+                None => diagnose_chain_reject(staged, step_idx, size)
+                    .map(|why| format!(":x_{why}"))
+                    .unwrap_or_default(),
             };
             fresh_desc.push(format!(
                 "r{}:g{}:h{}:{}x{}:s{:.1}{}",
@@ -8239,6 +8241,212 @@ fn plan_chained_frosts(staged: &mut Staged, size: (u32, u32)) {
     plan_chained_frosts_with(staged, size, true);
 }
 
+fn child_outputs_within_parent(
+    staged: &Staged,
+    child_record: u32,
+    parent_glass: &record::Glass,
+    size: (u32, u32),
+) -> bool {
+    let mut any = false;
+    if !staged.glasses[child_record as usize].is_anchor() {
+        let out = staged.outputs[child_record as usize];
+        if !record::pixels_empty(out) {
+            if !parent_glass.opaque_contains_rect(&staged.clips, &staged.edges, out, size) {
+                return false;
+            }
+            any = true;
+        }
+    }
+    for step in &staged.steps {
+        let Step::Material(other) = step else {
+            continue;
+        };
+        if other.shared_with_leader != Some(child_record)
+            || staged.glasses[other.record as usize].is_anchor()
+        {
+            continue;
+        }
+        let out = staged.outputs[other.record as usize];
+        if !record::pixels_empty(out) {
+            if !parent_glass.opaque_contains_rect(&staged.clips, &staged.edges, out, size) {
+                return false;
+            }
+            any = true;
+        }
+    }
+    any
+}
+
+/// Diagnostic helper used only when `DENIAL_STAGECRAFT_FRAME_LOG=1` is enabled:
+/// reports why a fresh material sitting after an earlier material did not chain.
+fn diagnose_chain_reject(staged: &Staged, child_idx: usize, size: (u32, u32)) -> Option<&'static str> {
+    let Step::Material(child) = &staged.steps[child_idx] else {
+        return None;
+    };
+    let parent_idx = (0..child_idx)
+        .rev()
+        .find(|&idx| matches!(staged.steps[idx], Step::Material(_)))?;
+    if !is_axis_aligned(&staged.output_from_scene) {
+        return Some("rot");
+    }
+    if child.frozen.is_some() || child.window.is_some() {
+        return Some("cwin");
+    }
+    if !material::uses_chain_compute(&child.plan) {
+        return Some("cplan");
+    }
+    let Step::Material(parent) = &staged.steps[parent_idx] else {
+        return None;
+    };
+    if parent.frozen.is_some() || parent.window.is_some() {
+        return Some("pwin");
+    }
+    if parent.frost.is_none() {
+        return Some("pfrost");
+    }
+    if !parent.visible.is_empty() {
+        return Some("pvis");
+    }
+    let parent_glass = &staged.glasses[parent.record as usize];
+    if !parent_glass.is_opaque_flat() || parent_glass.is_shaped_blur() {
+        return Some("pmode");
+    }
+    let Some(flat_rect) = staged
+        .flat_covers
+        .get(parent.record as usize)
+        .copied()
+        .flatten()
+    else {
+        return Some("noflat");
+    };
+    let child_region = child.plan.region;
+    let child_area = i64::from((child_region[2] - child_region[0]).max(0))
+        * i64::from((child_region[3] - child_region[1]).max(0));
+    let heavy_blur = child.plan.raw_sigma[0].min(child.plan.raw_sigma[1]) >= 16.0;
+    if !record::pixels_contain(flat_rect, child_region) {
+        if !heavy_blur {
+            return Some("light");
+        }
+        let opaque_ok = parent_glass
+            .opaque_quad_cover(&staged.clips, &staged.edges, size)
+            .is_some_and(|r| record::pixels_contain(r, child_region))
+            || (parent_glass
+                .quad_clip_bounds(&staged.clips, &staged.edges, size)
+                .is_some_and(|r| record::pixels_contain(r, child_region))
+                && child_outputs_within_parent(staged, child.record, parent_glass, size));
+        if !opaque_ok {
+            return Some("opaq");
+        }
+        let inter = record::pixels_intersect(flat_rect, child_region);
+        let inter_area = i64::from((inter[2] - inter[0]).max(0))
+            * i64::from((inter[3] - inter[1]).max(0));
+        if inter_area * 10 < child_area * 9 {
+            return Some("flat90");
+        }
+    }
+    let (p_sx, p_sy) = material::downsample_steps(&parent.plan);
+    let (c_sx, c_sy) = material::downsample_steps(&child.plan);
+    if p_sx > c_sx || p_sy > c_sy || c_sx > 2 * p_sx || c_sy > 2 * p_sy {
+        return Some("ds");
+    }
+    let parent_cov = parent.plan.covered();
+    let child_cov = child.plan.covered();
+    if parent_cov[0] > child_cov[0] + 1e-3
+        || parent_cov[1] > child_cov[1] + 1e-3
+        || parent_cov[2] < child_cov[2] - 1e-3
+        || parent_cov[3] < child_cov[3] - 1e-3
+    {
+        return Some("cov");
+    }
+    let target = [0, 0, size.0 as i32, size.1 as i32];
+    let parent_folded = staged
+        .flat_overlays
+        .get(parent.record as usize)
+        .copied()
+        .unwrap_or([0.0; 4]);
+    let mut extra_overlay = [0.0f32; 4];
+    for mid in &staged.steps[parent_idx + 1..child_idx] {
+        match mid {
+            Step::Draws(batch) => {
+                for di in batch.first..batch.first + batch.count {
+                    let d = &staged.draws[di as usize];
+                    if !d.hidden() && record::pixels_overlap(d.bounds(size), child_region) {
+                        return Some("draw");
+                    }
+                }
+            }
+            Step::TexQuads { first, count, .. } => {
+                for ti in *first..*first + *count {
+                    let tq = &staged.tex_quads[ti as usize];
+                    if tq.quad == [0.0; 4] {
+                        continue;
+                    }
+                    let (_, bi) = scene_quad_to_target(&staged.output_from_scene, tq.quad);
+                    if record::pixels_overlap(record::pixels_intersect(bi, target), child_region) {
+                        return Some("tex");
+                    }
+                }
+            }
+            Step::Material(m) => {
+                if !staged.glasses[m.record as usize].is_anchor()
+                    && record::pixels_overlap(staged.outputs[m.record as usize], child_region)
+                {
+                    return Some("mat");
+                }
+            }
+            Step::Shapes { first, count } => {
+                for si in *first..*first + *count {
+                    let sh = staged.shapes[si as usize];
+                    if sh.quad == [0.0; 4] {
+                        continue;
+                    }
+                    let (bf, bi) = scene_quad_to_target(&staged.output_from_scene, sh.quad);
+                    let b = record::pixels_intersect(bi, target);
+                    if !record::pixels_overlap(b, child_region) {
+                        continue;
+                    }
+                    if !sh.is_flat_solid_rect() {
+                        return Some("sh_kind");
+                    }
+                    let op = sh.params0[3];
+                    let a = sh.effective_alpha();
+                    let premul = [sh.color[0] * op, sh.color[1] * op, sh.color[2] * op, a];
+                    let outside_flat = bf[2] <= flat_rect[0] as f32 + 1.0
+                        || bf[0] >= flat_rect[2] as f32 - 1.0
+                        || bf[3] <= flat_rect[1] as f32 + 1.0
+                        || bf[1] >= flat_rect[3] as f32 - 1.0;
+                    if parent_folded[3] > 0.0
+                        && extra_overlay[3] == 0.0
+                        && outside_flat
+                        && (0..4).all(|k| (premul[k] - parent_folded[k]).abs() <= 1e-4)
+                    {
+                        continue;
+                    }
+                    if a > 0.0
+                        && a < 1.0 - 1e-4
+                        && let Some(inner) = record::intersect(sh.rect, sh.quad)
+                        && record::pixels_contain(
+                            scene_rect_inner_cover(&staged.output_from_scene, inner, target),
+                            child_region,
+                        )
+                    {
+                        let keep = 1.0 - a;
+                        extra_overlay = [
+                            premul[0] + extra_overlay[0] * keep,
+                            premul[1] + extra_overlay[1] * keep,
+                            premul[2] + extra_overlay[2] * keep,
+                            a + extra_overlay[3] * keep,
+                        ];
+                        continue;
+                    }
+                    return Some("sh_rect");
+                }
+            }
+        }
+    }
+    Some("other")
+}
+
 fn plan_chained_frosts_with(staged: &mut Staged, size: (u32, u32), require_frost: bool) {
     for step in &mut staged.steps {
         if let Step::Material(m) = step {
@@ -8253,7 +8461,7 @@ fn plan_chained_frosts_with(staged: &mut Staged, size: (u32, u32), require_frost
     let step_count = staged.steps.len();
 
     for child_idx in 0..step_count {
-        let (child_plan, child_region, child_cov) = match &staged.steps[child_idx] {
+        let (child_record, child_plan, child_region, child_cov) = match &staged.steps[child_idx] {
             Step::Material(m)
                 if m.fresh
                     && m.frozen.is_none()
@@ -8261,7 +8469,7 @@ fn plan_chained_frosts_with(staged: &mut Staged, size: (u32, u32), require_frost
                     && (!require_frost || m.frost.is_some())
                     && material::uses_chain_compute(&m.plan) =>
             {
-                (m.plan, m.plan.region, m.plan.covered())
+                (m.record, m.plan, m.plan.region, m.plan.covered())
             }
             _ => continue,
         };
@@ -8299,12 +8507,19 @@ fn plan_chained_frosts_with(staged: &mut Staged, size: (u32, u32), require_frost
                 if !heavy_blur {
                     continue;
                 }
-                let Some(opaque_rect) =
-                    parent_glass.opaque_quad_cover(&staged.clips, &staged.edges, size)
-                else {
-                    continue;
-                };
-                if !record::pixels_contain(opaque_rect, child_region) {
+                let opaque_ok = parent_glass
+                    .opaque_quad_cover(&staged.clips, &staged.edges, size)
+                    .is_some_and(|opaque_rect| record::pixels_contain(opaque_rect, child_region))
+                    || (parent_glass
+                        .quad_clip_bounds(&staged.clips, &staged.edges, size)
+                        .is_some_and(|outer_rect| record::pixels_contain(outer_rect, child_region))
+                        && child_outputs_within_parent(
+                            staged,
+                            child_record,
+                            parent_glass,
+                            size,
+                        ));
+                if !opaque_ok {
                     continue;
                 }
                 let inter = record::pixels_intersect(flat_rect, child_region);
@@ -9280,6 +9495,103 @@ mod retained_scene_tests {
             })
             .expect("child step");
         assert!(blocked_child.chain_from.is_none());
+
+        // Case 3: a rounded-rect clipped parent whose bottom corner radii fall
+        // inside a heavy child's blur margin still chains when every visible
+        // child output sits inside the parent's corner-free interior.
+        let rrect_clip = denial_flutter_engine::scene::Clip {
+            scene_to_clip: Matrix3::IDENTITY,
+            rect: Rect {
+                left: 0.0,
+                top: 0.0,
+                right: 1080.0,
+                bottom: 2400.0,
+            },
+            radii: [[0.0, 0.0], [0.0, 0.0], [56.0, 56.0], [56.0, 56.0]],
+            path: None,
+        };
+        let mut rrect_staged = Staged::default();
+        rrect_staged.output_from_scene = Matrix3::IDENTITY;
+        let clip_span =
+            record::intern_clips(&[rrect_clip], ClipSpan::default(), &mut rrect_staged.clips);
+        let parent_rrect_draw = record::material(
+            &parent_mat,
+            &record::tests::plain_local(),
+            clip_span,
+            &Matrix3::IDENTITY,
+            size,
+        )
+        .expect("valid clipped parent")
+        .expect("visible clipped parent");
+        let deep_child_mat = denial_flutter_engine::scene::Material {
+            bounds: Rect {
+                left: 74.0,
+                top: 480.0,
+                right: 1006.0,
+                bottom: 2360.0,
+            },
+            sigma: [48.0, 48.0],
+            alpha_threshold: -1.0,
+            blend_mode: BLEND_SRC_OVER,
+            backdrop_token: None,
+            backdrop_group: None,
+            content_clip: None,
+            glass: None,
+            frozen: None,
+        };
+        let deep_child_draw = record::material(
+            &deep_child_mat,
+            &record::tests::plain_local(),
+            ClipSpan::default(),
+            &Matrix3::IDENTITY,
+            size,
+        )
+        .expect("valid deep child")
+        .expect("visible deep child");
+        assert_eq!(deep_child_draw.plan.region[3], 2400);
+        let mut rrect_parent_glass = parent_rrect_draw.glass;
+        rrect_parent_glass.place_frost(&parent_rrect_draw.plan, (176, 384));
+        rrect_staged.glasses = vec![rrect_parent_glass, deep_child_draw.glass];
+        rrect_staged.outputs = vec![parent_rrect_draw.output, deep_child_draw.output];
+        rrect_staged.steps.push(Step::Material(MaterialStep {
+            record: 0,
+            plan: parent_rrect_draw.plan,
+            frost: None,
+            fresh: true,
+            below: 0,
+            made: 0,
+            window: None,
+            frozen: None,
+            shared_with_leader: None,
+            chain_from: None,
+            visible: Vec::new(),
+        }));
+        rrect_staged.steps.push(Step::Material(MaterialStep {
+            record: 1,
+            plan: deep_child_draw.plan,
+            frost: None,
+            fresh: true,
+            below: 0,
+            made: 0,
+            window: None,
+            frozen: None,
+            shared_with_leader: None,
+            chain_from: None,
+            visible: Vec::new(),
+        }));
+        plan_chained_frosts_with(&mut rrect_staged, size, false);
+        let rrect_child = rrect_staged
+            .steps
+            .iter()
+            .find_map(|s| match s {
+                Step::Material(m) if m.record == 1 => Some(m),
+                _ => None,
+            })
+            .expect("deep child step");
+        assert!(
+            rrect_child.chain_from.is_some(),
+            "child whose visible output lies inside parent's vertical corner-free bar should chain"
+        );
     }
 }
 
