@@ -395,6 +395,28 @@ class ReferenceShellController extends Notifier<ReferenceShellState>
   Timer? _launchRequestTimer;
   Timer? _appSwitchOrderTimer;
   bool _automaticSoftwareKeyboard = false;
+
+  /// The keyboard's own Super moves the focus: alone it opens the
+  /// applications, with Tab it switches windows. The keyboard stays open
+  /// across that, while it holds Super and this long after it lets go.
+  static const Duration _keyboardSuperFocusHold = Duration(milliseconds: 500);
+  bool _keyboardSuperHeld = false;
+  final Stopwatch _keyboardSuperReleased = Stopwatch();
+
+  void noteKeyboardSuper(bool held) {
+    _keyboardSuperHeld = held;
+    _keyboardSuperReleased.reset();
+    if (held) {
+      _keyboardSuperReleased.stop();
+    } else {
+      _keyboardSuperReleased.start();
+    }
+  }
+
+  bool get _keyboardSuperMovesFocus =>
+      _keyboardSuperHeld ||
+      (_keyboardSuperReleased.isRunning &&
+          _keyboardSuperReleased.elapsed < _keyboardSuperFocusHold);
   final Set<String> _legacyTextInputAppIds = <String>{};
   final Set<String> _backgroundLaunchAppIds = <String>{};
   Timer? _automaticSoftwareKeyboardCloseTimer;
@@ -472,12 +494,17 @@ class ReferenceShellController extends Notifier<ReferenceShellState>
       // across that short protocol gap; a replacement editor cancels this
       // close before any visible keyboard motion begins.
       _automaticSoftwareKeyboardCloseTimer?.cancel();
+      _automaticSoftwareKeyboardCloseTimer = null;
+      if (_keyboardSuperMovesFocus) {
+        return;
+      }
       final generation = _buildGeneration;
       _automaticSoftwareKeyboardCloseTimer = Timer(
         _automaticSoftwareKeyboardCloseGrace,
         () {
           _automaticSoftwareKeyboardCloseTimer = null;
-          if (isBuildGenerationActive(generation)) {
+          if (isBuildGenerationActive(generation) &&
+              !_keyboardSuperMovesFocus) {
             closeEdgePanel();
           }
         },

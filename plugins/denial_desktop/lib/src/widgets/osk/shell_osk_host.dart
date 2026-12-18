@@ -8,6 +8,7 @@ import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../state/phone_desk.dart';
+import '../../state/reference_shell_controller.dart';
 import '../../state/reference_shell_profile.dart';
 import '../input_deck/input_deck_touchpad.dart';
 import 'osk_layouts.dart';
@@ -44,6 +45,9 @@ class ShellOskHost extends ConsumerWidget {
   Widget build(BuildContext context, WidgetRef ref) {
     final DenialBridge activeBridge = bridge ?? ref.read(denialBridgeProvider);
     final haptics = ref.read(hapticsServiceProvider);
+    // Read now: the keyboard lets go of Super as it closes, after this
+    // widget is gone.
+    final shell = ref.read(referenceShellProvider.notifier);
     final (vibrate, swipeVibrate, osk) = ref.watch(
       shellSettingsProvider.select(
         (settings) => (
@@ -96,6 +100,7 @@ class ShellOskHost extends ConsumerWidget {
       showKeyPopup: osk.keyPopup,
       onKey: (intent) => sendShellOskIntent(activeBridge, intent),
       onSuperChanged: (pressed) {
+        shell.noteKeyboardSuper(pressed);
         if (pressed) {
           activeBridge.pressKeyboardKey('Super');
         } else {
@@ -138,8 +143,8 @@ class ShellOskHost extends ConsumerWidget {
 }
 
 void sendShellOskIntent(DenialBridge bridge, ShellOskKeyIntent intent) {
-  // Super and Alt are held around the key; Ctrl travels with it.
-  if (intent.superKey) bridge.pressKeyboardKey('Super');
+  // Alt is held around the key; Ctrl travels with it. Super is already
+  // down: the keyboard holds it between two taps.
   if (intent.alt) bridge.pressKeyboardKey('Alt');
   switch (intent.action) {
     case ShellOskKeyAction.text:
@@ -147,7 +152,7 @@ void sendShellOskIntent(DenialBridge bridge, ShellOskKeyIntent intent) {
     case ShellOskKeyAction.key:
       bridge.sendKeyboardKey(intent.key ?? '', ctrl: intent.ctrl);
     case ShellOskKeyAction.space:
-      if (intent.ctrl || intent.alt) {
+      if (intent.ctrl || intent.alt || intent.superKey) {
         bridge.sendKeyboardKey(intent.key ?? 'space', ctrl: intent.ctrl);
       } else {
         bridge.sendKeyboardText(' ');
@@ -160,5 +165,4 @@ void sendShellOskIntent(DenialBridge bridge, ShellOskKeyIntent intent) {
       bridge.sendKeyboardReplace(intent.replaced ?? '', intent.text ?? '');
   }
   if (intent.alt) bridge.releaseKeyboardKey('Alt');
-  if (intent.superKey) bridge.releaseKeyboardKey('Super');
 }

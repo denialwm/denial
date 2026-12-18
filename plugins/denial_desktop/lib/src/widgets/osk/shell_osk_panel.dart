@@ -98,7 +98,7 @@ class ShellOskKeyIntent {
   final bool ctrl;
   final bool alt;
 
-  /// Super is held around the key.
+  /// The keyboard holds Super down while the key goes: a key, never text.
   final bool superKey;
   final String? replaced;
 }
@@ -209,9 +209,10 @@ class ShellOskPanel extends StatefulWidget {
 
   final ValueChanged<ShellOskKeyIntent>? onKey;
 
-  /// Presses and releases Super: a Super key tapped again while it is on
-  /// sends Super alone (which opens the applications). A key typed while it
-  /// is on carries Super in its [ShellOskKeyIntent] instead.
+  /// Presses Super, or lets it go. A tap on the Super key holds it down
+  /// until the next tap, so Super+Tab cycles windows and Super with the
+  /// touchpad moves them. Let go with nothing in between, Super alone opens
+  /// the applications.
   final ValueChanged<bool>? onSuperChanged;
 
   /// A finger landed on a key.
@@ -541,6 +542,7 @@ class _ShellOskPanelState extends State<ShellOskPanel> {
     unawaited(_predictionSubscription?.cancel());
     unawaited(_candidateSubscription?.cancel());
     _releaseAll();
+    if (_superArmed) widget.onSuperChanged?.call(false);
     _recognizer.dispose();
     _pressed.dispose();
     _popup.dispose();
@@ -645,9 +647,10 @@ class _ShellOskPanelState extends State<ShellOskPanel> {
       _typedFromStart = true;
       _typedSinceBegin = false;
     }
+    // Super stays down: Super+Tab moves to another window, and with it
+    // to another editor, between two Tabs.
     _ctrlArmed = false;
     _altArmed = false;
-    _superArmed = false;
     _undo = null;
     _swiped = null;
     _autoSpace = false;
@@ -1370,12 +1373,8 @@ class _ShellOskPanelState extends State<ShellOskPanel> {
         _sendTyped(const ShellOskKeyIntent.enter(), '\n');
       case _OskControl.ctrl || _OskControl.alt:
         _toggleModifier(control);
-      case _OskControl.superKey when _superArmed:
-        setState(() => _superArmed = false);
-        widget.onSuperChanged?.call(true);
-        widget.onSuperChanged?.call(false);
       case _OskControl.superKey:
-        _toggleModifier(control);
+        _setSuper(!_superArmed);
       case _OskControl.escape:
         _sendCursorKey(_modifiedKey('Escape'));
       case _OskControl.tab:
@@ -1413,17 +1412,21 @@ class _ShellOskPanelState extends State<ShellOskPanel> {
     superKey: _superArmed,
   );
 
-  /// Ctrl, Alt or Super holds for the next key, or lets go. Shift starts
+  void _setSuper(bool held) {
+    if (held == _superArmed) return;
+    setState(() => _superArmed = held);
+    widget.onSuperChanged?.call(held);
+  }
+
+  /// Ctrl or Alt holds for the next key, or lets go. Shift starts
   /// over: a capital typed after it is Shift with the modifier.
   void _toggleModifier(_OskControl control) {
     setState(() {
       switch (control) {
         case _OskControl.ctrl:
           _ctrlArmed = !_ctrlArmed;
-        case _OskControl.alt:
-          _altArmed = !_altArmed;
         default:
-          _superArmed = !_superArmed;
+          _altArmed = !_altArmed;
       }
       _shift = _Shift.off;
       _shiftAutomatic = false;
@@ -1555,7 +1558,6 @@ class _ShellOskPanelState extends State<ShellOskPanel> {
     _update(() {
       _ctrlArmed = false;
       _altArmed = false;
-      _superArmed = false;
       if (_shift == _Shift.once) {
         _shift = _Shift.off;
         _shiftAutomatic = false;
