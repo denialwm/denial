@@ -962,7 +962,7 @@ class _TilePour extends ChangeNotifier {
 
   _PourPhase _phaseNow() {
     final level = this.level;
-    return _PourPhase(dry: level < 1, wet: level > 0 || surface.abs() > 0.5);
+    return _PourPhase(dry: level < 1, wet: level > 0);
   }
 
   /// The liquid moved: drops the kept surface and tells the clippers, the
@@ -1079,6 +1079,8 @@ class _TilePour extends ChangeNotifier {
         ? 1 / 120
         : ((elapsed - _last).inMicroseconds / 1e6).clamp(0.0, 1 / 30);
     _last = elapsed;
+    final prevLevel = level;
+    final prevPhase = phase.value;
     _time += dt;
     _level.step(dt);
     _slack.step(dt);
@@ -1088,14 +1090,23 @@ class _TilePour extends ChangeNotifier {
       (_level.velocity - _slack.velocity) * _height * 0.6,
     );
     _surface.step(dt);
-    _moved();
-    if (_level.resting(0.0005) &&
-        _slack.resting(0.0005) &&
-        _surface.resting(0.05)) {
+    final nextLevel = level;
+    final visibleSurface = nextLevel > 0 && nextLevel < 1;
+    final levelResting = _level.resting(0.002) && _slack.resting(0.002);
+    if (levelResting && (!visibleSurface || _surface.resting(0.05))) {
       _level.settle();
       _slack.settle();
       _surface.settle();
       _ticker.stop();
+      if (visibleSurface || level != prevLevel || _phaseNow() != prevPhase) {
+        _moved();
+      }
+      return;
+    }
+    // A full or empty tile shows no surface wave (calm == 0), so skip
+    // repaints while consecutive frames stay clamped to the same end.
+    final nowPhase = _phaseNow();
+    if (visibleSurface || nextLevel != prevLevel || nowPhase != prevPhase) {
       _moved();
     }
   }
@@ -1152,15 +1163,19 @@ class _TileSurfacePainter extends CustomPainter {
       Radius.circular(math.min(radius, size.shortestSide / 2)),
     );
     final level = pour.level;
-    if (level < 1) canvas.drawRRect(shape, Paint()..color = colors.off);
-    if (level > 0 || pour.surface.abs() > 0.5) {
-      canvas.save();
-      canvas.clipRRect(shape);
-      canvas.drawPath(
-        pour.region(size, liquid: true),
-        Paint()..color = colors.on,
-      );
-      canvas.restore();
+    if (level >= 1) {
+      canvas.drawRRect(shape, Paint()..color = colors.on);
+    } else {
+      canvas.drawRRect(shape, Paint()..color = colors.off);
+      if (level > 0) {
+        canvas.save();
+        canvas.clipRRect(shape);
+        canvas.drawPath(
+          pour.region(size, liquid: true),
+          Paint()..color = colors.on,
+        );
+        canvas.restore();
+      }
     }
     final border = Color.lerp(
       colors.offBorder ?? colors.off.withValues(alpha: 0),
