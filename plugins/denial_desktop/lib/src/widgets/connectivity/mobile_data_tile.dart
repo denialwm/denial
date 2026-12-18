@@ -7,6 +7,7 @@ import 'package:denial_flutter_sdk/system_services.dart';
 
 import '../../desktop/settings_application.dart';
 import '../shade/quick_settings_tiles.dart';
+import '../shade/shade_live_scope.dart';
 
 class MobileDataTile extends ConsumerStatefulWidget {
   const MobileDataTile({super.key, this.active = true});
@@ -22,11 +23,12 @@ class MobileDataTile extends ConsumerStatefulWidget {
 class _MobileDataTileState extends ConsumerState<MobileDataTile> {
   bool _busy = false;
   bool _failed = false;
+  Widget? _frozen;
 
   @override
   Widget build(BuildContext context) {
-    if (!widget.active) {
-      return const SizedBox.shrink();
+    if (!widget.active || !ShadeLiveScope.of(context)) {
+      return _frozen ?? const SizedBox.shrink();
     }
     final state =
         ref.watch(mobileNetworkProvider).value ?? const MobileNetworkSnapshot();
@@ -46,7 +48,7 @@ class _MobileDataTileState extends ConsumerState<MobileDataTile> {
               ? l10n.mobileConnected
               : state.operatorName)
         : l10n.mobileDisconnected;
-    return QuickTile(
+    return _frozen = QuickTile(
       icon: Icons.network_cell_rounded,
       title: l10n.mobileData,
       subtitle: subtitle,

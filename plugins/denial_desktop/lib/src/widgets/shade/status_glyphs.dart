@@ -2,6 +2,9 @@ import 'dart:math' as math;
 
 import 'package:material_ui/material_ui.dart' show Icons;
 import 'package:flutter/rendering.dart';
+
+import 'shade_live_scope.dart';
+
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:denial_flutter_sdk/state.dart';
@@ -990,13 +993,13 @@ class StatusIconCluster extends StatelessWidget {
 
 enum _CellularSemanticState { connected, locked, unavailable, disconnected }
 
-class MobileConnectivityMarks extends ConsumerWidget {
+class MobileConnectivityMarks extends LiveGatedConsumerWidget {
   const MobileConnectivityMarks({super.key, this.color, this.scale = 1});
   final Color? color;
   final double scale;
 
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
+  Widget buildLive(BuildContext context, WidgetRef ref) {
     final wifi = ref.watch(
       networkConnectivityProvider.select((state) {
         final connected = state.snapshot.connectedNetwork;

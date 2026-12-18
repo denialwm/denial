@@ -1330,18 +1330,24 @@ class _ShadeActionsState extends State<ShadeActions>
     required double raw,
     required bool entering,
     required bool interactive,
-    required Widget child,
+    required String label,
+    required IconData icon,
+    bool primary = false,
+    required VoidCallback? onPressed,
   }) {
     if (raw <= 0.0) {
       return const SizedBox.square(dimension: 36);
     }
     final (opacity, scale) = _shape(raw, entering: entering);
-    Widget built = child;
+    Widget built = _RoundButton(
+      label: label,
+      icon: icon,
+      primary: primary,
+      opacity: opacity.clamp(0.0, 1.0),
+      onPressed: onPressed,
+    );
     if (scale != 1.0) {
       built = Transform.scale(scale: scale, child: built);
-    }
-    if (opacity < 1.0) {
-      built = Opacity(opacity: opacity.clamp(0.0, 1.0), child: built);
     }
     if (!interactive) {
       built = IgnorePointer(child: ExcludeSemantics(child: built));
@@ -1352,28 +1358,6 @@ class _ShadeActionsState extends State<ShadeActions>
   @override
   Widget build(BuildContext context) {
     final l10n = context.l10n;
-    final settingsButton = _RoundButton(
-      label: l10n.settingsShortcutActionOpenSettings,
-      icon: Icons.settings_rounded,
-      onPressed: widget.onOpenSettings,
-    );
-    final editButton = _RoundButton(
-      label: l10n.settingsShortcutInputCategoryEditing,
-      icon: Icons.edit_rounded,
-      onPressed: widget.onEdit,
-    );
-    final powerButton = _RoundButton(
-      label: l10n.desktopOpenPowerControls,
-      icon: Icons.power_settings_new_rounded,
-      onPressed: widget.onOpenPower,
-    );
-    final saveButton = _RoundButton(
-      label: l10n.lockEditorDone,
-      icon: Icons.check_rounded,
-      primary: true,
-      onPressed: widget.onSave,
-    );
-
     return AnimatedBuilder(
       animation: _controller,
       builder: (context, _) {
@@ -1406,21 +1390,27 @@ class _ShadeActionsState extends State<ShadeActions>
                     raw: settingsRaw,
                     entering: !toEdit,
                     interactive: normalInteractive,
-                    child: settingsButton,
+                    label: l10n.settingsShortcutActionOpenSettings,
+                    icon: Icons.settings_rounded,
+                    onPressed: widget.onOpenSettings,
                   ),
                   const SizedBox(width: 12),
                   _animatedButton(
                     raw: editRaw,
                     entering: !toEdit,
                     interactive: normalInteractive,
-                    child: editButton,
+                    label: l10n.settingsShortcutInputCategoryEditing,
+                    icon: Icons.edit_rounded,
+                    onPressed: widget.onEdit,
                   ),
                   const SizedBox(width: 12),
                   _animatedButton(
                     raw: powerRaw,
                     entering: !toEdit,
                     interactive: normalInteractive,
-                    child: powerButton,
+                    label: l10n.desktopOpenPowerControls,
+                    icon: Icons.power_settings_new_rounded,
+                    onPressed: widget.onOpenPower,
                   ),
                 ],
               ),
@@ -1429,7 +1419,10 @@ class _ShadeActionsState extends State<ShadeActions>
                   raw: saveRaw,
                   entering: toEdit,
                   interactive: saveInteractive,
-                  child: saveButton,
+                  label: l10n.lockEditorDone,
+                  icon: Icons.check_rounded,
+                  primary: true,
+                  onPressed: widget.onSave,
                 ),
             ],
           ),
@@ -1444,12 +1437,14 @@ class _RoundButton extends StatefulWidget {
     required this.label,
     required this.icon,
     this.primary = false,
+    this.opacity = 1.0,
     this.onPressed,
   });
 
   final String label;
   final IconData icon;
   final bool primary;
+  final double opacity;
   final VoidCallback? onPressed;
 
   @override
@@ -1465,27 +1460,34 @@ class _RoundButtonState extends State<_RoundButton> {
     final theme = ShellTheme.of(context);
     final accent = theme.accentPalette;
     final radius = theme.borderRadius(18);
+    final alpha = widget.opacity.clamp(0.0, 1.0);
+    Color fade(Color c) => alpha >= 1.0 ? c : c.withValues(alpha: c.a * alpha);
+    final fillColor = widget.primary
+        ? accent.primary
+        : theme.cardColor(context.shellColors.chip);
+    final borderColor = _focused
+        ? accent.primary
+        : widget.primary ||
+              theme.transparencyMode == ShellTransparencyMode.glass
+        ? null
+        : context.shellColors.hairlineSoft;
+    final iconColor = widget.primary
+        ? accent.onPrimary
+        : context.shellColors.panelText;
     final surface = DecoratedBox(
       decoration: BoxDecoration(
-        color: widget.primary
-            ? accent.primary
-            : theme.cardColor(context.shellColors.chip),
+        color: fade(fillColor),
         borderRadius: radius,
-        border: _focused
-            ? Border.all(color: accent.primary)
-            : widget.primary ||
-                  theme.transparencyMode == ShellTransparencyMode.glass
+        border: borderColor == null
             ? null
-            : Border.all(color: context.shellColors.hairlineSoft),
+            : Border.all(color: fade(borderColor)),
       ),
       child: SizedBox(
         width: 36,
         height: 36,
         child: Icon(
           widget.icon,
-          color: widget.primary
-              ? accent.onPrimary
-              : context.shellColors.panelText,
+          color: fade(iconColor),
           size: 20 * ShadeReferenceGeometry.inverseScaleOf(context),
         ),
       ),

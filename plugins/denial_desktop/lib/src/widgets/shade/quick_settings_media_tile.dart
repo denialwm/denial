@@ -11,6 +11,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../state/media_tile_artwork.dart';
 import '../notification_media.dart' show MediaCoverBuilder;
+import 'shade_live_scope.dart';
 import 'shade_reference_geometry.dart';
 
 /// A square 2x2 MPRIS media control tile for the mobile quick-settings grid.
@@ -35,6 +36,7 @@ class _QuickSettingsMediaTileState
   MediaTileTrack? _lastTrack;
   bool _reverse = false;
   bool _pendingReverse = false;
+  Widget? _frozen;
 
   void _previous(MediaPlayerService service) {
     _pendingReverse = true;
@@ -52,8 +54,8 @@ class _QuickSettingsMediaTileState
 
   @override
   Widget build(BuildContext context) {
-    if (!widget.active) {
-      return const SizedBox.shrink();
+    if (!widget.active || !ShadeLiveScope.of(context)) {
+      return _frozen ?? const SizedBox.shrink();
     }
     final playback =
         ref.watch(mediaPlaybackProvider).value ??
@@ -91,7 +93,7 @@ class _QuickSettingsMediaTileState
         hasMedia && (playback.playing ? playback.canPause : playback.canPlay);
     final nextEnabled = hasMedia && playback.canGoNext;
 
-    return Semantics(
+    return _frozen = Semantics(
       container: true,
       explicitChildNodes: true,
       label: hasMedia
