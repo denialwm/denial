@@ -763,18 +763,18 @@ impl WaylandFrontend {
                 root.texture_source_height,
             ],
         );
+        let dest_x = ((root.surface_x - f64::from(frame.loc.x)) * sx).clamp(0.0, width);
+        let dest_y = ((root.surface_y - f64::from(frame.loc.y)) * sy).clamp(0.0, height);
+        let dest_w = (root.surface_width * sx).min(width - dest_x).max(0.0);
+        let dest_h = (root.surface_height * sy).min(height - dest_y).max(0.0);
+        let bg_h = (f64::from(top) * sy).clamp(0.0, height);
         let presentation = denial_flutter_engine::ExternalTexturePresentation {
             struct_size: std::mem::size_of::<denial_flutter_engine::ExternalTexturePresentation>(),
             width,
             height,
             source,
-            destination: [
-                (root.surface_x - f64::from(frame.loc.x)) * sx,
-                (root.surface_y - f64::from(frame.loc.y)) * sy,
-                root.surface_width * sx,
-                root.surface_height * sy,
-            ],
-            background: [0.0, 0.0, width, f64::from(top) * sy],
+            destination: [dest_x, dest_y, dest_w, dest_h],
+            background: [0.0, 0.0, width, bg_h],
             // The engine samples the current app image; black is the empty-source fallback.
             background_argb: 0xff000000,
         };
@@ -803,12 +803,19 @@ fn clip_layer_to_content(
     if layer.surface_width <= 0.0 || layer.surface_height <= 0.0 {
         return;
     }
+    let orig_right = layer.surface_x + layer.surface_width;
+    let orig_bottom = layer.surface_y + layer.surface_height;
     let left = layer.surface_x.max(f64::from(content.loc.x));
     let top = layer.surface_y.max(f64::from(content.loc.y));
-    let right =
-        (layer.surface_x + layer.surface_width).min(f64::from(content.loc.x + content.size.w));
-    let bottom =
-        (layer.surface_y + layer.surface_height).min(f64::from(content.loc.y + content.size.h));
+    let right = orig_right.min(f64::from(content.loc.x + content.size.w));
+    let bottom = orig_bottom.min(f64::from(content.loc.y + content.size.h));
+    if left == layer.surface_x
+        && top == layer.surface_y
+        && right == orig_right
+        && bottom == orig_bottom
+    {
+        return;
+    }
     if right <= left || bottom <= top {
         if root {
             // Keep the root texture as the virtual canvas for the strip even
@@ -824,14 +831,83 @@ fn clip_layer_to_content(
         }
         return;
     }
+    let orig_src_right = layer.texture_source_x + layer.texture_source_width;
+    let orig_src_bottom = layer.texture_source_y + layer.texture_source_height;
     let sx = layer.texture_source_width / layer.surface_width;
     let sy = layer.texture_source_height / layer.surface_height;
-    layer.texture_source_x += (left - layer.surface_x) * sx;
-    layer.texture_source_y += (top - layer.surface_y) * sy;
+    let new_src_x = if left == layer.surface_x {
+        layer.texture_source_x
+    } else {
+        (layer.texture_source_x + (left - layer.surface_x) * sx).min(orig_src_right)
+    };
+    let new_src_y = if top == layer.surface_y {
+        layer.texture_source_y
+    } else {
+        (layer.texture_source_y + (top - layer.surface_y) * sy).min(orig_src_bottom)
+    };
+    let new_surface_w = (right - left).max(0.0);
+    let new_surface_h = (bottom - top).max(0.0);
+    let max_src_w = (orig_src_right - new_src_x).max(0.0);
+    let max_src_h = (orig_src_bottom - new_src_y).max(0.0);
+    layer.texture_source_x = new_src_x;
+    layer.texture_source_y = new_src_y;
+    layer.texture_source_width = if right == orig_right {
+        max_src_w
+    } else {
+        (new_surface_w * sx).min(max_src_w)
+    };
+    layer.texture_source_height = if bottom == orig_bottom {
+        max_src_h
+    } else {
+        (new_surface_h * sy).min(max_src_h)
+    };
     layer.surface_x = left;
     layer.surface_y = top;
-    layer.surface_width = (right - left).max(0.0);
-    layer.surface_height = (bottom - top).max(0.0);
-    layer.texture_source_width = layer.surface_width * sx;
-    layer.texture_source_height = layer.surface_height * sy;
+    layer.surface_width = new_surface_w;
+    layer.surface_height = new_surface_h;
+}
+
+#[cfg(test)]
+mod inset_clip_tests {
+    use super::*;
+
+    #[test]
+    fn clip_layer_to_content_preserves_exact_source_bounds_without_ulp_overshoot() {
+        // Reproduces 611.0 * (814.0 / 611.0) == 814.0000000000001 in f64 on
+        // 1.5x app-scaled surfaces inset below a phone status bar.
+        let mut layer = SurfaceLayerDescription {
+            surface_id: 1,
+            parent_surface_id: 0,
+            popup_root_surface_id: 0,
+            role: SurfaceRoleDescription::Root,
+            texture_id: 1,
+            width: 814,
+            height: 1744,
+            surface_x: 0.0,
+            surface_y: 0.0,
+            surface_width: 611.0,
+            surface_height: 1308.0,
+            texture_source_x: 0.0,
+            texture_source_y: 0.0,
+            texture_source_width: 814.0,
+            texture_source_height: 1744.0,
+            transform: 0,
+            scale_120: 240,
+            composition_order: 0,
+            opacity: 1.0,
+            opaque: true,
+            window_geometry: None,
+        };
+        let content = Rectangle::new((0, 0).into(), (611, 1308).into());
+        clip_layer_to_content(&mut layer, content, true);
+        assert_eq!(layer.texture_source_width, 814.0);
+        assert_eq!(layer.texture_source_height, 1744.0);
+
+        // Clipping one axis must still keep the untouched axis exact and never
+        // exceed the original source bounds on the clipped axis.
+        let clipped_content = Rectangle::new((0, 0).into(), (610, 1308).into());
+        clip_layer_to_content(&mut layer, clipped_content, true);
+        assert!(layer.texture_source_x + layer.texture_source_width <= 814.0);
+        assert_eq!(layer.texture_source_height, 1744.0);
+    }
 }

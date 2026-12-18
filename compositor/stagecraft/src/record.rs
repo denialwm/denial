@@ -1734,21 +1734,36 @@ impl Placement {
         if !finite(source) || !finite(destination) {
             return None;
         }
-        let crop_only = (background[2] <= 0.0 || background[3] <= 0.0)
-            && source[2] > 0.0
-            && source[3] > 0.0
-            && destination[2] > 0.0
-            && destination[3] > 0.0
-            && source[0] >= 0.0
-            && source[1] >= 0.0
-            && source[0] + source[2] <= f64::from(image.0)
-            && source[1] + source[3] <= f64::from(image.1)
-            && destination[0] >= 0.0
-            && destination[1] >= 0.0
-            && destination[0] + destination[2] <= presentation.width
-            && destination[1] + destination[3] <= presentation.height;
-        let sx = f64::from(bounds.right - bounds.left) / presentation.width;
-        let sy = f64::from(bounds.bottom - bounds.top) / presentation.height;
+        // Tolerate sub-micropixel floating-point ULP drift from fractional
+        // scale/inset projections while rejecting genuinely out-of-bounds rects.
+        const BOUND_EPS: f64 = 1e-6;
+        let snap_inside = |rect: &[f64; 4], width: f64, height: f64| -> Option<[f64; 4]> {
+            if !finite(rect)
+                || rect[2] <= 0.0
+                || rect[3] <= 0.0
+                || rect[0] < -BOUND_EPS
+                || rect[1] < -BOUND_EPS
+                || rect[0] + rect[2] > width + BOUND_EPS
+                || rect[1] + rect[3] > height + BOUND_EPS
+            {
+                return None;
+            }
+            let x = rect[0].clamp(0.0, width);
+            let y = rect[1].clamp(0.0, height);
+            let w = rect[2].min(width - x).max(0.0);
+            let h = rect[3].min(height - y).max(0.0);
+            (w > 0.0 && h > 0.0).then_some([x, y, w, h])
+        };
+        let Some(source) = snap_inside(source, f64::from(image.0), f64::from(image.1)) else {
+            return None;
+        };
+        let (canvas_width, canvas_height) = (presentation.width, presentation.height);
+        let Some(destination) = snap_inside(destination, canvas_width, canvas_height) else {
+            return None;
+        };
+        let crop_only = background[2] <= 0.0 || background[3] <= 0.0;
+        let sx = f64::from(bounds.right - bounds.left) / canvas_width;
+        let sy = f64::from(bounds.bottom - bounds.top) / canvas_height;
         let project = |rect: &[f64; 4]| {
             let left = f64::from(bounds.left) + rect[0] * sx;
             let top = f64::from(bounds.top) + rect[1] * sy;
@@ -1768,7 +1783,7 @@ impl Placement {
         if crop_only {
             return Some(Self {
                 source: source_rect,
-                destination: project(destination),
+                destination: project(&destination),
                 strict: true,
                 strip: None,
             });
@@ -1777,22 +1792,9 @@ impl Placement {
         // both lie inside them, and the image inside its buffer, so no clip
         // is needed. Its fill is the visible source's texel five in from
         // the corner (clamped into the source), never a solid colour.
-        let inside = |rect: &[f64; 4], width: f64, height: f64| {
-            rect[2] > 0.0
-                && rect[3] > 0.0
-                && rect[0] >= 0.0
-                && rect[1] >= 0.0
-                && rect[0] + rect[2] <= width
-                && rect[1] + rect[3] <= height
-        };
-        let (canvas_width, canvas_height) = (presentation.width, presentation.height);
-        if !finite(background)
-            || !inside(source, f64::from(image.0), f64::from(image.1))
-            || !inside(destination, canvas_width, canvas_height)
-            || !inside(background, canvas_width, canvas_height)
-        {
+        let Some(background) = snap_inside(background, canvas_width, canvas_height) else {
             return None;
-        }
+        };
         let axis = |start: f64, end: f64| {
             (start + 5.0)
                 .floor()
@@ -1800,10 +1802,10 @@ impl Placement {
         };
         Some(Self {
             source: source_rect,
-            destination: project(destination),
+            destination: project(&destination),
             strict: false,
             strip: Some(Strip {
-                destination: project(background),
+                destination: project(&background),
                 texel: [
                     axis(source[0], source[0] + source[2]),
                     axis(source[1], source[1] + source[3]),
@@ -5983,5 +5985,30 @@ pub(super) mod tests {
         assert_eq!(pq_draw_a.params[3], 1.0);
         assert_eq!(pq_draw_b.params[3], 1.0);
         assert_eq!(optical_draw.params[3], 2.0);
+    }
+
+    #[test]
+    fn placement_snaps_submicropixel_ulp_overshoot_and_rejects_real_overflow() {
+        let ulp_source_w = 611.0 * (814.0_f64 / 611.0);
+        assert!(ulp_source_w > 814.0);
+        let presentation = denial_flutter_engine::ExternalTexturePresentation {
+            width: 1222.0,
+            height: 2712.0,
+            source: [0.0, 0.0, ulp_source_w, 1744.0],
+            destination: [0.0, 96.0, 1222.0, 2616.0],
+            background: [0.0, 0.0, 1222.0, 96.0],
+            ..Default::default()
+        };
+        let placement = Placement::new(rect(0.0, 0.0, 610.0, 1356.0), (814, 1744), Some(&presentation))
+            .expect("1-ULP overshoot must snap into buffer bounds");
+        assert_eq!(placement.source, [0.0, 0.0, 814.0, 1744.0]);
+        assert!(placement.strip.is_some());
+
+        // Real overflow past 1e-6 px is still declined.
+        let bad = denial_flutter_engine::ExternalTexturePresentation {
+            source: [0.0, 0.0, 814.01, 1744.0],
+            ..presentation
+        };
+        assert!(Placement::new(rect(0.0, 0.0, 610.0, 1356.0), (814, 1744), Some(&bad)).is_none());
     }
 }
