@@ -3267,6 +3267,32 @@ pub(super) fn image_barrier(
         .subresource_range(color_range())
 }
 
+/// Intra-queue dependency after earlier target writes and reads on `gpu.queue`.
+///
+/// Queue-family ownership acquires (`FOREIGN -> gpu.family`) ignore
+/// `src_stage_mask` and `src_access_mask` per the Vulkan specification, so
+/// drivers with separate hardware subqueues (such as PanVK CSF) do not order
+/// a `COPY` or `COLOR_ATTACHMENT_OUTPUT` pass after earlier submissions on
+/// another subqueue unless a queue-internal memory barrier accompanies the
+/// acquire.
+pub(super) fn prior_target_work_barrier(
+    dst_stage: vk::PipelineStageFlags2,
+    dst_access: vk::AccessFlags2,
+) -> vk::MemoryBarrier2<'static> {
+    vk::MemoryBarrier2::default()
+        .src_stage_mask(
+            vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT
+                | vk::PipelineStageFlags2::COPY
+                | vk::PipelineStageFlags2::FRAGMENT_SHADER
+                | vk::PipelineStageFlags2::COMPUTE_SHADER,
+        )
+        .src_access_mask(
+            vk::AccessFlags2::COLOR_ATTACHMENT_WRITE | vk::AccessFlags2::TRANSFER_WRITE,
+        )
+        .dst_stage_mask(dst_stage)
+        .dst_access_mask(dst_access)
+}
+
 /// Submits `barriers` in one pipeline barrier if non-empty.
 ///
 /// # Safety
@@ -5064,7 +5090,9 @@ impl Frame {
             .dst_access_mask(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE)
         } else {
             // Outside the area the target keeps what GLES or an earlier
-            // submission left in it.
+            // submission left in it. Intra-queue ordering after earlier
+            // submissions is carried by `prior_target_work_barrier` below,
+            // because `FOREIGN -> gpu.family` acquires ignore `src_stage_mask`.
             image_barrier(
                 target.image,
                 vk::ImageLayout::GENERAL,
@@ -5072,10 +5100,6 @@ impl Frame {
             )
             .src_queue_family_index(foreign)
             .dst_queue_family_index(gpu.family)
-            .src_stage_mask(
-                vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT | vk::PipelineStageFlags2::COPY,
-            )
-            .src_access_mask(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE)
             .dst_access_mask(
                 vk::AccessFlags2::COLOR_ATTACHMENT_READ
                     | vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
@@ -5240,21 +5264,29 @@ impl Frame {
             // barrier AND this submission actually samples an Impeller image
             // (skipped completely on client-only / fullscreen game frames).
             // Post-copy upload barriers are merged into `acquire` above.
-            let slices_written = [vk::MemoryBarrier2::default()
-                .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
-                .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
-                .dst_stage_mask(vk::PipelineStageFlags2::FRAGMENT_SHADER)
-                .dst_access_mask(vk::AccessFlags2::SHADER_SAMPLED_READ)];
-            let memory_barriers: &[vk::MemoryBarrier2<'_>] = if emit_shell_barrier {
-                &slices_written
-            } else {
-                &[]
-            };
-            if !memory_barriers.is_empty() || !self.scratch.acquire.is_empty() {
+            let mut memory_barriers = [vk::MemoryBarrier2::default(); 2];
+            let mut memory_barrier_count = 0usize;
+            if emit_shell_barrier {
+                memory_barriers[memory_barrier_count] = vk::MemoryBarrier2::default()
+                    .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+                    .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
+                    .dst_stage_mask(vk::PipelineStageFlags2::FRAGMENT_SHADER)
+                    .dst_access_mask(vk::AccessFlags2::SHADER_SAMPLED_READ);
+                memory_barrier_count += 1;
+            }
+            if draws_target && repair.is_none() && !whole {
+                memory_barriers[memory_barrier_count] = prior_target_work_barrier(
+                    vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+                    vk::AccessFlags2::COLOR_ATTACHMENT_READ
+                        | vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+                );
+                memory_barrier_count += 1;
+            }
+            if memory_barrier_count > 0 || !self.scratch.acquire.is_empty() {
                 d.cmd_pipeline_barrier2(
                     command,
                     &vk::DependencyInfo::default()
-                        .memory_barriers(memory_barriers)
+                        .memory_barriers(&memory_barriers[..memory_barrier_count])
                         .image_memory_barriers(&self.scratch.acquire),
                 );
             }
@@ -5444,7 +5476,7 @@ fn retain_image(keep: &mut Vec<Arc<Image>>, image: &Arc<Image>) {
 }
 
 /// Copies `regions` from `source` to `target` in `GENERAL`, acquiring both
-/// from `FOREIGN` first so earlier submissions on the queue finish first.
+/// from `FOREIGN` and ordering after earlier submissions on `gpu.queue`.
 ///
 /// # Safety
 /// Recording into `command` outside rendering; both images are retained.
@@ -5459,10 +5491,6 @@ unsafe fn record_repair(
         image_barrier(image, vk::ImageLayout::GENERAL, vk::ImageLayout::GENERAL)
             .src_queue_family_index(vk::QUEUE_FAMILY_FOREIGN_EXT)
             .dst_queue_family_index(gpu.family)
-            .src_stage_mask(
-                vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT | vk::PipelineStageFlags2::COPY,
-            )
-            .src_access_mask(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE)
             .dst_stage_mask(vk::PipelineStageFlags2::COPY)
             .dst_access_mask(access)
     };
@@ -5470,9 +5498,18 @@ unsafe fn record_repair(
         acquire(source.image, vk::AccessFlags2::TRANSFER_READ),
         acquire(target.image, vk::AccessFlags2::TRANSFER_WRITE),
     ];
+    let prior_work = [prior_target_work_barrier(
+        vk::PipelineStageFlags2::COPY,
+        vk::AccessFlags2::TRANSFER_READ | vk::AccessFlags2::TRANSFER_WRITE,
+    )];
     // SAFETY: upheld by caller.
     unsafe {
-        image_barriers(&gpu.device, command, &to_copy);
+        gpu.device.cmd_pipeline_barrier2(
+            command,
+            &vk::DependencyInfo::default()
+                .memory_barriers(&prior_work)
+                .image_memory_barriers(&to_copy),
+        );
         gpu.device.cmd_copy_image(
             command,
             source.image,

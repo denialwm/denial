@@ -2657,6 +2657,208 @@ fn a_frame_copies_earlier_changes_from_the_shown_buffer() {
     );
 }
 
+/// Submitting a repaired frame immediately after a frame with a compute frost
+/// pass (as under render-ahead, without waiting for the first frame's fence)
+/// must order the repair copy after the first frame's post-frost fragment pass
+/// even on drivers with separate hardware compute and fragment subqueues.
+#[test]
+#[ignore = "needs a GPU"]
+fn back_to_back_repair_waits_for_post_frost_fragment_pass() {
+    const RW: u32 = 1024;
+    const RH: u32 = 768;
+    let gbm =
+        GbmDevice::new(DrmDeviceFd::new(smithay::utils::DeviceFd::from(node()))).expect("GBM");
+    let gpu = Gpu::new(node().as_fd()).expect("Stagecraft device");
+    let mut target_buffer = allocate_sized(&gbm, RW, RH);
+    let mut shown_buffer = allocate_sized(&gbm, RW, RH);
+    let mut bg_buffer = allocate_sized(&gbm, RW, RH);
+    let mut fg_buffer = allocate_sized(&gbm, RW, RH);
+    let fill_solid = |buf: &mut GbmBuffer, color: [u8; 4]| {
+        buf.map_mut(0, 0, RW, RH, |mapping| {
+            let stride = mapping.stride() as usize;
+            let bytes = mapping.buffer_mut();
+            for y in 0..RH {
+                for x in 0..RW {
+                    let at = y as usize * stride + x as usize * 4;
+                    bytes[at..at + 4].copy_from_slice(&color);
+                }
+            }
+        })
+        .expect("map buffer");
+    };
+    fill_solid(&mut bg_buffer, [0, 0, 255, 255]);
+    fill_solid(&mut fg_buffer, [0, 255, 0, 255]);
+    let target = gpu
+        .import(&target_buffer.export().unwrap(), Usage::Target, None)
+        .expect("target import");
+    let shown = gpu
+        .import(&shown_buffer.export().unwrap(), Usage::Target, None)
+        .expect("shown import");
+    let bg = gpu
+        .import(&bg_buffer.export().unwrap(), Usage::Sampled, None)
+        .expect("bg import");
+    let fg = gpu
+        .import(&fg_buffer.export().unwrap(), Usage::Sampled, None)
+        .expect("fg import");
+    assert!(target.copyable && shown.copyable, "targets not copyable");
+    let no_look = gpu
+        .look_image(1, &[0.0, 0.0, 0.0, 1.0])
+        .expect("look stand-in");
+
+    let ndc = record::ndc_from_target(RW, RH);
+    let full = [0.0, 0.0, f64::from(RW), f64::from(RH)];
+    let blit = SliceBlit {
+        source: full,
+        destination: full,
+    };
+    let d_bg = record::slice_blit(&blit, bg.size, false, &ndc);
+    let d_fg = record::slice_blit(&blit, fg.size, false, &ndc);
+    let material = record::tests::glass_material(
+        [64.0, 64.0, (RW - 64) as f32, (RH - 64) as f32],
+        [[0.0; 2]; 4],
+    );
+    let mat_draw = record::material(
+        &material,
+        &record::tests::plain_local(),
+        ClipSpan::default(),
+        &record::tests::flip(RH),
+        shown.size,
+    )
+    .expect("supported material")
+    .expect("visible material");
+    let frost = Arc::new(Frost::new(&gpu, mat_draw.plan).expect("frost"));
+
+    // Frame A draws bg (Pass 1), computes frost (Pass 2 on COMPUTE), then
+    // draws glass + multiple fg passes (Pass 3 on FRAGMENT).
+    let mut draws_a = vec![d_bg];
+    let mut steps_a = vec![
+        Step::Draws(Batch {
+            image: Arc::clone(&bg),
+            look: Arc::clone(&no_look),
+            nearest: true,
+            first: 0,
+            count: 1,
+            content: 0,
+            damage_tracked: false,
+            layers: None,
+        }),
+        material_step(0, mat_draw.plan, Some(Arc::clone(&frost)), true, None),
+    ];
+    for _ in 0..8 {
+        let idx = draws_a.len() as u32;
+        draws_a.push(d_fg);
+        steps_a.push(Step::Draws(Batch {
+            image: Arc::clone(&fg),
+            look: Arc::clone(&no_look),
+            nearest: true,
+            first: idx,
+            count: 1,
+            content: 0,
+            damage_tracked: false,
+            layers: None,
+        }));
+    }
+    let draws_b = [d_fg];
+    let steps_b = [Step::Draws(Batch {
+        image: Arc::clone(&fg),
+        look: Arc::clone(&no_look),
+        nearest: true,
+        first: 0,
+        count: 1,
+        content: 0,
+        damage_tracked: false,
+        layers: None,
+    })];
+    let own = [0, 0, 16, 16];
+    let mut rects = Vec::new();
+    record::rect_subtract(
+        [0.0, 0.0, RW as f32, RH as f32],
+        own.map(|v| v as f32),
+        &mut rects,
+    );
+    let repair_rects: Vec<[i32; 4]> = rects.iter().map(|r| r.map(|v| v as i32)).collect();
+
+    let mut frame_a = Frame::new(&gpu).expect("frame a");
+    let mut frame_b = Frame::new(&gpu).expect("frame b");
+    let mut serial = 0u64;
+    for iter in 0..16 {
+        // Seed both targets with distinct stale red so any premature copy shows up.
+        fill_solid(&mut shown_buffer, [255, 0, 0, 255]);
+        fill_solid(&mut target_buffer, [255, 0, 0, 255]);
+        serial += 1;
+        let done_a = frame_a
+            .submit(
+                serial,
+                &shown,
+                &draws_a,
+                &[mat_draw.glass],
+                &[],
+                &[],
+                &[],
+                &steps_a,
+                &[],
+                WHOLE,
+                0,
+                None,
+                None,
+                None,
+            )
+            .expect("submit frame a");
+        // Immediately submit frame b without waiting on frame a.
+        serial += 1;
+        let done_b = frame_b
+            .submit(
+                serial,
+                &target,
+                &draws_b,
+                &[],
+                &[],
+                &[],
+                &[],
+                &steps_b,
+                &[],
+                own,
+                0,
+                None,
+                Some(device::Repair {
+                    source: &shown,
+                    rects: &repair_rects,
+                }),
+                None,
+            )
+            .expect("submit frame b");
+        if let Some(fd) = done_a {
+            assert!(wait_fd(fd.as_fd(), 5000), "frame a did not complete");
+        }
+        if let Some(fd) = done_b {
+            assert!(wait_fd(fd.as_fd(), 5000), "frame b did not complete");
+        }
+        assert!(frame_a.idle() && frame_b.idle());
+
+        let mut mismatch = None;
+        target_buffer
+            .map(0, 0, RW, RH, |mapping| {
+                let stride = mapping.stride() as usize;
+                let bytes = mapping.buffer();
+                for y in 0..RH {
+                    for x in 0..RW {
+                        let at = y as usize * stride + x as usize * 4;
+                        let px: [u8; 4] = bytes[at..at + 4].try_into().unwrap();
+                        if px != [0, 255, 0, 255] {
+                            mismatch = Some((x, y, px));
+                            return;
+                        }
+                    }
+                }
+            })
+            .expect("map target");
+        assert_eq!(
+            mismatch, None,
+            "iteration {iter}: repair raced prior post-frost fragment pass"
+        );
+    }
+}
+
 #[test]
 fn memory_fill_lists_blocks_largest_first_in_mib() {
     let mib = 1 << 20;

@@ -279,17 +279,13 @@ impl RotationPass {
         let command = slot.command;
         let (width, height) = target.size;
         // A buffer of the output's swapchain, as the composer leaves them:
-        // GENERAL, owned by FOREIGN. Taken from there after every earlier
-        // write on the queue.
+        // GENERAL, owned by FOREIGN. Intra-queue ordering after earlier writes
+        // is carried by `prior_target_work_barrier` alongside `before`, since
+        // `FOREIGN -> family` acquires ignore `src_stage_mask`.
         let take_for_copy = |image: vk::Image| {
             image_barrier(image, vk::ImageLayout::GENERAL, vk::ImageLayout::GENERAL)
                 .src_queue_family_index(foreign)
                 .dst_queue_family_index(family)
-                .src_stage_mask(
-                    vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT
-                        | vk::PipelineStageFlags2::COPY,
-                )
-                .src_access_mask(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE)
                 .dst_stage_mask(vk::PipelineStageFlags2::COPY)
                 .dst_access_mask(vk::AccessFlags2::TRANSFER_READ)
         };
@@ -414,7 +410,18 @@ impl RotationPass {
                     .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
             )
             .map_err(|e| vk_error("begin rotation", e))?;
-            image_barriers(d, command, &before);
+            if !before.is_empty() {
+                let prior_work = [prior_target_work_barrier(
+                    vk::PipelineStageFlags2::COPY,
+                    vk::AccessFlags2::TRANSFER_READ,
+                )];
+                d.cmd_pipeline_barrier2(
+                    command,
+                    &vk::DependencyInfo::default()
+                        .memory_barriers(&prior_work)
+                        .image_memory_barriers(&before),
+                );
+            }
             if let Some((shown, snapshot)) = draw.snapshot_copy {
                 d.cmd_copy_image(
                     command,
