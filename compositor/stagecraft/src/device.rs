@@ -451,31 +451,17 @@ pub(super) struct SamplePass {
 
 const _: () = assert!(std::mem::size_of::<SamplePass>() == 48);
 
-/// One due backdrop sample a frame records after its draws: `pass` over
-/// its source, for the request `id`.
+/// One due backdrop sample a frame records after its draws, for the
+/// request `id`: the frame's first `below` steps drawn again over `area`
+/// (target pixels), with `shapes_end` the last of them drawing only its
+/// shapes before that one, `pass` reading them there, and `area` drawn
+/// again as the frame shows it.
 pub(super) struct SampleJob {
     pub(super) id: u32,
-    pub(super) source: SampleSource,
+    pub(super) below: usize,
+    pub(super) shapes_end: Option<u32>,
+    pub(super) area: [i32; 4],
     pub(super) pass: SamplePass,
-}
-
-/// What a backdrop sample reads.
-pub(super) enum SampleSource {
-    /// A material's frost.
-    Frost {
-        image: Arc<Image>,
-        /// The frame makes the frost: only a frame that draws can sample it.
-        fresh: bool,
-    },
-    /// The target, over `area` (target pixels), once the frame's first
-    /// `below` steps are drawn there again; with `shapes_end`, the last of
-    /// them draws only its shapes before that one. The frame then draws
-    /// `area` again as it shows it.
-    Redraw {
-        below: usize,
-        shapes_end: Option<u32>,
-        area: [i32; 4],
-    },
 }
 const DMA_BUF: vk::ExternalMemoryHandleTypeFlags = vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT;
 
@@ -4646,7 +4632,7 @@ impl Frame {
             for (id, [columns, rows], first) in self.sampling.drain(..) {
                 let count = (columns * rows) as usize;
                 // SAFETY: the submission that wrote these cells completed;
-                // `record_samples` kept them inside the buffer.
+                // `dispatch_sample` kept them inside the buffer.
                 let values =
                     unsafe { std::slice::from_raw_parts(cells.add(first as usize), count) };
                 self.sampled.push(crate::backdrop_sample::BackdropSample {
@@ -4683,86 +4669,27 @@ impl Frame {
         Ok(())
     }
 
-    /// Records the frost samples of `jobs` after the frame's draws, each
-    /// job's cells averaged from its frost into `samples`, then makes every
-    /// sample of the frame visible to the host, which reads them once the
-    /// submission completes. Jobs past the buffer's room wait for a later
-    /// frame.
+    /// Makes the frame's backdrop samples visible to the host, which reads
+    /// them once the submission completes.
     ///
     /// # Safety
-    /// `command` is recording, outside rendering; every frost is in
-    /// `SHADER_READ_ONLY_OPTIMAL` with its contents written.
-    unsafe fn record_samples(
-        &mut self,
-        command: vk::CommandBuffer,
-        jobs: &[SampleJob],
-        frosts_made: bool,
-    ) -> Result<()> {
-        // A frame that draws nothing makes none of its frosts.
-        let frosts = || {
-            jobs.iter().filter_map(|job| match &job.source {
-                SampleSource::Frost { image, fresh } if frosts_made || !fresh => Some((job, image)),
-                _ => None,
-            })
-        };
-        let gpu = Arc::clone(&self.gpu);
-        let d = &gpu.device;
-        if frosts().next().is_some() {
-            let pipeline = gpu.sample_pipeline()?;
-            // Frosts made in this submission were last written by a compute
-            // dispatch or a colour pass and then read by fragments only.
-            let written = [vk::MemoryBarrier2::default()
-                .src_stage_mask(
-                    vk::PipelineStageFlags2::COMPUTE_SHADER
-                        | vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
-                )
-                .src_access_mask(
-                    vk::AccessFlags2::SHADER_STORAGE_WRITE
-                        | vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
-                )
-                .dst_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
-                .dst_access_mask(vk::AccessFlags2::SHADER_SAMPLED_READ)];
-            // SAFETY: upheld by the caller.
-            unsafe {
-                d.cmd_pipeline_barrier2(
-                    command,
-                    &vk::DependencyInfo::default().memory_barriers(&written),
-                );
-            }
-            for (job, image) in frosts() {
-                // SAFETY: upheld by the caller.
-                let recorded = unsafe {
-                    dispatch_sample(
-                        &gpu,
-                        command,
-                        pipeline,
-                        &self.samples,
-                        &mut self.sampling,
-                        image.view,
-                        job.id,
-                        &job.pass,
-                    )
-                };
-                if recorded {
-                    self.keep.push(Arc::clone(image));
-                }
-            }
+    /// `command` is recording, outside rendering.
+    unsafe fn finish_samples(&self, command: vk::CommandBuffer) {
+        if self.sampling.is_empty() {
+            return;
         }
-        if !self.sampling.is_empty() {
-            let host = [vk::MemoryBarrier2::default()
-                .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
-                .src_access_mask(vk::AccessFlags2::SHADER_STORAGE_WRITE)
-                .dst_stage_mask(vk::PipelineStageFlags2::HOST)
-                .dst_access_mask(vk::AccessFlags2::HOST_READ)];
-            // SAFETY: upheld by the caller.
-            unsafe {
-                d.cmd_pipeline_barrier2(
-                    command,
-                    &vk::DependencyInfo::default().memory_barriers(&host),
-                );
-            }
+        let host = [vk::MemoryBarrier2::default()
+            .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+            .src_access_mask(vk::AccessFlags2::SHADER_STORAGE_WRITE)
+            .dst_stage_mask(vk::PipelineStageFlags2::HOST)
+            .dst_access_mask(vk::AccessFlags2::HOST_READ)];
+        // SAFETY: upheld by the caller.
+        unsafe {
+            self.gpu.device.cmd_pipeline_barrier2(
+                command,
+                &vk::DependencyInfo::default().memory_barriers(&host),
+            );
         }
-        Ok(())
     }
 
     #[cfg(test)]
@@ -5613,20 +5540,12 @@ impl Frame {
                     true,
                     &mut self.scratch,
                 )?;
-                // A backdrop sample of what lies below a surface without
-                // glass: the steps below it drawn again over its area, read
-                // there, and the area drawn again as the frame shows it.
+                // A backdrop sample: the steps below the surface that asked
+                // drawn again over its area, read there, and the area drawn
+                // again as the frame shows it.
                 let mut sample_pipeline = vk::Pipeline::null();
                 for job in samples {
-                    let SampleSource::Redraw {
-                        below,
-                        shapes_end,
-                        area: sample_area,
-                    } = job.source
-                    else {
-                        continue;
-                    };
-                    let rect = target_to_vk_rect(sample_area, (width, height));
+                    let rect = target_to_vk_rect(job.area, (width, height));
                     if is_empty_rect(rect) {
                         continue;
                     }
@@ -5645,13 +5564,13 @@ impl Frame {
                         command,
                         &vk::DependencyInfo::default().memory_barriers(&drawn),
                     );
-                    recorder.shapes_end = shapes_end;
+                    recorder.shapes_end = job.shapes_end;
                     let redrawn = recorder.record_into(
                         target,
                         0,
                         false,
                         rect,
-                        &steps[..below.min(steps.len())],
+                        &steps[..job.below.min(steps.len())],
                         true,
                         &mut self.scratch,
                     );
@@ -5722,7 +5641,7 @@ impl Frame {
             };
             self.query_kinds = query_kinds;
             self.query_instances = query_instances;
-            self.record_samples(command, samples, draws_target)?;
+            self.finish_samples(command);
             image_barriers(d, command, &self.scratch.release);
             d.end_command_buffer(command)
                 .map_err(|e| vk_error("end commands", e))?;
@@ -6585,7 +6504,7 @@ struct PassRecorder<'a> {
     current_scissor: vk::Rect2D,
     skip_shapes_before: Option<u32>,
     /// Shapes from this one on are not drawn: a backdrop sample's redraw
-    /// stops below the surface that asked (`SampleSource::Redraw`).
+    /// stops below the surface that asked (`SampleJob`).
     shapes_end: Option<u32>,
     #[cfg(test)]
     draw_calls: u32,

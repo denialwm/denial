@@ -229,16 +229,16 @@ quad) is taken as the surface that asked; what the frame draws below it is
 its backdrop. Shapes count one by one, so a pill drawn directly in the same
 run as the wallpaper under it still finds it.
 
-- When the first thing below that meets the rectangle is glass covering all
-  of it, as under a bar, the sample reads that glass's frost, which the
-  frame made already.
-- Otherwise, once the frame is drawn, the steps below the surface are drawn
-  again over the rectangle on the target, the sample reads them there, and
-  the rectangle is drawn again as the frame shows it: two small passes on a
-  due frame, no extra image. An overlay frame over a client on its own plane
-  draws that client there too.
+Once the frame is drawn, the steps below the surface are drawn again over
+the rectangle on the target, glass included with its tint and opacity, so
+the sample is what shows behind the surface; then the rectangle is drawn
+again as the frame shows it: two small passes on a due frame, no extra
+image. An overlay frame over a client on its own plane draws that client
+there too. A frost alone would miss what a glass adds and anything drawn
+between it and the surface, and a glass cached over the wallpaper would
+hide the window in front of it.
 
-Either way one compute dispatch (`backdrop_sample.comp`, one workgroup per
+One compute dispatch (`backdrop_sample.comp`, one workgroup per
 cell) averages the cells, decoded to linear light and weighted by alpha,
 into the frame's sample buffer: each cell's mean red, green and blue and
 how much of it the backdrop covers. deniald reads the buffer once the

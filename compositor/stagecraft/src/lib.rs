@@ -3317,23 +3317,9 @@ impl SceneComposer {
                             }
                         }
                         Step::Material(material) => {
-                            let Some(&bounds) = staged.outputs.get(material.record as usize) else {
-                                continue;
-                            };
-                            let plan = &material.plan;
-                            layers.push(match &material.frost {
-                                Some(frost) if material.frozen.is_none() => {
-                                    backdrop_sample::Layer::Glass(backdrop_sample::Candidate {
-                                        bounds,
-                                        frost: &frost.tile,
-                                        fresh: material.fresh,
-                                        covered: plan.covered(),
-                                        steps: material::downsample_steps(plan),
-                                        size: plan.level_size(plan.levels() - 1),
-                                    })
-                                }
-                                _ => backdrop_sample::Layer::Other { bounds },
-                            });
+                            if let Some(&bounds) = staged.outputs.get(material.record as usize) {
+                                layers.push(backdrop_sample::Layer::Other { bounds });
+                            }
                         }
                     }
                 }
@@ -3350,12 +3336,9 @@ impl SceneComposer {
         // A redraw sample needs the frame to draw: a frame without damage
         // draws the sampled areas, which come out as they were.
         let area = if record::pixels_empty(area) {
-            sample_jobs.iter().fold(area, |area, job| match job.source {
-                device::SampleSource::Redraw { area: sampled, .. } => {
-                    record::pixels_union(area, sampled)
-                }
-                device::SampleSource::Frost { .. } => area,
-            })
+            sample_jobs
+                .iter()
+                .fold(area, |area, job| record::pixels_union(area, job.area))
         } else {
             area
         };

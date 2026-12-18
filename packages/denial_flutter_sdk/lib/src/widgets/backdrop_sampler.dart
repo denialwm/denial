@@ -226,15 +226,14 @@ double _encode(double linear) => linear <= 0.0031308
 /// whose ink depends on the windows and wallpaper below it.
 ///
 /// Denial takes the topmost shell content inside the sampler's area for the
-/// surface that asks and samples what it draws below that. Inside a
-/// [ShellBackdropBlur] covering the area, it reads that glass's frost;
-/// without glass it draws the area's backdrop again to read it. On GLES the
-/// sample stays null; before the first one, or where nothing lies below,
-/// it has no covered cell: build from the theme then.
+/// surface that asks and samples what it draws below that, glass included,
+/// as it shows. On GLES the sample stays null; before the first one, or
+/// where nothing lies below, it has no covered cell: build from the theme
+/// then.
 ///
-/// Only samplers that exist cost anything: each due sample is one small GPU
-/// dispatch on a frame Denial draws anyway, plus two redraws of the area
-/// without glass, read without waiting.
+/// Only samplers that exist cost anything: each due sample is two redraws
+/// of the area and one small GPU dispatch on a frame Denial draws anyway,
+/// read without waiting.
 class BackdropSampler extends StatefulWidget {
   const BackdropSampler({
     required this.builder,
