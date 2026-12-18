@@ -99,8 +99,6 @@ struct Tracked {
     /// A frame drew past the last sample: the next one is due even on a
     /// still screen.
     stale: bool,
-    // DIAGNOSTIC (pill): what the pending sample is taken from.
-    source: String,
 }
 
 /// The shell's requests and the samples it has not taken yet.
@@ -137,7 +135,6 @@ impl Sampler {
                     due: now,
                     pending: false,
                     stale: false,
-                    source: String::new(),
                 },
             });
         }
@@ -169,7 +166,6 @@ impl Sampler {
         size: (u32, u32),
         readable: bool,
         layers: impl FnOnce() -> Vec<Layer>,
-        frame: impl FnOnce() -> String,
     ) -> Vec<SampleJob> {
         let mut jobs = Vec::new();
         if !self.due(now, output_from_scene, size) {
@@ -177,7 +173,6 @@ impl Sampler {
             return jobs;
         }
         let layers = layers();
-        let frame = frame();
         for tracked in &mut self.tracked {
             let request = tracked.request;
             if tracked.pending || tracked.due > now {
@@ -192,31 +187,6 @@ impl Sampler {
             };
             tracked.stale = false;
             let cut = backdrop_cut(&layers, rect);
-            // DIAGNOSTIC (pill): what the request is sampled from: every
-            // layer meeting its rectangle, in paint order.
-            let meeting: Vec<String> = layers
-                .iter()
-                .filter_map(|layer| match *layer {
-                    Layer::Shell {
-                        bounds,
-                        step,
-                        shape,
-                    } if meets(bounds, rect) => Some(match shape {
-                        Some(shape) => format!("S{step}.{shape}{bounds:?}"),
-                        None => format!("S{step}{bounds:?}"),
-                    }),
-                    Layer::Other { bounds } if meets(bounds, rect) => Some(format!("O{bounds:?}")),
-                    _ => None,
-                })
-                .collect();
-            let described = format!(
-                "{frame} below={} shapes_end={:?} area={area:?} layers={} meet={}",
-                cut.below,
-                cut.shapes_end,
-                layers.len(),
-                meeting.join(" "),
-            );
-            tracked.source = described;
             let job = readable
                 .then(|| sample_pass(output_from_scene, &request, size))
                 .flatten()
@@ -300,20 +270,6 @@ impl Sampler {
                 continue;
             }
             tracked.due = now + tracked.request.interval;
-            // DIAGNOSTIC (pill): each sample's cells (luminance/coverage)
-            // and what it was taken from.
-            let luminance = |c: &[f32; 4]| 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
-            let cells: Vec<String> = sample
-                .cells
-                .iter()
-                .map(|c| format!("{:.3}/{:.2}", luminance(c), c[3]))
-                .collect();
-            tracing::info!(
-                id = sample.id,
-                "backdrop sample taken: {} from {}",
-                cells.join(" "),
-                tracked.source
-            );
             self.out.retain(|old| old.id != sample.id);
             self.out.push(sample);
         }
@@ -576,7 +532,7 @@ mod tests {
         };
         let frame = |sampler: &mut Sampler, at| {
             sampler
-                .jobs(at, &Matrix3::IDENTITY, SIZE, true, Vec::new, String::new)
+                .jobs(at, &Matrix3::IDENTITY, SIZE, true, Vec::new)
                 .len()
         };
         assert_eq!(frame(&mut sampler, now), 1);
@@ -617,7 +573,7 @@ mod tests {
         );
         // Another output's frame.
         let second = Matrix3([1.0, 0.0, -1000.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]);
-        sampler.jobs(now, &second, SIZE, true, Vec::new, String::new);
+        sampler.jobs(now, &second, SIZE, true, Vec::new);
         assert_eq!(sampler.catch_up_at(), None);
     }
 
@@ -694,13 +650,13 @@ mod tests {
         sampler.set(&[request(7, [1100.0, 0.0, 1200.0, 20.0])], now);
         // The first output shows scene pixels 0 to 1000 across.
         assert!(!sampler.due(now, &Matrix3::IDENTITY, SIZE));
-        let jobs = sampler.jobs(now, &Matrix3::IDENTITY, SIZE, true, Vec::new, String::new);
+        let jobs = sampler.jobs(now, &Matrix3::IDENTITY, SIZE, true, Vec::new);
         assert!(jobs.is_empty());
         assert!(sampler.take().is_empty());
         // The second, scene pixels 1000 to 2000.
         let second = Matrix3([1.0, 0.0, -1000.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]);
         assert!(sampler.due(now, &second, SIZE));
-        let jobs = sampler.jobs(now, &second, SIZE, true, Vec::new, String::new);
+        let jobs = sampler.jobs(now, &second, SIZE, true, Vec::new);
         assert_eq!(jobs.len(), 1);
         assert_eq!(jobs[0].area, [100, 0, 200, 20]);
     }
@@ -710,7 +666,7 @@ mod tests {
         let now = Instant::now();
         let mut sampler = Sampler::default();
         sampler.set(&[request(7, [0.0, 0.0, 100.0, 20.0])], now);
-        let jobs = sampler.jobs(now, &Matrix3::IDENTITY, SIZE, false, Vec::new, String::new);
+        let jobs = sampler.jobs(now, &Matrix3::IDENTITY, SIZE, false, Vec::new);
         assert!(jobs.is_empty());
         let samples = sampler.take();
         assert_eq!(samples.len(), 1);

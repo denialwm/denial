@@ -3343,8 +3343,6 @@ impl SceneComposer {
                 size,
                 target.copyable,
                 layers,
-                // DIAGNOSTIC (pill): the frame a sample is taken on.
-                || format!("from={from} direct={region:?} area={area:?}"),
             )
         };
         // A redraw sample needs the frame to draw: a frame without damage

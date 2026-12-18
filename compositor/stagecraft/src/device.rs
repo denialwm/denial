@@ -4213,7 +4213,10 @@ mod gpu_timing {
     pub(super) const DRAWS_PLACED: u8 = 8;
     pub(super) const DRAWS_TEXTURE: u8 = 9;
     pub(super) const DRAWS_WINDOW: u8 = 10;
-    const NAMES: [&str; 11] = [
+    /// Backdrop samples: their redraws, reads and restoring redraws.
+    pub(super) const SAMPLES: u8 = 11;
+    const KINDS: usize = 12;
+    const NAMES: [&str; KINDS] = [
         "uploads",
         "merges",
         "clear",
@@ -4225,21 +4228,22 @@ mod gpu_timing {
         "draws_placed",
         "draws_texture",
         "draws_window",
+        "samples",
     ];
 
     struct Sums {
         frames: u64,
         total: f64,
-        parts: [f64; 11],
-        counts: [u64; 11],
+        parts: [f64; KINDS],
+        counts: [u64; KINDS],
         instances: u64,
     }
 
     static SUMS: Mutex<Sums> = Mutex::new(Sums {
         frames: 0,
         total: 0.0,
-        parts: [0.0; 11],
-        counts: [0; 11],
+        parts: [0.0; KINDS],
+        counts: [0; KINDS],
         instances: 0,
     });
 
@@ -4262,7 +4266,7 @@ mod gpu_timing {
         }
         if sums.frames == 1000 {
             let f = sums.frames as f64;
-            let parts: Vec<String> = (0..11)
+            let parts: Vec<String> = (0..KINDS)
                 .map(|kind| {
                     format!(
                         "{}={:.0}us/{:.1}",
@@ -4282,8 +4286,8 @@ mod gpu_timing {
             *sums = Sums {
                 frames: 0,
                 total: 0.0,
-                parts: [0.0; 11],
-                counts: [0; 11],
+                parts: [0.0; KINDS],
+                counts: [0; KINDS],
                 instances: 0,
             };
         }
@@ -5544,11 +5548,16 @@ impl Frame {
                 // drawn again over its area, read there, and the area drawn
                 // again as the frame shows it.
                 let mut sample_pipeline = vk::Pipeline::null();
+                // The samples' redraws and reads count as one part.
+                let timed = recorder.stamps.enabled;
+                recorder.stamps.enabled = false;
+                let mut sampled = false;
                 for job in samples {
                     let rect = target_to_vk_rect(job.area, (width, height));
                     if is_empty_rect(rect) {
                         continue;
                     }
+                    sampled = true;
                     if sample_pipeline == vk::Pipeline::null() {
                         sample_pipeline = gpu.sample_pipeline()?;
                     }
@@ -5624,6 +5633,10 @@ impl Frame {
                         true,
                         &mut self.scratch,
                     )?;
+                }
+                recorder.stamps.enabled = timed;
+                if sampled {
+                    recorder.stamps.stamp(Some(gpu_timing::SAMPLES));
                 }
                 #[cfg(test)]
                 {
