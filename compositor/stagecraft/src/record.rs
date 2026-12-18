@@ -1361,13 +1361,13 @@ impl Draw {
         glass: &Glass,
         target: (u32, u32),
     ) -> WindowGlassFlatPass {
-        let apply_color = u32::from(glass.mode == MODE_GLASS && glass.color_identity == 0);
+        let ([color_r, color_g, color_b], apply_color) = glass.flat_color_rows();
         WindowGlassFlatPass {
             limits: self.limits,
             frost_limits: glass.frost_limits,
-            color_r: glass.color_r,
-            color_g: glass.color_g,
-            color_b: glass.color_b,
+            color_r,
+            color_g,
+            color_b,
             frost: glass.frost,
             target_size: [target.0 as f32, target.1 as f32],
             surface_opacity: self.params[2],
@@ -2440,7 +2440,10 @@ pub(super) struct Glass {
     /// A blur turned off the target's axes: it covers `shape` in its own
     /// frame, not all of `quad`.
     shaped_blur: u32,
-    _pad: [u32; 2],
+    /// Premultiplied additive RGB bias applied with `frost_scale` when reusing
+    /// a cached frost across an animating uniform translucent scrim.
+    frost_bias_r: f32,
+    frost_bias_g: f32,
     /// Frozen glass: drawn over the material within its shape,
     /// premultiplied; zero otherwise.
     overlay: [f32; 4],
@@ -2448,10 +2451,10 @@ pub(super) struct Glass {
     material_opacity: f32,
     /// Non-zero when tint, saturation and brightness leave interior pixels unchanged.
     color_identity: u32,
-    /// Linear brightness multiplier applied to sampled frost RGB when reusing a
-    /// cached frost across an animating uniform black dim scrim (1.0 otherwise).
+    /// Linear RGB multiplier applied to sampled frost RGB when reusing a cached
+    /// frost across an animating uniform translucent scrim (1.0 otherwise).
     frost_scale: f32,
-    _pad_end: u32,
+    frost_bias_b: f32,
     /// Flat-interior half-extents: xy = half_size - max(bevel, 2),
     /// zw = half_size - max_clamped_radius.
     interior: [f32; 4],
@@ -2552,33 +2555,41 @@ impl Glass {
         }
     }
 
+    /// Flat-interior 3x4 color rows and `apply_color` flag with the frost
+    /// scrim affine `(frost_scale, frost_bias)` pre-composed on the input.
+    pub(super) fn flat_color_rows(&self) -> ([[f32; 4]; 3], u32) {
+        let is_glass = self.mode == MODE_GLASS;
+        let s = self.frost_scale;
+        let b = [self.frost_bias_r, self.frost_bias_g, self.frost_bias_b];
+        let has_affine = (s - 1.0).abs() > 1e-6
+            || b[0].abs() > 1e-6
+            || b[1].abs() > 1e-6
+            || b[2].abs() > 1e-6;
+        let mut rows = if is_glass {
+            [self.color_r, self.color_g, self.color_b]
+        } else {
+            [
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+            ]
+        };
+        if has_affine {
+            for row in &mut rows {
+                row[3] += row[0] * b[0] + row[1] * b[1] + row[2] * b[2];
+                row[0] *= s;
+                row[1] *= s;
+                row[2] *= s;
+            }
+        }
+        let apply_color = u32::from((is_glass && self.color_identity == 0) || has_affine);
+        (rows, apply_color)
+    }
+
     /// Push constants for `glass_flat.frag` (zero SSBO traffic in fragment).
     pub(super) fn flat_pass(&self) -> GlassFlatPass {
         let is_glass = self.mode == MODE_GLASS;
-        let s = self.frost_scale;
-        let scaled = (s - 1.0).abs() > 1e-6;
-        let mut color_r = if is_glass {
-            self.color_r
-        } else {
-            [1.0, 0.0, 0.0, 0.0]
-        };
-        let mut color_g = if is_glass {
-            self.color_g
-        } else {
-            [0.0, 1.0, 0.0, 0.0]
-        };
-        let mut color_b = if is_glass {
-            self.color_b
-        } else {
-            [0.0, 0.0, 1.0, 0.0]
-        };
-        if scaled {
-            for i in 0..3 {
-                color_r[i] *= s;
-                color_g[i] *= s;
-                color_b[i] *= s;
-            }
-        }
+        let ([color_r, color_g, color_b], apply_color) = self.flat_color_rows();
         GlassFlatPass {
             frost_limits: self.frost_limits,
             color_r,
@@ -2587,13 +2598,16 @@ impl Glass {
             overlay: if is_glass { self.overlay } else { [0.0; 4] },
             mat_op: self.material_opacity,
             op: self.opacity,
-            apply_color: u32::from((is_glass && self.color_identity == 0) || scaled),
+            apply_color,
             _pad: 0,
         }
     }
 
-    pub(super) fn set_frost_scale(&mut self, scale: f32) {
+    pub(super) fn set_frost_affine(&mut self, scale: f32, bias: [f32; 3]) {
         self.frost_scale = scale;
+        self.frost_bias_r = bias[0];
+        self.frost_bias_g = bias[1];
+        self.frost_bias_b = bias[2];
     }
 
     pub(super) fn has_overlay(&self) -> bool {

@@ -868,20 +868,6 @@ impl Staged {
         None
     }
 
-    fn frost_key(&self, material: &MaterialStep) -> FrostKey {
-        if material.window.is_none()
-            && let Some(gid) = self
-                .backdrop_groups
-                .get(material.record as usize)
-                .copied()
-                .flatten()
-        {
-            FrostKey::Group(gid)
-        } else {
-            FrostKey::Record(material.record)
-        }
-    }
-
     fn material_bounds(&self, material: &MaterialStep, size: (u32, u32)) -> [i32; 4] {
         let output = self.outputs[material.record as usize];
         match &material.window {
@@ -940,6 +926,18 @@ struct SharedFrost {
     fresh: bool,
     leader: u32,
     frost_scale: f32,
+    frost_bias: [f32; 3],
+}
+
+struct ReusableFrost {
+    above: bool,
+    leader: u32,
+    plan: FrostPlan,
+    frost: Arc<Frost>,
+    made: u64,
+    fresh: bool,
+    dim: DimTransform,
+    below_snapshot: Arc<[DrawnSnap]>,
 }
 
 struct GroupCandidate {
@@ -950,7 +948,7 @@ struct GroupCandidate {
     region: Option<[i32; 4]>,
     count: usize,
     real_count: usize,
-    compatible: bool,
+    members: Vec<u32>,
 }
 
 /// Reusable scratch vectors for `SceneComposer::stage_direct`.
@@ -1015,9 +1013,13 @@ struct SubmitScratch {
     pieces: Vec<[f32; 4]>,
     active_frosts: Vec<FrostKey>,
     dormant_ages: Vec<u32>,
-    group_candidates: HashMap<(bool, i64), GroupCandidate>,
-    shared_groups: HashMap<(bool, i64), (u32, FrostPlan)>,
-    shared_resolved: HashMap<(bool, i64), SharedFrost>,
+    group_candidates: HashMap<(bool, i64), Vec<GroupCandidate>>,
+    group_primary: HashMap<i64, (usize, usize, std::cmp::Reverse<u32>)>,
+    shared_groups: HashMap<u32, FrostPlan>,
+    group_members: HashMap<u32, u32>,
+    group_keys: HashMap<u32, FrostKey>,
+    shared_resolved: HashMap<u32, SharedFrost>,
+    resolved_reusable: Vec<ReusableFrost>,
     drawn: Vec<DrawnEntry>,
     below_scratch: Vec<usize>,
     snap_scratch: Vec<usize>,
@@ -1032,6 +1034,7 @@ impl SubmitScratch {
     /// Drops any GPU resource references so scratch retains only capacities.
     fn clear_handles(&mut self) {
         self.shared_resolved.clear();
+        self.resolved_reusable.clear();
         self.kept_steps.clear();
     }
 }
@@ -1624,18 +1627,74 @@ enum FrostKey {
     Group(i64),
 }
 
+/// Affine RGB transform `x -> scale * x + bias` applied by one or more peeled
+/// uniform translucent scrims over an opaque target (`from == 0`).
+#[derive(Clone, Copy, Debug)]
+struct DimTransform {
+    scale: f32,
+    bias: [f32; 3],
+}
+
+impl DimTransform {
+    const IDENTITY: Self = Self {
+        scale: 1.0,
+        bias: [0.0; 3],
+    };
+
+    fn approx_eq(self, other: Self) -> bool {
+        (self.scale - other.scale).abs() <= 1e-6
+            && (self.bias[0] - other.bias[0]).abs() <= 1e-6
+            && (self.bias[1] - other.bias[1]).abs() <= 1e-6
+            && (self.bias[2] - other.bias[2]).abs() <= 1e-6
+    }
+
+    /// Composes `self` (painted on top) over `inner` (painted below).
+    fn over(self, inner: Self) -> Self {
+        Self {
+            scale: self.scale * inner.scale,
+            bias: [
+                self.bias[0] + self.scale * inner.bias[0],
+                self.bias[1] + self.scale * inner.bias[1],
+                self.bias[2] + self.scale * inner.bias[2],
+            ],
+        }
+    }
+
+    /// Returns `(scale, bias)` converting frost pixels with `baked` applied
+    /// into frost pixels with `self` applied.
+    fn adjust_from(self, baked: Self) -> (f32, [f32; 3]) {
+        let s = self.scale / baked.scale;
+        (
+            s,
+            [
+                self.bias[0] - s * baked.bias[0],
+                self.bias[1] - s * baked.bias[1],
+                self.bias[2] - s * baked.bias[2],
+            ],
+        )
+    }
+}
+
+impl Default for DimTransform {
+    fn default() -> Self {
+        Self::IDENTITY
+    }
+}
+
 struct FrostMeta {
     below_snapshot: Arc<[DrawnSnap]>,
-    dim_scale: f32,
+    dim: DimTransform,
     glass_hash: u64,
+    cache_key: FrostKey,
 }
 
 impl Default for FrostMeta {
     fn default() -> Self {
         Self {
             below_snapshot: Arc::default(),
-            dim_scale: 1.0,
+            dim: DimTransform::IDENTITY,
             glass_hash: 0,
+            cache_key: FrostKey::Record(0),
         }
     }
 }
@@ -1645,7 +1704,7 @@ struct DrawnSnap {
     bounds: [i32; 4],
     fingerprint: u64,
     interior: Option<([i32; 4], u64, bool)>,
-    dim: Option<([i32; 4], f32)>,
+    dim: Option<([i32; 4], DimTransform)>,
 }
 
 struct CachedFrost {
@@ -1661,10 +1720,11 @@ struct CachedFrost {
     /// subregion superset reuse when unrelated entries animate outside the
     /// current material's read region.
     below_snapshot: Arc<[DrawnSnap]>,
-    /// Uniform black dim multiplier baked into `frost` when it was rendered
-    /// (in `[0.5, 1.0]`, 1.0 when no trailing dim scrim was peeled).
-    dim_scale: f32,
-    /// Hash of the material's `Glass` record (with `frost_scale = 1.0`) so
+    /// Uniform translucent scrim affine transform baked into `frost` when it
+    /// was rendered (`scale` in `[0.5, 1.0]`, identity when no trailing scrim
+    /// was peeled).
+    dim: DimTransform,
+    /// Hash of the material's `Glass` record (with identity frost affine) so
     /// dirty-region isolation knows when the material itself did not change.
     glass_hash: u64,
     /// The submission it was made for: what the materials above it read of
@@ -3495,11 +3555,17 @@ impl SceneComposer {
             if material.shared_with_leader.is_none()
                 && let Some(frost) = &material.frost
             {
-                let meta = staged
+                let (meta, key) = match staged
                     .frost_meta
                     .get_mut(material.record as usize)
                     .and_then(Option::take)
-                    .unwrap_or_default();
+                {
+                    Some(meta) => {
+                        let key = meta.cache_key;
+                        (meta, key)
+                    }
+                    None => (FrostMeta::default(), FrostKey::Record(material.record)),
+                };
                 let entry = CachedFrost {
                     frost: Arc::clone(frost),
                     plan: material.plan,
@@ -3507,13 +3573,12 @@ impl SceneComposer {
                     engine_token: staged.engine_tokens[material.record as usize],
                     below: material.below,
                     below_snapshot: meta.below_snapshot,
-                    dim_scale: meta.dim_scale,
+                    dim: meta.dim,
                     glass_hash: meta.glass_hash,
                     made: material.made,
                     stale: false,
                     idle_frames: 0,
                 };
-                let key = staged.frost_key(material);
                 scratch.active_frosts.push(key);
                 state.frosts.insert((staged.view_id, key), entry);
             }
@@ -3619,8 +3684,12 @@ impl SceneComposer {
         } = staged;
         let SubmitScratch {
             group_candidates,
+            group_primary,
             shared_groups,
+            group_members,
+            group_keys,
             shared_resolved,
+            resolved_reusable,
             drawn,
             below_scratch,
             snap_scratch,
@@ -3633,9 +3702,13 @@ impl SceneComposer {
             size,
             from,
             group_candidates,
+            group_primary,
             shared_groups,
+            group_members,
+            group_keys,
         );
         shared_resolved.clear();
+        resolved_reusable.clear();
         frost_meta.clear();
         frost_meta.resize_with(glasses.len(), || None);
         let axis_aligned = is_axis_aligned(output_from_scene);
@@ -3692,15 +3765,11 @@ impl SceneComposer {
                 }
                 continue;
             }
-            let group_key = (material.window.is_none())
-                .then(|| backdrop_groups.get(record).copied().flatten())
-                .flatten()
-                .map(|gid| (above, gid));
-            if let Some(key) = group_key
-                && let Some(shared) = shared_resolved.get(&key)
+            if let Some(&leader) = group_members.get(&material.record)
+                && let Some(shared) = shared_resolved.get(&leader)
             {
                 glasses[record].place_frost(&shared.plan, shared.frost.last_storage());
-                glasses[record].set_frost_scale(shared.frost_scale);
+                glasses[record].set_frost_affine(shared.frost_scale, shared.frost_bias);
                 material.plan = shared.plan;
                 material.frost = Some(Arc::clone(&shared.frost));
                 material.fresh = false;
@@ -3738,12 +3807,7 @@ impl SceneComposer {
                 }
                 continue;
             }
-            let is_group_leader = group_key.and_then(|key| {
-                shared_groups
-                    .get(&key)
-                    .filter(|&&(leader, _)| leader == material.record)
-                    .map(|&(_, plan)| (key, plan))
-            });
+            let is_group_leader = shared_groups.get(&material.record).copied();
             if glasses[record].is_anchor() && is_group_leader.is_none() {
                 // Anchor with no visible real siblings in this BackdropGroup:
                 // skip frost work completely.
@@ -3751,20 +3815,24 @@ impl SceneComposer {
                 material.fresh = false;
                 continue;
             }
-            if let Some((_, shared_plan)) = is_group_leader {
+            if let Some(shared_plan) = is_group_leader {
                 material.plan = shared_plan;
             }
+            let cache_key = group_keys
+                .get(&material.record)
+                .copied()
+                .unwrap_or(FrostKey::Record(material.record));
             let token = backdrop_tokens[record];
-            let peel_dim = from == 0 && material.window.is_none() && token.is_none();
+            let peel_dim = from == 0 && token.is_none();
             let below_for = |region: [i32; 4], scratch: &mut Vec<usize>| {
                 if all_tokenized {
                     let below_changed = drawn
                         .iter()
                         .any(|entry| entry.remade && record::pixels_overlap(entry.snap.bounds, region));
-                    return (0u64, false, below_changed, 1.0f32);
+                    return (0u64, false, below_changed, DimTransform::IDENTITY);
                 }
                 let (mut damaged, mut below_changed) = (false, false);
-                let (below, dim_scale) = hash_below_region(
+                let (below, dim) = hash_below_region(
                     &drawn,
                     |e| &e.snap,
                     region,
@@ -3777,11 +3845,13 @@ impl SceneComposer {
                         below_changed |= entry.remade;
                     },
                 );
-                (below, damaged, below_changed, dim_scale)
+                (below, damaged, below_changed, dim)
             };
-            let cached = group_key
-                .and_then(|(_, gid)| state.frosts.get(&(*view_id, FrostKey::Group(gid))))
-                .or_else(|| state.frosts.get(&(*view_id, FrostKey::Record(material.record))));
+            let cached = state.frosts.get(&(*view_id, cache_key)).or_else(|| {
+                matches!(cache_key, FrostKey::Group(_))
+                    .then(|| state.frosts.get(&(*view_id, FrostKey::Record(material.record))))
+                    .flatten()
+            });
             let is_unchanged = |cached: &CachedFrost, below: u64, damaged: bool| {
                 !cached.stale
                     && match token {
@@ -3797,7 +3867,7 @@ impl SceneComposer {
             // Invariant: whenever `saved_below` is `Some((r, ..))`, `below_scratch`
             // holds the exact `drawn` indices from `collect_below` for `r`.
             let superset_ok = material.window.is_none() || token.is_none();
-            let mut saved_below: Option<([i32; 4], u64, bool, bool, f32)> = None;
+            let mut saved_below: Option<([i32; 4], u64, bool, bool, DimTransform)> = None;
             let superset_hit = cached.and_then(|cached| {
                 let compatible = cached.plan == material.plan
                     || (superset_ok && cached.plan.covers(&material.plan));
@@ -3814,11 +3884,13 @@ impl SceneComposer {
                     c_dim,
                 ));
                 if !c_below_changed && is_unchanged(cached, c_below, c_damaged) {
+                    let (f_scale, f_bias) = c_dim.adjust_from(cached.dim);
                     return Some((
                         cached,
                         cached.below,
                         Arc::clone(&cached.below_snapshot),
-                        c_dim / cached.dim_scale,
+                        f_scale,
+                        f_bias,
                     ));
                 }
                 // Subregion-exact superset reuse: if unrelated animations or
@@ -3849,8 +3921,8 @@ impl SceneComposer {
                         |_, _| {},
                     );
                     if !sub_changed && !sub_damaged && sub_below == snap_hash {
-                        let baked = cached.dim_scale * snap_dim;
-                        if baked >= 0.5 {
+                        let baked = cached.dim.over(snap_dim);
+                        if baked.scale >= 0.5 {
                             let (stored_below, stored_snap) = if c_damaged {
                                 (
                                     c_below ^ 1,
@@ -3863,45 +3935,117 @@ impl SceneComposer {
                             } else {
                                 (cached.below, Arc::clone(&cached.below_snapshot))
                             };
-                            return Some((cached, stored_below, stored_snap, sub_dim / baked));
+                            let (f_scale, f_bias) = sub_dim.adjust_from(baked);
+                            return Some((cached, stored_below, stored_snap, f_scale, f_bias));
                         }
                     }
                 }
                 None
             });
-            let (frost, kept, below, snapshot, stored_dim_scale, frost_scale, dirty_why) =
-                if let Some((cached, c_below, c_snapshot, f_scale)) = superset_hit {
-                    remade_why[4] += 1;
-                    material.plan = cached.plan;
-                    (
-                        Arc::clone(&cached.frost),
-                        Some(cached.made),
-                        c_below,
-                        c_snapshot,
-                        cached.dim_scale,
-                        f_scale,
-                        4usize,
-                    )
-                } else {
-                    // When a material with downscaled blur misses only because its
-                    // region moved or grew over a static backdrop, expand the frost
-                    // once to the whole output so the rest of the slide/swipe reuses
-                    // it via the superset path above (subregion snapshots keep it
-                    // immune to unrelated outside animations). Also keep an already
-                    // full-output plan instead of shrinking back to a sliver and
-                    // ping-ponging on the very next frame.
-                    let mut expanded = false;
-                    let full_region = [0, 0, size.0 as i32, size.1 as i32];
-                    if superset_ok
-                        && material.plan.halvings >= 1
-                        && let Some(cached) = cached
-                        && !cached.stale
-                        && cached.plan.same_blur(&material.plan)
-                        && let Some(whole_plan) = material.plan.with_region(full_region, size)
-                        && whole_plan.covers(&material.plan)
+            // Same-frame cross-material frost reuse: if an earlier resolved
+            // frost in this frame covers `material.plan` with an identical
+            // backdrop over `material.plan.region` (for example non-overlapping
+            // translucent window cards over the same wallpaper and scrim),
+            // share that frost directly instead of blurring the same backdrop
+            // again.
+            let reusable_hit = if superset_hit.is_none()
+                && is_group_leader.is_none()
+                && superset_ok
+                && token.is_none()
+                && resolved_reusable
+                    .iter()
+                    .any(|prev| prev.above == above && prev.plan.covers(&material.plan))
+            {
+                let (sub_below, sub_damaged, sub_changed, sub_dim) =
+                    if let Some((r, b, d, bc, dim)) = saved_below
+                        && r == material.plan.region
                     {
-                        let keep_full = cached.plan.region == full_region
-                            || (!cached.plan.covers(&material.plan) && {
+                        (b, d, bc, dim)
+                    } else {
+                        let res = below_for(material.plan.region, below_scratch);
+                        saved_below = Some((material.plan.region, res.0, res.1, res.2, res.3));
+                        res
+                    };
+                if !sub_changed && !sub_damaged {
+                    resolved_reusable.iter().find_map(|prev| {
+                        if prev.above != above || !prev.plan.covers(&material.plan) {
+                            return None;
+                        }
+                        let (snap_hash, snap_dim) = hash_below_region(
+                            &prev.below_snapshot,
+                            |s| s,
+                            material.plan.region,
+                            peel_dim,
+                            snap_scratch,
+                            |_, _| {},
+                        );
+                        if sub_below != snap_hash {
+                            return None;
+                        }
+                        let baked = prev.dim.over(snap_dim);
+                        if baked.scale < 0.5 {
+                            return None;
+                        }
+                        let (f_scale, f_bias) = sub_dim.adjust_from(baked);
+                        Some((prev, f_scale, f_bias))
+                    })
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let (drawn_made, entry_remade, isolated_dirty) =
+                if let Some((prev, f_scale, f_bias)) = reusable_hit {
+                    remade_why[4] += 1;
+                    glasses[record].place_frost(&prev.plan, prev.frost.last_storage());
+                    glasses[record].set_frost_affine(f_scale, f_bias);
+                    material.plan = prev.plan;
+                    material.frost = Some(Arc::clone(&prev.frost));
+                    material.fresh = false;
+                    material.shared_with_leader = Some(prev.leader);
+                    material.below = 0;
+                    material.made = prev.made;
+                    (prev.made, prev.fresh, None)
+                } else {
+                    let (frost, kept, below, snapshot, stored_dim, frost_scale, frost_bias, dirty_why) =
+                        if let Some((cached, c_below, c_snapshot, f_scale, f_bias)) = superset_hit {
+                            remade_why[4] += 1;
+                            material.plan = cached.plan;
+                            (
+                                Arc::clone(&cached.frost),
+                                Some(cached.made),
+                                c_below,
+                                c_snapshot,
+                                cached.dim,
+                                f_scale,
+                                f_bias,
+                                4usize,
+                            )
+                        } else {
+                            // When a material with downscaled blur misses only because its
+                            // region moved or grew over a static backdrop, or because its
+                            // blur sigma stepped while already full-output over a static
+                            // backdrop at the same halving level, keep/expand to the whole
+                            // output once so subsequent frames (and non-overlapping
+                            // siblings) reuse it via the superset paths above. When the
+                            // backdrop below is actively changing, keep only the material's
+                            // own bounds instead of re-blurring the full output every frame.
+                            let mut expanded = false;
+                            let full_region = [0, 0, size.0 as i32, size.1 as i32];
+                            if superset_ok
+                                && material.plan.halvings >= 1
+                                && let Some(cached) = cached
+                                && !cached.stale
+                                && ((cached.plan.same_blur(&material.plan)
+                                    && !cached.plan.covers(&material.plan))
+                                    || (cached.plan.region == full_region
+                                        && cached.plan.halvings == material.plan.halvings
+                                        && !cached.plan.same_blur(&material.plan)))
+                                && let Some(whole_plan) =
+                                    material.plan.with_region(full_region, size)
+                                && whole_plan.covers(&material.plan)
+                            {
                                 let (old_below, old_damaged, old_below_changed, _) =
                                     if let Some((r, b, d, bc, dim)) = saved_below
                                         && r == cached.plan.region
@@ -3918,115 +4062,131 @@ impl SceneComposer {
                                         ));
                                         res
                                     };
-                                !old_below_changed && is_unchanged(cached, old_below, old_damaged)
-                            });
-                        if keep_full {
-                            material.plan = whole_plan;
-                            expanded = true;
-                        }
-                    }
-                    let (below, damaged, below_changed, cur_dim) =
-                        if let Some((r, b, d, bc, dim)) = saved_below
-                            && r == material.plan.region
-                        {
-                            (b, d, bc, dim)
-                        } else {
-                            below_for(material.plan.region, below_scratch)
+                                if !old_below_changed
+                                    && is_unchanged(cached, old_below, old_damaged)
+                                {
+                                    material.plan = whole_plan;
+                                    expanded = true;
+                                }
+                            }
+                            let (below, damaged, below_changed, cur_dim) =
+                                if let Some((r, b, d, bc, dim)) = saved_below
+                                    && r == material.plan.region
+                                {
+                                    (b, d, bc, dim)
+                                } else {
+                                    below_for(material.plan.region, below_scratch)
+                                };
+                            // Diagnostic: why a cached frost is made again.
+                            let why_idx = match cached {
+                                Some(_) if below_changed => 0,
+                                Some(cached) if expanded || cached.plan != material.plan => 1,
+                                Some(cached) if !is_unchanged(cached, below, damaged) => {
+                                    2 + usize::from(token.is_none())
+                                }
+                                Some(_) => 4,
+                                None => 5,
+                            };
+                            remade_why[why_idx] += 1;
+                            let frost = match cached {
+                                Some(cached) if cached.frost.fits(&material.plan) => {
+                                    Arc::clone(&cached.frost)
+                                }
+                                _ => {
+                                    *frosts_allocated += 1;
+                                    Arc::new(Frost::with_room(gpu, material.plan)?)
+                                }
+                            };
+                            let snap: Arc<[DrawnSnap]> = if superset_ok && token.is_none() {
+                                below_scratch.iter().map(|&idx| drawn[idx].snap).collect()
+                            } else {
+                                Arc::default()
+                            };
+                            (frost, None, below, snap, cur_dim, 1.0f32, [0.0; 3], why_idx)
                         };
-                    // Diagnostic: why a cached frost is made again.
-                    let why_idx = match cached {
-                        Some(_) if below_changed => 0,
-                        Some(cached) if expanded || cached.plan != material.plan => 1,
-                        Some(cached) if !is_unchanged(cached, below, damaged) => {
-                            2 + usize::from(token.is_none())
-                        }
-                        Some(_) => 4,
-                        None => 5,
-                    };
-                    remade_why[why_idx] += 1;
-                    let frost = match cached {
-                        Some(cached) if cached.frost.fits(&material.plan) => {
-                            Arc::clone(&cached.frost)
-                        }
-                        _ => {
-                            *frosts_allocated += 1;
-                            Arc::new(Frost::with_room(gpu, material.plan)?)
-                        }
-                    };
-                    let snap: Arc<[DrawnSnap]> = if superset_ok && token.is_none() {
-                        below_scratch.iter().map(|&idx| drawn[idx].snap).collect()
+                    glasses[record].place_frost(&material.plan, frost.last_storage());
+                    let fresh = kept.is_none();
+                    let cur_glass_hash = if fresh {
+                        let mut gh = record::FastHasher::new();
+                        glasses[record].hash_into(clips, edges, &mut gh);
+                        gh.finish()
                     } else {
-                        Arc::default()
+                        cached.map_or(0, |c| c.glass_hash)
                     };
-                    (frost, None, below, snap, cur_dim, 1.0f32, why_idx)
+                    glasses[record].set_frost_affine(frost_scale, frost_bias);
+                    let made = kept.unwrap_or(serial);
+                    // Dirty-region isolation: if a cached standalone frost rebuilt only
+                    // because a small subset of entries below it changed (and its own
+                    // geometry/plan/dim stayed identical), compute the expanded dirty
+                    // bounding box so higher frosts whose read region stays strictly
+                    // outside that box do not cascade-rebuild.
+                    let isolated_dirty = if fresh
+                        && dirty_why == 3
+                        && material.window.is_none()
+                        && !glasses[record].is_anchor()
+                        && let Some(prev) = cached
+                        && prev.plan == material.plan
+                        && prev.glass_hash == cur_glass_hash
+                        && prev.dim.approx_eq(stored_dim)
+                        && !prev.below_snapshot.is_empty()
+                        && !snapshot.is_empty()
+                    {
+                        isolated_dirty_box(
+                            &prev.below_snapshot,
+                            &snapshot,
+                            &material.plan,
+                            outputs[record],
+                        )
+                        .map(|dirty_box| (prev.made, dirty_box))
+                    } else {
+                        None
+                    };
+                    let drawn_made = isolated_dirty.map_or(made, |(prev_made, _)| prev_made);
+                    if superset_ok && token.is_none() && !snapshot.is_empty() {
+                        resolved_reusable.push(ReusableFrost {
+                            above,
+                            leader: material.record,
+                            plan: material.plan,
+                            frost: Arc::clone(&frost),
+                            made: drawn_made,
+                            fresh,
+                            dim: stored_dim,
+                            below_snapshot: Arc::clone(&snapshot),
+                        });
+                    }
+                    frost_meta[record] = Some(FrostMeta {
+                        below_snapshot: snapshot,
+                        dim: stored_dim,
+                        glass_hash: cur_glass_hash,
+                        cache_key,
+                    });
+                    if is_group_leader.is_some() {
+                        shared_resolved.insert(
+                            material.record,
+                            SharedFrost {
+                                frost: Arc::clone(&frost),
+                                plan: material.plan,
+                                made,
+                                fresh,
+                                leader: material.record,
+                                frost_scale,
+                                frost_bias,
+                            },
+                        );
+                    }
+                    material.frost = Some(frost);
+                    material.fresh = fresh;
+                    material.shared_with_leader = None;
+                    material.below = below;
+                    material.made = drawn_made;
+                    (drawn_made, fresh && isolated_dirty.is_none(), isolated_dirty)
                 };
-            glasses[record].place_frost(&material.plan, frost.last_storage());
-            let fresh = kept.is_none();
-            let cur_glass_hash = if fresh {
-                let mut gh = record::FastHasher::new();
-                glasses[record].hash_into(clips, edges, &mut gh);
-                gh.finish()
-            } else {
-                cached.map_or(0, |c| c.glass_hash)
-            };
-            glasses[record].set_frost_scale(frost_scale);
-            let made = kept.unwrap_or(serial);
-            // Dirty-region isolation: if a cached standalone frost rebuilt only
-            // because a small subset of entries below it changed (and its own
-            // geometry/plan/dim stayed identical), compute the expanded dirty
-            // bounding box so higher frosts whose read region stays strictly
-            // outside that box do not cascade-rebuild.
-            let isolated_dirty = if fresh
-                && dirty_why == 3
-                && material.window.is_none()
-                && !glasses[record].is_anchor()
-                && let Some(prev) = cached
-                && prev.plan == material.plan
-                && prev.glass_hash == cur_glass_hash
-                && (prev.dim_scale - stored_dim_scale).abs() <= 1e-6
-                && !prev.below_snapshot.is_empty()
-                && !snapshot.is_empty()
-            {
-                isolated_dirty_box(
-                    &prev.below_snapshot,
-                    &snapshot,
-                    &material.plan,
-                    outputs[record],
-                )
-                .map(|dirty_box| (prev.made, dirty_box))
-            } else {
-                None
-            };
-            frost_meta[record] = Some(FrostMeta {
-                below_snapshot: snapshot,
-                dim_scale: stored_dim_scale,
-                glass_hash: cur_glass_hash,
-            });
-            if let Some((key, _)) = is_group_leader {
-                shared_resolved.insert(
-                    key,
-                    SharedFrost {
-                        frost: Arc::clone(&frost),
-                        plan: material.plan,
-                        made,
-                        fresh,
-                        leader: material.record,
-                        frost_scale,
-                    },
-                );
-            }
-            material.frost = Some(frost);
-            material.fresh = fresh;
-            material.shared_with_leader = None;
-            material.below = below;
-            let drawn_made = isolated_dirty.map_or(made, |(prev_made, _)| prev_made);
-            material.made = drawn_made;
             if glasses[record].is_anchor() {
                 // Frost-only anchor draws no pixels to the target.
                 continue;
             }
             if all_tokenized {
-                if fresh {
+                if entry_remade {
                     let bounds = match &material.window {
                         Some(window) => record::pixels_union(
                             outputs[record],
@@ -4077,7 +4237,7 @@ impl SceneComposer {
                     dim: None,
                 },
                 tracked: false,
-                remade: fresh && isolated_dirty.is_none(),
+                remade: entry_remade,
             });
             if let Some((_, dirty_box)) = isolated_dirty {
                 drawn.push(DrawnEntry {
@@ -4093,6 +4253,7 @@ impl SceneComposer {
             }
         }
         shared_resolved.clear();
+        resolved_reusable.clear();
         Ok(())
     }
 
@@ -4202,15 +4363,16 @@ impl DrawnEntry {
 }
 
 /// Selects the slice indices that contribute to `region`, stopping below any
-/// opaque interior overwrite and optionally peeling trailing uniform black dim
-/// scrims (writing indices into `matching` and returning `dim_scale`).
+/// opaque interior overwrite and optionally peeling trailing uniform
+/// translucent scrims (writing indices into `matching` and returning the
+/// composed `DimTransform`).
 fn collect_below<T>(
     entries: &[T],
     snap_of: impl Fn(&T) -> &DrawnSnap,
     region: [i32; 4],
     peel_dim: bool,
     matching: &mut Vec<usize>,
-) -> f32 {
+) -> DimTransform {
     matching.clear();
     let start = entries
         .iter()
@@ -4224,25 +4386,25 @@ fn collect_below<T>(
         (start..entries.len())
             .filter(|&i| record::pixels_overlap(snap_of(&entries[i]).bounds, region)),
     );
-    let mut dim_scale = 1.0f32;
+    let mut dim = DimTransform::IDENTITY;
     if peel_dim {
         while let Some(&last) = matching.last() {
-            if let Some((d_rect, d_scale)) = snap_of(&entries[last]).dim
+            if let Some((d_rect, d_dim)) = snap_of(&entries[last]).dim
                 && record::pixels_contain(d_rect, region)
-                && dim_scale * d_scale >= 0.5
+                && dim.scale * d_dim.scale >= 0.5
             {
-                dim_scale *= d_scale;
+                dim = dim.over(d_dim);
                 matching.pop();
             } else {
                 break;
             }
         }
     }
-    dim_scale
+    dim
 }
 
 /// Hashes the entries contributing to `region`, invoking `on_entry(entry,
-/// used_interior)` for each matching entry. Returns `(hash, dim_scale)`.
+/// used_interior)` for each matching entry. Returns `(hash, dim)`.
 fn hash_below_region<T>(
     entries: &[T],
     snap_of: impl Fn(&T) -> &DrawnSnap,
@@ -4250,8 +4412,8 @@ fn hash_below_region<T>(
     peel_dim: bool,
     scratch: &mut Vec<usize>,
     mut on_entry: impl FnMut(&T, bool),
-) -> (u64, f32) {
-    let dim_scale = collect_below(entries, &snap_of, region, peel_dim, scratch);
+) -> (u64, DimTransform) {
+    let dim = collect_below(entries, &snap_of, region, peel_dim, scratch);
     let mut h = record::FastHasher::new();
     for &idx in scratch.iter() {
         let entry = &entries[idx];
@@ -4267,26 +4429,44 @@ fn hash_below_region<T>(
         };
         on_entry(entry, used_interior);
     }
-    (h.finish(), dim_scale)
+    (h.finish(), dim)
 }
 
-/// Pre-scans `steps` for `BackdropGroup` siblings with matching blur parameters
-/// on the same side of any direct-overlay cover (`from`), writing each
-/// eligible group's `(leader_record, shared_plan)` into `out`.
+/// Pre-scans `steps` for `BackdropGroup` siblings on the same side of any
+/// direct-overlay cover (`from`), sub-grouping members by matching blur
+/// parameters so a single differently-blurred sibling never breaks sharing for
+/// the rest of the group.
+///
+/// Writes:
+/// - `shared_groups`: `leader_record -> shared_plan` for buckets with >= 2
+///   members and at least one real (non-anchor) member.
+/// - `group_members`: `member_record -> leader_record` for every member in
+///   `shared_groups`.
+/// - `group_keys`: `owner_record -> FrostKey::Group(gid)` for the single
+///   primary bucket of each `gid` (largest real member count); secondary
+///   buckets and standalone outliers fall back to `FrostKey::Record(record)`
+///   so they never overwrite the primary group frost cache.
+#[allow(clippy::too_many_arguments)]
 fn plan_backdrop_groups(
     steps: &[Step],
     glasses: &[Glass],
     backdrop_groups: &[Option<i64>],
     size: (u32, u32),
     from: u32,
-    candidates: &mut HashMap<(bool, i64), GroupCandidate>,
-    out: &mut HashMap<(bool, i64), (u32, FrostPlan)>,
+    candidates: &mut HashMap<(bool, i64), Vec<GroupCandidate>>,
+    group_primary: &mut HashMap<i64, (usize, usize, std::cmp::Reverse<u32>)>,
+    shared_groups: &mut HashMap<u32, FrostPlan>,
+    group_members: &mut HashMap<u32, u32>,
+    group_keys: &mut HashMap<u32, FrostKey>,
 ) {
-    out.clear();
+    shared_groups.clear();
+    group_members.clear();
+    group_keys.clear();
     if !backdrop_groups.iter().any(Option::is_some) {
         return;
     }
     candidates.clear();
+    group_primary.clear();
     let mut scan_above = from == 0;
     for step in steps {
         match step {
@@ -4302,69 +4482,99 @@ fn plan_backdrop_groups(
                     continue;
                 };
                 let is_real = !glasses[material.record as usize].is_anchor();
-                let key = (scan_above, gid);
-                match candidates.get_mut(&key) {
-                    Some(entry) => {
-                        if material.plan.same_raw_blur(&entry.base_plan) {
-                            if is_real
-                                && (!entry.base_is_real
-                                    || material.plan.levels() > entry.base_plan.levels())
-                            {
-                                entry.base_plan = material.plan;
-                                entry.base_is_real = true;
-                            }
-                            if is_real {
-                                entry.region = Some(entry.region.map_or(
-                                    material.plan.region,
-                                    |prev| record::pixels_union(prev, material.plan.region),
-                                ));
-                                entry.real_count += 1;
-                            } else {
-                                entry.anchor_region = Some(entry.anchor_region.map_or(
-                                    material.plan.region,
-                                    |prev| record::pixels_union(prev, material.plan.region),
-                                ));
-                            }
-                            entry.count += 1;
-                        } else {
-                            entry.compatible = false;
-                        }
+                let buckets = candidates.entry((scan_above, gid)).or_default();
+                if let Some(entry) = buckets
+                    .iter_mut()
+                    .find(|entry| material.plan.same_raw_blur(&entry.base_plan))
+                {
+                    if is_real
+                        && (!entry.base_is_real
+                            || material.plan.levels() > entry.base_plan.levels())
+                    {
+                        entry.base_plan = material.plan;
+                        entry.base_is_real = true;
                     }
-                    None => {
-                        candidates.insert(
-                            key,
-                            GroupCandidate {
-                                leader: material.record,
-                                base_plan: material.plan,
-                                base_is_real: is_real,
-                                anchor_region: (!is_real).then_some(material.plan.region),
-                                region: is_real.then_some(material.plan.region),
-                                count: 1,
-                                real_count: usize::from(is_real),
-                                compatible: true,
-                            },
-                        );
+                    if is_real {
+                        entry.region = Some(entry.region.map_or(
+                            material.plan.region,
+                            |prev| record::pixels_union(prev, material.plan.region),
+                        ));
+                        entry.real_count += 1;
+                    } else {
+                        entry.anchor_region = Some(entry.anchor_region.map_or(
+                            material.plan.region,
+                            |prev| record::pixels_union(prev, material.plan.region),
+                        ));
                     }
+                    entry.count += 1;
+                    entry.members.push(material.record);
+                } else {
+                    buckets.push(GroupCandidate {
+                        leader: material.record,
+                        base_plan: material.plan,
+                        base_is_real: is_real,
+                        anchor_region: (!is_real).then_some(material.plan.region),
+                        region: is_real.then_some(material.plan.region),
+                        count: 1,
+                        real_count: usize::from(is_real),
+                        members: vec![material.record],
+                    });
                 }
             }
             Step::Material(_) | Step::Shapes { .. } | Step::TexQuads { .. } => {}
         }
     }
-    for (key, candidate) in candidates.drain() {
-        if !candidate.compatible || candidate.count < 2 || candidate.real_count == 0 {
-            continue;
+    for (&(_, gid), buckets) in candidates.iter() {
+        for candidate in buckets {
+            if candidate.real_count == 0 {
+                continue;
+            }
+            let score = (
+                candidate.real_count,
+                candidate.count,
+                std::cmp::Reverse(candidate.leader),
+            );
+            group_primary
+                .entry(gid)
+                .and_modify(|best| {
+                    if score > *best {
+                        *best = score;
+                    }
+                })
+                .or_insert(score);
         }
-        let Some(children) = candidate.region else {
-            continue;
-        };
-        // When a BackdropGroup has a fixed anchor (e.g. Quick Settings
-        // panel), keep its full viewport region stable instead of
-        // growing/shrinking as children slide in and out.
-        let region = candidate
-            .anchor_region
-            .map_or(children, |ar| record::pixels_union(ar, children));
-        if let Some(plan) = candidate.base_plan.with_region(region, size) {
-            out.insert(key, (candidate.leader, plan));
+    }
+    for ((_, gid), buckets) in candidates.drain() {
+        let primary_leader = group_primary
+            .get(&gid)
+            .map(|&(_, _, std::cmp::Reverse(leader))| leader);
+        for candidate in buckets {
+            if candidate.real_count == 0 {
+                continue;
+            }
+            let is_primary = primary_leader == Some(candidate.leader);
+            if candidate.count >= 2 {
+                let Some(children) = candidate.region else {
+                    continue;
+                };
+                // When a BackdropGroup has a fixed anchor (e.g. Quick Settings
+                // panel), keep its full viewport region stable instead of
+                // growing/shrinking as children slide in and out.
+                let region = candidate
+                    .anchor_region
+                    .map_or(children, |ar| record::pixels_union(ar, children));
+                if let Some(plan) = candidate.base_plan.with_region(region, size) {
+                    shared_groups.insert(candidate.leader, plan);
+                    for &member in &candidate.members {
+                        group_members.insert(member, candidate.leader);
+                    }
+                    if is_primary {
+                        group_keys.insert(candidate.leader, FrostKey::Group(gid));
+                    }
+                }
+            } else if is_primary {
+                group_keys.insert(candidate.leader, FrostKey::Group(gid));
+            }
         }
     }
 }
@@ -4505,21 +4715,35 @@ fn record_drawn_step(
                 } else {
                     None
                 };
-                // Unclipped axis-aligned pure-black translucent fill over an
-                // opaque main target scales target RGB linearly by `(1 - alpha)`
-                // inside its exact covered pixels.
+                // Unclipped axis-aligned uniform translucent fill over an
+                // opaque main target transforms target RGB affinely by
+                // `dst * (1 - alpha) + premul_rgb` inside its covered pixels.
+                // Because Gaussian blur is linear and normalized, peeling this
+                // scrim and applying the delta affine in the glass/window
+                // shader preserves bit-identical output across scrim fades.
                 let a = sh.effective_alpha().clamp(0.0, 1.0);
+                let op = sh.params0[3].clamp(0.0, 1.0);
+                let bias = [sh.color[0] * op, sh.color[1] * op, sh.color[2] * op];
                 let dim = if from == 0
                     && axis_aligned
                     && sh.is_flat_solid_rect()
-                    && sh.color[0] == 0.0
-                    && sh.color[1] == 0.0
-                    && sh.color[2] == 0.0
                     && a <= 0.5
+                    && bias[0] >= 0.0
+                    && bias[1] >= 0.0
+                    && bias[2] >= 0.0
+                    && bias[0] <= a + 1e-6
+                    && bias[1] <= a + 1e-6
+                    && bias[2] <= a + 1e-6
                     && let Some(inner_scene) = record::intersect(sh.rect, sh.quad)
                 {
                     let rect = scene_rect_inner_cover(output_from_scene, inner_scene, target);
-                    (!record::pixels_empty(rect)).then_some((rect, 1.0 - a))
+                    (!record::pixels_empty(rect)).then_some((
+                        rect,
+                        DimTransform {
+                            scale: 1.0 - a,
+                            bias,
+                        },
+                    ))
                 } else {
                     None
                 };
@@ -8490,6 +8714,158 @@ mod retained_scene_tests {
         assert!(retain_client_import(&view_serials, 1, 10));
         view_serials.insert(1, 10 + CLIENT_IMPORT_IDLE_SUBMITS);
         assert!(!retain_client_import(&view_serials, 1, 10));
+    }
+
+    #[test]
+    fn backdrop_group_subgroups_by_blur_without_breaking_siblings() {
+        let size = (1080u32, 2400u32);
+        let make_plan = |rect: [f32; 4], sigma: f32| {
+            let material = denial_flutter_engine::scene::Material {
+                bounds: Rect {
+                    left: rect[0],
+                    top: rect[1],
+                    right: rect[2],
+                    bottom: rect[3],
+                },
+                sigma: [sigma, sigma],
+                alpha_threshold: -1.0,
+                blend_mode: BLEND_SRC_OVER,
+                backdrop_token: None,
+                backdrop_group: Some(21),
+                content_clip: None,
+                glass: None,
+                frozen: None,
+            };
+            record::material(
+                &material,
+                &record::tests::plain_local(),
+                ClipSpan::default(),
+                &Matrix3::IDENTITY,
+                size,
+            )
+            .expect("valid material")
+            .expect("visible material")
+        };
+
+        // Records 0..3: three Quick Settings tiles at sigma 40.0.
+        // Record 3: one peeking notification card at sigma 36.2.
+        // Records 4..6: two secondary siblings at sigma 30.0.
+        let draws = [
+            make_plan([20.0, 100.0, 500.0, 300.0], 40.0),
+            make_plan([540.0, 100.0, 1040.0, 300.0], 40.0),
+            make_plan([20.0, 320.0, 500.0, 520.0], 40.0),
+            make_plan([980.0, 100.0, 1076.0, 852.0], 36.2),
+            make_plan([20.0, 600.0, 500.0, 800.0], 30.0),
+            make_plan([540.0, 600.0, 1040.0, 800.0], 30.0),
+        ];
+        let glasses: Vec<Glass> = draws.iter().map(|d| d.glass).collect();
+        let backdrop_groups = vec![Some(21); draws.len()];
+        let steps: Vec<Step> = draws
+            .iter()
+            .enumerate()
+            .map(|(i, d)| {
+                Step::Material(MaterialStep {
+                    record: i as u32,
+                    plan: d.plan,
+                    frost: None,
+                    fresh: false,
+                    below: 0,
+                    made: 0,
+                    window: None,
+                    frozen: None,
+                    shared_with_leader: None,
+                    visible: Vec::new(),
+                })
+            })
+            .collect();
+
+        let mut scratch = SubmitScratch::default();
+        plan_backdrop_groups(
+            &steps,
+            &glasses,
+            &backdrop_groups,
+            size,
+            0,
+            &mut scratch.group_candidates,
+            &mut scratch.group_primary,
+            &mut scratch.shared_groups,
+            &mut scratch.group_members,
+            &mut scratch.group_keys,
+        );
+
+        // Primary bucket (3 tiles at sigma 40.0) stays grouped under leader 0
+        // and owns FrostKey::Group(21).
+        assert!(scratch.shared_groups.contains_key(&0));
+        assert_eq!(scratch.group_members.get(&0), Some(&0));
+        assert_eq!(scratch.group_members.get(&1), Some(&0));
+        assert_eq!(scratch.group_members.get(&2), Some(&0));
+        assert_eq!(scratch.group_keys.get(&0), Some(&FrostKey::Group(21)));
+
+        // Single outlier (record 3 at sigma 36.2) stays standalone and does
+        // NOT claim FrostKey::Group(21).
+        assert!(!scratch.shared_groups.contains_key(&3));
+        assert!(!scratch.group_members.contains_key(&3));
+        assert!(!scratch.group_keys.contains_key(&3));
+
+        // Secondary bucket (records 4 and 5 at sigma 30.0) shares its own
+        // frost under leader 4 without claiming FrostKey::Group(21).
+        assert!(scratch.shared_groups.contains_key(&4));
+        assert_eq!(scratch.group_members.get(&4), Some(&4));
+        assert_eq!(scratch.group_members.get(&5), Some(&4));
+        assert!(!scratch.group_keys.contains_key(&4));
+    }
+
+    #[test]
+    fn dim_transform_recovers_colored_scrim_and_folds_into_window_glass_flat() {
+        // Overview scrim color (0xb2050608 at 0.5 opacity -> a = 0.34902).
+        let scrim_a = (0xb2 as f32 / 255.0) * 0.5;
+        let scrim_rgb = [5.0 / 255.0, 6.0 / 255.0, 8.0 / 255.0];
+        let baked = DimTransform {
+            scale: 1.0 - scrim_a,
+            bias: scrim_rgb.map(|c| c * scrim_a),
+        };
+        let target_a = scrim_a * 0.4;
+        let current = DimTransform {
+            scale: 1.0 - target_a,
+            bias: scrim_rgb.map(|c| c * target_a),
+        };
+
+        // Stacking a second scrim over `baked` matches sequential src-over.
+        let extra = DimTransform {
+            scale: 0.85,
+            bias: [0.03, 0.02, 0.04],
+        };
+        let composed = extra.over(baked);
+        let bg = [0.72f32, 0.41, 0.25];
+        for i in 0..3 {
+            let step1 = baked.scale * bg[i] + baked.bias[i];
+            let step2 = extra.scale * step1 + extra.bias[i];
+            let direct = composed.scale * bg[i] + composed.bias[i];
+            assert!((step2 - direct).abs() < 1e-6);
+        }
+
+        // Adjusting from `baked` to `current` reproduces `current(bg)`.
+        let (scale, bias) = current.adjust_from(baked);
+        for i in 0..3 {
+            let baked_px = baked.scale * bg[i] + baked.bias[i];
+            let adjusted = scale * baked_px + bias[i];
+            let expected = current.scale * bg[i] + current.bias[i];
+            assert!((adjusted - expected).abs() < 1e-5);
+        }
+
+        // Folding `(scale, bias)` into `flat_color_rows` (used by both
+        // `Glass::flat_pass` and `Draw::window_glass_flat_pass`) matches
+        // `applyGlassColor` for plain blur windows.
+        let mut glass = Glass::default();
+        glass.set_frost_affine(scale, bias);
+        let ([color_r, color_g, color_b], apply_color) = glass.flat_color_rows();
+        assert_eq!(apply_color, 1);
+        assert!((color_r[0] - scale).abs() < 1e-6);
+        assert!((color_r[3] - bias[0]).abs() < 1e-6);
+        assert!((color_g[1] - scale).abs() < 1e-6);
+        assert!((color_g[3] - bias[1]).abs() < 1e-6);
+        assert!((color_b[2] - scale).abs() < 1e-6);
+        assert!((color_b[3] - bias[2]).abs() < 1e-6);
     }
 }
 
