@@ -43,7 +43,7 @@ use crate::record::Draw;
 use crate::{Client, ExternalTextureSource, Staged};
 
 /// How long an arrangement holds before it goes direct.
-const SETTLE: Duration = Duration::from_millis(500);
+pub const SETTLE: Duration = Duration::from_millis(500);
 /// Overlay regions round out to this grid, so a handle that moves by a
 /// pixel keeps its arrangement.
 const OVERLAY_GRID: i32 = 32;
@@ -237,8 +237,14 @@ impl Cover {
     /// composer draws it opaque, the cover below included: a larger one
     /// saves little). With one, glass may lie above too, its frosts reading
     /// under half the output (they draw what lies there twice: once for the
-    /// frosts, once for the overlay).
-    pub fn direct(&self, output: (u32, u32), transparent: bool) -> Option<Direct> {
+    /// frosts, once for the overlay). When `allow_overlay` is false, anything
+    /// above the cover composes instead of claiming an overlay plane.
+    pub fn direct(
+        &self,
+        output: (u32, u32),
+        transparent: bool,
+        allow_overlay: bool,
+    ) -> Option<Direct> {
         let Self::Buffer {
             buffer,
             overlay,
@@ -251,6 +257,9 @@ impl Cover {
         else {
             return None;
         };
+        if !allow_overlay && (overlay.is_some() || *glass > 0) {
+            return None;
+        }
         let size = (buffer.dmabuf.width(), buffer.dmabuf.height());
         let whole = buffer.target == [0, 0, output.0 as i32, output.1 as i32];
         let half = |[l, t, r, b]: [i32; 4]| {
@@ -353,7 +362,7 @@ impl Observed {
     /// Same arrangement, whatever buffers it holds. Of what lies above,
     /// only whether anything does counts: the shell's draw count changes
     /// with every animation.
-    fn same(&self, other: &Self) -> bool {
+    fn same(&self, other: &Self, allow_overlay: bool) -> bool {
         let cover = match (&self.cover, &other.cover) {
             (Cover::Absent, Cover::Absent) => true,
             (Cover::Refused(a), Cover::Refused(b)) => a == b,
@@ -373,11 +382,22 @@ impl Observed {
                     ..
                 },
             ) => {
-                // Under glass the frame composes whatever lies above, so a
-                // moving overlay (the volume slider sliding in) is no change.
-                a.same_shape(b)
-                    && (*a_glass > 0, a_cursor) == (*b_glass > 0, b_cursor)
-                    && (*a_glass > 0 || a_overlay == b_overlay)
+                if allow_overlay {
+                    // When hardware overlay planes are allowed (including glass
+                    // on a transparent overlay), any change in the overlay
+                    // region must break stability so an animating overlay
+                    // composes instead of resizing a live hardware plane.
+                    a.same_shape(b)
+                        && (*a_glass > 0, a_cursor) == (*b_glass > 0, b_cursor)
+                        && a_overlay == b_overlay
+                } else {
+                    // Without hardware overlays, anything above the cover
+                    // composes, so a moving overlay only matters when it
+                    // appears or disappears.
+                    a.same_shape(b)
+                        && (a_overlay.is_some() || *a_glass > 0, a_cursor)
+                            == (b_overlay.is_some() || *b_glass > 0, b_cursor)
+                }
             }
             _ => false,
         };
@@ -433,6 +453,12 @@ struct View {
     since: Instant,
     /// The arrangement deniald's `TEST_ONLY` accepted, by serial.
     accepted: u64,
+    /// Bare cover shape (no overlay) that `TEST_ONLY` already accepted for this
+    /// view, allowing an active direct+overlay frame to drop its overlay
+    /// straight back to direct primary scanout without a composed bounce.
+    accepted_bare: Option<RefusedShape>,
+    /// True when the most recently published frame on this view went direct.
+    was_direct: bool,
     /// The key of the overlay the composer last drew for a direct frame,
     /// while nothing else was drawn or lost since.
     overlay: Option<u64>,
@@ -451,6 +477,17 @@ fn direct_mode() -> bool {
 pub fn accept(view_id: i64, serial: u64) {
     if let Some(view) = views().iter_mut().find(|view| view.view_id == view_id) {
         view.accepted = serial;
+        if view.serial == serial
+            && let Cover::Buffer {
+                buffer,
+                overlay: None,
+                glass: 0,
+                cursor: false,
+                ..
+            } = &view.observed.cover
+        {
+            view.accepted_bare = Some(refused_shape(buffer));
+        }
     }
 }
 
@@ -459,6 +496,8 @@ pub fn accept(view_id: i64, serial: u64) {
 pub fn forget(view_id: i64) {
     if let Some(view) = views().iter_mut().find(|view| view.view_id == view_id) {
         view.accepted = 0;
+        view.accepted_bare = None;
+        view.was_direct = false;
         view.overlay = None;
     }
 }
@@ -503,6 +542,9 @@ pub fn overlay_lost(view_id: i64) {
 
 /// Views whose output buffers each have a transparent overlay buffer.
 static TRANSPARENT: Mutex<Vec<i64>> = Mutex::new(Vec::new());
+/// Views whose outputs avoid hardware overlay planes (e.g. drivers where
+/// enabling or disabling an overlay stalls all CRTCs).
+static OVERLAY_DISABLED: Mutex<Vec<i64>> = Mutex::new(Vec::new());
 
 /// Whether `view_id`'s output buffers each have a transparent overlay
 /// buffer the composer can draw into.
@@ -517,6 +559,21 @@ pub fn transparent(view_id: i64, has: bool) {
 
 pub fn is_transparent(view_id: i64) -> bool {
     crate::lock(&TRANSPARENT).contains(&view_id)
+}
+
+/// Whether `view_id` may combine a primary direct-scanout buffer with a
+/// hardware overlay plane. Defaults to true when unset.
+pub fn allow_overlay(view_id: i64, allow: bool) {
+    let mut disabled = crate::lock(&OVERLAY_DISABLED);
+    disabled.retain(|&view| view != view_id);
+    if !allow {
+        disabled.push(view_id);
+    }
+    info!(view = view_id, overlay = allow, "planes: overlay planes");
+}
+
+pub fn is_overlay_allowed(view_id: i64) -> bool {
+    !crate::lock(&OVERLAY_DISABLED).contains(&view_id)
 }
 
 /// What a buffer shape refused on a plane is known by: its format, size and
@@ -540,10 +597,17 @@ fn refused_shape(buffer: &PlaneBuffer) -> RefusedShape {
 /// the session.
 pub fn refuse(buffer: &PlaneBuffer, why: &str) {
     let shape = refused_shape(buffer);
-    let mut refused = crate::lock(&REFUSED);
-    if !refused.contains(&shape) {
-        tracing::warn!(why, "planes: {buffer} composes for this session");
-        refused.push(shape);
+    {
+        let mut refused = crate::lock(&REFUSED);
+        if !refused.contains(&shape) {
+            tracing::warn!(why, "planes: {buffer} composes for this session");
+            refused.push(shape);
+        }
+    }
+    for view in views().iter_mut() {
+        if view.accepted_bare == Some(shape) {
+            view.accepted_bare = None;
+        }
     }
 }
 
@@ -570,6 +634,7 @@ fn views() -> std::sync::MutexGuard<'static, Vec<View>> {
 /// direct when its arrangement allows it, was accepted and held; it keeps
 /// the overlay on screen when that holds its overlay's `key`. The view keeps
 /// the arrangement without its guards: only the frame holds the buffer.
+#[allow(clippy::too_many_arguments)]
 fn publish(
     view_id: i64,
     observed: Observed,
@@ -577,17 +642,45 @@ fn publish(
     compute_key: impl FnOnce() -> Option<u64>,
     cover: u32,
     transparent: bool,
+    allow_overlay: bool,
     output: (u32, u32),
 ) -> Option<Direct> {
+    let refused = match &observed.cover {
+        Cover::Buffer { buffer, .. } => is_refused(buffer),
+        _ => false,
+    };
     let mut views = views();
     let now = Instant::now();
     let view = match views.iter_mut().position(|view| view.view_id == view_id) {
         Some(index) => {
             let view = &mut views[index];
-            if !view.observed.same(&observed) {
+            if !view.observed.same(&observed, allow_overlay) {
                 info!(view = view_id, "planes: {observed}");
+                let bare_direct_keep = view.was_direct
+                    && matches!(
+                        (&view.observed.cover, &observed.cover),
+                        (
+                            Cover::Buffer {
+                                buffer: prev,
+                                overlay: Some(_),
+                                ..
+                            },
+                            Cover::Buffer {
+                                buffer: next,
+                                overlay: None,
+                                glass: 0,
+                                cursor: false,
+                                ..
+                            },
+                        ) if prev.same_shape(next)
+                            && view.accepted_bare == Some(refused_shape(next))
+                    );
                 view.serial += 1;
-                view.since = now;
+                if bare_direct_keep {
+                    view.accepted = view.serial;
+                } else {
+                    view.since = now;
+                }
             }
             view.observed = observed.unheld();
             view
@@ -600,21 +693,25 @@ fn publish(
                 observed: observed.unheld(),
                 since: now,
                 accepted: 0,
+                accepted_bare: None,
+                was_direct: false,
                 overlay: None,
             });
             views.last_mut().expect("pushed")
         }
     };
-    let candidate = (direct_mode()
+    let direct = (!refused
+        && direct_mode()
         && view.accepted == view.serial
         && now.saturating_duration_since(view.since) >= SETTLE
         && BLOCKED.load(Ordering::Relaxed) == 0
         && !DISABLED.load(Ordering::Relaxed))
-    .then(|| observed.cover.direct(output, transparent))
+    .then(|| observed.cover.direct(output, transparent, allow_overlay))
     .flatten();
+    view.was_direct = direct.is_some();
     let last_overlay = view.overlay;
     drop(views);
-    let direct = candidate.filter(|direct| !is_refused(&direct.buffer))?;
+    let direct = direct?;
     let (key, held) = if direct.overlay.is_some() {
         match glass_drawn {
             None => (compute_key(), None),
@@ -639,12 +736,29 @@ fn publish(
     })
 }
 
+/// Current arrangement serial of `view_id`, or 0 when none was observed yet.
+pub fn serial(view_id: i64) -> u64 {
+    views()
+        .iter()
+        .find(|view| view.view_id == view_id)
+        .map_or(0, |view| view.serial)
+}
+
 /// `view_id`'s arrangement, when it changed since `seen` (0 at first).
 pub fn changed(view_id: i64, seen: u64) -> Option<(u64, Observed)> {
     views()
         .iter()
         .find(|view| view.view_id == view_id && view.serial != seen)
         .map(|view| (view.serial, view.observed.clone()))
+}
+
+/// `view_id`'s arrangement and when it became steady, when its serial moved
+/// past `seen`.
+pub fn changed_with_since(view_id: i64, seen: u64) -> Option<(u64, Instant, Observed)> {
+    views()
+        .iter()
+        .find(|view| view.view_id == view_id && view.serial != seen)
+        .map(|view| (view.serial, view.since, view.observed.clone()))
 }
 
 fn yuv(fourcc: Fourcc) -> bool {
@@ -1083,6 +1197,7 @@ impl Observer {
         let mut glass_drawn = None;
         let mut key_args = None;
         let transparent = is_transparent(staged.view_id);
+        let allow_overlay = is_overlay_allowed(staged.view_id);
         let cover_index = self.cover.as_ref().map_or(0, |&(index, _, _)| index);
         let cover = match self.cover {
             None => Cover::Absent,
@@ -1145,6 +1260,7 @@ impl Observer {
             || key_args.and_then(|(from, ov)| overlay_key(staged, from, ov)),
             cover_index,
             transparent,
+            allow_overlay,
             size,
         )
     }
@@ -1403,6 +1519,8 @@ mod tests {
             },
             since: Instant::now(),
             accepted: 7,
+            accepted_bare: None,
+            was_direct: true,
             overlay: Some(1),
         });
         forget(view_id);
@@ -1411,7 +1529,7 @@ mod tests {
             .iter()
             .find(|view| view.view_id == view_id)
             .expect("view kept");
-        assert_eq!((view.accepted, view.overlay), (0, None));
+        assert_eq!((view.accepted, view.overlay, view.was_direct), (0, None, false));
     }
 
     /// A client's buffer, held as a frame holds it, and what tells when the
@@ -1480,6 +1598,7 @@ mod tests {
                 || None,
                 0,
                 false,
+                true,
                 (size, size),
             );
             // The new frame takes the screen; the one it replaces lets go.
@@ -1502,8 +1621,96 @@ mod tests {
         let (_, observed) = changed(view_id, 0).expect("arrangement kept");
         let direct = observed
             .cover
-            .direct((size, size), false)
+            .direct((size, size), false, true)
             .expect("goes direct");
         assert!(direct.buffer.guard.is_none());
+    }
+
+    #[test]
+    fn resizing_a_glass_overlay_breaks_stability_when_overlays_are_allowed() {
+        let size = 256;
+        let (buffer, _) = held_buffer(size);
+        let with_glass = |overlay: [i32; 4]| Observed {
+            cover: Cover::Buffer {
+                held: true,
+                buffer: buffer.clone(),
+                above: 10,
+                overlay: Some(overlay),
+                glass: 1,
+                reads: overlay,
+                cursor: false,
+            },
+            videos: Vec::new(),
+        };
+        let tall = with_glass([128, 0, 256, 128]);
+        let shorter = with_glass([128, 0, 256, 64]);
+
+        // With overlay planes allowed (phones/msm), shrinking the glass overlay
+        // must break `same` so sliding animations compose instead of resizing a
+        // live hardware overlay plane.
+        assert!(!tall.same(&shorter, true));
+        // Without overlay planes (amdgpu), any overlay composes, so moving or
+        // resizing the overlay does not churn serials until it disappears.
+        assert!(tall.same(&shorter, false));
+        assert!(tall.cover.direct((size, size), true, false).is_none());
+        assert!(tall.cover.direct((size, size), true, true).is_some());
+    }
+
+    #[test]
+    fn dropping_an_overlay_from_direct_stays_direct_when_bare_cover_was_accepted() {
+        let view_id = 0x4449_5245_4354;
+        let size = 256;
+        let (buffer, _) = held_buffer(size);
+        let bare = covered_by(buffer.clone());
+        let with_overlay = Observed {
+            cover: Cover::Buffer {
+                held: true,
+                buffer: buffer.clone(),
+                above: 2,
+                overlay: Some([0, 0, 128, 32]),
+                glass: 0,
+                reads: [0; 4],
+                cursor: false,
+            },
+            videos: Vec::new(),
+        };
+
+        // First accept the bare cover and let it settle.
+        let _ = publish(view_id, bare.clone(), None, || None, 0, true, true, (size, size));
+        let bare_serial = serial(view_id);
+        accept(view_id, bare_serial);
+        // Move to direct+overlay, accept it, and mark it settled + direct.
+        let _ = publish(
+            view_id,
+            with_overlay.clone(),
+            None,
+            || None,
+            0,
+            true,
+            true,
+            (size, size),
+        );
+        let overlay_serial = serial(view_id);
+        accept(view_id, overlay_serial);
+        {
+            let mut list = views();
+            let view = list
+                .iter_mut()
+                .find(|v| v.view_id == view_id)
+                .expect("view exists");
+            view.since = Instant::now() - SETTLE - Duration::from_millis(50);
+            view.was_direct = true;
+        }
+        // Dropping the overlay returns to the already-accepted bare cover
+        // without resetting `since` or needing another `TEST_ONLY`.
+        let direct = publish(view_id, bare, None, || None, 0, true, true, (size, size));
+        if direct_mode() {
+            let direct = direct.expect("stays direct when overlay drops");
+            assert!(direct.overlay.is_none());
+        }
+        let list = views();
+        let view = list.iter().find(|v| v.view_id == view_id).expect("view exists");
+        assert_eq!(view.accepted, view.serial);
+        assert!(view.since.elapsed() >= SETTLE);
     }
 }

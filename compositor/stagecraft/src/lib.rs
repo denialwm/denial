@@ -249,7 +249,22 @@ struct Slice<I = Image> {
 
 struct ClientImport {
     image: Arc<Image>,
-    last_serial: u64,
+    /// View that last sampled this import, and its composed submission serial.
+    view_id: i64,
+    last_view_serial: u64,
+}
+
+fn retain_client_import(
+    view_serials: &HashMap<i64, u64>,
+    view_id: i64,
+    last_view_serial: u64,
+) -> bool {
+    view_serials
+        .get(&view_id)
+        .copied()
+        .unwrap_or(0)
+        .saturating_sub(last_view_serial)
+        < CLIENT_IMPORT_IDLE_SUBMITS
 }
 
 /// A texture's SHM pixels, copied into an image of its own. Retired like
@@ -1059,6 +1074,9 @@ struct State {
     merged: HashMap<i64, (Arc<Image>, Option<Vec<MergeKey>>)>,
     frames: Vec<Frame>,
     serial: u64,
+    /// Composed submission serial per view, so activity on another output does
+    /// not evict a direct-scanout output's live client imports.
+    view_serials: HashMap<i64, u64>,
     completed: u64,
     ticket: u64,
     /// The view `ticket` was begun for.
@@ -1817,8 +1835,10 @@ impl SceneComposer {
         );
         state.reap_retired = scratch;
         let serial = state.serial;
+        let view_serials = &state.view_serials;
         state.clients.retain(|weak, import| {
-            !weak.is_gone() && serial.saturating_sub(import.last_serial) < CLIENT_IMPORT_IDLE_SUBMITS
+            !weak.is_gone()
+                && retain_client_import(view_serials, import.view_id, import.last_view_serial)
         });
         state.uploads.retain(|_, import| {
             serial.saturating_sub(import.last_serial) < CLIENT_IMPORT_IDLE_SUBMITS
@@ -2644,6 +2664,7 @@ impl SceneComposer {
             let retained = state_ref.retained.get(&view_id).expect("checked retained");
             retained.populate_staged(&mut staged);
             let serial = state_ref.serial;
+            let view_serial = state_ref.view_serials.get(&view_id).copied().unwrap_or(0);
             replay_scratch.client_images.reserve(resolved.len());
             replay_scratch.updates.reserve(resolved.len());
             for (entry, client) in resolved.into_iter().zip(&retained.clients) {
@@ -2665,7 +2686,8 @@ impl SceneComposer {
                                         weak,
                                         ClientImport {
                                             image: Arc::clone(&image),
-                                            last_serial: serial,
+                                            view_id,
+                                            last_view_serial: view_serial,
                                         },
                                     );
                                     Ok(image)
@@ -3384,6 +3406,11 @@ impl SceneComposer {
             state.backdrop.recorded(state.frames[index].sampling_ids());
         }
         state.serial = serial;
+        let view_serial = {
+            let entry = state.view_serials.entry(view_id).or_default();
+            *entry = entry.wrapping_add(1);
+            *entry
+        };
         // Commit any 3D look images uploaded in this submission only after
         // submission succeeded so a declined/skipped frame never caches an
         // uninitialized image.
@@ -3442,7 +3469,8 @@ impl SceneComposer {
             match &client.source {
                 crate::ExternalTextureSource::Dmabuf { dmabuf, .. } => {
                     if let Some(import) = state.clients.get_mut(&dmabuf.weak()) {
-                        import.last_serial = serial;
+                        import.view_id = view_id;
+                        import.last_view_serial = view_serial;
                     }
                 }
                 crate::ExternalTextureSource::Shm(_) => {
@@ -4083,6 +4111,7 @@ impl SceneComposer {
         state.frames.clear();
         state.slices.clear();
         state.clients.clear();
+        state.view_serials.clear();
         state.uploads.clear();
         state.merged.clear();
         state.frosts.clear();
@@ -5136,12 +5165,13 @@ impl SceneComposer {
     fn client_image(
         &self,
         state: &mut State,
+        view_id: i64,
         uploads: &mut Vec<Upload>,
         sampled: &SampledClient,
         resolve: &mut dyn Resolve,
         converts: bool,
     ) -> Result<Resolved, Decline> {
-        match self.client_image_any(state, uploads, sampled, resolve)? {
+        match self.client_image_any(state, view_id, uploads, sampled, resolve)? {
             Resolved::Read(image) if image.ycbcr.is_some() && !converts => {
                 Self::copied(resolve, sampled)
             }
@@ -5152,6 +5182,7 @@ impl SceneComposer {
     fn client_image_any(
         &self,
         state: &mut State,
+        view_id: i64,
         uploads: &mut Vec<Upload>,
         sampled: &SampledClient,
         resolve: &mut dyn Resolve,
@@ -5184,11 +5215,13 @@ impl SceneComposer {
                 return Self::copied(resolve, sampled);
             }
         };
+        let last_view_serial = state.view_serials.get(&view_id).copied().unwrap_or(0);
         state.clients.insert(
             weak,
             ClientImport {
                 image: Arc::clone(&image),
-                last_serial: state.serial,
+                view_id,
+                last_view_serial,
             },
         );
         Ok(Resolved::Read(image))
@@ -5284,7 +5317,14 @@ impl SceneComposer {
                 look,
             } => {
                 resolved_once(staged, &sampled)?;
-                match self.client_image(state, &mut staged.uploads, &sampled, resolve, true)? {
+                match self.client_image(
+                    state,
+                    staged.view_id,
+                    &mut staged.uploads,
+                    &sampled,
+                    resolve,
+                    true,
+                )? {
                     Resolved::Read(image) => {
                         staged.clients.push(sampled);
                         Ok(whole(image, placement, look, grade))
@@ -5343,8 +5383,14 @@ impl SceneComposer {
         resolve: &mut dyn Resolve,
     ) -> Result<(Arc<Image>, bool), Decline> {
         resolved_once(staged, &sampled)?;
-        let (image, copied) =
-            match self.client_image(state, &mut staged.uploads, &sampled, resolve, false)? {
+        let (image, copied) = match self.client_image(
+            state,
+            staged.view_id,
+            &mut staged.uploads,
+            &sampled,
+            resolve,
+            false,
+        )? {
                 Resolved::Read(image) => (image, false),
                 Resolved::Copied(image) => (image, true),
                 // GLES cannot read it either and leaves the window to its surfaces.
@@ -8426,6 +8472,24 @@ mod retained_scene_tests {
         assert!(scratch.updates.is_empty());
         assert!(scratch.client_images.capacity() >= images_cap);
         assert!(scratch.updates.capacity() >= updates_cap);
+    }
+
+    #[test]
+    fn client_import_retention_tracks_submits_per_view() {
+        let mut view_serials = HashMap::new();
+        view_serials.insert(1, 10);
+        // Many composed frames on another output must not evict view 1's imports
+        // while view 1 is in direct scanout.
+        view_serials.insert(2, 10 + CLIENT_IMPORT_IDLE_SUBMITS * 10);
+        assert!(retain_client_import(&view_serials, 1, 10));
+        assert!(retain_client_import(&view_serials, 1, 1));
+
+        // Once view 1 itself advances by CLIENT_IMPORT_IDLE_SUBMITS composed
+        // frames without touching the buffer, the import is evicted.
+        view_serials.insert(1, 10 + CLIENT_IMPORT_IDLE_SUBMITS - 1);
+        assert!(retain_client_import(&view_serials, 1, 10));
+        view_serials.insert(1, 10 + CLIENT_IMPORT_IDLE_SUBMITS);
+        assert!(!retain_client_import(&view_serials, 1, 10));
     }
 }
 

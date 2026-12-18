@@ -55,6 +55,86 @@ impl Shape {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DirectKey {
+    format: Format,
+    size: (u32, u32),
+    source: [u32; 4],
+    target: [i32; 4],
+    ycbcr: Option<Ycbcr>,
+    transparent: bool,
+    overlay: Option<[i32; 4]>,
+    output_size: (u32, u32),
+}
+
+impl DirectKey {
+    fn of(direct: &Direct, output_size: (u32, u32)) -> Self {
+        Self::from_parts(
+            direct.buffer.dmabuf.format(),
+            (direct.buffer.dmabuf.width(), direct.buffer.dmabuf.height()),
+            direct.buffer.source,
+            direct.buffer.target,
+            direct.buffer.ycbcr,
+            direct.transparent,
+            direct.overlay,
+            output_size,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn from_parts(
+        format: Format,
+        size: (u32, u32),
+        source: [f32; 4],
+        target: [i32; 4],
+        ycbcr: Option<Ycbcr>,
+        transparent: bool,
+        overlay: Option<[i32; 4]>,
+        output_size: (u32, u32),
+    ) -> Self {
+        Self {
+            format,
+            size,
+            source: source.map(f32::to_bits),
+            target,
+            ycbcr,
+            transparent,
+            overlay,
+            output_size,
+        }
+    }
+
+    fn matches_primary(
+        &self,
+        format: Format,
+        size: (u32, u32),
+        source: [f32; 4],
+        target: [i32; 4],
+        ycbcr: Option<Ycbcr>,
+    ) -> bool {
+        self.format == format
+            && self.size == size
+            && self.source == source.map(f32::to_bits)
+            && self.target == target
+            && self.ycbcr == ycbcr
+    }
+
+    fn matches_buffer(&self, buffer: &PlaneBuffer) -> bool {
+        self.matches_primary(
+            buffer.dmabuf.format(),
+            (buffer.dmabuf.width(), buffer.dmabuf.height()),
+            buffer.source,
+            buffer.target,
+            buffer.ycbcr,
+        )
+    }
+}
+
+fn defer_until(now: Instant, since: Instant) -> Option<Instant> {
+    let ready_at = since + plane_candidates::SETTLE;
+    (now < ready_at).then_some(ready_at)
+}
+
 /// A plane's `COLOR_ENCODING` and `COLOR_RANGE`, and their values for
 /// BT.601, BT.709 and BT.2020, and for limited and full range.
 #[derive(Clone, Copy)]
@@ -77,6 +157,13 @@ pub(super) struct PlaneProbe {
     /// The last arrangement serial tried.
     seen: u64,
     tried: Vec<Shape>,
+    /// Direct arrangements `TEST_ONLY` already accepted for this output,
+    /// oldest first (LRU promoted on hit), so returning to a known shape
+    /// skips `TEST_ONLY`.
+    accepted_direct: Vec<DirectKey>,
+    /// Uncached direct arrangement waiting for `SETTLE` before running
+    /// `TEST_ONLY` or lazily allocating overlay buffers.
+    deferred: Option<(u64, Instant)>,
     /// Client buffers' framebuffers, imported once each, oldest first.
     framebuffers: Vec<(WeakDmabuf, Arc<ScanoutFramebuffer>)>,
     /// Imports them (`framebuffer_from_client_dmabuf`), made on first use.
@@ -100,6 +187,38 @@ impl PlaneProbe {
     /// The next check tries the view's arrangement again.
     pub(super) fn probe_again(&mut self) {
         self.seen = 0;
+        self.deferred = None;
+        self.accepted_direct.clear();
+    }
+
+    /// Drops cached `TEST_ONLY` acceptances for `buffer`'s primary shape after
+    /// a real direct flip or framebuffer import failed.
+    pub(super) fn forget_accepted(&mut self, buffer: &PlaneBuffer) {
+        self.accepted_direct
+            .retain(|entry| !entry.matches_buffer(buffer));
+    }
+
+    fn is_accepted_direct(&mut self, key: &DirectKey) -> bool {
+        if let Some(pos) = self.accepted_direct.iter().position(|entry| entry == key) {
+            let entry = self.accepted_direct.remove(pos);
+            self.accepted_direct.push(entry);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn remember_accepted_direct(&mut self, key: DirectKey) {
+        if let Some(pos) = self.accepted_direct.iter().position(|entry| entry == &key) {
+            self.accepted_direct.remove(pos);
+        } else if self.accepted_direct.len() == TRIED {
+            self.accepted_direct.remove(0);
+        }
+        self.accepted_direct.push(key);
+    }
+
+    fn forget_accepted_key(&mut self, key: &DirectKey) {
+        self.accepted_direct.retain(|entry| entry != key);
     }
 
     pub(super) fn is_disabled(&self) -> bool {
@@ -225,28 +344,78 @@ impl PlaneProbe {
         if mode == Planes::Off {
             return;
         }
+        if mode == Planes::On {
+            if self.disabled {
+                return;
+            }
+            let now = Instant::now();
+            if let Some((deferred_serial, ready_at)) = self.deferred
+                && now < ready_at
+                && plane_candidates::serial(view.get()) == deferred_serial
+            {
+                return;
+            }
+            let Some((serial, since, observed)) =
+                plane_candidates::changed_with_since(view.get(), self.seen)
+            else {
+                self.deferred = None;
+                return;
+            };
+            self.deferred = None;
+            let allow_overlay = plane_candidates::is_overlay_allowed(view.get());
+            let mut transparent = plane_candidates::is_transparent(view.get());
+            let mut shown = shown;
+            if let Some(direct) = observed.cover.direct(size, transparent, allow_overlay) {
+                let key = DirectKey::of(&direct, size);
+                let overlay_ready = direct.overlay.is_none() || scanout.overlay.get().is_some();
+                if shown.is_some() && overlay_ready && self.is_accepted_direct(&key) {
+                    self.seen = serial;
+                    self.accept_cached_direct(scanout, view, serial, &direct, &key);
+                    return;
+                }
+            }
+            let needs_transparent = allow_overlay
+                && !transparent
+                && observed
+                    .cover
+                    .direct(size, true, true)
+                    .is_some_and(|direct| direct.overlay.is_some());
+            let could_direct = needs_transparent
+                || observed
+                    .cover
+                    .direct(size, transparent, allow_overlay)
+                    .is_some();
+            if !could_direct {
+                self.seen = serial;
+                return;
+            }
+            if let Some(ready_at) = defer_until(now, since) {
+                self.deferred = Some((serial, ready_at));
+                return;
+            }
+            self.seen = serial;
+            if needs_transparent && let Some(overlay_fb) = ensure_transparent() {
+                transparent = true;
+                shown = Some(overlay_fb);
+            }
+            if let (Some(direct), Some(shown)) = (
+                observed.cover.direct(size, transparent, allow_overlay),
+                shown,
+            ) {
+                let key = DirectKey::of(&direct, size);
+                let overlay_ready = direct.overlay.is_none() || scanout.overlay.get().is_some();
+                if overlay_ready && self.is_accepted_direct(&key) {
+                    self.accept_cached_direct(scanout, view, serial, &direct, &key);
+                } else {
+                    self.try_direct(scanout, view, serial, &direct, size, shown);
+                }
+            }
+            return;
+        }
         let Some((serial, observed)) = plane_candidates::changed(view.get(), self.seen) else {
             return;
         };
         self.seen = serial;
-        if mode == Planes::On {
-            let mut transparent = plane_candidates::is_transparent(view.get());
-            let mut shown = shown;
-            if !transparent
-                && observed
-                    .cover
-                    .direct(size, true)
-                    .is_some_and(|direct| direct.overlay.is_some())
-                && let Some(overlay_fb) = ensure_transparent()
-            {
-                transparent = true;
-                shown = Some(overlay_fb);
-            }
-            if let (Some(direct), Some(shown)) = (observed.cover.direct(size, transparent), shown) {
-                self.try_direct(scanout, view, serial, &direct, size, shown);
-            }
-            return;
-        }
         let planes = scanout.surface.planes();
         if let Cover::Buffer { buffer, .. } = &observed.cover {
             let primary = planes
@@ -279,6 +448,34 @@ impl PlaneProbe {
         }
     }
 
+    /// Accepts a direct arrangement whose shape already passed `TEST_ONLY`,
+    /// after verifying its buffer can still be imported and coloured locally.
+    fn accept_cached_direct(
+        &mut self,
+        scanout: &Scanout,
+        view: RenderViewId,
+        serial: u64,
+        direct: &Direct,
+        key: &DirectKey,
+    ) {
+        if let Err(error) = self
+            .primary_colour(scanout, &direct.buffer)
+            .and_then(|_| self.framebuffer(scanout, &direct.buffer.dmabuf))
+        {
+            self.forget_accepted_key(key);
+            plane_candidates::refuse(&direct.buffer, &error);
+            return;
+        }
+        self.refusals = 0;
+        plane_candidates::accept(view.get(), serial);
+        debug!(
+            output = scanout.output.name,
+            overlay = ?direct.overlay,
+            "planes: cached TEST_ONLY accepts direct {}",
+            direct.buffer
+        );
+    }
+
     /// Tries `direct` as it would be committed; on success Stagecraft may
     /// draw this arrangement direct.
     fn try_direct(
@@ -305,6 +502,7 @@ impl PlaneProbe {
         match &result {
             Ok(plane) => {
                 self.refusals = 0;
+                self.remember_accepted_direct(DirectKey::of(direct, size));
                 plane_candidates::accept(view.get(), serial);
                 info!(
                     output = scanout.output.name,
@@ -693,4 +891,122 @@ fn properties(fd: &DrmDeviceFd, plane: plane::Handle) -> String {
         }
     }
     names.join(" ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use smithay::backend::allocator::{Fourcc, Modifier};
+
+    fn key(
+        code: Fourcc,
+        size: (u32, u32),
+        transparent: bool,
+        overlay: Option<[i32; 4]>,
+        ycbcr: Option<Ycbcr>,
+    ) -> DirectKey {
+        DirectKey::from_parts(
+            Format {
+                code,
+                modifier: Modifier::Linear,
+            },
+            size,
+            [0.0, 0.0, size.0 as f32, size.1 as f32],
+            [0, 0, size.0 as i32, size.1 as i32],
+            ycbcr,
+            transparent,
+            overlay,
+            size,
+        )
+    }
+
+    #[test]
+    fn accepted_direct_cache_promotes_hits_and_evicts_oldest() {
+        let mut probe = PlaneProbe::default();
+        let hot = key(Fourcc::Xrgb8888, (2560, 1440), false, None, None);
+        probe.remember_accepted_direct(hot);
+        for i in 1..TRIED {
+            probe.remember_accepted_direct(key(
+                Fourcc::Xrgb8888,
+                (1000 + i as u32, 1440),
+                false,
+                None,
+                None,
+            ));
+        }
+        // Touch the first key so it moves to the most-recently-used end.
+        assert!(probe.is_accepted_direct(&hot));
+        let evicted = key(Fourcc::Xrgb8888, (1001, 1440), false, None, None);
+        let newest = key(Fourcc::Xrgb8888, (3840, 2160), false, None, None);
+        probe.remember_accepted_direct(newest);
+        assert!(probe.is_accepted_direct(&hot));
+        assert!(probe.is_accepted_direct(&newest));
+        assert!(!probe.is_accepted_direct(&evicted));
+    }
+
+    #[test]
+    fn direct_key_distinguishes_overlay_transparency_and_ycbcr() {
+        let bare = key(Fourcc::Xrgb8888, (2560, 1440), false, None, None);
+        let opaque_overlay = key(
+            Fourcc::Xrgb8888,
+            (2560, 1440),
+            false,
+            Some([0, 0, 512, 128]),
+            None,
+        );
+        let transparent_overlay = key(
+            Fourcc::Xrgb8888,
+            (2560, 1440),
+            true,
+            Some([0, 0, 512, 128]),
+            None,
+        );
+        let yuv = key(
+            Fourcc::Nv12,
+            (2560, 1440),
+            false,
+            None,
+            Some(Ycbcr {
+                encoding: Encoding::Bt709,
+                full_range: false,
+            }),
+        );
+        assert_ne!(bare, opaque_overlay);
+        assert_ne!(opaque_overlay, transparent_overlay);
+        assert_ne!(bare, yuv);
+        assert!(opaque_overlay.matches_primary(
+            Format {
+                code: Fourcc::Xrgb8888,
+                modifier: Modifier::Linear,
+            },
+            (2560, 1440),
+            [0.0, 0.0, 2560.0, 1440.0],
+            [0, 0, 2560, 1440],
+            None,
+        ));
+    }
+
+    #[test]
+    fn defer_until_waits_for_settle_before_probing() {
+        let since = Instant::now();
+        let before = since + plane_candidates::SETTLE - Duration::from_millis(1);
+        let exact = since + plane_candidates::SETTLE;
+        let after = exact + Duration::from_millis(10);
+        assert_eq!(defer_until(before, since), Some(exact));
+        assert_eq!(defer_until(exact, since), None);
+        assert_eq!(defer_until(after, since), None);
+    }
+
+    #[test]
+    fn probe_again_clears_seen_deferred_and_cached_acceptances() {
+        let mut probe = PlaneProbe::default();
+        let bare = key(Fourcc::Xrgb8888, (2560, 1440), false, None, None);
+        probe.seen = 7;
+        probe.deferred = Some((8, Instant::now() + plane_candidates::SETTLE));
+        probe.remember_accepted_direct(bare);
+        probe.probe_again();
+        assert_eq!(probe.seen, 0);
+        assert!(probe.deferred.is_none());
+        assert!(!probe.is_accepted_direct(&bare));
+    }
 }

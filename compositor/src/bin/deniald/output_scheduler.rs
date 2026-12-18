@@ -17,7 +17,7 @@ use super::flutter_runtime::{
 };
 use super::frame_scheduler::{CaptureCursorDemand, FrameCursor, FrameTick, OutputFrameRequest};
 use super::kms_render::output_plane_state;
-use super::kms_state::{OutputSwapchains, Scanout, ScanoutAllocator};
+use super::kms_state::{OutputSwapchains, Scanout, ScanoutAllocator, is_amdgpu};
 use super::{
     DPMS_WAKE_TOPOLOGY_GRACE, PresentedOutput, RuntimeState, cpu_scheduling, render_audit_enabled,
 };
@@ -2022,6 +2022,14 @@ impl OutputScheduler {
                 let pool = swapchains
                     .for_output(scanout.output.id)
                     .ok_or("output scheduler has no native framebuffer pool")?;
+                // Enabling or disabling a hardware overlay plane on amdgpu
+                // forces a global modeset lock and full DC update across all
+                // CRTCs, stalling animations. Keep amdgpu outputs single-plane
+                // (bare primary direct scanout or composed frames).
+                plane_candidates::allow_overlay(
+                    pool.render_view_id.get(),
+                    !is_amdgpu(scanout.surface.device_fd()),
+                );
                 Ok(OutputPipeline {
                     cursor: HardwareCursor::discover(scanout),
                     planes: PlaneProbe::new(scanout),
@@ -2752,6 +2760,7 @@ impl OutputScheduler {
                     let direct = if let Some(hold) = &scheduled.frame.direct {
                         warn!(%failure, "planes: the display refused a direct frame");
                         p.direct_bypass = None;
+                        p.planes.forget_accepted(&hold.direct.buffer);
                         denial_stagecraft::plane_candidates::refuse(
                             &hold.direct.buffer,
                             "a direct flip was refused",
@@ -2911,6 +2920,7 @@ impl OutputScheduler {
                             .position(|pool| pool.output_id == pipeline.output_id)
                             .ok_or("output pipeline lost its render-fence pool")?;
                         if probed {
+                            pipeline.planes.forget_accepted(&hold.direct.buffer);
                             plane_candidates::refuse(
                                 &hold.direct.buffer,
                                 "a direct frame could not be shown",
@@ -3971,6 +3981,10 @@ impl OutputScheduler {
         if pool.current != framebuffer_index {
             return Err("DPMS wake pool disagrees with scheduler scanout".into());
         }
+        plane_candidates::allow_overlay(
+            pool.render_view_id.get(),
+            !is_amdgpu(output.surface.device_fd()),
+        );
         self.pipelines.push(OutputPipeline {
             cursor: HardwareCursor::discover(output),
             planes: PlaneProbe::new(output),

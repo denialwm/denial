@@ -1,6 +1,7 @@
 use super::{
-    AtlasFormat, SCANOUT_FOURCCS, ScanoutIdentity, ScanoutIdentityError,
-    compatible_scanout_formats, framebuffer_from_property_value, validate_scanout_identities,
+    AtlasFormat, SCANOUT_FOURCCS, ScanoutIdentity, ScanoutIdentityError, SceneTarget,
+    compatible_scanout_formats, framebuffer_from_property_value, ordered_scanout_formats,
+    prefer_eight_bit_scanout, validate_scanout_identities,
 };
 use smithay::backend::allocator::{Format, Fourcc, Modifier, format::FormatSet};
 
@@ -129,4 +130,36 @@ fn render_ahead_is_off_unless_turned_on() {
     assert!(!render_ahead_enabled(Ok("0")));
     assert!(render_ahead_enabled(Ok("1")));
     assert!(!render_ahead_enabled(Ok("yes")));
+}
+
+#[test]
+fn amdgpu_sdr_direct_scanout_prefers_xr24_without_gpu_color_copy() {
+    assert!(prefer_eight_bit_scanout(true, true, false, SceneTarget::None));
+    assert!(!prefer_eight_bit_scanout(false, true, false, SceneTarget::None));
+    assert!(!prefer_eight_bit_scanout(true, false, false, SceneTarget::None));
+    assert!(!prefer_eight_bit_scanout(true, true, true, SceneTarget::None));
+    assert!(!prefer_eight_bit_scanout(true, true, false, SceneTarget::IfDirect));
+    assert!(!prefer_eight_bit_scanout(true, true, false, SceneTarget::Required));
+}
+
+#[test]
+fn ordered_scanout_formats_promotes_xr24_only_when_requested() {
+    let available = vec![
+        AtlasFormat {
+            code: Fourcc::Xrgb2101010,
+            modifiers: vec![Modifier::Linear],
+        },
+        AtlasFormat {
+            code: Fourcc::Xrgb8888,
+            modifiers: vec![Modifier::Linear],
+        },
+    ];
+    assert_eq!(ordered_scanout_formats(&available, false), available);
+    assert_eq!(
+        ordered_scanout_formats(&available, true)
+            .into_iter()
+            .map(|format| format.code)
+            .collect::<Vec<_>>(),
+        vec![Fourcc::Xrgb8888, Fourcc::Xrgb2101010]
+    );
 }

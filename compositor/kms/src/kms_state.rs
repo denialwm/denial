@@ -56,6 +56,53 @@ fn render_ahead_enabled(value: Result<&str, &std::env::VarError>) -> bool {
     }
 }
 
+/// Whether `fd` belongs to the named DRM kernel driver (for example `"amdgpu"`).
+pub fn drm_driver_is(fd: &DrmDeviceFd, name: &str) -> bool {
+    smithay::reexports::drm::Device::get_driver(fd)
+        .is_ok_and(|driver| driver.name().to_str() == Some(name))
+}
+
+/// Whether `fd` is driven by `amdgpu`.
+pub fn is_amdgpu(fd: &DrmDeviceFd) -> bool {
+    drm_driver_is(fd, "amdgpu")
+}
+
+/// Whether an output should prefer 8-bit `XR24` over 10-bit `XR30` scanout
+/// buffers. On `amdgpu` with direct scanout enabled, switching the primary
+/// plane format between `XR30` (compositor) and `XR24` (most SDR fullscreen
+/// clients) triggers `should_reset_plane()`, taking the global modeset lock
+/// across all CRTCs and running `UPDATE_TYPE_FULL`. On SDR outputs without a
+/// GPU color copy (`SceneTarget::None`), `XR24` matches SDR direct-scanout
+/// clients so transitions stay on `UPDATE_TYPE_FAST`.
+fn prefer_eight_bit_scanout(
+    is_amdgpu: bool,
+    planes_on: bool,
+    hdr: bool,
+    scene_target: SceneTarget,
+) -> bool {
+    is_amdgpu && planes_on && !hdr && scene_target == SceneTarget::None
+}
+
+fn ordered_scanout_formats(formats: &[AtlasFormat], prefer_eight_bit: bool) -> Vec<AtlasFormat> {
+    if !prefer_eight_bit {
+        return formats.to_vec();
+    }
+    let mut ordered = Vec::with_capacity(formats.len());
+    ordered.extend(
+        formats
+            .iter()
+            .filter(|format| format.code == Fourcc::Xrgb8888)
+            .cloned(),
+    );
+    ordered.extend(
+        formats
+            .iter()
+            .filter(|format| format.code != Fourcc::Xrgb8888)
+            .cloned(),
+    );
+    ordered
+}
+
 /// Atlas formats in preference order. XR30 keeps 10 bits per channel from
 /// composition to scanout, the headroom color transforms need; XR24 serves
 /// planes or renderers without it. Both store 32 bits per pixel.
@@ -1447,6 +1494,10 @@ impl OutputSwapchains {
                 .as_ref()
                 .is_some_and(denial_color::plane_color::PlaneColor::shows);
 
+            let is_amdgpu = is_amdgpu(scanout.surface.device_fd());
+            let planes_on =
+                denial_core::environment::planes() == denial_core::environment::Planes::On;
+
             // Take the first format whose whole pool allocates, imports and
             // registers: a driver may advertise XR30 and still refuse it. HDR
             // scenes are half float; a display that cannot have one shows SDR.
@@ -1464,7 +1515,11 @@ impl OutputSwapchains {
                     SceneTarget::None
                 };
                 let scene_code = hdr.map(|_| Fourcc::Abgr16161616f);
-                for (index, format) in formats.iter().enumerate() {
+                let ordered = ordered_scanout_formats(
+                    formats,
+                    prefer_eight_bit_scanout(is_amdgpu, planes_on, hdr.is_some(), scene_target),
+                );
+                for (index, format) in ordered.iter().enumerate() {
                     match allocate_scanout_pool(
                         allocator,
                         plan.target_size,
@@ -1491,7 +1546,7 @@ impl OutputSwapchains {
                             );
                             return Ok((pool, color, scene_target));
                         }
-                        Err(error) if index + 1 < formats.len() => {
+                        Err(error) if index + 1 < ordered.len() => {
                             warn!(output = %scanout.output.name, format = ?format.code, %error, "output pool format failed; trying the next");
                         }
                         Err(error) => return Err(error),
@@ -1574,7 +1629,8 @@ impl OutputSwapchains {
             // direct+overlay candidate so outputs that never use direct+overlay
             // save tens of MiB of DMA-BUF memory.
             let mut overlay_plan = None;
-            if denial_core::environment::planes() == denial_core::environment::Planes::On
+            if planes_on
+                && !is_amdgpu
                 && buffers.iter().all(|buffer| buffer.scene_transfer.is_none())
             {
                 // An overlay plane shows them: an output without one that
