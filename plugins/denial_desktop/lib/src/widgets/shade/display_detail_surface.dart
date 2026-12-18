@@ -187,18 +187,21 @@ class _DisplayControls extends ConsumerWidget {
           ),
         ),
         SizedBox(height: grid.gutter),
+        // Each bar is one column of the grid wide, as the shade's own are.
         Expanded(
-          child: Padding(
-            padding: EdgeInsets.symmetric(horizontal: grid.gutter),
-            child: Row(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                for (final (index, bar) in bars.indexed) ...[
-                  if (index > 0) SizedBox(width: grid.gutter * 2),
-                  Expanded(child: bar),
-                ],
-              ],
-            ),
+          child: Row(
+            mainAxisAlignment: MainAxisAlignment.center,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              for (final bar in bars)
+                SizedBox(
+                  width: grid.pitch,
+                  child: Padding(
+                    padding: EdgeInsets.symmetric(horizontal: grid.gutter / 2),
+                    child: bar,
+                  ),
+                ),
+            ],
           ),
         ),
         if (lightSensor) ...[
