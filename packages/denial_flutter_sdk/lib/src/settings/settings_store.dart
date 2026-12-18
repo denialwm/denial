@@ -61,6 +61,11 @@ class NativeSettingsStore
   final SettingsDocumentTransport _transport;
   Future<void> _writeQueue = Future<void>.value();
   final SettingsDocumentProjection _document = SettingsDocumentProjection();
+  bool _declared = false;
+
+  /// The shell's own defaults, declared with every write.
+  static final Map<String, Object?> _shellDefaults = const ShellSettings()
+      .toJson();
 
   @override
   Stream<DenialSettingsDocument> get settingsDocumentUpdates =>
@@ -79,15 +84,25 @@ class NativeSettingsStore
     return write;
   }
 
-  Future<void> _write(ShellSettings settings) async {
+  /// Declares the shell's defaults once, after the first document and before
+  /// any preference is saved: a default this shell changed then applies at
+  /// once to everyone who never set it. Changes nothing when deniald has
+  /// them.
+  void _declareDefaults() {
+    if (_declared) return;
+    _declared = true;
+    _writeQueue = _writeQueue.then((_) => _write(null)).catchError((_) {});
+  }
+
+  Future<void> _write(ShellSettings? settings) async {
     if (_document.revision <= 0) {
       await _readDocument();
     }
-    final projection = settings.toJson();
+    final projection = settings?.toJson() ?? const <String, Object?>{};
     try {
       final response = await _transport.write(
         expectedRevision: _document.revision,
-        document: _document.encode(projection),
+        document: _document.encode(projection, shellDefaults: _shellDefaults),
       );
       _rememberDocument(response);
     } on StateError {
@@ -97,7 +112,7 @@ class NativeSettingsStore
       await _readDocument();
       final response = await _transport.write(
         expectedRevision: _document.revision,
-        document: _document.encode(projection),
+        document: _document.encode(projection, shellDefaults: _shellDefaults),
       );
       _rememberDocument(response);
     }
@@ -109,6 +124,7 @@ class NativeSettingsStore
 
   DenialSettingsDocument _rememberDocument(DenialSettingsDocument document) {
     _document.remember(revision: document.revision, document: document.json);
+    _declareDefaults();
     return document;
   }
 

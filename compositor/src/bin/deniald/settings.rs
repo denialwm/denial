@@ -31,7 +31,7 @@ use super::atomic_file::{self, AtomicFileError};
 use super::window_layout::{
     DEFAULT_SCROLLING_COLUMN_FRACTION, MIN_SCROLLING_COLUMN_FRACTION, WindowLayoutKind,
 };
-use system_defaults::SystemDefaults;
+use system_defaults::{DefaultLayers, SystemDefaults};
 
 pub(super) const SETTINGS_SCHEMA_VERSION: u64 = 30;
 pub(super) const MIN_WORKSPACE_COUNT: u8 = 2;
@@ -259,38 +259,90 @@ fn apply_environment_overrides(
 }
 
 pub(super) fn load_application_environment() -> Result<ApplicationEnvironment, SettingsError> {
-    Ok(read_effective_document()?
-        .map(|parsed| parsed.application_environment)
-        .unwrap_or_default())
+    Ok(read_effective_document()?.application_environment)
 }
 
 pub(super) fn load_cursor_size() -> Result<u32, SettingsError> {
-    match read_effective_document()? {
-        Some(parsed) => parse_cursor_size(&parsed.document),
-        None => Ok(DEFAULT_CURSOR_SIZE),
-    }
+    parse_cursor_size(&read_effective_document()?.document)
 }
 
-/// The user's settings over the system defaults, read without a manager;
-/// none when neither file exists.
-fn read_effective_document() -> Result<Option<ParsedSettingsDocument>, SettingsError> {
-    let user = read_settings_file(&settings_path()?)?;
-    let defaults = match system_defaults::read(&system_defaults::candidates())? {
-        Some((path, bytes)) => SystemDefaults::parse(&path, bytes).ok(),
-        None => None,
-    };
-    match (user, defaults) {
-        (None, None) => Ok(None),
-        (Some(bytes), None) => parse_document(&bytes).map(Some),
-        (user, Some(defaults)) => {
-            let user = user
-                .as_deref()
-                .map(parse_object)
-                .transpose()?
-                .unwrap_or_default();
-            parse_document_map(defaults.under(&user)).map(Some)
-        }
+/// The effective document without a manager: the running session's copy, or
+/// the user's file over the defaults a session would start with.
+fn read_effective_document() -> Result<ParsedSettingsDocument, SettingsError> {
+    if let Some(path) = runtime_settings_path()
+        && let Some(bytes) = read_settings_file(&path)?
+        && let Ok(parsed) = parse_document(&bytes)
+    {
+        return Ok(parsed);
     }
+    let layers = starting_layers(
+        &system_defaults::candidates(),
+        shell_defaults_path().as_deref(),
+    );
+    let user = match read_settings_file(&settings_path()?)? {
+        Some(bytes) => user_layer(&bytes)?,
+        None => Map::new(),
+    };
+    parse_document_map(layers.under(&user))
+}
+
+/// Where the session publishes its effective document for other programs:
+/// the user's file over every default, rewritten with each change.
+fn runtime_settings_path() -> Option<PathBuf> {
+    let runtime = PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR")?);
+    runtime
+        .is_absolute()
+        .then(|| runtime.join("denial/settings.json"))
+}
+
+/// Where the shell's declared defaults are kept, so that the next session
+/// has them before the shell starts.
+fn shell_defaults_path() -> Option<PathBuf> {
+    atomic_file::xdg_dir("XDG_STATE_HOME", ".local/state")
+        .map(|state| state.join("denial/shell-settings-defaults.json"))
+}
+
+/// Denial's own complete document for this session's profile.
+fn native_layer() -> Map<String, Value> {
+    let (mut document, _, _) = default_document(denial_core::environment::mobile_shell_profile());
+    // A missing lock means locked upright.
+    document.insert(
+        "rotationLock".to_owned(),
+        serde_json::json!({"enabled": true, "orientation": 0}),
+    );
+    document
+}
+
+/// The defaults a session starts with: the shell's from the last session,
+/// Denial's own, and the system's. A layer that cannot be read is left out.
+fn starting_layers(defaults_candidates: &[PathBuf], shell_path: Option<&Path>) -> DefaultLayers {
+    let system = match system_defaults::read(defaults_candidates) {
+        Ok(Some((path, bytes))) => match SystemDefaults::parse(&path, bytes) {
+            Ok(defaults) => Some(defaults),
+            Err(error) => {
+                warn!(%error, path = %path.display(), "ignoring invalid system settings defaults");
+                None
+            }
+        },
+        Ok(None) => None,
+        Err(error) => {
+            warn!(%error, "could not read the system settings defaults");
+            None
+        }
+    };
+    let shell = shell_path.and_then(|path| {
+        let bytes = read_settings_file(path).ok()??;
+        system_defaults::shell_layer(serde_json::from_slice(&bytes).ok()?).ok()
+    });
+    DefaultLayers::new(shell, native_layer(), system)
+}
+
+/// The user's file as a layer: older spellings of a key become the current
+/// one first, so that a default never hides the user's value.
+fn user_layer(bytes: &[u8]) -> Result<Map<String, Value>, SettingsError> {
+    let mut user = parse_object(bytes)?;
+    migrate_idle_timeouts(&mut user);
+    Ok(user)
 }
 
 fn validate_environment_name(name: &str) -> Result<(), SettingsError> {
@@ -843,6 +895,8 @@ struct PendingSettingsWrite {
 struct SettingsPersistState {
     pending_write: Option<PendingSettingsWrite>,
     pending_theme: Option<super::application_theming::Theme>,
+    /// The effective document to publish at the runtime path.
+    pending_effective: Option<Map<String, Value>>,
     debounce_until: Option<Instant>,
     in_flight: bool,
     closing: bool,
@@ -863,6 +917,7 @@ struct SettingsPersistWorker {
 impl SettingsPersistWorker {
     fn start(
         path: PathBuf,
+        runtime_path: Option<PathBuf>,
         initial_disk_bytes: Option<Vec<u8>>,
         debounce: Duration,
         theme_syncer: Option<super::application_theming::ThemeSyncer>,
@@ -872,6 +927,7 @@ impl SettingsPersistWorker {
             Mutex::new(SettingsPersistState {
                 pending_write: None,
                 pending_theme: initial_theme,
+                pending_effective: None,
                 debounce_until: None,
                 in_flight: false,
                 closing: false,
@@ -886,7 +942,12 @@ impl SettingsPersistWorker {
             .name("denial-settings-io".into())
             .spawn(move || {
                 crate::cpu_scheduling::normalize_current_worker("settings-io");
-                run_settings_persist_worker(path, theme_syncer, &worker_shared);
+                run_settings_persist_worker(
+                    path,
+                    runtime_path.as_deref(),
+                    theme_syncer,
+                    &worker_shared,
+                );
             })?;
         Ok(Self {
             shared,
@@ -900,6 +961,7 @@ impl SettingsPersistWorker {
         bytes: Vec<u8>,
         expected_disk_bytes: Option<Vec<u8>>,
         theme: Option<super::application_theming::Theme>,
+        effective: Map<String, Value>,
     ) {
         let (state, changed) = &*self.shared;
         {
@@ -921,6 +983,7 @@ impl SettingsPersistWorker {
             if let Some(theme) = theme {
                 guard.pending_theme = Some(theme);
             }
+            guard.pending_effective = Some(effective);
             guard.debounce_until = Instant::now().checked_add(self.debounce);
         }
         changed.notify_all();
@@ -968,13 +1031,16 @@ impl Drop for SettingsPersistWorker {
 
 fn run_settings_persist_worker(
     path: PathBuf,
+    runtime_path: Option<&Path>,
     theme_syncer: Option<super::application_theming::ThemeSyncer>,
     shared: &(Mutex<SettingsPersistState>, Condvar),
 ) {
     let (state, changed) = shared;
     let mut guard = state.lock().unwrap_or_else(PoisonError::into_inner);
     loop {
-        let has_work = guard.pending_write.is_some() || guard.pending_theme.is_some();
+        let has_work = guard.pending_write.is_some()
+            || guard.pending_theme.is_some()
+            || guard.pending_effective.is_some();
         if !has_work {
             if guard.closing {
                 return;
@@ -996,6 +1062,7 @@ fn run_settings_persist_worker(
         }
         let pending_write = guard.pending_write.take();
         let pending_theme = guard.pending_theme.take();
+        let pending_effective = guard.pending_effective.take();
         let known_disk = guard.last_disk_bytes.clone();
         guard.debounce_until = None;
         if pending_write.is_some() {
@@ -1023,6 +1090,9 @@ fn run_settings_persist_worker(
                 }
             }
         }
+        if let (Some(runtime_path), Some(effective)) = (runtime_path, pending_effective) {
+            publish_effective(runtime_path, &effective);
+        }
         if let (Some(syncer), Some(theme)) = (&theme_syncer, pending_theme) {
             syncer.apply(theme);
         }
@@ -1037,6 +1107,18 @@ fn run_settings_persist_worker(
             }
         }
         changed.notify_all();
+    }
+}
+
+/// Writes the effective document where other programs read it. They read
+/// the session's settings there in one piece, without layering the defaults
+/// themselves.
+fn publish_effective(runtime_path: &Path, document: &Map<String, Value>) {
+    let result = render_document(document).and_then(|bytes| {
+        atomic_file::atomic_replace_file(runtime_path, &bytes, true).map_err(SettingsError::from)
+    });
+    if let Err(error) = result {
+        warn!(%error, path = %runtime_path.display(), "could not publish the effective Denial settings");
     }
 }
 
@@ -1077,21 +1159,40 @@ pub(super) struct SettingsManager {
     /// editor changing the file while the session is live, even if it forgets
     /// to update the human-visible revision field.
     persisted_bytes: Option<Vec<u8>>,
-    /// Where system defaults are looked for, and the ones in use. `document`
-    /// is them with the user's file over them; the file holds only changes.
+    /// Where system defaults are looked for, and every layer of defaults in
+    /// use. `document` is them with the user's file over them; the file
+    /// holds only changes.
     defaults_candidates: Vec<PathBuf>,
-    defaults: Option<SystemDefaults>,
+    layers: DefaultLayers,
+    /// Where the effective document is published for other programs, and
+    /// where the shell's declared defaults are kept for the next session.
+    runtime_path: Option<PathBuf>,
+    shell_defaults_path: Option<PathBuf>,
+}
+
+/// The files a settings manager reads and writes.
+struct StorePaths {
+    settings: PathBuf,
+    defaults_candidates: Vec<PathBuf>,
+    runtime: Option<PathBuf>,
+    shell_defaults: Option<PathBuf>,
 }
 
 impl SettingsManager {
     pub(super) fn load() -> Result<Self, SettingsError> {
-        let mut manager = Self::load_paths(settings_path()?, system_defaults::candidates())?;
+        let mut manager = Self::load_paths(StorePaths {
+            settings: settings_path()?,
+            defaults_candidates: system_defaults::candidates(),
+            runtime: runtime_settings_path(),
+            shell_defaults: shell_defaults_path(),
+        })?;
         let theme_syncer = super::application_theming::ThemeSyncer::new();
         let initial_theme = theme_syncer
             .as_ref()
             .map(|_| super::application_theming::Theme::from_document(&manager.document));
         match SettingsPersistWorker::start(
             manager.path.clone(),
+            manager.runtime_path.clone(),
             manager.persisted_bytes.clone(),
             DEFAULT_PERSIST_DEBOUNCE,
             theme_syncer,
@@ -1110,6 +1211,7 @@ impl SettingsManager {
         self.persist_worker = Some(
             SettingsPersistWorker::start(
                 self.path.clone(),
+                self.runtime_path.clone(),
                 self.persisted_bytes.clone(),
                 debounce,
                 None,
@@ -1121,26 +1223,17 @@ impl SettingsManager {
 
     #[cfg(test)]
     fn load_path(path: PathBuf) -> Result<Self, SettingsError> {
-        Self::load_paths(path, Vec::new())
+        Self::load_paths(StorePaths {
+            settings: path,
+            defaults_candidates: Vec::new(),
+            runtime: None,
+            shell_defaults: None,
+        })
     }
 
-    fn load_paths(path: PathBuf, defaults_candidates: Vec<PathBuf>) -> Result<Self, SettingsError> {
-        let defaults = match system_defaults::read(&defaults_candidates) {
-            Ok(Some((defaults_path, bytes))) => {
-                match SystemDefaults::parse(&defaults_path, bytes) {
-                    Ok(defaults) => Some(defaults),
-                    Err(error) => {
-                        warn!(%error, path = %defaults_path.display(), "ignoring invalid system settings defaults");
-                        None
-                    }
-                }
-            }
-            Ok(None) => None,
-            Err(error) => {
-                warn!(%error, "could not read the system settings defaults");
-                None
-            }
-        };
+    fn load_paths(paths: StorePaths) -> Result<Self, SettingsError> {
+        let layers = starting_layers(&paths.defaults_candidates, paths.shell_defaults.as_deref());
+        let path = paths.settings;
         let existing = read_settings_file(&path)?;
         let empty = || Self {
             persist_worker: None,
@@ -1151,17 +1244,13 @@ impl SettingsManager {
             revision: 0,
             typed: default_document(false).2,
             persisted_bytes: existing.clone(),
-            defaults_candidates: defaults_candidates.clone(),
-            defaults: defaults.clone(),
+            defaults_candidates: paths.defaults_candidates.clone(),
+            layers: layers.clone(),
+            runtime_path: paths.runtime.clone(),
+            shell_defaults_path: paths.shell_defaults.clone(),
         };
         if let Some(bytes) = existing.as_deref() {
-            let parsed = match &defaults {
-                Some(defaults) => {
-                    parse_object(bytes).and_then(|user| parse_document_map(defaults.under(&user)))
-                }
-                None => parse_document(bytes),
-            };
-            match parsed {
+            match user_layer(bytes).and_then(|user| parse_document_map(layers.under(&user))) {
                 Ok(parsed) => {
                     let mut manager = Self {
                         document: parsed.document,
@@ -1174,6 +1263,7 @@ impl SettingsManager {
                     {
                         warn!(%error, path = %manager.path.display(), "could not persist migrated Denial settings");
                     }
+                    manager.publish_now();
                     return Ok(manager);
                 }
                 Err(error) => {
@@ -1182,19 +1272,11 @@ impl SettingsManager {
             }
         }
 
-        // A new session starts from the system defaults where they exist, in
-        // place of the values Denial seeds itself.
-        let (document, revision, typed) = match &defaults {
-            Some(defaults) => {
-                let parsed = parse_document_map(defaults.under(&Map::new()))?;
-                (parsed.document, parsed.revision, parsed.typed)
-            }
-            None => default_document(denial_core::environment::mobile_shell_profile()),
-        };
+        let parsed = parse_document_map(layers.under(&Map::new()))?;
         let mut manager = Self {
-            document,
-            revision,
-            typed,
+            document: parsed.document,
+            revision: parsed.revision,
+            typed: parsed.typed,
             ..empty()
         };
         if manager.persisted_bytes.is_none()
@@ -1202,7 +1284,16 @@ impl SettingsManager {
         {
             warn!(%error, path = %manager.path.display(), "could not create Denial settings; continuing with in-memory defaults");
         }
+        manager.publish_now();
         Ok(manager)
+    }
+
+    /// Publishes the effective document from this thread, for when no
+    /// worker runs yet.
+    fn publish_now(&self) {
+        if let Some(runtime_path) = &self.runtime_path {
+            publish_effective(runtime_path, &self.document);
+        }
     }
 
     /// The files whose edits reload the settings live besides the user's:
@@ -1549,14 +1640,21 @@ impl SettingsManager {
             )));
         }
 
-        // Keys the shell leaves out keep what the system defaults give.
-        if let Some(defaults) = &self.defaults {
-            incoming = defaults.under(&incoming);
-        }
-        // A shell requests only enabled/disabled. The frozen orientation is
-        // captured from the applied native state, never from a sensor reading
-        // waiting to be applied or an untrusted shell-provided transform.
-        incoming.remove("rotationLockSupported");
+        // The shell says what its own defaults are with each write; they
+        // are the lowest layer under the user's settings.
+        let layers = match incoming.remove("shellDefaults") {
+            Some(declared) => {
+                let declared = system_defaults::shell_layer(declared)?;
+                let unchanged = self.layers.shell().is_some_and(|shell| {
+                    system_defaults::same(
+                        &Value::Object(shell.clone()),
+                        &Value::Object(declared.clone()),
+                    )
+                });
+                (!unchanged).then(|| self.layers.with_shell(declared))
+            }
+            None => None,
+        };
         // Older shell projections can omit this new section. Omission must
         // not unlock a persisted policy during an unrelated preference save.
         if !incoming.contains_key("rotationLock")
@@ -1564,6 +1662,19 @@ impl SettingsManager {
         {
             incoming.insert("rotationLock".to_owned(), policy.clone());
         }
+        // Keys the shell leaves out keep what the defaults give. The shell
+        // built this document over the defaults in use: when its own change,
+        // what differs from the old ones is the user's, and lies over the
+        // new ones, so a default the shell changes reaches everyone who left
+        // it alone.
+        incoming = match &layers {
+            Some(layers) => layers.under(&self.layers.user_part(&self.layers.under(&incoming))),
+            None => self.layers.under(&incoming),
+        };
+        // A shell requests only enabled/disabled. The frozen orientation is
+        // captured from the applied native state, never from a sensor reading
+        // waiting to be applied or an untrusted shell-provided transform.
+        incoming.remove("rotationLockSupported");
         let locked_sensor_rotation = self.capture_rotation_lock(&mut incoming)?;
 
         // Native-owned fields can be echoed by Flutter but can never be
@@ -1608,7 +1719,7 @@ impl SettingsManager {
         let resize_apps_above_keyboard = parse_resize_apps_above_keyboard(&incoming)?;
         let (prediction_languages, active_prediction_language) =
             parse_prediction_languages(&incoming)?;
-        self.prepare(
+        self.prepare_against(
             incoming,
             TypedSettings {
                 color_scheme_preference,
@@ -1623,6 +1734,8 @@ impl SettingsManager {
                 active_prediction_language,
                 ..self.typed.clone()
             },
+            self.persisted_bytes.clone(),
+            layers,
         )
     }
 
@@ -1761,34 +1874,18 @@ impl SettingsManager {
             return Ok(None);
         }
         let observed = read_settings_file(&self.path)?;
-        let defaults = self.observe_defaults()?;
-        if observed == self.persisted_bytes && defaults.is_none() {
+        let layers = self
+            .observe_defaults()?
+            .map(|system| self.layers.with_system(system));
+        if observed == self.persisted_bytes && layers.is_none() {
             return Ok(None);
         }
-        let in_use = match &defaults {
-            Some(changed) => changed.as_ref(),
-            None => self.defaults.as_ref(),
+        let user = match observed.as_deref() {
+            Some(bytes) => user_layer(bytes)?,
+            None => Map::new(),
         };
-
-        let (mut document, mut typed) = match (observed.as_deref(), in_use) {
-            (Some(bytes), Some(in_use)) => {
-                let parsed = parse_document_map(in_use.under(&parse_object(bytes)?))?;
-                (parsed.document, parsed.typed)
-            }
-            (Some(bytes), None) => {
-                let parsed = parse_document(bytes)?;
-                (parsed.document, parsed.typed)
-            }
-            (None, Some(in_use)) => {
-                let parsed = parse_document_map(in_use.under(&Map::new()))?;
-                (parsed.document, parsed.typed)
-            }
-            (None, None) => {
-                let (document, _, typed) =
-                    default_document(denial_core::environment::mobile_shell_profile());
-                (document, typed)
-            }
-        };
+        let parsed = parse_document_map(layers.as_ref().unwrap_or(&self.layers).under(&user))?;
+        let (mut document, mut typed) = (parsed.document, parsed.typed);
         // Live editor changes have the same freeze-current semantics as a
         // shell toggle. Only startup restores the persisted native orientation.
         document.remove("rotationLockSupported");
@@ -1798,9 +1895,8 @@ impl SettingsManager {
         typed.keyboard.compiled_layout_names()?;
         document.insert("version".to_owned(), Value::from(SETTINGS_SCHEMA_VERSION));
         document.insert("revision".to_owned(), Value::from(self.next_revision()?));
-        let mut prepared = self.prepare_against(document, typed, observed, in_use)?;
+        let mut prepared = self.prepare_against(document, typed, observed, layers)?;
         prepared.read_from_disk = true;
-        prepared.defaults = defaults;
         Ok(Some(prepared))
     }
 
@@ -1809,7 +1905,7 @@ impl SettingsManager {
     /// keeps the last valid defaults, as an invalid user edit does.
     fn observe_defaults(&self) -> Result<Option<Option<SystemDefaults>>, SettingsError> {
         let observed = system_defaults::read(&self.defaults_candidates)?;
-        let unchanged = match (&observed, &self.defaults) {
+        let unchanged = match (&observed, self.layers.system()) {
             (None, None) => true,
             (Some((path, bytes)), Some(in_use)) => *path == in_use.path && *bytes == in_use.bytes,
             _ => false,
@@ -1834,14 +1930,19 @@ impl SettingsManager {
                 "prepared settings target does not match the active store".to_owned(),
             ));
         }
-        if let Some(worker) = &self.persist_worker {
+        if prepared.unchanged {
+            prepared.committed = true;
+            return Ok(());
+        }
+        if self.persist_worker.is_some() {
             prepared.committed = true;
             self.document = std::mem::take(&mut prepared.document);
             self.revision = prepared.revision;
             std::mem::swap(&mut self.typed, &mut prepared.typed);
-            if let Some(defaults) = prepared.defaults.take() {
-                self.defaults = defaults;
-            }
+            self.adopt_layers(prepared.layers.take());
+            let Some(worker) = &self.persist_worker else {
+                unreachable!("checked above");
+            };
             let bytes = std::mem::take(&mut prepared.bytes);
             self.persisted_bytes = Some(bytes.clone());
             let theme = Some(super::application_theming::Theme::from_document(
@@ -1850,31 +1951,56 @@ impl SettingsManager {
             if prepared.read_from_disk {
                 worker.adopt_disk_bytes(prepared.expected_disk_bytes.clone());
             }
-            worker.schedule(bytes, prepared.expected_disk_bytes.take(), theme);
+            worker.schedule(
+                bytes,
+                prepared.expected_disk_bytes.take(),
+                theme,
+                self.document.clone(),
+            );
             return Ok(());
         }
         if read_settings_file(&self.path)? != prepared.expected_disk_bytes {
             return Err(SettingsError::Conflict);
         }
-        let temporary = prepared
-            .temporary
-            .as_ref()
-            .ok_or_else(|| SettingsError::Path("missing prepared settings temporary file".into()))?;
+        let temporary = prepared.temporary.as_ref().ok_or_else(|| {
+            SettingsError::Path("missing prepared settings temporary file".into())
+        })?;
         fs::rename(temporary, &self.path)?;
         prepared.committed = true;
         self.document = std::mem::take(&mut prepared.document);
         self.revision = prepared.revision;
         std::mem::swap(&mut self.typed, &mut prepared.typed);
-        if let Some(defaults) = prepared.defaults.take() {
-            self.defaults = defaults;
-        }
+        self.adopt_layers(prepared.layers.take());
         self.persisted_bytes = Some(std::mem::take(&mut prepared.bytes));
         // Rename is the transaction's point of no return. Keep memory and the
         // live keyboard aligned with the renamed file even on filesystems
         // which reject directory fsync; reporting a failed commit here would
         // cause the caller to roll back a configuration that is on disk.
         atomic_file::sync_parent(&self.path);
+        self.publish_now();
         Ok(())
+    }
+
+    /// Takes the layers a commit was prepared against. Shell defaults that
+    /// changed are kept for the next session's start.
+    fn adopt_layers(&mut self, layers: Option<DefaultLayers>) {
+        let Some(layers) = layers else {
+            return;
+        };
+        let shell_changed = layers.shell() != self.layers.shell();
+        self.layers = layers;
+        if let (true, Some(path), Some(shell)) = (
+            shell_changed,
+            &self.shell_defaults_path,
+            self.layers.shell(),
+        ) {
+            let result = render_document(shell).and_then(|bytes| {
+                atomic_file::atomic_replace_file(path, &bytes, true).map_err(SettingsError::from)
+            });
+            if let Err(error) = result {
+                warn!(%error, path = %path.display(), "could not keep the shell's settings defaults");
+            }
+        }
     }
 
     fn check_revision(&self, expected: u64) -> Result<(), SettingsError> {
@@ -1898,28 +2024,45 @@ impl SettingsManager {
         document: Map<String, Value>,
         typed: TypedSettings,
     ) -> Result<PreparedSettingsUpdate, SettingsError> {
-        self.prepare_against(
-            document,
-            typed,
-            self.persisted_bytes.clone(),
-            self.defaults.as_ref(),
-        )
+        self.prepare_against(document, typed, self.persisted_bytes.clone(), None)
     }
 
+    /// Prepares `document` for the commit, against the layers in use or the
+    /// new `layers` the commit adopts. A document that changes nothing, with
+    /// the file as this manager last wrote it, commits as nothing: the
+    /// revision stays and nothing is written.
     fn prepare_against(
         &self,
         mut document: Map<String, Value>,
         typed: TypedSettings,
         expected_disk_bytes: Option<Vec<u8>>,
-        defaults: Option<&SystemDefaults>,
+        layers: Option<DefaultLayers>,
     ) -> Result<PreparedSettingsUpdate, SettingsError> {
         let application_environment = ApplicationEnvironment::from_document(&document)?;
         application_environment.write_to_document(&mut document);
+        let unchanged = layers.is_none()
+            && expected_disk_bytes == self.persisted_bytes
+            && same_but_revision(&document, &self.document);
+        if unchanged {
+            return Ok(PreparedSettingsUpdate {
+                target: self.path.clone(),
+                temporary: None,
+                document: Map::new(),
+                revision: self.revision,
+                typed,
+                bytes: Vec::new(),
+                expected_disk_bytes,
+                read_from_disk: false,
+                layers: None,
+                unchanged: true,
+                committed: false,
+            });
+        }
         let revision = document
             .get("revision")
             .and_then(Value::as_u64)
             .ok_or_else(|| SettingsError::Document("settings revision is missing".to_owned()))?;
-        let bytes = disk_bytes(&document, defaults)?;
+        let bytes = disk_bytes(&document, layers.as_ref().unwrap_or(&self.layers))?;
         let temporary = if self.persist_worker.is_some() {
             None
         } else {
@@ -1934,13 +2077,14 @@ impl SettingsManager {
             bytes,
             expected_disk_bytes,
             read_from_disk: false,
-            defaults: None,
+            layers,
+            unchanged: false,
             committed: false,
         })
     }
 
     fn persist_current(&mut self) -> Result<(), SettingsError> {
-        let bytes = disk_bytes(&self.document, self.defaults.as_ref())?;
+        let bytes = disk_bytes(&self.document, &self.layers)?;
         if self.persisted_bytes.as_deref() == Some(bytes.as_slice()) {
             return Ok(());
         }
@@ -1961,8 +2105,10 @@ pub(super) struct PreparedSettingsUpdate {
     /// `expected_disk_bytes` were just read from the file (an external
     /// reload), not taken from what this manager last wrote.
     read_from_disk: bool,
-    /// System defaults that changed on disk, adopted with the commit.
-    defaults: Option<Option<SystemDefaults>>,
+    /// Layers of defaults that changed, adopted with the commit.
+    layers: Option<DefaultLayers>,
+    /// The update changes nothing: committing it does nothing.
+    unchanged: bool,
     committed: bool,
 }
 
@@ -2314,8 +2460,7 @@ fn parse_document_map(
         serde_json::to_value(&color).expect("validated color settings serialize"),
     );
     let locked_sensor_rotation = parse_rotation_lock(&document)?;
-    let (prediction_languages, active_prediction_language) =
-        parse_prediction_languages(&document)?;
+    let (prediction_languages, active_prediction_language) = parse_prediction_languages(&document)?;
     Ok(ParsedSettingsDocument {
         document,
         revision,
@@ -3005,16 +3150,24 @@ fn read_settings_file(path: &Path) -> Result<Option<Vec<u8>>, SettingsError> {
     atomic_file::read_regular_file_bounded(path, MAX_SETTINGS_BYTES).map_err(SettingsError::from)
 }
 
-/// What the user's file holds for the effective `document`: all of it, or
-/// only what differs from the system defaults.
+/// What the user's file holds for the effective `document`: only what
+/// differs from the defaults.
 fn disk_bytes(
     document: &Map<String, Value>,
-    defaults: Option<&SystemDefaults>,
+    layers: &DefaultLayers,
 ) -> Result<Vec<u8>, SettingsError> {
-    match defaults {
-        Some(defaults) => render_document(&defaults.user_part(document)),
-        None => render_document(document),
-    }
+    render_document(&layers.user_part(document))
+}
+
+/// The same settings, whatever revision each names.
+fn same_but_revision(left: &Map<String, Value>, right: &Map<String, Value>) -> bool {
+    left.len() == right.len()
+        && left.iter().all(|(key, value)| {
+            key == "revision"
+                || right
+                    .get(key)
+                    .is_some_and(|other| system_defaults::same(value, other))
+        })
 }
 
 fn render_document(document: &Map<String, Value>) -> Result<Vec<u8>, SettingsError> {

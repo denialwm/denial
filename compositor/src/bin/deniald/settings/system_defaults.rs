@@ -1,13 +1,19 @@
-//! System settings defaults: the first `denial/settings.json` in
-//! `$XDG_CONFIG_DIRS`, normally `/etc/xdg/denial/settings.json`, with the
-//! same schema as the user's file.
+//! The defaults the user's settings are layered over, lowest first:
 //!
-//! The effective document is the defaults with the user's document layered
-//! over them: objects merge key by key, and any other user value, arrays and
-//! `null` included, replaces the default. While defaults exist, the user's
-//! file holds only what differs from them, plus `version` and `revision`, so
-//! a value set back to its default follows the system again. A key the
-//! defaults set can be changed in the user's file but not removed.
+//! 1. the shell's own, as it declares them in each document it writes
+//!    (`shellDefaults`), kept for the next start in the state directory;
+//! 2. Denial's own for this profile, phone or desk;
+//! 3. the system's: the first `denial/settings.json` in `$XDG_CONFIG_DIRS`,
+//!    normally `/etc/xdg/denial/settings.json`, with the same schema as the
+//!    user's file.
+//!
+//! The effective document is the user's file layered over them: objects
+//! merge key by key, and any other user value, arrays and `null` included,
+//! replaces the default. The user's file holds only what differs from them,
+//! plus `version` and `revision`, so a value set back to its default follows
+//! the defaults again, and a default that changes reaches everyone who never
+//! changed it. A key the defaults set can be changed in the user's file but
+//! not removed.
 
 use std::path::{Path, PathBuf};
 
@@ -84,10 +90,66 @@ impl SystemDefaults {
             complete,
         })
     }
+}
+
+/// Every layer of defaults, and them layered into one `base`.
+#[derive(Clone, Debug)]
+pub(super) struct DefaultLayers {
+    shell: Option<Map<String, Value>>,
+    native: Map<String, Value>,
+    system: Option<SystemDefaults>,
+    base: Map<String, Value>,
+}
+
+impl DefaultLayers {
+    /// `native` is Denial's complete document for this profile.
+    pub(super) fn new(
+        shell: Option<Map<String, Value>>,
+        mut native: Map<String, Value>,
+        system: Option<SystemDefaults>,
+    ) -> Self {
+        native.remove("version");
+        native.remove("revision");
+        let mut layers = Self {
+            shell,
+            native,
+            system,
+            base: Map::new(),
+        };
+        layers.base = layers.layered_base();
+        layers
+    }
+
+    fn layered_base(&self) -> Map<String, Value> {
+        let mut base = match &self.shell {
+            Some(shell) => layered(shell, &self.native),
+            None => self.native.clone(),
+        };
+        if let Some(system) = &self.system {
+            base = layered(&base, &system.complete);
+        }
+        base
+    }
+
+    pub(super) fn shell(&self) -> Option<&Map<String, Value>> {
+        self.shell.as_ref()
+    }
+
+    pub(super) fn system(&self) -> Option<&SystemDefaults> {
+        self.system.as_ref()
+    }
+
+    pub(super) fn with_shell(&self, shell: Map<String, Value>) -> Self {
+        Self::new(Some(shell), self.native.clone(), self.system.clone())
+    }
+
+    pub(super) fn with_system(&self, system: Option<SystemDefaults>) -> Self {
+        Self::new(self.shell.clone(), self.native.clone(), system)
+    }
 
     /// The defaults with `user` over them.
     pub(super) fn under(&self, user: &Map<String, Value>) -> Map<String, Value> {
-        let mut document = layered(&self.complete, user);
+        let mut document = layered(&self.base, user);
         document
             .entry("version")
             .or_insert_with(|| Value::from(SETTINGS_SCHEMA_VERSION));
@@ -97,7 +159,7 @@ impl SystemDefaults {
     /// What the user's file holds for the effective `document`: what differs
     /// from the defaults, and always `version` and `revision`.
     pub(super) fn user_part(&self, document: &Map<String, Value>) -> Map<String, Value> {
-        let mut user = difference(document, &self.complete);
+        let mut user = difference(document, &self.base);
         for key in ["version", "revision"] {
             if let Some(value) = document.get(key) {
                 user.insert(key.to_owned(), value.clone());
@@ -105,6 +167,30 @@ impl SystemDefaults {
         }
         user
     }
+}
+
+/// What the shell declares as its own defaults, without what the session
+/// owns or the user's input devices: those are never the shell's to default.
+pub(super) fn shell_layer(value: Value) -> Result<Map<String, Value>, SettingsError> {
+    let Value::Object(mut layer) = value else {
+        return Err(SettingsError::Document(
+            "shellDefaults must be an object".to_owned(),
+        ));
+    };
+    for key in [
+        "version",
+        "revision",
+        "shellDefaults",
+        "rotationLock",
+        "rotationLockSupported",
+        "keyboard",
+        "mouse",
+        "touchpad",
+        "color",
+    ] {
+        layer.remove(key);
+    }
+    Ok(layer)
 }
 
 /// `top` over `base`: objects merge key by key, any other value replaces.
@@ -147,7 +233,7 @@ fn difference(document: &Map<String, Value>, base: &Map<String, Value>) -> Map<S
 
 /// JSON equality with numbers compared by value: a hand-written `1` is the
 /// shell's `1.0`.
-fn same(left: &Value, right: &Value) -> bool {
+pub(super) fn same(left: &Value, right: &Value) -> bool {
     match (left, right) {
         (Value::Number(left), Value::Number(right)) => match (left.as_i64(), right.as_i64()) {
             (Some(left), Some(right)) => left == right,

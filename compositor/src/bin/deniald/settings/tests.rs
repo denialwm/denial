@@ -269,21 +269,29 @@ fn apps_scale_defaults_to_the_screen_and_rejects_out_of_range_values() {
 }
 
 #[test]
-fn shell_update_rejects_missing_or_unknown_color_scheme() {
+fn shell_update_keeps_a_missing_color_scheme_and_rejects_an_unknown_one() {
     let temporary = TemporaryDirectory::new("settings-color-scheme");
-    let manager = SettingsManager::load_path(temporary.settings_path()).unwrap();
+    let mut manager = SettingsManager::load_path(temporary.settings_path()).unwrap();
     for document in [
         shell_document(serde_json::json!({})),
         shell_document(serde_json::json!({"appearance": {}})),
-        shell_document(serde_json::json!({
-            "appearance": {"colorSchemePreference": "automatic"}
-        })),
     ] {
-        assert!(matches!(
-            manager.prepare_shell_update(manager.revision(), &document),
-            Err(SettingsError::Document(_))
-        ));
+        let prepared = manager
+            .prepare_shell_update(manager.revision(), &document)
+            .unwrap();
+        manager.commit(prepared).unwrap();
+        assert_eq!(
+            manager.theme_snapshot().configured_preference,
+            DesktopColorSchemePreference::PreferDark
+        );
     }
+    let document = shell_document(serde_json::json!({
+        "appearance": {"colorSchemePreference": "automatic"}
+    }));
+    assert!(matches!(
+        manager.prepare_shell_update(manager.revision(), &document),
+        Err(SettingsError::Document(_))
+    ));
 }
 
 #[test]
@@ -1229,19 +1237,15 @@ fn new_documents_seed_mobile_quick_tiles_without_changing_existing_users() {
         parse_document(serde_json::to_string(&document).unwrap().as_bytes()).unwrap();
     }
 
-    // Existing documents without a saved quick-tile layout stay untouched so
-    // upgrading users keep the shell's previous implicit default.
+    // A document without a saved quick-tile layout has Denial's: the
+    // user's file holds only what the user changed.
     let temporary = TemporaryDirectory::new("settings-existing-quick-tiles");
     let path = temporary.settings_path();
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     fs::write(&path, br#"{"version":30,"plugins":{}}"#).unwrap();
     let manager = SettingsManager::load_path(path.clone()).unwrap();
     let loaded: Value = serde_json::from_str(&manager.document_json().unwrap()).unwrap();
-    assert!(
-        loaded["plugins"]
-            .get("denial_desktop.mobile_quick_tiles")
-            .is_none()
-    );
+    assert!(loaded["plugins"]["denial_desktop.mobile_quick_tiles"].is_string());
 
     // Existing users with a customized layout keep it verbatim.
     let custom = r#"{"visible":["builtin:wifi"],"hidden":["builtin:bluetooth"]}"#;
@@ -1485,7 +1489,17 @@ fn defaults_manager(
         fs::write(&path, user.to_string()).unwrap();
     }
     let missing = temporary.0.join("missing/denial/settings.json");
-    let manager = SettingsManager::load_paths(path, vec![missing, defaults_path.clone()]).unwrap();
+    let manager = SettingsManager::load_paths(StorePaths {
+        settings: path,
+        defaults_candidates: vec![missing, defaults_path.clone()],
+        runtime: Some(temporary.0.join("runtime/denial/settings.json")),
+        shell_defaults: Some(
+            temporary
+                .0
+                .join("state/denial/shell-settings-defaults.json"),
+        ),
+    })
+    .unwrap();
     (manager, defaults_path)
 }
 
@@ -1518,10 +1532,10 @@ fn a_new_session_starts_from_the_system_defaults_and_writes_no_copy() {
     let document = effective(&manager);
     assert_eq!(document["apps"]["scale"], 1.25);
     assert_eq!(document["power"]["suspendMode"], "systemDefault");
-    // The session owns the revision; the defaults' seeds stand in for
-    // Denial's own.
+    // The session owns the revision; the system's defaults lie over
+    // Denial's own, which give what they leave out.
     assert_eq!(document["revision"], 1);
-    assert!(document.get("plugins").is_none());
+    assert!(document["plugins"]["denial_desktop.mobile_quick_tiles"].is_string());
     assert_eq!(
         on_disk(&manager),
         serde_json::json!({"version": SETTINGS_SCHEMA_VERSION, "revision": 1})
@@ -1653,7 +1667,7 @@ fn invalid_defaults_at_startup_are_ignored() {
         })),
     );
     assert_eq!(manager.cursor_size(), 48);
-    assert!(manager.defaults.is_none());
+    assert!(manager.layers.system().is_none());
 }
 
 #[test]
@@ -1674,4 +1688,132 @@ fn a_layout_group_set_in_part_keeps_what_it_sets() {
     );
     assert_eq!(parsed.document["layout"]["scrollingLayoutWheelSpeed"], 2.0);
     assert!(parsed.migrated);
+}
+
+fn store_paths(temporary: &TemporaryDirectory) -> StorePaths {
+    let settings = temporary.settings_path();
+    fs::create_dir_all(settings.parent().unwrap()).unwrap();
+    StorePaths {
+        settings,
+        defaults_candidates: Vec::new(),
+        runtime: Some(temporary.0.join("runtime/denial/settings.json")),
+        shell_defaults: Some(
+            temporary
+                .0
+                .join("state/denial/shell-settings-defaults.json"),
+        ),
+    }
+}
+
+fn runtime_copy(temporary: &TemporaryDirectory) -> Value {
+    serde_json::from_slice(&fs::read(temporary.0.join("runtime/denial/settings.json")).unwrap())
+        .unwrap()
+}
+
+#[test]
+fn the_shell_declares_its_defaults_and_the_user_file_keeps_only_changes() {
+    let temporary = TemporaryDirectory::new("settings-shell-defaults");
+    let mut manager = SettingsManager::load_paths(store_paths(&temporary)).unwrap();
+    let declared = serde_json::json!({
+        "lockScreen": {"callsApp": "org.example.Calls", "fingerprintUnlock": true},
+        "power": {"suspendMode": "systemDefault", "idleDpmsTimeoutSeconds": 900},
+        "keyboard": {"repeatRateHz": 99},
+    });
+    let mut whole = effective(&manager).as_object().unwrap().clone();
+    whole.remove("rotationLockSupported");
+    // The shell's whole projection: its defaults, and one change of its user.
+    whole.insert(
+        "lockScreen".to_owned(),
+        serde_json::json!({"callsApp": "org.example.Calls", "fingerprintUnlock": false}),
+    );
+    whole.insert(
+        "power".to_owned(),
+        serde_json::json!({"suspendMode": "systemDefault", "idleDpmsTimeoutSeconds": 900}),
+    );
+    whole.insert("shellDefaults".to_owned(), declared);
+    let request = serde_json::to_string(&whole).unwrap();
+    let prepared = manager
+        .prepare_shell_update(manager.revision(), &request)
+        .unwrap();
+    manager.commit(prepared).unwrap();
+
+    let saved = on_disk(&manager);
+    assert_eq!(
+        saved["lockScreen"],
+        serde_json::json!({"fingerprintUnlock": false})
+    );
+    assert!(saved.get("shellDefaults").is_none());
+    // Denial's own default for the profile lies over the shell's.
+    let mobile = denial_core::environment::mobile_shell_profile();
+    assert_eq!(saved.get("power").is_some(), mobile, "{saved}");
+    let document = effective(&manager);
+    assert!(document.get("shellDefaults").is_none());
+    assert_eq!(document["lockScreen"]["callsApp"], "org.example.Calls");
+    // Input devices are never the shell's to default.
+    assert_ne!(document["keyboard"]["repeatRateHz"], 99);
+    assert_eq!(
+        runtime_copy(&temporary)["lockScreen"]["fingerprintUnlock"],
+        false
+    );
+
+    // The same document again changes nothing: no revision, no write.
+    let revision = manager.revision();
+    let bytes = fs::read(manager.path()).unwrap();
+    let prepared = manager.prepare_shell_update(revision, &request).unwrap();
+    manager.commit(prepared).unwrap();
+    assert_eq!(manager.revision(), revision);
+    assert_eq!(fs::read(manager.path()).unwrap(), bytes);
+
+    // The next session has the shell's defaults before the shell starts.
+    drop(manager);
+    let mut manager = SettingsManager::load_paths(store_paths(&temporary)).unwrap();
+    let document = effective(&manager);
+    assert_eq!(document["lockScreen"]["callsApp"], "org.example.Calls");
+    assert_eq!(document["lockScreen"]["fingerprintUnlock"], false);
+    assert_eq!(
+        runtime_copy(&temporary)["lockScreen"]["callsApp"],
+        "org.example.Calls"
+    );
+
+    // A newer shell changes a default. Its first write still carries the
+    // old value it read; the user never set it, so the new default applies.
+    let mut whole = document.as_object().unwrap().clone();
+    whole.remove("rotationLockSupported");
+    whole.insert(
+        "shellDefaults".to_owned(),
+        serde_json::json!({
+            "lockScreen": {"callsApp": "org.example.NewCalls", "fingerprintUnlock": true},
+            "power": {"suspendMode": "systemDefault", "idleDpmsTimeoutSeconds": 900},
+        }),
+    );
+    let prepared = manager
+        .prepare_shell_update(manager.revision(), &serde_json::to_string(&whole).unwrap())
+        .unwrap();
+    manager.commit(prepared).unwrap();
+    let document = effective(&manager);
+    assert_eq!(document["lockScreen"]["callsApp"], "org.example.NewCalls");
+    assert_eq!(document["lockScreen"]["fingerprintUnlock"], false);
+    assert_eq!(
+        on_disk(&manager)["lockScreen"],
+        serde_json::json!({"fingerprintUnlock": false})
+    );
+}
+
+#[test]
+fn an_old_spelling_in_the_user_file_wins_over_a_default() {
+    let temporary = TemporaryDirectory::new("settings-defaults-old-spelling");
+    let (manager, _) = defaults_manager(
+        &temporary,
+        serde_json::json!({
+            "version": SETTINGS_SCHEMA_VERSION,
+            "power": {"idleLockTimeoutSeconds": 60},
+        }),
+        Some(serde_json::json!({
+            "version": 29,
+            "power": {"idleLockTimeoutMinutes": 5},
+        })),
+    );
+    let document = effective(&manager);
+    assert_eq!(document["power"]["idleLockTimeoutSeconds"], 300);
+    assert!(document["power"].get("idleLockTimeoutMinutes").is_none());
 }
