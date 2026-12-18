@@ -6318,16 +6318,20 @@ fn backdrop_sample_redraws_what_lies_below_a_surface() {
     use super::backdrop_sample::{BackdropSampleRequest, Layer, Sampler};
 
     let mut rig = rig(2, false);
-    fill_with(&mut rig.slices[0].0, |x, _| {
-        if x < W / 2 {
-            [255, 0, 0, 255]
-        } else {
-            [0, 0, 255, 255]
-        }
+    // A colour per quarter: red and blue in the bottom half of the target,
+    // yellow and cyan in its top half. Target pixels count y up from the
+    // bottom, memory rows down from the top: the request and the bar lie in
+    // the bottom half, and a sample that read memory rows as target y would
+    // find yellow and cyan.
+    fill_with(&mut rig.slices[0].0, |x, y| match (x < W / 2, y < H / 2) {
+        (true, true) => [255, 0, 0, 255],
+        (false, true) => [0, 0, 255, 255],
+        (true, false) => [255, 255, 0, 255],
+        (false, false) => [0, 255, 255, 255],
     });
     fill_with(&mut rig.slices[1].0, |_, _| [255, 255, 255, 255]);
     let ndc = record::ndc_from_target(W, H);
-    let bar = [96.0, 48.0, 160.0, 80.0];
+    let bar = [96.0, 16.0, 160.0, 32.0];
     let whole = [0.0, 0.0, f64::from(W), f64::from(H)];
     let draws = vec![
         record::slice_blit(
@@ -6369,7 +6373,7 @@ fn backdrop_sample_redraws_what_lies_below_a_surface() {
         &[BackdropSampleRequest {
             id: 4,
             view_id: -1,
-            rect: [64.0, 32.0, 192.0, 96.0],
+            rect: [64.0, 8.0, 192.0, 40.0],
             columns: 2,
             rows: 1,
             interval: Duration::from_millis(200),
@@ -6445,9 +6449,12 @@ fn backdrop_sample_redraws_what_lies_below_a_surface() {
     );
     assert_eq!(left[3], 1.0);
     assert_eq!(right[3], 1.0);
+    // Memory rows count down from the top: target y 16 to 32 are rows 96
+    // to 112.
     let pixels = read_target(&rig);
     let at = |x: u32, y: u32| pixels[(y * W + x) as usize];
-    assert_eq!(at(128, 64)[..3], [255, 255, 255], "the bar is drawn again");
-    assert_eq!(at(70, 40)[..3], [255, 0, 0]);
-    assert_eq!(at(180, 90)[..3], [0, 0, 255]);
+    assert_eq!(at(128, 104)[..3], [255, 255, 255], "the bar is drawn again");
+    assert_eq!(at(70, 100)[..3], [255, 0, 0]);
+    assert_eq!(at(180, 120)[..3], [0, 0, 255]);
+    assert_eq!(at(180, 20)[..3], [0, 255, 255]);
 }
