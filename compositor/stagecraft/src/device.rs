@@ -1453,9 +1453,14 @@ impl Gpu {
         let timeline_semaphores = supported12.timeline_semaphore == vk::TRUE;
         let upload_choice = select_upload_queue_family(family, &families, timeline_semaphores);
         // The driver reports every memory object to the ledger, for the
-        // log's memory breakdown (memory_ledger.rs).
-        let ledger = (reports && supported_reports.device_memory_report == vk::TRUE)
-            .then(|| Box::new(MemoryLedger::new(&memory)));
+        // log's memory breakdown (memory_ledger.rs). Turnip before Mesa
+        // 26.3.0 reads a null BO when it reports lazily allocated memory,
+        // which Impeller allocates, and crashes (#392).
+        let broken_reports = props12.driver_id == vk::DriverId::MESA_TURNIP
+            && properties.driver_version < vk::make_api_version(0, 26, 3, 0);
+        let ledger =
+            (reports && supported_reports.device_memory_report == vk::TRUE && !broken_reports)
+                .then(|| Box::new(MemoryLedger::new(&memory)));
         if ledger.is_some() {
             device_extensions.push(ash::ext::device_memory_report::NAME);
         }
