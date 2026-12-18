@@ -26,6 +26,10 @@ pub const MAX_REQUESTS: usize = 16;
 pub const MAX_GRID: u8 = 8;
 /// Cells one frame's sample buffer holds.
 pub(crate) const MAX_FRAME_CELLS: u32 = MAX_REQUESTS as u32 * (MAX_GRID as u32 * MAX_GRID as u32);
+// DIAGNOSTIC (pill): ids of the samples beside a surface.
+const TWIN_CUT: u32 = 1 << 30;
+const TWIN_SHOWN: u32 = 1 << 29;
+
 /// The shortest interval between two samples of one request.
 pub const MIN_INTERVAL: Duration = Duration::from_millis(100);
 
@@ -227,6 +231,40 @@ impl Sampler {
                     area,
                     pass,
                 });
+            // DIAGNOSTIC (pill): the rectangle just past the surface's own,
+            // sampled both through the same cut and as the frame shows it.
+            #[cfg(not(test))]
+            if job.is_some() {
+                let height = request.rect[3] - request.rect[1];
+                let beside = BackdropSampleRequest {
+                    rect: [
+                        request.rect[0],
+                        request.rect[1] + height,
+                        request.rect[2],
+                        request.rect[3] + height,
+                    ],
+                    ..request
+                };
+                if let Some((pass, area)) = sample_pass(output_from_scene, &beside, size).zip(
+                    target_rect(output_from_scene, beside.rect)
+                        .and_then(|rect| pixel_area(rect, size)),
+                ) {
+                    jobs.push(SampleJob {
+                        id: request.id | TWIN_CUT,
+                        below: cut.below,
+                        shapes_end: cut.shapes_end,
+                        area,
+                        pass,
+                    });
+                    jobs.push(SampleJob {
+                        id: request.id | TWIN_SHOWN,
+                        below: usize::MAX,
+                        shapes_end: None,
+                        area,
+                        pass,
+                    });
+                }
+            }
             match job {
                 Some(job) => jobs.push(job),
                 None => {
@@ -292,6 +330,18 @@ impl Sampler {
     /// changed meanwhile is dropped; the new one is due already.
     pub(super) fn finished(&mut self, samples: impl Iterator<Item = BackdropSample>, now: Instant) {
         for sample in samples {
+            // DIAGNOSTIC (pill): the twins beside a surface are logged alone.
+            if sample.id & (TWIN_CUT | TWIN_SHOWN) != 0 {
+                let luminance = |c: &[f32; 4]| 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
+                let cells: Vec<String> = sample
+                    .cells
+                    .iter()
+                    .map(|c| format!("{:.3}/{:.2}", luminance(c), c[3]))
+                    .collect();
+                let kind = if sample.id & TWIN_CUT != 0 { "redrawn" } else { "shown" };
+                tracing::info!("backdrop sample beside, {kind}: {}", cells.join(" "));
+                continue;
+            }
             let Some(tracked) = self.tracked.iter_mut().find(|t| t.request.id == sample.id) else {
                 continue;
             };
