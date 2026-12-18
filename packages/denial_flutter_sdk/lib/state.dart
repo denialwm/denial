@@ -58,6 +58,8 @@ export 'src/state/display_brightness.dart'
 export 'src/state/display_brightness_model.dart' show DisplayBrightnessState;
 export 'src/state/display_layout.dart'
     show DisplayLayoutController, ShellEdgeReservation, displayLayoutProvider;
+export 'src/state/display_software_dimming.dart'
+    show DisplaySoftwareDimmingController, displaySoftwareDimmingProvider;
 export 'src/state/fingerprint_scene.dart'
     show FingerprintScene, FingerprintSceneController, fingerprintSceneProvider;
 export 'src/state/flashlight.dart'
@@ -72,6 +74,7 @@ export 'src/state/keyboard_configuration.dart'
         KeyboardConfigurationController,
         KeyboardConfigurationState,
         keyboardConfigurationProvider;
+export 'src/state/light_sensor.dart' show lightSensorPresentProvider;
 export 'src/state/lock_frame.dart'
     show LockFrameRequest, lockFrameRequestProvider;
 export 'src/state/network_connectivity.dart'

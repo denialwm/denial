@@ -1364,6 +1364,18 @@ class AppLocalizationsEn extends AppLocalizations {
   String get quickSettingsMoreSettings => 'More settings';
 
   @override
+  String get quickSettingsDisplay => 'Display';
+
+  @override
+  String get quickSettingsColor => 'Color';
+
+  @override
+  String get quickSettingsExtraDim => 'Extra dim';
+
+  @override
+  String get quickSettingsAutomaticBrightness => 'Automatic brightness';
+
+  @override
   String get quickSettingsSavedDevices => 'Saved Bluetooth devices';
 
   @override

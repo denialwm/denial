@@ -2439,6 +2439,30 @@ abstract class AppLocalizations {
   /// **'More settings'**
   String get quickSettingsMoreSettings;
 
+  /// Title of the display dialog opened by long-pressing the shade's brightness bar.
+  ///
+  /// In en, this message translates to:
+  /// **'Display'**
+  String get quickSettingsDisplay;
+
+  /// Display dialog slider: grey at 0%, full color at 100%.
+  ///
+  /// In en, this message translates to:
+  /// **'Color'**
+  String get quickSettingsColor;
+
+  /// Display dialog slider: software dimming below the backlight.
+  ///
+  /// In en, this message translates to:
+  /// **'Extra dim'**
+  String get quickSettingsExtraDim;
+
+  /// Display dialog tile: brightness follows the light around the device.
+  ///
+  /// In en, this message translates to:
+  /// **'Automatic brightness'**
+  String get quickSettingsAutomaticBrightness;
+
   /// Section heading in a quick tile connection dialog.
   ///
   /// In en, this message translates to:

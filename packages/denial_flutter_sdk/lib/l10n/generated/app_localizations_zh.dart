@@ -1319,6 +1319,18 @@ class AppLocalizationsZh extends AppLocalizations {
   String get quickSettingsMoreSettings => '更多设置';
 
   @override
+  String get quickSettingsDisplay => '显示';
+
+  @override
+  String get quickSettingsColor => '色彩';
+
+  @override
+  String get quickSettingsExtraDim => '超暗';
+
+  @override
+  String get quickSettingsAutomaticBrightness => '自动亮度';
+
+  @override
   String get quickSettingsSavedDevices => '已保存的蓝牙设备';
 
   @override

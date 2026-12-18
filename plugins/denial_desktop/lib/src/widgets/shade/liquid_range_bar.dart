@@ -22,7 +22,10 @@ import 'shade_reference_geometry.dart';
 /// shade reveals the bar the level pours up from empty.
 ///
 /// Without a [value], nothing reports the level: the bar shows empty and
-/// dimmed, reads as unavailable and takes no input.
+/// dimmed, reads as unavailable and takes no input but a long press.
+///
+/// A finger held still on the bar is a long press: [onLongPress] runs and
+/// the level stays where it was.
 class LiquidRangeBar extends StatefulWidget {
   const LiquidRangeBar({
     super.key,
@@ -32,6 +35,7 @@ class LiquidRangeBar extends StatefulWidget {
     required this.onChanged,
     required this.onChangeEnd,
     this.onChangeStart,
+    this.onLongPress,
     this.iconScale = 1,
     this.valueText,
   });
@@ -42,6 +46,7 @@ class LiquidRangeBar extends StatefulWidget {
   final ValueChanged<double> onChanged;
   final ValueChanged<double> onChangeEnd;
   final VoidCallback? onChangeStart;
+  final VoidCallback? onLongPress;
   final double iconScale;
 
   /// What a level reads as to a screen reader; a percentage without it.
@@ -190,6 +195,7 @@ class _LiquidRangeBarState extends State<LiquidRangeBar>
               behavior: HitTestBehavior.opaque,
               dragStartBehavior: DragStartBehavior.down,
               onTapUp: (details) => _tapped(details, height),
+              onLongPress: widget.onLongPress,
               onVerticalDragStart: _dragStarted,
               onVerticalDragUpdate: (details) => _dragUpdated(details, height),
               onVerticalDragEnd: (_) => _dragEnded(),
@@ -225,11 +231,18 @@ class _LiquidRangeBarState extends State<LiquidRangeBar>
       },
     );
     if (!available) {
+      final dimmed = IgnorePointer(child: Opacity(opacity: 0.45, child: bar));
       return Semantics(
         slider: true,
         enabled: false,
         value: context.l10n.commonUnavailable,
-        child: IgnorePointer(child: Opacity(opacity: 0.45, child: bar)),
+        child: widget.onLongPress == null
+            ? dimmed
+            : GestureDetector(
+                behavior: HitTestBehavior.opaque,
+                onLongPress: widget.onLongPress,
+                child: dimmed,
+              ),
       );
     }
     return Semantics(

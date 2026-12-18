@@ -38,6 +38,104 @@ class MobileConnectionDialog extends StatelessWidget {
   final Widget? prompt;
 
   @override
+  Widget build(BuildContext context) => ShadeDialogFrame(
+    height: prompt == null ? 518 : null,
+    builder: _buildContent,
+  );
+
+  Widget _buildContent(BuildContext context, BoxConstraints constraints) {
+    final view = MediaQuery.sizeOf(context);
+    final grid = QuickSettingsGridMetrics.forWidth(
+      constraints.maxWidth,
+      view.width > view.height ? ShadeReferenceGeometry.landscapeGrowth : 1,
+    );
+    return QuickTileDialogGrid(
+      geometry: grid,
+      child: prompt != null
+          ? SingleChildScrollView(child: prompt)
+          : _controls(context, grid, constraints.maxHeight),
+    );
+  }
+
+  Widget _controls(
+    BuildContext context,
+    QuickTileGridGeometry grid,
+    double height,
+  ) {
+    final theme = context.shellTheme;
+    final colors = context.shellColors;
+    final header = Padding(
+      padding: const EdgeInsetsDirectional.fromSTEB(8, 2, 5, 0),
+      child: Row(
+        children: [
+          Expanded(child: ShadeDialogTitle(title)),
+          if (powerChanging)
+            Padding(
+              padding: const EdgeInsetsDirectional.only(end: 8),
+              child: SizedBox.square(
+                dimension: 16,
+                child: CircularProgressIndicator(
+                  strokeWidth: 2,
+                  color: theme.accent,
+                ),
+              ),
+            ),
+          Semantics(
+            label: title,
+            child: CupertinoSwitch(
+              value: powered,
+              activeTrackColor: theme.accentPalette.primary,
+              inactiveTrackColor: colors.panelText.withValues(alpha: 0.24),
+              onChanged: onToggle == null ? null : (_) => onToggle!(),
+            ),
+          ),
+        ],
+      ),
+    );
+    final footer = ShadeDialogMoreSettings(onPressed: onMoreSettings);
+    // While the keyboard recedes there may be too little room to pin both.
+    final pin = height >= 140 + grid.row;
+    final list = CustomScrollView(
+      primary: false,
+      slivers: [
+        if (!pin) SliverToBoxAdapter(child: header),
+        for (final notice in notices)
+          SliverToBoxAdapter(
+            child: Padding(
+              padding: EdgeInsets.only(top: grid.gutter),
+              child: notice,
+            ),
+          ),
+        results,
+        if (!pin) SliverToBoxAdapter(child: footer),
+      ],
+    );
+    if (!pin) return list;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        header,
+        Expanded(child: list),
+        footer,
+      ],
+    );
+  }
+}
+
+/// A shade dialog's panel: the shade blurred once behind it, centered at the
+/// quick tiles' width. The popup host handles taps outside it. With no
+/// [height], the panel is as tall as its content.
+class ShadeDialogFrame extends StatelessWidget {
+  const ShadeDialogFrame({
+    required this.height,
+    required this.builder,
+    super.key,
+  });
+
+  final double? height;
+  final LayoutWidgetBuilder builder;
+
+  @override
   Widget build(BuildContext context) => Stack(
     fit: StackFit.expand,
     children: [
@@ -70,95 +168,60 @@ class MobileConnectionDialog extends StatelessWidget {
         child: Center(
           child: Container(
             width: width,
-            height: prompt == null ? 518 : null,
+            height: height,
             decoration: BoxDecoration(
               color: panel.withValues(alpha: panel.a.clamp(0.65, 1.0)),
               borderRadius: radius,
               border: Border.all(color: context.shellColors.hairlineSoft),
             ),
             padding: const EdgeInsets.all(inset),
-            child: FocusTraversalGroup(
-              child: LayoutBuilder(builder: _buildContent),
-            ),
+            child: FocusTraversalGroup(child: LayoutBuilder(builder: builder)),
           ),
         ),
       ),
     );
   }
+}
 
-  Widget _buildContent(BuildContext context, BoxConstraints constraints) {
-    final view = MediaQuery.sizeOf(context);
-    final grid = QuickSettingsGridMetrics.forWidth(
-      constraints.maxWidth,
-      view.width > view.height ? ShadeReferenceGeometry.landscapeGrowth : 1,
-    );
-    return QuickTileDialogGrid(
-      geometry: grid,
-      child: prompt != null
-          ? SingleChildScrollView(child: prompt)
-          : _controls(context, grid, constraints.maxHeight),
-    );
-  }
+/// A shade dialog's title.
+class ShadeDialogTitle extends StatelessWidget {
+  const ShadeDialogTitle(this.title, {super.key});
 
-  Widget _controls(
-    BuildContext context,
-    QuickTileGridGeometry grid,
-    double height,
-  ) {
-    final theme = context.shellTheme;
-    final colors = context.shellColors;
-    final header = Padding(
-      padding: const EdgeInsetsDirectional.fromSTEB(8, 2, 5, 0),
-      child: Row(
-        children: [
-          Expanded(
-            child: Semantics(
-              header: true,
-              child: Text(
-                title,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: ShellText.base.copyWith(
-                  fontSize:
-                      24 *
-                      ShadeReferenceGeometry.scaleOf(context).clamp(1.0, 1.35),
-                  fontWeight: FontWeight.w500,
-                  color: colors.panelText,
-                ),
-              ),
-            ),
-          ),
-          if (powerChanging)
-            Padding(
-              padding: const EdgeInsetsDirectional.only(end: 8),
-              child: SizedBox.square(
-                dimension: 16,
-                child: CircularProgressIndicator(
-                  strokeWidth: 2,
-                  color: theme.accent,
-                ),
-              ),
-            ),
-          Semantics(
-            label: title,
-            child: CupertinoSwitch(
-              value: powered,
-              activeTrackColor: theme.accentPalette.primary,
-              inactiveTrackColor: colors.panelText.withValues(alpha: 0.24),
-              onChanged: onToggle == null ? null : (_) => onToggle!(),
-            ),
-          ),
-        ],
+  final String title;
+
+  @override
+  Widget build(BuildContext context) => Semantics(
+    header: true,
+    child: Text(
+      title,
+      maxLines: 1,
+      overflow: TextOverflow.ellipsis,
+      style: ShellText.base.copyWith(
+        fontSize: 24 * ShadeReferenceGeometry.scaleOf(context).clamp(1.0, 1.35),
+        fontWeight: FontWeight.w500,
+        color: context.shellColors.panelText,
       ),
-    );
-    final footer = Padding(
+    ),
+  );
+}
+
+/// The button at the foot of a shade dialog that opens its Settings page.
+class ShadeDialogMoreSettings extends StatelessWidget {
+  const ShadeDialogMoreSettings({required this.onPressed, super.key});
+
+  final VoidCallback onPressed;
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = context.shellColors;
+    return Padding(
       padding: const EdgeInsets.fromLTRB(8, 12, 8, 8),
       child: CupertinoButton(
         padding: const EdgeInsets.symmetric(horizontal: 8),
         minimumSize: const Size(0, 52),
-        borderRadius: theme.borderRadius(16),
+        borderRadius: context.shellTheme.borderRadius(16),
         color: colors.panelText.withValues(alpha: 0.12),
-        onPressed: onMoreSettings,
+        onPressed: onPressed,
         child: Text(
           context.l10n.quickSettingsMoreSettings,
           style: ShellText.base.copyWith(
@@ -168,32 +231,6 @@ class MobileConnectionDialog extends StatelessWidget {
           ),
         ),
       ),
-    );
-    // While the keyboard recedes there may be too little room to pin both.
-    final pin = height >= 140 + grid.row;
-    final list = CustomScrollView(
-      primary: false,
-      slivers: [
-        if (!pin) SliverToBoxAdapter(child: header),
-        for (final notice in notices)
-          SliverToBoxAdapter(
-            child: Padding(
-              padding: EdgeInsets.only(top: grid.gutter),
-              child: notice,
-            ),
-          ),
-        results,
-        if (!pin) SliverToBoxAdapter(child: footer),
-      ],
-    );
-    if (!pin) return list;
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        header,
-        Expanded(child: list),
-        footer,
-      ],
     );
   }
 }

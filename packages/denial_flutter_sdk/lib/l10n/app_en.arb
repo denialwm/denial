@@ -1933,6 +1933,22 @@
   "@quickSettingsMoreSettings": {
     "description": "Button opening the full Settings page from a quick tile."
   },
+  "quickSettingsDisplay": "Display",
+  "@quickSettingsDisplay": {
+    "description": "Title of the display dialog opened by long-pressing the shade's brightness bar."
+  },
+  "quickSettingsColor": "Color",
+  "@quickSettingsColor": {
+    "description": "Display dialog slider: grey at 0%, full color at 100%."
+  },
+  "quickSettingsExtraDim": "Extra dim",
+  "@quickSettingsExtraDim": {
+    "description": "Display dialog slider: software dimming below the backlight."
+  },
+  "quickSettingsAutomaticBrightness": "Automatic brightness",
+  "@quickSettingsAutomaticBrightness": {
+    "description": "Display dialog tile: brightness follows the light around the device."
+  },
   "quickSettingsSavedDevices": "Saved Bluetooth devices",
   "@quickSettingsSavedDevices": {
     "description": "Section heading in a quick tile connection dialog."

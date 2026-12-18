@@ -558,6 +558,14 @@ class ShellSettingsController extends Notifier<ShellSettings> {
     );
   }
 
+  void setAutomaticBrightness(bool value) {
+    _update(
+      state.copyWith(
+        display: state.display.copyWith(automaticBrightness: value),
+      ),
+    );
+  }
+
   void setDoNotDisturb(bool value) {
     _update(
       state.copyWith(
