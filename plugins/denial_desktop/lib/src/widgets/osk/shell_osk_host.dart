@@ -7,6 +7,9 @@ import 'package:denial_flutter_sdk/system_services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../state/phone_desk.dart';
+import '../../state/reference_shell_profile.dart';
+import '../input_deck/input_deck_touchpad.dart';
 import 'osk_layouts.dart';
 import 'shell_osk_panel.dart';
 
@@ -56,6 +59,17 @@ class ShellOskHost extends ConsumerWidget {
         ) ??
         const DenialKeyboardConfiguration.defaults();
     final layout = keyboard.active;
+    // In desktop mode the sheet carries the input deck's touchpad, where
+    // its split board has the room.
+    final desktop =
+        presentation == ShellOskPresentation.sheet &&
+        ref.watch(effectiveShellPresentationProvider) ==
+            ReferenceShellProfile.desktop;
+    final touchpadSettings = desktop
+        ? ref.watch(
+            shellSettingsProvider.select((settings) => settings.inputDeck),
+          )
+        : null;
     final settingsController = ref.read(shellSettingsProvider.notifier);
 
     final String? layoutName;
@@ -94,6 +108,9 @@ class ShellOskHost extends ConsumerWidget {
       onStripDragUpdate: onStripDragUpdate,
       onStripDragEnd: onStripDragEnd,
       onStripDragCancel: onStripDragCancel,
+      touchpad: touchpadSettings == null
+          ? null
+          : InputDeckTouchpad(bridge: activeBridge, settings: touchpadSettings),
       textInputState: activeBridge.currentTextInputState,
       textInputStates: activeBridge.textInputStates,
       predictions: activeBridge.textPredictions,

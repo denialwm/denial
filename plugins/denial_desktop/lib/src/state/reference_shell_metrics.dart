@@ -110,9 +110,28 @@ class ReferenceShellMetrics {
     );
   }
 
-  /// A landscape keyboard has its shortcut keys at its sides.
+  /// From here on the keyboard splits in two halves: two thumbs holding the
+  /// view at its sides reach about a third of this each, never the middle
+  /// of one full-width board. A function of the width alone, so a wide
+  /// tablet in portrait splits too, and a narrow phone in landscape not.
+  static const double oskSplitWidth = 720.0;
+
+  /// The split keyboard's keys on a phone, at most: four rows of 48 lp with
+  /// their gaps and padding. A phone tall enough for more gives the rest to
+  /// the app.
+  static const double oskSplitKeysMaxHeight = 250.0;
+
+  /// The keyboard is at least this share of the view's shorter side tall.
+  /// The caps above are a phone's: a tablet's keys grow with its screen,
+  /// the same in both orientations.
+  static const double oskShortestSideShare = 0.30;
+
+  static bool oskSplit(Size viewSize) => viewSize.width >= oskSplitWidth;
+
+  /// A landscape keyboard too narrow to split has its shortcut keys at its
+  /// sides.
   static bool oskShortcutsAtSides(Size viewSize) =>
-      viewSize.width > viewSize.height;
+      viewSize.width > viewSize.height && !oskSplit(viewSize);
 
   /// [shortcuts]: a portrait keyboard shows its row of shortcut keys.
   static double edgePanelHeight(Size viewSize, {required bool shortcuts}) {
@@ -120,12 +139,24 @@ class ReferenceShellMetrics {
       return 0.0;
     }
     // The keys take 30% of the view, 40% of a landscape one; the shortcut
-    // row, the suggestion strip and the handle add to that.
-    final landscape = oskShortcutsAtSides(viewSize);
+    // row, the suggestion strip and the handle add to that. A split
+    // keyboard has its strip and shortcut keys between its halves, so the
+    // strip's height goes to its keys.
+    final landscape = viewSize.width > viewSize.height;
     final share = landscape ? 0.40 : 0.30;
     final keys = (viewSize.height * share).clamp(0.0, edgePanelKeysMaxHeight);
-    final row = shortcuts && !landscape ? oskShortcutRowExtent : 0.0;
-    return (keys + row + oskSuggestionStripHeight + oskHandleHeight)
+    final double body;
+    if (oskSplit(viewSize)) {
+      body = math.min(keys + oskSuggestionStripHeight, oskSplitKeysMaxHeight);
+    } else {
+      final row = shortcuts && !landscape ? oskShortcutRowExtent : 0.0;
+      body = keys + row + oskSuggestionStripHeight;
+    }
+    return math
+        .max(
+          body + oskHandleHeight,
+          viewSize.shortestSide * oskShortestSideShare,
+        )
         .clamp(0.0, viewSize.height)
         .toDouble();
   }
