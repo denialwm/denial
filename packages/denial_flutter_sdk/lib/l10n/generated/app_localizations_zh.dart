@@ -1360,9 +1360,6 @@ class AppLocalizationsZh extends AppLocalizations {
       'Flutter 不是覆盖在另一个合成器之上的界面，而是合成器基础的一部分。';
 
   @override
-  String get settingsAboutBelief => '起源不必决定用途。';
-
-  @override
   String get settingsAboutCollaboration =>
       '与 AI 模型（主要是 Sol 6.1 和 Opus 5.5）持续协作构建。';
 

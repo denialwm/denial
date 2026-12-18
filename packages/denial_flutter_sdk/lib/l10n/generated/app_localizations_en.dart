@@ -1405,9 +1405,6 @@ class AppLocalizationsEn extends AppLocalizations {
       'Flutter is not an overlay placed on top of another compositor. It is part of the compositor’s foundation.';
 
   @override
-  String get settingsAboutBelief => 'Origin does not have to dictate purpose.';
-
-  @override
   String get settingsAboutCollaboration =>
       'Built in continuous collaboration with AI models, mostly Sol 6.1 and Opus 5.5.';
 

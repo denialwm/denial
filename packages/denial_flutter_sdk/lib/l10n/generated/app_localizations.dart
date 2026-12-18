@@ -2511,12 +2511,6 @@ abstract class AppLocalizations {
   /// **'Flutter is not an overlay placed on top of another compositor. It is part of the compositor’s foundation.'**
   String get settingsAboutArchitecture;
 
-  /// Denial's founding belief, shown prominently on the Settings About page.
-  ///
-  /// In en, this message translates to:
-  /// **'Origin does not have to dictate purpose.'**
-  String get settingsAboutBelief;
-
   /// Collaboration credit on the Settings About page.
   ///
   /// In en, this message translates to:
