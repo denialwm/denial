@@ -21,6 +21,13 @@ abstract interface class HomeInteractions {
 
   void openFolder(HomeGridItem folder, Rect iconRect);
 
+  /// Runs [action], one of [app]'s own shortcuts, from its held icon.
+  void launchAction(HomeGridItem app, DesktopAppAction action);
+
+  /// Closes the held app's menu and puts the app back. [pointer] pressed
+  /// outside the menu, and does nothing else.
+  void dismissAppMenu(int pointer);
+
   /// A long press on [item], anchored at [index] (or held in the folder
   /// at [index]), whose tile is at [tileRect] in global coordinates.
   void hold(

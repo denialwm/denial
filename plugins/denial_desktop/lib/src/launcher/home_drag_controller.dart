@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:flutter/gestures.dart' show kTouchSlop;
 import 'package:flutter/widgets.dart';
 
 import 'package:denial_flutter_sdk/applications.dart';
@@ -34,6 +35,9 @@ class HomeDrag {
     required this.inFolder,
     required this.size,
     required this.grip,
+    this.held = false,
+    this.resting = false,
+    this.anchor = Offset.zero,
     this.target,
     this.displacedId,
     this.displacement = Offset.zero,
@@ -49,6 +53,17 @@ class HomeDrag {
   /// The lifted tile's size, and where in it the finger holds it.
   final Size size;
   final Offset grip;
+
+  /// Lifted by a hold that opened the app's menu: the tile keeps near its
+  /// place on a rubber band and aims at nothing until the finger moves
+  /// [HomeDragController.engageDistance] from [anchor].
+  final bool held;
+
+  /// Held with no finger on it: the menu waits for a choice.
+  final bool resting;
+
+  /// Where the finger took the held tile, in global coordinates.
+  final Offset anchor;
 
   final HomeDropTarget? target;
 
@@ -66,13 +81,20 @@ class HomeDrag {
     String? displacedId,
     Offset displacement = Offset.zero,
     HomeLanding? landing,
+    bool? held,
+    bool? resting,
+    Offset? anchor,
+    Offset? grip,
   }) {
     return HomeDrag(
       item: item,
       source: source,
       inFolder: inFolder,
       size: size,
-      grip: grip,
+      grip: grip ?? this.grip,
+      held: held ?? this.held,
+      resting: resting ?? this.resting,
+      anchor: anchor ?? this.anchor,
       target: clearTarget ? null : target ?? this.target,
       displacedId: displacedId,
       displacement: displacement,
@@ -104,6 +126,10 @@ class HomeDragController {
   /// relative to the icon size.
   static const double mergeRadius = 0.5;
 
+  /// A held tile starts to move once the finger is this far from where it
+  /// took it; the menu then gives way to the drag.
+  static const double engageDistance = 24;
+
   final drag = ValueNotifier<HomeDrag?>(null);
 
   /// The finger, in global coordinates.
@@ -114,43 +140,94 @@ class HomeDragController {
   Timer? _previewTimer;
   Timer? _pageTimer;
   int _pageDirection = 0;
+  double _engageAt = engageDistance;
 
   /// A tile is held. A released tile still landing blocks nothing: home
   /// takes taps and new drags while it settles.
   bool get active => drag.value != null && drag.value!.landing == null;
   bool get _released => drag.value?.landing != null;
 
+  /// A tile is lifted under its menu, not moving yet.
+  bool get held => active && drag.value!.held;
+
+  /// A tile moves with the finger and aims at a drop.
+  bool get engaged => active && !drag.value!.held;
+
+  /// Lifts [item]. With [held], it stays under its menu until the finger
+  /// moves on.
   void start({
     required HomeGridItem item,
     required int source,
     required bool inFolder,
     required Rect tileRect,
     required Offset global,
+    bool held = false,
   }) {
     _stopTimers();
     // A tile still landing settles at once.
     drag.value = null;
     pointer.value = global;
+    _engageAt = engageDistance;
     drag.value = HomeDrag(
       item: item,
       source: source,
       inFolder: inFolder,
       size: tileRect.size,
       grip: global - tileRect.topLeft,
+      held: held,
+      anchor: global,
     );
-    _retarget();
+    if (!held) _retarget();
   }
 
   void move(Offset global) {
     if (!active || _released) return;
+    final current = drag.value!;
+    if (current.held) {
+      if (current.resting) return;
+      pointer.value = global;
+      if ((global - current.anchor).distance < _engageAt) return;
+      drag.value = current.copyWith(held: false);
+    }
     pointer.value = global;
     _retarget();
     _followEdges(global);
   }
 
+  /// The finger left a held tile: it rests in its place under the menu.
+  void rest() {
+    final current = drag.value;
+    if (current == null ||
+        current.landing != null ||
+        !current.held ||
+        current.resting) {
+      return;
+    }
+    // Resting first: the tile eases back from where the finger left it.
+    drag.value = current.copyWith(resting: true);
+    pointer.value = current.anchor;
+  }
+
+  /// A finger takes the resting tile again at [global]. Moving it on
+  /// carries the tile off at once; letting go is a tap.
+  void regrip(Offset global) {
+    final current = drag.value;
+    if (current == null || current.landing != null || !current.resting) {
+      return;
+    }
+    final topLeft = current.anchor - current.grip;
+    _engageAt = kTouchSlop;
+    pointer.value = global;
+    drag.value = current.copyWith(
+      resting: false,
+      anchor: global,
+      grip: global - topLeft,
+    );
+  }
+
   /// Retargets after the page changed under a held tile.
   void refresh() {
-    if (active && !_released) _retarget();
+    if (engaged) _retarget();
   }
 
   /// Drops the tile where it is, or puts it back when [cancelled].
@@ -182,6 +259,11 @@ class HomeDragController {
     final tile = global - drag.grip & drag.size;
     return drag.item.resizable ? tile : HomeTileMetrics.iconRectIn(tile);
   }
+
+  /// Where a held tile's lifted icon rests under its menu, in global
+  /// coordinates, with a margin for the finger: a press here takes it again.
+  static Rect heldIconRect(HomeDrag drag) =>
+      visualRectFor(drag, drag.anchor).inflate(8);
 
   /// The tile has settled: it shows in its grid cell again.
   void landed() {

@@ -80,6 +80,25 @@ class AppLauncher {
     );
   }
 
+  /// Runs one of [app]'s own shortcuts. Its command takes the field codes
+  /// the entry's own `Exec` takes, and its windows count as [app]'s.
+  Future<bool> launchAction(
+    DesktopApp app,
+    DesktopAppAction action, {
+    int? launchRequestId,
+  }) async {
+    final argv = _execParser.parse(action.exec, app);
+    if (argv.isEmpty) {
+      return false;
+    }
+
+    return _bridge.launchDesktopApplication(
+      app.id,
+      argv,
+      launchRequestId: launchRequestId,
+    );
+  }
+
   String? _executableFrom(List<String> argv) {
     if (argv.isEmpty) {
       return null;

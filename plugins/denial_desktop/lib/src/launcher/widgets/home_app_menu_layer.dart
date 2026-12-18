@@ -1,0 +1,449 @@
+import 'dart:math' as math;
+
+import 'package:flutter/widgets.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+
+import 'package:denial_flutter_sdk/applications.dart';
+import 'package:denial_flutter_sdk/motion.dart';
+import 'package:denial_flutter_sdk/rendering.dart';
+import 'package:denial_flutter_sdk/shell_theme.dart';
+import 'package:denial_flutter_sdk/system_services.dart'
+    show hapticsServiceProvider;
+import 'package:denial_flutter_sdk/tokens.dart';
+
+import '../home_drag_controller.dart';
+import '../home_grid_geometry.dart';
+import '../home_interactions.dart';
+import 'home_frost.dart';
+
+/// The app's own shortcuts, as a hold on its icon shows them: a glass
+/// island that grows out of the lifted icon, above it (below its name when
+/// there is no room above), over home dimmed beneath.
+///
+/// A row runs its shortcut. A press anywhere else puts the app back, and
+/// does nothing more. The finger moving on from the hold carries the app
+/// off: the menu fades and the drag goes on as any other.
+class HomeAppMenuLayer extends ConsumerStatefulWidget {
+  const HomeAppMenuLayer({super.key});
+
+  /// The shortcuts [item]'s menu lists; an app without any has no menu.
+  static List<DesktopAppAction> actionsOf(HomeGridItem item) =>
+      item.isApp && !item.resizable
+      ? item.app?.actions ?? const <DesktopAppAction>[]
+      : const <DesktopAppAction>[];
+
+  @override
+  ConsumerState<HomeAppMenuLayer> createState() => _HomeAppMenuLayerState();
+}
+
+class _HomeAppMenuLayerState extends ConsumerState<HomeAppMenuLayer>
+    with TickerProviderStateMixin {
+  static const double _width = 264;
+  static const double _rowHeight = 52;
+  static const double _padding = 6;
+  static const double _iconGap = 12;
+  static const double _margin = 12;
+  static const double _radius = 26;
+
+  /// Home dims by 28 % beneath the menu.
+  static const Color _dim = Color(0x47000000);
+
+  /// Handing the app to a drag, the menu gives way this quickly.
+  static const Duration _handOff = Duration(milliseconds: 120);
+  static const Duration _fold = Duration(milliseconds: 200);
+
+  late final _open = AnimationController(
+    vsync: this,
+    duration: const Duration(milliseconds: 320),
+  );
+
+  /// The rows appear once the island has mostly grown.
+  late final _content = _open.drive(
+    CurveTween(curve: const Interval(0.45, 1, curve: Curves.easeOut)),
+  );
+  late final _fade = AnimationController(
+    vsync: this,
+    duration: _handOff,
+    value: 1,
+  );
+  late final _dimming = AnimationMin<double>(_open, _fade);
+
+  late HomeInteractions _interactions;
+  bool _attached = false;
+  bool _reduceMotion = false;
+
+  /// The held app the menu shows, kept while the menu leaves.
+  HomeDrag? _shown;
+  bool _leaving = false;
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _reduceMotion = MediaQuery.disableAnimationsOf(context);
+    final interactions = HomeInteractionScope.of(context);
+    if (_attached && identical(interactions, _interactions)) return;
+    if (_attached) _interactions.drag.drag.removeListener(_dragChanged);
+    _interactions = interactions;
+    _attached = true;
+    _interactions.drag.drag.addListener(_dragChanged);
+    _dragChanged();
+  }
+
+  @override
+  void dispose() {
+    _interactions.drag.drag.removeListener(_dragChanged);
+    _open.dispose();
+    _fade.dispose();
+    super.dispose();
+  }
+
+  void _dragChanged() {
+    final drag = _interactions.drag.drag.value;
+    final shown = _shown;
+    final opens =
+        drag != null &&
+        drag.held &&
+        drag.landing == null &&
+        HomeAppMenuLayer.actionsOf(drag.item).isNotEmpty;
+    if (opens) {
+      if (shown == null || shown.item.id != drag.item.id || _leaving) {
+        _leaving = false;
+        _fade.value = 1;
+        setState(() => _shown = drag);
+        ref.read(hapticsServiceProvider).tick();
+        if (_reduceMotion) {
+          _open.value = 1;
+        } else {
+          _open.value = 0;
+          springTo(
+            _open,
+            1,
+            spring: Motion.snappy,
+            telemetryLabel: 'home_app_menu_open',
+          );
+        }
+      } else if (!identical(shown, drag)) {
+        setState(() => _shown = drag);
+      }
+      return;
+    }
+    if (shown == null || _leaving) return;
+    setState(() => _leaving = true);
+    final carried =
+        drag != null &&
+        drag.item.id == shown.item.id &&
+        drag.landing == null &&
+        !drag.held;
+    if (_reduceMotion) {
+      _hide();
+    } else if (carried) {
+      // The finger carries the app on: the menu gives way at once.
+      _fade
+          .animateTo(0, duration: _handOff, curve: Curves.easeOut)
+          .whenComplete(_hide);
+    } else {
+      // Put back, or opened: the menu folds into the icon.
+      _open
+          .animateBack(
+            0,
+            duration: _fold,
+            curve: Motion.md3EmphasizedAccelerate,
+          )
+          .whenComplete(_hide);
+    }
+  }
+
+  void _hide() {
+    if (!mounted || !_leaving) return;
+    setState(() {
+      _shown = null;
+      _leaving = false;
+    });
+    _open.value = 0;
+    _fade.value = 1;
+  }
+
+  /// A press outside the island once the hold has ended: on the lifted icon
+  /// it takes the app again, anywhere else it puts the app back.
+  void _pressOutside(PointerDownEvent event) {
+    final drag = _interactions.drag.drag.value;
+    if (drag == null || !drag.held || !drag.resting) return;
+    if (HomeDragController.heldIconRect(drag).contains(event.position)) {
+      return;
+    }
+    _interactions.dismissAppMenu(event.pointer);
+  }
+
+  void _run(DesktopAppAction action) {
+    final shown = _shown;
+    if (shown == null || _leaving) return;
+    ref.read(hapticsServiceProvider).pulse();
+    _interactions.launchAction(shown.item, action);
+  }
+
+  /// Where the island goes: centered on the icon and above it, or below
+  /// the app's name when there is more room there. It never leaves the
+  /// screen and never covers the icon; rows that do not fit scroll.
+  Rect _place(Size size, Rect icon, Rect tile, int rows) {
+    final padding = MediaQuery.paddingOf(context);
+    final width = math.min(_width, size.width - _margin * 2);
+    final wanted = rows * _rowHeight + _padding * 2;
+    final lifted = icon.inflate(icon.width * 0.06);
+    final topLimit = padding.top + _margin;
+    final bottomLimit = size.height - padding.bottom - _margin;
+    final roomAbove = lifted.top - _iconGap - topLimit;
+    final belowTop = math.max(lifted.bottom, tile.bottom) + _iconGap;
+    final roomBelow = bottomLimit - belowTop;
+    final above = roomAbove >= wanted || roomAbove >= roomBelow;
+    final height = math.min(
+      wanted,
+      math.max(_rowHeight + _padding * 2, above ? roomAbove : roomBelow),
+    );
+    final top = above ? lifted.top - _iconGap - height : belowTop;
+    final left = (icon.center.dx - width / 2)
+        .clamp(_margin, math.max(_margin, size.width - _margin - width))
+        .toDouble();
+    return Rect.fromLTWH(left, top, width, height);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final shown = _shown;
+    final app = shown?.item.app;
+    final actions = shown == null
+        ? const <DesktopAppAction>[]
+        : HomeAppMenuLayer.actionsOf(shown.item);
+    if (shown == null || app == null || actions.isEmpty) {
+      return const SizedBox.shrink();
+    }
+    final box = context.findRenderObject();
+    final origin = box is RenderBox && box.attached && box.hasSize
+        ? box.localToGlobal(Offset.zero)
+        : Offset.zero;
+    final iconGlobal = HomeDragController.visualRectFor(shown, shown.anchor);
+    final icon = iconGlobal.shift(-origin);
+    final tile = (shown.anchor - shown.grip - origin) & shown.size;
+    final colors = context.shellColors;
+    final theme = ShellTheme.of(context);
+    final radius = theme.scaledRadius(_radius);
+    final shape = BorderRadius.circular(radius);
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final menu = _place(constraints.biggest, icon, tile, actions.length);
+        final scrolls = menu.height < actions.length * _rowHeight;
+        return Stack(
+          fit: StackFit.expand,
+          children: [
+            // Home dims beneath; a press here puts the app back.
+            IgnorePointer(
+              ignoring: _leaving,
+              child: Listener(
+                behavior: HitTestBehavior.opaque,
+                onPointerDown: _pressOutside,
+                child: FadeTransition(
+                  opacity: _dimming,
+                  child: const ColoredBox(color: _dim),
+                ),
+              ),
+            ),
+            Positioned.fromRect(
+              rect: menu,
+              child: FadeTransition(
+                opacity: _fade,
+                child: FadeTransition(
+                  opacity: _content,
+                  child: DecoratedBox(
+                    decoration: BoxDecoration(
+                      borderRadius: shape,
+                      boxShadow: const [
+                        BoxShadow(
+                          color: Color(0x38000000),
+                          blurRadius: 28,
+                          offset: Offset(0, 10),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+            ),
+            FadeTransition(
+              opacity: _fade,
+              child: RetainedWindowMotion(
+                progress: _open,
+                begin: iconGlobal,
+                beginIsGlobal: true,
+                end: menu,
+                beginRadius:
+                    iconGlobal.width * HomeTileMetrics.iconRadiusFraction,
+                endRadius: radius,
+                transformChild: false,
+                child: HomeFrost(
+                  overlay: theme.panelColor(colors.panelBackground),
+                ),
+              ),
+            ),
+            Positioned.fromRect(
+              rect: menu,
+              child: IgnorePointer(
+                ignoring: _leaving,
+                child: FadeTransition(
+                  opacity: _fade,
+                  child: FadeTransition(
+                    opacity: _content,
+                    child: _Island(
+                      shape: shape,
+                      scrolls: scrolls,
+                      children: [
+                        for (final action in actions)
+                          _ActionRow(
+                            action: action,
+                            fallbackIconPath: app.iconPath,
+                            height: _rowHeight,
+                            onTap: () => _run(action),
+                          ),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ],
+        );
+      },
+    );
+  }
+}
+
+/// The menu's rows inside its hairline, on the frost drawn beneath.
+class _Island extends StatelessWidget {
+  const _Island({
+    required this.shape,
+    required this.scrolls,
+    required this.children,
+  });
+
+  final BorderRadius shape;
+  final bool scrolls;
+  final List<Widget> children;
+
+  @override
+  Widget build(BuildContext context) {
+    final rows = Column(mainAxisSize: MainAxisSize.min, children: children);
+    return Semantics(
+      container: true,
+      explicitChildNodes: true,
+      child: DecoratedBox(
+        position: DecorationPosition.foreground,
+        decoration: BoxDecoration(
+          borderRadius: shape,
+          border: Border.all(color: context.shellColors.hairline),
+        ),
+        // Taps between the rows stay on the island.
+        child: GestureDetector(
+          behavior: HitTestBehavior.opaque,
+          onTap: () {},
+          child: ClipRRect(
+            borderRadius: shape,
+            child: Padding(
+              padding: const EdgeInsets.all(_HomeAppMenuLayerState._padding),
+              child: scrolls
+                  ? SingleChildScrollView(
+                      physics: const ClampingScrollPhysics(),
+                      child: rows,
+                    )
+                  : rows,
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _ActionRow extends StatefulWidget {
+  const _ActionRow({
+    required this.action,
+    required this.fallbackIconPath,
+    required this.height,
+    required this.onTap,
+  });
+
+  final DesktopAppAction action;
+
+  /// The app's own icon, for a shortcut that has none.
+  final String? fallbackIconPath;
+  final double height;
+  final VoidCallback onTap;
+
+  @override
+  State<_ActionRow> createState() => _ActionRowState();
+}
+
+class _ActionRowState extends State<_ActionRow> {
+  static const double _icon = 26;
+
+  bool _pressed = false;
+
+  void _press(bool pressed) {
+    if (pressed != _pressed) setState(() => _pressed = pressed);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = context.shellColors;
+    final action = widget.action;
+    return Semantics(
+      button: true,
+      label: action.name,
+      excludeSemantics: true,
+      child: GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        onTapDown: (_) => _press(true),
+        onTapCancel: () => _press(false),
+        onTap: () {
+          _press(false);
+          widget.onTap();
+        },
+        child: AnimatedContainer(
+          duration: const Duration(milliseconds: 90),
+          height: widget.height,
+          padding: const EdgeInsets.symmetric(horizontal: 14),
+          decoration: BoxDecoration(
+            // Controls inside an island take the foreground at 8 %.
+            color: _pressed
+                ? colors.panelText.withValues(alpha: 0.08)
+                : colors.panelText.withValues(alpha: 0),
+            borderRadius: BorderRadius.circular(
+              ShellTheme.of(context).scaledRadius(18),
+            ),
+          ),
+          child: Row(
+            children: [
+              SizedBox.square(
+                dimension: _icon,
+                child: AppIconImage(
+                  iconPath: action.iconPath ?? widget.fallbackIconPath,
+                ),
+              ),
+              const SizedBox(width: 14),
+              Expanded(
+                child: Text(
+                  action.name,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: ShellText.base.copyWith(
+                    color: colors.panelText,
+                    fontSize: 16,
+                    height: 1.2,
+                    fontWeight: FontWeight.w500,
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}

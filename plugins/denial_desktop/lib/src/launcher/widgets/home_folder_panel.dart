@@ -13,6 +13,7 @@ import 'package:denial_flutter_sdk/tokens.dart';
 import '../home_grid_geometry.dart';
 import '../home_interactions.dart';
 import 'home_app_tile.dart';
+import 'home_frost.dart';
 import 'home_grid_page.dart';
 
 /// The open folder: a glass panel that grows out of the folder's icon over
@@ -251,7 +252,7 @@ class _HomeFolderPanelState extends ConsumerState<HomeFolderPanel>
               GestureDetector(
                 behavior: HitTestBehavior.opaque,
                 onTap: _folders.close,
-                child: _Frost(overlay: _scrim, opacity: _open),
+                child: HomeFrost(overlay: _scrim, opacity: _open),
               ),
               RetainedWindowMotion(
                 progress: _open,
@@ -262,7 +263,7 @@ class _HomeFolderPanelState extends ConsumerState<HomeFolderPanel>
                     shown.origin.width * HomeTileMetrics.iconRadiusFraction,
                 endRadius: context.shellTheme.scaledRadius(_radius),
                 transformChild: false,
-                child: const _Frost(overlay: _tint),
+                child: const HomeFrost(overlay: _tint),
               ),
               // A tap between the apps stays on the panel, not the scrim.
               if (_folders.open.value != null)
@@ -311,41 +312,6 @@ class _HomeFolderPanelState extends ConsumerState<HomeFolderPanel>
             ],
           );
         },
-      ),
-    );
-  }
-}
-
-/// The frosted wallpaper over [overlay], fading in with [opacity]. Without
-/// a captured frost, the overlay alone darkens or lightens what is beneath.
-class _Frost extends StatelessWidget {
-  const _Frost({required this.overlay, this.opacity});
-
-  final Color overlay;
-  final Animation<double>? opacity;
-
-  @override
-  Widget build(BuildContext context) {
-    final cache = WindowBackdropCache.maybeOf(context);
-    if (cache == null) {
-      final fallback = ColoredBox(
-        color: overlay.withValues(alpha: math.min(1, overlay.a * 2.4)),
-      );
-      final fade = opacity;
-      return fade == null
-          ? fallback
-          : FadeTransition(opacity: fade, child: fallback);
-    }
-    return WindowBackdropCache(
-      backdrop: cache.backdrop,
-      motion: cache.motion,
-      overlayColor: overlay,
-      child: Builder(
-        builder: (context) => WindowBackdropSlice(
-          cache: WindowBackdropCache.maybeOf(context)!,
-          opacity: opacity,
-          fadeOverlay: true,
-        ),
       ),
     );
   }

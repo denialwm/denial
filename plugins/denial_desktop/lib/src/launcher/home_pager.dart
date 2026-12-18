@@ -76,7 +76,7 @@ class _HomePagerState extends State<HomePager> {
       Listenable.merge([interactions.drag.drag, interactions.resize.target]),
       () => (
         locked: interactions.drag.active || interactions.resize.active,
-        extraPage: interactions.drag.active,
+        extraPage: interactions.drag.engaged,
       ),
     );
   }

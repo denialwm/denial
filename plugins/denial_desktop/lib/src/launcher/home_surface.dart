@@ -24,6 +24,7 @@ import 'home_launch.dart';
 import 'home_pager.dart';
 import 'home_resize_controller.dart';
 import 'widgets/home_app_drawer.dart';
+import 'widgets/home_app_menu_layer.dart';
 import 'widgets/home_backdrop.dart';
 import 'widgets/home_drag_layer.dart';
 import 'widgets/home_folder_panel.dart';
@@ -85,8 +86,16 @@ class _HomeSurfaceState extends ConsumerState<HomeSurface>
   /// on lifts it instead.
   ({HomeGridItem item, int index, Rect rect, Offset start})? _heldWidget;
 
-  /// The press that dismissed a resize frame does nothing else.
+  /// The press that dismissed a resize frame or an app's menu does nothing
+  /// else.
   bool _swallowTap = false;
+
+  /// The press outside an app's menu that closed it.
+  int? _menuDismissedBy;
+
+  /// A press took the app resting under its menu again: let go where it
+  /// is, it opens the app.
+  bool _regripped = false;
 
   /// Without a second page to scroll to, the vertical drag would win on
   /// pointer down unless the background hold also joined the gesture arena.
@@ -151,6 +160,8 @@ class _HomeSurfaceState extends ConsumerState<HomeSurface>
   void _cancelInteraction() {
     _pointer = null;
     _heldWidget = null;
+    _menuDismissedBy = null;
+    _regripped = false;
     _taps.reset();
     _backgroundHold?.dispose();
     _backgroundHold = null;
@@ -271,6 +282,22 @@ class _HomeSurfaceState extends ConsumerState<HomeSurface>
   }
 
   @override
+  void launchAction(HomeGridItem app, DesktopAppAction action) {
+    final current = drag.drag.value;
+    if (!drag.held || current?.item.id != app.id) return;
+    final icon = HomeDragController.visualRectFor(current!, current.anchor);
+    drag.abandon();
+    unawaited(launchHomeAppAction(ref, app, action, icon));
+  }
+
+  @override
+  void dismissAppMenu(int pointer) {
+    if (!drag.held) return;
+    _menuDismissedBy = pointer;
+    drag.end(cancelled: true);
+  }
+
+  @override
   void hold(
     HomeGridItem item,
     int index,
@@ -291,6 +318,8 @@ class _HomeSurfaceState extends ConsumerState<HomeSurface>
       inFolder: inFolder,
       tileRect: tileRect,
       global: pointer,
+      // An app with shortcuts of its own shows them first.
+      held: HomeAppMenuLayer.actionsOf(item).isNotEmpty,
     );
   }
 
@@ -300,6 +329,25 @@ class _HomeSurfaceState extends ConsumerState<HomeSurface>
     if (_pointer != null) return;
     _pointer = event.pointer;
     _swallowTap = false;
+    _regripped = false;
+    if (event.pointer == _menuDismissedBy) {
+      // It closed an app's menu.
+      _menuDismissedBy = null;
+      _swallowTap = true;
+      _taps.reset();
+      return;
+    }
+    final current = drag.drag.value;
+    if (drag.held && current != null) {
+      // Under an app's menu: only the app itself takes a press here.
+      _taps.reset();
+      if (current.resting &&
+          HomeDragController.heldIconRect(current).contains(event.position)) {
+        drag.regrip(event.position);
+        _regripped = true;
+      }
+      return;
+    }
     if (resize.active && !_onResizeFrame(event.position)) {
       resize.exit();
       _swallowTap = true;
@@ -351,6 +399,25 @@ class _HomeSurfaceState extends ConsumerState<HomeSurface>
     if (event.pointer != _pointer) return;
     _pointer = null;
     _heldWidget = null;
+    final current = drag.drag.value;
+    if (drag.held && current != null) {
+      final regripped = _regripped;
+      _regripped = false;
+      _taps.reset();
+      if (event is PointerCancelEvent) {
+        drag.end(cancelled: true);
+      } else if (regripped) {
+        // A tap on the app under its menu opens it.
+        final icon = HomeDragController.visualRectFor(current, current.anchor);
+        drag.abandon();
+        unawaited(launchHomeApp(context, ref, current.item, icon));
+      } else {
+        // The hold ends: the menu stays for a choice.
+        drag.rest();
+      }
+      return;
+    }
+    _regripped = false;
     if (drag.active) {
       drag.move(event.position);
       drag.end(cancelled: event is PointerCancelEvent);
@@ -428,6 +495,7 @@ class _HomeSurfaceState extends ConsumerState<HomeSurface>
 
   bool get _drawerAllowed =>
       (grid?.drawer ?? false) &&
+      !_swallowTap &&
       !_editing &&
       !drag.active &&
       !resize.active &&
@@ -436,6 +504,7 @@ class _HomeSurfaceState extends ConsumerState<HomeSurface>
   // Shade --------------------------------------------------------------------
 
   bool get _shadeAllowed =>
+      !_swallowTap &&
       !_editing &&
       !drag.active &&
       !resize.active &&
@@ -681,6 +750,7 @@ class _HomeSurfaceState extends ConsumerState<HomeSurface>
               ),
             ),
             const Positioned.fill(child: HomeFolderPanel()),
+            const Positioned.fill(child: HomeAppMenuLayer()),
             const Positioned.fill(child: HomeDragLayer()),
           ],
         ),
