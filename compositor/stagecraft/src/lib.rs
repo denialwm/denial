@@ -1131,6 +1131,7 @@ struct State {
     retained_scratch: Option<RetainedScene>,
     replay_scratch: ReplayScratch,
     next_retained_id: u64,
+    retained_reject: Option<&'static str>,
     /// The shell's backdrop sample requests (`backdrop_sample.rs`).
     backdrop: backdrop_sample::Sampler,
 }
@@ -2045,6 +2046,35 @@ impl SceneComposer {
             .is_some_and(|retained| retained.tracks_all_textures(dirty_textures))
     }
 
+    /// Diagnostic reason why `has_retained_for_textures` would decline `view_id`
+    /// (used only when `DENIAL_RENDER_AUDIT=1` is active).
+    pub fn retained_debug_status(&self, view_id: i64, dirty_textures: &[i64]) -> &'static str {
+        if dirty_textures.is_empty() {
+            return "sc_empty_dirty";
+        }
+        if self.has_unwaited_conversions.load(Ordering::Acquire) {
+            return "sc_unwaited_conv";
+        }
+        let state = lock(&self.state);
+        if state.broken {
+            return "sc_broken";
+        }
+        if state.gles_read {
+            return "sc_gles_read";
+        }
+        if state.unaccounted.contains(&view_id) {
+            return "sc_unaccounted";
+        }
+        if !state.shown.contains_key(&view_id) {
+            return "sc_no_shown";
+        }
+        match state.retained.get(&view_id) {
+            None => state.retained_reject.unwrap_or("sc_no_retained"),
+            Some(retained) if retained.tracks_all_textures(dirty_textures) => "sc_ok",
+            Some(_) => "sc_untracked_tex",
+        }
+    }
+
     /// None unless every buffer in `framebuffers` (at least one) was
     /// imported; then whether materials can copy from all of them.
     pub fn targets_copyable(&self, framebuffers: impl IntoIterator<Item = u32>) -> Option<bool> {
@@ -2438,6 +2468,29 @@ impl SceneComposer {
         size: (u32, u32),
     ) -> Option<RetainedScene> {
         if !RetainedScene::is_eligible(staged) {
+            state.retained_reject = Some(if staged.direct.is_some() {
+                "cap_direct"
+            } else if staged.scene_revision & ENGINE_COMPOSED != 0 {
+                "cap_engine_composed"
+            } else if staged.converted != 0 {
+                "cap_converted"
+            } else if !staged.merges.is_empty() {
+                "cap_merges"
+            } else if !staged.merged_windows.is_empty() {
+                "cap_merged_windows"
+            } else if staged.layered != 0 {
+                "cap_layered"
+            } else if !staged.omitted.is_empty() {
+                "cap_omitted"
+            } else if !staged.credits.is_empty() {
+                "cap_credits"
+            } else if staged.has_missing_client {
+                "cap_missing_client"
+            } else if staged.clients.is_empty() {
+                "cap_no_clients"
+            } else {
+                "cap_no_tracked_clients"
+            });
             return None;
         }
         // Reject aliasing where two distinct scene texture IDs happened to
@@ -2445,12 +2498,14 @@ impl SceneComposer {
         for (i, a) in staged.tracked_clients.iter().enumerate() {
             for b in &staged.tracked_clients[i + 1..] {
                 if a.image_ptr == b.image_ptr && a.scene_texture_id != b.scene_texture_id {
+                    state.retained_reject = Some("cap_aliased");
                     return None;
                 }
             }
         }
         let mut retained = state.retained_scratch.take().unwrap_or_default();
         retained.clear();
+        let mut step_reject: Option<&'static str> = None;
         let populated = (|| -> Option<()> {
             retained.clients.reserve(staged.tracked_clients.len());
             let mut any_visible = false;
@@ -2475,6 +2530,7 @@ impl SceneComposer {
                 });
             }
             if !any_visible {
+                step_reject = Some("cap_none_visible");
                 return None;
             }
             retained.steps.reserve(staged.steps.len());
@@ -2482,6 +2538,7 @@ impl SceneComposer {
                 match step {
                     Step::Draws(batch) => {
                         if batch.layers.is_some() {
+                            step_reject = Some("cap_batch_layers");
                             return None;
                         }
                         let ptr = Arc::as_ptr(&batch.image) as usize;
@@ -2516,6 +2573,7 @@ impl SceneComposer {
                                         .is_some_and(|slice| Arc::ptr_eq(&slice.image, &batch.image))
                                 });
                             if !is_owned_slice {
+                                step_reject = Some("cap_unowned_batch");
                                 return None;
                             }
                             retained.steps.push(clone_step(step));
@@ -2525,12 +2583,17 @@ impl SceneComposer {
                         let cloned = match &material.window {
                             Some(window) => {
                                 if window.layers.is_some() {
+                                    step_reject = Some("cap_win_layers");
                                     return None;
                                 }
-                                let client_idx = staged
+                                let Some(client_idx) = staged
                                     .tracked_clients
                                     .iter()
-                                    .position(|spec| spec.draw_index == window.draw)?;
+                                    .position(|spec| spec.draw_index == window.draw)
+                                else {
+                                    step_reject = Some("cap_win_untracked");
+                                    return None;
+                                };
                                 retained.step_bindings.push(RetainedStepBinding::Window {
                                     step_idx,
                                     client_idx,
@@ -2572,9 +2635,11 @@ impl SceneComposer {
             Some(())
         })();
         if populated.is_none() {
+            state.retained_reject = Some(step_reject.unwrap_or("cap_populate"));
             state.recycle_retained(retained);
             return None;
         }
+        state.retained_reject = None;
         retained.id = state.next_retained_id();
         retained.view_id = staged.view_id;
         retained.size = size;
@@ -8340,8 +8405,8 @@ fn diagnose_chain_reject(staged: &Staged, child_idx: usize, size: (u32, u32)) ->
         let inter = record::pixels_intersect(flat_rect, child_region);
         let inter_area = i64::from((inter[2] - inter[0]).max(0))
             * i64::from((inter[3] - inter[1]).max(0));
-        if inter_area * 10 < child_area * 9 {
-            return Some("flat90");
+        if inter_area * 5 < child_area * 4 {
+            return Some("flat80");
         }
     }
     let (p_sx, p_sy) = material::downsample_steps(&parent.plan);
@@ -8525,7 +8590,7 @@ fn plan_chained_frosts_with(staged: &mut Staged, size: (u32, u32), require_frost
                 let inter = record::pixels_intersect(flat_rect, child_region);
                 let inter_area = i64::from((inter[2] - inter[0]).max(0))
                     * i64::from((inter[3] - inter[1]).max(0));
-                if inter_area * 10 < child_area * 9 {
+                if inter_area * 5 < child_area * 4 {
                     continue;
                 }
             }
