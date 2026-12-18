@@ -13,6 +13,7 @@ import 'package:denial_flutter_sdk/shell_theme.dart';
 
 import 'gesture_pill_tuck.dart';
 import 'liquid_pill.dart';
+import 'sampled_ink.dart';
 import 'osk/shell_osk_host.dart';
 import '../state/input_deck.dart';
 
@@ -392,6 +393,9 @@ class _EdgePanelGestureTargetState
   /// app: it only brings them back.
   bool _revealing = false;
 
+  /// The sampled band's height, centred on the pill.
+  static const double _sampleHeight = 20;
+
   @override
   Widget build(BuildContext context) {
     final pill = widget.pill;
@@ -454,25 +458,44 @@ class _EdgePanelGestureTargetState
                 }
                 controller.endEdgePanelDrag(0.0);
               },
-              child: !pill || pillHidden || edgePanelVisible || locked
+              child: !pill || pillHidden
                   ? const SizedBox.expand()
                   : Stack(
                       children: [
+                        // The pill in the ink of what lies behind it, sampled
+                        // as the home pill's in a band a little taller than
+                        // the pill. Under the keyboard or the lock screen it
+                        // keeps sampling, so it shows again in that ink.
                         Positioned(
                           left: 0,
                           bottom:
                               ReferenceShellMetrics.gesturePillCentre -
                               ReferenceShellMetrics.gestureBottomInset -
-                              PillLiquid.restThickness / 2,
+                              _sampleHeight / 2,
                           width: target.width,
-                          height: PillLiquid.restThickness,
-                          child: GesturePillTuck(
-                            tucked: tucked,
-                            child: DecoratedBox(
-                              decoration: BoxDecoration(
-                                color: context.shellColors.gesturePill,
-                                borderRadius: BorderRadius.circular(
-                                  PillLiquid.restThickness / 2,
+                          height: _sampleHeight,
+                          child: Visibility(
+                            visible: !edgePanelVisible && !locked,
+                            maintainState: true,
+                            maintainAnimation: true,
+                            child: SampledInk(
+                              columns: 3,
+                              fallback: context.shellColors.gesturePill,
+                              builder: (context, ink, _) => Center(
+                                child: SizedBox(
+                                  width: target.width,
+                                  height: PillLiquid.restThickness,
+                                  child: GesturePillTuck(
+                                    tucked: tucked,
+                                    child: DecoratedBox(
+                                      decoration: BoxDecoration(
+                                        color: ink,
+                                        borderRadius: BorderRadius.circular(
+                                          PillLiquid.restThickness / 2,
+                                        ),
+                                      ),
+                                    ),
+                                  ),
                                 ),
                               ),
                             ),
@@ -629,35 +652,65 @@ class _ScrollThumbState extends ConsumerState<_ScrollThumb>
 
   @override
   Widget build(BuildContext context) {
-    final color = context.shellColors.gesturePill.withValues(alpha: 0.85);
-    return AnimatedBuilder(
-      animation: _thumbMotion,
-      builder: (context, child) => Stack(
-        children: [
-          Positioned(
-            right:
-                (ReferenceShellMetrics.edgePanelScrollStripWidth -
-                    _EdgePanelScrollStrip._thumbWidth) /
-                2,
-            bottom:
-                _EdgePanelScrollStrip._thumbRest +
-                _scroll.value /
-                    ReferenceShellMetrics.edgePanelScrollMultiplier +
-                _lift.value,
-            width: _EdgePanelScrollStrip._thumbWidth,
-            height: _EdgePanelScrollStrip._thumbLength,
-            child: child!,
-          ),
-        ],
-      ),
-      child: DecoratedBox(
-        decoration: BoxDecoration(
-          color: color,
-          borderRadius: BorderRadius.circular(
-            _EdgePanelScrollStrip._thumbWidth / 2,
+    final fallback = context.shellColors.gesturePill.withValues(alpha: 0.85);
+    const length = _EdgePanelScrollStrip._thumbLength;
+    // The ink is sampled over the column the thumb travels, which stays
+    // still while the thumb moves, in rows; the rows under the thumb set it.
+    return Stack(
+      children: [
+        Positioned(
+          right:
+              (ReferenceShellMetrics.edgePanelScrollStripWidth -
+                  _EdgePanelScrollStrip._thumbWidth) /
+              2,
+          top: 0,
+          bottom: 0,
+          width: _EdgePanelScrollStrip._thumbWidth,
+          child: LayoutBuilder(
+            builder: (context, constraints) => AnimatedBuilder(
+              animation: _thumbMotion,
+              builder: (context, _) {
+                final height = constraints.maxHeight;
+                final bottom =
+                    _EdgePanelScrollStrip._thumbRest +
+                    _scroll.value /
+                        ReferenceShellMetrics.edgePanelScrollMultiplier +
+                    _lift.value;
+                return SampledInk(
+                  rows: 8,
+                  fallback: fallback,
+                  part: height > 0
+                      ? Rect.fromLTRB(
+                          0,
+                          (height - bottom - length) / height,
+                          1,
+                          (height - bottom) / height,
+                        )
+                      : null,
+                  builder: (context, ink, _) => Stack(
+                    children: [
+                      Positioned(
+                        left: 0,
+                        right: 0,
+                        bottom: bottom,
+                        height: length,
+                        child: DecoratedBox(
+                          decoration: BoxDecoration(
+                            color: ink,
+                            borderRadius: BorderRadius.circular(
+                              _EdgePanelScrollStrip._thumbWidth / 2,
+                            ),
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                );
+              },
+            ),
           ),
         ),
-      ),
+      ],
     );
   }
 }
