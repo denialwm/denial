@@ -2,6 +2,7 @@ import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import 'package:denial_flutter_sdk/models.dart';
+import 'package:denial_flutter_sdk/settings.dart';
 import 'package:denial_flutter_sdk/state.dart';
 
 import 'reference_shell_presentation.dart';
@@ -165,21 +166,53 @@ final phoneDeskProvider = Provider<PhoneDeskLayout?>((ref) {
   );
 });
 
-/// The presentation currently shown: switches from mobile to desktop whenever
-/// several outputs are active without a phone/desk split (for example, when
-/// the built-in panel is reserved as an input deck).
+/// Whether a mobile session without a phone/desk split shows the desktop
+/// on [outputs]: several outputs (for example, when the built-in panel is
+/// reserved as an input deck), or monitors alone while the phone's screen
+/// stays off beside a monitor. The compositor then keeps the phone's panel
+/// dark until the monitor is unplugged.
+bool mobileSessionShowsDesktop(
+  List<DisplayOutput> outputs, {
+  required bool phoneScreenWithMonitor,
+}) =>
+    outputs.length > 1 ||
+    (!phoneScreenWithMonitor &&
+        outputs.isNotEmpty &&
+        !outputs.any((output) => isInternalPanel(output.name)));
+
+/// Whether the display layout shows the desktop although the user selected
+/// the mobile presentation ([mobileSessionShowsDesktop]). The presentation
+/// switch is hidden then: it would change nothing on screen, and the phone
+/// would keep the desktop once the monitor leaves.
+final desktopForcedProvider = Provider<bool>((ref) {
+  if (ref.watch(referenceShellPresentationProvider) !=
+          ReferenceShellProfile.mobile ||
+      ref.watch(phoneDeskProvider) != null) {
+    return false;
+  }
+  final phoneScreenWithMonitor = ref.watch(
+    shellSettingsProvider.select(
+      (settings) => settings.power.phoneScreenWithMonitor,
+    ),
+  );
+  return ref.watch(
+    displayLayoutProvider.select(
+      (layout) => mobileSessionShowsDesktop(
+        layout?.outputs ?? const <DisplayOutput>[],
+        phoneScreenWithMonitor: phoneScreenWithMonitor,
+      ),
+    ),
+  );
+});
+
+/// The presentation currently shown: the selected one, unless the display
+/// layout forces the desktop ([desktopForcedProvider]).
 final effectiveShellPresentationProvider = Provider<ReferenceShellProfile>((
   ref,
 ) {
-  final selected = ref.watch(referenceShellPresentationProvider);
-  if (selected != ReferenceShellProfile.mobile) return selected;
-  final split = ref.watch(phoneDeskProvider);
-  final outputs = ref.watch(
-    displayLayoutProvider.select((layout) => layout?.outputs.length ?? 0),
-  );
-  return split == null && outputs > 1
+  return ref.watch(desktopForcedProvider)
       ? ReferenceShellProfile.desktop
-      : selected;
+      : ref.watch(referenceShellPresentationProvider);
 });
 
 /// Which part of the shell a widget belongs to.

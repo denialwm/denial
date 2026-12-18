@@ -416,8 +416,11 @@ class _DashboardHeader extends ConsumerWidget {
     );
     final l10n = context.l10n;
     final presentation = ref.watch(referenceShellPresentationProvider);
+    // A single output offers the mobile presentation, unless the layout
+    // forces the desktop there.
     final singleOutput =
-        (ref.watch(deskDisplayLayoutProvider)?.outputs.length ?? 0) <= 1;
+        (ref.watch(deskDisplayLayoutProvider)?.outputs.length ?? 0) <= 1 &&
+        !ref.watch(desktopForcedProvider);
 
     return Row(
       children: [

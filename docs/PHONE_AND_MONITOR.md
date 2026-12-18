@@ -69,6 +69,31 @@ The phone's part of the scene is clipped to its panel, so what it draws past
 its edges, such as recents cards and apps sliding in or out, never lands on
 the monitor.
 
+## Monitor only
+
+**Phone screen** on the Monitor page is `power.phoneScreenWithMonitor`, on
+by default. Turned off, a monitor covers the built-in panels as a closed lid
+does:
+
+- The panel turns off while a monitor shows the desktop, and the monitor runs
+  the desktop shell alone. Nothing is written to `outputs.conf`: the panel
+  keeps its position, mode, scale and rotation.
+- Unplugging the monitor lights the panel with the mobile shell, and the
+  windows move back to the phone. A monitor that drops its connector while
+  asleep waits for the DPMS debounce first, so the phone does not light up
+  each time the monitor sleeps.
+- The panel's touchscreen does nothing while the panel is off.
+- A monitor that `disabled=` turns off covers nothing.
+
+The monitor covers the panel only once it shows frames. A DisplayPort link
+can fail to train while the kernel keeps completing page flips, and the phone
+would have no lit screen. So both screens stay lit until a flip on the
+monitor carries a physical scanout time. Eight flips in a row without one, or
+a presentation stall on the monitor, light the panel again, and that monitor
+covers nothing until it is connected again. A monitor whose driver never
+reports a scanout time never covers the panel. The journal says `the monitor
+showed its first frame` or `the monitor is not showing frames`.
+
 ## Overlays
 
 Notification banners and volume and brightness levels show on the screen used

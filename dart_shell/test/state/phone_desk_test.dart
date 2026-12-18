@@ -130,6 +130,44 @@ void main() {
       isNull,
     );
   });
+
+  test('a monitor alone shows the desktop only while the phone screen '
+      'stays off beside it', () {
+    for (final phoneScreenWithMonitor in [true, false]) {
+      // Several outputs without a split show the desktop either way.
+      expect(
+        mobileSessionShowsDesktop([
+          _phone(),
+          _desk(),
+        ], phoneScreenWithMonitor: phoneScreenWithMonitor),
+        isTrue,
+      );
+      // The phone alone keeps the mobile shell.
+      expect(
+        mobileSessionShowsDesktop([
+          _phone(),
+        ], phoneScreenWithMonitor: phoneScreenWithMonitor),
+        isFalse,
+      );
+      expect(
+        mobileSessionShowsDesktop(
+          const [],
+          phoneScreenWithMonitor: phoneScreenWithMonitor,
+        ),
+        isFalse,
+      );
+    }
+    expect(
+      mobileSessionShowsDesktop([_desk()], phoneScreenWithMonitor: false),
+      isTrue,
+    );
+    // With the phone screen on, a lone monitor keeps the presentation the
+    // user chose, as on a machine without a built-in panel.
+    expect(
+      mobileSessionShowsDesktop([_desk()], phoneScreenWithMonitor: true),
+      isFalse,
+    );
+  });
 }
 
 DisplayOutput _phone() => const DisplayOutput(
