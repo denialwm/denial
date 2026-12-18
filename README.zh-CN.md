@@ -182,9 +182,14 @@ Doctor Logix 做出设计与技术决策，在真实硬件上测试结果，不�
 [截图与屏幕共享](docs/SCREEN_CAPTURE.md)
 
 [更新日志](CHANGELOG.md) · [参与贡献](CONTRIBUTING.md) ·
-[安全](SECURITY.md)
+[安全](SECURITY.md) · [商标](TRADEMARKS.md)
 
 ## 许可证
 
 Denial 的原创源代码采用 [GPL-3.0-or-later](LICENSE) 许可证。
 随附的第三方组件和媒体资源保留各自的许可证与署名声明。
+
+## 商标
+
+Denial™ 及 Denial 标志是 Doctor Logix 的商标。GPL 授权的是源代码，不包括名称和标志。
+[TRADEMARKS.md](TRADEMARKS.md)（英文）说明了如何使用它们；大多数用途无需许可。

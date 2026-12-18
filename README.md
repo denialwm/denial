@@ -186,10 +186,16 @@ Authorship is more than typing source code.
 [Screenshots and screen sharing](docs/SCREEN_CAPTURE.md)
 
 [Changelog](CHANGELOG.md) · [Contributing](CONTRIBUTING.md) ·
-[Security](SECURITY.md)
+[Security](SECURITY.md) · [Trademarks](TRADEMARKS.md)
 
 ## License
 
 Denial's original source code is licensed under
 [GPL-3.0-or-later](LICENSE). Bundled third-party components and media retain
 their own licenses and attribution notices.
+
+## Trademarks
+
+Denial™ and the Denial logo are trademarks of Doctor Logix. The GPL covers
+the source code, not the name or the logo. [TRADEMARKS.md](TRADEMARKS.md)
+explains how to use them; most uses need no permission.
