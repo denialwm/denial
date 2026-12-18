@@ -369,6 +369,32 @@ impl PlaneCommit {
         )
     }
 
+    /// Whether every `IN_FENCE_FD` carried by this commit has already signaled
+    /// (or the commit carries none).
+    fn in_fences_signaled(&self) -> bool {
+        use rustix::event::{PollFd, PollFlags, Timespec, poll};
+        let mut fds = Vec::with_capacity(MAX_PLANES);
+        for (_, fence) in self.plane_in_fences.iter().flatten() {
+            fds.push(PollFd::new(fence, PollFlags::IN));
+        }
+        if fds.is_empty() {
+            return true;
+        }
+        let zero = Timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        let Ok(ready) = poll(&mut fds, Some(&zero)) else {
+            return false;
+        };
+        ready == fds.len()
+            && fds.iter().all(|pfd| {
+                let revents = pfd.revents();
+                revents.contains(PollFlags::IN)
+                    && !revents.intersects(PollFlags::ERR | PollFlags::NVAL)
+            })
+    }
+
     fn submit(&mut self, drm: BorrowedFd<'_>, framebuffer: framebuffer::Handle) -> io::Result<()> {
         self.prepare_submit_values(framebuffer);
         let objects = self.planes();
@@ -442,6 +468,9 @@ pub enum Event {
         instance: u64,
         commit: CommitId,
         submitted_at: Instant,
+        /// True when every `IN_FENCE_FD` on the commit had already signaled
+        /// before the atomic ioctl entered KMS (or the commit carried none).
+        in_fences_ready: bool,
     },
     /// A transient kernel refusal outlived Volition's short scheduling window.
     /// The compositor must rebuild its KMS ownership instead of treating this
@@ -708,6 +737,7 @@ fn run_scheduler(
         let expires_at = *scheduled
             .expires_at
             .get_or_insert(attempted_at + LOOKAHEAD_MAX_WAIT);
+        let in_fences_ready = scheduled.job.request.in_fences_signaled();
         match scheduled
             .job
             .request
@@ -720,6 +750,7 @@ fn run_scheduler(
                     instance: scheduled.job.instance,
                     commit: scheduled.job.commit,
                     submitted_at: Instant::now(),
+                    in_fences_ready,
                 },
             ),
             Err(source)

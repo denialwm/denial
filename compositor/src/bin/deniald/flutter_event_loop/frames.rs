@@ -450,6 +450,8 @@ impl Session<'_, '_> {
                 presented.id,
                 presented.timeline_target,
                 presented.observed_at,
+                presented.sequence,
+                !scheduler.output_is_vrr(presented.id),
             );
         }
         if !drm.is_active() {

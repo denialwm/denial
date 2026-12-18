@@ -1939,6 +1939,7 @@ mod tests {
                     output,
                     sequence,
                     nominal_interval: period,
+                    effective_interval: period,
                     interval: period,
                     render_deadline: now,
                     presentation_target: now + period,
@@ -2040,6 +2041,7 @@ mod tests {
             render_deadline: base + PERIOD * sequence,
             presentation_target: base + PERIOD * (sequence + 1),
             nominal_interval: PERIOD,
+            effective_interval: PERIOD,
             interval: PERIOD,
         }
     }
@@ -2409,6 +2411,7 @@ mod tests {
             output: OutputId(7),
             sequence: 42,
             nominal_interval: nominal,
+            effective_interval: nominal,
             interval: nominal + Duration::from_micros(100),
             render_deadline: now,
             presentation_target: now + nominal + Duration::from_micros(100),
