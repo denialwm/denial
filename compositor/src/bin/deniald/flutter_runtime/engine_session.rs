@@ -330,6 +330,8 @@ impl FlutterRuntime {
             pending_display_power: None,
             pending_ambient_display_ready: false,
             pending_ambient_display_redraw: false,
+            backdrop_sampling: false,
+            pending_backdrop_redraw: false,
             pending_user_verification: VecDeque::new(),
             pending_vm_service_uri: None,
             generation,

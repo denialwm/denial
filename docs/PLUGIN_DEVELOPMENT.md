@@ -455,6 +455,42 @@ compiled Flutter shell. Do not introduce runtime plugin scanning, reflection,
 dynamic Dart modules, or a registry that decides which plugins to enable.
 Ordinary dispatch to already selected handlers is fine.
 
+## Pick ink by what lies behind your glass
+
+A translucent bar or panel can sample what Denial composites behind its
+glass, windows included, a few times a second. Wrap the surface's content
+in `BackdropSampler` (from `package:denial_flutter_sdk/rendering.dart`),
+inside its `ShellBackdropBlur`:
+
+```dart
+ShellBackdropBlur(
+  child: BackdropSampler(
+    columns: 8, // the bar's parts each get their own cells
+    builder: (context, sample, child) {
+      final ink = sample?.inkFor(current: _ink) ?? theme.textPrimary;
+      _ink = ink;
+      return MyBarContent(ink: ink);
+    },
+  ),
+)
+```
+
+A `BackdropSample` is a grid of `BackdropCell`s (linear-light colour and
+coverage). It answers for the whole area or a part of it, given as a
+fraction of the sampler: `luminance()`, `luminanceRange()`, `busyness()`
+(how far its darkest and brightest cells are apart, for a firmer backing over
+a busy picture), `mean()` (its colour, for an accent that suits it), and
+`inkFor()`, which picks the one of two inks with the better contrast against
+the worst cell and, given the current ink, keeps it until the other is
+clearly better, so text over a video does not flicker.
+
+The sample is null until the first one arrives and has no covered cell
+where no glass lies under the sampler, or where Denial renders with GLES:
+then build from the theme. Sampling costs one small GPU dispatch per due
+sample on a frame Denial draws anyway, and nothing for surfaces that do not
+ask. Keep the interval at the default 250 ms unless the ink must follow
+faster; 100 ms is the floor.
+
 ## Animate without per-frame GPU allocations
 
 A partly transparent `Opacity`, `FadeTransition` or `AnimatedOpacity` usually

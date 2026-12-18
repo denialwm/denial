@@ -2585,6 +2585,27 @@ impl FlutterGlHandler {
         first
     }
 
+    /// Replaces the shell's backdrop sample requests; nothing without
+    /// Stagecraft.
+    pub(in crate::flutter_runtime) fn set_backdrop_samples(
+        &self,
+        requests: &[stagecraft::backdrop_sample::BackdropSampleRequest],
+    ) {
+        if let Some(composer) = &self.scene_composer {
+            composer.set_backdrop_samples(requests);
+        }
+    }
+
+    /// Backdrop samples taken since the last call.
+    pub(in crate::flutter_runtime) fn take_backdrop_samples(
+        &self,
+    ) -> Vec<stagecraft::backdrop_sample::BackdropSample> {
+        self.scene_composer
+            .as_ref()
+            .map(stagecraft::SceneComposer::take_backdrop_samples)
+            .unwrap_or_default()
+    }
+
     pub(in crate::flutter_runtime) fn invalidate_retained_scenes(&self, view_id: Option<i64>) {
         {
             let mut states = lock(&self.retained_color_states);

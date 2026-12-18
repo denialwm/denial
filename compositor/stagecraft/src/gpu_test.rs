@@ -4790,6 +4790,7 @@ fn op_golden_differential_and_timing() {
                     0,
                     None,
                     None,
+                    &[],
                     None,
                 )
                 .expect("Stagecraft submit_with_shapes");
@@ -5665,6 +5666,7 @@ fn bindless_tex_quads_batch_many_textures_bit_exact() {
                 0,
                 None,
                 None,
+                &[],
                 None,
             )
             .expect("submit tex quads");
@@ -5925,6 +5927,7 @@ fn async_upload_queue_shm_and_look_lut_correctness() {
                         0,
                         None,
                         None,
+                        &[],
                         None,
                     )
                     .expect("submit async upload");
@@ -6304,4 +6307,92 @@ fn pipeline_compile_times() {
             );
         }
     }
+}
+
+/// Red on the left half, blue on the right, under a blur sampled as two
+/// cells: each cell reads its own half, in linear light, fully covered.
+#[test]
+#[ignore = "needs a GPU"]
+fn backdrop_sample_reads_each_cell_from_the_frost() {
+    use super::backdrop_sample::{BackdropSampleRequest, Candidate, Sampler};
+
+    let mut rig = rig(1, false);
+    fill_with(&mut rig.slices[0].0, |x, _| {
+        if x < W / 2 { [255, 0, 0, 255] } else { [0, 0, 255, 255] }
+    });
+    let mut frame = Frame::new(&rig.gpu).expect("frame");
+    let rect = [16.0, 16.0, 240.0, 112.0];
+    let mut frost = None;
+    let (draws, glasses, steps) = material_scene(&rig, rect, 6.0, &mut frost, true);
+    let Step::Material(material) = steps.last().expect("material") else {
+        unreachable!("material_scene ends with its material");
+    };
+    let plan = material.plan;
+    let frost = frost.expect("frost");
+    let now = Instant::now();
+    let mut sampler = Sampler::default();
+    sampler.set(
+        &[BackdropSampleRequest {
+            id: 9,
+            view_id: -1,
+            rect,
+            columns: 2,
+            rows: 1,
+            interval: Duration::from_millis(200),
+        }],
+        now,
+    );
+    let candidate = Candidate {
+        bounds: rect.map(|v| v as i32),
+        frost: &frost.tile,
+        fresh: true,
+        covered: plan.covered(),
+        steps: super::material::downsample_steps(&plan),
+        size: plan.level_size(plan.levels() - 1),
+    };
+    let jobs = sampler.jobs(-1, now, &Matrix3::IDENTITY, std::iter::once(candidate));
+    assert_eq!(jobs.len(), 1);
+    let done = frame
+        .submit_with_shapes(
+            1,
+            &rig.target,
+            &draws,
+            &glasses,
+            &[],
+            None,
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            [[0.0; 4]; 2],
+            &[],
+            &steps,
+            &[],
+            &[],
+            WHOLE,
+            0,
+            None,
+            None,
+            &jobs,
+            None,
+        )
+        .expect("submit");
+    if let Some(done) = done {
+        assert!(wait_fd(done.as_fd(), 5000), "submission did not complete");
+    }
+    assert!(frame.idle());
+    sampler.finished(frame.sampled.drain(..), now);
+    let samples = sampler.take();
+    assert_eq!(samples.len(), 1);
+    let [left, right] = samples[0].cells[..] else {
+        panic!("two cells: {:?}", samples[0].cells);
+    };
+    eprintln!("left {left:?} right {right:?}");
+    assert!(left[0] > 0.7 && left[2] < 0.1, "left {left:?}");
+    assert!(right[2] > 0.7 && right[0] < 0.1, "right {right:?}");
+    assert!(left[1] < 0.01 && right[1] < 0.01);
+    assert_eq!(left[3], 1.0);
+    assert_eq!(right[3], 1.0);
 }

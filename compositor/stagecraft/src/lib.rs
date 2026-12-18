@@ -83,6 +83,8 @@ impl Grade {
     }
 }
 
+#[path = "backdrop_sample.rs"]
+pub mod backdrop_sample;
 #[path = "convert.rs"]
 mod convert;
 #[path = "device.rs"]
@@ -1104,6 +1106,8 @@ struct State {
     retained_scratch: Option<RetainedScene>,
     replay_scratch: ReplayScratch,
     next_retained_id: u64,
+    /// The shell's backdrop sample requests (`backdrop_sample.rs`).
+    backdrop: backdrop_sample::Sampler,
 }
 
 impl State {
@@ -1798,6 +1802,7 @@ impl SceneComposer {
             }
         }
         state.completed = completed;
+        Self::collect_samples(state);
         let mut scratch = std::mem::take(&mut state.reap_retired);
         let staged_slices = state
             .staged
@@ -1819,6 +1824,45 @@ impl SceneComposer {
             serial.saturating_sub(import.last_serial) < CLIENT_IMPORT_IDLE_SUBMITS
         });
         retired
+    }
+
+    /// Moves the samples of completed submissions to the sampler.
+    fn collect_samples(state: &mut State) {
+        let now = std::time::Instant::now();
+        for frame in &mut state.frames {
+            if !frame.sampled.is_empty() {
+                state.backdrop.finished(frame.sampled.drain(..), now);
+            }
+        }
+    }
+
+    /// Replaces the shell's backdrop sample requests
+    /// (`backdrop_sample.rs`). An empty list stops sampling.
+    pub fn set_backdrop_samples(&self, requests: &[backdrop_sample::BackdropSampleRequest]) {
+        lock(&self.state)
+            .backdrop
+            .set(requests, std::time::Instant::now());
+    }
+
+    /// Whether a request of `view_id` waits for a frame to be sampled in.
+    pub fn backdrop_sample_due(&self, view_id: i64) -> bool {
+        lock(&self.state)
+            .backdrop
+            .due(view_id, std::time::Instant::now())
+    }
+
+    /// Samples taken since the last call, the newest per request. Looks at
+    /// completed submissions without waiting for any.
+    pub fn take_backdrop_samples(&self) -> Vec<backdrop_sample::BackdropSample> {
+        let mut state = lock(&self.state);
+        if state.backdrop.is_empty() {
+            return Vec::new();
+        }
+        for frame in &mut state.frames {
+            frame.idle();
+        }
+        Self::collect_samples(&mut state);
+        state.backdrop.take()
     }
 
     fn pool_retired_slices(&self, retired: Vec<Arc<Image>>) {
@@ -2860,9 +2904,12 @@ impl SceneComposer {
         {
             let mut state = lock(&self.state);
             let view_id = staged.view_id;
+            // A due backdrop sample needs this frame: a still screen draws
+            // no other.
             if !state.unaccounted.contains(&view_id)
                 && state.shown.contains_key(&view_id)
                 && damage.frame.is_empty()
+                && !state.backdrop.due(view_id, std::time::Instant::now())
                 && let Some(target) = state.targets.get(&framebuffer)
             {
                 let size = target.size;
@@ -3212,6 +3259,31 @@ impl SceneComposer {
         });
         staged.ensure_flat_covers(size);
         let serial = state.serial + 1;
+        let sample_jobs = if state.backdrop.is_empty() {
+            Vec::new()
+        } else {
+            let candidates = staged.steps.iter().filter_map(|step| match step {
+                Step::Material(material) if material.frozen.is_none() => {
+                    let frost = material.frost.as_ref()?;
+                    let plan = &material.plan;
+                    Some(backdrop_sample::Candidate {
+                        bounds: *staged.outputs.get(material.record as usize)?,
+                        frost: &frost.tile,
+                        fresh: material.fresh,
+                        covered: plan.covered(),
+                        steps: material::downsample_steps(plan),
+                        size: plan.level_size(plan.levels() - 1),
+                    })
+                }
+                _ => None,
+            });
+            state.backdrop.jobs(
+                view_id,
+                std::time::Instant::now(),
+                &staged.output_from_scene,
+                candidates,
+            )
+        };
         let completion = state.frames[index].submit_with_shapes(
             serial,
             &target,
@@ -3234,8 +3306,13 @@ impl SceneComposer {
             from,
             backdrop.as_ref().map(|(image, reads)| (image, *reads)),
             repair,
+            &sample_jobs,
             wait,
         )?;
+        if !sample_jobs.is_empty() {
+            let state = &mut *state;
+            state.backdrop.recorded(state.frames[index].sampling_ids());
+        }
         state.serial = serial;
         // Commit any 3D look images uploaded in this submission only after
         // submission succeeded so a declined/skipped frame never caches an

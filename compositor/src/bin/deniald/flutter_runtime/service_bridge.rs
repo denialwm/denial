@@ -199,6 +199,27 @@ impl FlutterRuntime {
         std::mem::take(&mut self.pending_ambient_display_ready)
     }
 
+    /// The shell's backdrop sample requests changed since the last call.
+    pub fn take_backdrop_sample_redraw(&mut self) -> bool {
+        std::mem::take(&mut self.pending_backdrop_redraw)
+    }
+
+    /// Sends the backdrop samples Stagecraft took since the last call.
+    pub fn forward_backdrop_samples(&mut self) -> Result<(), Box<dyn Error>> {
+        if !self.backdrop_sampling {
+            return Ok(());
+        }
+        let samples = self.handler.take_backdrop_samples();
+        if samples.is_empty() {
+            return Ok(());
+        }
+        let packet = crate::backdrop_sample::encode_samples(&samples);
+        self.host()
+            .engine()
+            .send_platform_message(crate::backdrop_sample::STATE_CHANNEL, &packet)?;
+        Ok(())
+    }
+
     pub fn take_ambient_display_redraw(&mut self) -> bool {
         std::mem::take(&mut self.pending_ambient_display_redraw)
     }

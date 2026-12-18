@@ -212,6 +212,31 @@ whose glass reads a few pixels of its top edge leaves the bar's frosts as
 they are, unless its damage reaches that edge. Moves, clips, looks and
 windows drawn from merged or several layers still count whole.
 
+### Backdrop samples
+
+A shell surface can ask what lies behind its glass, to pick its ink by the
+windows below it and not only the wallpaper (`BackdropSampler` in the
+Flutter SDK, `backdrop_sample.rs` here and in deniald). A request names a
+rectangle of a view in its physical pixels, a grid of up to 8 by 8 cells
+and an interval of at least 100 ms; deniald takes at most 16.
+
+On a frame of that view where a request is due, the glass whose draw covers
+most of the rectangle is chosen, the smallest of those covering as much, so
+a bar's own glass wins over a full-screen one below it. After the frame's
+draws, one compute dispatch (`backdrop_sample.comp`, one workgroup per cell)
+averages the cells from that glass's frost, decoded to linear light, into
+the frame's sample buffer: each cell's mean red, green and blue and the part
+of it the frost covers. deniald reads the buffer once the frame's fence has
+signalled, from its event loop, and sends the samples on
+`denial/backdrop_sample_state`. Nothing waits for the GPU.
+
+A rectangle no glass covers gets a sample at once whose cells have coverage
+0. Without a request nothing is sampled. A frame whose engine damage is
+empty is not skipped while a sample is due, and new requests ask every
+output for one frame, so a still screen still answers them; a frame that
+draws nothing samples only frosts made earlier. Frozen glass and GLES have
+no frost to sample. The frost is the target's 8-bit pixels, decoded as sRGB.
+
 ### Pipelines
 
 The compose and glass programs (`Compose`, `ComposeSingle`,

@@ -301,7 +301,8 @@ fn direct_horizontal_blur_constants(target_size: (u32, u32), plan: &FrostPlan) -
     )
 }
 
-fn downsample_steps(plan: &FrostPlan) -> (u32, u32) {
+/// Target pixels per frost texel along each axis.
+pub(super) fn downsample_steps(plan: &FrostPlan) -> (u32, u32) {
     let (width, height) = plan.level_size(plan.levels() - 1);
     let [left, top, right, bottom] = plan.covered();
     let covered_w = (right - left).round().max(1.0) as u32;
