@@ -138,7 +138,8 @@ class ShellOskHost extends ConsumerWidget {
 }
 
 void sendShellOskIntent(DenialBridge bridge, ShellOskKeyIntent intent) {
-  // Alt is held around the key; Ctrl travels with it.
+  // Super and Alt are held around the key; Ctrl travels with it.
+  if (intent.superKey) bridge.pressKeyboardKey('Super');
   if (intent.alt) bridge.pressKeyboardKey('Alt');
   switch (intent.action) {
     case ShellOskKeyAction.text:
@@ -159,4 +160,5 @@ void sendShellOskIntent(DenialBridge bridge, ShellOskKeyIntent intent) {
       bridge.sendKeyboardReplace(intent.replaced ?? '', intent.text ?? '');
   }
   if (intent.alt) bridge.releaseKeyboardKey('Alt');
+  if (intent.superKey) bridge.releaseKeyboardKey('Super');
 }

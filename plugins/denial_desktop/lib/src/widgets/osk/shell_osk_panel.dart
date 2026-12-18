@@ -7,6 +7,7 @@ import 'package:flutter/gestures.dart';
 import 'package:material_ui/material_ui.dart' show Icons;
 import 'package:flutter/scheduler.dart' show Ticker;
 import 'package:flutter/widgets.dart';
+import 'package:flutter_svg/flutter_svg.dart';
 
 import 'package:denial_flutter_sdk/localization.dart';
 import 'package:denial_flutter_sdk/platform.dart';
@@ -14,6 +15,7 @@ import 'package:denial_flutter_sdk/shell_theme.dart';
 import 'package:denial_flutter_sdk/tokens.dart';
 
 import 'package:denial_desktop/src/state/reference_shell_metrics.dart';
+import 'package:denial_desktop/src/widgets/osk/osk_denial_mark.dart';
 import 'package:denial_desktop/src/widgets/osk/osk_layouts.dart';
 
 enum ShellOskKeyAction { text, key, space, backspace, enter, replace }
@@ -29,6 +31,7 @@ class ShellOskKeyIntent {
     this.key,
     this.ctrl = false,
     this.alt = false,
+    this.superKey = false,
     this.replaced,
   });
 
@@ -39,32 +42,51 @@ class ShellOskKeyIntent {
     String value, {
     bool ctrl = false,
     bool alt = false,
-  }) : this._(action: ShellOskKeyAction.key, key: value, ctrl: ctrl, alt: alt);
+    bool superKey = false,
+  }) : this._(
+         action: ShellOskKeyAction.key,
+         key: value,
+         ctrl: ctrl,
+         alt: alt,
+         superKey: superKey,
+       );
 
-  const ShellOskKeyIntent.space({bool ctrl = false, bool alt = false})
-    : this._(
-        action: ShellOskKeyAction.space,
-        text: ' ',
-        key: 'space',
-        ctrl: ctrl,
-        alt: alt,
-      );
+  const ShellOskKeyIntent.space({
+    bool ctrl = false,
+    bool alt = false,
+    bool superKey = false,
+  }) : this._(
+         action: ShellOskKeyAction.space,
+         text: ' ',
+         key: 'space',
+         ctrl: ctrl,
+         alt: alt,
+         superKey: superKey,
+       );
 
-  const ShellOskKeyIntent.backspace({bool ctrl = false, bool alt = false})
-    : this._(
-        action: ShellOskKeyAction.backspace,
-        key: 'BackSpace',
-        ctrl: ctrl,
-        alt: alt,
-      );
+  const ShellOskKeyIntent.backspace({
+    bool ctrl = false,
+    bool alt = false,
+    bool superKey = false,
+  }) : this._(
+         action: ShellOskKeyAction.backspace,
+         key: 'BackSpace',
+         ctrl: ctrl,
+         alt: alt,
+         superKey: superKey,
+       );
 
-  const ShellOskKeyIntent.enter({bool ctrl = false, bool alt = false})
-    : this._(
-        action: ShellOskKeyAction.enter,
-        key: 'Return',
-        ctrl: ctrl,
-        alt: alt,
-      );
+  const ShellOskKeyIntent.enter({
+    bool ctrl = false,
+    bool alt = false,
+    bool superKey = false,
+  }) : this._(
+         action: ShellOskKeyAction.enter,
+         key: 'Return',
+         ctrl: ctrl,
+         alt: alt,
+         superKey: superKey,
+       );
 
   /// Replaces [replaced], the text just before the cursor, with [text].
   const ShellOskKeyIntent.replace(String replaced, String text)
@@ -75,6 +97,9 @@ class ShellOskKeyIntent {
   final String? key;
   final bool ctrl;
   final bool alt;
+
+  /// Super is held around the key.
+  final bool superKey;
   final String? replaced;
 }
 
@@ -184,8 +209,9 @@ class ShellOskPanel extends StatefulWidget {
 
   final ValueChanged<ShellOskKeyIntent>? onKey;
 
-  /// Press/release lifecycle for the Super key (tap opens launcher, hold chords
-  /// with other keys for compositor shortcuts).
+  /// Presses and releases Super: a Super key tapped again while it is on
+  /// sends Super alone (which opens the applications). A key typed while it
+  /// is on carries Super in its [ShellOskKeyIntent] instead.
   final ValueChanged<bool>? onSuperChanged;
 
   /// A finger landed on a key.
@@ -367,8 +393,7 @@ class _ShellOskPanelState extends State<ShellOskPanel> {
   bool _shiftAutomatic = false;
   bool _ctrlArmed = false;
   bool _altArmed = false;
-  final _superHolders = <int>{};
-  bool get _superHeld => _superHolders.isNotEmpty;
+  bool _superArmed = false;
 
   /// Ctrl shows on the symbols key, which a long press armed it from: no
   /// Ctrl key is on screen.
@@ -597,7 +622,11 @@ class _ShellOskPanelState extends State<ShellOskPanel> {
 
   DenialTextInputEnterAction get _enterAction {
     final input = _input;
-    if (input == null || !input.active || _ctrlArmed || _altArmed) {
+    if (input == null ||
+        !input.active ||
+        _ctrlArmed ||
+        _altArmed ||
+        _superArmed) {
       return DenialTextInputEnterAction.standard;
     }
     return input.enterAction;
@@ -618,6 +647,7 @@ class _ShellOskPanelState extends State<ShellOskPanel> {
     }
     _ctrlArmed = false;
     _altArmed = false;
+    _superArmed = false;
     _undo = null;
     _swiped = null;
     _autoSpace = false;
@@ -983,29 +1013,6 @@ class _ShellOskPanelState extends State<ShellOskPanel> {
 
   // Touches, called by the recognizer.
 
-  void _pressSuper(int pointer) {
-    final wasHeld = _superHolders.isNotEmpty;
-    _superHolders.add(pointer);
-    if (!wasHeld) {
-      widget.onSuperChanged?.call(true);
-      setState(() {});
-    }
-  }
-
-  void _releaseSuper(int pointer) {
-    if (!_superHolders.remove(pointer)) return;
-    if (_superHolders.isEmpty) {
-      widget.onSuperChanged?.call(false);
-      if (mounted) setState(() {});
-    }
-  }
-
-  void _releaseAllSuper() {
-    if (_superHolders.isEmpty) return;
-    _superHolders.clear();
-    widget.onSuperChanged?.call(false);
-  }
-
   bool _touchDown(int pointer, Offset position, Duration time) {
     final key = _geometry?.keyAt(position);
     if (!_visible || key == null) return false;
@@ -1017,7 +1024,7 @@ class _ShellOskPanelState extends State<ShellOskPanel> {
         key.spec.isLetter &&
         !_ctrlArmed &&
         !_altArmed &&
-        !_superHeld;
+        !_superArmed;
     // A finger that lands commits the keys still held: fast typists touch
     // the next key before lifting the last.
     for (final MapEntry(key: other, value: touch)
@@ -1040,14 +1047,14 @@ class _ShellOskPanelState extends State<ShellOskPanel> {
     _popup.value = widget.showKeyPopup && key.spec.showsPopup
         ? _Bubble(key)
         : null;
-    if (!_superHeld && _accentsFor(key.spec).isNotEmpty) {
+    if (!_superArmed && _accentsFor(key.spec).isNotEmpty) {
       touch.longPress = Timer(_longPress, () => _openAccents(touch));
     }
     final control = key.spec.control;
     if (control != null && key.spec.repeats) {
       touch.done = true;
       // A key with Ctrl, Alt, or Super acts once.
-      final repeat = !_ctrlArmed && !_altArmed && !_superHeld;
+      final repeat = !_ctrlArmed && !_altArmed && !_superArmed;
       _handleControl(control, key.spec);
       if (repeat) {
         _repeat?.cancel();
@@ -1066,12 +1073,9 @@ class _ShellOskPanelState extends State<ShellOskPanel> {
       case _OskControl.shift:
         touch.done = true;
         _tapShift(time);
-      case _OskControl.ctrl || _OskControl.alt:
+      case _OskControl.ctrl || _OskControl.alt || _OskControl.superKey:
         touch.done = true;
         _handleControl(control!, key.spec);
-      case _OskControl.superKey:
-        touch.done = true;
-        _pressSuper(pointer);
       case _OskControl.symbols:
         touch.longPress = Timer(_longPress, () => _armCtrl(touch));
       default:
@@ -1226,9 +1230,6 @@ class _ShellOskPanelState extends State<ShellOskPanel> {
 
   void _release(_Touch touch, {required int pointer}) {
     touch.longPress?.cancel();
-    if (touch.key.spec.control == _OskControl.superKey) {
-      _releaseSuper(pointer);
-    }
     if (touch.key.spec.repeats) {
       _repeat?.cancel();
       _repeat = null;
@@ -1242,7 +1243,6 @@ class _ShellOskPanelState extends State<ShellOskPanel> {
       touch.longPress?.cancel();
     }
     _touches.clear();
-    _releaseAllSuper();
     _repeat?.cancel();
     _repeat = null;
     _pressed.clear();
@@ -1256,7 +1256,7 @@ class _ShellOskPanelState extends State<ShellOskPanel> {
   /// the keys look different.
   /// A correction survives only until the next action.
   void _update(VoidCallback change) {
-    final before = (_layer, _shift, _ctrlArmed, _altArmed);
+    final before = (_layer, _shift, _ctrlArmed, _altArmed, _superArmed);
     final undo = _undo;
     final swiped = _swiped;
     final autoSpace = _autoSpace;
@@ -1267,7 +1267,9 @@ class _ShellOskPanelState extends State<ShellOskPanel> {
     _pendingSwipeSerial = null;
     _updateAutoShift();
     _wordChanged();
-    if ((_layer, _shift, _ctrlArmed, _altArmed) != before) setState(() {});
+    if ((_layer, _shift, _ctrlArmed, _altArmed, _superArmed) != before) {
+      setState(() {});
+    }
   }
 
   void _commit(_OskKeySpec spec, {_Touch? touch}) {
@@ -1277,7 +1279,7 @@ class _ShellOskPanelState extends State<ShellOskPanel> {
       return;
     }
     final capital = _shift != _Shift.off;
-    final named = _ctrlArmed || _altArmed || _superHeld
+    final named = _ctrlArmed || _altArmed || _superArmed
         ? spec.namedKey(capital: capital)
         : null;
     if (named != null) {
@@ -1368,9 +1370,12 @@ class _ShellOskPanelState extends State<ShellOskPanel> {
         _sendTyped(const ShellOskKeyIntent.enter(), '\n');
       case _OskControl.ctrl || _OskControl.alt:
         _toggleModifier(control);
-      case _OskControl.superKey:
+      case _OskControl.superKey when _superArmed:
+        setState(() => _superArmed = false);
         widget.onSuperChanged?.call(true);
         widget.onSuperChanged?.call(false);
+      case _OskControl.superKey:
+        _toggleModifier(control);
       case _OskControl.escape:
         _sendCursorKey(_modifiedKey('Escape'));
       case _OskControl.tab:
@@ -1401,17 +1406,24 @@ class _ShellOskPanelState extends State<ShellOskPanel> {
     }
   }
 
-  ShellOskKeyIntent _modifiedKey(String key) =>
-      ShellOskKeyIntent.key(key, ctrl: _ctrlArmed, alt: _altArmed);
+  ShellOskKeyIntent _modifiedKey(String key) => ShellOskKeyIntent.key(
+    key,
+    ctrl: _ctrlArmed,
+    alt: _altArmed,
+    superKey: _superArmed,
+  );
 
-  /// Ctrl or Alt holds for the next key, or lets go. Shift starts over: a
-  /// capital typed after it is Shift with the modifier.
+  /// Ctrl, Alt or Super holds for the next key, or lets go. Shift starts
+  /// over: a capital typed after it is Shift with the modifier.
   void _toggleModifier(_OskControl control) {
     setState(() {
-      if (control == _OskControl.ctrl) {
-        _ctrlArmed = !_ctrlArmed;
-      } else {
-        _altArmed = !_altArmed;
+      switch (control) {
+        case _OskControl.ctrl:
+          _ctrlArmed = !_ctrlArmed;
+        case _OskControl.alt:
+          _altArmed = !_altArmed;
+        default:
+          _superArmed = !_superArmed;
       }
       _shift = _Shift.off;
       _shiftAutomatic = false;
@@ -1440,9 +1452,13 @@ class _ShellOskPanelState extends State<ShellOskPanel> {
   }
 
   void _backspace() {
-    if (_ctrlArmed || _altArmed || _superHeld) {
+    if (_ctrlArmed || _altArmed || _superArmed) {
       _sendCursorKey(
-        ShellOskKeyIntent.backspace(ctrl: _ctrlArmed, alt: _altArmed),
+        ShellOskKeyIntent.backspace(
+          ctrl: _ctrlArmed,
+          alt: _altArmed,
+          superKey: _superArmed,
+        ),
       );
       return;
     }
@@ -1508,11 +1524,19 @@ class _ShellOskPanelState extends State<ShellOskPanel> {
 
   /// Space or Enter: typed text, or a shortcut while Ctrl, Alt, or Super is held.
   void _sendTyped(ShellOskKeyIntent intent, String text) {
-    if (_ctrlArmed || _altArmed || _superHeld) {
+    if (_ctrlArmed || _altArmed || _superArmed) {
       _sendCursorKey(
         intent.action == ShellOskKeyAction.space
-            ? ShellOskKeyIntent.space(ctrl: _ctrlArmed, alt: _altArmed)
-            : ShellOskKeyIntent.enter(ctrl: _ctrlArmed, alt: _altArmed),
+            ? ShellOskKeyIntent.space(
+                ctrl: _ctrlArmed,
+                alt: _altArmed,
+                superKey: _superArmed,
+              )
+            : ShellOskKeyIntent.enter(
+                ctrl: _ctrlArmed,
+                alt: _altArmed,
+                superKey: _superArmed,
+              ),
       );
       return;
     }
@@ -1531,6 +1555,7 @@ class _ShellOskPanelState extends State<ShellOskPanel> {
     _update(() {
       _ctrlArmed = false;
       _altArmed = false;
+      _superArmed = false;
       if (_shift == _Shift.once) {
         _shift = _Shift.off;
         _shiftAutomatic = false;
@@ -1734,7 +1759,7 @@ class _ShellOskPanelState extends State<ShellOskPanel> {
                               shift: _shift,
                               ctrlArmed: _ctrlArmed,
                               altArmed: _altArmed,
-                              superHeld: _superHeld,
+                              superArmed: _superArmed,
                               ctrlOnSymbols: _ctrlOnSymbols,
                               enterAction: _enterAction,
                               pressed: _pressed.listenableFor(key.spec),
@@ -2613,7 +2638,7 @@ class _OskKeyCap extends StatelessWidget {
     required this.shift,
     required this.ctrlArmed,
     required this.altArmed,
-    this.superHeld = false,
+    this.superArmed = false,
     required this.ctrlOnSymbols,
     required this.enterAction,
     required this.pressed,
@@ -2629,7 +2654,7 @@ class _OskKeyCap extends StatelessWidget {
   final _Shift shift;
   final bool ctrlArmed;
   final bool altArmed;
-  final bool superHeld;
+  final bool superArmed;
   final bool ctrlOnSymbols;
   final DenialTextInputEnterAction enterAction;
   final ValueListenable<bool> pressed;
@@ -2649,7 +2674,7 @@ class _OskKeyCap extends StatelessWidget {
       shift: shift,
       ctrlArmed: ctrlArmed,
       altArmed: altArmed,
-      superHeld: superHeld,
+      superArmed: superArmed,
       ctrlOnSymbols: ctrlOnSymbols,
     );
     final enterActionAccent =
@@ -2700,13 +2725,7 @@ class _OskKeyCap extends StatelessWidget {
 
     final isLabeledSpace = control == _OskControl.space && spaceLabel != null;
     final String? labelText;
-    if (control == _OskControl.superKey) {
-      labelText = spec.labelText(
-        capital: capital,
-        ctrlArmed: false,
-        l10n: l10n,
-      );
-    } else if (isLabeledSpace) {
+    if (isLabeledSpace) {
       labelText = spaceLabel!;
     } else if (icon == null) {
       labelText = spec.labelText(
@@ -2720,29 +2739,11 @@ class _OskKeyCap extends StatelessWidget {
 
     Widget buildContent(Color color) {
       if (control == _OskControl.superKey) {
-        final labelSize = fontSize ?? 17.0;
-        return Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 8),
-          child: FittedBox(
-            fit: BoxFit.scaleDown,
-            child: Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Icon(Icons.apps_rounded, color: color, size: labelSize * 1.25),
-                const SizedBox(width: 6),
-                Text(
-                  labelText!,
-                  softWrap: false,
-                  style: ShellText.cardTitle.copyWith(
-                    color: color,
-                    fontSize: labelSize,
-                    fontWeight: FontWeight.w700,
-                    height: 1,
-                  ),
-                ),
-              ],
-            ),
-          ),
+        return SvgPicture.string(
+          oskDenialMark,
+          width: iconSize,
+          height: iconSize,
+          colorFilter: ColorFilter.mode(color, BlendMode.srcIn),
         );
       }
       if (isLabeledSpace) {
@@ -3793,7 +3794,7 @@ class _OskKeySpec {
     required _Shift shift,
     required bool ctrlArmed,
     required bool altArmed,
-    required bool superHeld,
+    required bool superArmed,
     required bool ctrlOnSymbols,
   }) {
     return switch (control) {
@@ -3801,7 +3802,7 @@ class _OskKeySpec {
       _OskControl.symbols => ctrlArmed && ctrlOnSymbols,
       _OskControl.ctrl => ctrlArmed,
       _OskControl.alt => altArmed,
-      _OskControl.superKey => superHeld,
+      _OskControl.superKey => superArmed,
       _ => false,
     };
   }
