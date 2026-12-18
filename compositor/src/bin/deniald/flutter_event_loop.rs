@@ -386,6 +386,12 @@ impl Session<'_, '_> {
             ..
         } = self;
         let deadline = *deadline;
+        // Flutter keeps drawing while the frames drain, so a gesture it
+        // animates must see its end: without the finger's release a held
+        // slider animates forever and the drain never finishes.
+        if events.flutter_input.has_pending() {
+            flutter.process_input_batch(&mut events.flutter_input)?;
+        }
         submit_ready_frames(
             flutter,
             scheduler,
