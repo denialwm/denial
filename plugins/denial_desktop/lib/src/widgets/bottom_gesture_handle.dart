@@ -88,6 +88,10 @@ class _BottomGestureHandleState extends ConsumerState<BottomGestureHandle>
   bool _tuckedTouch = false;
   bool _revealPan = false;
 
+  /// The pill's subtree, kept with its backdrop sample while the shade's
+  /// fade wraps it in an [Opacity] and back out.
+  final _pill = GlobalKey();
+
   @override
   void initState() {
     super.initState();
@@ -214,9 +218,9 @@ class _BottomGestureHandleState extends ConsumerState<BottomGestureHandle>
               : sheet
               ? (1.0 - ((progress - 0.90) / 0.08).clamp(0.0, 1.0))
               : (1.0 - (progress * 3.0).clamp(0.0, 1.0));
-          if (opacity <= 0.0) {
-            return const SizedBox.shrink();
-          }
+          // Hidden under the shade, the pill stays mounted and keeps
+          // sampling what lies behind it: it comes back in that ink, not
+          // the theme's colour a new sampler starts from.
           final painted = opacity >= 1.0
               ? child!
               : Opacity(opacity: opacity, child: child);
@@ -226,6 +230,7 @@ class _BottomGestureHandleState extends ConsumerState<BottomGestureHandle>
           );
         },
         child: Center(
+          key: _pill,
           child: RepaintBoundary(
             child: Listener(
               onPointerDown: (event) {
