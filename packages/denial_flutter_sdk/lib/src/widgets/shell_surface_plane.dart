@@ -66,48 +66,54 @@ class ShellSurfacePlane extends StatelessWidget {
   /// its own, the box is laid out in the shell's units and drawn that many
   /// times as large.
   @override
-  Widget build(BuildContext context) => Stack(
-    fit: StackFit.expand,
-    children: [
-      for (final entry in entries)
-        if (entry.surface.layer == layer)
-          Positioned.fromRect(
-            key: ValueKey((
-              entry.surface.id,
-              entry.environment.output.monitorId,
-            )),
-            rect: entry.environment.screenRect,
-            child: ClipRect(
-              child: ShellScaleViewport(
-                scale: entry.environment.shellScale,
-                child: _ShellUnitsOverlay(
-                  scaled: entry.environment.shellScale != 1.0,
-                  child: Stack(
-                    clipBehavior: Clip.none,
-                    children: [
-                      Positioned.fromRect(
-                        rect: entry.placement.bounds.shift(
-                          -entry.environment.output.logicalRect.topLeft,
-                        ),
-                        child: ShellInputClip(
-                          bounds:
-                              ShellInputClip.boundsOf(context)
-                                  ?.intersect(entry.environment.screenRect) ??
-                              entry.environment.screenRect,
-                          child: _SurfaceInstance(
-                            entry: entry,
-                            services: services,
+  Widget build(BuildContext context) {
+    final plane = Stack(
+      fit: StackFit.expand,
+      children: [
+        for (final entry in entries)
+          if (entry.surface.layer == layer)
+            Positioned.fromRect(
+              key: ValueKey((
+                entry.surface.id,
+                entry.environment.output.monitorId,
+              )),
+              rect: entry.environment.screenRect,
+              child: ClipRect(
+                child: ShellScaleViewport(
+                  scale: entry.environment.shellScale,
+                  child: _ShellUnitsOverlay(
+                    scaled: entry.environment.shellScale != 1.0,
+                    child: Stack(
+                      clipBehavior: Clip.none,
+                      children: [
+                        Positioned.fromRect(
+                          rect: entry.placement.bounds.shift(
+                            -entry.environment.output.logicalRect.topLeft,
+                          ),
+                          child: ShellInputClip(
+                            bounds:
+                                ShellInputClip.boundsOf(context)
+                                    ?.intersect(entry.environment.screenRect) ??
+                                entry.environment.screenRect,
+                            child: _SurfaceInstance(
+                              entry: entry,
+                              services: services,
+                            ),
                           ),
                         ),
-                      ),
-                    ],
+                      ],
+                    ),
                   ),
                 ),
               ),
             ),
-          ),
-    ],
-  );
+      ],
+    );
+    // Planes below the windows: a window over a bar takes the pointer there.
+    return layer == ShellSurfaceLayer.aboveWindows
+        ? plane
+        : ShellInputBelowWindows(child: plane);
+  }
 }
 
 /// Where the shell is drawn at a scale of its own, an overlay of the
