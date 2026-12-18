@@ -630,6 +630,7 @@ fn material_step(
         made: 0,
         frozen: None,
         shared_with_leader: None,
+        chain_from: None,
         visible: Vec::new(),
         window,
     })
@@ -5039,9 +5040,10 @@ fn fused_compute_frost_matches_graphics_fallback_across_scales_and_edges() {
         );
 
         let compute_frost = Arc::new(Frost::new(&rig.gpu, draw.plan).expect("compute frost"));
-        assert!(
-            compute_frost.scratch.is_none(),
-            "{label}: compute frost must not allocate scratch"
+        assert_eq!(
+            compute_frost.scratch.is_some(),
+            super::material::uses_staged_compute(&draw.plan),
+            "{label}: compute frost scratch allocation mismatch"
         );
         let (draws_c, steps_c) = steps_with(&rig, &draw, &compute_frost, true);
         submit_and_wait(&rig, &mut frame, &draws_c, &[draw.glass], &steps_c);

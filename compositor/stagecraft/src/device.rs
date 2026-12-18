@@ -292,6 +292,12 @@ const _: () = {
 /// Embedded SPIR-V for the fused compute frost shader (`frost_fused.comp`).
 const FROST_FUSED_SPV: &[u8] = include_bytes!("shaders/frost_fused.comp.spv");
 
+/// Embedded SPIR-V for the zero-apron compute downsample shader (`frost_downsample.comp`).
+const FROST_DOWNSAMPLE_SPV: &[u8] = include_bytes!("shaders/frost_downsample.comp.spv");
+
+/// Embedded SPIR-V for the stacked frost chaining compute shader (`frost_chain.comp`).
+const FROST_CHAIN_SPV: &[u8] = include_bytes!("shaders/frost_chain.comp.spv");
+
 /// Embedded SPIR-V for the backdrop sample shader (`backdrop_sample.comp`).
 const BACKDROP_SAMPLE_SPV: &[u8] = include_bytes!("shaders/backdrop_sample.comp.spv");
 
@@ -313,6 +319,8 @@ fn shaders_spv_hash() -> u64 {
         mix(spec.frag_spv);
     }
     mix(FROST_FUSED_SPV);
+    mix(FROST_DOWNSAMPLE_SPV);
+    mix(FROST_CHAIN_SPV);
     mix(BACKDROP_SAMPLE_SPV);
     h
 }
@@ -434,6 +442,41 @@ pub(super) struct FrostFusedPass {
 }
 
 const _: () = assert!(std::mem::size_of::<FrostFusedPass>() == 64);
+
+/// Push constants for `frost_downsample.comp`: 48 bytes.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub(super) struct FrostDownsamplePass {
+    pub(super) origin: [f32; 2],
+    pub(super) pixel_step: [f32; 2],
+    pub(super) tap_step: [f32; 2],
+    pub(super) out_size: [u32; 2],
+    pub(super) taps: [u32; 2],
+    pub(super) inv_count: f32,
+    pub(super) _pad: u32,
+}
+
+const _: () = assert!(std::mem::size_of::<FrostDownsamplePass>() == 48);
+
+/// Push constants for `frost_chain.comp`: 120 bytes (within 128-byte core min).
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub(super) struct FrostChainPass {
+    pub(super) parent_limits: [f32; 4],
+    pub(super) color_r: [f32; 4],
+    pub(super) color_g: [f32; 4],
+    pub(super) color_b: [f32; 4],
+    pub(super) overlay: [f32; 4],
+    pub(super) origin: [f32; 2],
+    pub(super) pixel_step: [f32; 2],
+    pub(super) out_size: [u32; 2],
+    pub(super) sigma_x: f32,
+    pub(super) sigma_y: f32,
+    pub(super) rx_ry_flags: u32,
+    pub(super) mat_scale: f32,
+}
+
+const _: () = assert!(std::mem::size_of::<FrostChainPass>() == 120);
 
 /// The backdrop sample shader's push constants (`SamplePass` in
 /// `backdrop_sample.comp`): 48 bytes.
@@ -1075,15 +1118,20 @@ pub(super) struct GpuInner {
     bindless_descriptor_pool: vk::DescriptorPool,
     /// Optional async upload queue + Vulkan 1.2 timeline semaphores.
     upload_queue: Option<UploadQueue>,
-    /// Push-descriptor set layout and pipeline layout for the fused compute
-    /// frost shader (`frost_fused.comp`): binding 0 sampled target, binding 1
-    /// storage frost tile, 64-byte compute push constants.
+    /// Push-descriptor set layout and pipeline layout shared by the compute
+    /// frost shaders (`frost_fused.comp`, `frost_downsample.comp`,
+    /// `frost_chain.comp`): binding 0 sampled source, binding 1 storage frost
+    /// tile, 120-byte compute push constants.
     frost_compute_set_layout: vk::DescriptorSetLayout,
     pub(super) frost_compute_layout: vk::PipelineLayout,
-    /// Shader module for `frost_fused.comp` (also stored in `unique_modules`).
+    /// Shader modules for compute frost shaders (also stored in `unique_modules`).
     frost_compute_module: vk::ShaderModule,
-    /// Lazily created compute pipeline for `frost_fused.comp`.
+    frost_downsample_module: vk::ShaderModule,
+    frost_chain_module: vk::ShaderModule,
+    /// Lazily created compute pipelines for compute frost shaders.
     frost_compute_pipeline: Mutex<vk::Pipeline>,
+    frost_downsample_pipeline: Mutex<vk::Pipeline>,
+    frost_chain_pipeline: Mutex<vk::Pipeline>,
     /// Push-descriptor set layout and pipeline layout of the backdrop sample
     /// shader (`backdrop_sample.comp`): binding 0 sampled frost, binding 1
     /// the frame's sample buffer, `SamplePass` push constants.
@@ -1175,6 +1223,16 @@ impl Drop for GpuInner {
                 vk::Pipeline::null(),
             );
             self.device.destroy_pipeline(compute_pipeline, None);
+            let downsample_pipeline = std::mem::replace(
+                &mut *lock(&self.frost_downsample_pipeline),
+                vk::Pipeline::null(),
+            );
+            self.device.destroy_pipeline(downsample_pipeline, None);
+            let chain_pipeline = std::mem::replace(
+                &mut *lock(&self.frost_chain_pipeline),
+                vk::Pipeline::null(),
+            );
+            self.device.destroy_pipeline(chain_pipeline, None);
             let sample_pipeline =
                 std::mem::replace(&mut *lock(&self.sample_pipeline), vk::Pipeline::null());
             self.device.destroy_pipeline(sample_pipeline, None);
@@ -1587,7 +1645,11 @@ impl Gpu {
             frost_compute_set_layout: vk::DescriptorSetLayout::null(),
             frost_compute_layout: vk::PipelineLayout::null(),
             frost_compute_module: vk::ShaderModule::null(),
+            frost_downsample_module: vk::ShaderModule::null(),
+            frost_chain_module: vk::ShaderModule::null(),
             frost_compute_pipeline: Mutex::new(vk::Pipeline::null()),
+            frost_downsample_pipeline: Mutex::new(vk::Pipeline::null()),
+            frost_chain_pipeline: Mutex::new(vk::Pipeline::null()),
             sample_set_layout: vk::DescriptorSetLayout::null(),
             sample_layout: vk::PipelineLayout::null(),
             sample_module: vk::ShaderModule::null(),
@@ -1863,7 +1925,7 @@ impl GpuInner {
             let compute_sets = [self.frost_compute_set_layout];
             let compute_constants = [vk::PushConstantRange::default()
                 .stage_flags(vk::ShaderStageFlags::COMPUTE)
-                .size(std::mem::size_of::<FrostFusedPass>() as u32)];
+                .size(std::mem::size_of::<FrostChainPass>() as u32)];
             self.frost_compute_layout = self
                 .device
                 .create_pipeline_layout(
@@ -2011,6 +2073,8 @@ impl GpuInner {
                 self.modules[program as usize] = (v, f);
             }
             self.frost_compute_module = module("frost_fused.comp", FROST_FUSED_SPV)?;
+            self.frost_downsample_module = module("frost_downsample.comp", FROST_DOWNSAMPLE_SPV)?;
+            self.frost_chain_module = module("frost_chain.comp", FROST_CHAIN_SPV)?;
             self.sample_module = module("backdrop_sample.comp", BACKDROP_SAMPLE_SPV)?;
             self.command_pool = d
                 .create_command_pool(
@@ -2133,16 +2197,20 @@ impl GpuInner {
         }
     }
 
-    /// Lazily created compute pipeline for the single-dispatch fused frost
-    /// shader (`frost_fused.comp`).
-    pub(super) fn frost_compute_pipeline(&self) -> Result<vk::Pipeline> {
-        let mut slot = lock(&self.frost_compute_pipeline);
-        if *slot != vk::Pipeline::null() {
-            return Ok(*slot);
+    /// Lazily creates a compute pipeline using `self.frost_compute_layout`.
+    fn get_or_create_frost_pipeline(
+        &self,
+        slot: &Mutex<vk::Pipeline>,
+        module: vk::ShaderModule,
+        label: &'static str,
+    ) -> Result<vk::Pipeline> {
+        let mut guard = lock(slot);
+        if *guard != vk::Pipeline::null() {
+            return Ok(*guard);
         }
         let stage = vk::PipelineShaderStageCreateInfo::default()
             .stage(vk::ShaderStageFlags::COMPUTE)
-            .module(self.frost_compute_module)
+            .module(module)
             .name(c"main");
         let create = vk::ComputePipelineCreateInfo::default()
             .stage(stage)
@@ -2152,10 +2220,40 @@ impl GpuInner {
             self.device
                 .create_compute_pipelines(self.pipeline_cache, &[create], None)
         }
-        .map_err(|(_, e)| vk_error("frost compute pipeline", e))?[0];
+        .map_err(|(_, e)| vk_error(label, e))?[0];
         self.pipeline_cache_dirty.store(true, Ordering::Release);
-        *slot = pipeline;
+        *guard = pipeline;
         Ok(pipeline)
+    }
+
+    /// Lazily created compute pipeline for the fused LDS frost shader
+    /// (`frost_fused.comp`).
+    pub(super) fn frost_compute_pipeline(&self) -> Result<vk::Pipeline> {
+        self.get_or_create_frost_pipeline(
+            &self.frost_compute_pipeline,
+            self.frost_compute_module,
+            "frost compute pipeline",
+        )
+    }
+
+    /// Lazily created compute pipeline for the zero-apron compute downsample
+    /// shader (`frost_downsample.comp`).
+    pub(super) fn frost_downsample_pipeline(&self) -> Result<vk::Pipeline> {
+        self.get_or_create_frost_pipeline(
+            &self.frost_downsample_pipeline,
+            self.frost_downsample_module,
+            "frost downsample compute pipeline",
+        )
+    }
+
+    /// Lazily created compute pipeline for stacked frost-to-frost chaining
+    /// (`frost_chain.comp`).
+    pub(super) fn frost_chain_pipeline(&self) -> Result<vk::Pipeline> {
+        self.get_or_create_frost_pipeline(
+            &self.frost_chain_pipeline,
+            self.frost_chain_module,
+            "frost chain compute pipeline",
+        )
     }
 
     /// The backdrop sample pipeline (`backdrop_sample.comp`), created the
@@ -3517,6 +3615,17 @@ pub(super) fn same_layers(a: &Option<Layers>, b: &Option<Layers>) -> bool {
     }
 }
 
+/// Chained frost descriptor: derives a fresh stacked material's frost directly
+/// from an earlier covering opaque-flat material's frost tile.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct FrostChain {
+    /// Step index of the earlier covering opaque-flat `Step::Material`.
+    pub(super) parent_step: usize,
+    /// Premultiplied uniform translucent overlay above the parent's flat pass
+    /// (`[0.0; 4]` when none).
+    pub(super) extra_overlay: [f32; 4],
+}
+
 /// A material: its frost (made first when `fresh`), then its glass record.
 pub(super) struct MaterialStep {
     /// Index of its glass record; also its order among the frame's
@@ -3540,6 +3649,10 @@ pub(super) struct MaterialStep {
     /// When set, this material shares the frost made by an earlier leader
     /// material (record index) in the same `BackdropGroup`.
     pub(super) shared_with_leader: Option<u32>,
+    /// When set on a fresh material, computes its frost directly from an
+    /// earlier covering opaque-flat material's frost tile (`frost_chain.comp`),
+    /// avoiding a target render-pass split and full-resolution downsample.
+    pub(super) chain_from: Option<FrostChain>,
     /// Target-space visible scissor rects set by `cull_after_frosts` when a
     /// cached material is partially covered by opaque cached glass above it.
     /// Empty means unclipped (draw the whole material).
@@ -4112,6 +4225,7 @@ struct RecordScratch {
     frost_done: Vec<bool>,
     written: Vec<[i32; 4]>,
     batch_materials: Vec<usize>,
+    chained_materials: Vec<usize>,
     material_barriers: Vec<vk::ImageMemoryBarrier2<'static>>,
     merge_barriers: Vec<vk::ImageMemoryBarrier2<'static>>,
     upload_barriers: Vec<vk::ImageMemoryBarrier2<'static>>,
@@ -6996,7 +7110,29 @@ impl<'a> PassRecorder<'a> {
             Step::TexQuads { first, count, .. } => (*first..*first + *count).any(|index| {
                 self.quad_overlaps_padded(self.scene.tex_quads[index as usize].quad, region)
             }),
-            Step::Material(_) => false,
+            Step::Material(m) => {
+                if self.scene.glasses[m.record as usize].is_anchor() {
+                    return false;
+                }
+                if !m.visible.is_empty() {
+                    m.visible
+                        .iter()
+                        .any(|&v| super::record::pixels_overlap(v, region))
+                } else if let Some(w) = &m.window {
+                    super::record::pixels_overlap(
+                        pad_bounds(self.scene.draws[w.draw as usize].bounds(self.size)),
+                        region,
+                    ) || super::record::pixels_overlap(
+                        self.scene.glasses[m.record as usize].output_bounds(self.size),
+                        region,
+                    )
+                } else {
+                    super::record::pixels_overlap(
+                        self.scene.glasses[m.record as usize].output_bounds(self.size),
+                        region,
+                    )
+                }
+            }
         }
     }
 
@@ -7084,17 +7220,9 @@ impl<'a> PassRecorder<'a> {
         &self,
         flat_interior: Option<[i32; 4]>,
         load_area: vk::Rect2D,
-        later_steps: &[Step],
+        _later_steps: &[Step],
     ) -> Option<vk::Rect2D> {
         if !self.gpu.tbdr {
-            return None;
-        }
-        if !later_steps.iter().all(|s| {
-            matches!(
-                s,
-                Step::Draws(_) | Step::Shapes { .. } | Step::TexQuads { .. }
-            )
-        }) {
             return None;
         }
         let interior = flat_interior?;
@@ -7801,8 +7929,115 @@ impl<'a> PassRecorder<'a> {
         }
     }
 
-    /// Replays draws, shapes, and textured quads in `steps` that overlap `region`
-    /// (target space corresponding to `cur_area` in memory space).
+    /// Draws an already-prepared `MaterialStep` (frozen, cached, or freshly
+    /// resolved) inside the currently active render pass scoped to `pass_area`.
+    unsafe fn draw_material_step(
+        &mut self,
+        material: &MaterialStep,
+        pass_area: vk::Rect2D,
+    ) -> Result<()> {
+        if let Some((image, _)) = &material.frozen {
+            let vis_areas = self.visible_areas(&material.visible, pass_area);
+            // SAFETY: upheld by caller.
+            unsafe {
+                self.draw_standalone_glass(
+                    material.record,
+                    image,
+                    vis_areas.as_slice(),
+                    pass_area,
+                    false,
+                )?;
+            }
+            return Ok(());
+        }
+        if self.scene.glasses[material.record as usize].is_anchor() {
+            return Ok(());
+        }
+        let vis_areas = self.visible_areas(&material.visible, pass_area);
+        if vis_areas.is_empty() {
+            return Ok(());
+        }
+        let Some(frost) = &material.frost else {
+            unreachable!("material frost resolved before drawing");
+        };
+        // SAFETY: upheld by caller.
+        unsafe {
+            if let Some(window) = &material.window {
+                self.draw_window_material(
+                    material,
+                    window,
+                    frost,
+                    vis_areas.as_slice(),
+                    pass_area,
+                )?;
+            } else {
+                self.draw_standalone_glass(
+                    material.record,
+                    &frost.tile,
+                    vis_areas.as_slice(),
+                    pass_area,
+                    self.from == 0,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Dispatches one or more topological waves of chained compute frosts
+    /// (`frost_chain.comp`) whose parent materials are already finished
+    /// (cached or marked in `frost_done`), outside any active render pass.
+    unsafe fn record_ready_chained_frosts(
+        &mut self,
+        steps: &[Step],
+        frost_done: &mut [bool],
+        chained_materials: &mut Vec<usize>,
+        barriers: &mut Vec<vk::ImageMemoryBarrier2<'static>>,
+    ) -> Result<()> {
+        loop {
+            chained_materials.clear();
+            for (idx, step) in steps.iter().enumerate() {
+                if let Step::Material(m) = step
+                    && m.fresh
+                    && m.frozen.is_none()
+                    && !frost_done[idx]
+                    && let Some(chain) = m.chain_from
+                    && let Step::Material(parent) = &steps[chain.parent_step]
+                    && (!parent.fresh || frost_done[chain.parent_step])
+                {
+                    chained_materials.push(idx);
+                }
+            }
+            if chained_materials.is_empty() {
+                break;
+            }
+            // SAFETY: upheld by caller.
+            unsafe {
+                material::record_chained_batch(
+                    self.gpu,
+                    self.command,
+                    steps,
+                    self.scene.glasses,
+                    self.scene.flat_overlays,
+                    chained_materials.as_slice(),
+                    barriers,
+                )?;
+            }
+            for &idx in chained_materials.iter() {
+                frost_done[idx] = true;
+            }
+            // SAFETY: upheld by caller.
+            unsafe {
+                self.stamps.stamp(Some(gpu_timing::FROST));
+            }
+            self.bound_pipeline = vk::Pipeline::null();
+            self.bound_layout = vk::PipelineLayout::null();
+            self.invalidate_descriptors();
+        }
+        Ok(())
+    }
+
+    /// Replays draws, shapes, textured quads, and prepared materials in `steps`
+    /// that overlap `region` (target space corresponding to `cur_area` in memory space).
     unsafe fn replay_overlapping_steps(
         &mut self,
         steps: &[Step],
@@ -7834,7 +8069,7 @@ impl<'a> PassRecorder<'a> {
                             self.draw_tex_quads_step(image, *nearest, *first, *count)?;
                         }
                     }
-                    Step::Material(_) => {}
+                    Step::Material(m) => self.draw_material_step(m, cur_area)?,
                 }
             }
         }
@@ -8028,7 +8263,6 @@ impl<'a> PassRecorder<'a> {
         let gpu = self.gpu;
         let d = &gpu.device;
         let command = self.command;
-        let scene = self.scene;
         let area_rect = self.target_rect(area);
         let first_overwrites = self.first_overwrites(steps, area_rect);
         let clear_fold = if self.from == 0 && !first_overwrites {
@@ -8041,13 +8275,38 @@ impl<'a> PassRecorder<'a> {
             None if first_overwrites => (vk::AttachmentLoadOp::DONT_CARE, [0.0; 4]),
             None => (vk::AttachmentLoadOp::CLEAR, [0.0; 4]),
         };
-        let last_fresh_frost = frosts
+        scratch.frost_done.clear();
+        scratch.frost_done.resize(steps.len(), false);
+        // SAFETY: recording outside rendering; compute any fresh chained frosts
+        // whose covering parent material is already cached so they never split
+        // the main render pass.
+        if frosts {
+            unsafe {
+                self.record_ready_chained_frosts(
+                    steps,
+                    &mut scratch.frost_done,
+                    &mut scratch.chained_materials,
+                    &mut scratch.material_barriers,
+                )?;
+            }
+        }
+        let last_target_frost = frosts
             .then(|| {
-                steps
-                    .iter()
-                    .rposition(|step| matches!(step, Step::Material(m) if m.fresh && m.frozen.is_none()))
+                steps.iter().enumerate().rposition(|(idx, step)| {
+                    matches!(
+                        step,
+                        Step::Material(m)
+                            if m.fresh
+                                && m.frozen.is_none()
+                                && m.chain_from.is_none()
+                                && !scratch.frost_done[idx]
+                    )
+                })
             })
             .flatten();
+        if !draw_after_last_frost && last_target_frost.is_none() {
+            return Ok(());
+        }
         // SAFETY: recording into a command buffer with live resources retained by Frame::keep.
         unsafe {
             self.begin_rendering(area, load, clear_rgba);
@@ -8058,8 +8317,6 @@ impl<'a> PassRecorder<'a> {
             // below, materials included, shows on another plane. Materials
             // count from the cover's batch on.
             let mut reached = self.from == 0;
-            scratch.frost_done.clear();
-            scratch.frost_done.resize(steps.len(), false);
             let mut skip_until = 0usize;
             for (step_index, step) in steps.iter().enumerate() {
                 if let Step::Draws(batch) = step {
@@ -8137,20 +8394,8 @@ impl<'a> PassRecorder<'a> {
                             self.draw_tex_quads_step(image, *nearest, *first, *count)?;
                         }
                     }
-                    Step::Material(MaterialStep {
-                        frozen: Some((image, _)),
-                        record,
-                        visible,
-                        ..
-                    }) => {
-                        let vis_areas = self.visible_areas(visible, pass_area);
-                        self.draw_standalone_glass(
-                            *record,
-                            image,
-                            vis_areas.as_slice(),
-                            pass_area,
-                            false,
-                        )?;
+                    Step::Material(material) if material.frozen.is_some() => {
+                        self.draw_material_step(material, pass_area)?;
                     }
                     Step::Material(material) => {
                         let Some(frost) = &material.frost else {
@@ -8164,11 +8409,11 @@ impl<'a> PassRecorder<'a> {
                             scratch.batch_materials.clear();
                             scratch.batch_materials.push(step_index);
                             scratch.frost_done[step_index] = true;
-                            // Batch any later fresh frosts whose read region is
-                            // untouched by intervening draws or materials,
-                            // sharing one target transition and merged barriers.
-                            let mut next_frost = None;
-                            if last_fresh_frost != Some(step_index) {
+                            // Batch any later independent non-chained fresh frosts
+                            // whose read region is untouched by intervening draws
+                            // or materials, sharing one target transition and
+                            // merged barriers.
+                            if last_target_frost != Some(step_index) {
                                 scratch.written.clear();
                                 self.push_step_bounds(step, &mut scratch.written);
                                 for (later_index, later) in
@@ -8177,25 +8422,37 @@ impl<'a> PassRecorder<'a> {
                                     if let Step::Material(other) = later
                                         && other.fresh
                                         && other.frozen.is_none()
+                                        && other.chain_from.is_none()
                                         && !scratch.frost_done[later_index]
-                                    {
-                                        if !scratch.written.iter().any(|&w| {
+                                        && !scratch.written.iter().any(|&w| {
                                             super::record::pixels_overlap(w, other.plan.region)
-                                        }) {
-                                            scratch.batch_materials.push(later_index);
-                                            scratch.frost_done[later_index] = true;
-                                        } else if next_frost.is_none() {
-                                            next_frost = Some(later_index);
-                                        }
+                                        })
+                                    {
+                                        scratch.batch_materials.push(later_index);
+                                        scratch.frost_done[later_index] = true;
                                     }
-                                    if last_fresh_frost == Some(later_index) {
+                                    if last_target_frost == Some(later_index) {
                                         break;
                                     }
                                     self.push_step_bounds(later, &mut scratch.written);
                                 }
                             }
+                            let has_later_target_frost = steps
+                                .iter()
+                                .enumerate()
+                                .skip(step_index + 1)
+                                .any(|(idx, s)| {
+                                    matches!(
+                                        s,
+                                        Step::Material(m)
+                                            if m.fresh
+                                                && m.frozen.is_none()
+                                                && m.chain_from.is_none()
+                                                && !scratch.frost_done[idx]
+                                    )
+                                });
                             let restore_target_attachment =
-                                draw_after_last_frost || next_frost.is_some();
+                                draw_after_last_frost || has_later_target_frost;
                             material::record_batch(
                                 gpu,
                                 command,
@@ -8206,8 +8463,31 @@ impl<'a> PassRecorder<'a> {
                                 &mut scratch.material_barriers,
                             )?;
                             self.stamps.stamp(Some(gpu_timing::FROST));
-                            // The frost passes bound the downsample/blur pipelines,
-                            // pushed binding 0, and pushed BlurPass/DownsamplePass.
+                            // Immediately compute any downstream chained frosts
+                            // derived from the newly produced parent frost(s),
+                            // avoiding a target round-trip and render-pass split.
+                            self.record_ready_chained_frosts(
+                                steps,
+                                &mut scratch.frost_done,
+                                &mut scratch.chained_materials,
+                                &mut scratch.material_barriers,
+                            )?;
+                            let next_frost = steps
+                                .iter()
+                                .enumerate()
+                                .skip(step_index + 1)
+                                .find_map(|(idx, s)| {
+                                    matches!(
+                                        s,
+                                        Step::Material(m)
+                                            if m.fresh
+                                                && m.frozen.is_none()
+                                                && !scratch.frost_done[idx]
+                                    )
+                                    .then_some(idx)
+                                });
+                            // The frost passes bound compute/downsample/blur pipelines,
+                            // pushed binding 0, and pushed compute/blur constants.
                             self.bound_pipeline = vk::Pipeline::null();
                             self.bound_layout = vk::PipelineLayout::null();
                             self.invalidate_descriptors();
@@ -8256,30 +8536,10 @@ impl<'a> PassRecorder<'a> {
                                 rendering = true;
                             }
                         }
-                        if !rendering || scene.glasses[material.record as usize].is_anchor() {
+                        if !rendering {
                             continue;
                         }
-                        let vis_areas = self.visible_areas(&material.visible, pass_area);
-                        if vis_areas.is_empty() {
-                            continue;
-                        }
-                        if let Some(window) = &material.window {
-                            self.draw_window_material(
-                                material,
-                                window,
-                                frost,
-                                vis_areas.as_slice(),
-                                pass_area,
-                            )?;
-                        } else {
-                            self.draw_standalone_glass(
-                                material.record,
-                                &frost.tile,
-                                vis_areas.as_slice(),
-                                pass_area,
-                                self.from == 0,
-                            )?;
-                        }
+                        self.draw_material_step(material, pass_area)?;
                     }
                 }
             }

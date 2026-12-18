@@ -2483,14 +2483,14 @@ const _: () = assert!(std::mem::size_of::<SliceSimplePass>() == 20);
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub(super) struct GlassFlatPass {
-    frost_limits: [f32; 4],
-    color_r: [f32; 4],
-    color_g: [f32; 4],
-    color_b: [f32; 4],
+    pub(super) frost_limits: [f32; 4],
+    pub(super) color_r: [f32; 4],
+    pub(super) color_g: [f32; 4],
+    pub(super) color_b: [f32; 4],
     pub(super) overlay: [f32; 4],
-    mat_op: f32,
-    op: f32,
-    apply_color: u32,
+    pub(super) mat_op: f32,
+    pub(super) op: f32,
+    pub(super) apply_color: u32,
     _pad: u32,
 }
 
@@ -3046,6 +3046,64 @@ impl Glass {
             [0, 0, target.0 as i32, target.1 as i32],
         );
         (!pixels_empty(rect)).then_some(rect)
+    }
+
+    /// Target-to-frost UV mapping `[ox, oy, sx, sy]` such that
+    /// `uv = (target - [ox, oy]) * [sx, sy]`.
+    pub(super) fn frost_map(&self) -> [f32; 4] {
+        self.frost
+    }
+
+    pub(super) fn is_shaped_blur(&self) -> bool {
+        self.shaped_blur != 0
+    }
+
+    /// Target-pixel rectangle fully covered by this opaque material's quad
+    /// inside its clip's corner-free interior (without subtracting a glass's
+    /// narrow edge bevel). Used to verify that a stacked heavy blur derives
+    /// 100% of its input from this material rather than underlying background.
+    pub(super) fn opaque_quad_cover(
+        &self,
+        clips: &[ClipRecord],
+        edges: &[[f32; 4]],
+        size: (u32, u32),
+    ) -> Option<[i32; 4]> {
+        if self.shaped_blur != 0 || !self.is_opaque_flat() {
+            return None;
+        }
+        let target_f = [0.0, 0.0, size.0 as f32, size.1 as f32];
+        let mut rect = intersect(self.quad, target_f)?;
+        if self.clip_count > 0 {
+            let start = self.clip_first as usize;
+            let end = start.checked_add(self.clip_count as usize)?;
+            let run = clips.get(start..end)?;
+            for clip in run {
+                let xform = clip.target_transform(&self.scene)?;
+                let intersect_clip = |q: [f32; 4]| intersect(rect, xform.to_target(q)?);
+                if clip.path[3] != 0 {
+                    let first = clip.path[0] as usize;
+                    let count = clip.path[1] as usize;
+                    let slice = edges.get(first..first.checked_add(count)?)?;
+                    let (sx, sy) = xform.scale();
+                    let pad = 1.5 * sx.max(sy).max(1.0);
+                    let inner =
+                        path_inscribed_interior(clip.rect, slice, clip.path[2] != 0, pad)?;
+                    rect = intersect_clip(inner)?;
+                } else if clip.is_hard() {
+                    rect = intersect_clip(clip.rect)?;
+                } else {
+                    let [horiz, vert] = clip.cross_bars(clip.rect, 1.0, 1.0, 0.0).map(intersect_clip);
+                    let area = |[x0, y0, x1, y1]: [f32; 4]| (x1 - x0) * (y1 - y0);
+                    rect = match (horiz, vert) {
+                        (Some(h), Some(v)) if area(v) > area(h) => v,
+                        (Some(h), _) => h,
+                        (None, Some(v)) => v,
+                        (None, None) => return None,
+                    };
+                }
+            }
+        }
+        inscribed_pixels(rect, 32 * 32)
     }
 
     /// Target-pixel rectangle covered by this material's flat fast path

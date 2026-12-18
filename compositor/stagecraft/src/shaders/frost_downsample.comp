@@ -1,0 +1,88 @@
+#version 450
+precision highp float;
+precision highp int;
+// Zero-apron compute box downsample from the bottom-up target into a small
+// L2-resident frost scratch image, eliminating 3x-4x redundant full-resolution
+// apron reads before frost_fused.comp blurs large downsampled frosts (h3/h4).
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D source;
+layout(set = 0, binding = 1, rgba8) writeonly uniform image2D dst;
+
+layout(push_constant) uniform FrostDownsamplePass {
+  // Normalized texture coordinate of tap (0, 0) for output texel (0, 0).
+  vec2 origin;
+  // Normalized step per output texel: (+sx / TW, -sy / TH).
+  vec2 pixel_step;
+  // Normalized step between 2x2 bilinear taps: (+2 / TW, -2 / TH).
+  vec2 tap_step;
+  // Active frost level dimensions (width, height).
+  uvec2 out_size;
+  // Number of bilinear taps per axis: max(1, sx / 2), max(1, sy / 2).
+  uvec2 taps;
+  // 1.0 / float(taps.x * taps.y).
+  float inv_count;
+  uint _pad;
+}
+pass;
+
+void main() {
+  const uvec2 coord = gl_GlobalInvocationID.xy;
+  if (coord.x >= pass.out_size.x || coord.y >= pass.out_size.y) {
+    return;
+  }
+  const vec2 base = pass.origin + vec2(coord) * pass.pixel_step;
+  const vec2 step = pass.tap_step;
+  mediump vec4 out_color;
+  if (pass.taps.x == 2u && pass.taps.y == 2u) {
+    const float x1 = base.x + step.x;
+    const float y1 = base.y + step.y;
+    out_color = (textureLod(source, base, 0.0) +
+                 textureLod(source, vec2(x1, base.y), 0.0) +
+                 textureLod(source, vec2(base.x, y1), 0.0) +
+                 textureLod(source, vec2(x1, y1), 0.0)) *
+                0.25;
+  } else if (pass.taps.x == 4u && pass.taps.y == 4u) {
+    const float x0 = base.x;
+    const float x1 = base.x + step.x;
+    const float x2 = base.x + step.x * 2.0;
+    const float x3 = base.x + step.x * 3.0;
+    const float y0 = base.y;
+    const float y1 = base.y + step.y;
+    const float y2 = base.y + step.y * 2.0;
+    const float y3 = base.y + step.y * 3.0;
+    const mediump vec4 r0 =
+        textureLod(source, vec2(x0, y0), 0.0) +
+        textureLod(source, vec2(x1, y0), 0.0) +
+        textureLod(source, vec2(x2, y0), 0.0) +
+        textureLod(source, vec2(x3, y0), 0.0);
+    const mediump vec4 r1 =
+        textureLod(source, vec2(x0, y1), 0.0) +
+        textureLod(source, vec2(x1, y1), 0.0) +
+        textureLod(source, vec2(x2, y1), 0.0) +
+        textureLod(source, vec2(x3, y1), 0.0);
+    const mediump vec4 r2 =
+        textureLod(source, vec2(x0, y2), 0.0) +
+        textureLod(source, vec2(x1, y2), 0.0) +
+        textureLod(source, vec2(x2, y2), 0.0) +
+        textureLod(source, vec2(x3, y2), 0.0);
+    const mediump vec4 r3 =
+        textureLod(source, vec2(x0, y3), 0.0) +
+        textureLod(source, vec2(x1, y3), 0.0) +
+        textureLod(source, vec2(x2, y3), 0.0) +
+        textureLod(source, vec2(x3, y3), 0.0);
+    out_color = (r0 + r1 + r2 + r3) * 0.0625;
+  } else {
+    mediump vec4 sum = vec4(0.0);
+    for (uint iy = 0u; iy < pass.taps.y; ++iy) {
+      const float v = base.y + float(iy) * step.y;
+      for (uint ix = 0u; ix < pass.taps.x; ++ix) {
+        sum += textureLod(source, vec2(base.x + float(ix) * step.x, v), 0.0);
+      }
+    }
+    const mediump float inv_count = pass.inv_count;
+    out_color = sum * inv_count;
+  }
+  imageStore(dst, ivec2(coord), out_color);
+}

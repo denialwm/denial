@@ -127,8 +127,8 @@ pub use convert::ConvertKey;
 pub use device::Image;
 pub use device::ShellDevice;
 use device::{
-    Batch, Frame, Gpu, Layers, LookUpload, MAX_FRAMES, MaterialStep, Merge, Step, Upload, Usage,
-    WindowDraw,
+    Batch, Frame, FrostChain, Gpu, Layers, LookUpload, MAX_FRAMES, MaterialStep, Merge, Step,
+    Upload, Usage, WindowDraw,
 };
 use material::Frost;
 pub use record::Placement;
@@ -397,9 +397,11 @@ enum RetainedStepBinding {
 /// Snapshot of a pure-Vulkan composed `Staged` scene taken before per-submit
 /// frost resolution and post-frost culling mutate it.
 ///
-/// Holds Stagecraft-owned slice `Arc<Image>`s (immutable once rendered by
-/// Impeller) and zero client buffers, zero client `Arc<Image>`s, zero app LUT
-/// `Arc<Image>`s, and zero borrowed Impeller `DirectImage`s.
+/// Holds Stagecraft-owned slice `Arc<Image>`s and refcounted Impeller
+/// `DirectImage` `Arc<Image>`s for `Step::TexQuads` (retained via
+/// `DenialDirectTextureRetain`, immutable while Flutter is idle, and released
+/// immediately when replaced, invalidated, or shut down), with zero client
+/// buffers, zero client `Arc<Image>`s, and zero app LUT `Arc<Image>`s.
 #[derive(Default)]
 struct RetainedScene {
     id: u64,
@@ -413,6 +415,7 @@ struct RetainedScene {
     edges: Vec<[f32; 4]>,
     shapes: Vec<record::Shape>,
     grad_stops: Vec<record::GradStop>,
+    tex_quads: Vec<record::TexQuad>,
     grades: Vec<record::ColorGrade>,
     direct_ndc: [[f32; 4]; 2],
     steps: Vec<Step>,
@@ -429,8 +432,9 @@ struct RetainedScene {
 impl RetainedScene {
     /// Clears every buffer and resets scalar state while preserving allocated
     /// vector capacities for reuse on the next captured frame. Dropping all
-    /// `steps` (including `MaterialStep::frozen`) and `clients` immediately
-    /// releases every `Arc<Image>`, `Weak<Lut>`, and `Backing` handle.
+    /// `steps` (including `MaterialStep::frozen` and `Step::TexQuads`) and
+    /// `clients` immediately releases every `Arc<Image>`, `Weak<Lut>`, and
+    /// `Backing` handle.
     fn clear(&mut self) {
         let Self {
             id,
@@ -444,6 +448,7 @@ impl RetainedScene {
             edges,
             shapes,
             grad_stops,
+            tex_quads,
             grades,
             direct_ndc,
             steps,
@@ -467,6 +472,7 @@ impl RetainedScene {
         edges.clear();
         shapes.clear();
         grad_stops.clear();
+        tex_quads.clear();
         grades.clear();
         *direct_ndc = Default::default();
         steps.clear();
@@ -492,11 +498,6 @@ impl RetainedScene {
             && staged.omitted.is_empty()
             && staged.credits.is_empty()
             && !staged.has_missing_client
-            && staged.tex_quads.is_empty()
-            && !staged
-                .steps
-                .iter()
-                .any(|step| matches!(step, Step::TexQuads { .. }))
             && !staged.clients.is_empty()
             && !staged.tracked_clients.is_empty()
     }
@@ -527,6 +528,7 @@ impl RetainedScene {
         out.edges.extend_from_slice(&self.edges);
         out.shapes.extend_from_slice(&self.shapes);
         out.grad_stops.extend_from_slice(&self.grad_stops);
+        out.tex_quads.extend_from_slice(&self.tex_quads);
         out.grades.extend_from_slice(&self.grades);
         out.direct_ndc = self.direct_ndc;
         out.steps.extend(self.steps.iter().map(clone_step));
@@ -575,6 +577,7 @@ fn clone_step(step: &Step) -> Step {
                 .as_ref()
                 .map(|(image, content)| (Arc::clone(image), *content)),
             shared_with_leader: None,
+            chain_from: None,
             visible: Vec::new(),
         }),
         Step::Shapes { first, count } => Step::Shapes {
@@ -904,6 +907,7 @@ impl Staged {
             window,
             frozen,
             shared_with_leader: None,
+            chain_from: None,
             visible: Vec::new(),
         }));
     }
@@ -1584,9 +1588,16 @@ fn log_frame_breakdown(frame: u64, staged: &Staged, pixels: i64, whole: i64, siz
                 .copied()
                 .flatten()
                 .unwrap_or(-1);
+            let chain_tag = match m.chain_from {
+                Some(chain) => match &staged.steps[chain.parent_step] {
+                    Step::Material(p) => format!(":c{}", p.record),
+                    _ => String::new(),
+                },
+                None => String::new(),
+            };
             fresh_desc.push(format!(
-                "r{}:g{}:h{}:{}x{}:s{:.1}",
-                m.record, gid, m.plan.halvings, w, h, m.plan.raw_sigma[0]
+                "r{}:g{}:h{}:{}x{}:s{:.1}{}",
+                m.record, gid, m.plan.halvings, w, h, m.plan.raw_sigma[0], chain_tag
             ));
         }
     }
@@ -2543,6 +2554,7 @@ impl SceneComposer {
                                         .as_ref()
                                         .map(|(image, content)| (Arc::clone(image), *content)),
                                     shared_with_leader: None,
+                                    chain_from: None,
                                     visible: Vec::new(),
                                 })
                             }
@@ -2550,12 +2562,8 @@ impl SceneComposer {
                         };
                         retained.steps.push(cloned);
                     }
-                    Step::Shapes { .. } => {
+                    Step::Shapes { .. } | Step::TexQuads { .. } => {
                         retained.steps.push(clone_step(step));
-                    }
-                    Step::TexQuads { .. } => {
-                        // Never retain borrowed Impeller DirectImages.
-                        return None;
                     }
                 }
             }
@@ -2576,6 +2584,7 @@ impl SceneComposer {
         retained.edges.extend_from_slice(&staged.edges);
         retained.shapes.extend_from_slice(&staged.shapes);
         retained.grad_stops.extend_from_slice(&staged.grad_stops);
+        retained.tex_quads.extend_from_slice(&staged.tex_quads);
         retained.grades.extend_from_slice(&staged.grades);
         retained.direct_ndc = staged.direct_ndc;
         retained.engine_tokens.extend_from_slice(&staged.engine_tokens);
@@ -3229,6 +3238,7 @@ impl SceneComposer {
         if from == 0 {
             cull_after_frosts_with_scratch(staged, size, scratch);
             fold_glass_flat_overlays_with_scratch(staged, size, scratch);
+            plan_chained_frosts(staged, size);
         }
         // What the frame redraws: the buffer's damage, and every frost made
         // again with all it reads, so its copy sees this frame below it
@@ -3269,7 +3279,7 @@ impl SceneComposer {
                             .is_some_and(|leader| scratch.fresh_leaders.contains(&leader)) =>
                 {
                     added = record::pixels_union(added, staged.outputs[material.record as usize]);
-                    if material.fresh {
+                    if material.fresh && material.chain_from.is_none() {
                         inputs = record::pixels_union(inputs, material.plan.region);
                         if above {
                             reads = record::pixels_union(reads, material.plan.region);
@@ -8220,6 +8230,228 @@ fn fold_glass_flat_overlays_with_scratch(
     staged.steps = std::mem::replace(new_steps, old_steps);
 }
 
+/// Identifies fresh stacked materials whose entire blur input is covered by an
+/// earlier opaque-flat material (plus optional folded/uniform solid overlays)
+/// and marks `chain_from` so `frost_chain.comp` computes them directly from
+/// the parent's finished frost tile without splitting the main render pass or
+/// re-downsampling the full-resolution target.
+fn plan_chained_frosts(staged: &mut Staged, size: (u32, u32)) {
+    plan_chained_frosts_with(staged, size, true);
+}
+
+fn plan_chained_frosts_with(staged: &mut Staged, size: (u32, u32), require_frost: bool) {
+    for step in &mut staged.steps {
+        if let Step::Material(m) = step {
+            m.chain_from = None;
+        }
+    }
+    if !is_axis_aligned(&staged.output_from_scene) || staged.glasses.len() < 2 {
+        return;
+    }
+    staged.ensure_flat_covers(size);
+    let target = [0, 0, size.0 as i32, size.1 as i32];
+    let step_count = staged.steps.len();
+
+    for child_idx in 0..step_count {
+        let (child_plan, child_region, child_cov) = match &staged.steps[child_idx] {
+            Step::Material(m)
+                if m.fresh
+                    && m.frozen.is_none()
+                    && m.window.is_none()
+                    && (!require_frost || m.frost.is_some())
+                    && material::uses_chain_compute(&m.plan) =>
+            {
+                (m.plan, m.plan.region, m.plan.covered())
+            }
+            _ => continue,
+        };
+        let (c_sx, c_sy) = material::downsample_steps(&child_plan);
+        let child_area =
+            i64::from((child_region[2] - child_region[0]).max(0))
+                * i64::from((child_region[3] - child_region[1]).max(0));
+        if child_area <= 0 {
+            continue;
+        }
+        let heavy_blur = child_plan.raw_sigma[0].min(child_plan.raw_sigma[1]) >= 16.0;
+
+        let mut found = None;
+        for parent_idx in (0..child_idx).rev() {
+            let (parent_record, parent_plan) = match &staged.steps[parent_idx] {
+                Step::Material(p)
+                    if p.frozen.is_none()
+                        && p.window.is_none()
+                        && (!require_frost || p.frost.is_some())
+                        && p.visible.is_empty() =>
+                {
+                    (p.record, p.plan)
+                }
+                _ => continue,
+            };
+            let parent_glass = &staged.glasses[parent_record as usize];
+            if !parent_glass.is_opaque_flat() || parent_glass.is_shaped_blur() {
+                continue;
+            }
+            let Some(flat_rect) = staged.flat_covers[parent_record as usize] else {
+                continue;
+            };
+            let strict_flat = record::pixels_contain(flat_rect, child_region);
+            if !strict_flat {
+                if !heavy_blur {
+                    continue;
+                }
+                let Some(opaque_rect) =
+                    parent_glass.opaque_quad_cover(&staged.clips, &staged.edges, size)
+                else {
+                    continue;
+                };
+                if !record::pixels_contain(opaque_rect, child_region) {
+                    continue;
+                }
+                let inter = record::pixels_intersect(flat_rect, child_region);
+                let inter_area = i64::from((inter[2] - inter[0]).max(0))
+                    * i64::from((inter[3] - inter[1]).max(0));
+                if inter_area * 10 < child_area * 9 {
+                    continue;
+                }
+            }
+            let (p_sx, p_sy) = material::downsample_steps(&parent_plan);
+            if p_sx > c_sx || p_sy > c_sy || c_sx > 2 * p_sx || c_sy > 2 * p_sy {
+                continue;
+            }
+            let parent_cov = parent_plan.covered();
+            if parent_cov[0] > child_cov[0] + 1e-3
+                || parent_cov[1] > child_cov[1] + 1e-3
+                || parent_cov[2] < child_cov[2] - 1e-3
+                || parent_cov[3] < child_cov[3] - 1e-3
+            {
+                continue;
+            }
+
+            let parent_folded = staged
+                .flat_overlays
+                .get(parent_record as usize)
+                .copied()
+                .unwrap_or([0.0; 4]);
+            let mut extra_overlay = [0.0f32; 4];
+            let mut blocked = false;
+            for mid in &staged.steps[parent_idx + 1..child_idx] {
+                match mid {
+                    Step::Draws(batch) => {
+                        for di in batch.first..batch.first + batch.count {
+                            let d = &staged.draws[di as usize];
+                            if !d.hidden() && record::pixels_overlap(d.bounds(size), child_region) {
+                                blocked = true;
+                                break;
+                            }
+                        }
+                    }
+                    Step::TexQuads { first, count, .. } => {
+                        for ti in *first..*first + *count {
+                            let tq = &staged.tex_quads[ti as usize];
+                            if tq.quad == [0.0; 4] {
+                                continue;
+                            }
+                            let (_, bi) =
+                                scene_quad_to_target(&staged.output_from_scene, tq.quad);
+                            if record::pixels_overlap(
+                                record::pixels_intersect(bi, target),
+                                child_region,
+                            ) {
+                                blocked = true;
+                                break;
+                            }
+                        }
+                    }
+                    Step::Material(m) => {
+                        if staged.glasses[m.record as usize].is_anchor() {
+                            continue;
+                        }
+                        let mb = staged.outputs[m.record as usize];
+                        if record::pixels_overlap(mb, child_region) {
+                            blocked = true;
+                            break;
+                        }
+                    }
+                    Step::Shapes { first, count } => {
+                        for si in *first..*first + *count {
+                            let sh = staged.shapes[si as usize];
+                            if sh.quad == [0.0; 4] {
+                                continue;
+                            }
+                            let (bf, bi) =
+                                scene_quad_to_target(&staged.output_from_scene, sh.quad);
+                            let b = record::pixels_intersect(bi, target);
+                            if !record::pixels_overlap(b, child_region) {
+                                continue;
+                            }
+                            if !sh.is_flat_solid_rect() {
+                                blocked = true;
+                                break;
+                            }
+                            let op = sh.params0[3];
+                            let a = sh.effective_alpha();
+                            let premul = [
+                                sh.color[0] * op,
+                                sh.color[1] * op,
+                                sh.color[2] * op,
+                                a,
+                            ];
+                            // Border strips split outside `flat_rect` by
+                            // `fold_glass_flat_overlays` share `parent_folded`
+                            // and are already evaluated by `parent_flat.overlay`.
+                            let outside_flat = bf[2] <= flat_rect[0] as f32 + 1.0
+                                || bf[0] >= flat_rect[2] as f32 - 1.0
+                                || bf[3] <= flat_rect[1] as f32 + 1.0
+                                || bf[1] >= flat_rect[3] as f32 - 1.0;
+                            if parent_folded[3] > 0.0
+                                && extra_overlay[3] == 0.0
+                                && outside_flat
+                                && (0..4).all(|k| (premul[k] - parent_folded[k]).abs() <= 1e-4)
+                            {
+                                continue;
+                            }
+                            if a > 0.0
+                                && a < 1.0 - 1e-4
+                                && let Some(inner) = record::intersect(sh.rect, sh.quad)
+                                && record::pixels_contain(
+                                    scene_rect_inner_cover(&staged.output_from_scene, inner, target),
+                                    child_region,
+                                )
+                            {
+                                let keep = 1.0 - a;
+                                extra_overlay = [
+                                    premul[0] + extra_overlay[0] * keep,
+                                    premul[1] + extra_overlay[1] * keep,
+                                    premul[2] + extra_overlay[2] * keep,
+                                    a + extra_overlay[3] * keep,
+                                ];
+                                continue;
+                            }
+                            blocked = true;
+                            break;
+                        }
+                    }
+                }
+                if blocked {
+                    break;
+                }
+            }
+            if !blocked {
+                found = Some(FrostChain {
+                    parent_step: parent_idx,
+                    extra_overlay,
+                });
+                break;
+            }
+        }
+        if let Some(chain) = found
+            && let Step::Material(m) = &mut staged.steps[child_idx]
+        {
+            m.chain_from = Some(chain);
+        }
+    }
+}
+
 #[cfg(test)]
 mod retained_scene_tests {
     use super::*;
@@ -8287,7 +8519,8 @@ mod retained_scene_tests {
         layered.layered = 1;
         assert!(!RetainedScene::is_eligible(&layered));
 
-        // Borrowed Impeller DirectImages (TexQuads) must never be retained.
+        // Direct-drawn textured quads (e.g. status bar glyphs/icons) are
+        // eligible for zero-Flutter scene retention via refcounted Arc<Image>.
         let mut with_tex_quad = eligible_staged_scene();
         with_tex_quad.tex_quads.push(record::TexQuad::image(
             [0.0, 0.0, 10.0, 10.0],
@@ -8296,7 +8529,7 @@ mod retained_scene_tests {
             1.0,
             false,
         ));
-        assert!(!RetainedScene::is_eligible(&with_tex_quad));
+        assert!(RetainedScene::is_eligible(&with_tex_quad));
 
         // Missing or omitted/credited clients disqualify retention.
         let mut missing = eligible_staged_scene();
@@ -8362,6 +8595,7 @@ mod retained_scene_tests {
             edges: Vec::new(),
             shapes: Vec::new(),
             grad_stops: Vec::new(),
+            tex_quads: Vec::new(),
             grades: Vec::new(),
             direct_ndc: Default::default(),
             steps: Vec::new(),
@@ -8460,6 +8694,13 @@ mod retained_scene_tests {
             edges: vec![[1.0, 2.0, 3.0, 4.0]],
             shapes: vec![record::Shape::default()],
             grad_stops: vec![record::GradStop::default()],
+            tex_quads: vec![record::TexQuad::image(
+                [0.0, 0.0, 16.0, 16.0],
+                [0.0, 0.0, 16.0, 16.0],
+                (16, 16),
+                1.0,
+                false,
+            )],
             grades: vec![record::ColorGrade::default()],
             direct_ndc: [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0]],
             steps: vec![
@@ -8474,6 +8715,7 @@ mod retained_scene_tests {
                     window: None,
                     frozen: None,
                     shared_with_leader: None,
+                    chain_from: None,
                     visible: vec![[0, 0, 10, 10]],
                 }),
             ],
@@ -8774,6 +9016,7 @@ mod retained_scene_tests {
                     window: None,
                     frozen: None,
                     shared_with_leader: None,
+                    chain_from: None,
                     visible: Vec::new(),
                 })
             })
@@ -8866,6 +9109,177 @@ mod retained_scene_tests {
         assert!((color_g[3] - bias[1]).abs() < 1e-6);
         assert!((color_b[2] - scale).abs() < 1e-6);
         assert!((color_b[3] - bias[2]).abs() < 1e-6);
+    }
+
+    #[test]
+    fn plan_chained_frosts_chains_stacked_blur_and_respects_intervening_draws() {
+        let size = (1080u32, 2400u32);
+        let parent_mat = denial_flutter_engine::scene::Material {
+            bounds: Rect {
+                left: 0.0,
+                top: 0.0,
+                right: 1080.0,
+                bottom: 2400.0,
+            },
+            sigma: [28.0, 28.0],
+            alpha_threshold: -1.0,
+            blend_mode: BLEND_SRC_OVER,
+            backdrop_token: None,
+            backdrop_group: None,
+            content_clip: None,
+            glass: Some(denial_flutter_engine::scene::Glass {
+                shape: Rect {
+                    left: 0.0,
+                    top: 0.0,
+                    right: 1080.0,
+                    bottom: 2400.0,
+                },
+                radii: [[0.0, 0.0], [0.0, 0.0], [44.0, 44.0], [44.0, 44.0]],
+                thickness: 14.0,
+                refraction: 0.5,
+                dispersion: 0.0,
+                saturation: 1.1,
+                tint: 0xff1a_1f29,
+                tint_strength: 0.25,
+                brightness: 0.0,
+                light_angle: 0.0,
+                light_intensity: 0.5,
+                edge_strength: 0.5,
+                bevel_width_scale: 1.0,
+                refraction_depth_scale: 1.0,
+                rim_width: 1.0,
+                rim_falloff: 1.0,
+                opposite_light_strength: 0.0,
+            }),
+            frozen: None,
+        };
+        let parent_draw = record::material(
+            &parent_mat,
+            &record::tests::plain_local(),
+            ClipSpan::default(),
+            &Matrix3::IDENTITY,
+            size,
+        )
+        .expect("valid parent glass")
+        .expect("visible parent glass");
+        let child_mat = denial_flutter_engine::scene::Material {
+            bounds: Rect {
+                left: 40.0,
+                top: 120.0,
+                right: 1040.0,
+                bottom: 1800.0,
+            },
+            sigma: [48.0, 48.0],
+            alpha_threshold: -1.0,
+            blend_mode: BLEND_SRC_OVER,
+            backdrop_token: None,
+            backdrop_group: None,
+            content_clip: None,
+            glass: None,
+            frozen: None,
+        };
+        let child_draw = record::material(
+            &child_mat,
+            &record::tests::plain_local(),
+            ClipSpan::default(),
+            &Matrix3::IDENTITY,
+            size,
+        )
+        .expect("valid child blur")
+        .expect("visible child blur");
+        assert!(material::uses_staged_compute(&parent_draw.plan));
+        assert!(material::uses_chain_compute(&child_draw.plan));
+
+        let make_staged = |mid_shape: Option<record::Shape>| {
+            let mut staged = Staged::default();
+            staged.output_from_scene = Matrix3::IDENTITY;
+            let mut parent_glass = parent_draw.glass;
+            parent_glass.place_frost(&parent_draw.plan, (176, 384));
+            staged.glasses = vec![parent_glass, child_draw.glass];
+            staged.outputs = vec![parent_draw.output, child_draw.output];
+            staged.steps.push(Step::Material(MaterialStep {
+                record: 0,
+                plan: parent_draw.plan,
+                frost: None,
+                fresh: true,
+                below: 0,
+                made: 0,
+                window: None,
+                frozen: None,
+                shared_with_leader: None,
+                chain_from: None,
+                visible: Vec::new(),
+            }));
+            if let Some(sh) = mid_shape {
+                staged.shapes.push(sh);
+                staged.steps.push(Step::Shapes { first: 0, count: 1 });
+            }
+            staged.steps.push(Step::Material(MaterialStep {
+                record: 1,
+                plan: child_draw.plan,
+                frost: None,
+                fresh: true,
+                below: 0,
+                made: 0,
+                window: None,
+                frozen: None,
+                shared_with_leader: None,
+                chain_from: None,
+                visible: Vec::new(),
+            }));
+            staged
+        };
+
+        // Case 1: full-screen solid translucent backing folded into parent's
+        // flat_overlays (leaving narrow border strips outside flat_rect) still
+        // chains child directly from parent with zero extra_overlay.
+        let backing = record::Shape::rect([0.0, 0.0, 1080.0, 2400.0], [0.02, 0.03, 0.05, 0.4], false);
+        let mut staged = make_staged(Some(backing));
+        let mut scratch = SubmitScratch::default();
+        fold_glass_flat_overlays_with_scratch(&mut staged, size, &mut scratch);
+        plan_chained_frosts_with(&mut staged, size, false);
+        let child_step = staged
+            .steps
+            .iter()
+            .find_map(|s| match s {
+                Step::Material(m) if m.record == 1 => Some(m),
+                _ => None,
+            })
+            .expect("child step");
+        let chain = child_step.chain_from.expect("expected chained frost");
+        assert_eq!(chain.parent_step, 0);
+        assert_eq!(chain.extra_overlay, [0.0; 4]);
+
+        // Verify FrostChainPass maps child's region 1:1 onto parent's frost grid.
+        let mut parent_flat = staged.glasses[0].flat_pass();
+        parent_flat.overlay = staged.flat_overlays[0];
+        let pass = material::chain_compute_constants(
+            &staged.glasses[0],
+            &parent_flat,
+            chain.extra_overlay,
+            &child_draw.plan,
+        );
+        assert!((pass.pixel_step[0] - 1.0 / 176.0).abs() < 1e-6);
+        assert!((pass.pixel_step[1] - 1.0 / 384.0).abs() < 1e-6);
+        assert_eq!(pass.rx_ry_flags & 0xff, child_draw.plan.radius[0] as u32);
+        assert!((pass.overlay[3] - 0.4).abs() < 1e-5);
+        assert!((pass.mat_scale - 0.6).abs() < 1e-5);
+
+        // Case 2: a non-covering intermediate shape inside child's region blocks
+        // chaining cleanly.
+        let blocker = record::Shape::rect([200.0, 300.0, 500.0, 400.0], [1.0, 0.0, 0.0, 0.8], false);
+        let mut blocked = make_staged(Some(blocker));
+        fold_glass_flat_overlays_with_scratch(&mut blocked, size, &mut scratch);
+        plan_chained_frosts_with(&mut blocked, size, false);
+        let blocked_child = blocked
+            .steps
+            .iter()
+            .find_map(|s| match s {
+                Step::Material(m) if m.record == 1 => Some(m),
+                _ => None,
+            })
+            .expect("child step");
+        assert!(blocked_child.chain_from.is_none());
     }
 }
 
