@@ -4269,7 +4269,7 @@ mod gpu_timing {
             let parts: Vec<String> = (0..KINDS)
                 .map(|kind| {
                     format!(
-                        "{}={:.0}us/{:.1}",
+                        "{}={:.1}us/{:.3}",
                         NAMES[kind],
                         sums.parts[kind] / f,
                         sums.counts[kind] as f64 / f
