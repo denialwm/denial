@@ -7,6 +7,7 @@ class InputLayoutSnapshot {
     required this.epoch,
     required this.shellRegions,
     required this.windows,
+    this.sharedWidgetRegions = const <InputWidgetRegion>[],
     this.visibleSurfaceIds = const <int>[],
     this.softwareKeyboardRegions = const <Rect>[],
     this.edgeSwipeRegions = const <InputEdgeSwipeRegion>[],
@@ -19,6 +20,7 @@ class InputLayoutSnapshot {
   final int epoch;
   final List<Rect> shellRegions;
   final List<InputWindowRegion> windows;
+  final List<InputWidgetRegion> sharedWidgetRegions;
   final List<int> visibleSurfaceIds;
   final List<Rect> softwareKeyboardRegions;
 
@@ -43,6 +45,7 @@ class InputLayoutSnapshot {
             other.softwareKeyboardRegions.length ||
         edgeSwipeRegions.length != other.edgeSwipeRegions.length ||
         windows.length != other.windows.length ||
+        sharedWidgetRegions.length != other.sharedWidgetRegions.length ||
         visibleSurfaceIds.length != other.visibleSurfaceIds.length) {
       return false;
     }
@@ -68,6 +71,13 @@ class InputLayoutSnapshot {
     }
     for (var index = 0; index < windows.length; index += 1) {
       if (!windows[index].hasSameRoutingAs(other.windows[index])) {
+        return false;
+      }
+    }
+    for (var index = 0; index < sharedWidgetRegions.length; index += 1) {
+      if (!sharedWidgetRegions[index].hasSameRoutingAs(
+        other.sharedWidgetRegions[index],
+      )) {
         return false;
       }
     }
@@ -133,6 +143,49 @@ class InputWindowRegion {
         visible == other.visible &&
         hitTest == other.hitTest &&
         geometryLocked == other.geometryLocked &&
+        _sameWireRect(rect, other.rect) &&
+        _sameWireRect(sourceRect, other.sourceRect);
+  }
+}
+
+/// An embedded grid widget surface whose touches route to the widget while
+/// also being observed by Flutter's gesture arena (`INPUT_WINDOW_SHARED_TOUCH`).
+@immutable
+class InputWidgetRegion {
+  const InputWidgetRegion({
+    required this.widgetId,
+    required this.surfaceId,
+    required this.rect,
+    required this.sourceRect,
+    this.z = -10,
+    this.visible = true,
+    this.hitTest = true,
+  });
+
+  final int widgetId;
+  final int surfaceId;
+  final Rect rect;
+  final Rect sourceRect;
+  final int z;
+  final bool visible;
+  final bool hitTest;
+
+  InputWidgetRegion shift(Offset offset) => InputWidgetRegion(
+    widgetId: widgetId,
+    surfaceId: surfaceId,
+    rect: rect.shift(offset),
+    sourceRect: sourceRect,
+    z: z,
+    visible: visible,
+    hitTest: hitTest,
+  );
+
+  bool hasSameRoutingAs(InputWidgetRegion other) {
+    return widgetId == other.widgetId &&
+        surfaceId == other.surfaceId &&
+        z == other.z &&
+        visible == other.visible &&
+        hitTest == other.hitTest &&
         _sameWireRect(rect, other.rect) &&
         _sameWireRect(sourceRect, other.sourceRect);
   }

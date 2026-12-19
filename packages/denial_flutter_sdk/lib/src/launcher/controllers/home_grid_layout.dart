@@ -108,6 +108,17 @@ class HomeGridLayout {
           colSpan: slot.colSpan ?? clock.colSpan,
           rowSpan: slot.rowSpan ?? clock.rowSpan,
         );
+      } else if (slot.id.startsWith(HomeGridItem.widgetIdPrefix) &&
+          slot.instanceId != null &&
+          slot.providerId != null &&
+          slot.widgetKind != null) {
+        item = HomeGridItem.widget(
+          instanceId: slot.instanceId!,
+          providerId: slot.providerId!,
+          kind: slot.widgetKind!,
+          colSpan: slot.colSpan ?? 2,
+          rowSpan: slot.rowSpan ?? 1,
+        );
       } else if (slot.id.startsWith(HomeGridItem.folderIdPrefix)) {
         item = _folderOrSingleApp(slot.id, slot.name ?? '', [
           for (final id in {...?slot.children})
@@ -159,7 +170,7 @@ class HomeGridLayout {
       }
 
       final item = switch (current.type) {
-        HomeGridItemType.clock => current,
+        HomeGridItemType.clock || HomeGridItemType.widget => current,
         HomeGridItemType.app => appsById[current.id],
         HomeGridItemType.folder => _folderOrSingleApp(
           current.id,
@@ -269,6 +280,47 @@ class HomeGridLayout {
     final next = ensureListLength([...slots], cells.last + 1);
     next[index] = item;
     return next;
+  }
+
+  /// Places [item] on [preferredPage] when a free span exists there, otherwise
+  /// on the next free slot after [preferredPage].
+  static List<HomeGridItem?> placeWidgetOnPage(
+    List<HomeGridItem?> slots,
+    HomeGridItem item,
+    int preferredPage,
+    int pageSize,
+  ) {
+    final safePage = math.max(0, preferredPage);
+    final start = pageSize > 0 ? safePage * pageSize : 0;
+    return placeItemAfter(slots, start, item);
+  }
+
+  /// Removes every slot matching widget [instanceId]. Returns null if absent.
+  static List<HomeGridItem?>? removeWidget(
+    List<HomeGridItem?> slots,
+    String instanceId,
+  ) {
+    var removed = false;
+    final next = <HomeGridItem?>[
+      for (final slot in slots)
+        if (slot != null &&
+            slot.isWidget &&
+            slot.widgetInstanceId == instanceId) ...[
+          (() {
+            removed = true;
+            return null;
+          })(),
+        ] else
+          slot,
+    ];
+    return removed ? next : null;
+  }
+
+  /// Every placed widget on [slots], in slot order.
+  static Iterable<HomeGridItem> widgetsIn(List<HomeGridItem?> slots) sync* {
+    for (final item in slots) {
+      if (item != null && item.isWidget) yield item;
+    }
   }
 
   static List<HomeGridItem?> placeItemInFirstFreeSlot(

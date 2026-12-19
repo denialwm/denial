@@ -4,6 +4,7 @@ export 'src/input/input_layout.dart'
         InputEdge,
         InputEdgeSwipeRegion,
         InputLayoutSnapshot,
+        InputWidgetRegion,
         InputWindowRegion;
 export 'src/input/shell_interaction_registry.dart'
     show

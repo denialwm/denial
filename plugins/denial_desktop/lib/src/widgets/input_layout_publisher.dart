@@ -5,6 +5,8 @@ import 'package:flutter/foundation.dart' show ValueListenable;
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import 'package:denial_flutter_sdk/applications.dart'
+    show homeWidgetRegionsProvider;
 import 'package:denial_flutter_sdk/input.dart';
 
 import '../state/over_lock_window.dart';
@@ -71,6 +73,7 @@ class _InputLayoutPublisherState extends ConsumerState<InputLayoutPublisher> {
     );
     ref.watch(shellInteractionRegistryProvider);
     ref.watch(overLockWindowProvider);
+    ref.watch(homeWidgetRegionsProvider);
     ref.watch(mobilePresentationTopInsetProvider);
     // Beside a desk the phone's regions move into the scene.
     ref.watch(phoneDeskProvider);

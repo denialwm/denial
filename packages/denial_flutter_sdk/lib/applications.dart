@@ -22,6 +22,20 @@ export 'src/launcher/controllers/home_grid_controller.dart'
         homeLayoutRepositoryProvider,
         weatherProvider;
 export 'src/launcher/controllers/home_grid_layout.dart' show HomeGridLayout;
+export 'src/launcher/controllers/widgets_controller.dart'
+    show
+        HomeWidgetRegionsNotifier,
+        HomeWidgetRegionsSnapshot,
+        HomeWidgetsController,
+        WidgetCatalogNotifier,
+        WidgetCatalogState,
+        computeWidgetSpanMetrics,
+        denialWidgetsProvider,
+        generateWidgetInstanceId,
+        homeWidgetRegionsProvider,
+        homeWidgetsControllerProvider,
+        widgetCatalogProvider,
+        widgetCatalogRepositoryProvider;
 export 'src/launcher/launcher_providers.dart'
     show homeTitleProvider, runtimePathsProvider, screenPowerServiceProvider;
 export 'src/launcher/models/home_clock_info.dart'
@@ -39,6 +53,17 @@ export 'src/launcher/repositories/desktop_apps_repository.dart'
     show DesktopAppsRepository, DesktopAppsWatcher;
 export 'src/launcher/repositories/home_layout_repository.dart'
     show HomeLayoutRepository, HomeSavedLayouts;
+export 'src/launcher/repositories/widget_catalog_repository.dart'
+    show
+        WidgetCatalogRepository,
+        WidgetCatalogSnapshot,
+        isSafeWidgetPngFile,
+        isValidWidgetPreviewKey,
+        isValidWidgetProviderId,
+        widgetCatalogMaxManifestBytes,
+        widgetCatalogMaxPngBytes,
+        widgetCatalogMaxPngDimension,
+        widgetCatalogMaxProviderPolicyBytes;
 export 'src/launcher/runtime_paths.dart' show RuntimePaths;
 export 'src/launcher/services/app_launcher.dart' show AppLauncher;
 export 'src/launcher/services/desktop_exec_parser.dart' show DesktopExecParser;

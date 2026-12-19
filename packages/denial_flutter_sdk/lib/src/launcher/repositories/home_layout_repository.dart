@@ -80,7 +80,7 @@ class HomeLayoutRepository {
     try {
       final file = await _paths.layoutFile();
       final payload = jsonEncode({
-        'version': 5,
+        'version': 6,
         for (final MapEntry(:key, :value) in saved.layouts.entries)
           key.name: encode(value),
         if (saved.unassigned case final slots?) 'slots': encode(slots),
@@ -112,6 +112,9 @@ class HomeLayoutRepository {
       final rowSpan = item['rowSpan'];
       final name = item['name'];
       final apps = item['apps'];
+      final instanceId = item['instanceId'];
+      final providerId = item['providerId'];
+      final widgetKind = item['kind'];
       return HomeLayoutSlot(
         id: id,
         colSpan: colSpan is int ? colSpan : null,
@@ -119,6 +122,15 @@ class HomeLayoutRepository {
         name: name is String ? name : null,
         children: apps is List
             ? List<String>.unmodifiable(apps.whereType<String>())
+            : null,
+        instanceId: instanceId is String && instanceId.isNotEmpty
+            ? instanceId
+            : null,
+        providerId: providerId is String && providerId.isNotEmpty
+            ? providerId
+            : null,
+        widgetKind: widgetKind is String && widgetKind.isNotEmpty
+            ? widgetKind
             : null,
       );
     }
@@ -131,6 +143,18 @@ class HomeLayoutRepository {
       return null;
     }
 
+    if (slot.instanceId != null &&
+        slot.providerId != null &&
+        slot.widgetKind != null) {
+      return {
+        'id': slot.id,
+        'instanceId': slot.instanceId,
+        'providerId': slot.providerId,
+        'kind': slot.widgetKind,
+        if (slot.colSpan != null) 'colSpan': slot.colSpan,
+        if (slot.rowSpan != null) 'rowSpan': slot.rowSpan,
+      };
+    }
     if (slot.children case final apps?) {
       return {'id': slot.id, 'name': slot.name, 'apps': apps};
     }

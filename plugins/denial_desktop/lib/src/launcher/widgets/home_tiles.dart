@@ -8,6 +8,7 @@ import 'package:denial_flutter_sdk/applications.dart';
 import 'package:denial_flutter_sdk/settings.dart';
 
 import 'home_app_tile.dart';
+import 'home_widget_tile.dart';
 
 /// Any home item at its tile's size.
 class HomeGridItemCard extends ConsumerWidget {
@@ -17,18 +18,24 @@ class HomeGridItemCard extends ConsumerWidget {
     this.merging = false,
     this.iconHidden = false,
     this.allowMerge = true,
+    this.isThumbnail = false,
   });
 
   final HomeGridItem item;
   final bool merging;
   final bool iconHidden;
   final bool allowMerge;
+  final bool isThumbnail;
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     return switch (item.type) {
       HomeGridItemType.clock => HomeClockWidget(
         clock: ref.watch(homeClockProvider),
+      ),
+      HomeGridItemType.widget => HomeWidgetTile(
+        item: item,
+        isThumbnail: isThumbnail,
       ),
       HomeGridItemType.app || HomeGridItemType.folder => HomeAppTile(
         item: item,

@@ -10002,6 +10002,66 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'Storm'**
   String get weatherConditionStorm;
+
+  /// Home page editor: button that opens the home widget picker.
+  ///
+  /// In en, this message translates to:
+  /// **'Widgets'**
+  String get homeEditorWidgets;
+
+  /// Home page editor: description of the widgets picker action.
+  ///
+  /// In en, this message translates to:
+  /// **'Add widgets to your home pages'**
+  String get homeEditorWidgetsDetail;
+
+  /// Title of the home screen widget picker sheet.
+  ///
+  /// In en, this message translates to:
+  /// **'Widgets'**
+  String get homeWidgetPickerTitle;
+
+  /// Shown in the widget picker when no widget providers have installed widgets.
+  ///
+  /// In en, this message translates to:
+  /// **'No widgets available'**
+  String get homeWidgetPickerEmpty;
+
+  /// Accessible label for the refresh button in the widget picker.
+  ///
+  /// In en, this message translates to:
+  /// **'Refresh widgets'**
+  String get homeWidgetPickerRefresh;
+
+  /// Action button on the widget resize frame that removes the widget from home.
+  ///
+  /// In en, this message translates to:
+  /// **'Remove'**
+  String get homeWidgetRemove;
+
+  /// Action button on the widget resize frame that opens the widget's settings.
+  ///
+  /// In en, this message translates to:
+  /// **'Configure'**
+  String get homeWidgetConfigure;
+
+  /// Subtitle on a placed widget tile whose provider service is stopped.
+  ///
+  /// In en, this message translates to:
+  /// **'Tap to start'**
+  String get homeWidgetTapToStart;
+
+  /// Subtitle on a placed widget tile whose provider reports the widget unavailable.
+  ///
+  /// In en, this message translates to:
+  /// **'Widget unavailable'**
+  String get homeWidgetUnavailable;
+
+  /// Subtitle on a placed widget tile that requires initial setup.
+  ///
+  /// In en, this message translates to:
+  /// **'Tap to set up'**
+  String get homeWidgetNeedsSetup;
 }
 
 class _AppLocalizationsDelegate

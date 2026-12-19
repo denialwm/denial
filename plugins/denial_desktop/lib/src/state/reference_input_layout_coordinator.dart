@@ -1,5 +1,7 @@
 import 'package:flutter/widgets.dart';
 
+import 'package:denial_flutter_sdk/applications.dart'
+    show HomeWidgetRegionsSnapshot;
 import 'package:denial_flutter_sdk/input.dart';
 
 import 'package:denial_flutter_sdk/models.dart';
@@ -36,6 +38,8 @@ class ReferenceInputLayoutCoordinator {
     bool appsMoving = false,
     bool resizeApps = false,
     DenialWindow? overLockWindow,
+    HomeWidgetRegionsSnapshot homeWidgetRegions =
+        HomeWidgetRegionsSnapshot.empty,
     Offset sceneOrigin = Offset.zero,
     PhoneDeskInputComposer? composer,
   }) {
@@ -163,6 +167,14 @@ class ReferenceInputLayoutCoordinator {
         state.launchTransitionActive ||
         quickSettingsActive ||
         interactions.capturesFullScene;
+    final homeWidgetsInteractive =
+        inputWindow == null &&
+        !state.overviewVisible &&
+        !appsMoving &&
+        !state.launchTransitionActive &&
+        !quickSettingsActive &&
+        !interactions.capturesFullScene &&
+        homeWidgetRegions.interactiveRegions.isNotEmpty;
     final scrollStripVisible = state.keyboardScrollStripVisible;
     // Over a full-screen app the status strip lets touches through and
     // claims only a pull down from the top edge; the tucked gesture pills'
@@ -170,9 +182,15 @@ class ReferenceInputLayoutCoordinator {
     final statusEdge = state.statusBarHidden;
     final pillsEdge = state.gesturePillsTucked;
     final shellRegions = <Rect>[
-      if (shellOwnsCanvas)
+      if (shellOwnsCanvas && !homeWidgetsInteractive)
         canvas
-      else if (edgePanelActive) ...[
+      else if (homeWidgetsInteractive) ...[
+        if (!statusEdge) ReferenceShellMetrics.statusRect(viewSize),
+        if (!pillsEdge) ...[
+          ReferenceShellMetrics.gestureRect(viewSize),
+          ReferenceShellMetrics.edgePanelGestureRect(viewSize),
+        ],
+      ] else if (edgePanelActive) ...[
         if (!statusEdge) ReferenceShellMetrics.statusRect(viewSize),
         if (edgePanelRect.height > 0.0) edgePanelRect,
         if (edgePanelRect.top >
@@ -197,9 +215,9 @@ class ReferenceInputLayoutCoordinator {
     ];
 
     // Back swipes and full-screen pull-downs start over the app and are handed
-    // to the shell's strips once they move inward. Elsewhere the shell owns
-    // the whole canvas.
-    final edgeSwipeRegions = shellRegions.contains(canvas)
+    // to the shell's strips once they move inward. Elsewhere (including home
+    // with interactive widgets) the shell owns edge gestures directly.
+    final edgeSwipeRegions = shellOwnsCanvas
         ? const <InputEdgeSwipeRegion>[]
         : <InputEdgeSwipeRegion>[
             ..._backGestureRegions(viewSize, inputBottom),
@@ -230,6 +248,10 @@ class ReferenceInputLayoutCoordinator {
       viewSize: viewSize,
       shellRegions: shellRegions,
       windows: inputRegions,
+      sharedWidgetRegions: homeWidgetsInteractive
+          ? homeWidgetRegions.interactiveRegions
+          : const <InputWidgetRegion>[],
+      extraVisibleSurfaceIds: homeWidgetRegions.visibleSurfaceIds,
       softwareKeyboardRegions: softwareKeyboardRegions(
         scrollStripVisible: scrollStripVisible,
       ),
@@ -348,6 +370,8 @@ class ReferenceInputLayoutCoordinator {
     required Size viewSize,
     required List<Rect> shellRegions,
     required List<InputWindowRegion> windows,
+    List<InputWidgetRegion> sharedWidgetRegions = const <InputWidgetRegion>[],
+    List<int> extraVisibleSurfaceIds = const <int>[],
     List<Rect> softwareKeyboardRegions = const <Rect>[],
     List<InputEdgeSwipeRegion> edgeSwipeRegions =
         const <InputEdgeSwipeRegion>[],
@@ -358,7 +382,7 @@ class ReferenceInputLayoutCoordinator {
       return;
     }
 
-    final visibleSurfaceIds = <int>{};
+    final visibleSurfaceIds = <int>{...extraVisibleSurfaceIds};
     DenialWindow? previousWindow;
     for (final region in windows) {
       // Popup regions share their toplevel's complete surface tree. Traverse
@@ -372,6 +396,7 @@ class ReferenceInputLayoutCoordinator {
       epoch: _inputLayoutEpoch + 1,
       shellRegions: shellRegions,
       windows: windows,
+      sharedWidgetRegions: sharedWidgetRegions,
       softwareKeyboardRegions: softwareKeyboardRegions,
       edgeSwipeRegions: edgeSwipeRegions,
       visibleSurfaceIds: visibleSurfaceIds.toList(growable: false),

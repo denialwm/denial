@@ -37,6 +37,24 @@ export 'src/models/denial_window.dart'
         DenialWindowOpacityClass;
 export 'src/models/denial_pet.dart'
     show DenialPet, DenialPetHold, DenialWindowHold;
+export 'src/models/denial_widget.dart'
+    show
+        DenialWidget,
+        DenialWidgetAxis,
+        DenialWidgetCatalogChangedEvent,
+        DenialWidgetEvent,
+        DenialWidgetGestureRegion,
+        DenialWidgetInstanceSpec,
+        DenialWidgetLaunchSpec,
+        DenialWidgetPreviewFailedEvent,
+        DenialWidgetPreviewReadyEvent,
+        DenialWidgetSize,
+        DenialWidgetSourceConnectedEvent,
+        DenialWidgetSourceDisconnectedEvent,
+        DenialWidgetState,
+        DenialWidgetStatus,
+        WidgetCatalogEntry,
+        WidgetProviderDescriptor;
 export 'src/models/denial_window_event.dart'
     show
         DenialWindowActionEvent,

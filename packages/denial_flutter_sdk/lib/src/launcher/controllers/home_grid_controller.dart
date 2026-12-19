@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:isolate';
+import 'dart:math' as math;
 
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
@@ -92,6 +93,9 @@ class HomeGridState {
 
   /// Every application on the grid, folder contents included.
   Iterable<HomeGridItem> get apps => HomeGridLayout.appsIn(slots);
+
+  /// Every placed external widget on the grid.
+  Iterable<HomeGridItem> get widgets => HomeGridLayout.widgetsIn(slots);
 
   HomeGridState copyWith({
     List<HomeGridItem?>? slots,
@@ -393,13 +397,44 @@ class HomeGridController extends AsyncNotifier<HomeGridState> {
     _layouts[shown] = _layoutOf(current.slots);
     _pages[shown] = current.pages;
     final saved = _layouts[orientation];
-    final slots = saved == null
+    var slots = saved == null
         ? HomeGridLayout.reflowSlots(current.slots, pageSize)
         : HomeGridLayout.initialSlotsForApps(
             [for (final item in current.apps) ?item.app],
             ref.read(localFlutterApplicationRegistryProvider).applications,
             saved,
           );
+    if (saved != null) {
+      // Keep the same placed widget instanceIds across portrait and landscape:
+      // add any widget placed in the previous orientation that is not yet in
+      // this orientation, and drop any widget that was removed.
+      final activeWidgets = {
+        for (final widget in current.widgets) ?widget.widgetInstanceId: widget,
+      };
+      final existingIds = <String>{};
+      slots = <HomeGridItem?>[
+        for (final item in slots)
+          if (item != null && item.isWidget)
+            if (activeWidgets.containsKey(item.widgetInstanceId)) ...[
+              (() {
+                existingIds.add(item.widgetInstanceId!);
+                return item;
+              })(),
+            ] else
+              null
+          else
+            item,
+      ];
+      final maxRows = math.max(1, pageSize ~/ HomeGridLayout.columns);
+      for (final entry in activeWidgets.entries) {
+        if (existingIds.contains(entry.key)) continue;
+        final clamped = entry.value.resize(
+          colSpan: math.min(entry.value.colSpan, HomeGridLayout.columns),
+          rowSpan: math.min(entry.value.rowSpan, maxRows),
+        );
+        slots = HomeGridLayout.placeItemInFirstFreeSlot(slots, clamped);
+      }
+    }
     state = AsyncData(
       current.copyWith(slots: slots, pages: _pages[orientation] ?? 0),
     );
@@ -587,6 +622,120 @@ class HomeGridController extends AsyncNotifier<HomeGridState> {
 
   void renameFolder(int folderIndex, String name) {
     _update((slots) => HomeGridLayout.renameFolder(slots, folderIndex, name));
+  }
+
+  /// Places a new grid widget [item] on [preferredPage] (or the next free
+  /// cells) and persists it.
+  void addWidget(HomeGridItem item, {required int pageSize, int? page}) {
+    assert(item.isWidget);
+    final current = state.asData?.value;
+    if (current == null) return;
+    final targetPage = page ?? current.page;
+    final slots = HomeGridLayout.placeWidgetOnPage(
+      current.slots,
+      item,
+      targetPage,
+      pageSize,
+    );
+    state = AsyncData(current.copyWith(slots: slots));
+    _save(slots);
+  }
+
+  /// Removes widget [instanceId] from every orientation's saved layout.
+  bool removeWidget(String instanceId) {
+    final current = state.asData?.value;
+    if (current == null) return false;
+    var removedOther = false;
+    for (final orientation in HomeOrientation.values) {
+      final saved = _layouts[orientation];
+      if (saved == null) continue;
+      final next = <HomeLayoutSlot?>[
+        for (final slot in saved)
+          if (slot != null && slot.instanceId == instanceId) ...[
+            (() {
+              removedOther = true;
+              return null;
+            })(),
+          ] else
+            slot,
+      ];
+      _layouts[orientation] = next;
+    }
+    final nextSlots = HomeGridLayout.removeWidget(current.slots, instanceId);
+    if (nextSlots == null && !removedOther) return false;
+    final updated = nextSlots ?? current.slots;
+    if (nextSlots != null) {
+      state = AsyncData(current.copyWith(slots: updated));
+    }
+    _save(updated);
+    return true;
+  }
+
+  /// Updates the dynamic span constraints of placed widget items once
+  /// catalog metadata and cell geometry are known.
+  void updateWidgetSpanBounds(
+    Map<
+      String,
+      ({int minColSpan, int maxColSpan, int minRowSpan, int maxRowSpan})
+    >
+    boundsByInstanceId,
+  ) {
+    final current = state.asData?.value;
+    if (current == null || boundsByInstanceId.isEmpty) return;
+    var changed = false;
+    final next = List<HomeGridItem?>.of(current.slots, growable: false);
+    for (var i = 0; i < next.length; i++) {
+      final item = next[i];
+      if (item == null || !item.isWidget) continue;
+      final bounds = boundsByInstanceId[item.widgetInstanceId];
+      if (bounds == null) continue;
+      if (item.minColSpan == bounds.minColSpan &&
+          item.maxColSpan == bounds.maxColSpan &&
+          item.minRowSpan == bounds.minRowSpan &&
+          item.maxRowSpan == bounds.maxRowSpan) {
+        continue;
+      }
+      changed = true;
+      next[i] = item.withWidgetSpanBounds(
+        minColSpan: bounds.minColSpan,
+        maxColSpan: bounds.maxColSpan,
+        minRowSpan: bounds.minRowSpan,
+        maxRowSpan: bounds.maxRowSpan,
+      );
+    }
+    if (!changed) return;
+    state = AsyncData(current.copyWith(slots: next));
+  }
+
+  /// Returns every orientation's saved `(colSpan, rowSpan)` for each placed
+  /// widget `instanceId` so the compositor can forward all known orientation
+  /// sizes in `denial_widget_v1.sizes`.
+  Map<String, Map<HomeOrientation, ({int colSpan, int rowSpan})>>
+  widgetSpansByOrientation() {
+    final current = state.asData?.value;
+    final result =
+        <String, Map<HomeOrientation, ({int colSpan, int rowSpan})>>{};
+    for (final MapEntry(:key, :value) in _layouts.entries) {
+      for (final slot in value) {
+        if (slot == null || slot.instanceId == null) continue;
+        result.putIfAbsent(slot.instanceId!, () => {})[key] = (
+          colSpan: slot.colSpan ?? 2,
+          rowSpan: slot.rowSpan ?? 1,
+        );
+      }
+    }
+    final activeOrientation = _orientation;
+    if (current != null && activeOrientation != null) {
+      for (final widget in current.widgets) {
+        final id = widget.widgetInstanceId;
+        if (id == null) continue;
+        result.putIfAbsent(id, () => {})[activeOrientation] = (
+          colSpan: widget.colSpan,
+          rowSpan: widget.rowSpan,
+        );
+      }
+    }
+    return result;
   }
 
   /// Applies one layout operation and saves its result; a null result is a

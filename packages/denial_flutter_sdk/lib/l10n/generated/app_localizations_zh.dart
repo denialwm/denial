@@ -5331,4 +5331,34 @@ class AppLocalizationsZh extends AppLocalizations {
 
   @override
   String get weatherConditionStorm => '雷暴';
+
+  @override
+  String get homeEditorWidgets => '小组件';
+
+  @override
+  String get homeEditorWidgetsDetail => '向主屏幕添加小组件';
+
+  @override
+  String get homeWidgetPickerTitle => '小组件';
+
+  @override
+  String get homeWidgetPickerEmpty => '暂无可用小组件';
+
+  @override
+  String get homeWidgetPickerRefresh => '刷新小组件';
+
+  @override
+  String get homeWidgetRemove => '移除';
+
+  @override
+  String get homeWidgetConfigure => '配置';
+
+  @override
+  String get homeWidgetTapToStart => '点按以启动';
+
+  @override
+  String get homeWidgetUnavailable => '小组件不可用';
+
+  @override
+  String get homeWidgetNeedsSetup => '点按以设置';
 }

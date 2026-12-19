@@ -1677,5 +1677,15 @@
   "weatherConditionDrizzle": "毛毛雨",
   "weatherConditionRain": "雨",
   "weatherConditionSnow": "雪",
-  "weatherConditionStorm": "雷暴"
+  "weatherConditionStorm": "雷暴",
+  "homeEditorWidgets": "小组件",
+  "homeEditorWidgetsDetail": "向主屏幕添加小组件",
+  "homeWidgetPickerTitle": "小组件",
+  "homeWidgetPickerEmpty": "暂无可用小组件",
+  "homeWidgetPickerRefresh": "刷新小组件",
+  "homeWidgetRemove": "移除",
+  "homeWidgetConfigure": "配置",
+  "homeWidgetTapToStart": "点按以启动",
+  "homeWidgetUnavailable": "小组件不可用",
+  "homeWidgetNeedsSetup": "点按以设置"
 }

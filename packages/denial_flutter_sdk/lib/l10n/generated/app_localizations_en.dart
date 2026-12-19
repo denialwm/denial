@@ -5600,4 +5600,34 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get weatherConditionStorm => 'Storm';
+
+  @override
+  String get homeEditorWidgets => 'Widgets';
+
+  @override
+  String get homeEditorWidgetsDetail => 'Add widgets to your home pages';
+
+  @override
+  String get homeWidgetPickerTitle => 'Widgets';
+
+  @override
+  String get homeWidgetPickerEmpty => 'No widgets available';
+
+  @override
+  String get homeWidgetPickerRefresh => 'Refresh widgets';
+
+  @override
+  String get homeWidgetRemove => 'Remove';
+
+  @override
+  String get homeWidgetConfigure => 'Configure';
+
+  @override
+  String get homeWidgetTapToStart => 'Tap to start';
+
+  @override
+  String get homeWidgetUnavailable => 'Widget unavailable';
+
+  @override
+  String get homeWidgetNeedsSetup => 'Tap to set up';
 }

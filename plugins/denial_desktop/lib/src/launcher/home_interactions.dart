@@ -37,6 +37,12 @@ abstract interface class HomeInteractions {
     Offset pointer, {
     bool inFolder = false,
   });
+
+  /// Explicitly removes a grid widget from home.
+  void removeWidget(HomeGridItem item);
+
+  /// Requests reconfiguration of a grid widget.
+  void reconfigureWidget(HomeGridItem item);
 }
 
 /// Provides [HomeInteractions] to the tiles below.
@@ -75,6 +81,9 @@ abstract interface class HomeGridHost {
 
   /// The name a new folder of [apps] starts with.
   String folderNameFor(List<HomeGridItem> apps);
+
+  /// Called once when a widget resize handle is released.
+  void onWidgetResizeCommitted(HomeGridItem item);
 
   HomeFolderController get folders;
 }
