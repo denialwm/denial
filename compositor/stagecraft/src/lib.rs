@@ -9370,23 +9370,21 @@ fn fold_glass_flat_overlays_from_with_scratch(
     staged.steps = std::mem::replace(new_steps, old_steps);
 }
 
-/// Identifies fresh stacked materials whose entire blur input is covered by an
-/// earlier opaque-flat material (plus optional folded/uniform solid overlays)
-/// and marks `chain_from` so `frost_chain.comp` computes them directly from
-/// the parent's finished frost tile without splitting the main render pass or
-/// re-downsampling the full-resolution target.
+/// [`plan_direct_source_frosts_from`] without a hardware underlay.
+#[cfg(test)]
+fn plan_direct_source_frosts(staged: &mut Staged, size: (u32, u32)) {
+    plan_direct_source_frosts_with(staged, size, None, true);
+}
+
 /// Identifies fresh compute frosts whose entire read region sits directly over
 /// a single opaque upright client window (or opaque texture/slice draw) with
 /// no intervening draws, shapes, or materials overlapping `plan.region`.
 ///
 /// Marks `m.direct_source = Some(...)` so `frost_downsample.comp` /
 /// `frost_fused.comp` sample the client/source image directly without drawing
-/// it to the render target or backdrop buffer first.
-#[cfg(test)]
-fn plan_direct_source_frosts(staged: &mut Staged, size: (u32, u32)) {
-    plan_direct_source_frosts_with(staged, size, None, true);
-}
-
+/// it to the render target or backdrop buffer first. With a hardware
+/// `underlay` (`(split_step, image)`), a frost at or above `split_step` that
+/// finds nothing in between samples the baked underlay image instead.
 fn plan_direct_source_frosts_from(
     staged: &mut Staged,
     size: (u32, u32),
@@ -9541,11 +9539,18 @@ fn plan_direct_source_frosts_with(
     }
 }
 
+/// [`plan_chained_frosts_from`] over every step.
 #[cfg(test)]
 fn plan_chained_frosts(staged: &mut Staged, size: (u32, u32)) {
     plan_chained_frosts_with(staged, size, 0, true);
 }
 
+/// Identifies fresh stacked materials whose entire blur input is covered by an
+/// earlier opaque-flat material (plus optional folded/uniform solid overlays)
+/// and marks `chain_from` so `frost_chain.comp` computes them directly from
+/// the parent's finished frost tile without splitting the main render pass or
+/// re-downsampling the full-resolution target. Steps below `min_step` (a
+/// hardware underlay prefix) are neither chained nor used as parents.
 fn plan_chained_frosts_from(staged: &mut Staged, size: (u32, u32), min_step: usize) {
     plan_chained_frosts_with(staged, size, min_step, true);
 }
