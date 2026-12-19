@@ -332,6 +332,16 @@ class _WidgetPickerCard extends ConsumerStatefulWidget {
   ConsumerState<_WidgetPickerCard> createState() => _WidgetPickerCardState();
 }
 
+Future<String?> _lookupExistingPreviewPath(
+  WidgetCatalogRepository repo,
+  WidgetCatalogEntry entry,
+  int width,
+  int height,
+) => Isolate.run(
+  () => repo.existingPreviewPathFor(entry, width, height),
+  debugName: 'denial-widget-preview-lookup',
+);
+
 class _WidgetPickerCardState extends ConsumerState<_WidgetPickerCard> {
   static const int _previewWidth = 220;
   static const int _previewHeight = 128;
@@ -366,9 +376,11 @@ class _WidgetPickerCardState extends ConsumerState<_WidgetPickerCard> {
     final repo = ref.read(widgetCatalogRepositoryProvider);
     final dpr = MediaQuery.devicePixelRatioOf(context);
     final scale120 = math.max(120, (dpr * 120).round());
-    final existing = await Isolate.run(
-      () => repo.existingPreviewPathFor(entry, _previewWidth, _previewHeight),
-      debugName: 'denial-widget-preview-lookup',
+    final existing = await _lookupExistingPreviewPath(
+      repo,
+      entry,
+      _previewWidth,
+      _previewHeight,
     );
     if (!mounted || _lookupGeneration != generation) return;
     if (existing != _previewPath) {

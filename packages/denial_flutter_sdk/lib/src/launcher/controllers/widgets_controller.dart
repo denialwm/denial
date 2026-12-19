@@ -681,9 +681,11 @@ class HomeWidgetsController {
     if (_requestedPreviews.contains(dedupeKey)) return;
     if (!alreadyVerifiedMissing) {
       final repo = _ref.read(widgetCatalogRepositoryProvider);
-      final cached = await Isolate.run(
-        () => repo.existingPreviewPathFor(entry, width, height),
-        debugName: 'denial-widget-preview-stat',
+      final cached = await _lookupExistingPreviewPath(
+        repo,
+        entry,
+        width,
+        height,
       );
       if (cached != null) return;
     }
@@ -753,3 +755,13 @@ class HomeWidgetsController {
     return List<DenialWidgetSize>.unmodifiable(result);
   }
 }
+
+Future<String?> _lookupExistingPreviewPath(
+  WidgetCatalogRepository repo,
+  WidgetCatalogEntry entry,
+  int width,
+  int height,
+) => Isolate.run(
+  () => repo.existingPreviewPathFor(entry, width, height),
+  debugName: 'denial-widget-preview-stat',
+);

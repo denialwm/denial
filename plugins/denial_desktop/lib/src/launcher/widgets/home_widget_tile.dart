@@ -37,6 +37,11 @@ class HomeWidgetTile extends ConsumerStatefulWidget {
   ConsumerState<HomeWidgetTile> createState() => _HomeWidgetTileState();
 }
 
+Future<bool> _validateWidgetSnapshotPath(String path) => Isolate.run(
+  () => isSafeWidgetPngFile(path),
+  debugName: 'denial-widget-snapshot-stat',
+);
+
 class _HomeWidgetTileState extends ConsumerState<HomeWidgetTile> {
   Color? _sampledInk;
   bool? _reportedOnLight;
@@ -82,10 +87,7 @@ class _HomeWidgetTileState extends ConsumerState<HomeWidgetTile> {
   }
 
   Future<void> _validateSnapshotOffMain(String path, int generation) async {
-    final ok = await Isolate.run(
-      () => isSafeWidgetPngFile(path),
-      debugName: 'denial-widget-snapshot-stat',
-    );
+    final ok = await _validateWidgetSnapshotPath(path);
     if (!mounted ||
         _validatingSnapshotPath != path ||
         _validatingSnapshotGen != generation) {

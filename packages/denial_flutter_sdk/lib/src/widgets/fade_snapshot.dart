@@ -19,16 +19,27 @@ import 'package:flutter/widgets.dart';
 /// available, it falls back to a live opacity layer rather than blocking the
 /// frame on synchronous snapshotting.
 class FadeSnapshot extends StatelessWidget {
-  const FadeSnapshot({super.key, required this.opacity, required this.child});
+  const FadeSnapshot({
+    super.key,
+    required this.opacity,
+    required this.child,
+    this.snapshotEnabled = true,
+  });
 
   final Animation<double> opacity;
   final Widget child;
+
+  /// When false, skips offscreen `toImage()` pre-captures and always fades via
+  /// live compositing (required when the subtree contains external composer
+  /// textures that cannot paint outside a compositor frame).
+  final bool snapshotEnabled;
 
   @override
   Widget build(BuildContext context) {
     return _FadeSnapshotHost(
       opacity: opacity,
       devicePixelRatio: MediaQuery.maybeDevicePixelRatioOf(context) ?? 1.0,
+      snapshotEnabled: snapshotEnabled,
       child: _ObservedRepaintBoundary(child: child),
     );
   }
@@ -38,15 +49,17 @@ class _FadeSnapshotHost extends SingleChildRenderObjectWidget {
   const _FadeSnapshotHost({
     required this.opacity,
     required this.devicePixelRatio,
+    required this.snapshotEnabled,
     required super.child,
   });
 
   final Animation<double> opacity;
   final double devicePixelRatio;
+  final bool snapshotEnabled;
 
   @override
   RenderObject createRenderObject(BuildContext context) =>
-      _RenderFadeSnapshot(opacity, devicePixelRatio);
+      _RenderFadeSnapshot(opacity, devicePixelRatio, snapshotEnabled);
 
   @override
   void updateRenderObject(
@@ -55,12 +68,17 @@ class _FadeSnapshotHost extends SingleChildRenderObjectWidget {
   ) {
     renderObject
       ..opacity = opacity
-      ..devicePixelRatio = devicePixelRatio;
+      ..devicePixelRatio = devicePixelRatio
+      ..snapshotEnabled = snapshotEnabled;
   }
 }
 
 class _RenderFadeSnapshot extends RenderProxyBox {
-  _RenderFadeSnapshot(this._opacity, this._devicePixelRatio);
+  _RenderFadeSnapshot(
+    this._opacity,
+    this._devicePixelRatio,
+    this._snapshotEnabled,
+  );
 
   static const Duration _settleDelay = Duration(milliseconds: 120);
 
@@ -71,6 +89,7 @@ class _RenderFadeSnapshot extends RenderProxyBox {
 
   Animation<double> _opacity;
   double _devicePixelRatio;
+  bool _snapshotEnabled;
   Timer? _timer;
   ui.Image? _snapshot;
   Size? _snapshotSize;
@@ -99,7 +118,22 @@ class _RenderFadeSnapshot extends RenderProxyBox {
     _generation++;
     _setSnapshot(null);
     markNeedsPaint();
-    if (attached && _opacity.value >= 1.0) _scheduleCapture();
+    if (_snapshotEnabled && attached && _opacity.value >= 1.0) {
+      _scheduleCapture();
+    }
+  }
+
+  set snapshotEnabled(bool value) {
+    if (value == _snapshotEnabled) return;
+    _snapshotEnabled = value;
+    _generation++;
+    if (!value) {
+      _cancelTimer();
+      _setSnapshot(null);
+      markNeedsPaint();
+    } else if (attached && _opacity.value >= 1.0) {
+      _scheduleCapture();
+    }
   }
 
   @override
@@ -174,13 +208,17 @@ class _RenderFadeSnapshot extends RenderProxyBox {
   }
 
   void _scheduleCapture() {
-    if (!attached) return;
+    if (!attached || !_snapshotEnabled) return;
     _cancelTimer();
     _timer = Timer(_settleDelay, _capture);
   }
 
   void _maybeScheduleUrgentCapture() {
-    if (!attached || _snapshot != null || _capturing || _urgentScheduled) {
+    if (!attached ||
+        !_snapshotEnabled ||
+        _snapshot != null ||
+        _capturing ||
+        _urgentScheduled) {
       return;
     }
     _urgentScheduled = true;
@@ -195,7 +233,7 @@ class _RenderFadeSnapshot extends RenderProxyBox {
   }
 
   _RenderObservedRepaintBoundary? _readyBoundary(bool urgent) {
-    if (!attached) return null;
+    if (!attached || !_snapshotEnabled) return null;
     if (!urgent) {
       if (_opacity.value < 1.0) return null;
       // Wait until all shell animations have settled so idle pre-capture never

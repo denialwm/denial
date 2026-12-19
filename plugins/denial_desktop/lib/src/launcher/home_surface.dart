@@ -1246,7 +1246,15 @@ class _HomeSurfaceState extends ConsumerState<HomeSurface>
                 if (opacity == null)
                   content
                 else
-                  FadeSnapshot(opacity: opacity, child: content),
+                  FadeSnapshot(
+                    opacity: opacity,
+                    snapshotEnabled:
+                        !(contents.slots?.any(
+                              (item) => item != null && item.isWidget,
+                            ) ??
+                            false),
+                    child: content,
+                  ),
                 if (contents.drawer &&
                     contents.slots != null &&
                     _geometry != null)
