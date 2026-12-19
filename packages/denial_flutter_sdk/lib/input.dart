@@ -24,3 +24,4 @@ export 'src/input/shell_outside_press.dart'
         ShellClientPointerPresses,
         ShellOutsidePressScope,
         shellClientPointerPressesProvider;
+export 'src/input/shell_text_field_keyboard.dart' show ShellTextFieldKeyboard;

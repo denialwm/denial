@@ -1,5 +1,6 @@
 import 'dart:math' as math;
 
+import 'package:flutter/services.dart' show LogicalKeyboardKey;
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
@@ -143,6 +144,13 @@ class _HomeFolderPanelState extends ConsumerState<HomeFolderPanel>
     if (mounted) setState(() {});
   }
 
+  /// Escape leaves the name as it was.
+  void _cancelEditing() {
+    if (!_editing) return;
+    setState(() => _editing = false);
+    _nameFocus.unfocus();
+  }
+
   void _startEditing(String name) {
     _name
       ..text = name
@@ -277,7 +285,11 @@ class _HomeFolderPanelState extends ConsumerState<HomeFolderPanel>
                   opacity: _content,
                   child: Center(
                     child: _editing
-                        ? _NameField(controller: _name, focusNode: _nameFocus)
+                        ? _NameField(
+                            controller: _name,
+                            focusNode: _nameFocus,
+                            onCancel: _cancelEditing,
+                          )
                         : GestureDetector(
                             onTap: () => _startEditing(name),
                             child: Text(
@@ -318,10 +330,15 @@ class _HomeFolderPanelState extends ConsumerState<HomeFolderPanel>
 }
 
 class _NameField extends StatelessWidget {
-  const _NameField({required this.controller, required this.focusNode});
+  const _NameField({
+    required this.controller,
+    required this.focusNode,
+    required this.onCancel,
+  });
 
   final TextEditingController controller;
   final FocusNode focusNode;
+  final VoidCallback onCancel;
 
   static const TextStyle style = TextStyle(
     color: ShellMediaColors.lightForeground,
@@ -338,18 +355,23 @@ class _NameField extends StatelessWidget {
       type: MaterialType.transparency,
       child: Semantics(
         hint: context.l10n.homeFolderRename,
-        child: TextField(
-          controller: controller,
-          focusNode: focusNode,
-          textAlign: TextAlign.center,
-          maxLength: 40,
-          maxLines: 1,
-          style: style,
-          cursorColor: ShellMediaColors.lightForeground,
-          textInputAction: TextInputAction.done,
-          decoration: const InputDecoration.collapsed(hintText: null)
-              .copyWith(counterText: ''),
-          onSubmitted: (_) => focusNode.unfocus(),
+        child: CallbackShortcuts(
+          bindings: <ShortcutActivator, VoidCallback>{
+            const SingleActivator(LogicalKeyboardKey.escape): onCancel,
+          },
+          child: TextField(
+            controller: controller,
+            focusNode: focusNode,
+            textAlign: TextAlign.center,
+            maxLength: 40,
+            maxLines: 1,
+            style: style,
+            cursorColor: ShellMediaColors.lightForeground,
+            textInputAction: TextInputAction.done,
+            decoration: const InputDecoration.collapsed(hintText: null)
+                .copyWith(counterText: ''),
+            onSubmitted: (_) => focusNode.unfocus(),
+          ),
         ),
       ),
     );

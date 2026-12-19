@@ -178,7 +178,7 @@ class DenialShell extends ConsumerWidget {
           startupEnvironmentProvider,
         )['DENIAL_CURSOR_BENCHMARK_SOCKET'],
         size: appearance.cursorSize,
-        child: ShellOverlayHost(child: scene),
+        child: ShellTextFieldKeyboard(child: ShellOverlayHost(child: scene)),
       ),
     );
 
