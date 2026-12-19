@@ -202,6 +202,45 @@ void main() {
         'app:c',
       ]);
     });
+
+    test('apps taken off home stay off it, new apps still arrive', () {
+      final slots = HomeGridLayout.initialSlotsForApps(
+        [_app('a'), _app('b'), _app('c')],
+        const [],
+        const [
+          HomeLayoutSlot(id: 'widget:clock', colSpan: 2, rowSpan: 1),
+          null,
+          HomeLayoutSlot(id: 'app:b'),
+        ],
+        offHome: {'app:b'},
+      );
+      expect(_ids(slots), ['widget:clock', null, null, 'app:a', 'app:c']);
+      final refreshed = HomeGridLayout.refreshSlotsForApps(
+        slots,
+        [_app('a'), _app('b'), _app('c'), _app('d')],
+        const [],
+        offHome: {'app:b'},
+      );
+      expect(_ids(refreshed), [
+        'widget:clock',
+        null,
+        null,
+        'app:a',
+        'app:c',
+        'app:d',
+      ]);
+    });
+
+    test('off-home ids name only installed apps, in their order', () {
+      expect(
+        HomeGridLayout.appItems(
+          ['app:c', 'app:gone', 'app:a'],
+          [_app('a'), _app('b'), _app('c')],
+          const [],
+        ).map((item) => item.id),
+        ['app:c', 'app:a'],
+      );
+    });
   });
 
   group('orientations', () {

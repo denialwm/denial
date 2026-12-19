@@ -9907,6 +9907,24 @@ abstract class AppLocalizations {
   /// **'All apps'**
   String get homeDrawerSemantics;
 
+  /// Row of the menu a hold on a home app opens: opens Settings on that app, where it can be uninstalled.
+  ///
+  /// In en, this message translates to:
+  /// **'App info'**
+  String get homeAppMenuAppInfo;
+
+  /// Row of the menu a hold on a home app opens, while the app drawer is on: takes the app off home; the drawer keeps it.
+  ///
+  /// In en, this message translates to:
+  /// **'Remove from home'**
+  String get homeAppMenuRemoveFromHome;
+
+  /// Row of the menu a hold on an app inside a home folder opens: moves the app out of the folder onto the page.
+  ///
+  /// In en, this message translates to:
+  /// **'Remove from folder'**
+  String get homeAppMenuRemoveFromFolder;
+
   /// Power action that starts Denial again in the same session, closing open apps.
   ///
   /// In en, this message translates to:

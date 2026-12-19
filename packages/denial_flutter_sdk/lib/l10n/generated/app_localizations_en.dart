@@ -5550,6 +5550,15 @@ class AppLocalizationsEn extends AppLocalizations {
   String get homeDrawerSemantics => 'All apps';
 
   @override
+  String get homeAppMenuAppInfo => 'App info';
+
+  @override
+  String get homeAppMenuRemoveFromHome => 'Remove from home';
+
+  @override
+  String get homeAppMenuRemoveFromFolder => 'Remove from folder';
+
+  @override
   String get powerActionRestartDenial => 'Restart Denial';
 
   @override

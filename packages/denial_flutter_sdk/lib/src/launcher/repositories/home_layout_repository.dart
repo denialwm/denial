@@ -17,6 +17,7 @@ class HomeSavedLayouts {
     this.unassigned,
     this.pages = const {},
     this.drawer = false,
+    this.offHome = const [],
     this.sharedBottomRow = false,
     this.loadStatus = HomeLayoutLoadStatus.loaded,
   });
@@ -29,6 +30,10 @@ class HomeSavedLayouts {
 
   /// A swipe up on home opens every app in a drawer.
   final bool drawer;
+
+  /// The apps taken off home, by item id, in the order they left. Only the
+  /// drawer shows them; without the drawer every app is on home.
+  final List<String> offHome;
 
   /// The bottom row of the first page shows on every page; the other pages
   /// leave their bottom row free.
@@ -83,6 +88,13 @@ class HomeLayoutRepository {
                 orientation: count,
         },
         drawer: decoded['drawer'] == true,
+        offHome: switch (decoded['offHome']) {
+          final List ids => [
+            for (final id in ids)
+              if (id is String && id.isNotEmpty) id,
+          ],
+          _ => const [],
+        },
         sharedBottomRow: decoded['sharedBottomRow'] == true,
         loadStatus: HomeLayoutLoadStatus.loaded,
       );
@@ -120,6 +132,7 @@ class HomeLayoutRepository {
               key.name: value,
           },
         'drawer': saved.drawer,
+        if (saved.offHome.isNotEmpty) 'offHome': saved.offHome,
         'sharedBottomRow': saved.sharedBottomRow,
       });
       await file.writeAsString('$payload\n', flush: true);

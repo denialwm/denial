@@ -16,6 +16,7 @@ import 'package:denial_flutter_sdk/rendering.dart';
 import 'package:denial_flutter_sdk/system_services.dart'
     show hapticsServiceProvider;
 
+import '../desktop/settings_application.dart';
 import '../state/phone_desk.dart';
 import '../state/reference_shell_controller.dart';
 import '../state/reference_shell_metrics.dart';
@@ -558,6 +559,40 @@ class _HomeSurfaceState extends ConsumerState<HomeSurface>
     _drawer.value = 0;
   }
 
+  /// A hold on an app in the drawer: the drawer goes, and the finger
+  /// carries the app onto home. One already there moves from its place.
+  void _holdFromDrawer(HomeGridItem app, Rect tileRect, Offset global) {
+    final grid = this.grid;
+    if (drag.active || grid == null) return;
+    var source = -1;
+    var inFolder = false;
+    for (var index = 0; index < grid.slots.length; index += 1) {
+      final slot = grid.slots[index];
+      if (slot == null) continue;
+      if (slot.id == app.id) {
+        source = index;
+        break;
+      }
+      if (slot.isFolder && slot.folderApps.any((each) => each.id == app.id)) {
+        source = index;
+        inFolder = true;
+        break;
+      }
+    }
+    ref.read(hapticsServiceProvider).tick();
+    _drawerDragging = false;
+    _drawer.stop();
+    _drawer.value = 0;
+    drag.start(
+      item: app,
+      source: source,
+      inFolder: inFolder,
+      tileRect: tileRect,
+      global: global,
+      fromDrawer: true,
+    );
+  }
+
   @override
   void openFolder(HomeGridItem folder, Rect iconRect) {
     if (_swallowTap || drag.active) return;
@@ -578,6 +613,49 @@ class _HomeSurfaceState extends ConsumerState<HomeSurface>
     if (!drag.held) return;
     _menuDismissedBy = pointer;
     drag.end(cancelled: true);
+  }
+
+  @override
+  bool get drawerEnabled => grid?.drawer ?? false;
+
+  /// The held tile under its menu, when it is [app].
+  HomeDrag? _heldUnderMenu(HomeGridItem app) {
+    final current = drag.drag.value;
+    return drag.held && current?.item.id == app.id ? current : null;
+  }
+
+  @override
+  void openAppInfo(HomeGridItem app) {
+    final desktop = app.app;
+    if (_heldUnderMenu(app) == null || desktop == null) return;
+    drag.end(cancelled: true);
+    launchDenialSettings(ref, page: 'app:${desktop.id}');
+  }
+
+  @override
+  void removeFromHome(HomeGridItem app) {
+    final current = _heldUnderMenu(app);
+    if (current == null || current.inFolder) return;
+    drag.abandon();
+    gridController.removeFromHome(app.id);
+  }
+
+  @override
+  void removeFromFolder(HomeGridItem app) {
+    final current = _heldUnderMenu(app);
+    final grid = this.grid;
+    final geometry = _geometry;
+    if (current == null || !current.inFolder || grid == null) return;
+    if (geometry == null) return;
+    // Over its open folder, the app goes back to its place there first.
+    drag.abandon();
+    folders.close();
+    gridController.moveOutOfFolder(
+      current.source,
+      app.id,
+      grid.page * geometry.pageSize,
+      geometry.pageSize,
+    );
   }
 
   @override
@@ -610,8 +688,12 @@ class _HomeSurfaceState extends ConsumerState<HomeSurface>
       inFolder: inFolder,
       tileRect: tileRect,
       global: pointer,
-      // An app with shortcuts of its own shows them first.
-      held: HomeAppMenuLayer.actionsOf(item).isNotEmpty,
+      // An app shows its menu first.
+      held: HomeAppMenuLayer.hasMenu(
+        item,
+        inFolder: inFolder,
+        drawer: drawerEnabled,
+      ),
     );
   }
 
@@ -1187,6 +1269,7 @@ class _HomeSurfaceState extends ConsumerState<HomeSurface>
           pages: value.asData?.value.pages ?? 0,
           shared: value.asData?.value.sharedBottomRow ?? false,
           drawer: value.asData?.value.drawer ?? false,
+          offHome: value.asData?.value.offHome ?? const <HomeGridItem>[],
         ),
       ),
     );
@@ -1263,8 +1346,10 @@ class _HomeSurfaceState extends ConsumerState<HomeSurface>
                   HomeAppDrawer(
                     openness: _drawer,
                     slots: contents.slots!,
+                    offHome: contents.offHome,
                     columns: _geometry!.columns,
                     onLaunch: _launchFromDrawer,
+                    onHold: _holdFromDrawer,
                     onDrag: _moveDrawer,
                     onDragEnd: _settleDrawer,
                   ),

@@ -35,6 +35,7 @@ class HomeDrag {
     required this.inFolder,
     required this.size,
     required this.grip,
+    this.fromDrawer = false,
     this.held = false,
     this.resting = false,
     this.anchor = Offset.zero,
@@ -46,9 +47,19 @@ class HomeDrag {
 
   final HomeGridItem item;
 
-  /// The item's grid anchor, or the anchor of the folder holding it.
+  /// The item's grid anchor, or the anchor of the folder holding it; -1
+  /// for an app taken from the drawer.
   final int source;
   final bool inFolder;
+
+  /// Taken from the drawer. An app off home there ([source] -1) goes to a
+  /// free cell, or this page's first free one when dropped elsewhere; an
+  /// app on home moves as from home, and stays where it was when dropped
+  /// on nothing.
+  final bool fromDrawer;
+
+  /// Not on home: an app off home, from the drawer.
+  bool get offHome => source < 0;
 
   /// The lifted tile's size, and where in it the finger holds it.
   final Size size;
@@ -90,6 +101,7 @@ class HomeDrag {
       item: item,
       source: source,
       inFolder: inFolder,
+      fromDrawer: fromDrawer,
       size: size,
       grip: grip ?? this.grip,
       held: held ?? this.held,
@@ -154,7 +166,7 @@ class HomeDragController {
   bool get engaged => active && !drag.value!.held;
 
   /// Lifts [item]. With [held], it stays under its menu until the finger
-  /// moves on.
+  /// moves on. [fromDrawer]: an app off home, from the drawer.
   void start({
     required HomeGridItem item,
     required int source,
@@ -162,6 +174,7 @@ class HomeDragController {
     required Rect tileRect,
     required Offset global,
     bool held = false,
+    bool fromDrawer = false,
   }) {
     _stopTimers();
     // A tile still landing settles at once.
@@ -172,6 +185,7 @@ class HomeDragController {
       item: item,
       source: source,
       inFolder: inFolder,
+      fromDrawer: fromDrawer,
       size: tileRect.size,
       grip: global - tileRect.topLeft,
       held: held,
@@ -368,7 +382,8 @@ class HomeDragController {
     HomeGridGeometry geometry,
     Rect tile,
   ) {
-    if (!drag.item.isApp) return null;
+    // From the drawer, an app only takes a cell.
+    if (!drag.item.isApp || drag.fromDrawer) return null;
     final center = HomeTileMetrics.iconRectIn(tile).center;
     final cell = geometry.cellAt(center, grid.page);
     if (cell == null) return null;
@@ -407,7 +422,7 @@ class HomeDragController {
         );
         final overlap = HomeGridLayout.rectOverlapArea(tile, candidate);
         if (overlap <= 0) continue;
-        final allowed = drag.inFolder
+        final allowed = drag.inFolder || drag.offHome
             ? HomeGridLayout.anchorForCell(index, grid.slots) == null
             : HomeGridLayout.canMoveSlot(
                 grid.slots,
@@ -439,6 +454,7 @@ class HomeDragController {
     if (preview &&
         target?.kind == HomeDropKind.cell &&
         !current.inFolder &&
+        !current.offHome &&
         grid != null &&
         geometry != null) {
       final partner = HomeGridLayout.swapPartner(
@@ -545,11 +561,16 @@ class HomeDragController {
           absorbed: true,
         );
       case (kind: HomeDropKind.cell, :final index):
-        if (drag.inFolder) {
+        if (drag.offHome) {
+          controller.putOnHome(appId, index);
+        } else if (drag.inFolder) {
           controller.moveOutOfFolder(drag.source, appId, index, pageSize);
         } else {
           controller.moveSlot(drag.source, index, pageSize);
         }
+      case null when drag.fromDrawer:
+        // Off home: onto this page's first free cell. On home: it stays.
+        if (drag.offHome) controller.putOnHome(appId, grid.page * pageSize);
       case null:
         final layout = _host.folders.layout;
         if (drag.inFolder &&

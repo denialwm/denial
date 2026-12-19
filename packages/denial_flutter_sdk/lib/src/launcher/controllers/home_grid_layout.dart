@@ -90,11 +90,13 @@ class HomeGridLayout {
   static List<HomeGridItem?> initialSlotsForApps(
     List<DesktopApp> apps,
     Iterable<LocalFlutterApplication> localApps,
-    List<HomeLayoutSlot?>? savedLayout,
-  ) {
+    List<HomeLayoutSlot?>? savedLayout, {
+    Set<String> offHome = const {},
+  }) {
     final appsById = _appItemsById(apps, localApps);
     final clock = HomeGridItem.clock();
-    final used = <String>{};
+    // Apps off home stay off it, wherever the saved layout had them.
+    final used = <String>{...offHome};
     var slots = <HomeGridItem?>[];
 
     for (var index = 0; index < (savedLayout?.length ?? 0); index += 1) {
@@ -157,8 +159,9 @@ class HomeGridLayout {
   static List<HomeGridItem?> refreshSlotsForApps(
     List<HomeGridItem?> currentSlots,
     List<DesktopApp> apps,
-    Iterable<LocalFlutterApplication> localApps,
-  ) {
+    Iterable<LocalFlutterApplication> localApps, {
+    Set<String> offHome = const {},
+  }) {
     final appsById = _appItemsById(apps, localApps);
     final placedIds = <String>{};
     var next = <HomeGridItem?>[];
@@ -195,13 +198,23 @@ class HomeGridLayout {
     }
 
     for (final item in appsById.values) {
-      if (placedIds.contains(item.id)) {
+      if (placedIds.contains(item.id) || offHome.contains(item.id)) {
         continue;
       }
       next = placeItemAfter(next, currentSlots.length, item);
       placedIds.add(item.id);
     }
     return next;
+  }
+
+  /// The apps with item ids [ids] that are installed, in that order.
+  static List<HomeGridItem> appItems(
+    Iterable<String> ids,
+    List<DesktopApp> apps,
+    Iterable<LocalFlutterApplication> localApps,
+  ) {
+    final appsById = _appItemsById(apps, localApps);
+    return [for (final id in ids) ?appsById[id]];
   }
 
   static Map<String, HomeGridItem> _appItemsById(

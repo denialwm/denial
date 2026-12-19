@@ -28,6 +28,19 @@ abstract interface class HomeInteractions {
   /// outside the menu, and does nothing else.
   void dismissAppMenu(int pointer);
 
+  /// Whether a swipe up opens the drawer: only then can an app leave home.
+  bool get drawerEnabled;
+
+  /// Opens Settings on the held [app], where it can be uninstalled; the app
+  /// goes back to its place.
+  void openAppInfo(HomeGridItem app);
+
+  /// Takes the held [app] off home; the drawer keeps it.
+  void removeFromHome(HomeGridItem app);
+
+  /// Moves the held [app] out of its folder, onto the page.
+  void removeFromFolder(HomeGridItem app);
+
   /// A long press on [item], anchored at [index] (or held in the folder
   /// at [index]), whose tile is at [tileRect] in global coordinates.
   void hold(

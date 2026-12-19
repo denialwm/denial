@@ -1,4 +1,5 @@
-import 'package:flutter/gestures.dart' show VelocityTracker;
+import 'package:flutter/gestures.dart'
+    show LongPressGestureRecognizer, TapGestureRecognizer, VelocityTracker;
 import 'package:material_ui/material_ui.dart';
 
 import 'package:denial_flutter_sdk/applications.dart';
@@ -11,29 +12,40 @@ import 'package:denial_flutter_sdk/tokens.dart';
 import '../../widgets/mobile_ui_metrics.dart';
 import '../home_grid_geometry.dart';
 import 'home_app_tile.dart';
+import 'home_grid_page.dart' show HomeSlidingTile;
 import 'home_tiles.dart';
 
-/// Every app on home, folders opened, by name, in a full-screen glass sheet
-/// that rises from the bottom as [openness] goes from 0 to 1. Pulled down
-/// from the top of its list, it follows the finger up and down until the
-/// finger lifts, and [onDrag] and [onDragEnd] report it.
+/// Every app, by name: those on home, folders opened, and those taken off
+/// it, in a full-screen glass sheet that rises from the bottom as
+/// [openness] goes from 0 to 1. Pulled down from the top of its list, it
+/// follows the finger up and down until the finger lifts, and [onDrag] and
+/// [onDragEnd] report it. A hold on an app hands it to [onHold].
 class HomeAppDrawer extends StatefulWidget {
   const HomeAppDrawer({
     super.key,
     required this.openness,
     required this.slots,
+    required this.offHome,
     required this.columns,
     required this.onLaunch,
+    required this.onHold,
     required this.onDrag,
     required this.onDragEnd,
   });
 
   final Animation<double> openness;
   final List<HomeGridItem?> slots;
+
+  /// The apps taken off home.
+  final List<HomeGridItem> offHome;
   final int columns;
 
   /// Opens an app from its icon, in global coordinates.
   final void Function(HomeGridItem app, Rect iconRect) onLaunch;
+
+  /// The finger held [app], whose tile is at [tileRect], at [global]; from
+  /// now on it carries the app, and the drawer no longer follows it.
+  final void Function(HomeGridItem app, Rect tileRect, Offset global) onHold;
 
   /// Downward travel, in logical pixels.
   final ValueChanged<double> onDrag;
@@ -62,6 +74,7 @@ class _HomeAppDrawerState extends State<HomeAppDrawer> {
   late final _physics = _SheetPullPhysics(pulling: () => _pulling);
 
   List<HomeGridItem?>? _sortedSlots;
+  List<HomeGridItem>? _sortedOffHome;
   Locale? _sortedLocale;
   List<HomeGridItem> _sortedApps = const [];
 
@@ -98,13 +111,19 @@ class _HomeAppDrawerState extends State<HomeAppDrawer> {
 
   List<HomeGridItem> _appsFor(BuildContext context) {
     final locale = Localizations.maybeLocaleOf(context);
-    if (identical(_sortedSlots, widget.slots) && _sortedLocale == locale) {
+    if (identical(_sortedSlots, widget.slots) &&
+        identical(_sortedOffHome, widget.offHome) &&
+        _sortedLocale == locale) {
       return _sortedApps;
     }
     _sortedSlots = widget.slots;
+    _sortedOffHome = widget.offHome;
     _sortedLocale = locale;
     final names = {
-      for (final app in HomeGridLayout.appsIn(widget.slots))
+      for (final app in [
+        ...HomeGridLayout.appsIn(widget.slots),
+        ...widget.offHome,
+      ])
         app: HomeAppTile.nameOf(context, app).toLowerCase(),
     };
     _sortedApps = names.keys.toList()
@@ -147,6 +166,13 @@ class _HomeAppDrawerState extends State<HomeAppDrawer> {
     widget.onDragEnd(
       event is PointerUpEvent ? _velocity.getVelocity().pixelsPerSecond.dy : 0,
     );
+  }
+
+  void _hold(HomeGridItem app, Rect tileRect, Offset global) {
+    // The finger carries the app now, neither the list nor the sheet.
+    _pointer = null;
+    _pulling = false;
+    widget.onHold(app, tileRect, global);
   }
 
   @override
@@ -224,6 +250,7 @@ class _HomeAppDrawerState extends State<HomeAppDrawer> {
                                     key: ValueKey(apps[index].id),
                                     app: apps[index],
                                     onLaunch: widget.onLaunch,
+                                    onHold: _hold,
                                   ),
                                   childCount: apps.length,
                                   addRepaintBoundaries: false,
@@ -275,23 +302,52 @@ class _SheetPullPhysics extends ClampingScrollPhysics {
 }
 
 class _DrawerTile extends StatelessWidget {
-  const _DrawerTile({super.key, required this.app, required this.onLaunch});
+  const _DrawerTile({
+    super.key,
+    required this.app,
+    required this.onLaunch,
+    required this.onHold,
+  });
 
   final HomeGridItem app;
   final void Function(HomeGridItem app, Rect iconRect) onLaunch;
+  final void Function(HomeGridItem app, Rect tileRect, Offset global) onHold;
+
+  /// The tile, in global coordinates.
+  static Rect? _rectOf(BuildContext context) {
+    final box = context.findRenderObject();
+    if (box is! RenderBox || !box.hasSize) return null;
+    return MatrixUtils.transformRect(
+      box.getTransformTo(null),
+      Offset.zero & box.size,
+    );
+  }
 
   @override
   Widget build(BuildContext context) {
-    return GestureDetector(
+    return RawGestureDetector(
       behavior: HitTestBehavior.opaque,
-      onTap: () {
-        final box = context.findRenderObject();
-        if (box is! RenderBox || !box.hasSize) return;
-        final rect = MatrixUtils.transformRect(
-          box.getTransformTo(null),
-          Offset.zero & box.size,
-        );
-        onLaunch(app, HomeTileMetrics.iconRectIn(rect));
+      gestures: {
+        TapGestureRecognizer:
+            GestureRecognizerFactoryWithHandlers<TapGestureRecognizer>(
+              TapGestureRecognizer.new,
+              (tap) => tap.onTap = () {
+                final rect = _rectOf(context);
+                if (rect != null) {
+                  onLaunch(app, HomeTileMetrics.iconRectIn(rect));
+                }
+              },
+            ),
+        LongPressGestureRecognizer:
+            GestureRecognizerFactoryWithHandlers<LongPressGestureRecognizer>(
+              () => LongPressGestureRecognizer(
+                duration: HomeSlidingTile.holdDuration,
+              ),
+              (hold) => hold.onLongPressStart = (details) {
+                final rect = _rectOf(context);
+                if (rect != null) onHold(app, rect, details.globalPosition);
+              },
+            ),
       },
       child: HomeGridItemCard(item: app, allowMerge: false),
     );

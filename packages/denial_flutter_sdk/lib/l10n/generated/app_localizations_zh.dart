@@ -5285,6 +5285,15 @@ class AppLocalizationsZh extends AppLocalizations {
   String get homeDrawerSemantics => '所有应用';
 
   @override
+  String get homeAppMenuAppInfo => '应用信息';
+
+  @override
+  String get homeAppMenuRemoveFromHome => '从主屏幕移除';
+
+  @override
+  String get homeAppMenuRemoveFromFolder => '移出文件夹';
+
+  @override
   String get powerActionRestartDenial => '重启 Denial';
 
   @override

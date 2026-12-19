@@ -1,9 +1,10 @@
 import 'dart:math' as math;
 
-import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:material_ui/material_ui.dart';
 
 import 'package:denial_flutter_sdk/applications.dart';
+import 'package:denial_flutter_sdk/localization.dart';
 import 'package:denial_flutter_sdk/motion.dart';
 import 'package:denial_flutter_sdk/rendering.dart';
 import 'package:denial_flutter_sdk/shell_theme.dart';
@@ -16,30 +17,57 @@ import '../home_grid_geometry.dart';
 import '../home_interactions.dart';
 import 'home_frost.dart';
 
-/// The app's own shortcuts, as a hold on its icon shows them: a glass
-/// island that grows out of the lifted icon, above it (below its name when
-/// there is no room above), over home dimmed beneath.
+/// What a hold on an app's icon shows: the app's own shortcuts, then App
+/// info and a way off home or out of its folder, in a glass island that
+/// grows out of the lifted icon, above it (below its name when there is no
+/// room above), over home dimmed beneath.
 ///
-/// A row runs its shortcut. A press anywhere else puts the app back, and
-/// does nothing more. The finger moving on from the hold carries the app
-/// off: the menu fades and the drag goes on as any other.
+/// A row runs its shortcut or does what it says. A press anywhere else puts
+/// the app back, and does nothing more. The finger moving on from the hold
+/// carries the app off: the menu fades and the drag goes on as any other.
 class HomeAppMenuLayer extends ConsumerStatefulWidget {
   const HomeAppMenuLayer({super.key});
 
-  /// The shortcuts [item]'s menu lists; an app without any has no menu.
+  /// The shortcuts [item]'s menu lists.
   static List<DesktopAppAction> actionsOf(HomeGridItem item) =>
       item.isApp && !item.resizable
       ? item.app?.actions ?? const <DesktopAppAction>[]
       : const <DesktopAppAction>[];
 
+  /// The rows under the shortcuts: App info for an installed app, then
+  /// out of its folder, or off home while the drawer keeps it.
+  static List<_Row> _rowsOf(
+    HomeGridItem item, {
+    required bool inFolder,
+    required bool drawer,
+  }) {
+    if (!item.isApp || item.resizable) return const [];
+    return [
+      if (item.app != null) _Row.appInfo,
+      if (inFolder) _Row.removeFromFolder else if (drawer) _Row.removeFromHome,
+    ];
+  }
+
+  /// Whether a hold on [item] opens its menu.
+  static bool hasMenu(
+    HomeGridItem item, {
+    required bool inFolder,
+    required bool drawer,
+  }) =>
+      actionsOf(item).isNotEmpty ||
+      _rowsOf(item, inFolder: inFolder, drawer: drawer).isNotEmpty;
+
   @override
   ConsumerState<HomeAppMenuLayer> createState() => _HomeAppMenuLayerState();
 }
+
+enum _Row { appInfo, removeFromFolder, removeFromHome }
 
 class _HomeAppMenuLayerState extends ConsumerState<HomeAppMenuLayer>
     with TickerProviderStateMixin {
   static const double _width = 264;
   static const double _rowHeight = 52;
+  static const double _dividerHeight = 13;
   static const double _padding = 6;
   static const double _iconGap = 12;
   static const double _margin = 12;
@@ -104,7 +132,11 @@ class _HomeAppMenuLayerState extends ConsumerState<HomeAppMenuLayer>
         drag != null &&
         drag.held &&
         drag.landing == null &&
-        HomeAppMenuLayer.actionsOf(drag.item).isNotEmpty;
+        HomeAppMenuLayer.hasMenu(
+          drag.item,
+          inFolder: drag.inFolder,
+          drawer: _interactions.drawerEnabled,
+        );
     if (opens) {
       if (shown == null || shown.item.id != drag.item.id || _leaving) {
         _leaving = false;
@@ -185,13 +217,27 @@ class _HomeAppMenuLayerState extends ConsumerState<HomeAppMenuLayer>
     _interactions.launchAction(shown.item, action);
   }
 
+  void _choose(_Row row) {
+    final shown = _shown;
+    if (shown == null || _leaving) return;
+    ref.read(hapticsServiceProvider).pulse();
+    switch (row) {
+      case _Row.appInfo:
+        _interactions.openAppInfo(shown.item);
+      case _Row.removeFromFolder:
+        _interactions.removeFromFolder(shown.item);
+      case _Row.removeFromHome:
+        _interactions.removeFromHome(shown.item);
+    }
+  }
+
   /// Where the island goes: centered on the icon and above it, or below
   /// the app's name when there is more room there. It never leaves the
   /// screen and never covers the icon; rows that do not fit scroll.
-  Rect _place(Size size, Rect icon, Rect tile, int rows) {
+  Rect _place(Size size, Rect icon, Rect tile, double content) {
     final padding = MediaQuery.paddingOf(context);
     final width = math.min(_width, size.width - _margin * 2);
-    final wanted = rows * _rowHeight + _padding * 2;
+    final wanted = content + _padding * 2;
     final lifted = icon.inflate(icon.width * 0.06);
     final topLimit = padding.top + _margin;
     final bottomLimit = size.height - padding.bottom - _margin;
@@ -213,13 +259,19 @@ class _HomeAppMenuLayerState extends ConsumerState<HomeAppMenuLayer>
   @override
   Widget build(BuildContext context) {
     final shown = _shown;
-    final app = shown?.item.app;
-    final actions = shown == null
-        ? const <DesktopAppAction>[]
-        : HomeAppMenuLayer.actionsOf(shown.item);
-    if (shown == null || app == null || actions.isEmpty) {
-      return const SizedBox.shrink();
-    }
+    if (shown == null) return const SizedBox.shrink();
+    final actions = HomeAppMenuLayer.actionsOf(shown.item);
+    final rows = HomeAppMenuLayer._rowsOf(
+      shown.item,
+      inFolder: shown.inFolder,
+      drawer: _interactions.drawerEnabled,
+    );
+    if (actions.isEmpty && rows.isEmpty) return const SizedBox.shrink();
+    final divided = actions.isNotEmpty && rows.isNotEmpty;
+    final content =
+        (actions.length + rows.length) * _rowHeight +
+        (divided ? _dividerHeight : 0);
+    final l10n = context.l10n;
     final box = context.findRenderObject();
     final origin = box is RenderBox && box.attached && box.hasSize
         ? box.localToGlobal(Offset.zero)
@@ -233,8 +285,8 @@ class _HomeAppMenuLayerState extends ConsumerState<HomeAppMenuLayer>
     final shape = BorderRadius.circular(radius);
     return LayoutBuilder(
       builder: (context, constraints) {
-        final menu = _place(constraints.biggest, icon, tile, actions.length);
-        final scrolls = menu.height < actions.length * _rowHeight;
+        final menu = _place(constraints.biggest, icon, tile, content);
+        final scrolls = menu.height < content + _padding * 2;
         return Stack(
           fit: StackFit.expand,
           children: [
@@ -300,11 +352,48 @@ class _HomeAppMenuLayerState extends ConsumerState<HomeAppMenuLayer>
                       scrolls: scrolls,
                       children: [
                         for (final action in actions)
-                          _ActionRow(
-                            action: action,
-                            fallbackIconPath: app.iconPath,
+                          _MenuRow(
+                            label: action.name,
+                            icon: AppIconImage(
+                              iconPath:
+                                  action.iconPath ?? shown.item.app?.iconPath,
+                            ),
                             height: _rowHeight,
                             onTap: () => _run(action),
+                          ),
+                        if (divided)
+                          Padding(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 14,
+                              vertical: (_dividerHeight - 1) / 2,
+                            ),
+                            child: SizedBox(
+                              height: 1,
+                              child: ColoredBox(color: colors.hairline),
+                            ),
+                          ),
+                        for (final row in rows)
+                          _MenuRow(
+                            label: switch (row) {
+                              _Row.appInfo => l10n.homeAppMenuAppInfo,
+                              _Row.removeFromFolder =>
+                                l10n.homeAppMenuRemoveFromFolder,
+                              _Row.removeFromHome =>
+                                l10n.homeAppMenuRemoveFromHome,
+                            },
+                            icon: Icon(
+                              switch (row) {
+                                _Row.appInfo => Icons.info_outline_rounded,
+                                _Row.removeFromFolder =>
+                                  Icons.folder_off_rounded,
+                                _Row.removeFromHome =>
+                                  Icons.remove_circle_outline_rounded,
+                              },
+                              size: 22,
+                              color: colors.panelText,
+                            ),
+                            height: _rowHeight,
+                            onTap: () => _choose(row),
                           ),
                       ],
                     ),
@@ -365,26 +454,26 @@ class _Island extends StatelessWidget {
   }
 }
 
-class _ActionRow extends StatefulWidget {
-  const _ActionRow({
-    required this.action,
-    required this.fallbackIconPath,
+/// A row of the menu: a shortcut, with its icon or the app's, or one of
+/// the rows under them.
+class _MenuRow extends StatefulWidget {
+  const _MenuRow({
+    required this.label,
+    required this.icon,
     required this.height,
     required this.onTap,
   });
 
-  final DesktopAppAction action;
-
-  /// The app's own icon, for a shortcut that has none.
-  final String? fallbackIconPath;
+  final String label;
+  final Widget icon;
   final double height;
   final VoidCallback onTap;
 
   @override
-  State<_ActionRow> createState() => _ActionRowState();
+  State<_MenuRow> createState() => _MenuRowState();
 }
 
-class _ActionRowState extends State<_ActionRow> {
+class _MenuRowState extends State<_MenuRow> {
   static const double _icon = 26;
 
   bool _pressed = false;
@@ -396,10 +485,9 @@ class _ActionRowState extends State<_ActionRow> {
   @override
   Widget build(BuildContext context) {
     final colors = context.shellColors;
-    final action = widget.action;
     return Semantics(
       button: true,
-      label: action.name,
+      label: widget.label,
       excludeSemantics: true,
       child: GestureDetector(
         behavior: HitTestBehavior.opaque,
@@ -424,16 +512,11 @@ class _ActionRowState extends State<_ActionRow> {
           ),
           child: Row(
             children: [
-              SizedBox.square(
-                dimension: _icon,
-                child: AppIconImage(
-                  iconPath: action.iconPath ?? widget.fallbackIconPath,
-                ),
-              ),
+              SizedBox.square(dimension: _icon, child: widget.icon),
               const SizedBox(width: 14),
               Expanded(
                 child: Text(
-                  action.name,
+                  widget.label,
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                   style: ShellText.base.copyWith(
