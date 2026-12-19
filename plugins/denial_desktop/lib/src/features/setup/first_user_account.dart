@@ -17,8 +17,8 @@ import 'package:denial_flutter_sdk/settings.dart';
 /// `HELPER USERNAME FULL_NAME DEVICE_NAME LANGUAGE TIME_ZONE`, reads the
 /// password from its first line of input and the lock PIN, six digits or
 /// empty, from its second. Its status: 0 made; 4 made, but a system setting
-/// (name, time zone, language) failed; 5 made, but the PIN was not set; 3 an
-/// account already exists; 2 it refused what it was given; anything else the
+/// (name, time zone, language, the folders' encryption) failed; 5 made, but
+/// the PIN was not set; 3 an account already exists; 2 it refused what it was given; anything else the
 /// account was not made. `HELPER --fingerprint` runs the fingerprint session
 /// for that account ([FingerprintSettingsSession]); `HELPER --start` starts
 /// the session again as it.
