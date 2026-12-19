@@ -3436,19 +3436,15 @@ fn blur_radius(sigma: f32) -> f32 {
     }
 }
 
-/// Impeller's CalculateScale as halvings: none up to sigma 4, then the power
-/// of two that leaves about two texels per sigma, at most 1/16, kept at 1/8
-/// while that kernel stays within 41 taps.
+/// Halvings for a Gaussian blur of `sigma` target pixels: none up to sigma 4,
+/// then the power of two (up to 1/16, `h4`) that leaves roughly two texels per
+/// sigma. At `h4` (sigma > 22.63), `sigma_texels >= 1.414` gives >86 dB
+/// Nyquist attenuation while cutting compute pixels 4x and blur taps 2x.
 fn frost_halvings(sigma: f32) -> u32 {
     if sigma <= 4.0 {
         return 0;
     }
     let exponent = (2.0 / sigma).log2().round().max(-4.0);
-    let exponent = if exponent < -3.0 && 2.0 * (blur_radius(sigma) * 0.125).round() + 1.0 <= 41.0 {
-        exponent + 1.0
-    } else {
-        exponent
-    };
     (-exponent).max(0.0) as u32
 }
 
@@ -5570,10 +5566,15 @@ pub(super) mod tests {
         assert_eq!(glass.region[0] % 8, 0);
         let pill = plan(10.0);
         assert_eq!((pill.halvings, pill.radius), (2, [4.0; 2]));
-        // Small blurs stay at full size. Past a 41-tap kernel at 1/8 the
-        // engine goes to 1/16, which its scaled sigmas never reach.
+        // Small blurs stay at full size; heavy blurs (scaled sigma > 22.63)
+        // step down to 1/16 (h4) where sigma_texels >= 1.414 keeps Nyquist
+        // aliasing below -86 dB while cutting blur work ~7-8x.
         assert_eq!(plan(4.0).halvings, 0);
-        assert_eq!(plan(500.0).halvings, 3);
+        assert_eq!(plan(32.0).halvings, 4);
+        assert!(plan(32.0).radius[0] <= 12.0);
+        assert_eq!(plan(45.0).halvings, 4);
+        assert!(plan(45.0).radius[0] <= 12.0);
+        assert_eq!(plan(500.0).halvings, 4);
         assert_eq!(frost_halvings(120.0), 4);
     }
 

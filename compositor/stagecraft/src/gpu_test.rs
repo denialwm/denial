@@ -5026,6 +5026,7 @@ fn fused_compute_frost_matches_graphics_fallback_across_scales_and_edges() {
         ("sx2_bottom_right_edge", [120.0, 56.0, W as f32, H as f32], 4.5f32, 1u32),
         ("sx4_full_edges", [0.0, 0.0, W as f32, H as f32], 10.0f32, 2u32),
         ("sx8_asymmetric_top", [16.0, 4.0, 240.0, 64.0], 24.0f32, 3u32),
+        ("sx16_heavy_blur", [0.0, 0.0, W as f32, H as f32], 32.0f32, 4u32),
     ];
     for (label, rect, sigma, expected_halvings) in cases {
         let draw = blur_material(&rig, rect, sigma);

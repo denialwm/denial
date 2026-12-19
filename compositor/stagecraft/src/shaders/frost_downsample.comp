@@ -73,6 +73,28 @@ void main() {
         textureLod(source, vec2(x2, y3), 0.0) +
         textureLod(source, vec2(x3, y3), 0.0);
     out_color = (r0 + r1 + r2 + r3) * 0.0625;
+  } else if (pass.taps.x == 8u && pass.taps.y == 8u) {
+    const float x0 = base.x;
+    const float x1 = base.x + step.x;
+    const float x2 = base.x + step.x * 2.0;
+    const float x3 = base.x + step.x * 3.0;
+    const float x4 = base.x + step.x * 4.0;
+    const float x5 = base.x + step.x * 5.0;
+    const float x6 = base.x + step.x * 6.0;
+    const float x7 = base.x + step.x * 7.0;
+    mediump vec4 sum = vec4(0.0);
+    for (uint iy = 0u; iy < 8u; ++iy) {
+      const float v = base.y + float(iy) * step.y;
+      sum += textureLod(source, vec2(x0, v), 0.0) +
+             textureLod(source, vec2(x1, v), 0.0) +
+             textureLod(source, vec2(x2, v), 0.0) +
+             textureLod(source, vec2(x3, v), 0.0) +
+             textureLod(source, vec2(x4, v), 0.0) +
+             textureLod(source, vec2(x5, v), 0.0) +
+             textureLod(source, vec2(x6, v), 0.0) +
+             textureLod(source, vec2(x7, v), 0.0);
+    }
+    out_color = sum * 0.015625;
   } else {
     mediump vec4 sum = vec4(0.0);
     for (uint iy = 0u; iy < pass.taps.y; ++iy) {
