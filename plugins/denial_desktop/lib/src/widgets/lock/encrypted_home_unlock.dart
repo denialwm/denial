@@ -34,6 +34,11 @@ class _EncryptedHomeUnlockState extends ConsumerState<EncryptedHomeUnlock> {
 
   String _digits = '';
   String? _pending;
+
+  /// A prompt was asked for and has not come yet. `begin` replaces the
+  /// state, which reaches the listener at once: without this the listener
+  /// would ask again, and again.
+  bool _beginning = false;
   bool _done = false;
   DateTime _now = DateTime.now();
   Timer? _clock;
@@ -78,8 +83,10 @@ class _EncryptedHomeUnlockState extends ConsumerState<EncryptedHomeUnlock> {
     final prompt = authentication.prompt;
     if (authentication.busy && prompt != null && prompt.isPin) {
       _pending = null;
+      _beginning = false;
       controller.respond(pending);
-    } else if (!authentication.busy) {
+    } else if (!authentication.busy && !_beginning) {
+      _beginning = true;
       controller.begin();
     }
   }
@@ -92,6 +99,7 @@ class _EncryptedHomeUnlockState extends ConsumerState<EncryptedHomeUnlock> {
       return;
     }
     if (_digits.isEmpty) {
+      _beginning = false;
       ref.read(authenticationProvider.notifier).clearResult();
     }
     setState(() => _digits += '$digit');
@@ -110,6 +118,7 @@ class _EncryptedHomeUnlockState extends ConsumerState<EncryptedHomeUnlock> {
           previous?.resultMessage != next.resultMessage;
       if (failed) {
         _pending = null;
+        _beginning = false;
         setState(() => _digits = '');
       }
       _drive(next);
