@@ -3,8 +3,9 @@
 //! always offers the password next to the PIN, and outside the lock screen
 //! the PIN only proves itself to Settings, to change it or the fingerprints.
 //! Settings asks for the account password only to set the first PIN, or one
-//! forgotten, and to turn PIN unlock off. A hardware provider's PIN is the
-//! exception: only the current PIN replaces it.
+//! forgotten, and to turn PIN unlock off. Both hardware and software
+//! Gatekeeper providers verify the account password as root through PAM for a
+//! reset.
 //! Fingerprint unlock needs a PIN: without a record the reader stays off.
 //!
 //! NX809J records contain the opaque Gatekeeper handle and SID; other devices
@@ -282,8 +283,8 @@ impl PinStore {
         }
     }
 
-    /// Sets `desired` with the account password, which the software
-    /// provider checks again as root.
+    /// Sets `desired` with the account password, which the active provider
+    /// checks again as root through PAM.
     fn reset_native(&self, password: &SecureString, desired: &SecureString) -> io::Result<Value> {
         let _change = self.change_lock()?;
         if !valid_new_pin(desired.as_bytes()) {
@@ -294,6 +295,9 @@ impl PinStore {
                 json!({"event": "saved", "length": self.save_credential(desired.as_bytes().len() as u32, &credential)?}),
             ),
             Err(gatekeeper::Failure::Rejected) => Ok(json!({"event": "authentication-failed"})),
+            Err(gatekeeper::Failure::Throttled(ms)) => {
+                Ok(json!({"event": "rate-limited", "retry_ms": ms}))
+            }
             Err(error) => Err(io::Error::other(error)),
         }
     }
@@ -428,11 +432,9 @@ pub(super) fn authenticate(
 
 /// `deniald --lock-pin`: Settings runs this as the session user. Secrets come
 /// one per stdin line and never through argv, the environment or JSON:
-/// `status`; `set` + password + new PIN (+ current PIN for a hardware
-/// provider's credential, which the account password never resets; the
-/// software provider resets with the password, checked again as root);
-/// `change` + current PIN + new PIN; `check` + PIN, before the fingerprints
-/// change; `clear` + password.
+/// `status`; `set` + password + new PIN (checked again as root through PAM by
+/// the active Gatekeeper provider); `change` + current PIN + new PIN; `check`
+/// + PIN, before the fingerprints change; `clear` + password.
 pub fn run_settings() -> Result<(), Box<dyn Error>> {
     let store = PinStore::for_current_user().ok_or("no state directory for the lock PIN")?;
     // An encrypted home's key follows every PIN change.
@@ -466,14 +468,8 @@ pub fn run_settings() -> Result<(), Box<dyn Error>> {
                 json!({"event": "cleared"})
             } else {
                 let desired = secret("PIN input closed")?;
-                let event = if gatekeeper::enabled() && !gatekeeper::hardware() {
+                let event = if gatekeeper::enabled() {
                     store.reset_native(&password, &desired)?
-                } else if let Some(record) = store.load_record()?.filter(|r| r.native.is_some()) {
-                    store.change_native(
-                        &record,
-                        secret("current PIN input closed")?.as_bytes(),
-                        desired.as_bytes(),
-                    )?
                 } else {
                     save_event(&store, &desired)?
                 };
@@ -489,13 +485,17 @@ pub fn run_settings() -> Result<(), Box<dyn Error>> {
             let record = store.load()?;
             if command == b"change" && record.as_ref().is_some_and(|r| r.native.is_some()) {
                 let desired = secret("PIN input closed")?;
-                change_with_home(home.is_some(), &current, &desired, || {
-                    store.change_native(
-                        record.as_ref().unwrap(),
-                        current.as_bytes(),
-                        desired.as_bytes(),
-                    )
-                })?
+                if gatekeeper::hardware() && home.is_some() {
+                    change_hardware_with_home(&store, record.as_ref().unwrap(), &current, &desired)?
+                } else {
+                    change_with_home(home.is_some(), &current, &desired, || {
+                        store.change_native(
+                            record.as_ref().unwrap(),
+                            current.as_bytes(),
+                            desired.as_bytes(),
+                        )
+                    })?
+                }
             } else {
                 let checked = check_event(record.as_ref(), &current)?;
                 if command == b"check" || checked["event"] != "confirmed" {
@@ -512,6 +512,49 @@ pub fn run_settings() -> Result<(), Box<dyn Error>> {
     };
     println!("{reply}");
     Ok(())
+}
+
+/// Changes a hardware Gatekeeper PIN first (preserving the same secure user
+/// ID) and then updates the KeyMint-backed home encryption key with it. Rolls
+/// Gatekeeper back to `current` if the encryption service rejects or fails.
+fn change_hardware_with_home(
+    store: &PinStore,
+    record: &PinRecord,
+    current: &SecureString,
+    desired: &SecureString,
+) -> Result<Value, Box<dyn Error>> {
+    if !valid_new_pin(desired.as_bytes()) {
+        return Ok(json!({"event": "invalid-pin"}));
+    }
+    let changed = store.change_native(record, current.as_bytes(), desired.as_bytes())?;
+    if changed["event"] != "saved" {
+        return Ok(changed);
+    }
+    match home_key::change(current.as_bytes(), desired.as_bytes()) {
+        Ok(()) => Ok(changed),
+        Err(error) => {
+            let rollback = store.load_record().and_then(|latest| {
+                let latest = latest.ok_or_else(invalid_record)?;
+                store.change_native(&latest, desired.as_bytes(), current.as_bytes())
+            });
+            if !rollback
+                .as_ref()
+                .is_ok_and(|event| event["event"] == "saved")
+            {
+                warn!(
+                    ?rollback,
+                    "hardware Gatekeeper kept the new PIN although the home key did not change"
+                );
+            }
+            match error {
+                home_key::Failure::Rejected => Ok(json!({"event": "wrong-pin"})),
+                home_key::Failure::Throttled(ms) => {
+                    Ok(json!({"event": "rate-limited", "retry_ms": ms}))
+                }
+                other => Err(other.into()),
+            }
+        }
+    }
 }
 
 /// Changes the PIN with `change`, and an encrypted home's key with it: the
@@ -587,8 +630,7 @@ fn status_event(store: &PinStore) -> Value {
         Ok(record) => json!({
             "event": "status",
             "length": record.as_ref().filter(|record| record.enabled).map_or(0, |record| record.length()),
-            "requires_current_pin": gatekeeper::hardware()
-                && record.as_ref().is_some_and(|record| record.native.is_some()),
+            "requires_current_pin": false,
             // Fingers are added through Denial's root session, which proves
             // the PIN to the reader.
             "fingerprint_authorization": gatekeeper::hardware()
