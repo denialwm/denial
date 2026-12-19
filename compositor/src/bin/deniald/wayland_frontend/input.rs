@@ -66,6 +66,8 @@ use super::touch_gestures::{
 pub(super) mod edge_swipe;
 #[path = "input/eis.rs"]
 pub(super) mod eis;
+#[path = "input/emulated.rs"]
+mod emulated;
 #[path = "input/fcitx.rs"]
 mod fcitx;
 #[path = "input/flutter_route.rs"]
@@ -74,6 +76,8 @@ pub(super) mod flutter_route;
 mod tablet;
 #[path = "input/trigger_touch.rs"]
 mod trigger_touch;
+#[path = "input/virtual_pointer.rs"]
+pub(super) mod virtual_pointer;
 
 pub(super) use flutter_route::begin_shell_window_grab;
 pub(super) use flutter_route::claim_widget_touch;

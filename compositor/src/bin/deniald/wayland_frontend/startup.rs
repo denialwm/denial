@@ -83,6 +83,10 @@ impl WaylandFrontend {
         let security_context = security_context::SecurityContextManager::new(&display_handle);
         let text_input = TextInputManager::new(&display_handle);
         let input_method = InputMethodManager::new(&display_handle);
+        let virtual_pointers = input::virtual_pointer::VirtualPointers::new(
+            &display_handle,
+            settings.automation_protocols(),
+        );
         let shm_state = ShmState::new::<RuntimeState>(&display_handle, vec![]);
         let dmabuf_state = DmabufState::new();
         // Syncobjs belong on a capable render device, which can be separate
@@ -384,6 +388,7 @@ impl WaylandFrontend {
             flutter_repeat_key: None,
             cursor_entered_window: None,
             eis_connections: Vec::new(),
+            virtual_pointers,
             flutter_repeat_generation: 0,
             flutter_repeat_token: None,
             retired_keyboard_keys: HashSet::new(),

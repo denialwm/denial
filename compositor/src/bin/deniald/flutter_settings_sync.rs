@@ -194,6 +194,7 @@ pub(super) fn synchronize_settings(
                 if result.is_ok() {
                     sync_text_prediction_languages(events, &previous_prediction_languages);
                     sync_keyboard_resize(events, previous_keyboard_resize);
+                    events.frontend().sync_automation_protocols();
                 }
                 let (revision, document) = {
                     let frontend = events.frontend_mut();
@@ -672,6 +673,7 @@ fn synchronize_external_settings(
     }
     sync_text_prediction_languages(events, &previous_prediction_languages);
     sync_keyboard_resize(events, previous_keyboard_resize);
+    events.frontend().sync_automation_protocols();
 }
 
 /// `osk.resizeApps` changed: resize or restore the window the keyboard
@@ -844,6 +846,7 @@ fn synchronize_control_settings(
                         events.input_device_capabilities_changed = true;
                         sync_text_prediction_languages(events, &previous_prediction_languages);
                         sync_keyboard_resize(events, previous_keyboard_resize);
+                        events.frontend().sync_automation_protocols();
                         if let Err(error) = runtime.send_settings_document_response(
                             0,
                             revision,

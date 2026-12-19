@@ -40,8 +40,7 @@ use smithay::wayland::compositor::{get_role, give_role};
 use smithay::wayland::input_method::INPUT_POPUP_SURFACE_ROLE;
 use tracing::{debug, info, warn};
 
-use super::RuntimeState;
-use super::handlers::DenialClientState;
+use super::{RuntimeState, security_context};
 
 const MANAGER_VERSION: u32 = 1;
 const MAX_INPUT_METHOD_TEXT_BYTES: usize = 4000;
@@ -52,15 +51,6 @@ const MAX_VIRTUAL_KEYCODE: u32 = 0x2ff;
 const XKB_KEYCODE_OFFSET: u32 = 8;
 const PASSWORD_PURPOSE: u32 = 8;
 const PIN_PURPOSE: u32 = 9;
-
-fn is_public_session_client(client: &Client) -> bool {
-    // Connections accepted on Denial's public socket carry this state.
-    // Compositor-owned clients such as Xwayland use separate client data, and
-    // sandboxed clients carry a security context.
-    client
-        .get_data::<DenialClientState>()
-        .is_some_and(|state| state.security_context.is_none())
-}
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub(crate) struct InputMethodTransaction {
@@ -931,7 +921,7 @@ impl GlobalDispatch<ZwpVirtualKeyboardManagerV1, ()> for RuntimeState {
     }
 
     fn can_view(client: Client, _global_data: &()) -> bool {
-        is_public_session_client(&client)
+        security_context::is_public_session_client(&client)
     }
 }
 
@@ -1126,7 +1116,7 @@ impl GlobalDispatch<ZwpInputMethodManagerV2, ()> for RuntimeState {
     }
 
     fn can_view(client: Client, _global_data: &()) -> bool {
-        is_public_session_client(&client)
+        security_context::is_public_session_client(&client)
     }
 }
 
