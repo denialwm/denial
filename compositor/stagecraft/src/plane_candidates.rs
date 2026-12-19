@@ -665,6 +665,9 @@ struct View {
     /// appeared unchanged, so it only upgrades over a wallpaper underlay once
     /// stationary (never interrupting active drags).
     mat_underlay_steady: Option<(u64, Instant)>,
+    /// Tracks consecutive frames with the same leading wallpaper/scrim prefix
+    /// key so animating full-screen scrims do not churn or spam underlay logs.
+    wp_underlay_steady: Option<(u64, u32)>,
 }
 
 /// Why direct frames wait: [`Block`] bits.
@@ -705,6 +708,7 @@ pub fn forget(view_id: i64) {
         view.was_direct = false;
         view.overlay = None;
         view.mat_underlay_steady = None;
+        view.wp_underlay_steady = None;
     }
 }
 
@@ -860,6 +864,30 @@ fn update_mat_underlay_steady(view_id: i64, mat_key: Option<u64>) -> bool {
     }
 }
 
+/// Returns true once `wp_key` has stayed identical for at least two consecutive
+/// frames, preventing animating full-screen scrims from churning underlay state.
+fn update_wp_underlay_steady(view_id: i64, wp_key: Option<u64>) -> bool {
+    let mut list = views();
+    let Some(view) = list.iter_mut().find(|v| v.view_id == view_id) else {
+        return false;
+    };
+    match (wp_key, view.wp_underlay_steady) {
+        (Some(key), Some((prev, count))) if prev == key => {
+            let next = count.saturating_add(1);
+            view.wp_underlay_steady = Some((key, next));
+            next >= 2
+        }
+        (Some(key), _) => {
+            view.wp_underlay_steady = Some((key, 1));
+            false
+        }
+        (None, _) => {
+            view.wp_underlay_steady = None;
+            false
+        }
+    }
+}
+
 /// What a buffer shape refused on a plane is known by: its format, size and
 /// placement.
 type RefusedShape = (Format, (u32, u32), [f32; 4], [i32; 4]);
@@ -998,6 +1026,7 @@ fn publish(
                 was_direct: false,
                 overlay: None,
                 mat_underlay_steady: None,
+                wp_underlay_steady: None,
             });
             views.last_mut().expect("pushed")
         }
@@ -2506,12 +2535,12 @@ fn find_underlay_prefix(
             hash_steps_prefix(staged, idx + 1, size).map(|key| (idx + 1, key))
         });
 
+    let wp_steady = update_wp_underlay_steady(staged.view_id, wp_prefix.map(|(_, k)| k));
     let mat_steady = update_mat_underlay_steady(staged.view_id, mat_prefix.map(|(_, k)| k));
-    let (split_step, underlay_key) = match (wp_prefix, mat_prefix) {
-        (Some(_wp), Some(mp)) if mat_steady => mp,
+    let (split_step, underlay_key) = match (wp_prefix.filter(|_| wp_steady), mat_prefix) {
+        (_, Some(mp)) if mat_steady => mp,
         (Some(wp), _) => wp,
-        (None, Some(mp)) => mp,
-        (None, None) => return None,
+        (None, _) => return None,
     };
 
     // Inspect everything above `split_step`: software cursor disqualifies
@@ -2667,6 +2696,7 @@ mod tests {
             was_direct: true,
             overlay: Some(1),
             mat_underlay_steady: None,
+            wp_underlay_steady: None,
         });
         forget(view_id);
         let views = views();

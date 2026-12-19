@@ -5138,19 +5138,6 @@ impl Frame {
         let underlay_bake = underlay
             .as_ref()
             .filter(|u| u.bake && u.split_step > 0 && u.split_step <= steps.len() && u.image.size == target.size);
-        let underlay_bake_sampled = underlay_bake.is_some_and(|u| {
-            steps.iter().skip(u.split_step).any(|step| {
-                matches!(
-                    step,
-                    Step::Material(m)
-                        if m.fresh
-                            && m.frozen.is_none()
-                            && m.direct_source
-                                .as_ref()
-                                .is_some_and(|src| Arc::ptr_eq(&src.image, u.image))
-                )
-            })
-        });
         let backdrop_last = steps
             .iter()
             .enumerate()
@@ -5174,14 +5161,46 @@ impl Frame {
                     && !is_empty_rect(reads)
                     && image.size == target.size
             });
+        // When an underlay plane is active and copyable, initialize `backdrop`
+        // by copying `reads` from the baked underlay image instead of redrawing
+        // `steps[0..from_step]` (which avoids re-rendering the static prefix
+        // and prevents corrupting cached frosts below `from_step`).
+        let backdrop_copies_underlay = matches!(
+            (&underlay, &backdrop),
+            (Some(u), Some((image, _)))
+                if from_step > 0
+                    && u.image.copyable
+                    && image.copyable
+                    && u.image.format == image.format
+                    && u.image.size == image.size
+        );
+        let underlay_sampled = underlay.as_ref().is_some_and(|u| {
+            steps.iter().skip(from_step).any(|step| {
+                matches!(
+                    step,
+                    Step::Material(m)
+                        if m.fresh
+                            && m.frozen.is_none()
+                            && m.direct_source
+                                .as_ref()
+                                .is_some_and(|src| Arc::ptr_eq(&src.image, u.image))
+                )
+            })
+        });
+        let underlay_read = underlay_sampled || backdrop_copies_underlay;
+        let underlay_bake_read = underlay_bake.is_some() && underlay_read;
+        let underlay_read_unbaked =
+            underlay.is_some() && underlay_bake.is_none() && underlay_read;
         // When an underlay is already baked and neither backdrop nor samples
         // read steps below `from_step`, skip retaining or binding them.
-        let skip_steps_below =
-            if underlay_bake.is_none() && backdrop.is_none() && samples.is_empty() {
-                from_step
-            } else {
-                0
-            };
+        let skip_steps_below = if underlay_bake.is_none()
+            && (backdrop.is_none() || backdrop_copies_underlay)
+            && samples.is_empty()
+        {
+            from_step
+        } else {
+            0
+        };
         // The rest of what the frame changes comes from the buffer shown
         // before it, copied in before the frame draws.
         let repair = repair.filter(|repair| {
@@ -5534,10 +5553,14 @@ impl Frame {
         // frost reads before transitioning from UNDEFINED.
         let backdrop_acquire = || {
             let img = backdrop.map_or(vk::Image::null(), |(image, _)| image.image);
-            image_barrier(
+            let barrier = image_barrier(
                 img,
                 vk::ImageLayout::UNDEFINED,
-                vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                if backdrop_copies_underlay {
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL
+                } else {
+                    vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL
+                },
             )
             .src_stage_mask(
                 vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT
@@ -5545,31 +5568,62 @@ impl Frame {
                     | vk::PipelineStageFlags2::FRAGMENT_SHADER
                     | vk::PipelineStageFlags2::COMPUTE_SHADER,
             )
-            .src_access_mask(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE)
-            .dst_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
-            .dst_access_mask(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE)
+            .src_access_mask(
+                vk::AccessFlags2::COLOR_ATTACHMENT_WRITE | vk::AccessFlags2::TRANSFER_WRITE,
+            );
+            if backdrop_copies_underlay {
+                barrier
+                    .dst_stage_mask(vk::PipelineStageFlags2::COPY)
+                    .dst_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+            } else {
+                barrier
+                    .dst_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
+                    .dst_access_mask(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE)
+            }
         };
+        let is_copied_underlay = |image: &Arc<Image>| {
+            backdrop_copies_underlay
+                && underlay
+                    .as_ref()
+                    .is_some_and(|u| Arc::ptr_eq(image, u.image))
+        };
+        if backdrop_copies_underlay
+            && underlay_bake.is_none()
+            && let Some(u) = &underlay
+        {
+            retain_image(&mut self.keep, u.image);
+        }
         // Sampled images stay GENERAL: ownership moves, the layout does not,
         // so the barriers carry no decompression.
-        let sampled_barrier = |image: vk::Image, acquire: bool| {
-            let barrier = image_barrier(image, vk::ImageLayout::GENERAL, vk::ImageLayout::GENERAL);
+        let sampled_barrier = |image: &Arc<Image>, acquire: bool| {
+            let barrier =
+                image_barrier(image.image, vk::ImageLayout::GENERAL, vk::ImageLayout::GENERAL);
+            let copy = is_copied_underlay(image);
+            let stages = vk::PipelineStageFlags2::FRAGMENT_SHADER
+                | vk::PipelineStageFlags2::COMPUTE_SHADER
+                | if copy {
+                    vk::PipelineStageFlags2::COPY
+                } else {
+                    vk::PipelineStageFlags2::empty()
+                };
             if acquire {
                 barrier
                     .src_queue_family_index(foreign)
                     .dst_queue_family_index(gpu.family)
-                    .dst_stage_mask(
-                        vk::PipelineStageFlags2::FRAGMENT_SHADER
-                            | vk::PipelineStageFlags2::COMPUTE_SHADER,
+                    .dst_stage_mask(stages)
+                    .dst_access_mask(
+                        vk::AccessFlags2::SHADER_SAMPLED_READ
+                            | if copy {
+                                vk::AccessFlags2::TRANSFER_READ
+                            } else {
+                                vk::AccessFlags2::empty()
+                            },
                     )
-                    .dst_access_mask(vk::AccessFlags2::SHADER_SAMPLED_READ)
             } else {
                 barrier
                     .src_queue_family_index(gpu.family)
                     .dst_queue_family_index(foreign)
-                    .src_stage_mask(
-                        vk::PipelineStageFlags2::FRAGMENT_SHADER
-                            | vk::PipelineStageFlags2::COMPUTE_SHADER,
-                    )
+                    .src_stage_mask(stages)
             }
         };
         let target_acquire = if repair.is_some() {
@@ -5637,7 +5691,7 @@ impl Frame {
             .dst_access_mask(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE)
         });
         let underlay_bake_release = underlay_bake.map(|u| {
-            if underlay_bake_sampled {
+            if underlay_bake_read {
                 image_barrier(
                     u.image.image,
                     vk::ImageLayout::GENERAL,
@@ -5647,6 +5701,7 @@ impl Frame {
                 .dst_queue_family_index(foreign)
                 .src_stage_mask(
                     vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT
+                        | vk::PipelineStageFlags2::COPY
                         | vk::PipelineStageFlags2::COMPUTE_SHADER
                         | vk::PipelineStageFlags2::FRAGMENT_SHADER,
                 )
@@ -5670,7 +5725,7 @@ impl Frame {
             self.keep[1..]
                 .iter()
                 .filter(|image| image.external && !is_baking_underlay(image))
-                .map(|image| sampled_barrier(image.image, true))
+                .map(|image| sampled_barrier(image, true))
                 .chain(draws_target.then_some(target_acquire))
                 .chain(underlay_bake_acquire)
                 .chain(backdrop.map(|_| backdrop_acquire())),
@@ -5680,7 +5735,7 @@ impl Frame {
             self.keep[1..]
                 .iter()
                 .filter(|image| image.external && !is_baking_underlay(image))
-                .map(|image| sampled_barrier(image.image, false))
+                .map(|image| sampled_barrier(image, false))
                 .chain(underlay_bake_release)
                 .chain(draws_target.then(|| {
                     image_barrier(
@@ -5828,7 +5883,7 @@ impl Frame {
             // barrier AND this submission actually samples an Impeller image
             // (skipped completely on client-only / fullscreen game frames).
             // Post-copy upload barriers are merged into `acquire` above.
-            let mut memory_barriers = [vk::MemoryBarrier2::default(); 2];
+            let mut memory_barriers = [vk::MemoryBarrier2::default(); 3];
             let mut memory_barrier_count = 0usize;
             if emit_shell_barrier {
                 memory_barriers[memory_barrier_count] = vk::MemoryBarrier2::default()
@@ -5846,6 +5901,18 @@ impl Frame {
                     vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
                     vk::AccessFlags2::COLOR_ATTACHMENT_READ
                         | vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+                );
+                memory_barrier_count += 1;
+            }
+            if underlay_read_unbaked {
+                // `FOREIGN -> gpu.family` acquires ignore `src_stage_mask`, so
+                // order compute/copy reads of an already-baked underlay image
+                // after any earlier submission on this queue that baked it.
+                memory_barriers[memory_barrier_count] = prior_target_work_barrier(
+                    vk::PipelineStageFlags2::COMPUTE_SHADER
+                        | vk::PipelineStageFlags2::FRAGMENT_SHADER
+                        | vk::PipelineStageFlags2::COPY,
+                    vk::AccessFlags2::SHADER_SAMPLED_READ | vk::AccessFlags2::TRANSFER_READ,
                 );
                 memory_barrier_count += 1;
             }
@@ -5887,6 +5954,8 @@ impl Frame {
             };
             let draws_any = draws_target || underlay_bake.is_some();
             let (query_kinds, query_instances) = if draws_any {
+                self.scratch.frost_done.clear();
+                self.scratch.frost_done.resize(steps.len(), false);
                 let mut recorder = PassRecorder::new(
                     &gpu,
                     command,
@@ -5907,12 +5976,13 @@ impl Frame {
                         0,
                         None,
                         true,
+                        false,
                         whole_vk,
                         &steps[..u.split_step],
                         true,
                         &mut self.scratch,
                     )?;
-                    if underlay_bake_sampled {
+                    if underlay_bake_read {
                         image_barriers(
                             d,
                             command,
@@ -5925,39 +5995,109 @@ impl Frame {
                             .src_access_mask(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE)
                             .dst_stage_mask(
                                 vk::PipelineStageFlags2::COMPUTE_SHADER
-                                    | vk::PipelineStageFlags2::FRAGMENT_SHADER,
+                                    | vk::PipelineStageFlags2::FRAGMENT_SHADER
+                                    | vk::PipelineStageFlags2::COPY,
                             )
-                            .dst_access_mask(vk::AccessFlags2::SHADER_SAMPLED_READ)],
+                            .dst_access_mask(
+                                vk::AccessFlags2::SHADER_SAMPLED_READ
+                                    | vk::AccessFlags2::TRANSFER_READ,
+                            )],
                         );
                     }
                 }
-                if let Some((image, reads)) = backdrop {
-                    recorder.record_into(
-                        image,
-                        0,
-                        0,
-                        None,
-                        true,
-                        reads,
-                        &steps[..backdrop_last],
-                        false,
-                        &mut self.scratch,
-                    )?;
+                if from_step > 0 {
+                    // Steps below `from_step` are already in the underlay image
+                    // (baked above or in a prior frame): never re-run their
+                    // frosts from a partial backdrop pass.
+                    self.scratch.frost_done[..from_step].fill(true);
                 }
-                let mut ran_frosts = backdrop.is_some();
+                if let Some((image, reads)) = backdrop {
+                    if backdrop_copies_underlay
+                        && let Some(u) = &underlay
+                    {
+                        let offset = vk::Offset3D {
+                            x: reads.offset.x,
+                            y: reads.offset.y,
+                            z: 0,
+                        };
+                        let copy = vk::ImageCopy::default()
+                            .src_subresource(color_layers())
+                            .dst_subresource(color_layers())
+                            .src_offset(offset)
+                            .dst_offset(offset)
+                            .extent(vk::Extent3D {
+                                width: reads.extent.width,
+                                height: reads.extent.height,
+                                depth: 1,
+                            });
+                        d.cmd_copy_image(
+                            command,
+                            u.image.image,
+                            vk::ImageLayout::GENERAL,
+                            image.image,
+                            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                            &[copy],
+                        );
+                        image_barriers(
+                            d,
+                            command,
+                            &[image_barrier(
+                                image.image,
+                                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                                vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                            )
+                            .src_stage_mask(vk::PipelineStageFlags2::COPY)
+                            .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+                            .dst_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
+                            .dst_access_mask(
+                                vk::AccessFlags2::COLOR_ATTACHMENT_READ
+                                    | vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+                            )],
+                        );
+                        recorder.record_into(
+                            image,
+                            0,
+                            from_step,
+                            None,
+                            true,
+                            true,
+                            reads,
+                            &steps[..backdrop_last],
+                            false,
+                            &mut self.scratch,
+                        )?;
+                    } else {
+                        recorder.record_into(
+                            image,
+                            0,
+                            0,
+                            None,
+                            true,
+                            false,
+                            reads,
+                            &steps[..backdrop_last],
+                            false,
+                            &mut self.scratch,
+                        )?;
+                    }
+                }
+                // Keep `frosts = true` on the target passes: `frost_done` tracks
+                // every frost already completed by `underlay_bake` or `backdrop`,
+                // so any direct-source or chained frost sitting at `idx >= backdrop_last`
+                // still runs here while target-sampling frosts are never repeated.
                 if !is_empty_rect(area) {
                     recorder.record_into(
                         target,
                         from,
                         from_step,
                         cover_strip,
-                        !ran_frosts,
+                        true,
+                        false,
                         area,
                         steps,
                         true,
                         &mut self.scratch,
                     )?;
-                    ran_frosts = true;
                 }
                 if let Some(extra) = extra_area {
                     recorder.record_into(
@@ -5965,7 +6105,8 @@ impl Frame {
                         from,
                         from_step,
                         cover_strip,
-                        !ran_frosts,
+                        true,
+                        false,
                         extra,
                         steps,
                         true,
@@ -6007,6 +6148,7 @@ impl Frame {
                         0,
                         0,
                         None,
+                        false,
                         false,
                         rect,
                         &steps[..job.below.min(steps.len())],
@@ -6059,6 +6201,7 @@ impl Frame {
                         from,
                         from_step,
                         cover_strip,
+                        false,
                         false,
                         rect,
                         steps,
@@ -8661,6 +8804,7 @@ impl<'a> PassRecorder<'a> {
         from_step: usize,
         cover_strip: Option<(u32, [i32; 4])>,
         frosts: bool,
+        preserve_existing: bool,
         area: vk::Rect2D,
         steps: &[Step],
         draw_after_last_frost: bool,
@@ -8681,19 +8825,25 @@ impl<'a> PassRecorder<'a> {
         let d = &gpu.device;
         let command = self.command;
         let area_rect = self.target_rect(area);
-        let first_overwrites = self.first_overwrites(steps, area_rect);
-        let clear_fold = if self.from == 0 && self.from_step == 0 && !first_overwrites {
-            self.fold_leading_clear(steps, area_rect)
+        let first_overwrites = !preserve_existing && self.first_overwrites(steps, area_rect);
+        let clear_fold =
+            if !preserve_existing && self.from == 0 && self.from_step == 0 && !first_overwrites {
+                self.fold_leading_clear(steps, area_rect)
+            } else {
+                None
+            };
+        let (load, clear_rgba) = if preserve_existing {
+            (vk::AttachmentLoadOp::LOAD, [0.0; 4])
         } else {
-            None
+            match clear_fold {
+                Some((_, rgba)) => (vk::AttachmentLoadOp::CLEAR, rgba),
+                None if first_overwrites => (vk::AttachmentLoadOp::DONT_CARE, [0.0; 4]),
+                None => (vk::AttachmentLoadOp::CLEAR, [0.0; 4]),
+            }
         };
-        let (load, clear_rgba) = match clear_fold {
-            Some((_, rgba)) => (vk::AttachmentLoadOp::CLEAR, rgba),
-            None if first_overwrites => (vk::AttachmentLoadOp::DONT_CARE, [0.0; 4]),
-            None => (vk::AttachmentLoadOp::CLEAR, [0.0; 4]),
-        };
-        scratch.frost_done.clear();
-        scratch.frost_done.resize(steps.len(), false);
+        if scratch.frost_done.len() < steps.len() {
+            scratch.frost_done.resize(steps.len(), false);
+        }
         // SAFETY: recording outside rendering; compute direct-source frosts
         // (sampling client/underlay images directly) and then any chained
         // frosts whose parents are already cached or just completed, so none

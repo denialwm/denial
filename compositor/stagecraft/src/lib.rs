@@ -4075,7 +4075,7 @@ impl SceneComposer {
             }
         }
         scratch.active_frosts.clear();
-        for step in &staged.steps {
+        for (step_idx, step) in staged.steps.iter().enumerate() {
             let Step::Material(material) = step else {
                 continue;
             };
@@ -4093,6 +4093,13 @@ impl SceneComposer {
                     }
                     None => (FrostMeta::default(), FrostKey::Record(material.record)),
                 };
+                // A fresh material below an already-baked hardware underlay
+                // split was skipped by the GPU submission: never insert its
+                // uncomputed pixels into the frost cache.
+                if step_idx < from_step && !bake_underlay && material.fresh {
+                    state.frosts.remove(&(staged.view_id, key));
+                    continue;
+                }
                 let entry = CachedFrost {
                     frost: Arc::clone(frost),
                     plan: material.plan,
@@ -9773,6 +9780,7 @@ fn plan_chained_frosts_with(
                 if m.fresh
                     && m.frozen.is_none()
                     && m.window.is_none()
+                    && m.direct_source.is_none()
                     && (!require_frost || m.frost.is_some())
                     && material::uses_chain_compute(&m.plan) =>
             {
