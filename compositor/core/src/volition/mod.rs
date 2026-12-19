@@ -15,11 +15,8 @@ use std::collections::BinaryHeap;
 use std::fmt;
 use std::io;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::mpsc::{
-    Receiver, RecvTimeoutError, SyncSender, TryRecvError, TrySendError, sync_channel,
-};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -268,6 +265,15 @@ impl PlaneCommit {
         self
     }
 
+    /// Clears any pending primary-plane `IN_FENCE_FD` (used when superseding a
+    /// queued lookahead commit with a newer, already GPU-signaled framebuffer).
+    fn clear_primary_in_fence(&mut self) {
+        if let Some(index) = self.fence_index {
+            self.values[index] = u64::MAX;
+        }
+        self.plane_in_fences[0] = None;
+    }
+
     /// IN_FENCE_FD's value for plane `slot`: the fence's descriptor, or -1 (it is signed).
     #[cfg(test)]
     fn plane_in_fence_value(&self, slot: usize) -> u64 {
@@ -416,6 +422,24 @@ fn commit_flags() -> AtomicCommitFlags {
     AtomicCommitFlags::PAGE_FLIP_EVENT | AtomicCommitFlags::NONBLOCK
 }
 
+/// Non-blocking check for whether a DMA sync-file fence has already signaled.
+pub fn sync_fence_signaled(fence: BorrowedFd<'_>) -> bool {
+    use rustix::event::{PollFd, PollFlags, Timespec, poll};
+    let mut fds = [PollFd::new(&fence, PollFlags::IN)];
+    let zero = Timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    let Ok(ready) = poll(&mut fds, Some(&zero)) else {
+        return false;
+    };
+    if ready != 1 {
+        return false;
+    }
+    let revents = fds[0].revents();
+    revents.contains(PollFlags::IN) && !revents.intersects(PollFlags::ERR | PollFlags::NVAL)
+}
+
 /// Identifies one commit in the compositor-owned presentation streams.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct CommitId {
@@ -557,11 +581,71 @@ fn schedule_order(
         .then_with(|| right_order.cmp(&left_order))
 }
 
-struct CommitScheduler {
-    jobs: Option<SyncSender<CommitJob>>,
-    cancelled: Arc<AtomicBool>,
-    pending: Arc<AtomicUsize>,
+struct SchedulerQueue {
+    jobs: BinaryHeap<ScheduledCommit>,
+    order: u64,
+    pending: usize,
     capacity: usize,
+    closed: bool,
+    cancelled: bool,
+}
+
+impl SchedulerQueue {
+    fn new(capacity: usize) -> Self {
+        Self {
+            jobs: BinaryHeap::with_capacity(capacity),
+            order: 0,
+            pending: 0,
+            capacity,
+            closed: false,
+            cancelled: false,
+        }
+    }
+
+    fn push_job(&mut self, job: CommitJob) {
+        self.jobs.push(ScheduledCommit {
+            ready_at: job.not_before,
+            job,
+            expires_at: None,
+            order: self.order,
+        });
+        self.order = self.order.wrapping_add(1);
+    }
+
+    /// Atomically replaces the framebuffer and commit identity of an unstarted
+    /// queued commit (`expires_at.is_none()`) while preserving its scheduled
+    /// `not_before` deadline and any cursor/overlay properties.
+    fn replace_framebuffer(
+        &mut self,
+        instance: u64,
+        old: CommitId,
+        replacement: CommitId,
+        framebuffer: framebuffer::Handle,
+    ) -> bool {
+        if self.cancelled {
+            return false;
+        }
+        let mut entries = std::mem::take(&mut self.jobs).into_vec();
+        let mut replaced = false;
+        for entry in &mut entries {
+            if entry.job.instance == instance
+                && entry.job.commit == old
+                && entry.expires_at.is_none()
+            {
+                entry.job.commit = replacement;
+                entry.job.framebuffer = framebuffer;
+                entry.job.request.clear_primary_in_fence();
+                replaced = true;
+                break;
+            }
+        }
+        self.jobs = BinaryHeap::from(entries);
+        replaced
+    }
+}
+
+struct CommitScheduler {
+    shared: Arc<(Mutex<SchedulerQueue>, Condvar)>,
     worker: Option<thread::JoinHandle<()>>,
 }
 
@@ -578,70 +662,68 @@ impl CommitScheduler {
                 "Volition lookahead capacity must be non-zero",
             ));
         }
-        let (jobs, receiver) = sync_channel::<CommitJob>(capacity);
-        let cancelled = Arc::new(AtomicBool::new(false));
-        let worker_cancelled = Arc::clone(&cancelled);
-        let pending = Arc::new(AtomicUsize::new(0));
-        let worker_pending = Arc::clone(&pending);
+        let shared = Arc::new((Mutex::new(SchedulerQueue::new(capacity)), Condvar::new()));
+        let worker_shared = Arc::clone(&shared);
         let worker = thread::Builder::new()
             .name("volition-kms".into())
             .spawn(move || {
                 initialize_thread();
-                run_scheduler(
-                    drm,
-                    receiver,
-                    &worker_cancelled,
-                    &worker_pending,
-                    &report_event,
-                );
+                run_scheduler(drm, &worker_shared, &report_event);
             })?;
         Ok(Self {
-            jobs: Some(jobs),
-            cancelled,
-            pending,
-            capacity,
+            shared,
             worker: Some(worker),
         })
     }
 
     fn try_submit(&self, job: CommitJob) -> io::Result<Submission> {
-        let Some(jobs) = self.jobs.as_ref() else {
+        let (lock, cvar) = &*self.shared;
+        let mut queue = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if queue.closed || queue.cancelled {
             return Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
                 "Volition KMS commit scheduler is shut down",
             ));
-        };
-        if self
-            .pending
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |pending| {
-                (pending < self.capacity).then_some(pending + 1)
-            })
-            .is_err()
-        {
+        }
+        if queue.pending >= queue.capacity {
             return Ok(Submission::Backpressured);
         }
-        match jobs.try_send(job) {
-            Ok(()) => Ok(Submission::Queued),
-            Err(TrySendError::Full(_)) => {
-                self.pending.fetch_sub(1, Ordering::AcqRel);
-                Ok(Submission::Backpressured)
-            }
-            Err(TrySendError::Disconnected(_)) => {
-                self.pending.fetch_sub(1, Ordering::AcqRel);
-                Err(io::Error::new(
-                    io::ErrorKind::BrokenPipe,
-                    "Volition KMS commit scheduler exited unexpectedly",
-                ))
-            }
-        }
+        queue.pending += 1;
+        queue.push_job(job);
+        cvar.notify_one();
+        Ok(Submission::Queued)
+    }
+
+    fn try_replace_framebuffer(
+        &self,
+        instance: u64,
+        old: CommitId,
+        replacement: CommitId,
+        framebuffer: framebuffer::Handle,
+    ) -> bool {
+        let (lock, _) = &*self.shared;
+        let mut queue = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        queue.replace_framebuffer(instance, old, replacement, framebuffer)
     }
 
     fn shutdown(&mut self) {
         if self.worker.is_none() {
             return;
         }
-        self.cancelled.store(true, Ordering::Release);
-        self.jobs.take();
+        {
+            let (lock, cvar) = &*self.shared;
+            let mut queue = lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            queue.cancelled = true;
+            queue.closed = true;
+            queue.jobs.clear();
+            cvar.notify_all();
+        }
         if let Some(worker) = self.worker.take() {
             worker.thread().unpark();
             let _ = worker.join();
@@ -655,41 +737,25 @@ impl Drop for CommitScheduler {
     }
 }
 
-fn schedule_job(queue: &mut BinaryHeap<ScheduledCommit>, order: &mut u64, job: CommitJob) {
-    queue.push(ScheduledCommit {
-        ready_at: job.not_before,
-        job,
-        expires_at: None,
-        order: *order,
-    });
-    *order = order.wrapping_add(1);
-}
-
-fn drain_jobs(
-    receiver: &Receiver<CommitJob>,
-    queue: &mut BinaryHeap<ScheduledCommit>,
-    order: &mut u64,
-) -> bool {
-    loop {
-        match receiver.try_recv() {
-            Ok(job) => schedule_job(queue, order, job),
-            Err(TryRecvError::Empty) => return true,
-            Err(TryRecvError::Disconnected) => return false,
-        }
+fn finish_job(
+    shared: &(Mutex<SchedulerQueue>, Condvar),
+    report_event: &EventReporter,
+    event: Event,
+) {
+    {
+        let mut queue = shared
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        debug_assert!(queue.pending > 0);
+        queue.pending = queue.pending.saturating_sub(1);
     }
-}
-
-fn finish_job(pending: &AtomicUsize, report_event: &EventReporter, event: Event) {
-    let previous = pending.fetch_sub(1, Ordering::AcqRel);
-    debug_assert!(previous > 0);
     report_event(event);
 }
 
 fn run_scheduler(
     drm: OwnedFd,
-    receiver: Receiver<CommitJob>,
-    cancelled: &AtomicBool,
-    pending: &AtomicUsize,
+    shared: &(Mutex<SchedulerQueue>, Condvar),
     report_event: &EventReporter,
 ) {
     // Tighten Linux timer slack to 1 ns so pre-vblank commit pacing wakes on
@@ -698,41 +764,38 @@ fn run_scheduler(
     #[cfg(target_os = "linux")]
     let _ = rustix::thread::set_current_timer_slack(std::num::NonZeroU64::new(1));
 
-    let mut queue = BinaryHeap::new();
-    let mut order = 0_u64;
-    let mut connected = true;
-
-    while !cancelled.load(Ordering::Acquire) {
-        if connected {
-            connected = drain_jobs(&receiver, &mut queue, &mut order);
-        }
-
-        let Some(next_ready_at) = queue.peek().map(|scheduled| scheduled.ready_at) else {
-            if !connected {
-                return;
+    let (lock, cvar) = shared;
+    loop {
+        let mut scheduled = {
+            let mut queue = lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            loop {
+                if queue.cancelled {
+                    return;
+                }
+                let Some(next_ready_at) = queue.jobs.peek().map(|item| item.ready_at) else {
+                    if queue.closed {
+                        return;
+                    }
+                    queue = cvar
+                        .wait(queue)
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    continue;
+                };
+                let now = Instant::now();
+                if now < next_ready_at {
+                    let wait = next_ready_at.saturating_duration_since(now);
+                    let (guard, _) = cvar
+                        .wait_timeout(queue, wait)
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    queue = guard;
+                    continue;
+                }
+                break queue.jobs.pop().expect("peeked Volition commit");
             }
-            match receiver.recv() {
-                Ok(job) => schedule_job(&mut queue, &mut order, job),
-                Err(_) => return,
-            }
-            continue;
         };
 
-        let now = Instant::now();
-        if now < next_ready_at && connected {
-            match receiver.recv_timeout(next_ready_at.saturating_duration_since(now)) {
-                Ok(job) => schedule_job(&mut queue, &mut order, job),
-                Err(RecvTimeoutError::Timeout) => {}
-                Err(RecvTimeoutError::Disconnected) => connected = false,
-            }
-            continue;
-        }
-        if now < next_ready_at {
-            thread::park_timeout(next_ready_at.saturating_duration_since(now));
-            continue;
-        }
-
-        let mut scheduled = queue.pop().expect("peeked Volition commit");
         let attempted_at = Instant::now();
         let expires_at = *scheduled
             .expires_at
@@ -744,7 +807,7 @@ fn run_scheduler(
             .submit(drm.as_fd(), scheduled.job.framebuffer)
         {
             Ok(()) => finish_job(
-                pending,
+                shared,
                 report_event,
                 Event::Submitted {
                     instance: scheduled.job.instance,
@@ -758,7 +821,7 @@ fn run_scheduler(
                     && !is_retryable_lookahead_error(&source) =>
             {
                 finish_job(
-                    pending,
+                    shared,
                     report_event,
                     Event::CursorRejected(Failure {
                         instance: scheduled.job.instance,
@@ -772,11 +835,18 @@ fn run_scheduler(
                     // Reinsert instead of retrying in place. Another output whose
                     // edge is already due can then enter KMS before this busy
                     // stream's next attempt.
+                    let mut queue = lock
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if queue.cancelled {
+                        queue.pending = queue.pending.saturating_sub(1);
+                        return;
+                    }
                     scheduled.ready_at = attempted_at + LOOKAHEAD_RETRY_INTERVAL;
-                    queue.push(scheduled);
+                    queue.jobs.push(scheduled);
                 }
                 LookaheadFailureDisposition::Recover => finish_job(
-                    pending,
+                    shared,
                     report_event,
                     Event::Stalled(Failure {
                         instance: scheduled.job.instance,
@@ -785,7 +855,7 @@ fn run_scheduler(
                     }),
                 ),
                 LookaheadFailureDisposition::Fail => finish_job(
-                    pending,
+                    shared,
                     report_event,
                     Event::Failed(Failure {
                         instance: scheduled.job.instance,
@@ -931,6 +1001,23 @@ impl Volition {
             framebuffer,
             not_before,
         })
+    }
+
+    /// Atomically replaces the framebuffer and commit identity of `old` while
+    /// it is still waiting in Volition's lookahead queue prior to DRM
+    /// submission, dropping any stale primary-plane `IN_FENCE_FD` (the caller
+    /// guarantees the replacement framebuffer is already GPU-signaled).
+    ///
+    /// Returns `true` when the swap succeeded before the worker popped `old`,
+    /// or `false` if `old` has already entered KMS.
+    pub fn replace_queued_framebuffer(
+        &mut self,
+        old: CommitId,
+        replacement: CommitId,
+        framebuffer: framebuffer::Handle,
+    ) -> bool {
+        self.scheduler
+            .try_replace_framebuffer(self.instance, old, replacement, framebuffer)
     }
 
     /// Distinguishes this instance from workers retiring after an old display
@@ -1262,5 +1349,73 @@ mod submit_lead_tests {
                 .is_optional_or_cursor_rejection()
         );
         assert!(primary.clone().optional().is_optional_or_cursor_rejection());
+    }
+
+    #[test]
+    fn queued_commit_framebuffer_can_be_atomically_superseded_before_submit() {
+        use smithay::reexports::drm::control::from_u32;
+
+        let property = |n| from_u32(n).unwrap();
+        let fence = Arc::new(OwnedFd::from(std::fs::File::open("/dev/null").unwrap()));
+        let primary = PlaneCommit::new(
+            from_u32(1).unwrap(),
+            PlaneProperties {
+                framebuffer: property(2),
+                source_x: property(3),
+                source_y: property(4),
+                source_width: property(5),
+                source_height: property(6),
+                rotation: None,
+                in_fence_fd: Some(property(8)),
+            },
+            PixelRect {
+                x: 0,
+                y: 0,
+                width: 1220,
+                height: 2712,
+            },
+        )
+        .with_in_fence(fence);
+        let cursor_plane = CursorPlane {
+            object: from_u32(9).unwrap(),
+            properties: std::array::from_fn(|i| property(10 + i as u32)),
+            in_fence_fd: None,
+        };
+        let request = primary.with_cursor(CursorCommit {
+            plane: cursor_plane,
+            values: [88, 77, 0, 0, 64 << 16, 64 << 16, 10, 20, 64, 64],
+            in_fence: None,
+        });
+        assert_ne!(request.in_fence_value(), u64::MAX);
+
+        let now = Instant::now();
+        let old_id = CommitId { stream: 0, frame: 1 };
+        let new_id = CommitId { stream: 0, frame: 2 };
+        let mut queue = SchedulerQueue::new(4);
+        queue.pending = 1;
+        queue.push_job(CommitJob {
+            instance: 7,
+            commit: old_id,
+            request,
+            framebuffer: from_u32(101).unwrap(),
+            not_before: now + Duration::from_millis(6),
+        });
+
+        // Wrong instance or unknown commit fails without disturbing the queue.
+        assert!(!queue.replace_framebuffer(99, old_id, new_id, from_u32(202).unwrap()));
+        assert!(!queue.replace_framebuffer(7, new_id, old_id, from_u32(202).unwrap()));
+
+        // Matching unstarted commit is replaced atomically while preserving its
+        // deadline and cursor plane, and clearing the stale primary in-fence.
+        assert!(queue.replace_framebuffer(7, old_id, new_id, from_u32(202).unwrap()));
+        let entry = queue.jobs.pop().expect("replaced commit remains queued");
+        assert_eq!(entry.job.commit, new_id);
+        assert_eq!(entry.job.framebuffer, from_u32(202).unwrap());
+        assert_eq!(entry.ready_at, now + Duration::from_millis(6));
+        assert_eq!(entry.job.request.in_fence_value(), u64::MAX);
+        assert_eq!(entry.job.request.planes(), 2);
+
+        // Once popped by the worker, replacement returns false.
+        assert!(!queue.replace_framebuffer(7, new_id, old_id, from_u32(303).unwrap()));
     }
 }

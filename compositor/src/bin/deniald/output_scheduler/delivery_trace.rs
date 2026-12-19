@@ -353,7 +353,14 @@ mod tests {
             frame: 1,
         };
         frames
-            .schedule_ready(commit, Some(now), None, Duration::from_millis(1), false)
+            .schedule_ready(
+                commit,
+                Some(now),
+                now + Duration::from_millis(8),
+                None,
+                Duration::from_millis(1),
+                false,
+            )
             .unwrap();
         assert!(matches!(
             frames.retire_completion(),

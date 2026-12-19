@@ -334,10 +334,46 @@ fn ready_successor_replaceable(
     Some(replaceable)
 }
 
+/// Whether a `Scheduled` (not yet submitted to KMS) frame is carrying an
+/// already-elapsed catch-up generation that can be safely superseded in-place
+/// by a strictly newer, GPU-ready `ready` frame targeting the same or later
+/// display edge.
+#[allow(clippy::too_many_arguments)]
+fn scheduled_supersedable(
+    vrr: bool,
+    waking: bool,
+    strict_fingerprint_epoch: bool,
+    scheduled: &ScheduledFrame,
+    ready: &OutputFrame,
+) -> bool {
+    if vrr
+        || waking
+        || scheduled.frame.switched_mode
+        || scheduled.frame.direct.is_some()
+        || ready.direct.is_some()
+        || scheduled.frame.capture_revision != 0
+        || scheduled.frame.index == ready.index
+        || scheduled.frame.request.hardware_cursor() != ready.request.hardware_cursor()
+        || (strict_fingerprint_epoch
+            && scheduled.frame.request.fingerprint_epoch != ready.request.fingerprint_epoch)
+    {
+        return false;
+    }
+    let tolerance = ELAPSED_READY_TARGET_TOLERANCE.min(scheduled.frame.request.tick.interval / 4);
+    let scheduled_target = scheduled.frame.request.tick.presentation_target;
+    let ready_target = ready.request.tick.presentation_target;
+    scheduled
+        .submit_target
+        .saturating_duration_since(scheduled_target)
+        > tolerance
+        && ready_target.saturating_duration_since(scheduled_target) > tolerance
+}
+
 #[derive(Debug)]
 struct ScheduledFrame {
     commit: CommitId,
     scheduled_at: Instant,
+    submit_target: Instant,
     frame: OutputFrame,
 }
 
@@ -402,6 +438,7 @@ impl OutputPipelineFrames {
         &mut self,
         commit: CommitId,
         queued_at: Option<Instant>,
+        submit_target: Instant,
         render_fence: Option<Arc<OwnedFd>>,
         used_submit_lead: Duration,
         switched_mode: bool,
@@ -423,9 +460,34 @@ impl OutputPipelineFrames {
         self.in_flight = Some(InFlightFrame::Scheduled(ScheduledFrame {
             commit,
             scheduled_at,
+            submit_target,
             frame,
         }));
         Ok(())
+    }
+
+    fn supersede_scheduled_with_ready(
+        &mut self,
+        commit: CommitId,
+        queued_at: Option<Instant>,
+    ) -> Result<OutputFrame, &'static str> {
+        let Some(InFlightFrame::Scheduled(scheduled)) = self.in_flight.as_mut() else {
+            return Err("no scheduled output generation to supersede");
+        };
+        let mut replacement = self
+            .ready
+            .take()
+            .ok_or("an output successor is not ready")?;
+        if let Some(delivery) = replacement.delivery.as_mut() {
+            delivery.queued_at = queued_at;
+        }
+        replacement.render_fence = None;
+        replacement.used_submit_lead = scheduled.frame.used_submit_lead;
+        replacement.switched_mode = scheduled.frame.switched_mode;
+        scheduled.commit = commit;
+        scheduled.scheduled_at = queued_at.unwrap_or_else(Instant::now);
+        let replaced = std::mem::replace(&mut scheduled.frame, replacement);
+        Ok(replaced)
     }
 
     fn scheduled_commit(&self) -> Option<CommitId> {
@@ -3014,10 +3076,137 @@ impl OutputScheduler {
                     .any(|pipeline| pipeline.wake_modeset.is_some() || pipeline.wake_frame_pending),
         );
         for (pipeline_index, pipeline) in pipelines.iter_mut().enumerate() {
-            if pipeline.powering_off
-                || pipeline.frames.in_flight.is_some()
-                || pipeline.frames.ready.is_none()
-            {
+            if pipeline.powering_off || pipeline.frames.ready.is_none() {
+                continue;
+            }
+            if let Some(InFlightFrame::Scheduled(scheduled)) = pipeline.frames.in_flight.as_ref() {
+                let ready = pipeline
+                    .frames
+                    .ready
+                    .as_ref()
+                    .expect("checked ready output frame");
+                let waking = pipeline.wake_modeset.is_some() || pipeline.wake_frame_pending;
+                let strict_fp = events.fingerprint.strict_epoch_for(pipeline.output_id);
+                if scheduled_supersedable(pipeline.vrr, waking, strict_fp, scheduled, ready) {
+                    let old_commit = scheduled.commit;
+                    let new_frame_index = ready.index;
+                    let owns_output_slot = ready.owns_output_slot;
+                    let fence_pool_index = ready_fences
+                        .iter()
+                        .position(|pool| pool.output_id == pipeline.output_id)
+                        .ok_or("output pipeline lost its render-fence pool")?;
+                    let mut gpu_ready = !owns_output_slot;
+                    if owns_output_slot {
+                        let ready_fence = ready_fences[fence_pool_index]
+                            .slots
+                            .get_mut(new_frame_index)
+                            .ok_or("ready frame exceeds its output fence pool")?;
+                        if !ready_fence.signaled
+                            && ready_fence
+                                .fence
+                                .as_ref()
+                                .is_some_and(|f| volition::sync_fence_signaled(f.as_fd()))
+                        {
+                            ready_fence.signaled = true;
+                            if let Some(audit) = audit.as_mut() {
+                                audit.record_fence_signal(
+                                    fence_pool_index * audit_stride + new_frame_index,
+                                    ready_fence.token,
+                                );
+                            }
+                        }
+                        if ready_fence.signaled {
+                            gpu_ready = true;
+                        } else if !ready_fence.watched
+                            && let Some(fence) = ready_fence.fence.as_ref()
+                        {
+                            let cloned = fence.as_fd().try_clone_to_owned()?;
+                            ready_fence.watched = true;
+                            pending_fence_watches.push(ReadyFenceWatch {
+                                fence: cloned,
+                                signal: ReadyFenceSignal {
+                                    output: pipeline.output_id,
+                                    index: new_frame_index,
+                                    token: ready_fence.token,
+                                },
+                            });
+                        }
+                    }
+                    if gpu_ready {
+                        let new_commit = CommitId {
+                            stream: pipeline_index,
+                            frame: new_frame_index,
+                        };
+                        let framebuffer = swapchains
+                            .framebuffer(pipeline.output_id, new_frame_index)
+                            .ok_or("ready frame exceeds its native output pool")?;
+                        if presentation.replace_queued_framebuffer(
+                            old_commit,
+                            new_commit,
+                            framebuffer,
+                        ) {
+                            let queued_at = ready.delivery.is_some().then(Instant::now);
+                            let mut old_frame = pipeline
+                                .frames
+                                .supersede_scheduled_with_ready(new_commit, queued_at)?;
+                            if owns_output_slot {
+                                let ready_fence = ready_fences[fence_pool_index]
+                                    .slots
+                                    .get_mut(new_frame_index)
+                                    .ok_or("ready frame exceeds its output fence pool")?;
+                                ready_fence.release_user()?;
+                            }
+                            if let Some(trace) = delivery_trace.as_mut() {
+                                trace.finish(
+                                    old_frame.delivery.take(),
+                                    DeliveryOutcome::ElapsedSuccessor,
+                                    None,
+                                    None,
+                                    None,
+                                );
+                            }
+                            if let Some(audit) = audit.as_mut() {
+                                audit.stale_ready_drops =
+                                    audit.stale_ready_drops.saturating_add(1);
+                            }
+                            let old_index = old_frame.index;
+                            let old_owns_slot = old_frame.owns_output_slot;
+                            let old_fence = old_frame.render_fence.take();
+                            drop(old_frame);
+                            if let Some(fence) = old_fence {
+                                if volition::sync_fence_signaled(fence.as_fd()) {
+                                    if old_owns_slot {
+                                        runtime.release_output(pipeline.output_id, old_index)?;
+                                    }
+                                } else {
+                                    let owned = match Arc::try_unwrap(fence) {
+                                        Ok(fd) => fd,
+                                        Err(arc) => arc.as_fd().try_clone_to_owned()?,
+                                    };
+                                    let slot = ready_fences[fence_pool_index]
+                                        .slots
+                                        .get_mut(old_index)
+                                        .ok_or("superseded commit exceeds its render-fence pool")?;
+                                    let token = next_ready_fence_token();
+                                    slot.claim_pending_discard(token)?;
+                                    pending_fence_watches.push(ReadyFenceWatch {
+                                        fence: owned,
+                                        signal: ReadyFenceSignal {
+                                            output: pipeline.output_id,
+                                            index: old_index,
+                                            token,
+                                        },
+                                    });
+                                }
+                            } else if old_owns_slot {
+                                runtime.release_output(pipeline.output_id, old_index)?;
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+            if pipeline.frames.in_flight.is_some() {
                 continue;
             }
             if let Some(hold) = pipeline
@@ -3318,7 +3507,14 @@ impl OutputScheduler {
                 }
 
                 let submitted_at = Instant::now();
-                pipeline.frames.schedule_ready(commit, queued_at, None, Duration::ZERO, false)?;
+                pipeline.frames.schedule_ready(
+                    commit,
+                    queued_at,
+                    presentation_target,
+                    None,
+                    Duration::ZERO,
+                    false,
+                )?;
                 let submitted_frame = pipeline
                     .frames
                     .acknowledge_submission(commit, submitted_at, true)?;
@@ -3509,6 +3705,7 @@ impl OutputScheduler {
                 pipeline.frames.schedule_ready(
                     commit,
                     queued_at,
+                    submit_target,
                     composed_render_fence,
                     submit_lead,
                     switching,
@@ -4601,6 +4798,7 @@ mod submit_lead_tests {
             .schedule_ready(
                 CommitId { stream: 0, frame: 0 },
                 Some(t0),
+                t0 + interval,
                 None,
                 Duration::from_millis(1),
                 false,
@@ -4937,7 +5135,14 @@ mod direct_bypass_tests {
             .expect("install bypassed ready frame");
         let commit = CommitId { stream: 0, frame: 0 };
         frames
-            .schedule_ready(commit, Some(now), None, Duration::from_millis(1), false)
+            .schedule_ready(
+                commit,
+                Some(now),
+                now + Duration::from_millis(8),
+                None,
+                Duration::from_millis(1),
+                false,
+            )
             .unwrap();
         frames.acknowledge_submission(commit, now, true).unwrap();
         let CompletionRetirement::Retired(retired) = frames.retire_completion() else {
@@ -5021,5 +5226,87 @@ mod switch_submit_lead_tests {
         assert!(lead > Duration::from_micros(2_020));
         assert!(lead > kms_submit_lead(Duration::from_micros(630), period));
         assert!(lead < period);
+    }
+
+    #[test]
+    fn late_scheduled_frame_is_superseded_by_fresh_successor_but_on_time_frame_is_kept() {
+        let period = Duration::from_nanos(8_333_333);
+        let t0 = Instant::now();
+        let make_frame = |index: usize, target: Instant| OutputFrame {
+            delivery: None,
+            index,
+            owns_output_slot: true,
+            capture_revision: 0,
+            request: OutputFrameRequest {
+                tick: FrameTick {
+                    output: OutputId(1),
+                    sequence: index as u64,
+                    nominal_interval: period,
+                    effective_interval: period,
+                    interval: period,
+                    render_deadline: target - period,
+                    presentation_target: target,
+                },
+                cursor: FrameCursor::default(),
+                dirty_serial: 0,
+                must_present: false,
+                fingerprint_epoch: 1,
+                lock_frame_token: 0,
+            },
+            submitted_at: t0,
+            in_fences_ready: false,
+            used_submit_lead: Duration::from_millis(1),
+            switched_mode: false,
+            feedback: Vec::new(),
+            direct: None,
+            render_fence: None,
+        };
+
+        // On-time scheduled frame (submit_target == presentation_target) must not be superseded.
+        let on_time = ScheduledFrame {
+            commit: CommitId { stream: 0, frame: 0 },
+            scheduled_at: t0,
+            submit_target: t0 + period,
+            frame: make_frame(0, t0 + period),
+        };
+        let next = make_frame(1, t0 + period * 2);
+        assert!(!scheduled_supersedable(false, false, false, &on_time, &next));
+
+        // Phase-locked late frame (targeted V1, pushed to V2) IS superseded by V2 successor.
+        let late = ScheduledFrame {
+            commit: CommitId { stream: 0, frame: 0 },
+            scheduled_at: t0,
+            submit_target: t0 + period * 2,
+            frame: make_frame(0, t0 + period),
+        };
+        assert!(scheduled_supersedable(false, false, false, &late, &next));
+        // VRR, wake modeset, or mode switch refuse superseding.
+        assert!(!scheduled_supersedable(true, false, false, &late, &next));
+        assert!(!scheduled_supersedable(false, true, false, &late, &next));
+        let mut switching = late;
+        switching.frame.switched_mode = true;
+        assert!(!scheduled_supersedable(false, false, false, &switching, &next));
+
+        // Pipeline state swap moves ready into Scheduled while returning the stale frame.
+        let mut frames = OutputPipelineFrames::default();
+        frames.install_ready(make_frame(0, t0 + period)).unwrap();
+        frames
+            .schedule_ready(
+                CommitId { stream: 0, frame: 0 },
+                Some(t0),
+                t0 + period * 2,
+                None,
+                Duration::from_millis(1),
+                false,
+            )
+            .unwrap();
+        frames.install_ready(make_frame(1, t0 + period * 2)).unwrap();
+        let replaced = frames
+            .supersede_scheduled_with_ready(CommitId { stream: 0, frame: 1 }, Some(t0))
+            .unwrap();
+        assert_eq!(replaced.index, 0);
+        assert!(frames.ready.is_none());
+        assert_eq!(frames.scheduled_commit(), Some(CommitId { stream: 0, frame: 1 }));
+        assert_eq!(frames.in_flight.as_ref().unwrap().frame().index, 1);
     }
 }
