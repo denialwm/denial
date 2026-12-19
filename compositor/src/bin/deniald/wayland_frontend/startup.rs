@@ -389,6 +389,7 @@ impl WaylandFrontend {
             cursor_entered_window: None,
             eis_connections: Vec::new(),
             virtual_pointers,
+            virtual_keyboards: Default::default(),
             flutter_repeat_generation: 0,
             flutter_repeat_token: None,
             retired_keyboard_keys: HashSet::new(),

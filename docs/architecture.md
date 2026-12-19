@@ -196,20 +196,28 @@ four fingers toward a window's center does not count as closing it.
   physical keys remain on the Smithay seat.
 - one external input-method client may bind `zwp_input_method_v2` for the seat;
   later contenders receive `unavailable`, and its `zwp_virtual_keyboard_v1`
-  companion is accepted only from that same Wayland client. Its keyboard grab
+  companion is accepted from that same Wayland client; other programs get
+  one only through the automation protocols below. Its keyboard grab
   and loop-safe key pass-through stay on the Smithay seat, but the grab routes
   keys before Smithay's single keyboard-grab slot so that XDG popup grabs can
   coexist with an active input method. Flutter participates
   as a real keyboard focus target alongside Wayland and Xwayland, while editing
   transactions use the active text endpoint. Candidate surfaces join the same
   Flutter scene and native input layout.
-- `zwlr_virtual_pointer_manager_v1`, for programs such as wlrctl, is offered
-  only while the user turns on the automation protocols in Settings >
-  Remote control (`automation.protocols`, off by default), and only to
-  unsandboxed clients on the session socket. A pointer made earlier stops the
-  moment the switch goes off; its events take the routes of the portal's EIS
-  input and are dropped while the session is locked, except releases of
-  buttons it holds. Apps that should ask the user use the RemoteDesktop portal.
+- the automation protocols, off by default, are turned on by the user in
+  Settings > Remote control (`automation.protocols`), and serve only
+  unsandboxed clients on the session socket. `zwlr_virtual_pointer_manager_v1`
+  (wlrctl) is offered only while they are on; its events take the routes of
+  the portal's EIS input. A `zwp_virtual_keyboard_v1` of a program other than
+  the input method (wtype) is accepted only while they are on. Its keys come
+  in a keymap of the program's own; the seat keeps its keymap, and each key is
+  read in the program's and typed through the active layout like the shell
+  keyboard's: the physical route, with Shift or AltGr held when needed, and
+  text the layout lacks committed to the focused editor. Its `modifiers` hold
+  the left Shift, Control, Alt and Super keys. Presses stop the moment the
+  switch goes off and while the session is locked; releases of what a
+  program holds always pass, and a device that goes away releases it. Apps
+  that should ask the user use the RemoteDesktop portal.
 
 Rust also owns one live XKB configuration for that seat. The same map and
 repeat metadata reach native Wayland clients and Xwayland; Flutter physical

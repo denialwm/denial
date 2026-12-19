@@ -9,6 +9,13 @@ use super::flutter_route::{
 };
 use super::*;
 
+/// Whether a program may press keys and buttons and move the pointer
+/// through the automation protocols now: they are on, and the session is
+/// not locked, so a program never unlocks it.
+pub(super) fn automation_allowed(state: &RuntimeState) -> bool {
+    state.frontend().settings.automation_protocols() && !state.secure_session_locked()
+}
+
 /// Moves the pointer by `delta` logical pixels. Returns whether clients need
 /// a flush.
 pub(super) fn relative_motion(

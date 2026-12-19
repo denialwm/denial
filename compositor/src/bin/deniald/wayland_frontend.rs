@@ -675,6 +675,7 @@ pub(super) struct WaylandFrontend {
     /// The emulated-input connections, oldest first.
     eis_connections: Vec<input::eis::EisConnection>,
     virtual_pointers: input::virtual_pointer::VirtualPointers,
+    virtual_keyboards: input::virtual_keyboard::VirtualKeyboards,
     flutter_repeat_generation: u64,
     flutter_repeat_token: Option<RegistrationToken>,
     retired_keyboard_keys: HashSet<u32>,

@@ -76,6 +76,8 @@ pub(super) mod flutter_route;
 mod tablet;
 #[path = "input/trigger_touch.rs"]
 mod trigger_touch;
+#[path = "input/virtual_keyboard.rs"]
+pub(super) mod virtual_keyboard;
 #[path = "input/virtual_pointer.rs"]
 pub(super) mod virtual_pointer;
 

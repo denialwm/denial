@@ -74,11 +74,6 @@ impl VirtualPointerHandler for RuntimeState {
     }
 }
 
-/// Whether a program may move and press the pointer now.
-fn allowed(state: &RuntimeState) -> bool {
-    state.frontend().settings.automation_protocols() && !state.secure_session_locked()
-}
-
 /// Route one event. Returns whether clients need a flush.
 fn route(state: &mut RuntimeState, event: InputEvent<VirtualPointerBackend>) -> bool {
     // A client stamps its requests on a clock of its own.
@@ -105,7 +100,7 @@ fn route(state: &mut RuntimeState, event: InputEvent<VirtualPointerBackend>) -> 
             let code = event.button_code();
             let button_state = event.state();
             let pressed = button_state == ButtonState::Pressed;
-            if pressed && !allowed(state) {
+            if pressed && !emulated::automation_allowed(state) {
                 return false;
             }
             let Some(held) = state
@@ -123,7 +118,7 @@ fn route(state: &mut RuntimeState, event: InputEvent<VirtualPointerBackend>) -> 
             };
             changed && emulated::button(state, code, button_state, time)
         }
-        _ if !allowed(state) => false,
+        _ if !emulated::automation_allowed(state) => false,
         // Deltas are logical pixels, as on wlroots.
         InputEvent::PointerMotion { event } => {
             emulated::relative_motion(state, event.delta(), event.delta_unaccel(), time)
