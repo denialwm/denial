@@ -388,9 +388,7 @@ class _ColorOsNotificationReveal extends StatelessWidget {
   Widget build(BuildContext context) {
     return AnimatedBuilder(
       animation: reveal,
-      child: cachedGlass
-          ? NotificationReveal(reveal: reveal, child: child)
-          : child,
+      child: NotificationReveal(reveal: reveal, child: child),
       builder: (context, child) {
         final staggerIndex = index.clamp(
           0,
@@ -403,7 +401,7 @@ class _ColorOsNotificationReveal extends StatelessWidget {
         final baseSpacing = -30.0 * staggerIndex;
         final initialSpacing =
             baseSpacing - (1 - initialScale) * baseSpacing.abs();
-        final moved = Transform.translate(
+        return Transform.translate(
           offset: Offset(0, initialSpacing * (1 - value)),
           child: Transform.scale(
             scale: initialScale + (1 - initialScale) * value,
@@ -411,7 +409,6 @@ class _ColorOsNotificationReveal extends StatelessWidget {
             child: child,
           ),
         );
-        return cachedGlass ? moved : Opacity(opacity: value, child: moved);
       },
     );
   }
