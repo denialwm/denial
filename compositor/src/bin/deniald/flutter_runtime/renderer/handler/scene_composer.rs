@@ -1058,6 +1058,7 @@ impl FlutterGlHandler {
                 frame_damage,
                 buffer_damage,
                 shows_cursor,
+                direct,
             }) => {
                 if shows_cursor {
                     self.record_cursor_submit();
@@ -1132,7 +1133,7 @@ impl FlutterGlHandler {
                         fence: submitted.completion,
                         rendered_at,
                         feedback,
-                        direct: None,
+                        direct,
                     },
                 ) else {
                     error!(

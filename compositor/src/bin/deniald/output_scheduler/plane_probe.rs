@@ -512,16 +512,23 @@ impl PlaneProbe {
                 );
             }
             Err(error) => {
-                self.refusals += 1;
                 info!(
                     output = scanout.output.name,
                     %error,
                     "planes: TEST_ONLY refuses direct {}",
                     direct.buffer
                 );
-                if self.refusals == REFUSALS {
-                    self.disabled = true;
-                    plane_candidates::disable("TEST_ONLY refused direct arrangements in a row");
+                if direct.strip.is_some() {
+                    // Display drivers that do not support sub-CRTC primary
+                    // planes must compose inset apps without disabling
+                    // fullscreen direct scanout for the session.
+                    plane_candidates::refuse(&direct.buffer, &error);
+                } else {
+                    self.refusals += 1;
+                    if self.refusals == REFUSALS {
+                        self.disabled = true;
+                        plane_candidates::disable("TEST_ONLY refused direct arrangements in a row");
+                    }
                 }
             }
         }

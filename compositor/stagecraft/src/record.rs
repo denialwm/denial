@@ -971,11 +971,16 @@ impl Draw {
                 .is_some_and(|cov| pixels_contain(cov, target_rect))
     }
 
-    /// True when this window's opaque client surface covers its entire content
-    /// rectangle (`window ∩ content`) at full `surface_opacity`, so
-    /// `window_glass.frag` can never enter its backdrop-frost branch at any
-    /// pixel (`surface.a >= 1 - 1/1024` wherever `inner > 0`).
-    pub(super) fn opaque_covers_window_content(&self, surface: [f32; 4]) -> bool {
+    /// True when this window's opaque client surface (together with any
+    /// opaque backing strip) covers its entire content rectangle
+    /// (`window ∩ content`) at full `surface_opacity`, so `window_glass.frag`
+    /// can never enter its backdrop-frost branch at any pixel
+    /// (`surface.a >= 1 - 1/1024` wherever `inner > 0`).
+    pub(super) fn opaque_covers_window_content(
+        &self,
+        surface: [f32; 4],
+        strip: Option<[f32; 4]>,
+    ) -> bool {
         if self.flags[0] != KIND_WINDOW
             || self.flags[2] == 0
             || self.params[2] < 1.0 - 1.0 / 1024.0
@@ -986,10 +991,37 @@ impl Draw {
             return true;
         };
         const EPS: f32 = 1e-3;
-        surface[0] <= cw[0] + EPS
+        let single = surface[0] <= cw[0] + EPS
             && surface[1] <= cw[1] + EPS
             && surface[2] >= cw[2] - EPS
+            && surface[3] >= cw[3] - EPS;
+        if single {
+            return true;
+        }
+        let Some(st) = strip else {
+            return false;
+        };
+        let horiz = surface[0] <= cw[0] + EPS
+            && surface[2] >= cw[2] - EPS
+            && st[0] <= cw[0] + EPS
+            && st[2] >= cw[2] - EPS
+            && ((surface[1] <= cw[1] + EPS
+                && st[3] >= cw[3] - EPS
+                && surface[3] + EPS >= st[1])
+                || (st[1] <= cw[1] + EPS
+                    && surface[3] >= cw[3] - EPS
+                    && st[3] + EPS >= surface[1]));
+        let vert = surface[1] <= cw[1] + EPS
             && surface[3] >= cw[3] - EPS
+            && st[1] <= cw[1] + EPS
+            && st[3] >= cw[3] - EPS
+            && ((surface[0] <= cw[0] + EPS
+                && st[2] >= cw[2] - EPS
+                && surface[2] + EPS >= st[0])
+                || (st[0] <= cw[0] + EPS
+                    && surface[2] >= cw[2] - EPS
+                    && st[2] + EPS >= surface[0]));
+        horiz || vert
     }
 
     /// Target pixels of `rect` (the draw's local frame), as the corners
@@ -1039,7 +1071,7 @@ impl Draw {
 
     /// Whole target pixels `rect` (local) covers when the draw maps it
     /// without rotation or projection.
-    fn covered(&self, rect: [f32; 4], size: (u32, u32)) -> Option<[i32; 4]> {
+    pub(super) fn covered(&self, rect: [f32; 4], size: (u32, u32)) -> Option<[i32; 4]> {
         const SLACK: f32 = 1e-3;
         let [x, y, _] = self.ndc;
         let aligned = (x[1] == 0.0 && y[0] == 0.0) || (x[0] == 0.0 && y[1] == 0.0);
@@ -1080,20 +1112,26 @@ impl Draw {
 
     /// Target pixels this draw paints opaque, for a client image whose
     /// alpha is one: a texture or window drawn whole, without clips.
-    /// `surface` is where a window's client lies in its local frame. A
-    /// window's rounded corners leave two rectangles. Its antialiased edges
-    /// cover a pixel whole once its centre is half a pixel inside
-    /// (`edge` in clip_coverage.glsl), so whole pixels inside are covered.
+    /// `surface` is where the client lies in its local frame; `strip` is where
+    /// an optional backing strip lies in the same frame. A window's rounded
+    /// corners leave two rectangles. Its antialiased edges cover a pixel whole
+    /// once its centre is half a pixel inside (`edge` in clip_coverage.glsl),
+    /// so whole pixels inside are covered.
     pub(super) fn opaque(
         &self,
         surface: Option<[f32; 4]>,
+        strip: Option<[f32; 4]>,
         size: (u32, u32),
     ) -> [Option<[i32; 4]>; 2] {
         let whole = self.flags[1] == 0 && self.params[1] == 1.0;
         match self.flags[0] {
-            // A strip and its image need not fill the quad between them.
             KIND_TEXTURE if whole && self.flags[2] == 0 && self.strip[2] <= self.strip[0] => {
                 [self.covered(self.quad, size), None]
+            }
+            KIND_TEXTURE if whole && self.flags[2] == 0 => {
+                let surf = surface.and_then(|s| self.covered(s, size));
+                let st = strip.and_then(|s| self.covered(s, size));
+                [surf, st]
             }
             KIND_WINDOW if whole && self.params[2] == 1.0 && self.flags[2] == 1 => {
                 let Some(rect) = surface
@@ -1102,6 +1140,13 @@ impl Draw {
                 else {
                     return [None, None];
                 };
+                if self.strip[2] > self.strip[0] && self.params[0] <= 0.0 {
+                    let st = strip
+                        .and_then(|s| intersect(self.window, s))
+                        .and_then(|r| intersect(r, self.content))
+                        .and_then(|r| self.covered(r, size));
+                    return [self.covered(rect, size), st];
+                }
                 self.covered_rounded(rect, size)
             }
             _ => [None, None],
@@ -1114,6 +1159,7 @@ impl Draw {
         &self,
         opaque_client: bool,
         surface: Option<[f32; 4]>,
+        strip: Option<[f32; 4]>,
         size: (u32, u32),
     ) -> Option<&'static str> {
         if !opaque_client {
@@ -1130,7 +1176,6 @@ impl Draw {
         }
         match self.flags[0] {
             KIND_TEXTURE if self.flags[2] != 0 => return Some("merged layer"),
-            KIND_TEXTURE if self.strip[2] > self.strip[0] => return Some("backing strip"),
             KIND_TEXTURE => {}
             KIND_WINDOW if self.params[2] != 1.0 => return Some("surface opacity"),
             KIND_WINDOW if self.flags[2] != 1 => return Some("window without surface"),
@@ -1139,9 +1184,12 @@ impl Draw {
             _ => return Some("slice"),
         }
         let whole = [0, 0, size.0 as i32, size.1 as i32];
-        match self.opaque(surface, size) {
+        match self.opaque(surface, strip, size) {
             [None, None] => Some("turned or projected"),
             covers if covers.iter().flatten().any(|&c| pixels_contain(c, whole)) => None,
+            [Some(a), Some(b)] if self.strip[2] > self.strip[0] && rects_cover_whole(a, b, whole) => {
+                None
+            }
             _ => Some("opaque part short of the target"),
         }
     }
@@ -1529,16 +1577,47 @@ pub(super) fn window_surface(
     texture_transform: &Matrix3,
     placement: &Placement,
 ) -> Option<[f32; 4]> {
+    transform_aligned_rect(texture_transform, &placement.destination)
+}
+
+/// Where a window's backing strip lies in the window's local frame, when it
+/// has one and `texture_transform` keeps it a rectangle.
+pub(super) fn window_strip(
+    texture_transform: &Matrix3,
+    placement: &Placement,
+) -> Option<[f32; 4]> {
+    transform_aligned_rect(texture_transform, &placement.strip.as_ref()?.destination)
+}
+
+fn transform_aligned_rect(texture_transform: &Matrix3, rect: &Rect) -> Option<[f32; 4]> {
     let [a, b, c, d, e, f, g, h, i] = texture_transform.0;
     let aligned = (b == 0.0 && d == 0.0) || (a == 0.0 && e == 0.0);
     if g != 0.0 || h != 0.0 || i <= 0.0 || !aligned {
         return None;
     }
     let map = |x: f32, y: f32| ((a * x + b * y + c) / i, (d * x + e * y + f) / i);
-    let rect = &placement.destination;
     let (x0, y0) = map(rect.left, rect.top);
     let (x1, y1) = map(rect.right, rect.bottom);
     Some([x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1)])
+}
+
+/// True when two axis-aligned pixel rectangles `a` and `b` together cover all
+/// of `whole` with no uncovered gap (for example a client body plus a top,
+/// bottom, left, or right backing strip).
+pub(super) fn rects_cover_whole(a: [i32; 4], b: [i32; 4], whole: [i32; 4]) -> bool {
+    let horiz = a[0] <= whole[0]
+        && a[2] >= whole[2]
+        && b[0] <= whole[0]
+        && b[2] >= whole[2]
+        && ((a[1] <= whole[1] && b[3] >= whole[3] && a[3] >= b[1])
+            || (b[1] <= whole[1] && a[3] >= whole[3] && b[3] >= a[1]));
+    let vert = a[1] <= whole[1]
+        && a[3] >= whole[3]
+        && b[1] <= whole[1]
+        && b[3] >= whole[3]
+        && ((a[0] <= whole[0] && b[2] >= whole[2] && a[2] >= b[0])
+            || (b[0] <= whole[0] && a[2] >= whole[2] && b[2] >= a[0]));
+    horiz || vert
 }
 
 /// What of `rect` lies outside `hole`: up to four rectangles.
@@ -4953,7 +5032,20 @@ pub(super) mod tests {
         assert!(close(draw.strip[0], u0) && close(draw.strip[3], v0));
         assert!(close(draw.strip[1], v0 - 10.0 / 64.0));
         assert!(close(draw.strip_texel[0], 15.5 / 128.0) && close(draw.strip_texel[1], 9.5 / 64.0));
-        assert_eq!(draw.opaque(None, (400, 240)), [None, None]);
+        assert_eq!(draw.opaque(None, None, (400, 240)), [None, None]);
+        let surf = Some(ltrb(&placement.destination));
+        let st = Some(ltrb(&strip.destination));
+        assert_eq!(
+            draw.opaque(surf, st, (400, 240)),
+            [Some([0, 40, 400, 240]), Some([0, 0, 400, 40])]
+        );
+        assert_eq!(draw.why_no_cover(true, surf, st, (400, 240)), None);
+        // A gap between the strip and client surface must not claim full cover.
+        let gapped = Some([0.0, 0.0, 400.0, 38.0]);
+        assert_eq!(
+            draw.why_no_cover(true, surf, gapped, (400, 240)),
+            Some("opaque part short of the target")
+        );
         // A strip outside the canvas is not drawn exactly: declined.
         let outside = denial_flutter_engine::ExternalTexturePresentation {
             background: [0.0, -10.0, 200.0, 20.0],
@@ -5664,11 +5756,11 @@ pub(super) mod tests {
         let draw = texture(&whole(1.0), ClipSpan::default(), &ndc, &placement, (64, 64)).unwrap();
         assert_eq!(draw.bounds((200, 100)), [20, 10, 120, 61]);
         assert_eq!(
-            draw.opaque(None, (200, 100)),
+            draw.opaque(None, None, (200, 100)),
             [Some([21, 10, 120, 61]), None]
         );
         let faded = texture(&whole(0.5), ClipSpan::default(), &ndc, &placement, (64, 64)).unwrap();
-        assert_eq!(faded.opaque(None, (200, 100)), [None, None]);
+        assert_eq!(faded.opaque(None, None, (200, 100)), [None, None]);
         let clipped = texture(
             &whole(1.0),
             ClipSpan { first: 0, count: 1 },
@@ -5677,7 +5769,7 @@ pub(super) mod tests {
             (64, 64),
         )
         .unwrap();
-        assert_eq!(clipped.opaque(None, (200, 100)), [None, None]);
+        assert_eq!(clipped.opaque(None, None, (200, 100)), [None, None]);
         // Turned a quarter: still a rectangle.
         let quarter = ndc_from_target(200, 100)
             .then(&Matrix3([0.0, -1.0, 100.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0]));
@@ -5690,7 +5782,7 @@ pub(super) mod tests {
         )
         .unwrap();
         assert_eq!(
-            turned.opaque(None, (200, 100)),
+            turned.opaque(None, None, (200, 100)),
             [Some([70, 11, 95, 60]), None]
         );
         // Turned by another angle: no cover.
@@ -5705,7 +5797,7 @@ pub(super) mod tests {
             (64, 64),
         )
         .unwrap();
-        assert_eq!(tilted.opaque(None, (200, 100)), [None, None]);
+        assert_eq!(tilted.opaque(None, None, (200, 100)), [None, None]);
     }
 
     #[test]
@@ -5772,11 +5864,11 @@ pub(super) mod tests {
         // The quad reaches one past the window for its antialiased edge.
         assert_eq!(draw(1.0).bounds((100, 100)), [-1, -1, 101, 101]);
         assert_eq!(
-            draw(1.0).opaque(surface, (100, 100)),
+            draw(1.0).opaque(surface, None, (100, 100)),
             [Some([8, 0, 92, 90]), Some([0, 8, 100, 82])]
         );
-        assert_eq!(draw(0.5).opaque(surface, (100, 100)), [None, None]);
-        assert_eq!(draw(1.0).opaque(None, (100, 100)), [None, None]);
+        assert_eq!(draw(0.5).opaque(surface, None, (100, 100)), [None, None]);
+        assert_eq!(draw(1.0).opaque(None, None, (100, 100)), [None, None]);
     }
 
     #[test]
@@ -5997,7 +6089,7 @@ pub(super) mod tests {
         assert!(straight_draw.is_graded());
         assert!(!straight_draw.is_simple_slice());
         assert_eq!(
-            straight_draw.why_no_cover(true, None, (256, 256)),
+            straight_draw.why_no_cover(true, None, None, (256, 256)),
             Some("client is color graded")
         );
 

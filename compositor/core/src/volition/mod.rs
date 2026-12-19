@@ -27,9 +27,10 @@ use smithay::reexports::drm::control::{
 
 use crate::topology::PixelRect;
 
-/// The primary plane's seven, and a direct frame's two colour properties
+/// The primary plane's eleven (FB, SRC_*, CRTC_*, optional rotation and
+/// IN_FENCE_FD), plus a direct frame's two colour properties
 /// (`PlaneCommit::with_primary`).
-const MAX_ATOMIC_PLANE_PROPERTIES: usize = 9;
+const MAX_ATOMIC_PLANE_PROPERTIES: usize = 13;
 /// Each extra plane (cursor or overlay) carries ten rectangle/buffer properties
 /// plus an optional `IN_FENCE_FD` property.
 const MAX_EXTRA_PLANE_PROPERTIES: usize = 11;
@@ -73,6 +74,10 @@ pub struct PlaneProperties {
     pub source_y: property::Handle,
     pub source_width: property::Handle,
     pub source_height: property::Handle,
+    pub crtc_x: property::Handle,
+    pub crtc_y: property::Handle,
+    pub crtc_width: property::Handle,
+    pub crtc_height: property::Handle,
     pub rotation: Option<(property::Handle, u64)>,
     pub in_fence_fd: Option<property::Handle>,
 }
@@ -163,6 +168,10 @@ impl PlaneCommit {
         request.push(properties.source_y, u64::from(source.y) << 16);
         request.push(properties.source_width, u64::from(source.width) << 16);
         request.push(properties.source_height, u64::from(source.height) << 16);
+        request.push(properties.crtc_x, u64::from(source.x));
+        request.push(properties.crtc_y, u64::from(source.y));
+        request.push(properties.crtc_width, u64::from(source.width));
+        request.push(properties.crtc_height, u64::from(source.height));
         if let Some((property, value)) = properties.rotation {
             request.push(property, value);
         }
@@ -191,10 +200,16 @@ impl PlaneCommit {
     }
 
     /// The request with the primary plane showing `source` (SRC_X, SRC_Y,
-    /// SRC_W, SRC_H in 16.16) of its framebuffer, and `extra` properties of
-    /// that plane set (a YCbCr buffer's `COLOR_ENCODING` and `COLOR_RANGE`).
-    /// Before any other plane is added.
-    pub fn with_primary(&self, source: [u64; 4], extra: &[(property::Handle, u64)]) -> Self {
+    /// SRC_W, SRC_H in 16.16) of its framebuffer at `crtc` (CRTC_X, CRTC_Y,
+    /// CRTC_W, CRTC_H in display pixels), and `extra` properties of that plane
+    /// set (a YCbCr buffer's `COLOR_ENCODING` and `COLOR_RANGE`). Before any
+    /// other plane is added.
+    pub fn with_primary(
+        &self,
+        source: [u64; 4],
+        crtc: [u64; 4],
+        extra: &[(property::Handle, u64)],
+    ) -> Self {
         assert_eq!(
             self.planes(),
             1,
@@ -202,6 +217,7 @@ impl PlaneCommit {
         );
         let mut request = self.clone();
         request.values[1..5].copy_from_slice(&source);
+        request.values[5..9].copy_from_slice(&crtc);
         for &(property, value) in extra {
             request.push(property, value);
         }
@@ -1055,6 +1071,10 @@ mod submit_lead_tests {
                 source_y: property(4),
                 source_width: property(5),
                 source_height: property(6),
+                crtc_x: property(70),
+                crtc_y: property(71),
+                crtc_width: property(72),
+                crtc_height: property(73),
                 rotation: Some((property(7), 1)),
                 in_fence_fd: Some(property(8)),
             },
@@ -1081,28 +1101,33 @@ mod submit_lead_tests {
                 in_fence: None,
             });
             assert_eq!(joined.objects, [1, 9, 0, 0]);
-            assert_eq!(joined.property_counts, [7, 10, 0, 0]);
-            assert_eq!(joined.property_count, 17);
+            assert_eq!(joined.property_counts, [11, 10, 0, 0]);
+            assert_eq!(joined.property_count, 21);
             assert_eq!(joined.fence_index, primary.fence_index);
-            assert_eq!(&joined.values[..7], &primary.values[..7]);
-            assert_eq!(&joined.values[7..17], &values);
-            assert_eq!(primary.property_counts, [7, 0, 0, 0]);
+            assert_eq!(&joined.values[..11], &primary.values[..11]);
+            assert_eq!(&joined.values[11..21], &values);
+            assert_eq!(primary.property_counts, [11, 0, 0, 0]);
             let both = joined.with_cursor(CursorCommit {
                 plane,
                 values,
                 in_fence: None,
             });
-            assert_eq!(both.property_counts, [7, 10, 10, 0]);
+            assert_eq!(both.property_counts, [11, 10, 10, 0]);
             assert_eq!(both.planes(), 3);
         }
 
-        // A YCbCr direct frame: its source and colour on the primary plane,
-        // the overlay after it.
+        // A YCbCr direct frame: its source, sub-CRTC target and colour on the
+        // primary plane, the overlay after it.
         let colour = [(property(20), 1), (property(21), 0)];
-        let video = primary.with_primary([5 << 16, 0, 579 << 16, 1280 << 16], &colour);
-        assert_eq!(video.property_counts, [9, 0, 0, 0]);
+        let video = primary.with_primary(
+            [5 << 16, 0, 579 << 16, 1280 << 16],
+            [0, 96, 1920, 1104],
+            &colour,
+        );
+        assert_eq!(video.property_counts, [13, 0, 0, 0]);
         assert_eq!(&video.values[1..5], &[5 << 16, 0, 579 << 16, 1280 << 16]);
-        assert_eq!(&video.properties[7..9], &[20, 21]);
+        assert_eq!(&video.values[5..9], &[0, 96, 1920, 1104]);
+        assert_eq!(&video.properties[11..13], &[20, 21]);
         assert_eq!(video.fence_index, primary.fence_index);
         let values = [0; 10];
         let joined = video.with_cursor(CursorCommit {
@@ -1110,9 +1135,10 @@ mod submit_lead_tests {
             values,
             in_fence: None,
         });
-        assert_eq!(joined.property_counts, [9, 10, 0, 0]);
-        assert_eq!(joined.property_count, 19);
+        assert_eq!(joined.property_counts, [13, 10, 0, 0]);
+        assert_eq!(joined.property_count, 23);
         assert_eq!(primary.values[1..5], [0, 0, 1920 << 16, 1200 << 16]);
+        assert_eq!(primary.values[5..9], [0, 0, 1920, 1200]);
     }
 
     #[test]
@@ -1125,6 +1151,10 @@ mod submit_lead_tests {
             source_y: property(4),
             source_width: property(5),
             source_height: property(6),
+            crtc_x: property(70),
+            crtc_y: property(71),
+            crtc_width: property(72),
+            crtc_height: property(73),
             rotation: None,
             in_fence_fd,
         };
@@ -1139,7 +1169,11 @@ mod submit_lead_tests {
         assert!(primary.takes_in_fence());
         assert_eq!(primary.in_fence_value(), u64::MAX);
         let latched = primary
-            .with_primary([0, 0, 1080 << 16, 2386 << 16], &[])
+            .with_primary(
+                [0, 0, 1080 << 16, 2386 << 16],
+                [0, 0, 1216, 2688],
+                &[],
+            )
             .with_in_fence(Arc::clone(&fence));
         {
             use std::os::fd::AsRawFd;
@@ -1177,6 +1211,10 @@ mod submit_lead_tests {
                 source_y: property(4),
                 source_width: property(5),
                 source_height: property(6),
+                crtc_x: property(70),
+                crtc_y: property(71),
+                crtc_width: property(72),
+                crtc_height: property(73),
                 rotation: Some((property(7), 1)),
                 in_fence_fd: Some(property(8)),
             },
@@ -1201,12 +1239,16 @@ mod submit_lead_tests {
         };
         assert!(overlay_plane.takes_in_fence());
 
-        // Worst-case property packing: YCbCr primary (9) + fenced cursor (11) +
-        // fenced overlay (11) + CRTC MODE_ID (1) == MAX_REQUEST_PROPERTIES (32).
+        // Worst-case property packing: YCbCr primary (13) + fenced cursor (11) +
+        // fenced overlay (11) + CRTC MODE_ID (1) == MAX_REQUEST_PROPERTIES (36).
         let colour = [(property(50), 1), (property(51), 0)];
         let overlay_values = [99, 77, 0, 0, 1920 << 16, 128 << 16, 0, 0, 1920, 128];
         let mut commit = primary
-            .with_primary([0, 0, 1920 << 16, 1080 << 16], &colour)
+            .with_primary(
+                [0, 0, 1920 << 16, 1080 << 16],
+                [0, 0, 1920, 1080],
+                &colour,
+            )
             .with_cursor(CursorCommit {
                 plane: cursor_plane,
                 values: [0; 10],
@@ -1220,7 +1262,7 @@ mod submit_lead_tests {
             .with_in_fence(Arc::clone(&client_fence))
             .with_mode(from_u32(60).unwrap(), property(61), 42);
 
-        assert_eq!(commit.property_counts, [9, 11, 11, 1]);
+        assert_eq!(commit.property_counts, [13, 11, 11, 1]);
         assert_eq!(commit.property_count, MAX_REQUEST_PROPERTIES);
         assert_eq!(commit.in_fence_value(), client_fence.as_raw_fd() as u64);
         assert_eq!(commit.plane_in_fence_value(1), u64::MAX);
@@ -1228,28 +1270,28 @@ mod submit_lead_tests {
             commit.plane_in_fence_value(2),
             overlay_fence.as_raw_fd() as u64
         );
-        // Slot 2's IN_FENCE_FD property sits at index 9 + 11 + 10 = 30.
-        assert_eq!(commit.properties[6], 8);
-        assert_eq!(commit.properties[19], 20);
-        assert_eq!(commit.properties[30], 40);
+        // Primary IN_FENCE_FD sits at index 10; slot 1 at 13+10 = 23; slot 2 at 13+11+10 = 34.
+        assert_eq!(commit.properties[10], 8);
+        assert_eq!(commit.properties[23], 20);
+        assert_eq!(commit.properties[34], 40);
 
         // Before submit preparation, IN_FENCE_FD values are sentinel -1.
-        assert_eq!(commit.values[6], u64::MAX);
-        assert_eq!(commit.values[19], u64::MAX);
-        assert_eq!(commit.values[30], u64::MAX);
+        assert_eq!(commit.values[10], u64::MAX);
+        assert_eq!(commit.values[23], u64::MAX);
+        assert_eq!(commit.values[34], u64::MAX);
 
         // Submit preparation populates each plane's independent fence fd.
         commit.prepare_submit_values(from_u32(555).unwrap());
         assert_eq!(commit.values[0], 555);
-        assert_eq!(commit.values[6], client_fence.as_raw_fd() as u64);
-        assert_eq!(commit.values[19], u64::MAX);
-        assert_eq!(commit.values[30], overlay_fence.as_raw_fd() as u64);
+        assert_eq!(commit.values[10], client_fence.as_raw_fd() as u64);
+        assert_eq!(commit.values[23], u64::MAX);
+        assert_eq!(commit.values[34], overlay_fence.as_raw_fd() as u64);
 
         // test()/refresh() reset all IN_FENCE_FD values back to -1.
         commit.clear_in_fence_values();
-        assert_eq!(commit.values[6], u64::MAX);
-        assert_eq!(commit.values[19], u64::MAX);
-        assert_eq!(commit.values[30], u64::MAX);
+        assert_eq!(commit.values[10], u64::MAX);
+        assert_eq!(commit.values[23], u64::MAX);
+        assert_eq!(commit.values[34], u64::MAX);
 
         // An overlay plane without IN_FENCE_FD ignores any supplied fence.
         let bare_overlay = CursorPlane {
@@ -1262,7 +1304,7 @@ mod submit_lead_tests {
             values: overlay_values,
             in_fence: Some(overlay_fence),
         });
-        assert_eq!(without_prop.property_counts, [7, 10, 0, 0]);
+        assert_eq!(without_prop.property_counts, [11, 10, 0, 0]);
         assert_eq!(without_prop.plane_in_fence_value(1), u64::MAX);
     }
 
@@ -1306,6 +1348,10 @@ mod submit_lead_tests {
                 source_y: property(4),
                 source_width: property(5),
                 source_height: property(6),
+                crtc_x: property(70),
+                crtc_y: property(71),
+                crtc_width: property(72),
+                crtc_height: property(73),
                 rotation: None,
                 in_fence_fd: None,
             },
@@ -1365,6 +1411,10 @@ mod submit_lead_tests {
                 source_y: property(4),
                 source_width: property(5),
                 source_height: property(6),
+                crtc_x: property(70),
+                crtc_y: property(71),
+                crtc_width: property(72),
+                crtc_height: property(73),
                 rotation: None,
                 in_fence_fd: Some(property(8)),
             },

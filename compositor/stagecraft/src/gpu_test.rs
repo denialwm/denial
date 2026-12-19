@@ -2520,7 +2520,7 @@ fn an_opaque_window_paints_every_pixel_it_covers() {
         )
         .expect("window draw");
         let surface = record::window_surface(&Matrix3::IDENTITY, &placement);
-        let [Some([left, top, right, bottom]), None] = draw.opaque(surface, (W, H)) else {
+        let [Some([left, top, right, bottom]), None] = draw.opaque(surface, None, (W, H)) else {
             panic!("no cover at scale {scale}");
         };
         let (mut draws, mut steps) = scene(&rig, 1, false);
@@ -4791,6 +4791,7 @@ fn op_golden_differential_and_timing() {
                     0,
                     None,
                     None,
+                    None,
                     &[],
                     None,
                 )
@@ -5669,6 +5670,7 @@ fn bindless_tex_quads_batch_many_textures_bit_exact() {
                 0,
                 None,
                 None,
+                None,
                 &[],
                 None,
             )
@@ -5928,6 +5930,7 @@ fn async_upload_queue_shm_and_look_lut_correctness() {
                         looks,
                         WHOLE,
                         0,
+                        None,
                         None,
                         None,
                         &[],
@@ -6420,6 +6423,7 @@ fn backdrop_sample_redraws_what_lies_below_a_surface() {
             0,
             None,
             None,
+            None,
             &jobs,
             None,
         )
@@ -6453,4 +6457,133 @@ fn backdrop_sample_redraws_what_lies_below_a_surface() {
     assert_eq!(at(70, 100)[..3], [255, 0, 0]);
     assert_eq!(at(180, 120)[..3], [0, 0, 255]);
     assert_eq!(at(180, 20)[..3], [0, 255, 255]);
+}
+
+#[test]
+#[ignore = "requires a Vulkan render node"]
+fn transparent_overlay_cover_strip_draws_only_the_strip_and_preserves_transparent_body() {
+    let mut rig = rig(1, false);
+    // Client buffer: distinctive color at texel (5, 5) for the backing strip,
+    // different color everywhere else in the app body.
+    fill_with(&mut rig.slices[0].0, |x, y| {
+        if x == 5 && y == 5 {
+            [40, 180, 220, 255]
+        } else {
+            [200, 30, 30, 255]
+        }
+    });
+    let client = Arc::clone(&rig.slices[0].1);
+
+    // Scene rows run top-down (0 = top of screen, H = bottom), matching mobile:
+    // top 32 rows are backing strip, remaining 96 rows are the inset client body.
+    let output_from_scene = Matrix3([1.0, 0.0, 0.0, 0.0, -1.0, H as f32, 0.0, 0.0, 1.0]);
+    let ndc_from_scene = record::ndc_from_target(W, H).then(&output_from_scene);
+    let presentation = denial_flutter_engine::ExternalTexturePresentation {
+        struct_size: std::mem::size_of::<denial_flutter_engine::ExternalTexturePresentation>(),
+        width: W as f64,
+        height: H as f64,
+        source: [0.0, 0.0, W as f64, H as f64],
+        destination: [0.0, 32.0, W as f64, (H - 32) as f64],
+        background: [0.0, 0.0, W as f64, 32.0],
+        background_argb: 0xff000000,
+    };
+    let bounds = Rect {
+        left: 0.0,
+        top: 0.0,
+        right: W as f32,
+        bottom: H as f32,
+    };
+    let placement = record::Placement::new(bounds, (W, H), Some(&presentation)).expect("placement");
+    let local = EntryLocal {
+        scene_from_local: Matrix3::IDENTITY,
+        opacity: 1.0,
+        clips: 0..0,
+        sampling: Sampling::Nearest,
+        freeze: false,
+    };
+    let cover_draw =
+        record::texture(&local, ClipSpan::default(), &ndc_from_scene, &placement, (W, H))
+            .expect("cover draw");
+    let strip_rect = cover_draw
+        .covered([0.0, 0.0, W as f32, 32.0], (W, H))
+        .expect("strip target rect");
+    // In Stagecraft bottom-up target coords, top 32 display rows are y = H-32..H.
+    assert_eq!(strip_rect, [0, (H - 32) as i32, W as i32, H as i32]);
+
+    // Status bar icon inside the strip (scene y = 8..24) and a small toast
+    // below the strip (scene y = 48..64, x = 80..176).
+    let status_icon = record::Shape::rect([16.0, 8.0, 48.0, 24.0], [1.0, 1.0, 1.0, 1.0], false);
+    let toast = record::Shape::rect([80.0, 48.0, 176.0, 64.0], [0.0, 1.0, 0.0, 1.0], false);
+    let shapes = vec![status_icon, toast];
+    let direct_ndc = [
+        [2.0 / W as f32, 0.0, -1.0, 0.0],
+        [0.0, 2.0 / H as f32, -1.0, 0.0],
+    ];
+    let draws = vec![cover_draw];
+    let steps = vec![
+        Step::Draws(Batch {
+            image: client,
+            look: Arc::clone(&rig.no_look),
+            nearest: true,
+            first: 0,
+            count: 1,
+            content: 1,
+            damage_tracked: false,
+            layers: None,
+        }),
+        Step::Shapes { first: 0, count: 2 },
+    ];
+    // Transparent overlay covers rows 0..80 (target y = H-80..H): both the
+    // backing strip (0..32) and the toast (48..64), overlapping the client body
+    // region (32..80) which MUST remain alpha=0 outside the toast.
+    let overlay_area = [0, (H - 80) as i32, W as i32, H as i32];
+    let mut frame = Frame::new(&rig.gpu).expect("frame");
+    let done = frame
+        .submit_with_shapes(
+            1,
+            &rig.target,
+            &draws,
+            &[],
+            &[],
+            None,
+            &[],
+            &[],
+            &shapes,
+            &[],
+            &[],
+            &[],
+            direct_ndc,
+            &[],
+            &steps,
+            &[],
+            &[],
+            overlay_area,
+            1,
+            Some((0, strip_rect)),
+            None,
+            None,
+            &[],
+            None,
+        )
+        .expect("submit cover_strip");
+    if let Some(done) = done {
+        assert!(wait_fd(done.as_fd(), 5000), "cover_strip submit timeout");
+    }
+    frame.wait_idle();
+    let pixels = read_target(&rig);
+    let at = |x: u32, y: u32| pixels[(y * W + x) as usize];
+    // Memory row y=16 (inside top backing strip, away from icon): strip color, opaque.
+    assert_eq!(at(128, 16), [40, 180, 220, 255], "backing strip fill");
+    // Memory row y=16, x=24 (status bar icon over backing strip): opaque white.
+    assert_eq!(at(24, 16), [255, 255, 255, 255], "status icon over strip");
+    // Memory row y=40 (inside overlay_area, below strip, outside toast): MUST be transparent!
+    assert_eq!(
+        at(128, 40),
+        [0, 0, 0, 0],
+        "client body region must stay transparent in overlay"
+    );
+    // Memory row y=56, x=128 (toast over client body): opaque green.
+    assert_eq!(at(128, 56), [0, 255, 0, 255], "toast over client body");
+    // Memory row y=56, x=24 (beside toast, inside overlay_area): transparent!
+    assert_eq!(at(24, 56), [0, 0, 0, 0], "beside toast must stay transparent");
 }

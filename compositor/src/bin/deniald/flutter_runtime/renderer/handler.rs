@@ -1276,8 +1276,11 @@ impl FlutterGlHandler {
         metadata_revision: u64,
     ) -> Option<DirectBypassBaseline> {
         // Only pure direct scanout or a deterministic transparent overlay that
-        // does not depend on the cover's pixels can bypass Flutter.
-        if direct.overlay.is_some() && (!direct.transparent || direct.key.is_none()) {
+        // does not depend on the cover's pixels (no backing strip) can bypass
+        // Flutter and Stagecraft completely.
+        if direct.strip.is_some()
+            || (direct.overlay.is_some() && (!direct.transparent || direct.key.is_none()))
+        {
             return None;
         }
         if direct.buffer.dmabuf.y_inverted() {

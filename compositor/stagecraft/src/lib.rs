@@ -48,6 +48,7 @@ pub mod surface_feedback;
 
 pub use client_buffer::{DamageHistory, ExternalTextureSource, ShmPixelsId, ShmTextureFrame};
 pub use gl_api::GlApi;
+use smithay::backend::allocator::Buffer as _;
 use smithay::backend::egl::display::EGLDisplayHandle;
 use smithay::backend::renderer::gles::ffi as gl;
 
@@ -332,6 +333,7 @@ pub enum ReplayOutcome {
         frame_damage: Vec<sys::FlutterRect>,
         buffer_damage: Vec<sys::FlutterRect>,
         shows_cursor: bool,
+        direct: Option<plane_candidates::Direct>,
     },
     /// Every tracked client buffer matched the previously presented scene and
     /// no fresh frosts were required (`must_present` was false).
@@ -402,6 +404,16 @@ enum RetainedStepBinding {
 /// `DenialDirectTextureRetain`, immutable while Flutter is idle, and released
 /// immediately when replaced, invalidated, or shut down), with zero client
 /// buffers, zero client `Arc<Image>`s, and zero app LUT `Arc<Image>`s.
+/// Direct-scanout + overlay metadata retained beside a `RetainedScene` for
+/// inset mobile apps with a backing strip, enabling zero-Flutter replay while
+/// scanning out the client directly on the primary KMS plane.
+#[derive(Clone)]
+struct RetainedDirect {
+    cover_client_idx: usize,
+    serial: u64,
+    template: plane_candidates::Direct,
+}
+
 #[derive(Default)]
 struct RetainedScene {
     id: u64,
@@ -428,6 +440,7 @@ struct RetainedScene {
     missing_textures: Vec<(i64, Rect)>,
     clients: Vec<RetainedClient>,
     step_bindings: Vec<RetainedStepBinding>,
+    direct: Option<RetainedDirect>,
 }
 
 impl RetainedScene {
@@ -462,6 +475,7 @@ impl RetainedScene {
             missing_textures,
             clients,
             step_bindings,
+            direct,
         } = self;
         *id = 0;
         *view_id = 0;
@@ -487,12 +501,16 @@ impl RetainedScene {
         missing_textures.clear();
         clients.clear();
         step_bindings.clear();
+        *direct = None;
     }
 
     /// Checks whether `staged` satisfies the structural invariants required
     /// for safe zero-Flutter scene retention.
     fn is_eligible(staged: &Staged) -> bool {
-        staged.direct.is_none()
+        staged
+            .direct
+            .as_ref()
+            .is_none_or(|direct| direct.strip.is_some() && direct.overlay.is_some())
             && staged.scene_revision & ENGINE_COMPOSED == 0
             && staged.converted == 0
             && staged.merges.is_empty()
@@ -1210,6 +1228,7 @@ impl State {
 
     /// `view_id` showed a frame the composer did not draw.
     fn unaccount(&mut self, view_id: i64) {
+        self.remove_retained(view_id);
         crate::client_visibility::forget(view_id);
         plane_candidates::overlay_lost(view_id);
         self.frosts.retain(|&(view, _), _| view != view_id);
@@ -1222,7 +1241,13 @@ impl State {
     /// in the images they have: a direct frame with glass above its video
     /// makes them every frame.
     fn partly_drawn(&mut self, view_id: i64) {
-        self.remove_retained(view_id);
+        if self
+            .retained
+            .get(&view_id)
+            .is_some_and(|retained| retained.direct.is_none())
+        {
+            self.remove_retained(view_id);
+        }
         for (_, cached) in self
             .frosts
             .iter_mut()
@@ -2044,17 +2069,22 @@ impl SceneComposer {
             return false;
         }
         let state = lock(&self.state);
-        if state.broken
-            || state.gles_read
-            || state.unaccounted.contains(&view_id)
-            || !state.shown.contains_key(&view_id)
-        {
+        if state.broken || state.gles_read {
             return false;
         }
-        state
-            .retained
-            .get(&view_id)
-            .is_some_and(|retained| retained.tracks_all_textures(dirty_textures))
+        let Some(retained) = state.retained.get(&view_id) else {
+            return false;
+        };
+        if !retained.tracks_all_textures(dirty_textures) {
+            return false;
+        }
+        if let Some(direct) = &retained.direct {
+            plane_candidates::can_replay_direct(view_id, direct.serial, &direct.template)
+        } else {
+            !state.unaccounted.contains(&view_id)
+                && state.shown.contains_key(&view_id)
+                && !plane_candidates::direct_ready_to_promote(view_id, retained.size)
+        }
     }
 
     /// Diagnostic reason why `has_retained_for_textures` would decline `view_id`
@@ -2073,16 +2103,26 @@ impl SceneComposer {
         if state.gles_read {
             return "sc_gles_read";
         }
-        if state.unaccounted.contains(&view_id) {
-            return "sc_unaccounted";
+        let Some(retained) = state.retained.get(&view_id) else {
+            return state.retained_reject.unwrap_or("sc_no_retained");
+        };
+        if !retained.tracks_all_textures(dirty_textures) {
+            return "sc_untracked_tex";
         }
-        if !state.shown.contains_key(&view_id) {
-            return "sc_no_shown";
-        }
-        match state.retained.get(&view_id) {
-            None => state.retained_reject.unwrap_or("sc_no_retained"),
-            Some(retained) if retained.tracks_all_textures(dirty_textures) => "sc_ok",
-            Some(_) => "sc_untracked_tex",
+        if let Some(direct) = &retained.direct {
+            if plane_candidates::can_replay_direct(view_id, direct.serial, &direct.template) {
+                "sc_ok"
+            } else {
+                "sc_direct_stale"
+            }
+        } else if state.unaccounted.contains(&view_id) {
+            "sc_unaccounted"
+        } else if !state.shown.contains_key(&view_id) {
+            "sc_no_shown"
+        } else if plane_candidates::direct_ready_to_promote(view_id, retained.size) {
+            "sc_promote_direct"
+        } else {
+            "sc_ok"
         }
     }
 
@@ -2542,6 +2582,29 @@ impl SceneComposer {
                 step_reject = Some("cap_none_visible");
                 return None;
             }
+            if let Some(direct) = &staged.direct {
+                let Some(cover_client_idx) = staged
+                    .tracked_clients
+                    .iter()
+                    .position(|spec| spec.draw_index == direct.cover)
+                else {
+                    step_reject = Some("cap_direct_untracked");
+                    return None;
+                };
+                let serial = plane_candidates::serial(staged.view_id);
+                if serial == 0 {
+                    step_reject = Some("cap_direct_untracked");
+                    return None;
+                }
+                let mut template = direct.clone();
+                template.buffer.guard = None;
+                template.kept = false;
+                retained.direct = Some(RetainedDirect {
+                    cover_client_idx,
+                    serial,
+                    template,
+                });
+            }
             retained.steps.reserve(staged.steps.len());
             for (step_idx, step) in staged.steps.iter().enumerate() {
                 match step {
@@ -2698,13 +2761,9 @@ impl SceneComposer {
         }
         // Snapshot client specs outside `self.state` so `resolve.client` never
         // nests locks with `self.state`.
-        let (retained_id, target_size, specs, missing_textures) = {
+        let (retained_id, target_size, specs, missing_textures, is_direct) = {
             let state = lock(&self.state);
-            if state.broken
-                || state.gles_read
-                || state.unaccounted.contains(&view_id)
-                || !state.shown.contains_key(&view_id)
-            {
+            if state.broken || state.gles_read {
                 return Ok(ReplayOutcome::Fallback);
             }
             let Some(target) = state.targets.get(&framebuffer) else {
@@ -2716,11 +2775,34 @@ impl SceneComposer {
             if retained.size != target.size {
                 return Ok(ReplayOutcome::Fallback);
             }
+            let is_direct = if let Some(direct) = &retained.direct {
+                if !plane_candidates::can_replay_direct(view_id, direct.serial, &direct.template) {
+                    return Ok(ReplayOutcome::Fallback);
+                }
+                if direct.template.transparent
+                    && state
+                        .overlays
+                        .get(&framebuffer)
+                        .is_none_or(|o| o.size != target.size)
+                {
+                    return Ok(ReplayOutcome::Fallback);
+                }
+                true
+            } else {
+                if state.unaccounted.contains(&view_id)
+                    || !state.shown.contains_key(&view_id)
+                    || plane_candidates::direct_ready_to_promote(view_id, target.size)
+                {
+                    return Ok(ReplayOutcome::Fallback);
+                }
+                false
+            };
             (
                 retained.id,
                 target.size,
                 retained.clients.clone(),
                 retained.missing_textures.clone(),
+                is_direct,
             )
         };
 
@@ -2799,8 +2881,8 @@ impl SceneComposer {
         if state.broken
             || state.gles_read
             || self.has_unwaited_conversions.load(Ordering::Acquire)
-            || state.unaccounted.contains(&view_id)
-            || !state.shown.contains_key(&view_id)
+            || (!is_direct
+                && (state.unaccounted.contains(&view_id) || !state.shown.contains_key(&view_id)))
             || state
                 .targets
                 .get(&framebuffer)
@@ -2808,7 +2890,9 @@ impl SceneComposer {
             || state
                 .retained
                 .get(&view_id)
-                .is_none_or(|retained| retained.id != retained_id)
+                .is_none_or(|retained| {
+                    retained.id != retained_id || retained.direct.is_some() != is_direct
+                })
         {
             return Ok(ReplayOutcome::Fallback);
         }
@@ -2821,11 +2905,60 @@ impl SceneComposer {
         {
             let state_ref = &mut *state;
             let retained = state_ref.retained.get(&view_id).expect("checked retained");
+            let live_direct = if let Some(ret_direct) = &retained.direct {
+                if !plane_candidates::can_replay_direct(
+                    view_id,
+                    ret_direct.serial,
+                    &ret_direct.template,
+                ) || (ret_direct.template.transparent
+                    && state_ref
+                        .overlays
+                        .get(&framebuffer)
+                        .is_none_or(|o| o.size != target_size))
+                {
+                    fallback = true;
+                    None
+                } else if let Some(cover_entry) = resolved.get(ret_direct.cover_client_idx)
+                    && let crate::ExternalTextureSource::Dmabuf {
+                        dmabuf,
+                        buffer_guard: Some(guard),
+                        ..
+                    } = &cover_entry.sampled.source
+                    && !dmabuf.y_inverted()
+                    && dmabuf.format() == ret_direct.template.buffer.dmabuf.format()
+                    && (dmabuf.width(), dmabuf.height())
+                        == (
+                            ret_direct.template.buffer.dmabuf.width(),
+                            ret_direct.template.buffer.dmabuf.height(),
+                        )
+                {
+                    let matrix = cover_entry.sampled.source.color().and_then(|c| c.ycbcr);
+                    let ycbcr = ret_direct.template.buffer.ycbcr.map(|_| {
+                        plane_candidates::Ycbcr::of((dmabuf.width(), dmabuf.height()), matrix)
+                    });
+                    if ycbcr == ret_direct.template.buffer.ycbcr {
+                        let mut direct = ret_direct.template.clone();
+                        direct.buffer.dmabuf = dmabuf.clone();
+                        direct.buffer.guard = Some(guard.clone());
+                        direct.kept = false;
+                        Some(direct)
+                    } else {
+                        fallback = true;
+                        None
+                    }
+                } else {
+                    fallback = true;
+                    None
+                }
+            } else {
+                None
+            };
             retained.populate_staged(&mut staged);
             let serial = state_ref.serial;
             let view_serial = state_ref.view_serials.get(&view_id).copied().unwrap_or(0);
             replay_scratch.client_images.reserve(resolved.len());
             replay_scratch.updates.reserve(resolved.len());
+            if !fallback {
             for (entry, client) in resolved.into_iter().zip(&retained.clients) {
                 if resolved_once(&staged, &entry.sampled).is_err() {
                     fallback = true;
@@ -2900,6 +3033,7 @@ impl SceneComposer {
                     .push((image, look_image, entry.content));
                 staged.clients.push(entry.sampled);
             }
+            }
 
             if !fallback {
                 for &binding in &retained.step_bindings {
@@ -2932,6 +3066,17 @@ impl SceneComposer {
                         }
                     }
                 }
+                if let Some(mut direct) = live_direct {
+                    direct.key = direct.overlay.and_then(|ov| {
+                        let from = if direct.transparent && direct.strip.is_none() {
+                            direct.cover + 1
+                        } else {
+                            direct.cover
+                        };
+                        plane_candidates::overlay_key(&staged, from, ov)
+                    });
+                    staged.direct = Some(direct);
+                }
             }
         }
         replay_scratch.client_images.clear();
@@ -2945,7 +3090,11 @@ impl SceneComposer {
         }
 
         let mut frosts_resolved = false;
-        if !must_present && frame_damage.is_empty() && staged.uploads.is_empty() {
+        if !must_present
+            && staged.direct.is_none()
+            && frame_damage.is_empty()
+            && staged.uploads.is_empty()
+        {
             let mut scratch = std::mem::take(&mut state.submit_scratch);
             let res = Self::resolve_frosts_with_scratch(
                 &state,
@@ -3042,12 +3191,14 @@ impl SceneComposer {
                 }
                 let shows_cursor = staged.shows_cursor();
                 let clients = std::mem::take(&mut staged.clients);
+                let direct = staged.direct.take();
                 Ok(ReplayOutcome::Submitted {
                     submitted,
                     clients,
                     frame_damage,
                     buffer_damage,
                     shows_cursor,
+                    direct,
                 })
             }
             Err(error) => {
@@ -3536,6 +3687,11 @@ impl SceneComposer {
         } else {
             area
         };
+        let cover_strip = staged
+            .direct
+            .as_ref()
+            .filter(|direct| direct.transparent)
+            .and_then(|direct| direct.strip.map(|rect| (direct.cover, rect)));
         let completion = state.frames[index].submit_with_shapes(
             serial,
             &target,
@@ -3556,6 +3712,7 @@ impl SceneComposer {
             &staged.look_uploads,
             area,
             from,
+            cover_strip,
             backdrop.as_ref().map(|(image, reads)| (image, *reads)),
             repair,
             &sample_jobs,
@@ -6173,15 +6330,29 @@ impl SceneComposer {
                         .with_grade(client.grade, &mut staged.grades);
                         let layers = client.layer(&mut draw, &mut staged.draws)?;
                         let image = client.image;
+                        let shown_local = [
+                            client_placement.destination.left,
+                            client_placement.destination.top,
+                            client_placement.destination.right,
+                            client_placement.destination.bottom,
+                        ];
+                        let strip_local = client_placement.strip.as_ref().map(|strip| {
+                            [
+                                strip.destination.left,
+                                strip.destination.top,
+                                strip.destination.right,
+                                strip.destination.bottom,
+                            ]
+                        });
                         let cover = staged.note_cover(&draw, (width, height), || {
-                            draw.why_no_cover(opaque, None, (width, height))
+                            draw.why_no_cover(opaque, Some(shown_local), strip_local, (width, height))
                         });
                         if let Some(plane) = plane {
-                            let shown = &client.placement.destination;
                             observer.client(
                                 plane,
                                 &draw,
-                                Some([shown.left, shown.top, shown.right, shown.bottom]),
+                                Some(shown_local),
+                                strip_local,
                                 true,
                                 cover,
                                 staged.draws.len() as u32,
@@ -6206,7 +6377,11 @@ impl SceneComposer {
                             .client_draws
                             .push((crate::native_window::surface_texture(*texture_id), index));
                         if opaque {
-                            for cover in draw.opaque(None, (width, height)).into_iter().flatten() {
+                            for cover in draw
+                                .opaque(Some(shown_local), strip_local, (width, height))
+                                .into_iter()
+                                .flatten()
+                            {
                                 staged.covers.push((index, cover));
                             }
                             if layers.is_none() {
@@ -6349,11 +6524,17 @@ impl SceneComposer {
                                 .then(|| record::window_surface(texture_transform, placement))
                                 .flatten()
                         });
+                        let strip_local = image.as_ref().and_then(|(_, placement)| {
+                            record::window_strip(texture_transform, placement)
+                        });
+                        let opaque_strip = opaque.then_some(strip_local).flatten();
                         // An opaque client covering the whole window content at
                         // full surface_opacity never enters window_glass.frag's
                         // frost branch, so skip the material and its frost pass.
                         let behind = if layers.is_none()
-                            && surface.is_some_and(|surf| draw.opaque_covers_window_content(surf))
+                            && surface.is_some_and(|surf| {
+                                draw.opaque_covers_window_content(surf, opaque_strip)
+                            })
                         {
                             None
                         } else {
@@ -6363,9 +6544,12 @@ impl SceneComposer {
                             staged.note_cover(&draw, (width, height), || match (&image, &behind) {
                                 (None, _) => Some("window without a client image"),
                                 (Some(_), Some(_)) => Some("window over a material"),
-                                (Some(_), None) => {
-                                    draw.why_no_cover(opaque, surface, (width, height))
-                                }
+                                (Some(_), None) => draw.why_no_cover(
+                                    opaque,
+                                    surface,
+                                    opaque_strip,
+                                    (width, height),
+                                ),
                             });
                         if let Some(plane) = plane {
                             let shown = image.as_ref().and_then(|(_, placement)| {
@@ -6378,6 +6562,7 @@ impl SceneComposer {
                                 plane,
                                 &draw,
                                 shown,
+                                strip_local,
                                 upright,
                                 cover,
                                 staged.draws.len() as u32,
@@ -6429,8 +6614,10 @@ impl SceneComposer {
                         let Some((material, behind)) = behind else {
                             if surface.is_some() {
                                 let index = staged.draws.len() as u32;
-                                for cover in
-                                    draw.opaque(surface, (width, height)).into_iter().flatten()
+                                for cover in draw
+                                    .opaque(surface, opaque_strip, (width, height))
+                                    .into_iter()
+                                    .flatten()
                                 {
                                     staged.covers.push((index, cover));
                                 }
@@ -9382,6 +9569,7 @@ mod retained_scene_tests {
             )],
             clients: vec![client],
             step_bindings: Vec::new(),
+            direct: None,
         };
 
         assert!(retained.tracks_all_textures(&[55]));
@@ -9512,6 +9700,7 @@ mod retained_scene_tests {
                 step_idx: 0,
                 client_idx: 0,
             }],
+            direct: None,
         }
     }
 

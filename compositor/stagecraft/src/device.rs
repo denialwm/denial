@@ -4952,6 +4952,7 @@ impl Frame {
             &[],
             area,
             from,
+            None,
             backdrop,
             repair,
             &[],
@@ -4981,6 +4982,7 @@ impl Frame {
         look_uploads: &[LookUpload],
         area: [i32; 4],
         from: u32,
+        cover_strip: Option<(u32, [i32; 4])>,
         backdrop: Option<(&Arc<Image>, [i32; 4])>,
         repair: Option<Repair<'_>>,
         samples: &[SampleJob],
@@ -5646,6 +5648,7 @@ impl Frame {
                     recorder.record_into(
                         image,
                         0,
+                        None,
                         true,
                         reads,
                         &steps[..backdrop_last],
@@ -5656,6 +5659,7 @@ impl Frame {
                 recorder.record_into(
                     target,
                     from,
+                    cover_strip,
                     backdrop.is_none(),
                     area,
                     steps,
@@ -5695,6 +5699,7 @@ impl Frame {
                     let redrawn = recorder.record_into(
                         target,
                         0,
+                        None,
                         false,
                         rect,
                         &steps[..job.below.min(steps.len())],
@@ -5745,6 +5750,7 @@ impl Frame {
                     recorder.record_into(
                         target,
                         from,
+                        cover_strip,
                         false,
                         rect,
                         steps,
@@ -6866,7 +6872,7 @@ impl<'a> PassRecorder<'a> {
                     && ((d0.is_simple_slice()
                         && is_full_opacity(d0.opacity())
                         && d0
-                            .opaque(None, self.size)
+                            .opaque(None, None, self.size)
                             .into_iter()
                             .flatten()
                             .any(|c| super::record::pixels_contain(c, area_rect)))
@@ -7582,12 +7588,23 @@ impl<'a> PassRecorder<'a> {
     }
 
     unsafe fn draw_batch(&mut self, batch: &Batch, cur_area: vk::Rect2D) -> Result<()> {
+        let first = batch.first.max(self.from);
+        let count = batch.first + batch.count - first;
+        // SAFETY: forwarded from active render pass.
+        unsafe { self.draw_batch_range(batch, first, count, cur_area) }
+    }
+
+    unsafe fn draw_batch_range(
+        &mut self,
+        batch: &Batch,
+        first: u32,
+        count: u32,
+        cur_area: vk::Rect2D,
+    ) -> Result<()> {
         let gpu = self.gpu;
         let d = &gpu.device;
         let command = self.command;
         let scene = self.scene;
-        let first = batch.first.max(self.from);
-        let count = batch.first + batch.count - first;
         // The cases the batch's draws need: the compose pipelines are
         // specialized for them.
         let features = (first..first + count).fold(0, |features, i| {
@@ -8239,10 +8256,12 @@ impl<'a> PassRecorder<'a> {
     /// backdrop before. When `draw_after_last_frost` is false (the backdrop
     /// pass), stops as soon as every fresh frost is made instead of reopening
     /// a LOAD pass to draw the final material into an image nothing reads again.
+    #[allow(clippy::too_many_arguments)]
     unsafe fn record_into(
         &mut self,
         into: &'a Image,
         from: u32,
+        cover_strip: Option<(u32, [i32; 4])>,
         frosts: bool,
         area: vk::Rect2D,
         steps: &[Step],
@@ -8312,6 +8331,27 @@ impl<'a> PassRecorder<'a> {
             self.skip_shapes_before = clear_fold.map(|(end, _)| end);
             let mut pass_area = area;
             let mut rendering = true;
+            // For a transparent overlay over an inset direct-scanout client,
+            // paint only the cover's backing strip scissored to its strip rect
+            // so the primary client body stays alpha=0 underneath.
+            if let Some((cover_idx, strip_rect)) = cover_strip {
+                let strip_scissor = intersect_rect(self.vk_rect(strip_rect), pass_area);
+                if !is_empty_rect(strip_scissor)
+                    && let Some(batch) = steps.iter().find_map(|step| match step {
+                        Step::Draws(batch)
+                            if batch.first <= cover_idx
+                                && cover_idx < batch.first + batch.count =>
+                        {
+                            Some(batch)
+                        }
+                        _ => None,
+                    })
+                {
+                    self.set_scissor(strip_scissor);
+                    self.draw_batch_range(batch, cover_idx, 1, strip_scissor)?;
+                    self.set_scissor(pass_area);
+                }
+            }
             // A transparent overlay draws from draw `from` up: whatever lies
             // below, materials included, shows on another plane. Materials
             // count from the cover's batch on.

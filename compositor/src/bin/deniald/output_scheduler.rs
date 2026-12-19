@@ -248,6 +248,7 @@ impl DirectHold {
     fn commit(&self) -> DirectCommit<'_> {
         let fixed = |value: f32| (f64::from(value) * 65536.0).round() as u64;
         let [l, t, r, b] = self.direct.buffer.source;
+        let [x0, y0, x1, y1] = self.direct.buffer.target;
         DirectCommit {
             client: self
                 .framebuffer
@@ -255,10 +256,16 @@ impl DirectHold {
                 .expect("a direct frame's framebuffer is made before its commit")
                 .handle(),
             source: [fixed(l), fixed(t), fixed(r - l), fixed(b - t)],
+            crtc: [
+                i64::from(x0) as u64,
+                i64::from(y0) as u64,
+                (x1 - x0) as u64,
+                (y1 - y0) as u64,
+            ],
             colour: &self.colour,
             overlay: self.direct.overlay.filter(|_| !self.direct.kept),
             transparent: self.direct.transparent,
-            height: self.direct.buffer.target[3] as u32,
+            height: self.direct.output_height,
             kept: self.direct.kept,
             key: self.direct.key,
             acquire: self
@@ -276,6 +283,8 @@ struct DirectCommit<'a> {
     client: smithay::reexports::drm::control::framebuffer::Handle,
     /// SRC_X, SRC_Y, SRC_W, SRC_H in 16.16.
     source: [u64; 4],
+    /// CRTC_X, CRTC_Y, CRTC_W, CRTC_H in display pixels.
+    crtc: [u64; 4],
     colour: &'a [(smithay::reexports::drm::control::property::Handle, u64)],
     /// The region to draw on the overlay (Stagecraft's target pixels);
     /// None when nothing lies above or the overlay keeps its buffer.
@@ -422,10 +431,13 @@ impl OutputPipelineFrames {
         self.ready.is_none()
     }
 
-    fn ready_is_direct(&self) -> bool {
-        self.ready
-            .as_ref()
-            .is_some_and(|frame| frame.direct.is_some())
+    fn ready_is_non_strip_direct(&self) -> bool {
+        self.ready.as_ref().is_some_and(|frame| {
+            frame
+                .direct
+                .as_ref()
+                .is_some_and(|hold| hold.direct.strip.is_none())
+        })
     }
 
     fn install_ready(&mut self, frame: OutputFrame) -> Result<(), &'static str> {
@@ -808,6 +820,10 @@ fn plane_commit(scanout: &Scanout, size: PixelSize) -> Result<PlaneCommit, Box<d
             source_y: properties.source_y,
             source_width: properties.source_width,
             source_height: properties.source_height,
+            crtc_x: properties.crtc_x,
+            crtc_y: properties.crtc_y,
+            crtc_width: properties.crtc_width,
+            crtc_height: properties.crtc_height,
             rotation: scanout.rotation_property(OutputTransform::Normal)?,
             in_fence_fd: properties.in_fence_fd,
         },
@@ -2079,7 +2095,9 @@ impl OutputScheduler {
                     continue;
                 };
                 let commit = hold.commit();
-                let request = pipeline.request.with_primary(commit.source, commit.colour);
+                let request = pipeline
+                    .request
+                    .with_primary(commit.source, commit.crtc, commit.colour);
                 request.refresh(scanout.surface.device_fd().as_fd(), client_fb.handle(), None)
             } else {
                 let Some(framebuffer) = swapchains.framebuffer(pipeline.output_id, pipeline.scanning)
@@ -2663,12 +2681,17 @@ impl OutputScheduler {
                     pipeline.frames.render_available(),
                     self.render_ahead,
                     pipeline.vrr,
-                    pipeline.scanning_direct.is_some(),
                     pipeline
-                        .frames
-                        .in_flight_since()
-                        .is_some_and(|(frame, _)| frame.direct.is_some()),
-                    pipeline.frames.ready_is_direct(),
+                        .scanning_direct
+                        .as_ref()
+                        .is_some_and(|hold| hold.direct.strip.is_none()),
+                    pipeline.frames.in_flight_since().is_some_and(|(frame, _)| {
+                        frame
+                            .direct
+                            .as_ref()
+                            .is_some_and(|hold| hold.direct.strip.is_none())
+                    }),
+                    pipeline.frames.ready_is_non_strip_direct(),
                     pipeline.scanning_cursor == cursor,
                 )
             })
@@ -3579,7 +3602,11 @@ impl OutputScheduler {
             let hardware = frame.request.hardware_cursor();
             let direct = frame.direct.as_ref().map(DirectHold::commit);
             let base = match &direct {
-                Some(direct) => pipeline.request.with_primary(direct.source, direct.colour),
+                Some(direct) => {
+                    pipeline
+                        .request
+                        .with_primary(direct.source, direct.crtc, direct.colour)
+                }
                 None => pipeline.request.clone(),
             };
             let mut request = pipeline
