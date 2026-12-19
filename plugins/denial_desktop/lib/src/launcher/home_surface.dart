@@ -626,10 +626,14 @@ class _HomeSurfaceState extends ConsumerState<HomeSurface>
 
   @override
   void openAppInfo(HomeGridItem app) {
+    final current = _heldUnderMenu(app);
     final desktop = app.app;
-    if (_heldUnderMenu(app) == null || desktop == null) return;
-    drag.end(cancelled: true);
-    launchDenialSettings(ref, page: 'app:${desktop.id}');
+    if (current == null || desktop == null) return;
+    final icon = HomeDragController.visualRectFor(current, current.anchor);
+    drag.abandon();
+    unawaited(
+      launchDenialSettingsFrom(ref, page: 'app:${desktop.id}', from: icon),
+    );
   }
 
   @override

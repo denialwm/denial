@@ -85,9 +85,9 @@ class _HomeAppMenuLayerState extends ConsumerState<HomeAppMenuLayer>
     duration: Motion.scaled(const Duration(milliseconds: 320)),
   );
 
-  /// The rows appear once the island has mostly grown.
+  /// The rows appear inside the island as it grows.
   late final _content = _open.drive(
-    CurveTween(curve: const Interval(0.45, 1, curve: Curves.easeOut)),
+    CurveTween(curve: const Interval(0.55, 1, curve: Curves.easeOut)),
   );
   late final _fade = MotionController(
     vsync: this,
@@ -104,10 +104,25 @@ class _HomeAppMenuLayerState extends ConsumerState<HomeAppMenuLayer>
   HomeDrag? _shown;
   bool _leaving = false;
 
+  /// A row is running: the menu gives way at once, as when carried.
+  bool _chosen = false;
+
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
     _reduceMotion = MediaQuery.disableAnimationsOf(context);
+    // Home hidden under an app: a menu on its way out is gone now, not
+    // when home shows again. The build that follows draws nothing.
+    if (_leaving && !TickerMode.valuesOf(context).enabled) {
+      _shown = null;
+      _leaving = false;
+      _open
+        ..stop()
+        ..value = 0;
+      _fade
+        ..stop()
+        ..value = 1;
+    }
     final interactions = HomeInteractionScope.of(context);
     if (_attached && identical(interactions, _interactions)) return;
     if (_attached) _interactions.drag.drag.removeListener(_dragChanged);
@@ -168,8 +183,9 @@ class _HomeAppMenuLayerState extends ConsumerState<HomeAppMenuLayer>
         !drag.held;
     if (_reduceMotion) {
       _hide();
-    } else if (carried) {
-      // The finger carries the app on: the menu gives way at once.
+    } else if (carried || _chosen) {
+      // The finger carries the app on, or a row runs: the menu gives way
+      // at once.
       _fade
           .animateTo(
             0,
@@ -214,13 +230,16 @@ class _HomeAppMenuLayerState extends ConsumerState<HomeAppMenuLayer>
     final shown = _shown;
     if (shown == null || _leaving) return;
     ref.read(hapticsServiceProvider).pulse();
+    _chosen = true;
     _interactions.launchAction(shown.item, action);
+    _chosen = false;
   }
 
   void _choose(_Row row) {
     final shown = _shown;
     if (shown == null || _leaving) return;
     ref.read(hapticsServiceProvider).pulse();
+    _chosen = true;
     switch (row) {
       case _Row.appInfo:
         _interactions.openAppInfo(shown.item);
@@ -229,6 +248,7 @@ class _HomeAppMenuLayerState extends ConsumerState<HomeAppMenuLayer>
       case _Row.removeFromHome:
         _interactions.removeFromHome(shown.item);
     }
+    _chosen = false;
   }
 
   /// Where the island goes: centered on the icon and above it, or below
@@ -302,27 +322,8 @@ class _HomeAppMenuLayerState extends ConsumerState<HomeAppMenuLayer>
                 ),
               ),
             ),
-            Positioned.fromRect(
-              rect: menu,
-              child: FadeTransition(
-                opacity: _fade,
-                child: FadeTransition(
-                  opacity: _content,
-                  child: DecoratedBox(
-                    decoration: BoxDecoration(
-                      borderRadius: shape,
-                      boxShadow: const [
-                        BoxShadow(
-                          color: Color(0x38000000),
-                          blurRadius: 28,
-                          offset: Offset(0, 10),
-                        ),
-                      ],
-                    ),
-                  ),
-                ),
-              ),
-            ),
+            // One island: frost, shadow and rows grow out of the icon
+            // together, the rows revealed inside it.
             FadeTransition(
               opacity: _fade,
               child: RetainedWindowMotion(
@@ -334,70 +335,83 @@ class _HomeAppMenuLayerState extends ConsumerState<HomeAppMenuLayer>
                     iconGlobal.width * HomeTileMetrics.iconRadiusFraction,
                 endRadius: radius,
                 transformChild: false,
-                child: HomeFrost(
-                  overlay: theme.panelColor(colors.panelBackground),
-                ),
-              ),
-            ),
-            Positioned.fromRect(
-              rect: menu,
-              child: IgnorePointer(
-                ignoring: _leaving,
-                child: FadeTransition(
-                  opacity: _fade,
-                  child: FadeTransition(
-                    opacity: _content,
-                    child: _Island(
-                      shape: shape,
-                      scrolls: scrolls,
-                      children: [
-                        for (final action in actions)
-                          _MenuRow(
-                            label: action.name,
-                            icon: AppIconImage(
-                              iconPath:
-                                  action.iconPath ?? shown.item.app?.iconPath,
-                            ),
-                            height: _rowHeight,
-                            onTap: () => _run(action),
-                          ),
-                        if (divided)
-                          Padding(
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 14,
-                              vertical: (_dividerHeight - 1) / 2,
-                            ),
-                            child: SizedBox(
-                              height: 1,
-                              child: ColoredBox(color: colors.hairline),
-                            ),
-                          ),
-                        for (final row in rows)
-                          _MenuRow(
-                            label: switch (row) {
-                              _Row.appInfo => l10n.homeAppMenuAppInfo,
-                              _Row.removeFromFolder =>
-                                l10n.homeAppMenuRemoveFromFolder,
-                              _Row.removeFromHome =>
-                                l10n.homeAppMenuRemoveFromHome,
-                            },
-                            icon: Icon(
-                              switch (row) {
-                                _Row.appInfo => Icons.info_outline_rounded,
-                                _Row.removeFromFolder =>
-                                  Icons.folder_off_rounded,
-                                _Row.removeFromHome =>
-                                  Icons.remove_circle_outline_rounded,
-                              },
-                              size: 22,
-                              color: colors.panelText,
-                            ),
-                            height: _rowHeight,
-                            onTap: () => _choose(row),
-                          ),
-                      ],
-                    ),
+                shadows: const [
+                  BoxShadow(
+                    color: Color(0x38000000),
+                    blurRadius: 28,
+                    offset: Offset(0, 10),
                   ),
+                ],
+                child: Stack(
+                  fit: StackFit.expand,
+                  children: [
+                    HomeFrost(
+                      overlay: theme.panelColor(colors.panelBackground),
+                    ),
+                    Positioned.fromRect(
+                      rect: menu,
+                      child: IgnorePointer(
+                        ignoring: _leaving,
+                        child: FadeTransition(
+                          opacity: _content,
+                          child: RepaintBoundary(
+                            child: _Island(
+                              shape: shape,
+                              scrolls: scrolls,
+                              children: [
+                                for (final action in actions)
+                                  _MenuRow(
+                                    label: action.name,
+                                    icon: AppIconImage(
+                                      iconPath:
+                                          action.iconPath ??
+                                          shown.item.app?.iconPath,
+                                    ),
+                                    height: _rowHeight,
+                                    onTap: () => _run(action),
+                                  ),
+                                if (divided)
+                                  Padding(
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 14,
+                                      vertical: (_dividerHeight - 1) / 2,
+                                    ),
+                                    child: SizedBox(
+                                      height: 1,
+                                      child: ColoredBox(color: colors.hairline),
+                                    ),
+                                  ),
+                                for (final row in rows)
+                                  _MenuRow(
+                                    label: switch (row) {
+                                      _Row.appInfo => l10n.homeAppMenuAppInfo,
+                                      _Row.removeFromFolder =>
+                                        l10n.homeAppMenuRemoveFromFolder,
+                                      _Row.removeFromHome =>
+                                        l10n.homeAppMenuRemoveFromHome,
+                                    },
+                                    icon: Icon(
+                                      switch (row) {
+                                        _Row.appInfo =>
+                                          Icons.info_outline_rounded,
+                                        _Row.removeFromFolder =>
+                                          Icons.folder_off_rounded,
+                                        _Row.removeFromHome =>
+                                          Icons.remove_circle_outline_rounded,
+                                      },
+                                      size: 22,
+                                      color: colors.panelText,
+                                    ),
+                                    height: _rowHeight,
+                                    onTap: () => _choose(row),
+                                  ),
+                              ],
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ],
                 ),
               ),
             ),
