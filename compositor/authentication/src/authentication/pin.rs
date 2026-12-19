@@ -468,13 +468,28 @@ pub fn run_settings() -> Result<(), Box<dyn Error>> {
                 json!({"event": "cleared"})
             } else {
                 let desired = secret("PIN input closed")?;
+                // The forgotten PIN cannot open the home's seal again: once
+                // the provider takes the new PIN, the seal must follow it in
+                // this boot, so the service first shows it can seal.
+                if home.is_some() && valid_new_pin(desired.as_bytes()) {
+                    home_key::check()?;
+                }
                 let event = if gatekeeper::enabled() {
                     store.reset_native(&password, &desired)?
                 } else {
                     save_event(&store, &desired)?
                 };
-                if home.is_some() && event["event"] == "saved" {
-                    home_key::reset(password.as_bytes(), desired.as_bytes())?;
+                if home.is_some()
+                    && event["event"] == "saved"
+                    && let Err(error) = home_key::retried(|| {
+                        home_key::reset(password.as_bytes(), desired.as_bytes())
+                    })
+                {
+                    error!(
+                        %error,
+                        "the lock PIN changed but the encrypted home is still sealed with the old one; set the PIN again before the phone restarts"
+                    );
+                    return Err(error.into());
                 }
                 event
             }
@@ -526,24 +541,35 @@ fn change_hardware_with_home(
     if !valid_new_pin(desired.as_bytes()) {
         return Ok(json!({"event": "invalid-pin"}));
     }
+    home_key::check()?;
     let changed = store.change_native(record, current.as_bytes(), desired.as_bytes())?;
     if changed["event"] != "saved" {
         return Ok(changed);
     }
-    match home_key::change(current.as_bytes(), desired.as_bytes()) {
+    match home_key::retried(|| home_key::change(current.as_bytes(), desired.as_bytes())) {
         Ok(()) => Ok(changed),
         Err(error) => {
-            let rollback = store.load_record().and_then(|latest| {
-                let latest = latest.ok_or_else(invalid_record)?;
-                store.change_native(&latest, desired.as_bytes(), current.as_bytes())
-            });
-            if !rollback
+            let rollback = || {
+                store.load_record().and_then(|latest| {
+                    let latest = latest.ok_or_else(invalid_record)?;
+                    store.change_native(&latest, desired.as_bytes(), current.as_bytes())
+                })
+            };
+            let mut restored = rollback();
+            for _ in 1..3 {
+                if restored.is_ok() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(500));
+                restored = rollback();
+            }
+            if !restored
                 .as_ref()
                 .is_ok_and(|event| event["event"] == "saved")
             {
-                warn!(
-                    ?rollback,
-                    "hardware Gatekeeper kept the new PIN although the home key did not change"
+                error!(
+                    ?restored,
+                    "Gatekeeper kept the new PIN but the encrypted home is still sealed with the old one; change the PIN again before the phone restarts"
                 );
             }
             match error {

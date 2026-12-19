@@ -32,7 +32,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use libloading::Library;
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 
 pub const CHANNEL: &CStr = c"denial/authentication";
 pub const STATE_CHANNEL: &CStr = c"denial/authentication_state";

@@ -22,6 +22,7 @@ const STATUS: u32 = 1;
 const UNLOCK: u32 = 2;
 const CHANGE: u32 = 3;
 const RESET: u32 = 4;
+const CHECK: u32 = 9;
 
 const UNLOCKED: u32 = 2;
 const HELD: u32 = 8;
@@ -167,4 +168,29 @@ pub(super) fn change(current: &[u8], desired: &[u8]) -> Result<(), Failure> {
 /// password as root; an empty PIN is the PIN off.
 pub(super) fn reset(password: &[u8], desired: &[u8]) -> Result<(), Failure> {
     outcome(call(RESET, password, desired).map_err(Failure::Unavailable)?)
+}
+
+/// Whether the service could seal the key now as the next PIN would seal
+/// it. Asked before Gatekeeper changes the PIN: a key sealed in TrustZone
+/// follows Gatekeeper's secure ID, and a PIN set with the account password
+/// gives Gatekeeper a new one that the seal must reach before a restart.
+pub(super) fn check() -> Result<(), Failure> {
+    outcome(call(CHECK, &[], &[]).map_err(Failure::Unavailable)?)
+}
+
+/// Asks again after a failure that is no answer about the credential: the
+/// PIN in Gatekeeper has changed already, and the home's seal has to follow
+/// it in this boot.
+pub(super) fn retried(mut call: impl FnMut() -> Result<(), Failure>) -> Result<(), Failure> {
+    let mut attempt = 1;
+    loop {
+        match call() {
+            Err(Failure::Unavailable(error)) if attempt < 3 => {
+                warn!(%error, attempt, "the encryption service failed, asking again");
+                std::thread::sleep(Duration::from_millis(500));
+                attempt += 1;
+            }
+            result => return result,
+        }
+    }
 }
