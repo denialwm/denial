@@ -430,6 +430,7 @@ impl WaylandFrontend {
             idle_notifier,
             output_power,
             shortcuts_inhibit,
+            shortcut_recording: Default::default(),
             input_timestamps,
             gamma_control,
             color_management,

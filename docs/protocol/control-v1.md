@@ -264,6 +264,7 @@ for mutations, after the native live update and persistent commit succeed.
 | `settings.shortcuts.update` | revision, `existing_shortcut`, and replacement | Replace and commit a binding |
 | `settings.shortcuts.remove` | revision and shortcut identity | Remove and commit a binding |
 | `settings.shortcuts.restore` | `{"expected_revision":3}` | Restore default bindings |
+| `settings.shortcuts.record` | none | The next chord the user presses, below |
 
 All mutations use optimistic concurrency. A stale revision returns
 `conflict`; the client must read the relevant snapshot again rather than
@@ -639,6 +640,21 @@ Native `supported_actions` no longer advertises legacy `openApplications`.
 Schema 11 migrates saved uses to `denial_launcher.openApplications`; new default
 bindings use that plugin target. `ui status` advertises the generic bridge as
 `pluginActionsV1` in `capabilities`.
+
+### Recording a shortcut
+
+`settings.shortcuts.record` lets a shortcut be set by pressing it. Super
+never reaches an application, so the compositor records the chord itself.
+It starts only while the process that asks has keyboard focus; otherwise
+the answer is the error `not_focused`. While it waits, keys reach no
+application and no shortcut, except VT switching and the emergency exit.
+The answer comes once the user presses a chord:
+`{"kind":"recorded","shortcut":"Super+Shift+F"}`, in the canonical form the
+other shortcut methods take, or `{"kind":"cancelled"}` after Escape alone, a
+move of keyboard focus to another process, a locked session or a newer
+recording. Super pressed and released alone records `Super`. Shortcuts name
+physical keys, so the chord names the key pressed whatever the layout.
+Closing the connection cancels the recording; nothing is answered then.
 
 ### Plugin settings pages
 

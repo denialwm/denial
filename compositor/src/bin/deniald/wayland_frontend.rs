@@ -237,6 +237,8 @@ mod window_report;
 pub(crate) use window_report::{SleepHoldReport, WindowsReport};
 #[path = "wayland_frontend/shortcuts_inhibit.rs"]
 mod shortcuts_inhibit;
+#[path = "wayland_frontend/shortcut_recording.rs"]
+mod shortcut_recording;
 #[path = "wayland_frontend/window_management.rs"]
 mod window_management;
 #[path = "wayland_frontend/surface_table.rs"]
@@ -719,6 +721,7 @@ pub(super) struct WaylandFrontend {
     idle_notifier: smithay::wayland::idle_notify::IdleNotifierState<RuntimeState>,
     output_power: OutputPowerManager,
     shortcuts_inhibit: shortcuts_inhibit::ShortcutsInhibit,
+    shortcut_recording: shortcut_recording::ShortcutRecording,
     input_timestamps: input_timestamps::InputTimestamps,
     gamma_control: gamma_control::GammaControlManager,
     color_management: color_management::ColorManagement,

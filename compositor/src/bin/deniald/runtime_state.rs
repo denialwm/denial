@@ -201,6 +201,12 @@ impl RuntimeState {
                 control.output_confirmations.push_back(request);
             }
             ControlEvent::Settings(request) => control.settings.push_back(request),
+            // Without a frontend the request drops, and its worker says so.
+            ControlEvent::RecordShortcut(request) => {
+                if let Some(frontend) = self.wayland.as_mut() {
+                    frontend.start_shortcut_recording(request);
+                }
+            }
             ControlEvent::SystemControl(request) => control.system.push_back(request),
             ControlEvent::SoftwareDimming(request) => control.software_dimming.push_back(request),
             ControlEvent::UiDevelopment(request) => control.ui_development.push_back(request),

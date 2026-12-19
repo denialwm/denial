@@ -1931,6 +1931,8 @@ impl SeatHandler for RuntimeState {
         };
         crate::cpu_scheduling::focus_changed(focused_process);
         self.frontend_mut()
+            .shortcut_recording_focus_changed(focused_process);
+        self.frontend_mut()
             .cpu_floor_focus(focused_surface.as_ref(), focused_process);
         set_data_device_focus(&display_handle, seat, client);
         {

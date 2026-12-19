@@ -702,6 +702,50 @@ impl PendingSettingsControl {
     }
 }
 
+/// How `settings.shortcuts.record` ended.
+#[derive(Debug)]
+pub(super) enum ShortcutRecordingOutcome {
+    /// The chord pressed, as shortcuts store it.
+    Recorded(String),
+    /// Escape, a focus change, or a newer recording.
+    Cancelled,
+    /// The process that asked does not have keyboard focus.
+    NotFocused,
+}
+
+/// `settings.shortcuts.record`, waiting on the main loop for the next chord.
+/// Its worker waits for as long as the client stays connected.
+#[derive(Debug)]
+pub(super) struct PendingShortcutRecording {
+    process: libc::pid_t,
+    reply: mpsc::SyncSender<ShortcutRecordingOutcome>,
+    /// The worker's wake: dropping it wakes the worker, and the worker
+    /// dropping its end shows here as a hang-up.
+    wake: UnixStream,
+}
+
+impl PendingShortcutRecording {
+    /// The process that asked.
+    pub(super) fn process(&self) -> libc::pid_t {
+        self.process
+    }
+
+    pub(super) fn answer(self, outcome: ShortcutRecordingOutcome) {
+        let _ = self.reply.try_send(outcome);
+    }
+
+    /// Whether the client stopped waiting.
+    pub(super) fn abandoned(&self) -> bool {
+        let mut poll = libc::pollfd {
+            fd: self.wake.as_raw_fd(),
+            events: libc::POLLRDHUP,
+            revents: 0,
+        };
+        // SAFETY: one valid pollfd, no wait.
+        unsafe { libc::poll(&raw mut poll, 1, 0) != 0 }
+    }
+}
+
 pub(super) type SystemControlReply = Result<Value, OutputControlFailure>;
 pub(super) type SystemControlReplySender = mpsc::SyncSender<SystemControlReply>;
 
@@ -776,6 +820,7 @@ pub(super) enum ControlEvent {
     OutputConfirmation(PendingOutputConfirmation),
     Shell(PendingShellControl),
     Settings(PendingSettingsControl),
+    RecordShortcut(PendingShortcutRecording),
     SystemControl(PendingSystemControl),
     SoftwareDimming(PendingSoftwareDimming),
     UiDevelopment(PendingUiDevelopment),
@@ -1825,6 +1870,15 @@ fn serve(
 /// readable once that process exits.
 fn peer_pidfd(stream: &UnixStream) -> Option<std::os::fd::OwnedFd> {
     use std::os::fd::FromRawFd;
+    let pid = peer_process(stream)?;
+    // SAFETY: pidfd_open takes a pid and flags and returns a new descriptor.
+    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
+    // SAFETY: the kernel just returned this descriptor, owned from here.
+    (fd >= 0).then(|| unsafe { std::os::fd::OwnedFd::from_raw_fd(fd as libc::c_int) })
+}
+
+/// The process on the other end of `stream`.
+fn peer_process(stream: &UnixStream) -> Option<libc::pid_t> {
     let mut credentials = libc::ucred {
         pid: 0,
         uid: 0,
@@ -1842,13 +1896,97 @@ fn peer_pidfd(stream: &UnixStream) -> Option<std::os::fd::OwnedFd> {
             &raw mut length,
         )
     };
-    if result != 0 || credentials.pid <= 0 {
-        return None;
+    (result == 0 && credentials.pid > 0).then_some(credentials.pid)
+}
+
+/// `settings.shortcuts.record`: answers with the chord the user presses
+/// next, while the process that asked has keyboard focus. Closing the
+/// connection cancels it; nothing is written to a client that left.
+fn record_shortcut(
+    stream: &mut UnixStream,
+    id: u64,
+    events: &SyncSender<ControlEvent>,
+) -> io::Result<()> {
+    let Some(process) = peer_process(stream) else {
+        return write_response(
+            stream,
+            &error_response(Some(id), "unavailable", "the asking process is unknown"),
+        );
+    };
+    let (wake, woken) = UnixStream::pair()?;
+    let (reply, outcome) = mpsc::sync_channel(1);
+    let pending = PendingShortcutRecording {
+        process,
+        reply,
+        wake,
+    };
+    match events.try_send(ControlEvent::RecordShortcut(pending)) {
+        Ok(()) => {}
+        Err(mpsc::TrySendError::Full(_)) => {
+            return write_response(
+                stream,
+                &error_response(Some(id), "busy", "the compositor control queue is full"),
+            );
+        }
+        Err(mpsc::TrySendError::Disconnected(_)) => {
+            return write_response(
+                stream,
+                &error_response(
+                    Some(id),
+                    "unavailable",
+                    "the compositor control queue is unavailable",
+                ),
+            );
+        }
     }
-    // SAFETY: pidfd_open takes a pid and flags and returns a new descriptor.
-    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, credentials.pid, 0) };
-    // SAFETY: the kernel just returned this descriptor, owned from here.
-    (fd >= 0).then(|| unsafe { std::os::fd::OwnedFd::from_raw_fd(fd as libc::c_int) })
+    let mut poll_fds = [
+        libc::pollfd {
+            fd: stream.as_raw_fd(),
+            events: libc::POLLRDHUP,
+            revents: 0,
+        },
+        libc::pollfd {
+            fd: woken.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        },
+    ];
+    loop {
+        // SAFETY: `poll_fds` points to two initialized pollfd values whose
+        // client stream and wake socket outlive this call.
+        let ready =
+            unsafe { libc::poll(poll_fds.as_mut_ptr(), poll_fds.len() as libc::nfds_t, -1) };
+        if ready >= 0 {
+            break;
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    }
+    // The client left: dropping `woken` tells the main loop.
+    if poll_fds[1].revents == 0 {
+        return Ok(());
+    }
+    let response = match outcome.try_recv() {
+        Ok(ShortcutRecordingOutcome::Recorded(chord)) => {
+            success_response(id, json!({"kind": "recorded", "shortcut": chord}))
+        }
+        Ok(ShortcutRecordingOutcome::Cancelled) => {
+            success_response(id, json!({"kind": "cancelled"}))
+        }
+        Ok(ShortcutRecordingOutcome::NotFocused) => error_response(
+            Some(id),
+            "not_focused",
+            "a shortcut is recorded only while the app that asks has keyboard focus",
+        ),
+        Err(_) => error_response(
+            Some(id),
+            "unavailable",
+            "the compositor stopped before a shortcut was recorded",
+        ),
+    };
+    write_response(stream, &response)
 }
 
 fn handle_connection(
@@ -1886,6 +2024,9 @@ fn handle_connection(
 
     if request.method == "settings.document.subscribe" {
         return stream_settings_documents(&mut stream, request.id, publisher, stopping);
+    }
+    if request.method == "settings.shortcuts.record" {
+        return record_shortcut(&mut stream, request.id, events);
     }
 
     let response = match request.method.as_str() {
@@ -3153,4 +3294,60 @@ fn write_response(stream: &mut UnixStream, response: &Value) -> io::Result<()> {
     serde_json::to_writer(&mut *stream, response)?;
     stream.write_all(b"\n")?;
     stream.flush()
+}
+
+#[cfg(test)]
+mod shortcut_recording_tests {
+    use std::io::{self, BufRead, BufReader};
+    use std::os::unix::net::UnixStream;
+    use std::thread;
+
+    use serde_json::Value;
+    use smithay::reexports::calloop::channel::sync_channel;
+
+    use super::{
+        ControlEvent, PendingShortcutRecording, ShortcutRecordingOutcome, record_shortcut,
+    };
+
+    /// Serves one `settings.shortcuts.record` on a worker, as a connection
+    /// does, and hands over what reaches the main loop.
+    fn record() -> (
+        UnixStream,
+        PendingShortcutRecording,
+        thread::JoinHandle<io::Result<()>>,
+    ) {
+        let (client, mut served) = UnixStream::pair().unwrap();
+        let (events, received) = sync_channel(1);
+        let worker = thread::spawn(move || record_shortcut(&mut served, 7, &events));
+        let Ok(ControlEvent::RecordShortcut(pending)) = received.recv() else {
+            panic!("no recording reached the main loop");
+        };
+        (client, pending, worker)
+    }
+
+    #[test]
+    fn answers_with_the_chord_recorded() {
+        let (client, pending, worker) = record();
+        assert_eq!(
+            pending.process(),
+            libc::pid_t::try_from(std::process::id()).unwrap()
+        );
+        assert!(!pending.abandoned());
+        pending.answer(ShortcutRecordingOutcome::Recorded("Super+Shift+F".into()));
+        worker.join().unwrap().unwrap();
+        let mut line = String::new();
+        BufReader::new(client).read_line(&mut line).unwrap();
+        let answer: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(answer["id"], 7);
+        assert_eq!(answer["result"]["kind"], "recorded");
+        assert_eq!(answer["result"]["shortcut"], "Super+Shift+F");
+    }
+
+    #[test]
+    fn a_client_that_leaves_abandons_the_recording() {
+        let (client, pending, worker) = record();
+        drop(client);
+        worker.join().unwrap().unwrap();
+        assert!(pending.abandoned());
+    }
 }

@@ -3186,7 +3186,21 @@ fn intercept_native_escape(
     if let ShortcutDisposition::RequestVtSwitch(vt) = &disposition {
         return execute_shortcut_disposition(state, ShortcutDisposition::RequestVtSwitch(*vt));
     }
-    if state.secure_session_locked() {
+    // A shortcut recording takes every other key but the emergency exit,
+    // and the releases of the keys it took. Locking cancels it.
+    let locked = state.secure_session_locked();
+    if disposition != ShortcutDisposition::RequestShutdown
+        && let Some(frontend) = state.wayland.as_mut()
+        && frontend.shortcut_recording.take_key(
+            &state.native_escape_shortcut,
+            evdev_keycode,
+            key_state == KeyState::Pressed,
+            locked,
+        )
+    {
+        return true;
+    }
+    if locked {
         if adjust_locked_call(state, &disposition) {
             if key_state == KeyState::Pressed {
                 start_system_control_repeat(state, xkb_keycode);
