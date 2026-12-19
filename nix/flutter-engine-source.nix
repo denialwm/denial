@@ -99,6 +99,14 @@ let
         preInstall = (oldAttrs.preInstall or "") + ''
           cp $out/out/host_release/args.gn $out/denial-args.gn
         '';
+        # Flutter 3.50's clang roll links libunwind by name beside its own
+        # libc++. nixpkgs puts its own clang in buildtools, whose runtime is
+        # libgcc, and clang refuses libgcc with libunwind (#456); libgcc's
+        # unwinder serves the engine, as it did before 3.50.
+        preConfigure = (oldAttrs.preConfigure or "") + ''
+          substituteInPlace src/build/config/compiler/BUILD.gn \
+            --replace-fail '"--unwindlib=libunwind"' '"--unwindlib=libgcc"'
+        '';
         nativeBuildInputs = (oldAttrs.nativeBuildInputs or [ ]) ++ [ engineCcache ];
         preBuild = (oldAttrs.preBuild or "") + engineCcacheSetup;
         postBuild = ''
