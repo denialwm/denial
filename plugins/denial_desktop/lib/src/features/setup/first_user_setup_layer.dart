@@ -30,8 +30,10 @@ import 'first_user_account.dart';
 /// shows this over everything instead of its lock screen and home, and asks
 /// for the language, time zone, Wi-Fi, the person's name, username and
 /// password, a lock PIN on the lock screen's keypad, and the device's name.
-/// Finishing makes the account and encrypts its folders; where that fails it
-/// asks whether to try again or go on without encryption. With a PIN it then
+/// Finishing makes the account and encrypts its folders. On a device without
+/// TrustZone it first warns that only the PIN would keep the key and asks
+/// whether to go on; where encrypting fails it asks whether to try again or
+/// go on without encryption. With a PIN it then
 /// offers a recovery key, and with a fingerprint reader a fingerprint. The
 /// session then starts again as that person. The PIN, the recovery key and
 /// the fingerprint may be skipped. Nothing shows without the session's
@@ -136,6 +138,10 @@ class _FirstUserSetupState extends ConsumerState<_FirstUserSetup> {
 
   /// The encryption step has shown, and stays among the steps counted.
   var _encryptionAsked = false;
+
+  /// The person agreed that the PIN alone keeps the key on a device without
+  /// TrustZone.
+  var _pinAloneAccepted = false;
 
   /// The recovery key step shows: the folders are encrypted under a PIN.
   var _recoveryOffered = false;
@@ -355,7 +361,11 @@ class _FirstUserSetupState extends ConsumerState<_FirstUserSetup> {
         unawaited(_accountMade ? _start() : _finish());
         return;
       case _Step.encryption:
-        unawaited(_encrypt());
+        unawaited(
+          _encryptionFailure?.outcome == EncryptionOutcome.noTrustZone
+              ? _encryptWithPinAlone()
+              : _encrypt(),
+        );
         return;
       case _Step.recovery:
         unawaited(_recoveryKey == null ? _makeRecoveryKey() : _goOn());
@@ -453,7 +463,11 @@ class _FirstUserSetupState extends ConsumerState<_FirstUserSetup> {
       _busy = true;
       _error = null;
     });
-    final result = await encryptFirstUser(widget.helper, _accountPin);
+    final result = await encryptFirstUser(
+      widget.helper,
+      _accountPin,
+      withoutTrustZone: _pinAloneAccepted,
+    );
     if (!mounted) return;
     switch (result.outcome) {
       case EncryptionOutcome.encrypted when _accountPin.isNotEmpty:
@@ -466,20 +480,30 @@ class _FirstUserSetupState extends ConsumerState<_FirstUserSetup> {
       case EncryptionOutcome.encrypted || EncryptionOutcome.unavailable:
         _encryptionFailure = null;
         await _goOn();
-      case EncryptionOutcome.trustZone || EncryptionOutcome.failed:
+      case EncryptionOutcome.trustZone ||
+          EncryptionOutcome.noTrustZone ||
+          EncryptionOutcome.failed:
         final l10n = context.l10n;
         setState(() {
           _busy = false;
           _encryptionFailure = result;
           _encryptionAsked = true;
+          // Without TrustZone it is a question, not a failure.
           _error = _pinNotSet
               ? l10n.setupPinNotSet
-              : result.message.isEmpty
+              : result.message.isEmpty ||
+                    result.outcome == EncryptionOutcome.noTrustZone
               ? null
               : l10n.setupEncryptionReason(result.message);
           _show(_Step.encryption);
         });
     }
+  }
+
+  /// The person agreed that the PIN alone keeps the key: encrypt with it.
+  Future<void> _encryptWithPinAlone() {
+    _pinAloneAccepted = true;
+    return _encrypt();
   }
 
   /// Makes the recovery key, which its step then shows.
@@ -716,13 +740,23 @@ class _FirstUserSetupState extends ConsumerState<_FirstUserSetup> {
         l10n.setupDeviceBody,
         Icons.smartphone_rounded,
       ),
-      _Step.encryption => (
-        l10n.setupEncryptionTitle,
-        _encryptionFailure?.outcome == EncryptionOutcome.trustZone
-            ? l10n.setupEncryptionTrustZone
-            : l10n.setupEncryptionFailed,
-        Icons.lock_open_rounded,
-      ),
+      _Step.encryption => switch (_encryptionFailure?.outcome) {
+        EncryptionOutcome.noTrustZone => (
+          l10n.setupEncryptionNoTrustZoneTitle,
+          l10n.setupEncryptionNoTrustZone,
+          Icons.warning_amber_rounded,
+        ),
+        EncryptionOutcome.trustZone => (
+          l10n.setupEncryptionTitle,
+          l10n.setupEncryptionTrustZone,
+          Icons.lock_open_rounded,
+        ),
+        _ => (
+          l10n.setupEncryptionTitle,
+          l10n.setupEncryptionFailed,
+          Icons.lock_open_rounded,
+        ),
+      },
       _Step.recovery => (
         l10n.setupRecoveryTitle,
         _recoveryKey == null
@@ -787,6 +821,14 @@ class _FirstUserSetupState extends ConsumerState<_FirstUserSetup> {
     switch (_step) {
       case _Step.fingerprint:
         return _fingerprintButtons(context);
+      case _Step.encryption
+          when _encryptionFailure?.outcome == EncryptionOutcome.noTrustZone:
+        return _twoButtons(
+          l10n.setupEncryptionSkip,
+          _goOn,
+          l10n.setupEncryptionContinue,
+          _encryptWithPinAlone,
+        );
       case _Step.encryption:
         return _twoButtons(
           l10n.setupEncryptionSkip,

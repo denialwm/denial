@@ -141,6 +141,10 @@ enum EncryptionOutcome {
   /// The device's TrustZone did not take the key; the folders stay plain.
   trustZone,
 
+  /// The device has no TrustZone, or no driver for it: only the PIN would
+  /// keep the key. Nothing is done until the person agrees.
+  noTrustZone,
+
   /// Encrypting failed otherwise; the folders stay plain.
   failed,
 }
@@ -156,11 +160,21 @@ class EncryptionResult {
 
 /// Encrypts the home and Android data of the account the helper made, the
 /// key sealed with [pin], the account's lock PIN (empty while it has none).
-/// Run again after a failure, it goes on where it stopped.
-Future<EncryptionResult> encryptFirstUser(String helper, String pin) async {
+/// On a device without TrustZone it does so only [withoutTrustZone], once
+/// the person agreed that the PIN alone keeps the key. Run again after a
+/// failure, it goes on where it stopped.
+Future<EncryptionResult> encryptFirstUser(
+  String helper,
+  String pin, {
+  bool withoutTrustZone = false,
+}) async {
   final Process process;
   try {
-    process = await Process.start('pkexec', [helper, '--encrypt']);
+    process = await Process.start('pkexec', [
+      helper,
+      '--encrypt',
+      if (withoutTrustZone) '--without-trustzone',
+    ]);
   } on ProcessException catch (error) {
     return EncryptionResult(EncryptionOutcome.failed, error.message);
   }
@@ -174,6 +188,7 @@ Future<EncryptionResult> encryptFirstUser(String helper, String pin) async {
     0 => const EncryptionResult(EncryptionOutcome.encrypted),
     7 => const EncryptionResult(EncryptionOutcome.unavailable),
     6 => EncryptionResult(EncryptionOutcome.trustZone, message),
+    8 => const EncryptionResult(EncryptionOutcome.noTrustZone),
     _ => EncryptionResult(EncryptionOutcome.failed, message),
   };
 }

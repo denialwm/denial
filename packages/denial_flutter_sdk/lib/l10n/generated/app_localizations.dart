@@ -9781,6 +9781,24 @@ abstract class AppLocalizations {
   /// **'Encrypting your data did not work. Go on without encryption? Anyone who holds the device could then read your data. Settings shows how to encrypt it later.'**
   String get setupEncryptionFailed;
 
+  /// First-boot setup: title of the warning shown when the device has no TrustZone, or no driver for it, to keep the encryption key.
+  ///
+  /// In en, this message translates to:
+  /// **'No secure encryption'**
+  String get setupEncryptionNoTrustZoneTitle;
+
+  /// First-boot setup: the device has no TrustZone to keep the encryption key; asks whether to encrypt with the PIN alone.
+  ///
+  /// In en, this message translates to:
+  /// **'This device does not have the hardware, or the driver for it, to encrypt your data securely. It can be encrypted with your PIN alone, which someone who has the device and time could break. Continue?'**
+  String get setupEncryptionNoTrustZone;
+
+  /// First-boot setup: button that encrypts the account's data with the PIN alone on a device without TrustZone.
+  ///
+  /// In en, this message translates to:
+  /// **'Continue'**
+  String get setupEncryptionContinue;
+
   /// First-boot setup: button that goes on with the account's data not encrypted.
   ///
   /// In en, this message translates to:

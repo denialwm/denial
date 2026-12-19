@@ -5483,6 +5483,16 @@ class AppLocalizationsEn extends AppLocalizations {
       'Encrypting your data did not work. Go on without encryption? Anyone who holds the device could then read your data. Settings shows how to encrypt it later.';
 
   @override
+  String get setupEncryptionNoTrustZoneTitle => 'No secure encryption';
+
+  @override
+  String get setupEncryptionNoTrustZone =>
+      'This device does not have the hardware, or the driver for it, to encrypt your data securely. It can be encrypted with your PIN alone, which someone who has the device and time could break. Continue?';
+
+  @override
+  String get setupEncryptionContinue => 'Continue';
+
+  @override
   String get setupEncryptionSkip => 'Without encryption';
 
   @override

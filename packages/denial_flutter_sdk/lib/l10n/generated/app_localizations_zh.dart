@@ -5220,6 +5220,16 @@ class AppLocalizationsZh extends AppLocalizations {
       '加密你的数据失败。要不加密继续吗？这样，拿到设备的任何人都可能读取你的数据。之后可以在设置中查看如何加密。';
 
   @override
+  String get setupEncryptionNoTrustZoneTitle => '无法安全加密';
+
+  @override
+  String get setupEncryptionNoTrustZone =>
+      '这台设备没有安全加密数据所需的硬件，或缺少相应的驱动。数据只能用你的 PIN 加密，拿到设备并有足够时间的人可能破解它。要继续吗？';
+
+  @override
+  String get setupEncryptionContinue => '继续';
+
+  @override
   String get setupEncryptionSkip => '不加密';
 
   @override
