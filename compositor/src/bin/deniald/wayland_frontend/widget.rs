@@ -96,6 +96,9 @@ const MAX_SNAPSHOT_DIMENSION: i32 = 2048;
 const SNAPSHOT_WRITER_IDLE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Minimum interval between idle persistence PNG writes per widget instance.
 const PERSISTENCE_SNAPSHOT_MIN_INTERVAL: Duration = Duration::from_secs(300);
+/// Maximum time to wait for an in-flight widget snapshot GPU fence before
+/// dropping it so a hung GPU can neither poll forever nor stall teardown.
+const SNAPSHOT_FENCE_TIMEOUT: Duration = Duration::from_secs(1);
 /// Window during which a widget added before its provider connects still
 /// receives `instance_flag.added` and an activation token on reconnect.
 const PENDING_ADDED_WINDOW: Duration = Duration::from_secs(30);
@@ -692,6 +695,7 @@ struct InFlightDmabufSnapshot {
     _source_texture: GlesTexture,
     readback: GlesTexture,
     ready: SyncPoint,
+    submitted_at: Instant,
     width: u32,
     height: u32,
     logical_width: f64,
@@ -1694,6 +1698,8 @@ impl WaylandFrontend {
         }
 
         let mut finished_any = false;
+        let now = Instant::now();
+        let wait_deadline = allow_wait.then(|| now + SNAPSHOT_FENCE_TIMEOUT);
         let mut remaining = Vec::with_capacity(self.widgets.in_flight_dmabuf_snapshots.len());
         for mut job in self.widgets.in_flight_dmabuf_snapshots.drain(..) {
             let valid = self
@@ -1709,9 +1715,33 @@ impl WaylandFrontend {
                 finished_any = true;
                 continue;
             }
-            if allow_wait {
-                let _ = job.ready.wait();
+            if let Some(deadline) = wait_deadline {
+                while !job.ready.is_reached() {
+                    let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                        break;
+                    };
+                    if rem.is_zero() {
+                        break;
+                    }
+                    thread::sleep(rem.min(Duration::from_millis(2)));
+                }
+                if !job.ready.is_reached() {
+                    warn!(
+                        instance_id = job.instance_id,
+                        "timed out waiting for widget snapshot GPU fence during shutdown"
+                    );
+                    finished_any = true;
+                    continue;
+                }
             } else if !job.ready.is_reached() {
+                if now.saturating_duration_since(job.submitted_at) >= SNAPSHOT_FENCE_TIMEOUT {
+                    warn!(
+                        instance_id = job.instance_id,
+                        "dropped timed-out widget snapshot GPU fence"
+                    );
+                    finished_any = true;
+                    continue;
+                }
                 remaining.push(job);
                 continue;
             }
@@ -2331,7 +2361,17 @@ impl WaylandFrontend {
                 .pending_widget_frame_callback_roots
                 .remove(&surface.id());
         }
-        instance.resource = None;
+        if let Some(resource) = instance.resource.take()
+            && resource.is_alive()
+            && !instance
+                .resource_inert
+                .as_ref()
+                .is_some_and(|inert| inert.load(Ordering::Acquire))
+        {
+            // Freeze before going inert so the provider does not keep a live
+            // widget host or listening session running for an untracked slot.
+            resource.state(State::Frozen);
+        }
         if let Some(inert) = instance.resource_inert.take() {
             inert.store(true, Ordering::Release);
         }
@@ -2675,6 +2715,7 @@ fn start_dmabuf_snapshot_render(
         _source_texture: source_texture,
         readback,
         ready,
+        submitted_at: Instant::now(),
         width: job.width,
         height: job.height,
         logical_width: job.logical_width,

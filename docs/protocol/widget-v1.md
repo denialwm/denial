@@ -156,12 +156,24 @@ Field rules:
      carries all known `(width, height)` native-endian `uint32` pairs so
      responsive widgets can be configured once and rotate locally without
      waking the provider app.
+   - If the shell temporarily untracks a placed widget during a layout reload
+     without explicit user removal, the compositor sends `state(frozen)` and
+     marks the old `denial_widget_v1` object inert without emitting `removed`.
+     A subsequent `instance` event carrying an `instance_id` the client
+     already holds supersedes the old `denial_widget_v1` object: the client
+     should destroy the old inert object and may re-attach the same
+     `wl_surface` to the replacement object since it belongs to the same
+     `instance_id`.
 2. **Surface attachment, scale and configure**: the client attaches a
    `wl_surface` with `attach_surface` (dedicated `denial_widget_v1` role). Even
    while `frozen`, the compositor immediately sends `wl_surface.enter` for the
    grid's output and `wp_fractional_scale_v1.preferred_scale` before or with
    the first `configure`, so the client knows its output density before its
    first render.
+   - A `wl_surface` that has ever held the `denial_widget_v1` role for one
+     `instance_id` can never be attached to a different `instance_id` (doing
+     so raises fatal `error.role`). Providers must not pool `wl_surface`
+     objects across widget instances.
    - `ack_configure(serial)` accepts any serial previously sent on this widget
      (acking a newer serial implicitly acks older ones).
    - While `frozen`, the client may defer `ack_configure` until it becomes
