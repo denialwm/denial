@@ -52,7 +52,7 @@ export 'src/launcher/repositories/application_recents_repository.dart'
 export 'src/launcher/repositories/desktop_apps_repository.dart'
     show DesktopAppsRepository, DesktopAppsWatcher;
 export 'src/launcher/repositories/home_layout_repository.dart'
-    show HomeLayoutRepository, HomeSavedLayouts;
+    show HomeLayoutLoadStatus, HomeLayoutRepository, HomeSavedLayouts;
 export 'src/launcher/repositories/widget_catalog_repository.dart'
     show
         WidgetCatalogRepository,

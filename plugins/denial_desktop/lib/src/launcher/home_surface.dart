@@ -401,14 +401,15 @@ class _HomeSurfaceState extends ConsumerState<HomeSurface>
 
     // Update widget span bounds from catalog + current cell geometry.
     final catalog = ref.read(widgetCatalogProvider).asData?.value.snapshot;
-    final placedWidgets = grid.widgets.toList(growable: false);
-    if (catalog != null && placedWidgets.isNotEmpty) {
+    final currentWidgets = grid.widgets.toList(growable: false);
+    final allPlacedWidgets = gridController.allPlacedWidgets();
+    if (catalog != null && currentWidgets.isNotEmpty) {
       final bounds =
           <
             String,
             ({int minColSpan, int maxColSpan, int minRowSpan, int maxRowSpan})
           >{};
-      for (final item in placedWidgets) {
+      for (final item in currentWidgets) {
         final instanceId = item.widgetInstanceId;
         final providerId = item.widgetProviderId;
         final kind = item.widgetKind;
@@ -508,16 +509,17 @@ class _HomeSurfaceState extends ConsumerState<HomeSurface>
             key: (c, r) => value.rectAt(0, colSpan: c, rowSpan: r).size,
         };
     widgetsController.syncPlacedWidgets(
-      placedWidgets: placedWidgets,
+      placedWidgets: allPlacedWidgets,
       sizeForSpan: (c, r) => geometry.rectAt(0, colSpan: c, rowSpan: r).size,
       spansByOrientation: gridController.widgetSpansByOrientation(),
       sizeCalculatorsByOrientation: calculators,
       liveInstanceIds: homeVisible ? visiblePageInstanceIds : const <String>{},
+      authoritative: grid.layoutAuthoritative,
       monitorId: monitorId,
     );
     widgetsController.updateVisibility(
       homeVisible: homeVisible,
-      allInstanceIds: placedWidgets
+      allInstanceIds: allPlacedWidgets
           .map((item) => item.widgetInstanceId)
           .whereType<String>(),
       visibleOnActivePage: visiblePageInstanceIds,
@@ -992,6 +994,11 @@ class _HomeSurfaceState extends ConsumerState<HomeSurface>
     final geometry = _geometry;
     final grid = this.grid;
     if (geometry == null || grid == null) return;
+    final calculators =
+        <HomeOrientation, Size Function(int colSpan, int rowSpan)>{
+          for (final MapEntry(:key, :value) in _geometryByOrientation.entries)
+            key: (c, r) => value.rectAt(0, colSpan: c, rowSpan: r).size,
+        };
     final instanceId = ref
         .read(homeWidgetsControllerProvider)
         .createAndPlaceWidget(
@@ -1002,6 +1009,7 @@ class _HomeSurfaceState extends ConsumerState<HomeSurface>
           upperRows: geometry.upperRows,
           pageSize: geometry.pageSize,
           page: grid.page,
+          sizeCalculatorsByOrientation: calculators,
           monitorId: _activeMonitorId(),
         );
     setState(() {

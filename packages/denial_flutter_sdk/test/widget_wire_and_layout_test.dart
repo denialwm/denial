@@ -344,6 +344,8 @@ void main() {
         );
 
         final roundTripped = await layoutRepo.readSavedLayouts();
+        expect(roundTripped.loadStatus, HomeLayoutLoadStatus.loaded);
+        expect(roundTripped.isAuthoritative, isTrue);
         final pSlot = roundTripped.layouts[HomeOrientation.portrait]!.first!;
         final lSlot = roundTripped.layouts[HomeOrientation.landscape]!.first!;
         expect(pSlot.instanceId, instanceId);
@@ -356,6 +358,19 @@ void main() {
         expect(lSlot.rowSpan, 1);
       },
     );
+
+    test('distinguishes missing layout (authoritative) from corrupt JSON (non-authoritative + backup)', () async {
+      final missing = await layoutRepo.readSavedLayouts();
+      expect(missing.loadStatus, HomeLayoutLoadStatus.missing);
+      expect(missing.isAuthoritative, isTrue);
+
+      final file = await paths.layoutFile();
+      file.writeAsStringSync('{corrupt json');
+      final failed = await layoutRepo.readSavedLayouts();
+      expect(failed.loadStatus, HomeLayoutLoadStatus.failed);
+      expect(failed.isAuthoritative, isFalse);
+      expect(File('${file.path}.corrupt').existsSync(), isTrue);
+    });
 
     test('computes widget span metrics respecting min/max and resize axes', () {
       final metrics = computeWidgetSpanMetrics(

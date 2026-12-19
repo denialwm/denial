@@ -1,7 +1,14 @@
 import 'dart:convert';
+import 'dart:io';
 
 import '../runtime_paths.dart';
 import '../models/home_grid_item.dart';
+
+/// Whether `layout.json` was loaded cleanly, absent on first boot, or failed
+/// to read/parse. Only [loaded] and [missing] are authoritative for widget
+/// reconciliation; [failed] preserves the corrupt file and sends a
+/// non-authoritative sync so providers do not drop widget bindings.
+enum HomeLayoutLoadStatus { loaded, missing, failed }
 
 /// The saved home layouts.
 class HomeSavedLayouts {
@@ -11,6 +18,7 @@ class HomeSavedLayouts {
     this.pages = const {},
     this.drawer = false,
     this.sharedBottomRow = false,
+    this.loadStatus = HomeLayoutLoadStatus.loaded,
   });
 
   final Map<HomeOrientation, List<HomeLayoutSlot?>> layouts;
@@ -29,6 +37,12 @@ class HomeSavedLayouts {
   /// A layout not yet shown in any orientation, as in files from before
   /// orientations: it belongs to whichever orientation home shows first.
   final List<HomeLayoutSlot?>? unassigned;
+
+  final HomeLayoutLoadStatus loadStatus;
+
+  /// True when the loaded layout is authoritative (clean parse or genuinely
+  /// missing on first boot), false when an I/O or JSON parse error occurred.
+  bool get isAuthoritative => loadStatus != HomeLayoutLoadStatus.failed;
 }
 
 class HomeLayoutRepository {
@@ -37,15 +51,17 @@ class HomeLayoutRepository {
   final RuntimePaths _paths;
 
   Future<HomeSavedLayouts> readSavedLayouts() async {
+    File? file;
     try {
-      final file = await _paths.layoutFile();
+      file = await _paths.layoutFile();
       if (!await file.exists()) {
-        return const HomeSavedLayouts();
+        return const HomeSavedLayouts(loadStatus: HomeLayoutLoadStatus.missing);
       }
 
       final decoded = jsonDecode(await file.readAsString());
       if (decoded is! Map<String, Object?>) {
-        return const HomeSavedLayouts();
+        await _backupCorruptFile(file);
+        return const HomeSavedLayouts(loadStatus: HomeLayoutLoadStatus.failed);
       }
 
       List<HomeLayoutSlot?>? read(String key) => switch (decoded[key]) {
@@ -68,9 +84,23 @@ class HomeLayoutRepository {
         },
         drawer: decoded['drawer'] == true,
         sharedBottomRow: decoded['sharedBottomRow'] == true,
+        loadStatus: HomeLayoutLoadStatus.loaded,
       );
     } on Object {
-      return const HomeSavedLayouts();
+      if (file != null) {
+        await _backupCorruptFile(file);
+      }
+      return const HomeSavedLayouts(loadStatus: HomeLayoutLoadStatus.failed);
+    }
+  }
+
+  static Future<void> _backupCorruptFile(File file) async {
+    try {
+      if (await file.exists()) {
+        await file.copy('${file.path}.corrupt');
+      }
+    } on Object {
+      // Best-effort backup; never mask the load failure.
     }
   }
 

@@ -385,6 +385,7 @@ class HomeWidgetsController {
     required Map<HomeOrientation, Size Function(int colSpan, int rowSpan)>
     sizeCalculatorsByOrientation,
     required Set<String> liveInstanceIds,
+    bool authoritative = true,
     int? monitorId,
   }) {
     final bridge = _ref.read(denialBridgeProvider);
@@ -433,7 +434,10 @@ class HomeWidgetsController {
         );
         _sentSizes[spec.instanceId] = spec.sizes;
       }
-      bridge.syncWidgetInstances(authoritative: true, instances: specs);
+      bridge.syncWidgetInstances(
+        authoritative: authoritative,
+        instances: specs,
+      );
       return;
     }
 
@@ -460,6 +464,9 @@ class HomeWidgetsController {
     required int upperRows,
     required int pageSize,
     required int page,
+    Map<HomeOrientation, Size Function(int colSpan, int rowSpan)>
+        sizeCalculatorsByOrientation =
+        const {},
     int? monitorId,
     bool startLive = true,
   }) {
@@ -482,9 +489,8 @@ class HomeWidgetsController {
       minRowSpan: metrics.minRowSpan,
       maxRowSpan: metrics.maxRowSpan,
     );
-    _ref
-        .read(homeGridControllerProvider.notifier)
-        .addWidget(item, pageSize: pageSize, page: page);
+    final gridController = _ref.read(homeGridControllerProvider.notifier);
+    gridController.addWidget(item, pageSize: pageSize, page: page);
 
     final width = math.max(
       1,
@@ -494,9 +500,14 @@ class HomeWidgetsController {
       1,
       (item.rowSpan * tileSize.height + (item.rowSpan - 1) * gap).round(),
     );
-    final sizes = <DenialWidgetSize>[
-      DenialWidgetSize(width: width, height: height),
-    ];
+    final orientationSpans = gridController
+        .widgetSpansByOrientation()[instanceId];
+    final sizes = _buildAllOrientationSizes(
+      currentWidth: width,
+      currentHeight: height,
+      orientationSpans: orientationSpans,
+      calculators: sizeCalculatorsByOrientation,
+    );
     final initialState = startLive
         ? DenialWidgetState.live
         : DenialWidgetState.frozen;
@@ -655,18 +666,27 @@ class HomeWidgetsController {
   }
 
   /// Requests a lazy preview PNG for [entry] at [width] x [height] logical px
-  /// if it is not already cached on disk or in flight.
-  void requestPreviewIfNeeded(
+  /// if it is not already cached on disk or in flight. Checks disk cache off
+  /// the UI isolate unless [alreadyVerifiedMissing] is true.
+  Future<void> requestPreviewIfNeeded(
     WidgetCatalogEntry entry, {
     required int width,
     required int height,
     required int scale120,
-  }) {
+    bool alreadyVerifiedMissing = false,
+  }) async {
     if (entry.previewKey.isEmpty || width <= 0 || height <= 0) return;
-    final repo = _ref.read(widgetCatalogRepositoryProvider);
-    if (repo.existingPreviewPathFor(entry, width, height) != null) return;
     final dedupeKey =
         '${entry.providerId}/${entry.kind}/${entry.previewKey}/${width}x$height';
+    if (_requestedPreviews.contains(dedupeKey)) return;
+    if (!alreadyVerifiedMissing) {
+      final repo = _ref.read(widgetCatalogRepositoryProvider);
+      final cached = await Isolate.run(
+        () => repo.existingPreviewPathFor(entry, width, height),
+        debugName: 'denial-widget-preview-stat',
+      );
+      if (cached != null) return;
+    }
     if (!_requestedPreviews.add(dedupeKey)) return;
     final serial = _nextPreviewSerial++;
     _ref

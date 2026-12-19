@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:io';
+import 'dart:isolate';
 import 'dart:math' as math;
 
 import 'package:material_ui/material_ui.dart';
@@ -335,39 +336,62 @@ class _WidgetPickerCardState extends ConsumerState<_WidgetPickerCard> {
   static const int _previewWidth = 220;
   static const int _previewHeight = 128;
 
+  String? _previewPath;
+  int _lookupGeneration = 0;
+
   @override
   void initState() {
     super.initState();
-    WidgetsBinding.instance.addPostFrameCallback((_) => _requestPreview());
+    WidgetsBinding.instance.addPostFrameCallback(
+      (_) => unawaited(_resolvePreviewOffMain()),
+    );
   }
 
   @override
   void didUpdateWidget(covariant _WidgetPickerCard oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.entry.catalogKey != widget.entry.catalogKey ||
-        oldWidget.entry.previewKey != widget.entry.previewKey) {
-      WidgetsBinding.instance.addPostFrameCallback((_) => _requestPreview());
+        oldWidget.entry.previewKey != widget.entry.previewKey ||
+        oldWidget.previewRevision != widget.previewRevision) {
+      WidgetsBinding.instance.addPostFrameCallback(
+        (_) => unawaited(_resolvePreviewOffMain()),
+      );
     }
   }
 
-  void _requestPreview() {
-    if (!mounted || widget.previewFailed) return;
+  Future<void> _resolvePreviewOffMain() async {
+    if (!mounted) return;
+    final generation = ++_lookupGeneration;
+    final entry = widget.entry;
+    final repo = ref.read(widgetCatalogRepositoryProvider);
     final dpr = MediaQuery.devicePixelRatioOf(context);
     final scale120 = math.max(120, (dpr * 120).round());
-    ref
-        .read(homeWidgetsControllerProvider)
-        .requestPreviewIfNeeded(
-          widget.entry,
-          width: _previewWidth,
-          height: _previewHeight,
-          scale120: scale120,
-        );
+    final existing = await Isolate.run(
+      () => repo.existingPreviewPathFor(entry, _previewWidth, _previewHeight),
+      debugName: 'denial-widget-preview-lookup',
+    );
+    if (!mounted || _lookupGeneration != generation) return;
+    if (existing != _previewPath) {
+      setState(() => _previewPath = existing);
+    }
+    if (existing == null && !widget.previewFailed) {
+      unawaited(
+        ref
+            .read(homeWidgetsControllerProvider)
+            .requestPreviewIfNeeded(
+              entry,
+              width: _previewWidth,
+              height: _previewHeight,
+              scale120: scale120,
+              alreadyVerifiedMissing: true,
+            ),
+      );
+    }
   }
 
   @override
   Widget build(BuildContext context) {
     final colors = context.shellColors;
-    final repo = ref.watch(widgetCatalogRepositoryProvider);
     final spans = computeWidgetSpanMetrics(
       widget.entry,
       tileSize: widget.geometry.tileSize,
@@ -375,11 +399,7 @@ class _WidgetPickerCardState extends ConsumerState<_WidgetPickerCard> {
       columns: widget.geometry.columns,
       upperRows: widget.geometry.upperRows,
     );
-    final previewPath = repo.existingPreviewPathFor(
-      widget.entry,
-      _previewWidth,
-      _previewHeight,
-    );
+    final previewPath = _previewPath;
     return GestureDetector(
       behavior: HitTestBehavior.opaque,
       onTap: widget.onTap,

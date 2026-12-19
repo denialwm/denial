@@ -61,20 +61,24 @@ Prevents `provider_id` squatting and defines structured on-demand activation:
   "version": 1,
   "provider": "droidloom",
   "exec": ["/usr/bin/droidloom-wayland"],
-  "launch": null
+  "launch": {
+    "systemd_user_unit": "droidloom.service"
+  }
 }
 ```
 
 - `exec`: optional array of canonical executable paths allowed to claim this
   `provider_id`. When present, `deniald` checks `/proc/<pid>/exe` of the
   connecting Wayland client at `register_source` and emits non-fatal
-  `source.rejected(unauthorized)` on mismatch.
-- `launch`: `null` (never auto-start, required for heavy runtimes such as
-  Droidloom) or one structured target:
-  - `{"desktop_id": "org.example.WidgetProvider.desktop"}`
+  `source.rejected(unauthorized)` on mismatch. Packaging that installs under a
+  content-addressed prefix (such as Nix) writes its own store path here.
+- `launch`: `null` or one structured on-demand activation target:
   - `{"dbus_name": "org.example.WidgetProvider"}`
   - `{"systemd_user_unit": "example-widgets.service"}`
-  Raw command lines are never accepted, and `launch` is ignored if found in
+  `launch` is never invoked automatically on login or home restore: Denial
+  activates it only after an explicit user tap on a stopped widget placeholder
+  or snapshot, or on a stopped provider card in the widget picker. Raw command
+  lines are never accepted, and `launch` is ignored if found in
   `$XDG_DATA_HOME`.
 
 ### `manifest.json` (`version: 1`)

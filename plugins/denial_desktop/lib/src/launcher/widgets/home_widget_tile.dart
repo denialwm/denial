@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:io';
+import 'dart:isolate';
 
 import 'package:flutter/gestures.dart';
 import 'package:material_ui/material_ui.dart';
@@ -43,6 +44,8 @@ class _HomeWidgetTileState extends ConsumerState<HomeWidgetTile> {
   String? _validatedSnapshotPath;
   int _validatedSnapshotGen = -1;
   bool _validatedSnapshotOk = false;
+  String? _validatingSnapshotPath;
+  int _validatingSnapshotGen = -1;
 
   void _reportBackdropInk(Color? ink) {
     if (ink == null || widget.isThumbnail) return;
@@ -68,10 +71,31 @@ class _HomeWidgetTileState extends ConsumerState<HomeWidgetTile> {
         _validatedSnapshotGen == live.snapshotGeneration) {
       return _validatedSnapshotOk;
     }
-    _validatedSnapshotPath = path;
-    _validatedSnapshotGen = live.snapshotGeneration;
-    _validatedSnapshotOk = isSafeWidgetPngFile(path);
-    return _validatedSnapshotOk;
+    if (_validatingSnapshotPath != path ||
+        _validatingSnapshotGen != live.snapshotGeneration) {
+      _validatingSnapshotPath = path;
+      _validatingSnapshotGen = live.snapshotGeneration;
+      final generation = live.snapshotGeneration;
+      unawaited(_validateSnapshotOffMain(path, generation));
+    }
+    return false;
+  }
+
+  Future<void> _validateSnapshotOffMain(String path, int generation) async {
+    final ok = await Isolate.run(
+      () => isSafeWidgetPngFile(path),
+      debugName: 'denial-widget-snapshot-stat',
+    );
+    if (!mounted ||
+        _validatingSnapshotPath != path ||
+        _validatingSnapshotGen != generation) {
+      return;
+    }
+    setState(() {
+      _validatedSnapshotPath = path;
+      _validatedSnapshotGen = generation;
+      _validatedSnapshotOk = ok;
+    });
   }
 
   Future<void> _handlePlaceholderTap(

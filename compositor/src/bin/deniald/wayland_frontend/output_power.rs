@@ -130,6 +130,15 @@ impl WaylandFrontend {
         };
         let changed = entry.powered != powered;
         entry.powered = powered;
+        let next_client_powered = if !powered {
+            false
+        } else if announce {
+            true
+        } else {
+            entry.client_powered
+        };
+        let client_power_changed = entry.client_powered != next_client_powered;
+        entry.client_powered = next_client_powered;
         if changed {
             self.invalidate_output_frame_timeline(output);
         }
@@ -139,12 +148,19 @@ impl WaylandFrontend {
         if changed {
             self.refresh_image_copy_constraints();
         }
+        let mut flush_needed = false;
+        if client_power_changed {
+            flush_needed |= self.sync_all_widget_effective_states();
+        }
         if announce && let Some(resource) = self.output_power.controllers.get(&output) {
             resource.mode(if powered {
                 zwlr_output_power_v1::Mode::On
             } else {
                 zwlr_output_power_v1::Mode::Off
             });
+            flush_needed = true;
+        }
+        if flush_needed {
             // KMS applies power transitions outside Wayland client dispatch.
             // Deliver the event now: a sleeping client may send no requests
             // that would otherwise flush this notification.

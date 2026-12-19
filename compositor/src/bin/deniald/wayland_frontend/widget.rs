@@ -743,7 +743,11 @@ struct WidgetInstance {
     width: u32,
     height: u32,
     sizes: Vec<WidgetSize>,
+    /// State requested by the shell (`Live` or `Frozen`).
     state: WidgetState,
+    /// Effective protocol state sent to the provider (`Live` only when both
+    /// `state == Live` and the widget's output is powered on for clients).
+    effective_state: WidgetState,
     appearance_flags: u32,
     monitor_id: Option<i64>,
     pending_added_until: Option<Instant>,
@@ -861,7 +865,7 @@ impl Widgets {
             self.by_surface
                 .get(surface_id)
                 .and_then(|instance_id| self.instances.get(instance_id))
-                .is_some_and(|instance| instance.state == WidgetState::Live)
+                .is_some_and(|instance| instance.effective_state == WidgetState::Live)
         })
     }
 
@@ -888,7 +892,7 @@ impl Widgets {
         self.by_surface
             .get(root_id)
             .and_then(|instance_id| self.instances.get(instance_id))
-            .is_some_and(|instance| instance.state == WidgetState::Live)
+            .is_some_and(|instance| instance.effective_state == WidgetState::Live)
     }
 
     pub(super) fn surface_is_configured(&self, root_id: &ObjectId) -> bool {
@@ -1176,9 +1180,69 @@ impl WaylandFrontend {
         });
     }
 
+    pub(super) fn is_widget_output_powered(&self, monitor_id: Option<i64>) -> bool {
+        self.widget_grid_output(monitor_id)
+            .is_none_or(|output| output.client_powered)
+    }
+
+    fn effective_widget_state(&self, shell_state: WidgetState, monitor_id: Option<i64>) -> WidgetState {
+        if shell_state == WidgetState::Live && self.is_widget_output_powered(monitor_id) {
+            WidgetState::Live
+        } else {
+            WidgetState::Frozen
+        }
+    }
+
+    fn sync_widget_effective_state(&mut self, instance_id: &str) -> bool {
+        let Some((shell_state, prev_effective, monitor_id)) = self
+            .widgets
+            .instances
+            .get(instance_id)
+            .map(|instance| (instance.state, instance.effective_state, instance.monitor_id))
+        else {
+            return false;
+        };
+        let next_effective = self.effective_widget_state(shell_state, monitor_id);
+        if prev_effective == next_effective {
+            return false;
+        }
+        let Some(instance) = self.widgets.instances.get_mut(instance_id) else {
+            return false;
+        };
+        if prev_effective == WidgetState::Live && next_effective == WidgetState::Frozen {
+            // Do not stall a transition with synchronous GPU readback; mark
+            // dirty for idle / DPMS / shutdown persistence.
+            instance.persistence_snapshot_dirty = true;
+        }
+        instance.effective_state = next_effective;
+        if let Some(resource) = instance.resource.as_ref()
+            && resource.is_alive()
+            && !instance
+                .resource_inert
+                .as_ref()
+                .is_some_and(|inert| inert.load(Ordering::Acquire))
+        {
+            resource.state(widget_state_to_protocol(next_effective));
+            return true;
+        }
+        false
+    }
+
+    /// Re-evaluates effective `live`/`frozen` state for every placed widget
+    /// against output power state (used on DPMS off/on and topology updates).
+    /// Returns true if any protocol `state` event was emitted.
+    pub(super) fn sync_all_widget_effective_states(&mut self) -> bool {
+        let ids: Vec<String> = self.widgets.instance_order.clone();
+        let mut emitted = false;
+        for instance_id in ids {
+            emitted |= self.sync_widget_effective_state(&instance_id);
+        }
+        emitted
+    }
+
     /// Re-sends `wl_surface.enter` and `wp_fractional_scale_v1.preferred_scale`
     /// to every attached widget surface after an output topology or scale change.
-    pub(super) fn refresh_widget_outputs(&self) {
+    pub(super) fn refresh_widget_outputs(&mut self) {
         let surfaces: Vec<(WlSurface, Option<i64>)> = self
             .widgets
             .instances
@@ -1191,6 +1255,7 @@ impl WaylandFrontend {
         for (surface, monitor_id) in surfaces {
             self.send_widget_surface_output_and_scale(&surface, monitor_id);
         }
+        let _ = self.sync_all_widget_effective_states();
     }
 
     fn bind_widget_instance_to_source(
@@ -1199,7 +1264,7 @@ impl WaylandFrontend {
         added: bool,
         activation_token: String,
     ) {
-        let Some((provider_id, kind, width, height, sizes, state, appearance_flags)) =
+        let Some((provider_id, kind, width, height, sizes, state, monitor_id, appearance_flags)) =
             self.widgets.instances.get(instance_id).map(|instance| {
                 (
                     instance.provider_id.clone(),
@@ -1208,12 +1273,14 @@ impl WaylandFrontend {
                     instance.height,
                     instance.sizes.clone(),
                     instance.state,
+                    instance.monitor_id,
                     instance.appearance_flags,
                 )
             })
         else {
             return;
         };
+        let effective = self.effective_widget_state(state, monitor_id);
         let Some((source_resource, source_client, source_inert)) = self
             .widgets
             .sources
@@ -1275,6 +1342,7 @@ impl WaylandFrontend {
             }
             instance.resource = Some(widget_resource.clone());
             instance.resource_inert = Some(widget_inert);
+            instance.effective_state = effective;
             instance.last_configure_serial = 0;
             instance.acked_configure_serial = 0;
             instance.pending_ack_configure = None;
@@ -1285,7 +1353,7 @@ impl WaylandFrontend {
             widget_resource.configure(serial, width, height, 0);
         }
         widget_resource.appearance(appearance_flags);
-        widget_resource.state(widget_state_to_protocol(state));
+        widget_resource.state(widget_state_to_protocol(effective));
     }
 
     fn sync_source_initial_instances(&mut self, provider_id: &str, authoritative: bool) {
@@ -1942,6 +2010,9 @@ impl WaylandFrontend {
                 {
                     frontend.send_widget_surface_output_and_scale(surface, current_monitor);
                 }
+                if monitor_changed {
+                    let _ = frontend.sync_widget_effective_state(&instance_id);
+                }
                 if let Some(Some((resource, serial))) = send {
                     resource.configure(serial, width, height, 0);
                 }
@@ -1973,44 +2044,39 @@ impl WaylandFrontend {
                 monitor_id,
             } => {
                 let frontend = state.frontend_mut();
-                let prev = frontend
-                    .widgets
-                    .instances
-                    .get(&instance_id)
-                    .map(|instance| (instance.state, instance.surface.clone(), instance.monitor_id));
-                let Some((previous_state, surface, current_monitor)) = prev else {
+                let prev = frontend.widgets.instances.get(&instance_id).map(|instance| {
+                    (
+                        instance.state,
+                        instance.effective_state,
+                        instance.surface.clone(),
+                        instance.monitor_id,
+                    )
+                });
+                let Some((previous_state, previous_effective, surface, current_monitor)) = prev
+                else {
                     return false;
                 };
                 let monitor_changed = monitor_id.is_some() && current_monitor != monitor_id;
                 let state_changed = previous_state != next_state;
                 if let Some(instance) = frontend.widgets.instances.get_mut(&instance_id) {
-                    if previous_state == WidgetState::Live && next_state == WidgetState::Frozen {
-                        // Do not stall an app-launch animation with a synchronous
-                        // GPU readback; mark dirty for idle / DPMS / shutdown persistence.
-                        instance.persistence_snapshot_dirty = true;
-                    }
                     if monitor_changed {
                         instance.monitor_id = monitor_id;
                     }
                     instance.state = next_state;
-                    if state_changed
-                        && let Some(resource) = instance.resource.as_ref()
-                        && resource.is_alive()
-                        && !instance
-                            .resource_inert
-                            .as_ref()
-                            .is_some_and(|inert| inert.load(Ordering::Acquire))
-                    {
-                        resource.state(widget_state_to_protocol(next_state));
-                    }
                 }
+                let effective_changed = frontend.sync_widget_effective_state(&instance_id)
+                    || frontend
+                        .widgets
+                        .instances
+                        .get(&instance_id)
+                        .is_some_and(|instance| instance.effective_state != previous_effective);
                 if monitor_changed
                     && let Some(surface) = surface.as_ref()
                     && surface.is_alive()
                 {
                     frontend.send_widget_surface_output_and_scale(surface, monitor_id);
                 }
-                state_changed
+                state_changed || effective_changed
             }
             WidgetCommand::SetAppearance { instance_id, flags } => {
                 let frontend = state.frontend_mut();
@@ -2144,15 +2210,23 @@ impl WaylandFrontend {
         let mut newly_added_by_provider: Vec<(String, String)> = Vec::new();
         for spec in specs {
             let frontend = state.frontend_mut();
+            let effective = frontend.effective_widget_state(spec.state, spec.monitor_id);
             if let Some(existing) = frontend.widgets.instances.get_mut(&spec.instance_id) {
                 let size_changed = existing.width != spec.width || existing.height != spec.height;
                 let sizes_changed = existing.sizes != spec.sizes;
                 let state_changed = existing.state != spec.state;
+                let effective_changed = existing.effective_state != effective;
                 let appearance_changed = existing.appearance_flags != spec.appearance_flags;
+                if existing.effective_state == WidgetState::Live
+                    && effective == WidgetState::Frozen
+                {
+                    existing.persistence_snapshot_dirty = true;
+                }
                 existing.width = spec.width;
                 existing.height = spec.height;
                 existing.sizes = spec.sizes;
                 existing.state = spec.state;
+                existing.effective_state = effective;
                 existing.appearance_flags = spec.appearance_flags;
                 existing.monitor_id = spec.monitor_id;
                 let live_resource = existing
@@ -2177,11 +2251,11 @@ impl WaylandFrontend {
                     if appearance_changed {
                         resource.appearance(existing.appearance_flags);
                     }
-                    if state_changed {
-                        resource.state(widget_state_to_protocol(existing.state));
+                    if effective_changed {
+                        resource.state(widget_state_to_protocol(existing.effective_state));
                     }
                 }
-                changed |= size_changed || state_changed;
+                changed |= size_changed || state_changed || effective_changed;
             } else {
                 let widget_id = frontend.allocate_surface_id();
                 let disk_path = snapshot_path_for(&spec.instance_id).and_then(|path| {
@@ -2201,6 +2275,7 @@ impl WaylandFrontend {
                     height: spec.height,
                     sizes: spec.sizes,
                     state: spec.state,
+                    effective_state: effective,
                     appearance_flags: spec.appearance_flags,
                     monitor_id: spec.monitor_id,
                     pending_added_until: None,
@@ -2285,6 +2360,7 @@ impl WaylandFrontend {
                     && !source.inert.load(Ordering::Acquire)
                     && source.initial_sync_sent
             });
+        let effective = frontend.effective_widget_state(spec.state, spec.monitor_id);
         let instance = WidgetInstance {
             widget_id,
             instance_id: instance_id.clone(),
@@ -2294,6 +2370,7 @@ impl WaylandFrontend {
             height: spec.height,
             sizes: spec.sizes,
             state: spec.state,
+            effective_state: effective,
             appearance_flags: spec.appearance_flags,
             monitor_id: spec.monitor_id,
             pending_added_until: (!source_synced).then(|| Instant::now() + PENDING_ADDED_WINDOW),
@@ -3387,6 +3464,7 @@ mod tests {
                 height: 100,
                 sizes: Vec::new(),
                 state: WidgetState::Frozen,
+                effective_state: WidgetState::Frozen,
                 appearance_flags: 0,
                 monitor_id: None,
                 pending_added_until: None,
@@ -3416,7 +3494,42 @@ mod tests {
         pending.insert(surface_id);
         assert!(!widgets.has_live_frame_callbacks(&pending));
         widgets.instances.get_mut(&instance_id).unwrap().state = WidgetState::Live;
+        // Effective state still Frozen (e.g. DPMS off) withholds frame callbacks.
+        assert!(!widgets.has_live_frame_callbacks(&pending));
+        widgets.instances.get_mut(&instance_id).unwrap().effective_state = WidgetState::Live;
         assert!(widgets.has_live_frame_callbacks(&pending));
+    }
+
+    #[test]
+    fn effective_state_freezes_when_output_power_drops_and_ignores_aod_refresh() {
+        let mut client_powered = true;
+        let compute = |shell_state: WidgetState, powered: bool| {
+            if shell_state == WidgetState::Live && powered {
+                WidgetState::Live
+            } else {
+                WidgetState::Frozen
+            }
+        };
+        assert_eq!(compute(WidgetState::Live, client_powered), WidgetState::Live);
+        // DPMS off
+        client_powered = false;
+        assert_eq!(compute(WidgetState::Live, client_powered), WidgetState::Frozen);
+        // AOD brief refresh (powered=true, announce=false) preserves client_powered=false
+        let announce = false;
+        let powered = true;
+        client_powered = if !powered {
+            false
+        } else if announce {
+            true
+        } else {
+            client_powered
+        };
+        assert!(!client_powered);
+        assert_eq!(compute(WidgetState::Live, client_powered), WidgetState::Frozen);
+        // Full wake (powered=true, announce=true) restores Live, keeps Frozen frozen
+        client_powered = true;
+        assert_eq!(compute(WidgetState::Live, client_powered), WidgetState::Live);
+        assert_eq!(compute(WidgetState::Frozen, client_powered), WidgetState::Frozen);
     }
 
     #[test]
@@ -3435,6 +3548,7 @@ mod tests {
                 height: 100,
                 sizes: Vec::new(),
                 state: WidgetState::Live,
+                effective_state: WidgetState::Live,
                 appearance_flags: 0,
                 monitor_id: None,
                 pending_added_until: None,

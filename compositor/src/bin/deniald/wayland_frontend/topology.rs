@@ -337,7 +337,10 @@ impl WaylandFrontend {
                     }
                 }
                 if metadata_only {
-                    replacements.insert(removed_id, (removed.powered, layers));
+                    replacements.insert(
+                        removed_id,
+                        (removed.powered, removed.client_powered, layers),
+                    );
                 }
             }
             removed.output.leave_all();
@@ -387,16 +390,17 @@ impl WaylandFrontend {
             let global = output.create_global::<RuntimeState>(&self.display_handle);
             self.space
                 .map_output(&output, (spec.position.x, spec.position.y));
-            let powered = if let Some((powered, layers)) = replacements.remove(&spec.id) {
-                // Smithay's physical properties are immutable. Rebind the
-                // global, but don't treat new metadata as a physical unplug.
-                for layer in layers {
-                    layer_map_for_output(&output).map_layer(&layer)?;
-                }
-                powered
-            } else {
-                true
-            };
+            let (powered, client_powered) =
+                if let Some((powered, client_powered, layers)) = replacements.remove(&spec.id) {
+                    // Smithay's physical properties are immutable. Rebind the
+                    // global, but don't treat new metadata as a physical unplug.
+                    for layer in layers {
+                        layer_map_for_output(&output).map_layer(&layer)?;
+                    }
+                    (powered, client_powered)
+                } else {
+                    (true, true)
+                };
             info!(output = spec.name, "added Wayland output");
             self.outputs.push(WaylandOutput {
                 id: spec.id,
@@ -408,6 +412,7 @@ impl WaylandFrontend {
                 capture_source,
                 capture_size,
                 powered,
+                client_powered,
             });
         }
         self.outputs.sort_by_key(|entry| entry.id);

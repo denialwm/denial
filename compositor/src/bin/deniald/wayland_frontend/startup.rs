@@ -220,6 +220,7 @@ impl WaylandFrontend {
                 )
                     .into(),
                 powered: true,
+                client_powered: true,
             });
         }
         let pointer_location = super::scene_input::constrain_pointer_to_outputs(

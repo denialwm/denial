@@ -773,6 +773,7 @@ struct WaylandOutput {
     capture_source: Rectangle<i32, Physical>,
     capture_size: Size<i32, Physical>,
     powered: bool,
+    client_powered: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
