@@ -1727,7 +1727,6 @@ impl Gpu {
         Ok(Self(Arc::new(inner)))
     }
 
-    #[cfg(test)]
     pub(super) fn bindless_slots(&self) -> u32 {
         self.0.bindless_slots
     }

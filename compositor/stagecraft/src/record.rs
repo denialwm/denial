@@ -476,8 +476,16 @@ impl ClipRecord {
 
     /// The two corner-free interior cross bars (horizontal, vertical) of `r`,
     /// inset by `margin` and side radii scaled by `(sx, sy)`.
-    fn cross_bars(&self, r: [f32; 4], sx: f32, sy: f32, margin: f32) -> [[f32; 4]; 2] {
+    /// Axis-aligned rectangles guaranteed to lie strictly inside this rounded
+    /// rectangle (clearing every corner arc plus `margin`): the horizontal bar,
+    /// the vertical bar, and the 45-degree corner-arc inscribed rectangle
+    /// (which remains non-empty even for full circles where both cross bars
+    /// collapse to zero area).
+    fn inscribed_bars(&self, r: [f32; 4], sx: f32, sy: f32, margin: f32) -> [[f32; 4]; 3] {
         let [left_r, top_r, right_r, bot_r] = self.side_radii();
+        // 1 - 1/sqrt(2) = 0.29289322; 0.293 is strictly conservative on every
+        // quarter-ellipse corner arc.
+        const DIAG_INSET: f32 = 0.293;
         [
             [
                 r[0] + margin,
@@ -490,6 +498,12 @@ impl ClipRecord {
                 r[1] + margin,
                 r[2] - right_r * sx - margin,
                 r[3] - margin,
+            ],
+            [
+                r[0] + left_r * sx * DIAG_INSET + margin,
+                r[1] + top_r * sy * DIAG_INSET + margin,
+                r[2] - right_r * sx * DIAG_INSET - margin,
+                r[3] - bot_r * sy * DIAG_INSET - margin,
             ],
         ]
     }
@@ -512,9 +526,9 @@ impl ClipRecord {
         };
         let [ql, qt, qr, qb] = scene_quad;
         let pad = 2.0 * inv_sx.max(inv_sy).max(1.0);
-        self.cross_bars(sr, inv_sx, inv_sy, pad)
+        self.inscribed_bars(sr, inv_sx, inv_sy, pad)
             .into_iter()
-            .any(|bar| ql >= bar[0] && qt >= bar[1] && qr <= bar[2] && qb <= bar[3])
+            .any(|bar| bar[2] > bar[0] && bar[3] > bar[1] && ql >= bar[0] && qt >= bar[1] && qr <= bar[2] && qb <= bar[3])
     }
 
     /// Splits a large unrotated zero-radii solid `rect` clipped by this single
@@ -659,10 +673,15 @@ impl ClipRecord {
             return ClipFold::Culled;
         }
         if self
-            .cross_bars(sr, inv_sx, inv_sy, eps)
+            .inscribed_bars(sr, inv_sx, inv_sy, eps)
             .into_iter()
             .any(|bar| {
-                quad[0] >= bar[0] && quad[1] >= bar[1] && quad[2] <= bar[2] && quad[3] <= bar[3]
+                bar[2] > bar[0]
+                    && bar[3] > bar[1]
+                    && quad[0] >= bar[0]
+                    && quad[1] >= bar[1]
+                    && quad[2] <= bar[2]
+                    && quad[3] <= bar[3]
             })
         {
             return ClipFold::Drop;
@@ -2903,16 +2922,11 @@ pub(super) fn shrink_rect_by_clips(
         rect = if clip.is_hard() {
             intersect_clip([cl + sx, ct + sy, cr - sx, cb - sy])?
         } else {
-            let [horiz, vert] = clip
-                .cross_bars(clip.rect, 1.0, 1.0, 2.0 * (sx + sy))
-                .map(intersect_clip);
             let area = |[x0, y0, x1, y1]: [f32; 4]| (x1 - x0) * (y1 - y0);
-            match (horiz, vert) {
-                (Some(h), Some(v)) if area(v) > area(h) => v,
-                (Some(h), _) => h,
-                (None, Some(v)) => v,
-                (None, None) => return None,
-            }
+            clip.inscribed_bars(clip.rect, 1.0, 1.0, 2.0 * (sx + sy))
+                .into_iter()
+                .filter_map(intersect_clip)
+                .max_by(|a, b| area(*a).total_cmp(&area(*b)))?
         };
     }
     Some(rect)
@@ -3094,14 +3108,12 @@ impl Glass {
                 } else if clip.is_hard() {
                     rect = intersect_clip(clip.rect)?;
                 } else {
-                    let [horiz, vert] = clip.cross_bars(clip.rect, 1.0, 1.0, 0.0).map(intersect_clip);
                     let area = |[x0, y0, x1, y1]: [f32; 4]| (x1 - x0) * (y1 - y0);
-                    rect = match (horiz, vert) {
-                        (Some(h), Some(v)) if area(v) > area(h) => v,
-                        (Some(h), _) => h,
-                        (None, Some(v)) => v,
-                        (None, None) => return None,
-                    };
+                    rect = clip
+                        .inscribed_bars(clip.rect, 1.0, 1.0, 0.0)
+                        .into_iter()
+                        .filter_map(intersect_clip)
+                        .max_by(|a, b| area(*a).total_cmp(&area(*b)))?;
                 }
             }
         }
@@ -3217,7 +3229,7 @@ impl Glass {
                     return false;
                 }
             } else if !clip
-                .cross_bars(clip.rect, 1.0, 1.0, 0.0)
+                .inscribed_bars(clip.rect, 1.0, 1.0, 0.0)
                 .into_iter()
                 .any(contains)
             {
@@ -3267,31 +3279,46 @@ impl Glass {
         if ix <= 0.0 || iy <= 0.0 {
             return None;
         }
-        // The cross-shaped flat interior satisfies |dx| <= ix, |dy| <= iy,
-        // and (|dx| <= rx || |dy| <= ry). Pick whichever axis-aligned
-        // rectangle inscribed in that cross has larger area.
-        let (hx_a, hy_a) = (ix.min(rx), iy);
-        let (hx_b, hy_b) = (ix, iy.min(ry));
-        let area_a = if hx_a > 0.0 && hy_a > 0.0 {
-            hx_a * hy_a
-        } else {
-            0.0
-        };
-        let area_b = if hx_b > 0.0 && hy_b > 0.0 {
-            hx_b * hy_b
-        } else {
-            0.0
-        };
-        let (hw, hh) = if area_b > area_a {
-            (hx_b, hy_b)
-        } else {
-            (hx_a, hy_a)
-        };
-        if hw <= 0.0 || hh <= 0.0 {
-            return None;
-        }
         let cx = self.half_size_light[0];
         let cy = self.half_size_light[1];
+        // The exact flat interior (signed_distance <= -bevel_inset) includes
+        // both axis-aligned cross bars AND the corner-arc region
+        // hypot(max(dx - rx, 0), max(dy - ry, 0)) <= max_r - bevel_inset.
+        // Checking cross bars plus 30/45/60-degree inscribed rectangles finds
+        // the largest flat interior for circles (where rx == ry == 0), pills,
+        // and rounded cards alike.
+        let bevel_inset = (cx - ix).max(cy - iy);
+        let max_r = (cx - rx).max(cy - ry).max(0.0);
+        let rf = (max_r - bevel_inset).max(0.0);
+        // Slightly conservative trig constants (< true cos/sin) ensure every
+        // corner pixel sits strictly inside the flat interior disk.
+        const COS_45: f32 = 0.707;
+        const COS_30: f32 = 0.865;
+        const SIN_30: f32 = 0.499;
+        let candidates = [
+            (ix.min(rx), iy),
+            (ix, iy.min(ry)),
+            ((rx + rf * COS_45).min(ix), (ry + rf * COS_45).min(iy)),
+            ((rx + rf * COS_30).min(ix), (ry + rf * SIN_30).min(iy)),
+            ((rx + rf * SIN_30).min(ix), (ry + rf * COS_30).min(iy)),
+        ];
+        let mut best_hw = 0.0f32;
+        let mut best_hh = 0.0f32;
+        let mut best_area = 0.0f32;
+        for (hw, hh) in candidates {
+            if hw > 0.0 && hh > 0.0 {
+                let area = hw * hh;
+                if area > best_area {
+                    best_area = area;
+                    best_hw = hw;
+                    best_hh = hh;
+                }
+            }
+        }
+        if best_area <= 0.0 {
+            return None;
+        }
+        let (hw, hh) = (best_hw, best_hh);
         let bx = self.to_material0[2];
         let by = self.to_material1[2];
         let tx0 = (cx - hw - bx) / ax;
@@ -6010,5 +6037,56 @@ pub(super) mod tests {
             ..presentation
         };
         assert!(Placement::new(rect(0.0, 0.0, 610.0, 1356.0), (814, 1744), Some(&bad)).is_none());
+    }
+
+    #[test]
+    fn circular_glass_and_rrect_clip_find_inscribed_flat_interior() {
+        // 144x144 circular quick-settings button (r=72) with bevel=12.
+        let half = 72.0f32;
+        let bevel = 12.0f32;
+        let mut glass = Glass::default();
+        glass.mode = MODE_GLASS;
+        glass.opacity = 1.0;
+        glass.material_opacity = 1.0;
+        glass.quad = [100.0, 200.0, 244.0, 344.0];
+        glass.to_material0 = [1.0, 0.0, -100.0, 0.0];
+        glass.to_material1 = [0.0, 1.0, -200.0, 0.0];
+        glass.scene = [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+        ];
+        glass.half_size_light = [half, half, 1.0, 0.0];
+        glass.interior = [half - bevel, half - bevel, 0.0, 0.0];
+        glass.radii = [half; 4];
+
+        let clip = ClipRecord::rrect([100.0, 200.0, 244.0, 344.0], [half; 4], [half; 4]);
+        glass.clip_first = 0;
+        glass.clip_count = 1;
+
+        let flat = glass
+            .flat_cover(&[clip], &[], (1220, 2712))
+            .expect("circular button should expose an inscribed flat interior");
+        let w = flat[2] - flat[0];
+        let h = flat[3] - flat[1];
+        assert!(w >= 72 && h >= 72, "expected >=72x72 flat box, got {w}x{h}");
+        // Every corner of the flat box must lie strictly inside the flat disk (r <= 60).
+        let cx = 172.0f32;
+        let cy = 272.0f32;
+        for (px, py) in [
+            (flat[0] as f32, flat[1] as f32),
+            (flat[2] as f32, flat[1] as f32),
+            (flat[0] as f32, flat[3] as f32),
+            (flat[2] as f32, flat[3] as f32),
+        ] {
+            let d = (px - cx).hypot(py - cy);
+            assert!(
+                d <= half - bevel + 0.01,
+                "flat corner ({px},{py}) distance {d} exceeds flat disk {}",
+                half - bevel
+            );
+        }
+        // An icon centered inside the circle is strictly contained by the clip.
+        assert!(clip.contains_scene_quad([144.0, 244.0, 200.0, 300.0]));
     }
 }

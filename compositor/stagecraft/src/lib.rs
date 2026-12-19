@@ -6548,6 +6548,7 @@ impl SceneComposer {
                 }
             }
             cull_with_scratch(&mut staged, (width, height), &mut stage_scratch);
+            batch_direct_steps(&mut staged, self.gpu.bindless_slots() > 0);
             if observing {
                 staged.direct = observer.finish(&staged, (width, height));
             }
@@ -7925,6 +7926,445 @@ fn cull_with_scratch(staged: &mut Staged, size: (u32, u32), scratch: &mut StageS
             && !staged.hidden_textures.contains(&texture_id)
         {
             staged.hidden_textures.push(texture_id);
+        }
+    }
+}
+
+fn rects_overlap_f32(a: [f32; 4], b: [f32; 4]) -> bool {
+    a[0] < b[2] && a[2] > b[0] && a[1] < b[3] && a[3] > b[1]
+}
+
+fn pad_direct_quad(q: [f32; 4]) -> [f32; 4] {
+    const PAD: f32 = 0.5;
+    [q[0] - PAD, q[1] - PAD, q[2] + PAD, q[3] + PAD]
+}
+
+fn shape_batch_bucket(s: &record::Shape, clips: &[record::ClipRecord]) -> (u8, u64) {
+    let prog = match (s.flags[0], s.flags[1], s.flags[2] > 0) {
+        (record::SHAPE_KIND_RRECT, 0, false) => {
+            if s.params0[0] <= 0.0
+                && s.radii_top == [0.0; 4]
+                && s.radii_bottom == [0.0; 4]
+            {
+                if s.color[3] * s.params0[3] >= 1.0 - 1e-4 {
+                    0
+                } else {
+                    1
+                }
+            } else {
+                2
+            }
+        }
+        (record::SHAPE_KIND_RRECT, 1, false)
+            if clips
+                .get(s.aux[0] as usize)
+                .is_some_and(record::ClipRecord::is_axis_aligned_rrect) =>
+        {
+            3
+        }
+        (record::SHAPE_KIND_PATH, 0, _) => 4,
+        (record::SHAPE_KIND_PATH, _, _) => 5,
+        _ => 6,
+    };
+    (prog, 0)
+}
+
+fn tex_batch_bucket(
+    tq: &record::TexQuad,
+    view: ash::vk::ImageView,
+    nearest: bool,
+    has_bindless: bool,
+) -> (u8, u64) {
+    let prog = match (tq.flags[0], tq.flags[1] > 0) {
+        (3, false) => 7,
+        (3, true) => 8,
+        (0, false) => 9,
+        (1 | 2, false) => 10,
+        _ => 11,
+    };
+    if has_bindless {
+        (prog, 0)
+    } else {
+        let raw = ash::vk::Handle::as_raw(view);
+        // Blurred text shadows always sample linearly; keep key aligned with draw_tex_quads_step.
+        let eff_nearest = nearest && !matches!(prog, 7 | 8);
+        (prog, raw.wrapping_mul(2) | u64::from(eff_nearest))
+    }
+}
+
+/// Overlap-preserving 2D UI draw batcher for contiguous runs of direct
+/// `Step::Shapes` and `Step::TexQuads` between `Step::Draws` / `Step::Material`
+/// barriers.
+///
+/// Flutter traverses widget subtrees depth-first (e.g. for each grid icon:
+/// card shape -> bitmap quad -> text glyphs), alternating graphics pipelines
+/// 20-40 times per frame even when sibling widgets are spatially disjoint.
+/// Assigning each primitive to the lowest Z-layer above every overlapping
+/// earlier primitive of a different pipeline bucket (and at or above every
+/// overlapping earlier primitive of the same bucket, preserving original order
+/// within each `(layer, bucket)`) collapses alternating grids into a handful
+/// of instanced draw calls while keeping every overlapping pixel pair in exact
+/// original paint order.
+fn batch_direct_steps(staged: &mut Staged, has_bindless: bool) {
+    if staged.steps.len() < 2 && staged.shapes.len() < 2 && staged.tex_quads.len() < 2 {
+        return;
+    }
+    let has_direct = staged
+        .steps
+        .iter()
+        .any(|s| matches!(s, Step::Shapes { .. } | Step::TexQuads { .. }));
+    if !has_direct {
+        return;
+    }
+
+    #[derive(Clone, Copy)]
+    enum ItemRef {
+        Shape(u32),
+        TexQuad { idx: u32, step_idx: usize },
+    }
+    struct DirectItem {
+        item: ItemRef,
+        rect: [f32; 4],
+        bucket: (u8, u64),
+        orig: u32,
+        layer: u32,
+    }
+    struct BatchLayer {
+        union: [f32; 4],
+        members: Vec<usize>,
+    }
+
+    const MAX_CHUNK: usize = 512;
+
+    // Identify contiguous direct-step runs and plan any profitable reorders.
+    enum RunPlan {
+        Passthrough(usize, usize),
+        Reordered(Vec<ItemRef>),
+    }
+
+    let mut run_plans: Vec<RunPlan> = Vec::new();
+    let mut any_reordered = false;
+    let mut items: Vec<DirectItem> = Vec::new();
+    let mut layers: Vec<BatchLayer> = Vec::new();
+    let mut order: Vec<usize> = Vec::new();
+
+    let mut cursor = 0usize;
+    while cursor < staged.steps.len() {
+        if !matches!(
+            staged.steps[cursor],
+            Step::Shapes { .. } | Step::TexQuads { .. }
+        ) {
+            let start = cursor;
+            cursor += 1;
+            while cursor < staged.steps.len()
+                && !matches!(
+                    staged.steps[cursor],
+                    Step::Shapes { .. } | Step::TexQuads { .. }
+                )
+            {
+                cursor += 1;
+            }
+            run_plans.push(RunPlan::Passthrough(start, cursor));
+            continue;
+        }
+        let run_start = cursor;
+        while cursor < staged.steps.len()
+            && matches!(
+                staged.steps[cursor],
+                Step::Shapes { .. } | Step::TexQuads { .. }
+            )
+        {
+            cursor += 1;
+        }
+        let run_end = cursor;
+
+        items.clear();
+        for (offset, step) in staged.steps[run_start..run_end].iter().enumerate() {
+            let step_idx = run_start + offset;
+            match step {
+                Step::Shapes { first, count } => {
+                    for idx in *first..*first + *count {
+                        let s = &staged.shapes[idx as usize];
+                        if s.quad == [0.0; 4] {
+                            continue;
+                        }
+                        let orig = items.len() as u32;
+                        items.push(DirectItem {
+                            item: ItemRef::Shape(idx),
+                            rect: pad_direct_quad(s.quad),
+                            bucket: shape_batch_bucket(s, &staged.clips),
+                            orig,
+                            layer: 0,
+                        });
+                    }
+                }
+                Step::TexQuads {
+                    image,
+                    nearest,
+                    first,
+                    count,
+                    ..
+                } => {
+                    for idx in *first..*first + *count {
+                        let tq = &staged.tex_quads[idx as usize];
+                        if tq.quad == [0.0; 4] {
+                            continue;
+                        }
+                        let orig = items.len() as u32;
+                        items.push(DirectItem {
+                            item: ItemRef::TexQuad { idx, step_idx },
+                            rect: pad_direct_quad(tq.quad),
+                            bucket: tex_batch_bucket(tq, image.view, *nearest, has_bindless),
+                            orig,
+                            layer: 0,
+                        });
+                    }
+                }
+                _ => unreachable!(),
+            }
+        }
+
+        if items.len() < 2 {
+            run_plans.push(RunPlan::Passthrough(run_start, run_end));
+            continue;
+        }
+
+        let mut orig_runs = 1usize;
+        for w in items.windows(2) {
+            if w[0].bucket != w[1].bucket {
+                orig_runs += 1;
+            }
+        }
+        if orig_runs <= 2 && run_end - run_start <= 2 {
+            run_plans.push(RunPlan::Passthrough(run_start, run_end));
+            continue;
+        }
+
+        let mut reordered_refs: Vec<ItemRef> = Vec::with_capacity(items.len());
+        let mut new_runs = 0usize;
+        let mut last_bucket: Option<(u8, u64)> = None;
+
+        for chunk_start in (0..items.len()).step_by(MAX_CHUNK) {
+            let chunk_end = (chunk_start + MAX_CHUNK).min(items.len());
+            layers.clear();
+            for idx in chunk_start..chunk_end {
+                let rect = items[idx].rect;
+                let bucket = items[idx].bucket;
+                let mut target_layer = 0usize;
+                for l_idx in (0..layers.len()).rev() {
+                    if l_idx < target_layer {
+                        break;
+                    }
+                    if !rects_overlap_f32(rect, layers[l_idx].union) {
+                        continue;
+                    }
+                    let mut diff_hit = false;
+                    let mut same_hit = false;
+                    for &member in &layers[l_idx].members {
+                        if rects_overlap_f32(rect, items[member].rect) {
+                            if items[member].bucket != bucket {
+                                diff_hit = true;
+                                break;
+                            }
+                            same_hit = true;
+                        }
+                    }
+                    if diff_hit {
+                        target_layer = l_idx + 1;
+                        break;
+                    }
+                    if same_hit {
+                        target_layer = target_layer.max(l_idx);
+                    }
+                }
+                items[idx].layer = target_layer as u32;
+                if target_layer == layers.len() {
+                    layers.push(BatchLayer {
+                        union: rect,
+                        members: vec![idx],
+                    });
+                } else {
+                    let u = &mut layers[target_layer].union;
+                    u[0] = u[0].min(rect[0]);
+                    u[1] = u[1].min(rect[1]);
+                    u[2] = u[2].max(rect[2]);
+                    u[3] = u[3].max(rect[3]);
+                    layers[target_layer].members.push(idx);
+                }
+            }
+
+            order.clear();
+            order.extend(chunk_start..chunk_end);
+            order.sort_unstable_by_key(|&i| (items[i].layer, items[i].bucket, items[i].orig));
+            for &i in &order {
+                let b = items[i].bucket;
+                if last_bucket != Some(b) {
+                    new_runs += 1;
+                    last_bucket = Some(b);
+                }
+                reordered_refs.push(items[i].item);
+            }
+        }
+
+        if new_runs < orig_runs {
+            any_reordered = true;
+            run_plans.push(RunPlan::Reordered(reordered_refs));
+        } else {
+            run_plans.push(RunPlan::Passthrough(run_start, run_end));
+        }
+    }
+
+    if !any_reordered {
+        return;
+    }
+
+    let old_steps = std::mem::take(&mut staged.steps);
+    let old_shapes = std::mem::take(&mut staged.shapes);
+    let old_tex_quads = std::mem::take(&mut staged.tex_quads);
+    staged.shapes.reserve(old_shapes.len());
+    staged.tex_quads.reserve(old_tex_quads.len());
+    staged.steps.reserve(old_steps.len());
+
+    let push_shape = |steps: &mut Vec<Step>, shapes: &mut Vec<record::Shape>, sh: record::Shape| {
+        let idx = shapes.len() as u32;
+        shapes.push(sh);
+        if let Some(Step::Shapes { first, count }) = steps.last_mut()
+            && *first + *count == idx
+        {
+            *count += 1;
+        } else {
+            steps.push(Step::Shapes {
+                first: idx,
+                count: 1,
+            });
+        }
+    };
+    let push_tex = |steps: &mut Vec<Step>,
+                    tex_quads: &mut Vec<record::TexQuad>,
+                    tq: record::TexQuad,
+                    image: &Arc<device::Image>,
+                    nearest: bool,
+                    content: u64| {
+        let idx = tex_quads.len() as u32;
+        tex_quads.push(tq);
+        if let Some(Step::TexQuads {
+            image: prev_img,
+            nearest: prev_nearest,
+            first,
+            count,
+            ..
+        }) = steps.last_mut()
+            && prev_img.view == image.view
+            && *prev_nearest == nearest
+            && *first + *count == idx
+        {
+            *count += 1;
+        } else {
+            steps.push(Step::TexQuads {
+                image: Arc::clone(image),
+                nearest,
+                first: idx,
+                count: 1,
+                content,
+            });
+        }
+    };
+
+    for plan in run_plans {
+        match plan {
+            RunPlan::Passthrough(start, end) => {
+                for step in &old_steps[start..end] {
+                    match step {
+                        Step::Shapes { first, count } => {
+                            let new_first = staged.shapes.len() as u32;
+                            let end_i = (*first + *count) as usize;
+                            staged
+                                .shapes
+                                .extend_from_slice(&old_shapes[*first as usize..end_i]);
+                            if *count > 0 {
+                                if let Some(Step::Shapes {
+                                    first: pf,
+                                    count: pc,
+                                }) = staged.steps.last_mut()
+                                    && *pf + *pc == new_first
+                                {
+                                    *pc += *count;
+                                } else {
+                                    staged.steps.push(Step::Shapes {
+                                        first: new_first,
+                                        count: *count,
+                                    });
+                                }
+                            }
+                        }
+                        Step::TexQuads {
+                            image,
+                            nearest,
+                            first,
+                            count,
+                            content,
+                        } => {
+                            let new_first = staged.tex_quads.len() as u32;
+                            let end_i = (*first + *count) as usize;
+                            staged
+                                .tex_quads
+                                .extend_from_slice(&old_tex_quads[*first as usize..end_i]);
+                            if *count > 0 {
+                                if let Some(Step::TexQuads {
+                                    image: pi,
+                                    nearest: pn,
+                                    first: pf,
+                                    count: pc,
+                                    ..
+                                }) = staged.steps.last_mut()
+                                    && pi.view == image.view
+                                    && *pn == *nearest
+                                    && *pf + *pc == new_first
+                                {
+                                    *pc += *count;
+                                } else {
+                                    staged.steps.push(Step::TexQuads {
+                                        image: Arc::clone(image),
+                                        nearest: *nearest,
+                                        first: new_first,
+                                        count: *count,
+                                        content: *content,
+                                    });
+                                }
+                            }
+                        }
+                        other => staged.steps.push(clone_step(other)),
+                    }
+                }
+            }
+            RunPlan::Reordered(refs) => {
+                for item in refs {
+                    match item {
+                        ItemRef::Shape(idx) => {
+                            push_shape(&mut staged.steps, &mut staged.shapes, old_shapes[idx as usize]);
+                        }
+                        ItemRef::TexQuad { idx, step_idx } => {
+                            let Step::TexQuads {
+                                image,
+                                nearest,
+                                content,
+                                ..
+                            } = &old_steps[step_idx]
+                            else {
+                                unreachable!("tex quad item references Step::TexQuads");
+                            };
+                            push_tex(
+                                &mut staged.steps,
+                                &mut staged.tex_quads,
+                                old_tex_quads[idx as usize],
+                                image,
+                                *nearest,
+                                *content,
+                            );
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -9719,6 +10159,72 @@ mod retained_scene_tests {
             rrect_child.chain_from.is_some(),
             "child whose visible output lies inside parent's vertical corner-free bar should chain"
         );
+    }
+
+    #[test]
+    fn batch_direct_steps_coalesces_non_overlapping_alternating_icons_and_preserves_overlaps() {
+        let make_shape = |x: f32, y: f32, w: f32, h: f32, r: f32| {
+            let mut s = record::Shape::default();
+            s.flags = [record::SHAPE_KIND_RRECT, 0, 0, 0];
+            s.quad = [x, y, x + w, y + h];
+            s.rect = s.quad;
+            s.radii_top = [r; 4];
+            s.radii_bottom = [r; 4];
+            s.color = [1.0, 1.0, 1.0, 1.0];
+            s.params0[3] = 1.0;
+            s
+        };
+        let make_rect_shape = |x: f32, y: f32, w: f32, h: f32| {
+            let mut s = record::Shape::default();
+            s.flags = [record::SHAPE_KIND_RRECT, 0, 0, 0];
+            s.quad = [x, y, x + w, y + h];
+            s.rect = s.quad;
+            s.color = [0.2, 0.2, 0.2, 1.0];
+            s.params0[3] = 1.0;
+            s
+        };
+        let mut staged = Staged::default();
+        // Simulate 4 disjoint grid cards each emitting: rounded bg -> inner rect -> path badge.
+        // Without overlap-preserving batching, that alternates 12 pipeline transitions.
+        for i in 0..4 {
+            let x = (i as f32) * 120.0;
+            let s0 = staged.shapes.len() as u32;
+            staged.shapes.push(make_shape(x, 10.0, 100.0, 100.0, 16.0));
+            let s1 = staged.shapes.len() as u32;
+            staged.shapes.push(make_rect_shape(x + 20.0, 30.0, 60.0, 60.0));
+            let s2 = staged.shapes.len() as u32;
+            let mut path = make_shape(x + 30.0, 40.0, 20.0, 20.0, 0.0);
+            path.flags[0] = record::SHAPE_KIND_PATH;
+            staged.shapes.push(path);
+            staged.steps.push(Step::Shapes { first: s0, count: 1 });
+            staged.steps.push(Step::Shapes { first: s1, count: 1 });
+            staged.steps.push(Step::Shapes { first: s2, count: 1 });
+        }
+
+        batch_direct_steps(&mut staged, true);
+
+        // All 12 shapes collapse into 1 Step::Shapes ordered into 3 contiguous
+        // pipeline runs (4 rrects, then 4 rects, then 4 paths) preserving exact
+        // paint order on every overlapping card.
+        assert_eq!(staged.steps.len(), 1);
+        let Step::Shapes { first, count } = staged.steps[0] else {
+            panic!("expected single merged Shapes step");
+        };
+        assert_eq!((first, count), (0, 12));
+        // Layer 0: all 4 rrect backgrounds.
+        for s in &staged.shapes[0..4] {
+            assert_eq!(s.flags[0], record::SHAPE_KIND_RRECT);
+            assert!(s.radii_top[0] > 0.0);
+        }
+        // Layer 1: all 4 inner rects (overlap their own rrect bg).
+        for s in &staged.shapes[4..8] {
+            assert_eq!(s.flags[0], record::SHAPE_KIND_RRECT);
+            assert_eq!(s.radii_top[0], 0.0);
+        }
+        // Layer 2: all 4 path badges (overlap their own inner rect).
+        for s in &staged.shapes[8..12] {
+            assert_eq!(s.flags[0], record::SHAPE_KIND_PATH);
+        }
     }
 }
 
